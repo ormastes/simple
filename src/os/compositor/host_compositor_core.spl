@@ -24,8 +24,14 @@ use common.ui.window_scene_draw_ir.{
     shared_wm_top_device_content_frame_index,
     shared_wm_scene_window_content_rect_with_titlebar,
     shared_wm_browser_content_extra_height,
-    shared_wm_browser_toolbar_control_at
+    shared_wm_browser_toolbar_control_at,
+    shared_wm_content_insets,
+    shared_wm_theme_dock_app_at,
+    shared_wm_theme_dock_window_at,
+    shared_wm_theme_button_at,
+    _shared_wm_titlebar_height
 }
+use common.ui.wm_theme_chrome_layout.{wm_theme_chrome_present, wm_theme_chrome_unchecked, wm_theme_reserved_bottom, wm_theme_reserved_top}
 use std.nogc_sync_mut.ui.shared_wm_pixel_buffer.{
     SharedWmPixelBufferBackend,
     shared_wm_pixel_buffer_pixels,
@@ -65,6 +71,7 @@ use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_pixels_are_callers}
 use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache, web_render_pixel_artifact_cache}
+use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image, engine2d_resolved_draw_ir_device_image}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource
@@ -807,6 +814,8 @@ class HostCompositor:
     # trusting this stored default (the theme can change after construction).
     background: BackgroundSpec
     render_revision: i64
+    # Images the active theme's chrome names, painted once per theme and size.
+    theme_images: WmThemeImages
     # I-item-4 damage tracking: accumulates dirty rects across window
     # create/destroy/move/resize/content-update/focus-change so render_frame
     # can skip a full recomposite when nothing changed since the last
@@ -880,6 +889,7 @@ class HostCompositor:
             gui_content_device_hop_off: "",
             background: shared_wm_background_color(wm_chrome_theme().compositor_bg),
             render_revision: 0,
+            theme_images: WmThemeImages(),
             dirty: DirtyRegion.new(),
             skipped_frame_count: 0,
             frame_ack_pending: false,
@@ -1071,8 +1081,9 @@ class HostCompositor:
                     frame_index, window_index, window_id, frame, transfer_owned)
             return false
         val window = self.windows[window_index]
-        val expected_width = window.w - 8
-        val expected_height = window.h - 36 -
+        val insets = shared_wm_content_insets(28)
+        val expected_width = window.w - insets.left - insets.right
+        val expected_height = window.h - insets.top - insets.bottom -
             shared_wm_browser_content_extra_height(window.app_id)
         val theme_mismatch = not _host_content_frame_theme_valid(frame)
         if (frame.width != expected_width or
@@ -1130,8 +1141,9 @@ class HostCompositor:
 
     me _add_external_content_damage_rects(window: HostedWindow, rects: [i64]):
         """Translate child-content damage rects to clipped screen coordinates in i64."""
-        val content_x = window.x.to_i64() + 4
-        val content_y = window.y.to_i64() + 32 +
+        val insets = shared_wm_content_insets(28)
+        val content_x = window.x.to_i64() + insets.left.to_i64()
+        val content_y = window.y.to_i64() + insets.top.to_i64() +
             shared_wm_browser_content_extra_height(window.app_id).to_i64()
         val screen_w = self.width.to_i64()
         val screen_h = self.height.to_i64()
@@ -1163,8 +1175,9 @@ class HostCompositor:
     ) -> bool:
         """Apply an owned, packed retained delta without rescanning pixels."""
         val window = self.windows[window_index]
-        val expected_width = window.w - 8
-        val expected_height = window.h - 36 -
+        val insets = shared_wm_content_insets(28)
+        val expected_width = window.w - insets.left - insets.right
+        val expected_height = window.h - insets.top - insets.bottom -
             shared_wm_browser_content_extra_height(window.app_id)
         val base = self.external_web_frames[frame_index]
         if (frame.pixels.len() != 0 or frame.checksum != 0u64 or
@@ -1500,12 +1513,13 @@ class HostCompositor:
         var i = 0
         while i < self.windows.len():
             val window = self.windows[i]
-            val content_x = window.x + 4
-            val content_y = window.y + 32 + shared_wm_browser_content_extra_height(
+            val insets = shared_wm_content_insets(28)
+            val content_x = window.x + insets.left
+            val content_y = window.y + insets.top + shared_wm_browser_content_extra_height(
                 window.app_id
             )
-            val content_width = window.w - 8
-            val content_height = window.h - 36 - shared_wm_browser_content_extra_height(window.app_id)
+            val content_width = window.w - insets.left - insets.right
+            val content_height = window.h - insets.top - insets.bottom - shared_wm_browser_content_extra_height(window.app_id)
             if (
                 not window.minimized and
                 x >= content_x and x < content_x + content_width and
@@ -1530,7 +1544,7 @@ class HostCompositor:
             val window = self.windows[i]
             if not window.minimized and window.app_id == "browser":
                 val control = shared_wm_browser_toolbar_control_at(
-                    x - window.x, y - window.y - 28, window.w
+                    x - window.x, y - window.y - (if wm_theme_chrome_present(): _shared_wm_titlebar_height(1000) else: 28), window.w
                 )
                 if control != "":
                     hit = Some(HostedBrowserChromeTarget(
@@ -1613,10 +1627,11 @@ class HostCompositor:
                 self.gui_pointer_capture_window_id = 0
             return false
         val extra = shared_wm_browser_content_extra_height(window.app_id)
-        val client_x = desktop_x - window.x - 4
-        val client_y = desktop_y - window.y - 32 - extra
-        val client_w = window.w - 8
-        val client_h = window.h - 36 - extra
+        val insets = shared_wm_content_insets(28)
+        val client_x = desktop_x - window.x - insets.left
+        val client_y = desktop_y - window.y - insets.top - extra
+        val client_w = window.w - insets.left - insets.right
+        val client_h = window.h - insets.top - insets.bottom - extra
         val inside = (
             client_x >= 0 and client_y >= 0 and
             client_x < client_w and client_y < client_h
@@ -1661,10 +1676,11 @@ class HostCompositor:
         if not self.is_gui_content_window(window_id) or window.minimized:
             return false
         val extra = shared_wm_browser_content_extra_height(window.app_id)
-        val client_x = desktop_x - window.x - 4
-        val client_y = desktop_y - window.y - 32 - extra
-        val client_w = window.w - 8
-        val client_h = window.h - 36 - extra
+        val insets = shared_wm_content_insets(28)
+        val client_x = desktop_x - window.x - insets.left
+        val client_y = desktop_y - window.y - insets.top - extra
+        val client_w = window.w - insets.left - insets.right
+        val client_h = window.h - insets.top - insets.bottom - extra
         if (client_x < 0 or client_y < 0 or
             client_x >= client_w or client_y >= client_h):
             return false
@@ -1808,8 +1824,9 @@ class HostCompositor:
         if width.to_i64() > HOST_EXTERNAL_WEB_FRAME_MAX_PIXELS / height.to_i64():
             return false
         val window = self.windows[window_index]
-        val expected_w = window.w - 8
-        val expected_h = window.h - 36 -
+        val insets = shared_wm_content_insets(28)
+        val expected_w = window.w - insets.left - insets.right
+        val expected_h = window.h - insets.top - insets.bottom -
             shared_wm_browser_content_extra_height(window.app_id)
         if width != expected_w or height != expected_h:
             return false
@@ -2165,8 +2182,9 @@ class HostCompositor:
         while i < window_count:
             val win = self.windows[i]
             if not win.minimized:
-                val cw = win.w - 8
-                val ch = win.h - 36 - shared_wm_browser_content_extra_height(win.app_id)
+                val insets = shared_wm_content_insets(28)
+                val cw = win.w - insets.left - insets.right
+                val ch = win.h - insets.top - insets.bottom - shared_wm_browser_content_extra_height(win.app_id)
                 val scroll = self.scroll_offset_for(win.id) as i32
                 val external_index = self._external_web_frame_index(win.id)
                 if external_index >= 0:
@@ -2249,7 +2267,10 @@ class HostCompositor:
             content_frames.push(child)
             i = i + 1
         val revision = WmSceneRevision(scene_revision: self.render_revision, input_revision: self.render_revision, taskbar_revision: self.render_revision)
-        val metrics = WmRenderMetrics(scale_milli: 1000, top_lane_height: 44, titlebar_height: 28, taskbar_height: 56, min_hit_target: 56)
+        var metrics = WmRenderMetrics(scale_milli: 1000, top_lane_height: 44, titlebar_height: 28, taskbar_height: 56, min_hit_target: 56)
+        if wm_theme_chrome_present():
+            metrics.top_lane_height = wm_theme_reserved_top(wm_theme_chrome_unchecked(), 1)
+            metrics.taskbar_height = wm_theme_reserved_bottom(wm_theme_chrome_unchecked(), 1)
         val render_input = SharedWmRenderInput(scene: scene, revision: revision, content_frames: content_frames, metrics: metrics, t_micros: frame_time)
         SharedWmTaskbarRenderInput(render: render_input, taskbar: self.taskbar_model(), clock_label: host_taskbar_clock_label(frame_time))
 
@@ -2788,6 +2809,9 @@ class HostCompositor:
         for frame in nested_frames:
             images.push(engine2d_resolved_draw_ir_image(shared_wm_content_frame_image_uri(frame), frame.width, frame.height, frame.pixels))
             top_frames.push(frame)
+        if self.theme_images.prepare(scene.width, scene.height):
+            for theme_image in self.theme_images.images:
+                images.push(theme_image)
         val composition = shared_wm_scene_draw_ir_composition_with_content_font(scene, taskbar_input.taskbar, frames, selected_backend, 1000, taskbar_input.clock_label, 0)
         if not self._capture_external_web_frame_ack(frames):
             return self._reject_engine2d_frame()
@@ -2809,6 +2833,11 @@ class HostCompositor:
                 resources.push(simpleos_host_gpu_image_resource(
                     shared_wm_content_frame_image_uri(frame), frame.width,
                     frame.height, frame.pixels))
+            if wm_theme_chrome_present():
+                for theme_image in self.theme_images.images:
+                    resources.push(simpleos_host_gpu_image_resource(
+                        theme_image.image_uri, theme_image.width,
+                        theme_image.height, theme_image.pixels))
             # Bind this immutable producer snapshot to the long-lived
             # compositor-owned output surface before DrawIR submission.  The
             # owner has a local surface epoch and keeps the resource snapshot
@@ -3314,8 +3343,22 @@ class HostCompositor:
     me focus_window(window_id: i64):
         self.apply_wm_action(wm_focus_action(window_id))
 
+    fn _dock_scene() -> SharedWmScene:
+        """The windows as the dock layout reads them, without their content."""
+        var windows: [SharedMdiRenderWindow] = []
+        for win in self.windows:
+            windows.push(shared_mdi_render_window(
+                win.id, win.title, win.app_id, "",
+                win.x, win.y, win.w, win.h, win.process_id,
+                win.minimized, win.focused, 0
+            ))
+        shared_mdi_scene_from_render_windows(self.width, self.height, "host-compositor", windows)
+
     fn _hit_shared_taskbar(x: i32, y: i32) -> i64:
         val model = self.taskbar_model()
+        if wm_theme_chrome_present():
+            val window_id = shared_wm_theme_dock_window_at(self._dock_scene(), model, x, y, 1000)
+            return if window_id == "": 0 else: window_id.to_i64()
         val metrics = WmRenderMetrics(
             scale_milli: 1000,
             top_lane_height: 44,
@@ -3360,6 +3403,12 @@ class HostCompositor:
 
     fn _hit_shared_pinned_app(x: i32, y: i32) -> text:
         val model = self.taskbar_model()
+        if wm_theme_chrome_present():
+            val app_id = shared_wm_theme_dock_app_at(self._dock_scene(), model, x, y, 1000)
+            for app in model.pinned:
+                if app.app_id == app_id:
+                    return app_id
+            return ""
         val metrics = WmRenderMetrics(
             scale_milli: 1000,
             top_lane_height: 44,
@@ -3779,10 +3828,11 @@ fn host_compositor_find_window_index(comp: HostCompositor, window_id: i64) -> i3
 fn _hosted_window_hits_passthrough(win: HostedWindow, x: i32, y: i32) -> bool:
     if win.passthrough_w <= 0 or win.passthrough_h <= 0:
         return false
-    val content_x = win.x + 4
-    val content_y = win.y + 32 + shared_wm_browser_content_extra_height(win.app_id)
-    val content_w = win.w - 8
-    val content_h = win.h - 36 - shared_wm_browser_content_extra_height(win.app_id)
+    val insets = shared_wm_content_insets(28)
+    val content_x = win.x + insets.left
+    val content_y = win.y + insets.top + shared_wm_browser_content_extra_height(win.app_id)
+    val content_w = win.w - insets.left - insets.right
+    val content_h = win.h - insets.top - insets.bottom - shared_wm_browser_content_extra_height(win.app_id)
     if (x < content_x or x >= content_x + content_w or
         y < content_y or y >= content_y + content_h):
         return false
@@ -3806,6 +3856,8 @@ fn _host_topmost_window_at(comp: HostCompositor, x: i32, y: i32) -> i32:
     -1
 
 fn _hosted_window_chrome_button_at(win: HostedWindow, x: i32, y: i32) -> text:
+    if wm_theme_chrome_present():
+        return shared_wm_theme_button_at(win.w, x - win.x, y - win.y, 1000)
     if x >= win.x + win.w - 24 and x < win.x + win.w and y >= win.y and y < win.y + 24:
         return "close"
     if y >= win.y + 8 and y < win.y + 20:
@@ -3967,7 +4019,7 @@ fn host_compositor_left_button_at(comp: HostCompositor, down: bool, x: i32, y: i
                 return out
             # Window-body focus and titlebar drag-arming.
             out.focus_window(hit.id)
-            if y >= hit.y and y < hit.y + 28:
+            if y >= hit.y and y < hit.y + (if wm_theme_chrome_present(): _shared_wm_titlebar_height(1000) else: 28):
                 if hit.maximized and hit.restore_w > 0 and hit.restore_h > 0:
                     val orig_w = if hit.w > 0: hit.w else: 1
                     val rel_x = ((x - hit.x) * hit.restore_w) / orig_w

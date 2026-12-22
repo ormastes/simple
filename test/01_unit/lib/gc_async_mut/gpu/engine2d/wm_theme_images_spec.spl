@@ -1,0 +1,119 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/wm_theme_images.spl 80%
+"""Wallpaper of the window manager, painted from a theme's gradient layers.
+
+The expected pixels come from the CSS gradient formulas in floating point. The
+same formulas agree with a Chromium picture of the two themes at 1440x900,
+within one step per channel where nothing lies over the wallpaper.
+"""
+
+use std.spec.{describe, it, expect}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.theme_render_snapshot.{ThemeDesktopChrome, ThemeGradientLayer}
+use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
+use common.ui.wm_chrome_theme.{apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10, wm_theme_wallpaper_pixels}
+
+fn _liquid_layers() -> [ThemeGradientLayer]:
+    [
+        ThemeGradientLayer(angle_deg: 180, colors: [0x00FFFFFFu32, 0x4DFFFFFFu32], positions_permille: [620, 1000]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 140, center_y_permille: 160, colors: [0x995AAAFFu32, 0x005AAAFFu32], positions_permille: [0, 400]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 860, center_y_permille: 100, colors: [0x75BE96FFu32, 0x00BE96FFu32], positions_permille: [0, 380]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 720, center_y_permille: 880, colors: [0x6B50DCC8u32, 0x0050DCC8u32], positions_permille: [0, 400]),
+        ThemeGradientLayer(radial: true, circle: true, center_x_permille: 220, center_y_permille: 900, colors: [0x5CFFAA82u32, 0x00FFAA82u32], positions_permille: [0, 320]),
+        ThemeGradientLayer(angle_deg: 160, colors: [0xFFF4F9FFu32, 0xFFE3EFFFu32, 0xFFE6F7F4u32], positions_permille: [0, 480, 1000])
+    ]
+
+fn _glass_layers() -> [ThemeGradientLayer]:
+    [
+        ThemeGradientLayer(angle_deg: 180, colors: [0x00FFFFFFu32, 0x4DFFFFFFu32], positions_permille: [620, 1000]),
+        ThemeGradientLayer(radial: true, center_x_permille: 200, center_y_permille: 0, colors: [0x70636EE6u32, 0x00636EE6u32], positions_permille: [0, 550]),
+        ThemeGradientLayer(radial: true, center_x_permille: 900, center_y_permille: 1000, colors: [0x66FFA060u32, 0x00FFA060u32], positions_permille: [0, 500]),
+        ThemeGradientLayer(angle_deg: 145, colors: [0xFFF4F3F0u32, 0xFFE6E9F2u32, 0xFFEEEBF3u32], positions_permille: [0, 550, 1000])
+    ]
+
+# Largest channel difference of two opaque colours.
+fn _difference(a: u32, b: u32) -> i32:
+    var worst = 0
+    for shift in [0u32, 8u32, 16u32, 24u32]:
+        val ca = ((a >> shift) & 0xFFu32) as i32
+        val cb = ((b >> shift) & 0xFFu32) as i32
+        val d = if ca > cb: ca - cb else: cb - ca
+        if d > worst:
+            worst = d
+    worst
+
+describe "window manager theme images":
+    it "ends circles and ellipses at the farthest corner":
+        val circle = wm_theme_gradient_geometry_q10(ThemeGradientLayer(radial: true, circle: true, center_x_permille: 250, center_y_permille: 0), 400, 400)
+        expect(circle[0]).to_equal(102400)
+        expect(circle[1]).to_equal(0)
+        expect(circle[2]).to_equal(512000)
+        expect(circle[3]).to_equal(512000)
+        val ellipse = wm_theme_gradient_geometry_q10(ThemeGradientLayer(radial: true, center_x_permille: 0, center_y_permille: 0), 200, 100)
+        expect(ellipse[2]).to_equal(289630)
+        expect(ellipse[3]).to_equal(144815)
+
+    it "runs a linear layer along its angle":
+        val down = wm_theme_gradient_geometry_q10(ThemeGradientLayer(angle_deg: 180), 200, 100)
+        expect(down).to_equal([102400, 0, 102400, 102400])
+        val right = wm_theme_gradient_geometry_q10(ThemeGradientLayer(angle_deg: 90), 200, 100)
+        expect(right).to_equal([0, 51200, 204800, 51200])
+
+    it "paints the liquid wallpaper like the browser":
+        val out = wm_theme_wallpaper_pixels([], 144, 90, 0xFFE3EFFFu32, _liquid_layers())
+        expect(out.len()).to_equal(12960)
+        expect(_difference(out[0], 0xFFBEDDFFu32) <= 2).to_be(true)
+        expect(_difference(out[143], 0xFFDBD7FFu32) <= 2).to_be(true)
+        expect(_difference(out[45 * 144 + 72], 0xFFDCEEFCu32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 30], 0xFFF2E7E3u32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 110], 0xFFCBF3EEu32) <= 2).to_be(true)
+
+    it "paints the glass wallpaper like the browser":
+        val out = wm_theme_wallpaper_pixels([], 144, 90, 0xFFE6E9F2u32, _glass_layers())
+        expect(_difference(out[0], 0xFFC8CBEDu32) <= 2).to_be(true)
+        expect(_difference(out[143], 0xFFE7E9F2u32) <= 2).to_be(true)
+        expect(_difference(out[45 * 144 + 72], 0xFFDDDEEDu32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 30], 0xFFEEF0F6u32) <= 2).to_be(true)
+        expect(_difference(out[89 * 144 + 110], 0xFFF6E0D6u32) <= 2).to_be(true)
+
+    it "covers only what lies outside the arc of a content corner":
+        val edge = 12
+        val out = wm_theme_corner_pixels(edge, 12, 0, 0xFFEEF2FBu32)
+        expect(out.len()).to_equal(edge * edge * 4)
+        # The outermost pixel is the shell, the arc's centre shows the content.
+        expect(out[0]).to_equal(0xFFEEF2FBu32)
+        expect((out[(edge - 1) * edge * 2 + edge - 1] >> 24u32) as i32).to_equal(0)
+        # A square lower corner leaves the content alone.
+        expect((out[(edge * 2 - 1) * edge * 2] >> 24u32) as i32).to_equal(0)
+        # Where the content is cut away the window itself shows.
+        val cut = wm_theme_corner_pixels(edge, 12, 12, 0xFFEEF2FBu32, [2, 1])
+        expect((cut[(edge * 2 - 1) * edge * 2 + 1] >> 24u32) as i32).to_equal(0)
+        expect((cut[(edge * 2 - 1) * edge * 2 + 2] >> 24u32) as i32).to_equal(255)
+        expect((cut[(edge * 2 - 2) * edge * 2] >> 24u32) as i32).to_equal(0)
+        # Left and right are mirror images.
+        for y in 0..edge:
+            for x in 0..edge:
+                expect(out[y * edge * 2 + x]).to_equal(out[y * edge * 2 + edge * 2 - 1 - x])
+
+    it "leaves nothing of the old wallpaper in a reused buffer":
+        val fresh = wm_theme_wallpaper_pixels([], 40, 70, 0xFFE3EFFFu32, _liquid_layers())
+        val used = wm_theme_wallpaper_pixels([0xFF123456u32; 2800], 40, 70, 0xFFE3EFFFu32, _liquid_layers())
+        expect(used == fresh).to_be(true)
+
+    it "paints once per theme and size and nothing for other themes":
+        var images = WmThemeImages()
+        apply_theme_render_snapshot_to_wm_chrome(fluid_light_theme_render_snapshot())
+        expect(images.prepare(40, 30)).to_be(false)
+        var snapshot = liquid_light_theme_render_snapshot()
+        snapshot.chrome = ThemeDesktopChrome(present: true, wallpaper: _liquid_layers())
+        apply_theme_render_snapshot_to_wm_chrome(snapshot)
+        expect(images.prepare(40, 30)).to_be(true)
+        expect(images.prepare(40, 30)).to_be(true)
+        expect(images.paint_count).to_equal(1)
+        expect(images.images[0].image_uri).to_equal(wm_theme_wallpaper_uri(snapshot, 40, 30))
+        expect(images.images[0].pixels.len()).to_equal(1200)
+        expect(images.prepare(50, 30)).to_be(true)
+        expect(images.paint_count).to_equal(2)
+        expect(images.images[0].pixels.len()).to_equal(1500)
+        reset_wm_chrome_theme()

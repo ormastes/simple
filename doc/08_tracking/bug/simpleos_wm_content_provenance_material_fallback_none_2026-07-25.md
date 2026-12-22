@@ -392,7 +392,7 @@ All used a debugger to change or trace the guest; none is a clean proof.
 | 3 | trace `var()` resolution | never called |
 | 4 | also inject text search | all 2160 rows painted; `var()` resolved; colours `0xFF000000`; 3 windows degraded, none visible |
 | 5 | PR #19562 kernel plus all candidates of that time | material ready for 3 windows; heap exhausted before the first frame |
-| 6 | move the heap in guest memory | failed setup: NVMe bring-up faulted; no result |
+| 6 | move the heap in guest memory | NVMe bring-up faulted; cause in `simpleos_x86_64_unsafe_addr_of_times_eight_2026-12-23.md` |
 
 Regression tests: `test/01_unit/os/x86_64_boot_runtime_contract_test.shs` runs the
 production boot runtime on a Linux host;

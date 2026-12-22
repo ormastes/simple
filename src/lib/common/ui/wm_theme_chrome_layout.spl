@@ -1,0 +1,236 @@
+# Geometry of the desktop chrome a theme brings along (`ThemeDesktopChrome`).
+#
+# Drawing (`window_scene_draw_ir`), hit tests (`window_scene`) and the content
+# size of a window all read these functions, so a button is clicked where it is
+# drawn. `scale` is the whole-number device scale. Sizes follow the CSS box
+# model: a border lies inside the box and moves its content.
+
+use common.layout.text_metrics.{text_cell_width}
+use common.ui.theme_render_snapshot.{ThemeDesktopChrome}
+use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_present, active_wm_theme_snapshot_unchecked}
+
+# Smallest width and height of a click target, in CSS px.
+val WM_THEME_MIN_HIT_PX: i32 = 24
+val _WM_THEME_TEXT_WIDTHS: i32 = 64
+
+class WmChromeBox:
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+
+class WmChromeInsets:
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+
+fn wm_theme_chrome_present() -> bool:
+    """True when the active theme brings its own desktop chrome."""
+    active_wm_theme_snapshot_present() and active_wm_theme_snapshot_unchecked().chrome.present
+
+fn wm_theme_chrome_unchecked() -> ThemeDesktopChrome:
+    """The active theme's chrome; ask `wm_theme_chrome_present` first."""
+    active_wm_theme_snapshot_unchecked().chrome
+
+# ---- text widths -----------------------------------------------------------
+# Hit tests have no font. The drawing code measures a label and notes its width
+# here; both then lay out from the same number. A fixed ring of parallel lists:
+# it cannot grow, and a lookup allocates nothing (SimpleOS frees little).
+var _wm_text_values: [text] = []
+var _wm_text_sizes: [i32] = []
+var _wm_text_strong: [bool] = []
+var _wm_text_widths: [i32] = []
+var _wm_text_next: i32 = 0
+
+fn _wm_theme_text_index(value: text, font_size: i32, strong: bool) -> i32:
+    var i: i32 = 0
+    val count = _wm_text_widths.len() as i32
+    while i < count:
+        if _wm_text_sizes[i] == font_size and _wm_text_strong[i] == strong and _wm_text_values[i] == value:
+            return i
+        i = i + 1
+    -1
+
+# reason: label font size in px
+# @allow(primitive_api)
+fn wm_theme_text_width_known(value: text, font_size: i32, strong: bool) -> bool:
+    _wm_theme_text_index(value, font_size, strong) >= 0
+
+# reason: measured label width in px
+# @allow(primitive_api)
+fn wm_theme_note_text_width(value: text, font_size: i32, strong: bool, width: i32):
+    if width <= 0:
+        return
+    val known = _wm_theme_text_index(value, font_size, strong)
+    if known >= 0:
+        _wm_text_widths[known] = width
+        return
+    if _wm_text_widths.len() as i32 < _WM_THEME_TEXT_WIDTHS:
+        _wm_text_values.push(value)
+        _wm_text_sizes.push(font_size)
+        _wm_text_strong.push(strong)
+        _wm_text_widths.push(width)
+        return
+    _wm_text_values[_wm_text_next] = value
+    _wm_text_sizes[_wm_text_next] = font_size
+    _wm_text_strong[_wm_text_next] = strong
+    _wm_text_widths[_wm_text_next] = width
+    _wm_text_next = (_wm_text_next + 1) % _WM_THEME_TEXT_WIDTHS
+
+# reason: label width in px
+# @allow(primitive_api)
+fn wm_theme_text_width(value: text, font_size: i32, strong: bool) -> i32:
+    """Noted width of a label; half an em per cell until it was measured."""
+    val known = _wm_theme_text_index(value, font_size, strong)
+    if known >= 0:
+        return _wm_text_widths[known]
+    (text_cell_width(value) as i32) * font_size / 2
+
+# ---- window ----------------------------------------------------------------
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_title_height(chrome: ThemeDesktopChrome, scale: i32) -> i32:
+    """Top edge of the window to the end of its title strip."""
+    (chrome.window_focused.border_width_px + chrome.title_height_px) * scale
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_content_insets(chrome: ThemeDesktopChrome, scale: i32) -> WmChromeInsets:
+    val border = chrome.window_focused.border_width_px
+    val side = (border + chrome.content_margin_x_px) * scale
+    WmChromeInsets(left: side, top: wm_theme_title_height(chrome, scale), right: side, bottom: (border + chrome.content_margin_bottom_px) * scale)
+
+# The content box is square, the window is not: near the lower corners the box
+# reaches over the window's border. Per content row, counted from the lowest one
+# up, how many pixels at each end lie on or outside the border. Rows without any
+# are left out.
+# reason: pixel counts and whole-number device scale
+# @allow(primitive_api)
+fn wm_theme_content_row_cuts(chrome: ThemeDesktopChrome, scale: i32) -> [i32]:
+    var out: [i32] = []
+    val insets = wm_theme_content_insets(chrome, scale)
+    val radius = chrome.window_focused.radius_px * scale
+    val inner = radius - chrome.window_focused.border_width_px * scale
+    var dy = radius - insets.bottom
+    # cpu-lane-loop-ok: at most one step per pixel of a window's corner radius
+    while dy > 0:
+        var cut: i32 = 0
+        var dx = radius - insets.left
+        while dx > 0 and dx * dx + dy * dy > inner * inner:
+            cut = cut + 1
+            dx = dx - 1
+        if cut == 0:
+            return out
+        out.push(cut)
+        dy = dy - 1
+    out
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_button_box(chrome: ThemeDesktopChrome, window_width: i32, kind: text, scale: i32) -> WmChromeBox:
+    """Drawn box of a window button: "close", "maximize" or "minimize"."""
+    val from_right = if kind == "close": 0 elif kind == "maximize": 1 else: 2
+    val group = chrome.button_group.border_width_px
+    val right = chrome.window_focused.border_width_px + chrome.title_pad_right_px + group
+    val x = window_width - (right + chrome.button_width_px + from_right * (chrome.button_width_px + chrome.button_gap_px)) * scale
+    WmChromeBox(x: x, y: _wm_theme_title_centered(chrome, chrome.button_height_px, scale), width: chrome.button_width_px * scale, height: chrome.button_height_px * scale)
+
+# Top of something `height` px tall, centred between the window's border and
+# the one-pixel separator below the title.
+fn _wm_theme_title_centered(chrome: ThemeDesktopChrome, height: i32, scale: i32) -> i32:
+    chrome.window_focused.border_width_px * scale + (chrome.title_height_px - 1 - height) * scale / 2
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_button_group_box(chrome: ThemeDesktopChrome, window_width: i32, scale: i32) -> WmChromeBox:
+    """Box around the three buttons, border included."""
+    val first = wm_theme_button_box(chrome, window_width, "minimize", scale)
+    val last = wm_theme_button_box(chrome, window_width, "close", scale)
+    val group = chrome.button_group.border_width_px * scale
+    WmChromeBox(x: first.x - group, y: first.y - group, width: last.x + last.width - first.x + group * 2, height: first.height + group * 2)
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_title_icon_box(chrome: ThemeDesktopChrome, scale: i32) -> WmChromeBox:
+    val size = chrome.title_icon_px * scale
+    WmChromeBox(x: (chrome.window_focused.border_width_px + chrome.title_pad_left_px) * scale, y: _wm_theme_title_centered(chrome, chrome.title_icon_px, scale), width: size, height: size)
+
+# reason: hit geometry in px
+# @allow(primitive_api)
+fn wm_theme_min_hit_box(box: WmChromeBox, scale: i32) -> WmChromeBox:
+    """`box`, grown around its centre to the smallest allowed click target."""
+    val least = WM_THEME_MIN_HIT_PX * scale
+    val grow_x = if box.width < least: least - box.width else: 0
+    val grow_y = if box.height < least: least - box.height else: 0
+    WmChromeBox(x: box.x - grow_x / 2, y: box.y - grow_y / 2, width: box.width + grow_x, height: box.height + grow_y)
+
+# ---- top bar and dock --------------------------------------------------------
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_bar_box(chrome: ThemeDesktopChrome, screen_width: i32, scale: i32) -> WmChromeBox:
+    WmChromeBox(x: chrome.bar_left_px * scale, y: chrome.bar_top_px * scale, width: screen_width - (chrome.bar_left_px + chrome.bar_right_px) * scale, height: chrome.bar_height_px * scale)
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_bar_item_width(chrome: ThemeDesktopChrome, label: text, strong: bool, scale: i32) -> i32:
+    wm_theme_text_width(label, chrome.bar_font_size_px * scale, strong) + (chrome.item_border_px + chrome.bar_item_padding_x_px) * 2 * scale
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_bar_inset(chrome: ThemeDesktopChrome, scale: i32) -> i32:
+    """Bar edge to its first item."""
+    (chrome.bar.border_width_px + chrome.bar_padding_x_px) * scale
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_dock_inset_x(chrome: ThemeDesktopChrome, scale: i32) -> i32:
+    """Dock edge to its first item."""
+    (chrome.dock.border_width_px + chrome.dock_padding_x_px) * scale
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_dock_height(chrome: ThemeDesktopChrome, scale: i32) -> i32:
+    (chrome.dock_item_px + (chrome.dock.border_width_px + chrome.dock_padding_y_px) * 2) * scale
+
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_dock_item_widths(chrome: ThemeDesktopChrome, labels: [text], strong: [bool], screen_width: i32, scale: i32) -> [i32]:
+    """Width of every dock item. Items that do not fit the screen with their
+    labels are all laid out as bare icons, `dock_item_px` wide."""
+    var widths: [i32] = []
+    var total = wm_theme_dock_inset_x(chrome, scale) * 2
+    var i = 0
+    while i < labels.len() as i32:
+        val label = wm_theme_text_width(labels[i], chrome.dock_font_size_px * scale, strong[i])
+        val width = label + ((chrome.item_border_px + chrome.dock_item_padding_x_px) * 2 + chrome.dock_icon_px + chrome.dock_item_gap_px) * scale
+        widths.push(width)
+        total = total + width + chrome.dock_gap_px * scale
+        i = i + 1
+    if total <= screen_width - (chrome.bar_left_px + chrome.bar_right_px) * scale:
+        return widths
+    i = 0
+    while i < widths.len() as i32:
+        widths[i] = chrome.dock_item_px * scale
+        i = i + 1
+    widths
+
+# Height at the top that windows leave free: the bar and its margin.
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_reserved_top(chrome: ThemeDesktopChrome, scale: i32) -> i32:
+    (chrome.bar_top_px + chrome.bar_height_px) * scale
+
+# Height at the bottom that windows leave free: the dock and its margin.
+# reason: chrome geometry in px
+# @allow(primitive_api)
+fn wm_theme_reserved_bottom(chrome: ThemeDesktopChrome, scale: i32) -> i32:
+    chrome.dock_bottom_px * scale + wm_theme_dock_height(chrome, scale)
+
+export WmChromeBox, WmChromeInsets, wm_theme_chrome_present, wm_theme_chrome_unchecked
+export wm_theme_note_text_width, wm_theme_text_width, wm_theme_text_width_known, wm_theme_title_height, wm_theme_content_insets, wm_theme_content_row_cuts
+export wm_theme_button_box, wm_theme_button_group_box, wm_theme_title_icon_box, wm_theme_min_hit_box
+export wm_theme_bar_box, wm_theme_bar_item_width, wm_theme_bar_inset
+export wm_theme_dock_inset_x, wm_theme_dock_height, wm_theme_dock_item_widths, wm_theme_reserved_top, wm_theme_reserved_bottom

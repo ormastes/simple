@@ -1,0 +1,238 @@
+# Pixels of the window manager's theme images.
+#
+# The scene (`common.ui.window_scene_draw_ir`) names a theme wallpaper by URI;
+# the executor that presents the frame gets the pixels here. They are painted
+# once per theme and screen size with the evaluators CSS gradients use. The
+# wallpaper's buffer is kept and overwritten, because SimpleOS hardly frees
+# memory; the corners take a few kilobytes per theme change.
+
+use common.ui.theme_render_snapshot.{ThemeGradientLayer, ThemeRenderSnapshot}
+use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
+use common.ui.wm_theme_chrome_draw_ir.{wm_theme_content_corners_px, wm_theme_content_corners_uri}
+use common.ui.wm_theme_chrome_layout.{wm_theme_content_row_cuts}
+use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_present, active_wm_theme_snapshot_unchecked}
+use std.gc_async_mut.gpu.engine2d.backend_emu.{linear_gradient_pixels, radial_gradient_pixels}
+use std.gc_async_mut.gpu.engine2d.color.{blend}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+
+# Rows painted at a time; bounds the scratch image of one gradient layer.
+val _WALLPAPER_STRIP_ROWS: i32 = 32
+
+fn _wm_isqrt(v: i64) -> i64:
+    if v <= 0:
+        return 0
+    var x = v
+    var y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + v / x) / 2
+    x
+
+# (a * b) / 2^28 for the Q28 series below; both factors stay under 2^29.
+fn _wm_q28_mul(a: i64, b: i64) -> i64:
+    a * b / 268435456
+
+# sin and cos of a whole-degree angle in Q16, integers only.
+fn _wm_sin_cos_q16(deg: i32) -> [i64]:
+    var d = deg % 360
+    if d < 0:
+        d = d + 360
+    val quadrant = d / 90
+    # pi / 180 in Q28
+    val x = ((d % 90) as i64) * 4685083
+    val x2 = _wm_q28_mul(x, x)
+    val one: i64 = 268435456
+    var s = one - x2 / 72
+    s = one - _wm_q28_mul(x2, s) / 42
+    s = one - _wm_q28_mul(x2, s) / 20
+    s = one - _wm_q28_mul(x2, s) / 6
+    s = (_wm_q28_mul(x, s) + 2048) / 4096
+    var c = one - x2 / 90
+    c = one - _wm_q28_mul(x2, c) / 56
+    c = one - _wm_q28_mul(x2, c) / 30
+    c = one - _wm_q28_mul(x2, c) / 12
+    c = (one - _wm_q28_mul(x2, c) / 2 + 2048) / 4096
+    if quadrant == 0:
+        return [s, c]
+    if quadrant == 1:
+        return [c, 0 - s]
+    if quadrant == 2:
+        return [0 - s, 0 - c]
+    [0 - c, s]
+
+# reason: raw geometry for the shared gradient evaluators, sizes in px and result in Q10 px
+# @allow(primitive_api)
+pub fn wm_theme_gradient_geometry_q10(layer: ThemeGradientLayer, width: i32, height: i32) -> [i64]:
+    """Resolve one layer against a width x height box at the origin: centre
+    and radii of a radial layer (farthest corner), start and end point of a
+    linear layer."""
+    val w = width as i64
+    val h = height as i64
+    if layer.radial:
+        val cx = w * 1024 * (layer.center_x_permille as i64) / 1000
+        val cy = h * 1024 * (layer.center_y_permille as i64) / 1000
+        val right = w * 1024 - cx
+        val bottom = h * 1024 - cy
+        val far_x = if cx > right: cx else: right
+        val far_y = if cy > bottom: cy else: bottom
+        if layer.circle:
+            val r = _wm_isqrt(far_x * far_x + far_y * far_y)
+            return [cx, cy, r, r]
+        return [cx, cy, _wm_isqrt(2 * far_x * far_x), _wm_isqrt(2 * far_y * far_y)]
+    val direction = _wm_sin_cos_q16(layer.angle_deg)
+    val s = direction[0]
+    val c = direction[1]
+    val sa = if s < 0: 0 - s else: s
+    val ca = if c < 0: 0 - c else: c
+    val length = (w * sa + h * ca) / 64
+    val hx = s * length / 131072
+    val hy = (0 - c) * length / 131072
+    [w * 512 - hx, h * 512 - hy, w * 512 + hx, h * 512 + hy]
+
+# reason: raw pixel kernel, sizes in px and colours packed 0xAARRGGBB
+# @allow(primitive_api)
+pub fn wm_theme_wallpaper_pixels(buffer: [u32], width: i32, height: i32, base: u32, layers: [ThemeGradientLayer]) -> [u32]:
+    """Paint `layers` (topmost first) over the opaque `base`. Writes into
+    `buffer` when it has the right size, else into a new array."""
+    if width <= 0 or height <= 0:
+        return []
+    val count = width * height
+    var out: [u32] = buffer
+    if out.len() != count:
+        out = [0u32; count]
+    var i = 0
+    # cpu-lane-loop-ok: solid base of a wallpaper painted once per theme and screen size
+    while i < count:
+        out[i] = 0xFF000000u32 | base
+        i = i + 1
+    var li = (layers.len() as i32) - 1
+    # cpu-lane-loop-ok: a theme's own gradient layers, bottom first
+    while li >= 0:
+        val layer = layers[li]
+        val g = wm_theme_gradient_geometry_q10(layer, width, height)
+        var y0 = 0
+        # cpu-lane-loop-ok: strips of one layer
+        while y0 < height:
+            val left = height - y0
+            val rows = if left < _WALLPAPER_STRIP_ROWS: left else: _WALLPAPER_STRIP_ROWS
+            val strip = if layer.radial:
+                radial_gradient_pixels(0, y0, width, rows, g[0], g[1], g[2], g[3], layer.colors, layer.positions_permille)
+            else:
+                linear_gradient_pixels(0, y0, width, rows, g[0], g[1], g[2], g[3], layer.colors, layer.positions_permille)
+            val start = y0 * width
+            val n = strip.len() as i32
+            var k = 0
+            # cpu-lane-loop-ok: composites one strip, once per theme and screen size
+            while k < n:
+                val source = strip[k]
+                val alpha = (source >> 24) & 0xFFu32
+                if alpha == 0xFFu32:
+                    out[start + k] = source
+                elif alpha != 0u32:
+                    out[start + k] = blend(source, out[start + k])
+                k = k + 1
+            # The strip is a fresh array that only this loop holds.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(strip)
+            y0 = y0 + rows
+        li = li - 1
+    out
+
+# reason: corner lengths in px and one packed ARGB colour
+# @allow(primitive_api)
+pub fn wm_theme_corner_pixels(edge: i32, radius_top: i32, radius_bottom: i32, shell: u32, cuts: [i32] = []) -> [u32]:
+    """The four corners of rounded content in one 2 x `edge` square: `shell`
+    outside the rounding, transparent inside, 8 x 8 samples on the curve. Also
+    transparent where `cuts` keeps the content off the window's border."""
+    val size = edge * 2
+    val rgb = shell & 0x00FFFFFFu32
+    var out: [u32] = [0u32; size * size]
+    var y: i32 = 0
+    # cpu-lane-loop-ok: a picture of a few hundred px, painted once per theme
+    while y < edge:
+        var x: i32 = 0
+        # cpu-lane-loop-ok: one row of that picture
+        while x < edge:
+            val top = _wm_corner_alpha(x, y, radius_top)
+            var low = _wm_corner_alpha(x, y, radius_bottom)
+            if y < cuts.len() as i32:
+                if x < cuts[y]:
+                    low = 0u32
+            val far_x = size - 1 - x
+            val far_y = size - 1 - y
+            out[y * size + x] = (top << 24) | rgb
+            out[y * size + far_x] = (top << 24) | rgb
+            out[far_y * size + x] = (low << 24) | rgb
+            out[far_y * size + far_x] = (low << 24) | rgb
+            x = x + 1
+        y = y + 1
+    out
+
+# Share of pixel x, y (from the outer corner) that lies outside a rounding, 0 to 255.
+fn _wm_corner_alpha(x: i32, y: i32, radius: i32) -> u32:
+    if x >= radius or y >= radius:
+        return 0u32
+    val limit = radius * 16 * radius * 16
+    var outside: u32 = 0u32
+    var j: i32 = 0
+    # cpu-lane-loop-ok: 8 x 8 samples of one corner pixel
+    while j < 8:
+        val dy = radius * 16 - (y * 16 + j * 2 + 1)
+        var i: i32 = 0
+        while i < 8:
+            val dx = radius * 16 - (x * 16 + i * 2 + 1)
+            if dx * dx + dy * dy > limit:
+                outside = outside + 1u32
+            i = i + 1
+        j = j + 1
+    (outside * 255u32 + 32u32) / 64u32
+
+class WmThemeImages:
+    """The images the active theme's chrome names, kept from frame to frame."""
+    wallpaper_uri: text = ""
+    corners_uri: text = ""
+    # The wallpaper first, then the content corners; each only when the theme
+    # has one.
+    images: [Engine2dResolvedDrawIrImage] = []
+    paint_count: i32 = 0
+
+    # reason: screen size in px and whole-number device scale
+    # @allow(primitive_api)
+    me prepare(width: i32, height: i32, scale: i32 = 1) -> bool:
+        """Paint what the active theme needs at this screen size into `images`.
+        False when the theme names no images."""
+        if not active_wm_theme_snapshot_present():
+            return false
+        val snapshot = active_wm_theme_snapshot_unchecked()
+        val wallpaper_uri = wm_theme_wallpaper_uri(snapshot, width, height)
+        val corners_uri = wm_theme_content_corners_uri(snapshot, scale)
+        if wallpaper_uri == "" and corners_uri == "":
+            return false
+        if wallpaper_uri == self.wallpaper_uri and corners_uri == self.corners_uri:
+            return true
+        val old = self.images
+        var next: [Engine2dResolvedDrawIrImage] = []
+        if wallpaper_uri != "":
+            if wallpaper_uri == self.wallpaper_uri:
+                next.push(old[0])
+            else:
+                var buffer: [u32] = []
+                if self.wallpaper_uri != "":
+                    buffer = old[0].pixels
+                next.push(engine2d_resolved_draw_ir_image(wallpaper_uri, width, height, wm_theme_wallpaper_pixels(buffer, width, height, snapshot.material.desktop_fill_rgba, snapshot.chrome.wallpaper)))
+                self.paint_count = self.paint_count + 1
+        if corners_uri != "":
+            if corners_uri == self.corners_uri:
+                next.push(old[old.len() - 1])
+            else:
+                val chrome = snapshot.chrome
+                val edge = wm_theme_content_corners_px(chrome, scale)
+                next.push(engine2d_resolved_draw_ir_image(corners_uri, edge * 2, edge * 2, wm_theme_corner_pixels(edge, chrome.content_radius_top_px * scale, chrome.content_radius_bottom_px * scale, chrome.window_focused.solid_rgba, wm_theme_content_row_cuts(chrome, scale))))
+                self.paint_count = self.paint_count + 1
+        self.images = next
+        self.wallpaper_uri = wallpaper_uri
+        self.corners_uri = corners_uri
+        true
+
+export WmThemeImages, wm_theme_wallpaper_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10

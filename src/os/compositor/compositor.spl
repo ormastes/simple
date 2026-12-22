@@ -58,7 +58,8 @@ val INPUT_DRAIN_PER_FRAME: i64 = 64
 use os.drivers.framebuffer.fb_driver.{FbColor}
 use os.kernel.boot.cpu.{port_inb, port_outb}
 use common.window_protocol.geometry.{WindowId, Rect, Point, Size, Px}
-use common.ui.window_scene.{SharedWmScene}
+use common.ui.window_scene.{SharedWmScene, shared_wm_content_insets, shared_wm_theme_button_at, _shared_wm_titlebar_height}
+use common.ui.wm_theme_chrome_layout.{wm_theme_chrome_present, wm_theme_chrome_unchecked, wm_theme_reserved_bottom, wm_theme_reserved_top}
 use common.ui.widget.{UITree, UIEvent}
 use common.io.window_event.{window_generation_handle}
 use common.ui.wm_window_state.{
@@ -189,6 +190,8 @@ fn _compositor_chrome_button_at(surface: WindowSurface, px: i32, py: i32) -> tex
     """Return the window chrome button kind under desktop pixel (px, py)."""
     val lx = px - surface.x
     val ly = py - surface.y
+    if wm_theme_chrome_present():
+        return shared_wm_theme_button_at(surface.width, lx, ly, 1000)
     if lx >= surface.width - 24 and lx < surface.width - 4 and ly >= 2 and ly < 22:
         return "close"
     if ly >= 8 and ly < 20:
@@ -548,13 +551,15 @@ class Compositor:
         if self.scale_milli <= 0: 1000 else: self.scale_milli
 
     fn work_area_top() -> i32:
-        val scaled = _compositor_scaled_px(WM_WORK_AREA_TOP_BASE, self._effective_scale_milli())
+        val base = if wm_theme_chrome_present(): wm_theme_reserved_top(wm_theme_chrome_unchecked(), 1) else: WM_WORK_AREA_TOP_BASE
+        val scaled = _compositor_scaled_px(base, self._effective_scale_milli())
         if self.screen_height > 0 and scaled >= self.screen_height:
             return 0
         scaled
 
     fn work_area_bottom() -> i32:
-        _compositor_scaled_px(WM_WORK_AREA_TASKBAR_BASE, self._effective_scale_milli())
+        val base = if wm_theme_chrome_present(): wm_theme_reserved_bottom(wm_theme_chrome_unchecked(), 1) else: WM_WORK_AREA_TASKBAR_BASE
+        _compositor_scaled_px(base, self._effective_scale_milli())
 
     fn work_area_height() -> i32:
         val top = self.work_area_top()
@@ -1386,11 +1391,12 @@ class Compositor:
                 return false
             scan = scan + 1
         var surface = self.surfaces[surface_index]
+        val insets = shared_wm_content_insets(28)
         if (pixel_content_store_width(
             self.pixel_content_registry_addr, handle
-        ) != surface.width - 8 or pixel_content_store_height(
+        ) != surface.width - insets.left - insets.right or pixel_content_store_height(
             self.pixel_content_registry_addr, handle
-        ) != surface.height - 36):
+        ) != surface.height - insets.top - insets.bottom):
             return false
         self._release_gui_content(surface.content_handle)
         self.gui_content_engines.release(surface.id.to_text())
@@ -1482,10 +1488,11 @@ class Compositor:
             if kind == "up":
                 self.gui_pointer_capture_window_id = 0
             return false
-        val client_x = desktop_x - surface.x - 4
-        val client_y = desktop_y - surface.y - 32
-        val client_w = surface.width - 8
-        val client_h = surface.height - 36
+        val insets = shared_wm_content_insets(28)
+        val client_x = desktop_x - surface.x - insets.left
+        val client_y = desktop_y - surface.y - insets.top
+        val client_w = surface.width - insets.left - insets.right
+        val client_h = surface.height - insets.top - insets.bottom
         val inside = (
             client_x >= 0 and client_y >= 0 and
             client_x < client_w and client_y < client_h
@@ -1535,10 +1542,11 @@ class Compositor:
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
             return false
-        val client_x = desktop_x - surface.x - 4
-        val client_y = desktop_y - surface.y - 32
-        val client_w = surface.width - 8
-        val client_h = surface.height - 36
+        val insets = shared_wm_content_insets(28)
+        val client_x = desktop_x - surface.x - insets.left
+        val client_y = desktop_y - surface.y - insets.top
+        val client_w = surface.width - insets.left - insets.right
+        val client_h = surface.height - insets.top - insets.bottom
         if (client_x < 0 or client_y < 0 or
             client_x >= client_w or client_y >= client_h):
             return false
@@ -2138,7 +2146,7 @@ class Compositor:
             self.resize_start_origin_y = hit.y
             self.resize_start_w = hit.width
             self.resize_start_h = hit.height
-        elif py < hit.y + 28:
+        elif py < hit.y + (if wm_theme_chrome_present(): _shared_wm_titlebar_height(1000) else: 28):
             self._begin_titlebar_drag(hit, px, py)
 
     me _handle_pointer_release(px: i32, py: i32):
@@ -2769,8 +2777,9 @@ class Compositor:
             shared_windows.push(shared)
             if s.visible and not occluded[i]:
                 draw_shared_mdi_window_chrome(self.backend, shared, theme, self.screen_height)
-                val content_w = s.width - 8
-                val content_h = s.height - 36
+                val insets = shared_wm_content_insets(28)
+                val content_w = s.width - insets.left - insets.right
+                val content_h = s.height - insets.top - insets.bottom
                 if content_w > 0 and content_h > 0:
                     if s.content_kind == WM_CONTENT_KIND_GUI_SESSION:
                         val registry_index = self.gui_content_index(
@@ -2792,7 +2801,7 @@ class Compositor:
                             ).frame
                             if frame.pixels.len() == content_w * content_h:
                                 self.backend.blit_pixels(
-                                    s.x + 4, s.y + 32,
+                                    s.x + insets.left, s.y + insets.top,
                                     content_w, content_h, frame.pixels
                                 )
                             # This loop is the frame's only holder: the
@@ -2807,8 +2816,8 @@ class Compositor:
                         render_simple_web_content_scrolled(
                             self.backend,
                             s.title,
-                            s.x + 4,
-                            s.y + 32,
+                            s.x + insets.left,
+                            s.y + insets.top,
                             content_w,
                             content_h,
                             s.content_html,
@@ -2821,8 +2830,8 @@ class Compositor:
                             (content_w as i64) * (content_h as i64)
                         )
                         if pixels != 0:
-                            val base_x = s.x + 4
-                            val base_y = s.y + 32
+                            val base_x = s.x + insets.left
+                            val base_y = s.y + insets.top
                             var pixel: i64 = 0
                             var py: i64 = 0
                             # cpu-lane-loop-ok: scalar pixel ABI requires row traversal without an aggregate buffer.

@@ -36,7 +36,7 @@ defaults (`present: false`). The theme compiler fills it; the scene code reads i
 
 | Element | Theme value | Today's code | New code | Damage area | Cost |
 |---|---|---|---|---|---|
-| Wallpaper | 4 radial + 1 linear / 2 radial + 1 linear layers, plus the lower veil | 96 bands of 3 colours | typed layers to the engine's existing `background-gradient-layer-*` styles, in full-width bands | screen on theme or size change, else only bands in the damage | one w x h buffer per layer if drawn whole; bands bound it. Time to be measured |
+| Wallpaper | 4 radial + 1 linear / 2 radial + 1 linear layers, plus the lower veil | 96 bands of 3 colours | one image painted from the typed layers with the engine's gradient evaluators (`wm_theme_images.spl`), named by URI in the scene, over a plain fill | screen on theme or size change, else only the damage | one w x h buffer, kept and overwritten; painted in strips of 32 rows. Time to be measured |
 | Window shape | radius 26 / 12, 1 px rim, strong rim when focused | 6, palette border | body box from `chrome.window_*` | window rect, as today | same command count |
 | Window fill | tint 0.58 / 0.72; solid shell `#edf3fb` / `#e8eaf0` | palette | solid shell first; tint with the blur step | window rect | none / see blur |
 | Title | 40 / 36 px, 14 px weight 700, no fill of its own, separator none / 1 px | 28 px, 12 px, filled | `_shared_wm_titlebar_height` reads the block; all fixed 28s in the path go through it | window rect; content rect gets 12 / 8 px smaller | none |
@@ -87,3 +87,13 @@ with a spec that fails first. Every step also checks:
 
 Glint, caustic and sheen are gradient boxes and can follow with the wallpaper's
 mechanism. The scale of the whole desktop is a separate design.
+
+## Notes from the implementation
+
+- The wallpaper is an image, not gradient boxes in the scene. Damage culling
+  skips plain rectangles and images only, so a styled gradient box would be
+  evaluated in full on every repaint.
+- `present` is true when the package's own `base.css` declares
+  `--ui-solid-shell`. That holds for the four liquid and glass packages only.
+  A token of its own (for example `--ui-desktop-chrome: snapshot`) should
+  replace this when the CSS packages may change again.
