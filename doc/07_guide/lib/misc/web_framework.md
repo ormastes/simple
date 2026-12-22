@@ -538,8 +538,9 @@ tested).
 After five wrong logins an address has to wait until a minute has passed since
 the first of them. An IPv6 network of 64 bits counts as one address. Behind a
 proxy all users share the address of the proxy, so five wrong logins by anyone
-stop the others too. A browser that has logged in since the last restart may
-always try, for 30 days: it keeps its cookie after the session has ended. Limit the login path at the proxy as well.
+stop the others too. A browser that has logged in since the last restart has
+five tries a minute of its own, for 30 days: it keeps its cookie after the session
+has ended. Limit the login path at the proxy as well.
 
 **API tokens made before 2026-12-23 are not accepted any more.** They were made
 from the clock and could be guessed. Create new ones. `expires_at` is UTC in the
