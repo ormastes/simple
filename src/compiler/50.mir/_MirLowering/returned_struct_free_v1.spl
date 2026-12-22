@@ -60,6 +60,50 @@ fn rsf_buffer_only_layout_v1(layout: text) -> bool:
     layout == RSF_PRIM_LAYOUT_V1 or layout == RSF_TEXT_LAYOUT_V1
 var _rsf_last_copied_struct_inner_tree_v1: [i64] = []
 
+fn rsf_xmod_ret_key_v1(link_name: text) -> text:
+    "@ret:{link_name}"
+
+fn rsf_is_xmod_ret_key_v1(key: text) -> bool:
+    key.starts_with("@ret:")
+
+fn rsf_xmod_ret_link_v1(key: text) -> text:
+    if key.starts_with("@ret:"):
+        return key.substring(5, key.byte_len())
+    ""
+
+fn rsf_parse_nonneg_i64_v1(raw: text) -> i64:
+    val n = raw.byte_len()
+    if n == 0:
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc
+
+fn rsf_pack_xmod_fresh_return_v1(layout: text, inner: [i64]) -> [text]:
+    var out: [text] = [layout]
+    for w in inner:
+        if w < 0:
+            return [layout]
+        out.push(w.to_text())
+    out
+
+fn rsf_unpack_xmod_fresh_inner_v1(packed: [text]) -> [i64]:
+    var out: [i64] = []
+    var i = 1
+    while i < packed.len():
+        val v = rsf_parse_nonneg_i64_v1(packed[i])
+        if v < 0:
+            return []
+        out.push(v)
+        i = i + 1
+    out
+
 fn rsf_dummy_type_v1() -> HirType:
     HirType(kind: HirTypeKind.Error, span: Span.empty())
 
@@ -1881,6 +1925,8 @@ impl MirLowering:
         val saved_entry = self.entry_copy_params
         val saved_lit = self.literal_lend_params
         val saved_lit_rel = self.literal_struct_releases
+        val saved_fresh_structs = self.fresh_struct_returns
+        val saved_fresh_inner = self.fresh_inner_fields
         var seen_links: Dict<text, bool> = {}
         val mod_keys = modules.keys()
         var pass_idx = 0
@@ -1926,6 +1972,50 @@ impl MirLowering:
                     for link_name in mod_links:
                         if not self.xmod_literal_lend_bad.has(link_name) and self.literal_lend_params.has(link_name):
                             self.xmod_literal_lend_params[link_name] = self.literal_lend_params[link_name]
+                    if pass_idx == 1:
+                        var xbad_names: Dict<text, bool> = {}
+                        var xbad_links: Dict<text, bool> = {}
+                        var xcand_layouts: Dict<text, text> = {}
+                        var xcand_links: [text] = []
+                        var xfi = 0
+                        while xfi < fn_vals.len():
+                            val xfn_opt: HirFunction? = fn_vals[xfi]
+                            xfi = xfi + 1
+                            if val xfn_def = xfn_opt:
+                                val xbare = xfn_def.name
+                                val xlink = self.provider_callable_symbol_name(xfn_def.symbol, xbare)
+                                if not rsf_name_eligible_v1(xbare) or self.global_symbol_ids.contains(xfn_def.symbol.id):
+                                    xbad_names[xbare] = true
+                                    xbad_links[xlink] = true
+                                    continue
+                                val xret_layout = self.rsf_value_struct_layout_key_v1(xfn_def.return_type)
+                                if xret_layout == "" or not self.rsf_def_returns_fresh_v1(xfn_def, xret_layout):
+                                    xbad_names[xbare] = true
+                                    xbad_links[xlink] = true
+                                    continue
+                                if xcand_layouts.has(xlink):
+                                    if xcand_layouts[xlink] != xret_layout:
+                                        xbad_names[xbare] = true
+                                        xbad_links[xlink] = true
+                                else:
+                                    xcand_layouts[xlink] = xret_layout
+                                    xcand_links.push(xlink)
+                                    xcand_links.push(xbare)
+                        self.fresh_struct_returns = {}
+                        var xci = 0
+                        while xci + 1 < xcand_links.len():
+                            val xlink = xcand_links[xci]
+                            val xbare = xcand_links[xci + 1]
+                            xci = xci + 2
+                            val xnorm = xlink.replace("::", ".")
+                            if not xbad_names.has(xbare) and not xbad_links.has(xlink) and not self.xmod_literal_lend_bad.has(xnorm):
+                                self.fresh_struct_returns[xlink] = xcand_layouts[xlink]
+                        self.compute_fresh_inner_fields_v1(xmod)
+                        for xlink in self.fresh_struct_returns.keys():
+                            val xnorm = xlink.replace("::", ".")
+                            if not self.xmod_literal_lend_bad.has(xnorm):
+                                val xinner: [i64] = self.fresh_inner_fields.get(xlink) ?? []
+                                self.xmod_literal_lend_params[rsf_xmod_ret_key_v1(xlink)] = rsf_pack_xmod_fresh_return_v1(self.fresh_struct_returns[xlink], xinner)
                 if pass_idx == 0:
                     for link_name in mod_links:
                         seen_links[link_name] = true
@@ -1936,6 +2026,8 @@ impl MirLowering:
         self.entry_copy_params = saved_entry
         self.literal_lend_params = saved_lit
         self.literal_struct_releases = saved_lit_rel
+        self.fresh_struct_returns = saved_fresh_structs
+        self.fresh_inner_fields = saved_fresh_inner
 
     me prescan_fresh_rc_tuple_returns_v1(modules: Dict<text, HirModule>, module_key: text, module_id: text):
         """Struct-prescan half of compute_fresh_rc_tuple_returns_v1: record this
@@ -2088,6 +2180,28 @@ impl MirLowering:
         if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
             self.compute_fresh_rc_tuple_returns_v1(fn_values)
         self.compute_fresh_inner_fields_v1(module)
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and not self.free_literal_object_locals:
+            for xkey in self.xmod_literal_lend_params.keys():
+                if not rsf_is_xmod_ret_key_v1(xkey):
+                    continue
+                val xlink = rsf_xmod_ret_link_v1(xkey)
+                val xnorm = xlink.replace("::", ".")
+                var xbare = xlink
+                var last_dot = -1
+                var di = 0
+                while di < xnorm.byte_len():
+                    if (xnorm.byte_at(di) as i64) == 46:
+                        last_dot = di
+                    di = di + 1
+                if last_dot >= 0 and last_dot + 1 < xnorm.byte_len():
+                    xbare = xnorm.substring(last_dot + 1, xnorm.byte_len())
+                if xlink != "" and not bad_links.has(xlink) and not bad_names.has(xbare) and not candidate_layouts.has(xlink) and not self.xmod_literal_lend_bad.has(xnorm):
+                    val packed = self.xmod_literal_lend_params[xkey]
+                    if packed.len() >= 1 and packed[0] != "":
+                        self.fresh_struct_returns[xlink] = packed[0]
+                        val unpacked_inner = rsf_unpack_xmod_fresh_inner_v1(packed)
+                        if unpacked_inner.len() > 0:
+                            self.fresh_inner_fields[xlink] = unpacked_inner
         self.compute_fresh_wrapped_returns_v1(module)
         self.compute_fresh_wrapped_inner_v1(module)
         self.compute_fresh_array_returns_v1(module)
@@ -2342,6 +2456,8 @@ impl MirLowering:
         if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and not self.free_literal_object_locals:
             leaf_borrows = self.rsf_compute_leaf_borrow_params_v1(defs_by_link, link_order, bad_links)
             for xmod_link in self.xmod_literal_lend_params.keys():
+                if rsf_is_xmod_ret_key_v1(xmod_link):
+                    continue
                 if not bad_links.has(xmod_link) and not defs_by_link.has(xmod_link) and not self.xmod_literal_lend_bad.has(xmod_link):
                     leaf_borrows[xmod_link] = self.xmod_literal_lend_params[xmod_link]
         for link_name in link_order:
@@ -2456,6 +2572,8 @@ impl MirLowering:
                 merged_params[link_name] = layouts
         if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
             for xmod_link in self.xmod_literal_lend_params.keys():
+                if rsf_is_xmod_ret_key_v1(xmod_link):
+                    continue
                 if not bad_links.has(xmod_link) and not defs_by_link.has(xmod_link) and not self.xmod_literal_lend_bad.has(xmod_link):
                     merged_params[xmod_link] = self.xmod_literal_lend_params[xmod_link]
         self.literal_lend_params = merged_params
@@ -2577,8 +2695,8 @@ impl MirLowering:
         any other lowering. Its lends become planned `param_copy_lend_*` entries, confirmed per call."""
         if not self.free_returned_structs or not self.literal_struct_releases or not self.literal_struct_release_syms.has(sym_id):
             return
-        # One mechanism per slot: the todo-611 object release owns a slot it already admitted.
-        if self.literal_object_release_syms.has(sym_id) or self.factory_object_release_syms.has(sym_id):
+        # One mechanism per slot: the todo-611 object release or returned-struct release owns a slot it already admitted.
+        if self.literal_object_release_syms.has(sym_id) or self.factory_object_release_syms.has(sym_id) or self.returned_struct_release_syms.has(sym_id):
             return
         if self.literal_bind_params.has(sym_id):
             # `val x = m` of a parameter: released only when this Let really deep-copied the parameter.
@@ -2607,11 +2725,16 @@ impl MirLowering:
         the producer intersected with the fields the entry copy duplicated."""
         if positions.len() == 0 or not self.arg_temp_enabled or resolved_name == "" or result.id < 0:
             return
-        if not self.entry_copy_params.has(resolved_name):
+        if self.builder.current_block_has_explicit_terminator():
+            return
+        val rc3_on = self.literal_struct_releases and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
+        val norm_resolved = resolved_name.replace("::", ".")
+        val has_flags = if rc3_on: (self.literal_lend_params.has(resolved_name) or self.literal_lend_params.has(norm_resolved)) else: self.entry_copy_params.has(resolved_name)
+        if not has_flags:
             return
         if self.last_plain_struct_call_name != resolved_name or self.last_plain_struct_call_local != result.id:
             return
-        val flags = self.entry_copy_params[resolved_name]
+        val flags = if rc3_on: (if self.literal_lend_params.has(resolved_name): self.literal_lend_params[resolved_name] else: self.literal_lend_params[norm_resolved]) else: self.entry_copy_params[resolved_name]
         if flags.len() != args.len():
             return
         val operands = self.rsf_plain_call_operands_v1(resolved_name, result) ?? []
@@ -2636,7 +2759,10 @@ impl MirLowering:
                 continue
             val copied = self.rsf_entry_copy_inner_tree_v1(layout)
             val inner = rsf_intersect_indices_v1(self.fresh_inner_fields.get(producer) ?? [], copied)
-            self.emit_guarded_struct_free_with_inner_v1(LocalId(id: reg), inner)
+            if rc3_on:
+                self.emit_guarded_literal_struct_free_rc3_v1(LocalId(id: reg), layout, inner)
+            else:
+                self.emit_guarded_struct_free_with_inner_v1(LocalId(id: reg), inner)
             self.consume_temp_object_mark_v1(reg)
 
     me release_literal_arg_temps_v1(resolved_name: text, args: [HirCallArg], positions: [i64], regs: [i64], layouts: [text], inners: [[i64]], result: LocalId):
@@ -5196,10 +5322,11 @@ impl MirLowering:
         self.literal_object_release_syms = {}
         self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
-        self.arg_temp_enabled = self.free_returned_structs and self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
-        self.reset_object_release_function_state_v1(fn_)
         val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and not rsf_has_error_recovery_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
-        self.lit_arg_temp_enabled = self.free_returned_structs and self.literal_struct_releases and self.literal_lend_params.len() > 0 and fn_temp_ok and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
+        val rc3_temp_ok = self.literal_struct_releases and fn_temp_ok and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
+        self.arg_temp_enabled = self.free_returned_structs and ((self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)) or (rc3_temp_ok and self.literal_lend_params.len() > 0))
+        self.reset_object_release_function_state_v1(fn_)
+        self.lit_arg_temp_enabled = self.free_returned_structs and rc3_temp_ok and self.literal_lend_params.len() > 0
         val scan_tuples = self.free_returned_structs and self.fresh_scalar_tuple_returns.len() > 0
         val scan_returns = self.free_returned_structs and (self.fresh_struct_returns.len() > 0 or self.fresh_wrapped_returns.len() > 0 or self.fresh_wrapped_array_returns.len() > 0)
         val scan_literals = self.free_literal_object_locals and not self.literal_object_release_blocked
@@ -5265,11 +5392,20 @@ impl MirLowering:
                             let_type_ok = self.rsf_let_type_matches_v1(ht, expected_layout)
                         if let_type_ok:
                             body_ix.ensure_v1(fn_.body)
-                        if let_type_ok and rsf_ix_escape_scan_v1(body_ix, sid, sid, false, false) == 0:
+                        val rc3_call_lends = self.literal_struct_releases and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
+                        val bare = if let_type_ok: rsf_ix_escape_scan_v1(body_ix, sid, sid, false, false) else: -1
+                        var call_lends: i64 = 0
+                        if rc3_call_lends and bare > 0:
+                            call_lends = self.rsf_ix_lend_count_in_v1(body_ix, sid, expected_layout, self.literal_lend_params)
+                        if let_type_ok and bare >= 0 and (bare == 0 or (rc3_call_lends and bare == call_lends)):
                             val total = rsf_ix_count_mentions_v1(body_ix, 0, body_ix.kind.len(), sid)
                             val later = rsf_ix_tail_mentions_v1(body_ix, blk, si, sid)
                             if total == 1 + later:
                                 self.returned_struct_release_syms[sid] = true
+                                if rc3_call_lends:
+                                    self.literal_struct_release_syms[sid] = expected_layout
+                                    if call_lends > 0:
+                                        self.literal_struct_lend_count[sid] = call_lends
                                 if self.fresh_inner_fields.has(call_link) and self.rsf_ix_field_chains_all_scalar_v1(body_ix, sid, expected_layout):
                                     self.returned_struct_inner_syms[sid] = self.fresh_inner_fields[call_link]
                     else:
@@ -5786,6 +5922,9 @@ impl MirLowering:
                 return
         if self.returned_struct_release_frames.len() == 0:
             return
+        if self.literal_struct_lend_count.has(sym_id):
+            self.param_copy_lend_planned[sym_id] = self.literal_struct_lend_count[sym_id]
+            self.param_copy_lend_layout[sym_id] = self.literal_struct_release_syms.get(sym_id) ?? ""
         self.returned_struct_bound_locals[sym_id] = bound_local.id
         val top_idx = self.returned_struct_release_frames.len() - 1
         var top: [i64] = self.returned_struct_release_frames[top_idx]
