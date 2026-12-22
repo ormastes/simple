@@ -558,10 +558,8 @@ fn _fat_value_copy(dev: BlockDevice, fat_start: u32, fat_size: u32, copy: u32, c
     val byte_off = cluster.to_u64() * 4u64
     val lba = fat_start.to_u64() + copy.to_u64() * fat_size.to_u64() + byte_off / 512u64
     val off = (byte_off % 512u64).to_i64()
-    val rr = dev.read_sector(lba)
-    if rr.is_err():
-        return Err(Fat32ReplaceError.Io)
-    Ok(_get_u32_le(rr.unwrap(), off) & 0x0FFFFFFFu32)
+    val sector = _read_journal_sector(dev, lba)?
+    Ok(_get_u32_le(sector, off) & 0x0FFFFFFFu32)
 
 fn _fat_consensus_value(dev: BlockDevice, fat_start: u32, fat_size: u32, fat_count: u32, cluster: u32) -> Result<u32, Fat32ReplaceError>:
     if fat_count == 0u32:
@@ -664,10 +662,7 @@ fn _free_fat_cluster(dev: BlockDevice, fat_start: u32, fat_size: u32, fat_count:
     while copy < fat_count:
         val lba = fat_start.to_u64() + copy.to_u64() * fat_size.to_u64() + byte_off / 512u64
         val off = (byte_off % 512u64).to_i64()
-        val rr = dev.read_sector(lba)
-        if rr.is_err():
-            return Err(Fat32ReplaceError.Io)
-        var sector = rr.unwrap()
+        var sector = _read_journal_sector(dev, lba)?
         # Only the low 28 bits belong to the chain, even on replay.
         val reserved = _get_u32_le(sector, off) & 0xF0000000u32
         sector = _put_u32_le(sector, off, reserved)
@@ -819,7 +814,13 @@ pub fn fat32_atomic_replace_commit_device(dev: BlockDevice, record: Fat32Replace
         val v0 = fat32_replace_header_valid(h0, p0, 0)
         val v1 = fat32_replace_header_valid(h1, p1, 1)
         active = fat32_replace_choose_bank(v0, _get_u64_le(h0, 16), v1, _get_u64_le(h1, 16))?
-        generation = if active == 0: _get_u64_le(h0, 16) else: _get_u64_le(h1, 16)
+        # A failed replace may have left durable images or a reclaim cursor.
+        # The caller prepared this record against the current directory cache.
+        # Recovery must complete and refresh that cache before a fresh attempt.
+        val latest = if active == 0: h0 else: h1
+        if _get_u32_le(latest, 12) != _state_code(Fat32ReplaceState.Done):
+            return Err(Fat32ReplaceError.Conflict)
+        generation = _get_u64_le(latest, 16)
     val target = 1 - active
     val committed = Fat32ReplaceRecord(
         bank: target, state: Fat32ReplaceState.Committed, generation: generation + 1u64,

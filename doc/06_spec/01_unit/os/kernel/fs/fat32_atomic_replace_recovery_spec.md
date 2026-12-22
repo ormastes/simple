@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 16 | 16 | 0 | 0 |
+| 19 | 19 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -452,12 +452,56 @@ describe "FAR-003 journal read errors":
         _expect_journal_io(1, 24u64, true)
 ```
 
+### Replacement admission during recovery (REQ-OS-KERNEL-001)
+
+A newer COMMITTED or RECLAIM record takes precedence over an older DONE record. Expect Conflict with zero writes and zero flushes in both bank positions. Recover and refresh the directory cache before preparing another request.
+
+```simple
+describe "FAR-004 replacement admission during recovery":
+    it "pending replay blocks a second replacement before any journal mutation":
+        # @req: REQ-OS-KERNEL-001
+        step("Keep the newest record intact even when the other bank is DONE")
+        _expect_pending_replace(0, Fat32ReplaceState.Committed)
+        _expect_pending_replace(1, Fat32ReplaceState.Committed)
+        _expect_pending_replace(0, Fat32ReplaceState.Reclaim)
+        _expect_pending_replace(1, Fat32ReplaceState.Reclaim)
+```
+
+### Mounted recovery (REQ-OS-KERNEL-001)
+
+A two-cluster root exercises the first-cluster cache boundary. A short root read must withdraw the mounted projection.
+
+```simple
+it "refreshes only the first root cluster even when recovery finds DONE":
+    # @req: REQ-OS-KERNEL-001
+    step("Replace a stale root cache with the first cluster from disk")
+    _publish_done_mount(0u64)
+    val result = fat32_atomic_replace_recover()
+    expect(result.is_ok()).to_equal(true)
+    expect(fat32_mount_ready()).to_equal(true)
+    val mounted = fat32_mount_fs()
+    fat32_mount_clear()
+    expect(mounted.mutation_active).to_equal(false)
+    expect(mounted.root_dir_data.len()).to_equal(512)
+    expect(mounted.root_dir_data[0]).to_equal(6u8)
+
+it "withdraws the mount when the post-recovery root sector is short":
+    # @req: REQ-OS-KERNEL-001
+    step("Fail the cache reload after a valid DONE record")
+    g_journal_fault_seen = false
+    _publish_done_mount(100u64)
+    val result = fat32_atomic_replace_recover()
+    expect(g_journal_fault_seen).to_equal(true)
+    expect(result.is_err()).to_equal(true)
+    expect(fat32_mount_ready()).to_equal(false)
+```
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 16 |
-| Active scenarios | 16 |
+| Total scenarios | 19 |
+| Active scenarios | 19 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

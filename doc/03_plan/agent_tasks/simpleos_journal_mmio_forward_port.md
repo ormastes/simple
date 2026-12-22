@@ -27,3 +27,12 @@ Forward the byte-array methods, netstack call sites and ARM64 queue conversion
 together. Adapt the relative include for `arm64_virtio_net_array.inc.h` to the
 standalone examples layout. Run the tagged-array ARP and packed DHCP cases in
 the [QEMU guide](../../07_guide/platform/simpleos/qemu_system_tests.md).
+
+### Replacement admission after interruption
+
+Port the commit admission check together with the mounted recovery adapter,
+first-cluster cache refresh and complete sector checks. Preserve the latest
+COMMITTED or RECLAIM bank until explicit recovery finishes. A failed recovery
+or cache reload must withdraw the mount and reset its capability flags. Keep
+ordinary unprovisioned mounts available when probing for journal support.
+Carry the FAR-004 tests for both bank positions and the multi-cluster root.

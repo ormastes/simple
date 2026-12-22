@@ -141,6 +141,27 @@ and `R-DANGLING-REF`, naming the old path and the existing declaration. The
 draft closed unmerged. The [release fix](https://github.com/ormastes/simple/pull/19003)
 passed its separate healthy run on the same base.
 
+Two further standard `pull_request` jobs verified refusals on the GitHub
+synthetic merge candidates. Both fixtures closed unmerged.
+
+| Mutation | PR head | Event base | Synthetic merge | Required traceability result |
+| --- | --- | --- | --- | --- |
+| The queue manual section `S2 reset pending` names `AC-QUEUE-99` in place of `AC-QUEUE-02`. | `985979f28c070e275a79d9df3460e48fe8cb5dcc` | `58d6f32cf1b6932710d995ee6119f68efd977016` | `750e51f262164402cc230c8e26fbad46957fdf21` | Exit `1`, `TRACE-REF` rule `R-QUEUE-MANUAL-BINDING-S2`. [Hosted job](https://github.com/ormastes/simple/actions/runs/50932162613/job/157226983402) |
+| A synthetic SSpec receipt names an earlier commit with the same tree, and its fixture checksum is recomputed. | `3a6aa8ef80783320590dd1ad8f428a9cdc22abf5` | `4fba817cca6f0374e390763dd50942b5326ad86a` | `2edf39b74fdeb02838c39eec1be22cd7dd7a4952` | Structural replay passed. The selected Node suite passed 56 of 57 cases and exited `1` on `SSpec field source_commit mismatch`. [Hosted job](https://github.com/ormastes/simple/actions/runs/50765984931/job/156656703742) |
+
+In a scratch clone, fetch the queue manual candidate and replay the trace gate.
+The expected result is exit `1` with the same `TRACE-REF` rule.
+
+```sh
+git fetch origin 750e51f262164402cc230c8e26fbad46957fdf21
+git switch --detach 750e51f262164402cc230c8e26fbad46957fdf21
+sh scripts/check/trace-enforce-gate.shs --range \
+  58d6f32cf1b6932710d995ee6119f68efd977016..750e51f262164402cc230c8e26fbad46957fdf21
+```
+
+The stale-source result covers synthetic receipt validation. Qualified
+interpreter execution and hosted `merge_group` validation remain pending.
+
 `ormastes/simple` is public and owned by a user account. GitHub requires
 organization ownership for a public repository to use its native merge queue.
 At this review, the effective `release/1.0.0` rules had no `merge_queue` rule,
