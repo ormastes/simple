@@ -16,7 +16,7 @@
 use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
 use std.nogc_sync_mut.test_runner.compiler_select.{select_test_child_binary}
 use app.test_runner.nogc_sync_mut.test_runner_config.{interpreter_run_diverts_to_native, interpreter_mcdc_not_instrumented_notice}
-use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_request_error, native_test_compile_threads, native_test_compile_args, native_test_compile_args_with_threads, native_test_invocation_receipt, native_test_source_roots_identity}
+use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_request_error, native_test_mcdc_scope_v1, native_test_compile_threads, native_test_compile_args, native_test_compile_args_with_threads, native_test_invocation_receipt, native_test_source_roots_identity}
 use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_artifact_path_v1, native_test_temporary_artifact_path}
 use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_shared_artifact_key_v1, native_test_shared_artifact_path_v1, NATIVE_SHARED_ARTIFACT_MIN_BYTES, NATIVE_SHARED_ARTIFACT_READY_SUFFIX, NATIVE_SHARED_ARTIFACT_MCDC_SUFFIX}
 use app.test_runner.nogc_sync_mut.native_execution_evidence.{native_execution_completion_v1}
@@ -34,7 +34,7 @@ use compiler.frontend.core.source_facts.{simple_code_lines, simple_string_contin
 use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi, read_file_content}
 use app.test_runner.nogc_sync_mut.test_runner_fork.{run_test_file_fork}
 use app.test_runner_new.collector_directive.{CollectorReportScope, CollectorDirectiveMode, CollectorEnvSnapshot, collector_spec_mode_from_file, collector_env_acquire, collector_env_release}
-use std.nogc_sync_mut.test_runner.test_runner_coverage.{record_coverage_sdn, record_compiler_decision_manifest_sdn}
+use std.nogc_sync_mut.test_runner.test_runner_coverage.{record_coverage_sdn, extract_cover_annotations_for_coverage, record_compiler_decision_manifest_sdn}
 use app.test_runner.nogc_sync_mut.test_runner_metrics.{test_resource_class, test_resource_class_name, test_execution_cohort_id, test_child_memory_bytes, memory_limit_label}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete, file_hardlink}
 use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
@@ -1195,8 +1195,11 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
     # manifest signature verifier no longer pays the full closure compile on
     # every admission. Coverage runs are excluded: their instrumented wrapper
     # is per-run evidence and must be compiled fresh.
+    # A scope chosen by the caller is not part of the cache key.
+    val mcdc_scope_chosen = mcdc_enabled and
+        ((env_get("SIMPLE_MCDC_INCLUDE") ?? "") != "" or (env_get("SIMPLE_MCDC_EXCLUDE") ?? "") != "")
     var shared_artifact_path = ""
-    if explicit_aot and not options.coverage:
+    if explicit_aot and not options.coverage and not mcdc_scope_chosen:
         shared_artifact_path = native_test_shared_artifact_path_v1(
             _tp_get_temp_dir(), file_path, file_hash_sha256_or_empty(file_path),
             options.native_backend, producer_digest, options.native_source_roots,
@@ -1314,11 +1317,16 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
     if cold_init_once:
         print "coverage: no SCV compile-event journal in this checkout; this first instrumented build runs the one-time inventory cold init (SIMPLE_SCV_INVENTORY_COLD_INIT=1 for this child only)"
         env_set("SIMPLE_SCV_INVENTORY_COLD_INIT", "1")
+    val mcdc_scope_declared = mcdc_enabled and (env_get("SIMPLE_MCDC_INCLUDE") ?? "") == ""
+    if mcdc_scope_declared:
+        env_set("SIMPLE_MCDC_INCLUDE", native_test_mcdc_scope_v1(extract_cover_annotations_for_coverage(file_path)))
     # The instrumented/AOT wrapper compile is a whole-compiler native-build, not a
     # unit spec: the Unit class tree-charge cap (3 GiB) kills it after ~20s. Give
     # it the Large class budget explicitly; the cap stays enforced.
     val compile_class = if options.coverage or explicit_aot: ExecutionResourceClass.Large else: test_resource_class(file_path)
     val compile_scoped = _run_scoped_child(compile_class, binary, compile_args, timeout_ms, 0, 0, 0, if options.no_limits: 0 else: options.max_procs, not options.no_limits, options.coverage or explicit_aot)
+    if mcdc_scope_declared:
+        env_unset("SIMPLE_MCDC_INCLUDE")
     if cold_init_once:
         env_unset("SIMPLE_SCV_INVENTORY_COLD_INIT")
     val compile_ms = (time_now_unix_micros() - compile_started) / 1000
