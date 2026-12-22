@@ -91,3 +91,7 @@ MIR knows the type and wraps; the HIR interpreter does not.
 
 - No self-hosted binary was built from the fix, so the four lanes above were not re-run.
 - Cranelift output was not executed.
+
+## Later change
+
+- 2026-12-22: `~` of an unsigned narrow value keeps its type too. See `selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22`.
