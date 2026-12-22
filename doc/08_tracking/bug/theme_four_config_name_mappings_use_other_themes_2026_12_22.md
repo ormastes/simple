@@ -32,6 +32,8 @@ The names `liquid`, `liquid_glass`, `liquid_glass_dark`, `liquid_glass_light`, `
 ## Prevention
 
 `theme_four_config_name_mapping_spec.spl` asserts own tokens per id, that no light config resolves `--ui-fg` to a
-dark theme's value, the family names against `resolve_theme_alias`, the widget palette id per name, and light/dark
-per name. Similar pattern checked: `glass_design_tokens` in `src/lib/common/ui/glass/theme.spl` already maps the
+dark theme's value, the family names against `resolve_theme_alias`, the widget palette id per name, and the
+terminal palette per config. The family names `liquid` and `liquid_glass` in the terminal palette and in
+`generate_glass_css` have no assertion: a test would need a new public function that takes a bare name, which the
+public-primitive gate refuses. Similar pattern checked: `glass_design_tokens` in `src/lib/common/ui/glass/theme.spl` already maps the
 four ids to themselves (asserted in `glass_obsidian_theme_spec.spl`).
