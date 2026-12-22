@@ -19,7 +19,7 @@ use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBody, MirBlock, Bl
 use compiler.backend.backend.backend_types.{BackendKind, CodegenTarget, BackendCompileOptions, OptimizationLevel, CompileError, compileerror_backend_error, compileerror_target_unsupported}
 use compiler.backend.codegen_types.{Codegen, CodegenOutput, CodegenOutputKind}
 use compiler.backend.runtime_compiler.{_get_temp_dir}
-use compiler.backend.cranelift_gemm_fusion.{GemmAddFusion, detect_gemm_add_pair}
+use compiler.backend.cranelift_gemm_fusion.{GemmAddFusion, detect_gemm_add_pair, is_gemm_add_candidate}
 use compiler.backend.cranelift_global_address.*
 use compiler.backend.cranelift_runtime_imports.{translate_runtime_import_call_f64_i64, translate_runtime_import_call_i64_f64, translate_runtime_import_call_i64_i64_f64_i64, translate_runtime_import_call_i64, translate_runtime_import_call_i8, translate_runtime_import_call_void, cl_declare_import_function, cl_import_ledger_begin, cl_import_ledger_end, cl_jit_refuse_call_abi, cl_jit_import_refused, cl_aot_call_abi_begin, cl_aot_call_abi_end, cl_aot_refuse_call_abi}
 use compiler.backend.mir_target_context_provider.{backend_requested_aot_target_triple}
@@ -926,6 +926,19 @@ pub fn cranelift_cross_block_locals(func: MirFunction) -> Dict<i64, bool>:
             cross_block[local_id] = true
     cross_block
 
+# What the per-instruction helpers read of a MirFunction. A class, so passing it
+# shares one object: MirFunction is a value struct, and a callee that also
+# writes a `mut` Dict (every helper below) gets a deep copy of it on entry, so
+# passing it made code generation memory grow with instructions x function size
+# (stage2_cranelift_codegen_copies_function_per_call_2026-12-22).
+class ClFunctionView:
+    name: text
+    locals: [MirLocal]
+    blocks: [MirBlock]
+
+fn cl_function_view(func: MirFunction) -> ClFunctionView:
+    ClFunctionView(name: func.name, locals: func.locals, blocks: func.blocks)
+
 fn cl_record_local_write(
     ctx: i64,
     dest_id: i64,
@@ -935,7 +948,7 @@ fn cl_record_local_write(
     promoted_scalars: Dict<i64, bool>,
     cross_block_scalars: Dict<i64, bool>,
     mut dirty_scalars: Dict<i64, i64>,
-    func: MirFunction
+    func: ClFunctionView
 ):
     value_map[dest_id] = value
     if promoted_scalars.has(dest_id):
@@ -1007,6 +1020,8 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
     if ctx == 0:
         return false
 
+    val view = cl_function_view(func)
+
     # Map MIR block IDs to Cranelift block handles
     var block_map: Dict<i64, i64> = {}
 
@@ -1053,7 +1068,7 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
         match local.kind:
             case Arg(index):
                 val param_val = cranelift_block_param(ctx, entry_block, index)
-                cl_record_local_write(ctx, local.id.id, param_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+                cl_record_local_write(ctx, local.id.id, param_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, view)
                 param_idx = param_idx + 1
             case _:
                 ()
@@ -1081,17 +1096,18 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
             val inst = block.instructions[inst_index]
             if inst_index + 1 < block.instructions.len():
                 val next_inst = block.instructions[inst_index + 1]
-                val fusion = detect_gemm_add_pair(func, inst, next_inst)
-                if fusion.?:
-                    val plan: GemmAddFusion = fusion.unwrap()
-                    val a = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_left, value_map, slot_map, promoted_scalars, func)
-                    val b = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_right, value_map, slot_map, promoted_scalars, func)
-                    val c = cl_translate_operand_promoted(ctx, cl_module, plan.addend, value_map, slot_map, promoted_scalars, func)
-                    val result = translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_gemm_add", [a, b, c])
-                    cl_record_local_write(ctx, plan.dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
-                    inst_index = inst_index + 2
-                    continue
-            cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+                if is_gemm_add_candidate(inst, next_inst):
+                    val fusion = detect_gemm_add_pair(func, inst, next_inst)
+                    if fusion.?:
+                        val plan: GemmAddFusion = fusion.unwrap()
+                        val a = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_left, value_map, slot_map, promoted_scalars, view)
+                        val b = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_right, value_map, slot_map, promoted_scalars, view)
+                        val c = cl_translate_operand_promoted(ctx, cl_module, plan.addend, value_map, slot_map, promoted_scalars, view)
+                        val result = translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_gemm_add", [a, b, c])
+                        cl_record_local_write(ctx, plan.dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, view)
+                        inst_index = inst_index + 2
+                        continue
+            cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, promoted_scalars, cross_block_scalars, dirty_scalars, view)
             inst_index = inst_index + 1
 
         for inst in block.instructions:
@@ -1103,7 +1119,7 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
                     pass
 
         # Compile terminator
-        cl_translate_terminator_with_promotion(ctx, cl_module, block.id, block.terminator, value_map, slot_map, block_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+        cl_translate_terminator_with_promotion(ctx, cl_module, block.id, block.terminator, value_map, slot_map, block_map, promoted_scalars, cross_block_scalars, dirty_scalars, view)
 
     # Seal all blocks and finalize
     cranelift_seal_all_blocks(ctx)
@@ -1121,7 +1137,7 @@ fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, 
 # Instruction Translation
 # ============================================================================
 
-fn store_local_result(ctx: i64, dest: LocalId, value: i64, slot_map: Dict<i64, i64>, func: MirFunction):
+fn store_local_result(ctx: i64, dest: LocalId, value: i64, slot_map: Dict<i64, i64>, func: ClFunctionView):
     val type_ = local_type(dest.id, func)
     if slot_map.has(dest.id) and (not type_is_aggregate(type_) or type_is_runtime_handle(type_)):
         val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
@@ -1140,7 +1156,7 @@ pub fn cl_translate_instruction(
     func: MirFunction
 ):
     var dummy_dirty: Dict<i64, i64> = {}
-    cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, {}, {}, dummy_dirty, func)
+    cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, {}, {}, dummy_dirty, cl_function_view(func))
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in cl_translate_instruction_with_promotion", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn cl_translate_instruction_with_promotion(
@@ -1155,7 +1171,7 @@ fn cl_translate_instruction_with_promotion(
     promoted_scalars: Dict<i64, bool>,
     cross_block_scalars: Dict<i64, bool>,
     mut dirty_scalars: Dict<i64, i64>,
-    func: MirFunction
+    func: ClFunctionView
 ):
     _cl_ensure_inst_discs()
     val inst_kind = inst.kind
@@ -1496,7 +1512,7 @@ fn cl_module_codegen_error(cl_module: i64, message: text):
 # for, is the module's compile error; the placeholder address is never
 # emitted (the module fails before its object is written).
 fn cl_global_address(ctx: i64, cl_module: i64, global_handles: Dict<i64, CraneliftGlobalBinding>,
-        symbol_id: i64, use_: text, func: MirFunction) -> i64:
+        symbol_id: i64, use_: text, func: ClFunctionView) -> i64:
     if not global_handles.has(symbol_id):
         cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-GLOBAL-UNDECLARED: global {symbol_id}: {use_} in {func.name}: no declaration in this module")
         return cranelift_iconst(ctx, CL_TYPE_I64, 0)
@@ -1543,7 +1559,7 @@ fn store_phi_incomings_for_edge(
     target: BlockId,
     mut value_map: Dict<i64, i64>,
     slot_map: Dict<i64, i64>,
-    func: MirFunction
+    func: ClFunctionView
 ):
     store_phi_incomings_for_edge_promoted(ctx, cl_module, pred, target, value_map, slot_map, {}, func)
 
@@ -1555,7 +1571,7 @@ fn store_phi_incomings_for_edge_promoted(
     mut value_map: Dict<i64, i64>,
     slot_map: Dict<i64, i64>,
     promoted_scalars: Dict<i64, bool>,
-    func: MirFunction
+    func: ClFunctionView
 ):
     for block in func.blocks:
         if block.id.id == target.id:
@@ -1589,7 +1605,7 @@ pub fn cl_translate_terminator(
     func: MirFunction
 ):
     var dummy_dirty: Dict<i64, i64> = {}
-    cl_translate_terminator_with_promotion(ctx, cl_module, current_block, term, value_map, slot_map, block_map, {}, {}, dummy_dirty, func)
+    cl_translate_terminator_with_promotion(ctx, cl_module, current_block, term, value_map, slot_map, block_map, {}, {}, dummy_dirty, cl_function_view(func))
 
 fn cl_translate_terminator_with_promotion(
     ctx: i64,
@@ -1602,7 +1618,7 @@ fn cl_translate_terminator_with_promotion(
     promoted_scalars: Dict<i64, bool>,
     cross_block_scalars: Dict<i64, bool>,
     mut dirty_scalars: Dict<i64, i64>,
-    func: MirFunction
+    func: ClFunctionView
 ):
     match term:
         case Goto(target):
@@ -1728,7 +1744,7 @@ fn cl_translate_operand(
     operand: MirOperand,
     value_map: Dict<i64, i64>,
     slot_map: Dict<i64, i64>,
-    func: MirFunction
+    func: ClFunctionView
 ) -> i64:
     cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, {}, func)
 
@@ -1739,7 +1755,7 @@ fn cl_translate_operand_promoted(
     value_map: Dict<i64, i64>,
     slot_map: Dict<i64, i64>,
     promoted_scalars: Dict<i64, bool>,
-    func: MirFunction
+    func: ClFunctionView
 ) -> i64:
     # EXPLICIT returns throughout: a function that mixes explicit `return`
     # with implicit match-arm tail values loses the tail value (returns 0)
@@ -1762,7 +1778,7 @@ fn cl_translate_operand_promoted(
 # Uniform-i64 memory load for a local's value: floats keep their typed
 # load, everything else loads as I64 (the lane is uniformly i64 — see the
 # Bool note in mir_type_to_cl and the slot-scalar note in load_local).
-fn load_uniform_i64(ctx: i64, local_id: i64, addr: i64, func: MirFunction) -> i64:
+fn load_uniform_i64(ctx: i64, local_id: i64, addr: i64, func: ClFunctionView) -> i64:
     val local_ty = local_type(local_id, func)
     match local_ty.kind:
         case F32 | F64:
@@ -1775,7 +1791,7 @@ fn load_local(
     local_id: i64,
     value_map: Dict<i64, i64>,
     slot_map: Dict<i64, i64>,
-    func: MirFunction
+    func: ClFunctionView
 ) -> i64:
     load_local_promoted(ctx, local_id, value_map, slot_map, {}, func)
 
@@ -1785,7 +1801,7 @@ fn load_local_promoted(
     value_map: Dict<i64, i64>,
     slot_map: Dict<i64, i64>,
     promoted_scalars: Dict<i64, bool>,
-    func: MirFunction
+    func: ClFunctionView
 ) -> i64:
     val local_ty = local_type(local_id, func)
     # Runtime handles may be assigned on multiple control-flow edges. Their
@@ -1904,7 +1920,7 @@ fn cl_translate_const_value(ctx: i64, cl_module: i64, value: MirConstValue, type
 # Binary Operation Translation
 # ============================================================================
 
-fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, right_value: i64, left_operand: MirOperand, right_operand: MirOperand, func: MirFunction, result_type: MirType) -> i64:
+fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, right_value: i64, left_operand: MirOperand, right_operand: MirOperand, func: ClFunctionView, result_type: MirType) -> i64:
     val left_type = operand_type(left_operand, func)
     val right_type = operand_type(right_operand, func)
     val left_is_float = type_is_float(left_type)
@@ -2102,7 +2118,7 @@ fn cl_translate_float_binary_import(ctx: i64, cl_module: i64, name: text, left: 
 # Unary Operation Translation
 # ============================================================================
 
-fn cl_translate_unaryop(ctx: i64, op: MirUnaryOp, a: i64, operand: MirOperand, func: MirFunction) -> i64:
+fn cl_translate_unaryop(ctx: i64, op: MirUnaryOp, a: i64, operand: MirOperand, func: ClFunctionView) -> i64:
     match op:
         case Neg:
             if operand_is_float(operand, func):
@@ -2142,7 +2158,7 @@ fn cl_translate_unaryop(ctx: i64, op: MirUnaryOp, a: i64, operand: MirOperand, f
 # Cast Translation
 # ============================================================================
 
-fn cl_translate_cast(ctx: i64, cl_module: i64, src_val: i64, operand: MirOperand, target: MirType, func: MirFunction) -> i64:
+fn cl_translate_cast(ctx: i64, cl_module: i64, src_val: i64, operand: MirOperand, target: MirType, func: ClFunctionView) -> i64:
     val to_cl = mir_type_to_cl(target)
     val src_type = operand_type(operand, func)
     val is_src_float = operand_is_float(operand, func)
@@ -2270,7 +2286,7 @@ fn cl_translate_call(
     slot_map: Dict<i64, i64>,
     cl_module: i64,
     func_handles: Dict<text, i64>,
-    func: MirFunction,
+    func: ClFunctionView,
     ret_type: MirType,
     has_ret_dest: bool,
     promoted_scalars: Dict<i64, bool>
@@ -2776,7 +2792,7 @@ fn cl_translate_bswap_intrinsic(ctx: i64, val_: i64, op_type: MirType) -> i64:
             val s2 = cranelift_bor(ctx, cranelift_ishl(ctx, cranelift_band(ctx, s1, m16), c16), cranelift_band(ctx, cranelift_ushr(ctx, s1, c16), m16))
             return cranelift_bor(ctx, cranelift_ishl(ctx, s2, c32), cranelift_ushr(ctx, s2, c32))
 
-fn local_type(local_id: i64, func: MirFunction) -> MirType:
+fn local_type(local_id: i64, func: ClFunctionView) -> MirType:
     if local_id >= 0 and local_id < func.locals.len():
         val direct = func.locals[local_id]
         if direct.id.id == local_id:
@@ -2788,7 +2804,7 @@ fn local_type(local_id: i64, func: MirFunction) -> MirType:
             return local.type_
     return MirType.i64()
 
-fn operand_type(operand: MirOperand, func: MirFunction) -> MirType:
+fn operand_type(operand: MirOperand, func: ClFunctionView) -> MirType:
     # Coalesce the optional local before lookup; Stage4 `if val` can lose the
     # LocalId payload and silently classify an F64 operand as I64.
     match operand.kind:
@@ -2801,10 +2817,10 @@ fn operand_type(operand: MirOperand, func: MirFunction) -> MirType:
         case Const(value, type_):
             return type_
 
-fn operand_is_float(operand: MirOperand, func: MirFunction) -> bool:
+fn operand_is_float(operand: MirOperand, func: ClFunctionView) -> bool:
     type_is_float(operand_type(operand, func))
 
-fn operand_is_unsigned(operand: MirOperand, func: MirFunction) -> bool:
+fn operand_is_unsigned(operand: MirOperand, func: ClFunctionView) -> bool:
     type_is_unsigned(operand_type(operand, func))
 
 fn type_is_float(ty: MirType) -> bool:
@@ -2912,7 +2928,7 @@ fn cl_declared_callee_int_literal_coerced_params(callee_type: MirType) -> [bool]
         case FuncPtr(sig): return sig.int_literal_coerced_params
         case _: return []
 
-fn cl_import_call_abi_error(callee_type: MirType, args: [MirOperand], ret_type: MirType, has_ret_dest: bool, func: MirFunction) -> text:
+fn cl_import_call_abi_error(callee_type: MirType, args: [MirOperand], ret_type: MirType, has_ret_dest: bool, func: ClFunctionView) -> text:
     var arg_types: [MirType] = []
     for arg in args:
         arg_types = arg_types.push(operand_type(arg, func))
@@ -3081,7 +3097,7 @@ fn type_is_runtime_handle(ty: MirType) -> bool:
         case Struct(_) | Array(_, _) | Dict(_, _) | Slice(_) | Tuple(_): true
         case _: false
 
-fn operand_size(operand: MirOperand, func: MirFunction) -> i64:
+fn operand_size(operand: MirOperand, func: ClFunctionView) -> i64:
     operand_type(operand, func).size_bytes()
 
 fn mir_type_is_ptr_u8(ty: MirType) -> bool:
