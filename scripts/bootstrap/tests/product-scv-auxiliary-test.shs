@@ -50,6 +50,29 @@ with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
         assert 'SCV cursor Git HEAD differs from selected overlay' in stale.stderr,stale.stderr
         current_file.write_bytes(pointer)
     reject_stale_head(current); checks+=1
+    # The compiler reads this root journal, which the product overlay cannot retain.
+    policy_script=r'use BootstrapProductOverlay; exit(BootstrapProductOverlay::selected(".scv/journal/events.log") ? 1 : 0);'
+    policy=subprocess.run(['perl','-I'+str(repo/'scripts/bootstrap/lib'),'-e',policy_script],capture_output=True,text=True)
+    assert policy.returncode==0 and not (root/'.scv/journal/events.log').exists(),policy.stderr
+    checks+=1
+    def reject_unretained_journal(pointer):
+        broken=[
+            (pointer.replace(b'filesystem_rows=0',b'filesystem_rows=1'),
+             'SCV cursor names unretained filesystem journal rows'),
+            (pointer.replace(b'filesystem_digest='+digest(b'').encode(),b'filesystem_digest='+b'f'*64),
+             'SCV empty filesystem journal digest differs'),
+        ]
+        missed=[]
+        for mutated,evidence in broken:
+            current_file.write_bytes(mutated)
+            result=run()
+            if result.returncode==0:
+                missed.append(evidence)
+            else:
+                assert evidence in result.stderr,result.stderr
+        current_file.write_bytes(pointer)
+        assert not missed,'accepted cursor without retained journal: '+', '.join(missed)
+    reject_unretained_journal(current); checks+=2
     # A dirty sidecar bound to its inventory digest is admitted even when it
     # names a deleted tracked path; a binding to another digest is not.
     dirty=put('build/scv/compile-events/dirty/'+generation_sha+'.paths',('simple-compile-dirty-tracked-v1\ninventory='+generation_sha+'\ncount=1\nsrc/app/deleted.spl').encode())
@@ -104,6 +127,7 @@ with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
     current_file.write_bytes(current_v4)
     good_v4=run(); assert good_v4.returncode==0 and good_v4.stdout=='6\n',good_v4.stderr; checks+=1
     reject_stale_head(current_v4); checks+=1
+    reject_unretained_journal(current_v4); checks+=2
     current_file.write_bytes(current_v4[:-1]+b'z')
     assert run().returncode!=0; checks+=1
     # A generation-only legacy pointer has no Git cursor claim to compare.

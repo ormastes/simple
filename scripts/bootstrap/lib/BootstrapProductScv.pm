@@ -193,6 +193,9 @@ sub admit_auxiliary {
             for my $key (grep { /_digest\z/ } @keys) {
                 $cursor{$key} =~ /\A[0-9a-f]{64}\z/ or die "invalid SCV cursor digest\n";
             }
+            # Product overlays do not retain the root .scv filesystem journal.
+            $cursor{filesystem_rows} eq '0' or die "SCV cursor names unretained filesystem journal rows\n";
+            $cursor{filesystem_digest} eq sha256_hex('') or die "SCV empty filesystem journal digest differs\n";
             $v < 3 || $memberships{$cursor{untracked_membership_digest}}
                 or die "SCV cursor membership unavailable\n";
         }
