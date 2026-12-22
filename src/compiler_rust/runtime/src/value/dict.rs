@@ -99,10 +99,7 @@ unsafe fn dict_ordered_slots(data: *const RuntimeValue, capacity: u64, len: u64,
 unsafe fn dict_alloc_slots(capacity: u64) -> *mut RuntimeValue {
     let size = dict_slots_bytes(capacity);
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
-    let data = std::alloc::alloc(layout) as *mut RuntimeValue;
-    if data.is_null() {
-        return std::ptr::null_mut();
-    }
+    let data = crate::oom::alloc("dict", layout) as *mut RuntimeValue;
     // Aux-byte accounting (lane L3): slot storage is a separate allocation
     // not covered by header-byte counters.
     note_aux_alloc(HeapObjectType::Dict as u8, size as u64);
@@ -132,9 +129,6 @@ unsafe fn dict_grow(d: *mut RuntimeDict) -> bool {
     let new_capacity = old_capacity.saturating_mul(2).max(8).next_power_of_two();
     let new_mask = new_capacity - 1;
     let new_data = dict_alloc_slots(new_capacity);
-    if new_data.is_null() {
-        return false;
-    }
     // Re-insert in insertion order and renumber stamps to 0..len, so a dict
     // that saw removes regains the O(n) ordered-view fast path.
     let order = dict_ordered_slots(old_data, old_capacity, (*d).len, (*d).next_seq);
@@ -172,16 +166,9 @@ pub extern "C" fn rt_dict_new(capacity: u64) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeDict;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("dict", layout) as *mut RuntimeDict;
 
         let data = dict_alloc_slots(capacity);
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, layout);
-            return RuntimeValue::NIL;
-        }
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Dict, size as u32);
         (*ptr).len = 0;

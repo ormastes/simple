@@ -1,4 +1,5 @@
 /* Minimal decision/condition coverage owner for the core-c-bootstrap bundle. */
+#include "runtime_oom_private.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -61,8 +62,8 @@ static char *coverage_file_copy(const char *file) {
     const char *source = file ? file : "";
     size_t size;
     if (!coverage_add_size(strlen(source), 1, &size)) abort();
-    char *copy = (char *)malloc(size);
-    if (copy) memcpy(copy, source, size);
+    char *copy = (char *)rt_oom_malloc("coverage", size);
+    memcpy(copy, source, size);
     return copy;
 }
 
@@ -112,7 +113,7 @@ static void coverage_record(CoverageRow **rows, size_t *count, uint32_t decision
         coverage_unlock(); free(file_copy); abort();
     }
     CoverageRow *grown = (CoverageRow *)realloc(*rows, bytes);
-    if (!grown) { coverage_unlock(); free(file_copy); abort(); }
+    if (!grown) { coverage_unlock(); rt_oom_panic("coverage", bytes); }
     *rows = grown;
     (*rows)[*count] = (CoverageRow){decision_id, condition_id, file_copy, line, column,
                                    result ? 1u : 0u, result ? 0u : 1u};
@@ -201,7 +202,8 @@ char *rt_coverage_dump_sdn_cstr(void) {
     CoverageRow **decisions = decision_bytes ? (CoverageRow **)malloc(decision_bytes) : NULL;
     CoverageRow **conditions = condition_bytes ? (CoverageRow **)malloc(condition_bytes) : NULL;
     if (!out || (decision_bytes && !decisions) || (condition_bytes && !conditions)) {
-        free(out); free(decisions); free(conditions); coverage_unlock(); abort();
+        coverage_unlock();
+        rt_oom_panic("coverage", capacity);
     }
     for (size_t i = 0; i < g_decision_count; ++i) decisions[i] = &g_decisions[i];
     for (size_t i = 0; i < g_condition_count; ++i) conditions[i] = &g_conditions[i];

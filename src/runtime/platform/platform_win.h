@@ -8,6 +8,7 @@
 #ifndef SPL_PLATFORM_WIN_H
 #define SPL_PLATFORM_WIN_H
 
+#include "../runtime_oom_private.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -143,11 +144,7 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
 
     /* Build search pattern: path + "\\*" */
     size_t path_len = strlen(path);
-    char* search_pattern = malloc(path_len + 3);
-    if (!search_pattern) {
-        *out_count = 0;
-        return NULL;
-    }
+    char* search_pattern = rt_oom_malloc("directory listing", path_len + 3);
     strcpy(search_pattern, path);
     if (path_len > 0 && path[path_len - 1] != '\\' && path[path_len - 1] != '/') {
         strcat(search_pattern, "\\");
@@ -172,24 +169,15 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
     FindClose(hFind);
 
     if (count == 0) {
-        const char** empty = malloc(sizeof(char*));
+        const char** empty = rt_oom_malloc("directory listing", sizeof(char*));
         free(search_pattern);
-        if (!empty) {
-            *out_count = 0;
-            return NULL;
-        }
         empty[0] = NULL;
         *out_count = 0;
         return empty;
     }
 
     /* Second pass: collect entries */
-    const char** result = malloc(sizeof(char*) * (count + 1));
-    if (!result) {
-        free(search_pattern);
-        *out_count = 0;
-        return NULL;
-    }
+    const char** result = rt_oom_malloc("directory listing", sizeof(char*) * (count + 1));
 
     hFind = FindFirstFileA(search_pattern, &find_data);
     free(search_pattern);
@@ -203,7 +191,7 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
     int64_t i = 0;
     do {
         if (strcmp(find_data.cFileName, ".") != 0 && strcmp(find_data.cFileName, "..") != 0 && i < count) {
-            result[i++] = _strdup(find_data.cFileName);
+            result[i++] = rt_oom_strdup("directory listing", find_data.cFileName);
         }
     } while (FindNextFileA(hFind, &find_data));
     FindClose(hFind);
@@ -321,11 +309,7 @@ const char* rt_file_read_text_at(const char* path, int64_t offset, int64_t size)
     if (hFile == INVALID_HANDLE_VALUE) return "";
 
     /* Allocate buffer with null terminator */
-    char* buffer = (char*)malloc((size_t)size + 1);
-    if (!buffer) {
-        CloseHandle(hFile);
-        return "";
-    }
+    char* buffer = (char*)rt_oom_malloc("file read", (size_t)size + 1);
 
     /* Set file pointer */
     LARGE_INTEGER li_offset;
@@ -574,9 +558,9 @@ void spl_env_set(const char* key, const char* value) {
 char* rt_getcwd(void) {
     char buf[MAX_PATH];
     if (GetCurrentDirectoryA(MAX_PATH, buf)) {
-        return _strdup(buf);
+        return rt_oom_strdup("text", buf);
     }
-    return _strdup(".");
+    return rt_oom_strdup("text", ".");
 }
 
 bool rt_is_dir(const char* path) {
@@ -606,9 +590,9 @@ char* rt_hostname(void) {
     char buf[MAX_COMPUTERNAME_LENGTH + 1];
     DWORD size = sizeof(buf);
     if (GetComputerNameA(buf, &size)) {
-        return _strdup(buf);
+        return rt_oom_strdup("text", buf);
     }
-    return _strdup("localhost");
+    return rt_oom_strdup("text", "localhost");
 }
 
 int64_t rt_thread_available_parallelism(void) {
