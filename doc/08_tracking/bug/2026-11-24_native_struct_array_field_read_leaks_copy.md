@@ -139,3 +139,5 @@ at the point of use. The underlying codegen defect (a nested array field read
 copies) is unchanged. Prevention spec:
 `test/01_unit/lib/nogc_sync_mut/text_layout/font_render_batch_atlas_reference_spec.spl`.
 Native SimpleOS boot re-measurement: not yet run.
+
+- See also (2026-12-23): on rc.78 pure-Simple native code binding an inner array element copies and leaks the same way: bug `native_array_element_bind_copies_and_leaks_2026-12-23`.
