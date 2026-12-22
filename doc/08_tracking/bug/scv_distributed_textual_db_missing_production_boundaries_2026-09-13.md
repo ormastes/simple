@@ -209,7 +209,7 @@ WAL line and compares every value that replay gives back.
 rows (3 of 6 files imported read as `files=3`, and a refused symbol was
 counted). Both now count stored rows only and add `,refused=<k>` when a line is
 malformed or refused, and `,save=failed` when the snapshot was not written.
- A comma, a pipe or paired quotes inside a value still work.
+A comma, a pipe or paired quotes inside a value still work.
 The snapshot codec itself (`quote_if_needed` in
 `src/lib/nogc_sync_mut/database/core.spl`) is shared with the bug, todo and
 feature databases and is unchanged; its todo row is linked to this record.
@@ -218,12 +218,28 @@ feature databases and is unchanged; its todo row is linked to this record.
 from `.scv/meta/file_identity_seq`. When that file was lost, empty or damaged,
 allocation started again at `file_1`. It now goes on after the highest id in the
 rows and in the append-only edge log, which both keep deleted ids, so losing the
-rows file as well does not reuse an id. A negative or too large sequence gives
-out no id. A path with `|` or a line break shifted the
+rows file as well does not reuse an id. A negative sequence, or one of more than
+18 digits, gives out no id. A path with `|` or a line break shifted the
 fields of its row; allocate, move and copy now return `""` for it.
 
+The callers did not expect that `""`:
+
+- `scv identity split` had already ended the old id, then printed `PASS` with a
+  blank new id. It now checks both paths and changes all rows in one write
+  before it logs anything; a refused split prints `FAIL` and changes no file.
+  `scv identity link` refuses such a path too.
+- `scv snapshot` printed `identity  create two.txt`. The snapshot is still
+  recorded, but the result now starts with `ERROR` (exit 1) and names the file
+  and the sequence file. The next snapshot after the repair gives the file its id.
+- `scv_entity_apply` leaves a file that got no id out of the applied rows.
+
+All rows and edges are parsed only when the sequence cannot be trusted. 300 new
+ids on the seed interpreter took 59.6 s with the first version of this fix, and
+now take 10.0 to 14.3 s, against 11.6 to 15.3 s before it.
+
 Specs on the Rust seed (diagnostic), new cases fail before each fix:
-`scv_metadata_db_spec` 9/9, `scv_file_identity_spec` 12/12,
+`scv_metadata_db_spec` 9/9, `scv_file_identity_spec` 16/16,
+`scv_file_history_spec` 8/8, `scv_identity_corrections_spec` 6/6,
 `scv_symbol_entity_spec` 4/4, `scv_metadata_batch_spec` 8/8.
 
 **Still open in these two stores:** `identity.spl` takes no lock, so two

@@ -15,7 +15,7 @@
 
 use app.io.mod (file_exists, file_read)
 use compiler.driver.scv.core.{scv_chunk_path}
-use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_record_move, scv_identity_record_delete}
+use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_record_move, scv_identity_record_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_list}
 use compiler.driver.scv.refactoring_relations.{RefactorFileInput, scv_refactor_infer}
 
@@ -166,33 +166,36 @@ fn scv_entity_classify(root: text, prev_payload: text, new_payload: text) -> [te
     out
 
 # Apply a classification to the identity store for `commit`.
-# Returns the classification rows actually applied.
+# Returns the classification rows actually applied: a row whose file got no id
+# (unusable sequence or path) or had none to move is left out.
 fn scv_entity_apply(root: text, prev_payload: text, new_payload: text, commit: text) -> [text]:
     val rows = scv_entity_classify(root, prev_payload, new_payload)
+    var applied: [text] = []
     for row in rows:
         val parts = row.split("|")
         val kind = parts[0]
         val a = parts[1]
         val b = parts[2]
         val score = parts[3].to_int() ?? 0
-        if kind == "unchanged" or kind == "edited":
-            if scv_identity_lookup_by_path(root, a) == "":
-                scv_identity_allocate(root, a, commit)
+        var id = ""
+        if kind == "unchanged" or kind == "edited" or kind == "new":
+            # An id that is already there is returned as it is.
+            id = scv_identity_allocate(root, a, commit)
         elif kind == "move":
-            scv_identity_record_move(root, a, b, commit, "exact_content,unique_pair", 1000, "accepted")
+            id = scv_identity_record_move(root, a, b, commit, "exact_content,unique_pair", 1000, "accepted")
         elif kind == "move_edit":
             # Suggested only: id is NOT moved; the added path gets its own id
             # until a human or later evidence accepts the edge.
             scv_identity_record_move(root, a, b, commit, "line_overlap", score, "suggested")
-            scv_identity_allocate(root, b, commit)
+            id = scv_identity_allocate(root, b, commit)
         elif kind == "move_ambiguous":
             scv_identity_record_move(root, a, b, commit, "exact_content,ambiguous", score, "suggested")
-            scv_identity_allocate(root, b, commit)
+            id = scv_identity_allocate(root, b, commit)
         elif kind == "deleted":
-            scv_identity_record_delete(root, a, commit)
-        elif kind == "new":
-            scv_identity_allocate(root, a, commit)
-    rows
+            id = scv_identity_record_delete(root, a, commit)
+        if id != "":
+            applied.push(row)
+    applied
 
 export SCV_ENTITY_MAX_PAIRS, SCV_ENTITY_MOVE_EDIT_MIN_MILLI
 export scv_entity_classify, scv_entity_apply, scv_entity_line_overlap_milli, scv_entity_read_content

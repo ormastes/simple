@@ -25,6 +25,8 @@ use compiler.driver.scv.core.{scv_meta_dir, scv_metadata_path_safe}
 use compiler.driver.scv.store.{scv_write_text}
 
 val SCV_IDENTITY_MATCHER_VERSION = "fim-1"
+# 18 digits: always within i64.
+val SCV_IDENTITY_MAX_NUMBER = 999999999999999999
 
 fn scv_identity_rows_path(root: text) -> text:
     "{scv_meta_dir(root)}/file_identity.sdn"
@@ -39,16 +41,20 @@ fn scv_identity_append_line(path: text, line: text) -> bool:
     # Append-only: never read+rewrite the edge log.
     file_append(path, line + "\n")
 
-fn scv_identity_rows(root: text) -> [text]:
+fn _scv_identity_rows_text(root: text) -> text:
     val path = scv_identity_rows_path(root)
-    if not file_exists(path):
-        return []
+    if file_exists(path): file_read(path) else: ""
+
+fn _scv_identity_lines(content: text) -> [text]:
     var out: [text] = []
-    for line in file_read(path).split("\n"):
+    for line in content.split("\n"):
         val trimmed = line.trim()
         if trimmed != "":
             out.push(trimmed)
     out
+
+fn scv_identity_rows(root: text) -> [text]:
+    _scv_identity_lines(_scv_identity_rows_text(root))
 
 fn scv_identity_write_rows(root: text, rows: [text]) -> bool:
     dir_create(scv_meta_dir(root), true)
@@ -64,12 +70,18 @@ fn scv_identity_row_field(row: text, index: i64) -> text:
     else:
         ""
 
-# Returns the file_id currently mapped to `path` among live rows, "" if none.
-fn scv_identity_lookup_by_path(root: text, path: text) -> text:
-    for row in scv_identity_rows(root):
+fn _scv_identity_live_id(content: text, path: text) -> text:
+    # Most new paths are in no row at all; do not parse the rows for them.
+    if not content.contains("|{path}|"):
+        return ""
+    for row in _scv_identity_lines(content):
         if scv_identity_row_field(row, 1) == path and scv_identity_row_field(row, 4) == "live":
             return scv_identity_row_field(row, 0)
     ""
+
+# Returns the file_id currently mapped to `path` among live rows, "" if none.
+fn scv_identity_lookup_by_path(root: text, path: text) -> text:
+    _scv_identity_live_id(_scv_identity_rows_text(root), path)
 
 fn scv_identity_state(root: text, file_id: text) -> text:
     for row in scv_identity_rows(root):
@@ -84,7 +96,7 @@ fn scv_identity_current_path(root: text, file_id: text) -> text:
     ""
 
 # The number in a sequence file or after "file_": 0 when it is not a number, -1
-# when it is negative or too large to count on from.
+# when it is negative or longer than SCV_IDENTITY_MAX_NUMBER.
 fn _scv_identity_number(raw: text) -> i64:
     val t = raw.trim()
     val digits = if t.starts_with("-"): t.substring(1) else: t
@@ -97,53 +109,119 @@ fn _scv_identity_number(raw: text) -> i64:
         return -1
     try_parse_int(digits) ?? -1
 
-fn scv_identity_next_id(root: text) -> text:
-    # Monotonic sequence — an id is never reused, deleted or not. Rows and the
-    # append-only edge log keep every id, so a lost or damaged sequence file (or
-    # rows file) restarts after the highest one. "" means that the sequence is
-    # unusable or was not stored, so no id is given out.
-    dir_create(scv_meta_dir(root), true)
-    val path = scv_identity_seq_path(root)
-    var last = 0
-    if file_exists(path):
-        last = _scv_identity_number(file_read(path))
-        if last < 0:
-            return ""
-    var ids: [text] = []
-    for row in scv_identity_rows(root):
-        ids.push(scv_identity_row_field(row, 0))
-    val edges_path = scv_identity_edges_path(root)
-    if file_exists(edges_path):
-        for line in file_read(edges_path).split("\n"):
-            ids.push(scv_identity_row_field(line, 0))
-            ids.push(scv_identity_row_field(line, 1))
+# The highest id number in `ids`, not below `last`; -1 when one is out of range.
+fn _scv_identity_highest(last: i64, ids: [text]) -> i64:
+    var top = last
     for id in ids:
         if id.starts_with("file_"):
             val used = _scv_identity_number(id["file_".len():])
             if used < 0:
-                return ""
-            if used > last:
-                last = used
-    val next = last + 1
-    if not scv_write_text(path, "{next}"):
-        return ""
-    "file_{next}"
+                return -1
+            if used > top:
+                top = used
+    top
+
+# The id at the start of the line that holds the last `mark`, "" when none.
+fn _scv_identity_last_id(content: text, mark: text) -> text:
+    val head = content[0:(content.last_index_of(mark) ?? 0)]
+    scv_identity_row_field(head[(head.last_index_of("\n") ?? -1) + 1:], 0)
+
+# Reserve `count` ids that were never used, or [] when the sequence is unusable
+# or was not stored. An id is never reused, deleted or not: `rows` (the rows
+# file) and the append-only edge log keep every id, so a lost, damaged or stale
+# sequence file (or rows file) goes on after the highest one. Parsing all of
+# them is slow, so it is done only when the sequence cannot be trusted: it is no
+# number, rows or edges are missing, or it is behind the newest row or edge or
+# would give out an id that is there already.
+fn _scv_identity_reserve(root: text, rows: text, count: i64) -> [text]:
+    dir_create(scv_meta_dir(root), true)
+    val path = scv_identity_seq_path(root)
+    var last = if file_exists(path): _scv_identity_number(file_read(path)) else: 0
+    if last < 0:
+        return []
+    val edges_path = scv_identity_edges_path(root)
+    val edges = if file_exists(edges_path): file_read(edges_path) else: ""
+    val newest = _scv_identity_highest(last, [_scv_identity_last_id(rows, "|"), _scv_identity_last_id(edges, "|create|")])
+    var trusted = last > 0 and newest == last and rows != "" and edges != ""
+    for offset in 0..count:
+        val id = "file_{last + offset + 1}|"
+        if rows.contains(id) or edges.contains(id):
+            trusted = false
+    if not trusted:
+        var ids: [text] = []
+        for line in rows.split("\n"):
+            ids.push(scv_identity_row_field(line.trim(), 0))
+        for line in edges.split("\n"):
+            ids.push(scv_identity_row_field(line, 0))
+            ids.push(scv_identity_row_field(line, 1))
+        last = _scv_identity_highest(last, ids)
+    # The next read must accept what is written here.
+    if last < 0 or last > SCV_IDENTITY_MAX_NUMBER - count:
+        return []
+    if not scv_write_text(path, "{last + count}"):
+        return []
+    var out: [text] = []
+    for offset in 0..count:
+        out.push("file_{last + offset + 1}")
+    out
+
+# The ids of the live files at `paths`, new ones for paths that have none. All
+# rows change in one write; [] means that no row was changed. `split_id`, when
+# given, ends as `split` first, so it holds none of the paths any more.
+fn _scv_identity_assign(root: text, paths: [text], commit: text, origin: text, split_id: text) -> [text]:
+    for path in paths:
+        # A "|" or line break in the path would shift the row's fields.
+        if not scv_metadata_path_safe(path):
+            return []
+    val before = _scv_identity_rows_text(root)
+    var rows = before
+    if split_id != "":
+        rows = ""
+        for line in _scv_identity_lines(before):
+            val parts = line.split("|")
+            if parts[0] == split_id and parts.len() > 4:
+                rows = rows + "{parts[0]}|{parts[1]}|{parts[2]}|{parts[3]}|split\n"
+            else:
+                rows = rows + line + "\n"
+    var out: [text] = []
+    var missing = 0
+    for path in paths:
+        val id = _scv_identity_live_id(rows, path)
+        out.push(id)
+        if id == "":
+            missing = missing + 1
+    var fresh: [text] = []
+    if missing > 0:
+        fresh = _scv_identity_reserve(root, before, missing)
+        if fresh.len() != missing:
+            return []
+    if rows != "" and not rows.ends_with("\n"):
+        rows = rows + "\n"
+    var used = 0
+    for p in 0..paths.len():
+        if out[p] == "":
+            out[p] = fresh[used]
+            used = used + 1
+            rows = rows + "{out[p]}|{paths[p]}|{commit}|{origin}|live\n"
+    if (missing > 0 or split_id != "") and not scv_write_text(scv_identity_rows_path(root), rows):
+        return []
+    for id in fresh:
+        scv_identity_append_line(scv_identity_edges_path(root), "{id}|{id}|create|{commit}|1000|{origin}|{SCV_IDENTITY_MATCHER_VERSION}|accepted")
+    out
 
 fn scv_identity_allocate_with_origin(root: text, path: text, commit: text, origin: text) -> text:
-    # A "|" or line break in the path would shift the row's fields.
+    val ids = _scv_identity_assign(root, [path], commit, origin, "")
+    if ids.len() == 1: ids[0] else: ""
+
+# End `file_id` as `split` and give both paths an id, or [] and no row changed.
+fn scv_identity_split_rows(root: text, file_id: text, path_a: text, path_b: text, commit: text) -> [text]:
+    _scv_identity_assign(root, [path_a, path_b], commit, "new", file_id)
+
+# Why a path got no id, for messages.
+fn scv_identity_refusal(root: text, path: text) -> text:
     if not scv_metadata_path_safe(path):
-        return ""
-    val existing = scv_identity_lookup_by_path(root, path)
-    if existing != "":
-        return existing
-    val id = scv_identity_next_id(root)
-    if id == "":
-        return ""
-    var rows = scv_identity_rows(root)
-    rows.push("{id}|{path}|{commit}|{origin}|live")
-    scv_identity_write_rows(root, rows)
-    scv_identity_append_line(scv_identity_edges_path(root), "{id}|{id}|create|{commit}|1000|{origin}|{SCV_IDENTITY_MATCHER_VERSION}|accepted")
-    id
+        return "the path is empty or has a | or line break in it: {path}"
+    "{scv_identity_seq_path(root)} is not usable or the store cannot be written"
 
 # Allocate a new repo-unique FileEntityId for a new logical file at `path`.
 # Returns "" when the path cannot be stored or the sequence cannot be written.
@@ -216,6 +294,6 @@ fn scv_identity_history(root: text, file_id: text) -> [text]:
     out
 
 export SCV_IDENTITY_MATCHER_VERSION
-export scv_identity_rows_path, scv_identity_edges_path
+export scv_identity_rows_path, scv_identity_edges_path, scv_identity_split_rows, scv_identity_refusal
 export scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_state, scv_identity_current_path
 export scv_identity_record_move, scv_identity_record_copy, scv_identity_record_delete, scv_identity_history
