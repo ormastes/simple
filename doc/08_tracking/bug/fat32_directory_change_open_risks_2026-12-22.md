@@ -39,5 +39,15 @@ paths; these cases remain. Files are under `src/os/kernel/fs/`.
    one. Such a volume still needs a repair. Names outside ASCII, such as `日本.txt`, are refused too, because the
    driver cannot write UTF-16 yet.
 
+7. **Smaller name problems** (review of 2026-12-23).
+   - `readdir_at` reports success with a shortened list when it stops at a
+     broken long name, and lookups there return ENOENT instead of EIO.
+   - Case is ignored for ASCII letters only: `café` and `CAFÉ` are two names
+     here and one name on Windows.
+   - Short names with bytes above 0x7E are read as Latin-1, so one could match
+     a different accented name.
+   - `_builtin_binary_path_for_spawn` in `ipc/syscall_process.spl` mixes
+     characters and bytes when it removes `.smf`.
+
 A failed delete can also leave clusters that no file uses. That wastes space
 and loses no data.
