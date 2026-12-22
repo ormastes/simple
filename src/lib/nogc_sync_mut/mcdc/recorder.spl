@@ -4,10 +4,13 @@
 use std.common.mcdc.model.{McdcEvaluation, McdcOverflowPolicy, McdcPolicy, mcdc_record_capacity}
 
 # A loop evaluates the same condition vector many times, and MC/DC needs each
-# vector once. The table maps a hash to a record; it takes 32 KiB per owner on top
-# of owner_bytes. When a probe run is full, the repeat is recorded again.
-val MCDC_REPEAT_TABLE_SIZE: i64 = 4096
-val MCDC_REPEAT_PROBES: i64 = 8
+# vector once. The table maps a hash to a record. It has at least two entries per
+# record, so a probe always ends at an empty one. That is at most 32 bytes for
+# each 160-byte record, on top of owner_bytes.
+fn mcdc_repeat_hash(hash: i64, word: i64) -> i64:
+    # Both factors stay below 2^31 and 2^32, so the product cannot overflow.
+    val mixed = ((hash ^ word ^ (word >> 31)) & 0x7fffffff) * 0x9e3779b1
+    mixed ^ (mixed >> 32)
 
 pub class McdcRecorder:
     owner_id: i64
@@ -38,9 +41,11 @@ impl McdcRecorder:
         while i < capacity:
             slots.push(empty)
             i = i + 1
+        var table_size = 2
+        while table_size < capacity * 2: table_size = table_size * 2
         var repeat_index: [i64] = []
         var r = 0
-        while r < MCDC_REPEAT_TABLE_SIZE:
+        while policy.overflow == McdcOverflowPolicy.DropNewest and r < table_size:
             repeat_index.push(-1)
             r = r + 1
         McdcRecorder(
@@ -64,10 +69,14 @@ impl McdcRecorder:
         # skips repeats. Its records never move.
         var free_entry = -1
         if self.overflow == McdcOverflowPolicy.DropNewest:
-            var entry = (decision_id ^ (evaluated_mask0 & 1023) * 31 ^
-                (true_mask0 & 1023) * 1031) & (MCDC_REPEAT_TABLE_SIZE - 1)
-            var probes = 0
-            while probes < MCDC_REPEAT_PROBES and free_entry < 0:
+            var hash = mcdc_repeat_hash(mcdc_repeat_hash(decision_id, evaluated_mask0), true_mask0)
+            if (evaluated_mask1 | evaluated_mask2 | evaluated_mask3) != 0:
+                hash = mcdc_repeat_hash(mcdc_repeat_hash(hash, evaluated_mask1), true_mask1)
+                hash = mcdc_repeat_hash(mcdc_repeat_hash(hash, evaluated_mask2), true_mask2)
+                hash = mcdc_repeat_hash(mcdc_repeat_hash(hash, evaluated_mask3), true_mask3)
+            val last_entry = self.repeat_index.len() - 1
+            var entry = hash & last_entry
+            while free_entry < 0:
                 val index = self.repeat_index[entry]
                 if index < 0:
                     free_entry = entry
@@ -81,8 +90,7 @@ impl McdcRecorder:
                        seen.masked_mask0 == masked_mask0 and seen.masked_mask1 == masked_mask1 and
                        seen.masked_mask2 == masked_mask2 and seen.masked_mask3 == masked_mask3:
                         return true
-                entry = (entry + 1) & (MCDC_REPEAT_TABLE_SIZE - 1)
-                probes = probes + 1
+                entry = (entry + 1) & last_entry
         if self.count >= self.capacity and self.overflow == McdcOverflowPolicy.DropNewest:
             if self.dropped < 0x7fffffffffffffff:
                 self.dropped = self.dropped + 1
