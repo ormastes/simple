@@ -1,6 +1,6 @@
 # Resource wrapper double-close on a genuinely-acquired handle is untested (Image + FileLock)
 
-Status: wait-verify (2026-12-08 A3-V1: `image_sffi_resource_wrapper_spec.spl` 13/13 PASS and `file_lock_resource_wrapper_spec.spl` 6/6 PASS on `thor`; `SffiFileLock.close()` at `src/lib/nogc_sync_mut/sffi/io.spl:229` still plain `fn close()` and `rt_file_lock` unimplemented in interpreter — wait-verify/follow-up owner lane).
+Status: closed (fixed, 2026-12-22 lane8-goal-easy-filelock — both `Image` 13/13 and `SffiFileLock` 8/8 live-handle double-close specs verified on Windows x86_64; `SffiFileLock.close()` migrated to `me fn close()`, `file_lock_acquire()` returns non-optional sentinel `SffiFileLock`, and `src/app/mail_server/delivery_history_v1.spl` callers migrated and probed).
 RESOLVED for `Image` 2026-11-05 (verified 2026-11-25, see bottom);
 the `SffiFileLock.close()` mutation-persistence remainder noted in the
 2026-11-05 section is still open and tracked there.
@@ -159,3 +159,20 @@ Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --n
 - `test/01_unit/io/image_sffi_resource_wrapper_spec.spl`: 13/13 PASS (live `tiny_1x1.png` decode, double `.close()`, `free_image` fail-closed).
 - Remaining gap: `test/01_unit/io/file_lock_resource_wrapper_spec.spl` fails 4/6 (`FileLock` renamed to `SffiFileLock`) and `SffiFileLock.close()` in `src/lib/nogc_sync_mut/sffi/io.spl:227` is still plain `fn close()` (not `me fn close()`) with `file_lock_acquire()` returning `SffiFileLock?`.
 - Created shard `doc/08_tracking/bug/db/image_wrapper_close_needs_live_handle_fixture_2026-08-07.sdn` (`bugs_active`, `fix-implemented-verification-pending`, `created_at = 2026-08-17`, `updated_at = 2026-11-29`).
+
+## Closure 2026-12-22 (lane8-goal-easy-filelock, fix_sha `9c52e78617f5cdd00888a5731d24771177012d2e`) — FIXED
+
+Completed the remaining `SffiFileLock` half matching the 2026-11-05 `Image` fix:
+- `src/lib/nogc_sync_mut/sffi/io.spl`: changed `SffiFileLock.close()` from plain `fn close()` to `me fn close()`, and changed `file_lock_acquire(path: text, timeout_secs: i64)` to return non-optional `SffiFileLock` (sentinel `-1` on `h < 0`) so mutation through an Optional-unwrapped binding cannot defeat the one-shot close guard.
+- `src/app/mail_server/delivery_history_v1.spl`: migrated both `file_lock_acquire` callers (`mail_delivery_history_open_v1` and `mail_delivery_history_commit_v1`) to `var guard = file_lock_acquire(...)` + `if not guard.is_valid(): return Err(...)`.
+- `test/01_unit/io/file_lock_resource_wrapper_spec.spl`: removed stale `# @tag:in-development` marker and added live-handle `file_lock_acquire()` missing-parent-dir sentinel test and live-handle double-close + re-acquire test under `build/tmp/`.
+
+Verification on Windows x86_64 (`SIMPLE_BIN=C:/dev/simple/src/compiler_rust/target/bootstrap/simple.exe`, sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`, `--mode=interpreter`):
+- `test/01_unit/io/file_lock_resource_wrapper_spec.spl`: 8/8 PASS
+- `test/01_unit/io/file_lock_facade_origin_spec.spl`: 2/2 PASS
+- `test/01_unit/io/image_sffi_resource_wrapper_spec.spl`: 13/13 PASS
+- `test/01_unit/app/mail_server/delivery_history_v1_spec.spl`: 1/1 PASS
+- `test/01_unit/io/image_sffi_facade_parity_prevention_spec.spl`: 3/3 PASS (baseline run, file unchanged)
+- Live scratch probe invoking `mail_delivery_history_open_v1` + `mail_delivery_history_commit_v1`: `OK delivery_history open+commit events=1` (`rc=0`)
+
+Note: Stage2/Stage3 native binary builds were not run in this no-compile lane.
