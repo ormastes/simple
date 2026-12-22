@@ -826,6 +826,73 @@ expect(allowing.validate("https://[2001:db8::2]/").is_err()).to_equal(true)
 
 </details>
 
+#### refuses every URL while a blocklist entry is not a host
+
+- refuses every URL while a blocklist entry is not a host
+   - Expected: Each malformed entry gives `invalid blocked_hosts entry` for any URL, so the mistake is seen at once
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for entry in ["evil.example:443", "*.evil.example", " evil.example ", "", ".", "[2001:db8::zz]", "2001:db8::1::2", "[2001:db8::1",
+        "https://evil.example", "evil.example/path", "a..example", "2130706433", "b\u{FC}cher.example"]:
+    step("Configure the blocklist entry '{entry}'")
+    val validator = UrlValidator(allowed_schemes: ["https"], allowed_hosts: [], blocked_hosts: ["good.example", entry])
+    expect(validator.validate("https://public.example/")).to_equal(Err("invalid blocked_hosts entry: '{entry}'"))
+```
+
+</details>
+
+#### keeps valid blocklist entries working
+
+- keeps valid blocklist entries working
+   - Expected: Plain names, IPv4 and IPv6 entries still block only their own host
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+val validator = UrlValidator(allowed_schemes: ["https"], allowed_hosts: [],
+    blocked_hosts: ["evil.example", "Dot.example.", "my_host.example", "xn--bcher-kva.example", "intranet", "[2001:db8::1]", "::1", "8.8.8.8"])
+expect(validator.validate("https://public.example/")).to_equal(Ok(()))
+expect(validator.validate("https://my_host.example/").is_err()).to_equal(true)
+expect(validator.validate("https://intranet/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### allows nothing through an allowlist entry that is not a host
+
+- allows nothing through an allowlist entry that is not a host
+   - Expected: `*.good.example` and `good.example:443` allow no host
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+val validator = UrlValidator(allowed_schemes: ["https"], blocked_hosts: [], allowed_hosts: ["*.good.example", "good.example:443", ""])
+for host in ["good.example", "a.good.example", "public.example"]:
+    expect(validator.validate("https://{host}/").is_err()).to_equal(true)
+```
+
+</details>
+
 #### matches an allowlist entry whatever the case or trailing dot of the URL
 
 - matches an allowlist entry whatever the case or trailing dot of the URL
