@@ -13,6 +13,7 @@
 
 typedef int64_t RV;
 
+extern RV unsafe_addr_of(RV v);
 extern RV rt_string_new(RV ptr, RV len);
 extern RV rt_dict_new(RV capacity);
 extern RV rt_dict_len(RV dict);
@@ -694,6 +695,21 @@ static void array_join_case(void)
     want("join keeps only the result", kept < 4096, 1);
 }
 
+/* Compiled code dereferences the result directly. With address * 8 the NVMe
+ * driver read foreign RAM and worked only while that RAM was zero. */
+static void address_of_case(void)
+{
+    static uint64_t record[3] __attribute__((aligned(16))) = {0, 0, ~0ull};
+    RV tagged = (RV)((uint64_t)(uintptr_t)record | 1);
+    want("address of a record", (uint64_t)unsafe_addr_of(tagged), (uint64_t)(uintptr_t)record);
+    if ((uint64_t)unsafe_addr_of(tagged) == (uint64_t)(uintptr_t)record) {
+        const uint64_t *seen = (const uint64_t *)(uintptr_t)unsafe_addr_of(tagged);
+        want("first field through the address", seen[0], 0);
+        want("third field through the address", seen[2], ~0ull);
+    }
+    want("a raw address stays", (uint64_t)unsafe_addr_of((RV)0x9a52010), 0x9a52010);
+}
+
 /* The per-frame heap line must count released memory inside the heap, not only
  * the high-water mark. */
 static void heap_report_case(void)
@@ -780,6 +796,8 @@ __attribute__((used)) static void probe_main(void)
     rc |= report("simpleos_x86_64_value_equality");
     array_join_case();
     rc |= report("simpleos_x86_64_array_join");
+    address_of_case();
+    rc |= report("simpleos_x86_64_address_of");
     heap_report_case();
     rc |= report("simpleos_x86_64_heap_report");
     sys6(SYS_exit_group, rc, 0, 0, 0, 0, 0);

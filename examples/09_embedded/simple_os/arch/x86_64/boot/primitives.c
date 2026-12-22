@@ -821,9 +821,10 @@ RuntimeValue spl_i64_is_zero(RuntimeValue v)
 
 RuntimeValue unsafe_addr_of(RuntimeValue v)
 {
-    /* Return the raw RuntimeValue bits as an integer.
-     * This exposes the tagged pointer/int/float encoding. */
-    return ENCODE_INT((int64_t)(uint64_t)v);
+    /* Compiled code takes the result as a raw u64 address. ENCODE_INT made it
+     * address * 8, so nvme_alloc_dma read whatever RAM lay there; the heap tag
+     * must go too, or every field access is one byte off. */
+    return IS_HEAP(v) ? (RuntimeValue)(uintptr_t)DECODE_PTR(v) : v;
 }
 
 /* ===================================================================
