@@ -1,5 +1,7 @@
 # A function with no declared return type returns 0 in native codegen
-## Status: FIXED (2026-11-11, lane ne17) — fix of 2026-11-06 verified on fresh
+**Status:** OPEN (P3; reproduced again 2026-12-22, see the last section)
+
+## Earlier status (2026-11-11, lane ne17): FIXED — fix of 2026-11-06 verified on fresh
 ## seed 46fe8f6b6def; the one remaining red example in the evidence spec is a
 ## distinct fresh-seed visibility defect (see addendum), not this row's
 ## behavior. Pure-Simple native e2e + differential harness still pending.
@@ -171,3 +173,9 @@ Pending items from the 2026-11-06 decision, unchanged and blocked on this
 lane: pure-Simple native end-to-end on a deployed self-hosted binary, and
 the `check-native-interp-differential.shs` harness run (native-build lanes
 not granted here).
+
+## 2026-12-22 verification (linux_x86_64)
+
+Returned to open. The reproducer in the bug document is right on the seed Cranelift native lane (untyped val=[7] len=1) but wrong on the self-hosted LLVM native lane: untyped val=[7] len=0, typed len=1. An untyped scalar return is right (dbl=42). Remaining scope: len() on an array returned by a function with no declared return type.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

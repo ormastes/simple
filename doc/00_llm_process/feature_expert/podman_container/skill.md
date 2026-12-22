@@ -168,8 +168,8 @@ everything under the owner label.
   `SIMPLE_PODMAN_ENTRYPOINT_IMAGE=localhost/simple-podman-entrypoint-regression:local`:
   5/5, executed=5, nothing left running. Diagnostic only: the runner was the Rust
   seed, so self-hosted qualification is still open.
-- Trap: without `SIMPLE_PODMAN_SMOKE=1` the suite is 5/5 green and runs no
-  container. Read the `PODMAN SMOKE NOT RUN` lines before trusting a PASS.
+- Without `SIMPLE_PODMAN_SMOKE=1` the suite runs no container and reports 5
+  BLOCKED (since 2026-12-22; older receipts could show a vacuous 5/5).
 - Trap: orchestrator config discovery strict-parsed the whole
   `~/.config/simple/host.sdn`, so the generated `cpu_features: neon,sve,sve2`
   made every `caret-serve` fail with `server-host-config-invalid`. Fixed by

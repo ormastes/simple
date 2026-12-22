@@ -1,0 +1,39 @@
+# Purpose and audience: prevention guard for specs_import_removed_parser_types_module_2026-12-13.
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: no test or compiler source imports removed `parser_types.Module`
+
+Prevents re-introducing `use compiler.frontend.parser_types.{Module}` (which the
+bootstrap seed silently tolerates as a dangling import, while pure-Simple Stage 2+
+HIR lowering rejects it with `unresolved type: Module`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+
+describe "compiler.frontend.parser_types stale Module import prevention":
+    it "has zero specs or sources importing removed Module from parser_types":
+        val pat = r"^[[:space:]]*(pub[[:space:]]+|export[[:space:]]+)?(use|import)[[:space:]]+.*parser_types\.\{[^}]*\bModule\b"
+        val (out, _err, code) = process_run("git", ["grep", "--untracked", "-El", pat, "test/", "src/"])
+        expect(out.trim()).to_equal("")
+        expect(code).to_equal(1)
+
+    it "verifies migrated specs import ParserModule from parser_types across test/":
+        val pat = r"^[[:space:]]*(pub[[:space:]]+|export[[:space:]]+)?(use|import)[[:space:]]+.*parser_types\.\{[^}]*\bParserModule\b"
+        val (out, _err, code) = process_run("git", ["grep", "--untracked", "-El", pat, "test/"])
+        expect(code).to_equal(0)
+        var count: i64 = 0
+        for line in out.trim().split("\n"):
+            if line.trim().ends_with(".spl"):
+                count = count + 1
+        expect(count).to_be_greater_than(400)
+
+    it "keeps slice4 and migrated HIR specs bound to ParserModule":
+        val slice4 = file_read_nullable("test/01_unit/compiler/backend/interpreter_backend_walker_slice4_spec.spl") ?? ""
+        expect(slice4).to_contain(r"use compiler.frontend.parser_types.{ParserModule}")
+        expect(slice4.contains(r"parser_types.{Module")).to_equal(false)
+
+        val fail_closed = file_read_nullable("test/01_unit/compiler/20.hir/hir_import_registration_cov_fail_closed_spec.spl") ?? ""
+        expect(fail_closed).to_contain(r"use compiler.frontend.parser_types.{ParserModule, ParserImport}")
+        expect(fail_closed.contains(r"parser_types.{Module")).to_equal(false)

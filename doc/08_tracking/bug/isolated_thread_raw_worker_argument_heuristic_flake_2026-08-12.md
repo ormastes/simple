@@ -295,3 +295,71 @@ compiler/runtime; a Rust-seed result cannot establish self-hosted qualification.
   `verification_pending`; full Stage-2/3 compiler rebuild from the fixed `.spl`
   compiler is needed to re-compile and run `thread_spawn_with_args_native.spl`
   (plus board run).
+
+## Wide i64 arguments reached raw workers as heap handles (2026-12-22)
+
+Host: Linux aarch64, clang 23.1.8. Fix commit `a6de5cd4285c47c1686e2c8c47ef7e2e843e41be` (C runtime only).
+
+**The original flake stays fixed in the C owner.** Before today's change, 40
+seeds of shuffled cases (13,921 checks, all values inside the 61-bit payload)
+had 0 mismatches over heap records with allocation churn, static records and
+low records whose `addr << 3` is also a live address. That count came from an
+uncommitted variant of the selfcheck's first draft with the wide values filtered
+out; the committed selfcheck always includes them, so it prints other totals.
+
+**A related defect was still open in both runtimes.** The spawner boxes an i64
+with |v| >= 2^60 on the heap (`rt_value_int_wide`). `rt_native_worker_arg` (C)
+and `native_worker_arg` (Rust) undid only the immediate `v << 3` form, so a raw
+i64 worker got the box handle instead of the number. This is deterministic, not
+order dependent.
+
+- Before: `rt_thread_raw_worker_arg_selfcheck`, seeds 1..4, 1,247 of 4,899
+  checks failed.
+- After: seeds 1..40, 48,963 checks, 0 failed; 100 fresh processes with other
+  seeds, 0 failed.
+- ASan (leak check off) and TSan, with `runtime_thread`, `runtime_native`,
+  `runtime_memtrack` and `runtime_memory` instrumented: 4,898 checks each,
+  0 mismatches, no report from this selfcheck. The shadow-record case could not
+  be mapped under either sanitizer.
+- The value is decoded on the spawner thread, because the box can belong to the
+  spawner's transient scope. A mutant that decodes in the worker fails the
+  "scoped box" case.
+- `check-rt-thread-owner-contract.shs` now runs both selfchecks: PASS.
+
+**Rust owner: fixed in `5efeb4a10b4945bc8da46778ee003007c17bfbfb`.** Measured before the fix with a C probe linked to
+a prebuilt `libsimple_runtime.a` (sha256 `e948a8f8af48...`), and after it with
+`cargo test -p simple-runtime --lib`:
+
+| Case | Before | After |
+|---|---|---|
+| raw record, wide i64 | 66 of 222 wrong | 0 of 222 wrong |
+| wide i64, spawner scope already closed | 64 of 64 wrong | 0 of 64 wrong |
+| bare code address as the closure | crash | 0 of 148 wrong |
+
+The counts include the Rust-only `rt_thread_spawn_limited` entries. The full crate
+suite passes with one test thread (1741 passed, 13 ignored), and so does the
+thread-local provider test (C and Rust halves).
+
+Three differences from the C owner remain: Rust deep copies text, float, enum and
+u64 arguments and rejects mutable arrays, where C shares the handle; Rust does not
+accept the legacy `(0, closure)` order; and under kind ADDRESS, Rust rejects an
+unboxed argument word whose low bits look like a heap tag, where C passes it on.
+
+**What the runtime still cannot tell apart**, by design of the entry points:
+
+- Under kind VALUE the arguments must be boxed. An unboxed multiple of 8 is read
+  as `v << 3`.
+- A bool stays tagged (true 11, false 19) on the raw path.
+- An unsigned box from `rt_value_u64` still arrives as its handle: C
+  `rt_value_unbox_int` has no unsigned arm (the Rust one does). The MIR boxes u64
+  through `rt_value_int_wide`, which works.
+- A bare code address wins over an int-tagged record at `address >> 3`. The
+  selfcheck pins this; it needs an object mapped at exactly that address.
+
+**Separate rows:** `isolated_thread_closure_slot_integer_jump_2026-12-22`,
+`isolated_thread_done_flag_data_race_2026-12-22`,
+`isolated_thread_leaf_clone_registry_deadlock_2026-12-22` (fixed).
+
+**Remaining:** the Stage 2/3 rebuild that must turn
+`thread_spawn_with_args_native.spl` green (last receipt: fail), and the board
+run. Status stays `verification_pending`.

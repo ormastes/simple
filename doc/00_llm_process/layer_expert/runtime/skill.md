@@ -220,3 +220,14 @@ outer `Option` box (`src/runtime/test/rt_option_release_local_selfcheck.c`).
 - **Registry mutex & generation claim lifecycle (`core_array.spl`):** All `array_registry_head` and `snapshot_array_index` mutations run under `array_registry_enter()`/`array_registry_leave()` (slot 1), never overlapping slot-0 `core_runtime_allocation_generation_{register,live,claim,cancel,finish}_v1`.
 - **O(1) invocation array unlink (`core_array.spl`, `core_snapshot_transfer.spl`):** Extended invocation headers (`owner != 0`) allocate 56 bytes (`@48` predecessor link) and register into `snapshot_array_index`, checked via `snapshot_array_owner_indexed`.
 - **Split timed/file-view Linux AArch64 runtime:** `core_file_view_*_linux_aarch64.spl`, `core_timed_*_linux_aarch64.spl`, `core_process_*_linux_aarch64.spl`, and `core_runtime_*_linux_aarch64.spl` compose cleanly with `simple-core-array-ops-authority.shs` and `simple-core-bdd-authority.shs`.
+
+## Isolated-thread worker arguments (2026-12-22)
+
+A raw i64 worker needs both boxed integer forms undone: the immediate `v << 3`
+and the heap box of |v| >= 2^60. `rt_native_worker_arg`
+(`src/runtime/runtime_thread.c`) does it once, on the spawner thread, because the
+box can belong to the spawner's transient scope. Coverage:
+`src/runtime/test/rt_thread_raw_worker_arg_selfcheck.c`, run by
+`check-rt-thread-owner-contract.shs`. The Rust twin is `native_worker_arg` in
+`executor.rs`, covered by `executor_tests.rs`. Never allocate a runtime object
+inside a `with_typed_ptr` closure: it holds a registry shard lock.

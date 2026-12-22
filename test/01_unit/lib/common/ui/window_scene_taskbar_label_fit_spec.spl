@@ -1,0 +1,85 @@
+# @covers src/lib/common/ui/window_scene_draw_ir.spl
+# Taskbar labels must stay inside their fixed-width slot
+# (bug=wm_taskbar_labels_overlap_fixed_slots_2026-12-22).
+use std.spec
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DRAW_IR_COMMAND_TEXT, DrawIrCommand, draw_ir_empty_glyph_run_payload}
+use common.ui.taskbar_model.{AppRef, TaskbarModel, TrayItem, WindowRef}
+use common.ui.widget_draw_ir.{WidgetTextMetrics}
+use common.ui.window.{WindowManager}
+use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_SIMPLE_WEB}
+use common.ui.window_scene.{shared_wm_scene_from_window_manager}
+use std.common.encoding.utf8.{text_codepoints}
+use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{shared_wm_scene_draw_ir_composition}
+use common.ui.window_scene_draw_ir.{shared_wm_scene_draw_ir_composition_with_metrics}
+
+fn _taskbar() -> TaskbarModel:
+    TaskbarModel(
+        pinned: [
+            AppRef(app_id: "hello", display_name: "Hello World", icon: "h"),
+            AppRef(app_id: "terminal", display_name: "Terminal", icon: "t"),
+            AppRef(app_id: "ok", display_name: "Ok", icon: "o")
+        ],
+        running: [
+            WindowRef(window_id: "win1", app_id: "demo.app", title: "Simple Browser", minimized: false),
+            WindowRef(window_id: "win2", app_id: "demo.ko", title: "가나다라마바사아자차", minimized: false)
+        ],
+        tray: [TrayItem(item_id: "net", label: "Network status", icon: "n")]
+    )
+
+fn _scene():
+    var manager = WindowManager.new()
+    val _one = manager.open_window("surf1", "One", 10, 40, 300, 200, build_tree_with_title(column("r", [label("l", "one")]), "one", "glass_dark"))
+    var registry = UiWindowSurfaceRegistry.new()
+    registry.bind_with_kind("win1", "surf1", 42u64, "demo.app", "Window One", UI_SURFACE_KIND_SIMPLE_WEB)
+    shared_wm_scene_from_window_manager(manager, registry, 800, 600)
+
+fn _labels(commands: [DrawIrCommand]) -> [DrawIrCommand]:
+    var out: [DrawIrCommand] = []
+    for command in commands:
+        if command.kind == DRAW_IR_COMMAND_TEXT and command.component_id.contains("-label-"):
+            out.push(command)
+    out
+
+fn _unmeasured(_family: text, _content: text, _size: i32, _language: text) -> WidgetTextMetrics:
+    WidgetTextMetrics(valid: false, family: "", identity: "", advances: [], width: 0, line_height: 0, shaping_required: false, glyph_run: draw_ir_empty_glyph_run_payload())
+
+describe "shared WM taskbar labels":
+    it "keeps every measured label inside its own slot":
+        val composition = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 2)
+        val commands = composition.batches[composition.batches.len() - 1].commands
+        var checked = 0
+        var i = 1
+        while i < commands.len():
+            val item = commands[i]
+            if item.kind == DRAW_IR_COMMAND_TEXT and item.component_id.contains("-label-"):
+                # Each label directly follows its own slot background.
+                val pill = commands[i - 1]
+                expect(item.width).to_be_greater_than(0)
+                expect(item.x).to_be_greater_than(pill.x)
+                expect(item.x + item.width).to_be_less_than(pill.x + pill.width + 1)
+                checked = checked + 1
+            i = i + 1
+        expect(checked).to_equal(6)
+
+    it "marks a shortened label and leaves a fitting one alone":
+        val composition = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 2)
+        val labels = _labels(composition.batches[composition.batches.len() - 1].commands)
+        expect(labels[0].text_value).to_start_with("Hel")
+        expect(labels[0].text_value).to_end_with("..")
+        expect(labels[2].text_value).to_equal("Ok")
+
+    it "shortens non-ASCII labels between characters":
+        val composition = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 2)
+        val label_text = _labels(composition.batches[composition.batches.len() - 1].commands)[4].text_value
+        expect(label_text).to_start_with("가")
+        expect(label_text).to_end_with("..")
+        for cp in text_codepoints(label_text):
+            expect(cp == 46 or (cp >= 0xAC00 and cp <= 0xD7A3)).to_equal(true)
+
+    it "still bounds labels when no font metrics are available":
+        val composition = shared_wm_scene_draw_ir_composition_with_metrics(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 2, _unmeasured)
+        val labels = _labels(composition.batches[composition.batches.len() - 1].commands)
+        expect(labels[0].text_value).to_end_with("..")
+        expect(labels[0].text_value.len()).to_be_less_than(7)
+        expect(labels[2].text_value).to_equal("Ok")

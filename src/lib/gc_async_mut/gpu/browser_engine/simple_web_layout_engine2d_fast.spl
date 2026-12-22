@@ -49,6 +49,7 @@ use std.gc_async_mut.io.mod_stub.{env_get}
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.font_owner.{Engine2DFontOwner}
 use std.gc_async_mut.gpu.engine2d.helpers_availability.{backend_canonical_name}
 use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
@@ -391,6 +392,7 @@ fn _web_fast_engine_acquire(
 ) -> _WebFastEngineSlot:
     val canonical = backend_canonical_name(backend_name)
     val found = _web_fast_engine_slot_index(canonical)
+    var spare_fonts = Engine2DFontOwner(active: [])
     if found >= 0:
         val slot = _web_fast_engine_slots[found]
         _web_fast_engine_slots.remove(found)
@@ -413,6 +415,13 @@ fn _web_fast_engine_acquire(
             slot.engine.clear_clip()
             slot.engine.clear_mask()
             return slot
+        # An engine replaced only for its extent hands its font renderer (face
+        # and 8 MiB glyph atlas) to its successor. Without this every change of
+        # window size allocated another atlas, which the SimpleOS bump heap
+        # never gets back. Never from a failed engine: its renderer may be what
+        # failed.
+        if _web_fast_engine_healthy(slot.engine, canonical, slot.width, slot.height):
+            spare_fonts = slot.engine.take_font_owner()
         slot.engine.shutdown()
         _web_fast_engine_discards = _web_fast_engine_discards + 1
     _web_fast_engine_creates = _web_fast_engine_creates + 1
@@ -425,10 +434,13 @@ fn _web_fast_engine_acquire(
         else:
             _web_fast_engine_next_owner_generation =
                 _web_fast_engine_next_owner_generation + 1
+    var engine = Engine2D.create_with_backend_fast(width, height, backend_name)
+    if spare_fonts.active.len() > 0:
+        engine.adopt_font_owner(spare_fonts)
     _WebFastEngineSlot(
         backend: canonical, width: width, height: height,
         owner_generation: owner_generation,
-        engine: Engine2D.create_with_backend_fast(width, height, backend_name))
+        engine: engine)
 
 fn _web_fast_engine_release(
     slot: _WebFastEngineSlot, width: i32, height: i32, backend_name: text

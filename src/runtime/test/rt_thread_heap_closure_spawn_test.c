@@ -32,7 +32,7 @@ typedef struct {
 
 /* Tagged-int boxing used by the join path (runtime_value contract). */
 int64_t rt_value_int(int64_t v) { return v << 3; }
-int64_t rt_value_unbox_int(int64_t v) { return v >> 3; }
+int64_t rt_value_unbox_int(int64_t v) { return ((uint64_t)v & 7u) == 0 ? v >> 3 : v; } /* no wide boxes here */
 
 static TestClosure registered;
 static int64_t retains, releases;

@@ -927,11 +927,62 @@ fn compile_source_inventory_publish_blob_v1(final_path: text, content: text) -> 
     val raced = compile_source_inventory_read_text_v1(final_path)
     raced.is_some() and raced! == content
 
+fn compile_source_inventory_generation_pin_path_v1(
+    cache_root: text, digest: text, pid: i64
+) -> text:
+    "{compile_source_inventory_storage_v1(cache_root)}/pins/{digest}.pin.{pid}"
+
+@allow(primitive_api) # reason: lock-free pin file keyed by cache root path and SHA-256 inventory digest
+pub fn compile_source_inventory_generation_pin_acquire_v1(
+    cache_root: text, digest: text
+) -> bool:
+    if (not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest)):
+        return false
+    val pins_dir = "{compile_source_inventory_storage_v1(cache_root)}/pins"
+    if not dir_create_all(pins_dir):
+        return false
+    val pid = getpid()
+    file_atomic_write(
+        compile_source_inventory_generation_pin_path_v1(cache_root, digest, pid),
+        "{pid}\n")
+
+@allow(primitive_api) # reason: lock-free pin release keyed by cache root path and SHA-256 inventory digest
+pub fn compile_source_inventory_generation_pin_release_v1(
+    cache_root: text, digest: text
+) -> bool:
+    if (not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest)):
+        return false
+    val path = compile_source_inventory_generation_pin_path_v1(cache_root, digest, getpid())
+    if file_exists(path):
+        return file_delete(path)
+    true
+
+@allow(primitive_api) # reason: live-PID pin probe keyed by cache root path and SHA-256 inventory digest
+pub fn compile_source_inventory_generation_has_live_pin_v1(
+    cache_root: text, digest: text
+) -> bool:
+    if (not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest)):
+        return false
+    val pins_dir = "{compile_source_inventory_storage_v1(cache_root)}/pins"
+    val prefix = "{digest}.pin."
+    val self_pid = getpid()
+    for entry in dir_list_or_empty(pins_dir):
+        if not entry.starts_with(prefix):
+            continue
+        val owner_text = entry.substring(prefix.byte_len())
+        val owner_pid = compile_source_inventory_decimal_v1(owner_text) ?? -1
+        if owner_pid == self_pid or (owner_pid > 0 and process_is_running(owner_pid)):
+            return true
+        val _reaped = file_delete("{pins_dir}/{entry}")
+    false
+
 # Age-based, reference-tolerant reclamation of unreferenced generation blobs.
-# Lock-free: the only referenced blob is the one CURRENT names at this instant;
+# Lock-free: skips CURRENT and any generation pinned by a live process;
 # every other blob older than `min_age_s` is deleted, and a delete that loses
-# to a concurrent sweep is not an error. Shard children re-read their admitted
-# generation by digest hours into a build, so callers pass a day-scale age.
+# to a concurrent sweep is not an error.
 fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) -> i64:
     if not compile_source_inventory_cache_root_valid_v1(cache_root) or min_age_s <= 0:
         return 0
@@ -947,15 +998,19 @@ fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) 
         val digest = name[:name.len() - ".inventory".len()]
         if digest == referenced or not compile_source_inventory_digest_valid_v1(digest):
             continue
+        if compile_source_inventory_generation_has_live_pin_v1(cache_root, digest):
+            continue
         val path = "{root}/generations/{name}"
         val modified = file_modified_time(path)
         if modified <= 0 or now - modified < min_age_s:
             continue
-        # Re-read the pointer immediately before the unlink: a publisher may
-        # have named this blob since the listing (and touched it on reuse).
+        # Re-read the pointer and live pins immediately before the unlink: a
+        # publisher may have named or pinned this blob since the listing.
         val latest = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
         val latest_separator = latest.index_of("\n")
         if digest == (if latest_separator < 0: latest else: latest[:latest_separator]):
+            continue
+        if compile_source_inventory_generation_has_live_pin_v1(cache_root, digest):
             continue
         val recheck = file_modified_time(path)
         if recheck <= 0 or now - recheck < min_age_s:
@@ -1007,7 +1062,8 @@ fn compile_source_inventory_prune_generations_v1(
             continue
         val digest = name.substring(0, name.byte_len() - 10)
         if (digest == referenced or digest == keep_digest or
-                not compile_source_inventory_digest_valid_v1(digest)):
+                not compile_source_inventory_digest_valid_v1(digest) or
+                compile_source_inventory_generation_has_live_pin_v1(cache_root, digest)):
             continue
         val path = "{root}/generations/{name}"
         digests.push(digest)
@@ -1054,6 +1110,8 @@ fn compile_source_inventory_prune_generations_v1(
         val latest = _compile_source_inventory_pointer_digest_v1(
             compile_source_inventory_read_pointer_content_v1(cache_root) ?? "")
         if digests[oldest] == latest or digests[oldest] == keep_digest:
+            continue
+        if compile_source_inventory_generation_has_live_pin_v1(cache_root, digests[oldest]):
             continue
         val recheck_mtime = file_modified_time(paths[oldest])
         if recheck_mtime <= 0 or (min_age_s > 0 and now - recheck_mtime < min_age_s):
@@ -1428,6 +1486,13 @@ fn compile_source_inventory_recover_v1(cache_root: text) -> i64:
             if owner > 0 and not process_is_running(owner) and
                     file_delete("{root}/generations/{name}"):
                 removed = removed + 1
+    for name in dir_list_or_empty("{root}/pins"):
+        val pin_pos = name.index_of(".pin.")
+        if pin_pos > 0:
+            val owner = compile_source_inventory_decimal_v1(name.substring(pin_pos + 5)) ?? -1
+            if owner > 0 and not process_is_running(owner) and
+                    file_delete("{root}/pins/{name}"):
+                removed = removed + 1
     removed
 
 fn compile_source_inventory_snapshot_rows_v1(
@@ -1709,3 +1774,4 @@ export compile_source_inventory_snapshot_rows_v1
 
 export compile_source_inventory_revalidate_verified_pointer_v1
 export compile_source_inventory_revalidate_pointer_content_v1
+export compile_source_inventory_generation_pin_acquire_v1, compile_source_inventory_generation_pin_release_v1, compile_source_inventory_generation_has_live_pin_v1

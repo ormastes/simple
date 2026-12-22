@@ -1,6 +1,6 @@
 # SimpleOS baremetal backend-resolve empty-override trap — partial fix, deeper trap remains
 
-Status: fix-implemented-verification-pending (2026-12-08 audit: fixed host_path.spl env_get_nilable collision; ARM64 specs 4/4, 5/5, 20/20 pass; awaiting QEMU SimpleOS serial verification)
+Status: closed (2026-12-22: x86_64 QEMU serial boot of gui_entry_engine2d.spl passes backend selection and reaches render-ready; see the db record)
 
 ## Triage 2026-11-25 — deferred to the SimpleOS QEMU/bootstrap lane (status unchanged: OPEN)
 

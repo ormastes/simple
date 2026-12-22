@@ -3,7 +3,7 @@
 - **Date:** 2026-08-09
 - **Lane:** `native-build` (AOT / MIR lowering). NOT reproducible via
   `bin/simple test` — the tree-walk interpreter resolves these receivers fine.
-- **Status:** wait-verify (2026-12-08 ARM64 audit; MIR native trait object dispatch landed, self-hosted `native-build` regression pending).
+- **Status:** OPEN (P2; reproduced again 2026-12-22, see the last section)
 - **Repro fixture:** `test/fixtures/native_trait_receiver_resolution/main.spl`
 - **Blocking decision doc:** `doc/02_requirements/language/type_system/native_trait_object_dispatch_options.md`
 
@@ -232,3 +232,9 @@ with exit 2 as a Rust seed. No native trait or guest/kernel PASS is claimed.
 - `scripts/check/check-native-trait-receiver-resolution.shs`: exited `2` (`SIMPLE_REQUIRE_FRESH=1` rejected pinned `STAGE2_TIP` against fresh checkout mtimes).
 - Direct `STAGE2_TIP native-build --backend llvm` on the gate fixture `test/01_unit/compiler/codegen/probe_trait_typed_receiver_dispatch.spl`: built (`rc=0`), passed 5/6 shapes (`shape_a_local_var`, `shape_b_struct_field`, `shape_c_return_value`, `shape_c2_return_via_local`, `shape_d_optional_field`), then crashed with `Fatal: SIGSEGV at address 0x10` (`rc=139`) on `shape_e_array_element` (`[Greeter]` array element dispatch).
 - **Status:** `wait-verify` (held `verification_pending` due to `shape_e_array_element` native SIGSEGV on `probe_trait_typed_receiver_dispatch.spl`).
+
+## 2026-12-22 verification (linux_x86_64)
+
+Returned to open. The recorded fixture test/fixtures/native_trait_receiver_resolution/main.spl now builds and prints all four shapes correctly, including ret C. The gate probe probe_trait_typed_receiver_dispatch.spl still ends in SIGSEGV (exit 139) at shape_e_array_element; a minimal arr: [Greeter] then arr[0].greet(..) program crashes the same way. Remaining scope: method dispatch on a trait-typed array element.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

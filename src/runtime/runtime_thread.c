@@ -810,9 +810,9 @@ typedef struct {
     /* Tagged registered closure pinned for the worker (0 = none); released
      * exactly once when td is freed. */
     int64_t          pinned_closure;
+    /* Worker arguments as the worker receives them (already decoded). */
     int64_t          data1;
     int64_t          data2;
-    int              raw_worker_args;
     int              arity;
     int64_t          result;
     int              done;
@@ -882,10 +882,20 @@ static int spl_native_record_readable(int64_t addr) {
 #endif
 }
 
+extern int64_t rt_value_unbox_int(int64_t value);
+
+/* The word a worker receives for one boxed argument. The spawner boxes an i64
+ * as the immediate v << 3, or as a heap box when |v| needs more than 61 bits
+ * (rt_value_int_wide), so a raw i64 worker needs both forms undone. The heap
+ * arm is registry-validated: nil, text and object handles pass through, and a
+ * word that merely looks like a box is never dereferenced. Called once, on the
+ * SPAWNER thread: the box may belong to the spawner's transient scope, which
+ * can end before the worker runs. */
 static int64_t rt_native_worker_arg(int64_t value, int raw_worker_args) {
-    if (raw_worker_args && (((uint64_t)value & TAG_MASK) == TAG_INT)) {
-        return value >> 3;
-    }
+    if (!raw_worker_args) return value;
+    const uint64_t tag = (uint64_t)value & TAG_MASK;
+    if (tag == TAG_INT) return value >> 3;
+    if (tag == TAG_HEAP) return rt_value_unbox_int(value);
     return value;
 }
 
@@ -899,17 +909,15 @@ static void* rt_isolated_wrapper(void* raw) {
     if (rt_xray_thread_task_root_v1() == 1) attachment.attached = 1;
 #endif
     if (td->arity == 2) {
-        int64_t arg1 = rt_native_worker_arg(td->data1, td->raw_worker_args);
-        int64_t arg2 = rt_native_worker_arg(td->data2, td->raw_worker_args);
         if (td->entry_record2) {
-            td->result = td->entry_record2(td->closure_ptr, arg1, arg2);
+            td->result = td->entry_record2(td->closure_ptr, td->data1, td->data2);
         } else {
-            td->result = td->entry2(arg1, arg2);
+            td->result = td->entry2(td->data1, td->data2);
         }
     } else if (td->entry2) {
-        td->result = td->entry2(td->closure_ptr, rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry2(td->closure_ptr, td->data1);
     } else {
-        td->result = td->entry(rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry(td->data1);
     }
 #if defined(SIMPLE_XRAY_CONTEXT_HOOKS_V1)
     pthread_cleanup_pop(1);
@@ -924,17 +932,15 @@ static void* rt_isolated_wrapper(void* raw) {
 static DWORD WINAPI rt_isolated_wrapper_win(LPVOID raw) {
     RtThreadData* td = (RtThreadData*)raw;
     if (td->arity == 2) {
-        int64_t arg1 = rt_native_worker_arg(td->data1, td->raw_worker_args);
-        int64_t arg2 = rt_native_worker_arg(td->data2, td->raw_worker_args);
         if (td->entry_record2) {
-            td->result = td->entry_record2(td->closure_ptr, arg1, arg2);
+            td->result = td->entry_record2(td->closure_ptr, td->data1, td->data2);
         } else {
-            td->result = td->entry2(arg1, arg2);
+            td->result = td->entry2(td->data1, td->data2);
         }
     } else if (td->entry2) {
-        td->result = td->entry2(td->closure_ptr, rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry2(td->closure_ptr, td->data1);
     } else {
-        td->result = td->entry(rt_native_worker_arg(td->data1, td->raw_worker_args));
+        td->result = td->entry(td->data1);
     }
     td->done = 1;
     if (rt_thread_data_release(td)) spl_thread_data_free(td);
@@ -971,8 +977,8 @@ static int spl_worker_callable(int64_t kind, int64_t word, int64_t* entry, int64
      * lifted direct workers receive raw i64 arguments, while generic extern
      * marshaling (rt_thread_spawn_isolated_with_args<F, A, B>) boxed i64 args
      * as TAG_INT (v << 3) and left heap/text handles tagged (TAG_HEAP).
-     * Setting raw = 1 untags TAG_INT args via rt_native_worker_arg while
-     * leaving TAG_HEAP/TAG_SPECIAL handles untouched, and keeping tagged
+     * Setting raw = 1 unboxes integer args via rt_native_worker_arg while
+     * leaving other heap and special handles untouched, and keeping tagged
      * RtCoreClosure boxed closures on the *raw = 0 path above. */
     /* A Simple closure value is a TAG_HEAP-tagged registered RtCoreClosure
      * whose word 0 is the kind/scope header, not an entry. Its func_ptr is the
@@ -1071,9 +1077,8 @@ int64_t rt_thread_spawn_isolated_kind(int64_t kind, int64_t closure, int64_t dat
     /* A registered heap closure (tagged) is pinned until the worker is done,
      * so the spawner's transient scope may end first (pool parity). */
     if (!spl_thread_pin_closure(td, closure_ptr)) return 0;
-    td->data1       = data;
+    td->data1       = rt_native_worker_arg(data, raw);
     td->data2       = 0;
-    td->raw_worker_args = raw;
     td->arity       = 1;
     return spl_thread_start(td);
 }
@@ -1100,9 +1105,8 @@ int64_t rt_thread_spawn_isolated_with_args_kind(int64_t kind, int64_t fn_ptr, in
     /* A registered heap closure (tagged) is pinned until the worker is done,
      * so the spawner's transient scope may end first (pool parity). */
     if (!spl_thread_pin_closure(td, closure_ptr)) return 0;
-    td->data1       = data1;
-    td->data2       = data2;
-    td->raw_worker_args = raw;
+    td->data1       = rt_native_worker_arg(data1, raw);
+    td->data2       = rt_native_worker_arg(data2, raw);
     td->arity       = 2;
     return spl_thread_start(td);
 }

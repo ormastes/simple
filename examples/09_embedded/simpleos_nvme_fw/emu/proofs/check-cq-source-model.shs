@@ -12,8 +12,8 @@ target=x86_64-unknown-linux-gnu
 toolchain=+leanprover/lean4:v4.33.0
 : "${CQ_SOURCE_COMMIT:?Set CQ_SOURCE_COMMIT to the exact candidate source commit}"
 case "$#:${1:-}" in
-    0:|1:--preflight|1:--caller-contract) ;;
-    *) echo "Usage: sh $0 [--preflight|--caller-contract]" >&2; exit 2 ;;
+    0:|1:--preflight|1:--caller-contract|1:--handwritten-proofs) ;;
+    *) echo "Usage: sh $0 [--preflight|--caller-contract|--handwritten-proofs]" >&2; exit 2 ;;
 esac
 
 command -v sha256sum >/dev/null
@@ -141,6 +141,103 @@ if [ "${1:-}" = --caller-contract ]; then
     verify_sources
     verify_caller_contract
     echo "CQ caller source contract passed (source structure only)"
+    exit 0
+fi
+
+# Handwritten proof custody check: verifies all four standalone NVMe proofs as
+# exact CQ_SOURCE_COMMIT blobs, strips Lean comments, rejects trust bypasses,
+# runs Lean 4.33.0 with -DwarningAsError=true, and writes a custody receipt.
+# Does not establish correspondence to executed bytes or grant acceptance credit.
+strip_lean_comments() {
+    awk '
+    FNR == 1 { depth = 0 }
+    {
+        line = $0; out = ""; i = 1; n = length(line)
+        while (i <= n) {
+            two = substr(line, i, 2)
+            if (depth > 0) {
+                if (two == "/-") { depth++; i += 2; continue }
+                if (two == "-/") { depth--; i += 2; continue }
+                i++; continue
+            }
+            if (two == "/-") { depth++; i += 2; continue }
+            if (two == "--") { break }
+            out = out substr(line, i, 1); i++
+        }
+        print out
+    }' "$1"
+}
+
+verify_handwritten_proofs() {
+    verify_sources
+    handwritten_files="$emu/proofs/Addr.lean $emu/proofs/Memcpy.lean $emu/proofs/Queue.lean $emu/proofs/Resource.lean"
+    for pf in $handwritten_files; do
+        record=$(git_safe ls-tree --full-tree "$CQ_SOURCE_COMMIT" -- "$pf") ||
+            refuse_preflight "proof inventory unavailable: $pf"
+        read -r mode kind oid path <<EOF
+$record
+EOF
+        case "$mode:$kind" in
+            100644:blob|100755:blob) ;;
+            *) refuse_preflight "proof is not a regular Git blob: $pf" ;;
+        esac
+        [ "$path" = "$pf" ] && [ -f "$pf" ] &&
+            [ "$(realpath "$pf")" = "$checkout/$pf" ] &&
+            [ "$(git_safe hash-object --no-filters -- "$pf")" = "$oid" ] ||
+            refuse_preflight "proof differs from $CQ_SOURCE_COMMIT: $pf"
+    done
+    command -v lean >/dev/null || refuse_preflight 'lean executable not found'
+    lean_tool() (
+        unset LEAN_PATH LEAN_SRC_PATH
+        "$@"
+    )
+    lean_prefix=$(lean_tool lean "$toolchain" --print-prefix) ||
+        refuse_preflight "Lean toolchain unavailable: $toolchain"
+    lean_bin=$lean_prefix/bin/lean
+    if [ -f "$lean_bin.exe" ]; then
+        lean_bin=$lean_bin.exe
+    fi
+    lean_bin=$(realpath "$lean_bin")
+    mkdir -p build
+    hw_run=$(mktemp -d build/nvme-handwritten.XXXXXXXX)
+    lean_tool "$lean_bin" --version > "$hw_run/lean-version.txt"
+    grep -F 'Lean (version 4.33.0,' "$hw_run/lean-version.txt" ||
+        refuse_preflight 'expected Lean 4.33.0'
+    trust_re='(^|[^A-Za-z0-9_])(sorry|admit)($|[^A-Za-z0-9_])|^[[:space:]]*((private|protected|noncomputable|partial)[[:space:]]+)*(axiom|constant|opaque|unsafe|set_option[[:space:]]+autoImplicit[[:space:]]+true|set_option[[:space:]]+maxHeartbeats[[:space:]]+0)\b'
+    : > "$hw_run/proofs.sha256"
+    for pf in $handwritten_files; do
+        base=$(basename "$pf")
+        hits=$(strip_lean_comments "$pf" | grep -Ehc "$trust_re" || true)
+        [ "${hits:-0}" -eq 0 ] ||
+            refuse_preflight "proof trust bypass detected in $pf ($hits hit(s))"
+        lean_tool "$lean_bin" -DwarningAsError=true -T 100000 "$pf" > "$hw_run/$base.log" 2>&1 || {
+            cat "$hw_run/$base.log" >&2
+            refuse_preflight "Lean failed on $pf"
+        }
+        sha256sum "$pf" >> "$hw_run/proofs.sha256"
+    done
+    verify_sources
+    sha256sum "$harness" "$git_bin" "$lean_bin" "$hw_run/lean-version.txt" > "$hw_run/custody-inputs.sha256"
+    proofs_manifest_sha=$(sha256_of "$hw_run/proofs.sha256")
+    lean_sha=$(sha256_of "$lean_bin")
+    cat > "$hw_run/handwritten-proofs.sdn" <<EOF
+schema: "simple.nvme-handwritten-proofs/1"
+source_commit: "$CQ_SOURCE_COMMIT"
+source_binding: "checkout_head_and_four_lean_blobs"
+scope: "handwritten_models_only"
+lean_sha256: "$lean_sha"
+lean_version_sha256: "$(sha256_of "$hw_run/lean-version.txt")"
+harness_sha256: "$(sha256_of "$harness")"
+proofs_manifest_sha256: "$proofs_manifest_sha"
+proof_count: 4
+trust_bypass_hits: 0
+grants_acceptance_credit: false
+EOF
+    echo "Handwritten NVMe Lean proofs verified (4/4, 0 trust bypasses, receipt in $hw_run/handwritten-proofs.sdn)"
+}
+
+if [ "${1:-}" = --handwritten-proofs ]; then
+    verify_handwritten_proofs
     exit 0
 fi
 : "${SIMPLE_BIN_SHA256:?Set SIMPLE_BIN_SHA256 to the admitted candidate CLI digest}"

@@ -1,0 +1,605 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 RC: returned `var` string accumulator explicitly freed on overwrite
+
+`var r = ""; r = "{r}ab"; return r` (the `_cs_fit_impl` / `style_to_ansi` shape)
+emits `rt_string_free(old)` on overwrite, which puts `r` in `freed` and skips
+sharing on birth. At `Ret(r)`, `rt_rc_retain_value(r)` is a no-op on a non-root
+fresh heap string, leaking 54-332 B/call. At `level >= 3`, when `r`'s entire
+definition/alias closure consists only of string/zero constants and proven-fresh
+string births with zero escapes and no post-def free in the return block,
+`Ret(r)` emits `rt_rc_share_fresh_value(r)` instead so the caller can adopt
+and release it.
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.mir.mir_data.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn str_type() -> MirType:
+    MirType(kind: MirTypeKind.Opaque("str"))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn str_const_inst(dest_id: i64, text_val: text) -> MirInst:
+    MirInst(kind: MirInstKind.Const(LocalId(id: dest_id), MirConstValue.Str(text_val), str_type()), span: nil)
+
+fn copy_inst(dest: i64, src: i64) -> MirInst:
+    MirInst(kind: MirInstKind.Copy(LocalId(id: dest), LocalId(id: src)), span: nil)
+
+fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: str_type(), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: nil)
+
+fn str_local(id: i64, name: text, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: Some(name), type_: str_type(), kind: kind, is_ghost: false)
+
+fn make_blocks_fn(name: text, params: [MirType], locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 960),
+        name: name,
+        signature: MirSignature(params: params, return_type: str_type(), is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn count_ret_block_calls(func: MirFunction, block_id: i64, fn_name: text, target_local: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        if block.id.id == block_id:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(_, callee, args):
+                        val matched = match callee.kind:
+                            case Const(value, _):
+                                match value:
+                                    case Str(n): n == fn_name
+                                    case _: false
+                            case _: false
+                        if matched and args.len() > 0 and operand_local_id(args[0]) == target_local:
+                            count = count + 1
+                    case _: ()
+    count
+
+fn last_inst_calls(func: MirFunction, block_id: i64, fn_name: text, target_local: i64) -> bool:
+    for block in func.blocks:
+        if block.id.id == block_id and block.instructions.len() > 0:
+            val inst = block.instructions[block.instructions.len() - 1]
+            match inst.kind:
+                case Call(_, callee, args):
+                    val matched = match callee.kind:
+                        case Const(value, _):
+                            match value:
+                                case Str(n): n == fn_name
+                                case _: false
+                        case _: false
+                    return matched and args.len() > 0 and operand_local_id(args[0]) == target_local
+                case _: return false
+    false
+
+fn simple_accum_fn() -> MirFunction:
+    # var r = ""; old = r; tmp = rt_strcat_tagged(r, "ab"); r = tmp; rt_string_free(old); return r
+    make_blocks_fn(
+        "accum_simple",
+        [],
+        [
+            str_local(0, "r", LocalKind.Var),
+            str_local(1, "old", LocalKind.Temp),
+            str_local(2, "suffix", LocalKind.Temp),
+            str_local(3, "tmp", LocalKind.Temp)
+        ],
+        [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: [
+                str_const_inst(0, ""),
+                copy_inst(1, 0),
+                str_const_inst(2, "ab"),
+                call_inst(3, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(0), copy_op(2)]),
+                copy_inst(0, 3),
+                call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(1)])
+            ],
+            terminator: MirTerminator.Ret(Some(copy_op(0)))
+        )]
+    )
+
+fn loop_accum_fn() -> MirFunction:
+    # entry -> loop_hdr -> (body -> loop_hdr | exit: Ret(r))
+    make_blocks_fn(
+        "accum_loop",
+        [MirType.i64()],
+        [
+            MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            str_local(1, "r", LocalKind.Var),
+            str_local(2, "old", LocalKind.Temp),
+            str_local(3, "piece", LocalKind.Temp),
+            str_local(4, "joined", LocalKind.Temp)
+        ],
+        [
+            MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [str_const_inst(1, "")],
+                terminator: MirTerminator.Goto(BlockId(id: 1))
+            ),
+            MirBlock(
+                id: BlockId(id: 1),
+                label: Some("loop_hdr"),
+                instructions: [],
+                terminator: MirTerminator.If(copy_op(0), BlockId(id: 2), BlockId(id: 3))
+            ),
+            MirBlock(
+                id: BlockId(id: 2),
+                label: Some("body"),
+                instructions: [
+                    copy_inst(2, 1),
+                    call_inst(3, "rt_char_from_code", MirCallOrigin.Runtime, [copy_op(0)]),
+                    call_inst(4, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(1), copy_op(3)]),
+                    copy_inst(1, 4),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(2)])
+                ],
+                terminator: MirTerminator.Goto(BlockId(id: 1))
+            ),
+            MirBlock(
+                id: BlockId(id: 3),
+                label: Some("exit"),
+                instructions: [],
+                terminator: MirTerminator.Ret(Some(copy_op(1)))
+            )
+        ]
+    )
+
+fn branch_accum_fn() -> MirFunction:
+    make_blocks_fn(
+        "accum_branch",
+        [MirType.i64()],
+        [
+            MirLocal(id: LocalId(id: 0), name: Some("flag"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            str_local(1, "r", LocalKind.Var),
+            str_local(2, "old", LocalKind.Temp),
+            str_local(3, "s", LocalKind.Temp),
+            str_local(4, "t", LocalKind.Temp)
+        ],
+        [
+            MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [str_const_inst(1, "")],
+                terminator: MirTerminator.If(copy_op(0), BlockId(id: 1), BlockId(id: 2))
+            ),
+            MirBlock(
+                id: BlockId(id: 1),
+                label: Some("then"),
+                instructions: [
+                    copy_inst(2, 1),
+                    str_const_inst(3, "xy"),
+                    call_inst(4, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(1), copy_op(3)]),
+                    copy_inst(1, 4),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(2)])
+                ],
+                terminator: MirTerminator.Goto(BlockId(id: 2))
+            ),
+            MirBlock(
+                id: BlockId(id: 2),
+                label: Some("exit"),
+                instructions: [],
+                terminator: MirTerminator.Ret(Some(copy_op(1)))
+            )
+        ]
+    )
+
+describe "rc_text_release_v1 stage 3 returned var string accumulator":
+    it "shares a fresh-only accumulator at Ret instead of no-op retain":
+        val out = rc_text_release_v1(simple_accum_fn(), 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(1)
+        expect(last_inst_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(true)
+        expect(last_inst_calls(out, 0, "rt_rc_retain_value", 0)).to_equal(false)
+
+    it "shares a _cs_fit_impl-shaped loop accumulator at exit Ret":
+        val out = rc_text_release_v1(loop_accum_fn(), 3, {}, true)
+        expect(count_ret_block_calls(out, 3, "rt_rc_share_fresh_value", 1)).to_equal(1)
+        expect(count_ret_block_calls(out, 3, "rt_rc_retain_value", 1)).to_equal(0)
+
+    it "shares a multi-branch const-or-concat accumulator at Ret":
+        val out = rc_text_release_v1(branch_accum_fn(), 3, {}, true)
+        expect(count_ret_block_calls(out, 2, "rt_rc_share_fresh_value", 1)).to_equal(1)
+        expect(count_ret_block_calls(out, 2, "rt_rc_retain_value", 1)).to_equal(0)
+
+    it "stays conservative for param-fed accumulators":
+        val f = make_blocks_fn(
+            "accum_param",
+            [str_type()],
+            [
+                str_local(0, "p", LocalKind.Arg(0)),
+                str_local(1, "r", LocalKind.Var),
+                str_local(2, "old", LocalKind.Temp),
+                str_local(3, "s", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    copy_inst(1, 0),
+                    copy_inst(2, 1),
+                    call_inst(3, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(1), copy_op(0)]),
+                    copy_inst(1, 3),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(2)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(1)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 1)).to_equal(0)
+
+    it "stays conservative for user-call-fed accumulators":
+        val f = make_blocks_fn(
+            "accum_user_call",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "old", LocalKind.Temp),
+                str_local(2, "u", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(0, ""),
+                    copy_inst(1, 0),
+                    call_inst(2, "helper_text", MirCallOrigin.Source, []),
+                    copy_inst(0, 2),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(1)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "stays conservative when the accumulator escapes via StoreGlobal":
+        val f = make_blocks_fn(
+            "accum_escape",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "old", LocalKind.Temp),
+                str_local(2, "s", LocalKind.Temp),
+                str_local(3, "t", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(0, ""),
+                    copy_inst(1, 0),
+                    str_const_inst(2, "ab"),
+                    call_inst(3, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(0), copy_op(2)]),
+                    copy_inst(0, 3),
+                    MirInst(kind: MirInstKind.StoreGlobal(SymbolId(id: 7), copy_op(0)), span: nil),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(1)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "stays conservative when freed after its final definition":
+        val f = make_blocks_fn(
+            "accum_freed_last",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "s", LocalKind.Temp),
+                str_local(2, "t", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(0, ""),
+                    str_const_inst(1, "ab"),
+                    call_inst(2, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(0), copy_op(1)]),
+                    copy_inst(0, 2),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(0)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "leaves RC level 2 untouched":
+        val out2 = rc_text_release_v1(simple_accum_fn(), 2, {}, false)
+        expect(count_ret_block_calls(out2, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "shares the real text_accum_release_v1 shape (free r then redefine from tmp)":
+        val f = make_blocks_fn(
+            "accum_free_then_copy",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "piece", LocalKind.Temp),
+                str_local(2, "tmp", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(0, ""),
+                    str_const_inst(1, "ab"),
+                    call_inst(2, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(0), copy_op(1)]),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(0)]),
+                    copy_inst(0, 2)
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(1)
+        expect(last_inst_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(true)
+
+    it "stays conservative when passed to a MirCallOrigin.Source call (P0 #1)":
+        val f = make_blocks_fn(
+            "accum_source_arg",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "old", LocalKind.Temp),
+                str_local(2, "s", LocalKind.Temp),
+                str_local(3, "t", LocalKind.Temp),
+                str_local(4, "y", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(0, ""),
+                    copy_inst(1, 0),
+                    str_const_inst(2, "ab"),
+                    call_inst(3, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(0), copy_op(2)]),
+                    copy_inst(0, 3),
+                    call_inst(4, "user_id", MirCallOrigin.Source, [copy_op(0)]),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(1)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "stays conservative when read by rt_unwrap_or_self (P0 #2)":
+        val f = make_blocks_fn(
+            "accum_unwrap_self",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "old", LocalKind.Temp),
+                str_local(2, "s", LocalKind.Temp),
+                str_local(3, "t", LocalKind.Temp),
+                str_local(4, "y", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(0, ""),
+                    copy_inst(1, 0),
+                    str_const_inst(2, "ab"),
+                    call_inst(3, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(0), copy_op(2)]),
+                    copy_inst(0, 3),
+                    call_inst(4, "rt_unwrap_or_self", MirCallOrigin.Runtime, [copy_op(0)]),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(1)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "stays conservative when fed by an erased I64 Arg (P1 #3)":
+        val f = make_blocks_fn(
+            "accum_erased_arg",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("raw"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                str_local(1, "r", LocalKind.Var),
+                str_local(2, "old", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Bitcast(LocalId(id: 1), copy_op(0), str_type()), span: nil),
+                    copy_inst(2, 1),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(2)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(1)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 1)).to_equal(0)
+
+    it "stays conservative on a 4+ hop alias chain split between freed and counted (P1 #4)":
+        val f = make_blocks_fn(
+            "accum_long_chain",
+            [],
+            [
+                str_local(0, "t0", LocalKind.Temp),
+                str_local(1, "t1", LocalKind.Temp),
+                str_local(2, "t2", LocalKind.Temp),
+                str_local(3, "t3", LocalKind.Temp),
+                str_local(4, "r", LocalKind.Var),
+                str_local(5, "old", LocalKind.Temp),
+                str_local(6, "s", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(6, "ab"),
+                    call_inst(0, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(6), copy_op(6)]),
+                    copy_inst(1, 0),
+                    copy_inst(2, 1),
+                    copy_inst(3, 2),
+                    copy_inst(4, 3),
+                    copy_inst(5, 4),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(5)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(4)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 4)).to_equal(0)
+
+    it "stays conservative when freed in a predecessor block (P1 #5a)":
+        val f = make_blocks_fn(
+            "accum_pred_free",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("cond"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                str_local(1, "r", LocalKind.Var),
+                str_local(2, "s", LocalKind.Temp)
+            ],
+            [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        str_const_inst(2, "ab"),
+                        call_inst(1, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(2), copy_op(2)])
+                    ],
+                    terminator: MirTerminator.If(copy_op(0), BlockId(id: 1), BlockId(id: 2))
+                ),
+                MirBlock(
+                    id: BlockId(id: 1),
+                    label: Some("free_blk"),
+                    instructions: [
+                        call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(1)])
+                    ],
+                    terminator: MirTerminator.Goto(BlockId(id: 2))
+                ),
+                MirBlock(
+                    id: BlockId(id: 2),
+                    label: Some("exit"),
+                    instructions: [],
+                    terminator: MirTerminator.Ret(Some(copy_op(1)))
+                )
+            ]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 2, "rt_rc_share_fresh_value", 1)).to_equal(0)
+
+    it "stays conservative when pre-def source alias is freed (P1 #5b)":
+        val f = make_blocks_fn(
+            "accum_free_src_alias",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "s", LocalKind.Temp),
+                str_local(2, "tmp", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(1, "ab"),
+                    call_inst(2, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(1), copy_op(1)]),
+                    copy_inst(0, 2),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(2)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "stays conservative when old alias is copied back into r then freed (P1 #5c)":
+        val f = make_blocks_fn(
+            "accum_copy_back_old",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "s", LocalKind.Temp),
+                str_local(2, "old", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(1, "ab"),
+                    call_inst(0, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(1), copy_op(1)]),
+                    copy_inst(2, 0),
+                    copy_inst(0, 2),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(2)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
+
+    it "stays conservative when rt_interp_cstr alias is freed (P1 #5d)":
+        val f = make_blocks_fn(
+            "accum_free_interp_cstr",
+            [],
+            [
+                str_local(0, "r", LocalKind.Var),
+                str_local(1, "s", LocalKind.Temp),
+                str_local(2, "p", LocalKind.Temp)
+            ],
+            [MirBlock(
+                id: BlockId(id: 0),
+                label: Some("entry"),
+                instructions: [
+                    str_const_inst(1, "ab"),
+                    call_inst(0, "rt_strcat_tagged", MirCallOrigin.Runtime, [copy_op(1), copy_op(1)]),
+                    call_inst(2, "rt_interp_cstr", MirCallOrigin.Runtime, [copy_op(0)]),
+                    call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(2)])
+                ],
+                terminator: MirTerminator.Ret(Some(copy_op(0)))
+            )]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_ret_block_calls(out, 0, "rt_rc_share_fresh_value", 0)).to_equal(0)
