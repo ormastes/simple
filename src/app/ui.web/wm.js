@@ -1237,7 +1237,7 @@ class SimpleWindowManager {
 
   // host_wm_pointer frame: raw forwarding only. kind is 'down' | 'up' |
   // 'move' | 'wheel'; field names match _handle_host_wm_pointer in
-  // ui_routes.spl (x, y, width, height, button, kind, delta_x, delta_y).
+  // ui_routes.spl (x, y, width, height, button, buttons, kind, delta_x, delta_y).
   // Hover coalescing, press/release pairing, the chrome-press hover rule and
   // denial reporting are Simple (HostWmPointerLane / WmBridge in wm_bridge.spl).
   _sendHostWmPointer(e, kind = 'down') {
@@ -1250,6 +1250,7 @@ class SimpleWindowManager {
         width: Math.round(r.width || window.innerWidth || 1280),
         height: Math.round(r.height || window.innerHeight || 720),
         button: e.button === 2 ? 'right' : (e.button === 1 ? 'middle' : 'left'),
+        buttons: e.buttons,
         kind,
         delta_x: Math.round(e.deltaX || 0),
         delta_y: Math.round(e.deltaY || 0)

@@ -184,6 +184,13 @@ the user deferred. Consequence: the web/event gate
 `wm_browser_event_routing_reason=missing-simple-web-font-run-id` (a fail-closed
 input precondition at wrapper :170) because its producer spec cannot compile.
 
+## Where to edit and land (2026-12-22)
+
+SimpleOS sources (`src/os/**`, `examples/09_embedded/simple_os/**`) are owned by
+[ormastes/simple-os](https://github.com/ormastes/simple-os), base `main`. The
+copies here are frozen; the host-side QEMU gates under `scripts/check/` stay in
+this repo. Rules: [Which repo, which tip, which reviewer](../../../../.claude/skills/spipe.md#which-repo-which-tip-which-reviewer-owner-rules-2026-12-22).
+
 ## Related layer experts
 - [os_compositor](../../layer_expert/os_compositor/skill.md) — WM frame composition + scene
   projection; owns the host/baremetal `dispatch_gui_*` parity and the provenance

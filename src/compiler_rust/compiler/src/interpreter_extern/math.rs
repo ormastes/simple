@@ -10,7 +10,7 @@ use simple_runtime::value::sffi::math::{
     rt_math_pow, rt_math_log, rt_math_log10, rt_math_log2, rt_math_exp, rt_math_sqrt, rt_math_cbrt, rt_math_sin,
     rt_math_cos, rt_math_tan, rt_math_asin, rt_math_acos, rt_math_atan, rt_math_atan2, rt_math_sinh, rt_math_cosh,
     rt_math_tanh, rt_math_floor, rt_math_ceil, rt_math_nan, rt_math_inf, rt_math_is_nan, rt_math_is_inf,
-    rt_math_is_finite, rt_math_fma,
+    rt_math_is_finite, rt_math_fma, rt_math_hypot,
 };
 
 /// True when this value is floating point, so the numeric builtins below can
@@ -430,6 +430,29 @@ pub fn rt_math_atan2_fn(args: &[Value]) -> Result<Value, CompileError> {
         })?
         .as_float()?;
     Ok(Value::Float(rt_math_atan2(y, x)))
+}
+
+/// rt_math_hypot - Length of the hypotenuse
+pub fn rt_math_hypot_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let x = args
+        .first()
+        .ok_or_else(|| {
+            CompileError::semantic_with_context(
+                "rt_math_hypot expects 2 arguments".to_string(),
+                ErrorContext::new().with_code(codes::ARGUMENT_COUNT_MISMATCH),
+            )
+        })?
+        .as_float()?;
+    let y = args
+        .get(1)
+        .ok_or_else(|| {
+            CompileError::semantic_with_context(
+                "rt_math_hypot expects 2 arguments".to_string(),
+                ErrorContext::new().with_code(codes::ARGUMENT_COUNT_MISMATCH),
+            )
+        })?
+        .as_float()?;
+    Ok(Value::Float(rt_math_hypot(x, y)))
 }
 
 /// rt_math_sinh - Hyperbolic sine for floats

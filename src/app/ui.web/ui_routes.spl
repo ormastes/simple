@@ -17,7 +17,7 @@ use app.ui.web.auth_params.{UI_WEB_MAX_AUTH_JSON_BYTES, ui_web_extract_bearer, u
 use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text}
 use app.ui.web.async_ws.{extract_field}
 use app.ui.web.web_runtime_adapter.{WebRuntimeAdapter}
-use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
+use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_mark_delivered, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
 use app.ui.web.bounded_channel.{BoundedChannel}
 use app.ui.web.wire.{make_wire_frame}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_is_enabled, host_taskbar_runtime_take_client_frames}
@@ -239,7 +239,7 @@ fn _handle_window_cmd(frame: text, session: UISession, session_id: text, out_ch:
                 for client_frame in host_taskbar_runtime_take_client_frames(session_id):
                     out_ch.send(client_frame)
 
-fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>, mut lane: HostWmPointerLane):
+pub fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>, mut lane: HostWmPointerLane):
     """One raw host_wm_pointer frame from wm.js. The lane coalesces hover and
     collapses denial streaks; the bridge owns press/release pairing."""
     val payload = _extract_object(frame, "payload")
@@ -251,6 +251,7 @@ fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, ou
     val kind = _json_field(payload, "kind")
     val delta_x = _json_field(payload, "delta_x")
     val delta_y = _json_field(payload, "delta_y")
+    val buttons = _json_field(payload, "buttons")
     val event = HostWmPointerEvent(
         x: if x == "": 0 else: x.parse_i32(),
         y: if y == "": 0 else: y.parse_i32(),
@@ -259,10 +260,12 @@ fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, ou
         button: if button == "": "left" else: button,
         kind: if kind == "": "down" else: kind,
         delta_x: if delta_x == "": 0 else: delta_x.parse_i32(),
-        delta_y: if delta_y == "": 0 else: delta_y.parse_i32()
+        delta_y: if delta_y == "": 0 else: delta_y.parse_i32(),
+        buttons: if buttons == "": -1 else: buttons.parse_i32()
     )
-    for ev in host_wm_pointer_lane_admit(lane, event, ui_routes_time_ms()):
+    for ev in host_wm_pointer_lane_admit(lane, event):
         val bridge = WmBridge.new(session)
+        bridge.reconcile_host_wm_press(ev.kind, ev.buttons)
         val result = bridge.handle_host_wm_pointer_event(ev.x, ev.y, ev.button, ev.kind, ev.width, ev.height, ev.delta_x, ev.delta_y)
         match result:
             Err(_):
@@ -271,6 +274,9 @@ fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, ou
                     _send_error(out_ch, session_id, "CAP_DENIED", "host WM pointer command denied")
             Ok(marker):
                 host_wm_pointer_lane_mark_ok(lane)
+                # A hover during a held chrome press was swallowed, not delivered.
+                if session.host_wm_press_origin != "chrome":
+                    host_wm_pointer_lane_mark_delivered(lane, ev)
                 out_ch.send(make_wire_frame("host_wm_loop_step", session_id, "null", "{\"marker\":\"{marker}\"}"))
                 if host_taskbar_runtime_is_enabled():
                     for client_frame in host_taskbar_runtime_take_client_frames(session_id):
