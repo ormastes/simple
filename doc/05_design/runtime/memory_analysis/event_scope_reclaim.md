@@ -109,9 +109,19 @@ What this does NOT protect, and how each hole is covered:
    the binary's units and fails on any not in the entry's reviewed list
    (`<entry>.module_state_reviewed.txt`, one reason per line). A declaration
    may be reviewed only when events of that service never store
-   event-allocated memory in it. It flags `_audit_chain_last_hash`. The guard
-   is not yet a row of `config/check/must_check_gates.sdn`; each service lane
-   runs it in its native acceptance until it is wired.
+   event-allocated memory in it. It flags `_audit_chain_last_hash`.
+   Wiring: `--registered` scans every entry of
+   `config/check/event_scope_entries.txt` from source (no build log; the
+   textual closure was a superset of the native unit list in three builds:
+   89/79, 127/97, 153/125 files). A program with `fn main` that imports this
+   module and is not registered fails; the audit_chain program is registered
+   as `negative` and must keep failing. It runs in the extended CI job
+   (`code-idiom-gates.yml`, every push to main and release, and `ci:full`
+   PRs) and as advisory push row `push-event-scope-module-state`
+   (`MUST_CHECK_ADVISORY=1`); it cannot run in the required `fast-gates` job,
+   whose sparse checkout has no `src/lib`, and takes ~20 s, over the push
+   budget. No lane keeps native build logs, so `--build-log` stays a manual
+   cross-check. A new server adds one `entry` line and its reviewed list.
 2. **Values returned past `event_end`.** The bracketed function returns an
    `i64`; error text goes into a field of the root.
 3. **Values handed to another thread** or stored behind an extern handle.
@@ -302,6 +312,16 @@ The scope is a substitute for drops. The plan is
 (AC-DROP-01..03, AC-CONT-02): unique owner by default, cleaned exactly once
 at reassignment, scope end and error paths.
 
+Tracked (each `doc/08_tracking/bug/db/<id>.sdn`, reproducer
+`test/03_system/native_reclaim/rc78_array_repro_main.spl <case>`):
+`native_dropped_array_never_freed_rc78_2026-12-23` (drop),
+`native_array_element_bind_copies_and_leaks_2026-12-23` (bind),
+`native_u8_array_repeat_literal_word_per_element_2026-12-23` (zeros),
+`native_u64_array_store_ge_2pow60_leaks_box_2026-12-23` (u64box),
+`native_if_expr_u8_array_widens_and_copies_2026-12-23` (ifexpr),
+`native_u8_array_oob_read_returns_zero_2026-12-23` (oob: the read stays
+inside the array and yields 0; no neighbouring byte in 139991 probes).
+
 First step, same shape as the existing text pass
 `src/compiler/50.mir/array_move/text_accum_release_v1.spl` (per function, on
 finished MIR, proves a local is the only holder of each value it holds):
@@ -331,53 +351,93 @@ and the trace disappears; the rules of section 5 stay valid.
 
 ## 10. SimpleOS
 
-SimpleOS has no working scope (simple-os 26466c0): x86_64
+This section stands on its own: it is the brief for a lane in `simple-os`.
+
+**What a service needs.** A long-running service wraps each event in
+`std.nogc_async_mut.service.event_reclaim` (section 3). That module calls
+seven runtime symbols: `rt_transient_array_scope_begin`, `_pause`, `_end`,
+`_state_v1`, `rt_transient_heap_promote`, `rt_heap_aux_live_bytes` and
+`rt_heap_registry_count`. `EventReclaim.new` proves at start-up that a scope
+really frees (allocate 64 KB inside a scope, end it, read the counters) and
+sets `functional`; a service must refuse to run long-lived when
+`healthy()` is false.
+
+**Two link environments, two answers.**
+
+*User-space services* (`scripts/os/build_simpleos_servers_payload.shs`: Simple
+objects + `libsimpleos_all.a` = SimpleOS libc + the hosted C runtime
+`src/runtime/runtime_native.c` cross-compiled + the pure-Simple simple-core
+objects). Link test, aarch64, simple release/1.0.0 at c8350b708a6, 2026-12-23
+(`test/03_system/native_reclaim/simpleos_link_probe_main.spl`, rc.78
+`native-build --backend llvm --target aarch64-unknown-simpleos`, then `ld.lld`
+against the sysroot script's own object list):
+
+- all seven symbols resolve, from `runtime_native.o`: the hosted scope is the
+  one a user-space service gets. simple-core has a pure-Simple twin of the
+  scope (`src/runtime/simple_core/core_memory.spl:838`) but no
+  `rt_heap_aux_live_bytes`; which of the two a full link picks was not
+  established, because the simple-core archive was not built on this host;
+- nine symbols needed by the module's import closure do not resolve without
+  simple-core: `rt_thread_free`, `rt_thread_id`, `rt_thread_is_done`,
+  `rt_thread_local_get/new/set`, `rt_thread_spawn_isolated`,
+  `rt_thread_spawn_isolated_with_args` (through
+  `std.nogc_sync_mut.sffi.concurrent`, which `sffi/transient.spl` imports for
+  two atomics) and `rt_is_interpreter_runtime` (through `sffi/host_heap.spl`).
+  simple-core defines all nine (`core_thread.spl`, `core_process.spl`);
+- before any of that, the build stops twice: cranelift is refused for this
+  target on an aarch64 Linux host (`BUILD-MODE-E-CAPABILITY ... pass
+  --backend=llvm`), and `scripts/os/simpleos-sysroot-aarch64.shs` fails,
+  because `runtime_native.c` does not compile against the SimpleOS libc (15
+  errors: `openat`, `mkdirat`, `fstatat`, `renameat`, `unlinkat`,
+  `O_DIRECTORY`, `AT_SYMLINK_NOFOLLOW`, lines 22621-22934) and
+  `runtime_pool.c` does not either (`Dl_info`). The link above used scratch
+  objects compiled with those names shimmed. Neither failure is about this
+  module; both block every aarch64 user-space service.
+
+Nothing was run: whether the scope frees on SimpleOS depends on its `malloc`
+/`free` and thread-local storage, and only the start-up probe on a booted
+image answers that.
+
+*Kernel-linked code* links per-architecture stubs instead, and has no working
+scope (simple-os 26466c0, read from source, not linked): x86_64
 `examples/simple_os/arch/x86_64/boot/baremetal_stubs.c:11025` and arm64
 `kernel/arch/arm64/text_runtime_shims.spl:239` return false from begin;
-riscv64 `examples/simple_os/arch/riscv64/boot/baremetal_runtime_core.inc.c:2177`
-returns true from every call and frees nothing, because its heap is a bump
-allocator. None of the three defines `rt_heap_aux_live_bytes` or
-`rt_heap_registry_count`, and x86_64 and arm64 define neither
-`rt_transient_array_scope_pause` nor `rt_transient_heap_promote` (grep, not a
-link test), so a service importing this module does not link there today.
-Once those symbols exist, even as stubs, `EventReclaim.new` reports
-`functional == false` for a scope that frees nothing, including riscv64's
-"always true" one, and a service refuses to run long-lived instead of leaking
-quietly.
+riscv64 `examples/simple_os/arch/riscv64/boot/baremetal_runtime_core.inc.c:2177` returns true
+from every call and frees nothing (bump allocator). None defines the two heap
+counters; x86_64 and arm64 define neither pause nor promote.
 
-What SimpleOS needs, in order:
+**Work, in order.**
 
-0. These symbols on every architecture (`rt_transient_array_scope_begin`,
-   `_pause`, `_end`, `_state_v1`, `rt_transient_heap_promote`,
-   `rt_heap_aux_live_bytes`, `rt_heap_registry_count`), honest stubs first:
-   begin false, counters 0. Services then link and refuse long-lived mode.
-
-1. A heap that can free (the bump allocator cannot; compiler drops will need
-   this too).
-2. The scope contract of the hosted runtime, per thread of the owning task:
-   - `begin`: false if a scope is open on this thread or owned by another
-     thread; allocations of this thread are then tagged with the scope;
-   - `pause`: allocations become permanent again; `state_v1`: 0/1/2;
+1. Make the aarch64 sysroot build again (the `*at` file calls and `Dl_info`
+   for `__simpleos__`), build simple-core for the target, and link the probe
+   with the real script. Acceptance: `servers.elf`-style link of
+   `simpleos_link_probe_main.spl` with zero undefined symbols, on all three
+   architectures.
+2. First failing test: boot that probe under the real-firmware lane
+   (`.claude/rules/board-runnable.md`) and require exit 0, i.e.
+   `EventReclaim.new(...).healthy()`. Then `reclaim_probe_main` cases
+   `bytes`, `text`, `dict`, `obj`, `closure` with a flat heap high-water mark,
+   and `queue` with correct data.
+3. If the probe reports non-functional: fix the allocator or thread-local
+   path under the hosted scope, not the wrapper. Pick one owner for the scope
+   symbols (C or the simple-core twin) and give the twin the two counters.
+4. Kernel-linked services, only if one must run long-lived in the kernel:
+   honest stubs for all seven symbols first (begin false, counters 0), so the
+   code links and the meter reports non-functional, including on riscv64
+   where "always true" currently lies. A real kernel scope needs a heap that
+   can free and this contract, per thread of the owning task:
+   - `begin`: false if a scope is open on this thread or owned by another;
+     afterwards this thread's allocations are tagged with the scope;
+   - `pause`: allocations are permanent again; `state_v1`: 0/1/2;
    - `promote(value)`: clears the tag on every tagged object reachable from
-     `value`, entering arrays, dicts, enum payloads, closure captures and
-     struct blocks, and walking through untagged objects too (there is no
-     write barrier); false on any object it cannot classify, changing nothing;
+     `value` (arrays, dicts, enum payloads, closure captures, struct blocks),
+     walking through untagged objects too since there is no write barrier;
+     false, changing nothing, on an object it cannot classify;
    - `end`: frees every object still tagged; false if no scope is open here;
    - allocations of other threads and of interrupt context are never tagged.
-3. The heap counters `rt_heap_aux_live_bytes` and `rt_heap_registry_count`,
-   which the start-up probe and the meter read.
-
-The bookkeeping (tag per object header, list of the scope's objects, the
-walk) sits below the allocator that Simple arrays use, so it belongs to the
-runtime boundary (C today, with a Simple twin per
-`doc/07_guide/os/hal/pure_simple_hal.md`), one shared file included by the
-three architectures rather than three copies. Size: the hosted version is
-about 600 lines in `src/runtime/runtime_native.c` (begin/pause/end, classify,
-promote, reclaim), plus the allocator. First failing test: boot
-`reclaim_probe_main` under the real-firmware lane and require
-`EventReclaim.new(0).functional`, then the `bytes`/`text`/`dict`/`obj`/
-`closure` cases with a flat heap high-water mark and the `queue` case with
-correct data.
+   The hosted version is about 600 lines of `runtime_native.c`; one shared
+   file for the three architectures, with a Simple twin per
+   `doc/07_guide/os/hal/pure_simple_hal.md`.
 
 ## 11. Reproducing
 
@@ -390,8 +450,10 @@ MALLOC_PERTURB_=165 /usr/bin/time -v <out> pump 1000000 64 8192 5 1 0 1 64  # sc
 /usr/bin/time -v <out> pump 100000 64 8192 5 1 0 0 1                        # no scope
 <out> kdf 12 1 ; <out> kdf 12 2 ; <out> misuse ; <out> u64 20000 1          # exit 0
 <out> escape                                                               # exit 3: data lost
+sh scripts/check/check-event-scope-module-state.shs --registered
 sh scripts/check/check-event-scope-module-state.shs \
   --entry test/03_system/native_reclaim/pump_reclaim_main.spl --build-log <out>.log
+<rc78_array_repro_main binary> drop|bind|zeros|ifexpr|u64box|oob            # bug records of 2026-12-23
 ```
 
 Seed (interim): `simple test test/01_unit/lib/nogc_async_mut/service/event_reclaim_spec.spl`.
