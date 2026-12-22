@@ -1,6 +1,6 @@
 use super::super::super::types::*;
 use super::super::*;
-use super::parse_and_lower;
+use super::{parse_and_lower, parse_and_lower_lenient};
 use simple_parser::{Parser, Type};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -2562,4 +2562,25 @@ fn arrow_update_lowers_to_assign_in_stmt_and_block_in_value_position() {
         "value-position arrow update must lower to Block([Assign, target]), got {:?}",
         val_expr.kind
     );
+}
+
+// Bug: compiled_free_len_call_wrong_value_2026-12-22.
+#[test]
+fn free_len_is_the_len_method_and_an_i64() {
+    let returned = |source: &str| {
+        let module = parse_and_lower_lenient(source).expect("free len fixture");
+        let probe = module.functions.iter().find(|f| f.name == "probe").expect("probe");
+        match probe.body.last() {
+            Some(HirStmt::Return(Some(value))) => value.clone(),
+            other => panic!("expected a return, got {other:?}"),
+        }
+    };
+    for ty in ["[i64]", "[text]", "text", "any"] {
+        let free = returned(&format!("fn probe(x: {ty}) -> i64:\n    return len(x)\n"));
+        let method = returned(&format!("fn probe(x: {ty}) -> i64:\n    return x.len()\n"));
+        assert_eq!(free.ty, TypeId::I64, "len({ty}) returns a raw i64");
+        assert_eq!(format!("{:?}", free.kind), format!("{:?}", method.kind), "len({ty})");
+    }
+    let user = returned("fn len(x: i64) -> bool:\n    return x > 0\n\nfn probe(x: i64) -> bool:\n    return len(x)\n");
+    assert_eq!(user.ty, TypeId::BOOL, "a declared len must win over the builtin");
 }
