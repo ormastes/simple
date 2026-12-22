@@ -1,5 +1,5 @@
 use std.spipe.*
-use std.io_runtime.{getpid}
+use std.io_runtime.{getpid, env_get, process_run}
 use std.fs_driver.file_block_device.{FileBlockDevice}
 use std.fs_driver.block_device.{BlockDevice}
 use std.io.file.{File}
@@ -123,21 +123,31 @@ describe "FileBlockDevice":
         expect(File.read_bytes(FILE_BLOCK_DEVICE_SPEC_PATH).unwrap().len()).to_equal(700)
         val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
 
-    it "reports failed writes and flushes, and use after close":
+    it "keeps reporting a failed write on flush and close":
         val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
-        val _ = File.write_bytes(FILE_BLOCK_DEVICE_SPEC_PATH, filled_sector(512, 1u8))
-        # A descriptor without write access makes the system calls themselves fail.
-        var device = FileBlockDevice.open_read_only(FILE_BLOCK_DEVICE_SPEC_PATH, 512u32).unwrap()
-        device._writable = true
-        expect(device.write_sector(0u64, filled_sector(512, 2u8)).unwrap_err()).to_contain("write_all failed")
-        expect(device.has_unflushed_writes()).to_equal(true)
-        expect(device.close().unwrap_err()).to_contain("unflushed")
-        device._sync_failed = true
-        expect(device.flush().unwrap_err()).to_contain("earlier flush failed")
-        expect(device.close().unwrap_err()).to_contain("may be lost")
-        expect(device.is_open()).to_equal(false)
+        val made = FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 300u64, 4096u32).unwrap()
+        expect(made.close().unwrap()).to_equal(true)
+        # The file size limit makes the system refuse part of a sector.
+        val limited = "trap '' XFSZ; ulimit -f 1025; exec '{env_get("SIMPLE_BINARY") ?? "bin/simple"}' run test/fixtures/fs_driver/file_block_device_limited_write.spl '{FILE_BLOCK_DEVICE_SPEC_PATH}'"
+        val (out, err, code) = process_run("/bin/sh", ["-c", limited])
+        if code != 0:
+            print err
+        expect(code).to_equal(0)
+        expect(out).to_contain("write failed: FileBlockDevice.write_sector: write_all failed")
+        expect(out).to_contain("flush: FileBlockDevice.flush: an earlier write of sector")
+        expect(out).to_contain("flush_and_close: FileBlockDevice.flush: an earlier write of sector")
+        expect(out).to_contain("close: FileBlockDevice.close: an earlier write of sector")
+        expect(out).to_contain("open after close: false")
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "refuses use after close":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        var device = FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 1u64, 512u32).unwrap()
+        expect(device.close().unwrap()).to_equal(true)
         expect(device.read_sector(0u64).is_err()).to_equal(true)
+        expect(device.write_sector(0u64, filled_sector(512, 1u8)).is_err()).to_equal(true)
         expect(device.flush().is_err()).to_equal(true)
+        expect(device.close().is_err()).to_equal(true)
         val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
 
     it "serves the filesystem device owner through the trait":
