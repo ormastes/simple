@@ -633,3 +633,45 @@ only forms already exercised in the same files (`val`/`var` bindings, `check`,
 expression match/if arms). Re-run the 15 specs on the next deployed binary.
 
 Status remains **`open`** (1,560 files still carry V2 findings).
+
+## 2026-12-22 V2 constant-assertion sweep — wave 2 (lane as-f, work/as-f-20261222, Windows host)
+
+TODO 1265 wave 2. Continued the ca-a deferred queue: the next 15 generated-template
+files, transformed with the identical 2026-12-16 Z2 val-binding idiom
+(`test/01_unit/app/branch_coverage_1_spec.spl` tail spliced verbatim — the
+Boolean/Comparison/Arithmetic sections are byte-identical across the whole
+template family, verified by md5).
+
+### Fixed (15 specs, cap reached)
+
+1-8. `test/01_unit/app/branch_coverage_{8..15}_spec.spl` — 35 straight-line
+   constant checks each rewritten as val-bound variable assertions.
+9-15. `test/01_unit/compiler/coverage/branch_coverage_{8..14}_spec.spl` — same
+   transform, 35 checks each.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 15 files, **525 flagged → 0 flagged** (15 × 35 V2_CONST_ASSERT removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `check(true|false)` grep on all 15 fixed files: 37–38 per file, all inside
+  if/match branch arms (preserved negative-sentinel idiom, identical to the
+  wave-1 fixed files 1–7).
+
+### Still triaged (unchanged from ca-a, minus the 15 fixed here)
+
+- `branch_coverage_{16..25}` in `test/01_unit/app/` (10 files) and
+  `branch_coverage_{15..25}` in `test/01_unit/compiler/coverage/` (11 files) —
+  identical template; same verbatim replacement applies.
+- `test/01_unit/compiler_core/branch_coverage_{34,35,...}` — flagged for both
+  V2-adjacent constants (row 1265) and SPIPE005 (row 1400); tagged
+  `@tag:in-development` (nested struct declaration syntax parse error);
+  struct-decl examples cannot be repaired until that parser bug lands.
+- `auto_coverage_*` arm-binding family and the per-example semantic-review
+  suites (`simple_distributed_textual_databases`, `type_inference_v2`,
+  `conformance_suite`, `arithmetic`) — unchanged from the ca-a triage.
+
+Generated manuals under `doc/06_spec/**/branch_coverage_{8..15}_spec.md` were
+left stale, matching the wave-1 precedent (manuals embed the pre-fix source;
+`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.
