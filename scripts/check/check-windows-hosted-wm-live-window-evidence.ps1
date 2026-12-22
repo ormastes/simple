@@ -61,7 +61,7 @@ if (!$SelfTest) {
 
 Add-Type -AssemblyName System.Drawing
 # Newer PowerShell builds split System.Drawing.Common's interfaces into these.
-$drawingRefs = @('System.Drawing.Common', 'System.Drawing.Primitives', 'System.Collections', 'System.Runtime') +
+$drawingRefs = @('System.Drawing.Common', 'System.Drawing.Primitives', 'System.Collections', 'System.Runtime', 'System.Threading', 'System.Diagnostics.Process', 'System.ComponentModel.Primitives') +
     @(Get-ChildItem -Path $PSHOME -Filter 'System.Private.Windows.*.dll' | ForEach-Object FullName)
 Add-Type -ReferencedAssemblies $drawingRefs -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging;
@@ -106,6 +106,33 @@ public class WmFrame {
             }
             bmp.UnlockBits(bd); bmp.Save(path, ImageFormat.Png);
         }
+    }
+}
+// Read-only queries of the desktop state, and a keep-awake request that ends
+// with the calling thread. No power setting is changed.
+public static class WmDesk {
+    [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
+    [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int cls, out IntPtr buf, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+    delegate uint PowerProc(IntPtr ctx, uint type, IntPtr setting);
+    [StructLayout(LayoutKind.Sequential)] struct Subscribe { public PowerProc Callback; public IntPtr Context; }
+    [DllImport("powrprof.dll")] static extern uint PowerSettingRegisterNotification(ref Guid g, uint flags, ref Subscribe s, out IntPtr h);
+    [DllImport("powrprof.dll")] static extern uint PowerSettingUnregisterNotification(IntPtr h);
+    // "on", "off", "dimmed" or "unknown"; Windows reports the current value on registration.
+    public static string Display() {
+        int state = -1; var got = new System.Threading.ManualResetEventSlim();
+        PowerProc cb = (c, t, p) => { state = Marshal.ReadInt32(p, 20); got.Set(); return 0; };
+        var g = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47"); var s = new Subscribe { Callback = cb }; IntPtr h;
+        if (PowerSettingRegisterNotification(ref g, 2, ref s, out h) != 0) return "unknown";
+        got.Wait(2000); PowerSettingUnregisterNotification(h); GC.KeepAlive(cb);
+        return state == 0 ? "off" : state == 1 ? "on" : state == 2 ? "dimmed" : "unknown";
+    }
+    // "yes", "no" or "unknown", for the session of this process.
+    public static string Locked() {
+        IntPtr p; int n; int id = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, id, 25, out p, out n)) return "unknown";
+        try { if (n < 20 || Marshal.ReadInt32(p, 0) != 1) return "unknown"; int f = Marshal.ReadInt32(p, 16); return f == 0 ? "yes" : f == 1 ? "no" : "unknown"; }
+        finally { WTSFreeMemory(p); }
     }
 }
 public static class WmWin {
@@ -165,7 +192,23 @@ function Test-ThemeContent($Frame, [int]$PageX, [int]$PageY, [string]$ThemeId) {
     $accent = $Frame.Count($PageX + 344, $PageY + 96, 40, 36, $c.accent); $fg = $Frame.Count($PageX + 344, $PageY + 144, 40, 36, $c.fg)
     @{ ok = ($accent -ge 1300 -and $fg -ge 1300); detail = ('accent=#{0:x6} pixels={1} fg=#{2:x6} pixels={3} of 1440' -f $c.accent, $accent, $c.fg, $fg) }
 }
+# Why a look at the real window is not possible now; empty when it is.
+function Get-NoScreenReason([string]$Locked, [string]$Display) {
+    if ($Locked -eq 'yes') { 'session locked' } elseif ($Display -eq 'off') { 'display off' } else { '' }
+}
+# A check that needs the real window: a miss counts against the window manager
+# only when the window could be seen.
+function Get-ScreenVerdict([bool]$Ok, [string]$NoScreen) {
+    if ($Ok) { 'pass' } elseif ($NoScreen) { "not run: $NoScreen" } else { 'FAIL' }
+}
 if ($SelfTest) {
+    $cases = @(($true, 'no', 'on', 'pass'), ($false, 'no', 'on', 'FAIL'), ($false, 'unknown', 'unknown', 'FAIL'), ($false, 'yes', 'on', 'not run: session locked'),
+        ($false, 'no', 'off', 'not run: display off'), ($false, 'yes', 'off', 'not run: session locked'), ($true, 'yes', 'off', 'pass'))
+    foreach ($c in $cases) {
+        $got = Get-ScreenVerdict $c[0] (Get-NoScreenReason $c[1] $c[2])
+        if ($got -ne $c[3]) { "self-test FAIL seen=$($c[0]) locked=$($c[1]) display=$($c[2]) gave '$got'"; exit 1 }
+    }
+    "windows_hosted_wm_live_window desktop now: locked=$([WmDesk]::Locked()) display=$([WmDesk]::Display())"
     $all = @(Get-ChildItem "$Root/config/themes" -Directory | Where-Object { Test-Path "$($_.FullName)/theme.sdn" } | ForEach-Object Name)
     $wrong = 0; $right = 0; $rejected = 0
     foreach ($painted in $all) {
@@ -208,7 +251,8 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
     $snap = "$dir/live.json"; $cap = "$dir/live.ppm"; $cmd = "$dir/command"; $samples = "$dir/frame_samples_ns.txt"
     $checks = [ordered]@{}; $latency = [Collections.Generic.List[long]]::new()
     $script:nonce = 0
-    $result = [ordered]@{ backend = $Name; theme = $ThemeId; theme_sha256 = ''; status = 'fail'; reason = ''; timing_note = $TimingNote }
+    $result = [ordered]@{ backend = $Name; theme = $ThemeId; theme_sha256 = ''; status = 'fail'; reason = ''; timing_note = $TimingNote
+        locked_at_start = [WmDesk]::Locked(); display_at_start = [WmDesk]::Display() }
 
     $vars = @{
         SIMPLE_GUI_BACKEND = $Name; SIMPLE_HOSTED_WM_SCENE_PATH = $Scene; SIMPLE_HOSTED_WM_LIVE_SECONDS = '3000'; SIMPLE_SPL_WINIT_PATH = $WinitDll
@@ -268,6 +312,12 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         $checks[$Label] = "$(if ($Ok) { 'pass' } else { 'FAIL' }) $Detail"
         Write-Host "[$Name $ThemeId] $Label $($checks[$Label])"
     }
+    # For checks on the real window (PrintWindow, minimize): see Get-ScreenVerdict.
+    function Record-Screen([string]$Label, [bool]$Ok, [string]$Detail) {
+        $why = Get-NoScreenReason ([WmDesk]::Locked()) ([WmDesk]::Display())
+        $checks[$Label] = "$(Get-ScreenVerdict $Ok $why) $Detail"
+        Write-Host "[$Name $ThemeId] $Label $($checks[$Label])"
+    }
     function Click([int]$X, [int]$Y) {
         $null = Send "move $X $Y"; $null = Send 'button left down'; Send 'button left up'
     }
@@ -301,7 +351,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
 
         $idle = Shot '00-initial'
         Record 'first-frame' ($idle.frame.Colors() -gt 8) "framebuffer_colors=$($idle.frame.Colors())"
-        Record 'window-capture' ($idle.windowColors -gt 8) "window_colors=$($idle.windowColors)"
+        Record-Screen 'window-capture' ($idle.windowColors -gt 8) "window_colors=$($idle.windowColors)"
         $page = Win $idle 'form'; $themed = Test-ThemeContent $idle.frame ($page.x + 4) ($page.y + 32) $ThemeId
         if ($WrongContentTheme) {
             $other = Test-ThemeContent $idle.frame ($page.x + 4) ($page.y + 32) $WrongContentTheme
@@ -420,7 +470,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         Record 'host-window-move' ([Math]::Abs($n.json.surface.geometry.x - $first.json.surface.geometry.x) -ge 20) "geometry_x=$($first.json.surface.geometry.x)->$($n.json.surface.geometry.x)"
         $null = [WmWin]::ShowWindowAsync($hwnd, 7); Start-Sleep -Milliseconds 600; $iconic = [WmWin]::IsIconic($hwnd)
         $null = [WmWin]::ShowWindowAsync($hwnd, 4); Start-Sleep -Milliseconds 600; $back = Shot '23-host-restored'
-        Record 'host-minimize-restore' ($iconic -and -not [WmWin]::IsIconic($hwnd) -and $back.windowColors -gt 8) "iconic=$iconic window_colors=$($back.windowColors)"
+        Record-Screen 'host-minimize-restore' ($iconic -and -not [WmWin]::IsIconic($hwnd) -and $back.windowColors -gt 8) "iconic=$iconic window_colors=$($back.windowColors)"
 
         # Alternate textbox clicks and scrolls: each one is a semantic event
         # that the receipt times from handler entry to completed present.
@@ -473,10 +523,14 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
             $result.input_to_present_p95_ms = [Math]::Round((Percentile $latency.ToArray() 0.95) / 1e3, 3)
         }
         }
-        $bad = @($checks.GetEnumerator() | Where-Object { $_.Value -notlike 'pass*' } | ForEach-Object Key)
-        if ($bad.Count) { $result.reason = "failed: $($bad -join ', ')" } else { $result.status = 'pass' }
+        $bad = @($checks.GetEnumerator() | Where-Object { $_.Value -notlike 'pass*' -and $_.Value -notlike 'not run*' } | ForEach-Object Key)
+        $unseen = @($checks.GetEnumerator() | Where-Object { $_.Value -like 'not run*' } | ForEach-Object { "$($_.Key) ($($_.Value -replace '^not run: (session locked|display off).*', '$1'))" })
+        if ($bad.Count) { $result.reason = "failed: $($bad -join ', ')" } elseif ($unseen.Count) { $result.status = 'partial' } else { $result.status = 'pass' }
+        if ($unseen.Count) { $result.reason = (@($result.reason, "not run: $($unseen -join ', ')") | Where-Object { $_ }) -join '; ' }
     } catch {
         $result.reason = "$($_.Exception.Message)"
+        # Still a failure: a window that gets no frames may be the desktop state or the window manager.
+        $why = Get-NoScreenReason ([WmDesk]::Locked()) ([WmDesk]::Display()); if ($why) { $result.reason += " ($why at that time)" }
         if (Test-Path "$dir/stdout.log") {
             $hint = @(Get-Content "$dir/stdout.log", "$dir/stderr.log" | Where-Object { $_ -match 'adoption-failed|ERROR|rejected|LINK TRAP' }) | Select-Object -Last 3
             if ($hint) { $result.log_hint = $hint -join ' || ' }
@@ -484,17 +538,27 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
     } finally {
         if (!$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
     }
+    $result.locked_at_end = [WmDesk]::Locked(); $result.display_at_end = [WmDesk]::Display()
     $result.peak_private_mb = [int]($script:peakBytes / 1MB)
     $result.checks = $checks; $result.captures = $dir
     $result | ConvertTo-Json -Depth 5 | Set-Content "$dir/result.json"
     [pscustomobject]$result
 }
 
-$runs = @(foreach ($b in $Backend) { foreach ($id in $Theme) { Invoke-BackendRun $b $id } })
+# Hidden windows may get no frames while the display sleeps, so ask Windows to
+# keep it on for the run: ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED.
+"windows_hosted_wm_live_window desktop at start: locked=$([WmDesk]::Locked()) display=$([WmDesk]::Display())"
+$awake = [WmDesk]::SetThreadExecutionState([uint32]2147483651L)
+if (!$awake) { 'windows_hosted_wm_live_window note=Windows refused the keep-awake request' }
+try {
+    $runs = @(foreach ($b in $Backend) { foreach ($id in $Theme) { Invoke-BackendRun $b $id } })
+} finally { $null = [WmDesk]::SetThreadExecutionState([uint32]2147483648L) }
 $runs | ForEach-Object {
     "windows_hosted_wm_live_window backend=$($_.backend) theme=$($_.theme) status=$($_.status) scope=$(if ($FirstFrameOnly) { 'first-frame' } else { 'full' }) $(if ($TimingNote) { "timing='$TimingNote' " })reason=$($_.reason)"
 }
 # Two themes with one source are one theme under two names.
 $shas = @($runs | Where-Object theme_sha256 | Group-Object theme_sha256 | Where-Object { @($_.Group.theme | Sort-Object -Unique).Count -gt 1 })
 if ($shas.Count) { "windows_hosted_wm_live_window status=fail reason=themes share one source: $(@($shas[0].Group.theme | Sort-Object -Unique) -join ', ')"; exit 1 }
-if (@($runs | Where-Object status -ne 'pass').Count) { exit 1 }
+if (@($runs | Where-Object status -notin 'pass', 'partial').Count) { exit 1 }
+# 2 = nothing failed, but something could not be looked at.
+if (@($runs | Where-Object status -eq 'partial').Count) { exit 2 }
