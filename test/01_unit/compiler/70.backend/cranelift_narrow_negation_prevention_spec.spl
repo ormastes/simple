@@ -1,0 +1,36 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+# Prevention for cranelift_narrow_negation_zero_width_2026-11-06:
+# Integer SSA values are uniformly I64 in the Cranelift backend adapter, so
+# cl_translate_unaryop must subtract from a CL_TYPE_I64 zero (never a narrow
+# mir_type_to_cl zero) and re-sign-extend narrow signed results.
+
+fn negate_i8_val(x: i8) -> i8:
+    -x
+
+fn negate_i16_val(x: i16) -> i16:
+    -x
+
+fn negate_i32_val(x: i32) -> i32:
+    -x
+
+describe "Cranelift narrow signed integer negation prevention":
+    it "uses an I64 zero and signed narrow canonicalization in cl_translate_unaryop":
+        val source = file_read("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl")
+        val fn_start = source.index_of("fn cl_translate_unaryop(")
+        expect(fn_start >= 0).to_equal(true)
+        val tail = source.slice(fn_start, source.len())
+        val next_fn = tail.index_of("\nfn ")
+        val body = if next_fn > 0: tail.slice(0, next_fn) else: tail
+        expect(body).to_contain("val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)")
+        expect(body).to_contain("val negated = cranelift_isub(ctx, zero, a)")
+        expect(body).to_contain("cl_canonicalize_signed_narrow(ctx, negated, neg_type)")
+        expect(body.contains("cranelift_iconst(ctx, mir_type_to_cl(")).to_equal(false)
+
+    it "preserves signed narrow negation wrapping semantics":
+        expect(negate_i8_val(1)).to_equal(-1)
+        expect(negate_i8_val(-128)).to_equal(-128)
+        expect(negate_i16_val(-32768)).to_equal(-32768)
+        expect(negate_i32_val(-2147483648)).to_equal(-2147483648)
+        expect(negate_i32_val(0 - 1)).to_equal(1)
