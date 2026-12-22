@@ -1,0 +1,89 @@
+"""
+## Purpose and audience
+`color-scheme` gives an element no background. It selects the colours the
+browser uses for what the page leaves unset: on the root element, the base
+colour under a page without a background and the default text colour; on any
+element, system colours, form controls and scrollbars.
+
+The renderer used to give every element with `color-scheme: dark` the
+background #111827. On the root that colour then counted as the root's own
+background, so the body's background no longer reached the canvas: the page's
+gradient ended with the body box and a flat #111827 showed below it (the glass
+dark theme pages).
+
+Chromium (Electron 42.5.0, preferred scheme light), computed style and pixels:
+
+| Page | Element background | Canvas | Default text |
+|---|---|---|---|
+| root `dark` | none | #121212 | #ffffff |
+| root `light`, `light dark`, `dark light`, or nothing | none | #ffffff | #000000 |
+| inner element `dark` on a light root | none | #ffffff | inherited |
+| inner element `dark` with its own red background | red | #ffffff | inherited |
+| root `dark`, body with a gradient | none | the body's gradient | #ffffff |
+
+This spec covers the declaration side: no background, and the mark the canvas
+reads for the root. The canvas colour and the gradient under a dark root need
+the whole renderer and are checked on pages.
+Readers: maintainers of the cascade and of canvas painting.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{apply_decls}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{renderer_default_style, Style}
+
+fn cs_ap(decls: text) -> Style:
+    # letter-spacing is not dispatch-handled, so the full declaration body runs
+    apply_decls(renderer_default_style(), decls + ";letter-spacing:0px", 16)
+
+describe "color-scheme gives the element no background":
+    it "dark leaves the background unset":
+        expect(cs_ap("color-scheme:dark").bg).to_equal(0u32)
+        expect(cs_ap("color-scheme: dark").bg).to_equal(0u32)
+        expect(cs_ap("color-scheme:only dark").bg).to_equal(0u32)
+
+    it "light and both orders of light dark leave it unset too":
+        expect(cs_ap("color-scheme:light").bg).to_equal(0u32)
+        expect(cs_ap("color-scheme:light dark").bg).to_equal(0u32)
+        expect(cs_ap("color-scheme:dark light").bg).to_equal(0u32)
+        expect(cs_ap("color-scheme:normal").bg).to_equal(0u32)
+
+    it "keeps a background the element sets itself, before or after":
+        expect(cs_ap("color-scheme:dark;background-color:#ff0000").bg).to_equal(0xFFFF0000u32)
+        expect(cs_ap("background-color:#ff0000;color-scheme:dark").bg).to_equal(0xFFFF0000u32)
+        expect(cs_ap("color-scheme:light dark;background-color:#00ff00").bg).to_equal(0xFF00FF00u32)
+
+    it "adds no image layer and no gradient":
+        val st = cs_ap("color-scheme:dark")
+        expect(st.bg_layers_raw).to_equal("")
+        expect(st.background_image_uri).to_equal("")
+        expect(st.background_gradient_from).to_equal(0u32)
+
+describe "color-scheme marks a dark-only element for the canvas":
+    it "marks dark and only dark":
+        expect(cs_ap("color-scheme:dark").color_scheme_dark).to_equal(true)
+        expect(cs_ap("color-scheme:only dark").color_scheme_dark).to_equal(true)
+
+    it "does not mark light, both, normal or nothing":
+        expect(cs_ap("color-scheme:light").color_scheme_dark).to_equal(false)
+        expect(cs_ap("color-scheme:light dark").color_scheme_dark).to_equal(false)
+        expect(cs_ap("color-scheme:dark light").color_scheme_dark).to_equal(false)
+        expect(cs_ap("color-scheme:normal").color_scheme_dark).to_equal(false)
+        expect(cs_ap("color:#123456").color_scheme_dark).to_equal(false)
+
+    it "does not hand the mark to a child":
+        # the canvas asks the root element only; an element inside a dark root
+        # is not itself the reason for a dark canvas
+        val child = apply_decls(cs_ap("color-scheme:dark"), "letter-spacing:0px", 16)
+        expect(child.color_scheme_dark).to_equal(false)
+
+describe "color-scheme and the default text colour":
+    it "gives a dark-only element white text when it has the default colour":
+        expect(cs_ap("color-scheme:dark").fg).to_equal(0xFFFFFFFFu32)
+
+    it "keeps a colour the element sets itself":
+        expect(cs_ap("color-scheme:dark;color:#123456").fg).to_equal(0xFF123456u32)
+
+    it "keeps the default text colour for light and for both":
+        expect(cs_ap("color-scheme:light").fg).to_equal(renderer_default_style().fg)
+        expect(cs_ap("color-scheme:light dark").fg).to_equal(renderer_default_style().fg)
+        expect(cs_ap("color-scheme:dark light").fg).to_equal(renderer_default_style().fg)
