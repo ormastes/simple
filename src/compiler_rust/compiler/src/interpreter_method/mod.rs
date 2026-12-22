@@ -6,7 +6,8 @@ pub(crate) mod special;
 
 use super::{
     eval_arg, eval_arg_int, eval_arg_usize, evaluate_expr, exec_function, exec_function_with_captured_env,
-    exec_function_with_values, find_and_exec_method, instantiate_class, instantiate_class_with_def, interpreter_call::select_named_static_overload,
+    find_and_exec_method, instantiate_class, instantiate_class_with_def,
+    interpreter_call::{evaluate_arguments_with_places, exec_function_with_values_and_writeback, select_named_static_overload},
     try_method_missing, Enums, ImplMethods,
     BITFIELDS, BLANKET_IMPL_METHODS, BLOCK_SCOPED_ENUMS, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, TRAIT_IMPLS,
 };
@@ -2445,16 +2446,23 @@ pub(crate) fn evaluate_method_call_with_self_update(
         // imported class's own static `new` (the generic path below would
         // evaluate the bare identifier `Map` and fail with "variable not found").
         if method == "new" && classes.contains_key(module_name.as_str()) {
-            let evaluated_args: Vec<Value> = args
-                .iter()
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .collect::<Result<Vec<_>, _>>()?;
+            let (evaluated_args, arg_places) =
+                evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
             if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, module_name.as_str())? {
                 if let Some(func) = select_named_static_overload(class_def.methods.iter(), "new", &evaluated_args) {
                     crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(&func.params, args)
                         .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
-                    let result =
-                        exec_function_with_values(&func, &evaluated_args, env, functions, classes, enums, impl_methods)?;
+                    let result = exec_function_with_values_and_writeback(
+                        &func,
+                        evaluated_args,
+                        arg_places,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
                     return Ok((result, None));
                 }
             }
