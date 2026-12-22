@@ -430,18 +430,23 @@ function electronWmInitScript() {
                     },
                     mountTitlebarWidgets: function(existing) {
                         if (!existing || !existing.titlebar || !existing.body) return;
-                        var old = existing.titlebar.querySelector('.wm-titlebar-widgets');
-                        if (old) old.remove();
+                        var slot = existing.titlebar.querySelector('.wm-titlebar-widgets');
                         var source = Array.from(existing.body.querySelectorAll('[data-simple-titlebar-widget]'));
-                        if (!source.length) return;
-                        var slot = document.createElement('div');
-                        slot.className = 'wm-titlebar-widgets';
-                        source.forEach(function(widget) {
+                        if (!source.length) {
+                            if (slot) slot.remove();
+                            return;
+                        }
+                        if (!slot) {
+                            slot = document.createElement('div');
+                            slot.className = 'wm-titlebar-widgets';
+                            existing.titlebar.appendChild(slot);
+                        }
+                        // Patched like the body, so a focused title input survives.
+                        window.__simpleDom.morphHtml(slot, source.map(function(widget) {
                             var clone = widget.cloneNode(true);
                             clone.removeAttribute('id');
-                            slot.appendChild(clone);
-                        });
-                        existing.titlebar.appendChild(slot);
+                            return clone.outerHTML;
+                        }).join(''));
                     },
                     bindGlobalDragEvents: function() {
                         var self = this;
@@ -628,6 +633,14 @@ function electronWmInitScript() {
                         }
                         if (style.textContent !== css) style.textContent = css;
                     },
+                    renderBody: function(id, msg) {
+                        var self = this;
+                        var existing = self.windows[id];
+                        self._applyElectronWindowEnvelope(msg, existing.body);
+                        window.__simpleDom.render(existing.body, msg.html || '', {
+                            target: 'electron', surface_id: id, width: Number(msg.width || 0), height: Number(msg.height || 0)
+                        }, function() { self.mountTitlebarWidgets(existing); });
+                    },
                     receiveElectronMessage: function(msg) {
                         if (!msg || !msg.type) return;
                         if (msg.type === 'openWindow') {
@@ -656,7 +669,6 @@ function electronWmInitScript() {
                                 title.textContent = msg.title || id;
                                 var body = document.createElement('div');
                                 body.className = 'wm-body';
-                                window.__simpleDom.morphHtml(body, msg.html || '');
                                 titlebar.appendChild(lights);
                                 titlebar.appendChild(title);
                                 win.appendChild(titlebar);
@@ -665,18 +677,14 @@ function electronWmInitScript() {
                                 existing = this.windows[id] = { win: win, body: body, title: title, titlebar: titlebar };
                                 this.bindDrag(id, win, titlebar);
                                 this.bindWindowEvents(id, win, body);
-                                this._applyElectronWindowEnvelope(msg, body);
                             } else {
-                                window.__simpleDom.morphHtml(existing.body, msg.html || '');
                                 existing.title.textContent = msg.title || id;
-                                this._applyElectronWindowEnvelope(msg, existing.body);
                             }
-                            this.mountTitlebarWidgets(existing);
+                            // Shown first: pills and fades measure the laid-out window.
                             this.focus(id);
+                            this.renderBody(id, msg);
                         } else if (msg.type === 'renderWindow' && this.windows[msg.windowId]) {
-                            window.__simpleDom.morphHtml(this.windows[msg.windowId].body, msg.html || '');
-                            this._applyElectronWindowEnvelope(msg, this.windows[msg.windowId].body);
-                            this.mountTitlebarWidgets(this.windows[msg.windowId]);
+                            this.renderBody(String(msg.windowId), msg);
                         } else if (msg.type === 'closeWindow' && this.windows[msg.windowId]) {
                             this.windows[msg.windowId].win.remove();
                             delete this.windows[msg.windowId];

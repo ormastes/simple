@@ -1,0 +1,193 @@
+# Purpose and audience: executable specification evidence for browser engine owners.
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl
+
+"""
+Feature: host style of a browser session
+Category: browser engine / rendering
+Status: Active
+
+A host such as a window manager shows a page inside its own themed frame: a
+style sheet, attributes on `<html>` and two wrapper elements around the page's
+body. `set_host_style` adds them to the rendered document only. The reference
+for every comparison is a page that contains the same frame in its own markup.
+"""
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserHostStyle}
+
+val W: i32 = 200
+val H: i32 = 120
+val HOVER: text = "data-ui-hover"
+val SHEET: text = (
+    "body{margin:0;background:#204060;color:#ffffff}" +
+    "#app{padding:0}" +
+    ".frame{padding:12px;border:2px solid #ff8000;min-height:60px}" +
+    "[data-host='on'] .btn{background-color:#008000}" +
+    ".btn[data-ui-hover]{background-color:#00ff00}"
+)
+val PAGE: text = "<button id='b' class='btn' style='display:block;width:60px;height:20px;border:0'></button><div id='d' style='width:30px;height:10px;background:#ff00ff'></div>"
+val READ: text = "<script>var r=document.getElementById('d').getBoundingClientRect();document.getElementById('d').setAttribute('data-out',[r.left,r.top,r.width,r.height].join(','));</script>"
+
+fn host_style(css: text) -> BrowserHostStyle:
+    BrowserHostStyle(
+        css: css,
+        root_attributes: "data-host='on'",
+        outer_attributes: "id='app'",
+        content_attributes: "id='content' class='frame'"
+    )
+
+fn page(head: text, body: text) -> text:
+    "<html><head>" + head + "</head><body>" + body + "</body></html>"
+
+fn hosted(css: text, head: text, body: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    val _ = session.set_host_style(host_style(css))
+    val _o = session.open_html("about:blank", page(head, body))
+    session
+
+# The same frame written into the page itself.
+fn framed(css: text, head: text, body: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    val _ = session.open_html("about:blank", (
+        "<html data-host='on'><head><style>" + css + "</style>" + head + "</head><body><div id='app'>" +
+        "<div id='content' class='frame'>" + body + "</div></div></body></html>"
+    ))
+    session
+
+fn plain(head: text, body: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    val _ = session.open_html("about:blank", page(head, body))
+    session
+
+fn attribute_of(html: text, name: text) -> text:
+    val parts = html.split(name + "=\"")
+    if parts.len() < 2:
+        return "missing"
+    parts[1].split("\"")[0]
+
+fn differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return -1
+    var count: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            count = count + 1
+        i = i + 1
+    count
+
+fn background_of_b(session: BrowserSession) -> text:
+    attribute_of(session.current_body_html, "data-bg")
+
+val READ_BG: text = "<script>var e=document.getElementById('b');e.setAttribute('data-bg',getComputedStyle(e).backgroundColor);</script>"
+
+describe "a session without a host style":
+    it "renders the same document as before, also after a style was cleared":
+        var session = plain("<style>p{color:red}</style>", PAGE)
+        val original = session.render_html_document()
+        val revision = session.style_revision
+        expect(session.set_host_style(BrowserHostStyle.none()).unwrap()).to_equal(false)
+        expect(session.style_revision).to_equal(revision)
+        expect(session.render_html_document()).to_equal(original)
+        expect(session.set_host_style(host_style(SHEET)).unwrap()).to_equal(true)
+        expect(session.render_html_document() == original).to_equal(false)
+        expect(session.set_host_style(BrowserHostStyle.none()).unwrap()).to_equal(true)
+        expect(session.render_html_document()).to_equal(original)
+
+describe "host style input":
+    it "reports a change once":
+        var session = plain("", PAGE)
+        expect(session.set_host_style(host_style(SHEET)).unwrap()).to_equal(true)
+        val revision = session.style_revision
+        expect(session.set_host_style(host_style(SHEET)).unwrap()).to_equal(false)
+        expect(session.style_revision).to_equal(revision)
+
+    it "refuses text that would leave its place in the document":
+        var session = plain("", PAGE)
+        val original = session.render_html_document()
+        expect(session.set_host_style(host_style("a{}</STYLE><b>")).is_err()).to_equal(true)
+        expect(session.set_host_style(BrowserHostStyle(
+            css: SHEET, root_attributes: "x><script", outer_attributes: "", content_attributes: ""
+        )).is_err()).to_equal(true)
+        expect(session.render_html_document()).to_equal(original)
+
+    it "stays for the next page":
+        var session = hosted(SHEET, "", PAGE)
+        val _ = session.open_html("about:blank", page("", "<p>next</p>"))
+        expect(session.render_html_document().contains("class='frame'><p>next</p></div></div></body>")).to_equal(true)
+
+describe "pixels":
+    it "equal those of a page that contains the frame itself":
+        var a = hosted(SHEET, "", PAGE)
+        var b = framed(SHEET, "", PAGE)
+        var c = plain("", PAGE)
+        val pa = a.render_to_pixels(W, H).pixel_data
+        expect(differing(pa, b.render_to_pixels(W, H).pixel_data)).to_equal(0)
+        expect(differing(pa, c.render_to_pixels(W, H).pixel_data) > 0).to_equal(true)
+
+describe "page scripts":
+    it "read the box that is painted":
+        val a = hosted(SHEET, "", PAGE + READ)
+        val b = framed(SHEET, "", PAGE + READ)
+        val box = attribute_of(a.current_body_html, "data-out")
+        expect(box).to_equal("14,34,30,10")
+        expect(box).to_equal(attribute_of(b.current_body_html, "data-out"))
+
+    it "do not see the frame":
+        val a = hosted(SHEET, "", PAGE + "<script>document.getElementById('d').setAttribute('data-out',[document.getElementById('content')===null,document.querySelector('.frame')===null,document.getElementById('b').parentNode===document.body].join(','));</script>")
+        expect(attribute_of(a.current_body_html, "data-out")).to_equal("true,true,true")
+        expect(a.current_body_html.contains("class='frame'")).to_equal(false)
+
+    it "get offsets relative to the body when the frame is positioned":
+        val sheet = SHEET + ".frame{position:relative}"
+        val read = "<script>var d=document.getElementById('d');d.setAttribute('data-out',d.offsetLeft+','+d.offsetTop);</script>"
+        val a = hosted(sheet, "", PAGE + read)
+        expect(attribute_of(a.current_body_html, "data-out")).to_equal("14,34")
+
+describe "layout keys":
+    it "lead from a painted element to the page element and back":
+        val a = hosted(SHEET, "", PAGE)
+        val generation = a.document_generation()
+        val route = a.route_for_layout_target_key("path:0/0/1", generation).unwrap()
+        expect(a.author_id_for_route(route, generation) ?? "none").to_equal("d")
+        expect(a.layout_target_key_for_route(route, generation).unwrap()).to_equal("path:0/0/1")
+
+    it "of the frame itself lead to the body":
+        val a = hosted(SHEET, "", PAGE)
+        val generation = a.document_generation()
+        for key in ["path:", "path:0", "path:0/0"]:
+            val route = a.route_for_layout_target_key(key, generation).unwrap()
+            expect(a.layout_target_key_for_route(route, generation).unwrap()).to_equal("path:")
+        expect(a.route_for_layout_target_key("path:1", generation).is_err()).to_equal(true)
+
+describe "cascade":
+    it "lets the page win at equal specificity":
+        val a = hosted(".btn{background-color:#ff0000}", "<style>.btn{background-color:#0000ff}</style>", PAGE + READ_BG)
+        expect(background_of_b(a)).to_equal("rgb(0, 0, 255)")
+
+    it "lets a host class win over a page tag":
+        val a = hosted(".btn{background-color:#ff0000}", "<style>button{background-color:#0000ff}</style>", PAGE + READ_BG)
+        expect(background_of_b(a)).to_equal("rgb(255, 0, 0)")
+
+    it "lets an important host rule win over a normal page rule":
+        val a = hosted(".btn{background-color:#ff0000 !important}", "<style>.btn{background-color:#0000ff}</style>", PAGE + READ_BG)
+        expect(background_of_b(a)).to_equal("rgb(255, 0, 0)")
+
+describe "host style transitions":
+    it "start when a state mark changes and end after their duration":
+        var a = hosted(SHEET + ".btn{transition:background-color 200ms linear}", "", PAGE)
+        val generation = a.document_generation()
+        val route = a.route_for_layout_target_key("path:0/0/0", generation).unwrap()
+        a.begin_style_state_change()
+        expect(a.set_ui_state_attribute(route, HOVER, true)).to_equal(true)
+        a.finish_style_state_change()
+        expect(a.needs_animation_frames()).to_equal(true)
+        val start = a.render_to_pixels(W, H).pixel_data
+        val _m = a.advance_time(100)
+        val middle = a.render_to_pixels(W, H).pixel_data
+        val _e = a.advance_time(250)
+        val finish = a.render_to_pixels(W, H).pixel_data
+        expect(a.needs_animation_frames()).to_equal(false)
+        expect(differing(start, middle) > 0).to_equal(true)
+        expect(differing(middle, finish) > 0).to_equal(true)
