@@ -1,6 +1,6 @@
 # `simple run` of the release has no `rt_file_fsync`
 
-- **Status:** open
+- **Status:** fix in review on branch `work/interp-durable-file-externs`
 - **Found:** 2026-12-23, release rc-1.0.0-rc.82, linux-x86_64
 
 `simple run src/main.spl -- create ...` of `ormastes/simple-media-editor` prints, after 3.5 minutes

@@ -10,7 +10,8 @@
 | interpreter, JIT | `Ok([])` |
 | native binary | `Err("... failed (...)")` |
 
-`strace` shows the open, fstat (size 0) and read all succeed. `_finish_bounded_no_follow_bytes`
-in `src/lib/nogc_sync_mut/io/file_ops.spl` then sees no content and no "empty" failure code.
+`strace` shows the open, fstat (size 0) and read all succeed. The error text is
+"reader never called" and `rt_file_read_regular_no_follow_last_failure()` answers 77, its start
+value. So the reader that ran and the reader that was asked for its status are different copies.
 
 Workaround: the media editor keeps no file for empty content.
