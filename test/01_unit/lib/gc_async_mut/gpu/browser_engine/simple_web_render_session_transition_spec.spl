@@ -1,0 +1,171 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_render_session.spl
+"""
+## Purpose and audience
+The retained render session draws every frame of a running CSS transition: it
+lays the page out again when the transition moves boxes, and it draws a
+transition that is found after its style revision was already drawn. Readers:
+maintainers of the render session and of the hosts that use it.
+## Operator workflow
+bin/simple test test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_render_session_transition_spec.spl
+## Compatibility and limitations
+All transitions are 200 ms, linear and start at 0, so a value at 50 ms is a
+quarter of the way. Box positions are read from the laid out boxes.
+"""
+use std.spec.*
+use std.common.web.browser_renderer_protocol.{
+    browser_text_input_overlay_empty
+}
+use std.gc_async_mut.web.browser_session.{
+    BrowserRenderRevisions, BrowserRenderSnapshot
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{
+    CssTransitionState, layout_compute_dom_readback, layout_detect_transitions,
+    layout_transition_overlays
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    SimpleWebLayoutDrawIrResult
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_render_session.{
+    SimpleWebRenderSession
+}
+
+val RT_W: i32 = 96
+val RT_H: i32 = 96
+
+fn rt_page(state: text, property: text) -> text:
+    "<!DOCTYPE html><html><head><style>html,body{{margin:0}} div{{height:10px}} #b{{position:relative;width:20px;background-color:#ff0000;transition:" + property + " 200ms linear}}</style></head><body><div id=\"b\" style=\"" + state + "\"></div><div id=\"c\"></div></body></html>"
+
+fn rt_detect(before: text, after: text) -> [CssTransitionState]:
+    val old_res = layout_compute_dom_readback(html_tree_builder_build(before), before, RT_W, RT_H, 0, [], [], 0, 0, 0)
+    val new_res = layout_compute_dom_readback(html_tree_builder_build(after), after, RT_W, RT_H, 0, [], [], 0, 0, 0)
+    layout_detect_transitions(old_res.snapshots, new_res.snapshots, new_res.snapshot_index_by_node_id, [], 0)
+
+fn rt_snapshot(html: text?, style_revision: i64) -> BrowserRenderSnapshot:
+    BrowserRenderSnapshot(
+        document_generation: 1,
+        revisions: BrowserRenderRevisions(
+            document_revision: 1, style_revision: style_revision,
+            resource_revision: 1
+        ),
+        document_html: html,
+        resources_changed: false
+    )
+
+fn rt_frame(
+    session: SimpleWebRenderSession, html: text?, running: [CssTransitionState],
+    time_ms: i64
+) -> SimpleWebLayoutDrawIrResult:
+    session.render(
+        rt_snapshot(html, 2), RT_W, RT_H, time_ms, 0,
+        browser_text_input_overlay_empty(),
+        layout_transition_overlays(running, time_ms, time_ms), []
+    )
+
+fn rt_node(result: SimpleWebLayoutDrawIrResult, id: text) -> i64:
+    var i: i64 = 0
+    while i < result.hit_index.nodes.len():
+        if result.hit_index.nodes[i].id_attr == id:
+            return i
+        i = i + 1
+    -1
+
+# "x,y,width,height" of the element, or "missing".
+fn rt_box(result: SimpleWebLayoutDrawIrResult, id: text) -> text:
+    val i = rt_node(result, id)
+    if i < 0:
+        return "missing"
+    val boxes = result.hit_index.boxes
+    "{boxes.bx[i]},{boxes.by[i]},{boxes.bw[i]},{boxes.bh[i]}"
+
+# The box of `id` at 0, 50, 100, 150 and 200 ms, then after the transition
+# has left the list.
+fn rt_boxes(before: text, after: text, property: text, id: text) -> text:
+    val html = rt_page(after, property)
+    val running = rt_detect(rt_page(before, property), html)
+    expect(running.len()).to_equal(1)
+    val session = SimpleWebRenderSession.create()
+    var out = rt_box(rt_frame(session, Some(html), running, 0), id)
+    for time_ms in [50, 100, 150, 200]:
+        out = out + " " + rt_box(rt_frame(session, None, running, time_ms), id)
+    out = out + " " + rt_box(rt_frame(session, None, [], 216), id)
+    session.close()
+    out
+
+describe "a transition that moves boxes in the retained render session":
+    it "gives a new width on every frame":
+        expect(rt_boxes("width:20px", "width:60px", "width", "b")).to_equal(
+            "0,0,20,10 0,0,30,10 0,0,40,10 0,0,50,10 0,0,60,10 0,0,60,10")
+
+    it "moves the next element while the height grows":
+        expect(rt_boxes("height:10px", "height:50px", "height", "c")).to_equal(
+            "0,10,96,10 0,20,96,10 0,30,96,10 0,40,96,10 0,50,96,10 0,50,96,10")
+
+    it "gives a new left on every frame":
+        expect(rt_boxes("left:0px", "left:40px", "left", "b")).to_equal(
+            "0,0,20,10 10,0,20,10 20,0,20,10 30,0,20,10 40,0,20,10 40,0,20,10")
+
+    it "gives a new top on every frame":
+        expect(rt_boxes("top:0px", "top:40px", "top", "b")).to_equal(
+            "0,0,20,10 0,10,20,10 0,20,20,10 0,30,20,10 0,40,20,10 0,40,20,10")
+
+    it "lays out the end state when the last drawn frame was before the end":
+        val html = rt_page("width:60px", "width")
+        val running = rt_detect(rt_page("width:20px", "width"), html)
+        val session = SimpleWebRenderSession.create()
+        expect(rt_box(rt_frame(session, Some(html), running, 100), "b")).to_equal("0,0,40,10")
+        expect(rt_box(rt_frame(session, None, [], 216), "b")).to_equal("0,0,60,10")
+        session.close()
+
+    it "keeps an opacity transition on the paint path":
+        val html = rt_page("opacity:0.5", "opacity")
+        val running = rt_detect(rt_page("opacity:1", "opacity"), html)
+        expect(running.len()).to_equal(1)
+        val session = SimpleWebRenderSession.create()
+        rt_frame(session, Some(html), running, 0)
+        rt_frame(session, None, running, 100)
+        expect(session.counters.paint_count).to_equal(2)
+        expect(session.counters.layout_count).to_equal(1)
+        session.close()
+
+describe "a transition found after its style was drawn":
+    it "starts from the old value at the same time":
+        val html = rt_page("width:60px", "width")
+        val running = rt_detect(rt_page("width:20px", "width"), html)
+        val session = SimpleWebRenderSession.create()
+        expect(rt_box(rt_frame(session, Some(html), [], 0), "b")).to_equal("0,0,60,10")
+        expect(rt_box(rt_frame(session, None, running, 0), "b")).to_equal("0,0,20,10")
+        expect(rt_box(rt_frame(session, None, running, 100), "b")).to_equal("0,0,40,10")
+        expect(session.counters.reuse_count).to_equal(0)
+        session.close()
+
+    it "is drawn when it is first handed over at a later time":
+        val html = rt_page("width:60px", "width")
+        val running = rt_detect(rt_page("width:20px", "width"), html)
+        val session = SimpleWebRenderSession.create()
+        rt_frame(session, Some(html), [], 0)
+        expect(rt_box(rt_frame(session, None, running, 50), "b")).to_equal("0,0,30,10")
+        session.close()
+
+    it "draws no frame once the end state is on screen":
+        val html = rt_page("width:60px", "width")
+        val running = rt_detect(rt_page("width:20px", "width"), html)
+        val session = SimpleWebRenderSession.create()
+        rt_frame(session, Some(html), running, 0)
+        rt_frame(session, None, running, 200)
+        rt_frame(session, None, running, 216)
+        rt_frame(session, None, [], 232)
+        rt_frame(session, None, [], 248)
+        expect(session.counters.paint_count).to_equal(2)
+        expect(session.counters.reuse_count).to_equal(3)
+        session.close()
+
+    it "reuses the frame of a running transition at an unchanged time":
+        val html = rt_page("width:60px", "width")
+        val running = rt_detect(rt_page("width:20px", "width"), html)
+        val session = SimpleWebRenderSession.create()
+        rt_frame(session, Some(html), running, 100)
+        rt_frame(session, None, running, 100)
+        expect(session.counters.paint_count).to_equal(1)
+        expect(session.counters.reuse_count).to_equal(1)
+        session.close()
