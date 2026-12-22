@@ -1213,248 +1213,315 @@ for (var __simple_ii = 0; __simple_ii < __simple_init_els.length; __simple_ii = 
 """
 # Web Animations API (element.animate) for the layout shim. Evaluated after
 # BROWSER_LAYOUT_READBACK_JS, and only on documents that use it, so pages
-# without WAAPI keep the smaller layout prelude. Keyframes compile to a
-# generated `@keyframes` rule (document.__simple_waapi_css) plus inline
-# animation-* longhands, so the CSS animation engine runs them.
+# without WAAPI keep the smaller layout prelude. This side owns each
+# animation's timing state (start, hold, rate); the session turns it into
+# script instances of the CSS animation engine (_sync_script_animations).
+# Unsupported entry points stay undefined so pages can feature-detect them.
 val BROWSER_WAAPI_JS: text = r"""
 var __simple_waapi_seq = 0;
+// Animations that still have an effect or an end to report, in creation order.
 var __simple_waapi_all = [];
-var __simple_waapi_css_by_name = {};
-if (typeof document.__simple_waapi_css !== 'string') { document.__simple_waapi_css = ''; }
+var __simple_waapi_events = [];
+document.__simple_waapi_rev = 0;
 function __simple_waapi_now() { var t = document.__simple_timeline_ms; return typeof t === 'number' ? t : 0; }
 document.timeline = {};
 Object.defineProperty(document.timeline, 'currentTime', { get: __simple_waapi_now, configurable: true });
+function __simple_waapi_queue(a, type, time) { __simple_waapi_events.push({ a: a, type: type, time: time }); document.__simple_waapi_pending = true; }
+function __simple_waapi_error(name, message) {
+  if (typeof DOMException === 'function') { return new DOMException(message, name); }
+  var e = new Error(message); e.name = name; return e;
+}
+function __simple_waapi_num(v, dflt) { var n = Number(v); return n !== n ? dflt : n; }
+// Both keyframe forms become a list of { offset, easing, props }.
 function __simple_waapi_frames(keyframes) {
-  if (Array.isArray(keyframes)) { return keyframes; }
-  var out = []; var n = 0; var k;
-  for (k in keyframes) { var v0 = keyframes[k]; var c0 = Array.isArray(v0) ? v0.length : 1; if (c0 > n) { n = c0; } }
-  for (var i = 0; i < n; i = i + 1) {
-    var f = {};
-    for (k in keyframes) { var v = keyframes[k]; if (Array.isArray(v)) { if (i < v.length) { f[k] = v[i]; } } else if (i === n - 1) { f[k] = v; } }
-    out.push(f);
+  var out = []; var i; var k;
+  if (Array.isArray(keyframes)) {
+    var offs = []; var n = keyframes.length;
+    for (i = 0; i < n; i = i + 1) { offs.push(typeof keyframes[i].offset === 'number' ? keyframes[i].offset : null); }
+    if (n > 0 && offs[n - 1] === null) { offs[n - 1] = 1; }
+    if (n > 1 && offs[0] === null) { offs[0] = 0; }
+    for (i = 1; i < n; i = i + 1) {
+      if (offs[i] !== null) { continue; }
+      var end = i; while (offs[end] === null) { end = end + 1; }
+      offs[i] = offs[i - 1] + (offs[end] - offs[i - 1]) / (end - i + 1);
+    }
+    for (i = 0; i < n; i = i + 1) {
+      var props = {};
+      for (k in keyframes[i]) { if (k !== 'offset' && k !== 'easing' && k !== 'composite') { props[k] = keyframes[i][k]; } }
+      out.push({ offset: offs[i], easing: keyframes[i].easing, props: props });
+    }
+    return out;
+  }
+  for (k in keyframes) {
+    if (k === 'offset' || k === 'easing' || k === 'composite') { continue; }
+    var vals = Array.isArray(keyframes[k]) ? keyframes[k] : [keyframes[k]];
+    for (i = 0; i < vals.length; i = i + 1) {
+      var off = vals.length === 1 ? 1 : i / (vals.length - 1);
+      if (Array.isArray(keyframes.offset) && keyframes.offset.length === vals.length && typeof keyframes.offset[i] === 'number') { off = keyframes.offset[i]; }
+      var ez = keyframes.easing; if (Array.isArray(ez)) { ez = ez.length ? ez[i % ez.length] : undefined; }
+      var one = {}; one[k] = vals[i];
+      out.push({ offset: off, easing: ez, props: one });
+    }
   }
   return out;
 }
-function __simple_waapi_keyframes_css(name, keyframes) {
-  var frames = __simple_waapi_frames(keyframes || []);
+function __simple_waapi_keyframes_css(name, frames) {
   var css = '@keyframes ' + name + ' {';
+  // Text that could close the declaration, rule or style element is dropped.
+  function put(k, v) { var s = String(v); if (!/[{};<]/.test(k + s)) { css = css + ' ' + k + ': ' + s + ';'; } }
   for (var i = 0; i < frames.length; i = i + 1) {
     var f = frames[i];
-    var off = (typeof f.offset === 'number') ? f.offset : (frames.length === 1 ? 1 : i / (frames.length - 1));
-    css = css + ' ' + __simple_clean_num(off * 100) + '% {';
-    for (var k in f) {
-      var fv = String(f[k]);
-      if (k !== 'offset' && k !== 'easing' && k !== 'composite' && !/[{};<]/.test(k + fv)) { css = css + ' ' + __simple_css_norm_key(k) + ': ' + fv + ';'; }
-    }
+    css = css + ' ' + __simple_clean_num(f.offset * 100) + '% {';
+    for (var k in f.props) { put(__simple_css_norm_key(k), f.props[k]); }
+    if (f.easing) { put('animation-timing-function', f.easing); }
     css = css + ' }';
   }
   return css + ' }';
 }
-function __simple_waapi_register(a) {
-  __simple_waapi_seq = __simple_waapi_seq + 1;
-  if (a.__name) { delete __simple_waapi_css_by_name[a.__name]; }
-  if (__simple_waapi_all.indexOf(a) < 0) { __simple_waapi_all.push(a); }
-  a.__name = '__simple_waapi_' + __simple_waapi_seq;
-  __simple_waapi_css_by_name[a.__name] = __simple_waapi_keyframes_css(a.__name, a.__keyframes);
-  var css = '';
-  for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
-    var o = __simple_waapi_all[i];
-    if (o.__name !== a.__name && o.__state !== 'idle' && __simple_waapi_css_by_name[o.__name]) { css = css + __simple_waapi_css_by_name[o.__name] + ' '; }
-  }
-  document.__simple_waapi_css = css + __simple_waapi_css_by_name[a.__name];
-}
-function __simple_waapi_end_ms(a) {
-  if (a.__duration <= 0) { return a.__delay; }
-  if (a.__iterations === Infinity) { return Infinity; }
-  return a.__delay + a.__duration * a.__iterations;
-}
-function __simple_waapi_write_style(a, delay_shift, paused) {
-  var st = a.effect.target.style;
-  // The engine skips 0 ms animations; run those as one elapsed 1 ms pass.
-  var zero = a.__duration <= 0;
-  var it = zero ? '1' : (a.__iterations === Infinity ? 'infinite' : String(a.__iterations));
-  var fill = a.__fill === 'auto' ? 'none' : a.__fill;
-  st.animationName = a.__name;
-  st.animationDuration = (zero ? 1 : __simple_clean_num(a.__duration)) + 'ms';
-  st.animationDelay = __simple_clean_num(a.__delay - delay_shift - (zero ? 1 : 0)) + 'ms';
-  st.animationIterationCount = it;
-  st.animationTimingFunction = a.__easing;
-  st.animationFillMode = fill;
-  st.animationDirection = a.__direction;
-  st.animationPlayState = paused ? 'paused' : 'running';
-}
-function __simple_waapi_clear_style(a) {
-  var st = a.effect.target.style;
-  if (st.animationName === a.__name) {
-    st.animationName = ''; st.animationDuration = ''; st.animationDelay = '';
-    st.animationIterationCount = ''; st.animationTimingFunction = '';
-    st.animationFillMode = ''; st.animationDirection = ''; st.animationPlayState = '';
-  }
-}
-function __simple_waapi_new_finished(a) {
-  a.finished = new Promise(function (res, rej) { a.__resolve = res; a.__reject = rej; });
-}
-function __simple_waapi_complete(a) {
-  if (a.__state === 'finished' || a.__state === 'idle') { return; }
-  a.__state = 'finished';
-  a.__hold = __simple_waapi_end_ms(a);
-  a.__resolve(a);
-  var ev = { type: 'finish', currentTime: a.__hold, timelineTime: __simple_waapi_now() };
-  if (typeof a.onfinish === 'function') { a.onfinish(ev); }
-  var ls = a.__listeners.finish || [];
-  for (var i = 0; i < ls.length; i = i + 1) { ls[i].call(a, ev); }
-}
-function __simple_waapi_engine_end(names) {
-  for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
-    var a = __simple_waapi_all[i];
-    if (a.__state === 'running' && names.indexOf(a.__name) >= 0) { __simple_waapi_complete(a); }
-  }
-}
 function __SimpleAnimation(target, keyframes, options) {
   var o = (typeof options === 'number') ? { duration: options } : (options || {});
   var a = this;
-  a.effect = { target: target };
-  a.id = o.id ? String(o.id) : '';
-  a.onfinish = null;
-  a.oncancel = null;
-  a.__listeners = {};
-  a.__keyframes = keyframes;
-  a.__duration = Number(o.duration || 0);
-  a.__delay = Number(o.delay || 0);
-  a.__iterations = (o.iterations === undefined) ? 1 : Number(o.iterations);
+  a.__duration = o.duration === 'auto' ? 0 : __simple_waapi_num(o.duration || 0, -1);
+  a.__iterations = (o.iterations === undefined) ? 1 : __simple_waapi_num(o.iterations, -1);
+  if (a.__duration < 0 || a.__iterations < 0) { throw new TypeError('invalid duration or iterations'); }
+  if (a.__duration < 1) { a.__duration = 0; }
+  a.__delay = __simple_waapi_num(o.delay || 0, 0);
+  a.__end_delay = __simple_waapi_num(o.endDelay || 0, 0);
   a.__easing = o.easing || 'linear';
   a.__fill = o.fill || 'auto';
   a.__direction = o.direction || 'normal';
-  a.__state = 'idle';
-  a.__start = 0;
-  a.__hold = 0;
-  a.effect.getTiming = function () { return { duration: a.__duration, delay: a.__delay, iterations: a.__iterations, easing: a.__easing, fill: a.__fill, direction: a.__direction }; };
-  __simple_waapi_new_finished(a);
-  Object.defineProperty(a, 'playState', { get: function () {
-    if (a.__state === 'running' && __simple_waapi_now() - a.__start >= __simple_waapi_end_ms(a)) { return 'finished'; }
-    return a.__state;
-  }, configurable: true });
-  Object.defineProperty(a, 'currentTime', {
-    get: function () {
-      if (a.__state === 'idle') { return null; }
-      if (a.__state !== 'running') { return a.__hold; }
-      var t = __simple_waapi_now() - a.__start;
-      var e = __simple_waapi_end_ms(a);
-      return t > e ? e : t;
-    },
-    set: function (t) { a.__seek(Number(t)); },
-    configurable: true
-  });
-  Object.defineProperty(a, 'startTime', { get: function () { return a.__state === 'running' ? a.__start : null; }, configurable: true });
+  a.__target = target;
+  a.__pseudo = o.pseudoElement ? String(o.pseudoElement) : null;
+  __simple_waapi_seq = __simple_waapi_seq + 1;
+  a.__id = __simple_waapi_seq;
+  var frames = __simple_waapi_frames(keyframes || []);
+  a.__css = __simple_waapi_keyframes_css('__simple_waapi_' + a.__id, frames);
+  a.__props = {};
+  for (var i = 0; i < frames.length; i = i + 1) { for (var k in frames[i].props) { a.__props[k] = true; } }
+  // currentTime = hold, or (timeline - start) * rate while start is set.
+  a.__start = null; a.__hold = null; a.__rate = 1; a.__paused = false;
+  a.__listeners = {};
+  a.id = o.id ? String(o.id) : '';
+  a.onfinish = null;
+  a.oncancel = null;
+  a.timeline = document.timeline;
+  a.pending = false;
+  a.effect = { target: target, pseudoElement: a.__pseudo, getTiming: function () {
+    return { duration: a.__duration, delay: a.__delay, endDelay: a.__end_delay, iterations: a.__iterations, easing: a.__easing, fill: a.__fill, direction: a.__direction };
+  } };
+  a.ready = Promise.resolve(a);
+  a.__renew_finished();
 }
-__SimpleAnimation.prototype.__seek = function (t) {
-  if (this.__state === 'idle') { this.__state = 'paused'; }
-  if (this.__state === 'finished') { this.__state = 'paused'; __simple_waapi_new_finished(this); }
-  this.__start = __simple_waapi_now() - t;
-  this.__hold = t;
-  // A fresh name restarts the engine instance even for a repeated seek time.
-  __simple_waapi_register(this);
-  __simple_waapi_write_style(this, t, this.__state === 'paused');
+__SimpleAnimation.prototype.__renew_finished = function () {
+  var a = this;
+  a.__settled = false;
+  a.finished = new Promise(function (res, rej) { a.__resolve = res; a.__reject = rej; });
+  a.finished.catch(function () {});
+};
+__SimpleAnimation.prototype.__end = function () {
+  if (this.__duration > 0 && this.__iterations === Infinity) { return Infinity; }
+  var e = this.__delay + (this.__duration > 0 ? this.__duration * this.__iterations : 0) + this.__end_delay;
+  return e > 0 ? e : 0;
+};
+__SimpleAnimation.prototype.__time = function () {
+  if (this.__hold !== null) { return this.__hold; }
+  if (this.__start === null) { return null; }
+  return (__simple_waapi_now() - this.__start) * this.__rate;
+};
+// The clock is whole ms, so a time within 1e-6 ms of the limit has reached it.
+__SimpleAnimation.prototype.__done = function () {
+  var t = this.__time();
+  if (t === null || this.__paused || this.__rate === 0) { return false; }
+  return this.__rate > 0 ? t >= this.__end() - 1e-6 : t <= 1e-6;
+};
+__SimpleAnimation.prototype.__changed = function () {
+  var i = __simple_waapi_all.indexOf(this);
+  var t = this.__time();
+  var fwd = this.__fill === 'forwards' || this.__fill === 'both';
+  var back = this.__fill === 'backwards' || this.__fill === 'both';
+  var live = t !== null && (!this.__settled || !this.__done() || (this.__rate > 0 ? fwd : back));
+  if (live && i < 0) { __simple_waapi_all.push(this); __simple_waapi_trim(this); }
+  if (!live && i >= 0) { __simple_waapi_all.splice(i, 1); }
+  document.__simple_waapi_rev = document.__simple_waapi_rev + 1;
+};
+// Move to time t and keep going from there (or stay held when paused).
+__SimpleAnimation.prototype.__go = function (t) {
+  if (this.__paused || this.__rate === 0) { this.__hold = t; this.__start = null; }
+  else { this.__hold = null; this.__start = __simple_waapi_now() - t / this.__rate; }
+  if (this.__settled && !this.__done()) { this.__renew_finished(); }
+  if (!this.__settled && this.__done()) { this.__settle(); }
+  this.__changed();
+};
+__SimpleAnimation.prototype.__settle = function () {
+  this.__hold = this.__rate > 0 ? this.__end() : 0;
+  this.__settled = true;
+  this.__resolve(this);
+  __simple_waapi_queue(this, 'finish', this.__hold);
+  this.__drop_covered();
+};
+// A finished filling animation is replaced once a later one covers its properties.
+__SimpleAnimation.prototype.__drop_covered = function () {
+  var self = this;
+  __simple_waapi_all = __simple_waapi_all.filter(function (o) {
+    if (o === self || o.__target !== self.__target || o.__pseudo !== self.__pseudo || o.__id > self.__id || !o.__settled || !o.__done()) { return true; }
+    if (self.__fill !== 'forwards' && self.__fill !== 'both') { return true; }
+    for (var k in o.__props) { if (!self.__props[k]) { return true; } }
+    return false;
+  });
 };
 __SimpleAnimation.prototype.play = function () {
-  if (this.__state === 'running') { return; }
-  if (this.__state === 'paused') {
-    this.__start = __simple_waapi_now() - this.__hold;
-    this.__state = 'running';
-    __simple_waapi_write_style(this, this.__hold, false);
-    return;
-  }
-  if (this.__state === 'finished') { __simple_waapi_new_finished(this); }
-  this.__state = 'running';
-  this.__start = __simple_waapi_now();
-  this.__hold = 0;
-  __simple_waapi_register(this);
-  __simple_waapi_write_style(this, 0, false);
+  var t = this.__time(); var e = this.__end();
+  if (this.__rate >= 0) { if (t === null || t < 0 || (this.__rate > 0 && t >= e)) { t = 0; } }
+  else if (t === null || t <= 0 || t > e) {
+    if (e === Infinity) { throw __simple_waapi_error('InvalidStateError', 'cannot reverse an infinite animation'); }
+    t = e;
+  } else if (this.__start !== null && !this.__paused) { return; }
+  if (this.__settled) { this.__renew_finished(); }
+  this.__paused = false;
+  this.__hold = null; this.__start = null;
+  if (this.__rate === 0) { this.__hold = t; } else { this.__start = __simple_waapi_now() - t / this.__rate; }
+  this.__changed();
 };
 __SimpleAnimation.prototype.pause = function () {
-  if (this.__state === 'paused') { return; }
-  if (this.__state === 'idle') { this.__hold = 0; this.__state = 'paused'; __simple_waapi_register(this); __simple_waapi_write_style(this, 0, true); return; }
-  this.__hold = this.currentTime;
-  this.__state = 'paused';
-  __simple_waapi_write_style(this, this.__hold, true);
+  if (this.__paused) { return; }
+  var t = this.__time();
+  if (t === null) { t = this.__rate >= 0 ? 0 : this.__end(); }
+  if (t === Infinity) { throw __simple_waapi_error('InvalidStateError', 'cannot pause at an infinite time'); }
+  this.__paused = true;
+  this.__go(t);
 };
 __SimpleAnimation.prototype.finish = function () {
-  if (__simple_waapi_end_ms(this) === Infinity) { throw new Error('InvalidStateError: cannot finish an infinite animation'); }
-  if (this.__state === 'idle') { __simple_waapi_register(this); }
-  var e = __simple_waapi_end_ms(this);
-  this.__state = 'running';
-  this.__start = __simple_waapi_now() - e;
-  __simple_waapi_write_style(this, e, false);
-  __simple_waapi_complete(this);
+  var e = this.__rate > 0 ? this.__end() : 0;
+  if (this.__rate === 0 || e === Infinity) { throw __simple_waapi_error('InvalidStateError', 'cannot finish an infinite animation'); }
+  if (this.__settled && this.__done()) { return; }
+  this.__paused = false;
+  this.__go(e);
+};
+__SimpleAnimation.prototype.reverse = function () { this.__set_rate(-this.__rate); this.play(); };
+__SimpleAnimation.prototype.updatePlaybackRate = function (r) { this.__set_rate(Number(r)); };
+__SimpleAnimation.prototype.__set_rate = function (r) {
+  if (r !== r) { throw new TypeError('invalid playbackRate'); }
+  var t = this.__time();
+  this.__rate = r;
+  if (t !== null) {
+    // Turning around at the end keeps the time; play() then restarts it.
+    if (this.__paused || r === 0) { this.__hold = t; this.__start = null; }
+    else { this.__hold = null; this.__start = __simple_waapi_now() - t / r; }
+    if (this.__settled && !this.__done()) { this.__renew_finished(); }
+    this.__changed();
+  }
 };
 __SimpleAnimation.prototype.cancel = function () {
-  if (this.__state === 'idle') { return; }
-  var was_finished = this.__state === 'finished';
-  this.__state = 'idle';
-  this.__hold = 0;
-  __simple_waapi_clear_style(this);
-  if (!was_finished) { this.__reject(new Error('AbortError: animation cancelled')); }
-  __simple_waapi_new_finished(this);
-  this.finished.catch(function () {});
-  var ev = { type: 'cancel', currentTime: null, timelineTime: __simple_waapi_now() };
-  if (typeof this.oncancel === 'function') { this.oncancel(ev); }
-  var ls = this.__listeners.cancel || [];
-  for (var i = 0; i < ls.length; i = i + 1) { ls[i].call(this, ev); }
+  if (this.__time() === null) { return; }
+  if (!this.__settled) { this.__reject(__simple_waapi_error('AbortError', 'animation cancelled')); }
+  this.__start = null; this.__hold = null; this.__paused = false;
+  this.__renew_finished();
+  __simple_waapi_queue(this, 'cancel', null);
+  this.__changed();
 };
 __SimpleAnimation.prototype.addEventListener = function (type, fn) {
   var t = String(type);
   if (!this.__listeners[t]) { this.__listeners[t] = []; }
-  this.__listeners[t].push(fn);
+  if (this.__listeners[t].indexOf(fn) < 0) { this.__listeners[t].push(fn); }
 };
 __SimpleAnimation.prototype.removeEventListener = function (type, fn) {
-  var ls = this.__listeners[String(type)] || [];
-  var i = ls.indexOf(fn);
-  if (i >= 0) { ls.splice(i, 1); }
+  this.__listeners[String(type)] = (this.__listeners[String(type)] || []).filter(function (f) { return f !== fn; });
 };
-function __simple_el_animate(keyframes, options) {
-  // One element.animate() animation per element: the engine reads one
-  // inline animation-* set, so a new call cancels the previous one.
-  // Animations that no longer apply are dropped so the list stays bounded.
-  var all = __simple_waapi_all; var keep = []; var i;
-  for (i = 0; i < all.length; i = i + 1) {
-    var o = all[i]; var ps = o.playState;
-    if (o.effect.target === this) {
-      if (ps === 'running' || ps === 'paused') { o.cancel(); }
-      else if (o.__state === 'running') { __simple_waapi_complete(o); }
-      delete __simple_waapi_css_by_name[o.__name];
-    } else if (o.__state === 'running' || __simple_waapi_relevant(o)) { keep.push(o); }
-    else { delete __simple_waapi_css_by_name[o.__name]; }
+function __simple_waapi_accessors(a) {
+  Object.defineProperty(a, 'playState', { get: function () {
+    if (a.__time() === null) { return 'idle'; }
+    return a.__paused ? 'paused' : (a.__done() ? 'finished' : 'running');
+  }, configurable: true });
+  Object.defineProperty(a, 'currentTime', {
+    get: function () {
+      var t = a.__time();
+      return t !== null && a.__done() && a.__hold === null ? (a.__rate > 0 ? a.__end() : 0) : t;
+    },
+    set: function (t) {
+      if (t === null && a.__time() === null) { return; }
+      if (t === null || Number(t) !== Number(t)) { throw new TypeError('invalid currentTime'); }
+      if (a.__time() === null) { a.__paused = true; }
+      a.__go(Number(t));
+    },
+    configurable: true
+  });
+  Object.defineProperty(a, 'startTime', {
+    get: function () { return a.__start; },
+    set: function (t) {
+      if (t === null) { a.__hold = a.__time(); a.__start = null; a.__paused = a.__hold !== null; a.__changed(); return; }
+      a.__paused = false;
+      a.__go((__simple_waapi_now() - Number(t)) * a.__rate);
+    },
+    configurable: true
+  });
+  Object.defineProperty(a, 'playbackRate', { get: function () { return a.__rate; }, set: function (r) { a.__set_rate(Number(r)); }, configurable: true });
+}
+// ponytail: a detached element's endless or paused animation is kept so it
+// resumes when re-attached, but only up to this list size; then the oldest go.
+var __simple_waapi_limit = 256;
+function __simple_waapi_trim(added) {
+  if (__simple_waapi_all.length <= __simple_waapi_limit) { return; }
+  __simple_waapi_all = __simple_waapi_all.filter(function (o) {
+    return o === added || !(o.__paused || o.__end() === Infinity) || __simple_is_connected(o.__target);
+  });
+  __simple_waapi_limit = __simple_waapi_all.length > 128 ? __simple_waapi_all.length * 2 : 256;
+}
+// The session reads these when __simple_waapi_rev moved: keyframes text, one
+// record per animation, and the target elements by animation id.
+function __simple_waapi_publish() {
+  var css = ''; var recs = []; var targets = {};
+  for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
+    var a = __simple_waapi_all[i];
+    var held = a.__hold !== null;
+    var hold = held ? a.__hold : 0;
+    // A backwards run that ended rests just before 0, in the before phase.
+    if (held && a.__settled && a.__rate < 0) { hold = hold - 1; }
+    var due = -1;
+    if (!held && a.__rate !== 0 && !a.__settled) {
+      var at = a.__rate > 0 ? a.__start + a.__end() / a.__rate : a.__start;
+      if (at !== Infinity) { due = Math.max(0, Math.ceil(at - 1e-6)); }
+    }
+    css = css + a.__css + ' ';
+    if (!a.__pseudo) { targets['t' + a.__id] = a.__target; }
+    recs.push([a.__id, held ? 1 : 0, Math.round(a.__start || 0), Math.round(hold), Math.round(a.__duration), Math.round(a.__delay),
+      a.__iterations === Infinity ? -1 : a.__iterations, a.__rate, due, a.__direction, a.__fill === 'auto' ? 'none' : a.__fill, a.__easing].join('\u001f'));
   }
-  __simple_waapi_all = keep;
+  document.__simple_waapi_css = css;
+  document.__simple_waapi_state = recs.join('\u001e');
+  document.__simple_waapi_targets = targets;
+}
+// Frame update, called by the session in two steps so that `finished`
+// reactions (microtasks) run before the finish events.
+function __simple_waapi_update() {
+  var all = __simple_waapi_all.slice();
+  for (var i = 0; i < all.length; i = i + 1) {
+    if (!all[i].__settled && all[i].__done()) { all[i].__settle(); all[i].__changed(); }
+  }
+}
+function __simple_waapi_dispatch() {
+  var evs = __simple_waapi_events; __simple_waapi_events = [];
+  document.__simple_waapi_pending = false;
+  for (var i = 0; i < evs.length; i = i + 1) {
+    var a = evs[i].a; var type = evs[i].type;
+    var ev = { type: type, target: a, currentTarget: a, currentTime: evs[i].time, timelineTime: __simple_waapi_now() };
+    var fns = (a.__listeners[type] || []).slice();
+    if (typeof a['on' + type] === 'function') { fns.unshift(a['on' + type]); }
+    for (var j = 0; j < fns.length; j = j + 1) {
+      try { fns[j].call(a, ev); } catch (err) { if (typeof console !== 'undefined' && console.error) { console.error('Uncaught ' + err); } }
+    }
+  }
+  document.__simple_waapi_rev = document.__simple_waapi_rev + 1;
+}
+function __simple_el_animate(keyframes, options) {
   var a = new __SimpleAnimation(this, keyframes, options);
-  a.finished.catch(function () {});
+  __simple_waapi_accessors(a);
   a.play();
   return a;
 }
-function __simple_waapi_relevant(a) {
-  var ps = a.playState;
-  if (ps === 'running' || ps === 'paused') { return true; }
-  return ps === 'finished' && (a.__fill === 'forwards' || a.__fill === 'both');
-}
-function __simple_el_get_animations() {
-  var out = [];
-  for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
-    if (__simple_waapi_all[i].effect.target === this && __simple_waapi_relevant(__simple_waapi_all[i])) { out.push(__simple_waapi_all[i]); }
-  }
-  return out;
-}
-document.getAnimations = function () {
-  var out = [];
-  for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
-    if (__simple_waapi_relevant(__simple_waapi_all[i])) { out.push(__simple_waapi_all[i]); }
-  }
-  return out;
-};
-window.Animation = __SimpleAnimation;
 var __simple_waapi_prev_bind = document.__simple_layout_bind;
 function __simple_waapi_bind_el(el) {
   __simple_waapi_prev_bind(el);
-  if (el) { el.animate = __simple_el_animate; el.getAnimations = __simple_el_get_animations; }
+  if (el) { el.animate = __simple_el_animate; }
 }
 document.__simple_layout_bind = __simple_waapi_bind_el;
 var __simple_waapi_els = document.__simple_elements || [];
@@ -5455,7 +5522,7 @@ class BrowserSession:
     css_transitions: [CssTransitionState]
     last_layout_snapshots: [LayoutElementSnapshot]
     last_layout_idx_by_nid: Dict<text, i32>
-    fired_animation_end_keys: [text]
+    fired_animation_end_keys: Dict<text, bool>
     css_anim_event_tracks: [CssAnimEventTrack]
     pending_css_fx_events: [CssFxEvent]
     pending_fx_event_name: text
@@ -5463,6 +5530,9 @@ class BrowserSession:
     waapi_style_css: text
     waapi_in_use: bool
     waapi_checked_doc_seq: i64
+    # __simple_waapi_rev / dom_revision the script instances were built from.
+    waapi_rev: i64
+    waapi_dom_revision: i64
     layout_readback_active: bool
     layout_readback_dirty: bool
     layout_generation: i64
@@ -5601,7 +5671,7 @@ class BrowserSession:
             css_transitions: [],
             last_layout_snapshots: [],
             last_layout_idx_by_nid: {},
-            fired_animation_end_keys: [],
+            fired_animation_end_keys: {},
             css_anim_event_tracks: [],
             pending_css_fx_events: [],
             pending_fx_event_name: "",
@@ -5609,6 +5679,8 @@ class BrowserSession:
             waapi_style_css: "",
             waapi_in_use: false,
             waapi_checked_doc_seq: -1,
+            waapi_rev: -1,
+            waapi_dom_revision: -1,
             layout_readback_active: false,
             layout_readback_dirty: true,
             layout_generation: 0,
@@ -6554,6 +6626,7 @@ impl BrowserSession:
             self.script_cookie_write_overflow = previous_cookie_overflow
             self.pending_script_cookie_writes = previous_pending_cookie_writes
             return Err(error)
+        self._sync_script_animations()
         self._pump_pending_history_traversal()
         self._deliver_pending_window_events()
         Ok(true)

@@ -21,6 +21,7 @@ pub struct BrowserDomPresentationAttribute:
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_reconcile_animation_instances
 }
+use std.common.animation.timing.{TimingFunction, parse_timing_function}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance, CssAnimEventTrack, CssFxEvent,
     browser_css_animation_end_mono_ms, browser_css_animation_event_step,
@@ -136,7 +137,6 @@ use std.common.string_core.{text_to_bytes}
 use std.gc_async_mut.web.browser_session.{BrowserCookie}
 
 # element.animate() keyframes run on the CSS engine under this name prefix.
-val BROWSER_WAAPI_NAME_PREFIX: text = "__simple_waapi_"
 val BROWSER_STORAGE_MAX_ORIGINS: i32 = 64
 val BROWSER_STORAGE_MAX_RETAINED_BYTES: i64 = 16777216
 val _BROWSER_STORAGE_ORIGIN_MAX_BYTES: i64 = 5 * 1024 * 1024
@@ -2844,9 +2844,11 @@ impl BrowserSession:
                 val due = tr.end_ms()
                 if due >= 0 and (earliest < 0 or due < earliest):
                     earliest = due
+        if self._script_animation_events_pending() and (earliest < 0 or self.monotonic_time_ms < earliest):
+            earliest = self.monotonic_time_ms
         for inst in self.css_animation_instances:
             val due = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
-            if due >= 0 and not self.fired_animation_end_keys.contains(_browser_anim_end_key(inst)):
+            if due >= 0 and (inst.script or not self.fired_animation_end_keys.contains_key(_browser_anim_end_key(inst))):
                 if earliest < 0 or due < earliest:
                     earliest = due
         earliest
@@ -5088,7 +5090,7 @@ impl BrowserSession:
         self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
 
     me render_html_document() -> text:
-        self._sync_waapi_style_css()
+        self._sync_script_animations()
         val title = if self.current_title != "": self.current_title else: self.current_url
         val bodies = be_dom_find_by_tag(self.current_dom, "body")
         val body_html = if bodies.len() > 0:
@@ -5122,21 +5124,68 @@ impl BrowserSession:
         val t = self.monotonic_time_ms - self.animation_start_time_ms
         if t > 0: t else: 0
 
-    me _sync_waapi_style_css():
-        # element.animate() registers its keyframes as `@keyframes` text on
-        # document.__simple_waapi_css; the CSS animation engine runs them.
+    fn _script_animation_events_pending() -> bool:
+        if not self.waapi_in_use:
+            return false
+        if val Some(state) = self.runtime_state:
+            return match state.runtime.get_host_property(state.document_id, "__simple_waapi_pending"):
+                JsValue.Boolean(b): b
+                _: false
+        false
+
+    me _sync_script_animations():
+        # element.animate() animations become script instances of the CSS
+        # animation engine, listed after the element's CSS animation. They are
+        # rebuilt when a script changed one or when the DOM (their target path) moved.
         if not self._waapi_active():
             return
         if val Some(state) = self.runtime_state:
-            val css = match state.runtime.get_host_property(state.document_id, "__simple_waapi_css"):
-                JsValue.String(s): s
+            var runtime = state.runtime
+            val rev = match runtime.get_host_property(state.document_id, "__simple_waapi_rev"):
+                JsValue.Number(n): n.to_i64()
+                _: return
+            if rev == self.waapi_rev and self.dom_revision == self.waapi_dom_revision:
+                return
+            if rev != self.waapi_rev:
+                val _ = runtime.eval("__simple_waapi_publish();")
+                state.runtime = runtime
+                self.runtime_state = Some(state)
+            self.waapi_style_css = match runtime.get_host_property(state.document_id, "__simple_waapi_css"):
+                JsValue.String(css): css
                 _: ""
-            if css != self.waapi_style_css:
-                self.waapi_style_css = css
-                # The inline animation-* write that came with this css already
-                # marked the reconcile at script time; keep that epoch.
-                if not self.css_animation_reconcile_pending:
-                    self._mark_css_animation_reconcile(false)
+            val records = match runtime.get_host_property(state.document_id, "__simple_waapi_state"):
+                JsValue.String(recs): recs
+                _: ""
+            var next: [BrowserCssAnimationInstance] = []
+            var had_script = false
+            for inst in self.css_animation_instances:
+                if inst.script:
+                    had_script = true
+                else:
+                    next.push(inst)
+            val css_count = next.len()
+            if records != "":
+                val index = self.current_dom_identity_index()
+                for record in records.split("\u001e"):
+                    val fields = record.split("\u001f")
+                    var target_key = ""
+                    if val JsValue.Object(targets_id) = runtime.get_host_property(state.document_id, "__simple_waapi_targets"):
+                        if val JsValue.Object(target_id) = runtime.get_host_property(targets_id, "t" + fields[0]):
+                            val ri = state.dom_route_index_by_object_id.get(target_id.to_text()) ?? -1
+                            if ri >= 0 and ri < state.dom_routes.len():
+                                if val Some(dom_index) = index:
+                                    target_key = dom_index.layout_target_key_for_route(
+                                        DomNodeRoute(generation: dom_index.generation, node_id: state.dom_routes[ri].node_id)
+                                    ) ?? ""
+                    if val Some(inst) = _browser_script_animation(fields, target_key):
+                        next.push(inst)
+            self.css_animation_instances = next
+            self.waapi_rev = rev
+            self.waapi_dom_revision = self.dom_revision
+            if had_script or next.len() > css_count:
+                self.layout_readback_dirty = true
+                # Hosts that repaint by revision see no DOM change here.
+                self._advance_style_revision()
 
     fn render_revisions() -> BrowserRenderRevisions:
         BrowserRenderRevisions(
@@ -5218,12 +5267,14 @@ impl BrowserSession:
         self.css_transitions = []
         self.last_layout_snapshots = []
         self.last_layout_idx_by_nid = {}
-        self.fired_animation_end_keys = []
+        self.fired_animation_end_keys = {}
         self.css_anim_event_tracks = []
         self.pending_css_fx_events = []
         self.waapi_style_css = ""
         self.waapi_in_use = false
         self.waapi_checked_doc_seq = -1
+        self.waapi_rev = -1
+        self.waapi_dom_revision = -1
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -5281,6 +5332,10 @@ impl BrowserSession:
             return
         val elapsed = self.monotonic_time_ms - self.animation_start_time_ms
         val current_time_ms = if elapsed > 0: elapsed else: 0
+        var script_instances: [BrowserCssAnimationInstance] = []
+        for inst in self.css_animation_instances:
+            if inst.script:
+                script_instances.push(inst)
         self.css_animation_instances = (
             simple_web_layout_reconcile_animation_instances(
                 html, width, current_time_ms,
@@ -5289,7 +5344,7 @@ impl BrowserSession:
                 self.css_animation_instances,
                 height
             )
-        )
+        ) + script_instances
         self.css_animation_reconcile_pending = false
         self.css_animation_reset_descendants = false
 
@@ -5498,12 +5553,14 @@ impl BrowserSession:
         self.css_transitions = []
         self.last_layout_snapshots = []
         self.last_layout_idx_by_nid = {}
-        self.fired_animation_end_keys = []
+        self.fired_animation_end_keys = {}
         self.css_anim_event_tracks = []
         self.pending_css_fx_events = []
         self.waapi_style_css = ""
         self.waapi_in_use = false
         self.waapi_checked_doc_seq = -1
+        self.waapi_rev = -1
+        self.waapi_dom_revision = -1
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -6388,7 +6445,7 @@ impl BrowserSession:
         self.dom_ctx.mutations
 
     fn _html_has_keyframes() -> bool:
-        self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes") or self.waapi_style_css != ""
+        self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
 
     fn _html_has_css_fx() -> bool:
         self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
@@ -6411,7 +6468,7 @@ impl BrowserSession:
             script.contains("transitionstart") or
             script.contains("transitioncancel") or
             script.contains("animate(") or
-            script.contains("getAnimations")
+            script.contains("document.timeline")
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
@@ -6584,7 +6641,7 @@ impl BrowserSession:
             if self.layout_readback_dirty:
                 self._ensure_layout_readback_published()
             return
-        if self._script_uses_layout(script) or self._html_has_css_fx():
+        if self._script_uses_layout(script) or self._waapi_active() or self._html_has_css_fx():
             self.layout_readback_active = true
             self._ensure_layout_readback_published()
 
@@ -6628,6 +6685,7 @@ impl BrowserSession:
     me _tick_css_effects_to(now_ms: i64) -> i64:
         # Events are collected while state is updated, then dispatched after,
         # so listeners that restyle the page never see half-updated state.
+        self._sync_script_animations()
         var events: [CssFxEvent] = self.pending_css_fx_events
         self.pending_css_fx_events = []
         if self.css_transitions.len() > 0:
@@ -6650,8 +6708,6 @@ impl BrowserSession:
             if self.css_animation_reconcile_pending:
                 val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
                 self.prepare_css_animation_instances(vw)
-            if self.css_animation_instances.len() > 0:
-                self.layout_readback_dirty = true
             val step = browser_css_animation_event_step(
                 self.css_animation_instances, self.css_anim_event_tracks,
                 self.animation_start_time_ms, now_ms,
@@ -6660,26 +6716,30 @@ impl BrowserSession:
             self.css_anim_event_tracks = step.tracks
             for ev in step.events:
                 events.push(ev)
+            var fired: Dict<text, bool> = {}
             for inst in self.css_animation_instances:
+                if inst.script:
+                    continue
                 val end_mono = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
                 if end_mono >= 0 and now_ms >= end_mono:
                     val key = _browser_anim_end_key(inst)
-                    if not self.fired_animation_end_keys.contains(key):
-                        self.fired_animation_end_keys.push(key)
+                    fired[key] = true
+                    if not self.fired_animation_end_keys.contains_key(key):
                         events.push(CssFxEvent(
                             target_key: inst.target_key, node_id: -1,
                             event_type: "animationend", name: inst.name,
                             elapsed_ms: browser_css_animation_total_ms(inst)
                         ))
+            # Only live animations are kept, so the set stays bounded.
+            self.fired_animation_end_keys = fired
+        if self.css_animation_instances.len() > 0:
+            self.layout_readback_dirty = true
+        var script_due = self._script_animation_events_pending()
+        for inst in self.css_animation_instances:
+            if inst.script and inst.due_ms >= 0 and now_ms - self.animation_start_time_ms >= inst.due_ms:
+                script_due = true
         var ran: i64 = 0
-        var waapi_ended: [text] = []
         for ev in events:
-            # element.animate() animations run on this engine under generated
-            # names; they report through the Animation object, not CSS events.
-            if ev.name.starts_with(BROWSER_WAAPI_NAME_PREFIX):
-                if ev.event_type == "animationend":
-                    waapi_ended.push(ev.name)
-                continue
             if not self._css_fx_event_wanted(ev.event_type):
                 continue
             var nid = ev.node_id
@@ -6694,9 +6754,9 @@ impl BrowserSession:
                     self.pending_fx_event_elapsed_ms = 0
                 ran = ran + 1
         self._publish_document_timeline()
-        if waapi_ended.len() > 0:
-            self._notify_waapi_finished(waapi_ended)
-            ran = ran + waapi_ended.len()
+        if script_due:
+            self._run_script_animation_update()
+            ran = ran + 1
         ran
 
     me _publish_document_timeline():
@@ -6711,20 +6771,17 @@ impl BrowserSession:
             state.runtime = runtime
             self.runtime_state = Some(state)
 
-    me _notify_waapi_finished(names: [text]):
-        # Names are generated by the prelude ([A-Za-z0-9_] only), so quoting
-        # them into the call is safe.
-        var args = ""
-        for n in names:
-            if args != "":
-                args = args + ","
-            args = args + "'" + n + "'"
-        if val Some(state) = self.runtime_state:
-            var runtime = state.runtime
-            val _ = runtime.eval("if (typeof __simple_waapi_engine_end === 'function') {{ __simple_waapi_engine_end([" + args + "]); }}")
-            state.runtime = runtime
-            self.runtime_state = Some(state)
-        self._drain_runtime_microtasks_and_async_rounds()
+    me _run_script_animation_update():
+        # Web Animations "update animations and send events": settle ended
+        # animations, run their `finished` reactions, then the queued events.
+        # The calls are constant text; no page data reaches eval.
+        for call in ["__simple_waapi_update();", "__simple_waapi_dispatch();"]:
+            if val Some(state) = self.runtime_state:
+                var runtime = state.runtime
+                val _ = runtime.eval(call)
+                state.runtime = runtime
+                self.runtime_state = Some(state)
+            self._drain_runtime_microtasks_and_async_rounds()
         # onfinish / finished handlers may have changed the page.
         if val Err(reason) = self._flush_runtime_side_effects_and_pump_history(false):
             self._append_warning("animation finish flush failed: {reason}")
@@ -6738,11 +6795,11 @@ impl BrowserSession:
         if self.waapi_checked_doc_seq != self.current_document_seq:
             self.waapi_checked_doc_seq = self.current_document_seq
             val src = self.source_html
-            self.waapi_in_use = src.contains("animate(") or src.contains("getAnimations") or src.contains("timeline")
+            self.waapi_in_use = src.contains("animate(") or src.contains("document.timeline")
         self.waapi_in_use
 
     me _note_waapi_use(script: text):
-        if not self.waapi_in_use and (script.contains("animate(") or script.contains("getAnimations") or script.contains("timeline")):
+        if not self.waapi_in_use and (script.contains("animate(") or script.contains("document.timeline")):
             self.waapi_in_use = true
             # Republish before this script so the WAAPI prelude is loaded.
             self.layout_readback_dirty = true
@@ -7255,7 +7312,27 @@ fn _browser_dom_js_i32_val(v: JsValue, fallback: i32) -> i32:
         _: fallback
 
 fn _browser_anim_end_key(inst: BrowserCssAnimationInstance) -> text:
-    "{inst.target_key}:{inst.start_time_ms}"
+    "{inst.target_key}:{inst.start_time_ms}:{inst.name}"
+
+# One record of __simple_waapi_publish(): id, held, start, hold, duration,
+# delay, iterations (-1 infinite), rate, due, direction, fill, easing. Page
+# text only ever lands in the last field, which is parsed strictly.
+fn _browser_script_animation(fields: [text], target_key: text) -> BrowserCssAnimationInstance?:
+    if fields.len() != 12:
+        return None
+    val duration_ms = fields[4].to_f64().to_i64()
+    val iterations = fields[6].to_f64()
+    Some(BrowserCssAnimationInstance(
+        target_key: target_key, signature: "",
+        start_time_ms: fields[2].to_f64().to_i64(),
+        paused: fields[1] == "1", paused_elapsed_ms: fields[3].to_f64().to_i64(),
+        duration_ms: duration_ms, delay_ms: fields[5].to_f64().to_i64(),
+        timing: parse_timing_function(fields[11]) ?? TimingFunction.Linear,
+        iteration_count: if iterations < 0.0 and duration_ms <= 0: 1.0 else: iterations,
+        name: "__simple_waapi_" + fields[0],
+        script: true, direction: fields[9], fill_mode: fields[10],
+        rate: fields[7].to_f64(), due_ms: fields[8].to_f64().to_i64()
+    ))
 
 fn _browser_css_fx_node_event(node_id: i64, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
     CssFxEvent(target_key: "", node_id: node_id, event_type: event_type, name: name, elapsed_ms: elapsed_ms)

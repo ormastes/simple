@@ -75,7 +75,7 @@ use std.common.animation.timing.{
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_tiles.{tile_paint_flag_enabled}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{extract_keyframes, KeyframeRegistry}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
-    BrowserCssAnimationInstance, CSSDeclaration, CSSValue,
+    BrowserCssAnimationInstance, CSSDeclaration, CSSValue, KeyframeEasing,
     animation_css_value_text, sample_keyframes_with_underlying,
     browser_css_animation_capacity_available
 }
@@ -253,46 +253,56 @@ fn _animation_progress(
 ) -> f64?:
     if st.animation_name == "none" or st.animation_duration_ms <= 0:
         return None
+    _animation_effect_progress(
+        animation_time_ms: animation_time_ms,
+        delay_ms: st.animation_delay_ms.to_i64(),
+        duration: st.animation_duration_ms.to_i64(),
+        iteration_count: _css_animation_iteration_count(st.animation_iteration_count),
+        direction: st.animation_direction, fill_mode: st.animation_fill_mode,
+        timing: timing
+    )
+
+fn _animation_effect_progress(
+    animation_time_ms: i64, delay_ms: i64, duration: i64,
+    iteration_count: f64, direction: text, fill_mode: text,
+    timing: TimingFunction
+) -> f64?:
     val elapsed = _css_animation_sub_ms_no_wrap(
-        animation_time_ms, st.animation_delay_ms.to_i64()
+        animation_time_ms, delay_ms
     )
     if elapsed < 0:
-        if st.animation_fill_mode == "backwards" or st.animation_fill_mode == "both":
+        if fill_mode == "backwards" or fill_mode == "both":
             val directed_before = _animation_direction_progress(
-                0.0, st.animation_direction, 0
+                0.0, direction, 0
             )
             val current_direction_forwards = (
-                _animation_direction_is_forwards(st.animation_direction, 0)
+                _animation_direction_is_forwards(direction, 0)
             )
             return Some(evaluate_timing(
                 timing, directed_before, current_direction_forwards
             ))
         return None
-    val iteration_count = _css_animation_iteration_count(
-        st.animation_iteration_count
-    )
     if iteration_count == 0.0:
         if (
-            st.animation_fill_mode == "forwards" or
-            st.animation_fill_mode == "both"
+            fill_mode == "forwards" or
+            fill_mode == "both"
         ):
             val directed_zero = _animation_direction_progress(
-                0.0, st.animation_direction, 0
+                0.0, direction, 0
             )
             val current_direction_forwards = (
-                _animation_direction_is_forwards(st.animation_direction, 0)
+                _animation_direction_is_forwards(direction, 0)
             )
             return Some(evaluate_timing(
                 timing, directed_zero, not current_direction_forwards
             ))
         return None
-    val duration = st.animation_duration_ms.to_i64()
     val active_duration = duration.to_f64() * iteration_count
     if (
         iteration_count > 0.0 and
         elapsed.to_f64() >= active_duration
     ):
-        if st.animation_fill_mode != "forwards" and st.animation_fill_mode != "both":
+        if fill_mode != "forwards" and fill_mode != "both":
             return None
         val whole_iterations = iteration_count.floor()
         val fractional_iteration = iteration_count - whole_iterations
@@ -305,17 +315,17 @@ fn _animation_progress(
         else:
             1.0
         val directed_terminal = _animation_direction_progress(
-            terminal_progress, st.animation_direction, terminal_iteration
+            terminal_progress, direction, terminal_iteration
         )
         val current_direction_forwards = _animation_direction_is_forwards(
-            st.animation_direction, terminal_iteration
+            direction, terminal_iteration
         )
         return Some(evaluate_timing(
             timing, directed_terminal, not current_direction_forwards
         ))
     val iteration = elapsed / duration
     val local = (elapsed % duration).to_f64() / duration.to_f64()
-    val directed = _animation_direction_progress(local, st.animation_direction, iteration)
+    val directed = _animation_direction_progress(local, direction, iteration)
     Some(evaluate_timing(timing, directed, false))
 
 fn _animation_computed_value(st: Style, property: text) -> CSSValue?:
@@ -369,6 +379,27 @@ fn _animation_computed_value(st: Style, property: text) -> CSSValue?:
     if property == "z-index": return Some(CSSValue.Number(v: st.z_index.to_f64()))
     None
 
+# Sample one @keyframes entry against `st` as a declaration list.
+fn _animation_sample_declarations(
+    st: Style, style_index: i32, entry: KeyframeEntry, progress: f64,
+    keyframe_easing: KeyframeEasing
+) -> text:
+    var underlying: [CSSDeclaration] = []
+    var known: Dict<text, bool> = {}
+    for keyframe in entry.frames:
+        for declaration in keyframe.properties:
+            if known.contains_key(declaration.property):
+                continue
+            known[declaration.property] = true
+            if val Some(value) = _animation_computed_value(st, declaration.property):
+                underlying.push(CSSDeclaration.create(declaration.property, value))
+    var fragments: [text] = []
+    for update in sample_keyframes_with_underlying(
+        style_index.to_i64(), entry.frames, progress, underlying, keyframe_easing
+    ):
+        fragments.push(update.property + ":" + animation_css_value_text(update.value))
+    fragments.join(";")
+
 fn _apply_css_animations(
     nodes: [HNode], styles: [Style], registry: KeyframeRegistry,
     animation_time_ms: i64,
@@ -419,40 +450,54 @@ fn _apply_css_animations(
                 if progress_opt.is_some():
                     val progress = progress_opt ?? 0.0
                     val entry = registry.entries[keyframe_index]
-                    var underlying: [CSSDeclaration] = []
-                    var underlying_by_property: Dict<text, bool> = {}
                     for keyframe in entry.frames:
-                        for declaration in keyframe.properties:
-                            property_work_count = property_work_count + 1
-                            val known = (
-                                underlying_by_property.get(
-                                    declaration.property
-                                ) ?? false
-                            )
-                            if not known:
-                                underlying_by_property[declaration.property] = true
-                                if val Some(value) = _animation_computed_value(
-                                    st, declaration.property
-                                ):
-                                    underlying.push(CSSDeclaration.create(
-                                        declaration.property, value
-                                    ))
-                    val updates = sample_keyframes_with_underlying(
-                        style_index.to_i64(), entry.frames, progress,
-                        underlying
+                        property_work_count = property_work_count + keyframe.properties.len()
+                    val declarations = _animation_sample_declarations(
+                        st, style_index, entry, progress, KeyframeEasing.Ignored
                     )
-                    var declaration_fragments: [text] = []
-                    for update in updates:
-                        declaration_fragments.push(
-                            update.property + ":" +
-                            animation_css_value_text(update.value)
-                        )
-                    val declarations = declaration_fragments.join(";")
                     if declarations.len() > 0:
                         animated[style_index] = apply_decls(
                             st, declarations, st.font_size
                         )
         style_index = style_index + 1
+    # Script animations stack on the CSS result in list order.
+    var style_by_target: Dict<text, i32> = {}
+    for instance in animation_instances:
+        if not instance.script or instance.target_key == "":
+            continue
+        if style_by_target.len() == 0:
+            var ti = 0
+            while ti < frame_index.target_keys.len():
+                if frame_index.target_keys[ti] != "":
+                    style_by_target[frame_index.target_keys[ti]] = ti
+                ti = ti + 1
+        val si = style_by_target.get(instance.target_key) ?? -1
+        val ki = frame_index.keyframes_by_name.get(instance.name) ?? -1
+        if si < 0 or ki < 0:
+            continue
+        val local_ms = if instance.paused:
+            instance.paused_elapsed_ms
+        elif instance.rate == 1.0:
+            _css_animation_sub_ms_no_wrap(animation_time_ms, instance.start_time_ms)
+        else:
+            ((animation_time_ms - instance.start_time_ms).to_f64() * instance.rate).round().to_i64()
+        val script_progress = _animation_effect_progress(
+            animation_time_ms: local_ms, delay_ms: instance.delay_ms,
+            duration: instance.duration_ms,
+            iteration_count: instance.iteration_count,
+            direction: instance.direction, fill_mode: instance.fill_mode,
+            timing: instance.timing
+        )
+        if script_progress.is_some():
+            val script_entry = registry.entries[ki]
+            for keyframe in script_entry.frames:
+                property_work_count = property_work_count + keyframe.properties.len()
+            val base = animated[si]
+            val script_decls = _animation_sample_declarations(
+                base, si, script_entry, script_progress ?? 0.0, KeyframeEasing.PerKeyframe
+            )
+            if script_decls.len() > 0:
+                animated[si] = apply_decls(base, script_decls, base.font_size)
     _SimpleWebAnimationApplyResult(
         styles: simple_web_enforce_details_visibility(nodes, animated),
         property_work_count: property_work_count
@@ -1561,6 +1606,12 @@ pub fn simple_web_layout_animation_needs_layout(
             )
             if active_index >= 0:
                 active_entries[active_index] = true
+    # Script animations are not in the base styles; their entries are generated.
+    registry_index = 0
+    for entry in prior.animation_registry.entries:  # cpu-lane-loop-ok: marks generated script-animation entries; bound is the declared @keyframes count
+        if entry.name.starts_with("__simple_waapi_"):
+            active_entries[registry_index] = true
+        registry_index = registry_index + 1
     registry_index = 0
     for entry in prior.animation_registry.entries:  # cpu-lane-loop-ok: per-@keyframes-entry scan deciding whether any animated property forces layout; bound is the declared @keyframes count
         if not active_entries[registry_index]:
