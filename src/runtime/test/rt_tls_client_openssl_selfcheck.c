@@ -121,6 +121,10 @@ int64_t rt_bytes_from_raw(int64_t ptr, int64_t len) {
     return (int64_t)(intptr_t)value;
 }
 
+/* Used only by the TLS engine, which rt_tls_engine_selfcheck.c covers. */
+int64_t rt_array_len(SplArray *array) { return ((TestBytes *)(void *)array)->len; }
+int64_t rt_bytes_u8_at(SplArray *array, int64_t index) { return ((TestBytes *)(void *)array)->data[index]; }
+
 static void test_bytes_free(int64_t value) {
     if (!value || value == rt_value_nil()) return;
     free((TestBytes *)(intptr_t)value);

@@ -41,7 +41,8 @@
 # Contract of the group: a handle is a positive number that is never used
 # again. An unknown, released or foreign one, also a configuration in place of
 # an engine, is a failure (-1, nil or false), never a crash. Bytes are copied in
-# both directions.
+# both directions. An engine belongs to one thread at a time; a call that finds
+# it in use by another one is a failure.
 
 @unsafe(reason: "TLS configuration; negative = code of config_failure; the private key stays on the other side", capabilities: [ffi])
 extern fn rt_tls_engine_config_server(cert_path: text, key_path: text, alpn: [u8]) -> i64
@@ -213,8 +214,6 @@ pub class TlsEngine:
         """Up to `max_bytes` decrypted bytes. The peer's close_notify is seen
         when all bytes before it are read. Err: the engine is Failed, closed by
         this side, or released."""
-        if max_bytes <= 0:
-            return Err("read_plain needs room for at least one byte")
         val plain = unsafe(capabilities: [ffi]):
             rt_tls_engine_read(self.private_handle, max_bytes)
         if plain.is_none():
@@ -280,11 +279,13 @@ pub class TlsEngine:
         self.name(2)
 
     fn failure() -> text:
-        """Why the last call was an Err, for a log; never a key or a payload."""
+        """Why the last call was an Err, "" when it was not; for a log, never
+        a key or a payload. A Failed engine keeps its reason."""
         if self.private_handle == 0:
             return "the TLS engine is released"
-        val reason = self.name(3)
-        if reason == "": "TLS failed" else: reason
+        val reason = unsafe(capabilities: [ffi]):
+            rt_tls_engine_name(self.private_handle, 3)
+        reason ?? "this is no TLS engine, or it is released or in use by another thread"
 
     me release():
         """Frees the engine without sending anything. May be called again."""
