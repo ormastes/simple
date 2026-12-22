@@ -33,9 +33,10 @@
 #   arithmetically (seen on rc.78, 2026-12-22), which corrupts every tag.
 #
 # PERFORMANCE
-#   Memory is m KiB plus about 8 MiB, freed on return (see argon2id_bytes_ks).
+#   Memory is m KiB plus about 8 MiB. Hosted runtimes free it on return if a
+#   scratch scope opens; otherwise those m KiB leak (see argon2id_bytes_ks).
 #   Native rc.78, aarch64, default build, one thread: m=65536 t=3 p=4 takes
-#   0.38 s and 74 MB peak RSS (2026-12-22). The interpreter is only usable for
+#   0.38 s and 74 MB peak RSS (2026-12-22). Under `simple test` it is usable for
 #   m up to about 1 MiB. Lanes are filled one after another, not in parallel.
 #
 # References:
@@ -47,7 +48,10 @@
 #   RFC 9106 Appendix B.4 — Argon2id test vector
 
 use std.common.crypto.blake2.{blake2b_512_bytes, blake2b_256_bytes, _blake2b_core}
-use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+# The scratch-scope wrappers of the sibling module, not the std.*.sffi.transient
+# facade: SimpleOS closures reach this file through crypto.purpose, and their
+# runtimes define only the scope externs sha256.spl names.
+use std.common.crypto.sha256.{_sha256_scope_begin, _sha256_scope_end}
 
 # ============================================================================
 # Argon2id type constant and version
@@ -1422,18 +1426,18 @@ pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8]
         return []
     # The no-GC runtime does not free the block matrix by itself, so the
     # derivation runs in a scratch scope and only the tag, allocated before the
-    # scope opens, outlives it. No scope opens when the caller already has one
-    # (its end frees the matrix) or while another thread holds the process-wide
-    # scope: then the matrix is never freed.
+    # scope opens, outlives it. If the caller already has a scope, its end
+    # frees the matrix. While another thread holds the process-wide scope, and
+    # on SimpleOS runtimes, whose scope calls do nothing, the matrix leaks.
     var tag: [u8] = [0u8; tag_len]
-    val scoped = transient_scope_begin()
+    val scoped = _sha256_scope_begin()
     val derived = _a2_derive(password, salt, key, assoc_data, t_cost, m_cost, parallelism, tag_len)
     var i: i64 = 0
     while i < tag_len:
         tag[i] = derived[i]
         i = i + 1
     if scoped:
-        transient_scope_end()
+        _sha256_scope_end()
     tag
 
 pub fn argon2id_bytes(password: [u8], salt: [u8], t_cost: i64, m_cost: i64,
