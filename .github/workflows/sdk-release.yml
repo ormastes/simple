@@ -1285,32 +1285,45 @@ jobs:
           for asset in $qualified_assets $qualified_msis; do
             (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
           done
+          cmp -s "$index_file" "build/sdk/readback/simple-downloads-index-v1.sdn" || {
+            echo "Read-back simple-downloads-index-v1.sdn on $RELEASE_TAG differs from staged index" >&2
+            exit 1
+          }
           sh scripts/release/validate-downloads-manifest.shs \
             --index "build/sdk/readback/simple-downloads-index-v1.sdn" \
             --manifest "build/sdk/readback/simple-downloads-v1.sdn"
 
           if [ "$ADVANCE_INDEX" = "true" ]; then
             idx_tag="downloads-index-${CHANNEL}"
-            idx_err="build/sdk/idx-advance.stderr"
-            set +e
-            if gh release view "$idx_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$idx_tag" --repo "$GITHUB_REPOSITORY" --clobber "$index_file" 2>"$idx_err"
-              idx_rc=$?
-            else
-              gh release create "$idx_tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_REVISION" \
-                --title "Simple Downloads Index ($CHANNEL)" \
-                --notes "Channel pointer for simple-downloads-index-v1 ($CHANNEL)." \
-                "$index_file" 2>"$idx_err"
-              idx_rc=$?
-            fi
-            set -e
-            if [ "$idx_rc" -ne 0 ]; then
-              if grep -Eqi 'immutable release|release is immutable|releases.*immutable' "$idx_err"; then
-                echo "::warning::$idx_tag cannot be mutated under GitHub immutable releases; simple-downloads-index-v1.sdn is published immutably on $RELEASE_TAG."
-                cat "$idx_err" >&2
-              else
-                cat "$idx_err" >&2
-                exit "$idx_rc"
+            idx_view_err="build/sdk/idx-view.stderr"
+            immutable_state=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq 'if .immutable == true then "true" elif .immutable == false then "false" else "unknown" end' 2>/dev/null || echo "unknown")
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${idx_tag}" >/dev/null 2>"$idx_view_err"; then
+              if [ "$immutable_state" = "true" ]; then
+                echo "Refusing to leave stale live $idx_tag under GitHub immutable releases; delete or retire the stale pointer before advancing." >&2
+                exit 1
               fi
+              gh release upload "$idx_tag" --repo "$GITHUB_REPOSITORY" --clobber "$index_file"
+            elif grep -Eq 'HTTP 404|Not Found' "$idx_view_err"; then
+              case "$immutable_state" in
+                true)
+                  echo "::notice::$idx_tag is not created while GitHub immutable releases are enabled; verified simple-downloads-index-v1.sdn is published immutably on $RELEASE_TAG."
+                  ;;
+                false)
+                  # shellcheck disable=SC2086
+                  gh release create "$idx_tag" $prerelease_flag --repo "$GITHUB_REPOSITORY" --target "$SOURCE_REVISION" \
+                    --title "Simple Downloads Index ($CHANNEL)" \
+                    --notes "Channel pointer for simple-downloads-index-v1 ($CHANNEL)." \
+                    "$index_file"
+                  ;;
+                *)
+                  echo "Cannot determine repository immutable-releases state from $RELEASE_TAG before creating $idx_tag; refusing to risk freezing a channel pointer tag." >&2
+                  exit 1
+                  ;;
+              esac
+            else
+              echo "Failed to inspect existing $idx_tag release state (non-404 API error):" >&2
+              cat "$idx_view_err" >&2
+              exit 1
             fi
           fi
