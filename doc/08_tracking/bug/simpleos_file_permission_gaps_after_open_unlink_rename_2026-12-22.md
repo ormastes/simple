@@ -46,10 +46,12 @@ x86-64 bare-exec, still open after the third change:
 - User addresses are checked in the C bare-exec handlers only. The Simple
   handlers use `vmm_copy.spl`, which walks the recorded kernel page table, not
   the program's, and tests the user bit at the last level only.
-- `rt_native_eq` in the x86-64 `baremetal_stubs.c` compares two enum values by
-  address; the ARM64 one compares their content. In a kernel linked with the
-  bootstrap compiler, `arch != Architecture.X86_64` is therefore always true and
-  every authenticated launch is refused with -38.
+- FIXED: `rt_native_eq` in the x86-64 `baremetal_stubs.c` compared two enum
+  values by address, so a kernel linked with the bootstrap compiler refused every
+  authenticated launch with -38. It now compares variant and payload. Still open:
+  a payload that is an array, tuple or struct compares by address (ARM64 compares
+  arrays by content); a payload that contains itself loops forever (ARM64 too);
+  the arm32 and x86_32 copies still compare enums by address.
 - The compile and link recipes may write and create anywhere in their work
   folder, because LLVM writes a temporary file there and renames it. A compile
   can therefore overwrite its own source. The image needs the real folders
