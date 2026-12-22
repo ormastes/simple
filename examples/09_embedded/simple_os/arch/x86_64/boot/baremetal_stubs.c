@@ -14061,11 +14061,36 @@ RuntimeValue rt_array_clear(RuntimeValue arr)
 {
     if (!IS_HEAP(arr)) return arr;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return arr;
-    RuntimeValue *items = runtime_array_items(a);
-    for (uint32_t i = 0; i < a->len; i++) items[i] = NIL_VALUE;
+    /* object_type, not the whole word: a packed [u8] carries a flag in it and
+     * was never cleared. Its slots are single bytes. */
+    if (!a || a->hdr.object_type != HEAP_ARRAY) return arr;
+    if (!(a->hdr.gc_flags & BYTE_PACKED)) {
+        RuntimeValue *items = runtime_array_items(a);
+        for (uint64_t i = 0; i < a->len; i++) items[i] = NIL_VALUE;
+    }
     a->len = 0;
     return arr;
+}
+
+/* Second half of the write-back of a `mut` array parameter: the caller clears
+ * its array and appends the callee's result. Appends min(count, len) elements,
+ * all of them for a negative count, between either storage layout. As a weak
+ * "return 0" stub it left the caller's array empty
+ * (simpleos_x86_64_paint_path_runtime_stubs_2026-12-22). */
+int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
+{
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!d || !s) return 0;
+    uint64_t n = s->len; /* fixed here: dst may be src */
+    if (count >= 0 && (uint64_t)count < n) n = (uint64_t)count;
+    for (uint64_t i = 0; i < n; i++) {
+        const RuntimeValue *items = runtime_array_items(s); /* a push may move it */
+        RuntimeValue v = (s->hdr.gc_flags & BYTE_PACKED)
+            ? ENCODE_INT(((const uint8_t *)items)[i]) : items[i];
+        rt_array_push_handle(dst, v);
+    }
+    return 1;
 }
 
 S1(rt_array_flatten)
@@ -16153,6 +16178,27 @@ RuntimeValue rt_array_new_with_cap_u64(int64_t cap)
     return rt_array_new_with_cap(cap);
 }
 
+/* Operands of an operator on `any`. Signed on purpose: DECODE_INT shifts in
+ * zeros, so it turns a negative number into a huge one. */
+static int64_t any_to_int(int64_t v)
+{
+    if (IS_INT(v)) return v >> 3;
+    return v == TRUE_VALUE ? 1 : 0;
+}
+
+static double any_to_double(int64_t v)
+{
+    if (!IS_FLOAT(v)) return (double)any_to_int(v);
+    union { uint64_t bits; double d; } u = { .bits = (uint64_t)v & ~TAG_MASK };
+    return u.d;
+}
+
+static int64_t any_from_double(double d)
+{
+    union { double d; uint64_t bits; } u = { .d = d };
+    return (int64_t)((u.bits & ~TAG_MASK) | TAG_FLOAT);
+}
+
 int64_t rt_any_add(int64_t left, int64_t right)
 {
     /* BUGFIX (freestanding_text_concat_chain_drops_operands_2026-08-05):
@@ -16173,7 +16219,97 @@ int64_t rt_any_add(int64_t left, int64_t right)
     if (IS_HEAP(left) || IS_HEAP(right)) {
         return rt_string_concat(left, right);
     }
+    if (IS_FLOAT(left) || IS_FLOAT(right)) {
+        return any_from_double(any_to_double(left) + any_to_double(right));
+    }
     return left + right;
+}
+
+/* The other operators on `any`, with the hosted runtime's results
+ * (src/runtime/runtime_any_ops.c): float if either side is a float, division
+ * by zero gives 0. All were weak "return 0" stubs. */
+int64_t rt_any_sub(int64_t left, int64_t right)
+{
+    if (IS_FLOAT(left) || IS_FLOAT(right))
+        return any_from_double(any_to_double(left) - any_to_double(right));
+    return ENCODE_INT((uint64_t)any_to_int(left) - (uint64_t)any_to_int(right));
+}
+
+int64_t rt_any_mul(int64_t left, int64_t right)
+{
+    if (IS_FLOAT(left) || IS_FLOAT(right))
+        return any_from_double(any_to_double(left) * any_to_double(right));
+    return ENCODE_INT((uint64_t)any_to_int(left) * (uint64_t)any_to_int(right));
+}
+
+int64_t rt_any_div(int64_t left, int64_t right)
+{
+    if (IS_FLOAT(left) || IS_FLOAT(right))
+        return any_from_double(any_to_double(left) / any_to_double(right));
+    int64_t l = any_to_int(left), r = any_to_int(right);
+    if (r == 0 || (l == INT64_MIN && r == -1)) return ENCODE_INT(0);
+    return ENCODE_INT(l / r);
+}
+
+int8_t rt_any_gt(int64_t left, int64_t right)
+{
+    if (IS_FLOAT(left) || IS_FLOAT(right)) return any_to_double(left) > any_to_double(right);
+    return any_to_int(left) > any_to_int(right);
+}
+
+int8_t rt_any_ge(int64_t left, int64_t right)
+{
+    if (IS_FLOAT(left) || IS_FLOAT(right)) return any_to_double(left) >= any_to_double(right);
+    return any_to_int(left) >= any_to_int(right);
+}
+
+/* `any as i64`: a text of exactly one character is its code point, a longer
+ * one is parsed, a float is truncated. */
+int64_t rt_any_cast_int(int64_t value)
+{
+    if (IS_FLOAT(value)) return (int64_t)any_to_double(value);
+    if (!_is_heap_string_val(value)) return any_to_int(value);
+    const RuntimeString *s = (const RuntimeString *)DECODE_PTR(value);
+    const uint8_t *p = (const uint8_t *)s->data;
+    uint64_t width = s->len == 0 ? 0
+        : p[0] < 0x80 ? 1 : (p[0] & 0xE0) == 0xC0 ? 2
+        : (p[0] & 0xF0) == 0xE0 ? 3 : (p[0] & 0xF8) == 0xF0 ? 4 : 0;
+    if (width == 0 || width != s->len) return (int64_t)rt_string_to_int(value);
+    int64_t cp = width == 1 ? p[0] : p[0] & (0x7F >> width);
+    for (uint64_t i = 1; i < width; i++) cp = (cp << 6) | (p[i] & 0x3F);
+    return cp;
+}
+
+/* Compiled code calls these where a value has the wrong kind; hosted runtimes
+ * stop the process. As weak stubs they said nothing. The desktop goes on, as
+ * before, but each of the first 16 leaves a line. */
+static int type_trap_lines = 0;
+__attribute__((always_inline)) static inline void type_trap_report(const char *what)
+{
+    if (type_trap_lines >= 16) return;
+    type_trap_lines++;
+    serial_puts("[runtime] TYPE TRAP ");
+    serial_puts(what);
+    serial_puts(" caller=");
+    serial_put_hex((uint64_t)(uintptr_t)__builtin_return_address(0));
+    serial_puts("\r\n");
+}
+
+void rt_typed_words_byte_write_trap(void)
+{
+    type_trap_report("word write to a byte array");
+}
+
+void rt_typed_f64_store_type_trap(void)
+{
+    type_trap_report("non-float stored in [f64]");
+}
+
+int64_t rt_value_not_callable(int64_t callee)
+{
+    (void)callee;
+    type_trap_report("call of a value that is no function");
+    return 0;
 }
 
 int8_t rt_typed_words_u64_push(RuntimeValue arr, int64_t val)

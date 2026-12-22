@@ -42,6 +42,19 @@ extern double rt_value_as_float(RV v);
 extern RV rt_string_to_float(RV s);
 extern int64_t rt_option_float_tag(RV v) __attribute__((weak));
 extern int64_t rt_option_float_bits(RV v) __attribute__((weak));
+extern signed char rt_array_extend_i64(RV dst, RV src, int64_t count) __attribute__((weak));
+extern RV rt_bytes_alloc(RV len);
+extern RV rt_array_clear(RV arr);
+extern void rt_typed_words_byte_write_trap(void) __attribute__((weak));
+extern void rt_typed_f64_store_type_trap(void) __attribute__((weak));
+extern int64_t rt_value_not_callable(int64_t callee) __attribute__((weak));
+extern RV rt_any_add(RV l, RV r);
+extern RV rt_any_sub(RV l, RV r) __attribute__((weak));
+extern RV rt_any_mul(RV l, RV r) __attribute__((weak));
+extern RV rt_any_div(RV l, RV r) __attribute__((weak));
+extern signed char rt_any_gt(RV l, RV r) __attribute__((weak));
+extern signed char rt_any_ge(RV l, RV r) __attribute__((weak));
+extern int64_t rt_any_cast_int(RV v) __attribute__((weak));
 /* Height-carrying form (arm64 already has it). Optional: a runtime may instead
  * keep the mode the driver programmed. */
 extern RV rt_gui_set_fb_size(RV addr, RV width, RV height) __attribute__((weak));
@@ -49,6 +62,7 @@ extern RV rt_gui_set_fb_size(RV addr, RV width, RV height) __attribute__((weak))
 #define FB_ADDR 0x40000000UL
 #define TAG_INT(v) ((RV)((uint64_t)(v) << 3))
 #define TRUE_VALUE ((RV)11)
+#define FALSE_VALUE ((RV)19)
 #define NIL_VALUE ((RV)3)
 
 static long sys6(long n, long a, long b, long c, long d, long e, long f)
@@ -351,6 +365,94 @@ static void array_free_case(void)
     rt_array_free((RV)0x7ffffffff001UL);
 }
 
+static RV boxed(double d) { return (RV)((bits_of(d) & ~7UL) | 2); }
+
+/* Operations on `any` values against the hosted runtime's answers. A missing
+ * one is linked as "return 0". */
+static void any_case(void)
+{
+    want("any 2 + 3", (uint64_t)rt_any_add(TAG_INT(2), TAG_INT(3)), (uint64_t)TAG_INT(5));
+    want("any 1.5 + 2", (uint64_t)rt_any_add(boxed(1.5), TAG_INT(2)), (uint64_t)boxed(3.5));
+    want("any 0.5 + 0.25", (uint64_t)rt_any_add(boxed(0.5), boxed(0.25)), (uint64_t)boxed(0.75));
+    int all = rt_any_sub && rt_any_mul && rt_any_div && rt_any_gt && rt_any_ge && rt_any_cast_int;
+    want("rt_any_* are defined", all, 1);
+    if (!all) return;
+    want("any 3 - 5", (uint64_t)rt_any_sub(TAG_INT(3), TAG_INT(5)), (uint64_t)TAG_INT(-2));
+    want("any 1 - 0.25", (uint64_t)rt_any_sub(TAG_INT(1), boxed(0.25)), (uint64_t)boxed(0.75));
+    want("any -4 * 6", (uint64_t)rt_any_mul(TAG_INT(-4), TAG_INT(6)), (uint64_t)TAG_INT(-24));
+    want("any 0.5 * 10", (uint64_t)rt_any_mul(boxed(0.5), TAG_INT(10)), (uint64_t)boxed(5.0));
+    want("any -7 / 2", (uint64_t)rt_any_div(TAG_INT(-7), TAG_INT(2)), (uint64_t)TAG_INT(-3));
+    want("any 7 / 0", (uint64_t)rt_any_div(TAG_INT(7), TAG_INT(0)), 0);
+    want("any 1 / 4.0", (uint64_t)rt_any_div(TAG_INT(1), boxed(4.0)), (uint64_t)boxed(0.25));
+    want("any -1 > 1", (uint64_t)rt_any_gt(TAG_INT(-1), TAG_INT(1)) & 0xFF, 0);
+    want("any 1.5 > 1", (uint64_t)rt_any_gt(boxed(1.5), TAG_INT(1)) & 0xFF, 1);
+    want("any 2 >= 2", (uint64_t)rt_any_ge(TAG_INT(2), TAG_INT(2)) & 0xFF, 1);
+    want("any 2 > 2", (uint64_t)rt_any_gt(TAG_INT(2), TAG_INT(2)) & 0xFF, 0);
+    want("cast -9", (uint64_t)rt_any_cast_int(TAG_INT(-9)), (uint64_t)-9);
+    want("cast -2.75", (uint64_t)rt_any_cast_int(boxed(-2.75)), (uint64_t)-2);
+    want("cast one ASCII digit is its code point", (uint64_t)rt_any_cast_int(text("7")), 55);
+    want("cast one multi-byte character", (uint64_t)rt_any_cast_int(text("\xE2\x82\xAC")), 0x20AC);
+    want("cast longer text parses", (uint64_t)rt_any_cast_int(text("42")), 42);
+    want("cast true", (uint64_t)rt_any_cast_int(TRUE_VALUE), 1);
+    want("cast false", (uint64_t)rt_any_cast_int(FALSE_VALUE), 0);
+}
+
+/* A packed [u8] was never cleared: its type word also carries the flag. */
+static void clear_case(void)
+{
+    RV bytes = rt_bytes_alloc(TAG_INT(16));
+    RV next = rt_array_new(TAG_INT(4));
+    for (int i = 0; i < 4; i++) rt_array_push(next, TAG_INT(70 + i));
+    rt_array_clear(bytes);
+    want("cleared bytes", (uint64_t)rt_len(bytes), 0);
+    want("neighbour survives", (uint64_t)rt_index_get(next, TAG_INT(3)), (uint64_t)TAG_INT(73));
+    rt_array_clear(next);
+    want("cleared slots", (uint64_t)rt_len(next), 0);
+}
+
+static void trap_case(void)
+{
+    want("type traps are defined", rt_typed_words_byte_write_trap && rt_typed_f64_store_type_trap
+         && rt_value_not_callable, 1);
+}
+
+/* Write-back of a `mut` array parameter: clear(param), extend(param, result).
+ * With a "return 0" stub the caller's array is left empty. */
+static void extend_case(void)
+{
+    want("rt_array_extend_i64 is defined", rt_array_extend_i64 != 0, 1);
+    if (!rt_array_extend_i64) return;
+    RV a = rt_array_new(TAG_INT(2)), b = rt_array_new(TAG_INT(4));
+    for (int i = 0; i < 300; i++) rt_array_push(b, TAG_INT(i - 1));
+    rt_array_push(a, TAG_INT(-7));
+    want("extend all", rt_array_extend_i64(a, b, -1), 1);
+    want("extend all length", (uint64_t)rt_len(a), 301);
+    want("extend keeps the old element", (uint64_t)rt_index_get(a, TAG_INT(0)), (uint64_t)TAG_INT(-7));
+    want("extend first", (uint64_t)rt_index_get(a, TAG_INT(1)), (uint64_t)TAG_INT(-1));
+    want("extend last", (uint64_t)rt_index_get(a, TAG_INT(300)), (uint64_t)TAG_INT(298));
+    want("extend leaves the source alone", (uint64_t)rt_len(b), 300);
+    want("extend counted", rt_array_extend_i64(a, b, 3), 1);
+    want("extend counted length", (uint64_t)rt_len(a), 304);
+    want("extend past the source", rt_array_extend_i64(a, b, 1000), 1);
+    want("extend past the source length", (uint64_t)rt_len(a), 604);
+    want("extend self", rt_array_extend_i64(b, b, -1), 1);
+    want("extend self length", (uint64_t)rt_len(b), 600);
+    want("extend self last", (uint64_t)rt_index_get(b, TAG_INT(599)), (uint64_t)TAG_INT(298));
+    want("extend nil", rt_array_extend_i64(NIL_VALUE, b, -1), 0);
+    want("extend from text", rt_array_extend_i64(a, text("x"), -1), 0);
+    RV bytes = rt_bytes_alloc(TAG_INT(2));
+    rt_index_set(bytes, TAG_INT(0), TAG_INT(16));
+    rt_index_set(bytes, TAG_INT(1), TAG_INT(200));
+    RV slots = rt_array_new(TAG_INT(2)), packed = rt_bytes_alloc(TAG_INT(1));
+    want("bytes into slots", rt_array_extend_i64(slots, bytes, -1), 1);
+    want("byte 200 as a slot", (uint64_t)rt_index_get(slots, TAG_INT(1)), (uint64_t)TAG_INT(200));
+    for (int i = 0; i < 200; i++) rt_array_extend_i64(packed, bytes, -1);
+    want("bytes into bytes length", (uint64_t)rt_len(packed), 401);
+    want("bytes into bytes last", (uint64_t)rt_index_get(packed, TAG_INT(400)), (uint64_t)TAG_INT(200));
+    want("slots into bytes", rt_array_extend_i64(packed, slots, 1), 1);
+    want("slot 16 as a byte", (uint64_t)rt_index_get(packed, TAG_INT(401)), (uint64_t)TAG_INT(16));
+}
+
 static int report(const char *name)
 {
     int bad = g_bad;
@@ -384,6 +486,12 @@ __attribute__((used)) static void probe_main(void)
     rc |= report("simpleos_x86_64_float_abi");
     array_free_case();
     rc |= report("simpleos_x86_64_array_free");
+    any_case();
+    rc |= report("simpleos_x86_64_any_values");
+    clear_case();
+    extend_case();
+    trap_case();
+    rc |= report("simpleos_x86_64_array_extend");
     sys6(SYS_exit_group, rc, 0, 0, 0, 0, 0);
 }
 
