@@ -233,6 +233,8 @@ run_selftest() {
   sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/reuse-miss" --variant release --backends none --reuse-bin="$_st_tmp/does-not-exist" --phase 2 >/dev/null 2>&1 || _reuse_miss_rc=$?
   [ "$_reuse_miss_rc" -ne 0 ] || { echo "SELFTEST FAIL: missing --reuse-bin must fail" >&2; exit 1; }
   grep -Fq 'bin_status: failed' "$_st_tmp/reuse-miss/receipt.sdn" || { echo "SELFTEST FAIL: expected bin_status: failed for missing --reuse-bin" >&2; exit 1; }
+  _dry_tb=$(SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/win-tb" --dry-run)
+  printf '%s\n' "$_dry_tb" | grep -Fq 'TREE_MEMORY_BUDGET_KIB=12582912' || { echo "SELFTEST FAIL: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB was not preserved in dry-run" >&2; exit 1; }
   mkdir -p "$_st_tmp/mock-llvm/bin"
   printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/mock-llvm/bin/clang"
   chmod +x "$_st_tmp/mock-llvm/bin/clang"
@@ -250,14 +252,14 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$out" ] || exit 2
 mkdir -p "$(dirname -- "$out")"
-printf 'CC=%s\nSIMPLE_CC=%s\nPATH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nLLVM_PREFIX=%s\n' \
-  "${CC:-}" "${SIMPLE_CC:-}" "${PATH:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${LLVM_PREFIX:-}" > "${out}.env"
+printf 'CC=%s\nSIMPLE_CC=%s\nPATH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nLLVM_PREFIX=%s\nSIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=%s\n' \
+  "${CC:-}" "${SIMPLE_CC:-}" "${PATH:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${LLVM_PREFIX:-}" "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" > "${out}.env"
 printf '%s\n' "$args_line" > "${out}.args"
 printf 'mock-binary\n' > "$out"
 EOF
   chmod +x "$_st_tmp/mock-darwin-compiler"
   _mac_prefix_rc=0
-  env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+  env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN -u SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB \
     LLVM_PREFIX="$_mock_llvm_abs" sh "$0" \
     --platform darwin-arm64 \
     --compiler "$_st_tmp/mock-darwin-compiler" \
@@ -270,9 +272,10 @@ EOF
   grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
   grep -Fq "PATH=$_mock_llvm_abs/bin:" "$_mac_prefix_env" || { echo "SELFTEST FAIL: PATH missing LLVM_PREFIX/bin prefix" >&2; exit 1; }
   grep -Eq '^MACOSX_DEPLOYMENT_TARGET=.+' "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+  grep -Fqx "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=" "$_mac_prefix_env" || { echo "SELFTEST FAIL: expected empty SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB when unset" >&2; exit 1; }
   _mac_override_rc=0
   env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
-    LLVM_PREFIX="$_mock_llvm_abs" SIMPLE_CC="$_mock_llvm_abs/bin/clang-override" sh "$0" \
+    LLVM_PREFIX="$_mock_llvm_abs" SIMPLE_CC="$_mock_llvm_abs/bin/clang-override" SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 sh "$0" \
     --platform darwin-arm64 \
     --compiler "$_st_tmp/mock-darwin-compiler" \
     --out "$_st_tmp/mac-override" \
@@ -282,6 +285,7 @@ EOF
   _mac_override_env="$_st_tmp/mac-override/bin/simple.env"
   grep -Fqx "CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected CC override" >&2; exit 1; }
   grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected SIMPLE_CC override" >&2; exit 1; }
+  grep -Fqx "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912" "$_mac_override_env" || { echo "SELFTEST FAIL: expected SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 to be forwarded" >&2; exit 1; }
   _mac_dynlib_rc=0
   env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
     LLVM_PREFIX="$_mock_llvm_abs" sh "$0" \
@@ -467,6 +471,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "COMPOSITION=$COMPOSITION"
   echo "FILE_WORKERS=$FILE_WORKERS"
   echo "LIBRARY_UNITS=$LIBRARY_UNITS"
+  echo "TREE_MEMORY_BUDGET_KIB=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-unset}"
   echo "CLOSURE_BUDGET=$CLOSURE_BUDGET"
   echo "ONE_BINARY_SOURCES=$ONE_BINARY_SOURCES"
   if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ]; then
@@ -606,6 +611,7 @@ run_native_build() {
         SIMPLE_STAGE3_STREAMING_SURFACES="1" \
         SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
+        ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
         SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
         $_stage_env $_msvc_mode_env $_single_low_mem \
@@ -662,6 +668,7 @@ run_native_build() {
         SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
         SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
+        ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-536870912}" \
         SIMPLE_STAGE3_STREAMING_SURFACES="1" \
         SIMPLE_HIR_SHARD_WORKER_KB="2097152" \

@@ -1,0 +1,54 @@
+"""A static file is served whole or as one range: a Range header cannot multiply
+the work."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, ServerConfig, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write}
+
+val ROOT = "build/test_static_root_and_range"
+
+fn static_location(root: text) -> LocationConfig:
+    LocationConfig(pattern: "/", match_type: "prefix", handler_type: "static", root: root, proxy_pass: "", middlewares: [])
+
+fn get(path: text, headers: [(text, text)]) -> HttpRequestData:
+    HttpRequestData(method: "GET", path: path, query: "", version: "HTTP/1.1", headers: headers,
+        body: "", params: {}, peer_addr: "127.0.0.1")
+
+fn with_worker(port: i64, check: fn(Worker)):
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:{port}"
+    config.locations = [static_location(ROOT)]
+    match Worker.create(0, config, AsyncRouter.new(config.locations), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
+        Ok(created):
+            var worker = created
+            check(worker)
+            worker.abort_start()
+        Err(_): expect("worker").to_equal("created")
+
+describe "ranges of a static file":
+    it "serves a file from the configured root":
+        dir_create_all(ROOT)
+        file_write("{ROOT}/a.txt", "0123456789")
+        with_worker(18961, \w:
+            val answer = w.inline_static_handler(static_location(ROOT), get("/a.txt", []))
+            expect(answer.status).to_equal(200)
+        )
+
+    it "answers one range with 206 and a list of ranges with the whole file":
+        dir_create_all(ROOT)
+        file_write("{ROOT}/a.txt", "0123456789")
+        var many = "bytes=0-"
+        for i in 0..300:
+            many = many + ",0-"
+        with_worker(18963, \w:
+            for ranges in ["bytes=0-1,4-5", many]:
+                val answer = w.inline_static_handler(static_location(ROOT), get("/a.txt", [("Range", ranges)]))
+                expect(answer.status).to_equal(200)
+                expect(answer.body.byte_len() <= 10).to_equal(true)
+            expect(w.inline_static_handler(static_location(ROOT), get("/a.txt", [("Range", "bytes=2-4")])).status).to_equal(206)
+        )

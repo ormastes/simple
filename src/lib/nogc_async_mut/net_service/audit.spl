@@ -1,0 +1,83 @@
+#![allow(primitive_api)] # audit API takes wall-clock milliseconds and reports open/closed as bool, as the audit chain below it does
+# One audit event shape for every service, stored in the hash chain
+# (plan section D5). The chain is process-wide with a single writer.
+
+use std.nogc_async_mut.security.audit_chain.{audit_chain_init, audit_chain_append, audit_chain_verify}
+use std.nogc_async_mut.security.types.{AuditEntry, AuditConfig, SecurityEvent, SecuritySeverity}
+use std.nogc_sync_mut.io.file_ops.{file_fsync, directory_fsync}
+use std.nogc_sync_mut.path.{dirname}
+use std.io_runtime.{file_append_text, file_exists}
+
+val AUDIT_FIELD_MAX_BYTES: i64 = 256
+val AUDIT_HEX: text = "0123456789ABCDEF"
+
+pub struct SvcAuditEvent:
+    service: text
+    peer_addr: text
+    principal: text
+    action: text
+    target: text
+    outcome: text
+    reason: text
+
+var _svc_audit_path: text = ""
+
+# Opens the chain. An existing chain must verify: appending to a damaged file
+# would restart its sequence and hide the damage.
+pub fn svc_audit_open(path: text, fsync_each: bool) -> Result<(), text>:
+    if path.trim() == "":
+        return Err("audit path is empty")
+    if file_exists(path):
+        if audit_chain_verify(path) < 0:
+            return Err("audit chain is damaged: {path}")
+    else:
+        if not file_append_text(path, ""):
+            return Err("audit file cannot be created: {path}")
+        # A new name is durable only once its directory is synced.
+        if fsync_each and not (file_fsync(path) and directory_fsync(dirname(path))):
+            return Err("audit file cannot be synced: {path}")
+    audit_chain_init(path, fsync_each)?
+    _svc_audit_path = path
+    Ok(())
+
+pub fn svc_audit_is_open() -> bool:
+    _svc_audit_path != ""
+
+# Percent-encodes every byte outside a small safe set: peer-controlled text
+# must not be able to forge a field, a JSON token or a line.
+pub fn svc_audit_escape(value: text) -> text:
+    var out = ""
+    var i = 0
+    val n = value.byte_len()
+    val end = if n > AUDIT_FIELD_MAX_BYTES: AUDIT_FIELD_MAX_BYTES else: n
+    while i < end:
+        val b = value.byte_at(i)
+        val safe = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+            b == 45 or b == 46 or b == 95 or b == 47 or b == 58 or b == 64
+        if safe:
+            out = out + value.slice(i, i + 1)
+        else:
+            out = out + "%" + AUDIT_HEX.slice(b / 16, b / 16 + 1) + AUDIT_HEX.slice(b % 16, b % 16 + 1)
+        i = i + 1
+    if n > end: out + "..." else: out
+
+pub fn svc_audit_line(event: SvcAuditEvent) -> text:
+    "peer=" + svc_audit_escape(event.peer_addr) + " principal=" + svc_audit_escape(event.principal) +
+        " action=" + svc_audit_escape(event.action) + " target=" + svc_audit_escape(event.target) +
+        " outcome=" + svc_audit_escape(event.outcome) + " reason=" + svc_audit_escape(event.reason)
+
+# Appends one entry. Err means it is not safely stored; a service must not
+# treat the audited action as recorded. `now_ms` is wall-clock time.
+pub fn svc_audit(event: SvcAuditEvent, now_ms: i64) -> Result<(), text>:
+    if not svc_audit_is_open():
+        return Err("audit chain is not open")
+    var entry = AuditEntry.new(
+        SecurityEvent.RequestProcessed(svc_audit_escape(event.action), 0, if event.outcome == "ok": 0 else: 1),
+        svc_audit_line(event), svc_audit_escape(event.service))
+    entry.timestamp_ms = now_ms
+    if event.outcome != "ok":
+        entry.severity = SecuritySeverity.Warning
+    audit_chain_append(entry, AuditConfig(enabled: true, log_file: _svc_audit_path, log_to_stdout: false,
+        min_severity: SecuritySeverity.Info, mask_secrets: false))
+
+export SvcAuditEvent, svc_audit_open, svc_audit_is_open, svc_audit_escape, svc_audit_line, svc_audit

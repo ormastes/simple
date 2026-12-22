@@ -1,0 +1,134 @@
+#![allow(primitive_api)] # offsets, clusters, sizes and attributes are raw on-disk FAT32 fields
+# FAT32 directory entries as plain bytes: scanning a directory image.
+#
+# Pure functions only. No device, no mount and no cache, so every FAT32 engine
+# (the library one and the kernel one) can use the same rules.
+
+use std.fs_driver.fat32_consts.{FAT32_ATTR_LONG_NAME}
+use std.fs_driver.fat32_parsers.{
+    _parse_short_name, _parse_lfn_slot, _lfn_slot_metadata_valid,
+    _lfn_short_name_checksum, _read_u16_le, _read_u32_le
+}
+
+val FAT32_ENTRY_BYTES: i64 = 32
+val FAT32_ATTR_VOLUME_LABEL: u8 = 0x08
+
+struct Fat32DirRecord:
+    """One live entry and the slots that belong to it.
+
+    `first_offset` is the first long-name slot, or the entry itself when it has
+    no valid long name. Offsets count from the start of the directory image.
+    """
+    at_end: bool
+    name: text
+    short_name: text
+    attr: u8
+    cluster: u32
+    size: u32
+    first_offset: i64
+    entry_offset: i64
+
+fn fat32_entry_cluster(image: [u8], at: i64) -> u32:
+    val high = _read_u16_le(image, at + 20).to_u32()
+    (high << 16) | _read_u16_le(image, at + 26).to_u32()
+
+fn _fat32_record_end(offset: i64) -> Fat32DirRecord:
+    Fat32DirRecord(at_end: true, name: "", short_name: "", attr: 0u8, cluster: 0u32,
+        size: 0u32, first_offset: offset, entry_offset: offset)
+
+fn fat32_next_record(image: [u8], from: i64) -> Fat32DirRecord:
+    """The next live file or directory at or after `from`.
+
+    Deleted slots, volume labels, "." and ".." are passed over. Long-name slots
+    that do not fit the entry behind them are ignored: the entry then goes by
+    its short name.
+    """
+    var off = from
+    var long_name = ""
+    var checksum: i32 = -1
+    var next_sequence: i32 = 0
+    var first_offset: i64 = -1
+    while off + FAT32_ENTRY_BYTES <= image.len():
+        val at = off.to_i32()
+        val first_byte = image[off]
+        if first_byte == 0x00u8:
+            return _fat32_record_end(off)
+        if first_byte == 0xE5u8:
+            first_offset = -1
+            off = off + FAT32_ENTRY_BYTES
+            continue
+        val attr = image[off + 11]
+        if attr == FAT32_ATTR_LONG_NAME:
+            val sequence = (first_byte & 0x1Fu8).to_i32()
+            val valid = _lfn_slot_metadata_valid(image, at)
+            if (first_byte & 0x40u8) != 0u8:
+                long_name = ""
+                checksum = image[off + 13].to_i32()
+                next_sequence = sequence
+                first_offset = off
+            if valid and first_offset >= 0 and sequence == next_sequence and image[off + 13].to_i32() == checksum:
+                long_name = _parse_lfn_slot(image, at) + long_name
+                next_sequence = sequence - 1
+            else:
+                first_offset = -1
+            off = off + FAT32_ENTRY_BYTES
+            continue
+        val short_name = _parse_short_name(image, at)
+        val has_long = (first_offset >= 0 and next_sequence == 0 and long_name != "" and
+            long_name.len() <= 255 and _lfn_short_name_checksum(image, at).to_i32() == checksum)
+        val first_slot = if has_long: first_offset else: off
+        val name = if has_long: long_name else: short_name
+        first_offset = -1
+        if (attr & FAT32_ATTR_VOLUME_LABEL) != 0u8 or name == "." or name == "..":
+            off = off + FAT32_ENTRY_BYTES
+            continue
+        return Fat32DirRecord(at_end: false, name: name, short_name: short_name, attr: attr,
+            cluster: fat32_entry_cluster(image, at), size: _read_u32_le(image, at + 28),
+            first_offset: first_slot, entry_offset: off)
+    _fat32_record_end(off)
+
+fn _fat32_short_byte_legal(b: u8) -> bool:
+    """True for a byte that an 8.3 name can hold without a change of meaning."""
+    if b <= 0x20u8 or b >= 0x7Fu8:
+        return false
+    not (b == 0x22u8 or b == 0x2Au8 or b == 0x2Bu8 or b == 0x2Cu8 or b == 0x2Eu8 or
+         b == 0x2Fu8 or b == 0x3Au8 or b == 0x3Bu8 or b == 0x3Cu8 or b == 0x3Du8 or
+         b == 0x3Eu8 or b == 0x3Fu8 or b == 0x5Bu8 or b == 0x5Cu8 or b == 0x5Du8 or b == 0x7Cu8)
+
+fn fat32_short_name_field(name: text) -> Result<[u8], text>:
+    """The 11 name bytes for a name that fits 8.3, in upper case.
+
+    Any other name is refused. It must never be cut: two long names would
+    otherwise become the same file.
+    """
+    val refused = "FAT32 name does not fit 8.3; long names cannot be created yet"
+    var field: [u8] = []
+    var i: i64 = 0
+    while i < 11:
+        field.push(0x20u8)
+        i = i + 1
+    val bytes = name.bytes()
+    val count: i64 = bytes.len()
+    var dot: i64 = -1
+    i = 0
+    while i < count:
+        val b = bytes[i]
+        if b == 0x2Eu8:
+            if dot >= 0:
+                return Err(refused)
+            dot = i
+        elif not _fat32_short_byte_legal(b):
+            return Err(refused)
+        else:
+            val upper = if b >= 0x61u8 and b <= 0x7Au8: b - 32u8 else: b
+            val at = if dot < 0: i else: 8 + i - dot - 1
+            if (dot < 0 and at >= 8) or at >= 11:
+                return Err(refused)
+            field[at] = upper
+        i = i + 1
+    if count == 0 or dot == 0 or dot == count - 1:
+        return Err(refused)
+    Ok(field)
+
+export Fat32DirRecord, fat32_next_record, fat32_entry_cluster, fat32_short_name_field
+export FAT32_ENTRY_BYTES, FAT32_ATTR_VOLUME_LABEL
