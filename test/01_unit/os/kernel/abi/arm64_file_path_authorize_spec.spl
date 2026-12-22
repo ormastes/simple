@@ -1,0 +1,114 @@
+"""
+## Purpose and audience
+The path gate behind the ARM64 C file handlers: a program may open, delete or
+rename only what its permission record allows. Runs the real gate over simulated
+user memory, for kernel maintainers.
+"""
+# @req REQ-SSPEC-OS
+use std.spec.{describe, it, expect, step}
+use os.kernel.abi.syscall_shim_file.{spl_shim_file_path_authorize}
+use os.kernel.abi.syscall_shim_state.{g_shim_scheduler, g_shim_ipc}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read8, mmio_write8, mmio_write64}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.syscall_file.{cwd_set}
+use os.kernel.memory.vmm_core.{vmm_publish_kernel_pml4}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet, CapabilityToken}
+
+val _OPEN: u64 = 30
+val _UNLINK: u64 = 39
+val _RENAME_OLD: u64 = 44
+val _RENAME_NEW: u64 = 4400
+val _USER: u64 = 0x7000
+val _DATA: u64 = 0x124000
+val _OUT: u64 = 0x200000
+
+fn _token(kind: CapabilityKind, id: u64) -> CapabilityToken:
+    CapabilityToken(kind: kind, generation: id, owner: 0u64, token_id: id,
+        parent_token_id: 0u64, depth: 0)
+
+fn _launch(kinds: [CapabilityKind]):
+    """Bind a program holding exactly these grants, with one mapped user page."""
+    mmio_reset_for_test()
+    mmio_write64(0x120000, 0x121007)
+    mmio_write64(0x121000, 0x122007)
+    mmio_write64(0x122000, 0x123007)
+    mmio_write64(0x123038, 0x124007)
+    vmm_publish_kernel_pml4(0x120000, 0)
+    var tokens: [CapabilityToken] = []
+    for kind in kinds:
+        tokens.push(_token(kind, tokens.len() as u64 + 1u64))
+    g_shim_scheduler = Scheduler.new_bootstrap()
+    var ipc = IpcManager.new()
+    ipc.cap_manager.init_task(g_shim_scheduler.get_current(),
+        CapabilitySet(caps: tokens, is_pledged: true))
+    g_shim_ipc = ipc
+
+fn _drop_record():
+    g_shim_ipc = IpcManager.new()
+
+fn _ask(operation: u64, path: text, flags: u64, cap: u64) -> i64:
+    var word: u64 = 0
+    var i: u64 = 0
+    while i < path.len() as u64:
+        word = word | ((path.byte_at(i as i64) as u64) << ((i % 8) * 8))
+        if i % 8 == 7 or i + 1 == path.len() as u64:
+            mmio_write64(_DATA + i - (i % 8), word)
+            word = 0
+        i = i + 1
+    spl_shim_file_path_authorize(operation, _USER, path.len() as u64, flags, _OUT, cap)
+
+fn _answer(length: i64) -> text:
+    var out = ""
+    var i: u64 = 0
+    while i < length as u64:
+        out = out + mmio_read8(_OUT + i).chr()
+        i = i + 1
+    out
+
+describe "ARM64 file path gate":
+    it "allows a read grant to be read and nothing more":
+        step("Open the granted file, then try every way to change it")
+        _launch([CapabilityKind.FileRead(path_prefix: "/hello.spl")])
+        expect(_ask(_OPEN, "/hello.spl", 0, 127)).to_equal(10)
+        expect(_answer(10)).to_equal("/hello.spl")
+        expect(_ask(_OPEN, "/hello.spl", 1, 127)).to_equal(-1)
+        expect(_ask(_OPEN, "/hello.spl", 2, 127)).to_equal(-1)
+        expect(_ask(_OPEN, "/hello.spl", 64, 127)).to_equal(-1)
+        expect(_ask(_UNLINK, "/hello.spl", 0, 127)).to_equal(-1)
+        expect(_ask(_RENAME_OLD, "/hello.spl", 0, 127)).to_equal(-1)
+        expect(_ask(_RENAME_NEW, "/hello.spl", 0, 127)).to_equal(-1)
+
+    it "refuses paths nobody granted and programs without a record":
+        step("Ask for another file, then drop the record")
+        _launch([CapabilityKind.FileRead(path_prefix: "/hello.spl")])
+        expect(_ask(_OPEN, "/SYS/SRVDB.KEY", 0, 127)).to_equal(-1)
+        _drop_record()
+        expect(_ask(_OPEN, "/hello.spl", 0, 127)).to_equal(-1)
+
+    it "needs write to delete, and create as well to rename onto a name":
+        step("Hold write alone, then write and create")
+        _launch([CapabilityKind.FileWrite(path_prefix: "/tmp")])
+        expect(_ask(_UNLINK, "/tmp/a", 0, 127)).to_equal(6)
+        expect(_ask(_RENAME_OLD, "/tmp/a", 0, 127)).to_equal(6)
+        expect(_ask(_RENAME_NEW, "/tmp/b", 0, 127)).to_equal(-1)
+        _launch([CapabilityKind.FileWrite(path_prefix: "/tmp"),
+            CapabilityKind.FileCreate(path_prefix: "/tmp")])
+        expect(_ask(_RENAME_NEW, "/tmp/b", 0, 127)).to_equal(6)
+
+    it "decides on the resolved path and returns that path":
+        step("Use a relative name and a climb out of the granted folder")
+        _launch([CapabilityKind.FileRead(path_prefix: "/tmp")])
+        expect(cwd_set(g_shim_scheduler.get_current().id, [47u8, 116u8, 109u8, 112u8])).to_equal(true)
+        expect(_answer(_ask(_OPEN, "a", 0, 127))).to_equal("/tmp/a")
+        expect(_ask(_OPEN, "/tmp/../etc/pw", 0, 127)).to_equal(-1)
+
+    it "refuses protected data, unknown operations and paths that do not fit":
+        step("Hold every file permission and still be refused")
+        _launch([CapabilityKind.FileRead(path_prefix: "/"),
+            CapabilityKind.FileWrite(path_prefix: "/"),
+            CapabilityKind.FileCreate(path_prefix: "/")])
+        expect(_ask(_OPEN, "/tmp/a", 66, 127)).to_equal(6)
+        expect(_ask(_OPEN, "/srv/data/x", 0, 127)).to_equal(-1)
+        expect(_ask(31, "/tmp/a", 0, 127)).to_equal(-22)
+        expect(_ask(_OPEN, "/tmp/a", 0, 5)).to_equal(-36)

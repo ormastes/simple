@@ -1,6 +1,7 @@
 /* Kernel supplies a preopened FD on the user stack. Exercise the production
  * exception vector and VirtIO queue, including one host-injected flush EIO. */
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#include "arm64_allow_all_files.h"
 
 extern const unsigned char fs_user_start[], fs_user_end[];
 __asm__(
