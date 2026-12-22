@@ -1,0 +1,63 @@
+"""SCV network remote: the host a URL really names decides every origin check.
+
+A URL authority is `[userinfo@]host[:port]`. The transport must judge the host a
+client would connect to, so user info in front of `@` or a name that only starts
+like a private address never counts as loopback or as the same origin.
+All calls below stop at a refusal or an argument check; none touches a network.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.driver.scv.network_remote.{scv_network_push_chunked, scv_network_config_set_tls_no_verify, scv_resumable_download_chunked}
+
+# A zero chunk size is refused right after the origin check passes, so this
+# answer means "same origin accepted" without reading any source.
+val ORIGIN_ACCEPTED: text = "ERROR resumable-download chunk_bytes must be > 0\n"
+
+fn origin_result(base_url: text, pack_url: text) -> text:
+    scv_resumable_download_chunked(base_url, pack_url, "", "", 0, ".")
+
+describe "SCV pack origin check":
+    it "refuses a foreign host hidden behind user info that looks like the base origin":
+        for pack in ["https://good.example:443@10.0.0.1/p", "https://good.example@evil.example/p",
+                "https://good.example:x@y@evil.example/p"]:
+            step("Offer {pack} to a client of https://good.example")
+            expect(origin_result("https://good.example", pack)).to_start_with("ERROR ssrf")
+
+    it "refuses an authority that URL parsers read differently":
+        expect(origin_result("https://good.example", "https://good.example\\@evil.example/p")).to_start_with("ERROR ssrf")
+        expect(origin_result("https://good.example", "https:///p")).to_start_with("ERROR ssrf")
+        expect(origin_result("https://[::1]", "https://[::1]evil.example/p")).to_start_with("ERROR ssrf")
+        expect(scv_network_push_chunked("https://good.example\\@evil.example", "", "../unsafe", 1))
+            .to_equal("ERROR network remote URL has no usable host\n")
+
+    it "compares bracketed IPv6 hosts in full":
+        expect(origin_result("https://[2001:db8::1]", "https://[::1]/p")).to_start_with("ERROR ssrf")
+        expect(origin_result("https://[2001:db8::1]:8443", "https://[2001:db8::1]:8443/p")).to_equal(ORIGIN_ACCEPTED)
+
+    it "treats a missing port as the default port of the scheme":
+        expect(origin_result("https://good.example", "https://good.example:8443/p")).to_start_with("ERROR ssrf port")
+        expect(origin_result("https://good.example", "https://good.example:443/p")).to_equal(ORIGIN_ACCEPTED)
+
+    it "still accepts a pack on the same origin":
+        expect(origin_result("https://good.example", "https://GOOD.example/p?a=b@c")).to_equal(ORIGIN_ACCEPTED)
+        expect(origin_result("http://127.0.0.1:8080", "http://127.0.0.1:8080/p")).to_equal(ORIGIN_ACCEPTED)
+
+describe "SCV loopback exceptions":
+    it "requires https when only the user info names loopback":
+        val refused = scv_network_push_chunked("http://127.0.0.1:80@evil.example", "", "../unsafe", 1)
+        expect(refused).to_equal("ERROR https required for non-loopback remote\n")
+
+    it "keeps plain http for real loopback hosts, IPv6 included":
+        for base in ["http://127.0.0.1:8080", "http://localhost", "http://[::1]:8080"]:
+            step("Push to {base} reaches the repository checks")
+            val answer = scv_network_push_chunked(base, "", "../unsafe", 1)
+            expect(answer.contains("https required")).to_be(false)
+
+    it "does not disable TLS verification for public names that start like private addresses":
+        for base in ["https://10.evil.example", "https://127.evil.example", "https://192.168.evil.example",
+                "https://172.16.evil.example", "https://fd-evil.example", "https://127.0.0.1:443@evil.example"]:
+            step("Ask to skip verification for {base}")
+            expect(scv_network_config_set_tls_no_verify(base)).to_equal("ERROR tls_verify=false only permitted for loopback\n")
+
+    it "keeps the existing exception for loopback and private literals":
+        for base in ["https://127.0.0.1:8443", "https://10.0.0.1", "https://172.31.0.1", "https://[fd00::1]"]:
+            expect(scv_network_config_set_tls_no_verify(base)).to_start_with("network-config set-tls-no-verify")

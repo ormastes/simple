@@ -38,69 +38,72 @@ fn scv_net_url_scheme(url: text) -> text:
         return ""
     url[0:colon].lower()
 
-fn scv_net_url_host(url: text) -> text:
-    # strip scheme://
-    var s = url
+# `host[:port]` of a URL (RFC 3986 authority without its user info), or "" when
+# there is no host or the authority is ambiguous. User info ends at the LAST
+# "@", so `trusted:80@other` names `other`. A backslash, blank or control
+# character is refused because URL parsers disagree about where the host ends.
+fn _scv_net_host_port(url: text) -> text:
     val scheme_end = url.index_of("://")
-    if scheme_end >= 0:
-        s = url[scheme_end + 3:]
-    # strip path/query/fragment
-    var host_end = s.len()
-    var i = 0
-    while i < s.len():
-        val c = s[i:i+1]
-        if c == "/" or c == "?" or c == "#":
-            host_end = i
-            break
-        i = i + 1
-    # strip port
-    val host_part = s[0:host_end]
-    val port_colon = host_part.index_of(":")
-    if port_colon >= 0:
-        return host_part[0:port_colon].lower()
-    host_part.lower()
+    var authority = if scheme_end >= 0: url[scheme_end + 3:] else: url
+    for stop in ["/", "?", "#"]:
+        val cut = authority.index_of(stop)
+        if cut >= 0:
+            authority = authority[0:cut]
+    for bad in ["\\", " ", "\t", "\r", "\n"]:
+        if authority.contains(bad):
+            return ""
+    val pieces = authority.split("@")
+    pieces[pieces.len() - 1]
 
-fn scv_net_url_port(url: text) -> text:
-    var s = url
-    val scheme_end = url.index_of("://")
-    if scheme_end >= 0:
-        s = url[scheme_end + 3:]
-    var host_end = s.len()
-    var i = 0
-    while i < s.len():
-        val c = s[i:i+1]
-        if c == "/" or c == "?" or c == "#":
-            host_end = i
-            break
-        i = i + 1
-    val host_part = s[0:host_end]
-    val port_colon = host_part.index_of(":")
+# Lower-case host; an IPv6 literal is returned without its brackets.
+fn scv_net_url_host(url: text) -> text:
+    val host_port = _scv_net_host_port(url)
+    if host_port.starts_with("["):
+        val close = host_port.index_of("]")
+        val after = if close >= 0: host_port[close + 1:] else: "unclosed"
+        if after != "" and not after.starts_with(":"):
+            return ""
+        return host_port[1:close].lower()
+    val port_colon = host_port.index_of(":")
     if port_colon >= 0:
-        return host_part[port_colon + 1:]
-    ""
+        return host_port[0:port_colon].lower()
+    host_port.lower()
+
+# Explicit port, else the scheme's default, so origins compare as (host, port).
+fn scv_net_url_port(url: text) -> text:
+    var rest = _scv_net_host_port(url)
+    val close = rest.index_of("]")
+    if close >= 0:
+        rest = rest[close + 1:]
+    val port_colon = rest.index_of(":")
+    if port_colon >= 0 and port_colon + 1 < rest.len():
+        return rest[port_colon + 1:]
+    if scv_net_url_scheme(url) == "https": "443" else: "80"
 
 fn scv_net_is_rfc1918_or_loopback(host: text) -> bool:
     if host == "localhost":
         return true
     if host == "::1":
         return true
-    if host.starts_with("127."):
+    # fc00::/7 — only an IPv6 literal contains ":"
+    if host.contains(":"):
+        return host.starts_with("fc") or host.starts_with("fd")
+    # Private ranges apply to IPv4 literals only: `10.example.com` is a name.
+    val parts = host.split(".")
+    if parts.len() != 4:
+        return false
+    var octets: [i64] = []
+    for part in parts:
+        val octet = try_parse_int(part) ?? -1
+        if octet < 0 or octet > 255:
+            return false
+        octets.push(octet)
+    if octets[0] == 127 or octets[0] == 10:
         return true
-    if host.starts_with("10."):
-        return true
-    if host.starts_with("192.168."):
+    if octets[0] == 192 and octets[1] == 168:
         return true
     # 172.16.0.0/12 — 172.16.x.x through 172.31.x.x
-    if host.starts_with("172."):
-        val rest = host[4:]
-        val dot = rest.index_of(".")
-        if dot >= 0:
-            val octet = rest[0:dot].to_int() ?? -1
-            if octet >= 16 and octet <= 31:
-                return true
-    if host.starts_with("fc") or host.starts_with("fd"):
-        return true
-    false
+    octets[0] == 172 and octets[1] >= 16 and octets[1] <= 31
 
 # Returns "" on success, or an error message starting with "ERROR ssrf".
 fn scv_ssrf_origin_check(base_url: text, target_url: text) -> text:
@@ -110,11 +113,9 @@ fn scv_ssrf_origin_check(base_url: text, target_url: text) -> text:
         return "ERROR ssrf scheme mismatch: {target_url}\n"
     val base_host = scv_net_url_host(base_url)
     val target_host = scv_net_url_host(target_url)
-    if base_host != target_host:
+    if target_host == "" or base_host != target_host:
         return "ERROR ssrf host mismatch: {target_url}\n"
-    val base_port = scv_net_url_port(base_url)
-    val target_port = scv_net_url_port(target_url)
-    if base_port != "" and target_port != "" and base_port != target_port:
+    if scv_net_url_port(base_url) != scv_net_url_port(target_url):
         return "ERROR ssrf port mismatch: {target_url}\n"
     # Reject RFC1918/loopback hosts unless base_url itself is loopback
     if scv_net_is_rfc1918_or_loopback(target_host):
@@ -133,8 +134,8 @@ fn scv_validate_refs_response(base_url: text, refs_body: text) -> text:
         val parts = trimmed.split("|")
         if parts.len() >= 3:
             val pack_url = parts[2]
-            # Only SSRF-check entries that look like URLs
-            if pack_url.starts_with("http://") or pack_url.starts_with("https://"):
+            # Every URL is checked (any scheme, any case); other entries are paths
+            if pack_url.contains("://"):
                 val check = scv_ssrf_origin_check(base_url, pack_url)
                 if check.starts_with("ERROR"):
                     return check
@@ -240,6 +241,8 @@ fn scv_net_is_loopback_url(url: text) -> bool:
 
 fn scv_net_validate_base_url(base_url: text) -> text:
     val scheme = scv_net_url_scheme(base_url)
+    if (scheme == "https" or scheme == "http") and scv_net_url_host(base_url) == "":
+        return "ERROR network remote URL has no usable host\n"
     if scheme == "https":
         return ""
     if scheme == "http":
