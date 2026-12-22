@@ -1,0 +1,638 @@
+# SQL expressions, compiled once per statement and evaluated per row.
+#
+# Compilation resolves every column to a slot of the joined row, binds the
+# parameters, and fixes the affinity each comparison applies, so a statement
+# naming an unknown or ambiguous column is refused before any row is read.
+# Aggregates compile to slots after the joined row's, filled in per group.
+use std.database.sql.types.{DbValue}
+use nogc_sync_mut.db.dbfs_engine.sql_parser.{SqlExprKind, SqlExpr}
+use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{_fts_match_value, _pdb_i64_from_text}
+
+@unsafe(reason: "raw SIMD text search ABI; negative result is not found", capabilities: [ffi])
+extern fn rt_simd_str_search(haystack: text, needle: text) -> i64
+
+val _PX_CONST: i32 = 0
+val _PX_SLOT: i32 = 1
+val _PX_AND: i32 = 2
+val _PX_OR: i32 = 3
+val _PX_NOT: i32 = 4
+val _PX_IS_NULL: i32 = 5
+val _PX_NOT_NULL: i32 = 6
+val _PX_IN: i32 = 7
+val _PX_LIKE: i32 = 8
+val _PX_MATCH: i32 = 9
+val _PX_EQ: i32 = 10
+val _PX_NE: i32 = 11
+val _PX_LT: i32 = 12
+val _PX_LE: i32 = 13
+val _PX_GT: i32 = 14
+val _PX_GE: i32 = 15
+val _PX_ADD: i32 = 20
+val _PX_SUB: i32 = 21
+val _PX_MUL: i32 = 22
+val _PX_DIV: i32 = 23
+val _PX_MOD: i32 = 24
+val _PX_CONCAT: i32 = 25
+val _PX_NEG: i32 = 26
+val _PX_CASE: i32 = 27
+val _PX_CAST: i32 = 28
+val _PX_CALL: i32 = 29
+
+class _Px:
+    op: i32
+    # Column slot of _PX_SLOT.
+    slot: i32
+    # Constant value of _PX_CONST.
+    value: DbValue
+    # Function name of _PX_CALL.
+    name: text
+    # Comparison: affinity applied to the left operand. Slot and cast: its own.
+    affinity: i32
+    # Comparison: affinity applied to the right operand.
+    right_affinity: i32
+    # Highest slot read anywhere below, -1 for a constant expression.
+    top_slot: i32
+    args: [_Px]
+
+class _PxAggregate:
+    name: text
+    distinct: bool
+    # Empty for COUNT(*).
+    args: [_Px]
+
+class _PxScope:
+    # One entry per slot of the joined row; names in lower case.
+    tables: [text]
+    names: [text]
+    affinities: [i32]
+    # Slots visible now: a join condition sees only the tables up to its own.
+    visible: i32
+    params: [DbValue]
+    # Select-list aliases, usable where no column has the name.
+    alias_names: [text]
+    aliases: [_Px]
+    allow_aggregates: bool
+    aggregates: [_PxAggregate]
+    # First compile error; "" while the statement is valid.
+    error: text
+
+fn _px_scope(params: [DbValue]) -> _PxScope:
+    _PxScope(tables: [], names: [], affinities: [], visible: 0, params: params,
+        alias_names: [], aliases: [], allow_aggregates: false, aggregates: [], error: "")
+
+fn _px_add_table(scope: _PxScope, alias: text, cols: [text], affinity: [i32]):
+    val lowered = alias.to_lower()
+    for i in 0..cols.len():
+        scope.tables.push(lowered)
+        scope.names.push(cols[i].to_lower())
+        scope.affinities.push(affinity[i])
+    scope.visible = scope.names.len() as i32
+
+fn _px_fail(scope: _PxScope, message: text) -> _Px:
+    if scope.error == "":
+        scope.error = message
+    _px_const(DbValue.Null)
+
+fn _px_const(value: DbValue) -> _Px:
+    _Px(op: _PX_CONST, slot: -1, value: value, name: "", affinity: 0, right_affinity: 0, top_slot: -1, args: [])
+
+fn _px_slot(slot: i32, affinity: i32) -> _Px:
+    _Px(op: _PX_SLOT, slot: slot, value: DbValue.Null, name: "", affinity: affinity, right_affinity: 0, top_slot: slot, args: [])
+
+fn _px_node(op: i32, args: [_Px]) -> _Px:
+    var top: i32 = -1
+    for arg in args:
+        if arg.top_slot > top: top = arg.top_slot
+    _Px(op: op, slot: -1, value: DbValue.Null, name: "", affinity: 0, right_affinity: 0, top_slot: top, args: args)
+
+# Slot of a column reference: >= 0, -1 when unknown, -2 when ambiguous.
+fn _px_resolve(scope: _PxScope, reference: text) -> i32:
+    var dot: i64 = 0
+    while dot < reference.byte_len() and reference.byte_at(dot) != 46: dot = dot + 1
+    if dot == reference.byte_len(): dot = -1
+    val wanted_table = if dot >= 0: reference.slice(0, dot).to_lower() else: ""
+    val wanted = if dot >= 0: reference.slice(dot + 1, reference.byte_len()).to_lower() else: reference.to_lower()
+    var found: i32 = -1
+    var i: i32 = 0
+    while i < scope.visible:
+        if scope.names[i] == wanted and (dot < 0 or scope.tables[i] == wanted_table):
+            if found >= 0:
+                return -2
+            found = i
+        i = i + 1
+    found
+
+fn _px_column(scope: _PxScope, reference: text) -> _Px:
+    val slot = _px_resolve(scope, reference)
+    if slot >= 0:
+        return _px_slot(slot, scope.affinities[slot])
+    if slot == -2:
+        return _px_fail(scope, "ambiguous column name: " + reference)
+    val alias = _px_alias(scope, reference)
+    if alias >= 0:
+        return scope.aliases[alias]
+    val lowered = reference.to_lower()
+    if lowered == "true":
+        return _px_const(DbValue.Bool(value: true))
+    if lowered == "false":
+        return _px_const(DbValue.Bool(value: false))
+    _px_fail(scope, "no such column: " + reference)
+
+fn _px_alias(scope: _PxScope, name: text) -> i32:
+    val wanted = name.to_lower()
+    var i: i32 = 0
+    while i < scope.alias_names.len() as i32:
+        if scope.alias_names[i].to_lower() == wanted:
+            return i
+        i = i + 1
+    return -1
+
+fn _px_is_aggregate(name: text, arg_count: i64) -> bool:
+    if name == "count" or name == "sum" or name == "avg" or name == "total":
+        return true
+    (name == "min" or name == "max") and arg_count == 1
+
+fn _px_literal(spelling: text) -> DbValue:
+    if spelling == "NULL":
+        return DbValue.Null
+    _number_from_text(spelling)
+
+fn _px_binary_op(op: text) -> i32:
+    if op == "=": return _PX_EQ
+    if op == "!=": return _PX_NE
+    if op == "<": return _PX_LT
+    if op == "<=": return _PX_LE
+    if op == ">": return _PX_GT
+    if op == ">=": return _PX_GE
+    if op == "+": return _PX_ADD
+    if op == "-": return _PX_SUB
+    if op == "*": return _PX_MUL
+    if op == "/": return _PX_DIV
+    if op == "%": return _PX_MOD
+    if op == "||": return _PX_CONCAT
+    if op == "AND": return _PX_AND
+    if op == "OR": return _PX_OR
+    if op == "LIKE": return _PX_LIKE
+    if op == "MATCH": return _PX_MATCH
+    return -1
+
+fn _px_own_affinity(px: _Px) -> i32:
+    if px.op == _PX_SLOT or px.op == _PX_CAST: px.affinity else: _AFF_NONE
+
+# A comparison converts one side to the other's kind: to a number when the other
+# is a numeric column, to text when only the other is a text column.
+fn _px_compare(op: i32, left: _Px, right: _Px) -> _Px:
+    val la = _px_own_affinity(left)
+    val ra = _px_own_affinity(right)
+    val left_numeric = la != _AFF_NONE and la != _AFF_TEXT
+    val right_numeric = ra != _AFF_NONE and ra != _AFF_TEXT
+    var to_left = _AFF_NONE
+    var to_right = _AFF_NONE
+    if left_numeric and not right_numeric: to_right = _AFF_NUMERIC
+    elif right_numeric and not left_numeric: to_left = _AFF_NUMERIC
+    elif la == _AFF_TEXT and ra == _AFF_NONE: to_right = _AFF_TEXT
+    elif ra == _AFF_TEXT and la == _AFF_NONE: to_left = _AFF_TEXT
+    var a = left
+    var b = right
+    if a.op == _PX_CONST:
+        a = _px_const(_cell_apply(to_left, a.value))
+        to_left = _AFF_NONE
+    if b.op == _PX_CONST:
+        b = _px_const(_cell_apply(to_right, b.value))
+        to_right = _AFF_NONE
+    val node = _px_node(op, [a, b])
+    node.affinity = to_left
+    node.right_affinity = to_right
+    node
+
+fn _px_compile(expr: SqlExpr, scope: _PxScope) -> _Px:
+    if expr.kind == SqlExprKind.Column:
+        return _px_column(scope, expr.value)
+    if expr.kind == SqlExprKind.Literal:
+        return _px_const(_px_literal(expr.value))
+    if expr.kind == SqlExprKind.Text:
+        return _px_const(DbValue.Text(value: expr.value))
+    if expr.kind == SqlExprKind.Placeholder:
+        val ordinal = _pdb_i64_from_text(expr.value)
+        if ordinal >= scope.params.len():
+            return _px_fail(scope, "no value bound to parameter {ordinal + 1}")
+        return _px_const(scope.params[ordinal])
+    if expr.kind == SqlExprKind.BinaryOp:
+        val op = _px_binary_op(expr.value)
+        if op < 0:
+            return _px_fail(scope, "unsupported operator: " + expr.value)
+        val left = _px_compile(expr.left!, scope)
+        val right = _px_compile(expr.right!, scope)
+        if op >= _PX_EQ and op <= _PX_GE:
+            return _px_compare(op, left, right)
+        return _px_fold(_px_node(op, [left, right]))
+    if expr.kind == SqlExprKind.UnaryOp:
+        val inner = expr.left!
+        if expr.value == "-" and inner.kind == SqlExprKind.Literal and inner.value != "NULL":
+            # One literal, so that the lowest i64 stays an integer.
+            return _px_const(_px_literal("-" + inner.value))
+        val operand = _px_compile(inner, scope)
+        return _px_fold(_px_node(if expr.value == "-": _PX_NEG else: _PX_NOT, [operand]))
+    if expr.kind == SqlExprKind.IsNull:
+        return _px_node(_PX_IS_NULL, [_px_compile(expr.left!, scope)])
+    if expr.kind == SqlExprKind.IsNotNull:
+        return _px_node(_PX_NOT_NULL, [_px_compile(expr.left!, scope)])
+    if expr.kind == SqlExprKind.Between:
+        val target = _px_compile(expr.left!, scope)
+        val low = _px_compare(_PX_GE, target, _px_compile(expr.args[0], scope))
+        val high = _px_compare(_PX_LE, target, _px_compile(expr.args[1], scope))
+        return _px_node(_PX_AND, [low, high])
+    if expr.kind == SqlExprKind.InList:
+        # The list is converted to the kind of the left side, never the reverse.
+        val target = _px_compile(expr.left!, scope)
+        val own = _px_own_affinity(target)
+        var args: [_Px] = [target]
+        for item in expr.args:
+            val member = _px_compile(item, scope)
+            args.push(if member.op == _PX_CONST: _px_const(_cell_apply(own, member.value)) else: member)
+        val node = _px_node(_PX_IN, args)
+        node.right_affinity = own
+        return node
+    if expr.kind == SqlExprKind.FunctionCall:
+        return _px_compile_call(expr, scope)
+    if expr.kind == SqlExprKind.Star:
+        return _px_fail(scope, "* is not an expression")
+    _px_fail(scope, "unsupported expression")
+
+fn _px_compile_call(expr: SqlExpr, scope: _PxScope) -> _Px:
+    val name = expr.value.to_lower()
+    val count = expr.args.len()
+    var distinct = false
+    if expr.left.?: distinct = true
+    if _px_is_aggregate(name, count):
+        if not scope.allow_aggregates:
+            return _px_fail(scope, "misuse of aggregate: " + expr.value + "()")
+        val star = count == 1 and expr.args[0].kind == SqlExprKind.Star
+        if (star or count == 0) and name != "count":
+            return _px_fail(scope, "wrong number of arguments to function " + expr.value + "()")
+        if count > 1 or (count == 0 and distinct):
+            return _px_fail(scope, "wrong number of arguments to function " + expr.value + "()")
+        var args: [_Px] = []
+        if count == 1 and not star:
+            scope.allow_aggregates = false
+            val arg = _px_compile(expr.args[0], scope)
+            scope.allow_aggregates = true
+            # An output alias can bring in an aggregate too.
+            if arg.top_slot >= scope.names.len():
+                return _px_fail(scope, "misuse of aggregate: " + expr.value + "()")
+            args.push(arg)
+        val slot = scope.names.len() as i32 + scope.aggregates.len() as i32
+        scope.aggregates.push(_PxAggregate(name: name, distinct: distinct, args: args))
+        return _px_slot(slot, _AFF_NONE)
+    if distinct:
+        return _px_fail(scope, "DISTINCT is only for aggregates")
+    var args: [_Px] = []
+    for item in expr.args:
+        args.push(if name == "cast" and args.len() == 1: _px_const(DbValue.Text(value: item.value)) else: _px_compile(item, scope))
+    if name == "cast":
+        val node = _px_node(_PX_CAST, args)
+        node.affinity = _px_cast_affinity(expr.args[1].value.to_lower())
+        return _px_fold(node)
+    if name == "case":
+        return _px_node(_PX_CASE, args)
+    val valid = if name == "length" or name == "upper" or name == "lower" or name == "abs" or name == "typeof": count == 1
+        elif name == "trim" or name == "ltrim" or name == "rtrim": count == 1
+        elif name == "substr" or name == "substring": count == 2 or count == 3
+        elif name == "replace": count == 3
+        elif name == "round": count == 1 or count == 2
+        elif name == "ifnull" or name == "nullif" or name == "fts_match": count == 2
+        elif name == "coalesce" or name == "min" or name == "max": count >= 2
+        else: false
+    if not valid:
+        return _px_fail(scope, "no such function: {expr.value}/{count}")
+    val node = _px_node(_PX_CALL, args)
+    node.name = name
+    node
+
+fn _px_cast_affinity(type_name: text) -> i32:
+    if type_name == "integer" or type_name == "int" or type_name == "bigint" or type_name == "smallint": return _AFF_INTEGER
+    if type_name == "real" or type_name == "float" or type_name == "double": return _AFF_REAL
+    if type_name == "boolean" or type_name == "bool" or type_name == "numeric" or type_name == "decimal": return _AFF_NUMERIC
+    if type_name == "blob" or type_name == "binary" or type_name == "bytea": return _AFF_NONE
+    _AFF_TEXT
+
+# A node over constants only is itself a constant.
+fn _px_fold(node: _Px) -> _Px:
+    for arg in node.args:
+        if arg.op != _PX_CONST:
+            return node
+    _px_const(_px_eval(node, []))
+
+# ── Evaluation ───────────────────────────────────────────────────────────
+
+# Three-valued condition: 1 true, 0 false, -1 unknown (NULL).
+fn _px_test(px: _Px, row: [DbValue]) -> i32:
+    if px.op >= _PX_EQ and px.op <= _PX_GE:
+        val a = _cell_apply(px.affinity, _px_eval(px.args[0], row))
+        val b = _cell_apply(px.right_affinity, _px_eval(px.args[1], row))
+        if a.is_null() or b.is_null():
+            return -1
+        val order = _cell_cmp(a, b)
+        val holds = if px.op == _PX_EQ: order == 0
+            elif px.op == _PX_NE: order != 0
+            elif px.op == _PX_LT: order < 0
+            elif px.op == _PX_LE: order <= 0
+            elif px.op == _PX_GT: order > 0
+            else: order >= 0
+        return if holds: 1 else: 0
+    if px.op == _PX_AND:
+        val left = _px_test(px.args[0], row)
+        if left == 0: return 0
+        val right = _px_test(px.args[1], row)
+        if right == 0: return 0
+        return if left == 1 and right == 1: 1 else: -1
+    if px.op == _PX_OR:
+        val left = _px_test(px.args[0], row)
+        if left == 1: return 1
+        val right = _px_test(px.args[1], row)
+        if right == 1: return 1
+        return if left == 0 and right == 0: 0 else: -1
+    if px.op == _PX_NOT:
+        val inner = _px_test(px.args[0], row)
+        return if inner < 0: -1 else: 1 - inner
+    if px.op == _PX_IS_NULL:
+        return if _px_eval(px.args[0], row).is_null(): 1 else: 0
+    if px.op == _PX_NOT_NULL:
+        return if _px_eval(px.args[0], row).is_null(): 0 else: 1
+    if px.op == _PX_IN:
+        return _px_test_in(px, row)
+    if px.op == _PX_LIKE or px.op == _PX_MATCH:
+        val a = _px_eval(px.args[0], row)
+        val b = _px_eval(px.args[1], row)
+        if a.is_null() or b.is_null():
+            return -1
+        val holds = if px.op == _PX_LIKE: _like(b.to_text(), a.to_text()) else: _fts_match_value(a.to_text(), b.to_text())
+        return if holds: 1 else: 0
+    match _cell_number(_px_eval(px, row)):
+        DbValue.Integer(value): if value != 0: 1 else: 0
+        DbValue.Real(value): if value != 0.0: 1 else: 0
+        _: -1
+
+fn _px_test_in(px: _Px, row: [DbValue]) -> i32:
+    if px.args.len() == 1:
+        return 0
+    val target = _px_eval(px.args[0], row)
+    if target.is_null():
+        return -1
+    var unknown = false
+    var i: i32 = 1
+    while i < px.args.len() as i32:
+        val item = _px_eval(px.args[i], row)
+        if item.is_null():
+            unknown = true
+        elif _cell_cmp(target, _cell_apply(px.right_affinity, item)) == 0:
+            return 1
+        i = i + 1
+    if unknown: -1 else: 0
+
+fn _px_eval(px: _Px, row: [DbValue]) -> DbValue:
+    if px.op == _PX_SLOT:
+        return row[px.slot]
+    if px.op == _PX_CONST:
+        return px.value
+    if px.op < _PX_ADD:
+        val holds = _px_test(px, row)
+        return if holds < 0: DbValue.Null else: DbValue.Integer(value: holds as i64)
+    if px.op == _PX_CASE:
+        var i: i32 = 0
+        while i + 1 < px.args.len() as i32:
+            if _px_test(px.args[i], row) == 1:
+                return _px_eval(px.args[i + 1], row)
+            i = i + 2
+        return if i < px.args.len() as i32: _px_eval(px.args[i], row) else: DbValue.Null
+    if px.op == _PX_CALL:
+        return _px_eval_call(px, row)
+    val a = _px_eval(px.args[0], row)
+    if px.op == _PX_CAST:
+        return _px_cast(px.affinity, a)
+    if a.is_null():
+        return a
+    if px.op == _PX_NEG:
+        return _px_arithmetic(_PX_SUB, DbValue.Integer(value: 0), _cell_number(a))
+    val b = _px_eval(px.args[1], row)
+    if b.is_null():
+        return b
+    if px.op == _PX_CONCAT:
+        return DbValue.Text(value: a.to_text() + b.to_text())
+    _px_arithmetic(px.op, _cell_number(a), _cell_number(b))
+
+fn _px_cast(affinity: i32, v: DbValue) -> DbValue:
+    if v.is_null() or affinity == _AFF_NONE:
+        return v
+    if affinity == _AFF_TEXT:
+        return DbValue.Text(value: v.to_text())
+    if affinity == _AFF_INTEGER:
+        if val DbValue.Text(s) = v:
+            # Only leading digits count: '1e5' is 1.
+            val body = s.trim()
+            var end: i64 = if body.starts_with("-") or body.starts_with("+"): 1 else: 0
+            while end < body.byte_len() and body.byte_at(end) >= 48 and body.byte_at(end) <= 57: end = end + 1
+            return DbValue.Integer(value: _cell_int(_cell_number(DbValue.Text(value: body.slice(0, end)))))
+    val number = _cell_number(v)
+    if affinity == _AFF_INTEGER: DbValue.Integer(value: _cell_int(number))
+    elif affinity == _AFF_REAL: DbValue.Real(value: _cell_real(number))
+    else: _cell_apply(_AFF_NUMERIC, number)
+
+# Integer results that do not fit an i64 continue as REAL, like SQLite; only
+# SUM reports the overflow. Division by zero is NULL.
+fn _px_arithmetic(op: i32, a: DbValue, b: DbValue) -> DbValue:
+    val lowest: i64 = -9223372036854775807 - 1
+    if op == _PX_MOD or (_cell_is_int(a) and _cell_is_int(b)):
+        val x = _cell_int(a)
+        val y = _cell_int(b)
+        if op == _PX_ADD:
+            val sum = x + y
+            if not _add_overflows(x, y, sum): return DbValue.Integer(value: sum)
+        elif op == _PX_SUB:
+            val difference = x - y
+            if (x < 0) == (y < 0) or (difference < 0) == (x < 0): return DbValue.Integer(value: difference)
+        elif op == _PX_MUL:
+            if x == 0 or y == 0: return DbValue.Integer(value: 0)
+            if not (x == -1 and y == lowest) and not (y == -1 and x == lowest):
+                val product = x * y
+                if product / y == x: return DbValue.Integer(value: product)
+        else:
+            if y == 0: return DbValue.Null
+            if y == -1:
+                if op == _PX_MOD: return DbValue.Integer(value: 0)
+                if x != lowest: return DbValue.Integer(value: 0 - x)
+            elif op == _PX_DIV: return DbValue.Integer(value: x / y)
+            else:
+                val remainder = DbValue.Integer(value: x % y)
+                return if _cell_is_int(a) and _cell_is_int(b): remainder else: DbValue.Real(value: (x % y) as f64)
+    val p = _cell_real(a)
+    val q = _cell_real(b)
+    if op == _PX_ADD: return DbValue.Real(value: p + q)
+    if op == _PX_SUB: return DbValue.Real(value: p - q)
+    if op == _PX_MUL: return DbValue.Real(value: p * q)
+    if q == 0.0: DbValue.Null else: DbValue.Real(value: p / q)
+
+# `sum` is the wrapped x + y.
+fn _add_overflows(x: i64, y: i64, sum: i64) -> bool:
+    (x < 0) == (y < 0) and (sum < 0) != (x < 0)
+
+fn _px_eval_call(px: _Px, row: [DbValue]) -> DbValue:
+    val name = px.name
+    if name == "coalesce" or name == "ifnull":
+        for arg in px.args:
+            val item = _px_eval(arg, row)
+            if not item.is_null():
+                return item
+        return DbValue.Null
+    val a = _px_eval(px.args[0], row)
+    if name == "typeof":
+        return DbValue.Text(value: _cell_type_name(a))
+    if name == "nullif":
+        return if not a.is_null() and _cell_cmp(a, _px_eval(px.args[1], row)) == 0: DbValue.Null else: a
+    if name == "min" or name == "max":
+        var best = a
+        for arg in px.args:
+            val item = _px_eval(arg, row)
+            if item.is_null():
+                return item
+            val order = _cell_cmp(item, best)
+            if (name == "min" and order <= 0) or (name == "max" and order > 0):
+                best = item
+        return best
+    if a.is_null():
+        return a
+    if name == "abs":
+        match _cell_measure(a):
+            DbValue.Real(value): return DbValue.Real(value: if value < 0.0: 0.0 - value else: value)
+            DbValue.Integer(value):
+                return if value < 0: _px_arithmetic(_PX_SUB, DbValue.Integer(value: 0), a) else: DbValue.Integer(value: value)
+            _: return DbValue.Null
+    if name == "length":
+        return DbValue.Integer(value: a.to_text().chars().len())
+    if name == "upper": return DbValue.Text(value: a.to_text().to_upper())
+    if name == "lower": return DbValue.Text(value: a.to_text().to_lower())
+    if name == "trim": return DbValue.Text(value: _trim_blanks(a.to_text(), true, true))
+    if name == "ltrim": return DbValue.Text(value: _trim_blanks(a.to_text(), true, false))
+    if name == "rtrim": return DbValue.Text(value: _trim_blanks(a.to_text(), false, true))
+    val b = if px.args.len() > 1: _px_eval(px.args[1], row) else: DbValue.Integer(value: 0)
+    if name == "fts_match":
+        return DbValue.Integer(value: if _fts_match_value(a.to_text(), b.to_text()): 1 else: 0)
+    if b.is_null():
+        return b
+    if name == "round":
+        return DbValue.Real(value: _round_half_away(_cell_real(_cell_number(a)), _cell_int(_cell_number(b))))
+    val c = if px.args.len() > 2: _px_eval(px.args[2], row) else: DbValue.Integer(value: 9223372036854775807)
+    if c.is_null():
+        return c
+    if name == "replace":
+        val wanted = b.to_text()
+        return if wanted == "": a else: DbValue.Text(value: a.to_text().replace(wanted, c.to_text()))
+    DbValue.Text(value: _substr(a.to_text(), _cell_int(_cell_number(b)), _cell_int(_cell_number(c)), px.args.len() > 2))
+
+fn _round_half_away(value: f64, digits: i64) -> f64:
+    var scale = 1.0
+    var i: i64 = 0
+    while i < digits and i < 15:
+        scale = scale * 10.0
+        i = i + 1
+    val scaled = value * scale
+    # Beyond this a double has no fraction left to round.
+    if scaled > 4503599627370496.0 or scaled < -4503599627370496.0:
+        return value
+    val shifted = if scaled < 0.0: scaled - 0.5 else: scaled + 0.5
+    ((shifted as i64) as f64) / scale
+
+fn _trim_blanks(s: text, at_start: bool, at_end: bool) -> text:
+    var low: i64 = 0
+    var high = s.byte_len()
+    while at_start and low < high and s.byte_at(low) == 32: low = low + 1
+    while at_end and high > low and s.byte_at(high - 1) == 32: high = high - 1
+    s.slice(low, high)
+
+# SUBSTR in characters: 1-based, a negative start counts from the end, a
+# negative length takes the characters before the start.
+fn _substr(s: text, start: i64, length: i64, has_length: bool) -> text:
+    val chars = s.chars()
+    val n = chars.len()
+    var from = start
+    var count = if has_length: length else: n
+    if from < 0:
+        from = from + n
+        if from < 0:
+            count = if count < 0 or not has_length: (if has_length: 0 else: n) else: count + from
+            from = 0
+    elif from > 0:
+        from = from - 1
+    elif count > 0 and has_length:
+        count = count - 1
+    if count < 0:
+        count = if count < 0 - from: from else: 0 - count
+        from = from - count
+    if count > n: count = n
+    var out: [text] = []
+    var i = from
+    while i < from + count and i < n:
+        if i >= 0: out.push(chars[i])
+        i = i + 1
+    out.join("")
+
+# ── LIKE ─────────────────────────────────────────────────────────────────
+# `%` is any run and `_` any one character; ASCII letters match in either case.
+
+fn _byte_folded(s: text, i: i64) -> i64:
+    val byte = s.byte_at(i) as i64
+    if byte >= 65 and byte <= 90: byte + 32 else: byte
+
+# Byte length of the UTF-8 character starting at i.
+fn _char_width(s: text, i: i64) -> i64:
+    val byte = s.byte_at(i) as i64
+    if byte < 192: 1 elif byte < 224: 2 elif byte < 240: 3 else: 4
+
+val _LIKE_SEARCH_MIN_BYTES: i64 = 256
+
+fn _like(pattern: text, value: text) -> bool:
+    val n = value.byte_len()
+    if n >= _LIKE_SEARCH_MIN_BYTES and not _like_possible(pattern, value):
+        return false
+    val m = pattern.byte_len()
+    var p: i64 = 0
+    var v: i64 = 0
+    var retry_p: i64 = -1
+    var retry_v: i64 = 0
+    while v < n:
+        if p < m and pattern.byte_at(p) == 37:
+            p = p + 1
+            retry_p = p
+            retry_v = v
+        elif p < m and pattern.byte_at(p) == 95:
+            p = p + 1
+            v = v + _char_width(value, v)
+        elif p < m and _byte_folded(pattern, p) == _byte_folded(value, v):
+            p = p + 1
+            v = v + 1
+        elif retry_p >= 0:
+            retry_v = retry_v + _char_width(value, retry_v)
+            v = retry_v
+            p = retry_p
+        else:
+            return false
+    while p < m and pattern.byte_at(p) == 37:
+        p = p + 1
+    p == m
+
+# Cheap refusal for long values: the longest caseless literal run of the
+# pattern must occur in the value.
+fn _like_possible(pattern: text, value: text) -> bool:
+    var anchor = ""
+    for segment in pattern.replace("_", "%").split("%"):
+        if segment.byte_len() > anchor.byte_len():
+            anchor = segment
+    if anchor == "":
+        return true
+    unsafe(capabilities: [ffi]):
+        if rt_simd_str_search(value, anchor) >= 0:
+            return true
+        if anchor.to_lower() == anchor.to_upper():
+            return false
+        rt_simd_str_search(value.to_lower(), anchor.to_lower()) >= 0

@@ -7,6 +7,7 @@
  * index this TU's private table, not host file
  * descriptors, so a forged handle cannot close an unrelated descriptor.
  */
+#include "runtime_oom_private.h"
 #include "runtime.h"
 #include "runtime_utf8_well_formed.h"
 
@@ -576,7 +577,7 @@ static int64_t read_exact_array(int64_t handle, uint64_t offset, uint64_t length
     uint8_t *buffer = (uint8_t *)malloc((size_t)length);
     if (!buffer) {
         ReleaseSRWLockExclusive(&file_view_lock);
-        return 3;
+        rt_oom_panic("file view read", length);
     }
     int ok = mapped
         ? read_mapped_win32(h, offset, length, buffer)
@@ -961,7 +962,10 @@ static int64_t read_exact_array(int64_t handle, uint64_t offset, uint64_t length
         return 3;
     }
     uint8_t *buffer = length ? (uint8_t *)malloc((size_t)length) : NULL;
-    if (length && !buffer) { pthread_mutex_unlock(&file_view_lock); return 3; }
+    if (length && !buffer) {
+        pthread_mutex_unlock(&file_view_lock);
+        rt_oom_panic("file view read", length);
+    }
     int ok = 1;
     if (mapped && length) {
         long page = sysconf(_SC_PAGESIZE);

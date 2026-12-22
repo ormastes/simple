@@ -16,6 +16,7 @@
 
 #if defined(_WIN32)
 
+#include "../runtime_oom_private.h"
 #include "async_driver.h"
 
 #include <winsock2.h>
@@ -713,9 +714,8 @@ static int64_t iocp_poll(spl_driver* d, spl_completion* out, int64_t max,
     ULONG iocp_max = (ULONG)(max - count);
     if (iocp_max == 0) return count;
 
-    OVERLAPPED_ENTRY* entries = (OVERLAPPED_ENTRY*)malloc(
-        sizeof(OVERLAPPED_ENTRY) * iocp_max);
-    if (!entries) return count;
+    OVERLAPPED_ENTRY* entries = (OVERLAPPED_ENTRY*)rt_oom_malloc(
+        "event list", sizeof(OVERLAPPED_ENTRY) * iocp_max);
 
     ULONG removed = 0;
     BOOL ok = GetQueuedCompletionStatusEx(

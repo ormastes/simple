@@ -63,6 +63,7 @@ mod runtime_signature_scan;
 
 pub mod hir_core;
 pub mod sandbox_exit;
+mod oom;
 pub mod loader;
 pub mod aop;
 pub mod async_runtime;

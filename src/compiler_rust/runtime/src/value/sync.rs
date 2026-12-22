@@ -42,10 +42,7 @@ pub extern "C" fn rt_atomic_new(initial: i64) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeAtomic;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("atomic", layout) as *mut RuntimeAtomic;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Atomic, size as u32);
         (*ptr).value = AtomicI64::new(initial);
@@ -219,10 +216,7 @@ pub extern "C" fn rt_mutex_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeMutex;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("mutex", layout) as *mut RuntimeMutex;
 
         ptr.write(RuntimeMutex {
             header: HeapHeader::new(HeapObjectType::Mutex, size as u32),

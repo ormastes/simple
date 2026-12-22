@@ -9669,93 +9669,10 @@ RuntimeValue rt_string_to_lower(RuntimeValue str)
     return ENCODE_PTR(r);
 }
 
-/* rt_string_replace(str, old, new) — replace first occurrence */
-RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val)
-{
-    RuntimeString *s = decode_string(str);
-    RuntimeString *o = decode_string(old_val);
-    RuntimeString *n = decode_string(new_val);
-    if (!s || !o || o->len == 0) return str;
-    if (o->len > s->len) return str; /* needle longer than haystack */
-    if (!n) n = (RuntimeString *)0; /* treat nil replacement as empty */
-    uint32_t nlen = n ? n->len : 0;
-
-    /* Find first occurrence */
-    for (uint32_t i = 0; i <= s->len - o->len; i++) {
-        uint32_t j;
-        for (j = 0; j < o->len; j++) {
-            if (s->data[i + j] != o->data[j]) break;
-        }
-        if (j == o->len) {
-            /* Found at position i */
-            uint32_t result_len = s->len - o->len + nlen;
-            RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + result_len + 1);
-            if (!r) return str;
-            r->hdr.type = HEAP_STRING;
-            r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1);
-            r->len = result_len;
-            /* Copy: prefix + replacement + suffix */
-            __builtin_memcpy(r->data, s->data, i);
-            if (n && nlen > 0) __builtin_memcpy(r->data + i, n->data, nlen);
-            __builtin_memcpy(r->data + i + nlen, s->data + i + o->len, s->len - i - o->len);
-            r->data[result_len] = '\0';
-            return ENCODE_PTR(r);
-        }
-    }
-    return str; /* not found, return original */
-}
-
-/* rt_string_replace_all(str, old, new) — replace all occurrences (single-pass) */
-RuntimeValue rt_string_replace_all(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val)
-{
-    RuntimeString *s = decode_string(str);
-    RuntimeString *o = decode_string(old_val);
-    RuntimeString *n = decode_string(new_val);
-    if (!s || !o || o->len == 0) return str;
-    uint32_t nlen = n ? n->len : 0;
-
-    /* First pass: count occurrences to compute result size */
-    uint32_t count = 0;
-    for (uint32_t i = 0; i + o->len <= s->len; ) {
-        uint32_t j;
-        for (j = 0; j < o->len; j++) {
-            if (s->data[i + j] != o->data[j]) break;
-        }
-        if (j == o->len) { count++; i += o->len; }
-        else { i++; }
-    }
-    if (count == 0) return str;
-
-    /* Allocate result */
-    uint32_t result_len = s->len - count * o->len + count * nlen;
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + result_len + 1);
-    if (!r) return str;
-    r->hdr.type = HEAP_STRING;
-    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1);
-    r->len = result_len;
-
-    /* Second pass: build result */
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < s->len; ) {
-        if (i + o->len <= s->len) {
-            uint32_t j;
-            for (j = 0; j < o->len; j++) {
-                if (s->data[i + j] != o->data[j]) break;
-            }
-            if (j == o->len) {
-                if (n && nlen > 0) {
-                    __builtin_memcpy(r->data + out, n->data, nlen);
-                    out += nlen;
-                }
-                i += o->len;
-                continue;
-            }
-        }
-        r->data[out++] = s->data[i++];
-    }
-    r->data[result_len] = '\0';
-    return ENCODE_PTR(r);
-}
+/* rt_string_replace and rt_string_replace_all. decode_string reads the kind
+ * byte alone; the GC flags share its word. */
+#define TEXT_REPLACE_DECODE(value) decode_string(value)
+#include "../../common/boot/baremetal_text_replace.h"
 
 /* rt_string_repeat(str, count) — repeat string N times */
 RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
@@ -14189,7 +14106,12 @@ RuntimeValue rt_is_none(RuntimeValue value)
     if (!IS_HEAP(value)) return 0;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return 0;
-    /* None variant has nil payload */
+    /* Option (id 1) is decided by its tag, ordinal or hashed: the self-hosted
+     * compiler builds None with payload 0. Same rule as arm64. */
+    if (e->enum_id == 1u) {
+        if (e->discriminant == 1u || e->discriminant == 2371748697u) return 1;
+        if (e->discriminant == 0u || e->discriminant == 4053299545u) return 0;
+    }
     return IS_NIL(e->payload) ? 1 : 0;
 }
 
@@ -14197,6 +14119,53 @@ RuntimeValue rt_is_none(RuntimeValue value)
 RuntimeValue rt_is_some(RuntimeValue value)
 {
     return rt_is_none(value) ? 0 : 1;
+}
+
+/* The self-hosted compiler lowers `match maybe: Some(v): v`, `if val` and `??`
+ * to the helpers below. Its kernel link takes this file but not rt_extras.c,
+ * so they must live here: a weak nil stub made every payload read nil
+ * (sfnt_fvar_option_match_nil_baremetal_2026-08-04). */
+
+/* A user enum variant named `None`. The larger hdr.size marks it; the
+ * RuntimeEnum layout the other accessors read is unchanged. */
+typedef struct {
+    RuntimeEnum base;
+    uint64_t    named_none;
+} NamedNoneEnum;
+
+RuntimeValue rt_enum_new_none(RuntimeValue enum_id, RuntimeValue disc, RuntimeValue payload)
+{
+    NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
+    if (!e) return NIL_VALUE;
+    e->base.hdr.type = HEAP_ENUM;
+    e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
+    e->base.enum_id = (uint32_t)(int32_t)enum_id;
+    e->base.discriminant = (uint32_t)(int32_t)disc;
+    e->base.payload = payload;
+    e->named_none = 1;
+    return ENCODE_PTR(e);
+}
+
+/* rt_is_none_variant(value) → 1 for nil, Option None or a user `None` variant */
+RuntimeValue rt_is_none_variant(RuntimeValue value)
+{
+    if (IS_NIL(value)) return 1;
+    if (!IS_HEAP(value)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum) &&
+        ((NamedNoneEnum *)e)->named_none == 1) return 1;
+    return e->enum_id == 1u ? rt_is_none(value) : 0;
+}
+
+/* rt_unwrap_or_self(value) → Option payload; any other value, including a user
+ * enum or a Result, is returned unchanged (hosted: runtime_native.c). */
+RuntimeValue rt_unwrap_or_self(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return value;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM || e->enum_id != 1u) return value;
+    return e->payload;
 }
 
 /* --- Map / Dictionary ---
@@ -18323,55 +18292,7 @@ int64_t rt_x86_64_native_gui_process_render(void)
 #endif /* __x86_64__ || __i386__ */
 
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
-/* BEGIN literal intern cache */
-/* Interned string-literal ctor: codegen emits rt_string_new_literal for every
- * literal, on every evaluation. This heap never reclaims text, so each literal
- * site keeps one object, as in the hosted runtime and the arm64 port. */
-#define X86_STRLIT_CACHE_SIZE 4096u /* power of two */
-#define X86_STRLIT_PROBES 8u
-enum { X86_STRLIT_EMPTY = 0, X86_STRLIT_CLAIMED = 1, X86_STRLIT_READY = 2 };
-typedef struct {
-    uint32_t     state;
-    uint32_t     len;
-    uintptr_t    data_ptr;
-    RuntimeValue value;
-} X86StrLitSlot;
-static X86StrLitSlot g_x86_strlit_cache[X86_STRLIT_CACHE_SIZE];
-/* END literal intern cache */
-
-/* Lockless: a slot is claimed once by CAS, published by a release store and
- * never changed again. A lost race, a full probe window or bytes that changed
- * behind the address fall back to a fresh object, which is always correct. */
-RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
-{
-    uintptr_t ptr = (uintptr_t)data;
-    if (ptr == 0 || len_val <= 0 || len_val > 0x100000) return rt_string_new(data, len_val);
-    uint32_t len = (uint32_t)len_val;
-    uint32_t hash = (uint32_t)(ptr ^ (ptr >> 12)) ^ (len * 0x9e3779b1u);
-    for (uint32_t probe = 0; probe < X86_STRLIT_PROBES; probe++) {
-        X86StrLitSlot *slot = &g_x86_strlit_cache[(hash + probe) & (X86_STRLIT_CACHE_SIZE - 1u)];
-        uint32_t state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
-        if (state == X86_STRLIT_READY) {
-            if (slot->data_ptr != ptr || slot->len != len) continue;
-            RuntimeString *cached = (RuntimeString *)DECODE_PTR(slot->value);
-            if (__builtin_memcmp(cached->data, (const void *)ptr, len) == 0) return slot->value;
-            break;
-        }
-        if (state == X86_STRLIT_CLAIMED) continue;
-        RuntimeValue value = rt_string_new(data, len_val);
-        uint32_t expected = X86_STRLIT_EMPTY;
-        if (IS_HEAP(value) &&
-            __atomic_compare_exchange_n(&slot->state, &expected, X86_STRLIT_CLAIMED, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            slot->data_ptr = ptr;
-            slot->len = len;
-            slot->value = value;
-            __atomic_store_n(&slot->state, X86_STRLIT_READY, __ATOMIC_RELEASE);
-        }
-        return value;
-    }
-    return rt_string_new(data, len_val);
-}
+#include "../../common/boot/baremetal_text_literal_cache.h"
 
 /* ===================================================================
  * Fail-open stub rescues: rt_* symbols the WM guest actually calls that

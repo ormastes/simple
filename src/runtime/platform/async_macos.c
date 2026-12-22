@@ -337,8 +337,7 @@ static int64_t kq_poll(spl_driver* d, spl_completion* out, int64_t max,
     int64_t kq_max = max - count;
     if (kq_max <= 0) return count;
 
-    struct kevent* events = (struct kevent*)malloc(sizeof(struct kevent) * (size_t)kq_max);
-    if (!events) return count;
+    struct kevent* events = (struct kevent*)rt_oom_malloc("event list", sizeof(struct kevent) * (size_t)kq_max);
 
     int64_t deadline_ns = (timeout_ms > 0) ? (kq_now_ns() + timeout_ms * 1000000LL) : 0;
 

@@ -54,6 +54,17 @@ before touching any of them:
    app with its own event loop and host window (`app.spl`/`main.spl`), not
    an `app.ui.render`-contract app. Predates this feature; not touched by it.
 
+## Where to edit and land (2026-12-22)
+
+`src/app/browser/**` is owned by
+[ormastes/simple-browser](https://github.com/ormastes/simple-browser): make the
+change in a checkout of that repo and open the PR against its `main`. The copy
+here is frozen. The engine it calls (`src/lib/gc_async_mut/gpu/browser_engine/`,
+`src/lib/gc_async_mut/web/`) stays in this repo. Rules: [Which repo, which tip, which reviewer](../../../../.claude/skills/spipe.md#which-repo-which-tip-which-reviewer-owner-rules-2026-12-22).
+
+Top-100 site captures (WARC) stay outside git by owner decision. Only a
+manifest with digests belongs in the repo.
+
 ## Update Rule
 
 When the project process creates or changes research, requirements,

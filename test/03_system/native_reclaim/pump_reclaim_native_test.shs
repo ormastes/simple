@@ -1,0 +1,58 @@
+#!/bin/sh
+# Compile the event-scope programs with a pure-Simple compiler and run them:
+# specs never reach the native lane, and the scope only reclaims there.
+#   pump_reclaim_native_test.shs <native-build-capable simple>
+# CI: component event-reclaim-native in config/ci/components.sdn.
+# EVENT_RECLAIM_OUT_DIR: keep the native-build cache and reclaim.log there.
+# Exit 0: all checks passed. 1: a build or a check failed. 2: usage.
+set -eu
+[ $# -ge 1 ] && [ -x "$1" ] || { echo "ERROR: pass a native-build-capable simple binary" >&2; exit 2; }
+producer=$1
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+mkdir -p build
+work=$(mktemp -d "$root/build/event-reclaim-native.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+log=$work/reclaim.log
+: > "$log"
+fail() { echo "FAIL: $1" | tee -a "$log"; [ -z "${EVENT_RECLAIM_OUT_DIR:-}" ] || cp "$log" "$EVENT_RECLAIM_OUT_DIR/reclaim.log"; exit 1; }
+build() {
+    SIMPLE_BOOTSTRAP=1 "$producer" native-build --source src/lib --entry-closure \
+        ${EVENT_RECLAIM_OUT_DIR:+--cache-dir "$EVENT_RECLAIM_OUT_DIR/cache"} \
+        --entry "test/03_system/native_reclaim/$1.spl" -o "$work/$1" > "$work/$1.build.log" 2>&1 || true
+    [ -x "$work/$1" ] || { tail -15 "$work/$1.build.log"; fail "native build of $1"; }
+}
+# run <expected exit> <text the output must contain> <program> <args...>
+run() {
+    want=$1; text=$2; shift 2
+    rc=0
+    MALLOC_PERTURB_=165 "$@" > "$work/out" 2>&1 || rc=$?
+    echo "rc=$rc $(basename "$1") $2: $(tail -1 "$work/out")" >> "$log"
+    [ "$rc" -eq "$want" ] || { cat "$work/out"; fail "$(basename "$1") $2: exit $rc, expected $want"; }
+    grep -q -- "$text" "$work/out" || { cat "$work/out"; fail "$(basename "$1") $2: output lacks '$text'"; }
+}
+build pump_reclaim_main
+build reclaim_misuse_main
+pump=$work/pump_reclaim_main
+mis=$work/reclaim_misuse_main
+# 100000 events (512 connections first, then 64 at a time) inside 32 MB of
+# address space: with a scope per event it needs 2 MB, without one 70 MB.
+( ulimit -v 32768; run 0 "unscoped=0 poisoned=false kept_bytes=0 " "$pump" pump 100000 64 8192 5 1 0 1 1 ) || exit 1
+( ulimit -v 32768; run 0 "unscoped=0 poisoned=false kept_bytes=0 " "$pump" pump 100000 64 8192 5 1 0 1 64 ) || exit 1
+# Control: the same load without a scope must NOT fit, or the cap proves nothing.
+rc=0
+( ulimit -v 32768; "$pump" pump 100000 64 8192 5 1 0 0 1 > "$work/out" 2>&1 ) || rc=$?
+echo "rc=$rc pump without scope under the cap (must fail)" >> "$log"
+[ "$rc" -ne 0 ] || fail "the run without a scope fitted in 32 MB: the cap no longer shows reclaiming"
+run 0 "wrong=0" "$pump" u64 20000 1
+run 0 "errors=0" "$pump" shapes 20000 1
+for c in fifo_overflow fifo_residue fifo_model fifo_cost root_class closure_field skipped open_long; do
+    run 0 "$c" "$mis" "$c"
+done
+for c in root_int root_text root_closure root_other foreign foreign_swap; do
+    run 1 "event_reclaim:" "$mis" "$c"
+done
+SIMPLE_TRANSIENT_PTRMAP=enforce run 0 "functional=false healthy=false" "$mis" ptrmap_env
+cat "$log"
+[ -z "${EVENT_RECLAIM_OUT_DIR:-}" ] || cp "$log" "$EVENT_RECLAIM_OUT_DIR/reclaim.log"
+echo "PASS: native event reclaim"

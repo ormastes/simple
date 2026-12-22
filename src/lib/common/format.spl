@@ -52,11 +52,13 @@ fn format_center(s: text, width: i64) -> text:
     val right_pad = total_pad - left_pad
     str_repeat(" ", left_pad) + s + str_repeat(" ", right_pad)
 
-# Pad with zeros (right-aligned)
+# Pad with zeros (right-aligned). A leading minus stays in front of the zeros.
 fn format_zero_pad(s: text, width: i64) -> text:
     val len = s.len()
     if len >= width:
         return s
+    if s.starts_with("-"):
+        return "-" + str_repeat("0", width - len) + s[1:len]
     str_repeat("0", width - len) + s
 
 # Format integer as hex (lowercase)
@@ -99,38 +101,109 @@ fn format_hex_digits(n: i64, digits: text) -> text:
         i = i + 1
     result
 
-# Format integer as binary
+# Format integer as binary. Negative values give the 64-bit two's complement,
+# like format_hex.
 fn format_binary(n: i64) -> text:
     if n == 0: return "0"
     var result = ""
     var num = n
-    while num > 0:
-        val bit = num % 2
-        if bit == 0:
-            result = "0" + result
-        else:
-            result = "1" + result
-        num = num / 2
+    var left = 64
+    while num != 0 and left > 0:
+        result = (if (num & 1) == 0: "0" else: "1") + result
+        num = num >> 1
+        left = left - 1
     result
 
-# Format float with fixed number of decimal places
+# Format float with fixed number of decimal places.
+#
+# Rounds the exact binary value and breaks exact ties to even, like Rust and C
+# printf: 0.125 -> "0.12", 2.675 -> "2.67", -0.001 -> "-0.00". NaN and the
+# infinities give "NaN", "inf" and "-inf".
 fn format_fixed(f: f64, decimals: i64) -> text:
-    val i_part = int(f)
-    var frac = f - float(i_part)
-    if frac < 0.0:
-        frac = 0.0 - frac
-    # Build decimal part
-    var dec_str = ""
-    var di = 0
-    while di < decimals:
-        frac = frac * 10.0
-        val digit = int(frac)
-        dec_str = dec_str + str(digit)
-        frac = frac - float(digit)
-        di = di + 1
-    if decimals == 0:
-        return str(i_part)
-    str(i_part) + "." + dec_str
+    if f != f: return "NaN"
+    # The sign is read from the text because -0.0 < 0.0 is false.
+    val sign = if str(f).starts_with("-"): "-" else: ""
+    val magnitude = if f < 0.0: 0.0 - f else: f
+    if magnitude - magnitude != 0.0: return sign + "inf"
+    if magnitude >= 4611686018427387904.0:
+        # At or above 2^62 there is no fraction.
+        val whole_text = format_fixed_huge(magnitude)
+        if decimals <= 0: return sign + whole_text
+        return sign + whole_text + "." + str_repeat("0", decimals)
+    var whole = magnitude as i64
+    # The fraction as base-2^32 limbs, most significant first. Each step is
+    # exact: it only scales by a power of two and drops leading bits.
+    var frac = magnitude - (whole as f64)
+    var limbs: [i64] = []
+    while frac > 0.0:
+        frac = frac * 4294967296.0
+        val limb = frac as i64
+        limbs.push(limb)
+        frac = frac - (limb as f64)
+    var digits: [i64] = []
+    while digits.len() < decimals:
+        var carry = 0
+        var i = limbs.len() - 1
+        while i >= 0:
+            val scaled = limbs[i] * 10 + carry
+            limbs[i] = scaled & 4294967295
+            carry = scaled >> 32
+            i = i - 1
+        digits.push(carry)
+    # Round on what is left: above one half up, exactly one half to even.
+    val last = if digits.len() > 0: digits[digits.len() - 1] else: whole
+    var up = false
+    if limbs.len() > 0 and limbs[0] >= 2147483648:
+        up = limbs[0] > 2147483648 or (last & 1) == 1
+        var i = 1
+        while i < limbs.len():
+            if limbs[i] != 0: up = true
+            i = i + 1
+    var i = digits.len() - 1
+    while up and i >= 0:
+        if digits[i] == 9:
+            digits[i] = 0
+        else:
+            digits[i] = digits[i] + 1
+            up = false
+        i = i - 1
+    if up: whole = whole + 1
+    var result = sign + str(whole)
+    if digits.len() > 0: result = result + "."
+    for digit in digits:
+        result = result + str(digit)
+    result
+
+# Exact decimal text of an integral magnitude at or above 2^62.
+fn format_fixed_huge(magnitude: f64) -> text:
+    var scaled = magnitude
+    var doublings = 0
+    while scaled >= 4611686018427387904.0:
+        scaled = scaled / 2.0
+        doublings = doublings + 1
+    # Base-10^9 limbs, least significant first.
+    var limbs: [i64] = []
+    var rest = scaled as i64
+    while rest > 0:
+        limbs.push(rest % 1000000000)
+        rest = rest / 1000000000
+    while doublings > 0:
+        val step = if doublings > 29: 29 else: doublings
+        var carry = 0
+        var i = 0
+        while i < limbs.len():
+            val grown = (limbs[i] << step) + carry
+            limbs[i] = grown % 1000000000
+            carry = grown / 1000000000
+            i = i + 1
+        if carry > 0: limbs.push(carry)
+        doublings = doublings - step
+    var result = str(limbs[limbs.len() - 1])
+    var i = limbs.len() - 2
+    while i >= 0:
+        result = result + format_zero_pad(str(limbs[i]), 9)
+        i = i - 1
+    result
 
 # Format with sign (always show + or -)
 fn format_signed(n: i64) -> text:

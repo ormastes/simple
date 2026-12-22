@@ -2,10 +2,10 @@
  * must not be reported as an "untracked pointer" (follow-up to todo 704).
  *
  * rt_realloc's transient re-registration erases `next` and then registers
- * it again; when that registration fails (the transient table cannot grow),
- * `next` is released. It used to be released through rt_free, whose HARDEN
- * membership check no longer finds the just-erased block, so a plain OOM
- * exited 86 as if `next` were a foreign pointer.
+ * it again; when that registration fails (the transient table cannot grow)
+ * the process must stop with the out-of-memory message and status 1. It once
+ * went through rt_free, whose HARDEN membership check no longer finds the
+ * just-erased block, so a plain OOM exited 86 as if `next` were foreign.
  *
  * Registry OOM is injected without a production hook: this file includes
  * runtime_memory.c as its own translation unit with `calloc` renamed, and
@@ -62,11 +62,8 @@ static void realloc_oom_body(void) {
     }
     if (rt_transient_raw_cap != 256 || rt_transient_raw_len + rt_transient_raw_tombs != 178) _exit(6);
     rt_test_fail_table_growth = 1;
-    void* q = rt_realloc(p, 64);
-    rt_test_fail_table_growth = 0;
-    if (q != NULL) _exit(7);            /* the OOM must surface as NULL */
-    if (!rt_mem_raw_tracked(p)) _exit(8); /* the original stays live */
-    _exit(0);
+    rt_realloc(p, 64);
+    _exit(7); /* it returned */
 }
 
 int main(void) {
@@ -91,8 +88,8 @@ int main(void) {
     int st = 0;
     waitpid(pid, &st, 0);
 
-    check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-          "registry OOM in rt_realloc returns NULL and keeps the original block");
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 1 && strstr(err, "panic: out of memory: ") != NULL,
+          "registry OOM in rt_realloc stops the process with its message");
     check(strstr(err, "untracked pointer") == NULL,
           "registry OOM is not reported as an untracked pointer");
     if (failures) printf("  child status=0x%x stderr=<<%s>>\n", st, err);

@@ -8,6 +8,7 @@
  * Build: cc -c -fPIC -O2 -std=gnu11 runtime_db.c -o runtime_db.o
  */
 
+#include "runtime_oom_private.h"
 #include <stdint.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -46,10 +47,7 @@ extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
  * table's internal strdup/strcmp machinery stays unchanged. Caller frees. */
 static char* db_text_dup(const uint8_t* ptr, int64_t len) {
     if ((!ptr && len != 0) || len < 0 || (uint64_t)len > SIZE_MAX - 1) return NULL;
-    char* out = (char*)malloc((size_t)len + 1);
-    if (!out) {
-        return NULL;
-    }
+    char* out = (char*)rt_oom_malloc("text", (size_t)len + 1);
     if (len > 0) {
         memcpy(out, ptr, (size_t)len);
     }
@@ -151,13 +149,8 @@ static uint64_t fnv1a(const char* s) {
 static int pk_index_init(DbTable* t, int64_t cap) {
     if (cap <= 0 || (uint64_t)cap > SIZE_MAX / sizeof(int64_t) ||
         (uint64_t)cap > SIZE_MAX / sizeof(char*)) return 0;
-    int64_t* index = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
-    char** keys = (char**)calloc((size_t)cap, sizeof(char*));
-    if (!index || !keys) {
-        free(index);
-        free(keys);
-        return 0;
-    }
+    int64_t* index = (int64_t*)rt_oom_malloc("table index", (size_t)cap * sizeof(int64_t));
+    char** keys = (char**)rt_oom_calloc("table index", (size_t)cap, sizeof(char*));
     for (int64_t i = 0; i < cap; i++) {
         index[i] = -1;
     }
@@ -208,8 +201,7 @@ static int pk_insert(DbTable* t, const char* key, int64_t row_idx) {
         int64_t slot = (idx + probe) & mask;
         if (t->pk_index[slot] == -1 || t->pk_keys[slot] == NULL) {
             /* empty or tombstone slot */
-            char* key_copy = strdup(key);
-            if (!key_copy) return 0;
+            char* key_copy = rt_oom_strdup("table key", key);
             if (t->pk_keys[slot]) free(t->pk_keys[slot]);
             t->pk_keys[slot] = key_copy;
             t->pk_index[slot] = row_idx;
@@ -288,8 +280,7 @@ static int ensure_row_cap(DbTable* t, int64_t needed) {
     int64_t new_cap = t->row_cap * 2;
     if (new_cap < needed) new_cap = needed;
     if ((uint64_t)new_cap > SIZE_MAX / sizeof(DbRow)) return 0;
-    DbRow* rows = (DbRow*)realloc(t->rows, (size_t)new_cap * sizeof(DbRow));
-    if (!rows) return 0;
+    DbRow* rows = (DbRow*)rt_oom_realloc("table rows", t->rows, (size_t)new_cap * sizeof(DbRow));
     memset(rows + t->row_cap, 0, (size_t)(new_cap - t->row_cap) * sizeof(DbRow));
     t->rows = rows;
     t->row_cap = new_cap;
@@ -300,15 +291,9 @@ static int64_t alloc_row(DbTable* t) {
     if (t->row_count == INT64_MAX || !ensure_row_cap(t, t->row_count + 1)) return -1;
     int64_t idx = t->row_count;
     DbRow* r = &t->rows[idx];
-    int64_t* ints = (int64_t*)calloc((size_t)t->num_cols, sizeof(int64_t));
-    char** texts = (char**)calloc((size_t)t->num_cols, sizeof(char*));
-    ColType* types = (ColType*)calloc((size_t)t->num_cols, sizeof(ColType));
-    if (!ints || !texts || !types) {
-        free(ints);
-        free(texts);
-        free(types);
-        return -1;
-    }
+    int64_t* ints = (int64_t*)rt_oom_calloc("table row", (size_t)t->num_cols, sizeof(int64_t));
+    char** texts = (char**)rt_oom_calloc("table row", (size_t)t->num_cols, sizeof(char*));
+    ColType* types = (ColType*)rt_oom_calloc("table row", (size_t)t->num_cols, sizeof(ColType));
     r->pk_text = NULL;
     r->int_values = ints;
     r->text_values = texts;
@@ -364,14 +349,11 @@ static void db_set_int(DbRow* r, int64_t col, int64_t value) {
     r->col_types[col] = COL_INT;
 }
 
-/* Returns 0 on allocation failure, leaving the cell untouched. */
-static int db_set_text(DbRow* r, int64_t col, const char* value) {
-    char* value_copy = strdup(value ? value : "");
-    if (!value_copy) return 0;
+static void db_set_text(DbRow* r, int64_t col, const char* value) {
+    char* value_copy = rt_oom_strdup("table text", value ? value : "");
     if (r->text_values[col]) free(r->text_values[col]);
     r->text_values[col] = value_copy;
     r->col_types[col] = COL_TEXT;
-    return 1;
 }
 
 /* ================================================================
@@ -389,16 +371,16 @@ static int64_t db_table_create_cstr(const char* name, int64_t num_cols_in, int64
         if (!g_tables[i].in_use) {
             DbTable* t = &g_tables[i];
             memset(t, 0, sizeof(DbTable));
-            t->name = strdup(name ? name : "");
+            t->name = rt_oom_strdup("table name", name ? name : "");
             t->num_cols = num_cols;
             t->pk_col = pk_col;
             t->row_cap = DB_INIT_CAP;
-            t->rows = (DbRow*)calloc((size_t)DB_INIT_CAP, sizeof(DbRow));
+            t->rows = (DbRow*)rt_oom_calloc("table rows", (size_t)DB_INIT_CAP, sizeof(DbRow));
             t->row_count = 0;
             t->alive_count = 0;
-            t->scan_results = (int64_t*)malloc((size_t)DB_SCAN_MAX * sizeof(int64_t));
+            t->scan_results = (int64_t*)rt_oom_malloc("table scan", (size_t)DB_SCAN_MAX * sizeof(int64_t));
             t->scan_count = 0;
-            if (!t->name || !t->rows || !t->scan_results || !pk_index_init(t, DB_INIT_CAP)) {
+            if (!pk_index_init(t, DB_INIT_CAP)) {
                 free(t->name);
                 free(t->rows);
                 free(t->scan_results);
@@ -456,8 +438,8 @@ static int64_t db_put_cstr(int64_t handle_in, const char* pk_text, int64_t num_v
     /* Allocate new row */
     int64_t row = alloc_row(t);
     if (row < 0) return -1;
-    t->rows[row].pk_text = strdup(pk_text ? pk_text : "");
-    if (!t->rows[row].pk_text || !pk_insert(t, pk_text ? pk_text : "", row)) {
+    t->rows[row].pk_text = rt_oom_strdup("table key", pk_text ? pk_text : "");
+    if (!pk_insert(t, pk_text ? pk_text : "", row)) {
         db_rollback_row(t, &t->rows[row]);
         return -1;
     }
@@ -617,11 +599,7 @@ static int64_t db_put_row3_cstr(int64_t handle_in, const char* pk,
     int64_t row_idx = alloc_row(t);
     if (row_idx < 0) return -1;
     DbRow* r = &t->rows[row_idx];
-    r->pk_text = strdup(key);
-    if (!r->pk_text) {
-        db_rollback_row(t, r);
-        return -1;
-    }
+    r->pk_text = rt_oom_strdup("table key", key);
 
     int64_t vals[3] = {(v0_in), (v1_in), (v2_in)};
     for (int c = 0; c < 3; c++) {
@@ -680,7 +658,8 @@ static int64_t db_update_text_cstr(int64_t handle_in, const char* pk, int64_t co
     int64_t col = (col_in);
     DbRow* r = db_live_row_by_pk(handle, pk, col);
     if (!r) return (0);
-    return db_set_text(r, col, value);
+    db_set_text(r, col, value);
+    return 1;
 }
 
 /* ================================================================

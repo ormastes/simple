@@ -7,7 +7,7 @@ Verifies all 8 assigned `test/fixtures/**` `@workaround` files (7 bug IDs):
 3. `BUG-2026-10-27-PHASE2-COMPACT-RTI-IMPORTED-OPTIONAL-RESULT` (`KEPT-WITH-REASON` in `accessor_native_diagnostic.spl` [placement fixed] and `core_native_contract.spl`)
 4. `seed_list_comprehension_join_and_empty_native_2026_10_21` (`ROOT-FIXED+STAGE2-GATED` in `json_comprehension_join/explicit/main.spl`)
 5. `dict_nominal_tuple_binders_any_bootstrap_2026_10_21` (`ROOT-FIXED+RETIRED` stale tag in `native_dict_nominal_loop/typed/main.spl`; paired nominal control preserved)
-6. `native_text_scalar_validation_failure_2026_10_18` (`ROOT-FIXED+STAGE2-GATED` in `char_wire_scalar_cast/main.spl`; pinned by `wa_src_lane4_workaround_audit_spec.spl`)
+6. `native_text_scalar_validation_failure_2026_10_18` (`ROOT-FIXED+RETIRED` in `char_wire_scalar_cast/main.spl`; native run 2026-12-22 with the ordinary helpers)
 7. `phase2_runner_empty_limit_classification_2026_10_28` (`ROOT-FIXED+RETIRED` in `test_runner_scoped_result/main.spl`)
 """
 # @req REQ-SSPEC-UNIT
@@ -43,7 +43,8 @@ struct TwoModuleInput:
 fn lower_single(label: text, path: text, src: text) -> text:
     """Lower a standalone module through frontend, HIR, MIR, and LLVM IR."""
     val log = Logger(level: 0)
-    val ast = parse_full_frontend(src, path, label, log)
+    # The declared module name must be the one HIR derives from the path.
+    val ast = parse_full_frontend(src, path, path.replace(".spl", "").replace("/", "."), log)
     var hl = HirLowering.with_filename(path)
     val hir = hl.lower_module(ast)
     var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
@@ -122,7 +123,7 @@ describe "WA-W2-3 fixture workaround audit":
         check_kept_marker("test/fixtures/lockless_map_i64/accessor_native_diagnostic.spl")
         check_kept_marker("test/fixtures/lockless_map_i64/core_native_contract.spl")
         check_kept_marker("test/fixtures/native/json_comprehension_join/explicit/main.spl")
-        check_kept_marker("test/fixtures/repro/compiler/char_wire_scalar_cast/main.spl")
+        check_retired_marker("test/fixtures/repro/compiler/char_wire_scalar_cast/main.spl")
 
     it "1. retires callback_field_explicit_call wrapper shims cleanly across HIR/MIR/LLVM":
         val cb_main = file_read("test/fixtures/compiler/callback_field_explicit_call/main.spl")
@@ -174,14 +175,15 @@ describe "WA-W2-3 fixture workaround audit":
         expect(dict_typed).to_contain("val key: LoopKey = raw_key")
         expect(dict_typed).to_contain("val value: LoopValue = raw_value")
 
-    it "7. keeps char_wire_scalar_cast tag while confirming tagged UTF-8 extern ABI":
+    it "7. retires the char_wire_scalar_cast tag and confirms tagged UTF-8 extern ABI":
         val utf8_probe = "extern fn rt_text_validate_utf8(s: text) -> bool\nextern fn rt_text_count_codepoints_cached(s: text) -> i64\nfn check(s: text) -> bool:\n    rt_text_validate_utf8(s) and rt_text_count_codepoints_cached(s) == 1\n"
         expect(lower_single(label: "utf8_probe", path: "probe_utf8.spl", src: utf8_probe)).to_equal("hir=0 mir=0 llvm=0 void=0")
         expect(tagged_text_value_arg_indices("rt_text_validate_utf8")).to_equal(Some([0]))
         expect(tagged_text_value_arg_indices("rt_text_count_codepoints_cached")).to_equal(Some([0]))
         assert_true(text_arg_indices("rt_text_validate_utf8") == None)
         val cw_src = file_read("test/fixtures/repro/compiler/char_wire_scalar_cast/main.spl")
-        expect(cw_src).to_contain("# @workaround bug=native_text_scalar_validation_failure_2026_10_18")
+        expect_not(cw_src.contains("@workaround"))
+        expect(cw_src).to_contain("text_is_valid_utf8(value) and text_codepoint_len(value) == 1")
 
     it "8. retires scoped_result tuple projection workaround in test_runner_scoped_result":
         val sr_src = file_read("test/fixtures/test_runner_scoped_result/main.spl")

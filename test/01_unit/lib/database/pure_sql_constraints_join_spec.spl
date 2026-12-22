@@ -1,0 +1,504 @@
+"""
+# PureDatabase answers match SQLite for parameters, constraints and joins
+
+Every expectation below was taken from SQLite running the same statements.
+Each case goes through the public API (`exec`, `query`, `put`, `*_by_key`,
+close and reopen); parameterised statements run twice so the prepared-plan
+path is covered as well as the first parse.
+"""
+
+use std.spec.*
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_delete, file_exists, file_read, file_write}
+
+fn I(value: i64) -> DbValue: DbValue.Integer(value: value)
+fn T(value: text) -> DbValue: DbValue.Text(value: value)
+
+fn cell(value: DbValue) -> text:
+    match value:
+        DbValue.Null: "NULL"
+        DbValue.Integer(number): "{number}"
+        DbValue.Text(body): "'" + body + "'"
+        DbValue.Real(number): "{number}"
+        _: "other"
+
+# One line per result: rows joined by "|", cells by ",". "ERR" for a refusal.
+fn ask(db0: PureDatabase, sql: text, params: [DbValue]) -> text:
+    var db = db0
+    match db.query(sql, params):
+        Err(_): "ERR"
+        Ok(rows):
+            var out: [text] = []
+            for row in rows:
+                var cells: [text] = []
+                for value in row.values: cells.push(cell(value))
+                out.push(cells.join(","))
+            out.join("|")
+
+# Affected-row count, or "ERR".
+fn run(db0: PureDatabase, sql: text, params: [DbValue]) -> text:
+    var db = db0
+    match db.exec(sql, params):
+        Err(_): "ERR"
+        Ok(count): "{count}"
+
+fn fresh_path(name: text) -> text:
+    val path = "build/tmp_pure_sql_constraints_{name}.db"
+    for file in [path, path + ".wal", path + ".commit.lock"]:
+        if file_exists(file): file_delete(file)
+    path
+
+describe "PureDatabase bound parameters":
+    it "binds each ? by position, on every row of a scan":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s TEXT)", [])
+        for n in [1, 2, 3, 4, 5, 6]:
+            expect(run(db, "INSERT INTO t (id, a, b, s) VALUES (?, ?, 0, ?)", [I(n), I(n % 3), T("s{n}")])).to_equal("1")
+        for pass_no in [1, 2]:
+            expect(ask(db, "SELECT id FROM t WHERE a = ? ORDER BY id", [I(1)])).to_equal("1|4")
+            expect(ask(db, "SELECT id FROM t WHERE a = ? AND s = ?", [I(1), T("s4")])).to_equal("4")
+            expect(ask(db, "SELECT id FROM t WHERE id IN (?, ?) ORDER BY id", [I(5), I(2)])).to_equal("2|5")
+            expect(ask(db, "SELECT id FROM t WHERE id BETWEEN ? AND ? ORDER BY id", [I(2), I(4)])).to_equal("2|3|4")
+            expect(ask(db, "SELECT id FROM t WHERE s LIKE ? ORDER BY id", [T("s%")])).to_equal("1|2|3|4|5|6")
+            expect(ask(db, "SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?", [I(2), I(3)])).to_equal("4|5")
+
+    it "updates several columns with SET and WHERE parameters":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)", [])
+        for n in [1, 2, 3]: run(db, "INSERT INTO t (id, a, b) VALUES (?, ?, ?)", [I(n), I(7), I(n)])
+        for k in [10, 11]:
+            expect(run(db, "UPDATE t SET a = ?, b = ? WHERE id = ?", [I(k), I(20), I(1)])).to_equal("1")
+            expect(ask(db, "SELECT a, b FROM t WHERE id = ?", [I(1)])).to_equal("{k},20")
+            expect(run(db, "UPDATE t SET a = ?, b = 1 WHERE a = ? AND b <> ?", [I(7), I(7), I(99)])).to_equal("2")
+            expect(run(db, "DELETE FROM t WHERE a = ? AND b = ?", [I(k), I(5)])).to_equal("0")
+        expect(ask(db, "SELECT id, a, b FROM t ORDER BY id", [])).to_equal("1,11,20|2,7,1|3,7,1")
+
+describe "PureDatabase ORDER BY":
+    it "sorts by a column that is not selected, with LIMIT, DISTINCT and NULLs":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE audit (id INTEGER PRIMARY KEY, hash TEXT, n INTEGER)", [])
+        for id in [2, 10, 1, 9]:
+            run(db, "INSERT INTO audit (id, hash, n) VALUES (?, ?, ?)", [I(id), T("h{id}"), if id == 9: DbValue.Null else: I(0 - id)])
+        expect(ask(db, "SELECT hash FROM audit ORDER BY id DESC LIMIT 1", [])).to_equal("'h10'")
+        expect(ask(db, "SELECT hash FROM audit WHERE id < ? ORDER BY id DESC LIMIT 2", [I(10)])).to_equal("'h9'|'h2'")
+        expect(ask(db, "SELECT hash FROM audit ORDER BY id LIMIT 2 OFFSET 1", [])).to_equal("'h2'|'h9'")
+        expect(ask(db, "SELECT hash FROM audit ORDER BY n, id", [])).to_equal("'h9'|'h10'|'h2'|'h1'")
+        expect(ask(db, "SELECT hash AS id FROM audit ORDER BY id", [])).to_equal("'h1'|'h10'|'h2'|'h9'")
+        expect(ask(db, "SELECT DISTINCT hash FROM audit ORDER BY id", [])).to_equal("'h1'|'h2'|'h9'|'h10'")
+
+describe "PureDatabase persisted values":
+    it "keeps the full i64 range across WAL replay and checkpoint":
+        val path = fresh_path("i64")
+        val top: i64 = 9223372036854775807
+        val values: [i64] = [top, 0 - top - 1, 2147483647, 2147483648, 0 - 2147483649, 0, 0 - 1]
+        var db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", [])
+        var id: i64 = 0
+        var want: [text] = []
+        for value in values:
+            id = id + 1
+            want.push("{value}")
+            run(db, "INSERT INTO t (id, n) VALUES (?, ?)", [I(id), I(value)])
+        val replayed = PureDatabase.open(path).unwrap()
+        expect(ask(replayed, "SELECT n FROM t ORDER BY id", [])).to_equal(want.join("|"))
+        expect(db.close().is_ok()).to_equal(true)
+        val reopened = PureDatabase.open(path).unwrap()
+        expect(ask(reopened, "SELECT n FROM t ORDER BY id", [])).to_equal(want.join("|"))
+
+    it "keeps text exactly as written through WAL replay and checkpoint":
+        val path = fresh_path("text")
+        val values = ["0100", "007", "1e5", " 1 ", "-0", "NULL", "true", "3.10", "", "it's", "a|b", "two\nlines", "50%", "back\\slash", "日本 é"]
+        var db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)", [])
+        var want: [text] = []
+        for value in values:
+            want.push("1,1,'" + value + "'")
+            val quoted = "'" + value.replace("'", "''") + "'"
+            expect(run(db, "INSERT INTO t (a, b) VALUES (?, " + quoted + ")", [T(value)])).to_equal("1")
+        val sql = "SELECT a = b, LENGTH(a) = LENGTH(b), a FROM t ORDER BY id"
+        expect(ask(db, sql, [])).to_equal(want.join("|"))
+        expect(ask(PureDatabase.open(path).unwrap(), sql, [])).to_equal(want.join("|"))
+        expect(db.close().is_ok()).to_equal(true)
+        val reopened = PureDatabase.open(path).unwrap()
+        expect(ask(reopened, sql, [])).to_equal(want.join("|"))
+        expect(ask(reopened, "SELECT id FROM t WHERE a = ?", [T("0100")])).to_equal("1")
+        expect(ask(reopened, "SELECT id FROM t WHERE a = '100'", [])).to_equal("")
+
+    it "drops a torn last WAL record but refuses a damaged log":
+        val path = fresh_path("wal")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", [])
+        run(db, "INSERT INTO t (v) VALUES ('one')", [])
+        run(db, "INSERT INTO t (v) VALUES ('two')", [])
+        val log = file_read(path + ".wal")
+        val count = "SELECT COUNT(*) FROM t"
+        file_write(path + ".wal", log.slice(0, log.len() - 7))
+        expect(ask(PureDatabase.open(path).unwrap(), count, [])).to_equal("1")
+        # One flipped character: in the header, in a record, in the last record.
+        for at in [3, 40, log.index_of("TX|") ?? 0, log.len() - 9]:
+            val other = if log.slice(at, at + 1) == "0": "1" else: "0"
+            file_write(path + ".wal", log.slice(0, at) + other + log.slice(at + 1, log.len()))
+            expect(PureDatabase.open(path).is_err()).to_equal(true)
+        # A zeroed byte is damage too, not an unfinished write.
+        file_write(path + ".wal", log.slice(0, log.len() - 9) + "\0" + log.slice(log.len() - 8, log.len()))
+        expect(PureDatabase.open(path).is_err()).to_equal(true)
+        file_write(path + ".wal", log)
+        expect(ask(PureDatabase.open(path).unwrap(), count, [])).to_equal("2")
+
+    it "replays changes made after undone ones to the same rows":
+        val path = fresh_path("undone")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b INTEGER)", [])
+        run(db, "INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 2)", [])
+        expect(run(db, "INSERT INTO t VALUES (3, 'c', 3), (4, 'a', 4)", [])).to_equal("ERR")
+        run(db, "BEGIN", [])
+        run(db, "INSERT INTO t VALUES (5, 'e', 5)", [])
+        run(db, "DELETE FROM t WHERE id = 1", [])
+        run(db, "ROLLBACK", [])
+        run(db, "INSERT INTO t VALUES (7, 'g', 7), (8, 'h', 8)", [])
+        run(db, "UPDATE t SET b = 70 WHERE id = 7", [])
+        run(db, "DELETE FROM t WHERE id = 2", [])
+        run(db, "INSERT INTO t VALUES (9, 'b', 9)", [])
+        for each in [db, PureDatabase.open(path).unwrap()]:
+            expect(ask(each, "SELECT * FROM t ORDER BY id", [])).to_equal("1,'a',1|7,'g',70|8,'h',8|9,'b',9")
+
+    it "refuses a commit from a handle that missed another handle's commit":
+        val path = fresh_path("handles")
+        run(PureDatabase.open(path).unwrap(), "CREATE TABLE t (id INTEGER PRIMARY KEY)", [])
+        val first = PureDatabase.open(path).unwrap()
+        val second = PureDatabase.open(path).unwrap()
+        expect(run(first, "INSERT INTO t VALUES (1)", [])).to_equal("1")
+        expect(run(second, "INSERT INTO t VALUES (2)", [])).to_equal("ERR")
+        expect(ask(second, "SELECT id FROM t", [])).to_equal("")
+        expect(ask(PureDatabase.open(path).unwrap(), "SELECT id FROM t", [])).to_equal("1")
+
+describe "PureDatabase constraints":
+    it "refuses a duplicate key on every write path and changes nothing":
+        val path = fresh_path("keys")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE n (id INTEGER PRIMARY KEY, v TEXT)", [])
+        run(db, "CREATE TABLE s (code TEXT PRIMARY KEY, v TEXT)", [])
+        run(db, "INSERT INTO n VALUES (1, 'a'), (2, 'b')", [])
+        run(db, "INSERT INTO s VALUES ('x', 'a'), ('01', 'b')", [])
+        for pass_no in [1, 2]:
+            expect(run(db, "INSERT INTO n (id, v) VALUES (1, 'dup')", [])).to_equal("ERR")
+            expect(run(db, "INSERT INTO n (id, v) VALUES (?, ?)", [I(1), T("dup")])).to_equal("ERR")
+            expect(run(db, "INSERT INTO n (id, v) VALUES (3, 'c'), (3, 'd')", [])).to_equal("ERR")
+            expect(run(db, "INSERT INTO s (code, v) VALUES (?, ?)", [T("x"), T("dup")])).to_equal("ERR")
+            expect(run(db, "UPDATE n SET id = ? WHERE id = ?", [I(1), I(2)])).to_equal("ERR")
+            expect(run(db, "UPDATE s SET code = 'x' WHERE code = '01'", [])).to_equal("ERR")
+        expect(db.exec_sql("INSERT INTO n VALUES (2, 'dup')").is_err()).to_equal(true)
+        expect(run(db, "INSERT INTO s VALUES ('1', 'c')", [])).to_equal("1")
+        for each in [db, PureDatabase.open(path).unwrap()]:
+            expect(ask(each, "SELECT * FROM n ORDER BY id", [])).to_equal("1,'a'|2,'b'")
+            expect(ask(each, "SELECT * FROM s ORDER BY code", [])).to_equal("'01','b'|'1','c'|'x','a'")
+        expect(run(PureDatabase.open(path).unwrap(), "INSERT INTO n VALUES (2, 'dup')", [])).to_equal("ERR")
+
+    it "applies the same constraints to put and the by-key updates":
+        val path = fresh_path("typed")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE, a TEXT NOT NULL)", [])
+        expect(db.put("t", [I(1), T("n1"), T("007")]).unwrap()).to_equal(1)
+        expect(db.put("t", [I(2), T("n2"), T("y")]).unwrap()).to_equal(1)
+        expect(db.put("t", [I(1), T("n3"), T("z")]).is_err()).to_equal(true)
+        expect(db.put("t", [I(3), T("n1"), T("z")]).is_err()).to_equal(true)
+        expect(db.put("t", [I(3), T("n3"), DbValue.Null]).is_err()).to_equal(true)
+        expect(db.update_by_key("t", "id", I(2), {"id": I(1)}).is_err()).to_equal(true)
+        expect(db.update_by_key("t", "id", I(2), {"a": T("w"), "name": T("n1")}).is_err()).to_equal(true)
+        expect(db.update_value_by_key("t", "id", I(2), "a", DbValue.Null).is_err()).to_equal(true)
+        expect(db.update_by_key("t", "id", I(2), {"a": T("0100")}).unwrap()).to_equal(1)
+        for each in [db, PureDatabase.open(path).unwrap()]:
+            expect(ask(each, "SELECT * FROM t ORDER BY id", [])).to_equal("1,'n1','007'|2,'n2','0100'")
+            expect(each.put("t", [I(2), T("n9"), T("z")]).is_err()).to_equal(true)
+
+    it "enforces NOT NULL and applies DEFAULT":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b INTEGER NOT NULL DEFAULT 7, c TEXT DEFAULT 'x')", [])
+        for pass_no in [1, 2]:
+            expect(run(db, "INSERT INTO t (b) VALUES (1)", [])).to_equal("ERR")
+            expect(run(db, "INSERT INTO t (a) VALUES (NULL)", [])).to_equal("ERR")
+            expect(run(db, "INSERT INTO t (a, b) VALUES (?, ?)", [T("k"), DbValue.Null])).to_equal("ERR")
+            expect(run(db, "INSERT INTO t (a) VALUES (?)", [T("ok")])).to_equal("1")
+            expect(run(db, "UPDATE t SET a = NULL", [])).to_equal("ERR")
+        expect(ask(db, "SELECT * FROM t ORDER BY id", [])).to_equal("1,'ok',7,'x'|2,'ok',7,'x'")
+
+    it "enforces UNIQUE columns and unique indexes, also after reopen and rollback":
+        val path = fresh_path("unique")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT UNIQUE, a INTEGER, b INTEGER)", [])
+        run(db, "CREATE UNIQUE INDEX u_ab ON u (a, b)", [])
+        run(db, "INSERT INTO u (name, a, b) VALUES ('n1', 1, 1), ('n2', 1, 2), (NULL, 1, NULL), (NULL, 1, NULL)", [])
+        for each in [db, PureDatabase.open(path).unwrap()]:
+            expect(run(each, "INSERT INTO u (name, a, b) VALUES (?, ?, ?)", [T("n1"), I(5), I(5)])).to_equal("ERR")
+            expect(run(each, "INSERT INTO u (name, a, b) VALUES ('n9', 1, 2)", [])).to_equal("ERR")
+            expect(run(each, "UPDATE u SET b = ? WHERE name = ?", [I(1), T("n2")])).to_equal("ERR")
+            expect(run(each, "UPDATE u SET name = 'n1' WHERE id = 2", [])).to_equal("ERR")
+            expect(run(each, "CREATE UNIQUE INDEX u_a ON u (a)", [])).to_equal("ERR")
+            expect(ask(each, "SELECT id, name, a, b FROM u ORDER BY id", [])).to_equal("1,'n1',1,1|2,'n2',1,2|3,NULL,1,NULL|4,NULL,1,NULL")
+        run(db, "BEGIN", [])
+        expect(run(db, "UPDATE u SET name = 'moved' WHERE id = 1", [])).to_equal("1")
+        expect(run(db, "INSERT INTO u (name) VALUES ('n1')", [])).to_equal("1")
+        run(db, "ROLLBACK", [])
+        expect(run(db, "INSERT INTO u (name) VALUES ('moved')", [])).to_equal("1")
+        expect(run(db, "INSERT INTO u (name) VALUES ('n1')", [])).to_equal("ERR")
+
+    it "refuses columns and tables that do not exist":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", [])
+        for sql in ["SELECT nope FROM t", "SELECT id FROM t WHERE nope = 1", "SELECT id FROM t ORDER BY nope", "SELECT x.id FROM t", "SELECT id FROM gone"]:
+            expect(ask(db, sql, [])).to_equal("ERR")
+        for sql in ["INSERT INTO t (id, nope) VALUES (1, 2)", "UPDATE t SET nope = 1", "DELETE FROM t WHERE nope = 1"]:
+            expect(run(db, sql, [])).to_equal("ERR")
+
+fn ledger() -> PureDatabase:
+    val db = PureDatabase.memory().unwrap()
+    run(db, "CREATE TABLE jrn (id INTEGER PRIMARY KEY, memo TEXT)", [])
+    run(db, "CREATE TABLE jl (id INTEGER PRIMARY KEY, jrn INTEGER, acct TEXT, amt INTEGER)", [])
+    run(db, "CREATE TABLE acct (id TEXT PRIMARY KEY, memo TEXT)", [])
+    run(db, "INSERT INTO jrn VALUES (10, 'sale'), (20, 'rent'), (30, 'empty')", [])
+    run(db, "INSERT INTO jl VALUES (1, 10, 'cash', 5), (2, 10, 'rev', -5), (3, 20, 'rent', 9), (4, 20, 'cash', -9)", [])
+    run(db, "INSERT INTO acct VALUES ('cash', 'Cash'), ('rev', 'Revenue')", [])
+    db
+
+describe "PureDatabase joins and aggregates":
+    it "keeps same-named columns of joined tables apart":
+        val db = ledger()
+        for pass_no in [1, 2]:
+            expect(ask(db, "SELECT jrn.id, jl.id, jrn.memo FROM jrn JOIN jl ON jl.jrn = jrn.id ORDER BY jl.id", [])).to_equal("10,1,'sale'|10,2,'sale'|20,3,'rent'|20,4,'rent'")
+            expect(ask(db, "SELECT j.id, l.id FROM jl l JOIN jrn j ON j.id = l.jrn WHERE l.id = ?", [I(3)])).to_equal("20,3")
+            expect(ask(db, "SELECT jrn.id, jl.id FROM jrn LEFT JOIN jl ON jl.jrn = jrn.id WHERE jrn.id > 10 ORDER BY jl.id DESC", [])).to_equal("20,4|20,3|30,NULL")
+            expect(ask(db, "SELECT j.memo, a.memo FROM jl l JOIN jrn j ON j.id = l.jrn LEFT JOIN acct a ON a.id = l.acct ORDER BY l.id", [])).to_equal("'sale','Cash'|'sale','Revenue'|'rent',NULL|'rent','Cash'")
+        expect(ask(db, "SELECT id FROM jrn JOIN jl ON jl.jrn = jrn.id", [])).to_equal("ERR")
+
+    it "groups by a qualified column and filters groups":
+        val db = ledger()
+        expect(ask(db, "SELECT jl.acct, SUM(jl.amt), COUNT(*) FROM jl JOIN jrn ON jrn.id = jl.jrn GROUP BY jl.acct ORDER BY jl.acct", [])).to_equal("'cash',-4,2|'rent',9,1|'rev',-5,1")
+        expect(ask(db, "SELECT acct FROM jl GROUP BY acct HAVING COUNT(*) > 1", [])).to_equal("'cash'")
+        expect(ask(db, "SELECT acct FROM jl GROUP BY acct HAVING SUM(amt) > ? ORDER BY acct", [I(0 - 5)])).to_equal("'cash'|'rent'")
+        expect(ask(db, "SELECT jrn FROM jl GROUP BY jrn HAVING SUM(amt) <> 0", [])).to_equal("")
+
+    it "computes over aggregates and answers NULL for a sum of nothing":
+        val db = ledger()
+        expect(ask(db, "SELECT COALESCE(SUM(amt), 0) FROM jl WHERE acct = ?", [T("cash")])).to_equal("-4")
+        expect(ask(db, "SELECT COALESCE(SUM(amt), 0), SUM(amt), COUNT(*), MAX(id) FROM jl WHERE id > 99", [])).to_equal("0,NULL,0,NULL")
+        expect(ask(db, "SELECT COALESCE(MAX(id), 0) + 1 FROM jl", [])).to_equal("5")
+        expect(ask(db, "SELECT 7 / 2, -7 / 2, 7 % 3, 1 / 0", [])).to_equal("3,-3,1,NULL")
+
+    it "refuses an integer sum that does not fit":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", [])
+        run(db, "INSERT INTO t (n) VALUES (9223372036854775807), (1)", [])
+        expect(ask(db, "SELECT SUM(n) FROM t", [])).to_equal("ERR")
+        expect(ask(db, "SELECT SUM(n) FROM t WHERE id = 1", [])).to_equal("9223372036854775807")
+
+    it "answers key and index lookups, joins and tips, also after an update":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE e (id INTEGER PRIMARY KEY, code TEXT)", [])
+        run(db, "CREATE TABLE l (e INTEGER, amt INTEGER)", [])
+        run(db, "CREATE INDEX e_code ON e (code)", [])
+        for n in 1..301:
+            run(db, "INSERT INTO e (code) VALUES (?)", [T("c{n}")])
+            run(db, "INSERT INTO l VALUES (?, 1), (?, 2)", [I(n), I(n)])
+        expect(ask(db, "SELECT COUNT(*), SUM(l.amt) FROM e JOIN l ON l.e = e.id", [])).to_equal("600,900")
+        expect(ask(db, "SELECT id FROM e WHERE code = ?", [T("c77")])).to_equal("77")
+        expect(ask(db, "SELECT id FROM e ORDER BY id DESC LIMIT 1", [])).to_equal("300")
+        expect(ask(db, "SELECT id FROM e WHERE id < ? ORDER BY id DESC LIMIT 2", [I(200)])).to_equal("199|198")
+        run(db, "UPDATE e SET code = 'moved' WHERE id = 77", [])
+        expect(ask(db, "SELECT id FROM e WHERE code = ?", [T("c77")])).to_equal("")
+        expect(ask(db, "SELECT id FROM e WHERE code = 'moved'", [])).to_equal("77")
+        expect(ask(db, "SELECT id FROM e LIMIT 1 OFFSET 76", [])).to_equal("77")
+
+    it "matches words with MATCH":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE d (id INTEGER PRIMARY KEY, body TEXT)", [])
+        run(db, "INSERT INTO d (body) VALUES ('alpha beta'), ('gamma')", [])
+        expect(ask(db, "SELECT id FROM d WHERE body MATCH 'beta'", [])).to_equal("1")
+
+describe "PureDatabase undone changes and reopening":
+    it "keeps key order after a rollback or failed insert on an empty table":
+        val path = fresh_path("empty_undo")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", [])
+        expect(run(db, "INSERT INTO t VALUES (5, 'a'), (3, 'b'), (5, 'c')", [])).to_equal("ERR")
+        expect(ask(db, "SELECT id FROM t ORDER BY id", [])).to_equal("")
+        run(db, "INSERT INTO t VALUES (2, 'x')", [])
+        run(db, "INSERT INTO t VALUES (1, 'y')", [])
+        expect(ask(db, "SELECT id FROM t WHERE id >= 1 ORDER BY id DESC", [])).to_equal("2|1")
+        run(db, "DELETE FROM t", [])
+        run(db, "BEGIN", [])
+        run(db, "INSERT INTO t VALUES (2000, 'p')", [])
+        run(db, "INSERT INTO t VALUES (1000, 'q')", [])
+        expect(ask(db, "SELECT id FROM t ORDER BY id", [])).to_equal("1000|2000")
+        run(db, "ROLLBACK", [])
+        run(db, "INSERT INTO t VALUES (1000, 'q')", [])
+        run(db, "INSERT INTO t VALUES (2000, 'p')", [])
+        for each in [db, PureDatabase.open(path).unwrap()]:
+            expect(ask(each, "SELECT id FROM t WHERE id >= 1000 ORDER BY id", [])).to_equal("1000|2000")
+
+    it "loads again every schema that it accepts":
+        val path = fresh_path("schema")
+        val definitions = [
+            "(a INTEGER, b TEXT, UNIQUE (b, b))", "(a INTEGER, b TEXT, PRIMARY KEY (a, a), UNIQUE (b, a, B))",
+            "(a INTEGER PRIMARY KEY UNIQUE, b TEXT, UNIQUE (a))", "(a INTEGER, A TEXT)",
+            "(\"select\" INTEGER, \"a|b\" TEXT, \" \" TEXT, \"x.y\" TEXT, \"two\nlines\" TEXT UNIQUE)",
+            "(a REAL DEFAULT 1e999, b TEXT DEFAULT '|', c REAL DEFAULT -0.0, d INTEGER NOT NULL DEFAULT 1)"]
+        for definition in definitions:
+            for name in ["t", "\"odd |%\n name\"", "\"table\"", "L" + "x".repeat(300)]:
+                fresh_path("schema")
+                val made = run(PureDatabase.open(path).unwrap(), "CREATE TABLE " + name + " " + definition, [])
+                expect(made).to_equal(if definition == "(a INTEGER, A TEXT)": "ERR" else: "0")
+                expect(PureDatabase.open(path).is_ok()).to_equal(true)
+        fresh_path("schema")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)", [])
+        expect(run(db, "CREATE UNIQUE INDEX i ON t (body, body)", [])).to_equal("0")
+        run(db, "INSERT INTO t (body) VALUES ('word')", [])
+        expect(db.fts5_search("t", ["body", "body", "gone"], "word", 5).unwrap().len()).to_equal(1)
+        expect(db.checkpoint().is_ok()).to_equal(true)
+        expect(run(PureDatabase.open(path).unwrap(), "INSERT INTO t (body) VALUES ('word')", [])).to_equal("ERR")
+
+    it "keeps Blob contents through WAL replay and checkpoint":
+        val path = fresh_path("blob")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, z BLOB)", [])
+        run(db, "INSERT INTO t (z) VALUES (?)", [DbValue.Blob(value: [0u8, 124u8, 255u8, 10u8])])
+        expect(db.put("t", [I(2), DbValue.Blob(value: [])]).is_ok()).to_equal(true)
+        for step_no in [1, 2]:
+            val rows = PureDatabase.open(path).unwrap().query("SELECT z FROM t ORDER BY id", []).unwrap()
+            var sizes: [i64] = []
+            for row in rows:
+                match row.values[0]:
+                    DbValue.Blob(bytes):
+                        sizes.push(bytes.len())
+                        if bytes.len() == 4: expect(bytes).to_equal([0u8, 124u8, 255u8, 10u8])
+                    _: sizes.push(-1)
+            expect(sizes).to_equal([4, 0])
+            expect(db.checkpoint().is_ok()).to_equal(true)
+
+    it "ignores an earlier version's log only when the image already has its changes":
+        val path = fresh_path("old_log")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE inv (id INTEGER PRIMARY KEY, code TEXT)", [])
+        run(db, "INSERT INTO inv VALUES (1, 'a'), (3, 'upd')", [])
+        expect(db.checkpoint().is_ok()).to_equal(true)
+        val other = sha256_text("an image since replaced")
+        # Insert 1; insert 2; set code of 3; delete 2 -- as version 1 wrote them.
+        val applied = "P|inv|I1:1T1:a%0AP|inv|I1:2T1:b%0AU|inv|id|I1:3|code|T3:upd%0AD|inv|id|I1:2".replace("|", "%7C")
+        val lost = "P|inv|I1:1T1:a%0AP|inv|I1:9T4:lost".replace("|", "%7C")
+        for ops in [applied, lost]:
+            file_write(path + ".wal", "#puredb-wal-v1|" + other + "\nTX|{ops.byte_len()}|" + sha256_text(ops) + "|" + ops + "\n")
+            if ops == applied:
+                expect(ask(PureDatabase.open(path).unwrap(), "SELECT * FROM inv ORDER BY id", [])).to_equal("1,'a'|3,'upd'")
+            else:
+                expect(PureDatabase.open(path).unwrap_err().message()).to_contain("Copy both files aside")
+
+    it "does not hand out an AUTOINCREMENT id again after reopening":
+        val path = fresh_path("counter")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT)", [])
+        run(db, "INSERT INTO t (a) VALUES ('kept')", [])
+        run(db, "BEGIN", [])
+        run(db, "INSERT INTO t (a) VALUES ('gone'), ('moved')", [])
+        run(db, "DELETE FROM t WHERE id = 2", [])
+        run(db, "UPDATE t SET id = 2 WHERE id = 3", [])
+        run(db, "COMMIT", [])
+        val again = PureDatabase.open(path).unwrap()
+        run(again, "INSERT INTO t (a) VALUES ('next')", [])
+        expect(again.last_insert_rowid()).to_equal(4)
+        run(again, "BEGIN", [])
+        run(again, "INSERT INTO t VALUES (5000000000, 'far')", [])
+        run(again, "DELETE FROM t WHERE id > 4", [])
+        run(again, "COMMIT", [])
+        val last = PureDatabase.open(path).unwrap()
+        run(last, "INSERT INTO t (a) VALUES ('next')", [])
+        expect(last.last_insert_rowid()).to_equal(5000000001)
+
+    it "keeps an update next to a counter of a table whose name looks like its key":
+        val path = fresh_path("pipe_name")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", [])
+        run(db, "CREATE TABLE \"t|0\" (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT)", [])
+        run(db, "INSERT INTO t VALUES (1, 'old')", [])
+        run(db, "BEGIN", [])
+        run(db, "INSERT INTO \"t|0\" (a) VALUES ('x')", [])
+        run(db, "UPDATE t SET a = 'new' WHERE id = 1", [])
+        run(db, "COMMIT", [])
+        expect(ask(PureDatabase.open(path).unwrap(), "SELECT a FROM t", [])).to_equal("'new'")
+
+    it "renews an earlier version's log header and honours a transaction taken back":
+        val path = fresh_path("renew")
+        val db = PureDatabase.open(path).unwrap()
+        run(db, "CREATE TABLE inv (id INTEGER PRIMARY KEY, code TEXT)", [])
+        val sha = sha256_text(file_read(path))
+        var log = "#puredb-wal-v1|" + sha + "\n"
+        for ops in ["P%7Cinv%7CI1:1T1:a", "P%7Cinv%7CI1:2T1:b"]:
+            log = log + "TX|{ops.byte_len()}|" + sha256_text(ops) + "|" + ops + "\n"
+        file_write(path + ".wal", log)
+        val upgraded = PureDatabase.open(path).unwrap()
+        run(upgraded, "UPDATE inv SET code = 'z' WHERE id = 2", [])
+        val renewed = file_read(path + ".wal")
+        expect(renewed.split("\n")[0].split("|").len()).to_equal(3)
+        # Version 1 silently drops a log it cannot match; it refuses this one.
+        expect(renewed.starts_with("#puredb-wal-v1|")).to_equal(false)
+        expect(ask(PureDatabase.open(path).unwrap(), "SELECT * FROM inv", [])).to_equal("1,'a'|2,'z'")
+        # Left behind by a crash after the image was replaced.
+        expect(upgraded.checkpoint().is_ok()).to_equal(true)
+        file_write(path + ".wal", renewed)
+        expect(ask(PureDatabase.open(path).unwrap(), "SELECT * FROM inv", [])).to_equal("1,'a'|2,'z'")
+        val other = fresh_path("void")
+        val second = PureDatabase.open(other).unwrap()
+        run(second, "CREATE TABLE t (id INTEGER PRIMARY KEY)", [])
+        run(second, "INSERT INTO t VALUES (1)", [])
+        run(second, "INSERT INTO t VALUES (2)", [])
+        val frames = file_read(other + ".wal")
+        file_write(other + ".wal", frames + "VOID\n")
+        expect(ask(PureDatabase.open(other).unwrap(), "SELECT id FROM t", [])).to_equal("1")
+        file_write(other + ".wal", frames + "VOID\nVOID\n")
+        expect(PureDatabase.open(other).is_err()).to_equal(true)
+
+    it "leaves a handle's rows as they were when a commit is refused":
+        val path = fresh_path("refused")
+        run(PureDatabase.open(path).unwrap(), "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", [])
+        val winner = PureDatabase.open(path).unwrap()
+        run(winner, "INSERT INTO t VALUES (1, 'a')", [])
+        val stale = PureDatabase.open(path).unwrap()
+        run(winner, "INSERT INTO t VALUES (2, 'b')", [])
+        for sql in ["INSERT INTO t VALUES (9, 'x')", "UPDATE t SET a = 'z'", "DELETE FROM t", "CREATE TABLE u (a TEXT)", "ALTER TABLE t ADD COLUMN c TEXT", "DROP TABLE t"]:
+            expect(run(stale, sql, [])).to_equal("ERR")
+            expect(ask(stale, "SELECT * FROM t", [])).to_equal("1,'a'")
+        expect(stale.put("t", [I(8), T("x")]).is_err()).to_equal(true)
+        expect(ask(stale, "SELECT * FROM t", [])).to_equal("1,'a'")
+        expect(ask(stale, "SELECT * FROM u", [])).to_equal("ERR")
+
+describe "PureDatabase statements":
+    it "refuses grouping by an aggregate and aggregates of aggregates":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)", [])
+        run(db, "INSERT INTO t VALUES (1, 'a', 2), (2, 'b', 3), (3, 'a', 4)", [])
+        for sql in ["SELECT name, SUM(n) AS total FROM t GROUP BY total", "SELECT name, SUM(n) FROM t GROUP BY 2", "SELECT SUM(n) AS s FROM t GROUP BY s + 1",
+            "SELECT SUM(n) AS s FROM t HAVING SUM(s) > 0", "SELECT SUM(SUM(n)) FROM t", "SELECT SUM(n) AS s FROM t WHERE s > 1"]:
+            expect(ask(db, sql, [])).to_equal("ERR")
+        expect(ask(db, "SELECT name AS k, SUM(n) AS s FROM t GROUP BY k ORDER BY s", [])).to_equal("'b',3|'a',6")
+        expect(ask(db, "SELECT name, SUM(n) FROM t GROUP BY 1 ORDER BY 1", [])).to_equal("'a',6|'b',3")
+
+    it "pages with limits and offsets up to the largest integer":
+        val db = PureDatabase.memory().unwrap()
+        run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", [])
+        run(db, "INSERT INTO t VALUES (1, 'c'), (2, 'b'), (3, 'a')", [])
+        val top: i64 = 9223372036854775807
+        expect(ask(db, "SELECT id FROM t ORDER BY id LIMIT 9223372036854775807 OFFSET 1", [])).to_equal("2|3")
+        expect(ask(db, "SELECT id FROM t ORDER BY a LIMIT ? OFFSET ?", [I(top), I(1)])).to_equal("2|1")
+        expect(ask(db, "SELECT id FROM t LIMIT ? OFFSET ?", [I(top), I(top)])).to_equal("")
+        expect(ask(db, "SELECT id FROM t LIMIT -1 OFFSET 2", [])).to_equal("3")
+
+    it "splits scripts only between statements, refuses unknown functions, names empty results":
+        val db = PureDatabase.memory().unwrap()
+        expect(db.exec_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t (a) VALUES ('x;y'), ('it''s; -- z') ; ").unwrap()).to_equal(2)
+        expect(ask(db, "SELECT a FROM t ORDER BY id", [])).to_equal("'x;y'|'it's; -- z'")
+        expect(ask(db, "SELECT nofn(id) FROM t", [])).to_equal("ERR")
+        expect(ask(db, "SELECT id FROM t WHERE nofn(a) = 1", [])).to_equal("ERR")
+        for pass_no in [1, 2]:
+            expect(ask(db, "SELECT id, a AS label FROM t WHERE id > 9", [])).to_equal("")
+            expect(db.last_columns()).to_equal(["id", "label"])

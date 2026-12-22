@@ -311,11 +311,7 @@ pub unsafe extern "C" fn rt_sffi_object_new(type_id: u32, handle: u32, vtable: *
     }
 
     let layout = Layout::from_size_align(RuntimeFfiObject::SIZE, 8).unwrap();
-    let ptr = alloc_zeroed(layout) as *mut RuntimeFfiObject;
-
-    if ptr.is_null() {
-        return RuntimeValue::NIL;
-    }
+    let ptr = crate::oom::alloc_zeroed("ffi object", layout) as *mut RuntimeFfiObject;
 
     // Initialize the object
     std::ptr::write(ptr, RuntimeFfiObject::new(type_id, handle, vtable));

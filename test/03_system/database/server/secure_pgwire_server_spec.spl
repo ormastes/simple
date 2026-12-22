@@ -9,31 +9,122 @@ use std.database.postgres_mimic.{
     PgDispatchOperation, PgDispatchSubmitResult, PgDispatchTakeResult,
     PgDatabaseOwner
 }
+use std.database.postgres_mimic.linux_limits.{PgWireLinuxLimits, pgwire_linux_limits}
+use std.database.postgres_mimic.scram.{PgScramVerifier, pg_scram_make_verifier, pg_scram_parse_users}
+use app.postgres_mimic_server.serve.{PgServeConfig, pg_line_serve}
+use app.postgres_mimic_server.wire_serve.{PgWireListener, PgWireServeConfig, pg_is_loopback}
+use os.crypto.scram_sha256.{scram_sha256_client_first, scram_sha256_client_final}
+use std.common.encoding.utf8.{text_from_codepoints}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.file_ops.{file_delete}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_probe_peer}
 
 fn accepted_job_id(result: PgDispatchSubmitResult) -> i64:
     match result:
         PgDispatchSubmitResult.Accepted(job_id): job_id
         PgDispatchSubmitResult.Rejected: 0
 
-# @inline
-fn setup_linux_fixture():
-    fail("UNRESOLVED ORACLE: Linux database server fixture")
+fn bytes_of(value: text) -> [u8]:
+    var out: [u8] = []
+    for byte in value.bytes(): out.push(byte.to_u8())
+    out
+
+fn frame(tag: i64, payload: [u8]) -> [u8]:
+    val size = payload.len() + 4
+    val length = [0, (size / 65536 % 256).to_u8(), (size / 256 % 256).to_u8(), (size % 256).to_u8()]
+    if tag == 0: length + payload else: [tag.to_u8()] + length + payload
+
+fn startup_packet(user: text) -> [u8]:
+    frame(0, [0, 3, 0, 0] + bytes_of("user") + [0] + bytes_of(user) + [0, 0])
+
+fn query_packet(sql: text) -> [u8]: frame(81, bytes_of(sql) + [0])
 
 # @inline
-fn send_pgwire_exchange():
-    fail("UNRESOLVED ORACLE: live PostgreSQL v3 socket exchange")
+fn open_listener(server: PostgresMimicServer, port: i64, users: Dict<text, PgScramVerifier>,
+        limits: PgWireLinuxLimits) -> PgWireListener:
+    PgWireListener.open(server, PgWireServeConfig(listen_addr: "127.0.0.1:{port}", users: users,
+        limits: limits, max_connections: 0)).unwrap()
 
-fn check_protocol_transcript():
-    fail("UNRESOLVED ORACLE: PostgreSQL framing authentication session transaction and cancellation transcript")
+fn connect(port: i64) -> TcpStream: TcpStream.connect("127.0.0.1:{port}").unwrap()
 
-fn check_fail_closed():
-    fail("UNRESOLVED ORACLE: malformed unauthenticated overloaded and capability-denied pgwire input")
+# Sends `request` and runs the listener until it answered with `last_tag` as
+# its last message, or closed. The answer is one line per backend message:
+# its tag and its payload with every NUL shown as `|`.
+# @inline
+fn send_pgwire_exchange(wire: PgWireListener, client: TcpStream, request: [u8], last_tag: text) -> [text]:
+    if request.len() > 0: expect(client.write_all(request).is_ok()).to_equal(true)
+    var received: [u8] = []
+    var messages: [text] = []
+    var rounds = 0
+    while rounds < 3000:
+        rounds = rounds + 1
+        wire.tick()
+        val peer = io_tcp_probe_peer(client.fd)
+        if peer == 2:
+            for byte in client.read(65536).unwrap(): received.push(byte)
+            messages = split_messages(received)
+            if messages.len() > 0 and messages[messages.len() - 1].starts_with(last_tag): return messages
+        if peer == 1:
+            messages.push("closed")
+            return messages
+    fail("no {last_tag} message; got {messages}")
+    messages
 
-fn check_persistence():
-    fail("UNRESOLVED ORACLE: durability-before-ACK and restart persistence")
+fn split_messages(received: [u8]) -> [text]:
+    var out: [text] = []
+    var at = 0
+    while at + 5 <= received.len():
+        val size = received[at + 3].to_i64() * 256 + received[at + 4].to_i64()
+        if at + size + 1 > received.len(): return out
+        var shown: [i64] = [received[at].to_i64()]
+        for raw in received.slice(at + 5, at + size + 1):
+            val byte = raw.to_i64()
+            shown.push(if byte == 0: 124 elif byte < 32 or byte > 126: 126 else: byte)
+        out.push(text_from_codepoints(shown))
+        at = at + size + 1
+    out
+
+fn tags(messages: [text]) -> text:
+    var out = ""
+    for message in messages: out = out + message.slice(0, 1)
+    out
+
+# @inline
+fn login(wire: PgWireListener, port: i64) -> TcpStream:
+    val client = connect(port)
+    expect(tags(send_pgwire_exchange(wire, client, startup_packet("simple"), "Z"))).to_start_with("RS")
+    client
+
+fn rejected(wire: PgWireListener, port: i64, request: [u8]) -> text:
+    val client = login(wire, port)
+    val answer = send_pgwire_exchange(wire, client, request, "E")
+    # The connection ends after a protocol error; nothing else is answered.
+    val after = send_pgwire_exchange(wire, client, [], "closed")
+    expect(after[after.len() - 1]).to_equal("closed")
+    val _ = client.close()
+    # Let the listener see the close, so that the slot is free again.
+    wire.tick()
+    wire.tick()
+    answer[0]
 
 fn check_interop_oracle():
     fail("UNRESOLVED ORACLE: independent PostgreSQL client and pgbench interoperability")
+
+# Runs a whole SCRAM login; the last backend message.
+fn sasl_login(wire: PgWireListener, port: i64, user: text, password: text) -> text:
+    val client = connect(port)
+    send_pgwire_exchange(wire, client, startup_packet(user), "R")
+    val first = scram_sha256_client_first(bytes_of(""), bytes_of("rOprNGfwEbeRWgbNEkqO"))
+    val challenge = send_pgwire_exchange(wire, client,
+        frame(112, bytes_of("SCRAM-SHA-256") + [0, 0, 0, 0, first.len().to_u8()] + first), "R")[0]
+    # "R", then the four bytes of the request code.
+    val (final_message, _) = scram_sha256_client_final(first, bytes_of(challenge.slice(5, challenge.len())),
+        bytes_of(password), bytes_of("n,,"))
+    expect(client.write_all(frame(112, final_message)).is_ok()).to_equal(true)
+    val answer = send_pgwire_exchange(wire, client, [], if password == "pencil" and user == "erp": "Z" else: "E")
+    val _ = client.close()
+    answer[answer.len() - 1]
 
 fn check_resource_counters():
     fail("UNRESOLVED ORACLE: DB connection parser transaction commit and cancellation counters")
@@ -93,18 +184,141 @@ describe "secure PostgreSQL subset server":
 
     describe "REQ-005 REQ-008: live fail-closed database protocol":
         it "should serve the declared PostgreSQL v3 subset over a bounded TCP listener":
-            setup_linux_fixture()
-            step("exchange over bound socket")
-            send_pgwire_exchange()
-            check_protocol_transcript()
+            val server = PostgresMimicServer.memory().unwrap()
+            var wire = open_listener(server, 47861, {}, pgwire_linux_limits())
+            step("connect, after declining TLS")
+            val client = connect(47861)
+            expect(client.write_all([0, 0, 0, 8, 4, 210, 22, 47]).is_ok()).to_equal(true)
+            var rounds = 0
+            while io_tcp_probe_peer(client.fd) != 2 and rounds < 3000:
+                wire.tick()
+                rounds = rounds + 1
+            expect(client.read(10).unwrap()).to_equal([78])
+            val started = send_pgwire_exchange(wire, client, startup_packet("simple"), "Z")
+            expect(started[0]).to_equal("R||||")
+            expect(started).to_contain("Sclient_encoding|UTF8|")
+            expect(started[started.len() - 1]).to_equal("ZI")
+            step("run several commands on the one connection")
+            expect(send_pgwire_exchange(wire, client, query_packet("CREATE TABLE t (id INTEGER, body TEXT)"), "Z")).to_equal(["CCREATE|", "ZI"])
+            expect(send_pgwire_exchange(wire, client, query_packet("INSERT INTO t VALUES (7, 'it''s; ok')"), "Z")).to_equal(["CINSERT 0 1|", "ZI"])
+            val selected = send_pgwire_exchange(wire, client, query_packet("SELECT id, body FROM t"), "Z")
+            expect(tags(selected)).to_equal("TDCZ")
+            expect(selected[1]).to_contain("it's; ok")
+            step("answer an empty query")
+            expect(send_pgwire_exchange(wire, client, query_packet(""), "Z")).to_equal(["I", "ZI"])
+            step("continue after an error")
+            val failed = send_pgwire_exchange(wire, client, query_packet("SELECT * FROM missing"), "Z")
+            expect(failed[0]).to_contain("C42P01|")
+            expect(failed[1]).to_equal("ZI")
+            step("answer pipelined commands in order")
+            val both = send_pgwire_exchange(wire, client, query_packet("SELECT id FROM t") + query_packet("BEGIN"), "ZT")
+            expect(tags(both)).to_equal("TDCZCZ")
+            step("make another client wait for the open transaction")
+            val other = login(wire, 47861)
+            expect(other.write_all(query_packet("INSERT INTO t VALUES (8, 'other')")).is_ok()).to_equal(true)
+            rounds = 0
+            while rounds < 50:
+                wire.tick()
+                rounds = rounds + 1
+            expect(io_tcp_probe_peer(other.fd)).to_equal(0)
+            step("run a last query sent together with Terminate, then roll back")
+            send_pgwire_exchange(wire, client, query_packet("DELETE FROM t") + [88, 0, 0, 0, 4], "closed")
+            expect(send_pgwire_exchange(wire, other, [], "Z")).to_equal(["CINSERT 0 1|", "ZI"])
+            val left = send_pgwire_exchange(wire, other, query_packet("SELECT id FROM t"), "Z")
+            expect(tags(left)).to_equal("TDDCZ")
+            val _ = client.close()
+            val _other = other.close()
+            val _listener = wire.listener.close()
+
+        it "should reject malformed and unsupported messages and serve on":
+            val limits = pgwire_linux_limits()
+            val small = PgWireLinuxLimits(max_sessions: 1, read_chunk: limits.read_chunk, max_frame: 256,
+                max_parameters: limits.max_parameters, max_buffer: 512, max_response: 200,
+                read_timeout_ms: limits.read_timeout_ms, write_timeout_ms: limits.write_timeout_ms)
+            var wire = open_listener(PostgresMimicServer.memory().unwrap(), 47862, {}, small)
+            step("reject malformed, oversized and extended-protocol messages")
+            expect(rejected(wire, 47862, [81, 0, 0, 0, 0])).to_contain("C08P01|")
+            expect(rejected(wire, 47862, [81, 0, 0, 0, 7, 255, 254, 0])).to_contain("C08P01|")
+            expect(rejected(wire, 47862, [81, 127, 255, 255, 255])).to_contain("C54000|")
+            expect(rejected(wire, 47862, frame(80, [0, 0, 0]))).to_contain("C0A000|")
+            step("reject an oversized startup packet before it is buffered")
+            val huge = connect(47862)
+            expect(huge.write_all([0, 0, 64, 0, 0, 3, 0, 0]).is_ok()).to_equal(true)
+            expect(send_pgwire_exchange(wire, huge, [], "E")[0]).to_contain("C54000|")
+            val _huge = huge.close()
+            wire.tick()
+            wire.tick()
+            step("refuse a result over the limit without ending the connection")
+            val client = login(wire, 47862)
+            val large = send_pgwire_exchange(wire, client, query_packet("SELECT '" + "x".repeat(180) + "'"), "Z")
+            expect(large[0]).to_contain("C54000|")
+            expect(tags(send_pgwire_exchange(wire, client, query_packet("SELECT 1"), "Z"))).to_equal("TDCZ")
+            step("refuse a connection over the limit")
+            val extra = connect(47862)
+            expect(send_pgwire_exchange(wire, extra, [], "E")[0]).to_contain("C53300|")
+            val _ = client.close()
+            val _extra = extra.close()
+            val _listener = wire.listener.close()
+
+        it "should admit only authenticated users and never listen unauthenticated beyond loopback":
+            step("refuse to listen on a public address without users")
+            val server = PostgresMimicServer.memory().unwrap()
+            val open = PgWireListener.open(server, PgWireServeConfig(listen_addr: "0.0.0.0:47863", users: {},
+                limits: pgwire_linux_limits(), max_connections: 0))
+            expect(open.is_err()).to_equal(true)
+            expect(pg_is_loopback("127.example.com:5432")).to_equal(false)
+            step("refuse a public address for the unauthenticated line protocol")
+            expect(pg_line_serve(server, 0, PgServeConfig(listen_addr: "0.0.0.0:47865", max_requests: 1,
+                provider_level: 0, parser_name: "scalar"))).to_equal(2)
+            val users = pg_scram_parse_users("erp:" + pg_scram_make_verifier("pencil", bytes_of("0123456789abcdef"))).unwrap()
+            var wire = open_listener(server, 47863, users, pgwire_linux_limits())
+            step("reject a query sent instead of credentials")
+            val eager = connect(47863)
+            expect(send_pgwire_exchange(wire, eager, startup_packet("erp"), "R")[0]).to_equal("R|||~SCRAM-SHA-256||")
+            expect(send_pgwire_exchange(wire, eager, query_packet("SELECT 1"), "E")[0]).to_contain("C08P01|")
+            step("reject a wrong password and an unknown user alike")
+            expect(sasl_login(wire, 47863, "erp", "wrong")).to_equal("ESERROR|C28P01|Mpassword authentication failed for user \"erp\"||")
+            expect(sasl_login(wire, 47863, "eve", "pencil")).to_equal("ESERROR|C28P01|Mpassword authentication failed for user \"eve\"||")
+            step("admit the right password")
+            expect(sasl_login(wire, 47863, "erp", "pencil")).to_equal("ZI")
+            val _ = eager.close()
+            val _listener = wire.listener.close()
+
+        it "should cancel a running statement on CancelRequest":
+            fail("NOT IMPLEMENTED: CancelRequest is not acted on")
+
+        it "should deny statements outside the capabilities of a user":
+            fail("NOT IMPLEMENTED: every authenticated user has full access")
+
+        it "should protect the connection with TLS and refuse a downgrade":
+            fail("NOT IMPLEMENTED: SSLRequest is declined and the connection stays plaintext")
+
+        it "should interoperate with an independent PostgreSQL client":
             check_interop_oracle()
 
-        it "should reject malformed unauthenticated and unauthorized requests":
-            step("reject malformed/unauthenticated/downgraded/replayed input")
-            check_fail_closed()
+        it "should report resource counters":
             check_resource_counters()
 
     describe "REQ-002 REQ-012: durable database lifecycle":
         it "should acknowledge commits only after durable storage and preserve them across restart":
-            step("restart and verify data")
-            check_persistence()
+            val path = "build/test-artifacts/secure_pgwire_server_spec.pdb"
+            dir_create_all("build/test-artifacts")
+            for suffix in ["", ".wal", ".commit.lock"]: file_delete(path + suffix)
+            var wire = open_listener(PostgresMimicServer.open(path).unwrap(), 47864, {}, pgwire_linux_limits())
+            val client = login(wire, 47864)
+            send_pgwire_exchange(wire, client, query_packet("CREATE TABLE t (id INTEGER)"), "Z")
+            expect(send_pgwire_exchange(wire, client, query_packet("INSERT INTO t VALUES (1)"), "Z")[0]).to_equal("CINSERT 0 1|")
+            expect(send_pgwire_exchange(wire, client, query_packet("BEGIN; INSERT INTO t VALUES (2); COMMIT"), "Z")).to_contain("CCOMMIT|")
+            send_pgwire_exchange(wire, client, query_packet("BEGIN; INSERT INTO t VALUES (3)"), "Z")
+            step("open the files again while the first server is still running, as after a crash")
+            var reopened = PostgresMimicServer.open(path).unwrap()
+            val session = reopened.startup("simple", "simple", "restart").unwrap()
+            val rows = reopened.simple_query(session, "SELECT id FROM t ORDER BY id").rows
+            expect(rows.len()).to_equal(2)
+            expect(rows[1].values[0].to_text()).to_equal("2")
+            step("refuse the older server's commit once another one wrote the files")
+            expect(reopened.simple_query(session, "INSERT INTO t VALUES (4)").tag).to_equal("INSERT 0 1")
+            send_pgwire_exchange(wire, client, query_packet("ROLLBACK"), "Z")
+            expect(send_pgwire_exchange(wire, client, query_packet("INSERT INTO t VALUES (5)"), "Z")[0]).to_contain("C40001|")
+            val _ = client.close()
+            val _listener = wire.listener.close()

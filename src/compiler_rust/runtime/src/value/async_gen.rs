@@ -47,10 +47,7 @@ pub extern "C" fn rt_future_new(body_func: u64, ctx: RuntimeValue) -> RuntimeVal
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeFuture;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("future", layout) as *mut RuntimeFuture;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Future, size as u32);
         (*ptr).state = 0; // pending (will execute on await)
@@ -214,11 +211,7 @@ pub extern "C" fn rt_generator_new(body_func: u64, slots: i64, ctx: RuntimeValue
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeGenerator;
-        if ptr.is_null() {
-            drop(Box::from_raw(slots_ptr));
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("generator", layout) as *mut RuntimeGenerator;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Generator, size as u32);
         (*ptr).state = 0;
@@ -430,10 +423,7 @@ pub extern "C" fn rt_future_resolve(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeFuture;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("future", layout) as *mut RuntimeFuture;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Future, size as u32);
         (*ptr).state = 1; // already ready
