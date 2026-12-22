@@ -57,3 +57,11 @@ Logs: rust-seed-build logs under
 - `sh scripts/check/fast-verify-bootstrap-scripts.shs --hashes-only`: PASS (`9` protected scripts, `RC=0`).
 - Symlinked repo-root `scripts/bootstrap/bootstrap-from-scratch.sh --path-check`: PASS (`PATH_CHECK_RC=0`, `pwd -P` resolution + exit 70 repair verified).
 - Disposition: remains `verification_pending`; live Stage-0 Cargo `--full-bootstrap --deploy` verification is barred while `P2-3` holds the Cargo build slot.
+
+## Verification Update (2026-12-22, Wave O2, `BASE=e884b5cb2911625f48d82396a800d86e74ad9ae2`)
+
+- `scripts/bootstrap/bootstrap-from-scratch.sh` retains `pwd -P` and `exit 70` consistently (lines 22-23, 46, 63, 158, 375-376, 427, 441, 1642-1643, 1702, 2344).
+- `SIMPLE_BIN=<wave-o-base-seed> sh scripts/check/fast-verify-bootstrap-scripts.shs --hashes-only`: PASS (`9` protected bootstrap scripts, `RC=0`).
+- Symlinked repo-root `scripts/bootstrap/bootstrap-from-scratch.sh --path-check`: PASS (`PATH_CHECK_RC=0`, `actions=25`).
+- Disposition: HELD `verification_pending`; `full_bootstrap_quiescent_symlink_run` (`stage0`, `native`, `cargo`) remains `not_run` (`artifact_digest=""`).
+- Evidence: `doc/08_tracking/evidence/wave_o2_simple_fixes_and_vp_2026-12-22.md`.
