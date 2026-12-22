@@ -1092,31 +1092,32 @@ pub fn engine2d_glass_region_copy(fb: [u32], fb_w: i64, x: i64, y: i64, w: i64, 
 # the returned array and nothing else of `plane` afterwards.
 # reason: raw ARGB pixel plane shared with the glass painters
 # @allow(primitive_api)
-pub fn engine2d_glass_blur_own_plane(plane: [u32], w: i64, h: i64, sigma_px: i32) -> [u32]:
+pub fn engine2d_glass_blur_own_plane(mut plane: [u32], w: i64, h: i64, sigma_px: i32) -> [u32]:
     _e2d_glass_blur_plane(plane, w, h, sigma_px, true)
 
-fn _e2d_glass_blur_plane(plane: [u32], w: i64, h: i64, sigma_px: i32, slots: bool) -> [u32]:
+# `plane` is `mut` and gets no second name in here: `var x = plane` copies every
+# pixel in compiled code, and nobody would release the caller's plane.
+fn _e2d_glass_blur_plane(mut plane: [u32], w: i64, h: i64, sigma_px: i32, slots: bool) -> [u32]:
     val n = w * h
-    var out: [u32] = plane
     val sigma = if sigma_px > GLASS_BLUR_MAX_RADIUS_PX: GLASS_BLUR_MAX_RADIUS_PX else: sigma_px
     var row: i64 = 0
     if sigma <= 0:
-        return out
+        return plane
     val d = glass_blur_box_px(sigma) as i64
     val m = if d == 0: 3 else: 3 * (d / 2) + 1
-    val shift: i64 = if slots: engine2d_rect_slot_shift(out) else: -1
-    val opaque = _e2d_rect_opaque(out, shift)
+    val shift: i64 = if slots: engine2d_rect_slot_shift(plane) else: -1
+    val opaque = _e2d_rect_opaque(plane, shift)
     if not opaque:
         var p: i64 = 0
         # cpu-lane-loop-ok: premultiply the rect once; bound w*h
         while p < n:
-            out[p] = _e2d_premul8(out[p])
+            plane[p] = _e2d_premul8(plane[p])
             p = p + 1
     val passes = if opaque: 1 else: 2
-    if _e2d_glass_blur_slots(out, w, h, m, d, passes, shift):
+    if _e2d_glass_blur_slots(plane, w, h, m, d, passes, shift):
         if not opaque:
-            _e2d_unpremul_all(out)
-        return out
+            _e2d_unpremul_all(plane)
+        return plane
     val longest = if w > h: w else: h
     var line: [i64] = [0; longest + 2 * m]
     var tmp: [i64] = [0; longest + 2 * m]
@@ -1128,11 +1129,11 @@ fn _e2d_glass_blur_plane(plane: [u32], w: i64, h: i64, sigma_px: i32, slots: boo
         # cpu-lane-loop-ok: horizontal blur, one row per step; bound h
         while row < h:
             val base = row * w
-            val first = _e2d_glass_lanes(out[base], alpha_pass)
+            val first = _e2d_glass_lanes(plane[base], alpha_pass)
             var flat = true
             var px: i64 = 0
             while px < w:
-                val v = _e2d_glass_lanes(out[base + px], alpha_pass)
+                val v = _e2d_glass_lanes(plane[base + px], alpha_pass)
                 line[m + px] = v
                 if v != first:
                     flat = false
@@ -1142,7 +1143,7 @@ fn _e2d_glass_blur_plane(plane: [u32], w: i64, h: i64, sigma_px: i32, slots: boo
                 line = _e2d_glass_blur_line(line, tmp, w, m, d)
                 px = 0
                 while px < w:
-                    out[base + px] = _e2d_glass_unlanes(line[m + px], out[base + px], alpha_pass)
+                    plane[base + px] = _e2d_glass_unlanes(line[m + px], plane[base + px], alpha_pass)
                     px = px + 1
             row = row + 1
         pass_index = pass_index + 1
@@ -1161,7 +1162,7 @@ fn _e2d_glass_blur_plane(plane: [u32], w: i64, h: i64, sigma_px: i32, slots: boo
                 val base = row * w + x0
                 var c: i64 = 0
                 while c < sw:
-                    cols[c * h + row] = _e2d_glass_lanes(out[base + c], alpha_pass)
+                    cols[c * h + row] = _e2d_glass_lanes(plane[base + c], alpha_pass)
                     c = c + 1
                 row = row + 1
             var c: i64 = 0
@@ -1188,7 +1189,7 @@ fn _e2d_glass_blur_plane(plane: [u32], w: i64, h: i64, sigma_px: i32, slots: boo
                 val base = row * w + x0
                 c = 0
                 while c < sw:
-                    out[base + c] = _e2d_glass_unlanes(cols[c * h + row], out[base + c], alpha_pass)
+                    plane[base + c] = _e2d_glass_unlanes(cols[c * h + row], plane[base + c], alpha_pass)
                     c = c + 1
                 row = row + 1
             x0 = x0 + strip
@@ -1198,5 +1199,5 @@ fn _e2d_glass_blur_plane(plane: [u32], w: i64, h: i64, sigma_px: i32, slots: boo
         heap_release_sole_array(tmp)
         heap_release_sole_array(cols)
     if not opaque:
-        _e2d_unpremul_all(out)
-    out
+        _e2d_unpremul_all(plane)
+    plane

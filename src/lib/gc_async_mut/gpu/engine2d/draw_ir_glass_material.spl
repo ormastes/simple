@@ -300,14 +300,14 @@ fn _glass_tint_over(backdrop: u32, surface_tint: u32, row_grad: u32, gradient_en
 
 pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
     """Return a rounded, blurred, saturated and alpha-composited pixel region."""
-    _glass_material_pixels(framebuffer, config, true, false)
+    _glass_material_pixels(framebuffer, config, true)
 
 # The same region with the indexed per-pixel tail only: the reference for the
 # slot tail, and what runs where the slots are not usable.
 # reason: raw ARGB framebuffer shared with the Draw IR painters
 # @allow(primitive_api)
 pub fn engine2d_draw_ir_glass_material_pixels_indexed_tail(framebuffer: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
-    _glass_material_pixels(framebuffer, config, false, false)
+    _glass_material_pixels(framebuffer, config, false)
 
 # Whether `config` is the whole of a plane of `pixels` pixels.
 fn _glass_is_whole_plane(config: Engine2dGlassMaterialConfig, pixels: i64) -> bool:
@@ -321,12 +321,12 @@ fn _glass_is_whole_plane(config: Engine2dGlassMaterialConfig, pixels: i64) -> bo
 # `config` is not the whole plane.
 # reason: raw ARGB pixel plane handed over by the Draw IR painter
 # @allow(primitive_api)
-pub fn engine2d_draw_ir_glass_material_own_plane(plane: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
+pub fn engine2d_draw_ir_glass_material_own_plane(mut plane: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
     if not _glass_is_whole_plane(config, plane.len()):
         return []
-    _glass_material_pixels(plane, config, true, true)
+    _glass_paint_plane(plane, config, true)
 
-fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfig, slots: bool, own: bool) -> [u32]:
+fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfig, slots: bool) -> [u32]:
     if (config.framebuffer_width <= 0 or config.framebuffer_height <= 0 or
         config.width <= 0 or config.height <= 0 or
         config.x < 0 or config.y < 0):
@@ -343,18 +343,25 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
         output_count <= 0 or output_count > ENGINE2D_GLASS_MAX_WORK_PIXELS or
         framebuffer.len() != framebuffer_width64 * framebuffer_height64):
         return []
-    val radius = _glass_radius(config)
-    # One plane is the backdrop, the blurred backdrop and pixel by pixel the
-    # result; each one more would be another 63 MB for a 3840 x 2160 window.
-    # `own` makes it the caller's plane. The corners mix with the backdrop
-    # itself, so their squares are saved before the blur writes anything.
-    val sharp: [u32] = if own: framebuffer else: engine2d_glass_region_copy(
+    var plane: [u32] = engine2d_glass_region_copy(
         framebuffer, framebuffer_width64, x64, y64, width64, height64)
+    _glass_paint_plane(plane, config, slots)
+
+# The material of the backdrop in `plane` (width x height), painted over it: one
+# plane is the backdrop, the blurred backdrop and pixel by pixel the result; each
+# one more would be another 63 MB for a 3840 x 2160 window. Use the returned
+# array only. `plane` is `mut` and gets no second name, which would copy it.
+fn _glass_paint_plane(mut plane: [u32], config: Engine2dGlassMaterialConfig, slots: bool) -> [u32]:
+    val width64: i64 = config.width as i64
+    val height64: i64 = config.height as i64
+    val radius = _glass_radius(config)
+    # The corners mix with the backdrop itself, so their squares are saved
+    # before the blur writes anything.
     val radius64 = radius as i64
     val corner_side = radius64 * 2
-    val corners = _glass_corner_squares(sharp, width64, height64, radius64)
+    val corners = _glass_corner_squares(plane, width64, height64, radius64)
     var output: [u32] = engine2d_glass_blur_own_plane(
-        sharp, width64, height64, glass_blur_realized_px(config.blur_radius as i64))
+        plane, width64, height64, glass_blur_realized_px(config.blur_radius as i64))
     val surface_tint = _glass_surface_tint(config)
     val saturation_milli = config.saturation_milli
     val gradient_enabled = config.gradient_enabled
