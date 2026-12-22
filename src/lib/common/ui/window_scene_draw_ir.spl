@@ -28,6 +28,7 @@ use common.ui.draw_ir.{
     draw_ir_text_shaped_font
 }
 use std.common.encoding.font_registry.{simpleos_default_font_asset_candidate}
+use common.layout.text_metrics.{text_cell_width, truncate_to_cells}
 use common.ui.taskbar_model.{TaskbarModel}
 use common.ui.panel2d.{Panel2D, panel2d, panel_add_child, panel_to_draw_ir_batch}
 use common.ui.widget_draw_ir.{WidgetTextMetrics}
@@ -357,6 +358,33 @@ fn _wm_draw_ir_text(component_id: text, x: i32, legacy_y: i32, box_y: i32, box_h
     # inside font_renderer: probing _resolved_font_metric_cached directly
     # re-broke the font execution path outright. Keep helper delegation clean.
     _wm_draw_ir_text_sized(component_id, x, legacy_y, box_y, box_height, value, color, language, 12, resolve_fn)
+
+# Width of a taskbar label command. An unmeasured command has width 0, so fall
+# back to 8 px a cell rather than treating it as fitting.
+fn _wm_draw_ir_label_width(command: DrawIrCommand) -> i32:
+    if command.width > 0:
+        return command.width
+    (text_cell_width(command.text_value) as i32) * 8
+
+# A taskbar label that stays inside its slot: `value` unchanged when it fits,
+# otherwise cut between characters and marked with "..". The slots are fixed
+# width and nothing clips the text, so a full title overprints its neighbours
+# (bug=wm_taskbar_labels_overlap_fixed_slots_2026-12-22).
+fn _wm_draw_ir_taskbar_label(component_id: text, slot: SharedWmRect, value: text, color: u32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
+    val max_width = slot.width - 12
+    val full = _wm_draw_ir_text(component_id, slot.x + 6, slot.y + 14, slot.y + 4, slot.height - 8, value, color, "und", resolve_fn)
+    val full_width = _wm_draw_ir_label_width(full)
+    if full_width <= max_width:
+        return full
+    # Start from the proportional guess; proportional fonts may need a few less.
+    var cells = text_cell_width(value) * (max_width as i64) / (full_width as i64)
+    while cells > 0:
+        val shorter = truncate_to_cells(value, cells) + ".."
+        val command = _wm_draw_ir_text(component_id, slot.x + 6, slot.y + 14, slot.y + 4, slot.height - 8, shorter, color, "und", resolve_fn)
+        if _wm_draw_ir_label_width(command) <= max_width:
+            return command
+        cells = cells - 1
+    _wm_draw_ir_text(component_id, slot.x + 6, slot.y + 14, slot.y + 4, slot.height - 8, "..", color, "und", resolve_fn)
 
 fn _wm_draw_ir_window_title_text_scaled(snapshot: ThemeRenderSnapshot, window: SharedWmWindow, color: u32, title_x: i32, titlebar_h: i32, font_size: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
     val family = snapshot.material.font_family
@@ -692,7 +720,7 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
         val rect = shared_wm_taskbar_object_rect(metrics, scene.width, scene.height, object_index)
         if rect.x >= 0 and rect.x + rect.width <= object_limit:
             commands.push(draw_ir_rect("taskbar-pinned-{app.app_id}", rect.x + 2, rect.y + 4, rect.width - 4, rect.height - 8, theme.title_unfocused))
-            commands.push(_wm_draw_ir_text("taskbar-pinned-label-{app.app_id}", rect.x + 6, rect.y + 14, rect.y + 4, rect.height - 8, app.display_name, theme.text_primary, "und", resolve_fn))
+            commands.push(_wm_draw_ir_taskbar_label("taskbar-pinned-label-{app.app_id}", rect, app.display_name, theme.text_primary, resolve_fn))
         object_index = object_index + 1
     for window in taskbar.running:
         val rect = shared_wm_taskbar_object_rect(metrics, scene.width, scene.height, object_index)
@@ -706,7 +734,7 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
             else:
                 theme.title_unfocused
             commands.push(draw_ir_rect("taskbar-running-{window.window_id}", rect.x + 2, rect.y + 4, rect.width - 4, rect.height - 8, color))
-            commands.push(_wm_draw_ir_text("taskbar-running-label-{window.window_id}", rect.x + 6, rect.y + 14, rect.y + 4, rect.height - 8, window.title, theme.text_primary, "und", resolve_fn))
+            commands.push(_wm_draw_ir_taskbar_label("taskbar-running-label-{window.window_id}", rect, window.title, theme.text_primary, resolve_fn))
         object_index = object_index + 1
     if _WM_TRACE: print("[wm-tbar] at=objects-done object_index={object_index} commands={commands.len()}")
     var tray_index = 0
@@ -719,7 +747,7 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
         if rect.x >= 0 and rect.x + rect.width <= scene.width - slot_w:
             commands.push(draw_ir_rect("taskbar-tray-{tray.item_id}", rect.x + 2, rect.y + 4, rect.width - 4, rect.height - 8, theme.host_window_body))
             if _WM_TRACE: print("[wm-tbar] at=tray-rect-pushed")
-            commands.push(_wm_draw_ir_text("taskbar-tray-label-{tray.item_id}", rect.x + 6, rect.y + 14, rect.y + 4, rect.height - 8, tray.label, theme.text_primary, "und", resolve_fn))
+            commands.push(_wm_draw_ir_taskbar_label("taskbar-tray-label-{tray.item_id}", rect, tray.label, theme.text_primary, resolve_fn))
             if _WM_TRACE: print("[wm-tbar] at=tray-text-pushed")
         tray_index = tray_index + 1
     if _WM_TRACE: print("[wm-tbar] at=tray-done tray_index={tray_index} commands={commands.len()}")
