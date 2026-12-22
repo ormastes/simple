@@ -385,6 +385,15 @@ fn _layout_match_trees(
 ):
     pairs_dom.push(dom_node)
     pairs_hidx.push(hnode_idx)
+    _layout_match_children(
+        dom_node, hnode_idx, nodes, child_index, generated_start, pairs_dom, pairs_hidx
+    )
+
+fn _layout_match_children(
+    dom_node: BeDomNode, hnode_idx: i32,
+    nodes: [HNode], child_index: HtmlChildIndex,
+    generated_start: i64, mut pairs_dom: [BeDomNode], mut pairs_hidx: [i32]
+):
     var dom_elems: [BeDomNode] = []
     for c in dom_node.children:
         if c.tag_name != "#text" and c.tag_name != "#document":
@@ -434,10 +443,13 @@ fn _layout_position_name(st: Style) -> text:
     "static"
 
 fn _layout_offset_parent_index(
-    hidx: i32, nodes: [HNode], styles: [Style]
+    hidx: i32, nodes: [HNode], styles: [Style], frame_hidx: i32
 ) -> i32:
     var cur = nodes[hidx].parent as i32
     while cur >= 0 and cur < nodes.len() as i32:
+        if cur == frame_hidx:
+            # The host frame is no page element: offsets stay document-relative.
+            return -1
         val tag = nodes[cur].tag
         if tag == "body" or tag == "html" or tag == "#root":
             return cur
@@ -457,8 +469,11 @@ pub fn layout_compute_dom_readback(
     active_transitions: [CssTransitionState],
     now_ms: i64,
     scroll_x: i32,
-    scroll_y: i32
+    scroll_y: i32,
+    host_frame_depth: i32 = 0
 ) -> LayoutReadbackResult:
+    # `html` may hold that many host elements between <body> and its children
+    # that `dom` does not know.
     val prepared = simple_web_layout_prepare_retained(
         html, viewport_w, viewport_h, true, anim_time_ms, scroll_y,
         browser_text_input_overlay_empty(),
@@ -494,10 +509,21 @@ pub fn layout_compute_dom_readback(
         if hh >= 0:
             pairs_dom.push(dh)
             pairs_hidx.push(hh)
+    var frame_hidx: i32 = -1
     if val Some(db) = dom_body:
         val hb = _layout_find_element_hidx(nodes, "body", gen_start)
         if hb >= 0:
-            _layout_match_trees(db, hb, nodes, child_index, gen_start, pairs_dom, pairs_hidx)
+            var content = hb
+            var level: i32 = 0
+            while level < host_frame_depth and content >= 0:
+                content = child_index.first_child[content]
+                level = level + 1
+            if host_frame_depth > 0:
+                frame_hidx = content
+            pairs_dom.push(db)
+            pairs_hidx.push(hb)
+            if content >= 0:
+                _layout_match_children(db, content, nodes, child_index, gen_start, pairs_dom, pairs_hidx)
 
     var trans_by_nid: Dict<text, [CssTransitionState]> = {}
     for tr in active_transitions:
@@ -538,7 +564,7 @@ pub fn layout_compute_dom_readback(
         val bh = boxes.bh[hidx]
 
         # Offset coordinates relative to offsetParent (or root origin when body/html)
-        val op_idx = _layout_offset_parent_index(hidx, nodes, styles)
+        val op_idx = _layout_offset_parent_index(hidx, nodes, styles, frame_hidx)
         var offset_left = doc_left
         var offset_top = doc_top
         if op_idx >= 0 and not st.position_fixed:

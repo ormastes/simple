@@ -41,6 +41,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_attr, be_dom_get_text_content,
     be_dom_get_classes, be_dom_has_attr,
     be_dom_serialize_children, be_dom_serialize_html, be_dom_serialize_html_for_render,
+    be_dom_serialize_html_for_render_within,
     be_dom_set_children,
     be_dom_keyboard_activation_event_for_target,
     be_dom_input_blocks_implicit_submission
@@ -102,7 +103,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
+use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserHostStyle, BROWSER_HOST_FRAME_DEPTH, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -5146,13 +5147,42 @@ impl BrowserSession:
             return self.image_resources
         self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
 
+    me set_host_style(style: BrowserHostStyle) -> Result<bool, text>:
+        """Style and frame every page of this session until the next call.
+        Ok(false) when nothing changed; `BrowserHostStyle.none()` removes it."""
+        if style.css.lower().contains("</style"):
+            return Err("host css closes its style element")
+        for attributes in [style.root_attributes, style.outer_attributes, style.content_attributes]:
+            if attributes.contains("<") or attributes.contains(">"):
+                return Err("host attributes contain markup")
+        if style.equals(self.host_style):
+            return Ok(false)
+        self.host_style = style
+        self.host_style_framed = not style.is_none()
+        self.host_style_has_transition = style.css.contains("transition")
+        self.host_style_has_keyframes = style.css.contains("@keyframes")
+        self._advance_style_revision()
+        self._mark_css_animation_reconcile(false)
+        self.layout_readback_dirty = true
+        Ok(true)
+
     me render_html_document() -> text:
         val title = if self.current_title != "": self.current_title else: self.current_url
         val bodies = be_dom_find_by_tag(self.current_dom, "body")
-        val body_html = if bodies.len() > 0:
-            be_dom_serialize_html_for_render(bodies[0])
+        val host = self.host_style
+        val frame_open = if self.host_style_framed:
+            "<div {host.outer_attributes}><div {host.content_attributes}>"
         else:
-            "<body>" + self.current_body_html + "</body>"
+            ""
+        val frame_close = if self.host_style_framed: "</div></div>" else: ""
+        val body_html = if bodies.len() == 0:
+            "<body>" + frame_open + self.current_body_html + frame_close + "</body>"
+        elif self.host_style_framed:
+            be_dom_serialize_html_for_render_within(bodies[0], frame_open, frame_close)
+        else:
+            be_dom_serialize_html_for_render(bodies[0])
+        # First in the document, so that a page rule wins at equal specificity.
+        val host_css = if host.css != "": "<style>" + host.css + "</style>" else: ""
         val style_html = bind_render_stylesheet_image_urls(
             self.current_style_html, self.document_url,
             self.admitted_image_sources
@@ -5171,9 +5201,13 @@ impl BrowserSession:
             val hstyle = be_dom_get_attr(hnode, "style")
             if hstyle != "":
                 html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
+            if host.root_attributes != "":
+                html_attrs = html_attrs + " " + host.root_attributes
             if html_attrs != "":
                 html_open = "<html{html_attrs}>"
-        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
+        elif host.root_attributes != "":
+            html_open = "<html " + host.root_attributes + ">"
+        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{host_css}{style_html}</head>{body_html}</html>"
 
     fn render_revisions() -> BrowserRenderRevisions:
         BrowserRenderRevisions(
@@ -6421,10 +6455,10 @@ impl BrowserSession:
         self.dom_ctx.mutations
 
     fn _html_has_keyframes() -> bool:
-        self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
+        self.host_style_has_keyframes or self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
 
     fn _html_has_css_fx() -> bool:
-        self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
+        self.host_style_has_transition or self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
 
     fn _script_uses_layout(script: text) -> bool:
         script.contains("getComputedStyle") or
@@ -6462,7 +6496,8 @@ impl BrowserSession:
             self.css_transitions,
             self.monotonic_time_ms,
             self.viewport_scroll_x,
-            self.viewport_scroll_y
+            self.viewport_scroll_y,
+            if self.host_style_framed: BROWSER_HOST_FRAME_DEPTH else: 0
         )
 
     me _publish_layout_readback_to_runtime(res: LayoutReadbackResult):
@@ -6731,8 +6766,10 @@ impl BrowserSession:
             if not self._css_fx_event_wanted(ev.event_type):
                 continue
             var nid = ev.node_id
-            if ev.target_key != "":
-                nid = layout_find_node_id_for_target_key(self.current_dom, ev.target_key)
+            if ev.target_key != "" and not self._is_host_frame_key(ev.target_key):
+                nid = layout_find_node_id_for_target_key(
+                    self.current_dom, self._page_layout_key(ev.target_key)
+                )
             if nid >= 0:
                 if val Some(route) = self._route_for_node_id(nid):
                     self.pending_fx_event_name = ev.name
