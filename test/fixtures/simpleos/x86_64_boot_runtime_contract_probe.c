@@ -369,6 +369,14 @@ static void array_free_case(void)
     RV empty = rt_string_new(0, 0);
     want("a repeated literal is one object", (uint64_t)rt_string_new_literal((RV)word, 14), (uint64_t)lit);
     want("empty text is one object", (uint64_t)rt_string_new(0, 0), (uint64_t)empty);
+    /* Walking a text by character must not make an object per step. */
+    RV l = (RV)rt_slice_text_bytes(lit, 7, 8, 1), high = (RV)rt_slice_text_bytes(text("\xC3\xA9"), 1, 2, 1);
+    want("one byte of text is one object", (uint64_t)rt_slice_text_bytes(text("all"), 1, 2, 1), (uint64_t)l);
+    want("one byte of text has its value", (uint64_t)rt_string_find(l, text("l")), (uint64_t)rt_string_find(text("l"), text("l")));
+    want("other bytes are other objects", (uint64_t)l != (uint64_t)rt_slice_text_bytes(lit, 0, 1, 1) && l != high, 1);
+    want("a byte above 127 is kept", *(unsigned char *)(((uint64_t)high & ~7UL) + 16), 0xA9);
+    want("an empty slice is the empty text", (uint64_t)rt_slice_text_bytes(lit, 3, 3, 1), (uint64_t)empty);
+    want("a slice past the end is the empty text", (uint64_t)rt_slice_text_bytes(lit, 40, 50, 1), (uint64_t)empty);
     RV texts = rt_array_new(TAG_INT(16));
     rt_array_push(texts, lit);
     rt_array_push(texts, lit);

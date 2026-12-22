@@ -1132,8 +1132,14 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
        come from _heap: _is_heap_string_val classifies text by that range. Two
        CPUs racing on first use at worst leave one extra object. */
     static RuntimeValue shared_empty;
-    if (len == 0) {
-        RuntimeValue seen = __atomic_load_n(&shared_empty, __ATOMIC_ACQUIRE);
+    /* The same for every text of one byte. Code that walks a text by character
+       makes one per step: parsing a theme's CSS made 3.6 million of them. */
+    static RuntimeValue shared_byte[256];
+    /* data is a raw pointer cast to i64 */
+    const char *src = (const char *)(uintptr_t)data;
+    RuntimeValue *shared = len == 0 ? &shared_empty : len == 1 && src ? &shared_byte[(uint8_t)src[0]] : 0;
+    if (shared) {
+        RuntimeValue seen = __atomic_load_n(shared, __ATOMIC_ACQUIRE);
         if (seen) return seen;
     }
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
@@ -1141,11 +1147,9 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     s->hdr.type = HEAP_STRING;
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + (size_t)len + 1);
     s->len = (uint32_t)len;
-    /* data is a raw pointer cast to i64 */
-    const char *src = (const char *)(uintptr_t)data;
     if (src && len > 0) __builtin_memcpy(s->data, src, (size_t)len);
     s->data[len] = '\0';
-    if (len == 0) __atomic_store_n(&shared_empty, ENCODE_PTR(s), __ATOMIC_RELEASE);
+    if (shared) __atomic_store_n(shared, ENCODE_PTR(s), __ATOMIC_RELEASE);
     return ENCODE_PTR(s);
 }
 
@@ -1287,16 +1291,7 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     int64_t b = (int64_t)end;
     if (a < 0) a = 0;
     if (b > (int64_t)s->len) b = (int64_t)s->len;
-    if (a >= b) {
-        /* empty string */
-        RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + 1);
-        if (!r) return NIL_VALUE;
-        r->hdr.type = HEAP_STRING;
-        r->hdr.size = (uint32_t)(sizeof(RuntimeString) + 1);
-        r->len = 0;
-        r->data[0] = '\0';
-        return ENCODE_PTR(r);
-    }
+    if (b - a <= 1) return rt_string_new((RuntimeValue)(uintptr_t)(s->data + a), a < b); /* shared */
     uint32_t len = (uint32_t)(b - a);
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
     if (!r) return NIL_VALUE;
