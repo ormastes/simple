@@ -59,6 +59,9 @@ class DropReport:
     errors: i64
     # rt_strcat_tagged calls in the function (the concat was really lowered).
     concats: i64
+    # Freed "<copy>" locals whose every source (two or more, one per branch) is a
+    # fresh temporary that nothing else freed: the merged value of a branch, not a named local.
+    merges: i64 = 0
 
 fn op_local(op: MirOperand) -> i64:
     match op.kind:
@@ -95,17 +98,23 @@ fn term_reads(term: MirTerminator, id: i64) -> bool:
 
 fn report_for(function: MirFunction) -> DropReport:
     var producer: Dict<i64, text> = {}
+    var copy_sources: Dict<i64, [i64]> = {}
     for block in function.blocks:
         for inst in block.instructions:
             match inst.kind:
                 case Call(dest, func, _):
                     if val d = dest:
                         producer[d.id] = callee_name(func)
-                case Copy(dest, _): producer[dest.id] = "<copy>"
-                case Move(dest, _): producer[dest.id] = "<copy>"
+                case Copy(dest, src):
+                    producer[dest.id] = "<copy>"
+                    copy_sources[dest.id] = (copy_sources.get(dest.id) ?? []).push(src.id)
+                case Move(dest, src):
+                    producer[dest.id] = "<copy>"
+                    copy_sources[dest.id] = (copy_sources.get(dest.id) ?? []).push(src.id)
                 case _: ()
     var producers: [text] = []
     var concats = 0
+    var merges = 0
     var freed: Dict<i64, bool> = {}
     var used_after = 0
     var doubles = 0
@@ -120,6 +129,9 @@ fn report_for(function: MirFunction) -> DropReport:
                     if callee_name(func) == "rt_string_free" and args.len() == 1:
                         val id = op_local(args[0])
                         producers.push(producer.get(id) ?? "<none>")
+                        val sources = copy_sources.get(id) ?? []
+                        if sources.len() > 1 and sources.all(\s: TEMP_PRODUCERS.contains(producer.get(s) ?? "<none>") and not freed.contains(s)):
+                            merges = merges + 1
                         if freed.contains(id):
                             doubles = doubles + 1
                         freed[id] = true
@@ -132,7 +144,7 @@ fn report_for(function: MirFunction) -> DropReport:
                             used_after = used_after + 1
                 case _: ()
             i = i + 1
-    DropReport(found: true, producers: producers, used_after_free: used_after, double_frees: doubles, errors: 0, concats: concats)
+    DropReport(found: true, producers: producers, used_after_free: used_after, double_frees: doubles, errors: 0, concats: concats, merges: merges)
 
 fn lower_report(src: text, name: text, bootstrap: text) -> DropReport:
     val module = parse_full_frontend(src, "string_temp_drop.spl", "string_temp_drop.spl", Logger(level: 0))
@@ -150,7 +162,7 @@ fn lower_report(src: text, name: text, bootstrap: text) -> DropReport:
         val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
         if short == name:
             val r = report_for(function)
-            return DropReport(found: true, producers: r.producers, used_after_free: r.used_after_free, double_frees: r.double_frees, errors: error_count, concats: r.concats)
+            return DropReport(found: true, producers: r.producers, used_after_free: r.used_after_free, double_frees: r.double_frees, errors: error_count, concats: r.concats, merges: r.merges)
     DropReport(found: false, producers: [], used_after_free: 0, double_frees: 0, errors: error_count, concats: 0)
 
 fn count_of(r: DropReport, name: text) -> i64:
@@ -163,6 +175,9 @@ fn count_of(r: DropReport, name: text) -> i64:
 fn conversions(r: DropReport) -> i64:
     count_of(r, "rt_raw_i64_to_string") + count_of(r, "rt_raw_u64_to_string") +
         count_of(r, "rt_raw_bool_to_string") + count_of(r, "rt_raw_f64_to_string")
+
+fn without_copies(r: DropReport) -> DropReport:
+    DropReport(found: r.found, producers: r.producers.filter(\p: p != "<copy>"), used_after_free: r.used_after_free, double_frees: r.double_frees, errors: r.errors, concats: r.concats)
 
 fn only_temporaries(r: DropReport) -> bool:
     for p in r.producers:
@@ -260,7 +275,11 @@ describe "pure-Simple MIR lowering frees string temporaries":
                 expect(r.found).to_equal(true)
                 expect(r.errors).to_equal(0)
                 expect(r.concats > 0).to_equal(true)
-                expect(only_temporaries(r)).to_equal(true)
+                # `text?` renders bare, or `nil` when absent: each branch builds
+                # its own fresh string, and the merged one is freed.
+                expect(count_of(r, "<copy>")).to_equal(if name == "b": 1 else: 0)
+                expect(r.merges).to_equal(count_of(r, "<copy>"))
+                expect(only_temporaries(without_copies(r))).to_equal(true)
                 expect(count_of(r, "rt_value_to_string")).to_equal(0)
                 expect(count_of(r, "rt_to_string")).to_equal(0)
 
@@ -282,12 +301,7 @@ describe "pure-Simple MIR lowering frees string temporaries":
             expect(r.errors).to_equal(0)
             expect(r.concats > 0).to_equal(true)
             expect(count_of(r, "<copy>")).to_equal(1)
-            var others: [text] = []
-            for p in r.producers:
-                if p != "<copy>":
-                    others.push(p)
-            val rest = DropReport(found: true, producers: others, used_after_free: r.used_after_free, double_frees: r.double_frees, errors: r.errors, concats: r.concats)
-            expect(only_temporaries(rest)).to_equal(true)
+            expect(only_temporaries(without_copies(r))).to_equal(true)
 
     it "returned interpolation result is never freed":
         val src = PRELUDE + "fn f(i: i64) -> text:" + NL + "    \"k{{i}}\"" + NL
