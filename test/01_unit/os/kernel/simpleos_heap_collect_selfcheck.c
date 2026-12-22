@@ -271,6 +271,184 @@ static void random_graph(void)
     }
 }
 
+/* ---- Between the mark and the end of the sweep ---- */
+
+/* The kernel's malloc, free and realloc, with the hooks. */
+static void *grab(size_t n)
+{
+    void *p = take(n);
+    simpleos_collect_allocated(&col, p);
+    return p;
+}
+static void drop(void *p)
+{
+    simpleos_collect_leaving(&col, p);
+    simpleos_reclaim_free(&heap, p);
+}
+static void *resize(void *p, size_t n)
+{
+    simpleos_collect_leaving(&col, p);
+    void *q = simpleos_reclaim_realloc(&heap, p, n);
+    simpleos_collect_allocated(&col, q);
+    /* As the kernel does: old headers in the padding would read as references. */
+    size_t room = simpleos_reclaim_span((SimpleosHeapBlock *)q - 1) - sizeof(SimpleosHeapBlock);
+    memset((unsigned char *)q + n, 0, room - n);
+    return q;
+}
+static SimpleosCollectStatus mark(void)
+{
+    SimpleosCollectSpan span = {root, root + 8};
+    return simpleos_collect_begin(&col, &span, 1);
+}
+static void sweep_all(void) { while (!simpleos_collect_sweep(&col, 1, release)) {} }
+static int marks_left(void)
+{
+    int n = 0;
+    for (SimpleosHeapBlock *b = heap.used ? (SimpleosHeapBlock *)heap.storage : NULL; b;
+         b = simpleos_reclaim_next(&heap, b))
+        n += simpleos_collect_is_live(b) && b->free_previous &&
+             b->free_previous != SIMPLEOS_COLLECT_PIN && b->free_previous != SIMPLEOS_COLLECT_HELD;
+    return n;
+}
+
+/* Six blocks, 0, 2 and 5 reached. `steps` blocks are judged, then `what` happens to
+ * block `who`; nothing reached may go and nothing dead may stay. */
+static void one_step_during_the_sweep(void)
+{
+    for (int steps = 0; steps < 7; steps++)
+        for (int who = 0; who < 6; who++)
+            for (int what = 0; what < 5; what++) {
+                reset(0);
+                CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+                unsigned char *b[6];
+                for (int i = 0; i < 6; i++) { b[i] = take(64); memset(b[i], 0x10 + i, 64); }
+                int reached = who == 0 || who == 2 || who == 5;
+                if (!reached) continue; /* the program cannot reach a dead block */
+                root[0] = raw(b[0]); root[2] = raw(b[2]); root[5] = raw(b[5]);
+                CHECK(mark() == SIMPLEOS_COLLECT_OK && col.cursor);
+                CHECK(col.marked_bytes == 3 * 96);
+                for (int i = 0; i < steps; i++) simpleos_collect_sweep(&col, 1, release);
+                if (what == 0) { drop(b[who]); root[who] = 0; b[who] = NULL; }
+                if (what == 1) { b[who] = resize(b[who], 30); root[who] = raw(b[who]); }
+                if (what == 2) { b[who] = resize(b[who], 900); root[who] = raw(b[who]); }
+                unsigned char *fresh = NULL;
+                if (what >= 3) { fresh = grab(what == 3 ? 16 : 3000); memset(fresh, 0x77, 16); root[7] = raw(fresh); }
+                CHECK(!col.cursor || simpleos_collect_is_live(col.cursor));
+                sweep_all();
+                CHECK(col.cursor == NULL && marks_left() == 0);
+                CHECK(simpleos_collect_index(&col));
+                int live = 0;
+                for (SimpleosHeapBlock *x = (SimpleosHeapBlock *)heap.storage; x && heap.used;
+                     x = simpleos_reclaim_next(&heap, x)) live += simpleos_collect_is_live(x);
+                CHECK(live == (what == 0 ? 2 : what >= 3 ? 4 : 3));
+                for (int i = 0; i < 6; i += i == 2 ? 3 : 2)
+                    if (b[i] && i != 4) CHECK(b[i][0] == 0x10 + i && b[i][29] == 0x10 + i);
+                if (fresh) CHECK(fresh[0] == 0x77 && fresh[15] == 0x77);
+                /* The next one still follows what the survivors name. */
+                uint64_t *child = grab(64);
+                child[0] = 5;
+                if (b[2]) {
+                    memset(b[2], 0, 24);
+                    ((uint64_t *)b[2])[1] = raw(child);
+                    CHECK(mark() == SIMPLEOS_COLLECT_OK);
+                    sweep_all();
+                    CHECK(child[0] == 5 && simpleos_collect_is_live((SimpleosHeapBlock *)child - 1));
+                }
+            }
+}
+
+static void a_second_request_waits(void)
+{
+    reset(0);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    for (int i = 0; i < 9; i++) take(64);
+    root[0] = raw(take(64));
+    CHECK(mark() == SIMPLEOS_COLLECT_OK);
+    simpleos_collect_sweep(&col, 2, release);
+    CHECK(mark() == SIMPLEOS_COLLECT_SWEEPING && col.cursor);
+    sweep_all();
+    CHECK(col.freed_blocks == 9 && col.kept_blocks == 1);
+    CHECK(mark() == SIMPLEOS_COLLECT_OK);
+}
+
+/* A request that only fits once the dead blocks are free. */
+static void memory_comes_back_at_once_when_needed(void)
+{
+    reset(0);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    for (int i = 0; i < 3; i++) take(CAPACITY / 4);
+    CHECK(mark() == SIMPLEOS_COLLECT_OK);
+    CHECK(simpleos_reclaim_alloc(&heap, CAPACITY / 2) == NULL);
+    simpleos_collect_sweep(&col, SIZE_MAX, release);
+    CHECK(col.cursor == NULL && simpleos_reclaim_alloc(&heap, CAPACITY / 2) != NULL);
+}
+
+/* Pattern mode: a hidden reference used while the sweep is under way. */
+static void hidden_pointer_during_the_sweep(void)
+{
+    reset(1);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    for (int i = 0; i < 5; i++) take(64);
+    unsigned char *hidden = take(64);
+    memset(hidden, 0x42, 64);
+    CHECK(mark() == SIMPLEOS_COLLECT_OK);
+    simpleos_collect_sweep(&col, 1, release);
+    CHECK(hidden[0] == SIMPLEOS_COLLECT_PATTERN); /* filled before the sweep gets there */
+    hidden[9] = 1;
+    sweep_all();
+    CHECK(col.freed_blocks == 0);
+    CHECK(mark() == SIMPLEOS_COLLECT_OK);
+    sweep_all();
+    CHECK(col.held_written == 1 && col.freed_blocks == 6);
+}
+
+/* Random work with one block judged between any two steps. After each sweep exactly
+ * the blocks are gone that were dead at its mark. */
+static void random_work_during_the_sweep(int pattern)
+{
+    enum { N = 300 };
+    static unsigned char *p[N];
+    static size_t size[N];
+    uint32_t seed = 777;
+    reset(pattern);
+    static uint64_t table[N];
+    SimpleosCollectSpan span = {table, table + N};
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    memset(p, 0, sizeof(p)); memset(table, 0, sizeof(table));
+    uint64_t lost_since = 0, lost_at_mark = 0, held = 0;
+    for (int step = 0; step < 60000; step++) {
+        int i = (int)(NEXT() % N);
+        unsigned what = NEXT() % 8;
+        if (!p[i]) {
+            size[i] = 24 + NEXT() % 2000;
+            p[i] = grab(size[i]);
+            memset(p[i], i & 0x3f, size[i]);
+        } else if (what < 3) { p[i] = NULL; lost_since++; /* forgotten */
+        } else if (what < 5) { drop(p[i]); p[i] = NULL;
+        } else {
+            size_t n = 24 + NEXT() % 2000;
+            p[i] = resize(p[i], n);
+            memset(p[i], i & 0x3f, size[i] = n);
+        }
+        table[i] = raw(p[i]);
+        int k = (int)(NEXT() % N);
+        if (p[k]) CHECK(p[k][0] == (k & 0x3f) && p[k][size[k] - 1] == (k & 0x3f));
+        CHECK(!col.cursor || simpleos_collect_is_live(col.cursor));
+        if (simpleos_collect_sweep(&col, 1, release) && step % 5 == 0) {
+            if (lost_at_mark || col.freed_blocks)
+                CHECK(col.freed_blocks == (pattern ? held : lost_at_mark));
+            CHECK(marks_left() == 0 && col.held_written == 0 && col.held_reached == 0);
+            held = lost_at_mark;
+            CHECK(simpleos_collect_begin(&col, &span, 1) == SIMPLEOS_COLLECT_OK);
+            if (pattern) CHECK(col.stale_marks == 0);
+            lost_at_mark = lost_since;
+            lost_since = 0;
+        }
+    }
+    sweep_all();
+    CHECK(simpleos_collect_index(&col));
+}
+
 int main(void)
 {
     every_reference_form();
@@ -283,6 +461,12 @@ int main(void)
     stale_padding_only_keeps();
     refuses_what_it_cannot_judge();
     random_graph();
+    one_step_during_the_sweep();
+    a_second_request_waits();
+    memory_comes_back_at_once_when_needed();
+    hidden_pointer_during_the_sweep();
+    random_work_during_the_sweep(0);
+    random_work_during_the_sweep(1);
     printf("%s simpleos heap collector: %u checks, %u failures\n",
            failures ? "FAIL" : "PASS", checks, failures);
     return failures != 0;
