@@ -237,6 +237,91 @@ describe "FAT32 rename":
         expect(finished).to_equal(true)
         expect(stop > 1).to_equal(true)
 
+    it "leaves exactly one name after the next mount, wherever the disk stopped":
+        for new_path in ["/NEW.TXT", "/DOCS/NEW.TXT"]:
+            var stop = 0
+            var finished = false
+            while not finished and stop < 20:
+                val device = DsDevice.new()
+                var core = _ds_core(device)
+                expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+                _ds_write(core, "/OLD.TXT", [65u8])
+                _ds_limit(device.disk, stop)
+                finished = core.rename("/OLD.TXT", new_path).is_ok()
+                _ds_limit(device.disk, -1)
+                var after = _ds_core(device)
+                val has_old = after.resolve_path("/OLD.TXT").is_ok()
+                val has_new = after.resolve_path(new_path).is_ok()
+                expect(has_old != has_new).to_equal(true)
+                expect(_ds_first_byte(after, if has_old: "/OLD.TXT" else: new_path)).to_equal(65)
+                stop = stop + 1
+            expect(finished).to_equal(true)
+
+    it "gives a moved directory one name and its right parent after a cut":
+        var stop = 0
+        var finished = false
+        while not finished and stop < 20:
+            val device = DsDevice.new()
+            var core = _ds_core(device)
+            expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+            expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+            val docs = core.resolve_path("/DOCS").unwrap().inode.id.to_i64()
+            val sub = core.resolve_path("/SUB").unwrap().inode.id.to_i64()
+            _ds_limit(device.disk, stop)
+            finished = core.rename("/SUB", "/DOCS/SUB").is_ok()
+            _ds_limit(device.disk, -1)
+            var after = _ds_core(device)
+            val has_old = after.resolve_path("/SUB").is_ok()
+            expect(has_old != after.resolve_path("/DOCS/SUB").is_ok()).to_equal(true)
+            if has_old:
+                expect(_ds_disks[device.disk].sectors[DS_DATA + sub - 2][58].to_i64()).to_equal(0)
+            elif finished:
+                expect(_ds_disks[device.disk].sectors[DS_DATA + sub - 2][58].to_i64()).to_equal(docs)
+            stop = stop + 1
+        expect(finished).to_equal(true)
+
+    it "marks the volume clean again and does not touch other shared clusters":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        _ds_write(core, "/A.TXT", [65u8])
+        _ds_write(core, "/B.TXT", [66u8, 66u8])
+        expect(core.rename("/A.TXT", "/C.TXT").is_ok()).to_equal(true)
+        expect(_ds_disks[device.disk].sectors[DS_FAT][7]).to_equal(0x0Fu8)
+        # Damage: B gets the cluster of C, but the sizes differ. Not a rename.
+        var state = _ds_disks[device.disk]
+        var root = state.sectors[DS_DATA]
+        val b_entry = if root[32] == 0x42u8: 32 else: 0
+        val c_entry = 64 - (if root[64] == 0x43u8: 0 else: 64)
+        root[b_entry + 26] = root[c_entry + 26]
+        state.sectors[DS_DATA] = root
+        _ds_disks[device.disk] = state
+        _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+        var again = _ds_core(device)
+        expect(again.resolve_path("/B.TXT").is_ok()).to_equal(true)
+        expect(again.resolve_path("/C.TXT").is_ok()).to_equal(true)
+
+describe "FAT32 allocation tables":
+    it "keeps both copies equal":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        _ds_write(core, "/A.TXT", [65u8])
+        expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+        expect(core.unlink("/A.TXT").is_ok()).to_equal(true)
+        expect(core.rename("/DOCS", "/D").is_ok()).to_equal(true)
+        val sectors = _ds_disks[device.disk].sectors
+        expect(sectors[DS_FAT] == sectors[DS_FAT + 2]).to_equal(true)
+        expect(sectors[DS_FAT + 1] == sectors[DS_FAT + 3]).to_equal(true)
+
+    it "refuses a volume that uses only one of its tables":
+        val device = DsDevice.new()
+        var state = _ds_disks[device.disk]
+        var boot = state.sectors[0]
+        boot[40] = 0x81u8
+        state.sectors[0] = boot
+        _ds_disks[device.disk] = state
+        var core = Fat32Core.new(device)
+        expect(core.mount().is_err()).to_equal(true)
+
 describe "FAT32 damaged chains":
     it "ends with an error when the root directory chain loops":
         val device = DsDevice.new()
