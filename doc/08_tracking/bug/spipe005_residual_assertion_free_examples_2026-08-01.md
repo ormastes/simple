@@ -436,3 +436,66 @@ backend enum variants are pairwise distinct (1 example). Post-fix static scan:
   per twin once a GPU interpreter oracle exists.
 
 Status remains **`open`** (repo-wide setup-only/mixed burn-down).
+
+## Update 2026-12-22 — lane as-f (work/as-f-20261222, Windows host)
+
+Wave 2. Picked the next fixable setup-only/zero-assert examples using a local
+Python port of the SPIPE005 recognizers (helper-collection + triple-quote body
+tracking + postfix-matcher + paren-less forms, calibrated against the file's
+own sibling examples) because the real linter cannot run on this host.
+
+### Fixed (6 files, 12 examples) — real behavioral assertions, all unambiguous from the spec's own setup/sibling idiom
+
+- `test/01_unit/lib/std/diagram/recorder_spec.spl` (1): "should record a simple
+  function call" now asserts `event_count() == 1` and the recorded
+  callee/call_type (sibling `get_events()` idiom already in file).
+- `test/01_unit/lib/std/diagram/sequence_gen_spec.spl` (2): "should generate
+  mermaid header" asserts output `contains("sequenceDiagram")`; "should include
+  autonumber" asserts `contains("autonumber")` — both pinned to the generator's
+  literal first lines (`src/lib/common/diagram/__init__.spl:368`).
+- `test/01_unit/lib/std/diagram/class_gen_spec.spl` (2): header example asserts
+  `contains("classDiagram")`; "should extract class from method call" asserts
+  `contains("class UserService")` (mirrors the sibling "extract multiple
+  classes" oracle).
+- `test/01_unit/lib/std/diagram/arch_gen_spec.spl` (2): "should generate
+  mermaid flowchart header" asserts `contains("flowchart TD")`; "should include
+  @architectural tagged entities" asserts both marked services appear in
+  `to_mermaid_arch` output.
+- `test/01_unit/lib/common/inline_statement_spec.spl` (3): the three "supports
+  inline return ..." examples defined fns but never called them; each now calls
+  its fn with discriminating inputs and asserts the results (same idiom as the
+  sibling "works with elif and else blocks" example).
+- `test/01_unit/lib/std/time_spec.spl` (2): "sleep with zero duration does not
+  crash" and "very short sleep does not panic" (both previously V1
+  zero-assert) now assert the requested duration elapsed and an upper bound
+  well under 1s (same `time_now_micros()` oracle idiom as the sibling
+  "sleep_micros with small duration works" example).
+
+### Verification
+
+- Local static SPIPE005 port on the 6 files: **10 firings before → 0 after**
+  (the 2 remaining pre-existing V1 examples in the same files — "supports
+  inline return in multiple conditions" and "very short sleep does not panic" —
+  were also fixed in this pass, 12 examples total).
+- Scoped `check-vacuous-specs.shs --report-only` over copies of the touched
+  files: base carried **5 flagged (3 V1_ZERO_ASSERT)** on the two zero-assert
+  files (`inline_statement_spec.spl`, `time_spec.spl`); after: **0 flagged
+  across all 6 files** (`24/24` selftest).
+- No `test/unit` or `test/feature` mirrors exist for these 6 files.
+- Generated manuals under `doc/06_spec/01_unit/lib/std/diagram/*`,
+  `.../inline_statement_spec.md`, `.../time_spec.md` embed the old source and
+  are now stale; `spipe-docgen` regeneration deferred (no self-hosted binary in
+  this worktree) — noted, not hand-edited, per tooling rule.
+- Spec execution deferred (no deployed binary on this host); all new assertions
+  call the same APIs the files' sibling examples already call.
+
+### Next fixable queue (surfaced during this scan, not yet taken)
+
+- `test/01_unit/spec/dsl_spec.spl` — 3 nested `it` bodies containing only
+  `nil` ("adds numbers" ×2, "subtracts numbers"); safe to give real arithmetic
+  assertions without affecting the outer registration examples.
+- `test/01_unit/os/sosix/queue_notify_spec.spl` — "initialises without error"
+  and "notify_recv on slot >= max is a no-op" need a poll-based oracle.
+- Remaining big clusters unchanged: simpleos hardening evidence manuals,
+  svmg conformance suite, l08_pure_database acceptance — per-example semantic
+  review, owning lanes.
