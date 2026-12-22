@@ -1326,6 +1326,8 @@ mod tests {
 
     #[test]
     fn linux_landlock_denies_unlisted_read_path_in_child() {
+        // Landlock binds only the calling thread, so the checks after it run
+        // unrestricted.
         let root = std::env::temp_dir().join(format!("simple-landlock-test-{}", std::process::id()));
         let allowed_dir = root.join("allowed");
         let denied_dir = root.join("denied");
@@ -1336,31 +1338,25 @@ mod tests {
         std::fs::write(&allowed_file, "ok").unwrap();
         std::fs::write(&denied_file, "secret").unwrap();
 
-        run_irreversible_sandbox_child(|| unsafe {
-            landlock_denies_unlisted_read_path_in_child(allowed_dir.clone(), allowed_file.clone(), denied_file.clone())
-        });
+        let (allowed, denied) = (allowed_file.clone(), denied_file.clone());
+        let check = move || unsafe { landlock_denies_unlisted_read_path_in_child(allowed_dir, allowed, denied) };
+        assert!(std::thread::spawn(check).join().unwrap(), "landlock check failed");
 
         assert_eq!(std::fs::read_to_string(&allowed_file).unwrap(), "ok");
         assert_eq!(std::fs::read_to_string(&denied_file).unwrap(), "secret");
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn run_irreversible_sandbox_child<F>(check: F)
-    where
-        F: FnOnce() -> bool,
-    {
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
-        if pid == 0 {
-            let ok = check();
-            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    /// Runs `check` in a process of its own, because the sandbox cannot be
+    /// lifted again. Not a `fork`: the test binary is multithreaded, and a fork
+    /// child that spawns a thread or allocates can wait forever on a lock that
+    /// some other test's thread held.
+    /// bug: linux_seccomp_existing_threads_test_fork_hang_2026-12-22
+    fn check_in_own_sandboxed_process(test: &str, check: impl FnOnce() -> bool + Send + 'static) {
+        if crate::own_process_test::in_own_process(&format!("sandbox::linux::tests::{test}")) {
+            // On a thread of its own, as a sandboxed worker would be.
+            assert!(std::thread::spawn(check).join().unwrap(), "sandbox check failed");
         }
-
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-        assert_eq!(waited, pid, "waitpid failed: {}", std::io::Error::last_os_error());
-        assert!(libc::WIFEXITED(status), "child did not exit normally: {status}");
-        assert_eq!(libc::WEXITSTATUS(status), 0, "child sandbox check failed");
     }
 
     unsafe fn seccomp_denies_network_socket_in_child() -> bool {
@@ -1434,17 +1430,24 @@ mod tests {
 
     #[test]
     fn linux_seccomp_filter_denies_network_socket_in_child() {
-        run_irreversible_sandbox_child(|| unsafe { seccomp_denies_network_socket_in_child() });
+        check_in_own_sandboxed_process("linux_seccomp_filter_denies_network_socket_in_child", || unsafe {
+            seccomp_denies_network_socket_in_child()
+        });
     }
 
     #[test]
     fn linux_seccomp_filter_applies_to_existing_threads() {
-        run_irreversible_sandbox_child(seccomp_tsync_denies_existing_thread_socket);
+        check_in_own_sandboxed_process(
+            "linux_seccomp_filter_applies_to_existing_threads",
+            seccomp_tsync_denies_existing_thread_socket,
+        );
     }
 
     #[test]
     fn configured_sandbox_denies_network_socket_in_child() {
-        run_irreversible_sandbox_child(|| unsafe { configured_sandbox_denies_network_in_child() });
+        check_in_own_sandboxed_process("configured_sandbox_denies_network_socket_in_child", || unsafe {
+            configured_sandbox_denies_network_in_child()
+        });
     }
 
     #[test]
@@ -1455,11 +1458,16 @@ mod tests {
 
     #[test]
     fn configured_empty_filesystem_policy_never_grants_host_reads() {
-        run_irreversible_sandbox_child(configured_sandbox_denies_all_files_or_fails_closed);
+        check_in_own_sandboxed_process(
+            "configured_empty_filesystem_policy_never_grants_host_reads",
+            configured_sandbox_denies_all_files_or_fails_closed,
+        );
     }
 
     #[test]
     fn linux_seccomp_filter_denies_process_exec_in_child() {
-        run_irreversible_sandbox_child(|| unsafe { seccomp_denies_process_exec_in_child() });
+        check_in_own_sandboxed_process("linux_seccomp_filter_denies_process_exec_in_child", || unsafe {
+            seccomp_denies_process_exec_in_child()
+        });
     }
 }

@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+arch=examples/09_embedded/simple_os/arch/x86_64
+src=test/fixtures/os/x86_64_bare_exec_file_permission.c
+out=${OUT_DIR:-build/verify/simpleos-x86_64-bare-exec-file-permission}
+cc=${CLANG:-clang}
+for tool in "$cc" llvm-objcopy mkfs.fat mcopy mmd "${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"; do
+    command -v "$tool" >/dev/null || { echo "ERROR - nothing was checked: no $tool" >&2; exit 2; }
+done
+mkdir -p "$out"
+work=$(mktemp -d "$out/run.XXXXXX")
+echo "Evidence directory: $work"
+flags="--target=x86_64-none-elf -fuse-ld=lld -O2 -ffreestanding -fno-builtin -nostdlib -mno-red-zone -fno-stack-protector -fno-vectorize -fno-slp-vectorize -w"
+"$cc" $flags -DUSER_PROGRAM -fPIE -mgeneral-regs-only \
+    -Wl,-e,start,-T,/dev/stdin "$src" -o "$work/user.elf" <<'LD'
+SECTIONS { . = 0x8000000000; .all : { *(.text.start) *(.text*) *(.rodata*) *(.data*) *(.got*) } }
+LD
+llvm-objcopy -O binary -j .all "$work/user.elf" "$work/user.bin"
+[ "$(wc -c < "$work/user.bin")" -le 32768 ]
+
+disk="$work/disk.img"
+truncate -s 64M "$disk"
+mkfs.fat -F 32 -s 1 "$disk" >/dev/null
+mmd -i "$disk" ::/OK ::/RO ::/NO
+put() { printf '%s' "$2" | mcopy -i "$disk" - "::$1"; }
+put /OK/A.TXT AAAA; put /RO/F.TXT RRRR; put /NO/S.TXT SSSS; put /SECRET.TXT SSSSSS; put /FLAT.TXT FFFFF
+
+# The second build links no permission check: every path must be refused.
+for owner in "" -DNO_OWNER; do
+    # shellcheck disable=SC2086
+    "$cc" $flags -ffunction-sections -fdata-sections -Wl,--gc-sections,-T,"$arch/linker.ld" $owner \
+        "-DUSER_IMAGE=\"$work/user.bin\"" "$arch/boot/crt0.s" "$arch/boot/syscall_entry.s" \
+        "$arch/boot/enter_user_first.s" "$src" -o "$work/probe64.elf"
+    # QEMU loads only 32-bit multiboot files; the code in it stays 64-bit.
+    llvm-objcopy -O elf32-i386 "$work/probe64.elf" "$work/probe.elf"
+    rm -f "$work/serial.log"
+    timeout "${BOOT_TIMEOUT:-60}" "${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}" \
+        -machine q35 -cpu qemu64 -m 1G -display none -nodefaults -monitor none -no-reboot \
+        -drive "file=$disk,if=none,id=nvm,format=raw,snapshot=on" -device nvme,serial=perm,drive=nvm \
+        -serial "file:$work/serial.log" -kernel "$work/probe.elf" || true
+    if ! grep -Fq BARE_EXEC_FILE_PERMISSION_OK "$work/serial.log"; then
+        tail -12 "$work/serial.log" >&2
+        echo "FAIL x86_64 bare-exec file permissions ${owner:-with a permission record}" >&2
+        exit 1
+    fi
+done
+echo "PASS x86_64 bare-exec file permissions"

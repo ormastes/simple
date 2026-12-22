@@ -3,7 +3,7 @@
 - **Date:** 2026-12-16
 - **Status:** OPEN (P2)
 - **Shard:** `doc/08_tracking/bug/db/stage2_hir_interp_retains_heap_per_expression_2026-12-16.sdn`
-- **Owner / Location:** `src/compiler/70.backend/backend/env.spl:78`
+- **Owner / Location:** `src/compiler/70.backend/backend/env.spl`
 
 ## Summary
 
@@ -41,3 +41,26 @@ In native no-GC Stage 2 (`50.mir/` lowering), per-iteration heap retention in no
 - `test/01_unit/compiler/backend/interp_env_in_place_scope_and_retention_spec.spl`: 6/6 regression checks covering scoping, shadowing, mutation, `store_owned_array_binding`, `free_declared_types` pooling, loop index stores, typed calls, closures, and E1003 range checks.
 
 Remains **OPEN** awaiting a Phase 3 Stage-2 `run` binary on host to re-measure Max RSS on `test/fixtures/stage2_interp_retention/{scalar_loop,index_store,call}_32000.spl` (the host `simple` binary is a Phase 1 `simple-bootstrap` compiler-only build with no `run`/`test` subcommands).
+
+## Scope Dict Copies (2026-12-22)
+
+The x86-64 compiler from CI run 50945219814 (published as rc.81, built by the
+Rust seed) kept about 15 KB per pass of a loop that misses the scalar fast path.
+An allocation trace and its disassembly show `rt_dict_copy` in
+`Environment.lookup` and `Environment.assign`, right after the `rt_array_get` of
+`val scope: Dict<text, Value> = self.scopes[i]`. The seed copies the Dict read
+from the index and nothing frees the copy.
+
+`Environment.scopes` now holds `EnvScope` objects (a class with one `vars`
+Dict), so the binding shares the scope and needs no write-back.
+
+Same access patterns, 8-entry Dict, 50,000 operations (each lookup scans one
+scope), current seed, JIT, max RSS (39,632 KB with no operations):
+
+| | before | after |
+|---|---|---|
+| lookup | 68,628 KB | 40,904 KB |
+| assign | 68,068 KB | 40,852 KB |
+
+Still **OPEN**: smaller per-expression retention (Option/Result boxes, struct
+copies) remains, and the `32000` fixtures need a rebuilt compiler.
