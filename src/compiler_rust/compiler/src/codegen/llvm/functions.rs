@@ -5084,6 +5084,165 @@ mod tests {
         );
         backend.verify().unwrap();
     }
+    #[cfg(all(unix, feature = "llvm"))]
+    #[test]
+    fn llvm_aot_wide_int_object_executes_against_rust_runtime() {
+        use crate::hir::TypeId;
+        use simple_parser::ast::Visibility;
+        let Ok(runtime_lib) = std::env::var("SIMPLE_RUNTIME_STATICLIB") else {
+            return;
+        };
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("wide_int_aot_exec").unwrap();
+        let mut mir_module = crate::mir::MirModule::new();
+        mir_module
+            .globals
+            .push(("WIDE_ARR".to_string(), crate::hir::TypeId::I64, false));
+        mir_module.local_globals.insert("WIDE_ARR".to_string());
+        let global_values: Vec<i64> = vec![
+            1i64 << 60,
+            -(1i64 << 60) - 1,
+            1i64 << 61,
+            1i64 << 62,
+            i64::MAX,
+            i64::MIN,
+        ];
+        mir_module.global_init_arrays.insert(
+            "WIDE_ARR".to_string(),
+            crate::hir::HirGlobalArrayInit {
+                element_type: crate::hir::TypeId::I64,
+                values: global_values.clone(),
+                string_values: None,
+            },
+        );
+        backend.declare_globals(&mir_module);
+
+        let mut f_round = MirFunction::new("wide_box_unbox".to_string(), TypeId::I64, Visibility::Public);
+        f_round.params.push(MirLocal {
+            name: "x".to_string(),
+            ty: TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        f_round.blocks[0].instructions.push(MirInst::BoxInt {
+            dest: VReg(1),
+            value: VReg(0),
+        });
+        f_round.blocks[0].instructions.push(MirInst::UnboxInt {
+            dest: VReg(2),
+            value: VReg(1),
+        });
+        f_round.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+        backend.compile_function(&f_round).unwrap();
+
+        let mut f_box = MirFunction::new("wide_box_only".to_string(), TypeId::ANY, Visibility::Public);
+        f_box.params.push(MirLocal {
+            name: "x".to_string(),
+            ty: TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        f_box.blocks[0].instructions.push(MirInst::BoxInt {
+            dest: VReg(1),
+            value: VReg(0),
+        });
+        f_box.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+        backend.compile_function(&f_box).unwrap();
+
+        let mut f_g = MirFunction::new("wide_global_handle".to_string(), TypeId::ANY, Visibility::Public);
+        f_g.blocks[0].instructions.push(MirInst::GlobalLoad {
+            dest: VReg(0),
+            global_name: "WIDE_ARR".to_string(),
+            ty: TypeId::ANY,
+        });
+        f_g.blocks[0].terminator = Terminator::Return(Some(VReg(0)));
+        backend.compile_function(&f_g).unwrap();
+
+        backend.generate_module_init(&mir_module).unwrap();
+        backend.verify().unwrap();
+        let object = backend.emit_object(&mir_module).unwrap();
+        assert!(!object.is_empty(), "LLVM AOT object must be non-empty");
+
+        let init_sym = crate::codegen::common_backend::module_init_symbol(None);
+        let dir = tempfile::tempdir().unwrap();
+        let obj_path = dir.path().join("wide_int.o");
+        let c_path = dir.path().join("main.c");
+        let exe_path = dir.path().join("wide_int_aot");
+        std::fs::write(&obj_path, &object).unwrap();
+        let c_src = format!(
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <limits.h>
+extern int64_t wide_box_unbox(int64_t x);
+extern int64_t wide_box_only(int64_t x);
+extern int64_t wide_global_handle(void);
+extern int64_t rt_value_as_int(int64_t v);
+extern int64_t rt_array_get(int64_t arr, int64_t idx);
+extern void {init_sym}(void);
+int main(void) {{
+    int64_t vals[] = {{
+        (int64_t)1152921504606846976LL,
+        (int64_t)-1152921504606846977LL,
+        (int64_t)2305843009213693952LL,
+        (int64_t)4611686018427387904LL,
+        INT64_MAX,
+        INT64_MIN,
+        0LL,
+        -1LL,
+        42LL
+    }};
+    int n = (int)(sizeof(vals) / sizeof(vals[0]));
+    for (int i = 0; i < n; i++) {{
+        int64_t r = wide_box_unbox(vals[i]);
+        int64_t b = rt_value_as_int(wide_box_only(vals[i]));
+        if (r != vals[i] || b != vals[i]) {{
+            fprintf(stderr, "FAIL idx=%d want=%lld round=%lld box=%lld\n", i, (long long)vals[i], (long long)r, (long long)b);
+            return 1;
+        }}
+        printf("BOX_OK %d %lld\n", i, (long long)r);
+    }}
+    {init_sym}();
+    int64_t arr = wide_global_handle();
+    for (int i = 0; i < 6; i++) {{
+        int64_t g = rt_value_as_int(rt_array_get(arr, i));
+        if (g != vals[i]) {{
+            fprintf(stderr, "FAIL global idx=%d want=%lld got=%lld\n", i, (long long)vals[i], (long long)g);
+            return 2;
+        }}
+        printf("GLOBAL_OK %d %lld\n", i, (long long)g);
+    }}
+    printf("RUST_LLVM_AOT_WIDE_INT: ALL PASS\n");
+    return 0;
+}}
+"#
+        );
+        std::fs::write(&c_path, c_src).unwrap();
+        let cc = std::env::var("CC").unwrap_or_else(|_| "clang-23".to_string());
+        let link = std::process::Command::new(&cc)
+            .arg(&c_path)
+            .arg(&obj_path)
+            .arg(&runtime_lib)
+            .args(["-lpthread", "-ldl", "-lm", "-lrt", "-o"])
+            .arg(&exe_path)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "link failed: {}\n{}",
+            String::from_utf8_lossy(&link.stdout),
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = std::process::Command::new(&exe_path).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success() && stdout.contains("RUST_LLVM_AOT_WIDE_INT: ALL PASS"),
+            "exe failed rc={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            run.status.code()
+        );
+        println!("{stdout}");
+    }
     #[test]
     fn text_float_cast_parses_and_unboxes_instead_of_converting_handle() {
         for (method, result_ty) in [
