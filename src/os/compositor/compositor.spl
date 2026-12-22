@@ -134,6 +134,16 @@ val WM_PS2_MOUSE_ID_PLAIN: i64 = 0
 val WM_PS2_MOUSE_ID_WHEEL: i64 = 3
 val WM_PS2_MOUSE_ID_WHEEL_5BTN: i64 = 4
 
+fn ps2_mouse_packet_starts_with(b0: i64) -> bool:
+    """Bit 3 is set in the first byte of every PS/2 mouse packet. After a lost
+    byte the reader drops bytes without it until it is in step again."""
+    (b0 & 0x08) != 0
+
+fn ps2_mouse_wheel_byte_is_next_packet(b3: i64, dev_id: i64) -> bool:
+    """A wheel byte is one report's notches, -8 to 7. After a lost byte the
+    first byte of the next packet sits in its place: 0x08 to 0x3F, bit 3 set."""
+    dev_id == WM_PS2_MOUSE_ID_WHEEL and b3 >= 0x08 and b3 <= 0x3F and ps2_mouse_packet_starts_with(b3)
+
 fn _compositor_decode_wheel_z(byte3: i64, dev_id: i64) -> i32:
     """Decode signed Z wheel delta from a 4-byte PS/2 IntelliMouse packet."""
     if dev_id == WM_PS2_MOUSE_ID_WHEEL_5BTN:
@@ -447,6 +457,8 @@ class Compositor:
     drag_start_h: i32 = 0
     ps2_mouse_has_wheel: bool = false
     ps2_mouse_dev_id: i64 = 0
+    # First byte of the next packet, read in the place of a lost wheel byte; -1: none.
+    ps2_mouse_carried_byte: i64 = -1
     dirty_region: DirtyRegion? = None
     has_rendered_frame: bool = false
     skipped_frame_count: i64 = 0
@@ -526,6 +538,7 @@ class Compositor:
             drag_start_h: 0,
             ps2_mouse_has_wheel: false,
             ps2_mouse_dev_id: WM_PS2_MOUSE_ID_PLAIN,
+            ps2_mouse_carried_byte: -1,
             dirty_region: Some(initial_dirty),
             has_rendered_frame: false,
             skipped_frame_count: 0
@@ -2570,13 +2583,17 @@ class Compositor:
             if pointer_drained >= 64:
                 pointer_draining = false
             else:
+                val carried = self.ps2_mouse_carried_byte
                 var mstatus = port_inb(0x64)
-                if ((mstatus as i32) & 0x21) != 0x21:
+                if carried < 0 and ((mstatus as i32) & 0x21) != 0x21:
                     pointer_draining = false
                 else:
-                    var b0 = port_inb(0x60)
+                    var b0 = if carried >= 0: carried as u8 else: port_inb(0x60)
+                    self.ps2_mouse_carried_byte = -1
                     var ms1 = port_inb(0x64)
-                    if ((ms1 as i32) & 1) == 0:
+                    if not ps2_mouse_packet_starts_with(b0 as i64):
+                        pointer_drained = pointer_drained + 1
+                    elif ((ms1 as i32) & 1) == 0:
                         pointer_draining = false
                     else:
                         var b1 = port_inb(0x60)
@@ -2586,11 +2603,20 @@ class Compositor:
                         else:
                             var b2 = port_inb(0x60)
                             if wheel_enabled:
+                                # Leaving the wheel byte behind would shift
+                                # every later packet, so give it time.
                                 var ms3 = port_inb(0x64)
+                                var wheel_wait = 0
+                                while ((ms3 as i32) & 1) == 0 and wheel_wait < 1000:
+                                    ms3 = port_inb(0x64)
+                                    wheel_wait = wheel_wait + 1
                                 if ((ms3 as i32) & 1) != 0:
                                     var b3 = port_inb(0x60)
-                                    val dz = _compositor_decode_wheel_z(b3 as i64, wheel_dev_id)
-                                    pointer_wheel = pointer_wheel + dz
+                                    if ps2_mouse_wheel_byte_is_next_packet(b3 as i64, wheel_dev_id):
+                                        self.ps2_mouse_carried_byte = b3 as i64
+                                    else:
+                                        val dz = _compositor_decode_wheel_z(b3 as i64, wheel_dev_id)
+                                        pointer_wheel = pointer_wheel + dz
                             var dx = b1 as i32
                             var dy = b2 as i32
                             if ((b0 as i32) & 0x10) != 0:
