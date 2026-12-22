@@ -20,7 +20,7 @@
 # back; the entry's own `fallback=false` text is a constant and is not used.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$Exe,
+    [string]$Exe,
     [ValidateSet('software', 'cpu', 'cpu_simd', 'vulkan-window')][string[]]$Backend = @('software', 'vulkan-window'),
     [string[]]$Theme = @('liquid_light', 'liquid_dark', 'glass_light', 'glass_dark'),
     [string]$Scene = 'test/fixtures/hosted_wm_live_scene.txt',
@@ -31,17 +31,25 @@ param(
     [int]$FirstFrameTimeoutSec = 180,
     [int]$StepTimeoutSec = 60,
     [int]$LatencyEvents = 24,
-    [double]$MemoryCapGB = 8
+    [double]$MemoryCapGB = 8,
+    # Negative run: page content is given this theme instead of the requested
+    # one, and the run passes only if the theme-content check then fails.
+    [string]$WrongContentTheme = '',
+    # Tests the theme-content check on made-up frames; opens no window.
+    [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $IsWindows) { throw 'Windows is required' }
 Set-Location (Join-Path $PSScriptRoot '../..')
 $Root = (Get-Location).Path
-$Scene = (Resolve-Path -LiteralPath $Scene).Path
-$Exe = (Resolve-Path -LiteralPath $Exe).Path
-if (!$WinitDll -or !(Test-Path -LiteralPath $WinitDll)) { throw 'Set -WinitDll or SIMPLE_SPL_WINIT_PATH to libspl_winit.dll' }
-$OutDir = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
+if (!$SelfTest) {
+    if (!$Exe) { throw 'Set -Exe to the hosted WM executable' }
+    $Scene = (Resolve-Path -LiteralPath $Scene).Path
+    $Exe = (Resolve-Path -LiteralPath $Exe).Path
+    if (!$WinitDll -or !(Test-Path -LiteralPath $WinitDll)) { throw 'Set -WinitDll or SIMPLE_SPL_WINIT_PATH to libspl_winit.dll' }
+    $OutDir = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
+}
 
 Add-Type -AssemblyName System.Drawing
 # Newer PowerShell builds split System.Drawing.Common's interfaces into these.
@@ -133,6 +141,43 @@ function Percentile([long[]]$Values, [double]$P) {
     $sorted[[int]$rank - 1]
 }
 
+# The scene's form page paints two 40x36 swatches with var(--ui-accent) and
+# var(--ui-fg). Their pixels show which theme the page content really got; the
+# start-up line only names the theme of the window frames.
+function Get-ThemeColors([string]$ThemeId) {
+    $css = [IO.File]::ReadAllText("$Root/config/themes/$ThemeId/base.css"); $out = @{}
+    foreach ($name in 'accent', 'fg') {
+        if ($css -notmatch "(?m)^\s*--ui-${name}:\s*#([0-9a-fA-F]{6})\s*;") { throw "theme $ThemeId has no opaque --ui-$name" }
+        $out[$name] = [Convert]::ToInt32($Matches[1], 16)
+    }
+    $out
+}
+function Test-ThemeContent($Frame, [int]$PageX, [int]$PageY, [string]$ThemeId) {
+    $c = Get-ThemeColors $ThemeId
+    $accent = $Frame.Count($PageX + 344, $PageY + 96, 40, 36, $c.accent); $fg = $Frame.Count($PageX + 344, $PageY + 144, 40, 36, $c.fg)
+    @{ ok = ($accent -ge 1300 -and $fg -ge 1300); detail = ('accent=#{0:x6} pixels={1} fg=#{2:x6} pixels={3} of 1440' -f $c.accent, $accent, $c.fg, $fg) }
+}
+if ($SelfTest) {
+    $all = @(Get-ChildItem "$Root/config/themes" -Directory | Where-Object { Test-Path "$($_.FullName)/theme.sdn" } | ForEach-Object Name)
+    $wrong = 0; $right = 0; $rejected = 0
+    foreach ($painted in $all) {
+        $c = Get-ThemeColors $painted
+        $f = [WmFrame]::new(); $f.W = 440; $f.H = 260; $f.Rgb = [byte[]]::new(440 * 260 * 3)
+        foreach ($part in @(96, $c.accent), @(144, $c.fg)) {
+            for ($y = 0; $y -lt 36; $y++) { for ($x = 0; $x -lt 40; $x++) {
+                $i = (($part[0] + $y + 10) * 440 + 344 + $x + 10) * 3
+                $f.Rgb[$i] = $part[1] -shr 16; $f.Rgb[$i + 1] = ($part[1] -shr 8) -band 255; $f.Rgb[$i + 2] = $part[1] -band 255
+            } }
+        }
+        foreach ($id in $Theme) {
+            $got = (Test-ThemeContent $f 10 10 $id).ok
+            if ($got -ne ($id -eq $painted)) { $wrong++; "self-test FAIL requested=$id painted=$painted accepted=$got" } elseif ($got) { $right++ } else { $rejected++ }
+        }
+    }
+    "windows_hosted_wm_live_window self-test accepted=$right rejected=$rejected wrong=$wrong themes=$($all -join ',')"
+    exit [int]($wrong -gt 0 -or $right -ne $Theme.Count)
+}
+
 # The WM reads themes and fonts relative to its working folder.
 function New-ThemeFolder([string]$ThemeId) {
     $work = Join-Path $OutDir "work-$ThemeId"
@@ -142,13 +187,15 @@ function New-ThemeFolder([string]$ThemeId) {
     if (!(Test-Path "$work/assets")) { $null = New-Item -ItemType Junction -Path "$work/assets" -Target "$Root/assets" }
     $registry = "$work/config/themes/theme.sdn"; $body = [IO.File]::ReadAllText($registry)
     if ($body -notmatch "(?m)^    ${ThemeId}: ") { throw "theme $ThemeId is not in config/themes/theme.sdn" }
-    [IO.File]::WriteAllText($registry, ($body -replace '(?m)^default_theme: \S+', "default_theme: $ThemeId"))
+    $body = $body -replace '(?m)^default_theme: \S+', "default_theme: $ThemeId"
+    if ($WrongContentTheme) { $body = $body -replace '(?m)^aliases:', "aliases:`n    ${ThemeId}: $WrongContentTheme" }
+    [IO.File]::WriteAllText($registry, $body)
     $work
 }
 
 function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
     $work = New-ThemeFolder $ThemeId
-    $dir = (New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "$Name-$ThemeId")).FullName
+    $dir = (New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "$Name-$ThemeId$(if ($WrongContentTheme) { "-as-$WrongContentTheme" })")).FullName
     Get-ChildItem -LiteralPath $dir -File | Remove-Item -Force
     $snap = "$dir/live.json"; $cap = "$dir/live.ppm"; $cmd = "$dir/command"; $samples = "$dir/frame_samples_ns.txt"
     $checks = [ordered]@{}; $latency = [Collections.Generic.List[long]]::new()
@@ -247,6 +294,16 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         $idle = Shot '00-initial'
         Record 'first-frame' ($idle.frame.Colors() -gt 8) "framebuffer_colors=$($idle.frame.Colors())"
         Record 'window-capture' ($idle.windowColors -gt 8) "window_colors=$($idle.windowColors)"
+        $page = Win $idle 'form'; $themed = Test-ThemeContent $idle.frame ($page.x + 4) ($page.y + 32) $ThemeId
+        if ($WrongContentTheme) {
+            $other = Test-ThemeContent $idle.frame ($page.x + 4) ($page.y + 32) $WrongContentTheme
+            Record 'wrong-theme-detected' (!$themed.ok -and $other.ok) "requested $ThemeId $($themed.detail); painted $WrongContentTheme $($other.detail)"
+            if (!$themed.ok -and $other.ok) { $result.status = 'pass'; $result.reason = 'negative run: the wrong page theme was detected' } else { $result.reason = 'negative run: the wrong page theme was not detected' }
+            $result.checks = $checks; $result.captures = $dir; $result.negative = $WrongContentTheme
+            $result | ConvertTo-Json -Depth 5 | Set-Content "$dir/result.json"
+            return [pscustomobject]$result
+        }
+        Record 'theme-content' $themed.ok $themed.detail
         # Without this, animation could make every later "changed" vacuous.
         $control = Shot '01-control'
         $d = [WmFrame]::Diff($idle.frame, $control.frame, 0, 0, $idle.frame.W, $idle.frame.H)
@@ -373,7 +430,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
 
         # stdout is only guaranteed complete after exit.
         $log = @(Get-Content "$dir/stdout.log")
-        # The running theme, not the requested one: an alias must not pass.
+        # The theme of the window frames; theme-content covers the pages.
         $themeLine = @($log -match '^\[theme-evidence\] id=') | Select-Object -First 1
         if ("$themeLine" -match 'id=(\S+) source_manifest_sha256=([0-9a-f]{64})') { $result.theme_sha256 = $Matches[2] }
         Record 'theme' ("$themeLine" -match "id=$ThemeId " -and $result.theme_sha256) "$themeLine"
