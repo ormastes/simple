@@ -1,6 +1,6 @@
 # Native MIR loses Option refinement at a trait field assignment
 
-**Status: VERIFICATION-PENDING (2026-12-05) — .is_none()/.is_some() narrowing added (narrowing.spl _analyze_option_probe_call) plus mandatory E-OPTION-UNGUARDED-ASSIGN (inference_control.spl check_unguarded_option_assign; hir_typecheck_consumer_v1.spl); verified via HmInferContext specs on seed interpreter, no current native binary; seed equivalent and var/field/call values are todo 907. Previous: OPEN (2026-11-29) — workaround-level fix; static rejection of unguarded T?→T needs `.is_none()` narrowing in 35.semantics/narrowing.spl:126-146 + mandatory error class in hir_typecheck_consumer_v1.spl:33,135.** The native MIR lowering of `slot = opt` assignment STATEMENTS now unwraps fail-closed (`coerce_native_trait_assignment_statement`, see "Compiler fix" below); every other conversion site is unchanged. Engine2D keeps its explicit `active.unwrap()` (#12682) until a rebuilt compiler is deployed.
+**Status:** OPEN (P2; reproduced again 2026-12-22, see the last section)
 
 The Linux ARM64 self-hosted LLVM producer fails to lower a guarded Option local assigned to a non-optional trait field. A `val` and a `var` alias both reproduce the failure. Calling `is_none()` before returning reproduces the Engine2D case. Comparing the immutable local with `nil` also reproduces the failure and exercises a documented guard. [Flow-sensitive narrowing design](../../05_design/language/type_system/flow_sensitive_narrowing_design.md)
 
@@ -145,3 +145,9 @@ the item-2 static rejection (build fails with `E-OPTION-UNGUARDED-ASSIGN`), and
 a new `guarded_none` fixture exercises the runtime None early-return path
 (`r=-1`) through the `rt_unwrap_or_self` payload take. Not run locally: no
 runnable Simple runtime on the authoring host; CI runs the native spec.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Returned to open. Option_narrow_trait_field_native_spec.spl with SIMPLE_SPEC_COMPILER set to Stage 2 gives 6 passed, 1 failed. The guarded shapes work; option_narrow_var_trait_field_none_traps.spl must be rejected with E-OPTION-UNGUARDED-ASSIGN but builds with exit 0 and the program ends in SIGSEGV (exit 139).
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.
