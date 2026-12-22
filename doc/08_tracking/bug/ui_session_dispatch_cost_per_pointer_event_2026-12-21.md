@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** OPEN (mitigated 2026-12-22: hover 15.5-17.4 -> 7.8-8.2 ms, at the 8 ms target line; `up`/`down` still over budget, see "Remaining")
+- **Status:** OPEN (mitigated 2026-12-22: hover and `up` under 8 ms; `down` ~36-43 -> 8.2-9.7 ms, at the target line, see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
@@ -93,10 +93,41 @@ revision unchanged and still records its access event; a store change that
 moves widgets re-routes hover through a fresh layout; same-value writes do not
 bump the revision; `get_props` == `get_prop`).
 
+## Down/up (2026-12-22, second step)
+
+Click cycle `move` -> `down` -> `up` on the body of a Headless window, 200
+cycles per run, base and new alternated 6 times on a loaded host (raw ranges;
+the host slowed by ~15% between the first and last runs):
+
+| path | base | this change |
+|---|---|---|
+| host loop `down` | 35.5-42.9 ms | 8.2-9.7 ms |
+| host loop `up` | 10.4-12.7 ms | 5.8-6.6 ms |
+| host loop `move` (first hover after a click) | 11.3-13.8 ms | 7.0-8.1 ms |
+| `update_state(down)` / `(up)` | 8.0-9.6 / 5.1-6.3 ms | 2.1-2.5 / 1.3-1.5 ms |
+
+- `down` was mostly not layout. `host_taskbar_runtime_focus` rebuilt and
+  diffed the window tree on every click to set `visible` on an already visible
+  window (`_set_surface_visible` now returns early; the rebuild also dropped
+  the tree's viewport and keybinding tokens). The chrome hit test lifted every
+  window and button into a Draw IR hit forest (~7 ms); it now lifts only the
+  topmost window under the point, and only inside its button strip.
+- The layout cache serves move/down/up/wheel and is keyed on
+  `widget_layout_revision()`, which every store write bumps except the
+  pointer-interaction props in `WIDGET_LAYOUT_NEUTRAL_PROPS`.
+- Pointer-down does one tree walk for popups/floating/excluded nodes; release
+  does one walk for buttons and scrollbars.
+- `apply_host_wm_runtime_command` no longer activates the surface twice, so a
+  body click records one `surface_focus` access event instead of two.
+
+Regression check: `test/01_unit/lib/nogc_sync_mut/ui/session_pointer_press_reuse_spec.spl`
+and the covered-titlebar case in `window_scene_content_hit_migration_spec.spl`.
+
 ## Remaining
 
-- `up` still computes a fresh layout in `widget_dispatch_pointer_up` (the
-  reuse is move-only) plus `widget_clear_pressed` walks (~10.5 ms); `down` unchanged.
+- `down` is at the 8 ms line, not clearly under it. Largest pieces left:
+  the per-event scene rebuild below, `update_state` (~2 ms) and the focus
+  command (~0.8 ms).
 - `_host_wm_scene_from_session` (~1.9 ms) and `UISession.dispatch_to_surface`
   surface swaps are still per event; dropping superseded buffered moves (see the
   rate-limit note below) would cut the number of hover dispatches.
