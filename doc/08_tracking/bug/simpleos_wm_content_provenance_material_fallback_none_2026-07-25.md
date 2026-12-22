@@ -398,3 +398,27 @@ Regression tests: `test/01_unit/os/x86_64_boot_runtime_contract_test.shs` runs t
 production boot runtime on a Linux host;
 `draw_ir_glass_material_spec.spl` checks that the sampled window gives the same
 pixels as the whole frame.
+
+### Correction: glass windows showed another theme's page colours (repair not built yet)
+
+An earlier result said the glass themes painted their window content solid, with
+no window rejected. The second half was true and the first was misleading: the
+pages were painted with another theme's CSS. `_canonical_theme_id` in
+`src/os/compositor/simple_web_window_renderer.spl` maps `glass_dark` to
+`aetheric_dark` and `glass_light` to `fluid_light`. That table stands in for
+themes that are not installed, and it was also applied to the theme that is.
+
+In the rehearsal log of the 1440x900 run, 6 of 21 presented pages carried the
+source hash of the wrong theme; all six were glass. Nothing rejected them,
+because SimpleOS does not compare a page's theme id or source hash with the
+installed theme. The shared host path compares the theme id only. Whether a
+mismatch should be refused is an open decision, see
+`theme_snapshot_catalog_review_hard_stop_2026-07-27.md`; no check was added.
+
+The repair returns the installed theme's own id before the table is read. The
+table itself is unchanged. A theme without CSS now leaves the line
+`[wm-content] theme-missing id=...` in the log; what is painted then is as before.
+
+The same page also lost its padding. The theme writes it as
+`.wm-window > .wm-window-content`, and a page painted alone has no window element
+around it. The value now comes from the snapshot's `content_padding_px`.

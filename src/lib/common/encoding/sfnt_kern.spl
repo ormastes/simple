@@ -42,6 +42,7 @@
 # split its pairs over several tables and the applied kern is their sum.
 
 use std.common.encoding.sfnt.{read_u16_be, read_i16_be, read_u32_be, parse_offset_table, find_table}
+use std.common.encoding.sfnt_gpos_kern.{sfnt_gpos_kern_subtables, sfnt_gpos_pair_units_16_16}
 
 # Largest pixel size the SFNT line-metric, kern, measure, advance, outline and
 # raster entries accept (was 512: a larger web run painted nothing, or with
@@ -143,8 +144,8 @@ fn _kern_lookup_range(blob: [u8], pairs_at: i64, n_pairs: i64, key: i64) -> i64:
             hi = mid - 1
     0
 
-# Kerning for one ordered glyph pair, in FONT DESIGN UNITS. 0 when the face has
-# no `kern` table, no format-0 horizontal subtable, or no entry for the pair --
+# The `kern` TABLE's value for one ordered glyph pair, in FONT DESIGN UNITS;
+# GPOS is not asked. 0 when the face has no `kern` table, no format-0 horizontal subtable, or no entry for the pair --
 # all three are "no kerning", which is the correct answer, not an error.
 pub fn sfnt_blob_kern_pair_units(blob: [u8], left_glyph_id: i64, right_glyph_id: i64) -> i64:
     if left_glyph_id <= 0 or right_glyph_id <= 0: return 0
@@ -190,8 +191,10 @@ pub fn sfnt_units_per_em(blob: [u8]) -> i64:
 pub fn sfnt_blob_kern_pair_milli_px(blob: [u8], left_glyph_id: i64, right_glyph_id: i64, size_px: i64) -> i64:
     sfnt_kern_face_pair_milli_px(blob, sfnt_blob_kern_face_info(blob), left_glyph_id, right_glyph_id, size_px)
 
-# The face-level half of a kern lookup, parsed once: [upem, then the
-# format-0 ranges of `_kern_format0_ranges`], or [0] when the face has no
+# The face-level half of a kern lookup, parsed once. A face whose GPOS has a
+# `kern` feature: [upem, -1, then the subtables of `sfnt_gpos_kern_subtables`];
+# its `kern` table is then ignored, as HarfBuzz does. Any other face: [upem,
+# then the format-0 ranges of `_kern_format0_ranges`]. [0] when the face has no
 # applicable subtable or no usable `head`. Every pair lookup used to re-parse
 # the table directory twice (kern, then head): 0.75 ms per pair, 384 ms of
 # the 1x css-layout style stage. Callers memoise it per face.
@@ -199,6 +202,16 @@ pub fn sfnt_blob_kern_pair_milli_px(blob: [u8], left_glyph_id: i64, right_glyph_
 # the cmap/hmtx readers beside it; no wrapper type exists for either.
 # @allow(primitive_api)
 pub fn sfnt_blob_kern_face_info(blob: [u8]) -> [i64]:
+    val gpos = sfnt_gpos_kern_subtables(blob)
+    if gpos.len() > 0 and gpos[0] == 1:
+        val gpos_upem = sfnt_units_per_em(blob)
+        if gpos.len() < 3 or gpos_upem <= 0: return [0]
+        var gpos_info: [i64] = [gpos_upem, 0 - 1]
+        var at: i64 = 1
+        while at < gpos.len():
+            gpos_info.push(gpos[at])
+            at = at + 1
+        return gpos_info
     val font_opt = parse_offset_table(blob)
     if val Some(font) = font_opt:
         val table_opt = find_table(font, SFNT_KERN_TAG)
@@ -230,6 +243,14 @@ pub fn sfnt_kern_face_pair_size_milli_px(blob: [u8], face_info: [i64], left_glyp
     if face_info.len() < 4: return 0
     val upem = face_info[0]
     if upem <= 0: return 0
+    if face_info[1] < 0:
+        val fixed = sfnt_gpos_pair_units_16_16(blob, face_info, 2, left_glyph_id, right_glyph_id)
+        if fixed == 0: return 0
+        # Rounded away from zero at the half, as below.
+        val whole = upem * 65536
+        val exact = fixed * size_milli
+        if exact >= 0: return (exact + whole / 2) / whole
+        return 0 - ((0 - exact + whole / 2) / whole)
     val key = (left_glyph_id << 16) | right_glyph_id
     var units: i64 = 0
     var i: i64 = 1

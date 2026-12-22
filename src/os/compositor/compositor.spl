@@ -58,7 +58,7 @@ val INPUT_DRAIN_PER_FRAME: i64 = 64
 use os.drivers.framebuffer.fb_driver.{FbColor}
 use os.kernel.boot.cpu.{port_inb, port_outb}
 use common.window_protocol.geometry.{WindowId, Rect, Point, Size, Px}
-use common.ui.window_scene.{SharedWmScene, shared_wm_content_insets, shared_wm_theme_button_at, _shared_wm_titlebar_height}
+use common.ui.window_scene.{SharedWmScene, shared_wm_content_insets, shared_wm_window_paint_insets, shared_wm_theme_button_at, _shared_wm_titlebar_height}
 use common.ui.wm_theme_chrome_layout.{wm_theme_chrome_present, wm_theme_chrome_unchecked, wm_theme_reserved_bottom, wm_theme_reserved_top}
 use common.ui.widget.{UITree, UIEvent}
 use common.io.window_event.{window_generation_handle}
@@ -225,7 +225,7 @@ fn _ps2_wm_pointer_button_code(left_btn: bool, right_btn: bool, middle_btn: bool
 # `Compositor.surfaces` is stored bottom-to-top (`focused_idx` is set to
 # `surfaces.len() - 1` on create/raise, so the LAST entry is the topmost
 # window). A window whose whole PAINTED EXTENT — its rect plus the chrome drop
-# shadow, see WM_WINDOW_SHADOW_D{X,Y} below — is covered by the union of the
+# shadow, see below — is covered by the union of the
 # opaque body rects of the windows ABOVE it contributes nothing to the
 # framebuffer, so all of its chrome and content rasterisation can be skipped.
 #
@@ -238,12 +238,8 @@ fn _ps2_wm_pointer_button_code(left_btn: bool, right_btn: bool, middle_btn: bool
 # whole-framebuffer equivalence in
 # `test/01_unit/os/compositor/compositor_occlusion_spec.spl` true.
 
-# Drop-shadow offset used by draw_shared_mdi_window_chrome
-# (`shared_mdi_framebuffer_scene.spl:75` — `fill_rect(x+5, y+6, w, h)`). Kept in
-# sync with that call site; if the chrome shadow offset grows, this must grow
-# with it or the occlusion pre-pass will start culling visible shadow pixels.
-val WM_WINDOW_SHADOW_DX: i32 = 5
-val WM_WINDOW_SHADOW_DY: i32 = 6
+# The shadow's reach comes from `shared_wm_window_paint_insets`: the theme's soft
+# shadow, else the hard one draw_shared_mdi_window_chrome draws at (x+5, y+6).
 
 # The chrome title is drawn at `x + 66` with NO clip to the window rect — the
 # backends clip to the SCREEN, not to the surface — so a long enough title
@@ -615,8 +611,9 @@ class Compositor:
 
     me _mark_surface_dirty_rect(x: i32, y: i32, w: i32, h: i32, title_len: i32):
         val title_w = WM_TITLE_TEXT_X + WM_TITLE_MAX_GLYPH_ADVANCE * title_len
-        val full_w = _wm_max_i32(w + WM_WINDOW_SHADOW_DX, title_w)
-        self._mark_dirty_rect(x, y, full_w, h + WM_WINDOW_SHADOW_DY)
+        val paint = shared_wm_window_paint_insets(1)
+        val full_w = _wm_max_i32(w + paint.right, title_w)
+        self._mark_dirty_rect(x - paint.left, y - paint.top, full_w + paint.left, h + paint.top + paint.bottom)
 
     me _mark_taskbar_dirty():
         val bot = _wm_max_i32(64, self.work_area_bottom())
@@ -2741,10 +2738,11 @@ class Compositor:
                 # unconditional opaque body fill (x, y, w, h) is offered as an
                 # occluder. Both errors point at "render anyway".
                 val title_extent = WM_TITLE_TEXT_X + WM_TITLE_MAX_GLYPH_ADVANCE * ts.title.len().to_i32()
-                val footprint_w = _wm_max_i32(ts.width + WM_WINDOW_SHADOW_DX, title_extent)
-                if _wm_rect_covered(ts.x, ts.y,
-                                    footprint_w,
-                                    ts.height + WM_WINDOW_SHADOW_DY,
+                val paint = shared_wm_window_paint_insets(1)
+                val footprint_w = _wm_max_i32(ts.width + paint.right, title_extent)
+                if _wm_rect_covered(ts.x - paint.left, ts.y - paint.top,
+                                    footprint_w + paint.left,
+                                    ts.height + paint.top + paint.bottom,
                                     occ_x, occ_y, occ_w, occ_h, 0):
                     occluded[t] = true
                     _wm_occlusion_culled_count = _wm_occlusion_culled_count + 1

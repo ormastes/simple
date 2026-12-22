@@ -6,9 +6,12 @@
 # wallpaper's buffer is kept and overwritten, because SimpleOS hardly frees
 # memory; the corners take a few kilobytes per theme change.
 
-use common.ui.theme_render_snapshot.{ThemeGradientLayer, ThemeRenderSnapshot}
+use common.ui.draw_ir.{DrawIrComposition}
+use common.ui.theme_app_glyph.{ThemeAppGlyph, theme_app_glyph}
+use common.ui.generated.theme_app_glyphs.{THEME_APP_GLYPH_BOX_256}
+use common.ui.theme_render_snapshot.{ThemeChromeSurface, ThemeGradientLayer, ThemeRenderSnapshot}
 use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
-use common.ui.wm_theme_chrome_draw_ir.{wm_theme_content_corners_px, wm_theme_content_corners_uri}
+use common.ui.wm_theme_chrome_draw_ir.{WM_THEME_GLYPH_PREFIX, WM_THEME_SHADOW_PREFIX, wm_theme_shadow_picture, wm_theme_shadow_surface, wm_theme_content_corners_px, wm_theme_content_corners_uri}
 use common.ui.wm_theme_chrome_layout.{wm_theme_content_row_cuts}
 use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_present, active_wm_theme_snapshot_unchecked}
 use std.gc_async_mut.gpu.engine2d.backend_emu.{linear_gradient_pixels, radial_gradient_pixels}
@@ -188,6 +191,256 @@ fn _wm_corner_alpha(x: i32, y: i32, radius: i32) -> u32:
         j = j + 1
     (outside * 255u32 + 32u32) / 64u32
 
+# Share of a normal distribution below t sigma in 1/65536, t = 0, 1/16, .. 3.
+fn _wm_normal_shares() -> [i32]:
+    [32768, 34401, 36028, 37642, 39237, 40807, 42347, 43852, 45316, 46735, 48104, 49422, 50684, 51888, 53033, 54116, 55138, 56099, 56997, 57835, 58612, 59331, 59994, 60602, 61158, 61664, 62123, 62537, 62911, 63245, 63544, 63810, 64045, 64253, 64435, 64595, 64735, 64856, 64961, 65051, 65129, 65195, 65252, 65300, 65341, 65375, 65404, 65428, 65448, 65536]
+
+# How much of an edge blurred by `blur` px has passed `distance` / 256 px behind
+# it, 0 to 65536.
+fn _wm_blurred_edge(shares: [i32], distance: i32, blur: i32) -> i32:
+    val far = if distance < 0: 0 - distance else: distance
+    # sixteenths of a sigma (blur / 2) in 1/256
+    val at = far * 32 / blur
+    val step = at / 256
+    val share = if step >= 48: 65536 else: shares[step] + (shares[step + 1] - shares[step]) * (at % 256) / 256
+    if distance < 0: 65536 - share else: share
+
+# Lay one shadow layer of a `width` x `height` box at `left`, `top` over `out`.
+# The blurred shape is the sum of its rows: a pixel's share is, over all rows of
+# the rounded box, the row's vertical share times its horizontal one. All rows
+# between the rounded ends count as one.
+fn _wm_theme_shadow_layer(mut out: [u32], picture_w: i32, picture_h: i32, left: i32, top: i32, width: i32, height: i32, radius: i32, blur: i32, color: u32):
+    val alpha = ((color >> 24) & 0xFFu32) as i64
+    val shares = _wm_normal_shares()
+    val rows = radius + 1
+    # Per row of the rounding (the last entry is the straight middle) and per
+    # column, the horizontal share.
+    var across = [0i32; rows * picture_w]
+    var k: i32 = 0
+    # cpu-lane-loop-ok: a small picture, painted once per theme
+    while k < rows:
+        var cut: i32 = 0
+        if k < radius:
+            val dy = ((radius - k) * 256 - 128) as i64
+            val r = (radius * 256) as i64
+            cut = radius * 256 - (_wm_isqrt(r * r - dy * dy) as i32)
+        var x: i32 = 0
+        while x < picture_w:
+            val at = (x - left) * 256 + 128
+            across[k * picture_w + x] = _wm_blurred_edge(shares, at - cut, blur) - _wm_blurred_edge(shares, at - (width * 256 - cut), blur)
+            x = x + 1
+        k = k + 1
+    var down = [0i32; rows]
+    var y: i32 = 0
+    # cpu-lane-loop-ok: a small picture, painted once per theme
+    while y < picture_h:
+        val at = (y - top) * 256 + 128
+        var first = rows
+        k = 0
+        while k < rows:
+            val near = k * 256
+            val end = height * 256 - near
+            val share = if k < radius:
+                _wm_blurred_edge(shares, at - near, blur) - _wm_blurred_edge(shares, at - near - 256, blur) + _wm_blurred_edge(shares, at - end + 256, blur) - _wm_blurred_edge(shares, at - end, blur)
+            else:
+                _wm_blurred_edge(shares, at - near, blur) - _wm_blurred_edge(shares, at - end, blur)
+            down[k] = share
+            if share != 0 and first == rows:
+                first = k
+            k = k + 1
+        var x: i32 = 0
+        while first < rows and x < picture_w:
+            var sum: i64 = 0
+            k = first
+            while k < rows:
+                sum = sum + (down[k] as i64) * (across[k * picture_w + x] as i64)
+                k = k + 1
+            val source = ((sum / 65536) * alpha + 32768) / 65536
+            if source > 0:
+                out[y * picture_w + x] = _wm_shadow_over(out[y * picture_w + x], source as u32, color)
+            x = x + 1
+        y = y + 1
+
+# `alpha` of `color` over the straight-alpha pixel `below`.
+fn _wm_shadow_over(below: u32, alpha: u32, color: u32) -> u32:
+    val under = ((below >> 24) & 0xFFu32) * (255u32 - alpha)
+    if under == 0u32:
+        return (alpha << 24) | (color & 0x00FFFFFFu32)
+    val total = alpha * 255u32 + under
+    val r = (((color >> 16) & 0xFFu32) * alpha * 255u32 + ((below >> 16) & 0xFFu32) * under + total / 2u32) / total
+    val g = (((color >> 8) & 0xFFu32) * alpha * 255u32 + ((below >> 8) & 0xFFu32) * under + total / 2u32) / total
+    val b = ((color & 0xFFu32) * alpha * 255u32 + (below & 0xFFu32) * under + total / 2u32) / total
+    (((total + 127u32) / 255u32) << 24) | (r << 16) | (g << 8) | b
+
+# A layer without blur: the rounded box itself, 8 x 8 samples on its curve.
+fn _wm_theme_hard_layer(mut out: [u32], picture_w: i32, picture_h: i32, left: i32, top: i32, width: i32, height: i32, radius: i32, color: u32):
+    val alpha = (color >> 24) & 0xFFu32
+    var y = if top > 0: top else: 0
+    # cpu-lane-loop-ok: a small picture, painted once per theme
+    while y < top + height and y < picture_h:
+        val from_top = y - top
+        val from_bottom = height - 1 - from_top
+        val dy = if from_top < from_bottom: from_top else: from_bottom
+        var x = if left > 0: left else: 0
+        while x < left + width and x < picture_w:
+            val from_left = x - left
+            val from_right = width - 1 - from_left
+            val dx = if from_left < from_right: from_left else: from_right
+            val source = (alpha * (255u32 - _wm_corner_alpha(dx, dy, radius)) + 127u32) / 255u32
+            if source != 0u32:
+                out[y * picture_w + x] = _wm_shadow_over(out[y * picture_w + x], source, color)
+            x = x + 1
+        y = y + 1
+
+# reason: raw pixel kernel, box size in px and whole-number device scale
+# @allow(primitive_api)
+pub fn wm_theme_shadow_pixels(buffer: [u32], surface: ThemeChromeSurface, box_width: i32, box_height: i32, scale: i32) -> [u32]:
+    """The outer shadows of a box as one straight-alpha picture, laid out as
+    `wm_theme_shadow_picture` says. Writes into `buffer` when it has the right
+    size, else into a new array."""
+    val shot = wm_theme_shadow_picture(surface, box_width, box_height, scale)
+    val count = shot.width * shot.height
+    var out: [u32] = buffer
+    if out.len() as i32 != count:
+        out = [0u32; count]
+    var i: i32 = 0
+    # cpu-lane-loop-ok: clears a small picture, once per theme
+    while i < count:
+        out[i] = 0u32
+        i = i + 1
+    var layer = surface.shadows.len() as i32 - 1
+    # cpu-lane-loop-ok: a theme's own shadow layers, bottom first
+    while layer >= 0:
+        val shadow = surface.shadows[layer]
+        if not shadow.inset:
+            val spread = shadow.spread_radius_px * scale
+            val width = shot.box_width + spread * 2
+            val height = shot.box_height + spread * 2
+            if width > 0 and height > 0:
+                val half = (if width < height: width else: height) / 2
+                # CSS grows a rounding with the spread, but keeps a square corner.
+                var radius = if shot.radius > 0: shot.radius + spread else: 0
+                if radius < 0:
+                    radius = 0
+                if radius > half:
+                    radius = half
+                val left = shot.insets.left - spread + shadow.offset_x_px * scale
+                val top = shot.insets.top - spread + shadow.offset_y_px * scale
+                if shadow.blur_radius_px > 0:
+                    _wm_theme_shadow_layer(out, shot.width, shot.height, left, top, width, height, radius, shadow.blur_radius_px * scale, shadow.rgba)
+                else:
+                    _wm_theme_hard_layer(out, shot.width, shot.height, left, top, width, height, radius, shadow.rgba)
+        layer = layer - 1
+    out
+
+# reason: picture edge in px, stroke width in 1/256 px of the glyph's box
+# @allow(primitive_api)
+pub fn wm_theme_glyph_pixels(buffer: [u32], glyph: ThemeAppGlyph, edge: i32, stroke_256: i32, color: u32) -> [u32]:
+    """`glyph` drawn with round caps and joins into an `edge` px square, clear
+    around it. Coverage is the distance from the stroke's middle line."""
+    val total = (edge as i64) * (edge as i64)
+    var out = buffer
+    if out.len() != total:
+        out = [0u32; total]
+    val box: i64 = THEME_APP_GLYPH_BOX_256 as i64
+    val pixel = box / (edge as i64)
+    val reach = (stroke_256 as i64) / 2 + pixel / 2
+    val alpha = ((color >> 24) & 0xFFu32) as i64
+    val ink = color & 0x00FFFFFFu32
+    # cpu-lane-loop-ok: an icon of about 16 px, painted once per theme
+    var y: i64 = 0
+    while y < (edge as i64):
+        val py = (y * 2 + 1) * box / ((edge as i64) * 2)
+        var x: i64 = 0
+        while x < (edge as i64):
+            val px = (x * 2 + 1) * box / ((edge as i64) * 2)
+            val distance = _wm_isqrt(_wm_glyph_distance_squared(glyph, px, py))
+            var cover = (reach - distance) * 256 / pixel
+            if cover < 0:
+                cover = 0
+            if cover > 256:
+                cover = 256
+            val shown = ((alpha * cover + 128) / 256) as u32
+            out[y * (edge as i64) + x] = if shown == 0u32: 0u32 else: (shown << 24) | ink
+            x = x + 1
+        y = y + 1
+    out
+
+# Square of the distance from a point to the nearest line of the glyph.
+fn _wm_glyph_distance_squared(glyph: ThemeAppGlyph, px: i64, py: i64) -> i64:
+    var best: i64 = 1000000000000
+    var at: i64 = 0
+    for count in glyph.counts:
+        var k: i64 = 1
+        while k < (count as i64):
+            val ax = glyph.points[(at + k - 1) * 2] as i64
+            val ay = glyph.points[(at + k - 1) * 2 + 1] as i64
+            val dx = (glyph.points[(at + k) * 2] as i64) - ax
+            val dy = (glyph.points[(at + k) * 2 + 1] as i64) - ay
+            val rx = px - ax
+            val ry = py - ay
+            val length = dx * dx + dy * dy
+            val along = rx * dx + ry * dy
+            var found = rx * rx + ry * ry
+            if length > 0 and along > 0:
+                if along >= length:
+                    found = (rx - dx) * (rx - dx) + (ry - dy) * (ry - dy)
+                else:
+                    val across = rx * dy - ry * dx
+                    found = across * across / length
+            if found < best:
+                best = found
+            k = k + 1
+        at = at + (count as i64)
+    best
+
+fn _wm_names_contain(names: [text], name: text) -> bool:
+    for known in names:
+        if known == name:
+            return true
+    false
+
+fn _wm_picture_index(pictures: [Engine2dResolvedDrawIrImage], name: text) -> i32:
+    var i: i32 = 0
+    while i < pictures.len() as i32:
+        if pictures[i].image_uri == name:
+            return i
+        i = i + 1
+    -1
+
+# Pictures kept at a time: two window states, bar and dock, and room for
+# windows too small to share one.
+val _SHADOW_PICTURES: i32 = 12
+
+# Glyph pictures kept at a time: every shape once, for two themes or scales.
+val _GLYPH_PICTURES: i32 = 12
+
+# A picture to overwrite: same size, not in `names`. -1 asks for a new one.
+# A full pool gives up its oldest unused picture.
+fn _wm_free_slot(pool: [Engine2dResolvedDrawIrImage], limit: i32, names: [text], width: i32, height: i32) -> i32:
+    var i: i32 = 0
+    val count = pool.len() as i32
+    while i < count:
+        if pool[i].width == width and pool[i].height == height and not _wm_names_contain(names, pool[i].image_uri):
+            return i
+        i = i + 1
+    if count >= limit:
+        i = 0
+        while i < count:
+            if not _wm_names_contain(names, pool[i].image_uri):
+                return i
+            i = i + 1
+    -1
+
+# The pictures under `prefix` that `composition` shows, each once.
+fn _wm_picture_names(composition: DrawIrComposition, prefix: text) -> [text]:
+    var names: [text] = []
+    for batch in composition.batches:
+        for command in batch.commands:
+            if command.image_uri.starts_with(prefix) and not _wm_names_contain(names, command.image_uri):
+                names.push(command.image_uri)
+    names
+
 class WmThemeImages:
     """The images the active theme's chrome names, kept from frame to frame."""
     wallpaper_uri: text = ""
@@ -196,6 +449,85 @@ class WmThemeImages:
     # has one.
     images: [Engine2dResolvedDrawIrImage] = []
     paint_count: i32 = 0
+    # Shadow pictures of all themes seen; see `prepare_shadows`.
+    shadows: [Engine2dResolvedDrawIrImage] = []
+    glyphs: [Engine2dResolvedDrawIrImage] = []
+
+    # reason: whole-number device scale
+    # @allow(primitive_api)
+    me prepare_named(composition: DrawIrComposition, scale: i32 = 1) -> [Engine2dResolvedDrawIrImage]:
+        """Every shadow and app glyph `composition` names, each once."""
+        var used = self.prepare_shadows(composition, scale)
+        for glyph in self.prepare_glyphs(composition, scale):
+            used.push(glyph)
+        used
+
+    # reason: whole-number device scale
+    # @allow(primitive_api)
+    me prepare_glyphs(composition: DrawIrComposition, scale: i32 = 1) -> [Engine2dResolvedDrawIrImage]:
+        """The app glyphs `composition` names. The pool is reused like the
+        shadows' pool."""
+        var used: [Engine2dResolvedDrawIrImage] = []
+        if not active_wm_theme_snapshot_present():
+            return used
+        val chrome = active_wm_theme_snapshot_unchecked().chrome
+        val edge = chrome.glyph_px * scale
+        if not chrome.present or edge <= 0:
+            return used
+        val names = _wm_picture_names(composition, WM_THEME_GLYPH_PREFIX)
+        for name in names:
+            var slot = _wm_picture_index(self.glyphs, name)
+            if slot < 0:
+                val parts = name.split("/")
+                slot = _wm_free_slot(self.glyphs, _GLYPH_PICTURES, names, edge, edge)
+                var buffer: [u32] = []
+                if slot >= 0:
+                    buffer = self.glyphs[slot].pixels
+                val picture = engine2d_resolved_draw_ir_image(name, edge, edge, wm_theme_glyph_pixels(buffer, theme_app_glyph(parts[parts.len() - 1]), edge, chrome.glyph_stroke_256, chrome.glyph_rgba))
+                self.paint_count = self.paint_count + 1
+                if slot >= 0:
+                    self.glyphs[slot] = picture
+                else:
+                    slot = self.glyphs.len() as i32
+                    self.glyphs.push(picture)
+            used.push(self.glyphs[slot])
+        used
+
+    # reason: whole-number device scale
+    # @allow(primitive_api)
+    me prepare_shadows(composition: DrawIrComposition, scale: i32 = 1) -> [Engine2dResolvedDrawIrImage]:
+        """The shadow pictures `composition` names, each once. A new picture
+        overwrites one of the same size that this frame does not show, so the
+        pool stops growing after every theme was shown."""
+        var used: [Engine2dResolvedDrawIrImage] = []
+        if not active_wm_theme_snapshot_present():
+            return used
+        val chrome = active_wm_theme_snapshot_unchecked().chrome
+        if not chrome.present:
+            return used
+        val names = _wm_picture_names(composition, WM_THEME_SHADOW_PREFIX)
+        for name in names:
+            val parts = name.split("/")
+            val count = parts.len() as i32
+            var slot = _wm_picture_index(self.shadows, name)
+            if slot < 0:
+                val surface = wm_theme_shadow_surface(chrome, parts[count - 3])
+                val box_width = parts[count - 2].to_i64() as i32
+                val box_height = parts[count - 1].to_i64() as i32
+                val shot = wm_theme_shadow_picture(surface, box_width, box_height, scale)
+                slot = _wm_free_slot(self.shadows, _SHADOW_PICTURES, names, shot.width, shot.height)
+                var buffer: [u32] = []
+                if slot >= 0:
+                    buffer = self.shadows[slot].pixels
+                val picture = engine2d_resolved_draw_ir_image(name, shot.width, shot.height, wm_theme_shadow_pixels(buffer, surface, box_width, box_height, scale))
+                self.paint_count = self.paint_count + 1
+                if slot >= 0:
+                    self.shadows[slot] = picture
+                else:
+                    slot = self.shadows.len() as i32
+                    self.shadows.push(picture)
+            used.push(self.shadows[slot])
+        used
 
     # reason: screen size in px and whole-number device scale
     # @allow(primitive_api)
@@ -235,4 +567,4 @@ class WmThemeImages:
         self.corners_uri = corners_uri
         true
 
-export WmThemeImages, wm_theme_wallpaper_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10
+export WmThemeImages, wm_theme_glyph_pixels, wm_theme_shadow_pixels, wm_theme_wallpaper_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10

@@ -6,6 +6,7 @@
 # translucent in CSS are mixed over it here, so no box needs a blend.
 
 use common.layout.text_metrics.{text_cell_width, truncate_to_cells}
+use common.ui.font_weight_request.{font_weight_request}
 use common.ui.draw_ir.{
     DrawIrCommand,
     DrawIrStyleProp,
@@ -18,12 +19,14 @@ use common.ui.draw_ir.{
     draw_ir_text_resolved_font,
     draw_ir_text_shaped_font
 }
+use common.ui.generated.theme_app_glyphs.{THEME_APP_GLYPH_DEFAULT, theme_app_glyph_name_for_label}
 use common.ui.taskbar_model.{TaskbarModel}
 use common.ui.theme_render_snapshot.{ThemeChromeSurface, ThemeDesktopChrome, ThemeRenderSnapshot}
 use common.ui.widget_draw_ir.{WidgetTextMetrics}
 use common.ui.window_scene.{SharedWmDockSlotLayout, SharedWmScene, SharedWmWindow, shared_wm_dock_slots_layout}
 use common.ui.wm_theme_chrome_layout.{
     WmChromeBox,
+    WmChromeInsets,
     wm_theme_bar_box,
     wm_theme_bar_inset,
     wm_theme_bar_item_width,
@@ -34,6 +37,9 @@ use common.ui.wm_theme_chrome_layout.{
     wm_theme_dock_inset_x,
     wm_theme_note_text_width,
     wm_theme_reserved_bottom,
+    wm_theme_shadow_core,
+    wm_theme_shadow_insets,
+    wm_theme_shadow_picture_length,
     wm_theme_text_width_known,
     wm_theme_title_height,
     wm_theme_title_icon_box
@@ -87,10 +93,13 @@ fn _wm_theme_shell(id: text, box: WmChromeBox, surface: ThemeChromeSurface, scal
     val solid = _wm_theme_solid(surface)
     _wm_theme_box(id, box, solid, surface.radius_px * scale, surface.border_width_px * scale, wm_theme_color_over(solid, surface.border_rgba))
 
+# The theme's font at the weight the theme's CSS gives titles and labels.
+fn _wm_theme_font_request(snapshot: ThemeRenderSnapshot, strong: bool) -> text:
+    font_weight_request(snapshot.material.font_family, if strong: 700 else: 400)
+
 # One line of text, centred vertically in a box and `x` px from the left.
 fn _wm_theme_text(id: text, x: i32, box_y: i32, box_height: i32, value: text, color: u32, snapshot: ThemeRenderSnapshot, font_size: i32, strong: bool, language: text, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
-    val family = snapshot.material.font_family
-    val metrics = resolve_fn(family, value, font_size, language)
+    val metrics = resolve_fn(_wm_theme_font_request(snapshot, strong), value, font_size, language)
     val legacy_y = box_y + (box_height + font_size) / 2
     var command = if metrics.valid and metrics.shaping_required:
         draw_ir_text_shaped_font(id, x, legacy_y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, font_size, metrics.glyph_run)
@@ -109,10 +118,10 @@ fn _wm_theme_text(id: text, x: i32, box_y: i32, box_height: i32, value: text, co
 fn _wm_theme_measure(value: text, font_size: i32, snapshot: ThemeRenderSnapshot, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     if value == "" or (wm_theme_text_width_known(value, font_size, false) and wm_theme_text_width_known(value, font_size, true)):
         return
-    val metrics = resolve_fn(snapshot.material.font_family, value, font_size, "und")
-    if metrics.valid:
-        wm_theme_note_text_width(value, font_size, false, metrics.width)
-        wm_theme_note_text_width(value, font_size, true, metrics.width)
+    for strong in [false, true]:
+        val metrics = resolve_fn(_wm_theme_font_request(snapshot, strong), value, font_size, "und")
+        if metrics.valid:
+            wm_theme_note_text_width(value, font_size, strong, metrics.width)
 
 # The same text, cut and marked with ".." until it is at most `room` px wide.
 fn _wm_theme_text_fit(id: text, x: i32, box_y: i32, box_height: i32, value: text, room: i32, color: u32, snapshot: ThemeRenderSnapshot, font_size: i32, strong: bool, language: text, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> DrawIrCommand:
@@ -127,11 +136,32 @@ fn _wm_theme_text_fit(id: text, x: i32, box_y: i32, box_height: i32, value: text
         cells = cells - 1
     _wm_theme_text(id, x, box_y, box_height, "..", color, snapshot, font_size, strong, language, resolve_fn)
 
-# Icon tile with the first letter of a name. The scene has no icon pictures.
+# Line drawings of the apps' icons. `WmThemeImages` paints one under the name
+# given here; the title bar and the dock show the same picture.
+val WM_THEME_GLYPH_PREFIX: text = "wm-theme://glyph/"
+
+# reason: whole-number device scale
+# @allow(primitive_api)
+fn wm_theme_glyph_uri(snapshot: ThemeRenderSnapshot, label: text, scale: i32) -> text:
+    """The glyph for a window title or app name, "" when the theme has none."""
+    if not snapshot.chrome.present or snapshot.chrome.glyph_px <= 0:
+        return ""
+    var name = theme_app_glyph_name_for_label(label)
+    if name == "":
+        name = THEME_APP_GLYPH_DEFAULT
+    WM_THEME_GLYPH_PREFIX + "{snapshot.id}/{snapshot.source_manifest_sha256}/{scale}/{name}"
+
+# Icon tile with the app's glyph, or the first letter of the name when the
+# theme has no glyphs.
 fn _wm_theme_push_icon(mut out: [DrawIrCommand], id: text, box: WmChromeBox, name: text, base: u32, ink: u32, snapshot: ThemeRenderSnapshot, scale: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     val chrome = snapshot.chrome
     val fill = wm_theme_color_over(base, chrome.title_icon_fill_rgba)
     out.push(_wm_theme_box(id, box, fill, chrome.icon_radius_px * scale, 0, fill))
+    val glyph_uri = wm_theme_glyph_uri(snapshot, name, scale)
+    if glyph_uri != "":
+        val edge = chrome.glyph_px * scale
+        out.push(draw_ir_image_command("{id}-glyph", box.x + (box.width - edge) / 2, box.y + (box.height - edge) / 2, edge, edge, glyph_uri, [draw_ir_style_prop("blend-mode", "alpha")]))
+        return
     val label = name.trim()
     if label == "":
         return
@@ -230,6 +260,8 @@ fn wm_theme_desktop_commands(snapshot: ThemeRenderSnapshot, scene: SharedWmScene
     val bar_size = chrome.bar_font_size_px * scale
     val bar_pad = (chrome.item_border_px + chrome.bar_item_padding_x_px) * scale
     val bar_inset = wm_theme_bar_inset(chrome, scale)
+    for shadow in wm_theme_shadow_commands(snapshot, "command-lane-shadow", "bar", bar, scale):
+        out.push(shadow)
     out.push(_wm_theme_shell("command-lane", bar, chrome.bar, scale))
     _wm_theme_measure(_WM_THEME_BRAND, bar_size, snapshot, resolve_fn)
     _wm_theme_measure(clock_label, bar_size, snapshot, resolve_fn)
@@ -267,6 +299,8 @@ fn wm_theme_desktop_commands(snapshot: ThemeRenderSnapshot, scene: SharedWmScene
         val first = slots[0]
         val last = slots[count - 1]
         val dock = WmChromeBox(x: first.x - inset, y: scene.height - wm_theme_reserved_bottom(chrome, scale), width: last.x + last.width - first.x + inset * 2, height: wm_theme_dock_height(chrome, scale))
+        for shadow in wm_theme_shadow_commands(snapshot, "taskbar-shadow", "dock", dock, scale):
+            out.push(shadow)
         out.push(_wm_theme_shell("taskbar", dock, chrome.dock, scale))
         val solid = _wm_theme_solid(chrome.dock)
         var i: i32 = 0
@@ -293,6 +327,110 @@ fn _wm_theme_push_dock_item(mut out: [DrawIrCommand], slot: SharedWmDockSlotLayo
         val color = wm_theme_color_over(under, if slot.focused: chrome.dock_dot_active_rgba else: chrome.dock_dot_running_rgba)
         val box = WmChromeBox(x: slot.x + (slot.width - width) / 2, y: slot.y + slot.height - (chrome.dock_dot_bottom_px + chrome.item_border_px) * scale - height, width: width, height: height)
         out.push(_wm_theme_box("dock-dot-{slot.slot_index}", box, color, height / 2, 0, color))
+
+# ---- shadows -----------------------------------------------------------------
+# A shadow is one picture of the box's corners with a one-pixel middle that is
+# stretched to the box's size, so a window of any size needs the same picture.
+# `WmThemeImages` paints it under the name given here.
+
+val WM_THEME_SHADOW_PREFIX: text = "wm-theme://shadow/"
+
+class WmThemeShadowPicture:
+    """One shadow picture: the box it surrounds and the room around that box."""
+    # Device px, the radius limited to half the box.
+    radius: i32
+    box_width: i32
+    box_height: i32
+    insets: WmChromeInsets
+    # Size of the picture: room for the longest box this surface needs, so that
+    # the picture of another box can take the same buffer. The box's shadow
+    # starts at the picture's top left corner.
+    width: i32
+    height: i32
+
+# reason: box size in px and whole-number device scale
+# @allow(primitive_api)
+fn wm_theme_shadow_picture(surface: ThemeChromeSurface, width: i32, height: i32, scale: i32) -> WmThemeShadowPicture:
+    val half = (if width < height: width else: height) / 2
+    val wanted = surface.radius_px * scale
+    val radius = if wanted > half: half else: wanted
+    val core = wm_theme_shadow_core(surface.shadows, radius, scale)
+    val room = wm_theme_shadow_insets(surface.shadows, scale)
+    WmThemeShadowPicture(
+        radius: radius,
+        box_width: wm_theme_shadow_picture_length(width, core),
+        box_height: wm_theme_shadow_picture_length(height, core),
+        insets: room,
+        width: core * 2 + 1 + room.left + room.right,
+        height: core * 2 + 1 + room.top + room.bottom)
+
+fn wm_theme_shadow_surface(chrome: ThemeDesktopChrome, part: text) -> ThemeChromeSurface:
+    """`part` is "focused", "idle", "bar" or "dock"."""
+    if part == "focused":
+        return chrome.window_focused
+    if part == "idle":
+        return chrome.window_idle
+    if part == "bar":
+        return chrome.bar
+    chrome.dock
+
+# One piece of a shadow: `width` x `height` px at `x`, `y` show the picture from
+# `from_x`, `from_y` on. A stretched direction repeats that one pixel: the whole
+# picture is drawn `width` times as wide and only that pixel's share is shown.
+fn _wm_theme_push_shadow_piece(mut out: [DrawIrCommand], id: text, uri: text, style: [DrawIrStyleProp], picture_w: i32, picture_h: i32, from_x: i32, from_y: i32, box: WmChromeBox, stretch_x: bool, stretch_y: bool):
+    if box.width <= 0 or box.height <= 0:
+        return
+    val wide = if stretch_x: box.width else: 1
+    val high = if stretch_y: box.height else: 1
+    var piece = draw_ir_image_command(id, box.x - from_x * wide, box.y - from_y * high, picture_w * wide, picture_h * high, uri, style)
+    piece.clip_rect = draw_ir_rect_bounds(box.x, box.y, box.width, box.height)
+    out.push(piece)
+
+# reason: whole-number device scale
+# @allow(primitive_api)
+fn wm_theme_shadow_commands(snapshot: ThemeRenderSnapshot, id: text, part: text, box: WmChromeBox, scale: i32) -> [DrawIrCommand]:
+    """The outer shadows of `box`, to be drawn before the box itself. The middle
+    of the box is left out; the rows of its rounded corners are not."""
+    var out: [DrawIrCommand] = []
+    val surface = wm_theme_shadow_surface(snapshot.chrome, part)
+    val shot = wm_theme_shadow_picture(surface, box.width, box.height, scale)
+    val room = shot.insets
+    if box.width <= 0 or box.height <= 0 or room.left + room.right + room.top + room.bottom <= 0:
+        return out
+    val uri = "{WM_THEME_SHADOW_PREFIX}{snapshot.id}/{snapshot.source_manifest_sha256}/{scale}/{part}/{shot.box_width}/{shot.box_height}"
+    val style = [draw_ir_style_prop("blend-mode", "alpha")]
+    # Columns: left end, stretched middle, right end; without a middle one piece.
+    val long_x = box.width > shot.box_width
+    val half_x = shot.box_width / 2
+    val left_w = room.left + (if long_x: half_x else: box.width + room.right)
+    val mid_w = if long_x: box.width - half_x * 2 else: 0
+    val right_w = if long_x: half_x + room.right else: 0
+    var band = 0
+    while band < 2:
+        val from_y = if band == 0: 0 else: room.top + shot.box_height - shot.radius
+        val y = if band == 0: box.y - room.top else: box.y + box.height - shot.radius
+        val h = shot.radius + (if band == 0: room.top else: room.bottom)
+        val name = if band == 0: "top" else: "bottom"
+        _wm_theme_push_shadow_piece(out, "{id}-{name}-left", uri, style, shot.width, shot.height, 0, from_y, WmChromeBox(x: box.x - room.left, y: y, width: left_w, height: h), false, false)
+        _wm_theme_push_shadow_piece(out, "{id}-{name}", uri, style, shot.width, shot.height, room.left + half_x, from_y, WmChromeBox(x: box.x + half_x, y: y, width: mid_w, height: h), true, false)
+        _wm_theme_push_shadow_piece(out, "{id}-{name}-right", uri, style, shot.width, shot.height, room.left + half_x + 1, from_y, WmChromeBox(x: box.x + box.width - half_x, y: y, width: right_w, height: h), false, false)
+        band = band + 1
+    val long_y = box.height > shot.box_height
+    val half_y = shot.box_height / 2
+    val upper_h = (if long_y: half_y else: box.height - shot.radius) - shot.radius
+    val mid_h = if long_y: box.height - half_y * 2 else: 0
+    val lower_h = if long_y: half_y - shot.radius else: 0
+    var side = 0
+    while side < 2:
+        val from_x = if side == 0: 0 else: room.left + shot.box_width
+        val x = if side == 0: box.x - room.left else: box.x + box.width
+        val w = if side == 0: room.left else: room.right
+        val name = if side == 0: "left" else: "right"
+        _wm_theme_push_shadow_piece(out, "{id}-{name}-upper", uri, style, shot.width, shot.height, from_x, room.top + shot.radius, WmChromeBox(x: x, y: box.y + shot.radius, width: w, height: upper_h), false, false)
+        _wm_theme_push_shadow_piece(out, "{id}-{name}", uri, style, shot.width, shot.height, from_x, room.top + half_y, WmChromeBox(x: x, y: box.y + half_y, width: w, height: mid_h), false, true)
+        _wm_theme_push_shadow_piece(out, "{id}-{name}-lower", uri, style, shot.width, shot.height, from_x, room.top + half_y + 1, WmChromeBox(x: x, y: box.y + box.height - half_y, width: w, height: lower_h), false, false)
+        side = side + 1
+    out
 
 # ---- content corners ---------------------------------------------------------
 # The content of a window is one opaque image. A theme that rounds it covers the
@@ -364,5 +502,7 @@ fn wm_theme_content_corner_commands(snapshot: ThemeRenderSnapshot, window_id: te
         i = i + 1
     out
 
+export WM_THEME_SHADOW_PREFIX, WmThemeShadowPicture, wm_theme_shadow_picture, wm_theme_shadow_surface, wm_theme_shadow_commands
+export WM_THEME_GLYPH_PREFIX, wm_theme_glyph_uri
 export wm_theme_color_over, wm_theme_window_commands, wm_theme_desktop_commands
 export wm_theme_content_corners_px, wm_theme_content_corners_uri, wm_theme_content_corner_commands, wm_theme_content_image_commands
