@@ -1,0 +1,89 @@
+# Bounded clear HLS master profile: self-contained variants with BANDWIDTH and CODECS.
+@allow(primitive_api) # RFC 8216 peak bandwidth is bits per second and codecs are identifiers.
+pub struct HlsRendition:
+    name: text
+    bandwidth: i64
+    codecs: [text]
+
+fn bandwidth_value(value: text) -> i64:
+    if value.byte_len() == 0 or value.byte_len() > 18:
+        return 0
+    var n: i64 = 0
+    for b in value.bytes():
+        if b < 48 or b > 57:
+            return 0
+        n = n * 10 + (b as i64) - 48
+    n
+
+fn read_attributes(line: text) -> Result<HlsRendition, text>:
+    val bytes = line.bytes()
+    var quoted = false
+    var start: i64 = 18
+    var pos = start
+    var bandwidth: i64 = 0
+    var codecs: [text] = []
+    while pos <= bytes.len():
+        if pos < bytes.len() and bytes[pos] == 34:
+            quoted = not quoted
+        if pos == bytes.len() or (bytes[pos] == 44 and not quoted):
+            val field = line.slice(start, pos)
+            if field.starts_with("BANDWIDTH=") and bandwidth == 0:
+                bandwidth = bandwidth_value(field.slice(10, field.byte_len()))
+                if bandwidth == 0:
+                    return Err("invalid peak bandwidth")
+            elif field.starts_with("CODECS=\"") and field.ends_with("\"") and field.byte_len() > 9 and codecs.len() == 0:
+                for codec in field.slice(8, field.byte_len() - 1).split(","):
+                    if codec == "" or codec.contains("\""):
+                        return Err("invalid codec identifier")
+                    codecs.push(codec)
+            else:
+                return Err("unsupported or duplicate variant attribute")
+            start = pos + 1
+        pos = pos + 1
+    if quoted or bandwidth == 0 or codecs.len() == 0:
+        return Err("incomplete variant attributes")
+    Ok(HlsRendition(name: "", bandwidth: bandwidth, codecs: codecs))
+
+@allow(primitive_api) # Accept HLS wire text, a bit/s budget and qualified codec identifiers.
+pub fn select_hls_rendition(master: text, budget: i64, supported: [text]) -> Result<HlsRendition, text>:
+    if master.byte_len() > 65536 or budget <= 0:
+        return Err("invalid master or bandwidth budget")
+    var header = false
+    var variants = 0
+    var best = HlsRendition(name: "", bandwidth: 0, codecs: [])
+    var pending = best
+    for raw in master.split("\n"):
+        var line = raw
+        if line.ends_with("\r"):
+            line = line.slice(0, line.byte_len() - 1)
+        if not header:
+            if line != "#EXTM3U":
+                return Err("missing EXTM3U")
+            header = true
+        elif line == "":
+            continue
+        elif line.starts_with("#EXT-X-STREAM-INF:") and pending.bandwidth == 0:
+            pending = read_attributes(line)?
+        elif line.starts_with("#EXT") or pending.bandwidth == 0:
+            if line.starts_with("#") and not line.starts_with("#EXT"):
+                continue
+            return Err("unexpected master playlist record")
+        else:
+            if line.byte_len() > 255 or line.starts_with("."):
+                return Err("invalid local variant name")
+            for b in line.bytes():
+                if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95):
+                    return Err("invalid local variant name")
+            variants = variants + 1
+            if variants > 128:
+                return Err("variant limit exceeded")
+            var eligible = true
+            for codec in pending.codecs:
+                if not supported.contains(codec):
+                    eligible = false
+            if eligible and pending.bandwidth <= budget and pending.bandwidth > best.bandwidth:
+                best = HlsRendition(name: line, bandwidth: pending.bandwidth, codecs: pending.codecs)
+            pending = HlsRendition(name: "", bandwidth: 0, codecs: [])
+    if pending.bandwidth != 0 or best.bandwidth == 0:
+        return Err("incomplete master or no eligible rendition")
+    Ok(best)
