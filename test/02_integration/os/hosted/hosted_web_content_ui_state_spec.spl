@@ -1,0 +1,123 @@
+# Purpose and audience: executable specification evidence for the hosted WM owner.
+# @cover src/os/hosted/hosted_web_content_session.spl
+
+"""
+Feature: pointer and focus state of pages in local hosted windows
+Category: hosted WM / web content
+Status: Active
+
+Themes style hover, press and keyboard focus through data-ui-* attributes. The
+session keeps those marks on the elements that motion_runtime.js would choose,
+and aims clicks at the page as the compositor paints it.
+"""
+
+use std.spec.*
+use os.hosted.hosted_web_content_session.{HostedWebContentRegistry}
+
+val WINDOW: i64 = 7
+val OTHER: i64 = 8
+
+fn page_html() -> text:
+    ("<style>body{margin:0}.r{position:absolute;left:10px;width:80px;height:20px}" +
+     "#a{top:10px}#b{top:40px}#plain{top:70px}#field{top:100px}#far{top:300px}</style>" +
+     "<button id='a' class='r'><span>A</span></button>" +
+     "<div id='b' class='r' tabindex='0' onclick='set-attr:data-hit=yes'>B</div>" +
+     "<p id='plain' class='r'>plain</p>" +
+     "<input id='field' class='r' value='ab'>" +
+     "<button id='far' class='r' onclick='set-attr:data-hit=yes'>Far</button>")
+
+fn opened() -> HostedWebContentRegistry:
+    var registry = HostedWebContentRegistry.create()
+    val _ = registry.advance_window(WINDOW, page_html(), 200, 150, 0, false)
+    val _ = registry.advance_window(OTHER, page_html(), 200, 150, 0, false)
+    registry
+
+# The one tag that carries the attribute, or "" if there is not exactly one.
+fn marked_tag(registry: HostedWebContentRegistry, attribute: text) -> text:
+    val parts = registry.body_html(WINDOW).split(attribute)
+    if parts.len() != 2:
+        return ""
+    val opened_tags = parts[0].split("<")
+    opened_tags[opened_tags.len() - 1]
+
+describe "hosted page hover state":
+    it "marks the control under the pointer and moves the mark":
+        var registry = opened()
+        expect(registry.hover(WINDOW, 20, 20, 0)).to_equal(true)
+        expect(marked_tag(registry, "data-ui-hover")).to_contain("id=\"a\"")
+        expect(registry.hover(WINDOW, 20, 50, 0)).to_equal(true)
+        expect(marked_tag(registry, "data-ui-hover")).to_contain("id=\"b\"")
+
+    it "marks nothing over plain text, and removes the mark in the other window":
+        var registry = opened()
+        val _ = registry.hover(WINDOW, 20, 20, 0)
+        expect(registry.hover(WINDOW, 20, 80, 0)).to_equal(true)
+        expect(registry.body_html(WINDOW).contains("data-ui-hover")).to_equal(false)
+        val _ = registry.hover(WINDOW, 20, 20, 0)
+        val _ = registry.hover(OTHER, 20, 20, 0)
+        expect(registry.body_html(WINDOW).contains("data-ui-hover")).to_equal(false)
+        expect(registry.body_html(OTHER)).to_contain("data-ui-hover")
+
+    it "neither changes nor lays out the page for moves inside one control":
+        var registry = opened()
+        val _ = registry.hover(WINDOW, 20, 20, 0)
+        val _ = registry.hover(WINDOW, 21, 20, 0)
+        val before = registry.hit_layout_counts(WINDOW)
+        expect(before).to_start_with("layouts=2 ")
+        expect(registry.hover(WINDOW, 22, 21, 0)).to_equal(false)
+        expect(registry.hover(WINDOW, 23, 22, 0)).to_equal(false)
+        expect(registry.hit_layout_counts(WINDOW)).to_start_with("layouts=2 ")
+
+describe "hosted page press and focus state":
+    it "marks the pressed control until release":
+        var registry = opened()
+        val down = registry.dispatch_pointer(1, WINDOW, "", 200, 150, 20, 20, true)
+        expect(down.mutation_revision).to_be_greater_than(0)
+        expect(marked_tag(registry, "data-ui-pressed")).to_contain("id=\"a\"")
+        val _ = registry.dispatch_pointer(2, WINDOW, "", 200, 150, 20, 20, false)
+        expect(registry.body_html(WINDOW).contains("data-ui-pressed")).to_equal(false)
+
+    it "removes the press mark when the release lands outside every page":
+        var registry = opened()
+        val _ = registry.dispatch_pointer(1, WINDOW, "", 200, 150, 20, 20, true)
+        registry.cancel_pointer_state()
+        expect(registry.body_html(WINDOW).contains("data-ui-pressed")).to_equal(false)
+        expect(registry.advance_window(WINDOW, "", 200, 150, 1, false)).to_equal(true)
+
+    it "marks keyboard focus but not pointer focus":
+        var registry = opened()
+        val _ = registry.dispatch_pointer(1, WINDOW, "", 200, 150, 20, 50, true)
+        val _ = registry.dispatch_pointer(2, WINDOW, "", 200, 150, 20, 50, false)
+        expect(registry.body_html(WINDOW)).to_contain("data-focused")
+        expect(registry.body_html(WINDOW).contains("data-ui-focus-visible")).to_equal(false)
+        val _ = registry.dispatch_key(3, WINDOW, 9, true)
+        expect(marked_tag(registry, "data-ui-focus-visible")).to_contain("id=\"field\"")
+
+describe "hosted page hit testing":
+    it "clicks the item that a scrolled page shows":
+        var registry = opened()
+        registry.set_page_view(WINDOW, 250)
+        val _ = registry.dispatch_pointer(1, WINDOW, "", 200, 150, 20, 60, true)
+        val up = registry.dispatch_pointer(2, WINDOW, "", 200, 150, 20, 60, false)
+        expect(up.semantic_target_id).to_equal("far")
+        expect(marked_tag(registry, "data-hit")).to_contain("id=\"far\"")
+
+    it "finds page elements through the theme wrapper":
+        val page = "<button id='edge' style='position:static;display:block;margin:0;width:90px;height:30px'>E</button>"
+        var registry = HostedWebContentRegistry.create()
+        registry.page_theme_id = "glass_light"
+        val _ = registry.advance_window(WINDOW, page, 200, 150, 0, false)
+        val _ = registry.hover(WINDOW, 45, 20, 0)
+        expect(marked_tag(registry, "data-ui-hover")).to_contain("id=\"edge\"")
+
+describe "hosted page caret":
+    it "describes the caret of the focused text box, and nothing otherwise":
+        var registry = opened()
+        expect(registry.text_overlay(WINDOW).target_key).to_equal("")
+        val _ = registry.dispatch_pointer(1, WINDOW, "", 200, 150, 60, 110, true)
+        val _ = registry.dispatch_pointer(2, WINDOW, "", 200, 150, 60, 110, false)
+        val _ = registry.dispatch_text(3, WINDOW, "c")
+        val overlay = registry.text_overlay(WINDOW)
+        expect(overlay.target_key).to_equal("path:3")
+        expect(overlay.caret_visible).to_equal(true)
+        expect(overlay.focus_byte).to_equal(3)
