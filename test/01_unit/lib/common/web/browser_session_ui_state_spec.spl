@@ -1,0 +1,81 @@
+# Purpose and audience: executable specification evidence for browser engine owners.
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+
+"""
+Feature: data-ui-* state marks of a browser session
+Category: browser engine / DOM
+Status: Active
+
+Hosts that style hover, press and focus through attributes find the element that
+carries the state with `ui_state_owner_route` and mark it with
+`set_ui_state_attribute`.
+"""
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+
+val HOVER: text = "data-ui-hover"
+
+fn opened() -> BrowserSession:
+    var session = BrowserSession.new()
+    val _ = session.open_html("about:blank", (
+        "<html><body>" +
+        "<button id='a'><span>A</span></button>" +
+        "<div class='x widget-card'><p>text</p></div>" +
+        "<p>plain</p>" +
+        "<div class='menu-items'>not a menu item</div>" +
+        "<div role='button'>r</div>" +
+        "</body></html>"
+    ))
+    session
+
+# Layout key of the element that carries the state for the element at `key`.
+fn owner_key(session: BrowserSession, key: text) -> text:
+    val generation = session.document_generation()
+    match session.route_for_layout_target_key(key, generation):
+        Ok(route):
+            if val Some(owner) = session.ui_state_owner_route(route):
+                match session.layout_target_key_for_route(owner, generation):
+                    Ok(found): return found
+                    Err(reason): return reason
+            "none"
+        Err(reason): reason
+
+describe "state owner":
+    it "is the element itself or its nearest interactive ancestor":
+        val session = opened()
+        expect(owner_key(session, "path:0")).to_equal("path:0")
+        expect(owner_key(session, "path:0/0")).to_equal("path:0")
+        expect(owner_key(session, "path:1/0")).to_equal("path:1")
+        expect(owner_key(session, "path:4")).to_equal("path:4")
+
+    it "does not exist for plain content or for a similar class name":
+        val session = opened()
+        expect(owner_key(session, "path:2")).to_equal("none")
+        expect(owner_key(session, "path:3")).to_equal("none")
+
+describe "state mark":
+    it "is set and removed once, and repeats change nothing":
+        var session = opened()
+        val original = session.current_body_html
+        val route = session.route_for_layout_target_key(
+            "path:0", session.document_generation()
+        ).unwrap()
+        expect(session.set_ui_state_attribute(route, HOVER, false)).to_equal(false)
+        expect(session.set_ui_state_attribute(route, HOVER, true)).to_equal(true)
+        expect(session.current_body_html).to_contain(HOVER + "=\"true\"")
+        expect(session.render_html_document()).to_contain(HOVER + "=\"true\"")
+        val revision = session.dom_revision
+        expect(session.set_ui_state_attribute(route, HOVER, true)).to_equal(false)
+        expect(session.dom_revision).to_equal(revision)
+        expect(session.set_ui_state_attribute(route, HOVER, false)).to_equal(true)
+        expect(session.current_body_html).to_equal(original)
+
+    it "is refused for an element of an earlier document":
+        var session = opened()
+        val route = session.route_for_layout_target_key(
+            "path:0", session.document_generation()
+        ).unwrap()
+        val _ = session.open_html("about:blank", "<html><body><button>B</button></body></html>")
+        expect(session.set_ui_state_attribute(route, HOVER, true)).to_equal(false)
+        expect(session.current_body_html.contains(HOVER)).to_equal(false)
