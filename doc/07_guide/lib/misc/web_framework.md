@@ -526,16 +526,25 @@ The compiler includes 6 security lint rules (activated by `bin/simple build lint
 | `PORTAL_AUTH_USER`, `PORTAL_AUTH_PASSWORD` | with `PORTAL_AUTH=1` |
 | `PORTAL_AUTH_SECRET` | with `PORTAL_AUTH=1`; signs the session cookie, at least 32 bytes, for example from `openssl rand -hex 32` |
 
-Without them `PortalServer.start()` returns an error and binds no port. A new
-secret ends all sessions.
+Without them `PortalServer.start()` returns an error and binds no port.
+
+A login lasts 12 hours at most and ends at logout, with a new password and with
+a new secret. A restart forgets who logged out, so change the secret to end every
+session for certain. The cookie is `Secure`: put a TLS proxy in front, because
+browsers send it over plain HTTP to this machine at most. After five wrong logins
+in one minute an address has to wait for the rest of that minute; behind a proxy
+all users share one address.
 
 **API tokens made before 2026-12-23 are not accepted any more.** They were made
 from the clock and could be guessed. Create new ones. `expires_at` is UTC in the
 form `YYYY-MM-DD HH:MM:SS`, empty means never; a value that cannot be read counts
 as expired.
 
-`src/app/simple_portal` runs playground code only when `SIMPLE_PORTAL_RUN_TOKEN`
-is set and the request carries it. There is no default token.
+`src/app/simple_portal` listens on 127.0.0.1 unless `SIMPLE_PORTAL_HOST` names
+another address. Its playground endpoint does not execute anything: it stores the
+submitted source as an audit file and answers 202. It does so only when
+`SIMPLE_PORTAL_RUN_TOKEN` is set and the request carries it. There is no default
+token.
 
 ---
 

@@ -1,0 +1,97 @@
+"""
+# Portal login sessions
+
+A session is a signed cookie `issued.id.signature`. The signature covers the
+user name and the password, so a new password ends all sessions. The time limit
+is checked on every request. Logout puts the id on a list that lives in memory
+until the session would have ended anyway; a restart forgets that list, so give
+PORTAL_AUTH_SECRET a new value to end every session for certain.
+
+`now` is a parameter everywhere, in Unix seconds, so that specs need no clock.
+"""
+
+use std.crypto.hmac.{hmac_sha256}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+
+pub val PORTAL_SESSION_MAX_SECONDS: i64 = 43200
+pub val PORTAL_SECRET_MIN_BYTES: i64 = 32
+
+val LOGIN_FAILURES_MAX: i64 = 5
+val LOGIN_FAILURE_SECONDS: i64 = 60
+# With more failing peers than this in one minute nobody new may try.
+val LOGIN_PEERS_MAX: i64 = 1024
+
+class LoginFailures:
+    count: i64
+    since: i64
+
+pub class PortalLogins:
+    user: text
+    password: text
+    secret: text
+    ended: Dict<text, i64>
+    failures: Dict<text, LoginFailures>
+
+impl PortalLogins:
+    static fn new(user: text, password: text, secret: text) -> PortalLogins:
+        PortalLogins(user: user, password: password, secret: secret, ended: {}, failures: {})
+
+    fn _signature(issued: text, id: text) -> text:
+        val account = hmac_sha256(self.secret, "account|{self.user.byte_len()}|{self.user}|{self.password}")
+        hmac_sha256(self.secret, "session|{issued}|{id}|{account}")
+
+    fn password_matches(user: text, password: text) -> bool:
+        """Both values are always compared, as hashes of one length, so the time
+        says nothing about which one is wrong."""
+        val user_ok = constant_time_compare(hmac_sha256(self.secret, user), hmac_sha256(self.secret, self.user))
+        val password_ok = constant_time_compare(hmac_sha256(self.secret, password), hmac_sha256(self.secret, self.password))
+        user_ok and password_ok and self.user != ""
+
+    fn begin(now: i64) -> Result<text, text>:
+        """The cookie value of a new session."""
+        match random_hex(32):
+            case Some(id): Ok("{now}.{id}.{self._signature(now.to_string(), id)}")
+            case None: Err("no secure random source")
+
+    fn valid(cookie: text, now: i64) -> bool:
+        if self.secret.byte_len() < PORTAL_SECRET_MIN_BYTES:
+            return false
+        val parts = cookie.split(".")
+        if parts.len() != 3:
+            return false
+        if not constant_time_compare(parts[2], self._signature(parts[0], parts[1])):
+            return false
+        match parts[0].to_int():
+            case Some(issued):
+                now >= issued and now - issued < PORTAL_SESSION_MAX_SECONDS and not self.ended.contains_key(parts[1])
+            case None: false
+
+    me end(cookie: text, now: i64):
+        """Logout. Only a valid cookie is remembered, so strangers cannot fill
+        the list."""
+        if not self.valid(cookie, now):
+            return
+        var kept: Dict<text, i64> = {}
+        for id in self.ended.keys():
+            if now - self.ended[id] < PORTAL_SESSION_MAX_SECONDS:
+                kept[id] = self.ended[id]
+        kept[cookie.split(".")[1]] = now
+        self.ended = kept
+
+    fn attempt_allowed(peer: text, now: i64) -> bool:
+        if not self.failures.contains_key(peer):
+            return self.failures.len() < LOGIN_PEERS_MAX
+        val seen = self.failures[peer]
+        seen.count < LOGIN_FAILURES_MAX or now - seen.since >= LOGIN_FAILURE_SECONDS
+
+    me failed(peer: text, now: i64):
+        var kept: Dict<text, LoginFailures> = {}
+        for name in self.failures.keys():
+            if now - self.failures[name].since < LOGIN_FAILURE_SECONDS:
+                kept[name] = self.failures[name]
+        if kept.contains_key(peer):
+            kept[peer] = LoginFailures(count: kept[peer].count + 1, since: kept[peer].since)
+        else:
+            kept[peer] = LoginFailures(count: 1, since: now)
+        self.failures = kept
