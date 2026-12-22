@@ -5,6 +5,7 @@
 #ifndef RUNTIME_CORE_TEXT_ARG_H
 #define RUNTIME_CORE_TEXT_ARG_H
 
+#include "runtime_oom_private.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,8 +32,7 @@ static inline char* core_text_arg_dup(int64_t value) {
     if (len < 0) return NULL;
     const uint8_t* data = rt_string_data(value);
     if (!data && len != 0) return NULL;
-    char* buf = (char*)malloc((size_t)len + 1u);
-    if (!buf) return NULL;
+    char* buf = (char*)rt_oom_malloc("text", (size_t)len + 1u);
     if (len != 0) memcpy(buf, data, (size_t)len);
     buf[(size_t)len] = '\0';
     return buf;

@@ -70,3 +70,15 @@ Left as they are, because both compilers print them the same: inline `{if c: 1 e
 CSS and schema texts the seed does not take for a spec. Three texts were misread by the seed (`variable
 not found`) and now have doubled braces: `web_text_gui.spl:28`, `js_audit.spl:173`, `var_probe.spl:20`.
 Four more are under src/os and are listed in the record.
+
+## Specs of the changed files
+
+Seed, on the merge with release 4a88108919b: `format_spec.spl` 42 of 42 passed, and 41 specs that name a
+changed module were run. 36 of the 41 passed. The other five fail on release 4a88108919b too, with the same
+failed examples: `help_surface_production_parity` 1, `gc_core_mut_param` 1, `driver_source_loading` 3,
+`helpers` 1, `cli_dispatch` 9. In its first run `cli_dispatch` had one more, the time limit example
+"dispatches in under 10ms overhead"; a second run did not have it. The host had a load of about 50.
+
+rc.78: `format_iso8601_from_micros` crashed once (signal 11, while it lowered the modules, before any
+program code ran), and then gave the right output in five of five repeated runs of the same tree. The cause
+of that crash is not known.
