@@ -114,7 +114,7 @@ pub fn render_html_widget(node: WidgetNode, state: UIState) -> text:
         "tree" =>
             return render_html_tree_widget(node, state, focus_class)
         "treenode" =>
-            return render_html_tree_node(node, state)
+            return render_html_tree_node(node, state, "0")
         "scroll" =>
             return render_html_scroll(node, state, focus_class)
         "textarea" =>
@@ -168,10 +168,12 @@ fn render_html_tree_widget(node: WidgetNode, state: UIState, focus_class: text) 
     """Render a tree widget to HTML."""
     var children_html = ""
     for child in node.children():
-        children_html = "{children_html}{render_html_tree_node(child, state)}"
-    return "<div class=\"widget-tree{focus_class}\" id=\"{node.id}\"><ul class=\"tree-root\">{children_html}</ul></div>"
+        # The first item is the Tab stop, the arrow keys reach the others.
+        val tab_index = if children_html == "": "0" else: "-1"
+        children_html = "{children_html}{render_html_tree_node(child, state, tab_index)}"
+    return "<div class=\"widget-tree{focus_class}\" id=\"{node.id}\"><ul class=\"tree-root\" role=\"tree\">{children_html}</ul></div>"
 
-fn render_html_tree_node(node: WidgetNode, state: UIState) -> text:
+fn render_html_tree_node(node: WidgetNode, state: UIState, tab_index: text) -> text:
     """Render a treenode to HTML recursively."""
     val label = node.get_prop("label")
     val expanded = node.get_prop("expanded")
@@ -186,11 +188,14 @@ fn render_html_tree_node(node: WidgetNode, state: UIState) -> text:
     var children_html = ""
     if has_children and expanded == "true":
         var child_items = ""
+        val inner_tab_index = "-1"
         for child in node.children():
-            child_items = "{child_items}{render_html_tree_node(child, state)}"
-        children_html = "<ul>{child_items}</ul>"
+            child_items = "{child_items}{render_html_tree_node(child, state, inner_tab_index)}"
+        children_html = "<ul role=\"group\">{child_items}</ul>"
 
-    return "<li class=\"tree-node{exp_class}\">{toggle_html}<span class=\"tree-label\">{label}</span>{children_html}</li>"
+    val expanded_state = html_state(expanded == "true")
+    val expanded_attr = if has_children: " aria-expanded=\"{expanded_state}\"" else: ""
+    return "<li class=\"tree-node{exp_class}\" role=\"treeitem\"{expanded_attr} tabindex=\"{tab_index}\">{toggle_html}<span class=\"tree-label\">{label}</span>{children_html}</li>"
 
 fn render_html_vbox(node: WidgetNode, state: UIState, focus_class: text) -> text:
     var children_html = ""
@@ -270,6 +275,7 @@ fn render_html_list(node: WidgetNode, state: UIState, focus_class: text) -> text
     var sel_idx = -1
     if sel_str != "":
         sel_idx = html_int_or(sel_str, -1)
+    val stop = html_item_stop(node, sel_idx)
     var items_html = ""
     var idx = 0
     for child in node.children():
@@ -277,9 +283,10 @@ fn render_html_list(node: WidgetNode, state: UIState, focus_class: text) -> text
         val item_class = if idx == sel_idx: "list-item selected" else: "list-item"
         # Include prefix indicator matching TUI's "> " for selected items
         val prefix = if idx == sel_idx: "\u{25b8} " else: ""
-        items_html = "{items_html}<li class=\"{item_class}\" id=\"ui_action_select_{node.id}_{idx}\" data-index=\"{idx}\" data-action=\"select_{node.id}_{idx}\">{prefix}{label}</li>"
+        val item_attrs = html_item_attrs(node, child, "select_{node.id}_{idx}", "role=\"option\" aria-selected=\"{html_state(idx == sel_idx)}\"", idx == stop)
+        items_html = "{items_html}<li class=\"{item_class}\" id=\"ui_action_select_{node.id}_{idx}\" data-index=\"{idx}\"{item_attrs}>{prefix}{label}</li>"
         idx = idx + 1
-    return "<ul class=\"widget-list{focus_class}\" id=\"{node.id}\">{items_html}</ul>"
+    return "<ul class=\"widget-list{focus_class}\" id=\"{node.id}\" role=\"listbox\">{items_html}</ul>"
 
 fn render_html_table(node: WidgetNode, state: UIState, focus_class: text) -> text:
     val header_str = node.get_prop("headers")
@@ -301,7 +308,8 @@ fn render_html_table(node: WidgetNode, state: UIState, focus_class: text) -> tex
                 if sort_dir == "desc": " \u{25bc}" else: " \u{25b2}"
             else:
                 ""
-            th_html = "{th_html}<th id=\"ui_action_sort_col_{hi}\" data-action=\"sort_col_{hi}\">{hdr}{indicator}</th>"
+            val aria_sort = if sort_col != "{hi}": "none" elif sort_dir == "desc": "descending" else: "ascending"
+            th_html = "{th_html}<th id=\"ui_action_sort_col_{hi}\" data-action=\"sort_col_{hi}\" aria-sort=\"{aria_sort}\" tabindex=\"0\">{hdr}{indicator}</th>"
             hi = hi + 1
         thead_html = "<thead><tr>{th_html}</tr></thead>"
 
@@ -329,28 +337,42 @@ fn render_html_progress(node: WidgetNode, focus_class: text) -> text:
     val label_html = if label != "": "<div class=\"widget-text\" style=\"font-size:12px;margin-bottom:4px;\">{label}</div>" else: ""
     return "{label_html}<div class=\"widget-progress{focus_class}\" id=\"{node.id}\"><div class=\"progress-track\"><div class=\"progress-bar\" style=\"width: {value}%\"></div></div><span class=\"progress-label\">{value}%</span></div>"
 
+fn html_menu_attrs(node: WidgetNode, item: WidgetNode, role_state: text, is_stop: bool) -> text:
+    """An item of the menu bar itself; most of them only open a menu."""
+    val action = item.get_prop("action")
+    if action != "" or item.get_prop("disabled") == "true":
+        return html_item_attrs(node, item, action, role_state, is_stop)
+    val tab_index = if is_stop: "0" else: "-1"
+    " {role_state} tabindex=\"{tab_index}\""
+
 pub fn render_html_menubar(node: WidgetNode, state: UIState) -> text:
     var items_html = ""
+    val stop = html_item_stop(node, -1)
+    var idx = 0
     for child in node.children():
         val is_separator = child.get_prop("is_separator")
         val has_submenu = child.get_prop("has_submenu")
         val label = child.get_prop("label")
         if is_separator == "true":
-            items_html = "{items_html}<span class=\"menu-separator\">|</span>"
+            items_html = "{items_html}<span class=\"menu-separator\" role=\"separator\">|</span>"
         elif has_submenu == "true":
+            val item_attrs = html_menu_attrs(node, child, "role=\"menuitem\" aria-haspopup=\"true\" aria-expanded=\"false\"", idx == stop)
             var submenu_html = ""
             for sub_child in child.children():
                 val sub_label = sub_child.get_prop("label")
                 val sub_action = sub_child.get_prop("action")
                 val is_sep = sub_child.get_prop("is_separator")
                 if is_sep == "true":
-                    submenu_html = "{submenu_html}<div class=\"menu-separator\"></div>"
+                    submenu_html = "{submenu_html}<div class=\"menu-separator\" role=\"separator\"></div>"
                 else:
-                    submenu_html = "{submenu_html}<div class=\"submenu-item\" data-action=\"{sub_action}\">{sub_label}</div>"
-            items_html = "{items_html}<div class=\"menu-item has-submenu\">{label}<div class=\"menu-submenu\">{submenu_html}</div></div>"
+                    val sub_attrs = html_item_attrs(child, sub_child, sub_action, "role=\"menuitem\"", false)
+                    submenu_html = "{submenu_html}<div class=\"submenu-item\"{sub_attrs}>{sub_label}</div>"
+            items_html = "{items_html}<div class=\"menu-item has-submenu\"{item_attrs}>{label}<div class=\"menu-submenu\" role=\"menu\">{submenu_html}</div></div>"
         else:
-            items_html = "{items_html}<span class=\"menu-item\">{label}</span>"
-    return "<div class=\"widget-menubar\" id=\"{node.id}\">{items_html}</div>"
+            val item_attrs = html_menu_attrs(node, child, "role=\"menuitem\"", idx == stop)
+            items_html = "{items_html}<span class=\"menu-item\"{item_attrs}>{label}</span>"
+        idx = idx + 1
+    return "<div class=\"widget-menubar\" id=\"{node.id}\" role=\"menubar\">{items_html}</div>"
 
 fn render_html_statusbar(node: WidgetNode, state: UIState) -> text:
     val left_text = expand_template(node.get_prop("left"), state)
@@ -382,25 +404,52 @@ fn render_html_input(node: WidgetNode, focus_class: text) -> text:
     val error_span = if is_error and error_msg != "": "<span class=\"error-message\">{error_msg}</span>" else: ""
     return "<input class=\"widget-input{focus_class}{error_class}\" id=\"{node.id}\" value=\"{value}\" placeholder=\"{placeholder}\"{focus_attrs}{readonly_attr}{disabled_attr}{required_attr} />{required_span}{error_span}"
 
-fn html_tab_attrs(tab: WidgetNode, action: text, selected: bool) -> text:
-    """What makes an item a tab for the mouse, the keyboard and a screen reader.
-    Only the selected one is a Tab stop, the arrow keys reach the others
-    (moveInTabList in ui.electron/preload.js). A disabled tab has no action."""
-    val state_attrs = if selected: " role=\"tab\" aria-selected=\"true\" tabindex=\"0\"" else: " role=\"tab\" aria-selected=\"false\" tabindex=\"-1\""
-    if tab.get_prop("disabled") == "true":
-        return "{state_attrs} aria-disabled=\"true\""
-    " data-action=\"{action}\"{state_attrs}"
+fn html_control_attrs(node: WidgetNode, action: text, role_state: text) -> text:
+    """What makes a control of its own (checkbox, switch, radio) work with the
+    mouse, the keyboard (ui.electron/preload.js) and a screen reader. A disabled
+    one has no action and is no Tab stop."""
+    if node.get_prop("disabled") == "true":
+        return " {role_state} aria-disabled=\"true\""
+    " data-action=\"{action}\" {role_state} tabindex=\"0\""
+
+fn html_item_stop(node: WidgetNode, selected: i64) -> i64:
+    """The one item of a list, menu or group that the Tab key reaches: the
+    selected one, or the first that is enabled. -1 when there is none."""
+    if node.get_prop("disabled") == "true":
+        return -1
+    var first = -1
+    var idx = 0
+    for child in node.children():
+        if child.get_prop("disabled") != "true" and child.get_prop("is_separator") != "true":
+            if idx == selected:
+                return idx
+            if first < 0:
+                first = idx
+        idx = idx + 1
+    first
+
+fn html_item_attrs(node: WidgetNode, item: WidgetNode, action: text, role_state: text, is_stop: bool) -> text:
+    """The same for an item of a list, menu or group: the arrow keys reach the
+    items that are no Tab stop, and pass over the disabled ones."""
+    if node.get_prop("disabled") == "true" or item.get_prop("disabled") == "true":
+        return " {role_state} tabindex=\"-1\" aria-disabled=\"true\""
+    val tab_index = if is_stop: "0" else: "-1"
+    " data-action=\"{action}\" {role_state} tabindex=\"{tab_index}\""
+
+fn html_state(on: bool) -> text:
+    if on: "true" else: "false"
 
 fn render_html_tabs(node: WidgetNode, state: UIState, focus_class: text) -> text:
     val active_idx_str = node.get_prop("active_index")
     val active_idx = html_int_or(active_idx_str, 0)
+    val stop = html_item_stop(node, active_idx)
     var tabs_html = ""
     var active_panel_html = ""
     var idx = 0
     for child in node.children():
         val label = child.get_prop("label")
         val active_class = if idx == active_idx: " active" else: ""
-        val tab_attrs = html_tab_attrs(child, "tab_{node.id}_{idx}", idx == active_idx)
+        val tab_attrs = html_item_attrs(node, child, "tab_{node.id}_{idx}", "role=\"tab\" aria-selected=\"{html_state(idx == active_idx)}\"", idx == stop)
         tabs_html = "{tabs_html}<span class=\"tab-item{active_class}\" id=\"ui_action_tab_{node.id}_{idx}\" data-index=\"{idx}\"{tab_attrs}>{label}</span>"
         if idx == active_idx:
             if child.child_count() > 0 or child.get_prop("content") != "":
@@ -462,7 +511,9 @@ fn render_html_checkbox(node: WidgetNode, focus_class: text) -> text:
     val checked_class = if checked == "true": " checked" else: ""
     val disabled_class = if is_disabled: " disabled" else: ""
     val check_mark = if checked == "true": "\u{2713}" else: ""
-    return "<div class=\"widget-checkbox{checked_class}{disabled_class}{focus_class}\" id=\"{node.id}\" data-action=\"toggle_{node.id}\"><div class=\"check-box\">{check_mark}</div><span>{label}</span></div>"
+    val checked_state = html_state(checked == "true")
+    val attrs = html_control_attrs(node, "toggle_{node.id}", "role=\"checkbox\" aria-checked=\"{checked_state}\"")
+    return "<div class=\"widget-checkbox{checked_class}{disabled_class}{focus_class}\" id=\"{node.id}\"{attrs}><div class=\"check-box\">{check_mark}</div><span>{label}</span></div>"
 
 fn render_html_radio(node: WidgetNode, focus_class: text) -> text:
     """Render a radio-button group. Children are the selectable options; the
@@ -479,8 +530,10 @@ fn render_html_radio(node: WidgetNode, focus_class: text) -> text:
         val checked = node.get_prop("checked") == "true"
         val checked_class = if checked: " checked" else: ""
         val dot = if checked: "<div class=\"radio-dot\"></div>" else: ""
-        return "<div class=\"widget-radio{checked_class}{disabled_class}{focus_class}\" id=\"{node.id}\" data-action=\"select_{node.id}\"><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>"
+        val attrs = html_control_attrs(node, "select_{node.id}", "role=\"radio\" aria-checked=\"{html_state(checked)}\"")
+        return "<div class=\"widget-radio{checked_class}{disabled_class}{focus_class}\" id=\"{node.id}\"{attrs}><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>"
 
+    val stop = html_item_stop(node, sel_idx)
     var options_html = ""
     var idx = 0
     for child in node.children():
@@ -488,7 +541,8 @@ fn render_html_radio(node: WidgetNode, focus_class: text) -> text:
         val selected = idx == sel_idx
         val checked_class = if selected: " checked" else: ""
         val dot = if selected: "<div class=\"radio-dot\"></div>" else: ""
-        options_html = "{options_html}<div class=\"widget-radio-option{checked_class}\" id=\"{child.id}\" data-action=\"select_{node.id}_{idx}\"><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>"
+        val attrs = html_item_attrs(node, child, "select_{node.id}_{idx}", "role=\"radio\" aria-checked=\"{html_state(selected)}\"", idx == stop)
+        options_html = "{options_html}<div class=\"widget-radio-option{checked_class}\" id=\"{child.id}\"{attrs}><div class=\"radio-mark\">{dot}</div><span>{label}</span></div>"
         idx = idx + 1
     return "<div class=\"widget-radio-group{disabled_class}{focus_class}\" id=\"{node.id}\" role=\"radiogroup\">{options_html}</div>"
 
@@ -553,7 +607,7 @@ fn render_html_dialog(node: WidgetNode, state: UIState, focus_class: text) -> te
         val wh = html_int_or(node.get_prop("height"), 140)
         val wz = html_int_or(node.get_prop("z_order"), 10)
         return "<div class=\"widget-dialog widget-internal-window{focus_class}\" id=\"{node.id}\" data-internal-window=\"true\" style=\"position: fixed; left: {wx}px; top: {wy}px; width: {ww}px; height: {wh}px; z-index: {wz}; margin: 0; background: var(--ui-internal-window-background, #162033); border: var(--ui-internal-window-border, 1px solid #38bdf8); border-radius: var(--ui-internal-window-radius, 10px); overflow: hidden;\"><div class=\"dialog-title\" id=\"{node.id}_titlebar\" style=\"padding: var(--ui-internal-window-title-padding, 5px 10px); background: var(--ui-internal-window-title-background, #1e3a5f); color: var(--ui-internal-window-title-text, #f8fafc); font-weight: bold;\">{title}</div><div class=\"dialog-content\" style=\"padding: var(--ui-internal-window-content-padding, 8px 10px);\">{children_html}</div></div>"
-    return "<div class=\"widget-dialog-overlay\"><div class=\"widget-dialog{focus_class}\" id=\"{node.id}\"><div class=\"dialog-title\">{title}</div><div class=\"dialog-content\">{children_html}</div></div></div>"
+    return "<div class=\"widget-dialog-overlay\"><div class=\"widget-dialog{focus_class}\" id=\"{node.id}\" role=\"dialog\" aria-label=\"{html_escape_core(title)}\"><div class=\"dialog-title\">{title}</div><div class=\"dialog-content\">{children_html}</div></div></div>"
 
 pub fn render_html_tooltip(node: WidgetNode, focus_class: text) -> text:
     val content = node.get_prop("content")
@@ -640,6 +694,7 @@ fn render_html_tab_bar(node: WidgetNode, state: UIState, focus_class: text) -> t
     if active_str != "":
         active_idx = html_int_or(active_str, 0)
 
+    val stop = html_item_stop(node, active_idx)
     var items_html = ""
     var idx = 0
     for child in node.children():
@@ -650,7 +705,7 @@ fn render_html_tab_bar(node: WidgetNode, state: UIState, focus_class: text) -> t
         var badge_html = ""
         if badge != "" and badge != "0":
             badge_html = "<span class=\"tab-bar-badge\">{badge}</span>"
-        val tab_attrs = html_tab_attrs(child, "tab_{node.id}_{idx}", idx == active_idx)
+        val tab_attrs = html_item_attrs(node, child, "tab_{node.id}_{idx}", "role=\"tab\" aria-selected=\"{html_state(idx == active_idx)}\"", idx == stop)
         items_html = "{items_html}<div class=\"tab-bar-item{active_class}\"{tab_attrs}>"
         items_html = "{items_html}<span class=\"tab-bar-icon\">{html_icon(icon)}{badge_html}</span>"
         items_html = "{items_html}<span class=\"tab-bar-label\">{label}</span>"
@@ -688,10 +743,14 @@ fn render_html_switch(node: WidgetNode, focus_class: text) -> text:
     val on_val = node.get_prop("on")
     val disabled = node.get_prop("disabled")
     val action = node.get_prop("action")
+    # Without an action of its own a switch turns itself, like a checkbox.
+    val switch_action = if action != "": action else: "toggle_{node.id}"
+    val on_state = html_state(on_val == "true")
+    val attrs = html_control_attrs(node, switch_action, "role=\"switch\" aria-checked=\"{on_state}\"")
     val on_class = if on_val == "true": " switch-on" else: ""
     val dis_class = if disabled == "true": " disabled" else: ""
 
-    var html = "<div class=\"widget-switch{on_class}{dis_class}{focus_class}\" id=\"{node.id}\" data-action=\"{action}\">"
+    var html = "<div class=\"widget-switch{on_class}{dis_class}{focus_class}\" id=\"{node.id}\"{attrs}>"
     html = "{html}<span class=\"switch-label\">{label}</span>"
     html = "{html}<div class=\"switch-track\"><div class=\"switch-thumb\"></div></div>"
     html = "{html}</div>"
@@ -704,15 +763,17 @@ fn render_html_segmented_control(node: WidgetNode, focus_class: text) -> text:
     if active_str != "":
         active_idx = html_int_or(active_str, 0)
 
+    val stop = html_item_stop(node, active_idx)
     var items_html = ""
     var idx = 0
     for child in node.children():
         val label = child.get_prop("label")
         val active_class = if idx == active_idx: " segment-active" else: ""
-        items_html = "{items_html}<div class=\"segment-item{active_class}\" data-action=\"segment_{node.id}_{idx}\">{label}</div>"
+        val attrs = html_item_attrs(node, child, "segment_{node.id}_{idx}", "role=\"radio\" aria-checked=\"{html_state(idx == active_idx)}\"", idx == stop)
+        items_html = "{items_html}<div class=\"segment-item{active_class}\"{attrs}>{label}</div>"
         idx = idx + 1
 
-    return "<div class=\"widget-segmented-control{focus_class}\" id=\"{node.id}\">{items_html}</div>"
+    return "<div class=\"widget-segmented-control{focus_class}\" id=\"{node.id}\" role=\"radiogroup\">{items_html}</div>"
 
 fn render_html_search_bar(node: WidgetNode, focus_class: text) -> text:
     """Render an iOS-style search bar."""
@@ -759,12 +820,13 @@ fn render_html_workspace_tabs(node: WidgetNode, focus_class: text) -> text:
     each tab emits `ws_tab_{id}_{idx}` on click."""
     val active_idx_str = node.get_prop("active_index")
     val active_idx = html_int_or(active_idx_str, 0)
+    val stop = html_item_stop(node, active_idx)
     var tabs_html = ""
     var idx = 0
     for child in node.children():
         val label = child.get_prop("label")
         val active_class = if idx == active_idx: " active" else: ""
-        val tab_attrs = html_tab_attrs(child, "ws_tab_{node.id}_{idx}", idx == active_idx)
+        val tab_attrs = html_item_attrs(node, child, "ws_tab_{node.id}_{idx}", "role=\"tab\" aria-selected=\"{html_state(idx == active_idx)}\"", idx == stop)
         tabs_html = "{tabs_html}<div class=\"ws-tab{active_class}\"{tab_attrs}>{label}</div>"
         idx = idx + 1
     return "<div class=\"widget-workspace-tabs{focus_class}\" id=\"{node.id}\" role=\"tablist\">{tabs_html}</div>"
@@ -773,12 +835,16 @@ fn render_html_command_palette(node: WidgetNode, focus_class: text) -> text:
     """Render a command palette: a search input plus a results list. Each result
     child carries `label` (+ optional `action`)."""
     val placeholder = node.get_prop("placeholder")
+    val stop = html_item_stop(node, -1)
     var results_html = ""
+    var idx = 0
     for child in node.children():
         val label = child.get_prop("label")
         val action = child.get_prop("action")
-        results_html = "{results_html}<div class=\"palette-item\" data-action=\"{action}\">{label}</div>"
-    return "<div class=\"widget-command-palette{focus_class}\" id=\"{node.id}\"><input class=\"palette-input\" placeholder=\"{placeholder}\" data-action=\"palette_input_{node.id}\" /><div class=\"palette-results\">{results_html}</div></div>"
+        val attrs = html_item_attrs(node, child, action, "role=\"option\" aria-selected=\"false\"", idx == stop)
+        results_html = "{results_html}<div class=\"palette-item\"{attrs}>{label}</div>"
+        idx = idx + 1
+    return "<div class=\"widget-command-palette{focus_class}\" id=\"{node.id}\"><input class=\"palette-input\" placeholder=\"{placeholder}\" data-action=\"palette_input_{node.id}\" /><div class=\"palette-results\" role=\"listbox\">{results_html}</div></div>"
 
 fn render_html_toast(node: WidgetNode, focus_class: text) -> text:
     """Render a toast notification. `status` (info|success|warning|error) selects
@@ -796,21 +862,25 @@ fn render_html_sheet_modal(node: WidgetNode, state: UIState, focus_class: text) 
     var children_html = ""
     for child in node.children():
         children_html = "{children_html}{render_html_widget(child, state)}"
-    return "<div class=\"widget-sheet-modal{focus_class}\" id=\"{node.id}\"><div class=\"sheet-handle\"></div><div class=\"sheet-title\">{title}</div><div class=\"sheet-content\">{children_html}</div></div>"
+    return "<div class=\"widget-sheet-modal{focus_class}\" id=\"{node.id}\" role=\"dialog\" aria-label=\"{html_escape_core(title)}\"><div class=\"sheet-handle\"></div><div class=\"sheet-title\">{title}</div><div class=\"sheet-content\">{children_html}</div></div>"
 
 fn render_html_context_menu(node: WidgetNode, focus_class: text) -> text:
     """Render a context menu; each child carries `label` (+ optional `action`),
     or `is_separator=true` for a divider."""
+    val stop = html_item_stop(node, -1)
     var items_html = ""
+    var idx = 0
     for child in node.children():
         val is_sep = child.get_prop("is_separator")
         if is_sep == "true":
-            items_html = "{items_html}<div class=\"context-separator\"></div>"
+            items_html = "{items_html}<div class=\"context-separator\" role=\"separator\"></div>"
         else:
             val label = child.get_prop("label")
             val action = child.get_prop("action")
-            items_html = "{items_html}<div class=\"context-item\" data-action=\"{action}\">{label}</div>"
-    return "<div class=\"widget-context-menu{focus_class}\" id=\"{node.id}\">{items_html}</div>"
+            val attrs = html_item_attrs(node, child, action, "role=\"menuitem\"", idx == stop)
+            items_html = "{items_html}<div class=\"context-item\"{attrs}>{label}</div>"
+        idx = idx + 1
+    return "<div class=\"widget-context-menu{focus_class}\" id=\"{node.id}\" role=\"menu\">{items_html}</div>"
 
 fn render_html_inspector(node: WidgetNode, state: UIState, focus_class: text) -> text:
     """Render an inspector/detail panel with a title and content children."""
@@ -826,6 +896,7 @@ fn render_html_utility_rail(node: WidgetNode, focus_class: text) -> text:
     active one and each emits `rail_{id}_{idx}` on click."""
     val active_idx_str = node.get_prop("active_index")
     val active_idx = html_int_or(active_idx_str, -1)
+    val stop = html_item_stop(node, active_idx)
     var icons_html = ""
     var idx = 0
     for child in node.children():
@@ -833,9 +904,10 @@ fn render_html_utility_rail(node: WidgetNode, focus_class: text) -> text:
         val label = child.get_prop("label")
         val display = if icon != "": html_icon(icon) else: html_escape_core(label)
         val active_class = if idx == active_idx: " active" else: ""
-        icons_html = "{icons_html}<div class=\"rail-icon{active_class}\" data-action=\"rail_{node.id}_{idx}\" title=\"{html_escape_core(label)}\">{display}</div>"
+        val attrs = html_item_attrs(node, child, "rail_{node.id}_{idx}", "role=\"button\" aria-pressed=\"{html_state(idx == active_idx)}\"", idx == stop)
+        icons_html = "{icons_html}<div class=\"rail-icon{active_class}\"{attrs} title=\"{html_escape_core(label)}\">{display}</div>"
         idx = idx + 1
-    return "<div class=\"widget-utility-rail{focus_class}\" id=\"{node.id}\">{icons_html}</div>"
+    return "<div class=\"widget-utility-rail{focus_class}\" id=\"{node.id}\" role=\"toolbar\" aria-orientation=\"vertical\">{icons_html}</div>"
 
 fn render_html_status_chip(node: WidgetNode, focus_class: text) -> text:
     """Render an inline status chip. `status` (info|success|warning|error)
@@ -850,14 +922,16 @@ fn render_html_selection_pill(node: WidgetNode, focus_class: text) -> text:
     and each pill emits `pill_{id}_{idx}` on click."""
     val sel_str = node.get_prop("selected_index")
     val sel_idx = html_int_or(sel_str, 0)
+    val stop = html_item_stop(node, sel_idx)
     var pills_html = ""
     var idx = 0
     for child in node.children():
         val label = child.get_prop("label")
         val active_class = if idx == sel_idx: " active" else: ""
-        pills_html = "{pills_html}<div class=\"pill-item{active_class}\" data-action=\"pill_{node.id}_{idx}\">{label}</div>"
+        val attrs = html_item_attrs(node, child, "pill_{node.id}_{idx}", "role=\"radio\" aria-checked=\"{html_state(idx == sel_idx)}\"", idx == stop)
+        pills_html = "{pills_html}<div class=\"pill-item{active_class}\"{attrs}>{label}</div>"
         idx = idx + 1
-    return "<div class=\"widget-selection-pill{focus_class}\" id=\"{node.id}\">{pills_html}</div>"
+    return "<div class=\"widget-selection-pill{focus_class}\" id=\"{node.id}\" role=\"radiogroup\">{pills_html}</div>"
 
 fn render_html_empty_state(node: WidgetNode, focus_class: text) -> text:
     """Render an empty-state placeholder: optional icon, a title, and subtitle."""

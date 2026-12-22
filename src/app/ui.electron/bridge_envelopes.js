@@ -310,13 +310,18 @@ function simpleDomRuntime() {
         var oldValue = tag === 'INPUT' ? current.getAttribute('value') : null;
         var oldChecked = tag === 'INPUT' && current.hasAttribute('checked');
         var oldSelected = tag === 'SELECT' ? selectedMarkup(current) : '';
+        // A class that page code holds over renders (the open menu in preload.js):
+        // without it the menu would vanish for a moment and lose the focus.
+        var held = current.getAttribute('data-simple-class');
         Array.from(current.attributes).forEach(function(attr) {
+            if (attr.name === 'data-simple-class') return;
             if (!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
         });
         Array.from(next.attributes).forEach(function(attr) {
-            if (current.getAttribute(attr.name) === attr.value) return;
-            if (attr.namespaceURI) current.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
-            else current.setAttribute(attr.name, attr.value);
+            var value = held && attr.name === 'class' ? attr.value + ' ' + held : attr.value;
+            if (current.getAttribute(attr.name) === value) return;
+            if (attr.namespaceURI) current.setAttributeNS(attr.namespaceURI, attr.name, value);
+            else current.setAttribute(attr.name, value);
         });
         if (tag === 'TEXTAREA') {
             var changed = current.textContent !== next.textContent;

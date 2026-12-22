@@ -252,6 +252,83 @@ if (APP) {
     }
   });
 
+  // Keyboard only, from Tab to the changed state of the program. The page test
+  // (electron_page_keyboard_test.js) has the keys of every pattern in detail.
+  const CODES = Object.assign({ ArrowUp: 38, Escape: 27, Enter: 13, ' ': 32 }, KEYS);
+  const press = async (a, key) => {
+    const text = { Enter: '\r', ' ': ' ' }[key];
+    await a.cdp('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key, text, windowsVirtualKeyCode: CODES[key] });
+    await a.cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, windowsVirtualKeyCode: CODES[key] });
+  };
+  // Tab until the focus is in the element; every stop on the way must be a control.
+  const tabTo = async (a, selector) => {
+    for (let i = 0; i < 60; i++) {
+      await press(a, 'Tab');
+      if (await a.js(`!!document.activeElement.closest(${JSON.stringify(selector)})`)) return;
+    }
+    assert.fail(`Tab does not reach ${selector}`);
+  };
+  const STATE = `(e => [...e.attributes].filter(a => /^(class|aria-)/.test(a.name)).map(a => a.value).join('|') + [...e.querySelectorAll('[role], option, th')].map(x => [x.getAttribute('aria-checked'), x.getAttribute('aria-selected'), x.getAttribute('aria-pressed'), x.getAttribute('aria-expanded'), x.getAttribute('aria-sort'), x.selected].join()).join('|'))`;
+  for (const [name, controls] of [
+    ['controls', [['#terms_cb', [' ']], ['#notify_switch', [' ']], ['#notify_switch', ['Enter']], ['#plan_radio', ['ArrowDown']], ['#view_seg', ['ArrowRight']], ['#tab_bar', ['ArrowRight']]]],
+    ['data', [['#nav_tabs', ['ArrowRight']], ['.widget-list', ['End', 'Enter']], ['.widget-table', ['Enter']], ['.widget-table', [' ']], ['.widget-tree', [' ']]]],
+    ['shell', [['#ws_tabs', ['ArrowRight']], ['#util_rail', ['ArrowDown', ' ']], ['#sel_pill', ['ArrowRight']]]]
+  ]) {
+    test(`${name} page: the keyboard alone changes the state of each control in the program`, async () => {
+      await withApp(APP, page(name, 'liquid_dark'), async a => {
+        for (const [selector, keys] of controls) {
+          await a.js(`document.activeElement.blur(); document.body.tabIndex = -1; document.body.focus()`);
+          await tabTo(a, selector);
+          const state = () => a.js(`${STATE}(document.querySelector(${JSON.stringify(selector)}))`);
+          const before = await state();
+          for (const key of keys) await press(a, key);
+          await until(`${selector} to change on ${JSON.stringify(keys)}`, 4000, async () => (await state()) !== before);
+          assert(await a.js(`!!document.activeElement.closest(${JSON.stringify(selector)})`), `${selector} keeps the focus`);
+          assert.strictEqual(await a.js(`document.activeElement.tabIndex`), 0, `${selector}: the focused item is the Tab stop`);
+        }
+      });
+    });
+  }
+
+  test('the menu bar works with the keyboard, and its open menu survives what the program renders', async () => {
+    await withApp(APP, page('controls', 'liquid_dark'), async a => {
+      const look = () => a.js(`[document.activeElement.firstChild?.textContent, document.querySelector('.menu-submenu').getClientRects().length > 0, document.querySelector('.has-submenu').getAttribute('aria-expanded')]`);
+      await tabTo(a, '#main_menubar');
+      assert.deepStrictEqual(await look(), ['File', false, 'false']);
+      await press(a, 'ArrowDown');
+      assert.deepStrictEqual(await look(), ['New', true, 'true']);
+      // A real render from the program: the checkbox changes under the open menu.
+      await a.js(`window.__renders = 0; addEventListener('simple-render', () => window.__renders++); window.simpleElectron.sendInput({ type: 'input', event_type: 'action', value: 'toggle_terms_cb' })`);
+      await until('a render', 4000, () => a.js('window.__renders > 0'));
+      assert.deepStrictEqual(await look(), ['New', true, 'true'], 'after a render');
+      await press(a, 'ArrowDown');
+      assert.strictEqual((await look())[0], 'Open');
+      await press(a, 'Escape');
+      assert.deepStrictEqual(await look(), ['File', false, 'false']);
+    });
+  });
+
+  // Actions of the page itself (file_new, submit_form) are for its application;
+  // the ones the UI program handles must find their widget.
+  test('a click on every control whose action the program handles changes its state', async () => {
+    for (const name of ['controls', 'data', 'shell']) {
+      await withApp(APP, page(name, 'liquid_dark'), async a => {
+        const OWN = `[...document.querySelectorAll('[data-action]')].map(e => e.dataset.action).filter(x => /^(toggle|select|tab|ws_tab|segment|rail|pill|sort_col)_/.test(x))`;
+        const all = await a.js(OWN);
+        assert(all.length > 3, `${name}: ${all}`);
+        for (const action of all) {
+          const find = `document.querySelector('[data-action="${action}"]')`;
+          // The chosen item of a group is chosen already.
+          if (await a.js(`${find}.matches('[aria-selected="true"], [aria-pressed="true"], [role="radio"][aria-checked="true"]')`)) continue;
+          const state = () => a.js(`(e => e.outerHTML)(${find}.closest('[role="tablist"], [role="radiogroup"], [role="toolbar"], [role="listbox"], table, .widget-tree') || ${find})`);
+          const before = await state();
+          await a.js(`${find}.click()`);
+          await until(`${name}: ${action} changes something`, 3000, async () => (await state()) !== before);
+        }
+      });
+    }
+  });
+
   test('typing and clicking go through the real program and come back', async () => {
     await withApp(APP, page('controls', 'liquid_dark'), async a => {
       await a.click('#search_input');
