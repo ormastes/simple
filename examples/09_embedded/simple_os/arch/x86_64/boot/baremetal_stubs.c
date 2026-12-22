@@ -765,6 +765,20 @@ static inline void heap_tag_owner(void *p, void *owner)
     if (p) ((SimpleosHeapBlock *)p - 1)->free_next = (SimpleosHeapBlock *)owner;
 }
 
+/* Bytes in live blocks now, and the most there were since the last heap
+ * report: a buffer that is taken and given back inside one frame shows only
+ * there. */
+static uint64_t heap_live, heap_live_peak;
+static inline uint64_t heap_span(void *p)
+{
+    return p ? simpleos_reclaim_span((SimpleosHeapBlock *)p - 1) : 0;
+}
+static inline void heap_live_add(uint64_t bytes)
+{
+    heap_live += bytes;
+    if (heap_live > heap_live_peak) heap_live_peak = heap_live;
+}
+
 void *malloc(size_t sz)
 {
     void *caller = __builtin_return_address(0);
@@ -812,6 +826,7 @@ void *malloc(size_t sz)
         while (next_mark <= (uint64_t)_heap_off) next_mark += 0x2000000;
     }
     heap_tag_owner(p, caller);
+    heap_live_add(heap_span(p));
     return p;
 }
 
@@ -826,9 +841,13 @@ uint64_t rt_baremetal_heap_free_bytes(void)
     return bytes;
 }
 
+uint64_t rt_baremetal_heap_live_bytes(void) { return heap_live; }
+
 /* One line for a painted frame, then the owners of the most live memory:
- *   [heap] frame revision=R free=F change=C high=H largest=L
+ *   [heap] frame revision=R free=F change=C live=V peak=P top=T largest=L
  *   [heap] live owner=0x... bytes=B blocks=N
+ * `peak` is the most that was live at once since the previous report, `top`
+ * the end of the used part, `largest` the biggest block that can be given out.
  * `change` is against the previous report; a loss that repeats is a leak, and
  * the owner whose bytes grow with it is its source. Allocates nothing. */
 #define HEAP_REPORT_OWNERS 4096
@@ -869,7 +888,12 @@ void rt_baremetal_heap_report(int64_t revision)
     serial_put_dec((int64_t)free_bytes);
     serial_puts(" change=");
     serial_put_dec(previous_free ? (int64_t)(free_bytes - previous_free) : 0);
-    serial_puts(" high=");
+    serial_puts(" live=");
+    serial_put_dec((int64_t)heap_live);
+    serial_puts(" peak=");
+    serial_put_dec((int64_t)heap_live_peak);
+    heap_live_peak = heap_live;
+    serial_puts(" top=");
     serial_put_dec((int64_t)_heap_state.used);
     serial_puts(" largest=");
     serial_put_dec((int64_t)largest);
@@ -893,17 +917,22 @@ void rt_baremetal_heap_report(int64_t revision)
 
 void free(void *p)
 {
+    heap_live -= heap_span(p);
     simpleos_reclaim_free(&_heap_state, p);
 }
 
 void *realloc(void *p, size_t sz)
 {
+    uint64_t before = heap_span(p);
     void *n = simpleos_reclaim_realloc(&_heap_state, p, sz);
     if (!n && sz != 0) {
         serial_puts("[PANIC] heap realloc exhausted\r\n");
         for (;;) outb(0xF4, 0);
     }
     heap_tag_owner(n, __builtin_return_address(0));
+    if (n == p) heap_live -= before; /* grown or shrunk in place */
+    heap_live_add(heap_span(n));
+    if (n != p) heap_live -= before; /* both were live during the copy */
     return n;
 }
 

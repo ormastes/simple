@@ -65,6 +65,7 @@ extern RV rt_value_truthy(RV v);
 extern RV rt_value_to_string(RV v);
 extern uint64_t rt_baremetal_heap_free_bytes(void) __attribute__((weak));
 extern void rt_baremetal_heap_report(int64_t revision) __attribute__((weak));
+extern uint64_t rt_baremetal_heap_live_bytes(void) __attribute__((weak));
 /* Height-carrying form (arm64 already has it). Optional: a runtime may instead
  * keep the mode the driver programmed. */
 extern RV rt_gui_set_fb_size(RV addr, RV width, RV height) __attribute__((weak));
@@ -509,6 +510,21 @@ static int serial_has(const char *s)
     return (int)((uint64_t)rt_contains(text(serial_text), text(s)) & 0xFF);
 }
 
+/* The number after `key` in the captured serial text, or 0. */
+static uint64_t serial_number(const char *key)
+{
+    for (uint32_t i = 0; i < serial_len; i++) {
+        uint32_t k = 0;
+        while (key[k] && i + k < serial_len && serial_text[i + k] == key[k]) k++;
+        if (key[k]) continue;
+        uint64_t n = 0;
+        for (i += k; i < serial_len && serial_text[i] >= '0' && serial_text[i] <= '9'; i++)
+            n = n * 10 + (uint64_t)(serial_text[i] - '0');
+        return n;
+    }
+    return 0;
+}
+
 /* The per-frame heap line must count released memory inside the heap, not only
  * the high-water mark. */
 static void heap_report_case(void)
@@ -532,6 +548,15 @@ static void heap_report_case(void)
     serial_len = 0;
     rt_baremetal_heap_report(8);
     want("a loss is a negative change", serial_has(" change=-1"), 1);
+    /* A buffer that came and went inside the frame shows only in the peak. */
+    rt_baremetal_heap_report(8); /* the checks above allocate texts */
+    rt_array_free(rt_array_new(TAG_INT(500000)));
+    serial_len = 0;
+    rt_baremetal_heap_report(9);
+    want("nothing was lost", serial_has(" change=0 "), 1);
+    uint64_t live = serial_number(" live="), peak = serial_number(" peak=");
+    want("the temporary buffer is in the peak", live > 0 && peak >= live + 4000000 && peak < live + 9000000, 1);
+    want("live is what is not free", live + serial_number(" free="), 512UL << 20);
     rt_array_free(kept);
     rt_array_free(top);
 }
