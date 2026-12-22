@@ -5,9 +5,33 @@ extern const unsigned char user_begin[], user_end[];
 __asm__(
     ".pushsection .rodata.user,\"a\"\n.balign 4\n"
     "user_begin:\n"
+    /* No kernel value may survive into EL0. */
+    ".irp r,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30\n"
+    "orr x0, x0, x\\r\n.endr\n"
+    ".irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+    "umaxv s0, v\\r\\().4s\nfmov w1, s0\norr x0, x0, x1\n.endr\n"
+    "cbz x0, 1f\nmov x0, #2\nmov x8, #0\nsvc #0\nb .\n1:\n"
     "mov x8, #80\nsvc #0\n"  /* DevEnumerate: expected -1 */
     "cmn x0, #1\ncset x0, ne\nmov x8, #0\nsvc #0\nb .\n"
     "user_end:\n.popsection\n");
+
+/* call_checked(root, entry, sp, mair, tcr, enter): call enter with known values in
+ * x29 and d8-d15, which it must preserve. Returns its result, plus 256 if not. */
+extern uint64_t call_checked(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
+__asm__(
+    ".pushsection .text.call_checked,\"ax\"\n.balign 4\ncall_checked:\n"
+    "stp x29, x30, [sp, #-80]!\n"
+    "stp d8, d9, [sp, #16]\nstp d10, d11, [sp, #32]\n"
+    "stp d12, d13, [sp, #48]\nstp d14, d15, [sp, #64]\n"
+    ".irp r,8,9,10,11,12,13,14,15\nfmov d\\r, #\\r\n.endr\n"
+    "mov x29, #29\nblr x5\n"
+    "sub x9, x29, #29\n"
+    ".irp r,8,9,10,11,12,13,14,15\nfmov d0, #\\r\nfmov x10, d0\nfmov x11, d\\r\n"
+    "eor x10, x10, x11\norr x9, x9, x10\n.endr\n"
+    "cbz x9, 1f\norr x0, x0, #256\n1:\n"
+    "ldp d8, d9, [sp, #16]\nldp d10, d11, [sp, #32]\n"
+    "ldp d12, d13, [sp, #48]\nldp d14, d15, [sp, #64]\n"
+    "ldp x29, x30, [sp], #80\nret\n.popsection\n");
 
 static volatile uint64_t initialized = 1;
 static const uint64_t ro_marker __attribute__((section(".simple.sandbox.probe"))) = 7;
@@ -56,7 +80,23 @@ void spl_start(void)
     serial_puts("EL1_WINDOW_PTES_OK\n");
     __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
         : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
-    if (arm64_enter_el0(root, 0x1000, 0x10ff0) != 0) return;
+    /* Leave recognizable values behind for the user program to find. */
+#define DIRTY_VECTORS __asm__ volatile("movi v7.16b, #0x5a\nmovi v31.16b, #0x5a" : : : "v7", "v31")
+    DIRTY_VECTORS;
+    uint64_t status = call_checked(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE, (void *)arm64_enter_el0);
+    if (status) {
+        serial_puts(status & 256 ? "EL0_CALLEE_SAVED_LOST enter_el0\n" :
+            status == 2 ? "EL0_REGISTER_LEAK enter_el0\n" : "EL0_SYSCALL_RETURN_BAD enter_el0\n");
+        return;
+    }
+    DIRTY_VECTORS;
+    status = call_checked(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE, (void *)arm64_enter_user_virtual);
+    if (status) {
+        serial_puts(status & 256 ? "EL0_CALLEE_SAVED_LOST enter_user_virtual\n" :
+            status == 2 ? "EL0_REGISTER_LEAK enter_user_virtual\n" : "EL0_SYSCALL_RETURN_BAD enter_user_virtual\n");
+        return;
+    }
+    serial_puts("EL0_REGISTERS_CLEAR_OK\n");
     /* Exercise both ends without filling a 1 GiB pool. */
     if (root < (uintptr_t)_kernel_end || root % ARM64_UAS_REGION_SIZE ||
         (uintptr_t)__arm64_ram_end != EXPECTED_RAM_END) return;

@@ -430,3 +430,29 @@ Remaining before this row closes: the 5 ms p95 churn budget (seed interpreter
 ~100 ms/op; ext4 fsync floor ~15 ms/attempt) needs the native build plus
 `SIMPLEORCH_CHURN_JOURNAL=memory`; the self-hosted re-run stays gated on the P4
 binary (TODO 882 chain).
+
+## 2026-12-22 — bare rootless runc works on host `thor`; the runc leg is now a software gap (TODO 1096)
+
+Host `thor` (Linux 6.8.12-1021-tegra aarch64, uid 1000, no sudo, no Podman,
+`kernel.apparmor_restrict_unprivileged_userns=1`) has runc 1.3.4 at both
+`/usr/sbin/runc` and `/usr/bin/runc` (two separate files). The distribution
+profile `/etc/apparmor.d/runc` attaches to `/usr/sbin/runc` and grants `userns`.
+The retained bundle recipe above (static busybox, `runc spec --rootless`,
+`terminal: false`) gave, with no host change:
+
+| Command | Result |
+|---|---|
+| `/usr/sbin/runc --root STATE run simpleorch-probe` | `SIMPLEORCH-CONTAINER-OK`, exit 0 |
+| `/usr/bin/runc --root STATE run simpleorch-probe2` | `nsexec-1: failed to unshare remaining namespaces: Operation not permitted`, exit 1 |
+
+So the first resume step of TODO 1096 passes here when runc is called by the
+path the profile covers. A bare `runc` resolves to `/usr/sbin/runc` on this
+host only while `/usr/sbin` comes first in `PATH`.
+
+What still keeps the row open: `pipeline_runner_spec` 8/8 (container job refused
+as BLOCKED, no Podman here), `oci_restart_recover_live_spec` 0/4 with 4 BLOCKED
+(it drives Podman only), both on the Rust seed. `LinuxOciRuntimeProviderV1`
+refuses the engine by design: `validate` returns `unsupported-engine:
+runc-lifecycle-not-qualified` (`oci_runtime_v1.spl:869`), and wait, logs, inspect
+and recover have no runc form (external reaper and identity labels are missing).
+The next step is that lifecycle, not an AppArmor change.

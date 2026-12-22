@@ -240,3 +240,10 @@ Verified on interpreter (`--mode=interpreter`):
 - `test/01_unit/compiler/interp/mir_interp_silent_fallback_spec.spl`: 10/10 PASS
 
 Pending: native LLVM/Cranelift AOT verification of `test/fixtures/compiler/native_runtime_generic_call_origin_collision_repro.spl` (printing `2\n99\n`).
+
+## 2026-12-22 Linux ARM64 Re-check (Lane VP-3)
+
+- Verified at `205bda09dc5ef79bfad6f29845e0e35584c1748b` on `bin/local/simple` (`380c1296513a66266a61d2ea6f57e28aea4a4a12`, SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`):
+  - `mir_call_origin_spec.spl` 15/15 PASS, `call_origin_identity_spec.spl` 4/4 PASS, `llvm_runtime_call_origin_spec.spl` 4/4 PASS, `c_wasm_call_origin_spec.spl` 5/5 PASS, `call_origin_isel_spec.spl` 6/6 PASS (34/34 PASS), and `method_calls_literals.spl:8512` already sets `call_origin: MirCallOrigin.Runtime` on `rt_array_push_operand`.
+  - Live `compile test/fixtures/compiler/native_runtime_generic_call_origin_collision_repro.spl --native --backend=cranelift` compiles (`rc=0`), **but crashes with `SIGSEGV` (`rc=139`) at runtime**: `src/compiler_rust/compiler/src/codegen/shared.rs:161` declares local `rt_array_new` unmangled in Cranelift `ObjectModule`, colliding with `declare_runtime_functions`'s `rt_array_new` `FuncId`.
+- Kept `verification_pending` honestly pending Rust Cranelift AOT local-symbol mangling + seed redeploy and self-hosted Stage-2/3/4 Cranelift/LLVM `native-build` AOT verification (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).

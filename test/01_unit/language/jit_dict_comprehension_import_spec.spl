@@ -1,0 +1,58 @@
+# JIT execution spec for jit_comprehension_fallback_interprets_whole_program_2026-11-06.
+#
+# Verifies that programs evaluating inline or imported list + dict comprehensions
+# execute on the Cranelift JIT runtime (`backend=jit` marker via
+# `run_bounded_backend_probe(..., "jit")`) instead of falling back to
+# whole-program interpretation.
+use std.spec.engine_probe.{simple_binary}
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{env_get, write_file, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
+
+fn compiler_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "":
+        return configured
+    simple_binary()
+
+describe "dict and imported comprehensions on the JIT lane":
+    it "executes filtered integer/text dict comprehensions and scoped loop vars on JIT":
+        step("Run inline dict comprehensions through run --mode=jit and verify the JIT runtime marker")
+        val dir = get_temp_dir().replace("\\", "/")
+        val path = "{dir}/jit-dict-comp-{getpid()}-{time_now_unix_micros()}.spl"
+        val src =
+            "val outer_k = 99\n" +
+            "fn main():\n" +
+            "    val d1 = " + r"{x: x * 10 for x in [1, 2, 3, 4] if x % 2 == 0}" + "\n" +
+            "    val words = [\"hi\", \"hello\"]\n" +
+            "    val d2 = " + r"{w: w.len() for w in words if w.len() > 2}" + "\n" +
+            "    val d3 = " + r"{outer_k: outer_k + 1 for outer_k in [10, 20]}" + "\n" +
+            "    val h = d2[\"hello\"] ?? -1\n" +
+            "    print(\"" + r"{d1.len()},{d1[2] ?? -1},{d1[4] ?? -1},{d2.len()},{h},{d3[10] ?? -1},{d3[20] ?? -1},{outer_k}" + "\")\n"
+        val out = run_bounded_backend_probe(compiler_bin(), path, src, "jit").trim()
+        val _ = file_delete(path)
+        expect(out).to_equal("2,20,40,1,5,11,21,99")
+
+    it "keeps a caller on the JIT engine when importing a module with list and dict comprehensions":
+        step("Import a sibling module defining list and dict comprehensions and verify main stays on JIT")
+        val tmp = get_temp_dir().replace("\\", "/")
+        val dir = "{tmp}/jit_comp_imp_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        val helper_src =
+            "pub fn doubled_evens(xs: [i64]) -> [i64]:\n" +
+            "    [x * 2 for x in xs if x % 2 == 0]\n" +
+            "pub fn square_table(xs: [i64]) -> Dict<i64, i64>:\n" +
+            "    " + r"{x: x * x for x in xs if x > 0}" + "\n"
+        expect(write_file("{dir}/comp_helper.spl", helper_src)).to_equal(true)
+        val main_src =
+            "use comp_helper." + r"{doubled_evens, square_table}" + "\n" +
+            "fn main():\n" +
+            "    val ev = doubled_evens([1, 2, 3, 4, 5, 6])\n" +
+            "    val sq = square_table([-2, 3, 5])\n" +
+            "    print(\"" + r"{ev.len()}:{ev[0]},{ev[1]},{ev[2]}|{sq.len()}:{sq[3] ?? 0},{sq[5] ?? 0}" + "\")\n"
+        val out = run_bounded_backend_probe(compiler_bin(), "{dir}/main_imp.spl", main_src, "jit").trim()
+        val _ = dir_remove_all(dir)
+        expect(out).to_equal("3:4,8,12|2:9,25")

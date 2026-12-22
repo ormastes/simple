@@ -1,5 +1,7 @@
 # Cranelift native: f32 argument through a trait-typed call is wrong
 
+**Status:** CLOSED (2026-12-22; verified on linux_x86_64, see the last section)
+
 Found reviewing `work/llvm-pow-f32-20261209` (2026-12-09). P2, open.
 
 ```simple
@@ -58,3 +60,9 @@ Regression tests: `compiler/tests/trait_f32_dispatch_jit.rs` and
 - **Runner `--mode=interpreter`** (auto-routes `# @jit_spec_entry` to `cranelift-jit`): **2/2 PASS**, **5/5 PASS** (`rc=0`)
 - **True interpreter** (`SIMPLE_EXECUTION_MODE=interpreter SIMPLE_JIT_SPEC_ENTRY=0 <tip-seed> run`): **2/2 PASS**, **5/5 PASS** (`rc=0`)
 - **Disposition:** Kept `verification_pending`. Cranelift JIT criterion verified; Cranelift native AOT (`native_cranelift` / `native_aot`) remains unverified on this wave.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Closed. 4.5 2.8125; jit_trait_f32_arg_spec.spl 2/2 and jit_trait_f32_arg_family_spec.spl 5/5 PASS executed on cranelift-jit. Cranelift AOT (SIMPLE_NATIVE_BUILD_RUST=1 seed native-build --backend cranelift; object has the per-function .text.subsection layout the LLVM build of the same source lacks): 4.5 2.8125 (the defect printed 1.25).
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

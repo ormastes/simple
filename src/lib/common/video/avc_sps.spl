@@ -1,0 +1,131 @@
+use std.common.video.avc_headers.{AvcBaselineSpsPrefix, AvcHeaderError, avc_read_baseline_sps_prefix}
+use std.common.video.avc_input.{AvcInputError, AvcRbspBitOffset, avc_read_unsigned_golomb}
+
+pub struct AvcPixelCountLimit:
+    value: i64
+
+pub struct AvcPixelExtent:
+    value: i64
+
+pub struct AvcFrameDimensions:
+    width: AvcPixelExtent
+    height: AvcPixelExtent
+
+pub struct AvcProgressiveSpsGeometry:
+    prefix: AvcBaselineSpsPrefix
+    coded: AvcFrameDimensions
+    visible: AvcFrameDimensions
+    crop_left: AvcPixelExtent
+    crop_top: AvcPixelExtent
+    next_bit: AvcRbspBitOffset
+
+pub enum AvcSpsGeometryError:
+    Header(AvcHeaderError)
+    Bitstream(AvcInputError)
+    Truncated
+    UnsupportedPictureOrder
+    UnsupportedFieldPictures
+    InvalidLogWidth
+    InvalidCrop
+    CodedPixelLimitExceeded
+
+struct AvcSpsFields:
+    values: [i64]
+    next_bit: AvcRbspBitOffset
+
+fn _avc_sps_ue_fields(rbsp: [u8], start: AvcRbspBitOffset, count: i64) -> Result<AvcSpsFields, AvcSpsGeometryError>:
+    var cursor = start
+    var values: [i64] = []
+    while values.len() < count:
+        val field = match avc_read_unsigned_golomb(rbsp, cursor):
+            case Ok(value): value
+            case Err(error): return Err(AvcSpsGeometryError.Bitstream(error))
+        values.push(field.code.value)
+        cursor = field.next_bit
+    Ok(AvcSpsFields(values: values, next_bit: cursor))
+
+fn _avc_sps_fixed_fields(rbsp: [u8], start: AvcRbspBitOffset, count: i64) -> Result<AvcSpsFields, AvcSpsGeometryError>:
+    var values: [i64] = []
+    var offset = start.value
+    while values.len() < count:
+        val byte_index = offset / 8
+        if byte_index >= rbsp.len():
+            return Err(AvcSpsGeometryError.Truncated)
+        values.push(((rbsp[byte_index] as i64) >> (7 - offset % 8)) & 1)
+        offset = offset + 1
+    Ok(AvcSpsFields(values: values, next_bit: AvcRbspBitOffset(value: offset)))
+
+pub fn avc_read_baseline_sps_geometry(
+    rbsp: [u8],
+    pixel_limit: AvcPixelCountLimit
+) -> Result<AvcProgressiveSpsGeometry, AvcSpsGeometryError>:
+    """Read progressive Baseline 4:2:0 geometry for POC types 0 and 2.
+
+    The returned cursor points to vui_parameters_present_flag. This reader
+    does not parse VUI, trailing bits, or the rest of the decoding state.
+    """
+    val prefix = match avc_read_baseline_sps_prefix(rbsp):
+        case Ok(value): value
+        case Err(error): return Err(AvcSpsGeometryError.Header(error))
+    val order = match _avc_sps_ue_fields(rbsp, prefix.next_bit, 2):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    if order.values[0] > 12:
+        return Err(AvcSpsGeometryError.InvalidLogWidth)
+    val poc_type = order.values[1]
+    if poc_type != 0 and poc_type != 2:
+        return Err(AvcSpsGeometryError.UnsupportedPictureOrder)
+    var cursor = order.next_bit
+    if poc_type == 0:
+        val poc_width = match _avc_sps_ue_fields(rbsp, cursor, 1):
+            case Ok(value): value
+            case Err(error): return Err(error)
+        if poc_width.values[0] > 12:
+            return Err(AvcSpsGeometryError.InvalidLogWidth)
+        cursor = poc_width.next_bit
+    val references = match _avc_sps_ue_fields(rbsp, cursor, 1):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val gaps = match _avc_sps_fixed_fields(rbsp, references.next_bit, 1):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val dimensions = match _avc_sps_ue_fields(rbsp, gaps.next_bit, 2):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val frame = match _avc_sps_fixed_fields(rbsp, dimensions.next_bit, 1):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    if frame.values[0] == 0:
+        return Err(AvcSpsGeometryError.UnsupportedFieldPictures)
+    val flags = match _avc_sps_fixed_fields(rbsp, frame.next_bit, 2):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    # Each returned ue(v) value fits in 32 bits, so conversion to pixels fits in i64.
+    val coded_width = (dimensions.values[0] + 1) * 16
+    val coded_height = (dimensions.values[1] + 1) * 16
+    if pixel_limit.value < 0 or coded_width > pixel_limit.value / coded_height:
+        return Err(AvcSpsGeometryError.CodedPixelLimitExceeded)
+    var crop_left: i64 = 0
+    var crop_top: i64 = 0
+    var cropped_width: i64 = 0
+    var cropped_height: i64 = 0
+    cursor = flags.next_bit
+    if flags.values[1] == 1:
+        val crop = match _avc_sps_ue_fields(rbsp, cursor, 4):
+            case Ok(value): value
+            case Err(error): return Err(error)
+        crop_left = crop.values[0] * 2
+        crop_top = crop.values[2] * 2
+        cropped_width = crop_left + crop.values[1] * 2
+        cropped_height = crop_top + crop.values[3] * 2
+        if cropped_width >= coded_width or cropped_height >= coded_height:
+            return Err(AvcSpsGeometryError.InvalidCrop)
+        cursor = crop.next_bit
+    Ok(AvcProgressiveSpsGeometry(
+        prefix: prefix,
+        coded: AvcFrameDimensions(width: AvcPixelExtent(value: coded_width), height: AvcPixelExtent(value: coded_height)),
+        visible: AvcFrameDimensions(width: AvcPixelExtent(value: coded_width - cropped_width), height: AvcPixelExtent(value: coded_height - cropped_height)),
+        crop_left: AvcPixelExtent(value: crop_left),
+        crop_top: AvcPixelExtent(value: crop_top),
+        next_bit: cursor
+    ))

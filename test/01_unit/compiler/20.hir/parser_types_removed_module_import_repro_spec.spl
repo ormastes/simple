@@ -1,0 +1,88 @@
+# Purpose and audience: regression reproducer for specs_import_removed_parser_types_module_2026-12-13.
+# @req REQ-SSPEC-UNIT
+"""
+# HIR lowering rejects removed `compiler.frontend.parser_types.Module` import
+
+`src/compiler/10.frontend/parser_types.spl` defines `ParserModule` and no longer
+defines `Module`. Under pure-Simple HIR lowering (used by Stage 2+), importing
+`Module` from `compiler.frontend.parser_types` fails with:
+`unresolved type: Module (undeclared import from 'compiler.frontend.parser_types.Module')`
+whereas importing `ParserModule` resolves and lowers cleanly with zero HIR errors.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+
+fn _register_mod(modules: Dict<text, ParserModule>, sources: [SourceFile], name: text, path: text, src: text) -> [SourceFile]:
+    val parsed = parse_full_frontend(src, path, name, Logger(level: 0))
+    modules[name] = parsed
+    var out = sources
+    out.push(SourceFile(path: path, content: src, module_name: name))
+    out
+
+fn _build_base_parser_types_registry() -> (ParserModule, Dict<text, ParserModule>, [SourceFile]):
+    val pt_path = "src/compiler/10.frontend/parser_types.spl"
+    val pt_src = file_read_nullable(pt_path) ?? ""
+    assert pt_src.len() > 0, "Missing src/compiler/10.frontend/parser_types.spl"
+    val pt_mod = parse_full_frontend(pt_src, pt_path, "compiler.frontend.parser_types", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["compiler.frontend.parser_types"] = pt_mod
+    var sources: [SourceFile] = [
+        SourceFile(path: pt_path, content: pt_src, module_name: "compiler.frontend.parser_types")
+    ]
+    sources = _register_mod(modules, sources, "compiler.common.diagnostics.span", "stub/span.spl", "pub struct Span:\n    line: i64\n")
+    sources = _register_mod(modules, sources, "compiler.frontend.parser_types_expr", "stub/pt_expr.spl", "pub struct Type:\n    k: i64\npub struct Expr:\n    k: i64\npub struct Block:\n    k: i64\npub struct Pattern:\n    k: i64\npub struct Stmt:\n    k: i64\npub struct Param:\n    k: i64\npub struct MatchArm:\n    k: i64\npub struct CallArg:\n    k: i64\npub struct BinOp:\n    k: i64\npub struct UnaryOp:\n    k: i64\npub struct AssignOp:\n    k: i64\npub struct TypeKind:\n    k: i64\npub struct ExprKind:\n    k: i64\npub struct PatternKind:\n    k: i64\npub struct StmtKind:\n    k: i64\npub struct TargetLane:\n    k: i64\npub struct TargetLaterConfig:\n    k: i64\n")
+    sources = _register_mod(modules, sources, "compiler.common.dependency.visibility", "stub/vis.spl", "pub enum Visibility:\n    Public\n")
+    sources = _register_mod(modules, sources, "compiler.common.dynamic_identity.closure", "stub/closure.spl", "pub struct Closure:\n    k: i64\n")
+    sources = _register_mod(modules, sources, "compiler.common.assurance.representation_manifest_v1", "stub/rep.spl", "pub struct RepresentationDeclarationV1:\n    k: i64\n")
+    sources = _register_mod(modules, sources, "compiler.frontend.declaration_intent_v1", "stub/intent.spl", "pub struct ParserDeclarationIntentV1:\n    k: i64\n")
+    sources = _register_mod(modules, sources, "compiler.common.dependency.manifest_visibility_v1", "stub/mvis.spl", "pub struct ParserManifestVisibilityV1:\n    k: i64\n")
+    (pt_mod, modules, sources)
+
+fn _lower_consumer_with_base(base_modules: Dict<text, ParserModule>, base_sources: [SourceFile], consumer_name: text, consumer_src: text) -> [text]:
+    val consumer_path = consumer_name.replace(".", "/") + ".spl"
+    val consumer_mod = parse_full_frontend(consumer_src, consumer_path, consumer_name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    for k in base_modules.keys():
+        modules[k] = base_modules[k]
+    modules[consumer_name] = consumer_mod
+    var sources: [SourceFile] = []
+    for s in base_sources:
+        sources.push(s)
+    sources.push(SourceFile(path: consumer_path, content: consumer_src, module_name: consumer_name))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    lowering.lower_module(consumer_mod)
+    var msgs: [text] = []
+    for err in lowering.errors:
+        msgs.push(err.message)
+    msgs
+
+describe "compiler.frontend.parser_types removed Module import HIR lowering":
+    it "rejects stale parser_types.Module import and lowers parser_types.ParserModule with zero errors":
+        val (pt_mod, base_modules, base_sources) = _build_base_parser_types_registry()
+        expect(pt_mod.structs.has("ParserModule")).to_equal(true)
+        expect(pt_mod.structs.has("Module")).to_equal(false)
+        expect(pt_mod.type_aliases.has("Module")).to_equal(false)
+        expect(pt_mod.classes.has("Module")).to_equal(false)
+        expect(pt_mod.enums.has("Module")).to_equal(false)
+
+        val stale_src = r"use compiler.frontend.parser_types.{Module}" + "\n\nfn check_mod(m: Module) -> i64:\n    0\n"
+        val stale_errs = _lower_consumer_with_base(base_modules, base_sources, "test.stale_parser_types_consumer", stale_src)
+        expect(stale_errs.len()).to_be_greater_than(0)
+        val stale_joined = stale_errs.join(" | ")
+        expect(stale_joined).to_contain("W-HIR-UNDECL-IMPORT-001")
+        expect(stale_joined).to_contain("unresolved type: Module")
+        expect(stale_joined).to_contain("compiler.frontend.parser_types.Module")
+
+        val clean_src = r"use compiler.frontend.parser_types.{ParserModule}" + "\n\nfn check_mod(m: ParserModule) -> i64:\n    0\n"
+        val clean_errs = _lower_consumer_with_base(base_modules, base_sources, "test.clean_parser_types_consumer", clean_src)
+        expect(clean_errs.join(" | ")).to_equal("")
+        expect(clean_errs.len()).to_equal(0)

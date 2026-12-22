@@ -594,6 +594,53 @@ expect(validate_url("http://[::1]/admin").is_err()).to_equal(true)
 
 </details>
 
+#### judges the host without its port, query or fragment
+
+- judges the host without its port, query or fragment
+   - Expected: A private host followed by a port, `?` or `#` is refused, even when a later `@` names a public host
+   - Expected: `https://example.com?mail=a@b.example` is accepted
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for url in ["http://127.0.0.1?x@public.example/", "http://127.0.0.1#x@public.example/",
+        "http://10.0.0.1?next=a@public.example", "http://[::1]:80/admin"]:
+    step("Validate {url}")
+    expect(validate_url(url).is_err()).to_equal(true)
+expect(validate_url("https://example.com?mail=a@b.example").is_ok()).to_equal(true)
+```
+
+</details>
+
+#### refuses a URL whose host is missing or read differently by URL parsers
+
+- refuses a URL whose host is missing or read differently by URL parsers
+   - Expected: A URL without `//` or without a host is refused
+   - Expected: A host with percent encoding, a backslash or a control character is refused
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for url in ["http:127.0.0.1/admin", "http:///127.0.0.1/admin", "http://127%2e0%2e0%2e1/admin",
+        "http://public.example\\@127.0.0.1/", "http://1\t27.0.0.1/"]:
+    step("Validate a URL without one clear host")
+    expect(validate_url(url).is_err()).to_equal(true)
+```
+
+</details>
+
 #### detects localhost and private IP ranges
 
 - detects localhost and private IP ranges

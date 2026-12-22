@@ -3,7 +3,7 @@
 Qualification: self-hosted runtime **NOT_RUN** for the 2026-11-14 command
 override change. Source assertions are not live evidence. An ungated green
 suite is not engine evidence either: without `SIMPLE_PODMAN_SMOKE=1` every case
-prints `PODMAN SMOKE NOT RUN` and passes vacuously.
+is reported as BLOCKED, never as a pass.
 
 Diagnostic engine run, 2026-11-26 (aarch64, rootless Podman 4.9.3): the Rust
 bootstrap seed interpreter (sha256 prefix `fb80903917d6d5f5`, not the qualified

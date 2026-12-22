@@ -1,6 +1,6 @@
 # Cranelift (JIT and native): an f32 enum payload reads 0.0
 
-Status: VERIFICATION_PENDING (P2) — Cranelift JIT PASS (2026-12-21, tip-rebuilt Linux aarch64 seed); Cranelift native still unverified (2026-12-22 Windows probe blocked by pre-fix seed + `--native` link failure)
+Status: FIXED (P2) — 2026-12-22 (`lane-vp-3`, `linux_aarch64`, `205bda09dc5ef79bfad6f29845e0e35584c1748b`): Cranelift JIT (`f32_enum_payload_tail_match_jit_spec.spl` 4/4, `f32_payload_merge_shapes_jit_spec.spl` 6/6), parity (`float_backend_parity_spec.spl` 6/6), and Cranelift native AOT (`compile --native --backend=cranelift` standalone ARM64 ELF printing `1.25 0.5`, `f32_enum_payload_cranelift_native_spec.spl` 2/2) all PASS (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).
 Refreshed 2026-12-22 on Windows x86-64 (`351bd663b0b347f6f3f6a3f826a2c9adffab923f`, `doc/08_tracking/evidence/goal_easy_f32_native_2026-12-22.md`): source fix is present in `lowering_stmt.rs`, but the available Windows Rust seed (`3643a5c531ad38988479da82b235f8fcdf310e7d`, 2026-12-10) predates the 2026-12-11/2026-12-12 fix and `compile --native --backend=cranelift` fails to link (`undefined symbol: __declspec(dllimport)` with VS `lld`). Kept `verification_pending`.
 Refreshed 2026-12-21 on tip-rebuilt Rust seed (`b85c5cfd21cb5af6d010806dcedfbfe85bd34b2d4868b7bc4d04e74952c36d6e`, `doc/08_tracking/evidence/wave_e1_jit_vp_closures_2026-12-21.md`). Live strict Cranelift JIT (`jit=true`) == interpreter (`jit=false`): `1.25 0.5`; `f32_enum_payload_tail_match_jit_spec.spl` 4/4 PASS (strict JIT); `f32_payload_merge_shapes_jit_spec.spl` 6/6 PASS (strict JIT); `float_backend_parity_spec.spl` 6/6 PASS. Kept `verification_pending` because Cranelift native lane (explicitly held open in db log 2) remains unverified in this JIT wave.
 
@@ -38,3 +38,9 @@ so `F32`+`F64` fell back to `I64` and `compile_store` zeroed both arms.
 return). Regression tests: `compiler/tests/f32_tail_match_merge_jit.rs`,
 `mir::lower::tests::seed_regression_tests::tail_match_merge_slot_widens_f32_payload_and_f64_literal_to_f64`,
 and `test/01_unit/compiler/95.interp/interpreter/float_backend_parity_spec.spl`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Independent x86_64 confirmation of the closure above. Seed Cranelift native build prints 1.25 0.5; f32_enum_payload_tail_match_jit_spec.spl 4/4 and f32_payload_merge_shapes_jit_spec.spl 6/6 PASS on strict JIT.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

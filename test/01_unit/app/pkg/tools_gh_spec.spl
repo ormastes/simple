@@ -14,6 +14,7 @@ use app.pkg.tools_gh.{
     default_libs_install_dir,
     default_plugins_install_dir,
     default_simple_install_dir,
+    detect_host_tools_platform,
     download_and_install_github_tools,
     expand_requested_tool_names,
     is_backends_release_tag,
@@ -22,9 +23,11 @@ use app.pkg.tools_gh.{
     parse_sha256_sidecar,
     platform_from_host_triple,
     read_tools_install_receipt_text,
+    resolve_windows_x86_64_platform,
     select_tools_release_from_entries,
     tools_archive_name,
     tools_github_download_url,
+    tools_host_os,
     tools_tar_command,
     tools_version_from_tag,
     validate_gh_repo,
@@ -37,6 +40,7 @@ use app.pkg.tools_gh.{
 }
 use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
 use std.nogc_sync_mut.env.platform.{detect_os}
+use std.io_runtime.{env_get_opt, env_remove_process, env_set_process}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, secure_temp_dir}
 use std.nogc_sync_mut.io.process_ops.{process_run}
@@ -663,3 +667,61 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(file_exists(libs_dest + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
 
         dir_remove_all(tmp)
+
+fn _restore_env_opt(key: text, saved: text?):
+    match saved:
+        case Some(v):
+            val _ = env_set_process(key, v)
+        case None:
+            val _ = env_remove_process(key)
+
+describe "Windows ABI auto-detection (resolve_windows_x86_64_platform / detect_host_tools_platform)":
+    it "resolves gnu default, VCINSTALLDIR/VSINSTALLDIR msvc prompt, explicit overrides, and rejects invalid SIMPLE_WINDOWS_ABI":
+        expect(_unwrap_text(resolve_windows_x86_64_platform("", "", ""))).to_equal("windows-x86_64")
+        expect(_unwrap_text(resolve_windows_x86_64_platform("", "C:\\VC", ""))).to_equal("windows-x86_64-msvc")
+        expect(_unwrap_text(resolve_windows_x86_64_platform("", "", "C:\\VS"))).to_equal("windows-x86_64-msvc")
+        expect(_unwrap_text(resolve_windows_x86_64_platform("msvc", "", ""))).to_equal("windows-x86_64-msvc")
+        expect(_unwrap_text(resolve_windows_x86_64_platform("  MSVC  ", "", ""))).to_equal("windows-x86_64-msvc")
+        expect(_unwrap_text(resolve_windows_x86_64_platform("gnu", "C:\\VC", "C:\\VS"))).to_equal("windows-x86_64")
+        expect(_unwrap_text(resolve_windows_x86_64_platform("  GNU  ", "C:\\VC", "C:\\VS"))).to_equal("windows-x86_64")
+        expect(_is_err(resolve_windows_x86_64_platform("msv", "", ""))).to_equal(true)
+        expect(_is_err(resolve_windows_x86_64_platform("clang", "C:\\VC", "C:\\VS"))).to_equal(true)
+
+    it "wires detect_host_tools_platform through live env vars and restores ambient env":
+        if tools_host_os() == "windows":
+            val saved_abi = env_get_opt("SIMPLE_WINDOWS_ABI")
+            val saved_vc = env_get_opt("VCINSTALLDIR")
+            val saved_vs = env_get_opt("VSINSTALLDIR")
+
+            val _ = env_remove_process("SIMPLE_WINDOWS_ABI")
+            val _ = env_remove_process("VCINSTALLDIR")
+            val _ = env_remove_process("VSINSTALLDIR")
+            val plain_res = detect_host_tools_platform()
+
+            val _ = env_set_process("VCINSTALLDIR", "C:\\VS\\VC\\")
+            val vc_res = detect_host_tools_platform()
+
+            val _ = env_remove_process("VCINSTALLDIR")
+            val _ = env_set_process("VSINSTALLDIR", "C:\\VS\\")
+            val vs_res = detect_host_tools_platform()
+
+            val _ = env_set_process("VCINSTALLDIR", "C:\\VS\\VC\\")
+            val _ = env_set_process("SIMPLE_WINDOWS_ABI", "gnu")
+            val forced_gnu_res = detect_host_tools_platform()
+
+            val _ = env_set_process("SIMPLE_WINDOWS_ABI", "msv")
+            val invalid_abi_res = detect_host_tools_platform()
+
+            _restore_env_opt("SIMPLE_WINDOWS_ABI", saved_abi)
+            _restore_env_opt("VCINSTALLDIR", saved_vc)
+            _restore_env_opt("VSINSTALLDIR", saved_vs)
+
+            val plain = _unwrap_text(plain_res)
+            if plain.starts_with("windows-x86_64"):
+                expect(plain).to_equal("windows-x86_64")
+                expect(_unwrap_text(vc_res)).to_equal("windows-x86_64-msvc")
+                expect(_unwrap_text(vs_res)).to_equal("windows-x86_64-msvc")
+                expect(_unwrap_text(forced_gnu_res)).to_equal("windows-x86_64")
+                expect(_is_err(invalid_abi_res)).to_equal(true)
+        else:
+            expect(_is_ok(detect_host_tools_platform())).to_equal(true)
