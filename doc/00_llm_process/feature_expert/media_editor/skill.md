@@ -27,3 +27,11 @@ This repository owns the reusable libraries under it.
 
 `test/01_unit/lib/common/drawing/raster_*_spec.spl` and `tool_app_stroke_spec.spl`.
 Gap history: `doc/08_tracking/bug/layered_raster_editing_gaps_2026-12-09.md`.
+
+## Compiled code differs from the interpreter
+
+Run every spec twice: `simple test SPEC`, and `SIMPLE_JIT_SPEC_ENTRY=1 simple run SPEC`.
+
+- `xs.push(y)` used as an expression changes `xs` when compiled. Write `xs + [y]`.
+- `Result ?? default` gives a pointer when compiled. Use `match`.
+- The native compiler refuses `E.V(before: a, after: b)`; construct such variants by position.

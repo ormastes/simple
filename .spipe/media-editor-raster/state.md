@@ -34,3 +34,7 @@ verify-done
 - verify: JIT at 1920x1080: stroke 48 ms, flatten of three layers 243 ms.
 - refactor: async tier copies replaced by forwards.
 - limit: the self-hosted binary on this host has no `test` command; evidence is from the seed.
+- found by the app: `add_layer` and `MutableSelection.add_point` changed their source in compiled code. Spec `document_value_spec.spl`, red first under `SIMPLE_JIT_SPEC_ENTRY=1`.
+- verify: the five specs of this slice pass interpreted and compiled.
+- filed: `jit_push_expression_mutates_source_2026-12-23`, `jit_result_coalesce_returns_pointer_2026-12-23`.
+- verify: core purity rules applied by hand (no ripgrep on this host): no match in the 6 changed core files.
