@@ -29,7 +29,7 @@ use std.http_server.error.{HttpServerError}
 use std.http_server.compression.{compress_response_body, supported_encodings}
 use std.nogc_async_mut.http.accept_encoding.{negotiate_encoding}
 use std.nogc_async_mut.io.file_ops.{file_size, file_read_text, file_stat}
-use std.nogc_sync_mut.fs.host_path.{host_path_native}
+use std.nogc_sync_mut.fs.host_path.{host_path_native, host_path_canonical}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.crypto.types.{crypto_text_to_bytes as text_to_bytes}
@@ -490,13 +490,15 @@ class StaticFileHandler:
         var base_resp: HttpResponseData
         if size <= 65536:
             val content = file_read_text(actual_path)
-            val accept = _get_header_ci(request.headers, "accept-encoding")
-            base_resp = self.cache.serve_compressed_or_plain_variant(
-                content, mime, actual_path, accept, etag
-            )
             if content.byte_len() != size:
-                # Not text (the text read yields ""): send the file's own bytes.
+                # Not text (the text read yields ""): send the file's own bytes
+                # without polluting the compression cache with an empty entry.
                 base_resp = build_file_response(actual_path, mime, size)
+            else:
+                val accept = _get_header_ci(request.headers, "accept-encoding")
+                base_resp = self.cache.serve_compressed_or_plain_variant(
+                    content, mime, actual_path, accept, etag
+                )
         else:
             base_resp = build_file_response(actual_path, mime, size)
 
@@ -767,10 +769,12 @@ pub fn static_file_real_path(root: text, path: text) -> text:
     """
     if root == "":
         return ""
-    val real_root = file_canonicalize(host_path_native(root)) ?? ""
-    val real = file_canonicalize(host_path_native(path)) ?? ""
-    if real_root == "" or real == "":
+    val raw_root = file_canonicalize(host_path_native(root)) ?? ""
+    val raw = file_canonicalize(host_path_native(path)) ?? ""
+    if raw_root == "" or raw == "":
         return ""
+    val real_root = host_path_canonical(raw_root)
+    val real = host_path_canonical(raw)
     val inside = if real_root.ends_with("/"): real_root else: real_root + "/"
     if real.starts_with(inside): real else: ""
 
