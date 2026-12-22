@@ -32,7 +32,9 @@ with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
     membership=('simple-compile-untracked-membership-v1\ncount=3\n'+'\n'.join(source_paths)).encode()
     membership_sha=digest(membership)
     membership_file=put('build/scv/compile-events/untracked/'+membership_sha+'.paths',membership)
-    current=(generation_sha+'\nsimple-compile-event-cursor-v3\ngit_head='+selected_head+'\nfilesystem_rows=0\nfilesystem_digest='+digest(b'')+'\ninventory_digest='+generation_sha+'\ninventory_generation=1\nuntracked_src_digest='+sha+'\nuntracked_test_digest='+digest(b'')+'\nuntracked_membership_digest='+membership_sha).encode()
+    source_projection=digest(source_paths[0].encode())
+    test_projection=digest('\n'.join(source_paths[1:]).encode())
+    current=(generation_sha+'\nsimple-compile-event-cursor-v3\ngit_head='+selected_head+'\nfilesystem_rows=0\nfilesystem_digest='+digest(b'')+'\ninventory_digest='+generation_sha+'\ninventory_generation=1\nuntracked_src_digest='+source_projection+'\nuntracked_test_digest='+test_projection+'\nuntracked_membership_digest='+membership_sha).encode()
     current_file=put('build/scv/source-inventory/CURRENT',current)
     lock=put('build/scv/compile-events/refresh.lock',b'')
     put('build/scv/source-inventory/publication.lock',b'')
@@ -73,6 +75,21 @@ with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
         current_file.write_bytes(pointer)
         assert not missed,'accepted cursor without retained journal: '+', '.join(missed)
     reject_unretained_journal(current); checks+=2
+    stale_projections=[]
+    def reject_stale_projection(pointer, field, exact):
+        prefix=field.encode()+b'='
+        original=prefix+exact.encode()
+        assert original in pointer
+        current_file.write_bytes(pointer.replace(original,prefix+b'f'*64))
+        stale=run()
+        current_file.write_bytes(pointer)
+        if stale.returncode==0:
+            stale_projections.append(field)
+        else:
+            assert 'SCV cursor membership projection differs: '+field in stale.stderr,stale.stderr
+    reject_stale_projection(current,'untracked_src_digest',source_projection)
+    reject_stale_projection(current,'untracked_test_digest',test_projection)
+    checks+=2
     # A dirty sidecar bound to its inventory digest is admitted even when it
     # names a deleted tracked path; a binding to another digest is not.
     dirty=put('build/scv/compile-events/dirty/'+generation_sha+'.paths',('simple-compile-dirty-tracked-v1\ninventory='+generation_sha+'\ncount=1\nsrc/app/deleted.spl').encode())
@@ -123,15 +140,21 @@ with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
     assert run().returncode!=0; checks+=1
     chunk.unlink(); chunk.write_bytes(original)
     # v4 cursor adds untracked_examples_tooling_digest; valid v4 passes and bad digest fails.
-    current_v4=(generation_sha+'\nsimple-compile-event-cursor-v4\ngit_head='+selected_head+'\nfilesystem_rows=0\nfilesystem_digest='+digest(b'')+'\ninventory_digest='+generation_sha+'\ninventory_generation=1\nuntracked_src_digest='+sha+'\nuntracked_test_digest='+digest(b'')+'\nuntracked_membership_digest='+membership_sha+'\nuntracked_examples_tooling_digest='+digest(b'')).encode()
+    current_v4=current.replace(b'simple-compile-event-cursor-v3',b'simple-compile-event-cursor-v4')+b'\nuntracked_examples_tooling_digest='+digest(b'').encode()
     current_file.write_bytes(current_v4)
     good_v4=run(); assert good_v4.returncode==0 and good_v4.stdout=='6\n',good_v4.stderr; checks+=1
     reject_stale_head(current_v4); checks+=1
     reject_unretained_journal(current_v4); checks+=2
+    reject_stale_projection(current_v4,'untracked_examples_tooling_digest',digest(b''))
+    checks+=1
     current_file.write_bytes(current_v4[:-1]+b'z')
     assert run().returncode!=0; checks+=1
+    current_v2=current.replace(b'simple-compile-event-cursor-v3',b'simple-compile-event-cursor-v2').split(b'\nuntracked_membership_digest=',1)[0]
+    current_file.write_bytes(current_v2)
+    good_v2=run(); assert good_v2.returncode==0 and good_v2.stdout=='6\n',good_v2.stderr; checks+=1
     # A generation-only legacy pointer has no Git cursor claim to compare.
     current_file.write_bytes(generation_sha.encode())
     legacy=run(); assert legacy.returncode==0 and legacy.stdout=='6\n',legacy.stderr; checks+=1
+    assert not stale_projections,'accepted stale SCV membership projections: '+', '.join(stale_projections)
     print('PASS: '+str(checks)+' authenticated SCV auxiliary acceptance/rejection checks')
 PYTEST
