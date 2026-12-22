@@ -783,7 +783,7 @@ static inline long _rr_axis(long v, bool quartic) {
 // Thick rounded-rect outline: twin of SoftwareBackend.draw_rounded_rect_outline.
 // Straight edges are solid; a corner pixel is blended by its 4x4 subpixel hits
 // between the inner and outer radius (sw_corner_arc_aa, Q2 integer units).
-// A translucent colour is blended once per pixel, also where edges overlap.
+// A translucent colour is blended once per covering edge, as the CPU loop does.
 kernel void kernel_draw_rounded_rect_outline(
     device uint* fb                         [[buffer(0)]],
     constant RoundedRectOutlineParams& p    [[buffer(1)]],
@@ -801,22 +801,23 @@ kernel void kernel_draw_rounded_rect_outline(
     int t = p.thickness;
     if (t > r + 1) t = r + 1;   // CPU clamp: draw_rounded_rect_outline
 
-    bool covered = false;
+    int passes = 0; // straight edges covering this pixel
 
     // Straight edges (draw_rect_filled regions; width/height must be > 0).
     int span_w = p.w - 2 * r;   // top/bottom edge run length
     int span_h = p.h - 2 * r;   // left/right edge run length
     // Top edge: rect(x+r, y, span_w, t) -> local cols [r, r+span_w), rows [0, t)
-    if (span_w > 0 && lx >= r && lx < r + span_w && ly >= 0 && ly < t) covered = true;
+    if (span_w > 0 && lx >= r && lx < r + span_w && ly >= 0 && ly < t) passes++;
     // Bottom edge: rect(x+r, y+h-t, span_w, t) -> rows [h-t, h)
-    if (span_w > 0 && lx >= r && lx < r + span_w && ly >= p.h - t && ly < p.h) covered = true;
+    if (span_w > 0 && lx >= r && lx < r + span_w && ly >= p.h - t && ly < p.h) passes++;
     // Left edge: rect(x, y+r, t, span_h) -> cols [0, t), rows [r, r+span_h)
-    if (span_h > 0 && lx >= 0 && lx < t && ly >= r && ly < r + span_h) covered = true;
+    if (span_h > 0 && lx >= 0 && lx < t && ly >= r && ly < r + span_h) passes++;
     // Right edge: rect(x+w-t, y+r, t, span_h) -> cols [w-t, w)
-    if (span_h > 0 && lx >= p.w - t && lx < p.w && ly >= r && ly < r + span_h) covered = true;
+    if (span_h > 0 && lx >= p.w - t && lx < p.w && ly >= r && ly < r + span_h) passes++;
 
     uint ca = (p.color >> 24) & 255u;
-    if (!covered) {
+    if (passes == 0) {
+        passes = 1;
         // Offsets from the nearest corner centre; both must point outwards.
         int ax = max(r - lx, lx - (p.w - 1 - r));
         int ay = max(r - ly, ly - (p.h - 1 - r));
@@ -842,7 +843,9 @@ kernel void kernel_draw_rounded_rect_outline(
     if (px < 0 || px >= p.fb_w || py < 0 || py >= p.fb_h) return;
     if (!inside_clip(px, py, clip)) return;
     int idx = py * p.fb_w + px;
-    fb[idx] = blend_src_over((p.color & 0x00FFFFFFu) | (ca << 24), fb[idx]);
+    uint src = (p.color & 0x00FFFFFFu) | (ca << 24);
+    if (ca == 255u) passes = 1;
+    for (int n = 0; n < passes; n++) fb[idx] = blend_src_over(src, fb[idx]);
 }
 
 // ---- kernel_draw_triangle_filled ----

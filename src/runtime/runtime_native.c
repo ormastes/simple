@@ -27873,10 +27873,6 @@ int64_t rt_write_u32s_to_raw(int64_t ptr, int64_t values) {
     if (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         const uint8_t* bytes = (const uint8_t*)ca->data;
         for (i = 0; i < len; i++) dst[i] = bytes[i];
-    } else if (ca->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
-        /* Raw doubles, not value words: rt_array_get boxes them first. */
-        for (i = 0; i < len; i++)
-            dst[i] = (uint32_t)spl_core_array_elem_as_int(ca, rt_array_get(a, i));
     } else {
         const int64_t* slots = (const int64_t*)ca->data;
         for (i = 0; i < len; i++) dst[i] = (uint32_t)spl_core_array_elem_as_int(ca, slots[i]);
