@@ -907,3 +907,17 @@ The ARM64 queue copies convert each tagged slot directly to or from a wire byte.
 The raw-address entry points retain their packed buffer contract. The C guests
 exercise the runtime and device. Boot `virtio_net_probe_entry.spl` separately
 to verify the Simple compiler's array calling convention and packet parser.
+
+## FAT32 replacement after interruption
+
+A replacement can return an I/O error after the journal has reached disk.
+Stop namespace mutations on that volume and call `fat32_atomic_replace_recover()`
+before constructing another replacement. A new commit cannot supersede a
+pending COMMITTED or RECLAIM record. Recovery refreshes the cached first root
+cluster even when the latest record is already DONE. Reopen affected paths
+and rebuild the replacement request from the refreshed directory.
+
+If recovery fails and `fat32_mount_ready()` is false, remount the volume before
+use. An unsupported recovery request on an ordinary unprovisioned volume
+returns an error and leaves that mount available. An I/O error on a previously
+admitted journal is a separate failure and withdraws the mount.
