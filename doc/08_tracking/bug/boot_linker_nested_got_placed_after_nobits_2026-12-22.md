@@ -29,6 +29,11 @@ section before `.bss`. The ARP guest links to 190,712 bytes with the internal
 linker, `.got` lies below `_kernel_load_end`, and the QEMU ARP check passes.
 LLD places the section the same way.
 
+Two limits remain. The internal linker refuses a link when an object has its own
+live `.got*` input section and a GOT relocation, which no current guest object
+does. `src/os/kernel/arch/arm64/linker.ld`, the internal linker's ARM64 fallback
+script, still has no `.got` section.
+
 ## Remaining fix
 
 Place the synthetic GOT at the first `*(.got*)` pattern inside any output

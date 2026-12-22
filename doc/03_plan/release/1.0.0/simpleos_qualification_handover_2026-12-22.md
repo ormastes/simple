@@ -10,9 +10,9 @@ Production qualification remains open. The tracking update merged at
 |---|---|---|
 | FAT32 and descriptor flags | #19056, #19065, #19102, #19107, #19117 | ARM64 QEMU admission and descriptor tests passed. Focused native images covered allocation, mirror and directory write failures. |
 | FAT32 journal | #19165, #19387 | Focused native disk images covered read errors, interrupted mirror updates, pending transactions and mounted cache refresh. |
-| ARM64 VirtIO networking | #19165, #19339 | QEMU DHCP and tagged-array runtime ARP passed. The complete Simple guest remains blocked at linking. |
+| ARM64 VirtIO networking | #19165, #19339 | QEMU DHCP and tagged-array runtime ARP passed. The complete Simple guest passes since #19516 (see below). |
 | ARM64 string ownership | #19414 | Seven QEMU lifetime checks passed. The complete filesystem guest link remains unverified. |
-| Release tracking | #19473 | TODOs 1576–1583 recorded as blocked with resume conditions. |
+| Release tracking | #19473 | TODOs 1576–1583 recorded as blocked with resume conditions. The 1576 row predates its QEMU pass and still needs updating. |
 
 Linux X11 window lifecycle and occlusion passed under software rendering.
 Build evidence is retained under `build/arm64-virtio-poll-dispatch/`,
