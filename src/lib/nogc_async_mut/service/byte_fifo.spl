@@ -1,0 +1,100 @@
+# Fixed-capacity byte queue that never reallocates: bytes are copied in and
+# copied out, so a long-lived owner (a connection's receive line, its send
+# queue) neither grows nor replaces its buffer. See event_reclaim.spl.
+
+pub class ByteFifo:
+    buf: [u8]
+    head: i64
+    count: i64
+
+    static fn with_capacity(capacity: i64) -> ByteFifo:
+        val size = if capacity > 0: capacity else: 1
+        ByteFifo(buf: [0u8; size], head: 0, count: 0)
+
+    fn len() -> i64:
+        self.count
+
+    fn capacity() -> i64:
+        self.buf.len()
+
+    fn free_space() -> i64:
+        self.buf.len() - self.count
+
+    # Appends data[from .. from + n], all or nothing. False: it does not fit
+    # (or the range is invalid) and nothing was stored; apply backpressure or
+    # close the peer.
+    me append_range(data: [u8], from: i64, n: i64) -> bool:
+        if n < 0 or from < 0 or from + n > data.len() or n > self.buf.len() - self.count:
+            return false
+        val cap = self.buf.len()
+        var at = (self.head + self.count) % cap
+        var i = 0
+        while i < n:
+            self.buf[at] = data[from + i]
+            at = at + 1
+            if at == cap:
+                at = 0
+            i = i + 1
+        self.count = self.count + n
+        true
+
+    me append(data: [u8]) -> bool:
+        self.append_range(data, 0, data.len())
+
+    # Byte at queue position i (0 = oldest); 0 when out of range.
+    fn at(i: i64) -> u8:
+        if i < 0 or i >= self.count:
+            return 0u8
+        self.buf[(self.head + i) % self.buf.len()]
+
+    # Position of the first `byte`, or -1.
+    fn index_of(byte: u8) -> i64:
+        val cap = self.buf.len()
+        var at = self.head
+        var i = 0
+        while i < self.count:
+            if self.buf[at] == byte:
+                return i
+            at = at + 1
+            if at == cap:
+                at = 0
+            i = i + 1
+        -1
+
+    # Copy of the oldest min(n, len) bytes; the queue is unchanged.
+    fn peek(n: i64) -> [u8]:
+        val take = if n < self.count: n else: self.count
+        val cap = self.buf.len()
+        var out: [u8] = []
+        var at = self.head
+        var i = 0
+        while i < take:
+            out.push(self.buf[at])
+            at = at + 1
+            if at == cap:
+                at = 0
+            i = i + 1
+        out
+
+    # Drops the oldest min(n, len) bytes; returns how many.
+    me discard(n: i64) -> i64:
+        var take = if n < self.count: n else: self.count
+        if take < 0:
+            take = 0
+        self.head = (self.head + take) % self.buf.len()
+        self.count = self.count - take
+        if self.count == 0:
+            self.head = 0
+        take
+
+    # Removes and returns the oldest min(n, len) bytes.
+    me take(n: i64) -> [u8]:
+        val out = self.peek(n)
+        self.discard(out.len())
+        out
+
+    me clear():
+        self.head = 0
+        self.count = 0
+
+export ByteFifo

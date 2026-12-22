@@ -1,0 +1,107 @@
+# Event-scoped memory reclaim for long-running native servers.
+#
+# INTERIM. Native code does not free a dropped array, text, dict, object or
+# closure, so a server that allocates per event grows with traffic. Until the
+# compiler inserts drops for uniquely owned values (see
+# doc/05_design/runtime/event_scope_reclaim.md, "Language-level fix"), a server
+# loop brackets each event with event_begin / event_end:
+#
+#   - everything allocated during the event is freed at event_end;
+#   - except what is reachable from ONE root object the loop names (the pump).
+#     event_end keeps that by itself: there is no per-value "promote" call for a
+#     service to forget. A value the root does not reach is freed.
+#
+# This is one trace from one explicit root at one program point. It is not a
+# general collector and must not grow into one: no other module may call the
+# transient scope runtime for server state, and services never see rt_*.
+#
+# What the caller must guarantee (checked by
+# scripts/check/check-event-scope-module-state.shs and by native specs run with
+# MALLOC_PERTURB_):
+#   1. The root is a class object, and everything that must outlive the event
+#      hangs off it. Module-level `var`s, lazily filled module caches and values
+#      handed to another thread are NOT reachable from it.
+#   2. Nothing allocated in the event is returned past event_end: the bracketed
+#      function returns an i64. Error detail goes into a field of the root.
+#   3. event_begin and event_end are the first and last statement of one
+#      wrapper function, so an early return cannot skip event_end.
+#
+# What it does not fix: a root-reachable value that is REPLACED (field = new
+# value, queue = queue[1:]) leaves the old one allocated for the life of the
+# process. Mutate long-lived containers in place (ByteFifo, push/pop/index) and
+# reuse per-connection objects. EventReclaim measures what still accumulates.
+#
+# Failure handling is one-directional: any step that does not succeed leaves
+# memory allocated and never frees. A nested or foreign scope means the event
+# runs unscoped (counted). A failed pause/keep/end marks the meter poisoned and
+# every later event runs unscoped; the server should then drain and restart.
+
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes, heap_registry_count}
+
+pub class EventReclaim:
+    budget_bytes: i64
+    base_bytes: i64
+    base_objects: i64
+    events: i64
+    unscoped: i64
+    poisoned: bool
+
+    # budget_bytes <= 0 disables the budget.
+    static fn new(budget_bytes: i64) -> EventReclaim:
+        EventReclaim(budget_bytes: budget_bytes, base_bytes: heap_aux_live_bytes(),
+            base_objects: heap_registry_count(), events: 0, unscoped: 0, poisoned: false)
+
+    # Restart the measurement, e.g. after pools are filled.
+    me rebase():
+        self.base_bytes = heap_aux_live_bytes()
+        self.base_objects = heap_registry_count()
+
+    # Container buffer bytes kept since new/rebase. Read it between events:
+    # inside an event it also counts that event's garbage.
+    fn retained_bytes() -> i64:
+        heap_aux_live_bytes() - self.base_bytes
+
+    # Heap objects (arrays, texts, dicts, closures, boxed values) kept since
+    # new/rebase. Same reading rule as retained_bytes.
+    fn retained_objects() -> i64:
+        heap_registry_count() - self.base_objects
+
+    fn over_budget() -> bool:
+        self.budget_bytes > 0 and self.retained_bytes() > self.budget_bytes
+
+    # False: stop taking work, drain and let the supervisor restart.
+    fn healthy() -> bool:
+        not self.poisoned and not self.over_budget()
+
+# Opens the event's scope. False means the event runs without reclaim (a scope
+# is already open on this thread or held by another thread, or the meter is
+# poisoned); pass the result to event_end unchanged.
+pub fn event_begin(meter: EventReclaim) -> bool:
+    if meter.poisoned:
+        meter.unscoped = meter.unscoped + 1
+        return false
+    if not transient_scope_begin():
+        meter.unscoped = meter.unscoped + 1
+        return false
+    true
+
+# Keeps everything reachable from `root`, frees the rest of the event. `root`
+# must be a class object. Returns false when nothing was freed.
+pub fn event_end<T>(meter: EventReclaim, began: bool, root: T) -> bool:
+    meter.events = meter.events + 1
+    if not began:
+        return false
+    if not transient_scope_pause():
+        meter.poisoned = true
+        return false
+    if not transient_promote(root):
+        # The scope stays paused for good: nothing of this event is freed.
+        meter.poisoned = true
+        return false
+    if not transient_scope_end():
+        meter.poisoned = true
+        return false
+    true
+
+export EventReclaim, event_begin, event_end
