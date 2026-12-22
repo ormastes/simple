@@ -1,7 +1,7 @@
 # Explicit payload owners survive import-surface projection.
 use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
 use compiler.common.layout_attributes.{layoutattr_default_}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, hir_narrow_int_code}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, hir_narrow_int_code, hir_type_is_u64}
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.bracket_local_capture.{bracket_predicate_captures, bracket_presence_comparison, bracket_default_kind, bracket_comparison_types, bracket_negated_literal_kind}
 # HIR lowering - Core expression dispatch.
@@ -2319,6 +2319,22 @@ impl HirLowering:
                     match narrow_type.kind:
                         case HirTypeKind.Int(_, _):
                             return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: narrow_type, span: e.span)
+                        case _: ()
+                    # u64 arithmetic and a u64 shift keep the type, and the
+                    # left operand of a u64 shift carries it: the interpreter
+                    # reads the sign of `>>` from the operand's type, which a
+                    # bare name does not carry on its own.
+                    # Bug: selfhosted_u64_shift_right_sign_fills_2026-12-22
+                    match hir_op:
+                        case HirBinOp.Shl | HirBinOp.Shr:
+                            val shifted_type: HirType = self.binding_source_type(lowered_left)
+                            if hir_type_is_u64(shifted_type):
+                                val typed_left = if lowered_left.has_type_: lowered_left else: HirExpr(kind: lowered_left.kind, has_type_: true, type_: shifted_type, span: lowered_left.span)
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, typed_left, lowered_right), has_type_: true, type_: shifted_type, span: e.span)
+                        case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor:
+                            val wide_left_type: HirType = self.binding_source_type(lowered_left)
+                            if hir_type_is_u64(wide_left_type) and hir_type_is_u64(self.binding_source_type(lowered_right)):
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: wide_left_type, span: e.span)
                         case _: ()
                     HirExprKind.Binary(hir_op, lowered_left, lowered_right)
 

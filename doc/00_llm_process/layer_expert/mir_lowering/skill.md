@@ -2126,6 +2126,14 @@ static only, with no refcount and no struct header:
 - Still open: an operator inside a generic body (`a + b` with `a, b: T`) computes on the boxes.
 - Bug: `native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22`. Spec: `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl`.
 
+### u64 results keep the type (2026-12-22)
+
+- Both native backends and the HIR interpreter read the sign of `>>` from the type of the left operand; LLVM reads `/ %` and ordering from either operand.
+- `+ - * / % ** & | ^` of two u64 and `<< >>` of a u64 have MIR type u64 (they were i64, so `(a + b) >> n` was an arithmetic shift). An i64 initializer of a declared u64 binding is cast.
+- HIR puts the u64 type on those expressions and on the left operand of a u64 shift; a bare name carries no type in HIR.
+- Still open: `/ %` and ordering of two u64 on the HIR interpreter are signed.
+- Bug: `selfhosted_u64_shift_right_sign_fills_2026-12-22`. Spec: `test/01_unit/compiler/mir/u64_shift_right_unsigned_spec.spl`.
+
 ### Named nested functions that call themselves (2026-12-22)
 
 - `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.
