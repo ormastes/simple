@@ -101,6 +101,14 @@ remain single-owner and bounded.
         publication contract, not the cross-process/cross-boot QEMU evidence
         this box requires. No fresh-QEMU-process read on the same image was
         captured, so the box stays open.
+      - status 2026-12-22: `scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs`
+        boots a fresh ARM64 QEMU process for each of 139 power-cut states and
+        compares the whole disk outside the journal. 138 recover. A torn first
+        journal header does not mount; see
+        `doc/08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md`.
+        The box stays open for that state and for the public DB protocol read.
+        Getting the guest to run took four fixes, one more than the limit of
+        three above. No recovery-protocol code was changed.
 - [ ] UNO Q repeats CPU DB/file/server and reboot proof; GPU acceleration is a
       compute-only lane and does not own or weaken filesystem commit.
       - status 2026-09-05: the acceptance oracle

@@ -1,0 +1,187 @@
+# `--platform=all` for the SDK: download and verify every published platform,
+# install none. Uses a mock gh, so no network and no published release is needed.
+use std.spec.*
+use app.pkg.sdk_install.{
+    SdkFetchAllResultV1,
+    SdkInstallRequestV1,
+    fetch_all_sdk_platforms_v1
+}
+use app.pkg.tools_gh.{compute_file_sha256, supported_tools_platforms, tools_tar_command}
+use app.pkg.tools_gh_cli.{run_pkg_tools_command}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use std.nogc_sync_mut.env.platform.{detect_os}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_size, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val FA_TAG = "sdk-1.0.0-rc.90"
+val FA_REV = "72cc63d84b7a1111222233334444555566667777"
+val FA_ZERO_SHA = "0000000000000000000000000000000000000000000000000000000000000000"
+
+fn _fa_text(r: Result<text, text>) -> text:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            ""
+
+fn _fa_ok(r: Result<SdkFetchAllResultV1, text>) -> SdkFetchAllResultV1:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+fn _fa_err(r: Result<SdkFetchAllResultV1, text>) -> text:
+    match r:
+        case Ok(_): ""
+        case Err(msg): msg
+
+fn _fa_asset(platform: text) -> text:
+    "simple-sdk-1.0.0-rc.90-{platform}.spk"
+
+fn _fa_make_archive(root: text, platform: text, compiler: text, with_inventory: bool):
+    val folder = "simple-sdk-1.0.0-rc.90-{platform}"
+    val src = root + "/src/" + folder
+    dir_create_all(src + "/bin")
+    file_write(src + "/" + compiler, "compiler for {platform}\n")
+    if with_inventory:
+        file_write(src + "/SDK_INVENTORY.sdn",
+            "profile: sdk\nphase: 3\ncap_compiler: {compiler}\ncap_scv_local: embedded:buildrunner-scv\n")
+    dir_create_all(root + "/assets")
+    val (_, _, rc) = process_run(tools_tar_command(),
+        ["-czf", root + "/assets/" + _fa_asset(platform), "-C", root + "/src", folder])
+    expect(rc).to_equal(0)
+
+fn _fa_row(platform: text, abi: text, state: text, size: i64, sha: text) -> text:
+    val asset = if state == "qualified": _fa_asset(platform) else: "none"
+    val url = if state == "qualified": "https://github.com/o/r/releases/download/{FA_TAG}/{asset}" else: "none"
+    var out = "  - id: simple-sdk-{platform}-{abi}-release\n    product_id: simple-sdk\n    profile: sdk\n" +
+        "    platform: {platform}\n    abi: {abi}\n    variant: release\n    phase: 3\n    state: {state}\n" +
+        "    asset_name: {asset}\n    asset_url: {url}\n    byte_length: {size}\n    sha256: {sha}\n" +
+        "    runtime_abi: simple-rt-v1\n    stdlib_id: core\n"
+    for cap in ["cap_compiler", "cap_interpreter", "cap_loader", "cap_runtime_stdlib", "cap_build_runner",
+            "cap_test_runner", "cap_spm", "cap_scv_local", "cap_check_fmt_lint_doc", "cap_doctor"]:
+        out = out + "    {cap}: embedded:x\n"
+    out
+
+fn _fa_receipts(platform: text, abi: text, sha: text) -> text:
+    var out = ""
+    for gate in ["identity_cli", "spm_install", "scv_build_runner", "native_interp_loader", "test_runner_sspec", "artifact_compat"]:
+        out = out + "  - archive_sha256: {sha}\n    platform: {platform}\n    abi: {abi}\n    criterion: {gate}\n" +
+            "    source_revision: {FA_REV}\n    route: self-hosted\n    executed_count: 1\n    result: pass\n    evidence_ref: e\n"
+    out
+
+# Linux and Windows are published; linux-riscv64 is a `missing` row.
+fn _fa_manifest(root: text, windows_sha: text) -> text:
+    val lin = root + "/assets/" + _fa_asset("linux-x86_64")
+    val win = root + "/assets/" + _fa_asset("windows-x86_64")
+    val lin_sha = _fa_text(compute_file_sha256(lin))
+    val win_sha = if windows_sha == "": _fa_text(compute_file_sha256(win)) else: windows_sha
+    "schema: simple-downloads-v1\nrelease_tag: {FA_TAG}\nversion: 1.0.0-rc.90\nchannel: rc\nsource_revision: {FA_REV}\n" +
+        "rows:\n" + _fa_row("linux-x86_64", "gnu", "qualified", file_size(lin), lin_sha) +
+        _fa_row("windows-x86_64", "gnu", "qualified", file_size(win), win_sha) +
+        _fa_row("linux-riscv64", "gnu", "missing", 0, "none") +
+        "receipts:\n" + _fa_receipts("linux-x86_64", "gnu", lin_sha) + _fa_receipts("windows-x86_64", "gnu", win_sha)
+
+fn _fa_mock_gh(root: text) -> text:
+    val path = root + "/mock-gh.sh"
+    file_write(path, "#!/bin/sh\npat=; out=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n" +
+        "    --pattern) pat=$2; shift ;;\n    --dir) out=$2; shift ;;\n  esac\n  shift\ndone\n" +
+        "cp \"" + root + "/assets/$pat\" \"$out/$pat\"\n")
+    val (_, _, rc) = process_run("chmod", ["+x", path])
+    expect(rc).to_equal(0)
+    path
+
+fn _fa_request(root: text, manifest_text: text, cache: text, gh: text) -> SdkInstallRequestV1:
+    SdkInstallRequestV1(
+        repo: "ormastes/simple", tag: "", version: "", channel: "rc", platform: "all", abi: "", variant: "release",
+        install_dir: "", cache_dir: root + "/" + cache, github_cli: gh, manifest_path: "", manifest_text: manifest_text,
+        index_path: "", index_text: "", local_archive: "", dry_run: false, force: false,
+        channel_mode: SpmPrereleaseModeV1.Allow
+    )
+
+fn _fa_new_root() -> text:
+    dir_create_all("build/test-tmp")
+    val root = _fa_text(secure_temp_dir("build/test-tmp", "sdk-fetch-all-"))
+    _fa_make_archive(root, "linux-x86_64", "bin/simple", true)
+    _fa_make_archive(root, "windows-x86_64", "bin/simple.exe", true)
+    root
+
+describe "SDK download for every platform (--platform=all)":
+    it "downloads and verifies every published platform, names the rest, and installs nothing":
+        if detect_os() == "windows":
+            return ()
+        val root = _fa_new_root()
+        val gh = _fa_mock_gh(root)
+        val manifest = _fa_manifest(root, "")
+
+        val res = _fa_ok(fetch_all_sdk_platforms_v1(_fa_request(root, manifest, "cache", gh)))
+        expect(res.status).to_equal("downloaded")
+        expect(res.archives.len()).to_equal(2)
+        for archive in res.archives:
+            expect(file_exists(archive.path)).to_equal(true)
+            expect(_fa_text(compute_file_sha256(archive.path))).to_equal(archive.archive_sha256)
+        expect(res.not_downloaded.len()).to_equal(supported_tools_platforms().len() - 2)
+        expect(res.not_downloaded.join(",")).to_contain("linux-riscv64 (missing)")
+        expect(res.not_downloaded.join(",")).to_contain("darwin-arm64 (not in manifest)")
+        # Only the two archives remain: no extracted payload and no scratch dir.
+        var left = 0
+        for name in dir_list(res.download_dir):
+            if name != "." and name != "..":
+                left = left + 1
+        expect(left).to_equal(2)
+
+        # A second run is served from the verified cache; gh would fail.
+        val again = _fa_ok(fetch_all_sdk_platforms_v1(_fa_request(root, manifest, "cache", "/bin/false")))
+        expect(again.archives.len()).to_equal(2)
+        dir_remove_all(root)
+
+    it "runs from the CLI and refuses --install-dir":
+        if detect_os() == "windows":
+            return ()
+        val root = _fa_new_root()
+        val gh = _fa_mock_gh(root)
+        val manifest = _fa_manifest(root, "")
+        val manifest_path = root + "/manifest.sdn"
+        file_write(manifest_path, manifest)
+        val cli = ["install", "--bundle=simple", "--profile=sdk", "--channel=rc", "--platform=all",
+            "--manifest=" + manifest_path, "--cache-dir=" + root + "/cli", "--github-cli=" + gh]
+        expect(run_pkg_tools_command(cli, true)).to_equal(0)
+        expect(file_exists(root + "/cli/" + FA_TAG + "/" + _fa_asset("windows-x86_64"))).to_equal(true)
+        expect(run_pkg_tools_command(cli + ["--install-dir=" + root + "/sdk"], false)).to_equal(1)
+        expect(file_exists(root + "/sdk")).to_equal(false)
+        dir_remove_all(root)
+
+    it "fails and stores nothing for a platform whose digest is wrong":
+        if detect_os() == "windows":
+            return ()
+        val root = _fa_new_root()
+        val gh = _fa_mock_gh(root)
+        val stored = "/" + FA_TAG + "/" + _fa_asset("windows-x86_64")
+
+        val bad_sha = _fa_err(fetch_all_sdk_platforms_v1(_fa_request(root, _fa_manifest(root, FA_ZERO_SHA), "bad-sha", gh)))
+        expect(bad_sha).to_contain("windows-x86_64: ")
+        expect(bad_sha).to_contain("SHA-256 verification failed")
+        expect(file_exists(root + "/bad-sha" + stored)).to_equal(false)
+        dir_remove_all(root)
+
+    it "fails and stores nothing for a platform whose archive has no SDK inventory":
+        if detect_os() == "windows":
+            return ()
+        val root = _fa_new_root()
+        val gh = _fa_mock_gh(root)
+        val stored = "/" + FA_TAG + "/" + _fa_asset("windows-x86_64")
+        process_run("rm", ["-rf", root + "/src"])
+        _fa_make_archive(root, "windows-x86_64", "bin/simple.exe", false)
+        val bad_inv = _fa_err(fetch_all_sdk_platforms_v1(_fa_request(root, _fa_manifest(root, ""), "bad-inv", gh)))
+        expect(bad_inv).to_contain("missing required SDK_INVENTORY.sdn")
+        expect(file_exists(root + "/bad-inv" + stored)).to_equal(false)
+        dir_remove_all(root)
+
+    it "fails when the release publishes no SDK at all":
+        val empty = "schema: simple-downloads-v1\nrelease_tag: {FA_TAG}\nversion: 1.0.0-rc.90\nchannel: rc\n" +
+            "source_revision: {FA_REV}\nrows:\n" + _fa_row("linux-riscv64", "gnu", "missing", 0, "none")
+        val msg = _fa_err(fetch_all_sdk_platforms_v1(_fa_request("build/test-tmp", empty, "none", "")))
+        expect(msg).to_contain("publishes no release SDK")
+        expect(msg).to_contain("linux-riscv64 (missing)")
