@@ -6448,7 +6448,12 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     # the workers the host budget holds at the per-worker floor (it never
     # raises it, and never caps below the floor instead of reducing).
     stage2_tests_build_threads=${BOOTSTRAP_VERIFY_BUILD_THREADS:-}
-    if [ -z "${stage2_tests_build_threads}" ]; then
+    # phase2.shs already fitted the low-cap lane to one worker. Recover the
+    # ordinary host request for deadline accounting only. Keep the fit for
+    # admission, pricing and execution, including the explicit-cap path.
+    stage2_serial_request=
+    if [ -z "${stage2_tests_build_threads}" ] ||
+       [ "${SIMPLE_PHASE2_SERIAL_VERIFY_DEFAULT:-0}:${stage2_tests_build_threads}" = 1:1 ]; then
       if [ -n "${stage2_tests_free_kib}" ]; then
         # free_GB / 3, per the measured ~2.4-2.7 GB/worker above (3 GB divisor
         # leaves headroom rather than assuming the tightest measured figure).
@@ -6465,6 +6470,10 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       # Hard ceiling regardless of how much memory is free -- this is a
       # native-build worker count, not a job-scheduling optimization target.
       [ "${stage2_tests_build_threads}" -le 8 ] || stage2_tests_build_threads=8
+      if [ "${SIMPLE_PHASE2_SERIAL_VERIFY_DEFAULT:-0}:${BOOTSTRAP_VERIFY_BUILD_THREADS:-}" = 1:1 ]; then
+        stage2_serial_request=${stage2_tests_build_threads}
+        stage2_tests_build_threads=1
+      fi
     fi
     echo "Stage 2: compiler tests (phase verification matrix, strategy=${stage2_tests_strategy}, profile=${stage2_tests_profile}, timeout=${stage2_tests_timeout_seconds}s before worker-fit scaling, build-threads=${stage2_tests_build_threads}, test-workers=${stage2_tests_workers})"
     # Without a milestone the progress watcher reads this multi-minute step as a
@@ -6564,6 +6573,10 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         echo "error: ${bootstrap_tree_rss_refusal}" >&2
         exit 125
       }
+      if [ -n "${stage2_serial_request}" ]; then
+        bootstrap_tree_rss_plan_timeout_scale=$(bootstrap_tree_rss_timeout_scale "${stage2_serial_request}" "${BOOTSTRAP_VERIFY_BUILD_THREADS}")
+        bootstrap_tree_rss_plan_summary="${bootstrap_tree_rss_plan_summary}; Phase 2 serial default fitted ${stage2_serial_request} to ${BOOTSTRAP_VERIFY_BUILD_THREADS} workers"
+      fi
       # The time budgets above were calibrated for the requested worker count;
       # when the plan fits fewer workers, scale the native internal, row and
       # campaign (verifier default 7200 s) budgets by ceil(requested/fitted),
