@@ -14,10 +14,11 @@ This section overrides the older state below.
 
 | Item | State |
 | --- | --- |
-| #19471 AAC-LC and AVC headers | Closed at the draft time limit, not for its content. Continued on `work/rel100-aac-avc-headers-20261222`: 15 of 15 spec examples pass on the admitted Stage 2 `fa574743`. Scale factors, spectral data and slice decoding are still open |
-| #19472 D3D12 tickets | Closed at the draft time limit. Branch kept at `7db2649fdfec`. Needs an AMD Windows host |
+| #19471 AAC-LC and AVC headers | Closed at the draft time limit with the required gate failing and full decoding still open. The gate failure was a stale PR merge parent, not a code finding. Continued on `work/rel100-aac-avc-headers-20261222`: 15 of 15 spec examples pass on the admitted Stage 2 `fa574743`. Scale factors, spectral data and slice decoding are still open |
+| #19472 D3D12 tickets | Closed at the draft time limit with the required gate failing. Branch kept at `7db2649fdfec`. The Windows DLL and AMD adapter checks need a Windows host |
 | #19495 adaptive HLS, #19499 DASH | Open drafts owned by the CS and media merged plan (`work/codex-merged-plan-20261222`) session, which stopped at 14:04 KST. The HLS worktree `simple-mrg-hls` has an unpushed fix, `b87cab7b6d1`, that still needs its final replay and review. Do not start a second copy |
-| #19500, #19461 | Closed at the draft time limit. Same owner |
+| #19500 NVDEC | Closed at the draft time limit with the required gate failing on stale merge parents. Branch kept at `74504143bc9a` |
+| #19461 local ProRes | Closed at the draft time limit with the required gate failing. No scenario has run: the compile timed out at 129 of 829 modules. Also needs a `simple-browser` change. Branch kept at `ab240c9d5ffb` |
 | SDK backports #19375, #19032 | Landed on release with #19538 |
 | `d5c6a09778a` SDK link inputs | Already on release. No decision left |
 | SDK assembly | Waiting for the Linux x86-64 job of run 50945219814. Main run 50893076788 failed |
