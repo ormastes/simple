@@ -37,7 +37,7 @@ if (themesRef) {
   fs.rmSync(themesRoot, { recursive: true, force: true });
   fs.mkdirSync(themesRoot, { recursive: true });
   const tar = path.join(work, "themes.tar");
-  const a = cp.spawnSync("git", ["-C", themesRepo, "archive", "-o", tar, themesRef, "config/themes", "src/app/ui.electron/motion_runtime.js"], { encoding: "utf8" });
+  const a = cp.spawnSync("git", ["-C", themesRepo, "archive", "-o", tar, themesRef, "config/themes", "src/app/ui.electron/motion_runtime.js", "src/app/ui.electron/preload.js", "src/app/ui.render/html_widgets.spl", "src/app/ui.web/html.spl"], { encoding: "utf8" });
   if (a.status !== 0) throw new Error("git archive " + themesRef + ": " + a.stderr);
   const x = cp.spawnSync("tar", ["-xf", "themes.tar", "-C", "themes"], { cwd: work, encoding: "utf8" });
   if (x.status !== 0) throw new Error("tar: " + x.stderr);
@@ -88,7 +88,19 @@ if (fs.existsSync(composeJs)) {
   const at = a => cp.spawnSync("git", ["-C", path.dirname(composeJs), ...a], { encoding: "utf8" }).stdout.trim();
   oursMeta.composer = { path: posix(composeJs), head: at(["rev-parse", "--short", "HEAD"]), changedFiles: at(["status", "--porcelain", "--", composeJs, path.join(path.dirname(composeJs), "../../src/app/ui.web/html_css.spl")]) };
 }
+// The page follows the ref's renderer for what makes a tab reachable by keyboard.
+const tabRoles = () => fs.readFileSync(path.join(themesRoot, "src/app/ui.render/html_widgets.spl"), "utf8").includes("fn html_tab_attrs");
+// The root attributes the product shell writes, read from the ref's html.spl.
+function rootAttrs(theme) {
+  const src = fs.readFileSync(path.join(themesRoot, "src/app/ui.web/html.spl"), "utf8");
+  const m = src.match(/fn wm_root_data_attrs\(theme: text\) -> text:[\s\S]*?\n\s*"((?:[^"\\]|\\.)*)"/);
+  if (!m) throw new Error("html.spl at the ref has no wm_root_data_attrs string");
+  const out = m[1].replace(/\\"/g, '"').split("{theme}").join(theme);
+  if (out.includes("{")) throw new Error("wm_root_data_attrs has a value the harness cannot fill: " + out);
+  return out;
+}
 function buildOurs(fam, mode, page) {
+  S.tabRoles = tabRoles();
   const theme = `${fam}_${mode}`;
   for (const rel of [`config/themes/families/${fam}/shape.css`, `config/themes/families/${fam}/widgets/defaults.css`, `config/themes/${theme}/base.css`]) {
     if (!fs.statSync(path.join(themesRoot, rel)).size) throw new Error("empty " + rel);
@@ -99,7 +111,7 @@ function buildOurs(fam, mode, page) {
   // The shared wallpaper replaces the theme's desktop painting so all columns sit on the same pixels.
   const head = `<style>${css}</style><style>body,#wm-desktop{background:transparent!important}#wm-desktop::before,#wm-desktop::after{display:none!important}${ours.layout}</style>`;
   const body = `<div id="wm-desktop">${ours[page]()}</div><script>${runtime.replace(/<\/script/g, "<\\/script")}</script><script>(${ours.wire.toString()})(${JSON.stringify(S)})</script>`;
-  return frame(mode, body, head, `data-wm-theme="${theme}" data-wm-motion="standard" data-wm-fx="full"`);
+  return frame(mode, body, head, rootAttrs(theme));
 }
 
 // ---- references ----
@@ -206,6 +218,17 @@ const FONTS = {
   glasscn: "none injected; host system stack (the harness sets font-family on body)",
   liquidglass: "none injected; as shadcn",
 };
+// What the harness adds to a column beyond the library (or product) itself.
+const ADDS = {
+  ours: "markup written by the harness as html_widgets.spl emits it; a wrapping label around text fields (the product emits none); window size and position, sidebar width, gaps and the two-column sheet grid; menu, dialog and toast inserted on click with harness positions (the product renders them from the server), then the product's 'simple-render' event; switch and tab classes updated on click (the product re-renders); the theme's desktop painting hidden so the shared wallpaper shows. Root attributes, preload.js and motion_runtime.js are the product's own",
+  fluent: "window and sidebar surface, table styling and layout CSS from Fluent tokens (the library has no window or table component); text fields stretched to the column; dialog opened from a click handler",
+  material: "window and sidebar surface and table styling from M3 tokens; a selected-state background on one md-list-item (the library has none); Roboto font; dark tokens generated from the baseline seed; menu and dialog opened from click handlers; no toast (the library has none)",
+  radix: "window and sidebar surface from Radix tokens (no window component used); ghost button margin set to 0; no toast (the library has none)",
+  shadcn: "body font-family set to the system stack; sidebar uses bg-muted; toast held open",
+  palette: "as shadcn/ui, plus our own colour-role mapping and a sidebar background from the palette",
+  glasscn: "body font-family and text colour set; toast held open",
+  liquidglass: "as shadcn/ui inside one LiquidGlass surface for the window; font size, weight, line height, alignment and text colour reset inside it (the library's default text shadow is left on)",
+};
 const failures = [];
 async function buildColumn(c) {
   const files = [];
@@ -286,10 +309,14 @@ function electronRun(env, flags) {
   const earlier = only && fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, "utf8")).columns : [];
   const now = built.map(c => ({ id: c.id, label: c.label }));
   const all = [...now.filter(c => !earlier.some(e => e.id === c.id)), ...earlier.map(e => now.find(c => c.id === e.id) || e)];
-  const cfg = { out: posix(out), pages: posix(pages), columns: now };
+  const oursBuilt = now.some(c => c.id.startsWith("ours"));
+  // The app's own preload script, from the ref, for our columns only.
+  const adds = now.map(c => ({ column: c.label, added: ADDS[c.ours ? "ours" : c.palette ? "palette" : c.id] }));
+  const cfg = { out: posix(out), pages: posix(pages), columns: now, preload: oursBuilt ? posix(path.join(themesRoot, "src/app/ui.electron/preload.js")) : "" };
+  if (oursBuilt) oursMeta.appScripts = "preload.js and motion_runtime.js from " + themesRef + "; tab keyboard markup " + (tabRoles() ? "as the ref's renderer writes it (role=tab, one Tab stop)" : "none: the ref's renderer gives tabs no tabindex");
   fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 1));
   const version = fs.readFileSync(path.join(path.dirname(electron), "version"), "utf8").trim();
-  fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, licences: licences(), buildFailures: failures, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));
+  fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, adds, licences: licences(), buildFailures: failures, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));
   console.log("built " + built.length + " columns, electron " + version);
   const base = { THEME_COMPARE_CFG: cfgFile };
   // The load-sensitive passes (frames, then motion) come first, so other heavy
@@ -304,8 +331,9 @@ function electronRun(env, flags) {
       }
     }
   }
-  if (passes.includes("motion")) onePass("motion");
+  if (passes.includes("motion")) onePass("motiondrop");
   console.log("load-sensitive passes ended", new Date().toTimeString().slice(0, 8));
+  if (passes.includes("motion")) onePass("motion");
   for (const pass of passes.filter(p => !["frames", "motion", "montage"].includes(p))) onePass(pass);
   fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, columns: all }, null, 1));
   if (passes.includes("montage")) console.log("montage exit", electronRun({ ...base, THEME_COMPARE_PASS: "montage" }, []));

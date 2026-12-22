@@ -28,20 +28,20 @@ function summaries(m, cfg) {
       if (!a || !b) return lost;
       for (const [id, name] of Object.entries(controls)) {
         for (const [key, label] of [["hover", "hover"], ["pressed", "press"], ["pressedVsHover", "press distinct from hover"], ["focus", "focus"]]) {
-          if (a[id] && b[id] && a[id][key] === 0 && b[id][key] > 0) lost.push(`${name} ${label}`);
+          if (a[id] && b[id] && (a[id][key] === 0 || typeof a[id][key] === "string") && b[id][key] > 0) lost.push(`${name} ${label}`);
         }
       }
-      if (a.tab1 && b.tab1 && a.tab1.arrowMovesToNextTab === false && b.tab1.arrowMovesToNextTab) lost.push("arrow keys move tabs (not in this theme commit; the bridge lane's 1f7f9f7034795 adds it in preload.js, not tested here)");
+      if (a.tab1 && b.tab1 && !a.tab1.arrowMovesToNextTab && b.tab1.arrowMovesToNextTab) lost.push("arrow keys move tabs");
       return lost;
     },
     Motion: (o, r, mode) => {
       const a = at(o, mode, "motion"), b = at(r, mode, "motion"), lost = [];
       for (const n of ["press", "switch", "tab", "menu", "dialog", "toast"]) {
-        const x = a && a[n], y = b && b[n];
+        const x = a && a[n], y = b && b[n], xd = (at(o, mode, "motiondrop") || {})[n], yd = (at(r, mode, "motiondrop") || {})[n];
         if (!x || !y || !y.changed || !y.animations) continue;
         if (!x.changed || !x.animations) lost.push(`${n}: the reference animates, ours does not`);
         // Counted only when the ranges over the three runs do not overlap.
-        else if (Math.max(...y.dropped) < Math.min(...x.dropped)) lost.push(`${n}: ${y.dropped.join(",")} missed intervals against ${x.dropped.join(",")}`);
+        else if (xd && yd && xd.dropped && yd.dropped && Math.max(...yd.dropped) < Math.min(...xd.dropped)) lost.push(`${n}: ${yd.dropped.join(",")} missed intervals against ${xd.dropped.join(",")}`);
       }
       return lost;
     },
@@ -106,8 +106,8 @@ function write(out) {
       [`${n}: backdrop-filter layers, normal → reduced transparency`, (c, mode) => { const x = get(c, mode, "reduced"); return x ? `${x.normal[n].backdropFilters} → ${x.reducedTransparency[n].backdropFilters}` : "not measured"; }],
     ]),
     ...["press", "switch", "tab", "menu", "dialog", "toast"].map(n => [`motion ${n}: declared ms / settle ms / overshoot % / missed rAF intervals (3 runs)`, (c, mode) => {
-      const x = (get(c, mode, "motion") || {})[n];
-      return !x ? "not measured" : x.error ? "failed: " + esc(x.error) : !x.changed ? "no visible change" : `${x.longestMs} / ${x.settleMs ?? "not sampled"} / ${x.overshootPct ?? "not sampled"}${x.easingOvershoots ? " (curve overshoots)" : ""} / ${x.dropped.join(",")}`;
+      const x = (get(c, mode, "motion") || {})[n], d = (get(c, mode, "motiondrop") || {})[n];
+      return !x ? "not measured" : x.error ? "failed: " + esc(x.error) : !x.changed ? "no visible change" : `${x.longestMs} / ${x.settleMs ?? "not sampled"} / ${x.overshootPct ?? "not sampled"}${x.easingOvershoots ? " (curve overshoots)" : ""} / ${d && d.dropped ? d.dropped.join(",") : "not measured"}`;
     }]),
     ...["vsync"].map(tag => [`window drag: missed vsync intervals during 299 frames, ${tag} (range of runs)`, (c, mode) => range(frames(m, c, mode, tag, "dropped"))]),
   ];
@@ -117,7 +117,8 @@ function write(out) {
   const lic = `<table><tr><th>package</th><th>version</th><th>licence</th><th>licence file says</th></tr>${meta.licences.map(l => `<tr><td>${esc(l.name)}</td><td>${esc(l.version)}</td><td>${esc(l.licence)}</td><td>${esc(l.firstLines)}</td></tr>`).join("")}</table>`;
   fs.writeFileSync(path.join(out, "sheet.html"), `<!doctype html><meta charset="utf-8"><title>Theme comparison</title>
 <style>body{font:13px sans-serif;margin:16px}table{border-collapse:collapse;margin-bottom:24px}td,th{border:1px solid #999;padding:4px 8px;text-align:left;vertical-align:top}img{max-width:100%}</style>
-<h1>Our themes and real libraries</h1><p>Electron ${esc(meta.electron)}, GPU raster: ${esc(((m._control || {}).gpu || {}).result?.renderer || "not recorded")}. Pages at rest are captured 1000 ms after load. ${cfg.columns.some(c => c.id.startsWith("ours")) ? `Ours: ${esc(meta.ours.ref)}.` : "Our themes are NOT in this sheet: their fonts are not yet loaded by the app; they are to be added when the fonts are merged."} No column is scored. Catppuccin, Nord and Tokyo Night are palettes mapped onto shadcn/ui by us; their numbers judge our mapping as much as the palette, so no claim about ours being better rests on them.</p>
+<h1>Our themes and real libraries</h1>${meta.ours.appScripts ? "" : '<p style="font-size:24px;color:#c00"><b>VOID for our columns: every picture and number of ours below was captured with data-wm-fx="full", which the app never sets. Do not quote them.</b></p>'}<p>Earlier pictures and motion numbers of our columns (rehearsal and before, 2026-12-22) are void: the harness had set data-wm-fx="full", which the app never sets.</p><p>Electron ${esc(meta.electron)}, GPU raster: ${esc(((m._control || {}).gpu || {}).result?.renderer || "not recorded")}. Pages at rest are captured 1000 ms after load. ${cfg.columns.some(c => c.id.startsWith("ours")) ? `Ours: ${esc(meta.ours.ref)}, ${esc(meta.ours.appScripts || "")}.` : "Our themes are NOT in this sheet: their fonts are not yet loaded by the app; they are to be added when the fonts are merged."} No column is scored. Catppuccin, Nord and Tokyo Night are palettes mapped onto shadcn/ui by us; their numbers judge our mapping as much as the palette, so no claim about ours being better rests on them.</p>
+${(() => { const x = (cfg.columns || []).filter(c => c.id.startsWith("ours")).flatMap(c => ["light", "dark"].map(m => [c.label + " " + m, c.id + "/" + m + "/extra-fx-full.png"])).filter(([, f]) => fs.existsSync(path.join(out, f))); return x.length ? '<h2>Extra, not counted: data-wm-fx="full"</h2><p>The app does not set this attribute, so these are not what it shows. No number on this sheet comes from them.</p>' + x.map(([n, f]) => '<figure style="display:inline-block;width:45%"><figcaption>' + esc(n) + ' (full effects, not counted)</figcaption><img style="width:100%" src="' + f + '"></figure>').join("") : ""; })()}<h2>What the harness adds to each column</h2><table><tr><th>column</th><th>added by the harness</th></tr>${(meta.adds || []).map(a => `<tr><td>${esc(a.column)}</td><td>${esc(a.added)}</td></tr>`).join("")}</table><p>For every column: the same wallpaper, window position and content; helper styles that hide text for the contrast measure. Reduced modes are emulated as operating-system settings only, for every column.</p>
 <h2>Summary by category: where our columns lose or tie</h2>${summaries(m, cfg)}<p>Palette columns are marked own mapping and are in no claim. liquid-glass-react frame times are shown but not used: they are not shown to be independent of the GT 705 or of our page.</p><h2>Host load before each pass</h2><table><tr><th>pass</th><th>time</th><th>CPU busy %</th><th>free GB</th><th>build, node and electron processes</th></tr>${(meta.loads || []).map(l => `<tr><td>${esc(l.pass)}</td><td>${esc(l.at)}</td><td>${l.cpuBusyPct}</td><td>${l.freeGB}</td><td>${esc(Object.entries(l.processes).map(([n, k]) => n + " x" + k).join(", "))}</td></tr>`).join("")}</table>${table("light")}${table("dark")}<h2>Visual (for a person to judge)</h2>${montages.map(img).join("")}<h2>Versions and licences</h2>${lic}`);
 }
 module.exports = { write };

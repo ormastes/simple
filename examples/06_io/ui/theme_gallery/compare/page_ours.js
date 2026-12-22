@@ -4,10 +4,13 @@
 const S = require("./scene.js");
 const each = (a, f) => a.map(f).join("");
 const btn = (h, label, cls = "", extra = "") => `<button type="button" class="widget-button${cls}" data-h="${h}" ${extra}>${label}</button>`;
-const sw = (h, label, on, dis) => `<div class="widget-switch${on ? " switch-on" : ""}${dis ? " disabled" : ""}" data-h="${h}" tabindex="${dis ? -1 : 0}" role="switch"><span class="switch-label">${label}</span><div class="switch-track"><div class="switch-thumb"></div></div></div>`;
-const cb = (h, label, on, dis) => `<div class="widget-checkbox${on ? " checked" : ""}${dis ? " disabled" : ""}" data-h="${h}" tabindex="${dis ? -1 : 0}" role="checkbox"><div class="check-box">${on ? "\u2713" : ""}</div><span>${label}</span></div>`;
+const sw = (h, label, on, dis) => `<div class="widget-switch${on ? " switch-on" : ""}${dis ? " disabled" : ""}" data-h="${h}"><span class="switch-label">${label}</span><div class="switch-track"><div class="switch-thumb"></div></div></div>`;
+const cb = (h, label, on, dis) => `<div class="widget-checkbox${on ? " checked" : ""}${dis ? " disabled" : ""}" data-h="${h}"><div class="check-box">${on ? "\u2713" : ""}</div><span>${label}</span></div>`;
 const field = (h, label, attrs) => `<label class="ours-field"><span class="widget-text">${label}</span><input type="text" class="widget-textfield" data-h="${h}" ${attrs}></label>`;
-const tabs = `<div class="widget-tabs" data-h="tabs">${each(S.tabs, (n, i) => `<span class="tab-item${i === 0 ? " active" : ""}" data-h="tab${i}" tabindex="0">${n}</span>`)}</div>`;
+// As the product renderer writes them: only a renderer that has html_tab_attrs
+// gives its tabs roles and a Tab stop. Switch, checkbox and radio get neither.
+const tabAttrs = on => S.tabRoles ? ` role="tab" aria-selected="${on}" tabindex="${on ? 0 : -1}"` : "";
+const tabs = `<div class="widget-tabs" data-h="tabs"${S.tabRoles ? ' role="tablist"' : ""}>${each(S.tabs, (n, i) => `<span class="tab-item${i === 0 ? " active" : ""}" data-h="tab${i}"${tabAttrs(i === 0)}>${n}</span>`)}</div>`;
 const layout = `
 .win{left:120px!important;top:60px!important;width:1200px!important;height:780px!important}
 .ours-side{width:220px;min-width:220px;margin:8px}
@@ -35,7 +38,7 @@ function sheet() {
 ${field("input", "Text", `value="${S.field.value}"`)}${field("search", "Placeholder", `placeholder="${q.placeholder}"`)}${field("input-disabled", "Disabled", `value="${S.field.value}" disabled`)}
 <label class="ours-field"><span class="widget-text">Notes</span><textarea class="widget-textarea" data-h="textarea" placeholder="${q.placeholder}" rows="3"></textarea></label>
 <div class="ours-row">${cb("checkbox", "Checked", true)}${cb("checkbox-off", "Unchecked", false)}${cb("checkbox-disabled", "Disabled", false, true)}</div>
-<div class="widget-radio-group ours-row" data-h="radio" role="radiogroup">${each(q.radio, (r, i) => `<div class="widget-radio-option${i === 0 ? " checked" : ""}" tabindex="0"><div class="radio-mark">${i === 0 ? '<div class="radio-dot"></div>' : ""}</div><span>${r}</span></div>`)}</div>
+<div class="widget-radio-group ours-row" data-h="radio" role="radiogroup">${each(q.radio, (r, i) => `<div class="widget-radio-option${i === 0 ? " checked" : ""}"><div class="radio-mark">${i === 0 ? '<div class="radio-dot"></div>' : ""}</div><span>${r}</span></div>`)}</div>
 <select class="widget-dropdown" data-h="select">${each(q.select, o => `<option>${o}</option>`)}</select>
 <div class="widget-progress" data-h="progress"><div class="progress-track"><div class="progress-bar" style="width:${q.progress}%"></div></div><span class="progress-label">${q.progress}%</span></div>
 <div class="ours-row">${each(q.badges, (b, i) => `<span class="widget-status-chip ${["success", "warning", "info"][i]}">${b}</span>`)}</div>${tabs}</div></div>`;
@@ -50,7 +53,7 @@ function wire(S) {
     if (!h) return;
     const id = h.getAttribute("data-h");
     if (id === "switch") h.classList.toggle("switch-on");
-    if (/^tab\d$/.test(id)) { for (const t of h.parentElement.querySelectorAll(".tab-item")) t.classList.toggle("active", t === h); window.dispatchEvent(new Event("simple-render")); }
+    if (/^tab\d$/.test(id)) { for (const t of h.parentElement.querySelectorAll(".tab-item")) { t.classList.toggle("active", t === h); if (t.hasAttribute("role")) { t.setAttribute("aria-selected", String(t === h)); t.tabIndex = t === h ? 0 : -1; } } window.dispatchEvent(new Event("simple-render")); }
     if (id === "menu-trigger") { const r = h.getBoundingClientRect(); add(`<div class="widget-context-menu" data-h="menu" style="position:fixed;left:${r.left}px;top:${r.bottom + 4}px;min-width:200px;z-index:41">${S.menu.map(m => `<div class="context-item">${m}</div>`).join("")}</div>`); }
     if (id === "dialog-trigger") add(`<div class="widget-dialog-overlay"><div class="widget-dialog" data-h="dialog"><div class="dialog-title">${S.dialog.title}</div><div class="dialog-content"><p>${S.dialog.body}</p><div style="display:flex;gap:10px;justify-content:flex-end"><button type="button" class="widget-button">${S.dialog.cancel}</button><button type="button" class="widget-button primary">${S.dialog.ok}</button></div></div></div></div>`);
     if (id === "toast-trigger") add(`<div class="widget-toast success" data-h="toast" style="position:fixed;right:32px;bottom:32px;z-index:40"><div><strong>${S.toast.title}</strong><div>${S.toast.body}</div></div></div>`);

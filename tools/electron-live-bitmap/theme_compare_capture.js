@@ -35,7 +35,14 @@ const HELPERS = `window.__t = (() => {
   return { roots, q, up, inside, rect, active, anims, styleAll, unstyle };
 })(); true`;
 
+let preloadId = "";
+// Our pages get the app's preload script, as the app's own window does.
+async function appPreload(wanted) {
+  if (wanted && !preloadId) preloadId = session.defaultSession.registerPreloadScript({ type: "frame", filePath: path.resolve(cfg.preload) });
+  if (!wanted && preloadId) { session.defaultSession.unregisterPreloadScript(preloadId); preloadId = ""; }
+}
 async function load(name, search) {
+  await appPreload(!!cfg.preload && name.startsWith("ours"));
   const started = Date.now();
   await win.loadFile(path.join(cfg.pages, name + ".html"), search ? { search } : {});
   for (let i = 0; ; i++) {
@@ -43,6 +50,7 @@ async function load(name, search) {
     if (i > 100) throw new Error("page never became ready: " + name);
     await sleep(100);
   }
+  if (preloadId && (await js("typeof window.simpleElectron")) !== "object") throw new Error("the app preload did not load on " + name);
   await js("document.fonts.ready.then(() => true)");
   await js(HELPERS);
   await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 899 });
@@ -108,6 +116,14 @@ async function stills(col, mode) {
     const two = bitmap(await shot(path.join(dir, `${page}@2x.png`)));
     if (two.width !== 2880 || two.height !== 1800) problems.push(`${col} ${mode} ${page} 2x is ${two.width}x${two.height}`);
     await cdp("Emulation.clearDeviceMetricsOverride");
+  }
+  // One extra picture of ours with the effects the app does not switch on. It is
+  // shown apart on the sheet and no measure reads it.
+  if (col.startsWith("ours")) {
+    await load(`${col}_${mode}_app`);
+    await js('document.documentElement.setAttribute("data-wm-fx", "full"); true');
+    await sleep(400); await settle();
+    await shot(path.join(dir, "extra-fx-full.png"));
   }
   await load(`${col}_${mode}_app`, "stripes");
   await shot(path.join(dir, "stripes.png"));
@@ -275,6 +291,19 @@ async function states(col, mode) {
   return result;
 }
 
+// Frames missed while each effect plays at normal speed. This depends on the
+// host's load, unlike the motion pass, which seeks to fixed times.
+async function motionDrop(col, mode) {
+  const result = {};
+  for (const [name, h] of Object.entries(MOTIONS)) {
+    try {
+      await load(`${col}_${mode}_app`);
+      result[name] = await js(`!!__t.q("${h}")`) ? await droppedFrames(`${col}_${mode}_app`, name, h) : null;
+    } catch (e) { result[name] = { error: e.message }; }
+  }
+  return result;
+}
+
 // ---- motion ----
 const TIMES = [0, 33, 67, 100, 150, 200, 300, 450, 610];
 const MOTIONS = { press: "btn-primary", switch: "switch", tab: "tab1", menu: "menu-trigger", dialog: "dialog-trigger", toast: "toast-trigger" };
@@ -388,7 +417,7 @@ async function motionOne(col, mode, name, h) {
   }
   await cdp("Animation.setPlaybackRate", { playbackRate: 1 });
   await cdp("Animation.disable");
-  return { changed: true, ...shape, ...(await droppedFrames(page, name, h)), animations: list.length, longestMs, distinctFrames: new Set(hashes).size, what: [...new Set(list.map(a => `${a.kind}:${a.prop}:${a.end}`))].slice(0, 8), clip };
+  return { changed: true, ...shape, animations: list.length, longestMs, distinctFrames: new Set(hashes).size, what: [...new Set(list.map(a => `${a.kind}:${a.prop}:${a.end}`))].slice(0, 8), clip };
 }
 async function motion(col, mode) {
   const result = {};
@@ -409,7 +438,6 @@ async function reduced(col, mode) {
     for (const name of ["menu", "dialog"]) {
       await load(`${col}_${mode}_app`);
       // Our pages carry the product's root attributes; set the matching one too.
-      if (col.startsWith("ours") && tag !== "normal") await js(`document.documentElement.setAttribute("${tag === "reducedMotion" ? "data-wm-motion" : "data-wm-transparency"}", "${tag === "reducedMotion" ? "reduced" : "reduced"}"); true`);
       const r = await target(OPEN[name]);
       await hover(r); await sleep(500);
       await cdp("Animation.enable");
@@ -515,7 +543,7 @@ app.whenReady().then(async () => {
     let cols = cfg.columns.map(c => c.id);
     const rot = Number(process.env.THEME_COMPARE_ROTATE || 0);
     cols = cols.slice(rot).concat(cols.slice(0, rot));
-    const fn = { stills, contrast, states, motion, reduced, frames }[PASS];
+    const fn = { stills, contrast, states, motion, motiondrop: motionDrop, reduced, frames }[PASS];
     for (const mode of ["light", "dark"]) for (const col of cols) {
       console.log(PASS, col, mode);
       try {

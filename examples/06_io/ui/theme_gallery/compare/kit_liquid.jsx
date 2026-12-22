@@ -11,7 +11,7 @@ export default {
     const { left, top, width, height, display, gridTemplateColumns, gap, padding, alignContent } = style;
     return (
       <LiquidGlass cornerRadius={24} padding="0" style={{ position: "fixed", left: left + width / 2, top: top + height / 2 }}>
-        <div data-h="win" style={{ width, height, display, gridTemplateColumns, gap, padding, alignContent, overflow: "hidden", textShadow: "none", textAlign: "left", fontSize: 14, fontWeight: 400, lineHeight: 1.5, color: "var(--foreground)" }}>{children}</div>
+        <div data-h="win" style={{ width, height, display, gridTemplateColumns, gap, padding, alignContent, overflow: "hidden", textAlign: "left", fontSize: 14, fontWeight: 400, lineHeight: 1.5, color: "var(--foreground)" }}>{children}</div>
       </LiquidGlass>
     );
   },
