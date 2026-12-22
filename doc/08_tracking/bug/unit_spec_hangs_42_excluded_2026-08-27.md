@@ -530,3 +530,35 @@ Binary: `/home/yoon/dev/simple/bin/local/simple` (sha256 `8fa24ec3f70f7103e1b59f
     - `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: `>60s` (`os.compositor` multi-window render suite, §2a).
     - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer_spec.spl`: `>60s` (§2a slow/rc=1).
 
+---
+
+## Update 2026-12-22 (Wave Q4, `linux_aarch64`, base `6cf648788ca05b658d01734fd5a251a34648fc90`)
+
+Binary: `<frozen-wave-q-base-seed>` (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`), run sequentially under `systemd-run --user --scope -q -p MemoryMax=4G timeout 60 env SIMPLE_LIB=src ... test <spec> --mode=interpreter`.
+
+### 7 Remaining Non-Frozen Specs Measured
+
+| Spec | Before | After | Verdict |
+|---|---|---|---|
+| `test/01_unit/lib/common/text_layout/font_renderer_spec.spl` | `45/49 FAIL (46.05s, rc=1)` | **`49/49 PASS (46.86s, rc=0)`** | **FIXED** |
+| `test/01_unit/lib/common/search/unicode_17_0_0_spec.spl` | `timeout (60.04s, rc=124)` | — | `>60s` (1.11M-scalar exhaustive loop in AST interpreter) |
+| `test/01_unit/compiler/50.mir/hwir_zca_target_trap_exhaustive_oracle_spec.spl` | `timeout (60.04s, rc=124)` | — | `>60s` (exhaustive HWIR oracle in AST interpreter) |
+| `test/01_unit/lib/common/web/browser_session_security_boundary_spec.spl` | `timeout (60.04s, rc=124)` | — | `>60s` (1,526-line multi-session JS suite) |
+| `test/01_unit/lib/common/web/browser_session_fetch_wasm_chain_spec.spl` | `timeout (60.04s, rc=124)` | — | `>60s` (6,878-line 250-example suite) |
+| `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl` | `timeout (60.04s, rc=124)` | — | `>60s` (785-line compositor render suite) |
+| `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer_spec.spl` | `timeout (60.03s, rc=124)` | — | `>60s` (2,780-line browser render suite) |
+
+### Fixes Landed (Zero edits to `src/os/`, `src/compiler_rust/`, or `font_types.spl`)
+
+1. `src/lib/nogc_sync_mut/text_layout/font_provider.spl`: moved duplicate `/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf` below the bundled serif faces in `browser_serif_font_candidates()` (matching `browser_sans_font_candidates()` and `browser_mono_font_candidates()`). On Linux, `browser_platform_serif_faces()` already emits `LiberationSerif-Regular.ttf` at index 0, so the duplicate pushed `NotoSerif-Regular.ttf` and `NotoSerifSC-Regular.otf` down by one slot (breaking both `font_renderer_spec.spl` and `text_metrics_spec.spl` serif-order assertions).
+2. `test/01_unit/lib/common/text_layout/font_renderer_spec.spl`:
+   - Updated `has_sffi_ttf()` source-contract assertion to match the shipped `if val Some(rasterizer) = self.ttf_rasterizer:` body.
+   - Updated facade lock source-contract assertions to match `mutex_new_gate`/`mutex_unlock_gate` and `None` (migrated from `mutex_new`/`mutex_unlock`/`nil`).
+   - Updated Arabic unspecified-language (`"und"`) assertion to match `_resolved_font_script_language` (Chrome-159 per-script fallback intentionally routes `"und"` Arabic runs to `Noto Sans Arabic`, so `glyph_run.valid` is `true`).
+
+### Updated Remaining Count
+
+- Status: **OPEN (P3)**
+- Remaining non-passing `<60s` solo: **`18` of `40` real specs** (`12` frozen `src/os` specs in `ormastes/simple-os` + `6` non-frozen `>60s` AST-interpreter throughput specs).
+
+

@@ -224,6 +224,7 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
     // Tier 4: Ext
     if name.starts_with("rt_vec_")
         || name.starts_with("rt_simd_")
+        || name.starts_with("rt_mlkem_")
         || name.starts_with("rt_numeric_")
         || name.starts_with("rt_aes_")
         || name.starts_with("rt_aes128_")
@@ -1153,6 +1154,11 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_simd_copy_row_u32",
     "rt_simd_engine2d_neon_hits",
     "rt_simd_engine2d_neon_reset",
+    "rt_mlkem_ntt_simd_backend",
+    "rt_mlkem_ntt_simd_batch",
+    "rt_mlkem_ntt_simd_hits",
+    "rt_mlkem_ntt_simd_observed_rvv_vlen_bits",
+    "rt_mlkem_ntt_simd_reset",
     "rt_simd_detect_profile",
     "rt_simd_profile_name",
     // Phase 1 SIMD int bitwise / shift externs.
@@ -2761,6 +2767,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_sleep_nanos",
     "rt_str_hash",
     "rt_value_as_int",
+    "rt_value_as_int_wide",
     "rt_value_as_u64",
     // Vulkan graphics entry points defined unconditionally in the
     // vulkan_graphics_runtime_* modules: a real implementation under the vulkan

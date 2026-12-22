@@ -499,3 +499,71 @@ own sibling examples) because the real linter cannot run on this host.
 - Remaining big clusters unchanged: simpleos hardening evidence manuals,
   svmg conformance suite, l08_pure_database acceptance — per-example semantic
   review, owning lanes.
+
+## Update 2026-12-22 — lane as3-i (work/as3-i-20261222, Windows host)
+
+Wave 3. Worked the as-f "next fixable queue" plus the next untagged V1
+candidates from a scoped `check-vacuous-specs.shs --report-only` pass over
+`test/01_unit`. Every candidate block was read in full; only genuinely
+assertion-free blocks with expected behavior unambiguous from the spec's own
+setup (or its in-spec helpers' literal logic) were fixed. 8 examples / 3 files.
+
+### Fixed (3 files, 8 examples)
+
+- `test/01_unit/os/sosix/queue_notify_spec.spl` (2): "initialises without
+  error" now asserts both poll surfaces read 0 after init (poll-based oracle
+  from the sibling drain examples); "notify_recv on slot >= max is a no-op"
+  now asserts no in-range recv bits are set after signalling slot 32 (the
+  implementation's `_sosix_signal_recv_ready` early-returns for slot >= 32,
+  so in-range bits untouched is the exact no-op observable).
+- `test/01_unit/app/lsp/visibility_metadata_spec.spl` (3): the three
+  "formats ... provenance" / "keeps private symbols private" examples computed
+  `detail` and asserted nothing; each now asserts the exact string the
+  in-spec `format_visibility_detail` helper computes ("public (exported from
+  crate.sys.http)", "boundary (boundary: crate.sys.http)", "private").
+- `test/01_unit/lib/engine/destruction_spec.spl` (3): "applies impulse to
+  fragment", "updates fragment positions over time" and "does not update
+  fragments before destruction" now assert fragment center/velocity against
+  the deterministic kinematics in `src/lib/nogc_async_mut/engine/physics/
+  destruction.spl` (`center += velocity * dt`, update early-returns when not
+  destroyed) — the exact values the spec's own comments state.
+
+### Verification
+
+- Scoped `check-vacuous-specs.shs --report-only` over copies of the 3 files:
+  **8 V1_ZERO_ASSERT before → 0 after** (selftest 24/24).
+- No `test/unit` or `test/feature` mirrors exist for these files.
+- Generated manuals embedding the old source are stale; docgen regeneration
+  deferred (no self-hosted binary in this worktree), per tooling rule.
+- Spec execution deferred (no deployed binary on this host); all new
+  assertions use the same APIs the files' sibling examples already call.
+
+### Blocked / not taken this wave
+
+- `test/01_unit/spec/dsl_spec.spl` (3 nil-body nested `it` examples) —
+  **blocked by lane rule**: the file carries `# @tag:in-development` (seed
+  Rust BDD builtin registry state gaps). The nil-body repair does not touch
+  the tagged DSL surface, but tagged files are out of bounds for this lane.
+  Unblocks the moment the tag lifts.
+- **Scanner false positives surfaced while triaging (no spec defect):** the
+  V1 rule in `check-vacuous-specs.shs` does not recognize `expect_not(...)`
+  (`has_assert` matches `expect(`, `assert*(`, `fail(`, `should_*`, `capture(`
+  — no `expect_not` arm). Blocks asserting only via `expect_not` are therefore
+  mis-flagged V1_ZERO_ASSERT: `test/01_unit/os/compositor/compositor_occlusion_rect_spec.spl`
+  (12 firings), `test/01_unit/compiler/semantics/symbol_id_spec.spl` (3),
+  `test/01_unit/app/test_runner_new/mcdc_unavailable_degrade_spec.spl`,
+  `test/01_unit/bugs/text_bracket_slice_char_index_spec.spl`. Recommended
+  fix (lint lane, not done here): add an `expect_not[ \t]*\(` arm to
+  `builtin_assert` and re-baseline the V1 inventory.
+- Blocks asserting below a multi-line `"""` program/config string
+  (`match_nested_callable_*`, `messaging/config_spec`, `chat_tui_runtime_spec`,
+  `vhdl_clocked_*`) are scanner tracking artifacts, not assertion-free.
+- `expect_panic(...)` (`worker_thread_panic_catch_spec`) and `assert_equal(...)`
+  (`jit_int_call_single_char_text_parse_spec`) blocks are real assertions the
+  scanner's helper/local-fn resolution misses.
+- Postfix-matcher-on-variable forms (`eq.to_equal(true)` in
+  `aggregator_compose_spec`, `fps.to_be_greater_than(...)` in
+  `frame_scheduler_spec`) are flagged, but `ExpectScalarMatcher` is only
+  implemented for `i64` in `src/lib/nogc_sync_mut/spec.spl`, so it is not
+  provable without execution that these assert (or even compile) — deferred
+  to the spec-DSL owning lane.

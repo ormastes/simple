@@ -44,6 +44,7 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("spl_cranelift_")
         || name.starts_with("rt_par_")
         || name.starts_with("rt_simd_")
+        || name.starts_with("rt_mlkem_")
     {
         return Ext;
     }
@@ -772,6 +773,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_simd_profile_name", &[], &[I64]),
     RuntimeFuncSpec::new("rt_simd_engine2d_neon_hits", &[], &[I64]),
     RuntimeFuncSpec::new("rt_simd_engine2d_neon_reset", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_mlkem_ntt_simd_backend", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_mlkem_ntt_simd_hits", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_mlkem_ntt_simd_observed_rvv_vlen_bits", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_mlkem_ntt_simd_reset", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_mlkem_ntt_simd_batch", &[I64, I8], &[I64]),
     // =========================================================================
     // SIMD AES round intrinsics (Vec16u8 -> Vec16u8, RuntimeValue handles)
     // =========================================================================
@@ -793,6 +799,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_value_bool", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_nil", &[], &[I64]),
     RuntimeFuncSpec::new("rt_value_as_int", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_value_as_int_wide", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_as_u64", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_value_as_float", &[I64], &[F64]),
     RuntimeFuncSpec::new("rt_value_as_bool", &[I64], &[I8]),
@@ -4038,11 +4045,23 @@ mod tests {
             ("rt_simd_profile_name", I64),
             ("rt_simd_engine2d_neon_hits", I64),
             ("rt_simd_engine2d_neon_reset", I64),
+            ("rt_mlkem_ntt_simd_backend", I64),
+            ("rt_mlkem_ntt_simd_hits", I64),
+            ("rt_mlkem_ntt_simd_observed_rvv_vlen_bits", I64),
+            ("rt_mlkem_ntt_simd_reset", I64),
         ] {
             let spec = spec_for(name).unwrap_or_else(|| panic!("missing contract for {name}"));
             assert!(spec.params.is_empty(), "{name}");
             assert_eq!(spec.returns, [result], "{name}");
         }
+        let batch = spec_for("rt_mlkem_ntt_simd_batch").expect("missing contract for rt_mlkem_ntt_simd_batch");
+        assert_eq!(batch.params, [I64, I8]);
+        assert_eq!(batch.returns, [I64]);
+        assert_eq!(batch.tier(), RuntimeFuncTier::Ext);
+        let as_int_wide = spec_for("rt_value_as_int_wide").expect("missing contract for rt_value_as_int_wide");
+        assert_eq!(as_int_wide.params, [I64]);
+        assert_eq!(as_int_wide.returns, [I64]);
+        assert_eq!(as_int_wide.tier(), RuntimeFuncTier::Core);
     }
 
     #[test]

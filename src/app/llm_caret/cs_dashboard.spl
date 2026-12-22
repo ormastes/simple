@@ -1369,15 +1369,15 @@ fn _cs_launch_macos_seatbelt(d: CsDashboard, agent_id: text, spec_shown: text,
     (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
         " inside container " + rec.name + " (macos-seatbelt)" + wt_note)
 
-fn _cs_spawn_worktree_runner_v1(session: text, agent_id: text, run_path: text, stderr_path: text) -> Pane:
+fn _cs_spawn_worktree_runner_v1(session: text, agent_id: text, run_path: text, stderr_path: text, hook_launch: bool = false) -> Pane:
     if sosix_platform() == "windows":
         val win_run = host_path_native_for(run_path, "windows")
         return pane_spawn_at(session, agent_id, "cmd.exe", ["/d", "/c", "call", win_run],
             _cs_pane_cols, _cs_pane_rows, stderr_path)
-    pane_spawn_at(session, agent_id, "/bin/sh", [run_path], _cs_pane_cols, _cs_pane_rows, stderr_path)
+    pane_spawn_at(session, agent_id, "/bin/sh", [run_path], _cs_pane_cols, _cs_pane_rows, stderr_path, hook_launch)
 
 fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
-        exe: text, args: [text], repo_root: text, worktree_path: text) -> (CsDashboard, text):
+        exe: text, args: [text], repo_root: text, worktree_path: text, hook_launch: bool) -> (CsDashboard, text):
     val name = cs_container_name(d.session, agent_id)
     val stderr_path = cs_stderr_path(d.session, agent_id)
     var rec = CsContainerSessionRecordV1(
@@ -1392,7 +1392,7 @@ fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
         val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
         val _attempt = dir_remove_all(rec.attempt_dir)
         return (d, "cannot launch " + agent_id + ": could not prepare worktree session record")
-    val pane = _cs_spawn_worktree_runner_v1(d.session, agent_id, runner.unwrap(), stderr_path)
+    val pane = _cs_spawn_worktree_runner_v1(d.session, agent_id, runner.unwrap(), stderr_path, hook_launch)
     if pane.pane_id == "":
         val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
         return (d, "pane backend could not spawn a pane for " + agent_id)
@@ -1697,7 +1697,9 @@ fn cs_apply_action_with_subscriptions(
             case Err(reason): return (d, "cannot relaunch " + target_key + ": " + reason)
         var rec = prepared.0
         val run_path = prepared.1
-        val pane = _cs_spawn_worktree_runner_v1(d.session, rec.agent_id, run_path, rec.stderr_path)
+        val words = cs_shell_words(rec.spec)
+        val hook_launch = rec.backend == "host-worktree" and words.len() > 0 and parse_harness_spec(words[0]).harness == "claude" and rec.executable != cs_resolve_exe("ssh")
+        val pane = _cs_spawn_worktree_runner_v1(d.session, rec.agent_id, run_path, rec.stderr_path, hook_launch)
         if pane.pane_id == "":
             return (d, "pane backend could not spawn relaunch pane for " + rec.agent_id)
         rec.pane_id = pane.pane_id
@@ -1992,10 +1994,11 @@ fn cs_apply_action_with_subscriptions(
         if container.image != "":
             return _cs_launch_in_container(d, agent_id, spec_shown, exe, args,
                 worktree_path, worktree_owned, container)
+        val hook_launch = not sub_is_remote and sosix_platform() != "windows" and pane_backend_name() == "smux" and parsed_spec.harness == "claude"
         if worktree_owned:
             val launch_exe = if host_path_is_absolute(exe): exe else: cs_host_canonical_path_v1(exe)
             return _cs_launch_owned_worktree(d, agent_id, spec_shown, launch_exe, args,
-                cs_host_canonical_path_v1(cs_repo_root()), worktree_path)
+                cs_host_canonical_path_v1(cs_repo_root()), worktree_path, hook_launch)
         if worktree_path != "":
             if sosix_platform() == "windows":
                 val win_wt_dir = cs_container_session_store_root_v1(d.session) + "/launchers/" + agent_id
@@ -2024,25 +2027,25 @@ fn cs_apply_action_with_subscriptions(
                 if sub_target_smux != d.session:
                     cs_set_agent_smux_session(d.session, agent_id, sub_target_smux)
                 match pane_spawn_at_env(sub_target_smux, agent_id, "/bin/sh", ["-c", sh_line],
-                        sub_env_pairs, _cs_pane_cols as i32, _cs_pane_rows as i32, cs_stderr_path(d.session, agent_id)):
+                        sub_env_pairs, _cs_pane_cols as i32, _cs_pane_rows as i32, cs_stderr_path(d.session, agent_id), hook_launch):
                     case Ok(pane_wt):
                         return (_attach_with_sub(d, agent_id, pane_wt, sub_id_resolved), "launched " + agent_id + " in pane " +
                             pane_wt.pane_id + " worktree " + worktree_path + " (sub=" + sub_id_resolved + ", smux=" + sub_target_smux + ")")
                     case Err(err):
                         return (d, "pane backend could not spawn a pane for " + agent_id + ": " + err)
             val pane_wt = pane_spawn_at(d.session, agent_id, "/bin/sh", ["-c", sh_line],
-                _cs_pane_cols, _cs_pane_rows, cs_stderr_path(d.session, agent_id))
+                _cs_pane_cols, _cs_pane_rows, cs_stderr_path(d.session, agent_id), hook_launch)
             if pane_wt.pane_id == "":
                 return (d, "pane backend could not spawn a pane for " + agent_id)
             return (_attach_with_sub(d, agent_id, pane_wt, sub_id_resolved), "launched " + agent_id + " in pane " +
                 pane_wt.pane_id + " worktree " + worktree_path)
 
-        if sub_id_resolved != "" or sub_env_pairs.len() > 0 or sub_target_smux != d.session:
+        if hook_launch or sub_id_resolved != "" or sub_env_pairs.len() > 0 or sub_target_smux != d.session:
             if sub_target_smux != d.session:
                 cs_set_agent_smux_session(d.session, agent_id, sub_target_smux)
             val spawn_args = if sub_remote_cmd != "": ["-t", "--", sub_ssh_target, sub_remote_cmd] else: args
             match pane_spawn_at_env(sub_target_smux, agent_id, exe, spawn_args, sub_env_pairs,
-                    _cs_pane_cols as i32, _cs_pane_rows as i32, cs_stderr_path(d.session, agent_id)):
+                    _cs_pane_cols as i32, _cs_pane_rows as i32, cs_stderr_path(d.session, agent_id), hook_launch):
                 case Ok(pane):
                     val remote_note = if sub_remote_cmd != "": ", remote=" + sub_ssh_target else: ""
                     val sub_note = if sub_id_resolved != "": " (sub=" + sub_id_resolved + remote_note + ", smux=" + sub_target_smux + ")" else: ""

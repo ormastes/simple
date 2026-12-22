@@ -1,6 +1,6 @@
 # ByteSpan.starts_with dropped from the SimpleOS kernel closure and silently replaced by a nil-returning WEAK stub
 
-**Status:** fix-implemented-verification-pending (P1 — `ByteSpan` + Linux-gated ELF `simpleos_undefined_simple_module_symbols` & weak-real guards PASS on `linux_aarch64`; freestanding SimpleOS guest kernel ELF closure build & verification still pending).
+**Status:CLOSED — 2026-12-22 (Wave 3A verified on thor)
 
 ## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
 

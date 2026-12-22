@@ -2641,6 +2641,14 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_simd_copy_row_u32", simd::rt_simd_copy_row_u32);
     insert_simple!("rt_simd_engine2d_neon_hits", simd::rt_simd_engine2d_neon_hits);
     insert_simple!("rt_simd_engine2d_neon_reset", simd::rt_simd_engine2d_neon_reset);
+    insert_simple!("rt_mlkem_ntt_simd_backend", simd::rt_mlkem_ntt_simd_backend);
+    insert_simple!("rt_mlkem_ntt_simd_batch", simd::rt_mlkem_ntt_simd_batch);
+    insert_simple!("rt_mlkem_ntt_simd_hits", simd::rt_mlkem_ntt_simd_hits);
+    insert_simple!(
+        "rt_mlkem_ntt_simd_observed_rvv_vlen_bits",
+        simd::rt_mlkem_ntt_simd_observed_rvv_vlen_bits
+    );
+    insert_simple!("rt_mlkem_ntt_simd_reset", simd::rt_mlkem_ntt_simd_reset);
     insert_simple!("rt_simd_fill_row_u32", simd::rt_simd_fill_row_u32);
     insert_simple!("rt_engine2d_simd_fill_row_u32", simd::rt_engine2d_simd_fill_row_u32);
     insert_simple!("rt_engine2d_simd_fill_rows_u32", simd::rt_engine2d_simd_fill_rows_u32);
@@ -3069,6 +3077,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_value_as_bool", sffi_value::rt_value_as_bool_fn);
     insert_simple!("rt_value_as_float", sffi_value::rt_value_as_float_fn);
     insert_simple!("rt_value_as_int", sffi_value::rt_value_as_int_fn);
+    insert_simple!("rt_value_as_int_wide", sffi_value::rt_value_as_int_wide_fn);
     insert_simple!("rt_value_unbox_int", sffi_value::rt_value_unbox_int_fn);
     insert_simple!("rt_value_bool", sffi_value::rt_value_bool_fn);
     insert_simple!("rt_value_float", sffi_value::rt_value_float_fn);
@@ -3707,6 +3716,25 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     // with "unknown extern function".
     insert_simple!("rt_print_err", io::stderr_write);
     insert_simple!("rt_debug_exit_success", system::rt_debug_exit_success);
+    // Descriptor-pinned file-view family backed by simple_runtime::file_view
+    // via cache_host::dispatch. Explicit EXTERN_DISPATCH rows keep the O(1)
+    // interpreter fast path and static registry-gap gate aligned.
+    insert_simple!("rt_file_view_open_beneath_no_follow_v1", cache_host::rt_file_view_open_beneath_no_follow_v1);
+    insert_simple!("rt_file_view_mapping_supported_v1", cache_host::rt_file_view_mapping_supported_v1);
+    insert_simple!("rt_file_view_map_copy_v1", cache_host::rt_file_view_map_copy_v1);
+    insert_simple!("rt_file_view_prefetch_v1", cache_host::rt_file_view_prefetch_v1);
+    insert_simple!("rt_file_view_close_v1", cache_host::rt_file_view_close_v1);
+    insert_simple!("rt_file_view_pread_exact_v1", cache_host::rt_file_view_pread_exact_v1);
+    insert_simple!("rt_file_view_device_v1", cache_host::rt_file_view_device_v1);
+    insert_simple!("rt_file_view_inode_v1", cache_host::rt_file_view_inode_v1);
+    insert_simple!("rt_file_view_size_v1", cache_host::rt_file_view_size_v1);
+    insert_simple!("rt_file_view_map_ro_open_v1", cache_host::rt_file_view_map_ro_open_v1);
+    insert_simple!("rt_file_view_map_ro_size_v1", cache_host::rt_file_view_map_ro_size_v1);
+    insert_simple!("rt_file_view_map_ro_read_slice_v1", cache_host::rt_file_view_map_ro_read_slice_v1);
+    insert_simple!("rt_file_view_map_ro_read_u32_le_v1", cache_host::rt_file_view_map_ro_read_u32_le_v1);
+    insert_simple!("rt_file_view_map_ro_read_u64_le_v1", cache_host::rt_file_view_map_ro_read_u64_le_v1);
+    insert_simple!("rt_file_view_map_ro_read_utf8_v1", cache_host::rt_file_view_map_ro_read_utf8_v1);
+    insert_simple!("rt_file_view_map_ro_close_v1", cache_host::rt_file_view_map_ro_close_v1);
 
     m.insert(
         "compiler__driver__driver__compiler_driver_create",

@@ -31,6 +31,7 @@ Options:
   --out <dir>                Output directory for bin/, lib/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
   --phase <N>                Phase number to record in PHASE (default: 4)
+  --reuse-bin <file>         Reuse an already-built simple release binary for this platform
   --entry <path>             Simple binary entrypoint (default: src/app/cli/main.spl)
   --composition <mode>       Composition overlay: auto (default: core-host-slim if present) | core-host-slim | default
   --closure-budget <N>       Max compiled source files for binary (0 = report-only, default: 0)
@@ -219,7 +220,20 @@ run_selftest() {
   printf '%s\n' "$_dry_lib" | grep -Fq 'LIBRARY_UNITS=1' || { echo "SELFTEST FAIL: --library-units did not set LIBRARY_UNITS=1" >&2; exit 1; }
   _src_cnt=$(printf '%s\n' "$_dry_mac" | sed -n 's/^ONE_BINARY_SOURCES=//p' | grep -o -- '--source' | wc -l | tr -d ' ')
   [ "${_src_cnt:-0}" -le 6 ] || { echo "SELFTEST FAIL: expected <= 6 --source roots in ONE_BINARY_SOURCES, got $_src_cnt" >&2; exit 1; }
-  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run verified)"
+  printf '#!/bin/sh\necho reused-simple\n' > "$_st_tmp/reused-bin"
+  chmod +x "$_st_tmp/reused-bin"
+  sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/reuse-ok" --variant release --backends none --reuse-bin "$_st_tmp/reused-bin" --phase 2 >/dev/null || { echo "SELFTEST FAIL: --reuse-bin failed" >&2; exit 1; }
+  cmp -s "$_st_tmp/reused-bin" "$_st_tmp/reuse-ok/bin/simple" || { echo "SELFTEST FAIL: reused binary bytes mismatch" >&2; exit 1; }
+  [ "$(cat "$_st_tmp/reuse-ok/PHASE")" = "2" ] || { echo "SELFTEST FAIL: expected PHASE=2 for --reuse-bin" >&2; exit 1; }
+  [ -s "$_st_tmp/reuse-ok/bin/simple.sha256" ] || { echo "SELFTEST FAIL: missing simple.sha256 for --reuse-bin" >&2; exit 1; }
+  grep -Fq 'phase: 2' "$_st_tmp/reuse-ok/receipt.sdn" || { echo "SELFTEST FAIL: missing phase: 2 in receipt.sdn" >&2; exit 1; }
+  grep -Fq 'bin_status: ok' "$_st_tmp/reuse-ok/receipt.sdn" || { echo "SELFTEST FAIL: expected bin_status: ok in receipt.sdn" >&2; exit 1; }
+  grep -Fq 'overall_status: ok' "$_st_tmp/reuse-ok/receipt.sdn" || { echo "SELFTEST FAIL: expected overall_status: ok in receipt.sdn" >&2; exit 1; }
+  _reuse_miss_rc=0
+  sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/reuse-miss" --variant release --backends none --reuse-bin="$_st_tmp/does-not-exist" --phase 2 >/dev/null 2>&1 || _reuse_miss_rc=$?
+  [ "$_reuse_miss_rc" -ne 0 ] || { echo "SELFTEST FAIL: missing --reuse-bin must fail" >&2; exit 1; }
+  grep -Fq 'bin_status: failed' "$_st_tmp/reuse-miss/receipt.sdn" || { echo "SELFTEST FAIL: expected bin_status: failed for missing --reuse-bin" >&2; exit 1; }
+  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run + --reuse-bin verified)"
   exit 0
 }
 
@@ -228,6 +242,7 @@ COMPILER=""
 OUT_DIR=""
 SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
 PHASE="4"
+REUSE_BIN=""
 ENTRY="src/app/cli/main.spl"
 COMPOSITION="${SIMPLE_RC_COMPOSITION:-auto}"
 CLOSURE_BUDGET="${SIMPLE_RC_CLOSURE_BUDGET:-0}"
@@ -257,6 +272,8 @@ while [ "$#" -gt 0 ]; do
     --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
     --phase) PHASE=${2:?}; shift 2 ;;
     --phase=*) PHASE=${1#*=}; shift ;;
+    --reuse-bin) REUSE_BIN=${2:?}; shift 2 ;;
+    --reuse-bin=*) REUSE_BIN=${1#*=}; shift ;;
     --entry) ENTRY=${2:?}; shift 2 ;;
     --entry=*) ENTRY=${1#*=}; shift ;;
     --composition) COMPOSITION=${2:?}; shift 2 ;;
@@ -580,63 +597,82 @@ run_native_build() {
   fi
 }
 
-if [ "$WANT_RELEASE" -eq 1 ] && [ "$BUILD_BIN" -eq 1 ]; then
-  echo "=== [native-rc:$T_PLATFORM] Building simple release binary ($T_TRIPLE) ==="
-  _bin_rc=0
-  if [ "$T_FAMILY" = "windows-msvc" ]; then
-    # Windows MSVC rc.75 uses sharded --mode dynload (6 roots) to avoid the
-    # POSIX wait4 observer check under --mode one-binary and in-process 0xC0000005.
-    run_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "native-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
-      --target "$T_TRIPLE" \
-      --backend llvm \
-      --runtime-bundle core-c-bootstrap \
-      --source src/compositions/kernel_llvm_cranelift \
-      --source src/compositions/cuda_disabled \
-      --source src/compiler \
-      --source src/app \
-      --source src/lib \
-      --source src/os \
-      --entry-closure \
-      --mode dynload \
-      --profile=prod --release --strip \
-      $LIBRARY_UNITS_FLAG \
-      --threads "$THREADS" \
-      --cache-dir "$(native_path "$CACHE_DIR/bin")" \
-      --entry "$ENTRY" \
-      -o "$(native_path "$BIN_PATH")" || _bin_rc=$?
-  else
-    # shellcheck disable=SC2086
-    run_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "native-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
-      --target "$T_TRIPLE" \
-      --backend llvm \
-      --runtime-bundle core-c-bootstrap \
-      $ONE_BINARY_SOURCES \
-      --entry-closure \
-      --mode one-binary \
-      --profile=prod --release --strip \
-      $LIBRARY_UNITS_FLAG \
-      --threads "$THREADS" \
-      --cache-dir "$(native_path "$CACHE_DIR/bin")" \
-      --entry "$ENTRY" \
-      -o "$(native_path "$BIN_PATH")" || _bin_rc=$?
-  fi
-  BIN_CLOSURE_FILES=$(measure_rc_closure_files "$OUT_DIR/logs/simple-bin.log")
-  if [ "$_bin_rc" -eq 0 ] && [ -s "$BIN_PATH" ]; then
-    chmod +x "$BIN_PATH" 2>/dev/null || true
-    if ! check_rc_closure_budget "$T_PLATFORM-release" "$BIN_CLOSURE_FILES"; then
-      BIN_STATUS="failed_closure_budget"
-    elif [ "$VERIFY" -eq 1 ] && ! verify_native_artifact "$BIN_PATH" bin; then
-      BIN_STATUS="failed_verify"
+if [ "$WANT_RELEASE" -eq 1 ]; then
+  if [ -n "$REUSE_BIN" ]; then
+    echo "=== [native-rc:$T_PLATFORM] Reusing pre-built simple release binary ($REUSE_BIN) ==="
+    if [ -f "$REUSE_BIN" ] && [ -s "$REUSE_BIN" ]; then
+      cp "$REUSE_BIN" "$BIN_PATH"
+      chmod +x "$BIN_PATH" 2>/dev/null || true
+      if [ "$VERIFY" -eq 1 ] && ! verify_native_artifact "$BIN_PATH" bin; then
+        BIN_STATUS="failed_verify"
+      else
+        BIN_STATUS="ok"
+        BIN_SHA=$(sha256_of "$BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$BIN_PATH"
+      fi
     else
-      BIN_STATUS="ok"
-      BIN_SHA=$(sha256_of "$BIN_PATH")
-      printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
-      write_sha256_file "$BIN_PATH"
+      BIN_STATUS="failed"
+      echo "ERROR: [native-rc:$T_PLATFORM] --reuse-bin missing or empty: $REUSE_BIN" >&2
     fi
-  else
-    BIN_STATUS="failed"
-    echo "ERROR: [native-rc:$T_PLATFORM] simple release binary build failed (rc=$_bin_rc); tail:" >&2
-    tail -n 30 "$OUT_DIR/logs/simple-bin.log" >&2 || true
+  elif [ "$BUILD_BIN" -eq 1 ]; then
+    echo "=== [native-rc:$T_PLATFORM] Building simple release binary ($T_TRIPLE) ==="
+    _bin_rc=0
+    if [ "$T_FAMILY" = "windows-msvc" ]; then
+      # Windows MSVC rc.75 uses sharded --mode dynload (6 roots) to avoid the
+      # POSIX wait4 observer check under --mode one-binary and in-process 0xC0000005.
+      run_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "native-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
+        --target "$T_TRIPLE" \
+        --backend llvm \
+        --runtime-bundle core-c-bootstrap \
+        --source src/compositions/kernel_llvm_cranelift \
+        --source src/compositions/cuda_disabled \
+        --source src/compiler \
+        --source src/app \
+        --source src/lib \
+        --source src/os \
+        --entry-closure \
+        --mode dynload \
+        --profile=prod --release --strip \
+        $LIBRARY_UNITS_FLAG \
+        --threads "$THREADS" \
+        --cache-dir "$(native_path "$CACHE_DIR/bin")" \
+        --entry "$ENTRY" \
+        -o "$(native_path "$BIN_PATH")" || _bin_rc=$?
+    else
+      # shellcheck disable=SC2086
+      run_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "native-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
+        --target "$T_TRIPLE" \
+        --backend llvm \
+        --runtime-bundle core-c-bootstrap \
+        $ONE_BINARY_SOURCES \
+        --entry-closure \
+        --mode one-binary \
+        --profile=prod --release --strip \
+        $LIBRARY_UNITS_FLAG \
+        --threads "$THREADS" \
+        --cache-dir "$(native_path "$CACHE_DIR/bin")" \
+        --entry "$ENTRY" \
+        -o "$(native_path "$BIN_PATH")" || _bin_rc=$?
+    fi
+    BIN_CLOSURE_FILES=$(measure_rc_closure_files "$OUT_DIR/logs/simple-bin.log")
+    if [ "$_bin_rc" -eq 0 ] && [ -s "$BIN_PATH" ]; then
+      chmod +x "$BIN_PATH" 2>/dev/null || true
+      if ! check_rc_closure_budget "$T_PLATFORM-release" "$BIN_CLOSURE_FILES"; then
+        BIN_STATUS="failed_closure_budget"
+      elif [ "$VERIFY" -eq 1 ] && ! verify_native_artifact "$BIN_PATH" bin; then
+        BIN_STATUS="failed_verify"
+      else
+        BIN_STATUS="ok"
+        BIN_SHA=$(sha256_of "$BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$BIN_PATH"
+      fi
+    else
+      BIN_STATUS="failed"
+      echo "ERROR: [native-rc:$T_PLATFORM] simple release binary build failed (rc=$_bin_rc); tail:" >&2
+      tail -n 30 "$OUT_DIR/logs/simple-bin.log" >&2 || true
+    fi
   fi
 fi
 

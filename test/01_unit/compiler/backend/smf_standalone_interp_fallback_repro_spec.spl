@@ -1,0 +1,63 @@
+# Reproducer for doc/08_tracking/bug/smf_standalone_interp_fallback_functions_unavailable_2026-06-14.md
+#
+# A standalone SMF containing an interpreter-fallback function (`.?` TryOperator
+# under AotNative) used to fail at compile time (`standalone_smf_fallback_error`)
+# or at runtime with `rt_interp_call: function not found`. With `.interp_snapshot`
+# embedded in the SMF, compiling and running it standalone must succeed.
+#
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/pipeline/execution.rs
+# @cover src/compiler_rust/driver/src/exec_core.rs
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, file_write, dir_create_all, env_get, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val INTERP_FALLBACK_FIXTURE = "fn present(v: i64?) -> i64:\n    if v.?:\n        7\n    else:\n        3\n\nfn main() -> i64:\n    val r = present(1)\n    print(r)\n    r\n"
+
+fn _trim_trailing_slash(path: text) -> text:
+    var out = path.replace("\\", "/")
+    while out.len() > 1 and out.ends_with("/"):
+        out = out.slice(0, out.len() - 1)
+    out
+
+fn _temp_root(tag: text) -> text:
+    val base = _trim_trailing_slash(get_temp_dir())
+    base + "/smf_ifb_repro_" + tag + "_" + str(getpid()) + "_" + str(time_now_unix_micros())
+
+fn _simple_bin() -> text:
+    val b1 = env_get("SIMPLE_BINARY") ?? ""
+    if b1 != "":
+        return b1
+    val b2 = env_get("SIMPLE_BIN") ?? ""
+    if b2 != "":
+        return b2
+    "bin/simple"
+
+describe "standalone SMF interp-fallback reproducer":
+    it "compiles an interp-fallback .spl to .smf and runs it standalone":
+        val dir = _temp_root("run")
+        val created = dir_create_all(dir)
+        val src = dir + "/fb.spl"
+        val smf = dir + "/fb.smf"
+        val wrote = file_write(src, INTERP_FALLBACK_FIXTURE)
+        val bin = _simple_bin()
+
+        val compiled = process_run(bin, ["compile", src, "-o", smf])
+        val comp_rc = compiled[2]
+        var run_rc: i64 = -1
+        var run_out: text = ""
+        if comp_rc == 0:
+            val ran = process_run(bin, ["run", smf])
+            run_out = ran[0].trim()
+            run_rc = ran[2]
+
+        val cleaned = dir_remove(dir, true)
+
+        expect(created).to_equal(true)
+        expect(wrote).to_equal(true)
+        expect(cleaned).to_equal(true)
+        expect(comp_rc).to_equal(0)
+        expect(run_rc).to_equal(7)
+        expect(run_out).to_equal("7")

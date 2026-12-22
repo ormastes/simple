@@ -190,3 +190,23 @@ bounded fix; no source change made by this sweep.
 - Stage-2 ARM64 LLVM (`native-build --backend llvm`): both dead-branch (`if false: val x: i64? = nil; print x.is_nil()`) and live `.is_nil()` fail at compile time (`BUILD_RC=1`) with diagnostic `unresolved method call: is_nil ('is_nil' is not a language builtin; use '== nil' or '.?' instead)`, while user-defined `MyBox.is_nil()` builds and runs (`USER_IS_NIL_OK`, `RUN_RC=0`).
 - `simple-seed-tip test --no-session-daemon --mode=interpreter`: `is_nil_method_diagnostic_spec.spl` (5/5 PASS), `is_nil_mir_rejection_spec.spl` (3/3 PASS), `marker_wire_format_spec.spl` (8/8 PASS).
 - Held at `verification_pending`: `simple-seed-tip run --mode=interpreter` and `--mode=jit` still execute the dead-branch probe and print `DEAD_REACHED` (`RC=0`); Rust seed parity requires Cargo changes in `src/compiler_rust/`.
+
+## Verification 2026-12-22 (Wave Q1, `linux_aarch64`, `Q_BASE=6cf648788ca05b658d01734fd5a251a34648fc90`)
+
+- **Grep audit for `.is_nil()`:** active non-user call sites remain outside Wave Q1 owned files:
+  - `src/compiler_rust/lib/std/src/fs/mod.spl:103,189` (`result.unwrap().is_nil()`)
+  - `src/compiler_rust/lib/std/src/lms/sys.spl:26` (`result.is_nil()` on `Any` from `_rt_env_get`)
+  - `src/compiler_rust/lib/std/src/mcp/multi_lang/__init__.spl:664` (`result.is_nil()` on `Any` from `_rt_file_read_text`)
+  - `src/compiler_rust/lib/std/src/tooling/core/dependency_fetch.spl:39` (`entries.is_nil()` on `_rt_dir_list`)
+  - `src/os/kernel/loader/test/clang_filesystem_pipeline_owner_v1_spec.spl:142` (`Option<T>.is_nil()`)
+  - `test/01_unit/os/kernel/loader/elf64_spec.spl:70,77` (`Elf64Header?.is_nil()`; currently fails 2/4 on `Option::None.is_nil()`)
+  - `test/01_unit/os/kernel/loader/smf_spec.spl:162` (`SmfHeader?.is_nil()`)
+  - `test/01_unit/os/simpleos_board_hardening_spec.spl:54` (`SimpleOsProtectionMode?.is_nil()`)
+- **Fresh frozen base seed results (`sha256:b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`):**
+  - `test/01_unit/compiler/semantics/is_nil_method_diagnostic_spec.spl` (`--mode=interpreter`): **5/5 PASS** (2824ms)
+  - `test/01_unit/compiler/50.mir/is_nil_mir_rejection_spec.spl` (`--mode=interpreter`): **3/3 PASS** (8381ms)
+  - Dead-branch probe (`if false: val x: i64? = nil; print x.is_nil()`): `DEAD_REACHED`, `RC=0` in both `jit` and `interpreter`
+  - Live `nil.is_nil()`: JIT `Runtime error: Function 'is_nil' not found` (`RC=0`); interpreter prints `true` (`RC=0`)
+  - Live `i64.is_nil()`: JIT `Runtime error: Function 'i64.is_nil' not found` (`RC=0`); interpreter `error: semantic: method 'is_nil' not found on type 'i64' (receiver value: 0)` (`RC=0`)
+  - User-defined `MyBox.is_nil()`: `USER_IS_NIL_OK` in both `jit` and `interpreter`
+- **Decision:** No Rust source edits made; removing `interpreter_method/mod.rs:2084` and `interpreter_helpers/method_dispatch.rs:1221` would break callers and the Rust seed lacks a dead-branch static method validator free of false positives on erased `Any` vs user `Value`/`TypeId`/`HirLiteral`/`RuntimeValue.is_nil()`. Held `verification_pending`.

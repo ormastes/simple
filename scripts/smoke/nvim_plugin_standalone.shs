@@ -1,9 +1,19 @@
 #!/bin/sh
-# Run the standalone plugin checks at the release precheck's source pin.
+# Run the standalone plugin checks or the SDK test-lens fixture at the release precheck's source pin.
 # Set SIMPLE_NVIM_PLUGIN_CHECKOUT to use a local Git source without fetching GitHub.
 set -eu
 
+mode=${1:-}
+case "$#:$mode" in
+    0:|1:--test-lens) ;;
+    *) echo "usage: sh $0 [--test-lens]" >&2; exit 2 ;;
+esac
+
 if ! command -v nvim >/dev/null 2>&1; then
+    if [ "$mode" = "--test-lens" ]; then
+        echo "ERROR: nvim required for test-lens fixture" >&2
+        exit 1
+    fi
     echo "SKIP: nvim not found"
     exit 0
 fi
@@ -47,10 +57,38 @@ if [ "$(git -C "$workspace" rev-parse HEAD)" != "$pin" ]; then
     exit 1
 fi
 
+run_test_lens() {
+    fixture="$workspace/sdk_test_lens.lua"
+    cat >"$fixture" <<'LUA'
+local spec = assert(arg[1], "missing SDK math spec path")
+assert(vim.fn.filereadable(spec) == 1, "math spec cannot be read: " .. spec)
+vim.opt.runtimepath:prepend(vim.fn.getcwd())
+vim.cmd.edit(vim.fn.fnameescape(spec))
+
+local counts = { describe = 0, context = 0, it = 0 }
+for _, block in ipairs(require("simple.test_lens").find_test_blocks(0)) do
+  if counts[block.kind] then
+    counts[block.kind] = counts[block.kind] + 1
+  end
+end
+
+print(("test lens counts: describe=%d context=%d it=%d"):format(counts.describe, counts.context, counts.it))
+assert(counts.describe > 5, "expected more than 5 describe blocks")
+assert(counts.context > 10, "expected more than 10 context blocks")
+assert(counts.it > 100, "expected more than 100 it blocks")
+print("STATUS: PASS simple.nvim SDK test lens")
+LUA
+    nvim --headless -u NONE -i NONE -l "$fixture" "$root/test/feature/usage/math_render_spec.spl"
+}
+
 (
     cd "$workspace"
     # The standalone product's SDK job owns the live LSP initialization check.
     unset SIMPLE_NVIM_SDK SIMPLE_NVIM_WORKSPACE
     echo "Neovim plugin source: $pin"
-    nvim --headless -u NONE -i NONE -l test/headless_smoke.lua
+    if [ "$mode" = "--test-lens" ]; then
+        run_test_lens
+    else
+        nvim --headless -u NONE -i NONE -l test/headless_smoke.lua
+    fi
 )

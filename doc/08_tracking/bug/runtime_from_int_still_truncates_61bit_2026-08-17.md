@@ -365,3 +365,18 @@ claim change to this root record.
   - `wide_int_box_roundtrip_class_spec.spl` -> `3/3 PASS` (`RC=0`) on rebuilt seed
   - `wide_int_boundary_class_spec.spl` -> `3/3 PASS` (`RC=0`) on rebuilt seed
 - **Status:** remains `verification_pending`. Blocker narrowed strictly to end-to-end LLVM AOT execution (static LLVM link exceeds conservative 8 GiB seed-lane scope) and auditing `src/compiler_rust/compiler/src/codegen/llvm/backend_core.rs:1114` (global-array-init `<< 3`).
+
+## 2026-12-22 Wave P1 — `llvm/backend_core.rs` global integer array init fixed and IR tests added; held at `verification_pending`
+
+- **Branch:** `work/rel100-carbon-wave-p1-rust-smf-close-and-llvm-wide-20261222` (base `5f1e910f36e351bc89c58959a4b08dbde7eb362b`)
+- **Seed SHA-256 (unchanged):** `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5` (bootstrap seed uses Cranelift without `--features llvm`, so no seed rebuild was needed)
+- **Evidence:** `doc/08_tracking/evidence/wave_p1_rust_smf_close_and_llvm_wide_2026-12-22.md`
+- Fixed `src/compiler_rust/compiler/src/codegen/llvm/backend_core.rs` (`generate_module_init`, visibility widened to `pub(in crate::codegen::llvm)` matching `declare_globals`): replaced open-coded `builder.build_left_shift(raw, shift, "box")` for non-zero global integer array initializers with `let value_int = get_rt("rt_value_int", 1);` and `call_i64(value_int, &[raw], "init_int")?`, matching `rt_value_bool` directly above it.
+- Added 2 LLVM IR unit tests in `src/compiler_rust/compiler/src/codegen/llvm/functions.rs`:
+  - `shared_emitter_box_int_uses_runtime_helper` — verifies `MirInst::BoxInt` through `LlvmEmitter` emits `call i64 @rt_value_int(i64`, emits no `shl`, and passes `backend.verify()`.
+  - `global_wide_int_array_init_uses_rt_value_int` — verifies a module global `[i64]` containing `1i64 << 61` emits `@rt_value_int(i64 2305843009213693952)`, emits no `shl i64`, and passes `backend.verify()`.
+- Verified (serially under `MemoryMax=8G`, `CARGO_BUILD_JOBS=2`, LLVM `23.1.0`):
+  - `cargo test -p simple-compiler --features llvm --lib shared_emitter_box_int_uses_runtime_helper` -> `1 passed; 0 failed` (`RC=0`)
+  - `cargo test -p simple-compiler --features llvm --lib global_wide_int_array_init_uses_rt_value_int` -> `1 passed; 0 failed` (`RC=0`)
+  - `cargo test -p simple-compiler --features llvm --lib shared_emitter_integer_extraction_uses_tag_aware_runtime` -> `1 passed; 0 failed` (`RC=0`)
+- **Status:** remains `verification_pending`. Blocker `blk_w3b_llvm_aot_and_cargo_boxed_int` narrowed strictly to end-to-end LLVM AOT runtime binary execution.

@@ -1,6 +1,6 @@
 ## Triaged 2026-09-13 — LEFT OPEN, blocked by masking HIR-lowering issue
 
-Status: wait-verify (2026-12-08 ARM64: `editor_jit_import_resolution_spec.spl` 4/4 PASS via `bin/local/simple --mode=interpreter`; strict-JIT run of `src/app/editor/main.spl --version` clears `md_dispatch_motion`/visibility blockers and logs `[engine-demotion] reason=hybrid-interp-splice`; waiting-for eliminating `hybrid-interp-splice` extern fallback and `src/compiler_rust` items 1/2)
+Status: wait-verify (2026-12-22 Wave Q2 ARM64: `font_atlas_pixel_count` and `font_atlas_pixel_at` exported from `src/lib/nogc_sync_mut/text_layout/font_types.spl`; `editor_jit_import_resolution_spec.spl` 4/4 PASS; strict-JIT `src/app/editor/main.spl --version` exits 0 printing `Simple Editor v0.1.0` with 0 `font_atlas_pixel*` visibility errors (all 10 cleared), still logging `[engine-demotion] reason=hybrid-interp-splice` across 103 `rt_*/spl_*` externs; waiting-for `src/compiler_rust` `jit.rs` extern bridge and items 1/2)
 
 Previously (2026-09-13): OPEN, RE-TRIAGED 2026-09-13 — the three filed items are NO LONGER OBSERVABLE because an EARLIER blocker now masks them. Measured on Windows x86_64 with seed `bin/simple` v1.0.0-rc.1: `SIMPLE_LIB=$(pwd)/src bin/simple run src/app/editor/main.spl -- --tui` exits 1 and the only JIT diagnostics emitted are `[jit-fallback] HIR lowering error: Unsupported feature: cannot infer field type while lowering gui_shell_run_sdl: struct ANY field window_title [in src/app/editor/main.spl]: whole module dropped to the interpreter (expect ~100-1000x slowdown)` followed by the matching `[INFO] JIT compilation failed, falling back to interpreter`. Neither `Copy: source vreg VReg(5) not found` (item 1) nor `rt_compile_to_native_with_opt` (item 2) appears at all — HIR lowering aborts the whole module before codegen runs, so those two cannot be confirmed either fixed or still broken from this repro. Item 3 was NOT re-verified: `codegen/instr/calls.rs` has been restructured since filing (`func_name_raw` at :3076, `sffi_name` at :3104-3105, `let func_name: Status: - partial (item 3 fixed; item 1 diagnostic tooling added; item 2 deferred)str = func_name_raw;` at :3109) and the cited line numbers 2362-2369 no longer point at the described code. Left OPEN, with the new masking blocker (`ANY`-typed `window_title` field inference in `gui_shell_run_sdl`) as the actionable next step; it must be cleared before items 1 and 2 can be re-measured.
 
@@ -142,3 +142,27 @@ the `md_dispatch_motion` duplicate-definition collision between
   - `test/01_unit/app/editor/editor_jit_import_resolution_spec.spl`: `outcome=OK declared>=4 executed=4 passed=4 failed=0` (`RC=0`).
   - `tui_split_owner_imports_spec.spl`: `6 passed, 0 failed`; `phase2_editor_type_imports_spec.spl`: `3 passed, 0 failed`; `keybinding_dispatch_spec.spl`: `3 passed, 0 failed`; `md_toggle_bold_spec.spl`: `13 passed, 0 failed`; `editor_hardening_spec.spl`: `56 passed, 3 failed` (pre-existing Windows `is_err` on `bool` for `write_frame`/`start_simple_adapter`).
 - **Status:** `fix-implemented-verification-pending` (`waiting-for:` `src/compiler_rust` items 1/2 native Cranelift `VReg(5)` / ABI extern support and eliminating `hybrid-interp-splice` extern fallback outside this slim sparse worktree).
+
+## Verification Update (2026-12-22, Wave P2, `linux_aarch64`, `F_BASE=5f1e910f36e351bc89c58959a4b08dbde7eb362b`)
+
+- **Disposition:** HELD `verification_pending`.
+- Frozen seed (`sha256: b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`):
+  - `test/01_unit/app/editor/editor_jit_import_resolution_spec.spl` (`--mode=interpreter`): `4/4 PASS` (`rc=0`).
+  - `SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 <tip-seed> run src/app/editor/main.spl --version`: **`rc=1`**!
+    - Emitted `[engine-demotion] reason=hybrid-interp-splice` covering `103` `rt_*/spl_*` extern symbols.
+    - Failed semantic visibility checks with 10 errors for private fn `font_atlas_pixel_at` (3 callers) and `font_atlas_pixel_count` (7 callers) in `src/lib/nogc_sync_mut/text_layout/font_types.spl` imported by `src/lib/gc_async_mut/gpu/engine2d/*.spl`.
+- **Remaining blockers:** preserved `blk_p5a_w3_thor` (`src/compiler_rust/compiler/src/codegen/jit.rs` `hybrid-interp-splice` extern bridge and items 1/2) plus new `blk_p2_b4_font_atlas_visibility` (`src/lib/nogc_sync_mut/text_layout/font_types.spl`).
+- Evidence: `doc/08_tracking/evidence/wave_p2_vp_bug_drain_2026-12-22.md`.
+
+## Verification Update (2026-12-22, Wave Q2, `linux_aarch64`, `Q_BASE=6cf648788ca05b658d01734fd5a251a34648fc90`)
+
+- **Disposition:** HELD `verification_pending`.
+- **Fix:** Added `export font_atlas_pixel_count, font_atlas_pixel_at` in `src/lib/nogc_sync_mut/text_layout/font_types.spl` (preserving all 6 grandfathered functions in `scripts/check/private_import_baseline.txt` and avoiding bare-primitive `pub fn` additions).
+- Frozen seed (`<tip-seed>`, `sha256: b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`):
+  - `test/01_unit/lib/nogc_sync_mut/text_layout/font_atlas_pixel_visibility_spec.spl`: `2/2 PASS` (`rc=0`) in both interpreter and strict-JIT modes.
+  - `test/01_unit/app/editor/editor_jit_import_resolution_spec.spl` (`--mode=interpreter`): `4/4 PASS` (`rc=0`).
+  - `SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 <tip-seed> run src/app/editor/main.spl --version`: **`rc=0`**, printed `Simple Editor v0.1.0`.
+    - All 10 `font_atlas_pixel_at` / `font_atlas_pixel_count` semantic visibility errors are eliminated (`0` matches in stderr).
+    - Still logs `[engine-demotion] reason=hybrid-interp-splice` covering `103` `rt_*/spl_*` extern symbols.
+- **Remaining blocker:** `blk_p5a_w3_thor` (`src/compiler_rust/compiler/src/codegen/jit.rs` `hybrid-interp-splice` extern bridge and items 1/2). Removed resolved `blk_p2_b4_font_atlas_visibility`.
+- Evidence: `doc/08_tracking/evidence/wave_q2_font_atlas_visibility_fix_2026-12-22.md`.

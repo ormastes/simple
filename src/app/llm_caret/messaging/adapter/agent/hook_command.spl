@@ -1,5 +1,8 @@
 """Bounded, redacted, durable provider-hook ingestion."""
 
+use app.llm_caret.hook_launch_checkpoint.{hook_launch_publish}
+use app.llm_caret.messaging.adapter.agent.hook_bridge.{normalize_hook_event}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use app.io.mod.{env_get, current_time_ms}
 use std.io_runtime.{mkdir_p, env_get_opt}
 use std.crypto.sha256.{sha256_text}
@@ -50,6 +53,7 @@ fn run_hook_command(provider: text, event_name: text) -> i64:
     if provider != "claude" and provider != "codex" and provider != "gemini":
         print "ERROR unsupported hook provider: " + provider
         return 2
+    val arrival_us = time_now_unix_micros()
     val payload = redact_env_values(redact(hook_payload(1048576)))
     val database = env_get_opt("LLM_CARET_MESSAGING_DB") ?? ".simple/state/llm-caret-messaging.db"
     val slash = database.last_index_of("/")
@@ -85,6 +89,14 @@ fn run_hook_command(provider: text, event_name: text) -> i64:
     if not queued.ok:
         print "ERROR " + queued.error
         return 1
+    val directory = env_get("CS_HOOK_LAUNCH_DIR") ?? ""
+    if provider == "claude" and directory != "":
+        val decision = normalize_hook_event(provider, event_name)
+        if decision.progress_kind == "approval":
+            hook_launch_publish(directory, arrival_us, "approval")
+        elif decision.progress_kind == "milestone" or decision.progress_kind == "terminal" or
+                decision.progress_kind == "session_end" or event_name == "PostToolUseFailure":
+            hook_launch_publish(directory, arrival_us, "clear")
     print provider_hook_response(provider, event_name, additional_context)
     0
 

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Regression contract for scripts/resource/process-tree-rss-watchdog.pl:
 # extracts parse_proc_stat_record and verifies Linux detached-zombie /proc/<pid>/stat
-# handling (state=Z, ppid=0, pgid=-1, sid=-1, rss=0) while keeping live tasks,
+# handling (state=Z, ppid=0, pgid=-1, sid=-1, rss=0; and the same triple on an
+# auto-reaped S/D/R task with vsize=0, rss=0) while keeping live tasks,
 # nonzero-RSS zombies, nonzero-parent zombies, and partial negative IDs fail-closed.
 # Usage: sh check-watchdog-proc-stat-detached-zombie.shs [watchdog.pl]
 # Verdict convention (guard-soundness wave 4): em-dash PASS —/FAIL —/ERROR —
@@ -23,9 +24,10 @@ my $code = "use strict; use warnings;\n$fn\n1;\n";
 eval $code or gate_fail("failed to load parse_proc_stat_record: $@");
 
 sub mkstat {
-    my ($pid, $comm, $state, $ppid, $pgrp, $sid, $start, $rss) = @_;
+    my ($pid, $comm, $state, $ppid, $pgrp, $sid, $start, $rss, $vsize) = @_;
+    $vsize = 0 unless defined $vsize;
     my @mid = (0) x 15;
-    return "$pid ($comm) $state $ppid $pgrp $sid @mid $start 0 $rss 0\n";
+    return "$pid ($comm) $state $ppid $pgrp $sid @mid $start $vsize $rss 0\n";
 }
 
 # 1. Exact observed detached zombie (Linux do_task_stat !pid_alive)
@@ -53,9 +55,16 @@ gate_fail("zombie with ppid=1 and negative ids must die") unless $@ && $@ =~ /ma
 eval { parse_proc_stat_record(13, mkstat(13, "sh", "Z", 0, -1, 100, 100, 0), 4) };
 gate_fail("zombie with partial negative ids must die") unless $@ && $@ =~ /malformed \/proc\/13\/stat/;
 
-# 6. Live sleeping task with ppid=0, pgid=-1, sid=-1 -> fail-closed
-eval { parse_proc_stat_record(14, mkstat(14, "sh", "S", 0, -1, -1, 100, 0), 4) };
-gate_fail("live S task with negative ids must die") unless $@ && $@ =~ /malformed \/proc\/14\/stat/;
+# 6. Exact observed auto-reaped S task (!pid_alive triple, vsize=0, rss=0) -> undef;
+#    the same triple with any memory (rss or vsize) -> fail-closed
+my $obs_s = "2925382 (sleep) S 0 -1 -1 0 -1 4227084 63 0 0 0 0 0 0 0 20 0 0 0 176843083 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 3 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+my $rs = eval { parse_proc_stat_record(2925382, $obs_s, 4) };
+gate_fail("observed dead S task threw: $@") if $@;
+gate_fail("observed dead S task must return undef") if defined $rs;
+eval { parse_proc_stat_record(14, mkstat(14, "sh", "S", 0, -1, -1, 100, 1), 4) };
+gate_fail("S task with negative ids and rss=1 must die") unless $@ && $@ =~ /malformed \/proc\/14\/stat/;
+eval { parse_proc_stat_record(17, mkstat(17, "sh", "S", 0, -1, -1, 100, 0, 4096), 4) };
+gate_fail("S task with negative ids and vsize>0 must die") unless $@ && $@ =~ /malformed \/proc\/17\/stat/;
 
 # 7. Normal attached zombie -> record with zombie=1, rss=0
 my $az = eval { parse_proc_stat_record(15, mkstat(15, "sh", "Z", 1234, 1234, 1234, 555, 0), 4) };
@@ -67,5 +76,5 @@ my $lt = eval { parse_proc_stat_record(16, mkstat(16, "simple", "R", 1234, 1234,
 gate_fail("live task threw: $@") if $@;
 gate_fail("live task mismatch") unless defined($lt) && $lt->{zombie} == 0 && $lt->{rss} == 40 && $lt->{parent} == 1234 && $lt->{group} == 1234 && $lt->{session} == 1234 && $lt->{identity} eq "t777";
 
-print "PASS — 8 parse_proc_stat_record detached-zombie cases verified\n";
+print "PASS — 10 parse_proc_stat_record detached-zombie cases verified\n";
 '

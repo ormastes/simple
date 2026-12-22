@@ -636,3 +636,13 @@ Specs (Windows bootstrap seed evidence):
 - `SEED` (`7822808a`) `test/01_unit/compiler/hygiene/test_only_function_isolation_spec.spl`: `4 total, 4 passed, 0 failed`.
 - `SEED` (`7822808a`) `test/03_system/compiler/hygiene/test_only_function_isolation_acceptance_spec.spl`: `4 total, 4 passed, 0 failed`.
 - Live source grep confirms Rust seed residuals remain test-only (`should_keep_selective_export` at `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:539`, `filter_glob_import` at `src/compiler_rust/compiler/src/module_resolver/resolution.rs:1186`, `FunctionDef` decorator helpers at `src/compiler_rust/parser/src/ast/nodes/definitions.rs:119-135`).
+
+## 2026-12-22 Wave Q3 verification & false-close hole fix (`linux_aarch64`)
+
+- Base commit: `6cf648788ca05b658d01734fd5a251a34648fc90`, frozen bootstrap seed SHA-256 `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`.
+- `test/01_unit/compiler/hygiene/test_only_function_isolation_spec.spl`: `4 total, 4 passed, 0 failed` (`317ms`, `rc=0`).
+- `test/03_system/compiler/hygiene/test_only_function_isolation_acceptance_spec.spl`: `4 total, 4 passed, 0 failed` (`355ms`, `rc=0`).
+- `test/01_unit/compiler/driver/bootstrap_post_entry_lowering_source_spec.spl`: `3 total, 3 passed, 0 failed` (`315ms`, `rc=0`).
+- Live `git grep` at `Q_BASE` confirms Rust seed residuals remain present: `should_keep_selective_export` (`src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:539`), `filter_glob_import` (`src/compiler_rust/compiler/src/module_resolver/resolution.rs:1228`), `FunctionDef::{is_property_test,is_snapshot_test,is_test}` (`src/compiler_rust/parser/src/ast/nodes/definitions.rs:119,127,135`).
+- **False-close hole plugged:** `tracking close bug test_only_functions_family_census_2026-08-04 --dry-run` previously returned `allowed_common_global` (`rc=0`) despite open blocker `blk_stage2_owner_triage`. Added explicit `bug_scope_selectors`, 2 unmet acceptance criteria (`crit_stage2_owner_triage`, `crit_native_selfhost_verify`) with `not_run` receipts, and blocker `blk_native_selfhost_verify`.
+- Remains `verification_pending` (`tracking close` now refuses: `verification_pending`, `rc=1`). Evidence: `doc/08_tracking/evidence/wave_q3_vp_bug_drain_2026-12-22.md`.

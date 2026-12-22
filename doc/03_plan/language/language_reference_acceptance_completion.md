@@ -141,13 +141,15 @@ and `R-DANGLING-REF`, naming the old path and the existing declaration. The
 draft closed unmerged. The [release fix](https://github.com/ormastes/simple/pull/19003)
 passed its separate healthy run on the same base.
 
-Two further standard `pull_request` jobs verified refusals on the GitHub
-synthetic merge candidates. Both fixtures closed unmerged.
+The following standard `pull_request` jobs verified refusals on the GitHub
+synthetic merge candidates. All four fixtures closed unmerged.
 
 | Mutation | PR head | Event base | Synthetic merge | Required traceability result |
 | --- | --- | --- | --- | --- |
 | The queue manual section `S2 reset pending` names `AC-QUEUE-99` in place of `AC-QUEUE-02`. | `985979f28c070e275a79d9df3460e48fe8cb5dcc` | `58d6f32cf1b6932710d995ee6119f68efd977016` | `750e51f262164402cc230c8e26fbad46957fdf21` | Exit `1`, `TRACE-REF` rule `R-QUEUE-MANUAL-BINDING-S2`. [Hosted job](https://github.com/ormastes/simple/actions/runs/50932162613/job/157226983402) |
 | A synthetic SSpec receipt names an earlier commit with the same tree, and its fixture checksum is recomputed. | `3a6aa8ef80783320590dd1ad8f428a9cdc22abf5` | `4fba817cca6f0374e390763dd50942b5326ad86a` | `2edf39b74fdeb02838c39eec1be22cd7dd7a4952` | Structural replay passed. The selected Node suite passed 56 of 57 cases and exited `1` on `SSpec field source_commit mismatch`. [Hosted job](https://github.com/ormastes/simple/actions/runs/50765984931/job/156656703742) |
+| The verifier permits zero broad SSpec executions. | `e3445dc7636af1c10c6e47039b552142f0e7d12b` | `6fbca4a888a93b79805c754958d3d62c3ad2e28d` | `3055ff77f54028b1f48fe8011de814f2bb5f9324` | The selected Node suite passed 59 of 60 cases and exited `1` because `zero broad or pilot tally is refused` reported `Missing expected exception`. The missing-receipt control passed. [Hosted job](https://github.com/ormastes/simple/actions/runs/50940153034/job/157253960537) |
+| Synthetic queue worker events name the Phase 3 producer digest in place of the selected full CLI digest, and the event file checksum is recomputed. | `ebe682c3ead107e05794bd1bf0052ae2051954cb` | `abd2358f92493397ef5d36781836b437a8f6664b` | `6ab93ce79ee06872305a90d9b064f3022218d5cc` | The selected Node suite passed 59 of 60 cases and exited `1` on `queue events do not bind the managed attempt and compiler`. The zero-execution and missing-receipt controls passed. [Hosted job](https://github.com/ormastes/simple/actions/runs/50941165320/job/157257353176) |
 
 In a scratch clone, fetch the queue manual candidate and replay the trace gate.
 The expected result is exit `1` with the same `TRACE-REF` rule.
@@ -159,8 +161,19 @@ sh scripts/check/trace-enforce-gate.shs --range \
   58d6f32cf1b6932710d995ee6119f68efd977016..750e51f262164402cc230c8e26fbad46957fdf21
 ```
 
-The stale-source result covers synthetic receipt validation. Qualified
-interpreter execution and hosted `merge_group` validation remain pending.
+For the zero-execution and stale-worker controls, fetch and check out the
+corresponding synthetic merge in the table (one at a time). Then use the same
+Node command as the required PR step. Each candidate has one intended failing
+test and exits `1`.
+
+```sh
+node --test scripts/check/tests/queue-pilot-intake-test.cjs \
+  scripts/check/tests/whole-test-actions-handoff-test.cjs \
+  scripts/check/tests/pack-release-pr-source-test.cjs
+```
+
+The receipt results cover synthetic evidence validation. Qualified interpreter
+execution and hosted `merge_group` validation remain pending.
 
 `ormastes/simple` is public and owned by a user account. GitHub requires
 organization ownership for a public repository to use its native merge queue.
@@ -994,7 +1007,7 @@ $env:SIMPLE_NO_BOOTSTRAP_DELEGATE = '1'
 powershell.exe -NoProfile -File scripts/check/measure-compact-callbacks.ps1 -SimpleBinary $cli -Samples 3
 ```
 
-Keep the printed `results.sdn` path, adjacent stdout and stderr logs, and the harness exit status. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`. The harness reports warmup failures in its exit status.
+Keep the printed `results.sdn` path, adjacent stdout and stderr logs, and the harness exit status. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`. The harness publishes the receipt only after warmups, samples, and input checks pass. For historical v2 receipts, check the original harness exit status because the measured rows omit warmups.
 
 Pair rows by case and iteration. Each of six cases uses the same callback and accumulator bodies for both runs. The zero-call control starts at index 128 and must print `0`. The workload starts at index 0, calls the callback 128 times and must print `8256`. Both assert their sums. The script warms all 12 programs, rotates pairs, and reverses each pair's order on successive passes. The LF-normalized fixture tree is `9b3736a0048870a096f33669c34d19844bbc3198`.
 
@@ -1053,9 +1066,10 @@ Set `admitted_tool_dir` to the verified runtime bundle's `bin` directory or the 
   mkdir "$sample_root"
   /usr/bin/time --version >"$sample_root/time-version.txt"
   grep -q 'GNU Time' "$sample_root/time-version.txt"
-  sha256sum /usr/bin/time \
+  set -- \
     doc/07_guide/quick_reference/syntax_quick_reference.md \
-    doc/07_guide/language/syntax.md doc/07_guide/language/type_system.md \
+    doc/07_guide/language/syntax.md doc/07_guide/language/type_system.md
+  sha256sum /usr/bin/time "$@" \
     config/traceability/language-reference-examples.sdn >"$sample_root/input-sha256.txt"
   printf '%s\n' "$host_label" >"$sample_root/host.txt"
   uname -srm >>"$sample_root/host.txt"
@@ -1075,12 +1089,47 @@ Set `admitted_tool_dir` to the verified runtime bundle's `bin` directory or the 
     NR == 2 && /^peak_rss_kib: [0-9]+$/ && $2 > 0 { peak = 1 }
     END { exit !(NR == 2 && wall && peak) }
   ' "$sample_root/lane-time.sdn"
+
+  {
+    printf '%s\n' 'extractions |path, input_bytes, fences_per_call, register_calls, execute_calls, register_ns, execute_ns|'
+    for page do
+      name=${page##*/}
+      bytes=$(wc -c <"$page")
+      awk -F ', ' -v page="$page" -v bytes="$bytes" '
+        /^sdoctest_extract:/ {
+          sub(/\r$/, "")
+          register = ($1 == "sdoctest_extract: [\"register\"")
+          execute = ($1 == "sdoctest_extract: [\"execute\"")
+          if (NF != 5 || (!register && !execute) || $2 !~ /^[0-9]+$/ ||
+              $2 + 0 != bytes + 0 || $3 !~ /^[1-9][0-9]*$/ ||
+              $4 !~ /^[0-9]+$/ || $5 != "\"" page "\"]" ||
+              (records && $3 != fences)) {
+            rejected = 1
+            next
+          }
+          fences = $3
+          records++
+          if (register) { registrations++; registration_ns += $4 }
+          else { executions++; execution_ns += $4 }
+        }
+        END {
+          if (rejected || !records) {
+            print "missing or invalid extraction records for " page > "/dev/stderr"
+            exit 1
+          }
+          printf "  \"%s\", %d, %d, %d, %d, %.0f, %.0f\n", page, bytes, fences,
+                 registrations, executions, registration_ns, execution_ns
+        }
+      ' "$sample_root/receipts/md-${name%.md}.log"
+    done
+  } >"$sample_root/extractions.sdn.pending"
+  mv "$sample_root/extractions.sdn.pending" "$sample_root/extractions.sdn"
 )
 ```
 
 Keep the three per-page logs and SDN receipts, `md-language-reference-summary.sdn`, and the admission record with the timing files. Compare successful lanes with matching page and inventory hashes and identical executed IDs. GNU Time reports elapsed wall seconds and maximum resident set in KiB for the measured command. This whole-lane measurement includes resolver validation and receipt work. It does not sum concurrent process memory or give per-page elapsed times.
 
-Each per-page log contains `sdoctest_extract` records with path, phase, logical input bytes, fence count, and monotonic extraction time in nanoseconds. Count actual `register` and `execute` events for the page and compare their durations. A `list` event belongs to the separate listing route. Logical input bytes describe file size. Use the separate trace observer run for file-open or subprocess counts, and keep tracing outside the timed run. Measure the qualified baseline before changing extraction behavior.
+Keep `extractions.sdn` with the raw logs. The post-run check requires at least one valid extraction record per page and counts every `register` and `execute` event, including repeated events with identical values. Either phase can supply the only extraction after a change. A successful test verdict can coexist with missing profile records and does not establish a measurement by itself. The report's logical input bytes are the file size, and the fence count includes blocks before ignore filtering. Extraction times use the runner's monotonic clock and exclude later test execution. A `list` event belongs to the separate listing route. Use the separate trace observer run for file-open or subprocess counts, and keep tracing outside the timed run. Measure the qualified baseline before changing extraction behavior.
 
 ### Loader alias fixture on Windows
 
@@ -1350,7 +1399,35 @@ and stdout SHA-256 was
 The `loader-production-5f0fd92/evidence/evidence.sha256` manifest hash was
 `ced901b316b303640c1ff8482a3bd5efb9bfde91a53df8a21d62928ed036aa68`.
 
-The standalone pre-open constructor test still requires a source-bound
+### Linux checked admission while the original provider stays open
+
+On Linux x86_64 at `d877759dc40895a77da1643a3c0dba05abdb7c8d`, a C caller
+kept provider A open and replaced its path with provider B. Given A's digest,
+`spl_dynlib_admit_exact_checked_v1` returned status 4 and cleared the output
+handle. B's constructor marker remained absent. Given B's own digest, the
+loader admitted B. The caller observed the exact marker bytes before looking
+up B's query symbol. A returned 42 before replacement, after refusal and
+after B's admission. Both closes succeeded.
+
+The [receipt](../../08_tracking/evidence/langref_linux_checked_loader_preopen/receipt.sdn)
+records one native execution and its [output](../../08_tracking/evidence/langref_linux_checked_loader_preopen/run.stdout).
+The [C observer](../../08_tracking/evidence/langref_linux_checked_loader_preopen/observe.c)
+uses the stock selfcheck's C string adapter. It does not exercise Simple value
+conversion or provider policy. The marker records occurrence only.
+
+Run the [replay](../../08_tracking/evidence/langref_linux_checked_loader_preopen/replay.shs)
+from a Linux checkout containing the recorded commit, with Ubuntu Clang 18,
+GNU ld and executable shared memory. The replay archives the pinned runtime
+and fixtures and writes fresh manifests alongside its results.
+
+```sh
+evidence=doc/08_tracking/evidence/langref_linux_checked_loader_preopen
+run_root=$(mktemp -d /dev/shm/checked-loader.XXXXXXXX)
+sh "$evidence/replay.shs" "$PWD" "$run_root/run"
+cmp "$evidence/run.stdout" "$run_root/run/run.stdout"
+```
+
+The standalone Simple pre-open constructor test still requires a source-bound
 native `APP_BIN`. Live Simple rebinding, transactional rollback and
 reclamation of successful snapshots still require their own execution
 evidence.
@@ -1889,6 +1966,26 @@ not carry the admitted manager workspace, manifest writer, worker template or co
 On Linux the admitted worker also needs its owned writable cgroup-v2 parent for enforced memory limits. The hosted typed queue lane
 reports blocked with zero executions when those inputs are missing. The direct checker output
 remains diagnostic evidence until the matching BuildRunner job and artifacts also verify.
+
+#### Hosted offline queue controls
+
+The protected [Typed Queue Offline Controls job](https://github.com/ormastes/simple/actions/runs/50943024179/job/157263567562)
+passed on `3c3f953b45dad819c1844d347fabcb574b505c56` with Ubuntu 24.04
+and Node.js 20.20.2. It checked synthetic fixture generation and diagnostics,
+344 lane and receipt controls, 11 managed-adapter controls, and 47 intake
+and handoff controls. The managed API test includes the missing and mismatched
+firmware-provider receipts introduced in [#19371](https://github.com/ormastes/simple/pull/19371).
+
+Dispatch those stock controls on the current protected release revision with:
+
+```sh
+gh workflow run whole-test-lanes.yml --repo ormastes/simple --ref release/1.0.0 \
+  -f lanes=typed-queue-controls -f mode=interpreter
+```
+
+The workflow skips the Phase 4 resolver and the execution lanes in this mode.
+The passing job verifies the harness and receipt checks. Actual interpreted
+and native typed queue execution still require admitted tools.
 
 ## Order and completion
 

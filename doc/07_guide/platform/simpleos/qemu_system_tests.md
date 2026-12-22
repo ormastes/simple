@@ -921,3 +921,19 @@ If recovery fails and `fat32_mount_ready()` is false, remount the volume before
 use. An unsupported recovery request on an ordinary unprovisioned volume
 returns an error and leaves that mount available. An I/O error on a previously
 admitted journal is a separate failure and withdraws the mount.
+
+## ARM64 string lifetime
+
+Run `sh scripts/check/check-simpleos-arm64-runtime-owner-contract.shs --string-lifetime`
+with Clang, LLD and QEMU for AArch64 available. The 1 GiB guest checks reuse
+of short and large allocations, literal protection, an explicit retain, invalid
+and repeated releases, and aliases held by arrays or returned by repeat.
+The default invocation checks symbol ownership with llvm-nm.
+
+The single-owner boot arena tracks live strings without changing the offsets
+of their lengths or bytes. Short blocks return to size-specific lists. Large
+blocks return to the arena allocator. A release returns 1 only on reclamation.
+Interned literals and values stored in containers without matching release
+hooks stay allocated for the arena lifetime. A handle must never be used
+after a successful release. Pointer handles cannot distinguish an old handle
+from a new allocation that reuses the same address.
