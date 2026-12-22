@@ -20,13 +20,16 @@
 #
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
-#       [--tier local] [--range <B..H>] [--jobs 8] [--budget 240] [--repo <ROOT>]
+#       [--candidate-ref <PR_MERGE_SHA>] [--tier local] [--range <B..H>]
+#       [--jobs 8] [--budget 240] [--repo <ROOT>]
 #   sh scripts/check/run-trusted-base-gate.shs --selftest
+# Capability: trusted-pr-candidate-ref-v1
 
 set -eu
 
 BASE_SHA=""
 HEAD_SHA=""
+CANDIDATE_REF=""
 TIER="local"
 RANGE=""
 JOBS=8
@@ -348,6 +351,9 @@ while [ "$#" -gt 0 ]; do
         --selftest) SELFTEST=1; shift ;;
         --base) BASE_SHA="$2"; shift 2 ;;
         --ref) HEAD_SHA="$2"; shift 2 ;;
+        --candidate-ref)
+            [ -n "${2:-}" ] || die "--candidate-ref requires the exact PR merge SHA"
+            CANDIDATE_REF="$2"; shift 2 ;;
         --tier) TIER="$2"; shift 2 ;;
         --range) RANGE="$2"; shift 2 ;;
         --jobs) JOBS="$2"; shift 2 ;;
@@ -372,8 +378,26 @@ fi
 if [ -z "$REPO_ROOT" ]; then
     REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 fi
+GATE_REF=$HEAD_SHA
+if [ -n "$CANDIDATE_REF" ]; then
+    for _pin in "$BASE_SHA" "$HEAD_SHA" "$CANDIDATE_REF"; do
+        case $_pin in *[!0-9a-f]*) die "expected exact PR candidate and parent SHAs" ;; esac
+        [ "${#_pin}" -eq 40 ] || die "expected exact PR candidate and parent SHAs"
+    done
+    _checkout=$(git --no-replace-objects -C "$REPO_ROOT" rev-parse --verify HEAD) ||
+        die "cannot read PR candidate checkout"
+    [ "$_checkout" = "$CANDIDATE_REF" ] || die "checkout differs from exact PR candidate"
+    _raw_commit=$(git --no-replace-objects -C "$REPO_ROOT" cat-file commit "$CANDIDATE_REF") ||
+        die "cannot read exact PR candidate commit"
+    _parents=$(printf '%s\n' "$_raw_commit" | sed -n '/^$/q; /^parent /p')
+    [ "$_parents" = "$(printf 'parent %s\nparent %s' "$BASE_SHA" "$HEAD_SHA")" ] ||
+        die "PR candidate parents differ from exact base and author head"
+    [ -z "$RANGE" ] || [ "$RANGE" = "$BASE_SHA..$CANDIDATE_REF" ] ||
+        die "PR candidate range differs from exact base and candidate"
+    GATE_REF=$CANDIDATE_REF
+fi
 if [ -z "$RANGE" ]; then
-    RANGE="$BASE_SHA..$HEAD_SHA"
+    RANGE="$BASE_SHA..$GATE_REF"
 fi
 
 # Verify BASE_SHA resolves and contains the trusted runner + manifest.
@@ -400,6 +424,8 @@ trap cleanup EXIT
 trap 'exit 2' INT TERM
 
 checkout_sha=$(git -C "$REPO_ROOT" rev-parse --verify HEAD)
+[ -z "$CANDIDATE_REF" ] || [ "$checkout_sha" = "$CANDIDATE_REF" ] ||
+    die "checkout changed after PR candidate validation"
 candidate_index=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path index)
 shared_index=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --shared-index-path)
 git -C "$REPO_ROOT" worktree add --no-checkout --quiet --detach "$TRUSTED_ROOT" "$checkout_sha"
@@ -613,7 +639,7 @@ RUN_GATE_TIER_ROOT="$TRUSTED_ROOT" PRIVATE_IMPORT_BASE="$BASE_SHA" \
     sh "$TRUSTED_ROOT/scripts/check/run-gate-tier.shs" \
     --tier "$TIER" \
     --range "$RANGE" \
-    --ref "$HEAD_SHA" \
+    --ref "$GATE_REF" \
     --base "$BASE_SHA" \
     --manifest-rev "$BASE_SHA" \
     --jobs "$JOBS" \
