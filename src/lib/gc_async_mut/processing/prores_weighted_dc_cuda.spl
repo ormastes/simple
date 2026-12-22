@@ -1,0 +1,87 @@
+"""CUDA lowering for a batch of prevalidated signed ProRes weighted DC values."""
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_htod, cuda_memcpy_dtoh}
+use std.nogc_sync_mut.cuda.{cuda_device_identity}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, rt_ptr_write_u8, rt_ptr_read_u8}
+
+val WEIGHTED_DC_PTX = """
+.version 6.0
+.target sm_52
+.address_size 64
+.visible .entry prores_dc(.param .u64 addr, .param .u32 count) {
+.reg .pred p;
+.reg .b32 x,n,lane,g,b,t;
+.reg .b64 base,off;
+mov.u32 g,%ctaid.x;
+mov.u32 b,%ntid.x;
+mov.u32 t,%tid.x;
+mad.lo.u32 lane,g,b,t;
+ld.param.u32 n,[count];
+setp.ge.u32 p,lane,n;
+@p bra done;
+ld.param.u64 base,[addr];
+mul.wide.u32 off,lane,2;
+add.u64 base,base,off;
+ld.global.s16 x,[base];
+add.s32 x,x,1;
+shr.s32 x,x,1;
+add.s32 x,x,8;
+shr.s32 x,x,4;
+add.s32 x,x,512;
+max.s32 x,x,4;
+min.s32 x,x,1019;
+st.global.u16 [base],x;
+done:
+ret;
+}
+"""
+
+struct ProResCudaDcBatch:
+    device_identity: i64
+    samples: [u16]
+
+fn prores_cuda_weighted_dc(input: [i16]) -> Result<ProResCudaDcBatch, text>:
+    val count = input.len()
+    if count < 1 or count > 1048576:
+        return Err("weighted DC batch outside provider limit")
+    var session = CudaSession.create()
+    if session.init() != CUDA_SUCCESS:
+        return Err("CUDA session unavailable")
+    val id = cuda_device_identity(session.device)
+    if id <= 0 or session.load_module(WEIGHTED_DC_PTX) <= 0:
+        session.shutdown()
+        return Err("CUDA device identity or module unavailable")
+    val bytes = count * 2
+    val device = session.alloc(bytes)
+    val staging = raw_alloc(bytes)
+    val params = raw_alloc(32)
+    var samples: [u16] = []
+    var completed = false
+    if device > 0 and staging != 0 and params != 0:
+        for i in 0..count:
+            val value = input[i] as i64
+            rt_ptr_write_u8(staging, i * 2, value & 255)
+            rt_ptr_write_u8(staging, i * 2 + 1, (value >> 8) & 255)
+        raw_write_i64(params, 0, device)
+        raw_write_i64(params, 8, count)
+        raw_write_i64(params, 16, params)
+        raw_write_i64(params, 24, params + 8)
+        if cuda_memcpy_htod(device, staging, bytes) == CUDA_SUCCESS:
+            val launch = session.launch_kernel_args("prores_dc", (count + 127) / 128, 1, 1, 128, 1, 1, params + 16)
+            val sync = session.sync()
+            if launch == CUDA_SUCCESS and sync == CUDA_SUCCESS and cuda_memcpy_dtoh(staging, device, bytes) == CUDA_SUCCESS:
+                for i in 0..count:
+                    samples.push((rt_ptr_read_u8(staging, i * 2) + 256 * rt_ptr_read_u8(staging, i * 2 + 1)) as u16)
+                completed = true
+    if params != 0:
+        raw_free(params, 32)
+    if staging != 0:
+        raw_free(staging, bytes)
+    val retired = session.retire_owned_native_context()
+    if not retired:
+        return Err("CUDA context retirement unconfirmed")
+    if not completed:
+        return Err("CUDA weighted DC execution or readback failed")
+    Ok(ProResCudaDcBatch(device_identity: id, samples: samples))
+
+export ProResCudaDcBatch, prores_cuda_weighted_dc
