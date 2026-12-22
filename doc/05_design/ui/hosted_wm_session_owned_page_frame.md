@@ -1,6 +1,6 @@
 # Hosted window pages: one themed document, painted by its session
 
-Status: proposal, no code. Everything below was read from the source at `3c4a7c3324a7e`; nothing was measured. Statements marked (open) must be checked first.
+Status: step 1 is written (cb03654a6a8fb, branch `work/rel100-theme-hoststyle-20261222`) but not compiled or run. Step 2 has no code. The rest was read from the source at `3c4a7c3324a7e`; nothing was measured. Statements marked (open) must be checked first.
 
 ## Problem
 
@@ -23,7 +23,19 @@ Browser windows already use steps 2 and 3, with a worker process in between (`ho
 
 ## Answers
 
-**Who adds the theme.** `BrowserSession`, through a new `set_host_style(css, root_attributes, body_classes)`. `render_html_document` emits the host CSS before the page's own styles, like a browser's user-agent sheet, so page rules still win. The window manager calls it when a session is created and for every session when the theme changes; it raises `style_revision`, which already means "restyle, keep the document". The classes of `#wm-app-content` go on `<body>` in the serialized document only, so page scripts do not see an extra element. Only two theme rules name `#app` (`#app > .layout-vbox, #app > .layout-hbox`, in the glass and liquid families); they need a second selector from the theme lane. (open) Whether `.widget-panel` on `<body>` paints exactly like the wrapper: compare pixels in all four themes.
+**Who adds the theme.** `BrowserSession`, through `set_host_style(BrowserHostStyle)`: a style sheet, attributes for `<html>`, and attributes for the two wrapper elements (`#app`, `#wm-app-content`). `render_html_document` writes the host CSS as an ordinary first `<style>`, so a page rule wins at equal specificity, and puts the wrappers around the children of `<body>`. The window manager calls it when a session is created and for every session when the theme changes; it raises `style_revision`.
+
+**Why the wrappers stay.** The goal of step 2 is identical pixels. The theme classes on `<body>` would change them: the translucent `--app-surface` would be painted once instead of twice, a page's `body {}` rule would lose to `.widget-panel`, `body > x` selectors would match differently, and `100vh` would no longer leave out the padding. The wrappers exist only in the serialized document. Three places translate:
+
+- layout keys: `path:0/0/<rest>` in the painted document is `path:<rest>` in the page, and the wrappers themselves belong to `<body>`;
+- the layout readback matches the children of the inner wrapper with the children of the page's `<body>`, and offsets skip the wrappers;
+- animation events of a wrapper are not delivered to the page.
+
+**Differences from today's document that remain:**
+
+- The page's `<html>` and `<body>` attributes now apply; today they are dropped.
+- The page's `<style>` elements stand in `<head>`; today they are inside the wrapper and count for `:first-child` and `:nth-child`.
+- A theme with `transition` rules makes every state change in a window do a layout for the readback. The cost is to be measured before step 2.
 
 **CPU and Vulkan.** `SimpleWebRenderSession.render` returns backend-neutral Draw IR. `Engine2dCompositorBackend.create_from_env` executes it on the selected backend, and the receipt names the backend that ran. `BrowserSession.render_to_pixels` is not suitable: it creates a renderer per call and takes no scroll offset. What is missing: the result comes back as pixels and is uploaded again when the window is presented. Today's path does that too, so this is no loss, but it is not a pure GPU path. (open) Whether one raster can serve several window sizes in turn; the browser path recreates its raster when the size changes.
 
@@ -49,7 +61,7 @@ Browser windows already use steps 2 and 3, with a worker process in between (`ho
 | `src/os/hosted/hosted_web_content_session.spl` | yes |
 | `src/os/hosted/hosted_entry.spl` | yes |
 | `src/os/compositor/host_compositor_core.spl`, `wm_action_lifecycle.spl` | yes |
-| `config/themes/families/{glass,liquid}/widgets/defaults.css` | no; theme lane |
+| `src/lib/gc_async_mut/gpu/browser_engine/dom_accessors.spl`, `script/layout_readback.spl` | no |
 
 The `src/os` part needs the same approval and forward-port to simple-os as the current changes.
 
@@ -64,11 +76,12 @@ Expected to get faster: scrolling (no layout, only the visible part), hovering, 
 
 ## Smallest first step
 
-`set_host_style` in `BrowserSession`, without any change under `src/os`. One native spec:
+`set_host_style` in `BrowserSession`, without any change under `src/os`. One native spec, `browser_session_host_style_spec.spl`:
 
 1. `getBoundingClientRect` of a themed button equals the box in a layout of today's wrapped document.
 2. Setting `data-ui-hover` through `set_ui_state_attribute` starts a transition (needs RW-2/3).
 3. An empty host style leaves `render_html_document` byte-identical.
+4. The painted pixels equal those of a page that has the same frame in its own markup.
 
 Second step: one local window painted through `render_session` behind an environment switch, compared pixel by pixel with today's path in four themes and on both backends. Only when that is equal does the old path go.
 
