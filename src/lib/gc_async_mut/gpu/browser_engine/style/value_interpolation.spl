@@ -1,0 +1,675 @@
+#![allow(primitive_api)] # CSS computed values: numbers, 8-bit channels and px lengths
+# Interpolation of computed CSS values for transitions and keyframes.
+#
+# A value is parsed once into typed components; `web_anim_value_at` is then a
+# pure function of the two endpoints and the eased progress. Rules:
+# - colour: CSS Color 4 sec. 12, premultiplied, 8-bit endpoints and result;
+# - box-shadow: CSS Backgrounds 3 "shadow lists": the shorter list is padded
+#   with transparent zero shadows, an `inset` mismatch is not interpolable;
+# - transform: CSS Transforms 1 sec. 11 and 2 sec. 10: matching functions one
+#   by one, the first mismatch and all after it by matrix decomposition.
+
+use std.common.math.math.{math_sqrt, math_sin, math_cos, MATH_PI}
+use std.common.math.special.{atan2_f64}
+use std.common.animation.timing.{TimingFunction, evaluate_timing}
+use std.gc_async_mut.gpu.browser_engine.dom_color.{parse_color_value_checked}
+
+pub val WEB_ANIM_DISCRETE: i32 = 0
+pub val WEB_ANIM_NUMBER: i32 = 1
+pub val WEB_ANIM_COLOR: i32 = 2
+pub val WEB_ANIM_SHADOW: i32 = 3
+pub val WEB_ANIM_TRANSFORM: i32 = 4
+
+# One shadow layer; `rgba` holds four 8-bit channels as numbers.
+pub class WebAnimShadow:
+    inset: bool
+    lengths: [f64]
+    rgba: [f64]
+
+# One transform function reduced to a 2D primitive:
+# "t" translate [x px, x %, y px, y %], "s" scale [x, y], "r" rotate [deg],
+# "k" skew [x deg, y deg], "x" skewX [deg], "y" skewY [deg],
+# "m" matrix [a, b, c, d, e, f]. The three skews do not match each other.
+pub class WebAnimTransformFn:
+    kind: text
+    args: [f64]
+
+pub class WebAnimValue:
+    kind: i32
+    raw: text
+    num: f64
+    unit: text
+    rgba: [f64]
+    shadows: [WebAnimShadow]
+    fns: [WebAnimTransformFn]
+
+fn _wav(kind: i32, raw: text, num: f64, unit: text, rgba: [f64], shadows: [WebAnimShadow], fns: [WebAnimTransformFn]) -> WebAnimValue:
+    WebAnimValue(kind: kind, raw: raw, num: num, unit: unit, rgba: rgba, shadows: shadows, fns: fns)
+
+pub fn web_anim_discrete(raw: text) -> WebAnimValue:
+    _wav(WEB_ANIM_DISCRETE, raw, 0.0, "", [], [], [])
+
+pub fn web_anim_number(num: f64, unit: text) -> WebAnimValue:
+    _wav(WEB_ANIM_NUMBER, "", num, unit, [], [], [])
+
+pub fn web_anim_color(r: i64, g: i64, b: i64, a: i64) -> WebAnimValue:
+    _wav(WEB_ANIM_COLOR, "", 0.0, "", [r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64()], [], [])
+
+# reason: Style keeps colours as 0xAARRGGBB
+pub fn web_anim_color_argb(argb: u32) -> WebAnimValue:
+    web_anim_color(
+        ((argb >> 16) & 255u32).to_i64(), ((argb >> 8) & 255u32).to_i64(),
+        (argb & 255u32).to_i64(), ((argb >> 24) & 255u32).to_i64())
+
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
+
+# A decimal with at most six fraction digits, no exponent and no "-0".
+pub fn web_anim_num_text(v: f64) -> text:
+    if v != v:
+        return "0"
+    val neg = v < 0.0
+    val magnitude = if neg: 0.0 - v else: v
+    if magnitude > 1000000000.0:
+        return if neg: "-1000000000" else: "1000000000"
+    val scaled = (magnitude * 1000000.0 + 0.5).floor().to_i64()
+    if scaled == 0:
+        return "0"
+    val whole = scaled / 1000000
+    val frac = scaled % 1000000
+    val sign = if neg: "-" else: ""
+    if frac == 0:
+        return "{sign}{whole}"
+    var digits = "{frac + 1000000}"
+    digits = digits.substring(1, digits.byte_len())
+    var end = digits.byte_len()
+    while end > 0 and digits.substring(end - 1, end) == "0":
+        end = end - 1
+    "{sign}{whole}." + digits.substring(0, end)
+
+# Split on `sep` ("," or " ") outside parentheses; empty items are kept for ",".
+pub fn web_anim_split(raw: text, sep: text) -> [text]:
+    var out: [text] = []
+    var depth = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    val n = raw.byte_len()
+    while i < n:
+        val ch = raw.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")":
+            depth = depth - 1
+        elif depth == 0 and (ch == sep or (sep == " " and (ch == "\t" or ch == "\n" or ch == "\r"))):
+            val item = raw.substring(start, i).trim()
+            if sep != " " or item != "":
+                out.push(item)
+            start = i + 1
+        i = i + 1
+    val last = raw.substring(start, n).trim()
+    if sep != " " or last != "":
+        out.push(last)
+    out
+
+# [number] of a CSS <number>, [] otherwise.
+fn _wav_number(tok: text) -> [f64]:
+    val t = tok.trim()
+    val n = t.byte_len()
+    if n == 0 or t.ends_with("."):
+        return []
+    var digits = 0
+    var i: i64 = 0
+    while i < n:
+        val ch = t.substring(i, i + 1)
+        if ch >= "0" and ch <= "9":
+            digits = digits + 1
+        elif not (ch == "." or ch == "-" or ch == "+" or (ch == "e" and digits > 0)):
+            return []
+        i = i + 1
+    if digits == 0:
+        return []
+    [t.to_f64()]
+
+# [px, percent] of a length, percentage, or the calc() of the two that this
+# module writes; [] when the token needs a font size or viewport.
+fn _wav_length_percent(tok: text) -> [f64]:
+    val t = tok.trim().lower()
+    if t.starts_with("calc(") and t.ends_with(")"):
+        val parts = web_anim_split(t.substring(5, t.byte_len() - 1), " ")
+        if parts.len() != 3 or (parts[1] != "+" and parts[1] != "-"):
+            return []
+        val a = _wav_length_percent(parts[0])
+        val b = _wav_length_percent(parts[2])
+        if a.len() != 2 or b.len() != 2:
+            return []
+        val s = if parts[1] == "-": -1.0 else: 1.0
+        return [a[0] + s * b[0], a[1] + s * b[1]]
+    if t.ends_with("%"):
+        val p = _wav_number(t.substring(0, t.byte_len() - 1))
+        return if p.len() == 1: [0.0, p[0]] else: []
+    if t.ends_with("px"):
+        val p = _wav_number(t.substring(0, t.byte_len() - 2))
+        return if p.len() == 1: [p[0], 0.0] else: []
+    val z = _wav_number(t)
+    if z.len() == 1 and z[0] == 0.0: [0.0, 0.0] else: []
+
+fn _wav_length_percent_text(px: f64, percent: f64) -> text:
+    if percent == 0.0:
+        return web_anim_num_text(px) + "px"
+    if px == 0.0:
+        return web_anim_num_text(percent) + "%"
+    "calc(" + web_anim_num_text(percent) + "% + " + web_anim_num_text(px) + "px)"
+
+fn _wav_degrees(tok: text) -> [f64]:
+    val t = tok.trim().lower()
+    var suffix = 0
+    var per = 1.0
+    if t.ends_with("grad"):
+        suffix = 4
+        per = 0.9
+    elif t.ends_with("turn"):
+        suffix = 4
+        per = 360.0
+    elif t.ends_with("deg"):
+        suffix = 3
+    elif t.ends_with("rad"):
+        suffix = 3
+        per = 180.0 / MATH_PI
+    val n = _wav_number(t.substring(0, t.byte_len() - suffix))
+    if n.len() != 1 or (suffix == 0 and n[0] != 0.0):
+        return []
+    [n[0] * per]
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+fn _wav_color_channels(raw: text) -> [f64]:
+    if val packed = parse_color_value_checked(raw):
+        return [
+            ((packed >> 24) & 255u32).to_f64(), ((packed >> 16) & 255u32).to_f64(),
+            ((packed >> 8) & 255u32).to_f64(), (packed & 255u32).to_f64()]
+    []
+
+# The layers of a box-shadow, or one entry with no lengths when it is invalid.
+fn _wav_shadows(raw: text, current: [f64]) -> [WebAnimShadow]:
+    val invalid = WebAnimShadow(inset: false, lengths: [], rgba: [])
+    var out: [WebAnimShadow] = []
+    for layer in web_anim_split(raw, ","):
+        var inset = false
+        var lengths: [f64] = []
+        var rgba = current
+        for tok in web_anim_split(layer, " "):
+            val lowered = tok.lower()
+            if lowered == "inset":
+                inset = true
+            elif lowered == "currentcolor":
+                rgba = current
+            else:
+                val len = _wav_length_percent(lowered)
+                if len.len() == 2:
+                    if len[1] != 0.0:
+                        return [invalid]
+                    lengths.push(len[0])
+                else:
+                    val parsed = _wav_color_channels(tok)
+                    if parsed.len() != 4:
+                        return [invalid]
+                    rgba = parsed
+        if lengths.len() < 2 or lengths.len() > 4:
+            return [invalid]
+        while lengths.len() < 4:
+            lengths.push(0.0)
+        out.push(WebAnimShadow(inset: inset, lengths: lengths, rgba: rgba))
+    out
+
+fn _wav_transform_fn(name: text, args: [text]) -> WebAnimTransformFn:
+    val none = WebAnimTransformFn(kind: "", args: [])
+    val n = args.len()
+    if name == "translate" or name == "translatex" or name == "translatey" or name == "translate3d":
+        val first = _wav_length_percent(args[0])
+        if first.len() != 2 or n > 3:
+            return none
+        if name == "translatey":
+            return WebAnimTransformFn(kind: "t", args: [0.0, 0.0, first[0], first[1]])
+        var second = [0.0, 0.0]
+        if n > 1 and name != "translatex":
+            second = _wav_length_percent(args[1])
+            if second.len() != 2:
+                return none
+        return WebAnimTransformFn(kind: "t", args: [first[0], first[1], second[0], second[1]])
+    if name == "translatez":
+        return WebAnimTransformFn(kind: "t", args: [0.0, 0.0, 0.0, 0.0])
+    if name == "rotate" or name == "rotatez" or name == "skew" or name == "skewx" or name == "skewy":
+        val a = _wav_degrees(args[0])
+        if a.len() != 1:
+            return none
+        if name == "rotate" or name == "rotatez":
+            return WebAnimTransformFn(kind: "r", args: a)
+        if name != "skew":
+            return WebAnimTransformFn(kind: if name == "skewx": "x" else: "y", args: a)
+        val b = if n > 1: _wav_degrees(args[1]) else: [0.0]
+        return if b.len() == 1: WebAnimTransformFn(kind: "k", args: [a[0], b[0]]) else: none
+    var nums: [f64] = []
+    for arg in args:
+        val t = arg.trim()
+        val percent = t.ends_with("%")
+        val v = _wav_number(if percent: t.substring(0, t.byte_len() - 1) else: t)
+        if v.len() != 1:
+            return none
+        nums.push(if percent: v[0] / 100.0 else: v[0])
+    if name == "scale" or name == "scale3d":
+        return WebAnimTransformFn(kind: "s", args: [nums[0], if n > 1: nums[1] else: nums[0]])
+    if name == "scalex":
+        return WebAnimTransformFn(kind: "s", args: [nums[0], 1.0])
+    if name == "scaley":
+        return WebAnimTransformFn(kind: "s", args: [1.0, nums[0]])
+    if name == "scalez":
+        return WebAnimTransformFn(kind: "s", args: [1.0, 1.0])
+    if name == "matrix" and n == 6:
+        return WebAnimTransformFn(kind: "m", args: nums)
+    if name == "matrix3d" and n == 16:
+        return WebAnimTransformFn(kind: "m", args: [nums[0], nums[1], nums[4], nums[5], nums[12], nums[13]])
+    none
+
+fn _wav_parse_transform(raw: text) -> WebAnimValue:
+    val t = raw.trim().lower()
+    var fns: [WebAnimTransformFn] = []
+    if t == "" or t == "none":
+        return _wav(WEB_ANIM_TRANSFORM, "none", 0.0, "", [], [], fns)
+    # `a(..)b(..)` needs no space between functions, so split at each ")".
+    var depth = 0
+    var start: i64 = 0
+    var open: i64 = -1
+    var i: i64 = 0
+    val n = t.byte_len()
+    while i < n:
+        val ch = t.substring(i, i + 1)
+        if ch == "(":
+            if depth == 0:
+                open = i
+            depth = depth + 1
+        elif ch == ")":
+            depth = depth - 1
+            if depth < 0:
+                return web_anim_discrete(raw)
+            if depth == 0:
+                val one = _wav_transform_fn(
+                    t.substring(start, open).trim(), web_anim_split(t.substring(open + 1, i), ","))
+                if one.kind == "":
+                    return web_anim_discrete(raw)
+                fns.push(one)
+                start = i + 1
+        i = i + 1
+    if depth != 0 or t.substring(start, n).trim() != "":
+        return web_anim_discrete(raw)
+    _wav(WEB_ANIM_TRANSFORM, "", 0.0, "", [], [], fns)
+
+fn _wav_is_color_property(property: text) -> bool:
+    property == "color" or property.ends_with("-color")
+
+# `current_argb` is the element's `color`, for shadows that name none.
+pub fn web_anim_value_parse(property: text, raw: text, current_argb: u32) -> WebAnimValue:
+    val value = raw.trim()
+    if property == "transform":
+        return _wav_parse_transform(value)
+    if property == "box-shadow":
+        if value == "" or value.lower() == "none":
+            return _wav(WEB_ANIM_SHADOW, "none", 0.0, "", [], [], [])
+        val layers = _wav_shadows(value, web_anim_color_argb(current_argb).rgba)
+        if layers[0].lengths.len() == 0:
+            return web_anim_discrete(value)
+        return _wav(WEB_ANIM_SHADOW, "", 0.0, "", [], layers, [])
+    if _wav_is_color_property(property):
+        if value.lower() == "currentcolor":
+            return web_anim_color_argb(current_argb)
+        val rgba = _wav_color_channels(value)
+        return if rgba.len() == 4: _wav(WEB_ANIM_COLOR, "", 0.0, "", rgba, [], []) else: web_anim_discrete(value)
+    val plain = _wav_number(value)
+    if plain.len() == 1:
+        return web_anim_number(plain[0], "")
+    val len = _wav_length_percent(value)
+    if len.len() == 2 and len[0] == 0.0 and value.ends_with("%"):
+        return web_anim_number(len[1], "%")
+    if len.len() == 2 and len[1] == 0.0:
+        return web_anim_number(len[0], "px")
+    web_anim_discrete(value)
+
+# ---------------------------------------------------------------------------
+# Equality and interpolability
+# ---------------------------------------------------------------------------
+
+fn _wav_same_numbers(a: [f64], b: [f64]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn web_anim_value_equal(a: WebAnimValue, b: WebAnimValue) -> bool:
+    if a.kind != b.kind or a.raw != b.raw or a.num != b.num or a.unit != b.unit:
+        return false
+    if not _wav_same_numbers(a.rgba, b.rgba) or a.shadows.len() != b.shadows.len() or a.fns.len() != b.fns.len():
+        return false
+    var i = 0
+    while i < a.shadows.len():
+        if a.shadows[i].inset != b.shadows[i].inset or not _wav_same_numbers(a.shadows[i].lengths, b.shadows[i].lengths) or not _wav_same_numbers(a.shadows[i].rgba, b.shadows[i].rgba):
+            return false
+        i = i + 1
+    i = 0
+    while i < a.fns.len():
+        if a.fns[i].kind != b.fns[i].kind or not _wav_same_numbers(a.fns[i].args, b.fns[i].args):
+            return false
+        i = i + 1
+    true
+
+# `0` is a zero length as well as a number.
+fn _wav_is_bare_zero(v: WebAnimValue) -> bool:
+    v.unit == "" and v.num == 0.0
+
+# False for a pair that can only flip: a transition then does not start
+# (CSS Transitions 1 sec. 3), a keyframe pair flips at 50%.
+pub fn web_anim_interpolable(a: WebAnimValue, b: WebAnimValue) -> bool:
+    if a.kind != b.kind or a.kind == WEB_ANIM_DISCRETE:
+        return false
+    if a.kind == WEB_ANIM_NUMBER:
+        return a.unit == b.unit or _wav_is_bare_zero(a) or _wav_is_bare_zero(b)
+    if a.kind == WEB_ANIM_SHADOW:
+        var i = 0
+        while i < a.shadows.len() and i < b.shadows.len():
+            if a.shadows[i].inset != b.shadows[i].inset:
+                return false
+            i = i + 1
+        return true
+    if a.kind == WEB_ANIM_TRANSFORM:
+        val split = _wav_transform_match(a.fns, b.fns)
+        if split < 0:
+            return true
+        return _wav_decomposable(a.fns, split) and _wav_decomposable(b.fns, split)
+    true
+
+# ---------------------------------------------------------------------------
+# Interpolation
+# ---------------------------------------------------------------------------
+
+fn _wav_lerp(a: f64, b: f64, t: f64) -> f64:
+    a + (b - a) * t
+
+fn _wav_channel(v: f64) -> f64:
+    val r = (v + 0.5).floor()
+    if r < 0.0: 0.0 elif r > 255.0: 255.0 else: r
+
+pub fn web_anim_mix_rgba(a: [f64], b: [f64], t: f64) -> [f64]:
+    val alpha = _wav_lerp(a[3], b[3], t)
+    if alpha <= 0.0:
+        return [0.0, 0.0, 0.0, 0.0]
+    [
+        _wav_channel(_wav_lerp(a[0] * a[3], b[0] * b[3], t) / alpha),
+        _wav_channel(_wav_lerp(a[1] * a[3], b[1] * b[3], t) / alpha),
+        _wav_channel(_wav_lerp(a[2] * a[3], b[2] * b[3], t) / alpha),
+        _wav_channel(alpha)]
+
+fn _wav_zero_shadow(like: WebAnimShadow) -> WebAnimShadow:
+    WebAnimShadow(inset: like.inset, lengths: [0.0, 0.0, 0.0, 0.0], rgba: [0.0, 0.0, 0.0, 0.0])
+
+fn _wav_mix_shadows(a: [WebAnimShadow], b: [WebAnimShadow], t: f64) -> [WebAnimShadow]:
+    var out: [WebAnimShadow] = []
+    val n = if a.len() > b.len(): a.len() else: b.len()
+    var i = 0
+    while i < n:
+        val x = if i < a.len(): a[i] else: _wav_zero_shadow(b[i])
+        val y = if i < b.len(): b[i] else: _wav_zero_shadow(a[i])
+        var lengths = _wav_mix_numbers(x.lengths, y.lengths, t)
+        # An overshooting timing function must not make the blur negative.
+        if lengths[2] < 0.0:
+            lengths = [lengths[0], lengths[1], 0.0, lengths[3]]
+        out.push(WebAnimShadow(inset: x.inset, lengths: lengths, rgba: web_anim_mix_rgba(x.rgba, y.rgba, t)))
+        i = i + 1
+    out
+
+fn _wav_mix_numbers(a: [f64], b: [f64], t: f64) -> [f64]:
+    var out: [f64] = []
+    var i = 0
+    while i < a.len():
+        out.push(_wav_lerp(a[i], b[i], t))
+        i = i + 1
+    out
+
+fn _wav_identity_fn(kind: text) -> WebAnimTransformFn:
+    if kind == "s":
+        return WebAnimTransformFn(kind: kind, args: [1.0, 1.0])
+    if kind == "r" or kind == "x" or kind == "y":
+        return WebAnimTransformFn(kind: kind, args: [0.0])
+    if kind == "k":
+        return WebAnimTransformFn(kind: kind, args: [0.0, 0.0])
+    if kind == "m":
+        return WebAnimTransformFn(kind: kind, args: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    WebAnimTransformFn(kind: kind, args: [0.0, 0.0, 0.0, 0.0])
+
+# Index of the first pair that must go through matrices; -1 when every pair
+# matches. The shorter list is padded with identity functions.
+fn _wav_transform_match(a: [WebAnimTransformFn], b: [WebAnimTransformFn]) -> i64:
+    var i: i64 = 0
+    while i < a.len().to_i64() and i < b.len().to_i64():
+        if a[i].kind != b[i].kind:
+            return i
+        i = i + 1
+    -1
+
+fn _wav_mul(m: [f64], n: [f64]) -> [f64]:
+    [
+        m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]
+
+fn _wav_rotation(deg: f64) -> [f64]:
+    val r = deg * MATH_PI / 180.0
+    [math_cos(r), math_sin(r), 0.0 - math_sin(r), math_cos(r), 0.0, 0.0]
+
+fn _wav_tan(deg: f64) -> f64:
+    val r = deg * MATH_PI / 180.0
+    math_sin(r) / math_cos(r)
+
+fn _wav_fn_matrix(one: WebAnimTransformFn, w: f64, h: f64) -> [f64]:
+    val p = one.args
+    if one.kind == "t":
+        return [1.0, 0.0, 0.0, 1.0, p[0] + p[1] * w / 100.0, p[2] + p[3] * h / 100.0]
+    if one.kind == "s":
+        return [p[0], 0.0, 0.0, p[1], 0.0, 0.0]
+    if one.kind == "r":
+        return _wav_rotation(p[0])
+    if one.kind == "k":
+        return [1.0, _wav_tan(p[1]), _wav_tan(p[0]), 1.0, 0.0, 0.0]
+    if one.kind == "x":
+        return [1.0, 0.0, _wav_tan(p[0]), 1.0, 0.0, 0.0]
+    if one.kind == "y":
+        return [1.0, _wav_tan(p[0]), 0.0, 1.0, 0.0, 0.0]
+    p
+
+# The product of the functions from `start` on, for a reference box w x h px.
+fn _wav_matrix(fns: [WebAnimTransformFn], start: i64, w: f64, h: f64) -> [f64]:
+    var m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    var i = start
+    while i < fns.len().to_i64():
+        val own = _wav_fn_matrix(fns[i], w, h)
+        m = _wav_mul(m, own)
+        i = i + 1
+    m
+
+# [x px, x %, y px, y %] of the list's translation; [] when a percentage of
+# one axis ends up on the other, which CSS text cannot express.
+fn _wav_translation(fns: [WebAnimTransformFn], start: i64) -> [f64]:
+    val zero = _wav_matrix(fns, start, 0.0, 0.0)
+    val wide = _wav_matrix(fns, start, 100.0, 0.0)
+    val tall = _wav_matrix(fns, start, 0.0, 100.0)
+    val cross_y = wide[5] - zero[5]
+    val cross_x = tall[4] - zero[4]
+    if cross_y > 0.000001 or cross_y < -0.000001 or cross_x > 0.000001 or cross_x < -0.000001:
+        return []
+    [zero[4], wide[4] - zero[4], zero[5], tall[5] - zero[5]]
+
+fn _wav_decomposable(fns: [WebAnimTransformFn], start: i64) -> bool:
+    val m = _wav_matrix(fns, start, 0.0, 0.0)
+    m[0] * m[3] - m[1] * m[2] != 0.0 and _wav_translation(fns, start).len() == 4
+
+# [scale x, scale y, angle deg, shear] with matrix = rotate . shear . scale,
+# the split browsers use; the sample code of CSS Transforms 1 sec. 11 keeps a
+# 2x2 remainder instead and differs from them on skewed input.
+fn _wav_decompose(m: [f64]) -> [f64]:
+    val mirrored = m[0] * m[3] - m[1] * m[2] < 0.0
+    val flip_x = mirrored and m[0] < m[3]
+    var sx = math_sqrt(m[0] * m[0] + m[1] * m[1])
+    if flip_x:
+        sx = 0.0 - sx
+    val ax = m[0] / sx
+    val ay = m[1] / sx
+    val along = ax * m[2] + ay * m[3]
+    val bx = m[2] - along * ax
+    val by = m[3] - along * ay
+    var sy = math_sqrt(bx * bx + by * by)
+    if mirrored and not flip_x:
+        sy = 0.0 - sy
+    [sx, sy, atan2_f64(ay, ax) * 180.0 / MATH_PI, along / sy]
+
+fn _wav_recompose(d: [f64]) -> [f64]:
+    val r = d[2] * MATH_PI / 180.0
+    val cs = math_cos(r)
+    val sn = math_sin(r)
+    [cs * d[0], sn * d[0], (d[3] * cs - sn) * d[1], (d[3] * sn + cs) * d[1]]
+
+fn _wav_mix_matrix(a: [f64], b: [f64], t: f64) -> [f64]:
+    var x = _wav_decompose(a)
+    val y = _wav_decompose(b)
+    # Flip one side when the two mirror opposite axes, then turn the short way.
+    if (x[0] < 0.0 and y[1] < 0.0) or (x[1] < 0.0 and y[0] < 0.0):
+        val turned = if x[2] < 0.0: x[2] + 180.0 else: x[2] - 180.0
+        x = [0.0 - x[0], 0.0 - x[1], turned, x[3]]
+    val delta = y[2] - x[2]
+    if delta > 180.0:
+        x = [x[0], x[1], x[2] + 360.0, x[3]]
+    elif delta < -180.0:
+        x = [x[0], x[1], x[2] - 360.0, x[3]]
+    _wav_recompose(_wav_mix_numbers(x, y, t))
+
+fn _wav_mix_transform(a: [WebAnimTransformFn], b: [WebAnimTransformFn], t: f64) -> [WebAnimTransformFn]:
+    var out: [WebAnimTransformFn] = []
+    val split = _wav_transform_match(a, b)
+    val longest = if a.len() > b.len(): a.len() else: b.len()
+    val n = if split >= 0: split else: longest.to_i64()
+    var i: i64 = 0
+    while i < n:
+        val x = if i < a.len().to_i64(): a[i] else: _wav_identity_fn(b[i].kind)
+        val y = if i < b.len().to_i64(): b[i] else: _wav_identity_fn(a[i].kind)
+        if x.kind == "m":
+            val m = _wav_mix_matrix(x.args, y.args, t)
+            out.push(WebAnimTransformFn(kind: "m", args: [
+                m[0], m[1], m[2], m[3],
+                _wav_lerp(x.args[4], y.args[4], t), _wav_lerp(x.args[5], y.args[5], t)]))
+        else:
+            out.push(WebAnimTransformFn(kind: x.kind, args: _wav_mix_numbers(x.args, y.args, t)))
+        i = i + 1
+    if split >= 0:
+        # The translation part is linear, so percentages survive outside the matrix.
+        out.push(WebAnimTransformFn(kind: "t", args: _wav_mix_numbers(_wav_translation(a, split), _wav_translation(b, split), t)))
+        val m = _wav_mix_matrix(_wav_matrix(a, split, 0.0, 0.0), _wav_matrix(b, split, 0.0, 0.0), t)
+        out.push(WebAnimTransformFn(kind: "m", args: [m[0], m[1], m[2], m[3], 0.0, 0.0]))
+    out
+
+# The value at eased progress `t` (which may lie outside 0..1).
+pub fn web_anim_value_at(a: WebAnimValue, b: WebAnimValue, t: f64) -> WebAnimValue:
+    if t == 0.0:
+        return a
+    if t == 1.0:
+        return b
+    if not web_anim_interpolable(a, b):
+        return if t < 0.5: a else: b
+    if a.kind == WEB_ANIM_NUMBER:
+        return web_anim_number(_wav_lerp(a.num, b.num, t), if a.unit == "": b.unit else: a.unit)
+    if a.kind == WEB_ANIM_COLOR:
+        return _wav(WEB_ANIM_COLOR, "", 0.0, "", web_anim_mix_rgba(a.rgba, b.rgba, t), [], [])
+    if a.kind == WEB_ANIM_SHADOW:
+        if a.shadows.len() == 0 and b.shadows.len() == 0:
+            return a
+        return _wav(WEB_ANIM_SHADOW, "", 0.0, "", [], _wav_mix_shadows(a.shadows, b.shadows, t), [])
+    if a.fns.len() == 0 and b.fns.len() == 0:
+        return a
+    _wav(WEB_ANIM_TRANSFORM, "", 0.0, "", [], [], _wav_mix_transform(a.fns, b.fns, t))
+
+# One running transition as the renderer needs it: `property` is a longhand.
+pub class WebAnimTransition:
+    property: text
+    from_value: WebAnimValue
+    to_value: WebAnimValue
+    duration_ms: f64
+    delay_ms: f64
+
+# The transition's value `since_start_ms` after it was triggered.
+pub fn web_anim_transition_value(tr: WebAnimTransition, timing: TimingFunction, since_start_ms: f64) -> WebAnimValue:
+    val active = since_start_ms - tr.delay_ms
+    if active < 0.0:
+        return tr.from_value
+    if active >= tr.duration_ms:
+        return tr.to_value
+    web_anim_value_at(tr.from_value, tr.to_value, evaluate_timing(timing, active / tr.duration_ms, false))
+
+# ---------------------------------------------------------------------------
+# Text form
+# ---------------------------------------------------------------------------
+
+# CSSOM alpha: two decimals when they name the same 8-bit value, else three.
+pub fn web_anim_rgba_text(rgba: [f64]) -> text:
+    val r = rgba[0].to_i64()
+    val g = rgba[1].to_i64()
+    val b = rgba[2].to_i64()
+    if rgba[3] >= 255.0:
+        return "rgb({r}, {g}, {b})"
+    val two = (rgba[3] / 2.55 + 0.5).floor() / 100.0
+    val alpha = if (two * 255.0 + 0.5).floor() == rgba[3]: two else: (rgba[3] / 0.255 + 0.5).floor() / 1000.0
+    "rgba({r}, {g}, {b}, " + web_anim_num_text(alpha) + ")"
+
+fn _wav_shadow_text(layers: [WebAnimShadow], whole_px: bool) -> text:
+    var parts: [text] = []
+    for layer in layers:
+        var s = web_anim_rgba_text(layer.rgba)
+        for len in layer.lengths:
+            s = s + " " + web_anim_num_text(if whole_px: (len + 0.5).floor() else: len) + "px"
+        parts.push(if layer.inset: s + " inset" else: s)
+    parts.join(", ")
+
+fn _wav_transform_text(fns: [WebAnimTransformFn]) -> text:
+    var parts: [text] = []
+    for one in fns:
+        val p = one.args
+        if one.kind == "t":
+            parts.push("translate(" + _wav_length_percent_text(p[0], p[1]) + ", " + _wav_length_percent_text(p[2], p[3]) + ")")
+        elif one.kind == "r":
+            parts.push("rotate(" + web_anim_num_text(p[0]) + "deg)")
+        elif one.kind == "x":
+            parts.push("skewX(" + web_anim_num_text(p[0]) + "deg)")
+        elif one.kind == "y":
+            parts.push("skewY(" + web_anim_num_text(p[0]) + "deg)")
+        elif one.kind == "k":
+            parts.push("skew(" + web_anim_num_text(p[0]) + "deg, " + web_anim_num_text(p[1]) + "deg)")
+        else:
+            var nums: [text] = []
+            for v in p:
+                nums.push(web_anim_num_text(v))
+            parts.push((if one.kind == "s": "scale(" else: "matrix(") + nums.join(", ") + ")")
+    parts.join(" ")
+
+# CSS text of a value. `for_paint` rounds shadow lengths to whole px, the
+# only lengths the shadow painter accepts; the computed value keeps them.
+pub fn web_anim_value_text(v: WebAnimValue, for_paint: bool = false) -> text:
+    if v.raw != "" or v.kind == WEB_ANIM_DISCRETE:
+        return v.raw
+    if v.kind == WEB_ANIM_NUMBER:
+        return web_anim_num_text(v.num) + v.unit
+    if v.kind == WEB_ANIM_COLOR:
+        return web_anim_rgba_text(v.rgba)
+    if v.kind == WEB_ANIM_SHADOW:
+        return _wav_shadow_text(v.shadows, for_paint)
+    _wav_transform_text(v.fns)
