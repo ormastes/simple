@@ -23,7 +23,7 @@ pub(crate) use core::{
     reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self, captured_env_with_live_globals,
     exec_function,
     exec_function_with_bound_args, exec_function_with_captured_env, exec_function_with_values,
-    exec_function_with_values_and_self, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
+    exec_function_with_values_and_self, exec_function_with_values_and_writeback, evaluate_arguments_with_places, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
     instantiate_class, instantiate_class_with_def, noinit_named_type_default, publish_and_repoint, publish_before_block_clone,
     publish_live_bound_globals, refresh_live_bound_globals, sync_live_bound_globals, sync_owned_captured_globals,
     ProceedContext, IN_NEW_METHOD,
@@ -1634,10 +1634,8 @@ where
     if static_matching.next().is_none() {
         core::reject_typed_literal_args_for_slice(&first.params, args).map_err(|e| core::name_callee(e, first))?;
     }
-    let evaluated_args: Vec<Value> = args
-        .iter()
-        .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (evaluated_args, arg_places) =
+        core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
     let Some(func) = select_named_static_overload(candidates, method_name, &evaluated_args) else {
         return Ok(None);
     };
@@ -1652,7 +1650,17 @@ where
         }
         core::IN_NEW_METHOD.with(|set| set.borrow_mut().insert(type_name.to_string()));
     }
-    let result = core::exec_function_with_values(&func, &evaluated_args, env, functions, classes, enums, impl_methods);
+    let result = core::exec_function_with_values_and_writeback(
+        &func,
+        evaluated_args,
+        arg_places,
+        args,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    );
     if is_new_method {
         core::IN_NEW_METHOD.with(|set| set.borrow_mut().remove(type_name));
     }

@@ -68,6 +68,52 @@ describe "call-site arity of same-module functions":
     it "accepts named arguments covering required params":
         expect(arity_hir_errors(f3_decl + "fn main() -> i64:\n    f3(1, c: 3, b: 2)\n")).to_equal("")
 
+# bug bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04:
+# natively `take_bool(42)` built and read the parameter as false.
+describe "a literal that is not a bool never reaches a bool parameter":
+    val fb_decl = "fn fb(b: bool, n: i64 = 0) -> i64:\n    if b: 1 else: n\n\n"
+
+    it "rejects integer literals, also negated and named":
+        val errs = arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb(42)\n")
+        expect(errs).to_contain("type mismatch: parameter 'b' is declared 'bool' but the argument is: integer literal")
+        expect(arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb(-1)\n")).to_contain("is: integer literal")
+        expect(arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb(n: 1, b: 0)\n")).to_contain("is: integer literal")
+
+    it "rejects float, text, array, tuple and dict literals":
+        expect(arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb(1.5)\n")).to_contain("is: float literal")
+        expect(arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb(\"no\")\n")).to_contain("is: text literal")
+        expect(arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb([1])\n")).to_contain("is: array literal")
+        expect(arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb((1, 2))\n")).to_contain("is: tuple literal")
+        expect(arity_hir_errors(fb_decl + "fn main() -> i64:\n    fb({\"a\": 1})\n")).to_contain("is: dict literal")
+
+    it "rejects an integer literal at a bool parameter of a method":
+        val src = "struct Q:\n    v: i64\n\nimpl Q:\n    fn pick(b: bool) -> i64:\n        if b: self.v else: 0\n\nfn main() -> i64:\n    val q = Q(v: 1)\n    q.pick(1)\n"
+        expect(arity_hir_errors(src)).to_contain("parameter 'b' is declared 'bool'")
+
+    it "rejects integer, float and text variables and parameters":
+        val local = arity_hir_errors(fb_decl + "fn main() -> i64:\n    val k: i64 = 42\n    fb(k)\n")
+        expect(local).to_contain("type mismatch: parameter 'b' is declared 'bool' but the argument is: integer variable")
+        expect(arity_hir_errors(fb_decl + "fn go(k: u8) -> i64:\n    fb(n: 1, b: k)\n")).to_contain("is: integer variable")
+        expect(arity_hir_errors(fb_decl + "fn go(k: f64) -> i64:\n    fb(k)\n")).to_contain("is: float variable")
+        expect(arity_hir_errors(fb_decl + "fn go(k: text) -> i64:\n    fb(k)\n")).to_contain("is: text variable")
+
+    it "accepts bool, generic and shadowing variables":
+        val typed = fb_decl + "fn go(k: bool) -> i64:\n    val m = not k\n    fb(k) + fb(m)\n"
+        expect(arity_hir_errors(typed)).to_equal("")
+        val inferred = fb_decl + "fn yes(n: i64) -> bool:\n    n > 0\n\nfn go(j: i64, xs: [i64]) -> i64:\n    val c = j < 2\n    val d = c and j > 0\n    val e = yes(j)\n    val f = xs.contains(j)\n    val g = if j > 1: true else: false\n    fb(c) + fb(d) + fb(e) + fb(f) + fb(g)\n"
+        expect(arity_hir_errors(inferred)).to_equal("")
+        val shadowed = fb_decl + "fn go(k: i64) -> i64:\n    if k > 0:\n        val k = true\n        return fb(k)\n    0\n"
+        expect(arity_hir_errors(shadowed)).to_equal("")
+        val generic = "fn id<T>(v: T) -> T:\n    v\n\nfn go<T>(k: T) -> T:\n    id(k)\n"
+        expect(arity_hir_errors(generic)).to_equal("")
+
+    it "accepts bools, comparisons and presence probes":
+        val src = fb_decl + "fn main() -> i64:\n    val o: i64? = Some(3)\n    fb(true) + fb(1 == 2) + fb(o.?) + fb(not true, 5) + fb(b: false, n: 7)\n"
+        expect(arity_hir_errors(src)).to_equal("")
+
+    it "leaves integer literals at integer parameters alone":
+        expect(arity_hir_errors(f3_decl + "fn main() -> i64:\n    f3(1, -2, 3)\n")).to_equal("")
+
 describe "None never reaches a non-optional parameter in safe code":
     val fo_decl = "fn fo(a: i64, b: i64? = None) -> i64:\n    a\n\n"
 

@@ -1,6 +1,6 @@
 # Seed std: epoch microseconds are declared i32, so timestamps give 1969
 
-Status: verification_pending
+Status: closed
 
 Found 2026-12-22. P1, fixed, waiting for a landed-seed run.
 
@@ -20,3 +20,11 @@ Other narrow declarations were compared with the runtime definitions. No other
 one loses a value: `rt_memcmp` (sign), `rt_random_randint` (bounded by its `i32`
 arguments), `rt_process_spawn` (a pid), `rt_screenshot_capture_count` (a count)
 and the byte-sized push results all fit.
+
+## Closure
+
+Closed `fixed` on 2026-12-22 (Wave 3 Lane 12, `source_sha=6bbfd89f48ad991f0c37ad859fe5e0fd295b7fb2`, fix commit `5f15d53576d`):
+
+- `test/01_unit/lib/host/seed_std_datetime_epoch_width_spec.spl`: 3/3 PASS (`--mode=interpreter`, `rust_seed` SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`).
+- `test/01_unit/lib/host/seed_std_datetime_epoch_width_prevention_spec.spl`: 3/3 PASS (`--mode=interpreter`, post-Y2038 timestamp round-trip, 64-bit `Duration.total_microseconds`, and `i64` extern declaration guards across both `datetime.spl` and `tooling/time_utils.spl`).
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane12_2026-12-22.md`.

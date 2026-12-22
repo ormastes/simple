@@ -17,6 +17,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.hir.hir_operators.{HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
 
@@ -96,7 +97,53 @@ fn hir_arg_is_spread_expr(value: HirExpr) -> bool:
         case HirExprKind.Range(start, end, _, _): start == None and end != None
         case _: false
 
+# Kind of a literal argument that is not a bool, "" for anything else. Mirrors
+# the Rust seed's `non_bool_literal_arg_kind`; only literals are judged, because
+# presence probes and Option payloads reach bool parameters legitimately.
+fn hir_non_bool_literal_kind(value: HirExpr) -> text:
+    match value.kind:
+        case HirExprKind.IntLit(_, _): "integer"
+        case HirExprKind.FloatLit(_, _): "float"
+        case HirExprKind.FloatLexeme(_, _): "float"
+        case HirExprKind.StringLit(_, _): "text"
+        case HirExprKind.ArrayLit(_, _): "array"
+        case HirExprKind.TupleLit(_): "tuple"
+        case HirExprKind.DictLit(_, _, _): "dict"
+        case HirExprKind.Unary(op, operand):
+            val signed = match op:
+                case HirUnaryOp.Neg: true
+                case HirUnaryOp.BitNot: true
+                case _: false
+            val kind = if signed: hir_non_bool_literal_kind(operand) else: ""
+            if kind == "integer" or kind == "float": kind else: ""
+        case _: ""
+
+# A declared or inferred type that is certainly not a bool. Everything else (a
+# generic, an alias, an unresolved name, `T?`) is "" and stays unjudged.
+fn hir_non_bool_scalar_type_kind(declared: HirType) -> text:
+    match declared.kind:
+        case HirTypeKind.Int(_, _): "integer"
+        case HirTypeKind.Float(_): "float"
+        case HirTypeKind.Str: "text"
+        case _: ""
+
 impl HirLowering:
+    # Bug bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04:
+    # the variable half. Reads the type the symbol table already holds.
+    fn hir_non_bool_variable_kind(value: HirExpr) -> text:
+        val symbol_id = match value.kind:
+            case HirExprKind.Var(symbol): symbol.id
+            case HirExprKind.NamedVar(symbol, _): symbol.id
+            case _: -1
+        if symbol_id < 0:
+            return ""
+        if val symbol = self.symbols.get_symbol_raw(symbol_id):
+            val holds_value = symbol.kind == SymbolKind.Variable or symbol.kind == SymbolKind.Parameter
+            if holds_value:
+                if val declared = symbol.type_:
+                    return hir_non_bool_scalar_type_kind(declared)
+        ""
+
     me upsert_call_arity_row(symbol_id: i64, row: text):
         if symbol_id < 0 or row == "":
             return
@@ -309,7 +356,19 @@ impl HirLowering:
                     self.error("function '{fn_name}': argument {arg_pos + 1} passes None to parameter {call_arity_spec_name(param_specs[bound])}, which is not declared optional (`T?`); nil/None only inside unsafe", span)
                     return
                 if bound >= 0 and has_exact_slots and misbind == "":
-                    self.validate_contextual_integer_slot(arg.value, signature_params[bound + param_offset])
+                    val slot_type: HirType = signature_params[bound + param_offset]
+                    val takes_bool = match slot_type.kind:
+                        case HirTypeKind.Bool: true
+                        case _: false
+                    val literal_kind = if takes_bool: hir_non_bool_literal_kind(arg.value) else: ""
+                    if literal_kind != "":
+                        self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {literal_kind} literal", span)
+                        return
+                    val variable_kind = if takes_bool: self.hir_non_bool_variable_kind(arg.value) else: ""
+                    if variable_kind != "":
+                        self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {variable_kind} variable", span)
+                        return
+                    self.validate_contextual_integer_slot(arg.value, slot_type)
                 arg_pos = arg_pos + 1
         var missing: [text] = []
         var positional_left = if has_named: positional else: 0
