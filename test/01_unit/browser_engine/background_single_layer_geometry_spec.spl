@@ -1,0 +1,78 @@
+"""
+## Purpose and audience
+One gradient layer with its own `background-size` or `background-position`
+and `no-repeat` is ordinary CSS: a stripe at the edge of a box, a hairline at
+its lower edge. It used to stay on the typed single-gradient projection, which
+the CPU lane paints over the whole box (the stripe filled the box) and which
+does not exist for a gradient with a translucent stop (the hairline was not
+painted at all). Such a layer now takes the layer path that already paints
+lists of several layers and one layer that repeats.
+
+Expected pictures are Chromium's (Electron 42.5.0, 300x40 box at 10,10):
+`50px 10px` at `20px 5px` paints 50x10 at 30,15; `3px 100%` at `9px 0px`
+paints 3x40 at 19,10; `100% 1px` at `0px 100%` paints 300x1 at 10,49.
+Readers: maintainers of the background paint path.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_foundation.spl
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    gradient_layer_list, gradient_layer_list_apply_longhands
+}
+
+fn sl_opaque() -> text:
+    "linear-gradient(#cc0000, #cc0000)"
+
+fn sl_fading() -> text:
+    "linear-gradient(90deg, rgba(10,106,230,0) 30%, rgba(10,106,230,0.60) 70%, rgba(10,106,230,0) 98%)"
+
+fn sl_radial() -> text:
+    "radial-gradient(circle at 50% 50%, #cc0000 0%, #0000cc 100%)"
+
+describe "one gradient layer with its own size and position":
+    it "gives an opaque no-repeat layer its size and position":
+        val out = gradient_layer_list_apply_longhands(sl_opaque(), "50px 10px", "20px 5px", "no-repeat")
+        expect(out).to_equal(sl_opaque() + " 20px 5px / 50px 10px no-repeat")
+        expect(gradient_layer_list(out).len()).to_equal(1)
+
+    it "gives a stripe at the left edge its three pixels":
+        val out = gradient_layer_list_apply_longhands(sl_opaque(), "3px 100%", "9px 0px", "no-repeat")
+        expect(out).to_equal(sl_opaque() + " 9px 0px / 3px 100% no-repeat")
+        expect(gradient_layer_list(out).len()).to_equal(1)
+
+    it "gives a fading hairline its one pixel":
+        val out = gradient_layer_list_apply_longhands(sl_fading(), "100% 1px", "0px 0px", "no-repeat")
+        expect(out).to_equal(sl_fading() + " 0px 0px / 100% 1px no-repeat")
+        expect(gradient_layer_list(out).len()).to_equal(1)
+
+    it "takes percent positions and a size without a position":
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "100% 1px", "0px 100%", "no-repeat")).to_equal(sl_opaque() + " 0px 100% / 100% 1px no-repeat")
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "50% 25%", "", "no-repeat")).to_equal(sl_opaque() + " 0% 0% / 50% 25% no-repeat")
+
+    it "takes a position without a size":
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "", "20px 5px", "no-repeat")).to_equal(sl_opaque() + " 20px 5px / auto no-repeat")
+
+    it "does the same for a radial layer":
+        expect(gradient_layer_list_apply_longhands(sl_radial(), "16px 12px", "75% 25%", "no-repeat")).to_equal(sl_radial() + " 75% 25% / 16px 12px no-repeat")
+
+describe "one gradient layer that keeps the default geometry":
+    it "is left to the typed projection when it only says no-repeat":
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "", "", "no-repeat")).to_equal("")
+        expect(gradient_layer_list_apply_longhands(sl_fading(), "", "", "no-repeat")).to_equal("")
+
+    it "is left alone when size and position are spelled as the defaults":
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "auto", "0% 0%", "no-repeat")).to_equal("")
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "100% 100%", "0px 0px", "no-repeat")).to_equal("")
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "", "", "")).to_equal("")
+
+describe "one gradient layer that repeats, as before":
+    it "keeps its tile when it repeats along one axis":
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "50px 10px", "20px 5px", "repeat-x")).to_equal(sl_opaque() + " 20px 5px / 50px 10px repeat-x")
+        expect(gradient_layer_list_apply_longhands(sl_fading(), "50px 10px", "20px 5px", "repeat-y")).to_equal(sl_fading() + " 20px 5px / 50px 10px repeat-y")
+
+    it "keeps its tile when no repeat is given":
+        expect(gradient_layer_list_apply_longhands(sl_opaque(), "50px 10px", "", "")).to_equal(sl_opaque() + " 0% 0% / 50px 10px repeat")
+
+describe "what is not a gradient layer":
+    it "is not rewritten":
+        expect(gradient_layer_list_apply_longhands("url(a.png)", "50px 10px", "20px 5px", "no-repeat")).to_equal("")
+        expect(gradient_layer_list_apply_longhands("none", "50px 10px", "20px 5px", "no-repeat")).to_equal("")
