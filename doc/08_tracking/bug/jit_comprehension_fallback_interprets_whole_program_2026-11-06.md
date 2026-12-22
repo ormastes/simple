@@ -1,7 +1,7 @@
 # JIT `run`: any program importing a comprehension runs fully interpreted (perf)
 
 - **Date:** 2026-11-06
-- **Status:** wait-verify (list & dict comprehensions fixed in `src/compiler_rust`, pending seed rebuild)
+- **Status:** CLOSED (2026-12-22; verified on linux_x86_64, see the last section)
 - **Severity:** P2 (perf)
 - **Area:** `src/compiler_rust/driver/src/exec_core.rs` `run_file_jit`; HIR lowering of comprehensions
 
@@ -53,3 +53,9 @@ restores JIT for all importers. As a stopgap, rewrite the 4 skia sites as plain 
   - `test/01_unit/language/dict_comprehension_repro_spec.spl`: 2/2 PASS (`--mode=interpreter`).
   - `test/01_unit/language/dict_comprehension_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`).
 - **Pending:** Rebuild `bin/local/simple` from `src/compiler_rust` to verify `DictComprehension` end-to-end under `SIMPLE_JIT_STRICT=1` (note: stage2 pure-Simple `src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl:1735` still rejects non-List comprehensions).
+
+## 2026-12-22 verification (linux_x86_64)
+
+Closed. dict_comprehension_repro_spec.spl 2/2 and dict_comprehension_prevention_spec.spl 2/2 PASS executed on cranelift-jit with SIMPLE_JIT_STRICT=1; jit_list_comprehension_spec.spl 3/3 PASS with SIMPLE_BINARY set; its children print backend=jit. A filtered list plus a dict comprehension runs under SIMPLE_JIT_STRICT=1 with no fallback line: [0, 1, 9, 16] 20 3.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

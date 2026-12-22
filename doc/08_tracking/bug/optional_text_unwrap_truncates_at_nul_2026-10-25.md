@@ -112,3 +112,9 @@ shared-cache and retired values. The pure lane has no shared short/literal
 cache, and now implements that existing free primitive using its own string
 registry rather than incorrectly passing a pure-lane header to the C owner.
 The smoke also checks borrowed/nil refusal and a second free returning zero.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Still `verification_pending`. Native LLVM probe on a 5-byte file ab NUL cd read into text?: the unwrap operator, match Some, if val, unwrap() and ?? all give length 5; optional_text_unwrap_nul_spec.spl 3/3 PASS and no @workaround naming this bug remains. Only a distinct second spec blocks closure.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

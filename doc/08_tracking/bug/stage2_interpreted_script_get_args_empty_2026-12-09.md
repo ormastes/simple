@@ -114,3 +114,9 @@ medians, with run counts in the first column.
 - **Parse-tree gate:** `check-pure-simple-parse-tree.shs --selftest` still
   ERRORs under both Stage 2 binaries, so its bootstrap row stays `todo`.
   The gate header records why.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Still `verification_pending`. A script run by Stage 2 with arguments one two reports ARGC 3 and all three values, the same as the seed, and script_argv_seed_parity_spec.spl is 4/4 PASS on Stage 2. Only the separate prevention spec that the bug document lists as missing blocks closure.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.
