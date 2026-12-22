@@ -54,6 +54,135 @@ function simpleDomRuntime() {
     var appliedRootAttrs = [];
     var colorProbe = null;
 
+    // ---- The user's text against the server's value ----
+    // The server answers every keystroke with a render, later than the user types.
+    // Rule, for inputs, textareas and contenteditable hosts:
+    //  1. Only a value whose markup changed is looked at; a render that repeats
+    //     the last value says nothing about the field.
+    //  2. While an IME composition runs in the field, nothing in it is touched. The
+    //     newest render waits for the end of the composition and is then judged.
+    //  3. A field without focus takes the server's value.
+    //  4. A focused field ignores a value the user typed and the server had not
+    //     answered yet: that is a late echo. The echo acknowledges it and all that
+    //     was typed before it. It is remembered as held and, if the field still
+    //     differs, applied by the first render after the field lost focus.
+    //  5. Any other value is the server's own decision (reformatted, cleared, undone)
+    //     and wins, with the caret kept at its offset.
+    // Protocol limit: renders carry no input sequence number, so a server change
+    // that equals an unanswered keystroke is taken for its echo until rule 4 ends.
+    var MAX_TYPED = 256;
+    var edits = new WeakMap(); // field -> { typed, held, html }
+    var composing = null;      // field with a running composition
+    var waiting = null;        // { field, next, detail }: the render held by rule 2
+    var detail = null;         // event detail of the render being applied
+
+    function editOf(field) {
+        if (!edits.has(field)) edits.set(field, { typed: [], held: false, html: null });
+        return edits.get(field);
+    }
+
+    function isTextField(el) {
+        return !!el && (el.nodeName === 'TEXTAREA' || el.isContentEditable === true ||
+            (el.nodeName === 'INPUT' && !/^(checkbox|radio|file)$/i.test(el.getAttribute('type') || '')));
+    }
+
+    function isEditingHost(el) {
+        return el.isContentEditable === true && !(el.parentNode && el.parentNode.isContentEditable);
+    }
+
+    function isComposing(el) {
+        return composing === el && el === document.activeElement;
+    }
+
+    function serverWins(field, value) {
+        var edit = edits.get(field);
+        if (!edit) return true;
+        var at = field === document.activeElement ? edit.typed.indexOf(value) : -1;
+        edit.held = at >= 0;
+        edit.typed = at >= 0 ? edit.typed.slice(at + 1) : [];
+        return at < 0;
+    }
+
+    // A held value is due once the field has no focus.
+    function heldIsDue(field) {
+        var edit = edits.get(field);
+        return !!edit && edit.held && field !== document.activeElement;
+    }
+
+    function bindEdits() {
+        document.addEventListener('beforeinput', function(ev) {
+            // The last moment at which an editing host still is the server's markup.
+            if (ev.target.isContentEditable && editOf(ev.target).html === null) editOf(ev.target).html = ev.target.innerHTML;
+        }, true);
+        document.addEventListener('input', function(ev) {
+            if (!isTextField(ev.target)) return;
+            var typed = editOf(ev.target).typed;
+            var value = ev.target.isContentEditable ? ev.target.textContent : ev.target.value;
+            if (typed[typed.length - 1] !== value) typed.push(value);
+            if (typed.length > MAX_TYPED) typed.shift();
+        }, true);
+        document.addEventListener('compositionstart', function(ev) { composing = ev.target; }, true);
+        document.addEventListener('compositionend', function() {
+            composing = null;
+            // After the browser has finished the commit; the next syllable may have
+            // started by then, and the render goes on waiting.
+            setTimeout(function() {
+                if (!waiting || isComposing(waiting.field)) return;
+                var held = waiting;
+                waiting = null;
+                if (!held.field.isConnected) return;
+                morphNode(held.field, held.next);
+                window.dispatchEvent(new CustomEvent('simple-render', { detail: held.detail }));
+            }, 0);
+        }, true);
+    }
+
+    // Runs change() and puts the caret of a focused text field back at its offset.
+    function keepCaret(field, change) {
+        if (field !== document.activeElement) return change();
+        if (!field.isContentEditable) {
+            var start = field.selectionStart, end = field.selectionEnd, direction = field.selectionDirection;
+            change();
+            // null: this input type has no text selection.
+            if (typeof start === 'number' && (field.selectionStart !== start || field.selectionEnd !== end)) {
+                field.setSelectionRange(start, end, direction);
+            }
+            return;
+        }
+        var selection = getSelection();
+        var offset = function(node, at) {
+            if (!node || !field.contains(node)) return null;
+            var range = document.createRange();
+            range.selectNodeContents(field);
+            range.setEnd(node, at);
+            return range.toString().length;
+        };
+        var anchor = offset(selection.anchorNode, selection.anchorOffset);
+        var focus = offset(selection.focusNode, selection.focusOffset);
+        change();
+        if (anchor === null || focus === null) return;
+        var point = function(left) {
+            var walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+            var last = null;
+            while (walker.nextNode()) {
+                last = walker.currentNode;
+                if (left <= last.length) return [last, left];
+                left -= last.length;
+            }
+            return last ? [last, last.length] : [field, 0];
+        };
+        var a = point(anchor), f = point(focus);
+        selection.setBaseAndExtent(a[0], a[1], f[0], f[1]);
+    }
+
+    function morphEditingHost(host, next) {
+        var html = next.innerHTML;
+        var edit = editOf(host);
+        if (edit.html === html && !heldIsDue(host)) return;
+        edit.html = html;
+        if (serverWins(host, next.textContent)) morphChildren(host, next);
+    }
+
     // Nodes added by page code (not the server) are never touched by a morph.
     function owned(node) {
         return node.nodeType === 1 && node.hasAttribute('data-simple-owned');
@@ -133,6 +262,16 @@ function simpleDomRuntime() {
             if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
             return;
         }
+        if (isComposing(current)) {
+            waiting = { field: current, next: next, detail: detail };
+            return;
+        }
+        if (waiting && waiting.field === current) waiting = null;
+        if (isTextField(current)) keepCaret(current, function() { patchNode(current, next); });
+        else patchNode(current, next);
+    }
+
+    function patchNode(current, next) {
         var tag = current.nodeName;
         var oldValue = tag === 'INPUT' ? current.getAttribute('value') : null;
         var oldChecked = tag === 'INPUT' && current.hasAttribute('checked');
@@ -146,10 +285,13 @@ function simpleDomRuntime() {
             else current.setAttribute(attr.name, attr.value);
         });
         if (tag === 'TEXTAREA') {
-            if (current.textContent !== next.textContent) {
-                current.textContent = next.textContent;
-                setValue(current, next.textContent);
-            }
+            var changed = current.textContent !== next.textContent;
+            if (changed) current.textContent = next.textContent;
+            if (changed || heldIsDue(current)) setValue(current, next.textContent);
+            return;
+        }
+        if (isEditingHost(current)) {
+            morphEditingHost(current, next);
             return;
         }
         morphChildren(current, next);
@@ -157,7 +299,7 @@ function simpleDomRuntime() {
             var type = (next.getAttribute('type') || '').toLowerCase();
             if (type === 'checkbox' || type === 'radio') {
                 if (oldChecked !== next.hasAttribute('checked')) current.checked = next.hasAttribute('checked');
-            } else if (type !== 'file' && oldValue !== next.getAttribute('value')) {
+            } else if (type !== 'file' && (oldValue !== next.getAttribute('value') || heldIsDue(current))) {
                 setValue(current, next.getAttribute('value') || '');
             }
         } else if (tag === 'SELECT' && oldSelected !== selectedMarkup(next)) {
@@ -165,13 +307,8 @@ function simpleDomRuntime() {
         }
     }
 
-    // The server stays authoritative for values; keep the caret where it was.
-    function setValue(el, value) {
-        if (el.value === value) return;
-        var start = el === document.activeElement ? el.selectionStart : null;
-        var end = start === null || start === undefined ? null : el.selectionEnd;
-        el.value = value;
-        if (end !== null) el.setSelectionRange(start, end);
+    function setValue(field, value) {
+        if (serverWins(field, value) && field.value !== value) field.value = value;
     }
 
     function morphHtml(el, html) {
@@ -189,6 +326,7 @@ function simpleDomRuntime() {
         return Array.from(el.querySelectorAll('[id]')).find(function(node) { return node.id === id; }) || null;
     }
 
+    bindEdits();
     return {
         morphHtml: morphHtml,
         // The one render path, for the main view and for every MDI window body:
@@ -204,6 +342,7 @@ function simpleDomRuntime() {
             var pageX = window.scrollX, pageY = window.scrollY, ownTop = el.scrollTop;
             var scrolled = Array.from(el.querySelectorAll('[id]')).filter(function(node) { return node.scrollTop; })
                 .map(function(node) { return { node: node, id: node.id, top: node.scrollTop }; });
+            detail = { html: html, envelope: envelope };
             morphHtml(el, html);
             // Nodes that were kept still have their state; only look for replaced ones.
             scrolled.forEach(function(old) {
@@ -221,7 +360,7 @@ function simpleDomRuntime() {
                 }
             }
             if (beforeEvent) beforeEvent();
-            window.dispatchEvent(new CustomEvent('simple-render', { detail: { html: html, envelope: envelope } }));
+            window.dispatchEvent(new CustomEvent('simple-render', { detail: detail }));
         },
         // attrs replaces what earlier renders applied; {} clears.
         applyRootAttrs: function(attrs) {

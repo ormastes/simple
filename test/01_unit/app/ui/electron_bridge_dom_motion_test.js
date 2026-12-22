@@ -90,7 +90,7 @@ function makePage() {
   const events = [];
   const document = {
     documentElement: root, head, body, activeElement: body,
-    createElement: makeElement,
+    createElement: makeElement, addEventListener() {},
     getElementById: id => root.walk([]).find(e => e.id === id) || null,
   };
   const window = { dispatchEvent: e => events.push(e), scrollX: 0, scrollY: 0 };
@@ -234,7 +234,7 @@ test('window css is preserved when omitted and removed when empty', () => {
   const script = bridge.electronWmInitScript();
   const window = {};
   const document = {
-    getElementById: () => ({}), createElement: makeElement,
+    getElementById: () => ({}), createElement: makeElement, addEventListener() {},
     head: makeElement('head'), body: makeElement('body'),
   };
   vm.runInNewContext(script, { window, document });
