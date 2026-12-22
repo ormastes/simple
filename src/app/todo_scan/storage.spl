@@ -4,6 +4,7 @@
 use std.nogc_sync_mut.database.csm_seal.{
     csm_write_sealed, csm_load_body, csm_strip_legacy_header
 }
+use std.nogc_sync_mut.database.core.{split_sdn_row, strip_quotes}
 use app.io.mod.{file_read, file_exists, file_write}
 
 pub struct TodoEntry:
@@ -100,10 +101,30 @@ fn _tscan_parse_row_tail(r: text) -> TodoEntry:
         file: file, line: line, issue: issue, blocked: blocked, status: status,
         valid: valid_s == "true")
 
+# A row the shared SDN loader splits into exactly its 11 columns. Legacy rows
+# with bare commas have more and take the guessing path in parse_db_row.
+fn _tscan_parse_exact_row(t: text) -> TodoEntry:
+    val raw = split_sdn_row(t)
+    if raw.len() != 11:
+        return _tscan_empty_entry()
+    var cells: [text] = []
+    for cell in raw:
+        cells.push(strip_quotes(cell.trim()))
+    val id = _tscan_to_i64(cells[0])
+    val line = _tscan_to_i64(cells[6])
+    if id < 0 or line < 0 or (cells[10] != "true" and cells[10] != "false"):
+        return _tscan_empty_entry()
+    TodoEntry(id: id, keyword: cells[1], area: cells[2], priority: cells[3],
+        description: cells[4], file: cells[5], line: line, issue: cells[7],
+        blocked: cells[8], status: cells[9], valid: cells[10] == "true")
+
 pub fn parse_db_row(line: text) -> TodoEntry:
     val t = line.trim()
     if t.len() == 0:
         return _tscan_empty_entry()
+    val exact = _tscan_parse_exact_row(t)
+    if exact.id >= 0:
+        return exact
     if _tscan_digit_value(t[0:1]) < 0:
         return _tscan_empty_entry()
     val (id_s, r1) = _tscan_take_field(t)
@@ -136,6 +157,22 @@ pub fn parse_db_row(line: text) -> TodoEntry:
             cut = cut + 1 + next_rel
     _tscan_empty_entry()
 
+# The row lines of the `todos` table, without blank and comment lines.
+fn _tscan_todo_lines(body: text) -> [text]:
+    var out: [text] = []
+    var in_todos = false
+    for raw_line in body.split("\n"):
+        val line = raw_line.trim_end_matches("\r")
+        val trimmed = line.trim()
+        if trimmed.starts_with("todos |"):
+            in_todos = true
+        elif in_todos and trimmed != "" and not trimmed.starts_with("#"):
+            if not line.starts_with(" ") and not line.starts_with("\t") and trimmed.contains(" |") and trimmed.ends_with("|"):
+                in_todos = false
+            else:
+                out.push(line)
+    out
+
 pub fn read_todo_db_checked(path: text) -> Result<[TodoEntry], text>:
     if not file_exists(path):
         return Ok([])
@@ -146,20 +183,12 @@ pub fn read_todo_db_checked(path: text) -> Result<[TodoEntry], text>:
         Some(b): b
         None: return Err("corrupt or invalid .csm seal for {path}")
     var rows: [TodoEntry] = []
-    var in_todos = false
-    for raw_line in body.split("\n"):
-        val line = raw_line.trim_end_matches("\r")
-        val trimmed = line.trim()
-        if trimmed.starts_with("todos |"):
-            in_todos = true
-            continue
-        if in_todos:
-            if not line.starts_with(" ") and not line.starts_with("\t") and trimmed.contains(" |") and trimmed.ends_with("|") and not trimmed.starts_with("#"):
-                in_todos = false
-                continue
-            val row = parse_db_row(line)
-            if row.id >= 0:
-                rows.push(row)
+    for line in _tscan_todo_lines(body):
+        val row = parse_db_row(line)
+        if row.id < 0:
+            # The rewrite would delete it.
+            return Err("unreadable todo row in {path}: {line.trim()}")
+        rows.push(row)
     Ok(rows)
 
 pub fn read_todo_db(path: text) -> [TodoEntry]:
@@ -290,15 +319,54 @@ fn _tscan_read_preserved_side_tables(path: text) -> text:
         out.pop()
     out.join("\n")
 
+fn _tscan_row_line(entry: TodoEntry) -> text:
+    val valid_text = if entry.valid: "true" else: "false"
+    "    {entry.id}, {entry.keyword}, {entry.area}, {entry.priority}, \"{entry.description}\", {entry.file}, {entry.line}, {entry.issue}, \"{entry.blocked}\", {entry.status}, {valid_text}"
+
+fn _tscan_same_entry(a: TodoEntry, b: TodoEntry) -> bool:
+    a.id == b.id and a.keyword == b.keyword.trim() and a.area == b.area.trim() and
+        a.priority == b.priority.trim() and a.description == b.description and
+        a.file == b.file.trim() and a.line == b.line and a.issue == b.issue.trim() and
+        a.blocked == b.blocked and a.status == b.status.trim() and a.valid == b.valid
+
+# Committed row lines by id, so an unchanged row keeps its own bytes.
+fn _tscan_committed_lines(path: text) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    if not file_exists(path):
+        return out
+    for line in _tscan_todo_lines(file_read(path) ?? ""):
+        out["{parse_db_row(line).id}"] = line
+    out
+
+# The `todos` row lines, or the reason one entry cannot be stored: no spelling
+# of its row reads back (a comma or quote in a [field], a trailing backslash).
+pub fn render_todo_rows(entries: [TodoEntry], output_path: text) -> Result<[text], text>:
+    val committed = _tscan_committed_lines(output_path)
+    var lines: [text] = []
+    for entry in entries:
+        val old = committed.get("{entry.id}") ?? ""
+        # Inner double quotes are still normalised to single ones.
+        if old != "" and not entry.description.contains("\"") and _tscan_same_entry(parse_db_row(old), entry):
+            lines.push(old)
+            continue
+        var stored = entry
+        stored.description = entry.description.replace("\"", "'")
+        val line = _tscan_row_line(stored)
+        if line.contains("\n") or line.contains("\r") or not _tscan_same_entry(_tscan_parse_exact_row(line.trim()), stored):
+            return Err("cannot store the TODO at {entry.file}:{entry.line}: a comma or quote in a [field], or a trailing backslash")
+        lines.push(line)
+    Ok(lines)
+
 pub fn write_todo_db(entries: [TodoEntry], output_path: text) -> bool:
+    val rows = match render_todo_rows(entries, output_path):
+        Ok(value): value
+        Err(_): return false
     val side_tables = _tscan_read_preserved_side_tables(output_path)
     var lines: [text] = []
     lines.push("todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|")
 
-    for entry in entries:
-        val desc_escaped = entry.description.replace("\"", "'")
-        val valid_text = if entry.valid: "true" else: "false"
-        lines.push("    {entry.id}, {entry.keyword}, {entry.area}, {entry.priority}, \"{desc_escaped}\", {entry.file}, {entry.line}, {entry.issue}, \"{entry.blocked}\", {entry.status}, {valid_text}")
+    for row in rows:
+        lines.push(row)
 
     var content = lines.join("\n") + "\n"
     if side_tables.len() > 0:

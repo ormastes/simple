@@ -338,7 +338,9 @@ class SdnTable:
             var values: [text] = []
             for col in self.columns:
                 val value = row.get(col) ?? ""
-                val formatted = quote_if_needed(value)
+                val bare_ok = sdn_bare_cell_ok(value, values.len(), self.columns.len())
+                # No spelling: save() refuses the row (first_unstorable_cell).
+                val formatted = sdn_encode_cell(value, bare_ok) ?? quote_if_needed(value)
                 values.push(formatted)
             parts.push(values.join(", "))
             if row.has_column(sdn_opaque_tail_key()):
@@ -348,6 +350,21 @@ class SdnTable:
             parts.push("\n")
 
         parts.join("")
+
+    # Names the first cell that no row spelling gives back on load, "" when
+    # every cell is storable. Writers must refuse such a table: the row would
+    # make the whole file unreadable or come back changed.
+    fn first_unstorable_cell() -> text:
+        for row in self.rows:
+            for column in 0..self.columns.len():
+                val col: text = self.columns[column]
+                val value: text = row.get(col) ?? ""
+                # A value without these characters always has a spelling.
+                if value.contains("\"") or value.contains("\\") or not _sdn_single_line(value):
+                    if sdn_encode_cell(value, sdn_bare_cell_ok(value, column, self.columns.len())).is_none():
+                        val key = (row.get(self.columns[0]) ?? "").replace("\n", " ").replace("\r", " ")
+                        return "{self.name} row '{key}', column '{col}'"
+        ""
 
     # Name of the primary-key column.
     #
@@ -640,10 +657,26 @@ class SdnDatabase:
 
         sections.join("\n\n") + "\n\n"
 
+    # Names the first cell that would not survive a save, "" when all do. Every
+    # save path checks it before its first write (the seal), so a refused save
+    # leaves the file, its seal and its journal as they were.
+    fn unstorable_cell() -> text:
+        for (_id, value) in self.interner.db_interner_pairs():
+            if sdn_encode_cell(value, true).is_none():
+                return "strings value"
+        for (_name, table) in self.tables:
+            val typed_table: SdnTable = table
+            val found = typed_table.first_unstorable_cell()
+            if found != "":
+                return found
+        ""
+
     # Extended TestDB shares the OS sidecar lock used by TestDbFileLock.
     # atomic_write uses a different create-exclusive marker at the same path,
     # so publication here must not acquire that marker inside this lock.
     me save_snapshot() -> bool:
+        if self.unstorable_cell() != "":
+            return false
         val content = self.serialized_content()
         val handle = file_lock(self.path + ".lock", 10)
         if handle < 0: return false
@@ -691,6 +724,8 @@ class SdnDatabase:
 
     # Save to disk (atomic with file locking)
     me save() -> bool:
+        if self.unstorable_cell() != "":
+            return false
         val content = self.serialized_content()
         # Seal first (old + new sidecars => MERGED_UNSEALED, still loadable), publish
         # the data, then prune the stale seals.
@@ -720,6 +755,8 @@ class SdnDatabase:
     # Used when a nil load could mean either absence or unreadable contents:
     # the exclusive no-replace publish is the atomic absence proof.
     me save_exclusive() -> bool:
+        if self.unstorable_cell() != "":
+            return false
         val content = self.serialized_content()
         val seal = csm_seal_add(self.path, content, csm_writer_algo(self.path))
         if seal == "":
@@ -894,6 +931,37 @@ fn quote_if_needed(value: text) -> text:
     if value.contains(","):
         return '"' + value + '"'
     value
+
+# Whether a cell may stand unquoted at this column: a row that starts with `#`
+# reads as a comment, and an empty one-column row as a blank line.
+fn sdn_bare_cell_ok(value: text, column: i64, column_count: i64) -> bool:
+    column > 0 or not (value.starts_with("#") or (value == "" and column_count == 1))
+
+fn _sdn_single_line(value: text) -> bool:
+    not value.contains("\n") and not value.contains("\r") and not value.contains("\0")
+
+# Whether `cell`, written between two commas, loads back as exactly `value`.
+fn sdn_cell_reads_back(cell: text, value: text) -> bool:
+    if not _sdn_single_line(cell):
+        return false
+    val cells = split_sdn_row(cell + ",end")
+    cells.len() == 2 and strip_quotes(cells[0].trim()) == value
+
+# The cell text that loads back as exactly `value`, or None when there is none.
+# The readers share no escape (this loader keeps a backslash, the seed drops it,
+# sdn-rows-merge.shs ignores it), so the only spellings are bare and quoted.
+fn sdn_encode_cell(value: text, bare_ok: bool) -> text?:
+    if not _sdn_single_line(value):
+        return None
+    if bare_ok and not value.contains("\"") and not value.contains("\\") and value == value.trim():
+        return Some(quote_if_needed(value))
+    val quoted = "\"" + value + "\""
+    val quoted_ok = sdn_cell_reads_back(quoted, value)
+    if quoted_ok and value.contains(","):
+        return Some(quoted)
+    if bare_ok and sdn_cell_reads_back(value, value):
+        return Some(value)
+    if quoted_ok: Some(quoted) else: None
 
 # ============================================================================
 # Standalone wrappers for static methods (bootstrap runtime compatibility)

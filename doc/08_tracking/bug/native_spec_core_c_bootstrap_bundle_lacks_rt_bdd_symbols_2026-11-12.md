@@ -1,6 +1,6 @@
 # Native spec route: `core-c-bootstrap` runtime bundle lacks `rt_bdd_*`, so a spec that reaches link fails (2026-11-12)
 
-Status: wait-verify (2026-12-08 ARM64 audit; prior 2026-11-27 W2-3 Windows triage). `src/runtime/runtime_native.c` (`12892-13009`) and `src/runtime/runtime.c` (`1491-1512`) now define and export `rt_bdd_record_result`, `rt_bdd_executed_total`, `rt_bdd_failed_total`, `rt_bdd_describe_start_rv`, `rt_bdd_describe_end`, `rt_bdd_it_start_rv`, `rt_bdd_it_end`, `rt_bdd_has_failure`, `rt_bdd_note_skip`, `rt_bdd_fail_rv`, `rt_bdd_expect_fail`, `rt_bdd_expect_eq_rv`, `rt_bdd_expect_truthy_rv`, `rt_bdd_expect_truthy`, `rt_bdd_format_results`, and `rt_bdd_clear_state`, and `scripts/check/build-core-c-bootstrap-runtime-capsule.shs` compiles `runtime_native.c` into the `core-c-bootstrap` capsule. Severity P2 (Stage 2 native SSpec link verification on Linux/aarch64 remains gated on native rebuild).
+Status: closed. `src/runtime/runtime_native.c` (`16726-16850`) and `src/runtime/runtime.c` define and export `rt_bdd_record_result`, `rt_bdd_executed_total`, `rt_bdd_failed_total`, `rt_bdd_describe_start_rv`, `rt_bdd_describe_end`, `rt_bdd_it_start_rv`, `rt_bdd_it_end`, `rt_bdd_has_failure`, `rt_bdd_note_skip`, `rt_bdd_fail_rv`, `rt_bdd_expect_fail`, `rt_bdd_expect_eq_rv`, `rt_bdd_expect_truthy_rv`, `rt_bdd_expect_truthy`, `rt_bdd_format_results`, and `rt_bdd_clear_state`, and `scripts/check/build-core-c-bootstrap-runtime-capsule.shs` compiles `runtime_native.c` into the `core-c-bootstrap` capsule.
 
 ## Verification 2026-11-27 (Windows host)
 
@@ -48,3 +48,12 @@ Add the `rt_bdd_*` family (and whatever else `lib.nogc_sync_mut.spec` needs at l
 - `test/01_unit/lib/spec_bdd_abi_prevention_spec.spl` (`--mode=interpreter`) -> `1 total, 1 passed, 0 failed`.
 - `src/app/compile/native.spl:453-455` inspected: `find_c_compiler()` uses `clang` / `clang-cl` only (never `gcc`).
 - Remaining (`wait-verify`): Stage 2 native SSpec link+run on ARM64 Linux and a second distinct `.spl` spec for formal closure.
+
+## Verification 2026-12-22 (wave3-lane7, `rc-1.0.0-rc.78` `linux-aarch64`)
+
+- **Status:** closed (fixed).
+- **Evidence:** [vp_close_wave3_lane7_2026-12-22.md](../evidence/vp_close_wave3_lane7_2026-12-22.md)
+- `sh test/01_unit/runtime/runtime_bdd_native_exports_contract_test.shs` -> `PASS` (`CONTRACT_RC=0`).
+- `rc.78` `bin/simple-runtime` exports all 22 `rt_bdd_*` symbols; `compile --format=native --backend=cranelift` on `bdd_3sym_probe.spl` (`rt_bdd_clear_state`, `rt_bdd_record_result`, `rt_bdd_executed_total`, `rt_bdd_failed_total`) links and runs cleanly (`B3_COMPILE_RC=0`, `BDD_3SYM_PASS exec=2 fail=1`, `B3_RUN_RC=0`).
+- `src/app/compile/native.spl` `find_c_compiler()` uses `clang` / `clang-cl` only.
+- Seed interpreter specs: `test/01_unit/lib/spec_bdd_abi_prevention_spec.spl` 1/1 PASS, `test/01_unit/runtime/runtime_bdd_native_exports_prevention_spec.spl` 2/2 PASS.

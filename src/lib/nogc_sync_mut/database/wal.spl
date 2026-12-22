@@ -2,7 +2,7 @@
 # Format: one entry per line, pipe-separated: seq|type|table|key|data|timestamp
 
 use nogc_sync_mut.database.atomic (atomic_write, atomic_read, atomic_append_framed, get_timestamp)
-use nogc_sync_mut.database.core (SdnRow, split_sdn_row)
+use nogc_sync_mut.database.core (SdnRow)
 use std.convert (try_parse_int)
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable}
 
@@ -155,10 +155,6 @@ class WriteAheadLog:
                 if field.len() > remaining:
                     return false
                 remaining = remaining - field.len()
-                if field.contains("\n") or field.contains("\r"):
-                    return false
-            if entry.table_name.contains("|") or entry.row_key.contains("|"):
-                return false
         self._append_entries(batch, 4096, 1048576)
 
     me _append_entries(batch: [WalEntry], max_count: i64, max_bytes: i64) -> bool:
@@ -173,6 +169,12 @@ class WriteAheadLog:
         var lines: [text] = []
         var remaining = max_bytes
         for entry in batch:
+            # One entry is one line, and "|" ends the table name and the key.
+            if entry.table_name.contains("|") or entry.row_key.contains("|"):
+                return false
+            for field in [entry.table_name, entry.row_key, entry.data]:
+                if field.contains("\n") or field.contains("\r"):
+                    return false
             # Bound raw fields before allocating the encoded line.
             for field in [entry.table_name, entry.row_key, entry.data]:
                 if field.len() > remaining:
@@ -284,10 +286,11 @@ class WriteAheadLog:
 # WAL payload codec — serialize/deserialize SdnRow fields for WAL entries
 # ============================================================================
 
-# Quote a value for WAL payload if it contains special characters (comma, pipe, newline, or double quote).
+# Quote a value for WAL payload if it contains special characters (comma, pipe,
+# newline, or double quote) or outer spaces, which replay trims from a bare value.
 # WAL quoting is stricter than SDN table quoting to survive the pipe-delimited WAL line format.
 fn wal_quote_if_needed(value: text) -> text:
-    if value.contains(",") or value.contains("|") or value.contains("\n") or value.contains("\""):
+    if value.contains(",") or value.contains("|") or value.contains("\n") or value.contains("\"") or value != value.trim():
         # Escape existing double quotes by doubling them
         var escaped = value.replace("\"", "\"\"")
         return "\"" + escaped + "\""
@@ -309,12 +312,32 @@ fn row_to_wal_payload(row: SdnRow, columns: [text]) -> text:
         values.push(wal_quote_if_needed(value))
     values.join(",")
 
+# Split a WAL payload at the commas outside quotes. A quote inside a value is
+# doubled, so it toggles twice. A backslash is an ordinary character here;
+# split_sdn_row takes it as an escape and lost rows with `\"` in a value.
+fn _wal_split_payload(payload: text) -> [text]:
+    var parts: [text] = []
+    var chars: [text] = []
+    var in_quotes = false
+    for ch in payload.chars():
+        if ch == "\"":
+            in_quotes = not in_quotes
+        if ch == "," and not in_quotes:
+            parts.push(chars.join(""))
+            chars = []
+        else:
+            chars.push(ch)
+    if in_quotes:
+        return []
+    parts.push(chars.join(""))
+    parts
+
 # Deserialize a WAL CSV payload back into an SdnRow.
 # Returns nil if the column count doesn't match.
 fn wal_payload_to_row(payload: text, columns: [text]) -> SdnRow?:
     if payload == "" and columns.len() > 0:
         return None
-    val parts = split_sdn_row(payload)
+    val parts = _wal_split_payload(payload)
     if parts.len() != columns.len():
         return None
     val row = SdnRow(fields: {}, _version: 0)
