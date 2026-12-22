@@ -75,6 +75,13 @@ async function main() {
       el.setAttribute("data-ui-hover", "true"); out[id + " hovered"] = getComputedStyle(el).boxShadow; el.removeAttribute("data-ui-hover"); el.removeAttribute("data-ui-focus-visible"); } return out; })()`);
     for (const [k, v] of Object.entries(rings)) check(RING.test(v), `${theme}: focus ring on ${k}`, v);
 
+    // A dialog inside its scrim must blur what is behind the scrim: the scrim may not be a backdrop root at rest
+    // (no opacity animation left in force, opacity 1, no filter of its own).
+    const scrim = await js(`(async () => { const o = document.createElement("div"); o.className = "widget-dialog-overlay"; o.innerHTML = '<div class="widget-dialog"><div class="dialog-title">T</div></div>'; document.body.appendChild(o);
+      document.getAnimations().forEach(a => a.finish()); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cs = getComputedStyle(o); const res = { opacityAnimations: o.getAnimations().filter(a => a.effect.getKeyframes().some(k => "opacity" in k)).length, opacity: cs.opacity, backdrop: cs.backdropFilter, dialogBlur: getComputedStyle(o.firstChild).backdropFilter }; o.remove(); return res; })()`);
+    check(scrim.opacityAnimations === 0 && scrim.opacity === "1" && scrim.backdrop === "none" && /blur/.test(scrim.dialogBlur), `${theme}: the dialog scrim is not a backdrop root, so the dialog blurs the page`, JSON.stringify(scrim));
+
     // Finding 9: while the pill exists, a hovered active item paints no fill of its own.
     const pill = await js(`(() => { const cs = getComputedStyle(document.getElementById("pill_active")); return { bg: cs.backgroundColor, img: cs.backgroundImage, border: cs.borderTopColor }; })()`);
     check(pill.bg === "rgba(0, 0, 0, 0)" && pill.img === "none" && pill.border === "rgba(0, 0, 0, 0)", `${theme}: hovered active item under the pill has no second fill`, JSON.stringify(pill));
