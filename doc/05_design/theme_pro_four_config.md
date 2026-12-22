@@ -173,24 +173,28 @@ Consequence. Static appearance of all four configs is inside "now" on the generi
 Text rules that make the contrast proof hold:
 
 1. Body text sits only on a well or an elevated surface.
-2. `--ui-dim` and accent-coloured text (`--ui-accent-fg`, status colours) sit only on a well or an elevated surface. On the shell all text is `--ui-fg`; accent is shown by a fill or an indicator, not by text colour. `--ui-panel-title-text` is therefore `--ui-fg`.
+2. `--ui-dim` and accent-coloured text (`--ui-accent-fg`, status colours) sit only on a well or an elevated surface, not on the secondary well. On the shell and on the secondary well all text is `--ui-fg`; accent is shown by a fill or an indicator, not by text colour. `--ui-panel-title-text` is therefore `--ui-fg`.
 3. An unfocused window keeps `--ui-fg` for its title. It is marked by shadow level 2 instead of 3, the plain rim, no sheen, and glint and control glyphs at 50% opacity.
 4. A well always lies on a shell (it is never placed directly on the wallpaper).
 
 ### 5.2 One backdrop layer per floating surface
 
-`backdrop-filter` is set on exactly these: `.wm-window`, `.wm-top-menu-bar`, `#wm-taskbar`, a `.widget-panel`, `.widget-menubar`, `.widget-statusbar`, `.widget-tab-bar`, `.widget-navigation-bar`, `.widget-command-bar`, `.widget-sidebar` or `.widget-glass-title-bar` that is a direct child of `#app` or of a layout box that is not inside another floating surface, and the elevated set (`.widget-dialog`, `.widget-sheet-modal`, `.widget-context-menu`, `.widget-dropdown-popup`, `.widget-command-palette`, `.widget-toast`, `.tooltip-content`, the `.wm-*` popups).
+`backdrop-filter` is set on exactly these: `.wm-window`, `.wm-top-menu-bar`, `#wm-taskbar`, a `.widget-panel`, `.widget-menubar`, `.widget-statusbar`, `.widget-tab-bar`, `.widget-navigation-bar`, `.widget-command-bar`, `.widget-sidebar` or `.widget-glass-title-bar` that is a direct child of `#app` or of a layout box that is not inside another floating surface, and the root-mounted elevated set (`.widget-dialog`, `.widget-sheet-modal`, `.widget-context-menu`, `.widget-command-palette`, `.widget-toast`, the `.wm-*` popups).
 
-Everything inside one of those has `backdrop-filter: none`. The family file states this with one rule after the adapter's rules:
+Everything inside one of those has `backdrop-filter: none`. The family file states this after the adapter's rules:
 
 ```css
-.wm-window .widget-panel, .wm-window .widget-menubar, .wm-window .widget-statusbar, .wm-window .widget-tab-bar,
-.widget-panel .widget-panel, .widget-panel .widget-tab-bar, .widget-dialog .widget-panel, .widget-sheet-modal .widget-panel,
+:is(.wm-window, .widget-panel, .widget-dialog, .widget-sheet-modal, .widget-command-palette, .widget-context-menu, .widget-toast, .wm-top-menu-bar, #wm-taskbar)
+  :is(.widget-panel, .widget-menubar, .widget-statusbar, .widget-tab-bar, .widget-navigation-bar, .widget-command-bar, .widget-sidebar, .widget-glass-title-bar, .widget-card),
 .widget-list, .widget-table, .widget-card, .wm-titlebar,
 .widget-input, .widget-textfield, .widget-textarea, .widget-dropdown, .widget-search-bar {
   backdrop-filter: none; -webkit-backdrop-filter: none;
 }
 ```
+
+An inner shell element of that list (a menubar, statusbar, tab bar, navigation bar, command bar, sidebar or title bar inside a panel or window) also drops its own tint, rim and shadow: `background-color: transparent; border-color: transparent; box-shadow: none`, with a divider on its inner edge only. It is already on its parent's shell. Inner panels and cards are wells and keep the well fill.
+
+Popups that are DOM descendants of a filtered surface (`.widget-dropdown-popup`, `.tooltip-content`, `.menu-submenu`) cannot see past that ancestor in Chromium, so they do not use a backdrop filter either: `background-color: var(--ui-solid-elevated); backdrop-filter: none`. Their contrast is the reduced-transparency column of section 12. Elevated surfaces mounted at the page root (dialog, sheet, context menu, command palette, toast, the `.wm-*` popups) keep the translucent elevated material.
 
 `--ui-titlebar-backdrop-filter`, `--ui-input-backdrop-filter` and `--ui-dialog-overlay-backdrop-filter` are `none`. The dialog scrim is a plain dim.
 
@@ -297,6 +301,8 @@ Colour and material:
 | `--ui-success` | #4be3a4 | #005a3a | #4fd6a0 | #0a6040 |
 | `--ui-info` | var(--ui-accent-fg) | same | same | same |
 | `--ui-error-fill` (new) | #ff6b6b | #b3261e | #c5343b | #c62828 |
+| `--ui-error-fill-hover` (new) | #ff8585 | #a3221b | #b52e35 | #b32424 |
+| `--ui-error-fill-pressed` (new) | #f25c5c | #8c1c16 | #a0272d | #9c1f1f |
 | `--ui-on-error` (new) | #1f0306 | #ffffff | #ffffff | #ffffff |
 | `--ui-error-tint` (new) | rgba(255,154,154,0.08) | rgba(156,15,26,0.08) | rgba(255,138,138,0.08) | rgba(161,22,29,0.08) |
 | `--ui-chip-info` (new) | rgba(127,209,255,0.16) | rgba(0,70,168,0.16) | rgba(170,181,255,0.16) | rgba(50,60,174,0.16) |
@@ -548,13 +554,13 @@ Values name tokens of section 6. "Ring" is `box-shadow: var(--ui-focus-ring-shad
 | Pressed | state-pressed | app-border-strong | fg | none | L: scale(0.96); G: none |
 | Focus-visible | as underlying state | as underlying | fg | Ring | none |
 | Selected / active | accent-dim | selection-border | fg | none | none |
-| Selected + hover | accent-dim over control-hover-background (two background layers) | selection-border | fg | shadow-1 | as hover |
+| Selected + hover | accent-dim (unchanged; the hover fill is not stacked on it) | app-border-strong | fg | shadow-1 | as hover |
 | Disabled | transparent | app-border | fg at opacity 0.45 | none | none |
 | Loading (`.loading`) | as rest; label opacity 0.6 | as rest | fg | as rest | none; a 2 px indeterminate bar (section 10.5) at the bottom edge |
 
 Liquid controls also carry a top highlight in their background, part of rest, hover and selected: `background-image: linear-gradient(180deg, rgba(255,255,255,0.10) 0px, rgba(255,255,255,0.10) 1px, rgba(255,255,255,0) 1px)` in dark and the same with alpha 0.70 in light. Glass controls have none.
 
-**Primary** (`.widget-button.primary`): background accent-cta, text accent-text, border transparent, shadow-1; hover accent-cta-hover and shadow-2 (L: translateY(-1px)); pressed accent-cta-pressed, shadow none (L: scale(0.96)); disabled as class A disabled. **Destructive** (`.widget-button.danger`): error-fill with on-error; hover and pressed keep the fill and add `--app-surface-hover` or `--ui-state-pressed` as a second background layer.
+**Primary** (`.widget-button.primary`): background accent-cta, text accent-text, border transparent, shadow-1; hover accent-cta-hover and shadow-2 (L: translateY(-1px)); pressed accent-cta-pressed, shadow none (L: scale(0.96)); disabled as class A disabled. **Destructive** (`.widget-button.danger`): `--ui-error-fill` with `--ui-on-error`, border transparent, shadow-1; hover `--ui-error-fill-hover`; pressed `--ui-error-fill-pressed`, shadow none (L: scale(0.96)). The close control's hover uses the same fills.
 
 **B. Field-like** (`.widget-input`, `.widget-textfield`, `.widget-textarea`, `.widget-dropdown`, `.widget-search-bar`, `.search-input`, `.palette-input`, `.table-filter`):
 
@@ -628,7 +634,7 @@ The adapter styles `.widget-checkbox`, `.widget-radio` and `.widget-switch` as c
 | divider | 1 px app-border | — | |
 | image | radius md / sm | — | No border |
 | **sheet_modal** (`.widget-sheet-modal`, `.sheet-handle`, `.sheet-title`, `.sheet-content`) | elevated; radius xl on the top corners, 0 on the bottom; shadow 4; `position: fixed; left: 0; right: 0; bottom: 0; max-height: 80vh` | E | Handle 36×4 px, pill, `--app-border-strong`, centred, margin 8px auto. Title type. Content padding 16px (L) / 12px (G) |
-| **inspector** (`.widget-inspector`, `.inspector-title`, `.inspector-content`) | secondary well with a left divider; width 280px; no shadow | — | Title overline; content body; key in dim, value in fg, rows 28 px |
+| **inspector** (`.widget-inspector`, `.inspector-title`, `.inspector-content`) | well (full, because its keys use dim text) with a left divider; radius lg (L) / md (G); width 280px; no shadow | — | Title overline in fg; content body; key in dim, value in fg, rows 28 px |
 | **status_chip** (`.widget-status-chip` + status) | pill, height 22px, padding 0 8px, background `--ui-chip-<status>`, no border, shadow none | — | Caption type, bold, text fg; a 6×6 pill dot in the status colour before the label (`::before`). Without status: control-background |
 | **selection_pill** (`.widget-selection-pill`, `.pill-item`) | track: secondary well, pill (L) / sm (G), padding 3px, gap 2px | A | Pill indicator; L items are capsules, G items radius 4 |
 
@@ -726,14 +732,14 @@ Spring lists. They were sampled at equal steps from the closed-form damped oscil
 --motion-spring-settle: linear(0, 0.0316, 0.1078, 0.2072, 0.3152, 0.4221, 0.5222, 0.6121, 0.6905, 0.7571, 0.8126, 0.858, 0.8944, 0.9231, 0.9454, 0.9624, 0.9751, 0.9844, 0.9911, 0.9958, 0.9989, 1.0009, 1.0021, 1.0027, 1.003, 1.0029, 1.0027, 1.0024, 1.0021, 1.0018, 1.0015, 1.0012, 1);
 ```
 
-| Spring | Response | Damping ratio | Duration | Stops | Peak | Largest gap between list and closed form | Fallback until RW-4 (largest error) |
+| Spring | Response | Damping ratio | Duration | Stops | Peak | Largest gap between list and closed form | Bezier substitute before RW-4 (largest error) |
 |---|---|---|---|---|---|---|---|
 | press | 150 ms | 0.90 | 200 ms | 25 | 1.0015 | 0.011 | cubic-bezier(0.35, 0.65, 0.1, 1) (0.033) |
 | pop | 240 ms | 0.68 | 400 ms | 33 | 1.0543 | 0.011 | cubic-bezier(0.4, 1.3, 0.1, 1) (0.059) |
 | morph | 340 ms | 0.78 | 450 ms | 33 | 1.0199 | 0.007 | cubic-bezier(0.4, 0.9, 0.1, 1) (0.047) |
 | settle | 440 ms | 0.88 | 610 ms | 33 | 1.0030 | 0.007 | cubic-bezier(0.35, 0.7, 0.1, 1) (0.039) |
 
-The fallback is written first and the `linear()` declaration second in the same rule, so an engine that rejects `linear()` keeps the fallback. Equality at mid-animation timestamps in CSS mode therefore needs RW-4; driven mode does not, because the runtime carries the stop lists as data.
+The four spring tokens hold the `linear()` lists. A custom property is not validated when it is parsed, so a fallback declaration in front of it would never take effect; there is no fallback inside the tokens. Until RW-4 the renderer therefore has no spring effects in CSS mode, and equality for liquid uses driven mode, where the runtime carries the stop lists as data. The bezier column is for a build that must run CSS mode in the renderer before RW-4: it replaces the four token values in the liquid base files, with the errors shown.
 
 Curve values at the capture timestamps (progress, 0 → 1), for building expected frames:
 
@@ -962,7 +968,7 @@ Layer stacks: shell = backdrop + `--app-surface`; well = shell + `--app-content-
 | Control border on well (non-text) | border-control | 3:1 | 4.09 | 6.32 | 5.45 | 6.17 |
 | Control border on field fill (non-text) | border-control | 3:1 | 5.06 | 6.42 | 5.92 | 6.33 |
 | Primary button label rest / hover / pressed (opaque fill) | cta-ink | 4.5:1 | 9.93 / 11.58 / 8.01 | same | same | same |
-| Destructive button label (opaque fill) | on-error | 4.5:1 | 7.05 | same | same | same |
+| Destructive button label rest / hover / pressed (opaque fill) | on-error | 4.5:1 | 7.05 / 8.33 / 6.02 | same | same | same |
 | Focus ring vs gap ring (non-text) | ring / gap | 3:1 | 13.22 | same | same | same |
 | Switch thumb vs on-track (non-text) | thumb / cta | 3:1 | 9.93 | same | same | same |
 
@@ -1002,7 +1008,7 @@ Layer stacks: shell = backdrop + `--app-surface`; well = shell + `--app-content-
 | Control border on well (non-text) | border-control | 3:1 | 3.39 | 4.69 | 5.31 | 5.34 |
 | Control border on field fill (non-text) | border-control | 3:1 | 4.34 | 5.06 | 5.38 | 5.39 |
 | Primary button label rest / hover / pressed (opaque fill) | cta-ink | 4.5:1 | 5.60 / 4.58 / 7.53 | same | same | same |
-| Destructive button label (opaque fill) | on-error | 4.5:1 | 6.54 | same | same | same |
+| Destructive button label rest / hover / pressed (opaque fill) | on-error | 4.5:1 | 6.54 / 7.49 / 9.16 | same | same | same |
 | Focus ring vs gap ring (non-text) | ring / gap | 3:1 | 9.71 | same | same | same |
 | Switch thumb vs on-track (non-text) | thumb / cta | 3:1 | 5.60 | same | same | same |
 
@@ -1042,7 +1048,7 @@ Layer stacks: shell = backdrop + `--app-surface`; well = shell + `--app-content-
 | Control border on well (non-text) | border-control | 3:1 | 3.94 | 5.61 | 5.06 | 5.53 |
 | Control border on field fill (non-text) | border-control | 3:1 | 4.68 | 5.77 | 5.43 | 5.72 |
 | Primary button label rest / hover / pressed (opaque fill) | cta-ink | 4.5:1 | 5.54 / 4.68 / 6.76 | same | same | same |
-| Destructive button label (opaque fill) | on-error | 4.5:1 | 5.35 | same | same | same |
+| Destructive button label rest / hover / pressed (opaque fill) | on-error | 4.5:1 | 5.35 / 6.16 / 7.44 | same | same | same |
 | Focus ring vs gap ring (non-text) | ring / gap | 3:1 | 11.38 | same | same | same |
 | Switch thumb vs on-track (non-text) | thumb / cta | 3:1 | 5.54 | same | same | same |
 
@@ -1082,16 +1088,17 @@ Layer stacks: shell = backdrop + `--app-surface`; well = shell + `--app-content-
 | Control border on well (non-text) | border-control | 3:1 | 4.01 | 4.90 | 5.36 | 5.37 |
 | Control border on field fill (non-text) | border-control | 3:1 | 4.80 | 5.22 | 5.44 | 5.44 |
 | Primary button label rest / hover / pressed (opaque fill) | cta-ink | 4.5:1 | 6.36 / 5.41 / 7.82 | same | same | same |
-| Destructive button label (opaque fill) | on-error | 4.5:1 | 5.62 | same | same | same |
+| Destructive button label rest / hover / pressed (opaque fill) | on-error | 4.5:1 | 5.62 / 6.57 / 7.99 | same | same | same |
 | Focus ring vs gap ring (non-text) | ring / gap | 3:1 | 10.53 | same | same | same |
 | Switch thumb vs on-track (non-text) | thumb / cta | 3:1 | 6.36 | same | same | same |
 
-Lowest body-text ratio over any backdrop: 7.99 (liquid_dark), 9.02 (liquid_light), 7.37 (glass_dark), 11.25 (glass_light). Lowest control or secondary-text ratio: 4.64, 4.59, 5.01, 5.55. Lowest non-text ratio: 4.09, 3.39, 3.94, 4.01.
+Minima over all four columns, printed by the same script: body text 7.99 (liquid_dark), 9.02 (liquid_light), 7.37 (glass_dark), 11.25 (glass_light); control and secondary text 4.64, 4.58, 4.68, 5.07; non-text 4.09, 3.39, 3.94, 4.01.
 
 Outside the guarantee, by design:
 
 - Disabled content (foreground at opacity 0.45) reaches 2.7–3.7 on a well in the worst case. WCAG exempts inactive components.
-- `--ui-dim` and accent-coloured text on the bare shell would fall to 2.5–5.1 in the worst case, which is why rule 2 of section 5.1 forbids them there.
+- `--ui-dim` and accent-coloured text on the bare shell or on the secondary well would fall to 2.5–5.1 in the worst case, which is why rule 2 of section 5.1 forbids them there.
+- A selected control that is also hovered keeps the selected fill alone (section 7.1); stacking the hover fill on it would fall below 4.5 on dark chrome.
 - Text placed by an application directly on the wallpaper.
 
 An SPipe spec recomputes this table from the resolved packages and fails below the Need column; a second spec samples rendered pixels over white, black and striped backdrops.
@@ -1107,6 +1114,8 @@ How references are produced:
 | shadcn/ui, Radix Themes, Fluent 2 (web tokens), Material 3 | The same gallery markup styled from their published open tokens (MIT / Apache-2.0), marked as our approximation | all |
 | Catppuccin, Nord, Tokyo Night | Their palette applied to a neutral flat stylesheet; no material or motion exists upstream | colour rows; motion rows score 0 as "not defined upstream" |
 | Apple Liquid Glass, Linear, Vercel Geist, public liquid-glass demos | Not re-implemented (proprietary or single-component). The user compares against the real product or page side by side | subjective rows only; objective rows "not measured" |
+
+`examples/06_io/ui/theme_gallery/reference_themes.json` already holds four approximations (shadcn light and dark, Fluent light and dark) with the fields bg, surface, control, fg, dim, accent, onAccent, border, radius, controlRadius, shadow, backdrop, focus, hover, pressed, motion, ease. The rubric needs the same record for Radix Themes (light, dark), Material 3 (light, dark), Catppuccin Mocha and Latte, Nord, and Tokyo Night Night and Day, from the values in the research document. A reference record has one duration and one curve, so its motion rows are judged on hover, press and open only.
 
 ### 13.1 Objective rows (measured, pass/fail or number)
 
@@ -1192,3 +1201,8 @@ The dialog is centred by the adapter with `transform: translate(-50%, -50%)`. It
 - Electron is pinned at 42.5.0 in `tools/electron-shell/package.json`; the public schedule lists Chromium 148 for Electron 42. Stored comparison captures were made with Chrome 151 and renderer comments target Chrome 159. Fix one reference version before setting pixel baselines.
 - The WM-material path (steps 4–6) cannot show this design until RW-8; until then those steps show a 4 px box blur, the tint and one gradient.
 - Frame-time budgets are targets, not measurements.
+- Which backdrop path a page takes decides every "now" in section 4. The WM-material attributes (`data-wm-theme-material-mode`, `data-wm-theme-fallback`, `data-wm-theme-bg`) are emitted by `src/os/compositor/simple_web_window_renderer.spl` and `src/app/browser/gui_theme_v1.spl`; no emitter was found in `src/app/ui.web/` or `src/app/ui.render/`. So the gallery of step 3 should take the generic path, and the WM pages of steps 4–6 take the WM-material path. Confirm from the Draw IR property `backdrop-filter-capability` of one rendered frame per step.
+- Fonts. The renderer's font candidate list ends with `Nunito[wght].ttf` as a fallback, but nothing read here shows that the family name "Nunito" selects it first, or that weight 700 uses the variable axis instead of synthetic bold. Chromium uses the axis. Check one bold and one regular line before any text equality run.
+- Decision for the user at step 2: glass uses Nunito until Inter is bundled (RW-10). Nunito's rounded terminals suit liquid more than glass, so the glass configs are judged with a typeface that is not their intended one unless RW-10 is done first.
+- The `--simple-tab-pill-background` token name may not pass the base-file validator (section 10.6).
+- `:is()` and `:has()` are used in two rules (5.2, 10.6); the renderer lists both as supported selectors, unverified by render.

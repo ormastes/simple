@@ -298,6 +298,7 @@ Consequence: one backdrop layer per floating surface, never a filtered child ins
 | Electron | Chromium | Source (V) |
 |---|---|---|
 | 39 / 40 / 41 | 142 / 144 / 146 | https://releases.electronjs.org/schedule |
+| 42 (pinned here: 42.5.0) | 148 | same |
 | 43 / 44 / 45 | 150 / 152 / 156 | same |
 
 `nativeTheme.prefersReducedTransparency`, `shouldUseHighContrastColors`, `inForcedColorsMode` (V): https://www.electronjs.org/docs/latest/api/native-theme . The `--force-prefers-reduced-motion` switch is a Chromium switch whose effect in Electron was not tested (S).
