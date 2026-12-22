@@ -14189,7 +14189,12 @@ RuntimeValue rt_is_none(RuntimeValue value)
     if (!IS_HEAP(value)) return 0;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return 0;
-    /* None variant has nil payload */
+    /* Option (id 1) is decided by its tag, ordinal or hashed: the self-hosted
+     * compiler builds None with payload 0. Same rule as arm64. */
+    if (e->enum_id == 1u) {
+        if (e->discriminant == 1u || e->discriminant == 2371748697u) return 1;
+        if (e->discriminant == 0u || e->discriminant == 4053299545u) return 0;
+    }
     return IS_NIL(e->payload) ? 1 : 0;
 }
 
@@ -14197,6 +14202,52 @@ RuntimeValue rt_is_none(RuntimeValue value)
 RuntimeValue rt_is_some(RuntimeValue value)
 {
     return rt_is_none(value) ? 0 : 1;
+}
+
+/* The self-hosted compiler lowers `match maybe: Some(v): v`, `if val` and `??`
+ * to the helpers below. Its kernel link takes this file but not rt_extras.c,
+ * so they must live here: a weak nil stub made every payload read nil
+ * (sfnt_fvar_option_match_nil_baremetal_2026-08-04). */
+
+/* A user enum variant named `None`. The larger hdr.size marks it; the
+ * RuntimeEnum layout the other accessors read is unchanged. */
+typedef struct {
+    RuntimeEnum base;
+    uint64_t    named_none;
+} NamedNoneEnum;
+
+RuntimeValue rt_enum_new_none(RuntimeValue enum_id, RuntimeValue disc, RuntimeValue payload)
+{
+    NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
+    if (!e) return NIL_VALUE;
+    e->base.hdr.type = HEAP_ENUM;
+    e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
+    e->base.enum_id = (uint32_t)(int32_t)enum_id;
+    e->base.discriminant = (uint32_t)(int32_t)disc;
+    e->base.payload = payload;
+    e->named_none = 1;
+    return ENCODE_PTR(e);
+}
+
+/* rt_is_none_variant(value) → 1 for nil, Option None or a user `None` variant */
+RuntimeValue rt_is_none_variant(RuntimeValue value)
+{
+    if (IS_NIL(value)) return 1;
+    if (!IS_HEAP(value)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum)) return 1;
+    return e->enum_id == 1u ? rt_is_none(value) : 0;
+}
+
+/* rt_unwrap_or_self(value) → Option payload; any other value, including a user
+ * enum or a Result, is returned unchanged (hosted: runtime_native.c). */
+RuntimeValue rt_unwrap_or_self(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return value;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM || e->enum_id != 1u) return value;
+    return e->payload;
 }
 
 /* --- Map / Dictionary ---
