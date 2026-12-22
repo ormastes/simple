@@ -31,7 +31,7 @@ function summaries(m, cfg) {
           if (a[id] && b[id] && a[id][key] === 0 && b[id][key] > 0) lost.push(`${name} ${label}`);
         }
       }
-      if (a.tab1 && b.tab1 && a.tab1.arrowMovesToNextTab === false && b.tab1.arrowMovesToNextTab) lost.push("arrow keys move tabs (our test markup)");
+      if (a.tab1 && b.tab1 && a.tab1.arrowMovesToNextTab === false && b.tab1.arrowMovesToNextTab) lost.push("arrow keys move tabs (not in this theme commit; the bridge lane's 1f7f9f7034795 adds it in preload.js, not tested here)");
       return lost;
     },
     Motion: (o, r, mode) => {
