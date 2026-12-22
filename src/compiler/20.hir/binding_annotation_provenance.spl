@@ -1,5 +1,7 @@
 # Exact local declaration provenance. Absence is unknown, never inferred.
-use compiler.hir.hir_types.{HirModule, SymbolId}
+use compiler.hir.hir_types.{HirModule, HirType, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirPattern, HirStmt}
+use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_expr}
 
 # 1 = written annotation, 0 = inferred declaration, -1 = unknown producer.
 pub fn hir_local_annotation_state(module: HirModule, symbol: SymbolId) -> i64:
@@ -11,3 +13,39 @@ pub fn hir_local_annotation_copy(source: Dict<i64, bool>) -> Dict<i64, bool>:
     for key in source.keys():
         copied[key] = source[key]
     copied
+
+class LocalFnSelfScanV1:
+    target: i64
+    found: bool
+
+# Explicit impl: native lowering builds the trait object only from a declared
+# `impl HirVisitor for`.
+impl HirVisitor for LocalFnSelfScanV1:
+    me on_expr(node: HirExpr):
+        match node.kind:
+            case HirExprKind.Var(symbol):
+                if symbol.id == self.target: self.found = true
+            case HirExprKind.NamedVar(symbol, _):
+                if symbol.id == self.target: self.found = true
+            case _: ()
+
+    me on_stmt(node: HirStmt):
+        ()
+
+    me on_type(node: HirType):
+        ()
+
+    me on_pattern(node: HirPattern):
+        ()
+
+# True when `init` is a lambda whose body names the binding it initializes. Only
+# a named nested function can: HIR defines its symbol before its body.
+# reason: a predicate
+# @allow(primitive_api)
+pub fn hir_local_fn_calls_itself(symbol: SymbolId, init: HirExpr) -> bool:
+    match init.kind:
+        case HirExprKind.Lambda(_, body, _):
+            var scan = LocalFnSelfScanV1(target: symbol.id, found: false)
+            hir_visit_expr(body, scan)
+            scan.found
+        case _: false
