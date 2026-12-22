@@ -43,7 +43,10 @@
 #include <direct.h>
 #include <windows.h>
 #else
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -531,6 +534,26 @@ static void test_random(void) {
                 "three zero draws -- RNG dead");
 }
 
+#ifndef _WIN32
+/* Without a random source the function must not return: 0 would become a
+ * session id or an IV. No descriptor can be opened in the child. */
+static void test_random_source_missing(void) {
+    int status = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct rlimit none = {0, 0};
+        setrlimit(RLIMIT_CORE, &none);
+        setrlimit(RLIMIT_NOFILE, &none);
+        (void)rt_random_i64();
+        _exit(0);
+    }
+    expect_true("random.source_missing_aborts",
+                pid > 0 && waitpid(pid, &status, 0) == pid &&
+                    WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+                "a value was returned without a random source");
+}
+#endif
+
 static int run_core(const char* sandbox) {
     if (!host_mkdir(sandbox)) {
         printf("FAIL setup: cannot create sandbox %s\n", sandbox);
@@ -544,6 +567,9 @@ static int run_core(const char* sandbox) {
     test_process_output();
     test_string_bytes();
     test_random();
+#ifndef _WIN32
+    test_random_source_missing();
+#endif
     printf("RESULT pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
