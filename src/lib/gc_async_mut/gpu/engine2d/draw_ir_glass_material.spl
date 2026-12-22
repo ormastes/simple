@@ -17,9 +17,9 @@ use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_glass_blur_regio
 use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_blend_pixel, effect_engine_override_lerp_channel}
 
-# Pixels of one glass rectangle. The CPU twin holds one u32 plane of the
-# rectangle while it blurs (plus line scratch) and one for its result, the same
-# two planes the former 4 px box blur held, so the bound is unchanged.
+# Pixels of one glass rectangle. The CPU twin holds one u32 plane of it (plus
+# line scratch) beside the frame it reads: the blur runs in that plane and the
+# tints are painted over it in place.
 pub val ENGINE2D_GLASS_MAX_WORK_PIXELS: i64 = 67108864
 
 struct Engine2dGlassMaterialConfig:
@@ -327,14 +327,16 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
         framebuffer.len() != framebuffer_width64 * framebuffer_height64):
         return []
     val radius = _glass_radius(config)
-    val blurred_px = engine2d_glass_blur_region(
+    # The blurred backdrop, and pixel by pixel the result: below, each pixel is
+    # read before it is painted and nothing reads a painted one. A second plane
+    # would be another 62 MB for a 3840 x 2160 window.
+    var output: [u32] = engine2d_glass_blur_region(
         framebuffer, framebuffer_width64, x64, y64, width64, height64,
         glass_blur_realized_px(config.blur_radius as i64))
     val surface_tint = _glass_surface_tint(config)
     val saturation_milli = config.saturation_milli
     val gradient_enabled = config.gradient_enabled
     val layered = config.gradient_layered_over_surface
-    var output: [u32] = [0u32; output_count]
     var row_tints: [u32] = [0u32; height64]
     if gradient_enabled:
         var row = 0
@@ -346,7 +348,7 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
     val under_gradient = if gradient_enabled and not layered: 0u32 else: surface_tint
     val spans_painted = (slots and effect_engine_override_code() == 0 and
         engine2d_glass_tail_slots(
-            blurred_px, output, width64, height64, radius as i64,
+            output, output, width64, height64, radius as i64,
             _glass_clamp(saturation_milli, 0, 3000) as i64,
             under_gradient, row_tints))
     var memo_valid = false
@@ -381,7 +383,7 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
             if cover <= 0:
                 output[out_row_base + px64] = framebuffer[fb_row_base + px64]
             else:
-                val blurred: u32 = blurred_px[out_row_base + px64]
+                val blurred: u32 = output[out_row_base + px64]
                 if cover < 256:
                     # The rounded shape clips the filtered backdrop and each
                     # paint over it, as CSS clips them: the coverage goes into
@@ -402,10 +404,9 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
                     output[out_row_base + px64] = memo_result
             px = px + 1
         py = py + 1
-    # `blurred_px` is this call's own fresh array and nothing returns or stores
-    # it; the seed JIT never frees it otherwise (one glass region per frame).
+    # This call's own fresh array, and nothing returns or stores it; the seed
+    # JIT never frees it otherwise.
     unsafe(capabilities: [ffi]):
-        heap_release_sole_u32_array(blurred_px)
         heap_release_sole_u32_array(row_tints)
     output
 

@@ -42,20 +42,31 @@ fn _tail_fill(table: i64, surface: i64, grad: i64, shift: i64):
                 v = v + 1
             ch = ch + 1
 
-# `count` pixels from `src` to `dst` (slot addresses). Returns the AND of the
-# source slots, so the caller sees whether every alpha was 255.
-fn _tail_span(src: i64, dst: i64, count: i64, sat: i64, table: i64, shift: i64) -> i64:
+# Whether all `count` pixels at slot address `src` have alpha 255.
+fn _tail_opaque(src: i64, count: i64, shift: i64) -> bool:
+    val stop = src + count * 8
+    val least = 0xFF000000 << shift
+    var at = src
+    var opaque = true
+    unsafe(capabilities: [ffi]):
+        # cpu-lane-loop-ok: one alpha test per pixel of the rect; bound w*h
+        while opaque and at < stop:
+            if rt_ptr_read_i64(at, 0) < least:
+                opaque = false
+            at = at + 8
+    opaque
+
+# `count` opaque pixels from `src` to `dst` (slot addresses, may be the same).
+fn _tail_span(src: i64, dst: i64, count: i64, sat: i64, table: i64, shift: i64):
     val stop = count * 8
     val solid = 0xFF000000 << shift
     val middle = sat + 255 * 8
     val step = 511 * 8
-    var seen = solid
     var off: i64 = 0
     unsafe(capabilities: [ffi]):
         # cpu-lane-loop-ok: one opaque glass pixel per step; bound the row span
         while off < stop:
             val slot = rt_ptr_read_i64(src, off)
-            seen = seen & slot
             val c = slot >> shift
             val r = (c >> 16) & 0xFF
             val g = (c >> 8) & 0xFF
@@ -67,13 +78,13 @@ fn _tail_span(src: i64, dst: i64, count: i64, sat: i64, table: i64, shift: i64) 
             val ib = lum + (rt_ptr_read_i64(middle + 2 * step + (b - lum) * 8, 0) >> shift)
             rt_ptr_write_i64(dst, off, solid | rt_ptr_read_i64(table, ir * 8) | rt_ptr_read_i64(table, ig * 8) | rt_ptr_read_i64(table, ib * 8))
             off = off + 8
-    seen
 
 # Paints every pixel of the w x h glass outside its corner squares of `radius`.
 # `surface` is the surface tint (alpha 0 for none), `row_tints` one gradient
-# tint per row (alpha 0 for none). False when the slots cannot be used or a
-# backdrop pixel is translucent: `out` may then be partly painted and the
-# caller paints all of it.
+# tint per row (alpha 0 for none). `out` may be `blurred` itself: each pixel is
+# read before it is written, and no other pixel depends on it. False, with
+# nothing painted, when the slots cannot be used or a backdrop pixel is
+# translucent.
 # reason: raw ARGB pixel planes shared with the glass painter
 # @allow(primitive_api)
 pub fn engine2d_glass_tail_slots(blurred: [u32], out: [u32], w: i64, h: i64, radius: i64, saturation_milli: i64, surface: u32, row_tints: [u32]) -> bool:
@@ -98,7 +109,8 @@ pub fn engine2d_glass_tail_slots(blurred: [u32], out: [u32], w: i64, h: i64, rad
     val sat = framebuffer_pixels_address(saturation) as i64
     val table = framebuffer_pixels_address(painted) as i64
     var ok = (engine2d_rect_slot_shift(saturation) == shift and
-        engine2d_rect_slot_shift(painted) == shift)
+        engine2d_rect_slot_shift(painted) == shift and
+        _tail_opaque(src, w * h, shift))
     val row_bytes = w * 8
     var last = 0u32
     var row: i64 = 0
@@ -110,9 +122,7 @@ pub fn engine2d_glass_tail_slots(blurred: [u32], out: [u32], w: i64, h: i64, rad
             last = tint
         val inset = if row < radius or row >= h - radius: radius else: 0
         val at = row * row_bytes + inset * 8
-        val seen = _tail_span(src + at, dst + at, w - 2 * inset, sat, table, shift)
-        if (((seen >> shift) >> 24) & 0xFF) != 0xFF:
-            ok = false
+        _tail_span(src + at, dst + at, w - 2 * inset, sat, table, shift)
         row = row + 1
     unsafe(capabilities: [ffi]):
         heap_release_sole_u32_array(saturation)

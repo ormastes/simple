@@ -1,0 +1,168 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/glass_tail_slots.spl 80%
+# @req REQ-LIQUID-003
+# design: doc/05_design/theme_pro_four_config.md
+
+"""The CPU glass paints its result into the blurred copy, not into a third plane.
+
+A full-window glass at 3840 x 2160 holds 63 MB per plane. The digests below
+were printed by the three-plane code before the change, so a pixel that depends
+on an already painted one shows up here.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig, engine2d_draw_ir_glass_material_pixels, engine2d_draw_ir_glass_material_pixels_indexed_tail}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_slot_shift}
+use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
+use std.common.render_scene.executor.{set_effect_engine_override}
+
+# Hard edges, every channel different. kind 0: opaque; 1: a translucent
+# quarter; 2: one translucent pixel, in the last row of the frame.
+fn gip_frame(w: i64, h: i64, kind: i64) -> [u32]:
+    var px: [u32] = [0xFF000000u32; w * h]
+    var i: i64 = 0
+    while i < px.len():
+        val x = i % w
+        val y = i / w
+        val r = ((x * 9 + 217) & 0xFF) as u32
+        val g = ((y * 13) & 0xFF) as u32
+        val b: u32 = if (x / 5 + y / 5) % 2 == 0: 0xE0u32 else: 0x20u32
+        var c: u32 = 0xFF000000u32 | (r << 16) | (g << 8) | b
+        if (x * 7 + y * 11) % 13 == 0:
+            c = 0xFFFFFFFFu32
+        if kind == 1 and x * 2 > w and y * 2 > h:
+            c = ((((x * 5) & 0xFF) as u32) << 24) | (c & 0x00FFFFFFu32)
+        px[i] = c
+        i = i + 1
+    if kind == 2:
+        px[w * h - w / 2 - 1] = 0x40FF8000u32
+    px
+
+fn gip_config(fw: i32, fh: i32, w: i32, h: i32, radius: i32, blur: i32, saturation: i32, gradient: i32) -> Engine2dGlassMaterialConfig:
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: fw, framebuffer_height: fh,
+        x: fw - w, y: fh - h, width: w, height: h,
+        radius: radius, blur_radius: blur, saturation_milli: saturation,
+        surface_alpha_milli: 300, surface_color: 0xFF204060u32,
+        gradient_from: 0x80FFFFFFu32, gradient_to: 0x20100000u32,
+        gradient_enabled: gradient > 0, gradient_layered_over_surface: gradient == 1)
+
+fn gip_digest(start: i64, px: [u32]) -> i64:
+    var h = (start * 31 + px.len()) % 1000000007
+    for c in px:
+        h = (h * 31 + (c as i64)) % 1000000007
+    h
+
+fn gip_differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return -1
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            count = count + 1
+        i = i + 1
+    count
+
+# Ten box sizes, 1 px and odd ones included, at three saturations, with the
+# corner radius (0, 6, 16, larger than the box) and the gradient (none, over the
+# surface, alone) changing from case to case.
+fn gip_sweep(kind: i64, blur: i32, slots: bool) -> i64:
+    var digest: i64 = 7
+    var step: i64 = 0
+    for size in [[1, 1], [1, 37], [37, 1], [2, 2], [3, 5], [31, 23], [40, 30], [61, 47], [64, 18], [17, 64]]:
+        for saturation in [0, 1000, 1800]:
+            val radius = [0, 6, 16, 200][step % 4]
+            val gradient = [0, 1, 2][(step / 2) % 3]
+            val margin = if step % 5 == 0: 0 else: 4
+            val fw = size[0] + margin
+            val fh = size[1] + margin
+            val frame = gip_frame(fw, fh, kind)
+            val cfg = gip_config(fw as i32, fh as i32, size[0] as i32, size[1] as i32, radius as i32, blur, saturation as i32, gradient as i32)
+            val px = if slots: engine2d_draw_ir_glass_material_pixels(frame, cfg) else: engine2d_draw_ir_glass_material_pixels_indexed_tail(frame, cfg)
+            digest = gip_digest(digest, px)
+            step = step + 1
+    digest
+
+# Blur radii 0, 1, 2, 20, 28, 44, 56 and 135; the last is larger than every box.
+fn gip_sweeps(kind: i64, slots: bool) -> [i64]:
+    var all: [i64] = []
+    for blur in [0, 1, 2, 20, 28, 44, 56, 135]:
+        all.push(gip_sweep(kind, blur as i32, slots))
+    all
+
+fn gip_wrong(label: text, got: [i64], want: [i64]) -> i64:
+    var wrong: i64 = 0
+    var i: i64 = 0
+    while i < want.len():
+        if got[i] != want[i]:
+            wrong = wrong + 1
+        i = i + 1
+    if wrong != 0 or got.len() != want.len():
+        var line = "GLASS digests " + label + ":"
+        for digest in got:
+            val more = line + " " + digest.to_text() + ","
+            line = more
+        print(line)
+    wrong
+
+val GIP_OPAQUE: [i64] = [519589889, 541371782, 140663672, 236763970, 882826312, 411150387, 649756062, 809815889]
+val GIP_QUARTER: [i64] = [373901086, 245762991, 838514633, 229103197, 635321644, 368308793, 299519753, 196013529]
+val GIP_LATE: [i64] = [812679953, 280249494, 51983224, 337359398, 615742595, 375589492, 250455418, 589335365]
+val GIP_OVERRIDE: [i64] = [816971153, 420879243]
+
+fn gip_check(label: text, kind: i64, slots: bool) -> i64:
+    val want = if kind == 0: GIP_OPAQUE else: (if kind == 1: GIP_QUARTER else: GIP_LATE)
+    gip_wrong(label, gip_sweeps(kind, slots), want)
+
+fn gip_override_check() -> i64:
+    set_effect_engine_override("int")
+    val by_int = gip_sweep(0, 28, true)
+    set_effect_engine_override("float")
+    val by_float = gip_sweep(1, 28, true)
+    set_effect_engine_override("")
+    gip_wrong("override", [by_int, by_float], GIP_OVERRIDE)
+
+describe "Glass painted into its blurred copy":
+    it "gives the pixels of the three-plane code on an opaque backdrop":
+        expect(gip_check("opaque", 0, true)).to_equal(0)
+        expect(gip_check("opaque indexed", 0, false)).to_equal(0)
+
+    it "gives them on a translucent backdrop":
+        expect(gip_check("quarter", 1, true)).to_equal(0)
+        expect(gip_check("quarter indexed", 1, false)).to_equal(0)
+
+    it "gives them when only the last row is translucent":
+        expect(gip_check("late", 2, true)).to_equal(0)
+        expect(gip_check("late indexed", 2, false)).to_equal(0)
+
+    it "gives them under an effect engine override":
+        expect(gip_override_check()).to_equal(0)
+
+    it "leaves the frame it reads unchanged":
+        val frame = gip_frame(44, 34, 0)
+        engine2d_draw_ir_glass_material_pixels(frame, gip_config(44, 34, 40, 30, 6, 28, 1800, 1))
+        engine2d_draw_ir_glass_material_pixels(frame, gip_config(44, 34, 44, 34, 6, 0, 1800, 1))
+        expect(gip_differing(frame, gip_frame(44, 34, 0))).to_equal(0)
+
+    it "paints a tail in place as into a second plane":
+        val tints: [u32] = [0x40FFFFFFu32; 30]
+        val source = gip_frame(40, 30, 0)
+        # The corner squares are the caller's: unpainted they keep the source.
+        var apart = gip_frame(40, 30, 0)
+        val apart_taken = engine2d_glass_tail_slots(source, apart, 40, 30, 6, 1800, 0x80204060u32, tints)
+        var same = gip_frame(40, 30, 0)
+        val same_taken = engine2d_glass_tail_slots(same, same, 40, 30, 6, 1800, 0x80204060u32, tints)
+        val usable = engine2d_blur_slot_shift() >= 0
+        expect(apart_taken).to_equal(usable)
+        expect(same_taken).to_equal(usable)
+        expect(gip_differing(same, apart)).to_equal(0)
+        if usable:
+            expect(gip_differing(same, source)).to_equal(1200 - 4 * 36)
+
+    it "refuses a translucent backdrop before it paints anything":
+        val tints: [u32] = [0x40FFFFFFu32; 30]
+        for kind in [1, 2]:
+            var plane = gip_frame(40, 30, kind)
+            expect(engine2d_glass_tail_slots(plane, plane, 40, 30, 6, 1800, 0x80204060u32, tints)).to_equal(false)
+            expect(gip_differing(plane, gip_frame(40, 30, kind))).to_equal(0)
