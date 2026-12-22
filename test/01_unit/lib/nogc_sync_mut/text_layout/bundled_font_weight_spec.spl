@@ -4,21 +4,31 @@
 # The themes' own font is one variable file whose default is ExtraLight (200).
 # CSS normal, 600 and bold each have to reach their own instance of it: the
 # candidate list, the identity (and back from it), the measured widths and the
-# caches. Widths are FreeType's advances of "Settings" at that axis value; at
-# 10 px a font unit (1000 per em) is 10 milli-px.
+# caches. Widths are the axis value's advances (FreeType) with its kerning
+# (HarfBuzz 15.0.0), each rounded to a milli-px; at 10 px a font unit (1000
+# per em) is 10 milli-px.
 
 use std.spec.*
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
 use std.common.encoding.sfnt.{font_face_spec_path, font_face_spec_weight, font_face_spec_index}
 use std.common.encoding.font_registry.{selected_font_asset_local_path_for_identity}
 use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_identity_for_path}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_css_weight_picks_bold, browser_font_candidates_for_family, browser_font_family_for_style, browser_font_family_for_css_weight}
 use std.common.ui.font_weight_request.{font_weight_request, font_weight_request_family, font_weight_request_weight}
 use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{wm_resolve_font_metrics}
-use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, resolve_font_metrics_with_language}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, _font_renderer_reset_registered_selected_bytes_for_test, font_renderer_register_selected_bytes, resolve_font_metrics_with_language}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{css_font_weight_number, css_font_shorthand_weight}
 
 val FILE: text = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
 val FAMILY: text = "\"Nunito\", system-ui, sans-serif"
+
+# Named functions, not the file-level text inside the examples: rc.71 natively
+# turns such a text into a number when a lambda joins or compares it.
+fn plain_file() -> text:
+    FILE
+
+fn face_at(weight: text) -> text:
+    FILE + "@wght=" + weight
 
 fn first_candidate(family: text) -> text:
     val all = browser_font_candidates_for_family(family)
@@ -29,28 +39,28 @@ fn width_of(family: text, language: text) -> i64:
 
 describe "bundled variable font at the CSS weight":
     it "reads the weight of a face spec and nothing else":
-        expect(font_face_spec_weight(FILE + "@wght=400")).to_equal(400)
-        expect(font_face_spec_path(FILE + "@wght=400")).to_equal(FILE)
-        expect(font_face_spec_index(FILE + "@wght=400")).to_equal(0)
+        expect(font_face_spec_weight(face_at("400"))).to_equal(400)
+        expect(font_face_spec_path(face_at("400"))).to_equal(plain_file())
+        expect(font_face_spec_index(face_at("400"))).to_equal(0)
         expect(font_face_spec_weight(FILE)).to_equal(0)
-        expect(font_face_spec_path(FILE)).to_equal(FILE)
-        expect(font_face_spec_weight(FILE + "@wght=")).to_equal(0)
-        expect(font_face_spec_weight(FILE + "@wght=4x0")).to_equal(0)
+        expect(font_face_spec_path(FILE)).to_equal(plain_file())
+        expect(font_face_spec_weight(face_at(""))).to_equal(0)
+        expect(font_face_spec_weight(face_at("4x0"))).to_equal(0)
         expect(font_face_spec_path("a.ttc#2")).to_equal("a.ttc")
 
     it "gives each weight its own face":
-        expect(first_candidate(FAMILY)).to_equal(FILE + "@wght=400")
-        expect(first_candidate(browser_font_family_for_style(FAMILY, false, false))).to_equal(FILE + "@wght=400")
-        expect(first_candidate(browser_font_family_for_style(FAMILY, true, false))).to_equal(FILE + "@wght=700")
-        expect(first_candidate(browser_font_family_for_style(FAMILY, true, true))).to_equal(FILE + "@wght=700")
-        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, true, 600, false))).to_equal(FILE + "@wght=600")
-        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, false, 500, false))).to_equal(FILE + "@wght=500")
+        expect(first_candidate(FAMILY)).to_equal(face_at("400"))
+        expect(first_candidate(browser_font_family_for_style(FAMILY, false, false))).to_equal(face_at("400"))
+        expect(first_candidate(browser_font_family_for_style(FAMILY, true, false))).to_equal(face_at("700"))
+        expect(first_candidate(browser_font_family_for_style(FAMILY, true, true))).to_equal(face_at("700"))
+        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, true, 600, false))).to_equal(face_at("600"))
+        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, false, 500, false))).to_equal(face_at("500"))
         # `bold` changed after 500 was inherited: `bold` wins.
-        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, true, 500, false))).to_equal(FILE + "@wght=700")
+        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, true, 500, false))).to_equal(face_at("700"))
 
     it "goes from a face to its identity and back":
         for weight in ["400", "600", "700"]:
-            val spec = FILE + "@wght=" + weight
+            val spec = face_at(weight)
             val identity = selected_font_asset_identity_for_path(spec)
             expect(identity.ends_with(";axes=wght=" + weight)).to_equal(true)
             expect(selected_font_asset_local_path_for_identity(identity)).to_equal(spec)
@@ -59,21 +69,29 @@ describe "bundled variable font at the CSS weight":
             expect(renderer.current_font_identity()).to_equal(identity)
         val plain = selected_font_asset_identity_for_path(FILE)
         expect(plain.ends_with(";axes=wght=200")).to_equal(true)
-        expect(selected_font_asset_local_path_for_identity(plain)).to_equal(FILE)
+        expect(selected_font_asset_local_path_for_identity(plain)).to_equal(plain_file())
 
     it "measures each weight with its own advances":
         val bold = browser_font_family_for_style(FAMILY, true, false)
         val semi = browser_font_family_for_css_weight(FAMILY, true, 600, false)
         val medium = browser_font_family_for_css_weight(FAMILY, false, 500, false)
-        expect(width_of(FAMILY, "und")).to_equal(37140)
-        expect(width_of(medium, "und")).to_equal(37500)
-        expect(width_of(semi, "und")).to_equal(37860)
-        expect(width_of(bold, "und")).to_equal(38730)
+        expect(width_of(FAMILY, "und")).to_equal(37065)
+        expect(width_of(medium, "und")).to_equal(37404)
+        expect(width_of(semi, "und")).to_equal(37742)
+        expect(width_of(bold, "und")).to_equal(38560)
         # Again, now from the caches, and through the language route.
-        expect(width_of(FAMILY, "und")).to_equal(37140)
-        expect(width_of(bold, "und")).to_equal(38730)
-        expect(width_of("Nunito", "en")).to_equal(37140)
-        expect(width_of(browser_font_family_for_style("Nunito", true, false), "en")).to_equal(38730)
+        expect(width_of(FAMILY, "und")).to_equal(37065)
+        expect(width_of(bold, "und")).to_equal(38560)
+        expect(width_of("Nunito", "en")).to_equal(37065)
+        expect(width_of(browser_font_family_for_style("Nunito", true, false), "en")).to_equal(38560)
+
+    it "measures a whole line with the kerning of its weight":
+        # HarfBuzz 15.0.0 at 1000 px, in milli-px; without kerning 10107000
+        # and 10460000.
+        val line = "Settings To AV We Yo"
+        val bold = browser_font_family_for_style(FAMILY, true, false)
+        expect(resolve_font_metrics_with_language(FAMILY, line, 1000, "en").width_milli).to_equal(9830916)
+        expect(resolve_font_metrics_with_language(bold, line, 1000, "en").width_milli).to_equal(10159000)
 
     it "resolves a window title at the weight its theme asks for":
         expect(font_weight_request("Nunito", 400)).to_equal("Nunito")
@@ -85,7 +103,7 @@ describe "bundled variable font at the CSS weight":
         expect(plain.identity.ends_with(";axes=wght=400")).to_equal(true)
         val title = wm_resolve_font_metrics(asked, "Settings", 100, "en")
         expect(title.identity.ends_with(";axes=wght=700")).to_equal(true)
-        expect(title.width - plain.width).to_equal(16)
+        expect(title.width - plain.width).to_equal(15)
 
     it "matches a CSS weight to a family of a regular and a bold face":
         # CSS Fonts 4 font matching: 400..500 take 400, under 400 goes down and
@@ -95,8 +113,29 @@ describe "bundled variable font at the CSS weight":
         for heavy in [501, 550, 600, 700, 800, 900, 1000]:
             expect(browser_css_weight_picks_bold(heavy)).to_equal(true)
         # A variable face takes the exact value on both sides of the switch.
-        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, true, 550, false))).to_equal(FILE + "@wght=550")
-        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, false, 300, false))).to_equal(FILE + "@wght=300")
+        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, true, 550, false))).to_equal(face_at("550"))
+        expect(first_candidate(browser_font_family_for_css_weight(FAMILY, false, 300, false))).to_equal(face_at("300"))
+
+    it "keeps four registered weights and gives a fifth the nearest":
+        val file = file_read_bytes(FILE)
+        _font_renderer_reset_registered_selected_bytes_for_test()
+        expect(font_renderer_register_selected_bytes(FILE, file)).to_equal(true)
+        # A weight itself cannot be registered from outside.
+        expect(font_renderer_register_selected_bytes(face_at("700"), file)).to_equal(false)
+        var advances: [i32] = []
+        for weight in ["400", "700", "600", "500", "560", "1000"]:
+            var renderer = FontRenderer.new()
+            expect(renderer.try_load_selected_bytes(face_at(weight), [])).to_equal(true)
+            advances.push(renderer.get_glyph_advance(77, 1000))
+            renderer.clear_ttf()
+        _font_renderer_reset_registered_selected_bytes_for_test()
+        # M at 400, 700, 600, 500; then 560 as 600 and 1000 as 700.
+        expect(advances[0]).to_equal(855)
+        expect(advances[1]).to_equal(868)
+        expect(advances[2]).to_equal(861)
+        expect(advances[3]).to_equal(858)
+        expect(advances[4]).to_equal(861)
+        expect(advances[5]).to_equal(868)
 
     it "reads CSS weights":
         expect(css_font_weight_number("normal")).to_equal(400)
