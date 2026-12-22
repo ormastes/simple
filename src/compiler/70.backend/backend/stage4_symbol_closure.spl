@@ -389,6 +389,13 @@ pub fn stage4_derive_compiler_backfill_manifest(nm_output: text, object_format: 
             return Err("Stage4 compiler backfill source contains runtime/provider ownership outside the manifest: " + symbol)
     Ok(stage4_sorted_text(definition_counts.keys()))
 
+fn stage4_is_unwind_personality_keep_global(symbol: text, object_format: text) -> bool:
+    # `ld -r` keeps unwind-info personality references as EXTERNAL relocations
+    # (e.g. ARM64_RELOC_POINTER_TO_GOT in __eh_frame on arm64 Mach-O), so
+    # localizing Rust std's `rust_eh_personality` leaves a dangling undefined
+    # reference at the final link (matches src/compiler_rust/.../tools.rs).
+    (object_format == "elf" or object_format == "macho") and symbol == "rust_eh_personality"
+
 pub fn stage4_compiler_backfill_localization_symbols(nm_output: text, object_format: text, manifest: [text]) -> Result<[text], text>:
     """Return raw closure-object definitions that must be localized."""
     if not stage4_compiler_backfill_format_supported(object_format):
@@ -399,6 +406,7 @@ pub fn stage4_compiler_backfill_localization_symbols(nm_output: text, object_for
     var manifest_symbols: Dict<text, bool> = {}
     var definition_counts: Dict<text, i64> = {}
     var localize: Dict<text, bool> = {}
+    var personality_count: i64 = 0
     for symbol in manifest:
         if manifest_symbols.has(symbol):
             return Err("Stage4 compiler backfill manifest repeats export '" + symbol + "'")
@@ -415,6 +423,10 @@ pub fn stage4_compiler_backfill_localization_symbols(nm_output: text, object_for
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         if manifest_symbols.has(symbol):
             definition_counts = stage4_count_bump(definition_counts, symbol)
+        elif stage4_is_unwind_personality_keep_global(symbol, object_format):
+            personality_count = personality_count + 1
+            if personality_count != 1:
+                return Err("Stage4 compiler backfill closure repeats global definition '" + symbol + "'")
         else:
             localize[raw_symbol] = true
 
@@ -1468,7 +1480,7 @@ pub fn stage4_projection_localization_symbols(nm_output: text, object_format: te
         counts = stage4_count_bump(counts, symbol)
         if stage4_count_get(counts, symbol) != 1:
             return Err("Stage4 projection closure repeats global definition '" + symbol + "'")
-        if not expected.has(symbol):
+        if not expected.has(symbol) and not stage4_is_unwind_personality_keep_global(symbol, object_format):
             localize = localize.push(raw_symbol)
     for symbol in expanded_requested:
         if stage4_count_get(counts, symbol) != 1:
