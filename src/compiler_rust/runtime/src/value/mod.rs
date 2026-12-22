@@ -564,6 +564,7 @@ pub use sffi::{
     rt_path_join,
     rt_path_normalize,
     normalize_lexical_path,
+    path_component,
 };
 
 // Re-export hash, TLS 1.3 HKDF/X25519, and Ed25519 seed-signing SFFI functions

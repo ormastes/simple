@@ -101,3 +101,12 @@ bump the revision; `get_props` == `get_prop`).
   host loop would cap hover at one dispatch per frame.
 - The underlying 60-130 us per widget-store read is an interpreter cost of
   indexing module-global bucket arrays; not addressed here.
+- No hover rate limit (2026-12-22): on a 120/144 Hz display raw moves arrive every
+  8.3 / 6.9 ms, at or under the ~8 ms dispatch cost, so hover can queue up and lag.
+  `HostWmPointerLane` (`wm_bridge.spl`) only drops a repeated position. It must not
+  hold a move for a later frame: the `/ui` loop blocks in `_read_ws_frame_conn` with
+  no idle tick, so a held trailing hover would be lost. The right fix is to drop a move
+  when a newer one is already buffered, but the loop cannot see that today:
+  `ConnStream.read_bytes` is a blocking exact read, and neither it nor `TcpStream`
+  has a peek/readable/pending query. Needed: such a query for TCP and TLS, then
+  drain consecutive buffered `move` frames before dispatch and keep the newest.

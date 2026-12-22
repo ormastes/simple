@@ -1,7 +1,9 @@
 # Browser (simple_browser)
 
-Pointer doc for the Simple browser. Source of truth is in-tree; no separate
-GitHub releases are published for the browser.
+Pointer doc for the Simple browser. The source of truth for
+`src/app/browser/**` is [ormastes/simple-browser](https://github.com/ormastes/simple-browser);
+the in-tree files linked below are a frozen compatibility copy, so do not edit
+them here.
 
 ## Sources
 
@@ -27,8 +29,9 @@ path (`simple pkg tools install browser`) are in
 
 ## Companion repository
 
-- Public example project: https://github.com/ormastes/simple-browser
-  (inspected commit `4d8394fcbc06c317b04c9242ba7de3abb49397d5`, 2026-06-07,
+- Owner of `src/app/browser/**` (edit and land there, base `main`; the copy in
+  this repo is frozen): https://github.com/ormastes/simple-browser
+  (first inspected at commit `4d8394fcbc06c317b04c9242ba7de3abb49397d5`, 2026-06-07,
   "fix: make browser smoke imports standalone"; from `gh api repos/ormastes/simple-browser/commits/HEAD`).
 - The repo has no GitHub releases.
 

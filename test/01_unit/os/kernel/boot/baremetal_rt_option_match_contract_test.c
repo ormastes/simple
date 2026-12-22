@@ -6,6 +6,16 @@ static int failures;
 #define DISC_SOME 4053299545LL
 #define DISC_NONE 2371748697LL
 
+#ifdef SHIM_ENUM_ID
+static RuntimeValue rt_enum_id(RuntimeValue v) { return ((RuntimeEnum *)DECODE_PTR(v))->enum_id; }
+#endif
+
+#ifdef IDS_ARE_I32
+typedef RuntimeValue EnumNew(int32_t, int32_t, RuntimeValue);
+_Static_assert(__builtin_types_compatible_p(__typeof__(rt_enum_new), EnumNew), "rt_enum_new is called (i32, i32, i64)");
+_Static_assert(__builtin_types_compatible_p(__typeof__(rt_enum_new_none), EnumNew), "rt_enum_new_none is called (i32, i32, i64)");
+#endif
+
 static size_t used;
 static void *test_malloc(size_t n)
 {
@@ -24,16 +34,21 @@ int main(void)
     for (int i = 0; i < 2; i++) {
         RuntimeValue some = rt_enum_new(1, some_tags[i], table);
         CHECK(rt_unwrap_or_self(some) == table);
+        /* Compiled code compares the whole word with the unsigned hash. */
+        CHECK(rt_enum_discriminant(some) == some_tags[i]);
         CHECK(!rt_is_none(some) && rt_is_some(some) && !rt_is_none_variant(some));
         /* A present payload stays present whatever its word is. */
         CHECK(!rt_is_none(rt_enum_new(1, some_tags[i], 0)));
+        CHECK(rt_is_some(rt_enum_new(1, some_tags[i], 0)));
         CHECK(!rt_is_none(rt_enum_new(1, some_tags[i], NIL_VALUE)));
+        CHECK(rt_is_some(rt_enum_new(1, some_tags[i], NIL_VALUE)));
         /* The self-hosted compiler builds None with payload 0, not nil. */
         RuntimeValue payloads[2] = {0, NIL_VALUE};
         for (int j = 0; j < 2; j++) {
             RuntimeValue none = rt_enum_new(1, none_tags[i], payloads[j]);
             CHECK(rt_is_none(none) && !rt_is_some(none) && rt_is_none_variant(none));
             CHECK(rt_unwrap_or_self(none) == payloads[j]);
+            CHECK(rt_enum_discriminant(none) == none_tags[i]);
         }
     }
 
