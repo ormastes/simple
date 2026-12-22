@@ -142,3 +142,14 @@ the `md_dispatch_motion` duplicate-definition collision between
   - `test/01_unit/app/editor/editor_jit_import_resolution_spec.spl`: `outcome=OK declared>=4 executed=4 passed=4 failed=0` (`RC=0`).
   - `tui_split_owner_imports_spec.spl`: `6 passed, 0 failed`; `phase2_editor_type_imports_spec.spl`: `3 passed, 0 failed`; `keybinding_dispatch_spec.spl`: `3 passed, 0 failed`; `md_toggle_bold_spec.spl`: `13 passed, 0 failed`; `editor_hardening_spec.spl`: `56 passed, 3 failed` (pre-existing Windows `is_err` on `bool` for `write_frame`/`start_simple_adapter`).
 - **Status:** `fix-implemented-verification-pending` (`waiting-for:` `src/compiler_rust` items 1/2 native Cranelift `VReg(5)` / ABI extern support and eliminating `hybrid-interp-splice` extern fallback outside this slim sparse worktree).
+
+## Verification Update (2026-12-22, Wave P2, `linux_aarch64`, `F_BASE=5f1e910f36e351bc89c58959a4b08dbde7eb362b`)
+
+- **Disposition:** HELD `verification_pending`.
+- Frozen seed (`sha256: b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`):
+  - `test/01_unit/app/editor/editor_jit_import_resolution_spec.spl` (`--mode=interpreter`): `4/4 PASS` (`rc=0`).
+  - `SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 <tip-seed> run src/app/editor/main.spl --version`: **`rc=1`**!
+    - Emitted `[engine-demotion] reason=hybrid-interp-splice` covering `103` `rt_*/spl_*` extern symbols.
+    - Failed semantic visibility checks with 10 errors for private fn `font_atlas_pixel_at` (3 callers) and `font_atlas_pixel_count` (7 callers) in `src/lib/nogc_sync_mut/text_layout/font_types.spl` imported by `src/lib/gc_async_mut/gpu/engine2d/*.spl`.
+- **Remaining blockers:** preserved `blk_p5a_w3_thor` (`src/compiler_rust/compiler/src/codegen/jit.rs` `hybrid-interp-splice` extern bridge and items 1/2) plus new `blk_p2_b4_font_atlas_visibility` (`src/lib/nogc_sync_mut/text_layout/font_types.spl`).
+- Evidence: `doc/08_tracking/evidence/wave_p2_vp_bug_drain_2026-12-22.md`.

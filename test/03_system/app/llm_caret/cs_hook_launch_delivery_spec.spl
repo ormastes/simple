@@ -1,0 +1,131 @@
+"""Cross-process approval delivery through the POSIX smux launcher and compiled Claude hook.
+
+A private claude executable substitutes for the provider only. It invokes the installed hook worker
+with stdin and the launch environment. The dashboard observes the pane from this process.
+"""
+use std.spec.{describe, it, expect, step, fail, pending}
+use app.io.mod.{cwd, file_exists, file_write, file_remove, env_get, env_set, secure_temp_dir, dir_remove_all}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.{thread_sleep_ms}
+use std.io_runtime.{time_now_monotonic_ms}
+use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command,
+    cs_apply_action, cs_resolve_exe, cs_stderr_path}
+use app.llm_caret.messaging.database_execution.{default_messaging_hook_execution_plan}
+use app.llm_caret.pane_backend.{pane_backend_name, pane_capture, pane_cleanup_session,
+    pane_kill, pane_send_raw, posix_quote_arg}
+
+fn _await_hook_output(session: text, pane: CsAgent, marker: text) -> Result<bool, text>:
+    val deadline = time_now_monotonic_ms() + 5000
+    for _ in 0..100:
+        if time_now_monotonic_ms() >= deadline: break
+        val output = pane_capture(session, pane.pane_id, 30).join("\n")
+        if output.contains(marker): return Ok(true)
+        if output.contains("hook-failed"): return Err("hook failed in " + pane.pane_id)
+        thread_sleep_ms(50)
+    Err("no " + marker + " from " + pane.pane_id)
+
+fn _install_hook_sender(root: text, worker: text) -> bool:
+    val path = root + "/claude"
+    val script = "#!/bin/sh\n" +
+        "export LLM_CARET_MESSAGING_DB=" + posix_quote_arg(root + "/hooks.db") + "\n" +
+        "unset LLM_CARET_AGENT_ID LLM_CARET_ROOM_ID LLM_CARET_TASK_ID\n" +
+        "echo sender-ready\n" +
+        "while IFS= read -r event; do\n" +
+        "  if echo '{}' | " + posix_quote_arg(worker) + " --provider claude --event \"$event\"; then\n" +
+        "    echo \"hook-finished-$event\"\n" +
+        "  else echo hook-failed; fi\n" +
+        "done"
+    file_write(path, script) and set_permissions(path, 0o700)
+
+fn _launch_hook_sender(d: CsDashboard, root: text) -> Result<CsDashboard, text>:
+    # Never resolve or invoke the host's Claude executable. Restore PATH before
+    # polling the PTY or reporting any failure.
+    val original = env_get("PATH") ?? ""
+    if original == "" or not env_set("PATH", root + ":/usr/bin:/bin"):
+        return Err("cannot isolate provider lookup")
+    if cs_resolve_exe("claude") != root + "/claude":
+        if not env_set("PATH", original): return Err("cannot restore PATH")
+        return Err("refusing to launch an unverified Claude executable")
+    val (queued, action) = cs_handle_command(d, "/launch claude")
+    val (launched, outcome) = cs_apply_action(queued, action)
+    if not env_set("PATH", original): return Err("cannot restore PATH")
+    if not outcome.starts_with("launched ") or launched.agents.len() != d.agents.len() + 1:
+        return Err("dashboard launch failed: " + outcome)
+    val sender = launched.agents[launched.agents.len() - 1]
+    val ready = _await_hook_output(d.session, sender, "sender-ready")?
+    Ok(launched)
+
+fn _send_hook(session: text, pane: CsAgent, event: text) -> Result<bool, text>:
+    if not pane_send_raw(session, pane.pane_id, event + "\n"):
+        return Err("cannot send " + event + " to " + pane.pane_id)
+    _await_hook_output(session, pane, "hook-finished-" + event)
+
+fn _hook_report(d: CsDashboard) -> text:
+    val (dashboard, action) = cs_handle_command(d, "/monitor --sdn")
+    val (_, report) = cs_apply_action(dashboard, action)
+    report
+
+fn _hook_activity(report: text, agent: text) -> text:
+    for line in report.split("\n"):
+        if line.trim().starts_with("\"" + agent + "\", "):
+            val fields = line.trim().split(", ")
+            if fields.len() > 5 and fields[4] == "\"running\"":
+                return fields[5]
+    "missing agent " + agent
+
+fn _drive_hook_launches(session: text, root: text, worker: text) -> Result<[text], text>:
+    if not _install_hook_sender(root, worker): return Err("cannot install the test provider")
+    step("Launch Claude twice through the dashboard and retain the old sender for a late hook")
+    val first = _launch_hook_sender(cs_dashboard_new(session), root)?
+    val original = _launch_hook_sender(first, root)?
+    val old = original.agents[0]
+    val peer = original.agents[1]
+    val initial = _hook_report(original)
+    # Start a new a1 with the same session and retain a2 as the peer.
+    var current = _launch_hook_sender(cs_dashboard_new(session), root)?
+    val replacement = current.agents[0]
+    if replacement.pid <= 0 or replacement.pid == old.pid: return Err("replacement needs its own PID")
+    current.agents = current.agents + [peer]
+    step("Deliver the old approval after replacement and inspect both rosters")
+    val late = _send_hook(session, old, "PermissionRequest")?
+    val old_report = _hook_report(original)
+    val isolated = _hook_report(current)
+    if not pane_kill(session, old.pane_id): return Err("could not retire old pane")
+    step("Request approval in the replacement and complete the tool")
+    val requested = _send_hook(session, replacement, "PermissionRequest")?
+    val waiting = _hook_report(current)
+    val completed = _send_hook(session, replacement, "PostToolUse")?
+    val resumed = _hook_report(current)
+    Ok([initial, old_report, isolated, waiting, resumed])
+
+describe "Caret Suite launch-scoped approval delivery":
+    it "isolates a late Claude hook and clears the replacement's approval after tool use":
+        if sosix_platform() == "windows" or pane_backend_name() != "smux":
+            pending("Requires a POSIX smux pane")
+            return
+        val plan = default_messaging_hook_execution_plan(true)
+        val worker = cwd() + "/" + plan.artifact_path
+        if not file_exists(worker):
+            fail("Compiled messaging hook required at " + worker)
+            return
+        val root = secure_temp_dir(get_temp_dir(), "cs-hook-delivery-").unwrap()
+        val session = "cs-hook-" + time_now_monotonic_ms().to_text()
+        val result = _drive_hook_launches(session, root, worker)
+        pane_cleanup_session(session)
+        file_remove(cs_stderr_path(session, "a1"))
+        file_remove(cs_stderr_path(session, "a2"))
+        expect(dir_remove_all(root)).to_equal(true)
+        if result.is_err():
+            fail(result.unwrap_err())
+            return
+        val reports = result.unwrap()
+        expect(_hook_activity(reports[0], "a1")).to_equal("\"active\"")
+        expect(_hook_activity(reports[1], "a1")).to_equal("\"waiting_approval\"")
+        expect(_hook_activity(reports[2], "a1")).to_equal("\"active\"")
+        expect(_hook_activity(reports[3], "a1")).to_equal("\"waiting_approval\"")
+        expect(_hook_activity(reports[4], "a1")).to_equal("\"active\"")
+        for report in reports:
+            val peer_state = _hook_activity(report, "a2")
+            expect(peer_state == "\"active\"" or peer_state == "\"idle\"").to_equal(true)

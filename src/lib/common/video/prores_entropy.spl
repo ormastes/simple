@@ -80,3 +80,62 @@ pub fn prores_decode_dc_plane(data: [u8], start_bit: i64, end_bit: i64, blocks: 
             previous = previous + ((magnitude ^ sign) - sign)
         values.push(previous)
     Ok(ProResDcPlane(coefficients: values, next_bit: pos))
+
+fn _valid_plane_blocks(blocks: i64) -> bool:
+    blocks > 0 and blocks <= 32 and (blocks & (blocks - 1)) == 0
+
+# Block-major quantized coefficients in scan order. Slot zero is reserved for DC.
+@allow(primitive_api) # The plane bit range and block count are bitstream syntax.
+pub fn prores_decode_ac_plane(data: [u8], start_bit: i64, end_bit: i64, blocks: i64) -> Result<[i64], CodecError>:
+    if not _valid_plane_blocks(blocks):
+        return Err(CodecError.InvalidHeader("ProRes AC block count"))
+    if start_bit < 0 or end_bit < start_bit or end_bit > data.len() * 8:
+        return Err(CodecError.InvalidHeader("ProRes AC plane range"))
+    val run_books: [u8] = [6, 6, 5, 5, 4, 41, 41, 41, 41, 40, 40, 40, 40, 40, 40, 76]
+    val level_books: [u8] = [4, 10, 5, 6, 4, 40, 40, 40, 40, 76]
+    var output: [i64] = []
+    while output.len() < blocks * 64:
+        output.push(0)
+    var run_book = 4
+    var level_book = 2
+    var position = blocks - 1
+    var bit = start_bit
+    while bit < end_bit:
+        if end_bit - bit < 32:
+            var probe = bit
+            while probe < end_bit and _bit(data, probe) == 0:
+                probe = probe + 1
+            if probe == end_bit:
+                break
+        val run = prores_decode_symbol(data, bit, end_bit, run_books[run_book])?
+        position = position + run.value + 1
+        if position >= output.len():
+            return Err(CodecError.InvalidHeader("ProRes AC run outside plane"))
+        val level = prores_decode_symbol(data, run.next_bit, end_bit, level_books[level_book])?
+        if level.next_bit >= end_bit:
+            return Err(CodecError.InvalidHeader("ProRes AC missing sign"))
+        val magnitude = level.value + 1
+        var signed = magnitude
+        if _bit(data, level.next_bit) != 0:
+            signed = -magnitude
+        output[(position % blocks) * 64 + position / blocks] = signed
+        run_book = run.value
+        if run_book > 15:
+            run_book = 15
+        level_book = magnitude
+        if level_book > 9:
+            level_book = 9
+        bit = level.next_bit + 1
+    Ok(output)
+
+# Decode one bounded slice plane into block-major quantized coefficients.
+# Each block starts with its signed DC coefficient, followed by AC in scan order.
+@allow(primitive_api) # The caller supplies the coded bit range and number of transform blocks.
+pub fn prores_decode_quantized_plane(data: [u8], start_bit: i64, end_bit: i64, blocks: i64) -> Result<[i64], CodecError>:
+    if not _valid_plane_blocks(blocks):
+        return Err(CodecError.InvalidHeader("ProRes plane block count"))
+    val dc = prores_decode_dc_plane(data, start_bit, end_bit, blocks)?
+    var coefficients = prores_decode_ac_plane(data, dc.next_bit, end_bit, blocks)?
+    for block in 0..blocks:
+        coefficients[block * 64] = dc.coefficients[block]
+    Ok(coefficients)

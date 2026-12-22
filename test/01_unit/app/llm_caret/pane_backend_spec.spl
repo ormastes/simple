@@ -33,10 +33,11 @@ use std.spec.{step}
 use app.llm_caret.pane_backend.{pane_send_literal_argv, posix_pane_launcher_line, pane_send_enter_argv, Pane, PANE_FORMAT, pane_parse_line,
     pane_parse_lines, pane_list_argv, pane_select_argv, pane_zoom_argv,
     pane_kill_argv, pane_backend_name, pane_list, pane_select,
-    pane_zoom, pane_spawn, pane_kill, pane_send, pane_capture}
+    pane_zoom, pane_spawn, pane_kill, pane_send, pane_capture, pane_spawn_at_env, pane_hook_launch_dir, pane_cleanup_session}
 use std.nogc_async_mut.sosix.{sosix_platform}
 use std.nogc_sync_mut.io.{thread_sleep_ms}
-use app.io.mod.{env_get}
+use app.io.mod.{env_get, file_lock, file_unlock, file_write, file_exists, file_remove, dir_exists, dir_list}
+use app.io.env_ops.{env_set, env_unset}
 
 describe "cs pane backend reads tmux pane lines":
 
@@ -287,6 +288,79 @@ describe "cs pane backend drives a live pane":
         expect(second.pane_id).to_not_equal("")
         expect(second.pid).to_be_greater_than(0)
         assert_true(pane_kill(session, second.pane_id))
+
+    it "binds the local provider child to its private launch directory across pane reuse":
+        if sosix_platform() == "windows" or pane_backend_name() != "smux":
+            pending("requires POSIX smux")
+            return
+        val session = "cs-hook-launch-dir-spec"
+        val inherited = env_get("CS_HOOK_LAUNCH_DIR")
+        val _set = env_set("CS_HOOK_LAUNCH_DIR", "/outer/checkpoint")
+        val plain = pane_spawn(session, "plain", "/bin/sh", ["-c", "echo PARENT=$CS_HOOK_LAUNCH_DIR:end && exec cat"])
+        val visible = _await_pane_text(session, plain.pane_id, "PARENT=")
+        val closed = pane_kill(session, plain.pane_id)
+        match inherited:
+            case Some(previous): env_set("CS_HOOK_LAUNCH_DIR", previous)
+            case None: env_unset("CS_HOOK_LAUNCH_DIR")
+        expect(visible).to_contain("PARENT=:end")
+        assert_true(closed)
+        val overridden = pane_spawn_at_env(session, "override", "/bin/sh", [],
+            ["CS_HOOK_LAUNCH_DIR=/outer/checkpoint"], 160, 24, "")
+        expect(overridden.is_err()).to_equal(true)
+        val child_args = ["-c", "echo CHECKPOINT=$CS_HOOK_LAUNCH_DIR && exec cat"]
+        val first = pane_spawn_at_env(session, "first", "/bin/sh", child_args, [], 160, 24, "", true).unwrap()
+        val directory = pane_hook_launch_dir(session, first.pane_id, first.pid)
+        expect(directory).to_start_with("/")
+        expect(_await_pane_text(session, first.pane_id, "CHECKPOINT=" + directory)).to_contain("CHECKPOINT=" + directory)
+        val peer = pane_spawn_at_env(session, "peer", "/bin/sh", child_args, [], 160, 24, "", true).unwrap()
+        val peer_dir = pane_hook_launch_dir(session, peer.pane_id, peer.pid)
+        expect(peer_dir).to_start_with("/")
+        expect(peer_dir).to_not_equal(directory)
+        expect(pane_hook_launch_dir(session, peer.pane_id, first.pid)).to_equal("")
+        assert_true(pane_kill(session, peer.pane_id))
+        assert_true(pane_kill(session, first.pane_id))
+        val next_pane = pane_spawn_at_env(session, "replacement", "/bin/sh", child_args, [], 160, 24, "", true).unwrap()
+        val next_dir = pane_hook_launch_dir(session, next_pane.pane_id, next_pane.pid)
+        expect(next_pane.pane_id).to_equal(first.pane_id)
+        expect(next_dir).to_start_with("/")
+        expect(next_dir).to_not_equal(directory)
+        expect(pane_hook_launch_dir(session, first.pane_id, first.pid)).to_equal("")
+        assert_true(pane_kill(session, next_pane.pane_id))
+
+    it "retires a pane before removing the checkpoint of an in-flight writer":
+        if sosix_platform() == "windows" or pane_backend_name() != "smux":
+            pending("requires POSIX smux")
+            return
+        val session = "cs-hook-publish-cleanup-spec"
+        val pane = pane_spawn_at_env(session, "agent", "/bin/cat", [], [], 80, 24, "", true).unwrap()
+        val directory = pane_hook_launch_dir(session, pane.pane_id, pane.pid)
+        val slash = directory.last_index_of("/")
+        val parent = directory.substring(0, slash + 1)
+        val prefix = "cs-retired-" + directory.substring(slash + 1, directory.byte_len()) + "-"
+        val writer = file_lock(directory + "/checkpoint.lock", 1)
+        assert_true(writer >= 0)
+        val killed = pane_kill(session, pane.pane_id)
+        val original_gone = not dir_exists(directory)
+        var retired_name = ""
+        for name in dir_list(parent):
+            if name.starts_with(prefix):
+                retired_name = name
+        assert_true(retired_name.starts_with(prefix))
+        val retired = parent + retired_name
+        val partial = retired + "/.simple-under-root-123-4-67abcdef123.tmp"
+        val unrelated = retired + "/.simple-under-root-other-4-67abcdef123.tmp"
+        val partial_written = file_write(partial, "incomplete")
+        val unrelated_written = file_write(unrelated, "preserve")
+        val released = file_unlock(writer)
+        pane_cleanup_session(session)
+        val staging_gone = not file_exists(partial)
+        val unknown_preserved = file_exists(unrelated)
+        val unknown_removed = file_remove(unrelated)
+        pane_cleanup_session(session)
+        assert_true(partial_written and unrelated_written and staging_gone and unknown_preserved and unknown_removed)
+        assert_true(killed and original_gone and released)
+        expect(retired_name).to_start_with(prefix)
+        expect(dir_exists(parent + retired_name)).to_equal(false)
 
 
 describe "cs pane backend runs a launcher through the shell":

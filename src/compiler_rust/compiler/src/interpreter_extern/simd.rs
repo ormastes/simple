@@ -29,6 +29,12 @@ use simple_runtime::value::engine2d_simd_ops::{
     gradient_ramp_span as sffi_gradient_ramp_span, scale_bilinear_row as sffi_scale_bilinear_row,
     scale_nearest_row as sffi_scale_nearest_row,
 };
+use simple_runtime::value::mlkem_simd_ops::{
+    mlkem_ntt_simd_batch_slice as sffi_mlkem_ntt_simd_batch_slice,
+    rt_mlkem_ntt_simd_backend as sffi_mlkem_ntt_simd_backend, rt_mlkem_ntt_simd_hits as sffi_mlkem_ntt_simd_hits,
+    rt_mlkem_ntt_simd_observed_rvv_vlen_bits as sffi_mlkem_ntt_simd_observed_rvv_vlen_bits,
+    rt_mlkem_ntt_simd_reset as sffi_mlkem_ntt_simd_reset,
+};
 use simple_runtime::value::simd_byte_ops::{add_u8x16 as sffi_add_u8x16, xor_u8x16 as sffi_xor_u8x16};
 use simple_runtime::value::simd_clmul_ops::{
     clmul_hi_u64 as sffi_clmul_hi_u64, clmul_lo_u64 as sffi_clmul_lo_u64, xor_u64x2 as sffi_xor_u64x2,
@@ -1684,6 +1690,64 @@ pub fn rt_simd_engine2d_neon_reset(args: &[Value]) -> Result<Value, CompileError
     expect_no_args("rt_simd_engine2d_neon_reset", args)?;
     sffi_engine2d_simd_row_reset();
     Ok(Value::Int(0))
+}
+
+/// rt_mlkem_ntt_simd_backend() -> i64 (0=scalar, 1=AVX2, 2=NEON, 3=RVV)
+pub fn rt_mlkem_ntt_simd_backend(args: &[Value]) -> Result<Value, CompileError> {
+    expect_no_args("rt_mlkem_ntt_simd_backend", args)?;
+    Ok(Value::Int(sffi_mlkem_ntt_simd_backend()))
+}
+
+/// rt_mlkem_ntt_simd_hits() -> i64
+pub fn rt_mlkem_ntt_simd_hits(args: &[Value]) -> Result<Value, CompileError> {
+    expect_no_args("rt_mlkem_ntt_simd_hits", args)?;
+    Ok(Value::Int(sffi_mlkem_ntt_simd_hits()))
+}
+
+/// rt_mlkem_ntt_simd_observed_rvv_vlen_bits() -> i64
+pub fn rt_mlkem_ntt_simd_observed_rvv_vlen_bits(args: &[Value]) -> Result<Value, CompileError> {
+    expect_no_args("rt_mlkem_ntt_simd_observed_rvv_vlen_bits", args)?;
+    Ok(Value::Int(sffi_mlkem_ntt_simd_observed_rvv_vlen_bits()))
+}
+
+/// rt_mlkem_ntt_simd_reset() -> i64 (returns 0)
+pub fn rt_mlkem_ntt_simd_reset(args: &[Value]) -> Result<Value, CompileError> {
+    expect_no_args("rt_mlkem_ntt_simd_reset", args)?;
+    Ok(Value::Int(sffi_mlkem_ntt_simd_reset()))
+}
+
+/// rt_mlkem_ntt_simd_batch(coefficients: [i64], inverse: bool) -> [i64]
+pub fn rt_mlkem_ntt_simd_batch(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 2 {
+        return Err(CompileError::runtime(
+            "rt_mlkem_ntt_simd_batch expects 2 arguments (coefficients, inverse)".to_string(),
+        ));
+    }
+    let coeffs = match &args[0] {
+        Value::Array(items) => items
+            .iter()
+            .map(|v| v.as_int())
+            .collect::<Result<Vec<i64>, CompileError>>()?,
+        Value::FrozenArray(items) => items
+            .iter()
+            .map(|v| v.as_int())
+            .collect::<Result<Vec<i64>, CompileError>>()?,
+        _ => {
+            return Err(CompileError::runtime(
+                "rt_mlkem_ntt_simd_batch expects an array of i64 coefficients".to_string(),
+            ))
+        }
+    };
+    let inverse = match &args[1] {
+        Value::Bool(b) => *b,
+        _ => {
+            return Err(CompileError::runtime(
+                "rt_mlkem_ntt_simd_batch expects bool inverse argument".to_string(),
+            ))
+        }
+    };
+    let out = sffi_mlkem_ntt_simd_batch_slice(&coeffs, inverse);
+    Ok(Value::array(out.into_iter().map(Value::Int).collect::<Vec<Value>>()))
 }
 
 fn binop_u64x2<F>(name: &str, args: &[Value], op: F) -> Result<Value, CompileError>

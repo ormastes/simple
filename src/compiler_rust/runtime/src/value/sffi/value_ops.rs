@@ -55,6 +55,21 @@ pub extern "C" fn rt_value_as_int(v: RuntimeValue) -> i64 {
     }
     v.as_heap_u64().map_or_else(|| v.as_int(), |value| value as i64)
 }
+
+/// Mirror unbox for wide signed integers, matching `src/runtime/runtime_native.c`:
+/// - heap-boxed wide signed int (`HeapObjectType::Int`) -> its full 64-bit value
+/// - any other `TAG_HEAP` handle (string/float/array/class/etc.) -> passed through unchanged
+/// - tagged immediate / special sentinel -> arithmetic `>> 3`
+#[no_mangle]
+pub extern "C" fn rt_value_as_int_wide(v: RuntimeValue) -> i64 {
+    if let Some(value) = v.as_heap_i64() {
+        return value;
+    }
+    if v.tag() == tags::TAG_HEAP {
+        return v.to_raw() as i64;
+    }
+    (v.to_raw() as i64) >> 3
+}
 // `rt_to_int_dynamic` lives in `crate::value::collections` (see its definition
 // there, which carries the 2026-09-07 `native_build_shard_threads` incident
 // analysis). A byte-equivalent second copy was added here concurrently and the
