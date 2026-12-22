@@ -1,8 +1,8 @@
 # A torn first FAT32 journal header stops the volume from mounting
 
-**Status:** open. Found 2026-12-22 by the ARM64 power-cut matrix (TODO 1580).
+**Status:** fixed 2026-12-22 (see Resolution). Found 2026-12-22 by the ARM64 power-cut matrix (TODO 1580).
 
-**Owner:** SimpleOS FAT32 filesystem owner. This is a recovery-protocol decision.
+**Owner:** SimpleOS FAT32 filesystem owner.
 
 If power fails while the first journal header is being written, the volume no
 longer mounts, although `/SERVER.DB` and the namespace are still intact.
@@ -27,14 +27,26 @@ atomicity is assumed, and that recovery uses the other bank after a torn write.
 Before the first commit there is no other valid bank. The FAR-003 unit specs cover
 one valid bank and two invalid banks, but not one invalid and one zero bank.
 
-## Fix options
+## Resolution
 
-- Provision the journal with a valid DONE record in bank 1. The first commit
-  then has a bank to fall back to. Existing zero-filled journals need a
-  migration.
-- Treat "one zero bank, one invalid bank" as pristine. This is riskier: a
-  COMMITTED header in bank 0 that is damaged after its directory images were
-  partly written looks the same, and mounting would then expose a mixed
-  directory. FAR-003 requires two invalid banks to fail closed; keep that rule.
+The project owner approved provisioning a valid empty journal. The image builders
+and the first mount of a volume with a blank journal write a DONE record
+(generation 0, no images) to bank 1. The first replacement writes bank 0, so a
+torn header there falls back to bank 1. A setup write that was cut short is
+completed by the next mount. The upstream change is simple-os #73.
 
-The matrix passes when `replace-009` reads the OLD disk.
+Accepting one zero and one invalid bank as blank was rejected. A COMMITTED header
+in bank 0 that is damaged after its images were partly written looks the same.
+A new volume accepts that risk for media damage to the first record, as every
+later replacement already did; power loss alone cannot cause it. An unreadable
+payload sector still refuses to mount.
+FAR-003 still requires two invalid banks to fail closed.
+
+**Remaining limit:** an older volume that is already in the torn state still
+refuses to mount, because it cannot be told apart from that damage.
+
+**Evidence:** `check-simpleos-arm64-fat32-replace-powercut.shs` passed 141 of 141
+states on ARM64 QEMU. Two states are new and cover the setup write. QEMU
+`-kernel` boot is not real-firmware or board evidence. Interpreter tests:
+`fat32_atomic_replace_transaction_spec.spl`, "journal before the first
+replacement".

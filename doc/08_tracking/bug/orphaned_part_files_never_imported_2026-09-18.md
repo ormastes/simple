@@ -1,7 +1,8 @@
 # Six part-files under `_<Name>/` split directories are never imported, so nothing compiles them
 
 - **id:** orphaned_part_files_never_imported_2026-09-18
-- **status:** wait-verify (2026-12-08 ARM64 audit; `src/os/apps/shell/shell_app.spl` re-export of `_ShellApp.support` restored so `check-orphan-part-files.shs` passes 311 part-files; formal closure still requires a second distinct `.spl` prevention spec).
+- **status:** CLOSED (fixed, 2026-12-22, lane-w4-orphan-parts — `check-orphan-part-files.shs` PASS 315 part-files / 0 new / 0 stale / 0 baselined, 9 selftest fixtures; both distinct tracked specs pass via `--mode=interpreter`: `test/01_unit/os/apps/shell/shell_app_part_reexport_spec.spl` 1/1 and `test/01_unit/compiler/hir/module_tldr_registration_spec.spl` 1/1).
+- **status (historical):** wait-verify (2026-12-08 ARM64 audit; `src/os/apps/shell/shell_app.spl` re-export of `_ShellApp.support` restored so `check-orphan-part-files.shs` passes 311 part-files; formal closure still requires a second distinct `.spl` prevention spec).
 
 The shell regression passed. Formal closure still requires separate executable
 reproducer and prevention specs.
@@ -283,3 +284,12 @@ unavailable.
 - `test/01_unit/compiler/hir/module_tldr_registration_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.83s`).
 - `test/01_unit/compiler/mir/value_access_ownership_spec.spl`: `FAIL` (`rc=1`, `139.84s`, `Interpret error: invalid operands for >=`).
 - **Reason kept `verification_pending`:** `check-orphan-part-files.shs` passes on Windows, but both `.spl` specs fail/timeout on Stage-4 Windows `simple.exe run` and formal closure still requires a second distinct `.spl` prevention spec.
+
+## 2026-12-22 Closure Verification (`lane-w4-orphan-parts`, `windows_x86_64`)
+
+- **Verdict:** `closed` / `fixed` on `release/1.0.0` @ `db3a96212122f81ec96c3d548ad499688c3a93c2`.
+- **Gate:** `sh scripts/check/check-orphan-part-files.shs` -> `PASS` (`rc=0`, `selftest: 9 fixture(s) passed` including collapsed `NN.tier/tier` fixture 3b, `315 part-file(s) checked, 0 new orphan(s), 0 stale baseline entr(ies) (0 baselined)`). The gate is wired into `scripts/check/check-push-must-pass.shs` (`push-orphan-part-files`).
+- **Runner:** `C:/dev/simple/src/compiler_rust/target/bootstrap/simple.exe test <spec> --mode=interpreter` (`sha256=f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`, `SIMPLE_LIB=src`). Note: this local seed is from `2026-12-10`; both specs below pre-exist at `db3a96212122f81ec96c3d548ad499688c3a93c2` and ran directly without modification.
+- **Reproducer spec:** `test/01_unit/os/apps/shell/shell_app_part_reexport_spec.spl` -> `1 total, 1 passed, 0 failed` (`outcome=OK`, `rc=0`).
+- **Prevention spec:** `test/01_unit/compiler/hir/module_tldr_registration_spec.spl` -> `1 total, 1 passed, 0 failed` (`outcome=OK`, `rc=0`).
+- **Note on prior hold:** `test/01_unit/os/apps/shell/shell_app_part_reexport_spec.spl` already provides the second distinct tracked `_spec.spl` alongside `module_tldr_registration_spec.spl`. The unrelated MIR spec `test/01_unit/compiler/mir/value_access_ownership_spec.spl` cited on 2026-12-18 is not an orphan-part-file spec. All six original part-files and both later regressions (`_Items/module_tldr_registration.spl`, `_ShellApp/support.spl`) are resolved; `src/os/port/_initramfs_pack/archive.spl` remains live because `src/os/port/initramfs_pack.spl:34` re-exports it.

@@ -1,6 +1,6 @@
 # Stage 2 interpreter: a free function call runs a method with the same name
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2): fixed in source 2026-12-22, not yet run on a rebuilt Stage 2
 **Date:** 2026-12-22
 
 ## Symptom
@@ -43,3 +43,25 @@ Stage 2 sha256 `96b20877db57c5a96084907d8a8d8fc883313f2768f7d812bd3c139cbb646d34
 ## Possible cause (not proven)
 
 `interp_build_module_index` in `src/compiler/70.backend/backend/interpreter_calls.spl` fills `fn_index[pf.name] = pf` for every function of the module. If methods are in `m.functions` under their bare name, the later one replaces the free function.
+
+## Root cause (2026-12-22)
+
+HIR lowering stores every function of a module in `HirModule.functions`, and a method or `static fn` keeps its bare name there (`add`, with `is_method` or `is_static` set; the symbol is `p.P::add`). `interp_build_module_index` wrote all of them into `fn_by_name`, and the method came last.
+
+The same bare-name rule was used in seven other places: the scan `resolve_function_by_name` uses without an index, the provider table `fn_owner`, the two lookups for the entry function, the module globals, and the globals and `main` lookup of the JIT interpreter. So these failed too:
+
+| program | before |
+|---|---|
+| `static fn make` beside free `make` | the static ran |
+| trait default method beside a free function | the method ran |
+| free function passed as a value | the method ran |
+| imported free function whose module has such a method | the method ran |
+| method named `main` | JIT entry ran it instead of the free `main` |
+
+## Fix
+
+A method or static no longer answers a bare name in any of those places. Methods are still found by receiver through `method_by_key` and by symbol id. The seed also rejects a bare call that only a method could answer (`error[E1002]: function mk not found`).
+
+Spec: `test/01_unit/compiler/backend/interpreter_free_fn_method_name_collision_spec.spl`, 2 of 11 pass before, 11 of 11 after. Evidence is P1-seed: the Rust seed ran the interpreter's `.spl` sources. A rebuilt Stage 2 has not run the program above.
+
+Still open: `jit_interpreter_keys_compiled_code_by_bare_name_2026-12-22.md`.

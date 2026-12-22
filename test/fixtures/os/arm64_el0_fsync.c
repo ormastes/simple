@@ -1,6 +1,7 @@
 /* Real EL0 file calls via the production vector table. The fixture supplies
  * the user image and consumes its exit status, never installs descriptors. */
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#include "arm64_allow_all_files.h"
 
 extern const unsigned char fs_user_start[], fs_user_end[];
 __asm__(
@@ -46,7 +47,7 @@ void spl_start(void)
     if (rt_arm64_probe_recorded_user_handoff() != 1) return;
     __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
         : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
-    uint64_t failure = arm64_enter_el0(root, 0x1000, 0x10ff0);
+    uint64_t failure = arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     if (failure) {
         serial_puts("EL0_FSYNC_FAILURE_STEP=");
         serial_put_dec(failure);

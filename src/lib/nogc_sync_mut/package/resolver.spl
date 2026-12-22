@@ -108,6 +108,16 @@ class SolverState:
     selected: Dict<text, RegistryPackageRelease>
     steps: i64
     last_conflict: text
+    conflicts: [text]
+
+fn _record_conflict(state: SolverState, msg: text):
+    state.last_conflict = msg
+    var seen = false
+    for existing in state.conflicts:
+        if existing == msg:
+            seen = true
+    if not seen:
+        state.conflicts.push(msg)
 
 fn _is_lockable_release(rel: RegistryPackageRelease) -> Result<(), text>:
     if rel.name == "":
@@ -128,7 +138,11 @@ fn _sort_releases_desc(releases: [RegistryPackageRelease]) -> [RegistryPackageRe
     while i < n:
         var j = i + 1
         while j < n:
-            if version_compare(sorted[j].version, sorted[i].version) > 0:
+            val precedence = version_compare(sorted[j].version, sorted[i].version)
+            # Deterministic total order: version descending, then digest ascending,
+            # so equal-precedence releases resolve identically regardless of catalog
+            # insertion order.
+            if precedence > 0 or (precedence == 0 and sorted[j].checksum < sorted[i].checksum):
                 val tmp = sorted[i]
                 sorted[i] = sorted[j]
                 sorted[j] = tmp
@@ -223,13 +237,11 @@ fn _ordered_candidates(name: text, constraint: VersionConstraint, catalog: Regis
         return ([], "Package '{name}' not found in registry catalog")
 
     var preferred_ver: Version? = nil
-    match preferred_lock:
-        Some(lock):
-            match lock.find_package(name):
-                Some(lp): preferred_ver = Some(lp.version)
-                nil: pass_do_nothing("not in preferred lock")
-        nil:
-            pass_do_nothing("no preferred lock")
+    if preferred_lock.is_some():
+        val lock = preferred_lock.unwrap()
+        val locked_pkg = lock.find_package(name)
+        if locked_pkg.is_some():
+            preferred_ver = Some(locked_pkg.unwrap().version)
 
     var preferred_list: [RegistryPackageRelease] = []
     var rest_list: [RegistryPackageRelease] = []
@@ -250,12 +262,9 @@ fn _ordered_candidates(name: text, constraint: VersionConstraint, catalog: Regis
                 pass_do_nothing("lockable release")
 
         var is_preferred = false
-        match preferred_ver:
-            Some(pv):
-                if version_equal(rel.version, pv):
-                    is_preferred = true
-            nil:
-                pass_do_nothing("no preferred version")
+        if preferred_ver.is_some():
+            if version_equal(rel.version, preferred_ver.unwrap()):
+                is_preferred = true
         if is_preferred:
             preferred_list.push(rel)
         else:
@@ -283,7 +292,7 @@ fn _copy_selected(src: Dict<text, RegistryPackageRelease>) -> Dict<text, Registr
 fn _solve_recursive(queue: [PendingRequirement], idx: i64, catalog: RegistryCatalog,
         preferred_lock: Lockfile?, options: ResolveOptions, state: SolverState) -> bool:
     if state.steps >= options.max_steps:
-        state.last_conflict = "Dependency resolution work bound exceeded ({options.max_steps} steps)"
+        _record_conflict(state, "Dependency resolution work bound exceeded ({options.max_steps} steps)")
         return false
     state.steps = state.steps + 1
 
@@ -293,7 +302,7 @@ fn _solve_recursive(queue: [PendingRequirement], idx: i64, catalog: RegistryCata
     val req = queue[idx]
     val dep = req.dep
     if dep.name == "":
-        state.last_conflict = "Dependency with empty package name from '{req.parent}'"
+        _record_conflict(state, "Dependency with empty package name from '{req.parent}'")
         return false
 
     if _trail_contains(req.trail, dep.name):
@@ -301,20 +310,20 @@ fn _solve_recursive(queue: [PendingRequirement], idx: i64, catalog: RegistryCata
         for t in req.trail:
             cycle_trail.push(t)
         cycle_trail.push(dep.name)
-        state.last_conflict = "Dependency cycle detected: " + cycle_trail.join(" -> ")
+        _record_conflict(state, "Dependency cycle detected: " + cycle_trail.join(" -> "))
         return false
 
     # If already selected in current branch, verify compatibility with this requirement
     if state.selected.contains_key(dep.name):
         val chosen = state.selected[dep.name]
         if not satisfies_with_options(chosen.version, dep.constraint, options.allow_prerelease):
-            state.last_conflict = "Version conflict for '{dep.name}': '{req.parent}' incompatible with already selected {chosen.version.to_string()}"
+            _record_conflict(state, "Version conflict for '{dep.name}': '{req.parent}' incompatible with already selected {chosen.version.to_string()}")
             return false
         return _solve_recursive(queue, idx + 1, catalog, preferred_lock, options, state)
 
     val (candidates, cand_err) = _ordered_candidates(dep.name, dep.constraint, catalog, preferred_lock, options)
     if candidates.is_empty():
-        state.last_conflict = "Cannot resolve '{dep.name}' required by '{req.parent}': {cand_err}"
+        _record_conflict(state, "Cannot resolve '{dep.name}' required by '{req.parent}': {cand_err}")
         return false
 
     val snapshot = _copy_selected(state.selected)
@@ -325,7 +334,7 @@ fn _solve_recursive(queue: [PendingRequirement], idx: i64, catalog: RegistryCata
         # Prune candidate immediately if it introduces any multi-hop cycle in selected graph
         match _detect_cycle_in_selected(state.selected):
             case Some(cycle_msg):
-                state.last_conflict = cycle_msg
+                _record_conflict(state, cycle_msg)
                 continue
             case None:
                 pass_do_nothing("candidate preserves acyclicity")
@@ -380,13 +389,14 @@ pub fn resolve_dependency_graph(root: Manifest, catalog: RegistryCatalog,
             trail: [root.package.name]
         ))
 
-    var state = SolverState(selected: {}, steps: 0, last_conflict: "")
+    var state = SolverState(selected: {}, steps: 0, last_conflict: "", conflicts: [])
     val ok = _solve_recursive(initial_queue, 0, catalog, preferred_lock, options, state)
     if not ok:
-        val conflict_msg = if state.last_conflict != "": state.last_conflict else: "Unresolvable dependency graph"
+        if state.conflicts.is_empty():
+            _record_conflict(state, "Unresolvable dependency graph")
         return GraphResolutionResult(
             nodes: [],
-            conflicts: [conflict_msg],
+            conflicts: state.conflicts,
             lockfile: nil
         )
 

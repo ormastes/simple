@@ -1,5 +1,6 @@
 /* Exercise descriptor-local flags through the production EL0 SVC vector. */
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#include "arm64_allow_all_files.h"
 
 extern const unsigned char user_start[], user_end[];
 #define OPEN_FILE "adr x0, path\nmov x1, #8\nmov x8, #30\nsvc #0\n"
@@ -41,7 +42,7 @@ void spl_start(void)
     if (rt_arm64_probe_recorded_user_handoff() != 1) return;
     __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
         : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
-    uint64_t step = arm64_enter_el0(root, 0x1000, 0x10ff0);
+    uint64_t step = arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     if (step) {
         serial_puts("ARM64_FD_FLAGS_FAILED_STEP=");
         serial_put_dec(step);

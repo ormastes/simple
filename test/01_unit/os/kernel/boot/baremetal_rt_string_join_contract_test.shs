@@ -7,13 +7,13 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/x86-string-join.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 runtime=examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c
-extras=examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c
 harness=test/01_unit/os/kernel/boot/baremetal_rt_string_join_contract_test.c
 out="$work/string_join_test.c"
 
 cat > "$out" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 typedef int64_t RuntimeValue;
 #define TAG_MASK 0x7ULL
 #define TAG_HEAP 0x1ULL
@@ -48,6 +48,8 @@ RuntimeValue rt_string_from_cstr(const char *text);
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len);
 RuntimeValue rt_string_concat(RuntimeValue left, RuntimeValue right);
 RuntimeString *decode_string(RuntimeValue value);
+/* The harness passes heap texts only; raw C strings need the kernel link map. */
+static int _is_valid_raw_cstr_val(RuntimeValue value) { (void)value; return 0; }
 RuntimeValue rt_array_new(RuntimeValue capacity);
 RuntimeValue rt_string_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end);
 static RuntimeValue rt_array_push_handle(RuntimeValue value, RuntimeValue item);
@@ -64,6 +66,12 @@ awk '
     on { print }
     on && /^}/ { exit }
 ' "$runtime" >> "$out"
+# rt_string_split reads its operands through this view helper.
+awk '
+    /^static int _decode_str_view\(/ { on = 1 }
+    on { print }
+    on && /^}/ { exit }
+' "$runtime" >> "$out"
 awk '
     /^\/\* rt_string_split: split by delimiter/ { on = 1 }
     /^\/\* rt_string_partition:/ { on = 0 }
@@ -73,7 +81,7 @@ awk '
     /^RuntimeValue rt_char_from_code\(RuntimeValue code\)/ { on = 1 }
     on { print }
     on && /^}/ { exit }
-' "$extras" >> "$out"
+' "$runtime" >> "$out"
 cat "$harness" >> "$out"
 
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror "$out" -o "$work/string_join_test"
