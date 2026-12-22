@@ -28,3 +28,10 @@ Supporting it needs:
 
 Implement the if-binding branch of REQC004 and its admission token check. Then remove the `pending`
 markers that link here.
+
+## Update 2026-12-22
+
+The walker now reaches else and elif bodies, and `elif val _("todo") = x` is reported once the file is
+admitted. Two parts are still missing: the admission check for `if val _` / `elif var _`, and the plain
+`if val _ = x` form, which the parser lowers to an identifier binding and not to a wildcard arm. The
+skipped examples stay skipped.
