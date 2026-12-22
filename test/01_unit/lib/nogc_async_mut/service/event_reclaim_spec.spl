@@ -1,5 +1,5 @@
 use std.spec.*
-use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end, event_checkpoint}
 use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
 
 class SpecState:
@@ -110,6 +110,32 @@ describe "event_begin / event_end":
         expect(meter.unscoped).to_equal(1)
         expect(state.last).to_equal(spec_bytes(16, 5))
         expect(state.label).to_equal("kept")
+
+    it "keeps data across checkpoints of one batch scope":
+        val meter = EventReclaim.new(0)
+        val state = SpecState(queue: ByteFifo.with_capacity(8192), last: [], label: "", rows: [], seen: 0)
+        var began = event_begin(meter)
+        var n = 0
+        while n < 20:
+            spec_step(state, n)
+            began = event_checkpoint(meter, began, state, 0)
+            n = n + 1
+        event_end(meter, began, state)
+        expect(meter.poisoned).to_equal(false)
+        expect(state.rows.len()).to_equal(20)
+        expect(state.rows[19]).to_equal(spec_bytes(8, 19))
+        expect(state.label).to_equal("event-19")
+        expect(state.queue.take(64)).to_equal(spec_bytes(64, 0))
+        expect(event_checkpoint(meter, false, state, 0)).to_equal(false)
+
+    it "does not open scopes on a runtime whose scope does not reclaim":
+        val meter = EventReclaim.new(0)
+        if not meter.functional:
+            expect(meter.healthy()).to_equal(false)
+            expect(event_begin(meter)).to_equal(false)
+            expect(meter.unscoped).to_equal(1)
+        else:
+            expect(meter.healthy()).to_equal(true)
 
     it "reports the budget":
         val meter = EventReclaim.new(1024)

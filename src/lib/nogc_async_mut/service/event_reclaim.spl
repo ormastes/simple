@@ -3,7 +3,7 @@
 # INTERIM. Native code does not free a dropped array, text, dict, object or
 # closure, so a server that allocates per event grows with traffic. Until the
 # compiler inserts drops for uniquely owned values (see
-# doc/05_design/runtime/event_scope_reclaim.md, "Language-level fix"), a server
+# doc/05_design/runtime/memory_analysis/event_scope_reclaim.md, "Language-level fix"), a server
 # loop brackets each event with event_begin / event_end:
 #
 #   - everything allocated during the event is freed at event_end;
@@ -31,6 +31,17 @@
 # process. Mutate long-lived containers in place (ByteFifo, push/pop/index) and
 # reuse per-connection objects. EventReclaim measures what still accumulates.
 #
+# A runtime without a working scope (SimpleOS at the time of writing: begin
+# returns false on x86_64 and arm64, and every call "succeeds" without doing
+# anything on riscv64) must not pass for a reclaiming one. EventReclaim.new
+# therefore measures one scope: memory allocated in it must be gone after its
+# end. If not, `functional` is false, events run unscoped and healthy() is
+# false, so a service can refuse to run as a long-lived server.
+#
+# Threads: the runtime has ONE scope per process. While another thread holds
+# it, event_begin fails here and the event leaks (counted in `unscoped`).
+# Run at most one event loop per process; worker threads get no reclaim.
+#
 # Failure handling is one-directional: any step that does not succeed leaves
 # memory allocated and never frees. A nested or foreign scope means the event
 # runs unscoped (counted). A failed pause/keep/end marks the meter poisoned and
@@ -43,14 +54,18 @@ pub class EventReclaim:
     budget_bytes: i64
     base_bytes: i64
     base_objects: i64
+    scope_base_bytes: i64
     events: i64
     unscoped: i64
     poisoned: bool
+    functional: bool
 
-    # budget_bytes <= 0 disables the budget.
+    # budget_bytes <= 0 disables the budget. Call it outside any scope.
     static fn new(budget_bytes: i64) -> EventReclaim:
+        val works = _scope_reclaims()
         EventReclaim(budget_bytes: budget_bytes, base_bytes: heap_aux_live_bytes(),
-            base_objects: heap_registry_count(), events: 0, unscoped: 0, poisoned: false)
+            base_objects: heap_registry_count(), scope_base_bytes: 0, events: 0, unscoped: 0, poisoned: false,
+            functional: works)
 
     # Restart the measurement, e.g. after pools are filled.
     me rebase():
@@ -70,20 +85,47 @@ pub class EventReclaim:
     fn over_budget() -> bool:
         self.budget_bytes > 0 and self.retained_bytes() > self.budget_bytes
 
-    # False: stop taking work, drain and let the supervisor restart.
+    # False: stop taking work, drain and let the supervisor restart; when it
+    # is false from the start, do not run as a long-lived server at all.
     fn healthy() -> bool:
-        not self.poisoned and not self.over_budget()
+        self.functional and not self.poisoned and not self.over_budget()
+
+val _PROBE_BYTES: i64 = 65536
+
+fn _probe_fill() -> i64:
+    var scratch: [u8] = []
+    var i = 0
+    while i < _PROBE_BYTES:
+        scratch.push(1u8)
+        i = i + 1
+    scratch.len()
+
+# True when a scope on this runtime really frees: the probe's bytes are counted
+# while it is open and gone after its end. A stub that answers true without
+# freeing, a counter that does not move, or a scope held elsewhere all give
+# false.
+fn _scope_reclaims() -> bool:
+    val before = heap_aux_live_bytes()
+    if not transient_scope_begin():
+        return false
+    val filled = _probe_fill()
+    val during = heap_aux_live_bytes()
+    if not transient_scope_end():
+        return false
+    val after = heap_aux_live_bytes()
+    filled == _PROBE_BYTES and during - before >= _PROBE_BYTES and after - before < _PROBE_BYTES / 16
 
 # Opens the event's scope. False means the event runs without reclaim (a scope
 # is already open on this thread or held by another thread, or the meter is
 # poisoned); pass the result to event_end unchanged.
 pub fn event_begin(meter: EventReclaim) -> bool:
-    if meter.poisoned:
+    if meter.poisoned or not meter.functional:
         meter.unscoped = meter.unscoped + 1
         return false
     if not transient_scope_begin():
         meter.unscoped = meter.unscoped + 1
         return false
+    meter.scope_base_bytes = heap_aux_live_bytes()
     true
 
 # Keeps everything reachable from `root`, frees the rest of the event. `root`
@@ -104,4 +146,17 @@ pub fn event_end<T>(meter: EventReclaim, began: bool, root: T) -> bool:
         return false
     true
 
-export EventReclaim, event_begin, event_end
+# For a loop that handles several events in one scope (cheaper: event_end
+# costs time proportional to everything the root reaches). Call it between
+# two events: when the open scope holds more than `high_water_bytes` of
+# container buffers (one key derivation is tens of megabytes), it ends the
+# scope and opens the next. Returns the `began` value to carry on with.
+pub fn event_checkpoint<T>(meter: EventReclaim, began: bool, root: T, high_water_bytes: i64) -> bool:
+    if not began:
+        return false
+    if heap_aux_live_bytes() - meter.scope_base_bytes <= high_water_bytes:
+        return true
+    event_end(meter, began, root)
+    event_begin(meter)
+
+export EventReclaim, event_begin, event_end, event_checkpoint
