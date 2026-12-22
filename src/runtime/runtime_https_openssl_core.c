@@ -1228,7 +1228,7 @@ static void tls_engine_advance(TlsEngine *engine) {
         size_t got = 0;
         int read = SSL_read_ex(engine->ssl, record, sizeof(record), &got);
         if (engine->idle_messages > TLS_ENGINE_MAX_IDLE_MESSAGES) {
-            tls_engine_fail(engine, "too many key updates without data");
+            tls_engine_fail(engine, "too many handshake messages without data");
             break;
         }
         if (read == 1) {

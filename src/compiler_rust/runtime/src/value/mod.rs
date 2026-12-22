@@ -57,6 +57,7 @@ pub mod heap;
 #[cfg(feature = "monoio-direct")]
 pub mod monoio_future;
 pub mod net;
+mod tls_engine;
 mod numeric_kernels;
 mod objects;
 mod rc_graph;
@@ -1034,6 +1035,13 @@ pub use net::{
     rt_io_udp_set_read_timeout,
     // Error types
     NetError,
+};
+
+pub use tls_engine::{
+    rt_tls_engine_config_server, rt_tls_engine_config_client, rt_tls_engine_config_free,
+    rt_tls_engine_new, rt_tls_engine_free, rt_tls_engine_feed,
+    rt_tls_engine_take, rt_tls_engine_read, rt_tls_engine_write,
+    rt_tls_engine_finish, rt_tls_engine_number, rt_tls_engine_name,
 };
 
 #[cfg(feature = "runtime-tls")]

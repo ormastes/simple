@@ -186,17 +186,31 @@ pub class TlsEngine:
     static fn new(config: TlsEngineConfig) -> Result<TlsEngine, text>:
         """An engine for one connection. A client's first message is ready in
         `take_cipher_out` at once."""
+        var engine = TlsEngine.unused()
+        engine.renew(config)?
+        Ok(engine)
+
+    static fn unused() -> TlsEngine:
+        """Like a released engine: for a place that renews it per connection."""
+        TlsEngine(private_handle: 0)
+
+    me renew(config: TlsEngineConfig) -> Result<(), text>:
+        """A new connection in the same object; the one before is released."""
+        self.release()
         val handle = unsafe(capabilities: [ffi]):
             rt_tls_engine_new(config.private_handle)
         if handle <= 0:
             return Err("no TLS engine: the configuration is released, or there is no memory")
-        Ok(TlsEngine(private_handle: handle))
+        self.private_handle = handle
+        Ok(())
 
     me feed(cipher_in: [u8]) -> Result<(), text>:
         """Takes all of `cipher_in`, at most MAX_FEED_BYTES. Err: the engine is
         Failed or released, or its input has ended. Input after a close, of this
-        side or of the peer, is dropped. Bytes that were read before a change to
-        TLS are fed first."""
+        side or of the peer, is dropped. When a plain connection changes to TLS
+        (STARTTLS, AUTH TLS), the owner must DISCARD the bytes that arrived
+        before its answer, and never treat them as commands or feed them here:
+        anyone on the way can have added them."""
         val taken = unsafe(capabilities: [ffi]):
             rt_tls_engine_feed(self.private_handle, cipher_in)
         if taken < 0:
