@@ -1218,7 +1218,7 @@ pub(crate) fn call_method_on_value_with_args(
             "map" | "and_then" | "flat_map" => return Ok(Value::Nil),
             "unwrap_or" => return Ok(_args.first().cloned().unwrap_or(Value::Nil)),
             "is_some" | "is_present" => return Ok(Value::Bool(false)),
-            "is_none" | "is_nil" | "is_null" => return Ok(Value::Bool(true)),
+            "is_none" | "is_null" => return Ok(Value::Bool(true)),
             "ok_or" => return Ok(Value::err(_args.first().cloned().unwrap_or(Value::Nil))),
             "unwrap" => {
                 let ctx = ErrorContext::new()
@@ -1326,6 +1326,21 @@ pub(crate) fn call_method_on_value_with_args(
             recv_val.type_name(),
             _classes.len()
         );
+    }
+    if method == "is_nil" {
+        let diag = crate::hir::lower::IS_NIL_BUILTIN_DIAGNOSTIC;
+        let ctx = ErrorContext::new()
+            .with_code(codes::METHOD_NOT_FOUND)
+            .with_help(diag);
+        return Err(CompileError::semantic_with_context(
+            format!(
+                "method '{}' not found on value of type {} in nested call context ({})",
+                method,
+                recv_val.type_name(),
+                diag
+            ),
+            ctx,
+        ));
     }
     let ctx = ErrorContext::new()
         .with_code(codes::METHOD_NOT_FOUND)

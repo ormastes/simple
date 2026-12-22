@@ -179,6 +179,69 @@ impl Lowerer {
             || self.globals.contains_key(&key)
     }
 
+    fn has_any_declared_is_nil_method(&self) -> bool {
+        self.method_param_type_names.keys().any(|k| k.ends_with(".is_nil"))
+            || self.method_return_types.keys().any(|k| k.ends_with(".is_nil"))
+            || self.globals.keys().any(|k| k.ends_with(".is_nil"))
+    }
+
+    fn validate_is_nil_method_receiver(&self, receiver: &HirExpr) -> LowerResult<()> {
+        if self.has_declared_user_method(receiver.ty, "is_nil") {
+            return Ok(());
+        }
+        if receiver.ty == TypeId::NIL {
+            return Err(LowerError::Unsupported(
+                crate::hir::lower::error::is_nil_method_error_message(Some("nil")),
+            ));
+        }
+        if self.module.types.optional_inner(receiver.ty).is_some() {
+            let name = self.signature_type_name(receiver.ty);
+            return Err(LowerError::Unsupported(
+                crate::hir::lower::error::is_nil_method_error_message(Some(&name)),
+            ));
+        }
+        let Some(ty) = self.module.types.get(receiver.ty) else {
+            if !self.has_any_declared_is_nil_method() {
+                return Err(LowerError::Unsupported(
+                    crate::hir::lower::error::is_nil_method_error_message(None),
+                ));
+            }
+            return Ok(());
+        };
+        match ty {
+            HirType::Any | HirType::Unknown => {
+                if !self.has_any_declared_is_nil_method() {
+                    return Err(LowerError::Unsupported(
+                        crate::hir::lower::error::is_nil_method_error_message(None),
+                    ));
+                }
+                Ok(())
+            }
+            HirType::Nil => Err(LowerError::Unsupported(
+                crate::hir::lower::error::is_nil_method_error_message(Some("nil")),
+            )),
+            HirType::Pointer { inner, .. } => {
+                if self.has_declared_user_method(*inner, "is_nil") {
+                    return Ok(());
+                }
+                let inner_expr = HirExpr {
+                    kind: HirExprKind::Nil,
+                    ty: *inner,
+                };
+                self.validate_is_nil_method_receiver(&inner_expr)
+            }
+            HirType::String => Err(LowerError::Unsupported(
+                crate::hir::lower::error::is_nil_method_error_message(Some("text")),
+            )),
+            _ => {
+                let name = self.signature_type_name(receiver.ty);
+                Err(LowerError::Unsupported(
+                    crate::hir::lower::error::is_nil_method_error_message(Some(&name)),
+                ))
+            }
+        }
+    }
+
     fn option_unwrap_or_expected_inner(&self, receiver: &HirExpr) -> Option<TypeId> {
         if let Some(inner) = self.module.types.optional_inner(receiver.ty) {
             return Some(inner);
@@ -2208,12 +2271,30 @@ impl Lowerer {
         // supply each other's defaults.  MethodCall args exclude the receiver,
         // matching the method declaration's user-visible parameter list here.
         if args.iter().all(|arg| arg.name.is_none()) {
-            if let Some(owner) = self.module.types.get_type_name(receiver_hir.ty) {
+            if let Some(owner) = self.module.types.get_type_name(receiver_hir.ty).map(|s| s.to_string()) {
                 let key = format!("{}.{}", owner, method);
-                if let Some(params) = self.fn_param_defaults.get(&key)
+                let bare_owner = owner.split('<').next().unwrap_or(&owner);
+                let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+                let bare_key = format!("{bare_owner}.{method}");
+                let params = self.fn_param_defaults.get(&key)
                     .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&key)))
-                    .cloned() {
-                    self.fill_omitted_default_args(&key, &params, &mut hir_args, ctx)?;
+                    .or_else(|| self.fn_param_defaults.get(&bare_key))
+                    .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&bare_key)))
+                    .cloned();
+                if let Some(ref params) = params {
+                    self.fill_omitted_default_args(&key, params, &mut hir_args, ctx)?;
+                }
+                let names = self.method_param_names.get(&key)
+                    .or_else(|| self.method_param_names.get(&bare_key));
+                if let Some(names) = names.filter(|n| !n.is_empty()) {
+                    let has_spread = args.iter().any(|a| matches!(a.value, Expr::Spread(_)));
+                    Self::check_positional_call_arity(
+                        &key,
+                        names,
+                        params.as_deref(),
+                        hir_args.len(),
+                        has_spread,
+                    )?;
                 }
             }
         } else if !args.iter().any(|arg| matches!(arg.value, Expr::Spread(_))) {
@@ -3374,6 +3455,10 @@ impl Lowerer {
             if let Some(element) = element_ty {
                 self.reject_u8_array_push_element(element, &hir_args[0], method)?;
             }
+        }
+
+        if method == "is_nil" {
+            self.locate_in_function(self.validate_is_nil_method_receiver(&receiver))?;
         }
 
         if matches!(method, "unwrap" | "unwrap_or" | "expect" | "is_some" | "is_none") {
