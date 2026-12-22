@@ -108,6 +108,7 @@ jobs:
           sh scripts/release/write-downloads-manifest.shs --selftest
           sh scripts/release/validate-downloads-manifest.shs --selftest
           sh scripts/release/cross-compile-platform-tools.shs --selftest
+          sh scripts/release/next-immutable-rc-tag.shs --selftest
 
           ALL_RELEASE_TAGS=""
           if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
@@ -141,16 +142,13 @@ jobs:
           fi
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
-          BASE_DOTS=$(printf '%s\n' "$BASE_VER" | sed 's/\./\\./g')
           if [ -n "$INPUT_RELEASE_TAG" ]; then
             RELEASE_TAG="$INPUT_RELEASE_TAG"
           elif [ "$INPUT_CHANNEL" = "stable" ]; then
             RELEASE_TAG="sdk-v${BASE_VER}"
           else
-            LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' \
-              | sed -n "s/^sdk-${BASE_DOTS}-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
-            [ -n "$LAST" ] || LAST=0
-            RELEASE_TAG="sdk-${BASE_VER}-rc.$((LAST + 1))"
+            RELEASE_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' \
+              | sh scripts/release/next-immutable-rc-tag.shs --prefix sdk --base-version "$BASE_VER")
           fi
           SDK_VERSION=$(printf '%s\n' "$RELEASE_TAG" | sed -E 's/^sdk-v?//')
 
@@ -1220,7 +1218,7 @@ jobs:
 
           # Collect ONLY qualified SDK assets listed in manifest (and matching Windows MSIs)
           mkdir -p build/sdk/stage
-          cp "$manifest" "$json_manifest" build/sdk/stage/
+          cp "$manifest" "$json_manifest" "$index_file" build/sdk/stage/
           qualified_assets=$(awk '
             /^  - id: / { in_r = 1; prof = ""; st = ""; aname = "" }
             in_r && /^    profile:/ { prof = $2 }
@@ -1293,12 +1291,26 @@ jobs:
 
           if [ "$ADVANCE_INDEX" = "true" ]; then
             idx_tag="downloads-index-${CHANNEL}"
+            idx_err="build/sdk/idx-advance.stderr"
+            set +e
             if gh release view "$idx_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$idx_tag" --repo "$GITHUB_REPOSITORY" --clobber "$index_file"
+              gh release upload "$idx_tag" --repo "$GITHUB_REPOSITORY" --clobber "$index_file" 2>"$idx_err"
+              idx_rc=$?
             else
               gh release create "$idx_tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_REVISION" \
                 --title "Simple Downloads Index ($CHANNEL)" \
                 --notes "Channel pointer for simple-downloads-index-v1 ($CHANNEL)." \
-                "$index_file"
+                "$index_file" 2>"$idx_err"
+              idx_rc=$?
+            fi
+            set -e
+            if [ "$idx_rc" -ne 0 ]; then
+              if grep -Eqi 'immutable release|tag_name was used by an immutable release|Cannot upload assets to an immutable release' "$idx_err"; then
+                echo "::warning::$idx_tag cannot be mutated under GitHub immutable releases; simple-downloads-index-v1.sdn is published immutably on $RELEASE_TAG."
+                cat "$idx_err" >&2
+              else
+                cat "$idx_err" >&2
+                exit "$idx_rc"
+              fi
             fi
           fi
