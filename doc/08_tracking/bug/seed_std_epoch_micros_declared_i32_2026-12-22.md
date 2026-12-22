@@ -1,6 +1,6 @@
 # Seed std: epoch microseconds are declared i32, so timestamps give 1969
-Status: verification_pending
 
+Status: verification_pending
 
 Found 2026-12-22. P1, fixed, waiting for a landed-seed run.
 

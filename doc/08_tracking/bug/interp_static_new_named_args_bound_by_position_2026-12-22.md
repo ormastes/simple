@@ -1,6 +1,6 @@
 # Interpreter: named arguments of a static new are bound by position
-Status: open
 
+Status: open
 
 Found 2026-12-22. P1 (silent wrong value), open.
 

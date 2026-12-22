@@ -1,6 +1,6 @@
 # Seed LLVM native: a narrowing integer cast keeps the high bits
-Status: verification_pending
 
+Status: verification_pending
 
 Found 2026-12-22. P1, fixed in d686c39cbb0, waiting for a landed-seed run.
 

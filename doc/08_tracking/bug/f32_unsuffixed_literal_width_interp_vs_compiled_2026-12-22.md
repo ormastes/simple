@@ -1,6 +1,6 @@
 # An unsuffixed literal beside an f32 value: interpreter uses f32, compiled code uses f64
-Status: open
 
+Status: open
 
 Found 2026-12-22. P2, open. Needs a language decision.
 
