@@ -57,7 +57,7 @@ All must hold:
 | `a[i]` of i64, i32, u64: module, local, parameter, `self` array | y >> 3 is added: 200 + 50 gives 206, 20 + -25 gives 16 |
 | `a[i]` of f64 | not added in a local array (1.5 stays 1.5); right in a module array |
 | `a[i]` of text; Dict<i64, i64> and Dict<text, i64> with a variable key | right |
-| i64, i32, u8, u32, text field, also of an array element | right |
+| i64, i32, i16, i8, u64, usize, u32, u16, u8, text field, also of an array element | right |
 | module `var` of array type | right (extended in place) |
 
 `X += y` is right in every measured case except the f32 field, and evaluates an
@@ -107,7 +107,7 @@ reason: current source compiles the old form as written. For an f32 field use
 
 `test/01_unit/compiler/frontend/self_add_not_rewritten_to_merge_spec.spl` checks
 the rewrite count for the three forms, for call and cast addends, and that an
-append of an array literal is still rewritten. 
+append of an array literal is still rewritten.
 **It has not run to a result yet.** With rc.71 as the runner it was stopped by the
 8 GB memory cap after 407 s, before the first check. A native program with the
 same five checks was stopped by its 1500 s limit during code generation. Run the
