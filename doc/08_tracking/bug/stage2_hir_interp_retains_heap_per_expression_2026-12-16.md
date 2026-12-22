@@ -62,5 +62,30 @@ scope), current seed, JIT, max RSS (39,632 KB with no operations):
 | lookup | 68,628 KB | 40,904 KB |
 | assign | 68,068 KB | 40,852 KB |
 
-Still **OPEN**: smaller per-expression retention (Option/Result boxes, struct
-copies) remains, and the `32000` fixtures need a rebuilt compiler.
+### Measured on a rebuilt Stage 2 (2026-12-23): most of the leak remains
+
+Stage 2 `b34f156d5b6e6c2d` (built by the seed from `ee8bcf1389a`, which has the
+`EnvScope` change) against rc.81, max RSS:
+
+| fixture | rc.81 | rebuilt |
+|---|---|---|
+| `scalar_loop_32000` | 49,448 KB | 89,208 KB |
+| `index_store_32000` | 627,512 KB | 605,700 KB |
+| `call_32000` | 1,815,780 KB | 1,764,520 KB |
+
+The two binaries are not the same product (rc.81 is the full CLI), so the
+`scalar_loop` rise may be start-up cost; not investigated.
+
+`rt_dict_copy` is gone from `lookup` and `assign`, but it was a small share. A
+trace that includes `calloc` shows about 230 allocations per `index_store` pass
+and 490 per `call` pass, nearly all of about 40 bytes and never freed: Value,
+Option and Result boxes and struct copies made in `eval_expr`, `exec_stmt`,
+`exec_assign_stmt`, `eval_while`, `eval_block_body_mode` and
+`call_hir_function`. The runtime heap registry grows with them (tens of MB).
+`set_declared_type` and `_recycle_popped_declared_types` still copy a Dict on
+each typed call.
+
+The "15 KB per pass" above is the total per pass, not the share of the Dict
+copies.
+
+Still **OPEN**: seed-compiled code does not free these temporaries.

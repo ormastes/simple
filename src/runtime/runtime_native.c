@@ -26239,9 +26239,10 @@ static int rt_io_socket_bind_reuse(int type, const struct sockaddr_in* sa) {
     return fd;
 }
 
-/* Allocate a `size`-byte receive array; NULL (nothing leaked) on failure. */
+/* Allocate a `size`-byte receive array; NULL (nothing leaked) on failure. The
+ * storage is uninitialised: rt_io_recv_buffer_fit cuts it to the bytes received. */
 static SplArray* rt_io_recv_buffer_new(int64_t size, RtCoreArray** out_ca) {
-    SplArray* arr = rt_byte_array_new((uint64_t)size);
+    SplArray* arr = rt_core_array_new_fill(size, RT_CORE_ARRAY_FLAG_BYTES, 0);
     RtCoreArray* ca = rt_core_array_ptr(arr);
     if (!ca || (size > 0 && !ca->data)) {
         if (arr) rt_array_free(arr);
@@ -26249,6 +26250,32 @@ static SplArray* rt_io_recv_buffer_new(int64_t size, RtCoreArray** out_ca) {
     }
     *out_ca = ca;
     return arr;
+}
+
+#define RT_IO_RECV_SHRINK_MAX 65536
+
+/* Publish the `n` received bytes and give the unused storage back: callers ask
+ * for 64 KB and may receive one byte. Up to RT_IO_RECV_SHRINK_MAX the block is
+ * cut in place. A larger one can be a mapping of its own, which cannot shrink
+ * below a page, so a short read is copied out and the old bytes are wiped. */
+static void rt_io_recv_buffer_fit(RtCoreArray* ca, int64_t n) {
+    ca->len = n;
+    int64_t fit = n > 4 ? n : 4;
+    if (fit >= ca->cap || (ca->cap > RT_IO_RECV_SHRINK_MAX && n > ca->cap / 2)) return;
+    void* data;
+    if (ca->cap <= RT_IO_RECV_SHRINK_MAX) {
+        data = rt_observed_realloc_v1(ca->data, (size_t)fit);
+        if (!data) return; /* the larger block stays valid */
+    } else {
+        data = rt_observed_malloc_v1((size_t)fit);
+        if (!data) return;
+        memcpy(data, ca->data, (size_t)n);
+        spl_pbkdf512_clear(ca->data, (size_t)n);
+        free(ca->data);
+    }
+    core_aux_note_array(fit - ca->cap);
+    ca->data = data;
+    ca->cap = fit;
 }
 
 static int64_t rt_make_addr_string(struct sockaddr_in* sa) {
@@ -26362,7 +26389,7 @@ int64_t rt_io_tcp_read(int64_t fd, int64_t size) {
         rt_array_free(arr);
         return rt_core_nil();
     }
-    ca->len = n;
+    rt_io_recv_buffer_fit(ca, n);
     return (int64_t)(uintptr_t)arr;
 }
 
@@ -26770,7 +26797,7 @@ int64_t rt_io_udp_recv(int64_t fd, int64_t size) {
         rt_array_free(arr);
         return rt_core_nil();
     }
-    ca->len = n;
+    rt_io_recv_buffer_fit(ca, n);
     return (int64_t)(uintptr_t)arr;
 }
 
@@ -26852,7 +26879,7 @@ int64_t rt_io_udp_recv_from(int64_t fd, int64_t size) {
         rt_array_free(arr);
         return rt_core_nil();
     }
-    ca->len = n;
+    rt_io_recv_buffer_fit(ca, n);
     int64_t address = rt_make_addr_string(&from);
     if (address == rt_core_nil()) {
         rt_array_free(arr);

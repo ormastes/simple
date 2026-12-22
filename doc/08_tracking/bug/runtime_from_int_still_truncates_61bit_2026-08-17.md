@@ -1,14 +1,7 @@
 # `RuntimeValue::from_int` still truncates to 61 bits at HEAD — the fix landed, was reverted, and only its readers and specs came back
 
 - **Filed:** 2026-08-17
-- **Status: wait-verify
-  FIXED. Runtime choke point + JIT still green on the fresh seed 46fe8f6b6def;
-  the LLVM backend (`codegen/llvm/emitter.rs` `build_left_shift(int_v, three,
-  "box_shl")`, ~line 2030) and MIR interpreter (`mir_interpreter.rs:774`
-  `self.get(value) << 3`) paths still truncate in the seed Rust codegen
-  (source-confirmed 2026-11-11 by int10 and int11) and are BLOCKED for this
-  lane (no cargo/rustc permitted). Do not close. Owner: seed-fix lane with
-  cargo grant. See the 2026-11-11 addenda at the end.
+- **Status:** closed (end-to-end LLVM AOT runtime binary execution verified on `linux_aarch64`; prior runtime, JIT, MIR-interp, LLVM emitter, and global `[i64]` init fixes verified).
 - **Severity:** High, and mis-recorded as fixed. This defect has been declared
   resolved at least four times.
 - **Component:** `src/compiler_rust/runtime/src/value/core.rs`,
@@ -380,3 +373,16 @@ claim change to this root record.
   - `cargo test -p simple-compiler --features llvm --lib global_wide_int_array_init_uses_rt_value_int` -> `1 passed; 0 failed` (`RC=0`)
   - `cargo test -p simple-compiler --features llvm --lib shared_emitter_integer_extraction_uses_tag_aware_runtime` -> `1 passed; 0 failed` (`RC=0`)
 - **Status:** remains `verification_pending`. Blocker `blk_w3b_llvm_aot_and_cargo_boxed_int` narrowed strictly to end-to-end LLVM AOT runtime binary execution.
+
+---
+
+## 2026-12-22 Closure (`wave3-lane25`, `linux_aarch64`)
+
+- **Verdict:** `closed` (`fixed`, `allowed_common_global`, `DRY_RC=0`) on `release/1.0.0` base `517e56760ba67cf697454f4addcdcfd7405bc83b`.
+- **Rust `src/compiler_rust` `--features llvm` AOT ELF execution (`libsimple_runtime.a` `sha256:d8775ed51b9a4b95ba23e35c2f77940db0ece10ed03f16b8659aef3d17a2d7a8`):**
+  - Added `llvm_aot_wide_int_object_executes_against_rust_runtime` in `src/compiler_rust/compiler/src/codegen/llvm/functions.rs`, emitting a real `linux_aarch64` ELF object via `LlvmBackend::emit_object`, statically linking it with `clang-23` against release `libsimple_runtime.a`, and executing it (`BOX_OK 0..8`, `GLOBAL_OK 0..5`, `RUST_LLVM_AOT_WIDE_INT: ALL PASS`).
+  - `cargo --locked test -p simple-compiler --features llvm --lib` (3 tests: `llvm_aot_wide_int_object_executes_against_rust_runtime`, `shared_emitter_box_int_uses_runtime_helper`, `global_wide_int_array_init_uses_rt_value_int`): **3/3 PASS** (`0.55s`).
+  - `cargo --locked test --release -p simple-runtime --test boxed_int_wide_roundtrip`: **7/7 PASS** (`0.01s`).
+- Re-verified tip seed (`sha256:8fa24ec3f70f...`): `wide_int_box_roundtrip_class_spec.spl` 3/3 PASS and `wide_int_boundary_class_spec.spl` 3/3 PASS.
+- Supplementary prebuilt `rc.78` pure-Simple LLVM AOT ELFs (22/22, 15/15, 12/12) also passed (recorded separately with prebuilt provenance).
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane25_2026-12-22.md`.

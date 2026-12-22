@@ -36,6 +36,7 @@
 #   draft-josefsson-pbkdf2-test-vectors-00 — reference test vectors
 
 use std.common.crypto.hmac.{hmac_sha1_bytes, hmac_sha256_bytes}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots, secure_zero_i64_slots}
 use std.common.crypto.sha256.{sha256_bytes}
 use std.crypto.sha1.{sha1_bytes}
 use std.common.crypto.sha512.{sha384_bytes, sha512_bytes, sha512_family_block, sha512_family_iv, sha512_family_compress, sha512_family_absorb, sha512_family_words_to_bytes}
@@ -203,13 +204,15 @@ fn _pbkdf2_s256_block_pure(ist: [i64], ost: [i64], u1_in: [u8], out_buf: [u8],
     u1_local[off + 1] = ((block_i >> 16) & 255).to_u8()
     u1_local[off + 2] = ((block_i >> 8) & 255).to_u8()
     u1_local[off + 3] = (block_i & 255).to_u8()
-    val inner1 = sha256_bytes(u1_local)
+    var inner1 = sha256_bytes(u1_local)
     var out_local = out_buf
     var x: i64 = 0
     while x < 32:
         out_local[64 + x] = inner1[x]
         x = x + 1
-    val u1 = sha256_bytes(out_local)
+    if inner1.len() > 0u64:
+        secure_zero_u8_slots(inner1)
+    var u1 = sha256_bytes(out_local)
     if iterations <= 1:
         return u1
     var u0: i64 = ((u1[0] as i64) << 24) | ((u1[1] as i64) << 16) | ((u1[2] as i64) << 8) | (u1[3] as i64)
@@ -220,6 +223,8 @@ fn _pbkdf2_s256_block_pure(ist: [i64], ost: [i64], u1_in: [u8], out_buf: [u8],
     var u5: i64 = ((u1[20] as i64) << 24) | ((u1[21] as i64) << 16) | ((u1[22] as i64) << 8) | (u1[23] as i64)
     var u6: i64 = ((u1[24] as i64) << 24) | ((u1[25] as i64) << 16) | ((u1[26] as i64) << 8) | (u1[27] as i64)
     var u7: i64 = ((u1[28] as i64) << 24) | ((u1[29] as i64) << 16) | ((u1[30] as i64) << 8) | (u1[31] as i64)
+    if u1.len() > 0u64:
+        secure_zero_u8_slots(u1)
     var t0 = u0
     var t1 = u1w
     var t2 = u2
@@ -367,6 +372,7 @@ fn _pbkdf2_s256_block_pure(ist: [i64], ost: [i64], u1_in: [u8], out_buf: [u8],
         t6 = t6 ^ u6
         t7 = t7 ^ u7
         j = j + 1
+    secure_zero_i64_slots(w)
     var out_t: [u8] = [0u8; 32]
     out_t[0] = ((t0 >> 24) & 255).to_u8()
     out_t[1] = ((t0 >> 16) & 255).to_u8()
@@ -406,19 +412,28 @@ fn _pbkdf2_block_sha256(password: [u8], salt: [u8], iterations: i64,
                         block_i: i64) -> [u8]:
     """Compute T_i = U_1 XOR ... XOR U_c for one block using HMAC-SHA-256."""
     var key = password
+    var key_is_hashed = false
     if key.len() > 64:
         key = sha256_bytes(key)
+        key_is_hashed = true
     val k = _pbkdf2_s256_k()
-    val ist = _pbkdf2_s256_pad_state(key, 0x36, k)
-    val ost = _pbkdf2_s256_pad_state(key, 0x5c, k)
+    var ist = _pbkdf2_s256_pad_state(key, 0x36, k)
+    var ost = _pbkdf2_s256_pad_state(key, 0x5c, k)
     val salt_len = salt.len() as i64
     var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
     var si: i64 = 0
     while si < salt_len:
         u1_in[64 + si] = salt[si]
         si = si + 1
-    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
-    _pbkdf2_s256_block_pure(ist, ost, u1_in, out_buf, salt_len, iterations, block_i, k)
+    var out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    val out = _pbkdf2_s256_block_pure(ist, ost, u1_in, out_buf, salt_len, iterations, block_i, k)
+    secure_zero_u8_slots(u1_in)
+    secure_zero_u8_slots(out_buf)
+    secure_zero_i64_slots(ist)
+    secure_zero_i64_slots(ost)
+    if key_is_hashed and key.len() > 0u64:
+        secure_zero_u8_slots(key)
+    out
 
 # ============================================================================
 # Runtime SHA-256 fast path (PBKDF2-HMAC-SHA-256)
@@ -472,29 +487,40 @@ fn _pbkdf2_block_sha256_fast_bufs(in_buf: [u8], out_buf: [u8], u1_in: [u8],
     u1_local[off + 1] = ((block_i >> 16) & 255).to_u8()
     u1_local[off + 2] = ((block_i >> 8) & 255).to_u8()
     u1_local[off + 3] = (block_i & 255).to_u8()
-    val inner1 = _pbkdf2_rt_sha256(u1_local)
+    var inner1 = _pbkdf2_rt_sha256(u1_local)
     if inner1.len() != 32:
+        if inner1.len() > 0u64:
+            secure_zero_u8_slots(inner1)
         return []
     var x: i64 = 0
     while x < 32:
         out_local[64 + x] = inner1[x]
         x = x + 1
+    secure_zero_u8_slots(inner1)
     var u = _pbkdf2_rt_sha256(out_local)
     if u.len() != 32:
+        if u.len() > 0u64:
+            secure_zero_u8_slots(u)
         return []
     var t: [u8] = [0u8; 32]
     x = 0
     while x < 32:
         t[x] = u[x]
         x = x + 1
+    var inner: [u8] = []
     var j: i64 = 2
     while j <= iterations:
         x = 0
         while x < 32:
             in_local[64 + x] = u[x]
             x = x + 1
-        val inner = _pbkdf2_rt_sha256(in_local)
+        inner = _pbkdf2_rt_sha256(in_local)
         if inner.len() != 32:
+            if inner.len() > 0u64:
+                secure_zero_u8_slots(inner)
+            if u.len() > 0u64:
+                secure_zero_u8_slots(u)
+            secure_zero_u8_slots(t)
             return []
         x = 0
         while x < 32:
@@ -502,31 +528,50 @@ fn _pbkdf2_block_sha256_fast_bufs(in_buf: [u8], out_buf: [u8], u1_in: [u8],
             x = x + 1
         u = _pbkdf2_rt_sha256(out_local)
         if u.len() != 32:
+            if inner.len() > 0u64:
+                secure_zero_u8_slots(inner)
+            if u.len() > 0u64:
+                secure_zero_u8_slots(u)
+            secure_zero_u8_slots(t)
             return []
         x = 0
         while x < 32:
             t[x] = ((t[x] as i64) ^ (u[x] as i64)).to_u8()
             x = x + 1
         j = j + 1
+    if u.len() > 0u64:
+        secure_zero_u8_slots(u)
+    if inner.len() > 0u64:
+        secure_zero_u8_slots(inner)
     t
 
 fn _pbkdf2_block_sha256_fast(password: [u8], salt: [u8], iterations: i64,
                              block_i: i64) -> [u8]:
     """Same result as _pbkdf2_block_sha256 via runtime SHA-256; [] if unavailable."""
     var key = password
+    var key_is_hashed = false
     if key.len() > 64:
         key = _pbkdf2_rt_sha256(key)
         if key.len() != 32:
+            if key.len() > 0u64:
+                secure_zero_u8_slots(key)
             return []
+        key_is_hashed = true
     val salt_len = salt.len() as i64
-    val in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 96)
-    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    var in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 96)
+    var out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
     var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
     var si: i64 = 0
     while si < salt_len:
         u1_in[64 + si] = salt[si]
         si = si + 1
-    _pbkdf2_block_sha256_fast_bufs(in_buf, out_buf, u1_in, salt_len, iterations, block_i)
+    val out = _pbkdf2_block_sha256_fast_bufs(in_buf, out_buf, u1_in, salt_len, iterations, block_i)
+    secure_zero_u8_slots(in_buf)
+    secure_zero_u8_slots(out_buf)
+    secure_zero_u8_slots(u1_in)
+    if key_is_hashed and key.len() > 0u64:
+        secure_zero_u8_slots(key)
+    out
 
 # ============================================================================
 # Runtime SHA-384/512 fast path (PBKDF2-HMAC-SHA-384/512)
@@ -1624,29 +1669,39 @@ fn pbkdf2_sha256_bytes_pure(password: [u8], salt: [u8], iterations: i64,
     val h_len: i64 = 32   # HMAC-SHA-256 output bytes
     val num_blocks: i64 = (dk_len + h_len - 1) / h_len
     var key = password
+    var key_is_hashed = false
     if key.len() > 64:
         key = sha256_bytes(key)
+        key_is_hashed = true
     val k = _pbkdf2_s256_k()
-    val ist = _pbkdf2_s256_pad_state(key, 0x36, k)
-    val ost = _pbkdf2_s256_pad_state(key, 0x5c, k)
+    var ist = _pbkdf2_s256_pad_state(key, 0x36, k)
+    var ost = _pbkdf2_s256_pad_state(key, 0x5c, k)
     val salt_len = salt.len() as i64
     var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
     var si: i64 = 0
     while si < salt_len:
         u1_in[64 + si] = salt[si]
         si = si + 1
-    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    var out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
     var dk: [u8] = [0u8; dk_len]
     var out_pos: i64 = 0
     var bi: i64 = 1
     while bi <= num_blocks:
-        val t = _pbkdf2_s256_block_pure(ist, ost, u1_in, out_buf, salt_len, iterations, bi, k)
+        var t = _pbkdf2_s256_block_pure(ist, ost, u1_in, out_buf, salt_len, iterations, bi, k)
         var ki: i64 = 0
         while ki < 32 and out_pos < dk_len:
             dk[out_pos] = t[ki]
             out_pos = out_pos + 1
             ki = ki + 1
+        if t.len() > 0u64:
+            secure_zero_u8_slots(t)
         bi = bi + 1
+    secure_zero_u8_slots(u1_in)
+    secure_zero_u8_slots(out_buf)
+    secure_zero_i64_slots(ist)
+    secure_zero_i64_slots(ost)
+    if key_is_hashed and key.len() > 0u64:
+        secure_zero_u8_slots(key)
     dk
 
 fn pbkdf2_sha256_bytes(password: [u8], salt: [u8], iterations: i64,
@@ -1659,16 +1714,21 @@ fn pbkdf2_sha256_bytes(password: [u8], salt: [u8], iterations: i64,
     val h_len: i64 = 32
     val num_blocks: i64 = (dk_len + h_len - 1) / h_len
     var key = password
+    var key_is_hashed = false
     var fast_ready = true
     if key.len() > 64:
         key = _pbkdf2_rt_sha256(key)
         if key.len() != 32:
+            if key.len() > 0u64:
+                secure_zero_u8_slots(key)
             fast_ready = false
+        else:
+            key_is_hashed = true
     if not fast_ready:
         return pbkdf2_sha256_bytes_pure(password, salt, iterations, dk_len)
     val salt_len = salt.len() as i64
-    val in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 96)
-    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    var in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 96)
+    var out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
     var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
     var si: i64 = 0
     while si < salt_len:
@@ -1686,7 +1746,14 @@ fn pbkdf2_sha256_bytes(password: [u8], salt: [u8], iterations: i64,
             dk[out_pos] = blk[ki]
             out_pos = out_pos + 1
             ki = ki + 1
+        if blk.len() > 0u64:
+            secure_zero_u8_slots(blk)
         bi = bi + 1
+    secure_zero_u8_slots(in_buf)
+    secure_zero_u8_slots(out_buf)
+    secure_zero_u8_slots(u1_in)
+    if key_is_hashed and key.len() > 0u64:
+        secure_zero_u8_slots(key)
     dk
 
 fn pbkdf2_sha384_bytes(password: [u8], salt: [u8], iterations: i64,

@@ -131,6 +131,25 @@ Table and method: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-1
   #13842); `ide_oneshot` is `ide_render_gui_frame`, which still retains a
   whole frame per frame.
 
+## Host WM input (`src/app/ui.web`, 2026-12-22)
+
+- **Logic is in Simple.** `wm.js` forwards raw pointer frames and runs
+  animation. Routing and press pairing live in `WmBridge`; hover dedupe and
+  denial state live in `HostWmPointerLane` (one per WebSocket connection), both
+  in `wm_bridge.spl`. The titlebar drag still starts in `wm.js`; moving it to
+  Simple is the target state.
+- **Never hold an input event for a later frame.** The `/ui` loop blocks on
+  reads and has no idle tick, so a held event is lost when input stops. #19315
+  broke this for hover; the fix is on `work/wm-pointer-lane-followup-20261222`.
+- **Stacking:** `raise_surface` in `window_surface_registry.spl` sets click-to-raise
+  order; the later window wins an equal z.
+- **Wheel units:** line and pixel deltas differ. Use `host_wheel_scroll_px` /
+  `host_wheel_scroll_notches` from `host_input_event.spl`.
+- **Dispatch cost:** `UISession.dispatch` hover went from about 16 ms to 8 ms in
+  #19314 by caching layout on the widget store revision.
+
+Repo and review rules: [Which repo, which tip, which reviewer](../../../../.claude/skills/spipe.md#which-repo-which-tip-which-reviewer-owner-rules-2026-12-22).
+
 ## Update Rule
 
 After research, requirements, architecture, design, implementation, verification, or release work changes this feature area, add or refresh links here so the next agent can start from the current project state.
