@@ -67,7 +67,12 @@ that still runs, as in C; it used to answer 1.
 
 A limited worker that panics now records `was_killed` and its violation whichever
 function joins it (`ce1e7f1b359b0a975e3f6a7d23ae606157683354`). Before, `rt_thread_join` left them unset.
-`either_join_records_a_limit_violation` covers both.
+`either_join_records_a_limit_violation` covers both, with a handle built by hand around a
+panicking thread: a real worker's panic aborts the process at its `extern "C"` boundary
+and never reaches a join.
+
+The Rust results here were measured on the commits before the rebase, with identical
+patches.
 
 `executor_handle_tests.rs`: the old code failed both tests it can build (2 of 2), by a
 signal or because a stale handle named a new thread; 3 of 3 pass now. A dead handle

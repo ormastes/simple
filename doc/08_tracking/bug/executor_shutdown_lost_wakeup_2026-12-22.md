@@ -12,11 +12,16 @@ stop executors in a loop.
 
 **Fix.** The flag is set while holding the queue lock. The worker holds that lock from
 reading the flag until it waits. With it 0 of 48 processes hung,
-in review and again here (20,000 starts and stops each).
+in review (up to 100,000 starts and stops per process) and again here (20,000 each).
 
 `shutdown_wakes_a_worker_that_is_about_to_wait` plays that worker, so it does not depend
 on luck: it fails 5 of 5 runs on the old code and 0 of 20 on the new. All executor and thread tests at 16
 threads: 0 failures in 400 runs.
+
+Measured on the commit before the rebase, with an identical patch.
+
+**Not changed.** `shutdown` called from one of the executor's own workers still tries to
+join that worker itself, as before.
 
 **Other pools.** The Rust runtime has no other wait of this kind.
 

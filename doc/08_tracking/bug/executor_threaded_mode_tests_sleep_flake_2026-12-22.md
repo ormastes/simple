@@ -18,3 +18,5 @@ from a second task, which the only worker starts after recording the panic.
 
 After: 0 failures in 400 runs of the executor and thread tests at 16 threads here, but 1
 hang in 200 in review. With the shutdown fix as well: 0 failures in 400.
+
+Results were measured on the commit before the rebase, with an identical patch.

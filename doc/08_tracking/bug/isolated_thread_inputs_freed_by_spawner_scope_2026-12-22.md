@@ -50,3 +50,5 @@ in 0 of 10 now.
 - A worker that stores an input elsewhere (for example in a channel) does not
   extend its life past the later of the scope end and the worker's end.
 - Lean proofs were not rechecked (no `lake` on this host).
+
+Results were measured on the commit before the rebase, with an identical patch.

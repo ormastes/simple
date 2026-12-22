@@ -79,6 +79,8 @@ now 3 of 3 pass. They cover integers, data addresses, records of either, heap ha
 that are not closures, generated code and its neighbouring pages, and real workers
 while `/proc/self/maps` cannot be opened.
 
+Measured on the commit before the rebase, with an identical patch.
+
 Unlike C it does not remember code pages, so every spawn of generated code that is not
 a registered closure walks `/proc/self/maps`. JIT closures are registered and never do.
 Measured in review in a process with 31,039 mappings: 11 ms to spawn from a record of

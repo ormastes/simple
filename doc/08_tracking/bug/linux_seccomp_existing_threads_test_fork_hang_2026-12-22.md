@@ -18,3 +18,5 @@ because Landlock binds only the calling thread. No assertion was removed.
 | after | 0 of 1000 |
 
 The test still discriminates: without `SECCOMP_FILTER_FLAG_TSYNC` it fails.
+
+Results were measured on the commit before the rebase, with an identical patch.
