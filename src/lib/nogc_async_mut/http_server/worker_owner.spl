@@ -68,7 +68,9 @@ use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_ta
 use std.nogc_async_mut.io.tls.{TlsConfig}
 use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
 use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_exists, file_size}
+use std.nogc_async_mut.io.file_ops.{file_size}
+use std.nogc_async_mut.io.dir_ops.{is_dir}
+use std.http_server.static_file.{static_file_real_path}
 use std.http_server.range.{
     find_header, parse_range_header,
     build_range_response
@@ -492,8 +494,8 @@ pub class Worker:
             var bad = default_response_data(400, "Bad Request", "unsafe path")
             bad.headers = [("Content-Type", "text/plain"), ("Server", "SimpleServer")]
             return bad
-        val full_path = root + path
-        if not file_exists(full_path):
+        val full_path = static_file_real_path(root, root + path)
+        if full_path == "" or is_dir(full_path):
             return build_not_found()
 
         val size = file_size(full_path)
@@ -553,8 +555,11 @@ pub class Worker:
                         )
 
         # Full 200 response with Accept-Ranges and ETag
-        val content = file_read_text(full_path)
-        var resp = default_response_data(200, "OK", content)
+        # Never through text: a file that is not UTF-8 would lose its body.
+        var resp = default_response_data(200, "OK", "")
+        if size > 0:
+            resp.body_file = full_path
+            resp.body_length = size
         resp.headers = [
             ("Content-Type", ctype),
             ("Content-Length", "{size}"),
