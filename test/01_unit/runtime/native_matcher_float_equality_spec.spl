@@ -1,0 +1,51 @@
+# @tag: unit, runtime, native
+# @cover src/runtime/runtime_native.c
+"""Regression guard for native_matcher_float_to_equal_always_fails_2026-12-22.
+
+In a natively built spec, `expect(1.5).to_equal(1.5)` failed: the matcher
+compared the addresses of the two float boxes. Builds a three-example spec with
+Cranelift: equal floats pass, different floats fail, and only those fail.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+val PROGRAM = """use std.spec.{describe, it, expect}
+
+fn half(x: f64) -> f64:
+    x / 2.0
+
+describe "float matcher":
+    it "same value":
+        expect(half(3.0)).to_equal(1.5)
+    it "different value":
+        expect(half(3.0)).to_equal(1.25)
+    it "integers still work":
+        expect(7).to_equal(7)
+"""
+
+describe "to_equal on floats in a native spec":
+    it "compares the values":
+        val dir = get_temp_dir() + "/float_matcher_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(dir)
+        val _ = file_write(dir + "/main.spl", PROGRAM)
+        val binary = dir + "/main.bin"
+        val prev = env_get("SIMPLE_NATIVE_BUILD_RUST") ?? ""
+        env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+        val args = ["native-build", "--entry", dir + "/main.spl", "--entry-closure", "--backend", "cranelift", "-o", binary]
+        val (bout, berr, brc) = process_run_timeout(simple_binary(), args, 300000)
+        if prev == "":
+            val _ = env_remove_process("SIMPLE_NATIVE_BUILD_RUST")
+        else:
+            env_set("SIMPLE_NATIVE_BUILD_RUST", prev)
+        if brc != 0: print "build failed rc={brc} out={bout} err={berr}"
+        expect(brc).to_equal(0)
+        val (out, _err, _rc) = process_run_timeout(binary, [], 60000)
+        val _ = dir_remove_all(dir)
+        expect(out).to_contain("same value pass")
+        expect(out).to_contain("different value fail")
+        expect(out).to_contain("integers still work pass")
+        expect(out).to_contain("3 examples, 1 failures")
