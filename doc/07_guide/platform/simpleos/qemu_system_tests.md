@@ -951,6 +951,10 @@ On 2026-12-22, 138 of 139 states recovered, so the script reports `FAIL`. A torn
 first journal header still
 [blocks the mount](../../../08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md).
 
+Run it on an idle disk. The driver times out by poll count, so a host flush of
+about one second also shows up as a failed mount. Rerun such a state alone before
+treating it as a recovery failure.
+
 The matrix assumes 512-byte sectors and boots with QEMU `-kernel`. It does not
 cover the public database protocol, real firmware or a physical board.
 

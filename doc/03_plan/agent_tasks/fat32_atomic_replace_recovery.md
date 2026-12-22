@@ -103,8 +103,9 @@ remain single-owner and bounded.
         captured, so the box stays open.
       - status 2026-12-22: `scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs`
         boots a fresh ARM64 QEMU process for each of 139 power-cut states and
-        compares the whole disk outside the journal. 138 recover. A torn first
-        journal header does not mount; see
+        compares the whole disk outside the journal. 138 recovered; a repeat on
+        a busy disk failed six more, which passed when rerun alone. A torn first
+        journal header never mounts; see
         `doc/08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md`.
         The box stays open for that state and for the public DB protocol read.
         Getting the guest to run took four fixes, one more than the limit of
