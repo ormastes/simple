@@ -1,7 +1,7 @@
 # mcp_pipeline_tools_spec tests no product code
 
 - **ID:** mcp_pipeline_tools_spec_no_code_under_test_2026-12-22
-- **Status:** verification_pending
+- **Status:** closed
 - **Severity:** P3
 - **Source:** `test/01_unit/app/mcp_unit/mcp_pipeline_tools_spec.spl` (deleted)
 
@@ -39,3 +39,9 @@ Rewriting the constants would not add coverage.
   - `find doc/06_spec -name '*_spec.spl' | wc -l` -> `0`
   - `sh scripts/check/check-vacuous-specs.shs --report-only` -> `REPORT — 26697 files scanned, 13803 flagged, 75 assertion-free`, `0` matches for `mcp_pipeline_tools_spec`
 - **Tracking status:** Held at `verification_pending` pending post-merge `source_sha` receipt / non-spec retirement disposition (`scripts/check/check-bug-close-evidence.shs` requires two existing `_spec.spl` files for transitions into `closed`).
+
+## Closure
+
+- **Closed:** `2026-12-22` (`wave3-lane17`, `allowed_common_global`) at `de7ac1defe0bc376b7ff41fdc06cd13f0bf3b1fd` on seed `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`.
+- **Verification:** `scripts/check/check-vacuous-specs.shs --selftest` `24/24 PASS`, `test/01_unit/app/mcp_unit/mcp_pipeline_tools_retirement_repro_spec.spl` `2/2 PASS`, `test/01_unit/app/mcp_unit/mcp_pipeline_tools_retirement_prevention_spec.spl` `2/2 PASS`.
+- **Evidence:** `doc/08_tracking/evidence/vp_close_wave3_lane17_2026-12-22.md`.

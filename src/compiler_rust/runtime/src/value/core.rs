@@ -663,22 +663,33 @@ impl RuntimeValue {
     /// handle, or owned-region move is available. `Option` preserves the
     /// distinction between a valid NIL input and rejection.
     pub fn clone_for_isolated_thread(self) -> Option<Self> {
-        self.clone_for_isolated_thread_depth(0)
+        self.clone_for_isolated_thread_into(&mut Vec::new())
+    }
+
+    /// [`Self::clone_for_isolated_thread`], appending every heap object it
+    /// allocated to `created`. A refused copy frees its own partial graph.
+    pub(crate) fn clone_for_isolated_thread_into(self, created: &mut Vec<Self>) -> Option<Self> {
+        let first = created.len();
+        let copy = self.clone_for_isolated_thread_depth(0, created);
+        if copy.is_none() {
+            created.drain(first..).for_each(super::collections::free_transient_heap);
+        }
+        copy
     }
 
     /// Depth-bounded worker for [`Self::clone_for_isolated_thread`]: object
     /// graphs may contain reference cycles, and an unbounded recursive copy
     /// would overflow the stack. The bound is generous for real configs and
     /// far below any stack danger; exceeding it fails the spawn closed.
-    fn clone_for_isolated_thread_depth(self, depth: u32) -> Option<Self> {
+    fn clone_for_isolated_thread_depth(self, depth: u32, created: &mut Vec<Self>) -> Option<Self> {
         const MAX_ISOLATED_CLONE_DEPTH: u32 = 64;
         if depth > MAX_ISOLATED_CLONE_DEPTH {
             return None;
         }
-        match self.tag() {
-            tags::TAG_INT | tags::TAG_FLOAT | tags::TAG_SPECIAL => Some(self),
+        let copy = match self.tag() {
+            tags::TAG_INT | tags::TAG_FLOAT | tags::TAG_SPECIAL => return Some(self),
             tags::TAG_HEAP => match super::heap::registered_heap_type(self) {
-                Some(HeapObjectType::Channel) => Some(self),
+                Some(HeapObjectType::Channel) => return Some(self),
                 // Immutable leaves: copy the bytes/value into a fresh heap
                 // object so the child's copy outlives the parent's original.
                 // Allocate only AFTER with_typed_ptr returns: it holds the
@@ -731,8 +742,10 @@ impl RuntimeValue {
                     if !copy.is_heap() {
                         return None;
                     }
+                    // Listed before its fields: one of them may be refused.
+                    created.push(copy);
                     for (index, field) in fields.into_iter().enumerate() {
-                        let Some(cloned_field) = field.clone_for_isolated_thread_depth(depth + 1)
+                        let Some(cloned_field) = field.clone_for_isolated_thread_depth(depth + 1, created)
                         else {
                             return None;
                         };
@@ -740,7 +753,7 @@ impl RuntimeValue {
                             return None;
                         }
                     }
-                    Some(copy)
+                    return Some(copy);
                 }
                 // Enum values: same enum identity, payload cloned recursively.
                 Some(HeapObjectType::Enum) => {
@@ -752,7 +765,7 @@ impl RuntimeValue {
                                 ((*ptr).enum_id, (*ptr).discriminant, (*ptr).payload, (*ptr).header.reserved)
                             },
                         )?;
-                    let cloned_payload = payload.clone_for_isolated_thread_depth(depth + 1)?;
+                    let cloned_payload = payload.clone_for_isolated_thread_depth(depth + 1, created)?;
                     Some(super::objects::enum_new_with_flags(
                         enum_id,
                         discriminant,
@@ -763,7 +776,11 @@ impl RuntimeValue {
                 _ => None,
             },
             _ => None,
+        }?;
+        if copy.is_heap() {
+            created.push(copy);
         }
+        Some(copy)
     }
 
     /// Get a string representation of this value's type

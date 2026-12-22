@@ -12,6 +12,8 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1,
 
 use compiler.frontend.core.interpreter.array_builtin_method_policy.{is_array_fast_binding_peek_method, is_array_zero_arg_peek_method, is_array_length_method}
 use compiler.hir.hir.*
+use compiler.hir.hir_operators.{narrow_int_wrap}
+use compiler.hir.hir_definitions.{hir_expr_wrap_code}
 use compiler.hir.hir_types.{HirType, SymbolId, SymbolKind}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
@@ -21,7 +23,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope,
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -346,6 +348,14 @@ fn _interp_text_char_code_at(s: text, target_idx: i64) -> i64:
         cp_idx = cp_idx + 1
     0
 
+# `s[a:b]`: bounds count code points. An end that is not an Int is open.
+fn _interp_text_bracket_slice(s: text, start: i64, bounds: [Value]) -> text:
+    if bounds.len() > 1:
+        match bounds[1]:
+            case Value.Int(stop): return s[start:stop]
+            case _: ()
+    s[start:]
+
 fn _interp_trim_matches(s: text, pat: text, from_end: bool) -> text:
     val pat_bytes = pat.byte_len()
     if pat_bytes <= 0:
@@ -398,6 +408,16 @@ fn _fast_parse_positive_step(stmt: HirStmt, idx_name: text, ctx: EvalContext) ->
                         case _: return 0
                 case _: return 0
         case _: 0
+
+# True when a narrow loop index stepped past `limit` would wrap; that loop
+# takes the ordinary path. Otherwise `i < limit` keeps the raw i64 step exact.
+fn _fast_step_wraps(stmt: HirStmt, limit: i64, step: i64) -> bool:
+    match stmt.kind:
+        case HirStmtKind.Assign(target, op_opt, val_expr):
+            val code = if op_opt.is_some(): hir_expr_wrap_code(target) else: hir_expr_wrap_code(val_expr)
+            val last = limit + step - 1
+            code != 0 and narrow_int_wrap(last, code) != last
+        case _: false
 
 fn _fast_compile_int_rpn(expr: HirExpr, target_var: text, idx_var: text, ctx: EvalContext, ops: [i64], lits: [i64], depth: i64) -> _FastIntRpn:
     if depth > 12 or ops.len() >= 28:
@@ -474,6 +494,10 @@ fn _fast_compile_int_rpn(expr: HirExpr, target_var: text, idx_var: text, ctx: Ev
             var l = right_r.lits
             o.push(op_code)
             l.push(0)
+            val wrap_code = hir_expr_wrap_code(expr)
+            if wrap_code != 0:
+                o.push(20)
+                l.push(wrap_code)
             _FastIntRpn(ok: true, ops: o, lits: l)
         case _:
             _FastIntRpn(ok: false, ops: ops, lits: lits)
@@ -493,6 +517,8 @@ fn _fast_eval_int_rpn(ops: [i64], lits: [i64], n_ops: i64, target_v: i64, idx_v:
         elif op == 3:
             s[sp] = idx_v
             sp = sp + 1
+        elif op == 20:
+            s[sp - 1] = narrow_int_wrap(s[sp - 1], lits[pc])
         else:
             val rhs = s[sp - 1]
             val lhs = s[sp - 2]
@@ -679,7 +705,7 @@ impl InterpreterBackendImpl:
 
         if n_stmts == 2:
             val step = _fast_parse_positive_step(body.stmts[1], idx_name, ctx)
-            if step <= 0:
+            if step <= 0 or _fast_step_wraps(body.stmts[1], end_val, step):
                 return Ok(false)
             val stmt0: HirStmt = body.stmts[0]
             match stmt0.kind:
@@ -733,6 +759,10 @@ impl InterpreterBackendImpl:
                         if not is_arr_sum:
                             return Ok(false)
                         val arr_len = arr_elems.len()
+                        if _fast_step_wraps(body.stmts[1], arr_len, step):
+                            return Ok(false)
+                        # Wrapping the finished sum equals wrapping every step.
+                        val sum_wrap = if op_opt.is_some(): hir_expr_wrap_code(t_expr) else: hir_expr_wrap_code(rhs_expr)
                         var j = cur_i
                         while j >= 0 and j < arr_len:
                             match arr_elems[j]:
@@ -740,11 +770,13 @@ impl InterpreterBackendImpl:
                                     cur_sum = cur_sum + v
                                     j = j + step
                                 case _:
+                                    if sum_wrap != 0: cur_sum = narrow_int_wrap(cur_sum, sum_wrap)
                                     ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_sum))
                                     ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(j))
                                     return Ok(false)
                         if j < 0:
                             return Ok(false)
+                        if sum_wrap != 0: cur_sum = narrow_int_wrap(cur_sum, sum_wrap)
                         ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_sum))
                         ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(j))
                         return Ok(true)
@@ -786,6 +818,10 @@ impl InterpreterBackendImpl:
                                 var fin_lits = sub_r.lits
                                 fin_ops.push(assign_code)
                                 fin_lits.push(0)
+                                val target_wrap = hir_expr_wrap_code(t_expr)
+                                if target_wrap != 0:
+                                    fin_ops.push(20)
+                                    fin_lits.push(target_wrap)
                                 compiled = _FastIntRpn(ok: true, ops: fin_ops, lits: fin_lits)
                             else:
                                 compiled = _fast_compile_int_rpn(rhs_expr, target_name, idx_name, ctx, init_ops, init_lits, 0)
@@ -817,7 +853,7 @@ impl InterpreterBackendImpl:
         if is_arr_len_cond:
             return Ok(false)
         val step3 = _fast_parse_positive_step(body.stmts[2], idx_name, ctx)
-        if step3 <= 0:
+        if step3 <= 0 or _fast_step_wraps(body.stmts[2], end_val, step3):
             return Ok(false)
         val stmt0_p4: HirStmt = body.stmts[0]
         val stmt1_p4: HirStmt = body.stmts[1]
@@ -1253,7 +1289,7 @@ impl InterpreterBackendImpl:
         ctx.env.take_lent_array()
         res
 
-    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span, bracket_slice: bool) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
         # A call-computed receiver index runs once; write-backs (um_pin, the
         # mutating builtins) reuse its value.
@@ -1343,6 +1379,12 @@ impl InterpreterBackendImpl:
         val um_kept = self.xfer_release(um_xfer, ctx)
         match recv:
             case Value.String(s):
+                # `s[a:b]` cuts by code point; `s.slice(a, b)` below by byte.
+                if bracket_slice and a.len() > 0:
+                    match a[0]:
+                        case Value.Int(cp0):
+                            return Ok(backend_value_string_v1(_interp_text_bracket_slice(s, cp0, a)))
+                        case _: ()
                 match method_name:
                     case "len" | "length": return Ok(backend_value_int_v1(s.len()))
                     case "is_empty": return Ok(backend_value_bool_v1(s.len() == 0))
@@ -1416,9 +1458,9 @@ impl InterpreterBackendImpl:
                                         case "slice": return Ok(backend_value_string_v1(s.slice(i0, i1)))
                                         case _: ()
                                 case _:
-                                    # Open-ended `s[a:]` arrives with a non-Int end bound.
+                                    # An end bound that is not an Int: cut to the last byte.
                                     if method_name == "slice":
-                                        return Ok(backend_value_string_v1(s.slice(i0, s.len())))
+                                        return Ok(backend_value_string_v1(s.slice(i0, s.byte_len())))
                         case Value.String(f0):
                             match a[1]:
                                 case Value.Int(start):
@@ -1441,7 +1483,7 @@ impl InterpreterBackendImpl:
                             match method_name:
                                 case "repeat": return Ok(backend_value_string_v1(s.repeat(n)))
                                 case "substring": return Ok(backend_value_string_v1(s.substring(n, s.byte_len())))
-                                case "slice": return Ok(backend_value_string_v1(s.slice(n, s.len())))
+                                case "slice": return Ok(backend_value_string_v1(s.slice(n, s.byte_len())))
                                 case "byte_at": return Ok(backend_value_int_v1(s.byte_at(n) as i64))
                                 case "char_code_at": return Ok(backend_value_int_v1(_interp_text_char_code_at(s, n)))
                                 case "char_at": return Ok(backend_value_string_v1(s.substring(n, n + 1)))
@@ -2139,7 +2181,8 @@ impl InterpreterBackendImpl:
             else:
                 return Err(BackendError.type_error("invalid operands for + ({add_owner} has no __add__)", Some(span)))
         else:
-            sum = self.eval_binop(HirBinOp.Add, recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))?
+            val scalar_sum = self.eval_binop(HirBinOp.Add, recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))
+            sum = interp_wrap_narrow_result(scalar_sum, hir_expr_wrap_code(receiver))?
         interp_note_val_struct_replacement(receiver, None, true, ctx)
         self.store_place(receiver, sum, ctx, span)?
         Ok(sum)

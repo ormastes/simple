@@ -1,0 +1,197 @@
+# Probe: what does a transient scope reclaim on this runtime, and what does
+# promotion of a persistent root keep? Usage: reclaim_probe_main <case> [plain]
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote, transient_array_scope_state_v1}
+
+fn pushed(n: i64, seed: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(((seed + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn check(data: [u8], n: i64, seed: i64) -> bool:
+    if data.len() != n:
+        return false
+    var i = 0
+    while i < n:
+        if (data[i] as i64) != (seed + i) % 251:
+            return false
+        i = i + 257
+    true
+
+class Sess:
+    id: i64
+    line: [u8]
+    items: [[u8]]
+    name: text
+    tags: Dict<text, [u8]>
+    ring: [u8]
+    hook: fn(i64) -> i64
+
+fn garbage(kind: text, n: i64) -> i64:
+    if kind == "bytes":
+        return pushed(65536, n).len()
+    if kind == "slice":
+        val b = pushed(32768, n)
+        val part = b[0:32768]
+        return part.len()
+    if kind == "text":
+        var s = ""
+        var i = 0
+        while i < 400:
+            s = s + "event {n} chunk {i} padding-padding-padding-padding;"
+            i = i + 1
+        return s.len()
+    if kind == "nested":
+        var rows: [[u8]] = []
+        var i = 0
+        while i < 16:
+            rows.push(pushed(4096, n + i))
+            i = i + 1
+        return rows.len()
+    if kind == "dict":
+        var d: Dict<text, [u8]> = {}
+        var i = 0
+        while i < 16:
+            d["k{i}"] = pushed(4096, n + i)
+            i = i + 1
+        return d.len()
+    if kind == "obj":
+        val s = Sess(id: n, line: pushed(32768, n), items: [pushed(32768, n)], name: "s{n}", tags: {}, ring: [], hook: \x: x + 1)
+        return s.line.len()
+    if kind == "closure":
+        val data = pushed(65536, n)
+        val f = \x: x + data.len()
+        return f(1)
+    if kind == "option":
+        val o: [u8]? = Some(pushed(65536, n))
+        if val got = o:
+            return got.len()
+        return 0
+    0
+
+fn run_garbage(kind: text, scoped: bool) -> i64:
+    var total = 0
+    var fails = 0
+    var n = 0
+    while n < 1000:
+        val began = scoped and transient_scope_begin()
+        total = total + garbage(kind, n)
+        if began:
+            if not transient_scope_end():
+                fails = fails + 1
+        elif scoped:
+            fails = fails + 1
+        n = n + 1
+    print "garbage kind={kind} scoped={scoped} total={total} scope_fails={fails}"
+    fails
+
+fn run_queue(promote: bool) -> i64:
+    val keep = Sess(id: 1, line: [], items: [], name: "", tags: {}, ring: [], hook: \x: x)
+    var bad = 0
+    var n = 0
+    while n < 1000:
+        val began = transient_scope_begin()
+        keep.items.push(pushed(65536, n))
+        if keep.items.len() > 4:
+            keep.items = keep.items[1:keep.items.len()]
+        keep.name = "name-{n}-suffix-long-enough-to-be-heap-allocated"
+        keep.tags["last"] = pushed(64, n)
+        val add = pushed(8, n)
+        keep.hook = \x: x + add.len() + n
+        keep.line.push((n % 251).to_u8())
+        val paused = transient_scope_pause()
+        var promoted = true
+        if promote:
+            promoted = transient_promote(keep)
+        val ended = transient_scope_end()
+        if not began or not paused or not promoted or not ended:
+            bad = bad + 1
+        n = n + 1
+    # verify after everything was reclaimed
+    var wrong = 0
+    if keep.items.len() != 4:
+        wrong = wrong + 1
+    else:
+        var k = 0
+        while k < 4:
+            if not check(keep.items[k], 65536, 996 + k):
+                wrong = wrong + 1
+            k = k + 1
+    if keep.name != "name-999-suffix-long-enough-to-be-heap-allocated":
+        wrong = wrong + 1
+    if not check(keep.tags["last"], 64, 999):
+        wrong = wrong + 1
+    if keep.hook(1) != 1 + 8 + 999:
+        wrong = wrong + 1
+    if keep.line.len() != 1000 or (keep.line[999] as i64) != 999 % 251:
+        wrong = wrong + 1
+    print "queue promote={promote} api_bad={bad} wrong={wrong}"
+    wrong + bad
+
+fn run_ring() -> i64:
+    var ring: [u8] = []
+    var i = 0
+    while i < 65536:
+        ring.push(0u8)
+        i = i + 1
+    val keep = Sess(id: 1, line: [], items: [], name: "", tags: {}, ring: ring, hook: \x: x)
+    var bad = 0
+    var n = 0
+    while n < 1000:
+        val began = transient_scope_begin()
+        val data = pushed(65536, n)
+        var j = 0
+        while j < 65536:
+            keep.ring[j] = data[j]
+            j = j + 1
+        keep.id = n
+        val paused = transient_scope_pause()
+        val promoted = transient_promote(keep)
+        val ended = transient_scope_end()
+        if not began or not paused or not promoted or not ended:
+            bad = bad + 1
+        n = n + 1
+    var wrong = 0
+    if not check(keep.ring, 65536, 999):
+        wrong = wrong + 1
+    print "ring api_bad={bad} wrong={wrong}"
+    wrong + bad
+
+fn run_nest() -> i64:
+    val s0 = transient_array_scope_state_v1()
+    val b1 = transient_scope_begin()
+    val s1 = transient_array_scope_state_v1()
+    val b2 = transient_scope_begin()
+    val inner = pushed(1024, 7)
+    val p1 = transient_scope_pause()
+    val s2 = transient_array_scope_state_v1()
+    val late = pushed(1024, 9)
+    val pr_scalar = transient_promote(5)
+    val pr_inner = transient_promote(inner)
+    val e1 = transient_scope_end()
+    val s3 = transient_array_scope_state_v1()
+    val e2 = transient_scope_end()
+    val pr_outside = transient_promote(late)
+    print "nest s0={s0} b1={b1} s1={s1} b2={b2} p1={p1} s2={s2} pr_scalar={pr_scalar} pr_inner={pr_inner} e1={e1} s3={s3} e2={e2} pr_outside={pr_outside}"
+    print "nest inner_ok={check(inner, 1024, 7)} late_ok={check(late, 1024, 9)}"
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val which = if args.len() > 1: args[1] else: "none"
+    val scoped = not (args.len() > 2 and args[2] == "plain")
+    if which == "queue":
+        return run_queue(true)
+    if which == "queue_nopromote":
+        return run_queue(false)
+    if which == "ring":
+        return run_ring()
+    if which == "nest":
+        return run_nest()
+    if which == "none":
+        print "none"
+        return 0
+    run_garbage(which, scoped)

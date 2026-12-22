@@ -463,7 +463,16 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     /* Parameters are raw (untagged) per the Rust runtime ABI.
        len_val is the raw byte count, data is a raw pointer. */
     int32_t len = len_val;
-    if (len <= 0 || len > 0x100000) return NIL_VALUE;
+    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    /* len == 0 is valid: every empty text is one shared object, as in the hosted
+       runtime. Text is immutable and never reclaimed here. The pointer, not the
+       64-bit value, is shared: i686 has no inline 8-byte atomic. Two CPUs racing
+       on first use at worst leave one extra object. */
+    static RuntimeString *shared_empty;
+    if (len == 0) {
+        RuntimeString *seen = __atomic_load_n(&shared_empty, __ATOMIC_ACQUIRE);
+        if (seen) return ENCODE_PTR(seen);
+    }
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -471,25 +480,21 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     s->len = (uint32_t)len;
     /* data is a raw pointer cast to i32 */
     const char *src = (const char *)(uintptr_t)data;
-    if (src) __builtin_memcpy(s->data, src, (size_t)len);
+    if (src && len > 0) __builtin_memcpy(s->data, src, (size_t)len);
     s->data[len] = '\0';
+    if (len == 0) __atomic_store_n(&shared_empty, s, __ATOMIC_RELEASE);
     return ENCODE_PTR(s);
 }
 
-/* Interned string-literal ctor: codegen emits rt_string_new_literal for every
- * multi-byte literal (hosted interns by data ptr). The freestanding kernel has
- * no intern table, so forward to rt_string_new with the same raw (untagged)
- * i32 args. Matches riscv64/x86_64; pure-Simple twin:
- * src/runtime/simple_core/core_string.spl rt_string_new_literal. */
-RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
-{
-    return rt_string_new(data, len_val);
-}
+/* The heap is 4 MiB, so keep the cache small. */
+#define TEXT_LITERAL_CACHE_SIZE 1024u
+#include "../../common/boot/baremetal_text_literal_cache.h"
 
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
     size_t len = strlen(cstr);
+    if (len == 0) return rt_string_new(0, 0);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -1714,14 +1719,16 @@ void _start(uint32_t multiboot_magic, uint32_t multiboot_info)
  * 9b. Enum / Optional / Result operations
  * =================================================================== */
 
-RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
+/* Both compilers call this and rt_enum_new_none as (i32, i32, i64). With 64-bit
+ * ids a 32-bit callee reads the payload as the tag. */
+RuntimeValue rt_enum_new(int32_t enum_id_rv, int32_t disc_rv, RuntimeValue payload)
 {
     RuntimeEnum *e = (RuntimeEnum *)malloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = (uint32_t)enum_id_rv;
+    e->discriminant = (uint32_t)disc_rv;
     e->payload = payload;
     return ENCODE_PTR(e);
 }
@@ -1731,7 +1738,7 @@ RuntimeValue rt_enum_discriminant(RuntimeValue value)
     if (!IS_HEAP(value)) return -1;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return -1;
-    return (RuntimeValue)(int32_t)e->discriminant;
+    return (RuntimeValue)(int64_t)e->discriminant; /* hashed tags exceed INT32_MAX */
 }
 
 RuntimeValue rt_enum_payload(RuntimeValue value)
@@ -1750,18 +1757,82 @@ RuntimeValue rt_enum_check_discriminant(RuntimeValue value, RuntimeValue expecte
     return (e->discriminant == (uint32_t)(int32_t)expected) ? 1 : 0;
 }
 
+/* rt_enum_id: enum type id, -1 for a non-enum (hosted: runtime_native.c:4401).
+ * The Option/Result decode path gates on `rt_enum_id(v) == <id>`. */
+RuntimeValue rt_enum_id(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return -1;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return -1;
+    return (RuntimeValue)(int64_t)e->enum_id;
+}
+
+/* rt_is_none(value) → 1 if nil or None enum, 0 otherwise */
 RuntimeValue rt_is_none(RuntimeValue value)
 {
     if (IS_NIL(value)) return 1;
     if (!IS_HEAP(value)) return 0;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    /* Option (id 1) is decided by its tag, ordinal or hashed: the self-hosted
+     * compiler builds None with payload 0. Same rule as arm64. */
+    if (e->enum_id == 1u) {
+        if (e->discriminant == 1u || e->discriminant == 2371748697u) return 1;
+        if (e->discriminant == 0u || e->discriminant == 4053299545u) return 0;
+    }
     return IS_NIL(e->payload) ? 1 : 0;
 }
 
+/* rt_is_some(value) → 1 if Some enum (non-nil payload), 0 otherwise */
 RuntimeValue rt_is_some(RuntimeValue value)
 {
     return rt_is_none(value) ? 0 : 1;
+}
+
+/* The self-hosted compiler lowers `match maybe: Some(v): v`, `if val` and `??`
+ * to the helpers below
+ * (sfnt_fvar_option_match_nil_baremetal_2026-08-04). */
+
+/* A user enum variant named `None`. The larger hdr.size marks it; the
+ * RuntimeEnum layout the other accessors read is unchanged. */
+typedef struct {
+    RuntimeEnum base;
+    uint64_t    named_none;
+} NamedNoneEnum;
+
+RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t disc, RuntimeValue payload)
+{
+    NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
+    if (!e) return NIL_VALUE;
+    e->base.hdr.type = HEAP_ENUM;
+    e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
+    e->base.enum_id = (uint32_t)enum_id;
+    e->base.discriminant = (uint32_t)disc;
+    e->base.payload = payload;
+    e->named_none = 1;
+    return ENCODE_PTR(e);
+}
+
+/* rt_is_none_variant(value) → 1 for nil, Option None or a user `None` variant */
+RuntimeValue rt_is_none_variant(RuntimeValue value)
+{
+    if (IS_NIL(value)) return 1;
+    if (!IS_HEAP(value)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum) &&
+        ((NamedNoneEnum *)e)->named_none == 1) return 1;
+    return e->enum_id == 1u ? rt_is_none(value) : 0;
+}
+
+/* rt_unwrap_or_self(value) → Option payload; any other value, including a user
+ * enum or a Result, is returned unchanged (hosted: runtime_native.c). */
+RuntimeValue rt_unwrap_or_self(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return value;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM || e->enum_id != 1u) return value;
+    return e->payload;
 }
 
 /* The freestanding array externs take raw capacities and indices. */
@@ -1865,12 +1936,15 @@ S1(rt_is_object) S1(rt_to_int) S1(rt_to_float) S1(rt_to_string)
 S1(rt_to_bool) S1(rt_clone) S1(rt_freeze) S1(rt_is_frozen)
 
 /* --- String extras --- */
+/* 0x100000 is the longest text rt_string_new accepts here. */
+#define TEXT_REPLACE_MAX 0x100000u
+#include "../../common/boot/baremetal_text_replace.h"
 S2(rt_string_contains) S2(rt_string_starts_with) S2(rt_string_ends_with)
 S2(rt_string_index_of) S2(rt_string_last_index_of)
 S2(rt_string_substr) S2(rt_string_split)
 S1(rt_string_trim) S1(rt_string_trim_start) S1(rt_string_trim_end)
 S1(rt_string_to_upper) S1(rt_string_to_lower)
-S2(rt_string_replace) S3(rt_string_replace_all) S2(rt_string_repeat)
+S2(rt_string_repeat)
 S2(rt_string_pad_start) S2(rt_string_pad_end)
 S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)

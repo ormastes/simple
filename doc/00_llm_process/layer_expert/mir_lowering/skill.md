@@ -2109,6 +2109,37 @@ static only, with no refcount and no struct header:
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
 - **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.
 
+## Narrow integer results (2026-12-22)
+
+- `narrow_int_result_code` (`20.hir/hir_operators.spl`) is the one rule for which `left op right` is narrow. HIR lowering types the node with it and MIR picks the destination type with it, so the HIR interpreter and native code wrap the same results. Change it there, not in one lane.
+- `+ - * **` run at the narrow type. Division, remainder, bit operations and shifts run in 64 bits and are cast afterwards, which also covers MIN / -1 and over-wide shift counts.
+- A comparison of different widths widens the narrow side. Casting the wide side down made `5i32 < 4294967296` false.
+- LLVM `nsw` is for `i64` only.
+- `x = x + y` with a name on the right reaches HIR as `x.__plus_merge__(y)`, and a block tail loses its HIR type. Both need their own handling when a rule depends on a node's type.
+- Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
+
+### Two generic call results under one operator (2026-12-22)
+
+- A free generic `-> T` result is a tagged word and stays `T`-typed; its consumer decodes it. An operator decodes an erased operand to the type of the plain operand beside it (`decode_erased_binop_operands`).
+- Two erased operands have no plain side. `erased_scalar_result_types` holds, per result local, the scalar type the call bound `T` to from its arguments (`remember_erased_scalar_call_result`); both operands are decoded only when both have a record. Unary `-` and `~` read the same record. A `val` binding copies it, a `var` does not.
+- A new per-local table needs: the field, `module_lowering.spl` init, the reset in `function_lowering.spl`, both `saved_N` blocks (`expr_dispatch.spl`, `enum_payload_structural_eq_v1.spl`) and `native_trait_thunks.spl`.
+- Still open: an operator inside a generic body (`a + b` with `a, b: T`) computes on the boxes.
+- Bug: `native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22`. Spec: `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl`.
+
+### u64 results keep the type (2026-12-22)
+
+- Both native backends and the HIR interpreter read the sign of `>>` from the type of the left operand; LLVM reads `/ %` and ordering from either operand.
+- `+ - * / % ** & | ^` of two u64 and `<< >>` of a u64 have MIR type u64 (they were i64, so `(a + b) >> n` was an arithmetic shift). An i64 initializer of a declared u64 binding is cast.
+- HIR puts the u64 type on those expressions and on the left operand of a u64 shift; a bare name carries no type in HIR.
+- Still open: `/ %` and ordering of two u64 on the HIR interpreter are signed.
+- Bug: `selfhosted_u64_shift_right_sign_fills_2026-12-22`. Spec: `test/01_unit/compiler/mir/u64_shift_right_unsigned_spec.spl`.
+
+### `~` and `-` keep the operand's type (2026-12-22)
+
+- HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.
+- The Rust seed differs (-1) and its two lanes disagree with each other on a following shift, so it is not the reference here.
+- Bug: `selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22`. Spec: `test/01_unit/compiler/mir/unsigned_bitnot_width_spec.spl`.
+
 ### Named nested functions that call themselves (2026-12-22)
 
 - `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.

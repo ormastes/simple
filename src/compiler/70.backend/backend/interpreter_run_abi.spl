@@ -10,7 +10,9 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 }
 
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
-use std.nogc_sync_mut.sffi.fs.{file_open, io_file_open, io_file_close, io_file_flush, io_file_seek, io_file_read_all_binary}
+use std.nogc_sync_mut.sffi.bounded_bytes.{FOREIGN_BYTES_LIMIT, foreign_bytes_allocate, foreign_bytes_copy_in,
+    foreign_bytes_copy_out, foreign_bytes_release}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close, file_pread_fd, file_pwrite_fd, file_canonicalize, io_file_open, io_file_close, io_file_flush, io_file_seek, io_file_read_all_binary}
 use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write, io_file_write_all}
 use std.sffi.system_env_core.{env_remove}
 use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code}
@@ -19,7 +21,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
     dir_is_root_owned_no_follow, file_read_root_owned_no_follow_bounded_bytes,
     file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code,
-    file_publish_noreplace_raw}
+    file_publish_noreplace_raw, file_fsync, file_read_under_root_bytes}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_raw, _process_run_bounded_raw, _process_run_timeout_raw,
     _process_is_running_raw, _process_kill_raw, _process_wait_raw,
     _process_spawn_async_direct_raw, _process_spawn_async_env_direct_raw,
@@ -592,6 +594,56 @@ fn _interp_write_scratch_index(handle: i64) -> i64:
     for i in 0..interp_write_scratch.len():
         if interp_write_scratch[i].handle == handle: return i
     -1
+
+# `rt_alloc` hands interpreted code a handle, not an address. These two let the
+# raw byte calls reach that buffer; both refuse what lies outside its capacity.
+fn _interp_scratch_store(handle: i64, offset: i64, value: i64) -> bool:
+    val index = _interp_write_scratch_index(handle)
+    if index < 0 or offset < 0 or offset >= interp_write_scratch[index].capacity:
+        return false
+    val target = interp_write_scratch[index]
+    while target.bytes.len() <= offset:
+        target.bytes.push(0u8)
+    target.bytes[offset] = (value & 255) as u8
+    true
+
+fn _interp_scratch_load(handle: i64, length: i64) -> [u8]?:
+    val index = _interp_write_scratch_index(handle)
+    if index < 0 or length < 0 or length > interp_write_scratch[index].bytes.len():
+        return None
+    Some(interp_write_scratch[index].bytes[0..length])
+
+fn _interp_fd_pwrite(fd: i64, handle: i64, length: i64, offset: i64) -> Result<i64, BackendError>:
+    """pwrite from a scratch buffer: bytes written, or a negative errno."""
+    if length == 0: return Ok(0)
+    if length > FOREIGN_BYTES_LIMIT: return Ok(-22)
+    val data = _interp_scratch_load(handle, length)
+    if data.is_none():
+        return Err(BackendError.runtime_error("rt_fd_pwrite: byte span (pointer {handle}, length {length}) is outside a live scratch buffer", None))
+    val address = foreign_bytes_copy_in(data.unwrap())
+    if address == 0: return Ok(-12)
+    val written = file_pwrite_fd(fd as i32, address, length, offset)
+    foreign_bytes_release(address)
+    Ok(written)
+
+fn _interp_fd_pread(fd: i64, handle: i64, length: i64, offset: i64) -> Result<i64, BackendError>:
+    """pread into a scratch buffer: bytes read, or a negative errno."""
+    if length == 0: return Ok(0)
+    if length > FOREIGN_BYTES_LIMIT: return Ok(-22)
+    val index = _interp_write_scratch_index(handle)
+    if index < 0 or length < 0 or length > interp_write_scratch[index].capacity:
+        return Err(BackendError.runtime_error("rt_fd_pread: byte span (pointer {handle}, length {length}) is outside a live scratch buffer", None))
+    val address = foreign_bytes_allocate(length)
+    if address == 0: return Ok(-12)
+    val received = file_pread_fd(fd as i32, address, length, offset)
+    val bytes = foreign_bytes_copy_out(address, received)
+    foreign_bytes_release(address)
+    var at: i64 = 0
+    for byte in bytes:
+        if not _interp_scratch_store(handle, at, byte as i64):
+            return Err(BackendError.runtime_error("rt_fd_pread: the scratch buffer is gone", None))
+        at = at + 1
+    Ok(received)
 
 fn interpreter_descriptor_write_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     if name == "rt_array_bytes_basis_len":
@@ -1851,6 +1903,7 @@ fn _io_rt_arity(name: text) -> i64:
         _io_rt_arity_map["rt_process_close_stdin_v1"] = 1
         _io_rt_arity_map["rt_process_close_piped"] = 1
         _io_rt_arity_map["rt_path_absolute"] = 1
+        _io_rt_arity_map["rt_file_canonicalize"] = 1
         _io_rt_arity_map["rt_path_basename"] = 1
         _io_rt_arity_map["rt_path_parent"] = 1
         _io_rt_arity_map["rt_path_filename"] = 1
@@ -1875,6 +1928,11 @@ fn _io_rt_arity(name: text) -> i64:
         _io_rt_arity_map["rt_munmap_raw"] = 2
         _io_rt_arity_map["rt_bytes_from_raw"] = 2
         _io_rt_arity_map["rt_ptr_write_u8"] = 3
+        _io_rt_arity_map["rt_file_fsync"] = 1
+        _io_rt_arity_map["rt_file_close"] = 1
+        _io_rt_arity_map["rt_file_read_under_root_bytes"] = 3
+        _io_rt_arity_map["rt_fd_pread"] = 4
+        _io_rt_arity_map["rt_fd_pwrite"] = 4
         _io_rt_arity_map["rt_ptr_write_i32"] = 3
         _io_rt_arity_map["rt_ptr_write_i64"] = 3
         _io_rt_arity_ready = 1
@@ -2167,6 +2225,20 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         return Ok(Value.Int(interp_map_rw(addr, size, prot, flags, fd, offset)))
     if name == "rt_munmap_raw":
         return Ok(Value.Int(interp_unmap_rw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)))
+    if name == "rt_file_close":
+        return Ok(Value.Bool(file_close(_io_rt_int(name, args, 0)? as i32)))
+    if name == "rt_fd_pwrite" or name == "rt_fd_pread":
+        val fd = _io_rt_int(name, args, 0)?
+        val buffer = _io_rt_int(name, args, 1)?
+        val length = _io_rt_int(name, args, 2)?
+        val position = _io_rt_int(name, args, 3)?
+        val moved = if name == "rt_fd_pwrite": _interp_fd_pwrite(fd, buffer, length, position)? else: _interp_fd_pread(fd, buffer, length, position)?
+        return Ok(Value.Int(moved))
+    if name == "rt_bytes_from_raw" and _interp_write_scratch_index(_io_rt_int(name, args, 0)?) >= 0:
+        val loaded = _interp_scratch_load(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)
+        if loaded.is_none():
+            return Err(BackendError.runtime_error(name + " outside a live scratch buffer", None))
+        return Ok(_interp_abi_u8_array_value(loaded.unwrap()))
     if name == "rt_bytes_from_raw":
         val bytes = interp_mapped_read(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)
         if bytes.is_none():
@@ -2179,6 +2251,8 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         var width = 1
         if name == "rt_ptr_write_i32": width = 4
         if name == "rt_ptr_write_i64": width = 8
+        if width == 1 and _interp_scratch_store(addr, offset, value):
+            return Ok(Value.Unit)
         if not interp_mapped_write(addr, offset, value, width):
             return Err(BackendError.runtime_error(name + " outside live interpreter mapping", None))
         return Ok(Value.Unit)
@@ -2216,6 +2290,11 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         return Ok(Value.Bool(unlocked))
     val a = _io_rt_text(name, args, 0)?
     if name == "rt_file_size": return Ok(Value.Int(sffi_io_file_size(a)))
+    if name == "rt_file_fsync": return Ok(Value.Bool(file_fsync(a)))
+    if name == "rt_file_read_under_root_bytes":
+        match file_read_under_root_bytes(a, _io_rt_text(name, args, 1)?, _io_rt_int(name, args, 2)?):
+            case Ok(found): return Ok(backend_value_option_v1(Some(_interp_abi_u8_array_value(found))))
+            case Err(_): return Ok(backend_value_option_v1(None))
     if name == "rt_file_delete" or name == "rt_file_remove": return Ok(Value.Bool(sffi_io_file_delete(a)))
     if name == "rt_file_hash_sha256": return Ok(_io_rt_opt_text(sffi_io_file_hash_sha256(a)))
     if name == "rt_dir_exists": return Ok(Value.Bool(sffi_io_dir_exists(a)))
@@ -2224,6 +2303,7 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
     if name == "rt_set_current_dir": return Ok(Value.Bool(env_set_cwd_raw(a)))
     if name == "rt_hash_text": return Ok(Value.Int(io_hash_text(a)))
     if name == "rt_shell_exec": return Ok(Value.String(io_shell_exec(a)))
+    if name == "rt_file_canonicalize": return Ok(_io_rt_opt_text(file_canonicalize(a)))
     if name == "rt_path_absolute":
         val abs_res = unsafe(capabilities: [ffi]): sffi_io_path_absolute_nullable(a)
         return Ok(_io_rt_opt_text(abs_res))
@@ -3957,7 +4037,7 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.String(path): return Some(Ok(Value.Bool(dir_is_real_no_follow(path))))
             case _: return Some(Err(BackendError.type_error("No-follow directory probe path must be text", None)))
-    if module_name == "lib.nogc_sync_mut.sffi.descriptor_write":
+    if module_name == "lib.nogc_sync_mut.sffi.descriptor_write" or module_name == "lib.nogc_sync_mut.sffi.bounded_bytes":
         if val written = interpreter_descriptor_write_abi(name, args): return Some(written)
     if name == "rt_process_run_bounded_bytes" or name.starts_with("rt_io_file_"):
         if val r = interpreter_process_abi(name, args): return Some(r)

@@ -722,8 +722,13 @@ jobs:
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           BACKFILL_ARCHIVE_BUILT: ${{ steps.backfill_archive.outcome == 'success' }}
+          TMPDIR: ${{ runner.temp }}/platform-rc-cross-${{ matrix.platform }}-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-cross-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           chmod +x build/platform-rc/host/host-compiler
           set -- \
             --platform "$PLATFORM" \
@@ -765,27 +770,38 @@ jobs:
               set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM"
               ;;
           esac
-          sh scripts/release/cross-compile-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-rc.shs "$@"
       - name: Prepare cross-build incremental cache for save
         id: cross_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-cross-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Cross build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save cross-build incremental cache
-        if: always() && steps.cross_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.cross_cache_prep.outputs.quiescent == 'true' && steps.cross_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
-          key: platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload cross-compiled platform artifacts
         if: always()
         uses: actions/upload-artifact@v6
@@ -991,8 +1007,13 @@ jobs:
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          TMPDIR: ${{ runner.temp }}/platform-rc-linux-x64-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-linux-x64-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           set -- \
             --platform linux-x86_64 \
             --compiler "${{ steps.producer.outputs.rc_bin }}" \
@@ -1019,27 +1040,38 @@ jobs:
           else
             set -- "$@" --skip-dynlibs
           fi
-          sh scripts/release/cross-compile-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-rc.shs "$@"
       - name: Prepare linux-x86_64 incremental cache for save
         id: linux_x64_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-linux-x64-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Linux x86_64 build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save linux-x86_64 incremental cache
-        if: always() && steps.linux_x64_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.linux_x64_cache_prep.outputs.quiescent == 'true' && steps.linux_x64_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}
-          key: platform-rc-linux-x64-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-linux-x64-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload linux-x86_64 platform artifacts
         if: always()
         uses: actions/upload-artifact@v6
@@ -1081,6 +1113,9 @@ jobs:
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
           macos_target=$(xcrun --sdk macosx --show-sdk-version)
           echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "LLVM_BIN=$llvm_prefix/bin" >> "$GITHUB_ENV"
+          echo "CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "SIMPLE_CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=$llvm_prefix/bin/llvm-config" >> "$GITHUB_ENV"
           echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
           echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
@@ -1229,12 +1264,17 @@ jobs:
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
+          TMPDIR: ${{ runner.temp }}/platform-rc-darwin-${{ matrix.platform }}-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-darwin-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
           # BUILD_THREADS: 1 uses the 1-worker inline file -> obj pool
           # (SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1, one_worker_inline_pool.spl).
           # Do not set SIMPLE_MIR_SHARDING=0, which disables the per-file worker
           # pool in native_build_main.spl:3145.
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           set -- \
             --platform "$PLATFORM" \
             --compiler "${{ steps.producer.outputs.rc_bin }}" \
@@ -1260,27 +1300,38 @@ jobs:
           else
             set -- "$@" --skip-dynlibs
           fi
-          sh scripts/release/native-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/native-platform-rc.shs "$@"
       - name: Prepare macOS incremental cache for save
         id: macos_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-darwin-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print | head -n 1 | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::macOS build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save macOS incremental cache
-        if: always() && steps.macos_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.macos_cache_prep.outputs.quiescent == 'true' && steps.macos_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
-          key: platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload macOS platform artifacts
         if: always()
         uses: actions/upload-artifact@v6
@@ -1814,8 +1865,13 @@ jobs:
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          TMPDIR: ${{ runner.temp }}/platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           case "$PLATFORM" in
             linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
             linux-aarch64) triple="aarch64-unknown-linux-gnu" ;;
@@ -1841,27 +1897,38 @@ jobs:
           else
             set -- "$@" --no-library-units
           fi
-          sh scripts/release/cross-compile-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-rc.shs "$@"
       - name: Prepare Phase 3 incremental cache for save
         id: p3_cache_prep
         if: always() && steps.producer.outputs.available == 'true'
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Phase 3 build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save Phase 3 incremental cache
-        if: always() && steps.p3_cache_prep.outputs.has_cache == 'true'
+        if: always() && steps.p3_cache_prep.outputs.quiescent == 'true' && steps.p3_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}
-          key: platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload Phase 3 platform artifact
         if: always() && steps.producer.outputs.available == 'true'
         uses: actions/upload-artifact@v6

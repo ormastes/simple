@@ -17,10 +17,11 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
 use compiler.common.config.{Logger}
 use std.nogc_sync_mut.sffi.platform.{platform_name_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
-use std.nogc_sync_mut.io_runtime.{cwd, hash_text}
+use std.nogc_sync_mut.io_runtime.{cwd, file_delete, file_read, file_write, hash_text}
 
 fn gap_run(src: text) -> text:
     val module = parse_full_frontend(src, "gap_main.spl", "gap_main", Logger(level: 0))
@@ -48,6 +49,28 @@ fn gap_err(src: text) -> text:
 # an unsafe(ffi) block of `main() -> <ret>`, indented by eight spaces.
 fn io_run(decls: text, ret: text, body: text) -> text:
     gap_run(decls + "fn main() -> " + ret + ":\n    unsafe(capabilities: [ffi]):\n" + body)
+
+val FS = "src/lib/nogc_sync_mut/sffi/fs.spl"
+val BYTES = "src/lib/nogc_sync_mut/sffi/bounded_bytes.spl"
+
+# One runtime call as the owner module makes it; errors come back as text.
+fn abi_call(owner: text, name: text, args: [Value]) -> text:
+    match interpreter_run_abi(name, owner, true, args, []):
+        case Some(Ok(Value.Int(n))): n.to_text()
+        case Some(Ok(Value.Bool(b))): if b: "true" else: "false"
+        case Some(Ok(Value.Array(items))):
+            var parts: [text] = []
+            for item in items:
+                match item:
+                    case Value.Int(n): parts.push(n.to_text())
+                    case _: parts.push("?")
+            "[" + parts.join(",") + "]"
+        case Some(Ok(_)): "ok"
+        case Some(Err(e)): e.message
+        case None: "unbound"
+
+fn abi_int(owner: text, name: text, args: [Value]) -> i64:
+    abi_call(owner, name, args).to_int() ?? -999
 
 describe "native interpreter: unsafe block value":
     it "yields the last expression of an unsafe block":
@@ -242,6 +265,40 @@ describe "native interpreter: io_runtime extern pass-through":
         val decls = "extern fn rt_file_hash_sha256(path: text) -> text?\n"
         val body = "        val p = \"build/gap_io_hash.txt\"\n        file_write(p, \"abc\")\n        val h = rt_file_hash_sha256(p) ?? \"none\"\n        file_delete(p)\n        h\n"
         expect(io_run(decls, "text", body)).to_equal("string:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    it "binds rt_file_fsync, true for a file and false for a missing one":
+        val decls = "extern fn rt_file_fsync(path: text) -> bool\n"
+        val body = "        val p = \"build/gap_io_sync.txt\"\n        file_write(p, \"abc\")\n        var r = 0\n        if rt_file_fsync(p): r = r + 10\n        if not rt_file_fsync(\"build/gap_io_absent.txt\"): r = r + 1\n        file_delete(p)\n        r\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:11")
+
+    it "binds rt_file_read_under_root_bytes, and refuses a path that leaves the root":
+        val decls = "extern fn rt_file_read_under_root_bytes(root: text, rel: text, max_bytes: i64) -> [u8]?\n"
+        val body = "        val p = \"build/gap_io_root.txt\"\n        file_write(p, \"abc\")\n        val got = rt_file_read_under_root_bytes(\"build\", \"gap_io_root.txt\", 10) ?? []\n        val out = rt_file_read_under_root_bytes(\"build\", \"../package.sdn\", 100000) ?? []\n        file_delete(p)\n        got.len() * 100 + got[1] + out.len()\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:398")
+
+    it "writes and reads one descriptor through the allocated byte buffer":
+        # The path of external_file_write_bytes_at: allocate, fill, pwrite, free
+        val p = "build/gap_io_fd.txt"
+        file_write(p, "abc")
+        val fd = abi_int(FS, "rt_file_open", [Value.String(p), Value.Int(2)])
+        val at = abi_int(BYTES, "rt_alloc", [Value.Int(8)])
+        abi_call(BYTES, "rt_ptr_write_u8", [Value.Int(at), Value.Int(0), Value.Int(90)])
+        expect(abi_int(FS, "rt_fd_pwrite", [Value.Int(fd), Value.Int(at), Value.Int(1), Value.Int(1)])).to_equal(1)
+        expect(abi_call(FS, "rt_file_close", [Value.Int(fd)])).to_equal("true")
+        val again = abi_int(FS, "rt_file_open", [Value.String(p), Value.Int(0)])
+        expect(abi_int(FS, "rt_fd_pread", [Value.Int(again), Value.Int(at), Value.Int(8), Value.Int(0)])).to_equal(3)
+        expect(abi_call(BYTES, "rt_bytes_from_raw", [Value.Int(at), Value.Int(3)])).to_equal("[97,90,99]")
+        expect(abi_call(FS, "rt_file_close", [Value.Int(again)])).to_equal("true")
+        abi_call(BYTES, "rt_free", [Value.Int(at)])
+        expect(file_read(p)).to_equal("aZc")
+        file_delete(p)
+
+    it "refuses bytes outside the allocated buffer":
+        val at = abi_int(BYTES, "rt_alloc", [Value.Int(4)])
+        expect(abi_call(BYTES, "rt_ptr_write_u8", [Value.Int(at), Value.Int(4), Value.Int(1)])).to_contain("outside live interpreter mapping")
+        expect(abi_call(FS, "rt_fd_pwrite", [Value.Int(1), Value.Int(at), Value.Int(4), Value.Int(0)])).to_contain("outside a live scratch buffer")
+        abi_call(BYTES, "rt_free", [Value.Int(at)])
+        expect(abi_call(BYTES, "rt_bytes_from_raw", [Value.Int(at), Value.Int(1)])).to_contain("outside live interpreter mapping")
 
     it "binds rt_env_cwd to the working directory":
         val body = "        rt_env_cwd() ?? \"none\"\n"

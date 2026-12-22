@@ -1,0 +1,712 @@
+# Native proof for std.nogc_async_mut.service.event_reclaim: a pump-like loop
+# (open, receive, parse, queue, send, close; session state across events) must
+# keep its memory flat and its data correct.
+#
+#   pump_reclaim_main pump <events> <slots> <fifo_bytes> <close_pct> <reuse 0|1> <text 0|1> <scoped 0|1> <batch>
+#   pump_reclaim_main u64 <events> <scoped 0|1>
+#   pump_reclaim_main kdf <logins> <nested 0|1|2>   (2: one batch scope with checkpoints)
+#   pump_reclaim_main shapes <accepts> <scoped 0|1>
+#   pump_reclaim_main escape | misuse | panic | oob
+#
+# Run under `/usr/bin/time -v` and with MALLOC_PERTURB_=165.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end, transient_array_scope_state_v1}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end, event_checkpoint}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+
+class Conn:
+    slot: i64
+    open: bool
+    era: i64
+    out: ByteFifo
+    held: ByteFifo
+    name: [u8]
+    name_len: i64
+    queued_pos: i64
+    sent_pos: i64
+    in_line: i64
+    in_off: i64
+    parsed: i64
+    on_line: fn(i64) -> i64
+    label: text
+
+class Server:
+    conns: [Conn]
+    meter: EventReclaim
+    rng: i64
+    errors: i64
+    opened: i64
+    closed: i64
+    requests: i64
+    sent_bytes: i64
+    backpressure: i64
+    checksum: i64
+    last_error: text
+    last_tag: [u8]
+    hash_state: [u64]
+    inner_scopes: i64
+    outer_lost: i64
+    fifo_bytes: i64
+    close_pct: i64
+    reuse: bool
+    text_mode: bool
+
+fn to_i(s: text) -> i64:
+    var out = 0
+    for b in text_to_utf8_bytes(s):
+        val d = (b as i64) - 48
+        if d >= 0 and d <= 9:
+            out = out * 10 + d
+    out
+
+fn out_byte(era: i64, k: i64) -> i64:
+    (era * 31 + k * 7 + 3) % 251
+
+fn line_len(era: i64, k: i64) -> i64:
+    16 + (era * 13 + k * 29) % 2000
+
+fn request_line(era: i64, k: i64) -> [u8]:
+    text_to_utf8_bytes("REQ {era} {k} {line_len(era, k)}\n")
+
+fn byte_zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn new_conn(slot: i64, fifo_bytes: i64) -> Conn:
+    val bias = slot
+    Conn(slot: slot, open: false, era: 0, out: ByteFifo.with_capacity(fifo_bytes),
+        held: ByteFifo.with_capacity(256), name: byte_zeros(32), name_len: 0, queued_pos: 0,
+        sent_pos: 0, in_line: 0, in_off: 0, parsed: 0, on_line: \n: n * 2 + bias, label: "")
+
+fn next_rand(server: Server) -> i64:
+    server.rng = (server.rng * 1103515245 + 12345) % 2147483648
+    server.rng / 65536
+
+fn fail(server: Server, what: text) -> i64:
+    server.errors = server.errors + 1
+    server.last_error = what
+    return -1
+
+fn do_open(server: Server, slot: i64) -> i64:
+    if not server.reuse:
+        server.conns[slot] = new_conn(slot, server.fifo_bytes)
+    val conn = server.conns[slot]
+    server.opened = server.opened + 1
+    conn.open = true
+    conn.era = server.opened
+    conn.out.clear()
+    conn.held.clear()
+    conn.queued_pos = 0
+    conn.sent_pos = 0
+    conn.in_line = 0
+    conn.in_off = 0
+    conn.parsed = 0
+    val name = text_to_utf8_bytes("user-{conn.era}")
+    var i = 0
+    while i < name.len() and i < 32:
+        conn.name[i] = name[i]
+        i = i + 1
+    conn.name_len = i
+    1
+
+fn handle_line(server: Server, conn: Conn, line: [u8]) -> i64:
+    val words = bytes_to_text(line).trim().split(" ")
+    if words.len() != 4 or words[0] != "REQ":
+        return fail(server, "bad line on slot {conn.slot}")
+    var fields: Dict<text, i64> = {}
+    fields["era"] = to_i(words[1])
+    fields["seq"] = to_i(words[2])
+    fields["len"] = to_i(words[3])
+    val want = line_len(conn.era, conn.parsed)
+    if fields["era"] != conn.era or fields["seq"] != conn.parsed or fields["len"] != want:
+        return fail(server, "wrong request {words[2]} on slot {conn.slot}, expected {conn.parsed}")
+    if conn.on_line(want) != want * 2 + conn.slot:
+        return fail(server, "session closure lost on slot {conn.slot}")
+    conn.parsed = conn.parsed + 1
+    server.requests = server.requests + 1
+    if server.text_mode:
+        conn.label = "last request {conn.parsed} of generation {conn.era}"
+    if conn.out.free_space() < want:
+        server.backpressure = server.backpressure + 1
+        return 0
+    var reply: [u8] = []
+    var i = 0
+    while i < want:
+        reply.push(out_byte(conn.era, conn.queued_pos + i).to_u8())
+        i = i + 1
+    if not conn.out.append(reply):
+        return fail(server, "append refused on slot {conn.slot}")
+    conn.queued_pos = conn.queued_pos + want
+    want
+
+fn do_receive(server: Server, conn: Conn) -> i64:
+    val line = request_line(conn.era, conn.in_line)
+    val left = line.len() - conn.in_off
+    var part = 1 + next_rand(server) % left
+    if conn.held.free_space() < part:
+        return fail(server, "held line overflow on slot {conn.slot}")
+    conn.held.append_range(line, conn.in_off, part)
+    conn.in_off = conn.in_off + part
+    if conn.in_off == line.len():
+        conn.in_line = conn.in_line + 1
+        conn.in_off = 0
+    var handled = 0
+    var eol = conn.held.index_of(10u8)
+    while eol >= 0:
+        val got = handle_line(server, conn, conn.held.take(eol + 1))
+        if got < 0:
+            return got
+        handled = handled + got
+        eol = conn.held.index_of(10u8)
+    handled
+
+fn do_send(server: Server, conn: Conn, limit: i64) -> i64:
+    val chunk = conn.out.take(limit)
+    var i = 0
+    while i < chunk.len():
+        if (chunk[i] as i64) != out_byte(conn.era, conn.sent_pos + i):
+            return fail(server, "wrong byte sent on slot {conn.slot} at {conn.sent_pos + i}")
+        server.checksum = (server.checksum * 31 + (chunk[i] as i64)) % 1000000007
+        i = i + 1
+    conn.sent_pos = conn.sent_pos + chunk.len()
+    server.sent_bytes = server.sent_bytes + chunk.len()
+    chunk.len()
+
+fn do_close(server: Server, conn: Conn) -> i64:
+    val want = text_to_utf8_bytes("user-{conn.era}")
+    if conn.name_len != want.len():
+        return fail(server, "name length lost on slot {conn.slot}")
+    var i = 0
+    while i < want.len():
+        if conn.name[i] != want[i]:
+            return fail(server, "name lost on slot {conn.slot}")
+        i = i + 1
+    while conn.out.len() > 0:
+        if do_send(server, conn, 4096) < 0:
+            return -1
+    if conn.sent_pos != conn.queued_pos:
+        return fail(server, "queued bytes lost on slot {conn.slot}")
+    conn.open = false
+    server.closed = server.closed + 1
+    1
+
+fn step(server: Server) -> i64:
+    val conn = server.conns[next_rand(server) % server.conns.len()]
+    val action = next_rand(server) % 100
+    if not conn.open:
+        return do_open(server, conn.slot)
+    if action < server.close_pct:
+        return do_close(server, conn)
+    if action < server.close_pct + (100 - server.close_pct) / 2:
+        return do_receive(server, conn)
+    do_send(server, conn, 1 + next_rand(server) % 3000)
+
+# One scope for several events (a run_once batch).
+fn pump_batch(server: Server, count: i64) -> i64:
+    var began = event_begin(server.meter)
+    var done = 0
+    while done < count:
+        step(server)
+        # Only scalars are live here: a checkpoint frees like event_end.
+        began = event_checkpoint(server.meter, began, server, 1048576)
+        done = done + 1
+    event_end(server.meter, began, server)
+    done
+
+# The recipe: begin first, end last, an i64 in between.
+# The first event of a meter runs without a scope and proves the root.
+fn prove_root(server: Server) -> i64:
+    val began = event_begin(server.meter)
+    event_end(server.meter, began, server)
+    0
+
+fn pump_event(server: Server) -> i64:
+    val began = event_begin(server.meter)
+    val code = step(server)
+    event_end(server.meter, began, server)
+    code
+
+fn new_server(slots: i64, fifo_bytes: i64, close_pct: i64, reuse: bool, text_mode: bool) -> Server:
+    var conns: [Conn] = []
+    var i = 0
+    while i < slots:
+        conns.push(new_conn(i, fifo_bytes))
+        i = i + 1
+    Server(conns: conns, meter: EventReclaim.new(0), rng: 20261222, errors: 0, opened: 0, closed: 0,
+        requests: 0, sent_bytes: 0, backpressure: 0, checksum: 0, last_error: "", last_tag: [], hash_state: [],
+        inner_scopes: 0, outer_lost: 0, fifo_bytes: fifo_bytes, close_pct: close_pct, reuse: reuse,
+        text_mode: text_mode)
+
+fn run_pump(args: [text]) -> i64:
+    val events = to_i(args[2])
+    val server = new_server(to_i(args[3]), to_i(args[4]), to_i(args[5]), args[6] == "1", args[7] == "1")
+    val scoped = args[8] == "1"
+    val batch = if args.len() > 9: to_i(args[9]) else: 1
+    # Warm-up outside the measurement: every slot opened once.
+    var n = 0
+    while n < server.conns.len() * 8:
+        pump_event(server)
+        n = n + 1
+    server.meter.rebase()
+    val closed_before = server.closed
+    val requests_before = server.requests
+    var worst = 0
+    val started = time_now_nanos()
+    n = 0
+    while n < events:
+        val t0 = time_now_nanos()
+        if scoped and batch > 1:
+            pump_batch(server, batch)
+            n = n + batch - 1
+        elif scoped:
+            pump_event(server)
+        else:
+            step(server)
+        val took = time_now_nanos() - t0
+        if took > worst:
+            worst = took
+        n = n + 1
+    val total = time_now_nanos() - started
+    val kept_bytes = server.meter.retained_bytes()
+    val kept_objects = server.meter.retained_objects()
+    # Final sweep: every open connection still holds exactly its stream.
+    for conn in server.conns:
+        if conn.open:
+            do_close(server, conn)
+    val closes = server.closed - closed_before
+    val requests = server.requests - requests_before
+    print "pump events={events} slots={server.conns.len()} fifo={server.fifo_bytes} scoped={scoped} batch={batch} functional={server.meter.functional} reuse={server.reuse} text={server.text_mode}"
+    print "pump errors={server.errors} last_error='{server.last_error}' opened={server.opened} closed={server.closed} requests={server.requests} sent_bytes={server.sent_bytes} backpressure={server.backpressure} checksum={server.checksum}"
+    print "pump meter events={server.meter.events} unscoped={server.meter.unscoped} poisoned={server.meter.poisoned} kept_bytes={kept_bytes} kept_objects={kept_objects} closes={closes} requests_measured={requests}"
+    print "pump avg_ns={total / events} worst_ns={worst} events_per_s={events * 1000000000 / total}"
+    if server.errors != 0 or server.meter.poisoned:
+        return 1
+    0
+
+# The shape of a key derivation that opens its own scope (Argon2id): the tag is
+# allocated before the scope, the working memory inside it.
+fn kdf_like(server: Server, megabytes: i64, seed: i64) -> [u8]:
+    var tag: [u8] = [0u8; 32]
+    val scoped = transient_scope_begin()
+    if scoped:
+        server.inner_scopes = server.inner_scopes + 1
+    var blocks: [[u8]] = []
+    var acc = seed
+    var m = 0
+    while m < megabytes:
+        var block: [u8] = [0u8; 1048576]
+        var at = 0
+        while at < 1048576:
+            acc = (acc * 33 + at + m) % 65521
+            block[at] = (acc % 251).to_u8()
+            at = at + 4096
+        blocks.push(block)
+        m = m + 1
+    var i = 0
+    while i < 32:
+        tag[i] = ((acc + i * 7) % 251).to_u8()
+        i = i + 1
+    if scoped:
+        transient_scope_end()
+    tag
+
+fn kdf_expected(megabytes: i64, seed: i64) -> i64:
+    var acc = seed
+    var m = 0
+    while m < megabytes:
+        var at = 0
+        while at < 1048576:
+            acc = (acc * 33 + at + m) % 65521
+            at = at + 4096
+        m = m + 1
+    acc
+
+fn login_step(server: Server, n: i64) -> i64:
+    server.last_tag = kdf_like(server, 74, n)
+    if transient_array_scope_state_v1() != 1:
+        server.outer_lost = server.outer_lost + 1
+    1
+
+fn login_event(server: Server, n: i64) -> i64:
+    val began = event_begin(server.meter)
+    val code = login_step(server, n)
+    event_end(server.meter, began, server)
+    code
+
+# All logins in ONE batch scope; the checkpoint must end it after each.
+fn login_batch(server: Server, logins: i64) -> i64:
+    var began = event_begin(server.meter)
+    var n = 0
+    while n < logins:
+        login_step(server, n)
+        began = event_checkpoint(server.meter, began, server, 8388608)
+        n = n + 1
+    event_end(server.meter, began, server)
+    n
+
+fn run_kdf(args: [text]) -> i64:
+    val logins = to_i(args[2])
+    val nested = args[3] == "1"
+    if args[3] == "2":
+        val batch_server = new_server(1, 1024, 0, true, false)
+        prove_root(batch_server)
+        login_batch(batch_server, logins)
+        print "kdf batch logins={logins} inner_scopes={batch_server.inner_scopes} outer_lost={batch_server.outer_lost} events={batch_server.meter.events} unscoped={batch_server.meter.unscoped} poisoned={batch_server.meter.poisoned}"
+        if batch_server.inner_scopes != 0 or batch_server.meter.poisoned or batch_server.meter.events != logins + 2:
+            return 1
+        return 0
+    val server = new_server(1, 1024, 0, true, false)
+    prove_root(server)
+    var wrong = 0
+    var n = 0
+    while n < logins:
+        if nested:
+            login_event(server, n)
+        else:
+            server.last_tag = kdf_like(server, 74, n)
+        val acc = kdf_expected(74, n)
+        var i = 0
+        while i < 32:
+            if (server.last_tag[i] as i64) != (acc + i * 7) % 251:
+                wrong = wrong + 1
+            i = i + 1
+        n = n + 1
+    print "kdf logins={logins} nested={nested} inner_scopes={server.inner_scopes} outer_lost={server.outer_lost} wrong_tag_bytes={wrong} events={server.meter.events} unscoped={server.meter.unscoped} poisoned={server.meter.poisoned} kept_bytes={server.meter.retained_bytes()}"
+    if wrong != 0 or server.outer_lost != 0 or server.meter.poisoned:
+        return 1
+    if nested and server.inner_scopes != 0:
+        return 1
+    0
+
+val BIG: i64 = 1152921504606846976   # 2^60: rc.78 boxes a [u64] element this large
+
+fn hash_step(server: Server, n: i64) -> i64:
+    var i = 0
+    while i < 8:
+        server.hash_state[i] = (BIG + n * 8 + i) as u64
+        i = i + 1
+    var scratch: [u64] = []
+    i = 0
+    while i < 1024:
+        scratch.push((BIG + n + i) as u64)
+        i = i + 1
+    scratch.len()
+
+fn hash_event(server: Server, n: i64) -> i64:
+    val began = event_begin(server.meter)
+    val code = hash_step(server, n)
+    event_end(server.meter, began, server)
+    code
+
+# Hash and cipher state: a long-lived [u64] in the root, rewritten per event.
+fn run_u64(args: [text]) -> i64:
+    val events = to_i(args[2])
+    val scoped = args[3] == "1"
+    val server = new_server(1, 1024, 0, true, false)
+    var i = 0
+    while i < 8:
+        server.hash_state.push(0u64)
+        i = i + 1
+    hash_event(server, 0)
+    server.meter.rebase()
+    var wrong = 0
+    var n = 1
+    while n <= events:
+        if scoped:
+            hash_event(server, n)
+        else:
+            hash_step(server, n)
+        if n % 1000 == 0:
+            i = 0
+            while i < 8:
+                if (server.hash_state[i] as i64) != BIG + n * 8 + i:
+                    wrong = wrong + 1
+                i = i + 1
+        n = n + 1
+    print "u64 events={events} scoped={scoped} wrong={wrong} kept_bytes={server.meter.retained_bytes()} kept_objects={server.meter.retained_objects()} poisoned={server.meter.poisoned}"
+    if wrong != 0:
+        return 1
+    0
+
+class Side:
+    data: [u8]
+
+fn escape_step(side: Side, n: i64) -> i64:
+    side.data = request_line(n, n)
+    side.data.len()
+
+fn escape_event(server: Server, side: Side, n: i64) -> i64:
+    val began = event_begin(server.meter)
+    val code = escape_step(side, n)
+    event_end(server.meter, began, server)
+    code
+
+# A value kept by an object the root does not reach is freed. This case must
+# NOT report intact data: it shows what the module-state check exists for.
+fn run_escape() -> i64:
+    val server = new_server(1, 1024, 0, true, false)
+    val side = Side(data: [])
+    var intact = 0
+    var n = 0
+    while n < 200:
+        escape_event(server, side, n)
+        pump_event(server)
+        val want = request_line(n, n)
+        var same = side.data.len() == want.len()
+        var i = 0
+        while same and i < want.len():
+            if side.data[i] != want[i]:
+                same = false
+            i = i + 1
+        if same:
+            intact = intact + 1
+        n = n + 1
+    print "escape intact={intact} of 200"
+    if intact == 200:
+        return 0
+    3
+
+fn run_misuse() -> i64:
+    val server = new_server(4, 4096, 10, true, false)
+    val freed = event_end(server.meter, true, server)
+    var n = 0
+    while n < 2000:
+        pump_event(server)
+        n = n + 1
+    for conn in server.conns:
+        if conn.open:
+            do_close(server, conn)
+    print "misuse freed={freed} poisoned={server.meter.poisoned} healthy={server.meter.healthy()} unscoped={server.meter.unscoped} errors={server.errors}"
+    if freed or not server.meter.poisoned or server.errors != 0 or server.meter.unscoped != 2000:
+        return 1
+    0
+
+# rc.78 behaviour a server author has to know: what an out-of-range index does.
+fn run_oob() -> i64:
+    val small = byte_zeros(4)
+    val got = small[100] as i64
+    print "oob read of index 100 in a 4 byte array returned {got}"
+    small[200] = 7u8
+    print "oob write of index 200 returned; len={small.len()}"
+    0
+
+fn panic_step(server: Server) -> i64:
+    panic("boom inside an event scope")
+    1
+
+fn run_panic() -> i64:
+    val server = new_server(1, 1024, 0, true, false)
+    val began = event_begin(server.meter)
+    val code = panic_step(server)
+    event_end(server.meter, began, server)
+    print "panic survived code={code} state={transient_array_scope_state_v1()}"
+    0
+
+# The shapes lane L1's pump keeps: a struct of function values per session, an
+# enum with array and text payloads queued across events, [text], optional
+# fields, objects created per accept and removed in place, and the event
+# wrapper as a `me` method passing `self`.
+enum Act:
+    Send(data: [u8])
+    Close(reason: text)
+    Note(code: i64)
+
+struct Sess:
+    on_bytes: fn([u8], i64) -> [Act]
+    on_close: fn(text, i64) -> i64
+    pending: fn() -> i64
+
+class SessState:
+    id: i64
+    peer: text
+    seen: i64
+    principal: text?
+
+fn sess_on_bytes(state: SessState, data: [u8], now: i64) -> [Act]:
+    state.seen = state.seen + 1
+    state.principal = Some("user-{state.id}-{now}")
+    var echo: [u8] = []
+    for b in data:
+        echo.push(b)
+    echo.push((state.id % 251).to_u8())
+    [Act.Send(echo), Act.Close("bye-{state.id}-{now}"), Act.Note(state.id * 7 + now)]
+
+fn sess_on_close(state: SessState, reason: text, now: i64) -> i64:
+    if reason != "closing-{state.id}":
+        return -1
+    state.id * 1000 + state.seen
+
+fn make_sess(state: SessState) -> Sess:
+    Sess(on_bytes: \data, now: sess_on_bytes(state, data, now),
+        on_close: \reason, now: sess_on_close(state, reason, now),
+        pending: \: state.seen)
+
+class ShapePump:
+    meter: EventReclaim
+    sessions: [Sess]
+    states: [SessState]
+    names: [text]
+    ops: [Act]
+    last: [u8]?
+    last_now: i64
+    errors: i64
+    accepted: i64
+    closed: i64
+
+    me bad(code: i64) -> i64:
+        self.errors = self.errors + 1
+        code
+
+    me accept(n: i64) -> i64:
+        val state = SessState(id: n, peer: "10.0.{n % 250}.{n % 199}:{40000 + n % 20000}", seen: 0, principal: None)
+        self.states.push(state)
+        self.sessions.push(make_sess(state))
+        self.names.push("conn-{n}")
+        self.accepted = self.accepted + 1
+        1
+
+    me deliver(n: i64) -> i64:
+        val data = request_line(n, n)
+        var i = 0
+        while i < self.sessions.len():
+            for act in self.sessions[i].on_bytes(data, n):
+                self.ops.push(act)
+            i = i + 1
+        self.last = Some(data)
+        self.last_now = n
+        self.ops.len()
+
+    # Runs in the event AFTER deliver: everything checked here crossed an
+    # event_end.
+    me drain(n: i64) -> i64:
+        val want = request_line(self.last_now, self.last_now)
+        if val kept = self.last:
+            if kept.len() != want.len() or kept[0] != want[0] or kept[kept.len() - 1] != want[want.len() - 1]:
+                return self.bad(-2)
+        else:
+            return self.bad(-3)
+        if self.ops.len() != self.sessions.len() * 3:
+            return self.bad(-4)
+        var i = 0
+        while i < self.states.len():
+            val state = self.states[i]
+            match self.ops[i * 3]:
+                Act.Send(data):
+                    if data.len() != want.len() + 1 or (data[want.len()] as i64) != state.id % 251 or data[3] != want[3]:
+                        self.bad(-5)
+                _:
+                    self.bad(-6)
+            match self.ops[i * 3 + 1]:
+                Act.Close(reason):
+                    if reason != "bye-{state.id}-{self.last_now}":
+                        self.bad(-7)
+                _:
+                    self.bad(-8)
+            match self.ops[i * 3 + 2]:
+                Act.Note(code):
+                    if code != state.id * 7 + self.last_now:
+                        self.bad(-9)
+                _:
+                    self.bad(-10)
+            if self.names[i] != "conn-{state.id}":
+                self.bad(-11)
+            if self.sessions[i].pending() != state.seen:
+                self.bad(-12)
+            if val who = state.principal:
+                if who != "user-{state.id}-{self.last_now}":
+                    self.bad(-13)
+            else:
+                self.bad(-14)
+            i = i + 1
+        while self.ops.len() > 0:
+            self.ops.pop()
+        1
+
+    # Removes the oldest session in place (swap with the last, pop).
+    me close_oldest(n: i64) -> i64:
+        val state = self.states[0]
+        if self.sessions[0].on_close("closing-{state.id}", n) != state.id * 1000 + state.seen:
+            self.bad(-15)
+        val tail = self.sessions.len() - 1
+        self.sessions[0] = self.sessions[tail]
+        self.states[0] = self.states[tail]
+        self.names[0] = self.names[tail]
+        self.sessions.pop()
+        self.states.pop()
+        self.names.pop()
+        self.closed = self.closed + 1
+        1
+
+    me step(kind: i64, n: i64) -> i64:
+        if kind == 0:
+            return self.accept(n)
+        if kind == 1:
+            return self.deliver(n)
+        if kind == 2:
+            return self.drain(n)
+        self.close_oldest(n)
+
+    me event(kind: i64, n: i64, scoped: bool) -> i64:
+        if not scoped:
+            return self.step(kind, n)
+        val began = event_begin(self.meter)
+        val code = self.step(kind, n)
+        event_end(self.meter, began, self)
+        code
+
+fn run_shapes(args: [text]) -> i64:
+    val accepts = to_i(args[2])
+    val scoped = args[3] == "1"
+    val pump = ShapePump(meter: EventReclaim.new(0), sessions: [], states: [], names: [], ops: [],
+        last: None, last_now: 0, errors: 0, accepted: 0, closed: 0)
+    var n = 1
+    while n <= 16:
+        pump.event(0, n, scoped)
+        pump.event(1, n, scoped)
+        pump.event(2, n, scoped)
+        if pump.sessions.len() > 8:
+            pump.event(3, n, scoped)
+        n = n + 1
+    pump.meter.rebase()
+    val base = pump.accepted
+    while n <= accepts + 16:
+        pump.event(0, n, scoped)
+        pump.event(1, n, scoped)
+        pump.event(2, n, scoped)
+        if pump.sessions.len() > 8:
+            pump.event(3, n, scoped)
+        n = n + 1
+    val made = pump.accepted - base
+    print "shapes accepts={made} scoped={scoped} errors={pump.errors} live={pump.sessions.len()} closed={pump.closed} events={pump.meter.events} unscoped={pump.meter.unscoped} poisoned={pump.meter.poisoned} kept_bytes={pump.meter.retained_bytes()} kept_objects={pump.meter.retained_objects()}"
+    if pump.errors != 0 or pump.meter.poisoned or pump.sessions.len() != 8:
+        return 1
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val which = if args.len() > 1: args[1] else: "none"
+    if which == "pump" and args.len() > 8:
+        return run_pump(args)
+    if which == "kdf" and args.len() > 3:
+        return run_kdf(args)
+    if which == "u64" and args.len() > 3:
+        return run_u64(args)
+    if which == "escape":
+        return run_escape()
+    if which == "misuse":
+        return run_misuse()
+    if which == "panic":
+        return run_panic()
+    if which == "oob":
+        return run_oob()
+    if which == "shapes" and args.len() > 3:
+        return run_shapes(args)
+    print "usage: pump <events> <slots> <fifo_bytes> <close_pct> <reuse> <text> <scoped> | kdf <logins> <nested> | escape | misuse | panic"
+    2
