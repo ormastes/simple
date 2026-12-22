@@ -89,6 +89,13 @@ fn hir_arg_is_none_literal(value: HirExpr) -> bool:
         case HirExprKind.NamedVar(_, n): n == "None"
         case _: false
 
+# Paren-form struct update `T(..base, f: v)` arrives as an unlabeled open-start
+# range `Range(None, Some(base))` (same test as required_init_is_spread_arg_v1).
+fn hir_arg_is_spread_expr(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.Range(start, end, _, _): start == None and end != None
+        case _: false
+
 impl HirLowering:
     me upsert_call_arity_row(symbol_id: i64, row: text):
         if symbol_id < 0 or row == "":
@@ -208,6 +215,8 @@ impl HirLowering:
                 break
             scan = scan + 1
         if row_index < 0:
+            if not has_bound_receiver:
+                self.check_constructor_arity_by_symbol_id(symbol_id, args, span)
             return
         val row: text = self.call_arity_rows[row_index]
         val bar = row.index_of("|")
@@ -320,3 +329,33 @@ impl HirLowering:
             return
         if misbind != "":
             self.error(misbind, span)
+
+    me check_constructor_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span):
+        if symbol_id < 0:
+            return
+        val sym_opt = self.symbols.get_symbol_raw(symbol_id)
+        if val sym = sym_opt:
+            if sym.kind != SymbolKind.Struct and sym.kind != SymbolKind.Class:
+                return
+            val record_owner: text = self.symbols.record_owner_identity_scalar_raw(symbol_id)
+            val raw_owner: text = self.symbols.symbol_defining_module_scalar_raw(symbol_id)
+            val record_name: text = self.symbols.symbol_name_scalar_raw(symbol_id)
+            val local_key: text = self.module_filename + "." + record_name
+            val field_key = if record_owner != "" and self.struct_field_order_by_name.contains_key(record_owner):
+                record_owner
+            elif record_owner != "" and raw_owner == self.module_filename and self.struct_field_order_by_name.contains_key(local_key):
+                local_key
+            elif record_owner != "" and (raw_owner == self.module_filename or raw_owner == "") and record_owner == record_name and self.struct_field_order_by_name.contains_key(record_name):
+                record_name
+            else:
+                ""
+            if field_key == "":
+                return
+            val field_order: [text] = self.struct_field_order_by_name[field_key]
+            var positional = 0
+            for raw_arg in args:
+                val arg: HirCallArg = raw_arg
+                if not arg.has_name and not hir_arg_is_spread_expr(arg.value):
+                    positional = positional + 1
+            if positional > field_order.len():
+                self.error("constructor '{record_name}' accepts at most {field_order.len()} positional argument(s), but {positional} were provided", span)

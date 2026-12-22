@@ -874,6 +874,264 @@ fn rcs_option_unwrap_pos(func: MirFunction, bi: i64, ii: i64, d: i64) -> RcsPos:
                 return none
     found
 
+val RCS_FRESH_STRING_FNS_V3: [text] = ["rt_strcat_tagged", "rt_string_new", "rt_array_join_any", "rt_char_from_code"]
+# Strict read-only, non-input-returning, non-RC-mutating runtime string calls
+# permitted to read an unrooted `fresh_only_ret` accumulator before `Ret(r)`.
+# Excludes MirCallOrigin.Source, MirCallOrigin.Foreign, rt_unwrap_or_self /
+# rt_unwrap_or_trap, RCS_BOX_BORROWING_FNS_V3, RCS_ARRAY_RECEIVER_FNS,
+# rt_rc_*, and potentially input-returning helpers (rt_string_trim*,
+# rt_string_to_lower, rt_string_to_upper, rt_string_unscoped).
+val RCS_FRESH_ONLY_READ_BORROW_FNS_V3: [text] = [
+    "rt_strcat_tagged", "rt_strcat", "rt_string_len", "rt_string_char_count",
+    "rt_text_eq_any", "rt_strlen", "rt_strcmp", "rt_string_new",
+    "rt_println", "rt_print", "rt_eprintln", "rt_eprint",
+    "rt_print_raw", "rt_eprint_raw", "rt_term_write",
+    "rt_string_bytes", "rt_string_chars", "rt_string_split",
+    "rt_string_starts_with", "rt_string_ends_with", "rt_string_contains",
+    "rt_string_find", "rt_string_index_of", "rt_text_find", "rt_string_count",
+    "rt_string_byte_at", "rt_string_char_code_at",
+    "rt_text_to_lower_ascii", "rt_text_to_upper_ascii"
+]
+
+fn rcs_fresh_only_reads_safe(inst: MirInst) -> bool:
+    match inst.kind:
+        case Copy(_, _): true
+        case Move(_, _): true
+        case Cast(_, _, _): true
+        case Bitcast(_, _, _): true
+        case Call(_, func_op, args):
+            val name = rcr_callee_name(func_op)
+            if name == "rt_interp_cstr" and args.len() == 1:
+                return true
+            RCS_FREE_FNS.contains(name) or RCS_FRESH_ONLY_READ_BORROW_FNS_V3.contains(name)
+        case _: false
+
+fn rcs_fresh_only_ret_strings(
+    func: MirFunction,
+    text_local: Dict<i64, bool>,
+    counted: Dict<i64, bool>,
+    share_after: Dict<text, i64>,
+    alias_edges: [RcrAlias],
+    level: i64
+) -> Dict<i64, bool>:
+    """Stage 3: non-param string locals whose entire definition/alias closure
+    comes only from string/zero constants or proven-fresh string births, with
+    no non-allowlisted reads (no Source/Foreign calls, no input-returning box
+    readers, no rt_rc_* mutators), and disjoint from `counted` / `share_after`.
+    Used only to promote an explicitly-freed `var` text accumulator with
+    `rt_rc_share_fresh_value` right at `Ret(r)`."""
+    if level < 3:
+        return {}
+    var all_args: Dict<i64, bool> = {}
+    var text_type_ids: Dict<i64, bool> = {}
+    for l in func.locals:
+        if rcr_is_arg(l):
+            all_args[l.id.id] = true
+        if rcr_local_is_text(l):
+            text_type_ids[l.id.id] = true
+    var tainted: Dict<i64, bool> = {}
+    for id in all_args.keys():
+        tainted[id] = true
+    for id in counted.keys():
+        tainted[id] = true
+    for sk in share_after.keys():
+        tainted[share_after[sk]] = true
+    for block in func.blocks:
+        for inst in block.instructions:
+            val shape = rcs_inst_shape(inst)
+            val d = shape.def_id
+            if d >= 0:
+                val fresh_def = match inst.kind:
+                    case Const(_, value, _):
+                        match value:
+                            case Str(_): true
+                            case Zero: true
+                            case _: false
+                    case Copy(_, src): not all_args.contains(src.id)
+                    case Move(_, src): not all_args.contains(src.id)
+                    case Cast(_, op, _):
+                        val s = rcr_operand_local(op)
+                        s >= 0 and not all_args.contains(s)
+                    case Bitcast(_, op, _):
+                        val s = rcr_operand_local(op)
+                        s >= 0 and not all_args.contains(s)
+                    case Call(_, func_op, args):
+                        val name = rcr_callee_name(func_op)
+                        if name == "rt_interp_cstr":
+                            val s = if args.len() == 1: rcr_operand_local(args[0]) else: -1
+                            s >= 0 and not all_args.contains(s)
+                        else:
+                            RCS_FRESH_FNS.contains(name) or RCS_FRESH_STRING_FNS_V3.contains(name)
+                    case _: false
+                if not fresh_def:
+                    tainted[d] = true
+            if not rcs_fresh_only_reads_safe(inst):
+                for rv in shape.reads:
+                    tainted[rv] = true
+    # Propagate taint across alias edges symmetrically to fixed point.
+    var changed = true
+    while changed:
+        changed = false
+        for e in alias_edges:
+            if tainted.contains(e.src) and not tainted.contains(e.dest):
+                tainted[e.dest] = true
+                changed = true
+            if tainted.contains(e.dest) and not tainted.contains(e.src):
+                tainted[e.src] = true
+                changed = true
+    var eligible: Dict<i64, bool> = {}
+    for id in text_local.keys():
+        if not all_args.contains(id) and not tainted.contains(id) and text_type_ids.contains(id):
+            eligible[id] = true
+    eligible
+
+fn rcs_pair_key(a: i64, b: i64) -> text:
+    if a < b: "{a}:{b}" else: "{b}:{a}"
+
+fn rcs_alias_def_of(inst: MirInst) -> RcrAlias:
+    val a = rcr_alias_of(inst)
+    if a.dest >= 0 and a.src >= 0:
+        return a
+    match inst.kind:
+        case Call(dest, func_op, args):
+            if rcr_callee_name(func_op) == "rt_interp_cstr" and args.len() == 1:
+                val d = rcs_opt_dest(dest)
+                val s = rcr_operand_local(args[0])
+                if d >= 0 and s >= 0:
+                    return RcrAlias(dest: d, src: s)
+            RcrAlias(dest: -1, src: -1)
+        case _: RcrAlias(dest: -1, src: -1)
+
+fn rcs_is_fresh_non_alias_def(inst: MirInst) -> bool:
+    match inst.kind:
+        case Const(_, value, _):
+            match value:
+                case Str(_): true
+                case Zero: true
+                case _: false
+        case Call(_, func_op, _):
+            val name = rcr_callee_name(func_op)
+            RCS_FRESH_FNS.contains(name) or RCS_FRESH_STRING_FNS_V3.contains(name)
+        case _: false
+
+fn rcs_kill_freed(m: Dict<i64, bool>, d: i64) -> Dict<i64, bool>:
+    var out: Dict<i64, bool> = {}
+    for k in m.keys():
+        if k != d:
+            out[k] = true
+    out
+
+fn rcs_kill_alias(m: Dict<text, bool>, d: i64) -> Dict<text, bool>:
+    val pfx = "{d}:"
+    val sfx = ":{d}"
+    var out: Dict<text, bool> = {}
+    for k in m.keys():
+        if not k.starts_with(pfx) and not k.ends_with(sfx):
+            out[k] = true
+    out
+
+fn rcs_may_be_freed_at_ret(
+    func: MirFunction,
+    ret_bi: i64,
+    r: i64,
+    alias_edges: [RcrAlias]
+) -> bool:
+    """CFG-wide forward may-alias / may-be-freed dataflow over `r`'s alias
+    component (including `rt_interp_cstr`). Returns true (fail closed) if `r`
+    or any local that may still hold the same pointer may have been freed on
+    any path reaching the end of block `ret_bi`."""
+    var comp: Dict<i64, bool> = {}
+    comp[r] = true
+    var grew = true
+    while grew:
+        grew = false
+        for e in alias_edges:
+            if comp.contains(e.src) and not comp.contains(e.dest):
+                comp[e.dest] = true
+                grew = true
+            if comp.contains(e.dest) and not comp.contains(e.src):
+                comp[e.src] = true
+                grew = true
+    if comp.len() > 32:
+        return true
+    val comp_ids = comp.keys()
+    val nb = func.blocks.len()
+    var idx_of: Dict<i64, i64> = {}
+    var in_freed: [Dict<i64, bool>] = []
+    var in_alias: [Dict<text, bool>] = []
+    var exit_freed: [Dict<i64, bool>] = []
+    var bi = 0
+    while bi < nb:
+        idx_of[func.blocks[bi].id.id] = bi
+        in_freed.push({})
+        in_alias.push({})
+        exit_freed.push({})
+        bi = bi + 1
+    var iters = 0
+    var changed = true
+    while changed:
+        if iters >= 64:
+            return true
+        iters = iters + 1
+        changed = false
+        bi = 0
+        while bi < nb:
+            val block = func.blocks[bi]
+            var cur_freed: Dict<i64, bool> = {}
+            for k in in_freed[bi].keys():
+                cur_freed[k] = true
+            var cur_alias: Dict<text, bool> = {}
+            for k in in_alias[bi].keys():
+                cur_alias[k] = true
+            for inst in block.instructions:
+                val a_def = rcs_alias_def_of(inst)
+                val d = rcs_inst_shape(inst).def_id
+                if a_def.dest >= 0 and a_def.src >= 0:
+                    if a_def.dest != a_def.src:
+                        cur_freed = rcs_kill_freed(cur_freed, a_def.dest)
+                        cur_alias = rcs_kill_alias(cur_alias, a_def.dest)
+                        if comp.contains(a_def.dest) and comp.contains(a_def.src):
+                            cur_alias[rcs_pair_key(a_def.dest, a_def.src)] = true
+                            for u in comp_ids:
+                                if u != a_def.dest and u != a_def.src and cur_alias.contains(rcs_pair_key(a_def.src, u)):
+                                    cur_alias[rcs_pair_key(a_def.dest, u)] = true
+                            if cur_freed.contains(a_def.src):
+                                cur_freed[a_def.dest] = true
+                elif d >= 0 and comp.contains(d):
+                    if rcs_is_fresh_non_alias_def(inst):
+                        cur_freed = rcs_kill_freed(cur_freed, d)
+                        cur_alias = rcs_kill_alias(cur_alias, d)
+                    else:
+                        cur_freed[d] = true
+                match inst.kind:
+                    case Call(_, func_op, args):
+                        if RCS_FREE_FNS.contains(rcr_callee_name(func_op)):
+                            for v in rcs_ops(args):
+                                if comp.contains(v):
+                                    cur_freed[v] = true
+                                    for u in comp_ids:
+                                        if u != v and cur_alias.contains(rcs_pair_key(v, u)):
+                                            cur_freed[u] = true
+                    case _: ()
+            exit_freed[bi] = cur_freed
+            for t in rcs_term_targets(block.terminator):
+                if idx_of.contains(t):
+                    val ti = idx_of[t]
+                    var tf = in_freed[ti]
+                    var ta = in_alias[ti]
+                    for fk in cur_freed.keys():
+                        if not tf.contains(fk):
+                            tf[fk] = true
+                            changed = true
+                    for ak in cur_alias.keys():
+                        if not ta.contains(ak):
+                            ta[ak] = true
+                            changed = true
+                    in_freed[ti] = tf
+                    in_alias[ti] = ta
+            bi = bi + 1
+    exit_freed[ret_bi].contains(r)
+
 fn rcs_compare_only(func: MirFunction, d: i64) -> bool:
     """`d` (and every Copy of it) is read only by arithmetic / comparison or
     a branch condition: the word never outlives the call site (stage 3,
@@ -1495,6 +1753,7 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
         bi = bi + 1
     # Stage 3: fresh tuple blocks consumed in their birth block (see rcs_tuple_drops).
     val tdrops = if level >= 3 and tuples_ok: rcs_tuple_drops(func, fresh_tuples, counted, text_local, word_local, opt_borrow, local_type) else: RcsTupleDrops(at: {}, slots: {})
+    val fresh_only_ret = rcs_fresh_only_ret_strings(func, text_local, counted, share_after, alias_edges, level)
     val flow = rcs_may_def_flow(func, counted)
     # One private slot per overwritten counted local holds the value being overwritten.
     # Copy: pushing into func.locals would mutate the caller's array.
@@ -1601,7 +1860,10 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
                         elif arg_set.contains(r) and not arg_written.contains(r):
                             transfer_local = r
                         elif may_rc.contains(r) and (text_local.contains(r) or word_local.contains(r)):
-                            insts.push(rcr_retain_inst(r, end_span))
+                            if level >= 3 and freed.contains(r) and not moved.contains(r) and fresh_only_ret.contains(r) and not rcs_may_be_freed_at_ret(func, bi, r, alias_edges):
+                                insts.push(rcs_call_inst(RCS_SHARE_FN, r, end_span))
+                            else:
+                                insts.push(rcr_retain_inst(r, end_span))
                 for id in counted.keys():
                     if id != transfer_local and live_ret.contains(id):
                         insts.push(rcs_call_inst(RCS_RELEASE_FN, id, end_span))

@@ -1,0 +1,200 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @tag: unit, compiler, backend, interpreter
+"""
+# Interpreter TCP and rt_file_open ABI bindings
+
+Covers the pure-Simple backend interpreter dispatch for `rt_io_tcp_*` (all 23
+`pub` wrappers in `std.nogc_sync_mut.sffi.net`) and `rt_file_open` (via
+`std.nogc_sync_mut.sffi.fs.file_open`), including a real loopback TCP roundtrip,
+raw socket create/bind_fd/listen/accept/connect flow, and negative checks.
+"""
+
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.sffi.fs.{file_close, file_write_text, file_read_text, file_delete}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn _abi_err(result: Result<Value, BackendError>?) -> text:
+    match result:
+        case Some(Err(e)): e.message
+        case _: ""
+
+fn _expect_int(result: Result<Value, BackendError>?, label: text) -> i64:
+    match result:
+        case Some(Ok(Value.Int(v))): v
+        case _:
+            fail(label + " expected Int")
+            -1
+
+fn _expect_bool(result: Result<Value, BackendError>?, label: text) -> bool:
+    match result:
+        case Some(Ok(Value.Bool(v))): v
+        case _:
+            fail(label + " expected Bool")
+            false
+
+fn _unwrap_opt_text(result: Result<Value, BackendError>?, label: text) -> text?:
+    match result:
+        case Some(Ok(Value.Option(payload))):
+            match payload:
+                case Some(Value.String(s)): return Some(s)
+                case None: return None
+                case _: fail(label + " expected Option<String>")
+        case _:
+            fail(label + " expected Option<String>")
+    None
+
+fn _unwrap_opt_bytes(result: Result<Value, BackendError>?, label: text) -> [i64]?:
+    match result:
+        case Some(Ok(Value.Option(payload))):
+            match payload:
+                case Some(Value.Array(elems)):
+                    var out: [i64] = []
+                    for e in elems:
+                        match e:
+                            case Value.Int(b): out.push(b)
+                            case _: fail(label + " expected byte int")
+                    return Some(out)
+                case None:
+                    return None
+                case _: fail(label + " expected Option<Array>")
+        case _:
+            fail(label + " expected Option<Array>")
+    None
+
+describe "Interpreter TCP ABI bindings (rt_io_tcp_*) and rt_file_open":
+    it "performs a full loopback TCP roundtrip and option checks":
+        val listener = _expect_int(
+            interpreter_run_abi("rt_io_tcp_bind", "lib.nogc_sync_mut.sffi.net", true, [Value.String("127.0.0.1:0")], []),
+            "bind"
+        )
+        expect(listener >= 0).to_equal(true)
+        val addr_opt = _unwrap_opt_text(
+            interpreter_run_abi("rt_io_tcp_local_addr", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(listener)], []),
+            "local_addr"
+        )
+        val addr = addr_opt ?? ""
+        expect(addr.starts_with("127.0.0.1:")).to_equal(true)
+
+        val client = _expect_int(
+            interpreter_run_abi("rt_io_tcp_connect_timeout", "lib.nogc_sync_mut.sffi.net", true, [Value.String(addr), Value.Int(2000)], []),
+            "connect_timeout"
+        )
+        expect(client >= 0).to_equal(true)
+        val server = _expect_int(
+            interpreter_run_abi("rt_io_tcp_accept_timeout", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(listener), Value.Int(2000)], []),
+            "accept_timeout"
+        )
+        expect(server >= 0).to_equal(true)
+
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_set_nodelay", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(client), Value.Bool(true)], []), "nodelay")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_set_read_timeout", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(server), Value.Int(2000)], []), "read_timeout")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_set_write_timeout", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(client), Value.Int(2000)], []), "write_timeout")).to_equal(true)
+        val peer = _unwrap_opt_text(
+            interpreter_run_abi("rt_io_tcp_peer_addr", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(server)], []),
+            "peer_addr"
+        )
+        expect((peer ?? "").starts_with("127.0.0.1:")).to_equal(true)
+
+        val sent = _expect_int(
+            interpreter_run_abi("rt_io_tcp_write", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(client), Value.Array([Value.Int(72), Value.Int(105), Value.Int(10)])], []),
+            "write"
+        )
+        expect(sent).to_equal(3)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_flush", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(client)], []), "flush")).to_equal(true)
+        val line = _unwrap_opt_text(
+            interpreter_run_abi("rt_io_tcp_read_line", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(server)], []),
+            "read_line"
+        )
+        expect(line ?? "").to_equal("Hi\n")
+
+        val reply_len = _expect_int(
+            interpreter_run_abi("rt_io_tcp_write_text", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(server), Value.String("OK\n")], []),
+            "write_text"
+        )
+        expect(reply_len).to_equal(3)
+        val reply = _unwrap_opt_bytes(
+            interpreter_run_abi("rt_io_tcp_read", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(client), Value.Int(16)], []),
+            "read"
+        )
+        expect(reply ?? []).to_equal([79, 75, 10])
+
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_shutdown", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(client), Value.Int(1)], []), "shutdown")).to_equal(true)
+        val eof = _unwrap_opt_bytes(
+            interpreter_run_abi("rt_io_tcp_read", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(server), Value.Int(16)], []),
+            "read eof"
+        )
+        expect(eof ?? [99]).to_equal([])
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_close", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(client)], []), "close client")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_close", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(server)], []), "close server")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_close", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(listener)], []), "close listener")).to_equal(true)
+
+    it "covers socket_create, bind_fd, listen, accept, connect, and socket flags":
+        val sock = _expect_int(
+            interpreter_run_abi("rt_io_tcp_socket_create", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(0)], []),
+            "socket_create"
+        )
+        expect(sock >= 0).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_set_reuseaddr", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(sock), Value.Bool(true)], []), "set_reuseaddr")).to_equal(true)
+        val _ = interpreter_run_abi("rt_io_tcp_set_reuseport", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(sock), Value.Bool(true)], [])
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_bind_fd", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(sock), Value.String("127.0.0.1:0")], []), "bind_fd")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_listen", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(sock), Value.Int(4)], []), "listen")).to_equal(true)
+        val raw_addr = _unwrap_opt_text(
+            interpreter_run_abi("rt_io_tcp_local_addr", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(sock)], []),
+            "raw local_addr"
+        ) ?? ""
+        expect(raw_addr.starts_with("127.0.0.1:")).to_equal(true)
+        val cli = _expect_int(
+            interpreter_run_abi("rt_io_tcp_connect", "lib.nogc_sync_mut.sffi.net", true, [Value.String(raw_addr)], []),
+            "connect"
+        )
+        expect(cli >= 0).to_equal(true)
+        val srv = _expect_int(
+            interpreter_run_abi("rt_io_tcp_accept", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(sock)], []),
+            "accept"
+        )
+        expect(srv >= 0).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_set_nonblocking", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(srv), Value.Bool(true)], []), "set_nonblocking")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_close", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(cli)], []), "close cli")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_close", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(srv)], []), "close srv")).to_equal(true)
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_close", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(sock)], []), "close sock")).to_equal(true)
+
+    it "rejects bad arity, wrong types, and out-of-range bytes; returns None on negative read size or invalid fd":
+        expect(_abi_err(interpreter_run_abi("rt_io_tcp_bind", "lib.nogc_sync_mut.sffi.net", true, [], []))).to_contain("takes 1 argument")
+        expect(_abi_err(interpreter_run_abi("rt_io_tcp_bind", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(7)], []))).to_contain("must be text")
+        val neg_read = _unwrap_opt_bytes(
+            interpreter_run_abi("rt_io_tcp_read", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(1), Value.Int(-5)], []),
+            "read negative size"
+        )
+        expect(neg_read.is_none()).to_equal(true)
+        expect(_unwrap_opt_bytes(interpreter_run_abi("rt_io_tcp_read", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(-1), Value.Int(16)], []), "read invalid fd").is_none()).to_equal(true)
+        expect(_unwrap_opt_text(interpreter_run_abi("rt_io_tcp_local_addr", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(-1)], []), "local_addr invalid fd").is_none()).to_equal(true)
+        expect(_unwrap_opt_text(interpreter_run_abi("rt_io_tcp_peer_addr", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(-1)], []), "peer_addr invalid fd").is_none()).to_equal(true)
+        expect(_unwrap_opt_text(interpreter_run_abi("rt_io_tcp_read_line", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(-1)], []), "read_line invalid fd").is_none()).to_equal(true)
+        expect(_abi_err(interpreter_run_abi("rt_io_tcp_write", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(1), Value.Array([Value.Int(256)])], []))).to_contain("out of range")
+        expect(_abi_err(interpreter_run_abi("rt_io_tcp_write", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(1), Value.Array([Value.Int(-1)])], []))).to_contain("out of range")
+        expect(_abi_err(interpreter_run_abi("rt_io_tcp_write", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(1), Value.Array([Value.String("a")])], []))).to_contain("byte")
+        expect(_expect_bool(interpreter_run_abi("rt_io_tcp_close", "lib.nogc_sync_mut.sffi.net", true, [Value.Int(-1)], []), "invalid fd close")).to_equal(false)
+
+    it "binds rt_file_open via file_open with exact O_RDONLY/O_RDWR/O_WRONLY/O_RDWR|O_CREAT modes":
+        val missing = "/nonexistent-interp-file-open-check"
+        expect(_expect_int(interpreter_run_abi("rt_file_open", "lib.nogc_sync_mut.sffi.fs", true, [Value.String(missing), Value.Int(0)], []), "mode 0 missing") < 0).to_equal(true)
+        expect(_expect_int(interpreter_run_abi("rt_file_open", "lib.nogc_sync_mut.sffi.fs", true, [Value.String(missing), Value.Int(2)], []), "mode 2 missing") < 0).to_equal(true)
+        expect(_expect_int(interpreter_run_abi("rt_file_open", "lib.nogc_sync_mut.sffi.fs", true, [Value.String(missing), Value.Int(9)], []), "mode 9 returns -1")).to_equal(-1)
+        expect(_abi_err(interpreter_run_abi("rt_file_open", "lib.nogc_sync_mut.sffi.fs", true, [Value.String("x")], []))).to_contain("takes (path, mode)")
+        expect(_abi_err(interpreter_run_abi("rt_file_open", "lib.nogc_sync_mut.sffi.fs", true, [Value.Int(1), Value.Int(0)], []))).to_contain("must be text")
+
+        val tmp_path = "build/tmp_interp_file_open_mode_check.txt"
+        val _ = file_delete(tmp_path)
+        # mode 3 = O_RDWR | O_CREAT (creates file when missing)
+        val fd3 = _expect_int(interpreter_run_abi("rt_file_open", "lib.nogc_sync_mut.sffi.fs", true, [Value.String(tmp_path), Value.Int(3)], []), "mode 3 create")
+        expect(fd3 >= 0).to_equal(true)
+        expect(file_close(fd3 as i32)).to_equal(true)
+        expect(file_write_text(tmp_path, "keep-me")).to_equal(true)
+        # mode 1 = O_RDWR (must NOT truncate existing file)
+        val fd1 = _expect_int(interpreter_run_abi("rt_file_open", "lib.nogc_sync_mut.sffi.fs", true, [Value.String(tmp_path), Value.Int(1)], []), "mode 1 rdwr")
+        expect(fd1 >= 0).to_equal(true)
+        expect(file_close(fd1 as i32)).to_equal(true)
+        expect(file_read_text(tmp_path)).to_equal("keep-me")
+        val _ = file_delete(tmp_path)

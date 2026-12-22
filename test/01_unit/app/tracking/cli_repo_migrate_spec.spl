@@ -1,0 +1,583 @@
+# Unit tests for `simple tracking migrate-repo` (`src/app/tracking/cli_repo_migrate.spl`).
+# Covers `plan`, `export` (fresh + pre-populated destination + idempotent re-export),
+# `supersede` fail-closed SHA/ID rejection with zero writes, and `supersede` with a
+# valid 40-hex SHA across bug shards (+ .md + .csm), todo_db.sdn (+ .csm), and
+# feature_db.sdn (27 cols + feature_disposition), verifying frozen `bug_db.sdn`
+# remains byte-for-byte untouched.
+
+use std.spec.{describe, it, expect}
+use std.io.file_ops.{secure_temp_dir}
+use std.io.dir_ops.{dir_remove_all}
+use std.io_runtime.{file_exists, file_write, read_file_text_result, dir_create_all, dir_list_optional}
+use std.process.{run}
+use std.nogc_sync_mut.database.core.{SdnDatabase}
+use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_write_sealed, CSM_OK}
+use std.nogc_sync_mut.database.bug.{load_bug_database_checked}
+use std.common.database.tracking_taxonomy.{TrackingKind}
+use std.common.database.tracking_policy_v2.{tracking_disposition_to_text}
+use std.nogc_sync_mut.database.tracking_v2_tables.{read_disposition_in_db}
+use app.tracking.cli_repo_migrate.{trk_cmd_migrate_repo}
+
+fn _spec_tmp_dir(tag: text) -> text:
+    # Strictly under /tmp (never /dev/shm).
+    secure_temp_dir("/tmp", tag).unwrap()
+
+fn _spec_read_text(path: text) -> text:
+    match read_file_text_result(path):
+        case Ok(v): v
+        case Err(_): ""
+
+fn _spec_count_csm_files(dir_path: text) -> i64:
+    val entries: [text] = match dir_list_optional(dir_path):
+        case Some(list): list
+        case nil: []
+    var count: i64 = 0
+    for name in entries:
+        if name.ends_with(".csm"):
+            count = count + 1
+    count
+
+fn _spec_count_occurrences(haystack: text, needle: text) -> i64:
+    if needle == "":
+        return 0
+    val parts = haystack.split(needle)
+    parts.len() - 1
+
+fn _spec_seed_donor(donor: text):
+    val bug_dir = "{donor}/doc/08_tracking/bug"
+    val shard_dir = "{bug_dir}/db"
+    val todo_dir = "{donor}/doc/08_tracking/todo"
+    val feat_dir = "{donor}/doc/08_tracking/feature"
+    expect(dir_create_all(shard_dir)).to_equal(true)
+    expect(dir_create_all(todo_dir)).to_equal(true)
+    expect(dir_create_all(feat_dir)).to_equal(true)
+
+    val frozen_bug_db =
+        "strings |id, value|\n\n" +
+        "bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n" +
+        "    frozen_legacy_bug_2026_01_01, P1, open, \"Frozen compiler bug, never touch\", src/compiler/main.spl, 10, NONE, 2026-01-01, 2026-01-01, true\n"
+    expect(csm_write_sealed("{bug_dir}/bug_db.sdn", frozen_bug_db)).to_equal(true)
+
+    val shard_alpha =
+        "strings |id, value|\n\n" +
+        "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n" +
+        "    bug_alpha, P2, open, \"SimpleOS window title, with \\\"escaped\\\" quote\", src/os/wm/win.spl, 42, doc/08_tracking/bug/bug_alpha.md, 2026-10-01, 2026-10-02, true\n\n" +
+        "bug_descriptions |bug_id, line_num, content|\n" +
+        "    bug_alpha, 0, \"Window manager border glitch on \\\"4K\\\" framebuffer\"\n\n" +
+        "bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|\n" +
+        "    bug_alpha, platform_specific, simpleos.driver, implementation, candidate, src/os/wm/win.spl, triage-ref-1, 2026-12-15, spec\n\n" +
+        "bug_scope_selectors |bug_id, group_id, dimension, value|\n" +
+        "    bug_alpha, primary, target_os, simpleos\n"
+    expect(csm_write_sealed("{shard_dir}/bug_alpha.sdn", shard_alpha)).to_equal(true)
+
+    val md_alpha =
+        "# SimpleOS window title glitch\n\n" +
+        "- **Status:** OPEN (P2)\n" +
+        "**Area:** src/os/wm/win.spl\n\n" +
+        "Details remain in shard.\n"
+    expect(file_write("{bug_dir}/bug_alpha.md", md_alpha)).to_equal(true)
+
+    val shard_stay =
+        "strings |id, value|\n\n" +
+        "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n" +
+        "    bug_stay, P1, open, \"Compiler MIR bug stays in simple\", src/compiler/50.mir/pass.spl, 7, NONE, 2026-10-05, 2026-10-05, true\n"
+    expect(csm_write_sealed("{shard_dir}/bug_stay.sdn", shard_stay)).to_equal(true)
+
+    val todo_db_body =
+        "todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|\n" +
+        "    42, TODO, os, P2, \"Wire SimpleOS \"\"virtio\"\", ring wakeup\", src/os/drivers/virtio.spl, 88, bug_alpha, \"2026-12-10 triage, waiting on guest boot\", open, true\n" +
+        "    107, TODO, compiler, P1, \"Keep compiler MIR TODO in donor\", src/compiler/50.mir/lower.spl, 19, , , open, true\n" +
+        "    420, TODO, runtime, P3, \"Prefix-distinct ID 420 must not match 42\", src/runtime/gc.c, 5, , , open, true\n\n" +
+        "todo_classification |todo_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|\n" +
+        "    42, platform_specific, simpleos.driver, implementation, reviewed, src/os/drivers/virtio.spl, doc/03_plan/triage.md, 2026-12-15, spec\n" +
+        "    107, common, compiler.mir, implementation, candidate, src/compiler/50.mir/lower.spl, , 2026-12-15, spec\n\n" +
+        "todo_scope_selectors |todo_id, group_id, dimension, value|\n" +
+        "    42, primary, target_os, simpleos\n" +
+        "    42, primary, device, qemu\n" +
+        "    107, primary, stage, stage2\n\n" +
+        "todo_acceptance |todo_id, criterion_id, test_ref, route_ref, policy, requirement_ref|\n" +
+        "    42, crit_virtio, test/03_system/os/virtio_spec.spl, primary, one_eligible, REQ-OS-42\n\n" +
+        "todo_effort |todo_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|\n" +
+        "    42, est_init_active, remaining, active, estimated, 30, 60, 120, medium, , triage-est, 2026-12-15, spec\n\n" +
+        "todo_acceptance_receipts |todo_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|\n" +
+        "    42, crit_virtio, rec_1, skip, 0, qemu-x86_64, native, llvm, stage3, 1111111111111111111111111111111111111111, , logs/qemu.txt, 2026-12-15\n\n" +
+        "todo_blockers |todo_id, blocker_id, kind, target_ref, resume_condition, recorded_at|\n" +
+        "    42, blk_1, guest_image, simpleos_img, \"boot guest image in QEMU\", 2026-12-15\n"
+    expect(csm_write_sealed("{todo_dir}/todo_db.sdn", todo_db_body)).to_equal(true)
+
+    val feat_db_body =
+        "# Canonical feature tracking database.\n" +
+        "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, integration_tests, guide, external_system, external_id, external_url, last_synced_at, created_at, updated_at, valid|\n" +
+        "    \"FR-SPLIT-01\",\"os_—_acpi\",\"qemu\",\"os (src/os/kernel/acpi/)\",\"ACPI HPET walker\",\"Walk RSDP -> XSDT, handling \"\"HPET\"\" and comma, safely\",\"open\",\"P1\",\"doc/08_tracking/feature/os_requests.md\",\"\",\"\",\"\",\"\",\"`doc/05_design/acpi.md`\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"2026-04-18\",\"2026-04-18\",true\n" +
+        "    \"FR-STAY-99\",\"compiler\",\"\",\"compiler\",\"Keep compiler feature in simple\",\"Stays in donor repo\",\"open\",\"P0\",\"doc/08_tracking/feature/compiler_requests.md\",\"\",\"\",\"\",\"\",\"tbd\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"2026-04-20\",\"2026-04-20\",true\n\n" +
+        "feature_classification |feature_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|\n" +
+        "    FR-SPLIT-01, platform_specific, simpleos.kernel, implementation, candidate, src/os/kernel/acpi/, , 2026-12-14, spec\n" +
+        "    FR-STAY-99, common, compiler.hir, implementation, candidate, src/compiler/20.hir/, , 2026-12-14, spec\n\n" +
+        "feature_effort |feature_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|\n" +
+        "    FR-SPLIT-01, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-14, spec\n\n" +
+        "feature_intake |feature_id, intake_state, raw_status, recorded_at|\n" +
+        "    \"FR-SPLIT-01\", \"accepted\", \"current\", \"2026-12-14\"\n" +
+        "    \"FR-STAY-99\", \"accepted\", \"current\", \"2026-12-14\"\n\n" +
+        "feature_scope_selectors |feature_id, group_id, dimension, value|\n" +
+        "    FR-SPLIT-01, primary, target_os, simpleos\n" +
+        "    FR-SPLIT-01, primary, target_arch, x86_64\n"
+    expect(file_write("{feat_dir}/feature_db.sdn", feat_db_body)).to_equal(true)
+
+describe "simple tracking migrate-repo unit specification":
+    it "validates donor IDs in plan mode and fails closed on missing or malformed IDs without touching bug_db.sdn":
+        val ws = _spec_tmp_dir("trk-rm-plan")
+        val donor = "{ws}/donor"
+        _spec_seed_donor(donor)
+        val bug_db_path = "{donor}/doc/08_tracking/bug/bug_db.sdn"
+        val bug_db_before = _spec_read_text(bug_db_path)
+
+        val rc_ok = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=plan",
+            "--donor={donor}",
+            "--dest-repo=ormastes/simple-os",
+            "--bugs=bug_alpha",
+            "--todos=42",
+            "--features=FR-SPLIT-01",
+            "--date=2026-12-22"
+        ])
+        expect(rc_ok).to_equal(0)
+
+        val rc_missing_bug = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=plan",
+            "--donor={donor}",
+            "--bugs=no_such_bug"
+        ])
+        expect(rc_missing_bug).to_equal(1)
+
+        val rc_missing_todo = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=plan",
+            "--donor={donor}",
+            "--todos=9999"
+        ])
+        expect(rc_missing_todo).to_equal(1)
+
+        val rc_bad_todo = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=plan",
+            "--donor={donor}",
+            "--todos=not_numeric"
+        ])
+        expect(rc_bad_todo).to_equal(1)
+
+        val rc_missing_feat = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=plan",
+            "--donor={donor}",
+            "--features=FR-MISSING"
+        ])
+        expect(rc_missing_feat).to_equal(1)
+
+        expect(_spec_read_text(bug_db_path)).to_equal(bug_db_before)
+        expect(dir_remove_all(ws)).to_equal(true)
+
+    it "exports bugs, todos, and features into a fresh destination and is byte-idempotent on re-export":
+        val ws = _spec_tmp_dir("trk-rm-export-fresh")
+        val donor = "{ws}/donor"
+        val dest = "{ws}/dest"
+        _spec_seed_donor(donor)
+        val donor_bug_db_path = "{donor}/doc/08_tracking/bug/bug_db.sdn"
+        val donor_bug_db_before = _spec_read_text(donor_bug_db_path)
+
+        val export_args = [
+            "migrate-repo",
+            "--mode=export",
+            "--donor={donor}",
+            "--dest={dest}",
+            "--dest-repo=ormastes/simple-os",
+            "--bugs=bug_alpha",
+            "--todos=42",
+            "--features=FR-SPLIT-01",
+            "--date=2026-12-22"
+        ]
+        expect(trk_cmd_migrate_repo(export_args)).to_equal(0)
+
+        val dest_readme = "{dest}/doc/08_tracking/README.md"
+        val dest_bug_db = "{dest}/doc/08_tracking/bug/bug_db.sdn"
+        val dest_shard_dir = "{dest}/doc/08_tracking/bug/db"
+        val dest_shard = "{dest_shard_dir}/bug_alpha.sdn"
+        val dest_md = "{dest}/doc/08_tracking/bug/bug_alpha.md"
+        val dest_todo = "{dest}/doc/08_tracking/todo/todo_db.sdn"
+        val dest_feat = "{dest}/doc/08_tracking/feature/feature_db.sdn"
+
+        expect(file_exists(dest_readme)).to_equal(true)
+        expect(file_exists(dest_bug_db)).to_equal(true)
+        expect(file_exists(dest_shard)).to_equal(true)
+        expect(file_exists(dest_md)).to_equal(true)
+        expect(file_exists(dest_todo)).to_equal(true)
+        expect(file_exists(dest_feat)).to_equal(true)
+        expect(file_exists("{dest_shard_dir}/bug_stay.sdn")).to_equal(false)
+        expect(_spec_count_csm_files(dest_shard_dir)).to_equal(0)
+
+        # Verify exported todo_db preserves numeric ID 42 + all 6 v2 side tables and excludes 107 and 420.
+        val todo_text_1 = _spec_read_text(dest_todo)
+        expect(todo_text_1).to_contain("    42, TODO, os, P2,")
+        expect(todo_text_1).to_contain("\"\"virtio\"\", ring wakeup")
+        expect(_spec_count_occurrences(todo_text_1, "    107,")).to_equal(0)
+        expect(_spec_count_occurrences(todo_text_1, "    420,")).to_equal(0)
+
+        val loaded_todo_opt = SdnDatabase.load(dest_todo)
+        expect(loaded_todo_opt.?).to_equal(true)
+        val loaded_todo = loaded_todo_opt.unwrap()
+        expect(loaded_todo.get_table("todos").unwrap().rows.len()).to_equal(1)
+        expect(loaded_todo.get_table("todos").unwrap().rows[0].get("id") ?? "").to_equal("42")
+        expect(loaded_todo.get_table("todo_classification").unwrap().rows.len()).to_equal(1)
+        expect(loaded_todo.get_table("todo_scope_selectors").unwrap().rows.len()).to_equal(2)
+        expect(loaded_todo.get_table("todo_acceptance").unwrap().rows.len()).to_equal(1)
+        expect(loaded_todo.get_table("todo_effort").unwrap().rows.len()).to_equal(1)
+        expect(loaded_todo.get_table("todo_acceptance_receipts").unwrap().rows.len()).to_equal(1)
+        expect(loaded_todo.get_table("todo_blockers").unwrap().rows.len()).to_equal(1)
+
+        # Verify exported feature_db preserves 27-col FR-SPLIT-01 + all 4 side tables and excludes FR-STAY-99.
+        val feat_text_1 = _spec_read_text(dest_feat)
+        expect(feat_text_1).to_contain("\"FR-SPLIT-01\"")
+        expect(feat_text_1).to_contain("\"\"HPET\"\"")
+        expect(_spec_count_occurrences(feat_text_1, "FR-STAY-99")).to_equal(0)
+
+        val loaded_feat_opt = SdnDatabase.load(dest_feat)
+        expect(loaded_feat_opt.?).to_equal(true)
+        val loaded_feat = loaded_feat_opt.unwrap()
+        expect(loaded_feat.get_table("features").unwrap().columns.len()).to_equal(27)
+        expect(loaded_feat.get_table("features").unwrap().rows.len()).to_equal(1)
+        expect(loaded_feat.get_table("features").unwrap().rows[0].get("id") ?? "").to_equal("FR-SPLIT-01")
+        expect(loaded_feat.get_table("feature_classification").unwrap().rows.len()).to_equal(1)
+        expect(loaded_feat.get_table("feature_effort").unwrap().rows.len()).to_equal(1)
+        expect(loaded_feat.get_table("feature_intake").unwrap().rows.len()).to_equal(1)
+        expect(loaded_feat.get_table("feature_scope_selectors").unwrap().rows.len()).to_equal(2)
+
+        val shard_text_1 = _spec_read_text(dest_shard)
+        val md_text_1 = _spec_read_text(dest_md)
+
+        # Re-run export idempotently: zero duplicate rows, byte-identical files.
+        expect(trk_cmd_migrate_repo(export_args)).to_equal(0)
+        expect(_spec_read_text(dest_shard)).to_equal(shard_text_1)
+        expect(_spec_read_text(dest_md)).to_equal(md_text_1)
+        expect(_spec_read_text(dest_todo)).to_equal(todo_text_1)
+        expect(_spec_read_text(dest_feat)).to_equal(feat_text_1)
+        expect(_spec_read_text(donor_bug_db_path)).to_equal(donor_bug_db_before)
+
+        expect(dir_remove_all(ws)).to_equal(true)
+
+    it "preserves pre-existing destination files and rows when exporting into an initialized repo":
+        val ws = _spec_tmp_dir("trk-rm-export-existing")
+        val donor = "{ws}/donor"
+        val dest = "{ws}/dest_existing"
+        _spec_seed_donor(donor)
+
+        expect(dir_create_all("{dest}/doc/08_tracking/bug/db")).to_equal(true)
+        expect(dir_create_all("{dest}/doc/08_tracking/todo")).to_equal(true)
+        expect(dir_create_all("{dest}/doc/08_tracking/feature")).to_equal(true)
+
+        val custom_readme = "# Custom Satellite Tracking README\n"
+        expect(file_write("{dest}/doc/08_tracking/README.md", custom_readme)).to_equal(true)
+        val existing_shard =
+            "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n" +
+            "    preexisting_bug, P3, open, \"Existing satellite bug\", src/main.spl, 1, NONE, 2026-11-01, 2026-11-01, true\n"
+        expect(file_write("{dest}/doc/08_tracking/bug/db/preexisting_bug.sdn", existing_shard)).to_equal(true)
+
+        val existing_todo =
+            "todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|\n" +
+            "    7, TODO, kernel, P2, \"Pre-existing satellite TODO 7\", src/boot.spl, 3, , , open, true\n\n" +
+            "todo_classification |todo_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|\n" +
+            "    7, platform_specific, simpleos.kernel, implementation, candidate, src/boot.spl, , 2026-12-01, init\n"
+        expect(file_write("{dest}/doc/08_tracking/todo/todo_db.sdn", existing_todo)).to_equal(true)
+
+        val existing_feat =
+            "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, integration_tests, guide, external_system, external_id, external_url, last_synced_at, created_at, updated_at, valid|\n" +
+            "    \"FR-PRE-00\",\"os\",\"\",\"os\",\"Existing satellite feature\",\"Kept intact\",\"open\",\"P2\",\"doc/req.md\",\"\",\"\",\"\",\"\",\"tbd\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"2026-05-01\",\"2026-05-01\",true\n"
+        expect(file_write("{dest}/doc/08_tracking/feature/feature_db.sdn", existing_feat)).to_equal(true)
+
+        val rc = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=export",
+            "--donor={donor}",
+            "--dest={dest}",
+            "--dest-repo=ormastes/simple-os",
+            "--bugs=bug_alpha",
+            "--todos=42",
+            "--features=FR-SPLIT-01"
+        ])
+        expect(rc).to_equal(0)
+
+        expect(_spec_read_text("{dest}/doc/08_tracking/README.md")).to_equal(custom_readme)
+        expect(_spec_read_text("{dest}/doc/08_tracking/bug/db/preexisting_bug.sdn")).to_equal(existing_shard)
+        expect(file_exists("{dest}/doc/08_tracking/bug/db/bug_alpha.sdn")).to_equal(true)
+
+        val todo_db = SdnDatabase.load("{dest}/doc/08_tracking/todo/todo_db.sdn").unwrap()
+        expect(todo_db.get_table("todos").unwrap().rows.len()).to_equal(2)
+        expect(todo_db.get_table("todos").unwrap().rows[0].get("id") ?? "").to_equal("7")
+        expect(todo_db.get_table("todos").unwrap().rows[1].get("id") ?? "").to_equal("42")
+        expect(todo_db.get_table("todo_classification").unwrap().rows.len()).to_equal(2)
+
+        val feat_db = SdnDatabase.load("{dest}/doc/08_tracking/feature/feature_db.sdn").unwrap()
+        expect(feat_db.get_table("features").unwrap().rows.len()).to_equal(2)
+        expect(feat_db.get_table("features").unwrap().rows[0].get("id") ?? "").to_equal("FR-PRE-00")
+        expect(feat_db.get_table("features").unwrap().rows[1].get("id") ?? "").to_equal("FR-SPLIT-01")
+
+        expect(dir_remove_all(ws)).to_equal(true)
+
+    it "rejects invalid dest-sha values and missing IDs in supersede mode fail-closed with zero writes":
+        val ws = _spec_tmp_dir("trk-rm-supersede-reject")
+        val donor = "{ws}/donor"
+        _spec_seed_donor(donor)
+
+        val bug_db_p = "{donor}/doc/08_tracking/bug/bug_db.sdn"
+        val shard_p = "{donor}/doc/08_tracking/bug/db/bug_alpha.sdn"
+        val md_p = "{donor}/doc/08_tracking/bug/bug_alpha.md"
+        val todo_p = "{donor}/doc/08_tracking/todo/todo_db.sdn"
+        val feat_p = "{donor}/doc/08_tracking/feature/feature_db.sdn"
+
+        val snap_bug_db = _spec_read_text(bug_db_p)
+        val snap_shard = _spec_read_text(shard_p)
+        val snap_md = _spec_read_text(md_p)
+        val snap_todo = _spec_read_text(todo_p)
+        val snap_feat = _spec_read_text(feat_p)
+
+        val bad_shas = [
+            "",
+            "b2f92d4",
+            "main",
+            "release/1.0.0",
+            "B2F92D4C76F1B8F338E09BFB4671C703A7BCDC07",
+            "b2f92d4c76f1b8f338e09bfb4671c703a7bcdc0g"
+        ]
+        for bad_sha in bad_shas:
+            val rc = trk_cmd_migrate_repo([
+                "migrate-repo",
+                "--mode=supersede",
+                "--donor={donor}",
+                "--dest-repo=ormastes/simple-os",
+                "--dest-sha={bad_sha}",
+                "--bugs=bug_alpha",
+                "--todos=42",
+                "--features=FR-SPLIT-01",
+                "--date=2026-12-22"
+            ])
+            expect(rc).to_equal(1)
+
+        # Valid 40-hex SHA paired with one unknown TODO must also abort before mutating bug_alpha.sdn.
+        val valid_sha = "b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07"
+        val rc_partial = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=supersede",
+            "--donor={donor}",
+            "--dest-repo=ormastes/simple-os",
+            "--dest-sha={valid_sha}",
+            "--bugs=bug_alpha",
+            "--todos=42,99999",
+            "--features=FR-SPLIT-01",
+            "--date=2026-12-22"
+        ])
+        expect(rc_partial).to_equal(1)
+
+        # Valid 40-hex SHA with --dry-run must exit 0 with zero writes.
+        val rc_dry = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=supersede",
+            "--donor={donor}",
+            "--dest-repo=ormastes/simple-os",
+            "--dest-sha={valid_sha}",
+            "--bugs=bug_alpha",
+            "--todos=42",
+            "--features=FR-SPLIT-01",
+            "--date=2026-12-22",
+            "--dry-run"
+        ])
+        expect(rc_dry).to_equal(0)
+
+        expect(_spec_read_text(bug_db_p)).to_equal(snap_bug_db)
+        expect(_spec_read_text(shard_p)).to_equal(snap_shard)
+        expect(_spec_read_text(md_p)).to_equal(snap_md)
+        expect(_spec_read_text(todo_p)).to_equal(snap_todo)
+        expect(_spec_read_text(feat_p)).to_equal(snap_feat)
+
+        expect(dir_remove_all(ws)).to_equal(true)
+
+    it "supersedes bug shards, markdown status, todo_db, and feature_db with a valid 40-hex SHA while leaving bug_db.sdn untouched":
+        val ws = _spec_tmp_dir("trk-rm-supersede-ok")
+        val donor = "{ws}/donor"
+        _spec_seed_donor(donor)
+
+        val bug_db_p = "{donor}/doc/08_tracking/bug/bug_db.sdn"
+        val shard_alpha_p = "{donor}/doc/08_tracking/bug/db/bug_alpha.sdn"
+        val shard_stay_p = "{donor}/doc/08_tracking/bug/db/bug_stay.sdn"
+        val md_alpha_p = "{donor}/doc/08_tracking/bug/bug_alpha.md"
+        val todo_p = "{donor}/doc/08_tracking/todo/todo_db.sdn"
+        val feat_p = "{donor}/doc/08_tracking/feature/feature_db.sdn"
+
+        val snap_bug_db = _spec_read_text(bug_db_p)
+        val snap_shard_stay = _spec_read_text(shard_stay_p)
+        val sha40 = "b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07"
+
+        val rc = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=supersede",
+            "--donor={donor}",
+            "--dest-repo=ormastes/simple-os",
+            "--dest-sha={sha40}",
+            "--bugs=bug_alpha",
+            "--todos=42",
+            "--features=FR-SPLIT-01",
+            "--date=2026-12-22"
+        ])
+        expect(rc).to_equal(0)
+
+        # 1. Frozen bug_db.sdn and unmigrated sibling shard are byte-identical untouched.
+        expect(_spec_read_text(bug_db_p)).to_equal(snap_bug_db)
+        expect(csm_verify(bug_db_p, _spec_read_text(bug_db_p)).state).to_equal(CSM_OK)
+        expect(_spec_read_text(shard_stay_p)).to_equal(snap_shard_stay)
+
+        # 2. Bug shard is closed, carries exact bug_disposition URL, resealed .csm, and loads via BugDatabase.
+        val shard_after = _spec_read_text(shard_alpha_p)
+        expect(csm_verify(shard_alpha_p, shard_after).state).to_equal(CSM_OK)
+        expect(shard_after).to_contain("    bug_alpha, P2, closed, \"SimpleOS window title, with \\\"escaped\\\" quote\", src/os/wm/win.spl, 42, doc/08_tracking/bug/bug_alpha.md, 2026-10-01, 2026-12-22, true")
+        expect(shard_after).to_contain("    bug_alpha, superseded, , https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/bug_alpha.sdn, 2026-12-22, repo-split-migration")
+
+        val merged_bug_res = load_bug_database_checked(bug_db_p)
+        expect(merged_bug_res.is_ok()).to_equal(true)
+        val merged_bug_db = merged_bug_res.unwrap()
+        val bug_disp = read_disposition_in_db(merged_bug_db.db, TrackingKind.Bug, "bug_alpha")
+        expect(bug_disp.?).to_equal(true)
+        expect(tracking_disposition_to_text(bug_disp.unwrap().disposition)).to_equal("superseded")
+
+        # 3. Matching bug/<id>.md Status line updated cleanly.
+        val md_after = _spec_read_text(md_alpha_p)
+        expect(md_after).to_contain("- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/bug_alpha.sdn)")
+
+        # 4. Donor todo_db.sdn closes 42 with transfer note + todo_disposition, reseals .csm, and leaves 107 & 420 open.
+        val todo_after = _spec_read_text(todo_p)
+        expect(csm_verify(todo_p, todo_after).state).to_equal(CSM_OK)
+        expect(todo_after).to_contain("    42, superseded, , https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/todo/todo_db.sdn, 2026-12-22, repo-split-migration")
+        val loaded_todo = SdnDatabase.load(todo_p).unwrap()
+        val todos_tbl = loaded_todo.get_table("todos").unwrap()
+        expect(todos_tbl.rows.len()).to_equal(3)
+        expect(todos_tbl.rows[0].get("id") ?? "").to_equal("42")
+        expect(todos_tbl.rows[0].get("status") ?? "").to_equal("closed")
+        expect(todos_tbl.rows[0].get("blocked") ?? "").to_contain("2026-12-10 triage, waiting on guest boot")
+        expect(todos_tbl.rows[0].get("blocked") ?? "").to_contain("2026-12-22 repo-split-migration: superseded by https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/todo/todo_db.sdn")
+        expect(todos_tbl.rows[1].get("id") ?? "").to_equal("107")
+        expect(todos_tbl.rows[1].get("status") ?? "").to_equal("open")
+        expect(todos_tbl.rows[2].get("id") ?? "").to_equal("420")
+        expect(todos_tbl.rows[2].get("status") ?? "").to_equal("open")
+        val todo_disp = read_disposition_in_db(loaded_todo, TrackingKind.Todo, "42")
+        expect(todo_disp.?).to_equal(true)
+        expect(tracking_disposition_to_text(todo_disp.unwrap().disposition)).to_equal("superseded")
+
+        # 5. Donor feature_db.sdn closes FR-SPLIT-01, sets external_* + dates (27 cols), upserts feature_disposition, and leaves FR-STAY-99 open.
+        val feat_after = _spec_read_text(feat_p)
+        expect(feat_after).to_contain("    FR-SPLIT-01, superseded, , https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/feature/feature_db.sdn, 2026-12-22, repo-split-migration")
+        val loaded_feat = SdnDatabase.load(feat_p).unwrap()
+        val feats_tbl = loaded_feat.get_table("features").unwrap()
+        expect(feats_tbl.columns.len()).to_equal(27)
+        expect(feats_tbl.rows.len()).to_equal(2)
+        expect(feats_tbl.rows[0].get("id") ?? "").to_equal("FR-SPLIT-01")
+        expect(feats_tbl.rows[0].get("status") ?? "").to_equal("closed")
+        expect(feats_tbl.rows[0].get("external_system") ?? "").to_equal("github")
+        expect(feats_tbl.rows[0].get("external_id") ?? "").to_equal("ormastes/simple-os:FR-SPLIT-01")
+        expect(feats_tbl.rows[0].get("external_url") ?? "").to_equal("https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/feature/feature_db.sdn")
+        expect(feats_tbl.rows[0].get("last_synced_at") ?? "").to_equal("2026-12-22")
+        expect(feats_tbl.rows[0].get("updated_at") ?? "").to_equal("2026-12-22")
+        expect(feats_tbl.rows[1].get("id") ?? "").to_equal("FR-STAY-99")
+        expect(feats_tbl.rows[1].get("status") ?? "").to_equal("open")
+        val feat_disp = read_disposition_in_db(loaded_feat, TrackingKind.Feature, "FR-SPLIT-01")
+        expect(feat_disp.?).to_equal(true)
+        expect(tracking_disposition_to_text(feat_disp.unwrap().disposition)).to_equal("superseded")
+
+        # 6. Verify check-sdn-row-shape.shs passes with 0 malformed rows on all superseded files.
+        val r_shard = run("/bin/sh", ["scripts/check/check-sdn-row-shape.shs", shard_alpha_p])
+        expect(r_shard.exit_code).to_equal(0)
+        expect(r_shard.stdout).to_contain("0 malformed")
+
+        val r_todo = run("/bin/sh", ["scripts/check/check-sdn-row-shape.shs", todo_p])
+        expect(r_todo.exit_code).to_equal(0)
+        expect(r_todo.stdout).to_contain("0 malformed")
+
+        val r_feat = run("/bin/sh", ["scripts/check/check-sdn-row-shape.shs", feat_p])
+        expect(r_feat.exit_code).to_equal(0)
+        expect(r_feat.stdout).to_contain("0 malformed")
+
+        val r_md = run("/bin/sh", ["scripts/check/check-bug-status-consistency.shs", "--root", donor])
+        expect(r_md.exit_code).to_equal(0)
+        expect(r_md.stdout).to_contain("0 disagreement(s)")
+
+        expect(dir_remove_all(ws)).to_equal(true)
+
+    it "is idempotent on repeated supersede and inserts Status line when bug markdown lacked one":
+        val ws = _spec_tmp_dir("trk-rm-supersede-idem")
+        val donor = "{ws}/donor"
+        _spec_seed_donor(donor)
+
+        # Replace bug_alpha.md with a doc lacking a Status line to verify fail-closed insertion.
+        val md_no_status = "# Bug without status header\n\nSymptom details.\n"
+        val md_p = "{donor}/doc/08_tracking/bug/bug_alpha.md"
+        expect(file_write(md_p, md_no_status)).to_equal(true)
+
+        val sha40 = "7a21e312b8b945b5f2ba3b36e6df8e8c425f1ee7"
+        val sup_args = [
+            "migrate-repo",
+            "--mode=supersede",
+            "--donor={donor}",
+            "--dest-repo=ormastes/simple-browser",
+            "--dest-sha={sha40}",
+            "--bugs=bug_alpha",
+            "--todos=42",
+            "--features=FR-SPLIT-01",
+            "--date=2026-12-22"
+        ]
+        expect(trk_cmd_migrate_repo(sup_args)).to_equal(0)
+
+        val shard_1 = _spec_read_text("{donor}/doc/08_tracking/bug/db/bug_alpha.sdn")
+        val md_1 = _spec_read_text(md_p)
+        val todo_1 = _spec_read_text("{donor}/doc/08_tracking/todo/todo_db.sdn")
+        val feat_1 = _spec_read_text("{donor}/doc/08_tracking/feature/feature_db.sdn")
+
+        expect(md_1).to_contain("Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-browser/blob/7a21e312b8b945b5f2ba3b36e6df8e8c425f1ee7/doc/08_tracking/bug/db/bug_alpha.sdn)")
+
+        # Re-running supersede must not duplicate disposition rows or append duplicate transfer notes.
+        expect(trk_cmd_migrate_repo(sup_args)).to_equal(0)
+        expect(_spec_read_text("{donor}/doc/08_tracking/bug/db/bug_alpha.sdn")).to_equal(shard_1)
+        expect(_spec_read_text(md_p)).to_equal(md_1)
+        expect(_spec_read_text("{donor}/doc/08_tracking/todo/todo_db.sdn")).to_equal(todo_1)
+        expect(_spec_read_text("{donor}/doc/08_tracking/feature/feature_db.sdn")).to_equal(feat_1)
+        expect(_spec_count_occurrences(todo_1, "repo-split-migration: superseded by")).to_equal(1)
+
+        expect(dir_remove_all(ws)).to_equal(true)
+
+    it "honors export --dry-run with zero filesystem writes and rejects donor equal to dest":
+        val ws = _spec_tmp_dir("trk-rm-export-dry")
+        val donor = "{ws}/donor"
+        val dest = "{ws}/dest_dry"
+        _spec_seed_donor(donor)
+
+        val rc_same = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=export",
+            "--donor={donor}",
+            "--dest={donor}",
+            "--dest-repo=ormastes/simple-os",
+            "--bugs=bug_alpha"
+        ])
+        expect(rc_same).to_equal(1)
+
+        val rc_dry = trk_cmd_migrate_repo([
+            "migrate-repo",
+            "--mode=export",
+            "--donor={donor}",
+            "--dest={dest}",
+            "--dest-repo=ormastes/simple-os",
+            "--bugs=bug_alpha",
+            "--todos=42",
+            "--features=FR-SPLIT-01",
+            "--dry-run"
+        ])
+        expect(rc_dry).to_equal(0)
+        expect(file_exists("{dest}/doc/08_tracking/README.md")).to_equal(false)
+
+        expect(dir_remove_all(ws)).to_equal(true)
