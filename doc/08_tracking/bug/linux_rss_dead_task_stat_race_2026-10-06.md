@@ -31,7 +31,9 @@ The cap confirmation (`proc_task_exited` and the parent check in
 `cgroup_charge_kib`) treated the same record as a live task; both now count it as
 exited. That path runs only once summed RSS is at the cap.
 
-Still open, older than this fix and found in its review:
+Still open, older than this fix and found in its review (bug records
+`rss_guard_misses_process_with_exited_first_thread_2026-12-22` and
+`rss_guard_cgroup_check_dies_on_member_exit_2026-12-22`):
 - A process whose first thread has exited while others run shows as `Z` with RSS 0,
   so the guard misses its memory (reproduced with a 200 MB process).
 - `verify_independent_cgroup` dies if a member exits between the snapshot and the
