@@ -1,5 +1,14 @@
 # stage-3 MIR divergence — minimal repro + frontend-localization (2026-12-22, lane fx1)
 
+> **2026-12-22 fx2 annotation (append-only correction):** the locator-string
+> localization in §4-§6 of this doc is refuted by byte-level re-inspection —
+> P3a's 7812-byte parser-v5 artifact contains ALL six locator strings (it is a
+> superset of S2's pool), and the "stale generated CLI surface" is the runtime
+> CWD workspace-hash gate, not link hygiene. The true trigger is the SCV
+> snapshot compile path. See
+> `doc/08_tracking/evidence/stage3_mir_divergence_fx2_2026-12-22.md` before
+> using this doc's fix-lane recipe.
+
 Extends `doc/08_tracking/evidence/win_bootstrap_2026-12-22g/diagnosis_09_p3b_mir_erased_generic_record_identity.md`
 (merged diagnosis_09, PR #19526). Bug record:
 `doc/08_tracking/bug/db/2026-12-22_stage3_mir_erased_generic_record_identity_divergence.sdn`.
