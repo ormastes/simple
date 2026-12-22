@@ -12,7 +12,8 @@ use common.ui.theme_package_wire.{
 }
 use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
 use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
-use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+use common.ui.theme_render_snapshot.{ThemeDesktopChrome, ThemeRenderSnapshot}
+use common.ui.wm_theme_chrome_layout.{wm_theme_chrome_present, wm_theme_chrome_unchecked}
 use common.ui.window_scene.{WM_CONTENT_DAMAGE_FULL, WM_CONTENT_ORIGIN_SIMPLE_WEB, WmContentFrame, wm_content_frame_checksum}
 use nogc_sync_mut.ui.theme_package.{default_theme_id, resolve_theme_alias, theme_package_render_snapshot}
 use common.ui.wm_chrome_theme.{
@@ -48,6 +49,10 @@ fn _canonical_theme_id(theme: text) -> text:
     """Resolve empty strings and theme aliases even when config/themes/theme.sdn
     is absent (such as on diskless baremetal SimpleOS images)."""
     val requested = if theme == "": _active_or_default_wm_theme_id() else: theme
+    # The installed theme is itself. The names below stand in for themes that
+    # are not installed.
+    if requested == active_wm_theme_id():
+        return requested
     val aliased = resolve_theme_alias(requested)
     if (aliased == "light" or aliased == "glass_light" or aliased == "fluid" or
         aliased == "liquid" or aliased == "fluid_light"):
@@ -187,6 +192,21 @@ fn _wm_content_open_tag(css: text, solid_css: text, text_css: text) -> text:
         return "<div id='wm-app-content' class='wm-app-content wm-window-content' data-wm-theme-fallback='solid-material' data-wm-theme-bg='{well_css}' data-wm-theme-fg='{text_css}'>"
     "<div id='wm-app-content' class='wm-app-content widget-panel' data-wm-theme-material-mode='engine2d-cpu-composited-material-v1' data-wm-theme-fallback='solid-material' data-wm-theme-bg='{solid_css}' data-wm-theme-fg='{text_css}'>"
 
+fn _theme_content_padding_css(chrome: ThemeDesktopChrome, body_html: text) -> text:
+    """The theme's padding for a plain page, or "".
+
+    The theme writes it as `.wm-window > .wm-window-content`. A page painted
+    alone has no window element around it, so that rule never matches. As in
+    the theme, a page that brings its own bars or panels gets none.
+    """
+    if not chrome.present or chrome.content_padding_px <= 0:
+        return ""
+    for own in ["widget-sidebar", "widget-command-bar", "widget-navigation-bar", "widget-statusbar", "widget-panel", "data-ui-structured"]:
+        if body_html.contains(own):
+            return ""
+    val padding = "{chrome.content_padding_px}px"
+    " .wm-app-content {{ box-sizing: border-box; padding: " + padding + "; }}"
+
 fn _simple_web_structural_css() -> text:
     ".wm-app-container { min-height: 100vh; } .wm-app-titlebar { height: 24px; } .wm-app-content { min-height: calc(100vh - 24px); }"
 
@@ -198,6 +218,7 @@ fn _resolved_theme_package_css(theme: text) -> text:
     val pkg_snapshot = theme_package_render_snapshot(canonical_theme)
     if val Some(snap) = _resolved_snapshot_from_package(pkg_snapshot, canonical_theme):
         return snap.composed_css
+    print "[wm-content] theme-missing id={canonical_theme}"
     ""
 
 fn _resolved_theme_source_fingerprint(theme: text) -> text:
@@ -237,7 +258,8 @@ fn _simple_web_content_render_request_from_snapshot(
             WEB_RENDER_TARGET_SIMPLE_WEB, "", "", "", "", 0, 0
         )
     val css = _simple_web_window_css_with_snapshot(snapshot)
-    val app_css = css + "body { margin: 0; overflow: hidden; background: var(--app-surface); color: var(--ui-fg); } #app { min-height: 100vh; padding: 0; } .wm-app-content { min-height: 100vh; color: var(--ui-fg); }"
+    val app_css = css + "body { margin: 0; overflow: hidden; background: var(--app-surface); color: var(--ui-fg); } #app { min-height: 100vh; padding: 0; } .wm-app-content { min-height: 100vh; color: var(--ui-fg); }" +
+        _theme_content_padding_css(snapshot.chrome, body_html)
     val solid_css = _theme_rgb_css(
         snapshot.material.solid_fallback_rgba
     )
@@ -337,12 +359,18 @@ fn simple_web_content_full_html_matches_install_wire(
                 projection, theme_revision, html
             )
 
+fn _active_theme_content_padding_css(theme: text, body_html: text) -> text:
+    if not wm_theme_chrome_present() or _canonical_theme_id(theme) != active_wm_theme_id():
+        return ""
+    _theme_content_padding_css(wm_theme_chrome_unchecked(), body_html)
+
 # Content-only request for WM-owned windows. The shared WM executor owns the
 # outer titlebar and frame, so this request deliberately emits no nested
 # `.wm-app-titlebar` element.
 fn simple_web_content_render_request_with_theme(theme: text, title: text, body_html: text, viewport_w: i32, viewport_h: i32) -> WebRenderRequest:
     val css = _simple_web_window_css(theme)
-    val app_css = css + "body { margin: 0; overflow: hidden; background: var(--app-surface); color: var(--ui-fg); } #app { min-height: 100vh; padding: 0; } .wm-app-content { min-height: 100vh; color: var(--ui-fg); }"
+    val app_css = css + "body { margin: 0; overflow: hidden; background: var(--app-surface); color: var(--ui-fg); } #app { min-height: 100vh; padding: 0; } .wm-app-content { min-height: 100vh; color: var(--ui-fg); }" +
+        _active_theme_content_padding_css(theme, body_html)
     # Keep the canonical package CSS intact through parse/layout. The layout
     # engine owns capability-aware realization: when backdrop sampling is not
     # available it preserves the resolved surface as an opaque solid material
