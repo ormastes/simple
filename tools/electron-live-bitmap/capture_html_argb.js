@@ -760,7 +760,11 @@ async function captureSeekFrames(win) {
     // Pause and seek so the frame depends on t, not on the wall clock.
     const animations = await win.webContents.executeJavaScript(`(async () => {
       const list = document.getAnimations();
-      for (const a of list) { a.pause(); a.currentTime = ${t}; }
+      // Chromium keeps the old frame when the first seek is only a few ms away
+      // from the time where the animation was paused. Seek far first.
+      for (const a of list) { a.pause(); a.currentTime = ${t} + 500; }
+      if (list.length) await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      for (const a of list) a.currentTime = ${t};
       if (window.__simpleMotion && typeof window.__simpleMotion.seek === "function") {
         await window.__simpleMotion.seek(${t});
       }

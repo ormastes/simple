@@ -17,6 +17,9 @@
 // VK_DRIVER_FILES (backslashes) for Vulkan; SIMPLE_CAPPED_PS1 = memory-cap
 // wrapper (-W -Label -CapGB -File), used for every Simple run when set.
 //
+//      SCRIPT_SNAPSHOT_EXE = native build of script_snapshot_jobs.spl, for script pages.
+//      RENDER_JOBS_BUILD_NOTE is printed above the table (e.g. a local link aid).
+//
 // Exact equality is the only pass. RGB is compared, not alpha.
 // A frame the CPU produced for a Vulkan request is reported as NOT-VULKAN.
 
@@ -117,6 +120,8 @@ function parseFrameLines(log) {
   return frames;
 }
 
+const errorLines = log => log.split(/\r?\n/).filter(l => /^error|panic|fatal|LINK TRAP/i.test(l));
+
 // Why a frame is not a Vulkan frame, or "" when it is one.
 function notVulkan(f) {
   if (!f) return "no frame";
@@ -154,6 +159,20 @@ function selftest() {
     assert.notStrictEqual(notVulkan({ ...f, [k]: v }), "", k);
   }
   assert.notStrictEqual(notVulkan(undefined), "");
+  assert.strictEqual(modeOf({ rasterization: "disabled_software", gpu_compositing: "disabled_software" }), "software");
+  assert.strictEqual(modeOf({ rasterization: "enabled", gpu_compositing: "enabled" }), "gpu");
+  assert.match(modeOf({ rasterization: "disabled_software", gpu_compositing: "enabled" }), /^mixed/);
+  assert.match(modeOf(undefined), /^mixed/);
+  assert.strictEqual(textSetting([0xffffffff, 0xff808080]), "greyscale");
+  assert.strictEqual(textSetting([0xffffffff, 0xff80a0c0]), "LCD");
+  assert.strictEqual(textSetting([0xffffffff]), "");
+  const good = { mode: "software", electron: "v1", scale: 1, text: "LCD", page: "x" };
+  assert.strictEqual(badReference(good, "software", "x"), "");
+  for (const k of Object.keys(good)) assert.match(badReference({ ...good, [k]: "" }, "software", "x"), new RegExp("lacks " + k));
+  assert.match(badReference(null, "software", "x"), /no reference/);
+  assert.match(badReference({ ...good, mode: "gpu" }, "software", "x"), /is gpu/);
+  assert.match(badReference(good, "software", "y"), /another version/);
+  assert.deepStrictEqual(errorLines("begin\r\nLINK TRAP: rt_x called\r\nok"), ["LINK TRAP: rt_x called"]);
   console.log("engine_equality selftest: PASS");
 }
 
@@ -182,27 +201,87 @@ function loadPages(o) {
   return only ? list.filter(p => only.includes(p.id)) : list;
 }
 
-function captureElectron(p, page, out) {
-  const env = { ...process.env, ELECTRON_CAPTURE_HTML: page, ELECTRON_CAPTURE_WIDTH: String(p.w), ELECTRON_CAPTURE_HEIGHT: String(p.h),
-    ELECTRON_CAPTURE_OUTPUT: path.join(out, "electron", p.id + ".json"), ELECTRON_CAPTURE_SEEK_MS: p.times.join(","), ELECTRON_CAPTURE_SETTLE_MS: "300" };
-  delete env.ELECTRON_RUN_AS_NODE;
-  const r = spawnSync(process.env.ELECTRON_BIN, [path.join(repo, "tools/electron-live-bitmap/capture_html_argb.js")], { env, encoding: "utf8", timeout: 120000 });
-  if (r.status !== 0) throw new Error(`electron ${p.id}: ${r.error || r.status}\n${r.stdout}\n${r.stderr}`);
-  const main = JSON.parse(fs.readFileSync(env.ELECTRON_CAPTURE_OUTPUT, "utf8"));
-  if (main.nativeWidth !== p.w || main.nativeHeight !== p.h) throw new Error(`electron ${p.id}: native frame ${main.nativeWidth}x${main.nativeHeight}, want ${p.w}x${p.h}`);
+// Chromium paints differently with software and with GPU raster. The software
+// frames are the reference, because they do not depend on the graphics card.
+// The mode comes from app.getGPUFeatureStatus(), not from the flags.
+const REF_DIR = { software: "electron", gpu: "electron_gpu" };
+// Opacity 0.2 of #336699 on white is exactly #d6e0eb; a frame that is a few
+// ms late is not.
+const SEEK_PROBE = '<!DOCTYPE html><html><head><style>body{margin:0;background:#fff}@keyframes f{from{opacity:0.2}to{opacity:1}}div{width:160px;height:40px;background:#336699;animation:f 1000ms linear forwards}</style></head><body><div></div></body></html>';
+const TEXT_PROBE = '<!DOCTYPE html><html><body style="margin:0;background:#fff"><div style="font:16px Arial;color:#000">Illi mm WW</div></body></html>';
+const sha256 = file => require("crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+
+function modeOf(status) {
+  const raster = String((status || {}).rasterization), comp = String((status || {}).gpu_compositing);
+  if (raster.startsWith("disabled") && comp.startsWith("disabled")) return "software";
+  if (raster.startsWith("enabled") && comp.startsWith("enabled")) return "gpu";
+  return `mixed(rasterization=${raster}, gpu_compositing=${comp})`;
 }
 
-function runSimple(p, page, backend, o) {
-  const exe = o.exe;
-  if (p.mode === "script") return { frames: {}, note: "page scripts are not run by render_jobs" };
-  if (!exe || !fs.existsSync(exe)) return { frames: {}, note: "no renderer executable" };
-  const label = `eq_${p.id}_${backend}`;
-  const dir = path.join(o.out, "simple");
-  const prefix = path.join(dir, `${p.id}_${backend}`).replace(/\\/g, "/");
-  const job = path.join(dir, label + ".jobs").replace(/\\/g, "/");
-  for (const t of p.times) fs.rmSync(`${prefix}_t${t}.argb`, { force: true });
-  fs.writeFileSync(job, p.times.map(t => [page.replace(/\\/g, "/"), p.w, p.h, 1, t, backend, `${prefix}_t${t}.argb`].join("|") + "\n").join(""));
-  const env = { ...process.env, SIMPLE_RENDER_JOBS: job };
+// Black text on white: coloured edge pixels mean LCD text.
+function textSetting(pixels) {
+  const v = [...pixels].map(p => p & 0xffffff);
+  if (v.every(p => p === 0xffffff)) return "";
+  return v.some(p => (p >> 16) !== ((p >> 8) & 255) || (p & 255) !== ((p >> 8) & 255)) ? "LCD" : "greyscale";
+}
+
+// "" when the reference record names everything needed to repeat the capture.
+function badReference(ref, mode, pageSha) {
+  if (!ref) return "no reference record";
+  const missing = ["mode", "electron", "scale", "text", "page"].filter(k => !ref[k]);
+  if (missing.length) return "reference record lacks " + missing.join(", ");
+  if (ref.mode !== mode) return `reference is ${ref.mode}, want ${mode}`;
+  if (ref.page !== pageSha) return "reference was captured from another version of the page";
+  return "";
+}
+
+function electronOnce(mode, html, w, h, times, output) {
+  const proof = output.replace(/\.json$/, ".proof.json");
+  fs.rmSync(proof, { force: true });
+  const env = { ...process.env, ELECTRON_CAPTURE_HTML: html, ELECTRON_CAPTURE_WIDTH: String(w), ELECTRON_CAPTURE_HEIGHT: String(h),
+    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_SEEK_MS: times.join(","), ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_PROOF_PATH: proof };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const args = (mode === "software" ? ["--disable-gpu"] : []).concat(path.join(repo, "tools/electron-live-bitmap/capture_html_argb.js"));
+  const r = spawnSync(process.env.ELECTRON_BIN, args, { env, encoding: "utf8", timeout: 120000 });
+  if (r.status !== 0) throw new Error(`electron ${html}: ${r.error || r.status}\n${r.stdout}\n${r.stderr}`);
+  const main = JSON.parse(fs.readFileSync(output, "utf8"));
+  // The capture script forces device scale 1; a native frame of another size means it did not hold.
+  if (main.nativeWidth !== w || main.nativeHeight !== h) throw new Error(`electron ${html}: native frame ${main.nativeWidth}x${main.nativeHeight}, want ${w}x${h}`);
+  const facts = JSON.parse(fs.readFileSync(proof, "utf8"));
+  const gpu = ((facts.gpu_info || {}).auxAttributes || {}).glRenderer || "";
+  return { mode: modeOf(facts.gpu_feature_status), gpu, scale: main.nativeWidth / w, pixels: main.pixels };
+}
+
+const captureSetup = {};
+function captureElectron(p, page, out, mode) {
+  const dir = path.join(out, REF_DIR[mode]);
+  if (!captureSetup[mode]) {
+    const probe = path.join(dir, "text_probe.html");
+    fs.writeFileSync(probe, TEXT_PROBE);
+    const seen = electronOnce(mode, probe, 160, 40, [], path.join(dir, "text_probe.json"));
+    const seekPage = path.join(dir, "seek_probe.html");
+    fs.writeFileSync(seekPage, SEEK_PROBE);
+    electronOnce(mode, seekPage, 160, 40, [0], path.join(dir, "seek_probe.json"));
+    const at0 = readElectron(path.join(dir, "seek_probe_t0.json")).rgb.toString("hex", 0, 3);
+    if (at0 !== "d6e0eb") throw new Error(`electron ${mode}: the seek to 0 ms gave ${at0}, want d6e0eb (stale frame)`);
+    const version = spawnSync(process.env.ELECTRON_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    captureSetup[mode] = { electron: version, text: textSetting(seen.pixels) };
+  }
+  const record = path.join(dir, p.id + ".ref.json");
+  fs.rmSync(record, { force: true });
+  const shot = electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + ".json"));
+  fs.writeFileSync(record, JSON.stringify({ mode: shot.mode, gpu: shot.gpu, scale: shot.scale, ...captureSetup[mode], page: sha256(page) }, null, 1));
+}
+
+function reference(out, mode, p, page) {
+  const file = path.join(out, REF_DIR[mode], p.id + ".ref.json");
+  const ref = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+  return { ref, bad: badReference(ref, mode, sha256(page)) };
+}
+
+// Runs one native program on a job list, under the memory cap when there is one.
+function runJobs(exe, label, job, variable, dir) {
+  const env = { ...process.env, [variable]: job };
   const wrap = process.env.SIMPLE_CAPPED_PS1;
   const r = wrap
     ? spawnSync("pwsh", ["-NoProfile", "-File", wrap, "-W", repo.replace(/\\/g, "/"), "-Label", label, "-CapGB", "8", "-File", path.resolve(exe), "-ArgLine", job, "-MaxSec", "600"], { env, encoding: "utf8" })
@@ -212,22 +291,64 @@ function runSimple(p, page, backend, o) {
   const stop = /stop=(\S+)/.exec(log);
   if (wrap) log = fs.readFileSync(path.join(repo, "build/runs", label, "out.log"), "utf8") + "\n" + fs.readFileSync(path.join(repo, "build/runs", label, "err.log"), "utf8");
   fs.writeFileSync(path.join(dir, label + ".log"), log);
-  const errors = log.split(/\r?\n/).filter(l => /^error|panic|fatal/i.test(l));
-  return { frames: parseFrameLines(log), peakMB: peak ? Number(peak[1]) : 0, note: [stop && "stopped:" + stop[1], r.status ? "exit=" + r.status : "", errors[0]].filter(Boolean).join(" ") };
+  return { log, peakMB: peak ? Number(peak[1]) : 0, note: [stop && "stopped:" + stop[1], r.status ? "exit=" + r.status : "", errorLines(log)[0]].filter(Boolean).join(" ") };
+}
+
+// Script pages: script_snapshot_jobs.spl runs the page script in the Simple
+// engine and writes the document at each timestamp; render_jobs renders that.
+function snapshotPage(p, page, o) {
+  if (!o.snapshots) o.snapshots = {};
+  if (o.snapshots[p.id]) return o.snapshots[p.id];
+  const exe = process.env.SCRIPT_SNAPSHOT_EXE;
+  if (!exe || !fs.existsSync(exe)) return { note: "no script snapshot executable" };
+  const dir = path.join(o.out, "simple");
+  const pages = {};
+  for (const t of p.times) {
+    pages[t] = path.join(dir, `${p.id}_t${t}.html`).replace(/\\/g, "/");
+    fs.rmSync(pages[t], { force: true });
+  }
+  const job = path.join(dir, `snap_${p.id}.jobs`).replace(/\\/g, "/");
+  fs.writeFileSync(job, p.times.map(t => [page.replace(/\\/g, "/"), t, pages[t]].join("|") + "\n").join(""));
+  const r = runJobs(exe, "eq_snap_" + p.id, job, "SIMPLE_SNAPSHOT_JOBS", dir);
+  const missing = p.times.filter(t => !fs.existsSync(pages[t]));
+  return (o.snapshots[p.id] = { pages, note: missing.length ? `script snapshot failed at t=${missing.join(",")} ${r.note}`.trim() : "" });
+}
+
+function runSimple(p, page, backend, o) {
+  if (!o.exe || !fs.existsSync(o.exe)) return { frames: {}, note: "no renderer executable" };
+  const label = `eq_${p.id}_${backend}`;
+  const dir = path.join(o.out, "simple");
+  const prefix = path.join(dir, `${p.id}_${backend}`).replace(/\\/g, "/");
+  const job = path.join(dir, label + ".jobs").replace(/\\/g, "/");
+  for (const t of p.times) fs.rmSync(`${prefix}_t${t}.argb`, { force: true });
+  let source = () => page.replace(/\\/g, "/");
+  if (p.mode === "script") {
+    const snap = snapshotPage(p, page, o);
+    if (snap.note) return { frames: {}, note: snap.note };
+    source = t => snap.pages[t];
+  }
+  fs.writeFileSync(job, p.times.map(t => [source(t), p.w, p.h, 1, t, backend, `${prefix}_t${t}.argb`].join("|") + "\n").join(""));
+  const r = runJobs(o.exe, label, job, "SIMPLE_RENDER_JOBS", dir);
+  return { frames: parseFrameLines(r.log), peakMB: r.peakMB, note: r.note };
 }
 
 function main() {
   const o = options(process.argv.slice(2));
   if (o.selftest) return selftest();
   o.out = path.resolve(o.out);
-  for (const d of ["pages", "electron", "simple", "sheets"]) fs.mkdirSync(path.join(o.out, d), { recursive: true });
+  for (const d of ["pages", "electron", "electron_gpu", "simple", "sheets"]) fs.mkdirSync(path.join(o.out, d), { recursive: true });
   const runtime = fs.readFileSync(path.join(repo, "src/app/ui.electron/motion_runtime.js"), "utf8");
   const rows = [];
+  const setups = new Set();
   for (const p of loadPages(o)) {
     // Both renderers get this one composed file.
     const page = path.join(o.out, "pages", p.id + ".html");
     fs.writeFileSync(page, fs.readFileSync(p.src, "utf8").replace("/*MOTION_RUNTIME*/", () => runtime));
-    if (!o["skip-electron"]) captureElectron(p, page, o.out);
+    if (!o["skip-electron"]) for (const mode of ["software", "gpu"]) captureElectron(p, page, o.out, mode);
+    const soft = reference(o.out, "software", p, page);
+    if (soft.bad) throw new Error(`refused reference of ${p.id}: ${soft.bad}; capture it again without --skip-electron`);
+    const gpu = reference(o.out, "gpu", p, page);
+    for (const r of [soft.ref, gpu.bad ? null : gpu.ref]) if (r) setups.add(`${r.mode} raster${r.mode === "gpu" ? " (second column only)" : " (reference)"}, Electron ${r.electron}, scale ${r.scale}, text ${r.text}, renderer ${r.gpu}`);
     const cpu = o["skip-simple"] ? null : runSimple(p, page, "cpu", o);
     const vk = o["skip-simple"] ? null : runSimple(p, page, "vulkan", o);
     for (const t of p.times) {
@@ -235,6 +356,8 @@ function main() {
       rows.push(row);
       const ref = readElectron(path.join(o.out, "electron", `${p.id}_t${t}.json`));
       row.electronColours = colours(ref);
+      if (gpu.bad) row.notes.push("no Chromium GPU frame: " + gpu.bad);
+      else row.gpuVsSoftware = compare(ref, readElectron(path.join(o.out, "electron_gpu", `${p.id}_t${t}.json`)));
       const load = (lane, name) => {
         const file = path.join(o.out, "simple", `${p.id}_${name}_t${t}.argb`);
         if (!lane || !fs.existsSync(file)) return null;
@@ -266,13 +389,15 @@ function main() {
     }
   }
   const n = d => d ? `${d.mismatches} / ${d.mean.toFixed(3)} / ${d.max}` : "-";
-  const lines = ["| page | t ms | Electron colours | CPU vs Vulkan (px / mean / max) | Electron vs CPU | Electron vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|"];
+  const lines = ["| page | t ms | Electron colours | Chromium GPU vs software (px / mean / max) | CPU vs Vulkan | Electron vs CPU | Electron vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|"];
+  lines.unshift(...[...setups].map(s => "- Chromium " + s), "");
+  if (process.env.RENDER_JOBS_BUILD_NOTE) lines.unshift(process.env.RENDER_JOBS_BUILD_NOTE, "");
   for (const r of rows) {
     const dev = r.vulkan ? `${r.vulkan.device.split("|")[0]} (${r.vulkan.device_type})` : "-";
-    lines.push(`| ${r.page} | ${r.t} | ${r.electronColours} | ${n(r.cpuVsVulkan)} | ${n(r.electronVsCpu)} | ${n(r.electronVsVulkan)} | ${r.cpuMs == null ? "-" : r.cpuMs.toFixed(1)} | ${r.cpuPeakMB || "-"}/${r.vulkanPeakMB || "-"} | ${dev} | ${r.notes.join("; ")} |`);
+    lines.push(`| ${r.page} | ${r.t} | ${r.electronColours} | ${n(r.gpuVsSoftware)} | ${n(r.cpuVsVulkan)} | ${n(r.electronVsCpu)} | ${n(r.electronVsVulkan)} | ${r.cpuMs == null ? "-" : r.cpuMs.toFixed(1)} | ${r.cpuPeakMB || "-"}/${r.vulkanPeakMB || "-"} | ${dev} | ${r.notes.join("; ")} |`);
   }
   fs.writeFileSync(path.join(o.out, "table.md"), lines.join("\n") + "\n");
-  fs.writeFileSync(path.join(o.out, "results.json"), JSON.stringify(rows, null, 1));
+  fs.writeFileSync(path.join(o.out, "results.json"), JSON.stringify({ chromium: [...setups], rows }, null, 1));
   console.log(lines.join("\n"));
   const equal = rows.filter(r => r.electronVsVulkan && r.electronVsVulkan.mismatches === 0 && r.cpuVsVulkan && r.cpuVsVulkan.mismatches === 0).length;
   console.log(`equal_rows=${equal}/${rows.length}`);
