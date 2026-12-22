@@ -32,7 +32,7 @@ use app.portal.git_views.{
     render_blob, render_commits, render_commit_diff
 }
 use app.portal.template.{render_layout, render_home_page, render_error_page, render_login_page}
-use app.portal.services.auth_service.{hash_password, verify_password, sign_session_cookie, verify_session_cookie}
+use app.portal.services.auth_service.{hash_password, verify_password, sign_session_cookie, verify_session_cookie, SESSION_SECRET_MIN_BYTES}
 use std.web_framework.form_parser.{parse_url_encoded}
 
 use std.io_runtime.{file_exists}
@@ -60,6 +60,19 @@ fn _env_or(key: text, fallback: text) -> text:
 fn _auth_enabled_from_env() -> bool:
     _env_or("PORTAL_AUTH", "") == "1"
 
+fn portal_auth_config_error(enabled: bool, user: text, password: text, secret: text) -> text:
+    """What is missing for a login, or "". There is no default for any of the
+    three: a value that stands in the source is known to everybody."""
+    if not enabled:
+        return ""
+    if user == "":
+        return "PORTAL_AUTH=1 needs PORTAL_AUTH_USER"
+    if password == "":
+        return "PORTAL_AUTH=1 needs PORTAL_AUTH_PASSWORD"
+    if secret.byte_len() < SESSION_SECRET_MIN_BYTES:
+        return "PORTAL_AUTH=1 needs PORTAL_AUTH_SECRET with at least {SESSION_SECRET_MIN_BYTES} bytes"
+    ""
+
 # ============================================================================
 # PortalServer
 # ============================================================================
@@ -81,17 +94,23 @@ impl PortalServer:
         PortalServer(
             host: host, port: port, repo_root: repo_root,
             auth_enabled: _auth_enabled_from_env(),
-            auth_user: _env_or("PORTAL_AUTH_USER", "admin"),
-            auth_pass: _env_or("PORTAL_AUTH_PASSWORD", "admin"),
-            auth_secret: _env_or("PORTAL_AUTH_SECRET", "portal-session-default-secret")
+            auth_user: _env_or("PORTAL_AUTH_USER", ""),
+            auth_pass: _env_or("PORTAL_AUTH_PASSWORD", ""),
+            auth_secret: _env_or("PORTAL_AUTH_SECRET", "")
         )
 
-    fn start():
+    fn _config_error() -> text:
+        portal_auth_config_error(self.auth_enabled, self.auth_user, self.auth_pass, self.auth_secret)
+
+    fn start() -> Result<(), text>:
+        val config_error = self._config_error()
+        if config_error != "":
+            return Err(config_error)
         print "Starting Simple Portal on http://{self.host}:{self.port}"
         print "Git repo root: {self.repo_root}"
         match TcpListener.bind("{self.host}:{self.port}"):
             Err(e):
-                print "Failed to bind portal on {self.host}:{self.port}: {e}"
+                Err("Failed to bind portal on {self.host}:{self.port}: {e}")
             Ok(listener):
                 loop:
                     match listener.accept():
@@ -203,6 +222,8 @@ impl PortalServer:
         # use (cost=12 >120s, cost=4 MIN_COST >90s in local probing). File/fix
         # before relying on this path in a live deployment; do not raise the
         # cost further until that is resolved.
+        if portal_auth_config_error(true, self.auth_user, self.auth_pass, self.auth_secret) != "":
+            return _error_response(503, "Service Unavailable", "Login is not configured.")
         val pass_hash = hash_password(self.auth_pass)
         if username == self.auth_user and username != "" and verify_password(password, pass_hash):
             _redirect_with_cookie("/", sign_session_cookie(username, self.auth_secret))
