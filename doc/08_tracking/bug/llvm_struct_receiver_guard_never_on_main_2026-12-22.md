@@ -1,6 +1,6 @@
 # `llvm_struct_receiver_guard_spec` tested a guard that never worked
 
-**Status:** CLOSED as obsolete (2026-12-23): the guard contract is dropped
+**Status:** VERIFICATION PENDING (P3): the guard contract is dropped (2026-12-23). The close gate has no route for an obsolete record
 **Date:** 2026-12-22
 
 All 3 examples of `llvm_struct_receiver_guard_spec` failed. They expected the self-hosted LLVM backend to allocate
