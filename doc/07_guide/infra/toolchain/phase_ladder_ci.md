@@ -18,7 +18,7 @@ Two workflows implement the first slice of
 | linux-aarch64 | `ubuntu-24.04-arm` | native |
 | linux-riscv64 | `ubuntu-24.04` | cross-built by the previous rung's linux-x86_64 compiler; sanity under qemu-user |
 | darwin-arm64 | `macos-15` | native, 3 seed threads, 1 self-host thread (7 GB runner) |
-| darwin-x86_64 | none | built by `platform-wide-rc.yml` on `macos-15`; Homebrew has no Intel LLVM bottle |
+| darwin-x86_64 | none | targeted by `platform-wide-rc.yml` on `macos-15`; Homebrew has no Intel LLVM bottle |
 | windows-x86_64 | `windows-2025` | native |
 | freebsd-x86_64 | `ubuntu-24.04` + FreeBSD VM | native inside `vmactions/freebsd-vm` |
 | freebsd-riscv64 | none hosted | local QEMU guest; see below |

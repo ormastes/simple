@@ -34,7 +34,7 @@ def test_phase_ladder_selection():
         platforms = select("all")
         assert platforms == [
             "linux-x86_64", "linux-aarch64", "linux-riscv64", "darwin-arm64",
-            "darwin-x86_64", "windows-x86_64", "windows-x86_64-msvc",
+            "windows-x86_64", "windows-x86_64-msvc",
         ]
         for name in platforms:
             assert select(name) == [name]
