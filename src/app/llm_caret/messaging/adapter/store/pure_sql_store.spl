@@ -711,6 +711,41 @@ class PureSqlMessagingStore:
         val sql = "INSERT INTO agent_hook_events (event_id,provider,event_name,payload,state,received_at) VALUES (" + q(event_id) + "," + q(provider) + "," + q(event_name) + "," + q(payload) + ",'queued'," + received_at.to_string() + ")"
         if self.exec(sql).is_ok(): ok_write() else: failed_write("hook_event_write_failed")
 
+    me enqueue_correlated_hook_event(correlation: StoredHookCorrelation, provider: text,
+            event_name: text, payload: text, received_at: i64) -> StoreWriteResult:
+        if self.exec("BEGIN").is_err(): return failed_write("transaction_begin_failed")
+        val existing = match self.rows("SELECT provider,event_name,payload,received_at FROM agent_hook_events WHERE event_id=" + q(correlation.event_id)):
+            case Ok(rows): rows
+            case Err(reason):
+                self.exec("ROLLBACK")
+                return failed_write(reason)
+        val prior = match self.hook_correlation(correlation.event_id):
+            case Ok(found): found
+            case Err(reason):
+                self.exec("ROLLBACK")
+                return failed_write(reason)
+        if existing.len() > 0 or prior.event_id != "":
+            self.exec("ROLLBACK")
+            if existing.len() != 1 or prior.event_id == "": return failed_write("hook_event_conflict")
+            val row = existing[0]
+            if cell(row, 0) != provider or cell(row, 1) != event_name or cell(row, 2) != payload or integer(row, 3) != received_at:
+                return failed_write("hook_event_conflict")
+            if prior.task_id != correlation.task_id or prior.room_id != correlation.room_id or prior.agent_id != correlation.agent_id:
+                return failed_write("hook_correlation_conflict")
+            return ok_write()
+        val queued = self.enqueue_hook_event(correlation.event_id, provider, event_name, payload, received_at)
+        if not queued.ok:
+            self.exec("ROLLBACK")
+            return queued
+        val bound = self.put_hook_correlation(correlation)
+        if not bound.ok:
+            self.exec("ROLLBACK")
+            return bound
+        if self.exec("COMMIT").is_err():
+            self.exec("ROLLBACK")
+            return failed_write("transaction_commit_failed")
+        ok_write()
+
     me put_hook_correlation(correlation: StoredHookCorrelation) -> StoreWriteResult:
         if correlation.event_id == "" or correlation.task_id == "" or
                 correlation.room_id == "" or correlation.agent_id == "":

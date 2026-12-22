@@ -23,6 +23,22 @@ fn hook_room() -> Room:
         created_by: messaging_id("identity", "human"), created_at: 1)
 
 describe "LLM Caret durable hook bridge":
+    it "rolls back the queued event when its correlation is rejected":
+        var store = PureSqlMessagingStore.open_memory().unwrap()
+        val invalid = StoredHookCorrelation(event_id: "retry-event", task_id: "", room_id: "room", agent_id: "agent")
+        expect(store.enqueue_correlated_hook_event(invalid, "claude", "Stop", "{}", 1).ok).to_equal(false)
+        expect(store.queued_hook_events(10).unwrap().len()).to_equal(0)
+        val valid = StoredHookCorrelation(event_id: "retry-event", task_id: "task", room_id: "room", agent_id: "agent")
+        expect(store.enqueue_correlated_hook_event(valid, "claude", "Stop", "{}", 1).ok).to_equal(true)
+        expect(store.enqueue_correlated_hook_event(valid, "claude", "Stop", "{}", 1).ok).to_equal(true)
+        val peer = StoredHookCorrelation(event_id: "retry-event", task_id: "task", room_id: "room", agent_id: "peer")
+        expect(store.enqueue_correlated_hook_event(peer, "claude", "Stop", "{}", 1).ok).to_equal(false)
+        expect(store.enqueue_correlated_hook_event(valid, "claude", "Stop", "changed", 1).ok).to_equal(false)
+        expect(store.queued_hook_events(10).unwrap()[0].payload).to_equal("{}")
+        expect(store.queued_hook_events(10).unwrap().len()).to_equal(1)
+        expect(store.hook_correlation("retry-event").unwrap().agent_id).to_equal("agent")
+        store.close()
+
     # @manual scenario evidence
     it "normalizes lifecycle events for Claude Codex and Gemini":
         # @req REQ-SSPEC-SYSTEM
