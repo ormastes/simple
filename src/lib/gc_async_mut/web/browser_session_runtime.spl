@@ -5221,7 +5221,6 @@ impl BrowserSession:
         self.fired_animation_end_keys = []
         self.css_anim_event_tracks = []
         self.pending_css_fx_events = []
-        self.css_fx_listened_types = []
         self.waapi_style_css = ""
         self.waapi_in_use = false
         self.waapi_checked_doc_seq = -1
@@ -5502,7 +5501,6 @@ impl BrowserSession:
         self.fired_animation_end_keys = []
         self.css_anim_event_tracks = []
         self.pending_css_fx_events = []
-        self.css_fx_listened_types = []
         self.waapi_style_css = ""
         self.waapi_in_use = false
         self.waapi_checked_doc_seq = -1
@@ -6581,7 +6579,7 @@ impl BrowserSession:
         self.layout_readback_dirty = false
 
     me _ensure_layout_readback_published_for_script(script: text):
-        self._note_css_fx_listened_types(script)
+        self._note_waapi_use(script)
         if self.layout_readback_active:
             if self.layout_readback_dirty:
                 self._ensure_layout_readback_published()
@@ -6656,7 +6654,8 @@ impl BrowserSession:
                 self.layout_readback_dirty = true
             val step = browser_css_animation_event_step(
                 self.css_animation_instances, self.css_anim_event_tracks,
-                self.animation_start_time_ms, now_ms
+                self.animation_start_time_ms, now_ms,
+                self.animation_start_time_ms + self.css_animation_reconcile_epoch_ms
             )
             self.css_anim_event_tracks = step.tracks
             for ev in step.events:
@@ -6726,6 +6725,9 @@ impl BrowserSession:
             state.runtime = runtime
             self.runtime_state = Some(state)
         self._drain_runtime_microtasks_and_async_rounds()
+        # onfinish / finished handlers may have changed the page.
+        if val Err(reason) = self._flush_runtime_side_effects_and_pump_history(false):
+            self._append_warning("animation finish flush failed: {reason}")
 
     me _waapi_active() -> bool:
         # Per-frame WAAPI work (timeline publish, keyframes sync) runs only on
@@ -6739,17 +6741,11 @@ impl BrowserSession:
             self.waapi_in_use = src.contains("animate(") or src.contains("getAnimations") or src.contains("timeline")
         self.waapi_in_use
 
-    me _note_css_fx_listened_types(script: text):
+    me _note_waapi_use(script: text):
         if not self.waapi_in_use and (script.contains("animate(") or script.contains("getAnimations") or script.contains("timeline")):
             self.waapi_in_use = true
             # Republish before this script so the WAAPI prelude is loaded.
             self.layout_readback_dirty = true
-        # Only these types are gated; animationend/transitionend always fire.
-        if not (script.contains("animation") or script.contains("transition")):
-            return
-        for t in ["animationstart", "animationiteration", "animationcancel", "transitionrun", "transitionstart", "transitioncancel"]:
-            if script.contains(t) and not self.css_fx_listened_types.contains(t):
-                self.css_fx_listened_types.push(t)
 
     fn _css_fx_event_wanted(event_type: text) -> bool:
         # The rare start/iteration/cancel types cost a full DOM dispatch each;

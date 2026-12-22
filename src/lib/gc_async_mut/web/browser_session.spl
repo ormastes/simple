@@ -1243,7 +1243,8 @@ function __simple_waapi_keyframes_css(name, keyframes) {
     var off = (typeof f.offset === 'number') ? f.offset : (frames.length === 1 ? 1 : i / (frames.length - 1));
     css = css + ' ' + __simple_clean_num(off * 100) + '% {';
     for (var k in f) {
-      if (k !== 'offset' && k !== 'easing' && k !== 'composite') { css = css + ' ' + __simple_css_norm_key(k) + ': ' + f[k] + ';'; }
+      var fv = String(f[k]);
+      if (k !== 'offset' && k !== 'easing' && k !== 'composite' && !/[{};<]/.test(k + fv)) { css = css + ' ' + __simple_css_norm_key(k) + ': ' + fv + ';'; }
     }
     css = css + ' }';
   }
@@ -1251,6 +1252,8 @@ function __simple_waapi_keyframes_css(name, keyframes) {
 }
 function __simple_waapi_register(a) {
   __simple_waapi_seq = __simple_waapi_seq + 1;
+  if (a.__name) { delete __simple_waapi_css_by_name[a.__name]; }
+  if (__simple_waapi_all.indexOf(a) < 0) { __simple_waapi_all.push(a); }
   a.__name = '__simple_waapi_' + __simple_waapi_seq;
   __simple_waapi_css_by_name[a.__name] = __simple_waapi_keyframes_css(a.__name, a.__keyframes);
   var css = '';
@@ -1261,16 +1264,19 @@ function __simple_waapi_register(a) {
   document.__simple_waapi_css = css + __simple_waapi_css_by_name[a.__name];
 }
 function __simple_waapi_end_ms(a) {
+  if (a.__duration <= 0) { return a.__delay; }
   if (a.__iterations === Infinity) { return Infinity; }
   return a.__delay + a.__duration * a.__iterations;
 }
 function __simple_waapi_write_style(a, delay_shift, paused) {
   var st = a.effect.target.style;
-  var it = a.__iterations === Infinity ? 'infinite' : String(a.__iterations);
+  // The engine skips 0 ms animations; run those as one elapsed 1 ms pass.
+  var zero = a.__duration <= 0;
+  var it = zero ? '1' : (a.__iterations === Infinity ? 'infinite' : String(a.__iterations));
   var fill = a.__fill === 'auto' ? 'none' : a.__fill;
   st.animationName = a.__name;
-  st.animationDuration = __simple_clean_num(a.__duration) + 'ms';
-  st.animationDelay = __simple_clean_num(a.__delay - delay_shift) + 'ms';
+  st.animationDuration = (zero ? 1 : __simple_clean_num(a.__duration)) + 'ms';
+  st.animationDelay = __simple_clean_num(a.__delay - delay_shift - (zero ? 1 : 0)) + 'ms';
   st.animationIterationCount = it;
   st.animationTimingFunction = a.__easing;
   st.animationFillMode = fill;
@@ -1324,9 +1330,8 @@ function __SimpleAnimation(target, keyframes, options) {
   a.__hold = 0;
   a.effect.getTiming = function () { return { duration: a.__duration, delay: a.__delay, iterations: a.__iterations, easing: a.__easing, fill: a.__fill, direction: a.__direction }; };
   __simple_waapi_new_finished(a);
-  __simple_waapi_all.push(a);
   Object.defineProperty(a, 'playState', { get: function () {
-    if (a.__state === 'running' && a.__iterations !== Infinity && __simple_waapi_now() - a.__start >= __simple_waapi_end_ms(a)) { return 'finished'; }
+    if (a.__state === 'running' && __simple_waapi_now() - a.__start >= __simple_waapi_end_ms(a)) { return 'finished'; }
     return a.__state;
   }, configurable: true });
   Object.defineProperty(a, 'currentTime', {
@@ -1343,10 +1348,12 @@ function __SimpleAnimation(target, keyframes, options) {
   Object.defineProperty(a, 'startTime', { get: function () { return a.__state === 'running' ? a.__start : null; }, configurable: true });
 }
 __SimpleAnimation.prototype.__seek = function (t) {
-  if (this.__state === 'idle') { this.__state = 'paused'; __simple_waapi_register(this); }
+  if (this.__state === 'idle') { this.__state = 'paused'; }
   if (this.__state === 'finished') { this.__state = 'paused'; __simple_waapi_new_finished(this); }
   this.__start = __simple_waapi_now() - t;
   this.__hold = t;
+  // A fresh name restarts the engine instance even for a repeated seek time.
+  __simple_waapi_register(this);
   __simple_waapi_write_style(this, t, this.__state === 'paused');
 };
 __SimpleAnimation.prototype.play = function () {
@@ -1372,7 +1379,7 @@ __SimpleAnimation.prototype.pause = function () {
   __simple_waapi_write_style(this, this.__hold, true);
 };
 __SimpleAnimation.prototype.finish = function () {
-  if (this.__iterations === Infinity) { throw new Error('InvalidStateError: cannot finish an infinite animation'); }
+  if (__simple_waapi_end_ms(this) === Infinity) { throw new Error('InvalidStateError: cannot finish an infinite animation'); }
   if (this.__state === 'idle') { __simple_waapi_register(this); }
   var e = __simple_waapi_end_ms(this);
   this.__state = 'running';
@@ -1407,10 +1414,18 @@ __SimpleAnimation.prototype.removeEventListener = function (type, fn) {
 function __simple_el_animate(keyframes, options) {
   // One element.animate() animation per element: the engine reads one
   // inline animation-* set, so a new call cancels the previous one.
-  for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
-    var o = __simple_waapi_all[i];
-    if (o.effect.target === this && o.__state !== 'idle') { o.cancel(); }
+  // Animations that no longer apply are dropped so the list stays bounded.
+  var all = __simple_waapi_all; var keep = []; var i;
+  for (i = 0; i < all.length; i = i + 1) {
+    var o = all[i]; var ps = o.playState;
+    if (o.effect.target === this) {
+      if (ps === 'running' || ps === 'paused') { o.cancel(); }
+      else if (o.__state === 'running') { __simple_waapi_complete(o); }
+      delete __simple_waapi_css_by_name[o.__name];
+    } else if (o.__state === 'running' || __simple_waapi_relevant(o)) { keep.push(o); }
+    else { delete __simple_waapi_css_by_name[o.__name]; }
   }
+  __simple_waapi_all = keep;
   var a = new __SimpleAnimation(this, keyframes, options);
   a.finished.catch(function () {});
   a.play();
@@ -5445,7 +5460,6 @@ class BrowserSession:
     pending_css_fx_events: [CssFxEvent]
     pending_fx_event_name: text
     pending_fx_event_elapsed_ms: i64
-    css_fx_listened_types: [text]
     waapi_style_css: text
     waapi_in_use: bool
     waapi_checked_doc_seq: i64
@@ -5592,7 +5606,6 @@ class BrowserSession:
             pending_css_fx_events: [],
             pending_fx_event_name: "",
             pending_fx_event_elapsed_ms: 0,
-            css_fx_listened_types: [],
             waapi_style_css: "",
             waapi_in_use: false,
             waapi_checked_doc_seq: -1,

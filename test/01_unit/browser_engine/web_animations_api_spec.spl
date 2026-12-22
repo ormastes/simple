@@ -48,6 +48,8 @@ fn run_fx(html: text, steps: [text]) -> text:
         elif step_src.starts_with("jump:"):
             now = now + step_src.slice(5, step_src.len()).to_int() ?? 0
             session.advance_time(now)
+        elif step_src.starts_with("rendered:"):
+            last = "{session.render_html_document().contains(step_src.slice(9, step_src.len()))}"
         else:
             match session.eval_script(step_src):
                 Ok(v): last = _value_text(v)
@@ -120,3 +122,43 @@ describe "element.animate":
             "adv:200", r"'[' + log.join(',') + ']'"
         ])
         expect(got).to_equal("[]")
+
+    it "works from an inline page script":
+        step("Call animate() while the document loads")
+        val got = run_fx(r"<div id='a' style='opacity:1'>x</div><script>var a = document.getElementById('a'); var kind = typeof a.animate; var anim = a.animate([{ opacity: 0 }, { opacity: 1 }], 100);</script>", [
+            "adv:48", r"[kind, anim.currentTime, getComputedStyle(a).opacity].join(',')"
+        ])
+        expect(got).to_equal("function,48,0.48")
+
+    it "publishes DOM changes made in onfinish before the next frame":
+        step("Change the width in onfinish and read the layout afterwards")
+        val got = run_fx(r"<div id='a' style='opacity:1;width:10px'>x</div>", [
+            r"var a = document.getElementById('a'); var anim = a.animate([{ opacity: 0 }, { opacity: 1 }], 100); anim.onfinish = function () { a.style.width = '77px'; }; 'set'",
+            "adv:112", "rendered:77px"
+        ])
+        expect(got).to_equal("true")
+
+    it "restarts the engine when seeking to the same time twice":
+        step("Seek to 50 ms, run 32 ms, seek to 50 ms again")
+        val got = run_fx(_PAGE, [
+            r"var a = document.getElementById('a'); var anim = a.animate([{ opacity: 0 }, { opacity: 1 }], 200); anim.currentTime = 50; 's'",
+            "adv:32", r"anim.currentTime = 50; 's2'", "adv:32",
+            r"[anim.currentTime, getComputedStyle(a).opacity].join(',')"
+        ])
+        expect(got).to_equal("82,0.41")
+
+    it "finishes a zero-duration animation":
+        step("Animate with duration 0 and fill forwards")
+        val got = run_fx(_PAGE, [
+            r"var a = document.getElementById('a'); var n = 0; var anim = a.animate([{ opacity: 0 }, { opacity: 0.25 }], { duration: 0, fill: 'forwards' }); anim.onfinish = function () { n++; }; 'set'",
+            "adv:32", r"[n, anim.playState, anim.currentTime, getComputedStyle(a).opacity].join(',')"
+        ])
+        expect(got).to_equal("1,finished,0,0.25")
+
+    it "replaces a finished animation silently and does not retain it":
+        step("Run one animation to its end, then start another")
+        val got = run_fx(_PAGE, [
+            r"var a = document.getElementById('a'); var c = 0; var first = a.animate([{ opacity: 0 }, { opacity: 1 }], 32); first.oncancel = function () { c++; }; 'set'",
+            "adv:64", r"var second = a.animate([{ opacity: 0 }, { opacity: 1 }], 100); [c, first.playState, second.playState, __simple_waapi_all.length].join(',')"
+        ])
+        expect(got).to_equal("0,finished,running,1")
