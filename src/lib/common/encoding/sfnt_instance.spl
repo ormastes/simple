@@ -69,6 +69,41 @@ fn _vi_put32(mut out: [u8], at: i64, value: i64):
     _vi_put16(out, at, value / 65536)
     _vi_put16(out, at + 2, value % 65536)
 
+# The sum of `size` bytes as big-endian words, as a font's checksums are made.
+# It takes no second array: on the seed that would copy `blob`.
+fn _vi_sum32(blob: [u8], start: i64, size: i64) -> i64:
+    var sum: i64 = 0
+    var k: i64 = 0
+    while k + 3 < size:
+        val a = blob[start + k] as i64
+        val b = blob[start + k + 1] as i64
+        val c = blob[start + k + 2] as i64
+        val d = blob[start + k + 3] as i64
+        sum = (sum + a * 16777216 + b * 65536 + c * 256 + d) % 4294967296
+        k = k + 4
+    sum
+
+# The checksum of every table and of the whole file. They are what tells two
+# weights apart: both are equally long, and the autohinter names a font by its
+# length and head.checkSumAdjustment.
+fn _vi_write_checksums(mut out: [u8], tables: i64, total: i64):
+    var head_at: i64 = 0 - 1
+    var slot: i64 = 0
+    while slot < tables:
+        val record = 12 + slot * 16
+        val tag = _vi_sum32(out, record, 4)
+        val at = _vi_sum32(out, record + 8, 4)
+        val size = _vi_sum32(out, record + 12, 4)
+        if tag == 1751474532:
+            head_at = at
+            _vi_put32(out, at + 8, 0)
+        # Every table is padded with zeros to whole words.
+        _vi_put32(out, record + 4, _vi_sum32(out, at, ((size + 3) / 4) * 4))
+        slot = slot + 1
+    if head_at >= 0:
+        val whole = _vi_sum32(out, 0, total)
+        _vi_put32(out, head_at + 8, (2981146554 + 4294967296 - whole) % 4294967296)
+
 fn _vi_copy(blob: [u8], start: i64, size: i64, mut out: [u8], at: i64):
     var k: i64 = 0
     while k < size:
@@ -985,6 +1020,7 @@ pub fn sfnt_weight_instance(blob: [u8], weight: i64) -> SfntWeightInstance:
         _vi_put16(out, hmtx_at + g * 4, advances[owner])
         _vi_put16(out, hmtx_at + g * 4 + 2, bearings[g])
         g = g + 1
+    _vi_write_checksums(out, kept, total)
     SfntWeightInstance(bytes: out, reason: "instanced")
 
 # Face specs whose instance failed, so that the reason is printed once each.

@@ -131,6 +131,25 @@ fn without_table(blob: [u8], tag: i64) -> [u8]:
         i = i + 1
     out
 
+fn word_sum(b: [u8], from: i64, size: i64) -> i64:
+    var sum: i64 = 0
+    var k: i64 = 0
+    while k < size:
+        sum = (sum + u32_at(b, from + k)) % 4294967296
+        k = k + 4
+    sum
+
+# [ink, hash] of the hinted glyphs of a word.
+fn drawn(face: [u8], size: i64) -> [i64]:
+    var ink: i64 = 0
+    var h: i64 = 7
+    for code in [72, 101, 108, 111, 32, 87, 114, 100]:
+        if val Some(g) = sfnt_render_glyph_lcd(face, SFNT_GLYPH_SELECTOR_CODEPOINT, code, size, 0):
+            for v in g.slg_rgb:
+                ink = ink + (v as i64)
+                h = (h * 31 + (v as i64)) % HASH_MOD
+    [ink, h]
+
 describe "variable font at a weight":
     it "maps the weight through fvar and avar":
         val blob = file_read_bytes(NUNITO)
@@ -230,6 +249,46 @@ describe "variable font at a weight":
         val no_axis = sfnt_weight_instance(fixed, 700)
         expect(no_axis.reason).to_equal("no-weight-axis")
         expect(no_axis.bytes.len()).to_equal(fixed.len())
+
+    it "writes the checksums that tell two weights apart":
+        val blob = file_read_bytes(NUNITO)
+        val regular = sfnt_weight_instance(blob, 400).bytes
+        val bold = sfnt_weight_instance(blob, 700).bytes
+        # Equally long, so only the checksum names the weight.
+        expect(regular.len()).to_equal(bold.len())
+        val regular_name = u32_at(regular, table_at(regular, 1751474532) + 8)
+        val bold_name = u32_at(bold, table_at(bold, 1751474532) + 8)
+        expect(regular_name == bold_name).to_equal(false)
+        # The whole file sums to 0xB1B0AFBA, and each table to its entry.
+        expect(word_sum(regular, 0, regular.len())).to_equal(2981146554)
+        expect(word_sum(bold, 0, bold.len())).to_equal(2981146554)
+        var wrong: i64 = 0
+        var i: i64 = 0
+        while i < u16_at(bold, 4):
+            val record = 12 + i * 16
+            val size = (u32_at(bold, record + 12) + 3) / 4 * 4
+            var sum = word_sum(bold, u32_at(bold, record + 8), size)
+            # head is summed with its own checksum as 0.
+            if u32_at(bold, record) == 1751474532:
+                sum = (sum + 4294967296 - bold_name) % 4294967296
+            if sum != u32_at(bold, record + 4): wrong = wrong + 1
+            i = i + 1
+        expect(wrong).to_equal(0)
+
+    it "draws each weight as itself when two take turns":
+        # The autohinter keeps the points of a glyph per font. While it took the
+        # two weights for one font, a letter first drawn bold stayed bold.
+        val blob = file_read_bytes(NUNITO)
+        val regular = sfnt_weight_instance(blob, 400).bytes
+        val bold = sfnt_weight_instance(blob, 700).bytes
+        for size in [14, 21, 28]:
+            val first = drawn(regular, size)
+            val heavy = drawn(bold, size)
+            val again = drawn(regular, size)
+            val heavy_again = drawn(bold, size)
+            expect(same(first, again)).to_equal(true)
+            expect(same(heavy, heavy_again)).to_equal(true)
+            expect(heavy[0] > first[0] * 5 / 4).to_equal(true)
 
     it "refuses a cut file and says why":
         val blob = file_read_bytes(NUNITO)
