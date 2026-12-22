@@ -1,0 +1,255 @@
+#![allow(primitive_api)] # byte counts, the TLS alert number and the TLS version number are plain protocol values here
+# TLS as a machine: bytes in, bytes out.
+#
+# An engine has no socket and no clock. Its owner feeds it what arrived, sends
+# what `take_cipher_out` returns, and closes the socket. Deadlines belong to
+# the owner (handshake 10 s, close 2 s).
+#
+# One turn of the owner, for whatever arrived:
+#
+#     engine.feed(received)              # or engine.feed_end() at end of input
+#     loop: plain = engine.read_plain(n) # until it returns []
+#     engine.write_plain(answer)         # as much as it accepts
+#     send engine.take_cipher_out()      # in every state, also Failed
+#
+# Then `state()` decides: Closed or Failed means close the socket once the
+# output is sent. `release()` frees the engine; its memory is not the program's,
+# so the owner must call it on every way out. It may be called again.
+#
+# Limits. Beyond one of them the engine is Failed:
+# - 64 KiB of input before the handshake is complete;
+# - 128 KiB of input that the owner has not taken out with read_plain;
+# - 256 KiB of output that the owner has not taken (write_plain accepts less
+#   before that, so only a peer that forces answers can get there);
+# - a record above the size TLS allows.
+#
+# Behind it: OpenSSL (runtime_https_openssl_core.c). TLS 1.2 with ECDHE and an
+# AEAD cipher, and TLS 1.3. No renegotiation, no compression, no early data.
+# A runtime without it answers Err when a configuration is made.
+
+# Contract of the group: a handle is a positive number that is never used
+# again; an unknown, released or foreign one is a failure (-1, nil or false),
+# never a crash. Bytes are copied in both directions.
+
+@unsafe(reason: "TLS configuration; negative = TlsConfigFailure code; the private key stays on the other side", capabilities: [ffi])
+extern fn rt_tls_engine_config_server(cert_path: text, key_path: text, alpn: [u8]) -> i64
+@unsafe(reason: "TLS configuration; negative = TlsConfigFailure code", capabilities: [ffi])
+extern fn rt_tls_engine_config_client(trust_path: text, server_name: text, alpn: [u8]) -> i64
+@unsafe(reason: "false = unknown handle; engines made from the configuration keep it alive", capabilities: [ffi])
+extern fn rt_tls_engine_config_free(config: i64) -> bool
+
+@unsafe(reason: "new engine handle; negative = failure", capabilities: [ffi])
+extern fn rt_tls_engine_new(config: i64) -> i64
+@unsafe(reason: "false = unknown handle", capabilities: [ffi])
+extern fn rt_tls_engine_free(engine: i64) -> bool
+
+@unsafe(reason: "bytes taken in; -1 = unknown handle or failed engine", capabilities: [ffi])
+extern fn rt_tls_engine_feed(engine: i64, cipher: [u8]) -> i64
+@unsafe(reason: "pending output, empty = none; nil = unknown handle", capabilities: [ffi])
+extern fn rt_tls_engine_take(engine: i64) -> [u8]?
+@unsafe(reason: "decrypted bytes, empty = none now; nil = unknown handle", capabilities: [ffi])
+extern fn rt_tls_engine_read(engine: i64, max_bytes: i64) -> [u8]?
+@unsafe(reason: "bytes accepted; -1 = unknown handle or engine not open", capabilities: [ffi])
+extern fn rt_tls_engine_write(engine: i64, plain: [u8]) -> i64
+@unsafe(reason: "what: 0 = send close_notify, 1 = the peer's input has ended; false = unknown handle", capabilities: [ffi])
+extern fn rt_tls_engine_finish(engine: i64, what: i64) -> bool
+
+@unsafe(reason: "what: 0 state, 1 alert, 2 wants, 3 version; -1 = unknown handle or no value", capabilities: [ffi])
+extern fn rt_tls_engine_number(engine: i64, what: i64) -> i64
+@unsafe(reason: "what: 0 ALPN, 1 SNI, 2 cipher, 3 failure; empty = none; nil = unknown handle", capabilities: [ffi])
+extern fn rt_tls_engine_name(engine: i64, what: i64) -> text?
+
+pub enum TlsState:
+    Handshaking
+    Open
+    # Our close_notify is written, the peer's has not arrived.
+    Closing
+    Closed
+    # The alert sent or received; NO_ALERT when the failure has none.
+    Failed(alert: i64)
+
+pub enum TlsWant:
+    # Take the output and send it.
+    Write
+    # Nothing to send or to read out: more input is needed.
+    Read
+    # Decrypted bytes wait for read_plain, or the engine is at its end.
+    Nothing
+
+pub val NO_ALERT: i64 = -1
+pub val TLS_1_2: i64 = 771
+pub val TLS_1_3: i64 = 772
+
+fn config_failure(code: i64) -> text:
+    match code:
+        -2: "the certificate chain could not be loaded"
+        -3: "the private key could not be loaded or does not belong to the certificate"
+        -4: "the trusted certificates could not be loaded"
+        -5: "the server name is not valid"
+        -6: "the ALPN list is not valid"
+        -7: "no memory or no free handle"
+        _: "TLS is not available in this runtime"
+
+fn alpn_wire(protocols: [text]) -> Result<[u8], text>:
+    """The list as RFC 7301 writes it: each name after its length byte."""
+    var wire: [u8] = []
+    for name in protocols:
+        val raw = name.bytes()
+        if raw.len() == 0 or raw.len() > 255:
+            return Err(config_failure(-6))
+        wire.push(raw.len() as u8)
+        for byte in raw:
+            wire.push(byte)
+    Ok(wire)
+
+# Never changes. To reload, make a new one, use it for new engines and release
+# the old one: engines that were made from it finish on it.
+pub class TlsEngineConfig:
+    private_handle: i64
+
+    static fn server(cert_chain_path: text, key_path: text, alpn: [text]) -> Result<TlsEngineConfig, text>:
+        """A server's identity: a PEM chain, leaf first, and its PEM key.
+
+        `alpn` is in the server's order of preference. A client that offers
+        ALPN but none of it is refused (no_application_protocol); one that
+        offers none is accepted, and `alpn()` is "".
+
+        The key is read once from exactly this path. It cannot be read back
+        and is in no message.
+        """
+        val wire = alpn_wire(alpn)?
+        val handle = unsafe(capabilities: [ffi]):
+            rt_tls_engine_config_server(cert_chain_path, key_path, wire)
+        if handle <= 0:
+            return Err(config_failure(handle))
+        Ok(TlsEngineConfig(private_handle: handle))
+
+    static fn client(trust_path: text, server_name: text, alpn: [text]) -> Result<TlsEngineConfig, text>:
+        """A client that accepts only `server_name`, certified by a certificate
+        in the PEM file `trust_path`. There is no way to switch that off."""
+        val wire = alpn_wire(alpn)?
+        val handle = unsafe(capabilities: [ffi]):
+            rt_tls_engine_config_client(trust_path, server_name, wire)
+        if handle <= 0:
+            return Err(config_failure(handle))
+        Ok(TlsEngineConfig(private_handle: handle))
+
+    me release():
+        """No new engine from this configuration. Wiped with its last engine."""
+        if self.private_handle > 0:
+            val handle = self.private_handle
+            self.private_handle = 0
+            val known = unsafe(capabilities: [ffi]):
+                rt_tls_engine_config_free(handle)
+
+pub class TlsEngine:
+    private_handle: i64
+
+    static fn new(config: TlsEngineConfig) -> Result<TlsEngine, text>:
+        """An engine for one connection. A client's first message is ready in
+        `take_cipher_out` at once."""
+        val handle = unsafe(capabilities: [ffi]):
+            rt_tls_engine_new(config.private_handle)
+        if handle <= 0:
+            return Err("no TLS engine: the configuration is released, or there is no memory")
+        Ok(TlsEngine(private_handle: handle))
+
+    me feed(cipher_in: [u8]):
+        """Takes all of `cipher_in`; beyond a limit the engine is Failed.
+        Bytes that were read before a change to TLS are fed first."""
+        if cipher_in.len() > 0:
+            val taken = unsafe(capabilities: [ffi]):
+                rt_tls_engine_feed(self.private_handle, cipher_in)
+
+    me feed_end():
+        """The peer's stream has ended. Without its close_notify the data may
+        have been cut off, so an engine that is not Closing or Closed is
+        Failed."""
+        val known = unsafe(capabilities: [ffi]):
+            rt_tls_engine_finish(self.private_handle, 1)
+
+    me take_cipher_out() -> [u8]:
+        """Everything that waits to be sent; the engine forgets it."""
+        val out = unsafe(capabilities: [ffi]):
+            rt_tls_engine_take(self.private_handle)
+        out ?? []
+
+    me read_plain(max_bytes: i64) -> [u8]:
+        """Up to `max_bytes` decrypted bytes; [] when there are none now.
+        A peer's close_notify is seen when all bytes before it are read."""
+        if max_bytes <= 0:
+            return []
+        val plain = unsafe(capabilities: [ffi]):
+            rt_tls_engine_read(self.private_handle, max_bytes)
+        plain ?? []
+
+    me write_plain(plain: [u8]) -> i64:
+        """How many bytes from the start of `plain` were taken: fewer than all,
+        or 0, while output waits to be sent or the engine is not Open."""
+        if plain.len() == 0:
+            return 0
+        val accepted = unsafe(capabilities: [ffi]):
+            rt_tls_engine_write(self.private_handle, plain)
+        if accepted > 0: accepted else: 0
+
+    me close():
+        """Say that no more bytes follow (close_notify). Input that arrives
+        after this is dropped. Before the handshake is complete: Closed."""
+        val known = unsafe(capabilities: [ffi]):
+            rt_tls_engine_finish(self.private_handle, 0)
+
+    fn state() -> TlsState:
+        """The state now. A released engine is Closed."""
+        if self.private_handle == 0:
+            return TlsState.Closed
+        match self.number(0):
+            0: TlsState.Handshaking
+            1: TlsState.Open
+            2: TlsState.Closing
+            3: TlsState.Closed
+            _: TlsState.Failed(self.number(1))
+
+    fn wants() -> TlsWant:
+        match self.number(2):
+            1: TlsWant.Write
+            2: TlsWant.Read
+            _: TlsWant.Nothing
+
+    fn alpn() -> text:
+        """The selected protocol after the handshake, "" for none."""
+        self.name(0)
+
+    fn sni() -> text:
+        """The host name the client asked for, "" for none. Not verified: the
+        client may send anything here, and another name in its request."""
+        self.name(1)
+
+    fn version() -> i64:
+        """TLS_1_2 or TLS_1_3 after the handshake, else -1."""
+        self.number(3)
+
+    fn cipher() -> text:
+        self.name(2)
+
+    fn failure() -> text:
+        """Why the engine is Failed, for a log; never a key or a payload."""
+        self.name(3)
+
+    me release():
+        """Frees the engine without sending anything."""
+        if self.private_handle > 0:
+            val handle = self.private_handle
+            self.private_handle = 0
+            val known = unsafe(capabilities: [ffi]):
+                rt_tls_engine_free(handle)
+
+    fn number(what: i64) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_tls_engine_number(self.private_handle, what)
+
+    fn name(what: i64) -> text:
+        val value = unsafe(capabilities: [ffi]):
+            rt_tls_engine_name(self.private_handle, what)
+        value ?? ""
+
+export TlsEngine, TlsEngineConfig, TlsState, TlsWant, NO_ALERT, TLS_1_2, TLS_1_3

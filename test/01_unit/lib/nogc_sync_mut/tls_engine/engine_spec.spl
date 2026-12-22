@@ -1,0 +1,248 @@
+"""Two TLS engines against each other in memory: no socket, no clock."""
+
+use std.spec
+use std.nogc_sync_mut.tls_engine.engine.{TlsEngine, TlsEngineConfig, TlsState, TlsWant, NO_ALERT, TLS_1_3}
+
+val CERT = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_cert.pem"
+val KEY = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_key.pem"
+val BINARY = [137u8, 80u8, 0u8, 255u8, 10u8]
+
+fn state_name(engine: TlsEngine) -> text:
+    match engine.state():
+        TlsState.Handshaking: "handshaking"
+        TlsState.Open: "open"
+        TlsState.Closing: "closing"
+        TlsState.Closed: "closed"
+        TlsState.Failed(alert): "failed {alert}"
+
+fn want_name(engine: TlsEngine) -> text:
+    match engine.wants():
+        TlsWant.Read: "read"
+        TlsWant.Write: "write"
+        TlsWant.Nothing: "nothing"
+
+fn server_config(alpn: [text]) -> TlsEngineConfig:
+    TlsEngineConfig.server(CERT, KEY, alpn).unwrap()
+
+fn client_config(name: text, alpn: [text]) -> TlsEngineConfig:
+    TlsEngineConfig.client(CERT, name, alpn).unwrap()
+
+fn exchange(client: TlsEngine, server: TlsEngine):
+    """Carries output to the other side until both are quiet."""
+    for turn in 0..8:
+        server.feed(client.take_cipher_out())
+        client.feed(server.take_cipher_out())
+
+fn pair(server_alpn: [text], client_alpn: [text], name: text, check: fn(TlsEngine, TlsEngine)):
+    val identity = server_config(server_alpn)
+    val trust = client_config(name, client_alpn)
+    val server = TlsEngine.new(identity).unwrap()
+    val client = TlsEngine.new(trust).unwrap()
+    # Engines keep their configuration alive.
+    identity.release()
+    trust.release()
+    exchange(client, server)
+    check(client, server)
+    client.release()
+    server.release()
+
+fn bytes_of(size: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..size:
+        out.push((i * 7 % 256) as u8)
+    out
+
+fn read_all(engine: TlsEngine) -> [u8]:
+    var out: [u8] = []
+    var part = engine.read_plain(5000)
+    while part.len() > 0:
+        out = out + part
+        part = engine.read_plain(5000)
+    out
+
+describe "a TLS configuration":
+    it "names what it could not load, without the path of the key":
+        for wrong in [("absent.pem", KEY, "certificate chain"), (CERT, "absent-key.pem", "private key"), (CERT, CERT, "private key"), (KEY, KEY, "certificate chain")]:
+            match TlsEngineConfig.server(wrong.0, wrong.1, []):
+                Ok(_): expect("configuration").to_equal("refused")
+                Err(issue):
+                    expect(issue).to_contain(wrong.2)
+                    expect(issue.contains(".pem")).to_equal(false)
+
+    it "refuses an ALPN name that cannot be written":
+        expect(TlsEngineConfig.server(CERT, KEY, [""]).is_err()).to_equal(true)
+        expect(TlsEngineConfig.client(CERT, "localhost", [""]).is_err()).to_equal(true)
+
+    it "refuses a client without trust or name":
+        expect(TlsEngineConfig.client("absent.pem", "localhost", []).is_err()).to_equal(true)
+        expect(TlsEngineConfig.client(CERT, "", []).is_err()).to_equal(true)
+
+    it "makes no engine once it is released":
+        val config = server_config([])
+        config.release()
+        config.release()
+        expect(TlsEngine.new(config).is_err()).to_equal(true)
+
+describe "a TLS handshake":
+    it "opens both sides and agrees on version, protocol and name":
+        pair(["h2", "http/1.1"], ["http/1.1", "h2"], "localhost", \client, server:
+            expect([state_name(client), state_name(server)]).to_equal(["open", "open"])
+            expect([client.version(), server.version()]).to_equal([TLS_1_3, TLS_1_3])
+            # The server's order decides.
+            expect([client.alpn(), server.alpn()]).to_equal(["h2", "h2"])
+            expect(server.sni()).to_equal("localhost")
+            expect([want_name(client), want_name(server)]).to_equal(["read", "read"])
+        )
+
+    it "accepts a client without ALPN":
+        pair(["h2"], [], "localhost", \client, server:
+            expect([state_name(client), state_name(server)]).to_equal(["open", "open"])
+            expect(server.alpn()).to_equal("")
+        )
+
+    it "refuses a client that offers only other protocols":
+        pair(["h2"], ["ftp"], "localhost", \client, server:
+            expect([state_name(client), state_name(server)]).to_equal(["failed 120", "failed 120"])
+        )
+
+    it "is refused by the client for another host":
+        pair([], [], "example.org", \client, server:
+            expect(state_name(client)).to_start_with("failed ")
+            expect(state_name(server)).to_start_with("failed ")
+            expect(client.write_plain(BINARY)).to_equal(0)
+        )
+
+    it "works byte by byte":
+        val server = TlsEngine.new(server_config([])).unwrap()
+        val client = TlsEngine.new(client_config("localhost", [])).unwrap()
+        for turn in 0..4:
+            for byte in client.take_cipher_out():
+                server.feed([byte])
+            for byte in server.take_cipher_out():
+                client.feed([byte])
+        expect([state_name(client), state_name(server)]).to_equal(["open", "open"])
+        client.release()
+        server.release()
+
+describe "TLS data":
+    it "arrives byte for byte in both directions":
+        pair([], [], "localhost", \client, server:
+            expect(client.write_plain(BINARY)).to_equal(5)
+            expect(want_name(client)).to_equal("write")
+            server.feed(client.take_cipher_out())
+            expect(want_name(server)).to_equal("nothing")
+            expect(server.read_plain(2)).to_equal([137u8, 80u8])
+            expect(server.read_plain(100)).to_equal([0u8, 255u8, 10u8])
+            expect(server.read_plain(100)).to_equal([])
+            val long = bytes_of(100000)
+            expect(server.write_plain(long)).to_equal(100000)
+            client.feed(server.take_cipher_out())
+            expect(read_all(client) == long).to_equal(true)
+        )
+
+    it "is accepted only as far as the output has room":
+        pair([], [], "localhost", \client, server:
+            val long = bytes_of(600000)
+            val accepted = server.write_plain(long)
+            expect(accepted > 0 and accepted <= 262144).to_equal(true)
+            expect(server.write_plain(BINARY)).to_equal(0)
+            expect(state_name(server)).to_equal("open")
+            expect(server.take_cipher_out().len() <= 262144).to_equal(true)
+            expect(server.write_plain(BINARY)).to_equal(5)
+        )
+
+    it "is not hidden by a close that follows it":
+        pair([], [], "localhost", \client, server:
+            val sent = client.write_plain(BINARY)
+            client.close()
+            server.feed(client.take_cipher_out())
+            expect(state_name(server)).to_equal("open")
+            expect(server.read_plain(100)).to_equal(BINARY)
+            expect(server.read_plain(100)).to_equal([])
+            expect(state_name(server)).to_equal("closed")
+        )
+
+describe "the end of a TLS connection":
+    it "is a close_notify in both directions":
+        pair([], [], "localhost", \client, server:
+            server.close()
+            expect(state_name(server)).to_equal("closing")
+            expect(server.write_plain(BINARY)).to_equal(0)
+            client.feed(server.take_cipher_out())
+            expect(state_name(client)).to_equal("closed")
+            server.feed(client.take_cipher_out())
+            server.feed_end()
+            expect([state_name(server), want_name(server)]).to_equal(["closed", "nothing"])
+        )
+
+    it "is a failure when the peer's stream just stops":
+        pair([], [], "localhost", \client, server:
+            server.feed_end()
+            expect(state_name(server)).to_equal("failed {NO_ALERT}")
+            expect(server.failure().len() > 0).to_equal(true)
+        )
+        val waiting = TlsEngine.new(server_config([])).unwrap()
+        waiting.feed_end()
+        expect(state_name(waiting)).to_equal("failed {NO_ALERT}")
+        waiting.release()
+
+    it "is Closed at once before the handshake is complete":
+        val waiting = TlsEngine.new(server_config([])).unwrap()
+        waiting.close()
+        expect(state_name(waiting)).to_equal("closed")
+        waiting.release()
+
+    it "leaves a released engine closed and silent":
+        pair([], [], "localhost", \client, server:
+            server.release()
+            server.feed(BINARY)
+            server.feed_end()
+            server.close()
+            expect(state_name(server)).to_equal("closed")
+            expect(server.write_plain(BINARY)).to_equal(0)
+            expect(server.read_plain(10)).to_equal([])
+            expect(server.take_cipher_out()).to_equal([])
+            expect(server.sni()).to_equal("")
+        )
+
+describe "hostile input":
+    it "fails the engine and tells the peer":
+        val server = TlsEngine.new(server_config([])).unwrap()
+        server.feed("GET / HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+        expect(state_name(server)).to_start_with("failed ")
+        server.release()
+
+    it "fails on a changed record":
+        pair([], [], "localhost", \client, server:
+            val sent = client.write_plain(BINARY)
+            var record = client.take_cipher_out()
+            val last = record.len() - 1
+            record[last] = ((record[last] as i64 + 1) % 256) as u8
+            server.feed(record)
+            # bad_record_mac, and nothing of it is read.
+            expect(state_name(server)).to_equal("failed 20")
+            expect(server.read_plain(100)).to_equal([])
+            client.feed(server.take_cipher_out())
+            expect(state_name(client)).to_equal("failed 20")
+        )
+
+    it "is not collected without end before the handshake is complete":
+        val server = TlsEngine.new(server_config([])).unwrap()
+        # A handshake message that announces 65535 bytes, in records of 1024.
+        var first = true
+        for record in 0..70:
+            var bytes: [u8] = [22u8, 3u8, 1u8, 4u8, 0u8]
+            for i in 0..1024:
+                bytes.push((if first and i == 0: 1 elif first and (i == 2 or i == 3): 255 else: 0) as u8)
+            first = false
+            server.feed(bytes)
+        expect(state_name(server)).to_start_with("failed ")
+        server.release()
+
+    it "is not collected without end when nobody reads":
+        pair([], [], "localhost", \client, server:
+            for turn in 0..4:
+                val sent = client.write_plain(bytes_of(60000))
+                server.feed(client.take_cipher_out())
+            expect(state_name(server)).to_start_with("failed ")
+        )
