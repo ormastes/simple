@@ -1358,7 +1358,11 @@ RuntimeValue rt_method_not_found(RuntimeValue name) {
     return NIL_VALUE;
 }
 
+extern RuntimeValue rt_map_has(RuntimeValue map, RuntimeValue key);  /* baremetal_stubs.c */
+
 RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
+    /* Dict: `key in dict` */
+    if (rt_value_is_dict(haystack)) return rt_map_has(haystack, needle);
     /* Array contains check */
     RuntimeArray *a = _decode_arr(haystack);
     if (a) {
@@ -1395,6 +1399,32 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue val) {
         }
     }
     return val;
+}
+
+/* An `f64?` as compiled code reads it (runtime_sffi.rs). Hosted twins:
+ * rt_option_float_tag/_bits in src/runtime/runtime_native.c. Tag: 0 nil,
+ * 1 Some(raw bits), 2 flat tagged float, 4 None; (tag & 3) != 0 means present.
+ * There are no boxed heap floats here, so hosted tag 3 cannot occur. */
+static RuntimeEnum *_decode_option(RuntimeValue v) {
+    if (!IS_HEAP(v)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(v);
+    return (e && e->hdr.type == HEAP_ENUM) ? e : 0;
+}
+
+int64_t rt_option_float_tag(RuntimeValue v) {
+    if (IS_NIL(v)) return 0;
+    RuntimeEnum *e = _decode_option(v);
+    if (!e) return 2;
+    return IS_NIL(e->payload) ? 4 : 1;
+}
+
+int64_t rt_option_float_bits(RuntimeValue v) {
+    RuntimeEnum *e = _decode_option(v);
+    if (e) return e->payload;
+    double d = rt_value_as_float(v);
+    int64_t bits;
+    __builtin_memcpy(&bits, &d, 8);
+    return bits;
 }
 
 RuntimeValue rt_range(RuntimeValue start, RuntimeValue end) {
@@ -1729,7 +1759,6 @@ RuntimeValue rt_hostname(void) { return rt_string_from_cstr("simpleos"); }
 RuntimeValue rt_native_build(RuntimeValue args) { (void)args; return NIL_VALUE; }
 RuntimeValue rt_dyn_torch_tensor_from_bits_1d(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; return NIL_VALUE; }
 
-RuntimeValue rt_dict_insert(RuntimeValue d, RuntimeValue k, RuntimeValue v) { (void)d; (void)k; (void)v; return NIL_VALUE; }
 RuntimeValue rt_ensure_dir(RuntimeValue path) { (void)path; return NIL_VALUE; }
 RuntimeValue rt_exec(RuntimeValue cmd) { (void)cmd; return NIL_VALUE; }
 RuntimeValue rt_shell(RuntimeValue cmd, RuntimeValue args, RuntimeValue env) { (void)cmd; (void)args; (void)env; return NIL_VALUE; }

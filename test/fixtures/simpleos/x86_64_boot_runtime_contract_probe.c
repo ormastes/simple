@@ -30,6 +30,7 @@ extern RV rt_string_rfind(RV s, RV needle);
  * absence has to be reported here instead of crashing the probe. */
 extern signed char rt_dict_contains(RV dict, RV key) __attribute__((weak));
 extern RV rt_dict_copy(RV dict) __attribute__((weak));
+extern signed char rt_dict_remove(RV dict, RV key) __attribute__((weak));
 extern RV rt_string_parse_int(RV s) __attribute__((weak));
 /* Real f64 signatures, as compiled code calls them (runtime_sffi.rs). */
 extern RV rt_value_float(double f);
@@ -217,6 +218,12 @@ static void dict_case(void)
         want("copy has both keys", (uint64_t)rt_len(c), 2);
         want("copy leaves the source alone", (uint64_t)rt_len(d), 1);
     }
+    want("rt_dict_remove is defined", rt_dict_remove != 0, 1);
+    if (rt_dict_remove) {
+        want("remove absent key", rt_dict_remove(d, text("p")) != 0, 0);
+        want("remove present key", rt_dict_remove(d, text("div")) != 0, 1);
+        want("length after remove", (uint64_t)rt_len(d), 0);
+    }
 }
 
 static uint64_t bits_of(double d)
@@ -264,6 +271,7 @@ static void text_case(void)
         want("parse 24", (uint64_t)rt_string_parse_int(text("24")), (uint64_t)TAG_INT(24));
         want("parse padded -7", (uint64_t)rt_string_parse_int(text(" -7 ")), (uint64_t)TAG_INT(-7));
         want("parse 24px", (uint64_t)rt_string_parse_int(text("24px")), (uint64_t)NIL_VALUE);
+        want("parse i64 overflow", (uint64_t)rt_string_parse_int(text("9223372036854775808")), (uint64_t)NIL_VALUE);
         want("parse empty", (uint64_t)rt_string_parse_int(text("")), (uint64_t)NIL_VALUE);
     }
 }

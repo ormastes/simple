@@ -8109,6 +8109,12 @@ static uint64_t detect_vga_lfb(void)
 uint64_t g_fb_addr;
 static uint32_t g_fb_width, g_fb_height, g_fb_pitch;
 
+static uint16_t bga_read(uint16_t index)
+{
+    outw(0x1CE, index);
+    return inw(0x1CF);
+}
+
 static void bga_init(uint32_t w, uint32_t h, uint32_t bpp)
 {
     bga_write(0x04, 0x00);           /* VBE_DISPI_DISABLE */
@@ -8231,11 +8237,17 @@ RuntimeValue rt_gui_set_fb(RuntimeValue addr, RuntimeValue w)
     if (width < 64 || width > 8192) {
         width = 1024;
     }
-    /* Initialize BGA display mode (1024x768x32) before setting fb params */
-    bga_init(width, 768, 32);
+    /* The caller passes no height. When the display driver has already enabled
+     * a mode of this width, keep its height: forcing 768 here cut a 3840x2160
+     * desktop to its top 768 rows. 1024x768-class callers that set no mode
+     * first still get 768. */
+    uint32_t height = 768;
+    if ((bga_read(0x04) & 0x01) && bga_read(0x01) == width && bga_read(0x02) != 0)
+        height = bga_read(0x02);
+    bga_init(width, height, 32);
     g_fb_addr = g_fb_addr ? g_fb_addr : (uint64_t)addr;  /* prefer PCI-detected addr */
     g_fb_w = (uint64_t)width;
-    if (!g_fb_h) g_fb_h = 768ULL;
+    g_fb_h = (uint64_t)height;
     /* Diagnostic: print fb address and width */
     serial_puts("[GUI] fb_addr=0x");
     serial_hex(g_fb_addr);
@@ -8411,13 +8423,7 @@ RuntimeValue rt_gui_render_desktop(RuntimeValue unused1, RuntimeValue unused2)
     return 0;
 }
 
-RuntimeValue rt_dict_new(void) { return NIL_VALUE; }
-RuntimeValue rt_dict_get(RuntimeValue d, RuntimeValue k) { (void)d; (void)k; return NIL_VALUE; }
-RuntimeValue rt_dict_set(RuntimeValue d, RuntimeValue k, RuntimeValue v) { (void)d; (void)k; (void)v; return NIL_VALUE; }
-RuntimeValue rt_dict_len(RuntimeValue d) { (void)d; return 0; /* raw untagged */ }
-RuntimeValue rt_dict_keys(RuntimeValue d) { (void)d; return NIL_VALUE; }
-RuntimeValue rt_dict_values(RuntimeValue d) { (void)d; return NIL_VALUE; }
-RuntimeValue rt_dict_clear(RuntimeValue d) { (void)d; return NIL_VALUE; }
+/* rt_dict_* is defined after rt_map_*, which implements it. */
 RuntimeValue rt_array_first(RuntimeValue a) { (void)a; return NIL_VALUE; }
 RuntimeValue rt_array_last(RuntimeValue a) { (void)a; return NIL_VALUE; }
 /* `[v; n]` (and any large single-scalar array literal) lowers to
@@ -8444,8 +8450,30 @@ RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n)
     a->len = (uint32_t)count;
     return ENCODE_PTR(a);
 }
-RuntimeValue rt_string_find(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return (RuntimeValue)(-1); }
-RuntimeValue rt_string_rfind(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return (RuntimeValue)(-1); }
+static inline RuntimeString *_bm_as_string(RuntimeValue v);
+/* Raw byte offset of the first/last match, or -1: also for a non-string
+ * operand. An empty needle matches at 0 / at the end. rt_find and rt_index_of
+ * use rt_string_find for text receivers. */
+RuntimeValue rt_string_find(RuntimeValue s, RuntimeValue sub)
+{
+    RuntimeString *h = _bm_as_string(s);
+    RuntimeString *n = _bm_as_string(sub);
+    if (!h || !n || n->len > h->len) return (RuntimeValue)(-1);
+    for (uint64_t i = 0; i <= h->len - n->len; i++) {
+        if (memcmp(h->data + i, n->data, n->len) == 0) return (RuntimeValue)i;
+    }
+    return (RuntimeValue)(-1);
+}
+RuntimeValue rt_string_rfind(RuntimeValue s, RuntimeValue sub)
+{
+    RuntimeString *h = _bm_as_string(s);
+    RuntimeString *n = _bm_as_string(sub);
+    if (!h || !n || n->len > h->len) return (RuntimeValue)(-1);
+    for (uint64_t i = h->len - n->len + 1; i-- > 0;) {
+        if (memcmp(h->data + i, n->data, n->len) == 0) return (RuntimeValue)i;
+    }
+    return (RuntimeValue)(-1);
+}
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep);
 RuntimeValue rt_string_join(RuntimeValue a, RuntimeValue sep) { return rt_array_join(a, sep); }
 RuntimeValue rt_string_to_int(RuntimeValue s)
@@ -14389,6 +14417,35 @@ RuntimeValue rt_map_merge(RuntimeValue map_a, RuntimeValue map_b)
     return result;
 }
 
+/* --- Dict: the compiled-code ABI (runtime_sffi.rs) over RuntimeMap ---
+ * rt_dict_len is a raw count; the mutators and rt_dict_contains return a
+ * 0/1 byte, not a tagged value. */
+RuntimeValue rt_dict_new(void) { return rt_map_new(); }
+RuntimeValue rt_dict_copy(RuntimeValue d) { return rt_map_clone(d); }
+RuntimeValue rt_dict_get(RuntimeValue d, RuntimeValue k) { return rt_map_get(d, k); }
+RuntimeValue rt_dict_keys(RuntimeValue d) { return rt_map_keys(d); }
+RuntimeValue rt_dict_values(RuntimeValue d) { return rt_map_values(d); }
+RuntimeValue rt_dict_len(RuntimeValue d)
+{
+    RuntimeMap *m = decode_map(d);
+    return m ? (RuntimeValue)m->len : 0;
+}
+int8_t rt_dict_contains(RuntimeValue d, RuntimeValue k) { return rt_map_has(d, k) ? 1 : 0; }
+int8_t rt_dict_set(RuntimeValue d, RuntimeValue k, RuntimeValue v)
+{
+    /* rt_map_set drops the entry when growing fails; report that. */
+    rt_map_set(d, k, v);
+    return rt_dict_contains(d, k);
+}
+int8_t rt_dict_insert(RuntimeValue d, RuntimeValue k, RuntimeValue v) { return rt_dict_set(d, k, v); }
+int8_t rt_dict_remove(RuntimeValue d, RuntimeValue k)
+{
+    int8_t present = rt_dict_contains(d, k);
+    if (present) rt_map_remove(d, k);
+    return present;
+}
+int8_t rt_dict_clear(RuntimeValue d) { return IS_NIL(rt_map_clear(d)) ? 0 : 1; }
+
 /* rt_map_for_each(map, callback) — no-op on bare metal (closures not callable from C) */
 RuntimeValue rt_map_for_each(RuntimeValue map, RuntimeValue callback)
 {
@@ -18453,6 +18510,31 @@ RuntimeValue rt_string_to_float(RuntimeValue value)
     if (neg) result = -result;
 
     return rt_value_float(result);
+}
+
+/* rt_string_parse_int: strict decimal integer, a tagged int or nil. Same
+ * contract as the arm64 runtime: surrounding whitespace is allowed, any other
+ * character or an i64 overflow gives nil. */
+RuntimeValue rt_string_parse_int(RuntimeValue value)
+{
+    RuntimeString *s = _bm_as_string(value);
+    if (!s) return NIL_VALUE;
+    const char *p = s->data;
+    const char *finish = s->data + s->len;
+    while (p < finish && _bm_is_space(*p)) p++;
+    while (finish > p && _bm_is_space(finish[-1])) finish--;
+    int neg = 0;
+    if (p < finish && (*p == '+' || *p == '-')) neg = (*p++ == '-');
+    if (p == finish) return NIL_VALUE;
+    const uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    uint64_t mag = 0;
+    for (; p < finish; p++) {
+        if (*p < '0' || *p > '9') return NIL_VALUE;
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (mag > (limit - digit) / 10ULL) return NIL_VALUE;
+        mag = mag * 10ULL + digit;
+    }
+    return ENCODE_INT((int64_t)(neg ? 0ULL - mag : mag));
 }
 
 /* rt_u32s_from_raw: build a [u32] from `count` little-endian u32 words at a
