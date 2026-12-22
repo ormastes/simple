@@ -25,6 +25,7 @@ int main(void) {
 int64_t rt_closure_func_ptr(int64_t closure) { (void)closure; return 0; }
 int64_t rt_closure_retain(int64_t closure) { (void)closure; return 0; }
 int64_t rt_closure_release(int64_t closure) { (void)closure; return 0; }
+int64_t rt_value_unbox_int(int64_t v) { return ((uint64_t)v & 7u) == 0 ? v >> 3 : v; } /* no wide boxes here */
 #endif
 
 static int64_t __attribute__((aligned(16))) raw_worker(int64_t data) {
