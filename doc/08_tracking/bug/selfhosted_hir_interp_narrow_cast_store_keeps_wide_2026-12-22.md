@@ -69,3 +69,16 @@ On the seed `471f3e4839dc` running `src/compiler`: `interpreter_narrow_cast_stor
 ## Not verified
 
 No self-hosted binary was built from the fix.
+
+## Review 2026-12-23
+
+51 run-time stores and 62 literals were compared on the self-hosted interpreter, both seed lanes and rc.78 native.
+
+These places still keep the wide value (300 stays 300, rc.78 native gives 44): `xs.insert`, `xs.extend`, a `map` result
+bound to `[u8]`, a tuple slot `(u8, i64)`, destructuring a `(u8, u8)` result, a tuple return, and an enum payload `E.A(u8)`.
+All other run-time stores agree with rc.78 native.
+
+These literals are still accepted: `xs.insert(0, 256)` and `val t: (u8, i64) = (256, 1)`. `N(f: 256)` and a default
+`a: u8 = 256` are refused only when the interpreter runs them, not at lowering. Whether native refuses them is not checked.
+
+The dictionary rule is confirmed: `d[1] = 257` and `d[1] += 258` on a `Dict<i64, u8>` are E1003.
