@@ -31,3 +31,7 @@ lib.gc_async_mut.gpu.engine2d.cuda_session._cuda_ctx_create_raw
 ```
 
 The source hook uses a sequentially consistent atomic load and compare-exchange loop. Investigate the native lowering and the loaded atomic implementation before changing the hook. This run provides no receipt for GPU submission, completion or readback.
+
+## Unresolved context ownership
+
+The candidate selects quarantined shutdown before attempting confirmed retirement. On ordinary retirement failure it returns an unconfirmed status without calling shutdown a second time. The Boolean retirement interface does not distinguish a rejected attempt from an attempted destroy with uncertain outcome. The quarantine shutdown interface clears local owner state without returning a destroy receipt. The current batch API returns neither an owner ticket nor a terminal teardown receipt on those error paths. A provider-owned quarantine registry or equivalent lifetime guarantee is needed before promotion. The two error strings do not establish cleanup.
