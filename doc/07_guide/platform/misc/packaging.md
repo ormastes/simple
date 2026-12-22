@@ -30,8 +30,8 @@ keeping the archives already verified, and also exits 1 if the release
 publishes no SDK. `--dry-run` shows the plan. `--abi`, `--archive` and
 `--install-dir` are refused with `--platform=all`.
 
-An install with `--platform=<other platform>` does activate that platform's
-SDK, replacing the one in the install directory. Pass a separate
+An install with `--platform=<other platform>` is refused when the default
+directory already holds an SDK for a different platform. Pass a separate
 `--install-dir` when installing for another machine.
 
 ## Registry implementation status
