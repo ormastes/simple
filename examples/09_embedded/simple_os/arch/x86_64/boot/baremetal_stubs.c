@@ -708,6 +708,7 @@ RuntimeValue rt_string_char_code_at(RuntimeValue str, RuntimeValue idx);
  * some contract tests link this file alone. */
 extern int simpleos_fv_wide(RuntimeValue value, uint64_t *bits) __attribute__((weak));
 RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
+RuntimeValue rt_text_eq_any(RuntimeValue left, RuntimeValue right);
 int64_t rt_pool_safepoint(void);
 RuntimeValue rt_value_to_string(RuntimeValue val);
 RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr, RuntimeValue fmt_len);
@@ -1258,7 +1259,7 @@ RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
 RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
 {
     /* Return raw 0/1 (Cranelift uses raw convention) */
-    if (!IS_HEAP(a) || !IS_HEAP(b)) return (RuntimeValue)(a == b ? 1 : 0);
+    if (!IS_HEAP(a) || !IS_HEAP(b)) return rt_text_eq_any(a, b); /* a bare literal */
     RuntimeString *sa = (RuntimeString *)DECODE_PTR(a);
     RuntimeString *sb = (RuntimeString *)DECODE_PTR(b);
     if (!sa || !sb) return 0;
@@ -1881,17 +1882,33 @@ static int rt_text_eq_heap_vs_raw(RuntimeString *s, RuntimeValue raw)
     return p[s->len] == '\0';
 }
 
+static int _is_in_baremetal_heap(uintptr_t p, size_t min_bytes);
+extern char _kernel_start[];
+extern char _kernel_end[];
+
+/* The object behind a value, or NULL. Bare numbers are compared here too ([u32]
+ * pixels, raw i64), and one in eight ends in the heap tag: only an address in
+ * the heap or the kernel image is read. */
+static HeapHeader *eq_object(RuntimeValue v)
+{
+    uintptr_t p = (uintptr_t)DECODE_PTR(v);
+    if (!IS_HEAP(v)) return NULL;
+    if (_is_in_baremetal_heap(p, sizeof(RuntimeEnum))) return (HeapHeader *)p;
+    if (p >= (uintptr_t)_kernel_start && p + sizeof(RuntimeEnum) <= (uintptr_t)_kernel_end) return (HeapHeader *)p;
+    return NULL;
+}
+
 /* Mixed heap-string vs raw char* literal: compare by CONTENT. Returns -1 when
  * neither side is a heap string (caller keeps its existing answer). */
 static int rt_native_eq_mixed_text(RuntimeValue a, RuntimeValue b)
 {
     if (IS_HEAP(a)) {
-        HeapHeader *ha = (HeapHeader *)DECODE_PTR(a);
+        HeapHeader *ha = eq_object(a);
         if (ha && ha->type == HEAP_STRING)
             return rt_text_eq_heap_vs_raw((RuntimeString *)ha, b) ? 1 : 0;
     }
     if (IS_HEAP(b)) {
-        HeapHeader *hb = (HeapHeader *)DECODE_PTR(b);
+        HeapHeader *hb = eq_object(b);
         if (hb && hb->type == HEAP_STRING)
             return rt_text_eq_heap_vs_raw((RuntimeString *)hb, a) ? 1 : 0;
     }
@@ -1903,25 +1920,58 @@ static int wide_number(RuntimeValue v, uint64_t *bits)
     return IS_HEAP(v) && simpleos_fv_wide ? simpleos_fv_wide(v, bits) : 0;
 }
 
+/* Element by element, as the hosted runtimes do. Two layouts share the array
+ * tag (see _arr_get in rt_extras.c): an array has a 64-bit length and an items
+ * pointer, a tuple of rt_extras.c has 32-bit length and capacity and inline
+ * slots, so a non-zero word at +12 means tuple. */
+static int eq_arrays(RuntimeArray *a, RuntimeArray *b)
+{
+    uint32_t *wa = (uint32_t *)&a->len, *wb = (uint32_t *)&b->len;
+    int tuple = wa[1] != 0;
+    if (wa[0] != wb[0] || tuple != (wb[1] != 0)) return 0;
+    if (!tuple && ((a->hdr.gc_flags | b->hdr.gc_flags) & BYTE_PACKED)) {
+        for (uint32_t i = 0; i < wa[0]; i++)
+            if (_rt_bytes_get(a, i) != _rt_bytes_get(b, i)) return 0;
+        return 1;
+    }
+    RuntimeValue *x = tuple ? (RuntimeValue *)&a->cap : runtime_array_items(a);
+    RuntimeValue *y = tuple ? (RuntimeValue *)&b->cap : runtime_array_items(b);
+    for (uint32_t i = 0; i < wa[0]; i++)
+        if (x[i] != y[i] && !rt_native_eq(x[i], y[i])) return 0;
+    return 1;
+}
+
 RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
 {
     /* Fast path: bitwise identical (same int, same pointer, both nil) */
     if (a == b) return 1;
-    /* Heap objects: compare by content if both are strings */
+    /* `x != E.A` builds a new enum object, and two arrays with one content are
+     * two objects: the address says nothing. Structs carry no layout here and
+     * still compare by address. */
     if (IS_HEAP(a) && IS_HEAP(b)) {
-        HeapHeader *ha = (HeapHeader *)DECODE_PTR(a);
-        HeapHeader *hb = (HeapHeader *)DECODE_PTR(b);
-        if (ha && hb && ha->type == HEAP_STRING && hb->type == HEAP_STRING) {
-            RuntimeString *sa = (RuntimeString *)ha;
-            RuntimeString *sb = (RuntimeString *)hb;
-            if (sa->len != sb->len) return 0;
-            for (uint32_t i = 0; i < sa->len; i++) {
-                if (sa->data[i] != sb->data[i]) return 0;
+        HeapHeader *ha = eq_object(a);
+        HeapHeader *hb = eq_object(b);
+        if (ha && hb && ha->object_type == hb->object_type) {
+            if (ha->object_type == HEAP_STRING) {
+                RuntimeString *sa = (RuntimeString *)ha;
+                RuntimeString *sb = (RuntimeString *)hb;
+                if (sa->len != sb->len) return 0;
+                for (uint32_t i = 0; i < sa->len; i++) {
+                    if (sa->data[i] != sb->data[i]) return 0;
+                }
+                return 1;
             }
-            return 1;
+            if (ha->object_type == HEAP_ENUM) {
+                RuntimeEnum *ea = (RuntimeEnum *)ha;
+                RuntimeEnum *eb = (RuntimeEnum *)hb;
+                return ea->enum_id == eb->enum_id && ea->discriminant == eb->discriminant &&
+                    rt_native_eq(ea->payload, eb->payload);
+            }
+            if (ha->object_type == HEAP_ARRAY)
+                return eq_arrays((RuntimeArray *)ha, (RuntimeArray *)hb);
         }
         uint64_t wa, wb;
-        int kind = wide_number(a, &wa);
+        int kind = ha && hb ? wide_number(a, &wa) : 0;
         return kind && kind == wide_number(b, &wb) && wa == wb;
     }
     {

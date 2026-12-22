@@ -59,6 +59,12 @@ extern signed char rt_any_ge(RV l, RV r) __attribute__((weak));
 extern int64_t rt_any_cast_int(RV v) __attribute__((weak));
 extern int64_t rt_value_unbox_int(RV v);
 extern RV rt_native_eq(RV a, RV b);
+extern RV rt_native_neq(RV a, RV b);
+extern RV rt_string_eq(RV a, RV b);
+extern RV rt_text_eq_any(RV a, RV b);
+extern RV rt_tuple_new(RV len);
+extern RV rt_tuple_set(RV tuple, RV index, RV value);
+extern RV rt_enum_new(RV enum_id, RV discriminant, RV payload);
 extern RV rt_value_int(RV i);
 extern RV rt_value_u64(RV bits);
 extern RV rt_value_as_int(RV v);
@@ -584,6 +590,82 @@ static uint64_t serial_number(const char *key)
     return 0;
 }
 
+/* `zone != SnapZone.None_` makes a new enum object and calls rt_native_neq.
+ * The compare went by address, so it was always true. */
+static void enum_equality_case(void)
+{
+    want("same variant is equal", (uint64_t)rt_native_eq(rt_enum_new(7, 2, NIL_VALUE), rt_enum_new(7, 2, NIL_VALUE)) & 0xFF, 1);
+    want("same variant is not unequal", (uint64_t)rt_native_neq(rt_enum_new(7, 2, NIL_VALUE), rt_enum_new(7, 2, NIL_VALUE)) & 0xFF, 0);
+    want("other variant", (uint64_t)rt_native_neq(rt_enum_new(7, 2, NIL_VALUE), rt_enum_new(7, 3, NIL_VALUE)) & 0xFF, 1);
+    want("other enum type", (uint64_t)rt_native_neq(rt_enum_new(7, 2, NIL_VALUE), rt_enum_new(8, 2, NIL_VALUE)) & 0xFF, 1);
+    want("equal text payload", (uint64_t)rt_native_eq(rt_enum_new(7, 1, text("ab")), rt_enum_new(7, 1, text("ab"))) & 0xFF, 1);
+    want("other text payload", (uint64_t)rt_native_eq(rt_enum_new(7, 1, text("ab")), rt_enum_new(7, 1, text("ac"))) & 0xFF, 0);
+    want("other number payload", (uint64_t)rt_native_eq(rt_enum_new(7, 1, TAG_INT(4)), rt_enum_new(7, 1, TAG_INT(5))) & 0xFF, 0);
+    want("enum and text", (uint64_t)rt_native_eq(rt_enum_new(7, 1, NIL_VALUE), text("ab")) & 0xFF, 0);
+    want("enum and nil", (uint64_t)rt_native_eq(rt_enum_new(7, 1, NIL_VALUE), NIL_VALUE) & 0xFF, 0);
+    /* Some(E.A): an enum as payload */
+    want("equal enum payload", (uint64_t)rt_native_eq(rt_enum_new(1, 0, rt_enum_new(7, 2, NIL_VALUE)), rt_enum_new(1, 0, rt_enum_new(7, 2, NIL_VALUE))) & 0xFF, 1);
+    want("other enum payload", (uint64_t)rt_native_eq(rt_enum_new(1, 0, rt_enum_new(7, 2, NIL_VALUE)), rt_enum_new(1, 0, rt_enum_new(7, 3, NIL_VALUE))) & 0xFF, 0);
+    RV list = rt_array_new(TAG_INT(4));
+    rt_array_push(list, rt_enum_new(7, 1, NIL_VALUE));
+    rt_array_push(list, rt_enum_new(7, 2, NIL_VALUE));
+    want("enum in a list", (uint64_t)rt_contains(list, rt_enum_new(7, 2, NIL_VALUE)) & 0xFF, 1);
+    want("enum not in a list", (uint64_t)rt_contains(list, rt_enum_new(7, 3, NIL_VALUE)) & 0xFF, 0);
+    want("index of an enum", (uint64_t)rt_index_of(list, rt_enum_new(7, 2, NIL_VALUE)), 1);
+    RV d = rt_dict_new(TAG_INT(4));
+    rt_index_set(d, rt_enum_new(7, 1, NIL_VALUE), TAG_INT(11));
+    rt_index_set(d, rt_enum_new(7, 2, NIL_VALUE), TAG_INT(22));
+    rt_index_set(d, rt_enum_new(7, 1, NIL_VALUE), TAG_INT(33));
+    want("enum key read", (uint64_t)rt_index_get(d, rt_enum_new(7, 1, NIL_VALUE)), 33 << 3);
+    want("other enum key", (uint64_t)rt_index_get(d, rt_enum_new(7, 2, NIL_VALUE)), 22 << 3);
+}
+
+static RV numbers(int n, int last)
+{
+    RV a = rt_array_new(TAG_INT(4));
+    for (int i = 0; i < n; i++) rt_array_push(a, TAG_INT(i == n - 1 ? last : i));
+    return a;
+}
+
+/* Arrays went by address too: the glyph memo asks `cells == cells`, never hit,
+ * and kept one more entry for every glyph drawn. */
+static void array_equality_case(void)
+{
+    want("equal arrays", (uint64_t)rt_native_eq(numbers(9, 5), numbers(9, 5)) & 0xFF, 1);
+    want("equal arrays are not unequal", (uint64_t)rt_native_neq(numbers(9, 5), numbers(9, 5)) & 0xFF, 0);
+    want("last element differs", (uint64_t)rt_native_eq(numbers(9, 5), numbers(9, 6)) & 0xFF, 0);
+    want("length differs", (uint64_t)rt_native_eq(numbers(9, 8), numbers(8, 7)) & 0xFF, 0);
+    want("empty arrays", (uint64_t)rt_native_eq(numbers(0, 0), numbers(0, 0)) & 0xFF, 1);
+    RV x = rt_array_new(TAG_INT(1)), y = rt_array_new(TAG_INT(1));
+    rt_array_push(x, text("ab"));
+    rt_array_push(y, text("ab"));
+    want("equal texts inside", (uint64_t)rt_native_eq(x, y) & 0xFF, 1);
+    rt_array_push(x, numbers(3, 1));
+    rt_array_push(y, numbers(3, 2));
+    want("nested arrays differ", (uint64_t)rt_native_eq(x, y) & 0xFF, 0);
+    /* [u32] keeps bare numbers; this one ends in the heap tag. */
+    x = rt_array_new(TAG_INT(1));
+    y = rt_array_new(TAG_INT(1));
+    rt_array_push(x, 0xFFF3F4F9L);
+    rt_array_push(y, 0xFFF3F4F1L);
+    want("pixels are no pointers", (uint64_t)rt_native_eq(x, y) & 0xFF, 0);
+    want("nor alone", (uint64_t)rt_native_eq(0xFFF3F4F9L, 0xFFF3F4F1L) & 0xFF, 0);
+    want("equal bytes", (uint64_t)rt_native_eq(rt_bytes_alloc(TAG_INT(5)), rt_bytes_alloc(TAG_INT(5))) & 0xFF, 1);
+    want("other byte count", (uint64_t)rt_native_eq(rt_bytes_alloc(TAG_INT(5)), rt_bytes_alloc(TAG_INT(4))) & 0xFF, 0);
+    x = rt_tuple_new(2);
+    y = rt_tuple_new(2);
+    rt_tuple_set(x, 0, TAG_INT(1)); rt_tuple_set(x, 1, text("k"));
+    rt_tuple_set(y, 0, TAG_INT(1)); rt_tuple_set(y, 1, text("k"));
+    want("equal tuples", (uint64_t)rt_native_eq(x, y) & 0xFF, 1);
+    rt_tuple_set(y, 1, text("l"));
+    want("other tuple", (uint64_t)rt_native_eq(x, y) & 0xFF, 0);
+    /* a text against a bare literal */
+    static const char lit[] __attribute__((aligned(8))) = "KeyA";
+    want("text and literal", (uint64_t)rt_string_eq(text("KeyA"), (RV)(uintptr_t)lit) & 0xFF, 1);
+    want("text and other literal", (uint64_t)rt_string_eq(text("KeyB"), (RV)(uintptr_t)lit) & 0xFF, 0);
+    want("text or literal", (uint64_t)rt_text_eq_any(text("KeyA"), (RV)(uintptr_t)lit) & 0xFF, 1);
+}
+
 /* The per-frame heap line must count released memory inside the heap, not only
  * the high-water mark. */
 static void heap_report_case(void)
@@ -665,6 +747,9 @@ __attribute__((used)) static void probe_main(void)
     extend_case();
     trap_case();
     rc |= report("simpleos_x86_64_array_extend");
+    enum_equality_case();
+    array_equality_case();
+    rc |= report("simpleos_x86_64_value_equality");
     heap_report_case();
     rc |= report("simpleos_x86_64_heap_report");
     sys6(SYS_exit_group, rc, 0, 0, 0, 0, 0);
