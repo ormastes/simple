@@ -8,17 +8,15 @@ fn test_threaded_mode() {
     executor.set_worker_count(2);
     executor.start();
 
-    let counter = Arc::new(AtomicI32::new(0));
-    let counter_clone = counter.clone();
+    let (ran, ran_rx) = std::sync::mpsc::channel();
+    executor.submit(move || ran.send(1).unwrap());
 
-    executor.submit(move || {
-        counter_clone.fetch_add(1, Ordering::SeqCst);
-    });
-
-    // Wait a bit for the task to complete
-    thread::sleep(Duration::from_millis(100));
-
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert_eq!(ran_rx.recv_timeout(Duration::from_secs(60)), Ok(1));
+    // The task is gone, and its sender with it: it ran exactly once.
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(60)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
     executor.shutdown();
 }
 
@@ -28,19 +26,10 @@ fn test_threaded_mode_current_task_id() {
     executor.set_worker_count(1);
     executor.start();
 
-    let observed = Arc::new(AtomicI64::new(0));
-    let observed_clone = observed.clone();
+    let (observed, observed_rx) = std::sync::mpsc::channel();
+    let task_id = executor.submit(move || observed.send(rt_executor_current_task_id()).unwrap());
 
-    let task_id = executor.submit(move || {
-        observed_clone.store(rt_executor_current_task_id(), Ordering::SeqCst);
-    });
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while observed.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    assert_eq!(observed.load(Ordering::SeqCst), task_id as i64);
+    assert_eq!(observed_rx.recv_timeout(Duration::from_secs(60)), Ok(task_id as i64));
     assert_eq!(rt_executor_current_task_id(), 0);
     executor.shutdown();
 }
@@ -125,8 +114,12 @@ fn test_worker_survives_panicking_task() {
         panic!("W2-1-sentinel-panic-7f3a2b");
     });
 
-    // Give the worker time to process the panic.
-    thread::sleep(Duration::from_millis(100));
+    // Worker must still be alive: the only worker runs this after the panic was
+    // recorded, so no fixed wait is needed. The limit is only for a hang.
+    let (ran, wait) = std::sync::mpsc::channel();
+    executor.submit(move || ran.send(()).unwrap());
+    wait.recv_timeout(Duration::from_secs(60))
+        .expect("worker did not survive panicking task");
 
     // The panic message must have been recorded.
     let recorded = take_last_task_panic();
@@ -134,23 +127,6 @@ fn test_worker_survives_panicking_task() {
         recorded.as_deref().unwrap_or("").contains("W2-1-sentinel-panic-7f3a2b"),
         "expected sentinel in last-panic slot, got: {:?}",
         recorded
-    );
-
-    // Worker must still be alive: submit a normal task and verify it runs.
-    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
-    let counter_clone = counter.clone();
-    executor.submit(move || {
-        counter_clone.fetch_add(1, Ordering::SeqCst);
-    });
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while counter.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        counter.load(Ordering::SeqCst),
-        1,
-        "worker did not survive panicking task"
     );
 
     executor.shutdown();
