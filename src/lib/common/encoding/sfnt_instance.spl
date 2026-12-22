@@ -1,0 +1,953 @@
+# A variable TrueType font at one weight, as an ordinary static font.
+#
+# The glyph parser, the autohinter, the rasterisers, the kerning reader and
+# every cache downstream know only static fonts. So the weight is applied once,
+# here, to the font's bytes: glyph points and advance widths move to the
+# requested place on the `wght` axis, the variation tables are left out, and
+# everything else is copied. Any other axis stays at its default.
+#
+# The arithmetic is FreeType's (ttgxvar.c), step for step, because Chromium on
+# Linux draws with FreeType: 16.16 axis coordinates, 16.16 tuple scalars, IUP in
+# the same order, and rounding of the summed deltas to whole font units. All of
+# it is integer arithmetic. FreeType 2.13.2 with the same axis value gives equal
+# points, tags, contours and advances for every glyph of Nunito[wght].
+#
+# Font bytes are not trusted: a read outside the blob or a count that cannot be
+# right sets `err[0]`, and the caller gets no bytes and a reason, never a font
+# that is half changed.
+
+use std.common.encoding.sfnt.{OtFont, parse_offset_table, font_face_spec_weight}
+
+class SfntWeightInstance:
+    # Empty when the font cannot be instanced; then `reason` says why.
+    bytes: [u8]
+    reason: text
+
+
+# --- reads, all bounds checked -------------------------------------------------
+
+fn _vi_u8(blob: [u8], at: i64, mut err: [i64]) -> i64:
+    if at < 0 or at >= blob.len():
+        err[0] = 1
+        return 0
+    blob[at] as i64
+
+fn _vi_u16(blob: [u8], at: i64, mut err: [i64]) -> i64:
+    if at < 0 or at + 2 > blob.len():
+        err[0] = 1
+        return 0
+    val hi = blob[at] as i64
+    val lo = blob[at + 1] as i64
+    hi * 256 + lo
+
+fn _vi_i16(blob: [u8], at: i64, mut err: [i64]) -> i64:
+    val v = _vi_u16(blob, at, err)
+    if v >= 32768: v - 65536 else: v
+
+fn _vi_i8(blob: [u8], at: i64, mut err: [i64]) -> i64:
+    val v = _vi_u8(blob, at, err)
+    if v >= 128: v - 256 else: v
+
+fn _vi_u32(blob: [u8], at: i64, mut err: [i64]) -> i64:
+    val hi = _vi_u16(blob, at, err)
+    val lo = _vi_u16(blob, at + 2, err)
+    hi * 65536 + lo
+
+fn _vi_i32(blob: [u8], at: i64, mut err: [i64]) -> i64:
+    val v = _vi_u32(blob, at, err)
+    if v >= 2147483648: v - 4294967296 else: v
+
+fn _vi_put16(mut out: [u8], at: i64, value: i64):
+    val v = if value < 0: value + 65536 else: value
+    out[at] = ((v / 256) % 256) as u8
+    out[at + 1] = (v % 256) as u8
+
+fn _vi_put32(mut out: [u8], at: i64, value: i64):
+    _vi_put16(out, at, value / 65536)
+    _vi_put16(out, at + 2, value % 65536)
+
+fn _vi_copy(blob: [u8], start: i64, size: i64, mut out: [u8], at: i64):
+    var k: i64 = 0
+    while k < size:
+        out[at + k] = blob[start + k]
+        k = k + 1
+
+# --- fixed-point ----------------------------------------------------------------
+
+# n / d rounded half away from zero (FT_MulDiv, FT_DivFix); d > 0.
+fn _vi_div_round(n: i64, d: i64) -> i64:
+    if n >= 0:
+        return (n + d / 2) / d
+    val m = 0 - n
+    0 - ((m + d / 2) / d)
+
+# 16.16 to the nearest integer, halves up (FT_fixedToInt).
+fn _vi_fixed_round(v: i64) -> i64:
+    val t = v + 32768
+    if t >= 0:
+        return t / 65536
+    val m = 65535 - t
+    0 - (m / 65536)
+
+# How much of a master applies at coordinate `c` on one axis.
+fn _vi_tent(c: i64, start: i64, peak: i64, last: i64) -> i64:
+    if peak == 0 or c == peak: return 65536
+    if c <= start or c >= last: return 0
+    if c < peak:
+        return _vi_div_round((c - start) * 65536, peak - start)
+    _vi_div_round((last - c) * 65536, last - peak)
+
+# --- tables -----------------------------------------------------------------------
+
+# [offset, length] of a table, [-1, 0] when the font has none.
+fn _vi_table(font: OtFont, tag: i64) -> [i64]:
+    var i: i64 = 0
+    while i < font.tables.len():
+        val entry = font.tables[i]
+        val entry_tag: u32 = entry.tag
+        if (entry_tag as i64) == tag:
+            return [entry.offset as i64, entry.length as i64]
+        i = i + 1
+    [0 - 1, 0]
+
+
+fn _vi_is_variation_table(tag: i64) -> bool:
+    (tag == 1719034226 or tag == 1635148146 or tag == 1735811442 or tag == 1213612370 or
+        tag == 1398030676 or tag == 1297498450 or tag == 1668702578)
+
+# [min, default, max] of the `wght` axis in whole units, or [] when the font has
+# no such axis. A caller uses it to decide whether a weight means anything here.
+# reason: whole-font bytes in, axis numbers out; same shape as the sfnt readers.
+# @allow(primitive_api)
+pub fn sfnt_weight_axis_range(blob: [u8]) -> [i64]:
+    val font = match parse_offset_table(blob):
+        Some(value): value
+        None: return []
+    var err: [i64] = [0]
+    val fvar = _vi_table(font, 1719034226)
+    if fvar[0] < 0: return []
+    val axes = fvar[0] + _vi_u16(blob, fvar[0] + 4, err)
+    val count = _vi_u16(blob, fvar[0] + 8, err)
+    var i: i64 = 0
+    while i < count and err[0] == 0:
+        val at = axes + i * 20
+        if _vi_u32(blob, at, err) == 2003265652:
+            val lo = _vi_i32(blob, at + 4, err)
+            val def = _vi_i32(blob, at + 8, err)
+            val hi = _vi_i32(blob, at + 12, err)
+            if err[0] != 0 or lo > def or def > hi: return []
+            return [lo / 65536, def / 65536, hi / 65536]
+        i = i + 1
+    []
+
+# The normalised 16.16 coordinate of every axis with `wght` at `weight` and the
+# rest at their defaults: fvar's two-sided scale, then avar's segment map.
+# reason: whole-font bytes in, axis numbers out; same shape as the sfnt readers.
+# @allow(primitive_api)
+pub fn sfnt_weight_coordinates(blob: [u8], weight: i64) -> [i64]:
+    val font = match parse_offset_table(blob):
+        Some(value): value
+        None: return []
+    var err: [i64] = [0]
+    val fvar = _vi_table(font, 1719034226)
+    if fvar[0] < 0: return []
+    val axes = fvar[0] + _vi_u16(blob, fvar[0] + 4, err)
+    val count = _vi_u16(blob, fvar[0] + 8, err)
+    if err[0] != 0 or count < 1 or count > 16: return []
+    var coords: [i64] = [0; count]
+    var i: i64 = 0
+    while i < count:
+        val at = axes + i * 20
+        val tag = _vi_u32(blob, at, err)
+        val lo = _vi_i32(blob, at + 4, err)
+        val def = _vi_i32(blob, at + 8, err)
+        val hi = _vi_i32(blob, at + 12, err)
+        if err[0] != 0 or lo > def or def > hi: return []
+        if tag == 2003265652:
+            var v = weight * 65536
+            if v < lo: v = lo
+            if v > hi: v = hi
+            if v < def:
+                coords[i] = 0 - _vi_div_round((def - v) * 65536, def - lo)
+            elif v > def:
+                coords[i] = _vi_div_round((v - def) * 65536, hi - def)
+        i = i + 1
+    val avar = _vi_table(font, 1635148146)
+    if avar[0] < 0: return coords
+    var mapped = _vi_u16(blob, avar[0] + 6, err)
+    if mapped > count: mapped = count
+    var pos = avar[0] + 8
+    i = 0
+    while i < mapped:
+        val pairs = _vi_u16(blob, pos, err)
+        val first = pos + 2
+        pos = first + pairs * 4
+        val c = coords[i]
+        var k: i64 = 1
+        while k < pairs:
+            val to_from = _vi_i16(blob, first + k * 4, err) * 4
+            if c < to_from:
+                val from0 = _vi_i16(blob, first + k * 4 - 4, err) * 4
+                val value0 = _vi_i16(blob, first + k * 4 - 2, err) * 4
+                val value1 = _vi_i16(blob, first + k * 4 + 2, err) * 4
+                if to_from <= from0: return []
+                coords[i] = _vi_div_round((c - from0) * (value1 - value0), to_from - from0) + value0
+                k = pairs
+            k = k + 1
+        if err[0] != 0: return []
+        i = i + 1
+    coords
+
+# --- gvar -----------------------------------------------------------------------------
+
+# Packed point numbers at `at` into `pts`. Answers [count, next]; count -1 means
+# "every point".
+fn _vi_points(blob: [u8], at: i64, cap: i64, mut pts: [i64], mut err: [i64]) -> [i64]:
+    var pos = at
+    var count = _vi_u8(blob, pos, err)
+    pos = pos + 1
+    if count == 0: return [0 - 1, pos]
+    if count >= 128:
+        count = (count - 128) * 256 + _vi_u8(blob, pos, err)
+        pos = pos + 1
+    if count > cap:
+        err[0] = 1
+        return [0, pos]
+    var have: i64 = 0
+    var point: i64 = 0
+    while have < count and err[0] == 0:
+        val control = _vi_u8(blob, pos, err)
+        pos = pos + 1
+        val words = control >= 128
+        var run = (control % 128) + 1
+        if have + run > count:
+            err[0] = 1
+            return [0, pos]
+        while run > 0:
+            if words:
+                point = point + _vi_u16(blob, pos, err)
+                pos = pos + 2
+            else:
+                point = point + _vi_u8(blob, pos, err)
+                pos = pos + 1
+            pts[have] = point
+            have = have + 1
+            run = run - 1
+    [count, pos]
+
+# `count` packed deltas at `at` into `into`; answers the next position.
+fn _vi_deltas(blob: [u8], at: i64, count: i64, mut into: [i64], mut err: [i64]) -> i64:
+    var pos = at
+    var have: i64 = 0
+    while have < count and err[0] == 0:
+        val control = _vi_u8(blob, pos, err)
+        pos = pos + 1
+        val zeros = control >= 128
+        val words = (control / 64) % 2 == 1
+        var run = (control % 64) + 1
+        if have + run > count:
+            err[0] = 1
+            return pos
+        while run > 0:
+            if zeros:
+                into[have] = 0
+            elif words:
+                into[have] = _vi_i16(blob, pos, err)
+                pos = pos + 2
+            else:
+                into[have] = _vi_i8(blob, pos, err)
+                pos = pos + 1
+            have = have + 1
+            run = run - 1
+    pos
+
+# The 16.16 delta of an untouched point at `x` between two touched points
+# (`x0`, `d0`) and (`x1`, `d1`), all on one axis.
+fn _vi_iup_value(x: i64, xa: i64, da: i64, xb: i64, db: i64) -> i64:
+    var x0 = xa
+    var d0 = da
+    var x1 = xb
+    var d1 = db
+    if xa > xb:
+        x0 = xb
+        d0 = db
+        x1 = xa
+        d1 = da
+    if x0 == x1:
+        if d0 == d1: return d0
+        return 0
+    if x <= x0: return d0
+    if x >= x1: return d1
+    val from0 = x0 * 65536
+    val span = x1 * 65536 - from0
+    val moved0 = from0 + d0
+    val moved_span = x1 * 65536 + d1 - moved0
+    val scale = _vi_div_round(moved_span * 65536, span)
+    val here = x * 65536
+    moved0 + _vi_div_round((here - from0) * scale, 65536) - here
+
+# Fills the untouched points of every contour from their touched neighbours.
+fn _vi_iup(org: [i64], touched: [i64], ends: [i64], contours: i64, mut delta: [i64]):
+    var first: i64 = 0
+    var c: i64 = 0
+    while c < contours:
+        val last = ends[c]
+        var start = first
+        while start <= last and touched[start] == 0:
+            start = start + 1
+        if start <= last:
+            var from = start
+            var walked: i64 = 0
+            val size = last - first + 1
+            while walked < size:
+                var to = if from == last: first else: from + 1
+                walked = walked + 1
+                while touched[to] == 0:
+                    to = if to == last: first else: to + 1
+                    walked = walked + 1
+                var p = if from == last: first else: from + 1
+                while p != to:
+                    delta[p] = _vi_iup_value(org[p], org[from], delta[from], org[to], delta[to])
+                    p = if p == last: first else: p + 1
+                from = to
+        first = last + 1
+        c = c + 1
+
+# Sums the glyph's deltas at `coords` into sum_x / sum_y (16.16). `n` counts the
+# four phantom points; `contours` is 0 for a composite, whose "points" are its
+# component offsets and are never interpolated.
+fn _vi_gvar(blob: [u8], gvar: i64, gvar_len: i64, coords: [i64], gid: i64, n: i64, contours: i64,
+        xs: [i64], ys: [i64], ends: [i64], cap: i64, mut sum_x: [i64], mut sum_y: [i64], mut one_x: [i64], mut one_y: [i64],
+        mut raw_x: [i64], mut raw_y: [i64], mut touched: [i64], mut shared: [i64], mut own: [i64], mut err: [i64]):
+    var i: i64 = 0
+    while i < n:
+        sum_x[i] = 0
+        sum_y[i] = 0
+        i = i + 1
+    val axes = _vi_u16(blob, gvar + 4, err)
+    val shared_count = _vi_u16(blob, gvar + 6, err)
+    val shared_at = gvar + _vi_u32(blob, gvar + 8, err)
+    val glyphs = _vi_u16(blob, gvar + 12, err)
+    val long_offsets = _vi_u16(blob, gvar + 14, err) % 2 == 1
+    val data_at = gvar + _vi_u32(blob, gvar + 16, err)
+    if axes != coords.len():
+        err[0] = 1
+        return
+    if gid >= glyphs: return
+    var from: i64 = 0
+    var to: i64 = 0
+    if long_offsets:
+        from = _vi_u32(blob, gvar + 20 + gid * 4, err)
+        to = _vi_u32(blob, gvar + 24 + gid * 4, err)
+    else:
+        from = _vi_u16(blob, gvar + 20 + gid * 2, err) * 2
+        to = _vi_u16(blob, gvar + 22 + gid * 2, err) * 2
+    if to <= from: return
+    val base = data_at + from
+    if data_at + to > gvar + gvar_len:
+        err[0] = 1
+        return
+    val tuple_word = _vi_u16(blob, base, err)
+    val tuples = tuple_word % 4096
+    var data = base + _vi_u16(blob, base + 2, err)
+    var head = base + 4
+    var shared_n: i64 = 0 - 1
+    if tuple_word >= 32768:
+        val got = _vi_points(blob, data, cap, shared, err)
+        shared_n = got[0]
+        data = got[1]
+    var t: i64 = 0
+    while t < tuples and err[0] == 0:
+        val size = _vi_u16(blob, head, err)
+        val index_word = _vi_u16(blob, head + 2, err)
+        head = head + 4
+        val index = index_word % 4096
+        val own_points = (index_word / 8192) % 2 == 1
+        val between = (index_word / 16384) % 2 == 1
+        var peak_at = shared_at + index * axes * 2
+        if index_word >= 32768:
+            peak_at = head
+            head = head + axes * 2
+        elif index >= shared_count:
+            err[0] = 1
+        val start_at = head
+        val last_at = head + axes * 2
+        if between:
+            head = head + axes * 4
+        var scalar: i64 = 65536
+        var a: i64 = 0
+        while a < axes:
+            val peak = _vi_i16(blob, peak_at + a * 2, err) * 4
+            var lo = if peak < 0: peak else: 0
+            var hi = if peak > 0: peak else: 0
+            if between:
+                lo = _vi_i16(blob, start_at + a * 2, err) * 4
+                hi = _vi_i16(blob, last_at + a * 2, err) * 4
+            val part = _vi_tent(coords[a], lo, peak, hi)
+            scalar = (scalar * part + 32768) / 65536
+            a = a + 1
+        if scalar != 0 and err[0] == 0:
+            var pos = data
+            var use_n = shared_n
+            if own_points:
+                val got = _vi_points(blob, pos, cap, own, err)
+                use_n = got[0]
+                pos = got[1]
+            val count = if use_n < 0: n else: use_n
+            pos = _vi_deltas(blob, pos, count, raw_x, err)
+            pos = _vi_deltas(blob, pos, count, raw_y, err)
+            if err[0] != 0: return
+            if use_n < 0:
+                i = 0
+                while i < n:
+                    val nx = sum_x[i] + raw_x[i] * scalar
+                    val ny = sum_y[i] + raw_y[i] * scalar
+                    sum_x[i] = nx
+                    sum_y[i] = ny
+                    i = i + 1
+            else:
+                i = 0
+                while i < n:
+                    one_x[i] = 0
+                    one_y[i] = 0
+                    touched[i] = 0
+                    i = i + 1
+                i = 0
+                while i < count:
+                    val p = if own_points: own[i] else: shared[i]
+                    if p < n:
+                        val nx = one_x[p] + raw_x[i] * scalar
+                        val ny = one_y[p] + raw_y[i] * scalar
+                        one_x[p] = nx
+                        one_y[p] = ny
+                        touched[p] = 1
+                    i = i + 1
+                if contours > 0:
+                    _vi_iup(xs, touched, ends, contours, one_x)
+                    _vi_iup(ys, touched, ends, contours, one_y)
+                i = 0
+                while i < n:
+                    val nx = sum_x[i] + one_x[i]
+                    val ny = sum_y[i] + one_y[i]
+                    sum_x[i] = nx
+                    sum_y[i] = ny
+                    i = i + 1
+        data = data + size
+        t = t + 1
+
+# --- HVAR ------------------------------------------------------------------------------
+
+# 16.16 delta of item (outer, inner) of the item variation store at `store`.
+fn _vi_store_delta(blob: [u8], store: i64, coords: [i64], outer: i64, inner: i64, mut err: [i64]) -> i64:
+    val regions = store + _vi_u32(blob, store + 2, err)
+    if outer >= _vi_u16(blob, store + 6, err): return 0
+    val data = store + _vi_u32(blob, store + 8 + outer * 4, err)
+    val items = _vi_u16(blob, data, err)
+    val word_field = _vi_u16(blob, data + 2, err)
+    val used = _vi_u16(blob, data + 4, err)
+    if inner >= items: return 0
+    val wide = word_field >= 32768
+    val words = word_field % 32768
+    val axes = _vi_u16(blob, regions, err)
+    val region_count = _vi_u16(blob, regions + 2, err)
+    if axes != coords.len() or words > used:
+        err[0] = 1
+        return 0
+    val row = if wide: (used + words) * 2 else: used + words
+    var pos = data + 6 + used * 2 + row * inner
+    var sum: i64 = 0
+    var k: i64 = 0
+    while k < used and err[0] == 0:
+        var delta: i64 = 0
+        if wide and k < words:
+            delta = _vi_i32(blob, pos, err)
+            pos = pos + 4
+        elif wide or k < words:
+            delta = _vi_i16(blob, pos, err)
+            pos = pos + 2
+        else:
+            delta = _vi_i8(blob, pos, err)
+            pos = pos + 1
+        val region = _vi_u16(blob, data + 6 + k * 2, err)
+        if region >= region_count:
+            err[0] = 1
+            return 0
+        var scalar: i64 = 65536
+        var a: i64 = 0
+        while a < axes:
+            val at = regions + 4 + (region * axes + a) * 6
+            val start = _vi_i16(blob, at, err) * 4
+            val peak = _vi_i16(blob, at + 2, err) * 4
+            val last = _vi_i16(blob, at + 4, err) * 4
+            val void_axis = start > peak or peak > last or (start < 0 and last > 0 and peak != 0)
+            val part = if void_axis: 65536 else: _vi_tent(coords[a], start, peak, last)
+            scalar = (scalar * part + 32768) / 65536
+            a = a + 1
+        sum = sum + delta * scalar
+        k = k + 1
+    sum
+
+fn _vi_hvar_advance(blob: [u8], hvar: i64, coords: [i64], gid: i64, mut err: [i64]) -> i64:
+    val store = hvar + _vi_u32(blob, hvar + 4, err)
+    val map_offset = _vi_u32(blob, hvar + 8, err)
+    if map_offset == 0:
+        return _vi_store_delta(blob, store, coords, 0, gid, err)
+    val map = hvar + map_offset
+    val format = _vi_u8(blob, map, err)
+    val entry_format = _vi_u8(blob, map + 1, err)
+    val count = if format == 0: _vi_u16(blob, map + 2, err) else: _vi_u32(blob, map + 2, err)
+    if count == 0: return 0
+    val first = if format == 0: map + 4 else: map + 6
+    val width = ((entry_format / 16) % 4) + 1
+    val index = if gid < count: gid else: count - 1
+    var entry: i64 = 0
+    var k: i64 = 0
+    while k < width:
+        entry = entry * 256 + _vi_u8(blob, first + index * width + k, err)
+        k = k + 1
+    var split: i64 = 2
+    k = entry_format % 16
+    while k > 0:
+        split = split * 2
+        k = k - 1
+    val outer = entry / split
+    val inner = entry % split
+    if outer == 65535 and inner == 65535: return 0
+    _vi_store_delta(blob, store, coords, outer, inner, err)
+
+# --- glyphs -----------------------------------------------------------------------------
+
+# Bytes one component record takes at `at`, arguments widened to 16 bits.
+# Answers [flags, source size, transform bytes].
+fn _vi_component(blob: [u8], at: i64, mut err: [i64]) -> [i64]:
+    val flags = _vi_u16(blob, at, err)
+    # Offsets given by matching two points cannot be varied like this.
+    if (flags / 2) % 2 == 0: err[0] = 1
+    val args = if flags % 2 == 1: 4 else: 2
+    var transform: i64 = 0
+    if (flags / 8) % 2 == 1:
+        transform = 2
+    elif (flags / 64) % 2 == 1:
+        transform = 4
+    elif (flags / 128) % 2 == 1:
+        transform = 8
+    [flags, 4 + args + transform, transform]
+
+# The size of glyph `[start, stop)` once written out uncompressed.
+fn _vi_glyph_size(blob: [u8], start: i64, stop: i64, cap: i64, mut err: [i64]) -> i64:
+    if stop <= start: return 0
+    val contours = _vi_i16(blob, start, err)
+    if contours >= 0:
+        if contours == 0: return 12
+        if start + 10 + contours * 2 > stop:
+            err[0] = 1
+            return 0
+        val points = _vi_u16(blob, start + 8 + contours * 2, err) + 1
+        if points + 4 > cap or contours > points: err[0] = 1
+        return 12 + contours * 2 + points * 5
+    var size: i64 = 10
+    var pos = start + 10
+    var more = true
+    var count: i64 = 0
+    while more and err[0] == 0:
+        val part = _vi_component(blob, pos, err)
+        size = size + 8 + part[2]
+        pos = pos + part[1]
+        count = count + 1
+        if count > 64 or pos > stop: err[0] = 1
+        more = (part[0] / 32) % 2 == 1
+    size
+
+# Bounding box of a composite from its components' boxes; components are
+# resolved first, so a nested composite is right whatever the glyph order.
+fn _vi_composite_box(out: [u8], glyf_at: i64, offsets: [i64], gid: i64, depth: i64, mut boxes: [i64], mut known: [i64], mut err: [i64]):
+    if known[gid] != 0: return
+    if depth > 8:
+        err[0] = 1
+        return
+    var pos = glyf_at + offsets[gid] + 10
+    var x0: i64 = 32767
+    var y0: i64 = 32767
+    var x1: i64 = 0 - 32768
+    var y1: i64 = 0 - 32768
+    var more = true
+    while more and err[0] == 0:
+        val part = _vi_component(out, pos, err)
+        val child = _vi_u16(out, pos + 2, err)
+        val dx = _vi_i16(out, pos + 4, err)
+        val dy = _vi_i16(out, pos + 6, err)
+        if child >= known.len():
+            err[0] = 1
+            return
+        _vi_composite_box(out, glyf_at, offsets, child, depth + 1, boxes, known, err)
+        # 2: the child draws something. A scaled child keeps the unscaled box;
+        # only the box is approximate then, the outline is not.
+        if err[0] == 0 and known[child] == 2:
+            if boxes[child * 4] + dx < x0: x0 = boxes[child * 4] + dx
+            if boxes[child * 4 + 1] + dy < y0: y0 = boxes[child * 4 + 1] + dy
+            if boxes[child * 4 + 2] + dx > x1: x1 = boxes[child * 4 + 2] + dx
+            if boxes[child * 4 + 3] + dy > y1: y1 = boxes[child * 4 + 3] + dy
+        pos = pos + part[1]
+        more = (part[0] / 32) % 2 == 1
+    if x0 > x1:
+        known[gid] = 1
+        return
+    boxes[gid * 4] = x0
+    boxes[gid * 4 + 1] = y0
+    boxes[gid * 4 + 2] = x1
+    boxes[gid * 4 + 3] = y1
+    known[gid] = 2
+
+fn _vi_fail(reason: text) -> SfntWeightInstance:
+    SfntWeightInstance(bytes: [], reason: reason)
+
+# The font at `weight` on its `wght` axis, clamped to the axis. A font without
+# that axis, or a weight that is already the default, gives the bytes unchanged.
+# reason: whole-font bytes in and out, like sfnt_ttc_extract_face.
+# @allow(primitive_api)
+pub fn sfnt_weight_instance(blob: [u8], weight: i64) -> SfntWeightInstance:
+    val range = sfnt_weight_axis_range(blob)
+    if range.len() != 3:
+        return SfntWeightInstance(bytes: blob, reason: "no-weight-axis")
+    val coords = sfnt_weight_coordinates(blob, weight)
+    if coords.len() == 0: return _vi_fail("bad-axis-tables")
+    var moved = false
+    for c in coords:
+        if c != 0: moved = true
+    if not moved:
+        return SfntWeightInstance(bytes: blob, reason: "default-weight")
+    val font = match parse_offset_table(blob):
+        Some(value): value
+        None: return _vi_fail("bad-directory")
+    val glyf = _vi_table(font, 1735162214)
+    val loca = _vi_table(font, 1819239265)
+    val head = _vi_table(font, 1751474532)
+    val maxp = _vi_table(font, 1835104368)
+    val hhea = _vi_table(font, 1751672161)
+    val hmtx = _vi_table(font, 1752003704)
+    val gvar = _vi_table(font, 1735811442)
+    val hvar = _vi_table(font, 1213612370)
+    if glyf[0] < 0 or loca[0] < 0 or head[1] < 54 or maxp[1] < 32 or hhea[1] < 36 or hmtx[0] < 0 or gvar[1] < 20:
+        return _vi_fail("missing-table")
+    var err: [i64] = [0]
+    val glyphs = _vi_u16(blob, maxp[0] + 4, err)
+    val long_loca = _vi_u16(blob, head[0] + 50, err) == 1
+    val long_metrics = _vi_u16(blob, hhea[0] + 34, err)
+    val loca_need = if long_loca: (glyphs + 1) * 4 else: (glyphs + 1) * 2
+    if glyphs < 1 or long_metrics < 1 or long_metrics > glyphs or loca[1] < loca_need:
+        return _vi_fail("bad-counts")
+    if hmtx[1] < long_metrics * 4 + (glyphs - long_metrics) * 2:
+        return _vi_fail("short-hmtx")
+    # maxPoints, but room for a full component list as well.
+    var cap = _vi_u16(blob, maxp[0] + 6, err)
+    if cap < 64: cap = 64
+    cap = cap + 4
+
+    # Pass 1: where every glyph goes.
+    var offsets: [i64] = [0; glyphs + 1]
+    var g: i64 = 0
+    var glyf_size: i64 = 0
+    var previous: i64 = 0
+    while g < glyphs:
+        val from = if long_loca: _vi_u32(blob, loca[0] + g * 4, err) else: _vi_u16(blob, loca[0] + g * 2, err) * 2
+        val to = if long_loca: _vi_u32(blob, loca[0] + g * 4 + 4, err) else: _vi_u16(blob, loca[0] + g * 2 + 2, err) * 2
+        if from < previous or to < from or to > glyf[1]: return _vi_fail("bad-loca")
+        previous = from
+        val size = _vi_glyph_size(blob, glyf[0] + from, glyf[0] + to, cap, err)
+        if err[0] != 0: return _vi_fail("bad-glyph")
+        offsets[g] = glyf_size
+        glyf_size = glyf_size + ((size + 3) / 4) * 4
+        g = g + 1
+    offsets[glyphs] = glyf_size
+
+    # The directory: every table that is not about variation, order kept.
+    var kept: i64 = 0
+    var total: i64 = 0
+    for table in font.tables:
+        val tag_word: u32 = table.tag
+        val tag = tag_word as i64
+        if not _vi_is_variation_table(tag):
+            kept = kept + 1
+            var size = table.length as i64
+            if tag == 1735162214: size = glyf_size
+            if tag == 1819239265: size = (glyphs + 1) * 4
+            if tag == 1752003704: size = glyphs * 4
+            total = total + ((size + 3) / 4) * 4
+    total = total + 12 + kept * 16
+    if total > 268435456: return _vi_fail("too-large")
+    var out: [u8] = [0; total]
+    _vi_copy(blob, 0, 4, out, 0)
+    _vi_put16(out, 4, kept)
+    var glyf_at: i64 = 0
+    var loca_at: i64 = 0
+    var hmtx_at: i64 = 0
+    var cursor = 12 + kept * 16
+    var slot: i64 = 0
+    for table in font.tables:
+        val tag_word: u32 = table.tag
+        val tag = tag_word as i64
+        if not _vi_is_variation_table(tag):
+            var size = table.length as i64
+            var copied = true
+            if tag == 1735162214:
+                size = glyf_size
+                glyf_at = cursor
+                copied = false
+            if tag == 1819239265:
+                size = (glyphs + 1) * 4
+                loca_at = cursor
+                copied = false
+            if tag == 1752003704:
+                size = glyphs * 4
+                hmtx_at = cursor
+                copied = false
+            val record = 12 + slot * 16
+            _vi_put32(out, record, tag)
+            _vi_put32(out, record + 8, cursor)
+            _vi_put32(out, record + 12, size)
+            if copied:
+                _vi_copy(blob, table.offset as i64, size, out, cursor)
+            if tag == 1751474532:
+                _vi_put16(out, cursor + 50, 1)
+            if tag == 1751672161:
+                _vi_put16(out, cursor + 34, glyphs)
+            cursor = cursor + ((size + 3) / 4) * 4
+            slot = slot + 1
+    g = 0
+    while g <= glyphs:
+        _vi_put32(out, loca_at + g * 4, offsets[g])
+        g = g + 1
+
+    # Pass 2: the glyphs. The work arrays are made once and used again for every
+    # glyph: there are more than a thousand, and on SimpleOS nothing is freed.
+    var xs: [i64] = [0; cap]
+    var ys: [i64] = [0; cap]
+    var flags: [i64] = [0; cap]
+    var ends: [i64] = [0; cap]
+    var sum_x: [i64] = [0; cap]
+    var sum_y: [i64] = [0; cap]
+    var one_x: [i64] = [0; cap]
+    var one_y: [i64] = [0; cap]
+    var raw_x: [i64] = [0; cap]
+    var raw_y: [i64] = [0; cap]
+    var touched: [i64] = [0; cap]
+    var shared: [i64] = [0; cap]
+    var own: [i64] = [0; cap]
+    var boxes: [i64] = [0; glyphs * 4]
+    # 0 a composite not measured yet, 1 draws nothing, 2 has a box.
+    var known: [i64] = [0; glyphs]
+    var metrics_of: [i64] = [0; glyphs]
+    var advances: [i64] = [0; glyphs]
+    var bearings: [i64] = [0; glyphs]
+    g = 0
+    while g < glyphs:
+        val from = if long_loca: _vi_u32(blob, loca[0] + g * 4, err) else: _vi_u16(blob, loca[0] + g * 2, err) * 2
+        val to = if long_loca: _vi_u32(blob, loca[0] + g * 4 + 4, err) else: _vi_u16(blob, loca[0] + g * 2 + 2, err) * 2
+        val start = glyf[0] + from
+        val stop = glyf[0] + to
+        val metric = if g < long_metrics: g else: long_metrics - 1
+        val advance = _vi_u16(blob, hmtx[0] + metric * 4, err)
+        val bearing_at = if g < long_metrics: hmtx[0] + g * 4 + 2 else: hmtx[0] + long_metrics * 4 + (g - long_metrics) * 2
+        bearings[g] = _vi_i16(blob, bearing_at, err)
+        metrics_of[g] = 0 - 1
+        known[g] = 1
+        var phantom: i64 = 0
+        var contours: i64 = 0
+        if stop > start:
+            contours = _vi_i16(blob, start, err)
+        val at = glyf_at + offsets[g]
+        if stop > start and contours > 0:
+            var c: i64 = 0
+            var last: i64 = 0 - 1
+            while c < contours:
+                val end = _vi_u16(blob, start + 10 + c * 2, err)
+                if end <= last or end + 5 > cap: return _vi_fail("bad-contours")
+                ends[c] = end
+                _vi_put16(out, at + 10 + c * 2, end)
+                last = end
+                c = c + 1
+            val n = last + 1
+            var pos = start + 12 + contours * 2 + _vi_u16(blob, start + 10 + contours * 2, err)
+            var i: i64 = 0
+            while i < n and err[0] == 0:
+                val flag = _vi_u8(blob, pos, err)
+                pos = pos + 1
+                var repeat: i64 = 1
+                if (flag / 8) % 2 == 1:
+                    repeat = 1 + _vi_u8(blob, pos, err)
+                    pos = pos + 1
+                if i + repeat > n: return _vi_fail("bad-flags")
+                while repeat > 0:
+                    flags[i] = flag
+                    i = i + 1
+                    repeat = repeat - 1
+            var value: i64 = 0
+            i = 0
+            while i < n:
+                val flag = flags[i]
+                val same = (flag / 16) % 2 == 1
+                if (flag / 2) % 2 == 1:
+                    val step = _vi_u8(blob, pos, err)
+                    pos = pos + 1
+                    value = if same: value + step else: value - step
+                elif not same:
+                    value = value + _vi_i16(blob, pos, err)
+                    pos = pos + 2
+                xs[i] = value
+                i = i + 1
+            value = 0
+            i = 0
+            while i < n:
+                val flag = flags[i]
+                val same = (flag / 32) % 2 == 1
+                if (flag / 4) % 2 == 1:
+                    val step = _vi_u8(blob, pos, err)
+                    pos = pos + 1
+                    value = if same: value + step else: value - step
+                elif not same:
+                    value = value + _vi_i16(blob, pos, err)
+                    pos = pos + 2
+                ys[i] = value
+                i = i + 1
+            if err[0] != 0 or pos > stop: return _vi_fail("bad-glyph")
+            i = n
+            while i < n + 4:
+                xs[i] = 0
+                ys[i] = 0
+                i = i + 1
+            _vi_gvar(blob, gvar[0], gvar[1], coords, g, n + 4, contours, xs, ys, ends, cap,
+                sum_x, sum_y, one_x, one_y, raw_x, raw_y, touched, shared, own, err)
+            if err[0] != 0: return _vi_fail("bad-gvar")
+            phantom = sum_x[n + 1] - sum_x[n]
+            _vi_put16(out, at, contours)
+            val flags_at = at + 12 + contours * 2
+            var x0: i64 = 32767
+            var y0: i64 = 32767
+            var x1: i64 = 0 - 32768
+            var y1: i64 = 0 - 32768
+            var px: i64 = 0
+            var py: i64 = 0
+            i = 0
+            while i < n:
+                val x = xs[i] + _vi_fixed_round(sum_x[i])
+                val y = ys[i] + _vi_fixed_round(sum_y[i])
+                if x < 0 - 16384 or x > 16383 or y < 0 - 16384 or y > 16383: return _vi_fail("point-range")
+                # On-curve and overlap bits only: every coordinate is written
+                # as a full word.
+                val flag = flags[i]
+                out[flags_at + i] = ((flag % 2) + ((flag / 64) % 2) * 64) as u8
+                _vi_put16(out, flags_at + n + i * 2, x - px)
+                _vi_put16(out, flags_at + n * 3 + i * 2, y - py)
+                px = x
+                py = y
+                if x < x0: x0 = x
+                if y < y0: y0 = y
+                if x > x1: x1 = x
+                if y > y1: y1 = y
+                i = i + 1
+            boxes[g * 4] = x0
+            boxes[g * 4 + 1] = y0
+            boxes[g * 4 + 2] = x1
+            boxes[g * 4 + 3] = y1
+            known[g] = 2
+        elif stop > start and contours < 0:
+            known[g] = 0
+            _vi_copy(blob, start, 10, out, at)
+            var pos = start + 10
+            var n: i64 = 0
+            var more = true
+            while more:
+                val part = _vi_component(blob, pos, err)
+                val wide = part[0] % 2 == 1
+                xs[n] = if wide: _vi_i16(blob, pos + 4, err) else: _vi_i8(blob, pos + 4, err)
+                ys[n] = if wide: _vi_i16(blob, pos + 6, err) else: _vi_i8(blob, pos + 5, err)
+                more = (part[0] / 32) % 2 == 1
+                pos = pos + part[1]
+                n = n + 1
+                if err[0] != 0 or n > 64: return _vi_fail("bad-components")
+            _vi_gvar(blob, gvar[0], gvar[1], coords, g, n + 4, 0, xs, ys, ends, cap,
+                sum_x, sum_y, one_x, one_y, raw_x, raw_y, touched, shared, own, err)
+            if err[0] != 0: return _vi_fail("bad-gvar")
+            phantom = sum_x[n + 1] - sum_x[n]
+            pos = start + 10
+            var to_at = at + 10
+            var i: i64 = 0
+            while i < n:
+                val part = _vi_component(blob, pos, err)
+                val child = _vi_u16(blob, pos + 2, err)
+                if child >= glyphs: return _vi_fail("bad-component-glyph")
+                # Words for the arguments; no instructions follow.
+                val words = if part[0] % 2 == 1: part[0] else: part[0] + 1
+                val plain = if (words / 256) % 2 == 1: words - 256 else: words
+                _vi_put16(out, to_at, plain)
+                _vi_put16(out, to_at + 2, child)
+                _vi_put16(out, to_at + 4, xs[i] + _vi_fixed_round(sum_x[i]))
+                _vi_put16(out, to_at + 6, ys[i] + _vi_fixed_round(sum_y[i]))
+                _vi_copy(blob, pos + part[1] - part[2], part[2], out, to_at + 8)
+                if (words / 512) % 2 == 1: metrics_of[g] = child
+                to_at = to_at + 8 + part[2]
+                pos = pos + part[1]
+                i = i + 1
+        else:
+            _vi_gvar(blob, gvar[0], gvar[1], coords, g, 4, 0, xs, ys, ends, cap,
+                sum_x, sum_y, one_x, one_y, raw_x, raw_y, touched, shared, own, err)
+            if err[0] != 0: return _vi_fail("bad-gvar")
+            phantom = sum_x[1] - sum_x[0]
+        val change = if hvar[0] < 0: phantom else: _vi_hvar_advance(blob, hvar[0], coords, g, err)
+        if err[0] != 0: return _vi_fail("bad-hvar")
+        var width = advance + _vi_fixed_round(change)
+        if width < 0: width = 0
+        if width > 65535: width = 65535
+        advances[g] = width
+        g = g + 1
+
+    # Boxes and metrics, now that every component is known.
+    g = 0
+    while g < glyphs:
+        if known[g] == 0:
+            _vi_composite_box(out, glyf_at, offsets, g, 0, boxes, known, err)
+            if err[0] != 0: return _vi_fail("bad-composite")
+        if known[g] == 2:
+            val at = glyf_at + offsets[g]
+            _vi_put16(out, at + 2, boxes[g * 4])
+            _vi_put16(out, at + 4, boxes[g * 4 + 1])
+            _vi_put16(out, at + 6, boxes[g * 4 + 2])
+            _vi_put16(out, at + 8, boxes[g * 4 + 3])
+            bearings[g] = boxes[g * 4]
+        # Without HVAR a composite that uses a component's metrics carries no
+        # deltas for its own.
+        var owner = g
+        if hvar[0] < 0:
+            var hops: i64 = 0
+            while metrics_of[owner] >= 0 and hops < 8:
+                owner = metrics_of[owner]
+                hops = hops + 1
+        _vi_put16(out, hmtx_at + g * 4, advances[owner])
+        _vi_put16(out, hmtx_at + g * 4 + 2, bearings[g])
+        g = g + 1
+    SfntWeightInstance(bytes: out, reason: "instanced")
+
+# Face specs whose instance failed, so that the reason is printed once each.
+var _sfnt_instance_refused: [text] = []
+
+# The bytes a face spec names, from the bytes of its file: the static instance
+# when the spec carries a weight, else the file's own. A font that cannot be
+# instanced keeps its default weight, and one line says so.
+# reason: whole-font bytes in and out, like sfnt_face_blob.
+# @allow(primitive_api)
+pub fn sfnt_face_spec_bytes(file_bytes: [u8], spec: text) -> [u8]:
+    val weight = font_face_spec_weight(spec)
+    if weight == 0 or file_bytes.len() == 0:
+        return file_bytes
+    val made = sfnt_weight_instance(file_bytes, weight)
+    if made.bytes.len() > 0:
+        return made.bytes
+    var told = false
+    for seen in _sfnt_instance_refused:
+        if seen == spec: told = true
+    if not told and _sfnt_instance_refused.len() < 32:
+        _sfnt_instance_refused.push(spec)
+        print("[font] " + spec + ": weight not applied (" + made.reason + "), default weight used")
+    file_bytes
+
+export SfntWeightInstance, sfnt_face_spec_bytes, sfnt_weight_axis_range, sfnt_weight_coordinates, sfnt_weight_instance
