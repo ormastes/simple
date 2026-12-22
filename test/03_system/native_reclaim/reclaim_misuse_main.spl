@@ -11,16 +11,20 @@
 #   reclaim_misuse_main root_text       STOP
 #   reclaim_misuse_main root_closure    STOP
 #   reclaim_misuse_main root_other      STOP  a class that does not hold the meter
+#   reclaim_misuse_main closure_whole   0 or STOP  a closure over the pump (diagnostic)
+#   reclaim_misuse_main closure_part    0 or STOP  a closure over one field of the pump
 #   reclaim_misuse_main foreign         STOP  a callee ends the scope mid-event
 #   reclaim_misuse_main foreign_swap    STOP  a callee ends it and opens its own
 #   reclaim_misuse_main skipped         0   a skipped event_end makes the meter unhealthy
 #   reclaim_misuse_main closure_field   0   a closure kept in a root field keeps its capture
+#   reclaim_misuse_main open_long       0   a scope open past max_open_ms makes the meter unhealthy
+#   SIMPLE_TRANSIENT_PTRMAP=enforce reclaim_misuse_main ptrmap_env   0   the meter refuses to reclaim
 
 use std.sffi.cli_args.{cli_get_args}
 use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
 use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
-use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms, thread_sleep}
 
 fn pushed(n: i64, seed: i64) -> [u8]:
     var out: [u8] = []
@@ -183,6 +187,20 @@ fn run_wrong_root(kind: text) -> i64:
     print "{kind} CONTINUED after 200 events with a root that does not hold the pump: wrong={wrong}"
     3
 
+# A closure that uses the pump itself. Prints what the root proof says about
+# it; either answer is safe (kept, or the process stops).
+fn run_closure_holds(field_only: bool) -> i64:
+    val pump = new_pump()
+    val whole = \x: x + pump.meter.events
+    val part = \x: x + pump.kept.len()
+    val began = event_begin(pump.meter)
+    if field_only:
+        event_end(pump.meter, began, part)
+    else:
+        event_end(pump.meter, began, whole)
+    print "closure root accepted: root_proven={pump.meter.root_proven} field_only={field_only}"
+    0
+
 fn careless_library(swap: bool) -> i64:
     # A callee that believes the scope is its own.
     val ended = transient_scope_end()
@@ -233,6 +251,35 @@ fn run_skipped() -> i64:
         return 3
     0
 
+fn run_open_long() -> i64:
+    val pump = new_pump()
+    pump.meter.max_open_ms = 50
+    val began0 = event_begin(pump.meter)
+    event_end(pump.meter, began0, pump)
+    val began = event_begin(pump.meter)
+    val fresh = pump.meter.healthy()
+    thread_sleep(120)
+    val stale = pump.meter.healthy()
+    event_end(pump.meter, began, pump)
+    val closed = pump.meter.healthy()
+    print "open_long began={began} healthy_fresh={fresh} healthy_after_120ms={stale} healthy_after_end={closed}"
+    if not began or not fresh or stale or not closed:
+        return 3
+    0
+
+fn run_ptrmap_env() -> i64:
+    val pump = new_pump()
+    var n = 1
+    while n <= 20:
+        val began = event_begin(pump.meter)
+        pump.kept = pushed(64, n)
+        event_end(pump.meter, began, pump)
+        n = n + 1
+    print "ptrmap_env functional={pump.meter.functional} healthy={pump.meter.healthy()} unscoped={pump.meter.unscoped}"
+    if pump.meter.functional or pump.meter.healthy() or pump.meter.unscoped != 20:
+        return 3
+    0
+
 fn make_adder(data: [u8]) -> fn(i64) -> i64:
     \x: x + (data[x % 64] as i64)
 
@@ -273,6 +320,14 @@ fn main() -> i64:
         return run_foreign(true)
     if which == "skipped":
         return run_skipped()
+    if which == "closure_whole":
+        return run_closure_holds(false)
+    if which == "closure_part":
+        return run_closure_holds(true)
+    if which == "ptrmap_env":
+        return run_ptrmap_env()
+    if which == "open_long":
+        return run_open_long()
     if which == "closure_field":
         return run_closure_field()
     print "unknown case"
