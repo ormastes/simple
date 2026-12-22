@@ -2492,7 +2492,7 @@ static _Thread_local struct {
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT];
+SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT] = {0};
 #define core_immortal_st_recent rt_seed_closure_st_recent_v1
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
@@ -23418,17 +23418,13 @@ static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
     if (!stream) return NULL;
     size_t cap = 4096;
     size_t len = 0;
-    char* buf = (char*)rt_observed_malloc_v1(cap);
-    if (!buf) return NULL;
+    char* buf = (char*)rt_oom_malloc("process output", cap);
     for (;;) {
         size_t avail = cap - len;
         if (avail <= 1) {
-            if (cap > SIZE_MAX / 2) break;
-            size_t next_cap = cap * 2;
-            char* grown = (char*)rt_observed_realloc_v1(buf, next_cap);
-            if (!grown) break;
-            buf = grown;
-            cap = next_cap;
+            if (cap > SIZE_MAX / 2) rt_oom_panic("process output", SIZE_MAX);
+            cap *= 2;
+            buf = (char*)rt_oom_realloc("process output", buf, cap);
             avail = cap - len;
         }
         size_t got = fread(buf + len, 1, avail - 1, stream);
