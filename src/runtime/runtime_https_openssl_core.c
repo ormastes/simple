@@ -3,7 +3,13 @@
 #include <stdint.h>
 
 #if !defined(SIMPLE_CORE_HAS_OPENSSL) && defined(__has_include)
-#if __has_include(<openssl/ssl.h>) && __has_include(<openssl/x509v3.h>)
+/* On Debian/Ubuntu multiarch hosts, arch-independent ssl.h/x509v3.h live in
+ * /usr/include/openssl while opensslconf.h lives in /usr/include/<triple>/openssl.
+ * Require opensslconf.h so cross-compiles without target libssl-dev fall back
+ * to the fail-closed stub (matching runtime_compiler.spl:1477) instead of
+ * failing inside <openssl/macros.h>. */
+#if __has_include(<openssl/ssl.h>) && __has_include(<openssl/x509v3.h>) && \
+    __has_include(<openssl/opensslconf.h>)
 #define SIMPLE_CORE_HAS_OPENSSL 1
 #endif
 #endif
