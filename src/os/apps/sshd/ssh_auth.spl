@@ -13,6 +13,7 @@
 use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_text, ssh_put_string, ssh_put_bool, ssh_put_byte, ssh_get_u32, ssh_get_string, ssh_get_text, ssh_ascii_text_to_bytes, SshTextResult, SshStringResult}
 use os.crypto.ed25519.{ed25519_verify}
 use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.crypto.pbkdf2.{pbkdf2_sha256_bytes}
 
 # ============================================================================
 # Constants
@@ -32,6 +33,11 @@ val MAX_AUTH_EMPTY_POLLS: u32 = 200
 val MAX_USERS: u32 = 64
 val MAX_AUTHORIZED_KEYS_PER_USER: i64 = 128
 val MAX_AUTH_REQUEST_BYTES: i64 = 32768
+val SSH_PASSWORD_VERIFIER_VERSION_V1: text = "pbkdf2-sha256-v1"
+val SSH_PASSWORD_VERIFIER_DOMAIN_V1: text = "simple-sshd-pw-v1:"
+val SSH_PASSWORD_VERIFIER_DK_LEN_V1: i64 = 32
+val SSH_PASSWORD_VERIFIER_MIN_SALT_BYTES: i64 = 16
+val SSH_PASSWORD_VERIFIER_MIN_ITERATIONS: i64 = 1000
 
 # ============================================================================
 # Types
@@ -123,7 +129,8 @@ impl SshAuthAttemptBudgetV1:
 struct SshUser:
     """A user entry in the authentication database."""
     username: text
-    password: text          # Plaintext password (SHA-256 FAULTs on baremetal)
+    password: text          # Plaintext password (legacy console path; SHA-256 may FAULT on baremetal)
+    password_verifier: SshPasswordVerifier?  # Zeroizing PBKDF2-HMAC-SHA256 verifier (when admitted)
     authorized_keys: [[u8]] # List of public key blobs
 
 class SshUserDb:
@@ -141,8 +148,21 @@ impl SshUserDb:
         self.users.push(SshUser(
             username: username,
             password: password_val,
+            password_verifier: None,
             authorized_keys: []
         ))
+
+    me add_user_verifier(username: text, verifier: SshPasswordVerifier) -> bool:
+        """Add a user backed strictly by a validated KDF verifier (no plaintext retained)."""
+        if username == "" or not ssh_password_verifier_is_valid(verifier):
+            return false
+        self.users.push(SshUser(
+            username: username,
+            password: "",
+            password_verifier: Some(verifier),
+            authorized_keys: []
+        ))
+        true
 
     me add_user_identity(username: text):
         """Add a key-only identity (no password); attach keys with add_user_key.
@@ -183,6 +203,28 @@ impl SshUserDb:
                 if ssh_password_bytes_match_and_wipe(stored_bytes, given_bytes):
                     return true
             i = i + 1
+        false
+
+    fn authenticate_password_bytes_and_wipe(username: text, mut password_bytes: [u8]) -> bool:
+        """Verify a mutable password byte buffer against the user's KDF verifier.
+
+        Never falls back to plaintext `user.password` and always volatile-wipes
+        `password_bytes` on every exit path.
+        """
+        var i: u64 = 0
+        while i < self.users.len():
+            val user = self.users[i]
+            if user.username == username:
+                match user.password_verifier:
+                    Some(verifier):
+                        return ssh_password_verifier_verify_and_wipe(username, verifier, password_bytes)
+                    None:
+                        if password_bytes.len() > 0u64:
+                            secure_zero_u8_slots(password_bytes)
+                        return false
+            i = i + 1
+        if password_bytes.len() > 0u64:
+            secure_zero_u8_slots(password_bytes)
         false
 
     fn authenticate_key(username: text, key_blob: [u8]) -> bool:
@@ -611,7 +653,84 @@ fn ssh_password_bytes_match_and_wipe(mut stored: [u8], mut given: [u8]) -> bool:
         secure_zero_u8_slots(given)
     matched
 
+fn _ssh_kdf_domain_salt(username: text, salt: [u8]) -> [u8]:
+    val prefix_bytes = ssh_ascii_text_to_bytes(SSH_PASSWORD_VERIFIER_DOMAIN_V1 + username + ":")
+    var out: [u8] = [0u8; prefix_bytes.len() as i64 + salt.len() as i64]
+    var i: i64 = 0
+    while i < (prefix_bytes.len() as i64):
+        out[i] = prefix_bytes[i as u64]
+        i = i + 1
+    var j: i64 = 0
+    val p_len = prefix_bytes.len() as i64
+    while j < (salt.len() as i64):
+        out[p_len + j] = salt[j as u64]
+        j = j + 1
+    out
+
+fn _ssh_pbkdf2_sha256_32_zeroize(password: [u8], salt: [u8], iterations: i64) -> [u8]:
+    """Derive a 32-byte PBKDF2-HMAC-SHA256 key via the zeroizing stdlib KDF."""
+    pbkdf2_sha256_bytes(password, salt, iterations, SSH_PASSWORD_VERIFIER_DK_LEN_V1)
+
+fn ssh_password_verifier_is_valid(v: SshPasswordVerifier) -> bool:
+    """Validate version tag, minimum salt length, derived key width, and work factor."""
+    if v.version != SSH_PASSWORD_VERIFIER_VERSION_V1:
+        return false
+    if (v.salt.len() as i64) < SSH_PASSWORD_VERIFIER_MIN_SALT_BYTES:
+        return false
+    if (v.derived_key.len() as i64) != SSH_PASSWORD_VERIFIER_DK_LEN_V1:
+        return false
+    if v.iterations < SSH_PASSWORD_VERIFIER_MIN_ITERATIONS:
+        return false
+    true
+
+fn ssh_password_verifier_create_and_wipe(username: text, mut password_bytes: [u8], salt: [u8], iterations: i64) -> Result<SshPasswordVerifier, text>:
+    """Derive a domain-separated PBKDF2-HMAC-SHA256 verifier and wipe `password_bytes`."""
+    if username == "":
+        if password_bytes.len() > 0u64:
+            secure_zero_u8_slots(password_bytes)
+        return Err("ssh password verifier: empty username")
+    if password_bytes.len() == 0u64:
+        return Err("ssh password verifier: empty password")
+    if (salt.len() as i64) < SSH_PASSWORD_VERIFIER_MIN_SALT_BYTES:
+        secure_zero_u8_slots(password_bytes)
+        return Err("ssh password verifier: salt shorter than 16 bytes")
+    if iterations < SSH_PASSWORD_VERIFIER_MIN_ITERATIONS:
+        secure_zero_u8_slots(password_bytes)
+        return Err("ssh password verifier: iterations below minimum 1000")
+    var kdf_salt = _ssh_kdf_domain_salt(username, salt)
+    val dk = _ssh_pbkdf2_sha256_32_zeroize(password_bytes, kdf_salt, iterations)
+    secure_zero_u8_slots(kdf_salt)
+    secure_zero_u8_slots(password_bytes)
+    var salt_copy: [u8] = [0u8; salt.len() as i64]
+    var si: i64 = 0
+    while si < (salt.len() as i64):
+        salt_copy[si] = salt[si as u64]
+        si = si + 1
+    Ok(SshPasswordVerifier(
+        version: SSH_PASSWORD_VERIFIER_VERSION_V1,
+        salt: salt_copy,
+        derived_key: dk,
+        iterations: iterations
+    ))
+
+fn ssh_password_verifier_verify_and_wipe(username: text, verifier: SshPasswordVerifier, mut given_password_bytes: [u8]) -> bool:
+    """Verify a mutable password buffer against `verifier` in constant time and wipe all temporaries."""
+    if username == "" or given_password_bytes.len() == 0u64 or not ssh_password_verifier_is_valid(verifier):
+        if given_password_bytes.len() > 0u64:
+            secure_zero_u8_slots(given_password_bytes)
+        return false
+    var kdf_salt = _ssh_kdf_domain_salt(username, verifier.salt)
+    var candidate_dk = _ssh_pbkdf2_sha256_32_zeroize(given_password_bytes, kdf_salt, verifier.iterations)
+    val matched = _blobs_equal(verifier.derived_key, candidate_dk)
+    secure_zero_u8_slots(given_password_bytes)
+    secure_zero_u8_slots(kdf_salt)
+    secure_zero_u8_slots(candidate_dk)
+    matched
+
 export SshPasswordVerifier,SshPublicKeyAuthCheck, SshAuthAttemptBudgetV1
 export SSH_MSG_USERAUTH_REQUEST, SSH_MSG_USERAUTH_FAILURE, SSH_MSG_USERAUTH_PK_OK, SSH_MSG_USERAUTH_SUCCESS
+export SSH_PASSWORD_VERIFIER_VERSION_V1, SSH_PASSWORD_VERIFIER_DOMAIN_V1, SSH_PASSWORD_VERIFIER_DK_LEN_V1
+export SSH_PASSWORD_VERIFIER_MIN_SALT_BYTES, SSH_PASSWORD_VERIFIER_MIN_ITERATIONS
 export MAX_AUTH_ATTEMPTS, MAX_AUTH_EMPTY_POLLS, MAX_AUTHORIZED_KEYS_PER_USER, sshd_create_default_users, ssh_password_bytes_match_and_wipe
+export ssh_password_verifier_is_valid, ssh_password_verifier_create_and_wipe, ssh_password_verifier_verify_and_wipe
 export ssh_check_public_key_auth
