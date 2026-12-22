@@ -14,7 +14,10 @@ use std.spec.*
 use compiler.common.config.{Logger}
 use compiler.common.mir_target_context.{mir_target_context_from}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
 use compiler.mir._MirLowering.module_lowering.*
@@ -38,6 +41,35 @@ fn lower_fn(src: text, target_name: text) -> text:
             result = result + serialize_mir_function(function)
     result
 
+# `main` calls sqrt, which only a module in the import closure declares.
+# Returns whether the call became the builtin.
+fn closure_sqrt_is_builtin(declared_name: text) -> bool:
+    val log = Logger(level: 0)
+    val lib_source = "pub fn " + declared_name + "(x: f64) -> f64:\n    x + 1.0\n"
+    val mid_source = "use graph.fm.lib.*\npub fn mid() -> i64:\n    0\n"
+    val main_source = "use graph.fm.mid.\{mid\}\nfn probe(x: f64) -> f64:\n    sqrt(x)\n"
+    var modules: Dict<text, ParserModule> = {}
+    modules["graph.fm.lib"] = parse_full_frontend(lib_source, "graph/fm/lib.spl", "graph.fm.lib", log)
+    modules["graph.fm.mid"] = parse_full_frontend(mid_source, "graph/fm/mid.spl", "graph.fm.mid", log)
+    modules["graph.fm.main"] = parse_full_frontend(main_source, "graph/fm/main.spl", "graph.fm.main", log)
+    val sources = [
+        SourceFile(path: "graph/fm/lib.spl", content: lib_source, module_name: "graph.fm.lib"),
+        SourceFile(path: "graph/fm/mid.spl", content: mid_source, module_name: "graph.fm.mid"),
+        SourceFile(path: "graph/fm/main.spl", content: main_source, module_name: "graph.fm.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("graph/fm/main.spl", surfaces)
+    val hir = lowering.lower_module(modules["graph.fm.main"])
+    expect(lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("x86_64-unknown-linux-gnu", "unknown", "unknown", "llvm", -1))
+    val mir = mir_lowering.lower_module(hir)
+    var body = ""
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            body = body + serialize_mir_function(function)
+    expect(body).to_contain("sqrt")
+    body.contains("rt_math_sqrt")
+
 describe "free-function math builtins", tag: ["only-compiled"]:
     it "lowers name(x) to the same code as x.name()":
         # @req REQ-COMPILER-HIR-001
@@ -58,3 +90,14 @@ describe "free-function math builtins", tag: ["only-compiled"]:
         # @req REQ-COMPILER-HIR-003
         val mir = lower_fn("fn probe(x: f64) -> f64:\n    sqroot(x)\n", "probe")
         expect(mir).to_contain("unresolved name: sqroot")
+
+    it "lets a local value of that name win":
+        # @req REQ-COMPILER-HIR-004
+        val mir = lower_fn("fn probe(x: f64, sqrt: fn(f64) -> f64) -> f64:\n    sqrt(x)\n", "probe")
+        expect(mir).to_not_contain("_ERROR:")
+        expect(mir).to_not_contain("rt_math_sqrt")
+
+    it "lets a function reachable through the import closure win":
+        # @req REQ-COMPILER-HIR-005
+        expect(closure_sqrt_is_builtin("sqrt")).to_equal(false)
+        expect(closure_sqrt_is_builtin("other")).to_equal(true)
