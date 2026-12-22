@@ -513,7 +513,8 @@ fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32
     _adv_overflow_val[_adv_overflow_cursor] = advance
     _adv_overflow_cursor = (_adv_overflow_cursor + 1) % _ADV_OVERFLOW_CAP
 use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
-use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, sfnt_face_blob}
+use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, font_face_spec_weight, sfnt_face_blob}
+use std.common.encoding.sfnt_instance.{sfnt_face_spec_bytes}
 use std.nogc_sync_mut.text_layout.font_provider.{
     browser_font_dylib_candidates,
     browser_serif_font_candidates,
@@ -549,7 +550,7 @@ use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoin
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
 use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, sfnt_hinted_gray_4x4_raster, SfntLcdGlyph, SfntLcdOutline}
 use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned, sfnt_glyph_band_intercepts_milli, sfnt_blob_covers_codepoints}
-use std.common.encoding.font_registry.{FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
+use std.common.encoding.font_registry.{selected_font_asset_normal_identity, selected_font_identity_is_asset, FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
 use std.nogc_sync_mut.encoding.font_registry_io.{register_selected_font_fixture, selected_font_asset_candidate_for_path, selected_font_asset_identity_for_path, selected_font_asset_physical_path, validate_selected_font_asset_host}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_milli_px, sfnt_kern_face_pair_size_milli_px, sfnt_blob_line_metric_units, sfnt_blob_win_line_metric_units, sfnt_line_metric_units_normal_line_height_px, sfnt_line_metric_units_ascent_descent_px, sfnt_line_metric_units_normal_line_height_milli_px, sfnt_line_metric_units_ascent_descent_milli_px, sfnt_line_metric_units_ascent_descent_device_px}
 use std.common.encoding.utf8.{text_codepoints}
@@ -1081,7 +1082,31 @@ fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
             return (blob, true)
         index = index + 1
     _browser_default_font_lock_release(active_lock)
+    if font_face_spec_weight(path) > 0:
+        return _registered_font_at_weight(path)
     ([], false)
+
+# Weights made from registered bytes and kept. Two weights of the one variable
+# family the themes use, twice over; past that the default weight is drawn
+# rather than building an instance on every call.
+val REGISTERED_FONT_WEIGHT_MAX: i64 = 4
+var _registered_font_weight_count: i64 = 0
+
+# A weight of a registered file is made once and registered under its own spec.
+# The bytes need no digest check: they come from bytes that passed it.
+fn _registered_font_at_weight(spec: text) -> ([u8], bool):
+    val file = _registered_selected_font_bytes(font_face_spec_path(spec))
+    if not file.1:
+        return ([], false)
+    if _registered_font_weight_count >= REGISTERED_FONT_WEIGHT_MAX:
+        return file
+    val blob = sfnt_face_spec_bytes(file.0, spec)
+    val active_lock = _browser_default_font_lock_acquire()
+    _registered_font_weight_count = _registered_font_weight_count + 1
+    _registered_selected_font_paths = _registered_selected_font_paths.push(spec)
+    _registered_selected_font_blobs = _registered_selected_font_blobs.push(blob)
+    _browser_default_font_lock_release(active_lock)
+    (blob, true)
 
 # reason: exposes registered-bytes-only runtime mode predicate across text_layout facade.
 # @allow(primitive_api)
@@ -1129,6 +1154,7 @@ fn _font_renderer_reset_registered_selected_bytes_for_test():
     """Reset process-global registered face state between unit scenarios."""
     _registered_selected_font_paths = []
     _registered_selected_font_blobs = []
+    _registered_font_weight_count = 0
     _registered_selected_fonts_only = false
     _last_selected_registration_reason = ""
     clear_registered_selected_font_fixtures()
@@ -1155,7 +1181,8 @@ fn font_renderer_register_selected_bytes(path: text, blob: [u8]) -> bool:
     # baremetal (cr2=0x0 class, 2026-07-18); "" doubles as the unmanaged gate.
     _last_selected_registration_reason = ""
     val expected_identity: text = selected_font_asset_identity_for_path(path)
-    if expected_identity == "":
+    # Only whole pinned files are registered; their weights are made from them.
+    if expected_identity == "" or font_face_spec_weight(path) > 0:
         _last_selected_registration_reason = "unmanaged"
         return false
     var renderer = FontRenderer.new()
@@ -2008,6 +2035,14 @@ class FontRenderer:
         unmanaged_installed
 
     me try_load_selected_bytes(ttf_path: text, blob: [u8]) -> bool:
+        if font_face_spec_weight(ttf_path) > 0:
+            # A weight has no pinned digest. Only bytes this module made from a
+            # registered file are taken, whatever the caller passes.
+            val made = _registered_selected_font_bytes(ttf_path)
+            if not made.1 or not self._try_install_ttf(FontRasterizer.selected_face(ttf_path, made.0)):
+                return false
+            self.selected_outline = FontFaceBytes(bytes: made.0)
+            return true
         val rasterizer = FontRasterizer.load_selected_bytes(ttf_path, blob)
         val installed = self._try_install_ttf(rasterizer)
         if installed:
@@ -2956,15 +2991,16 @@ class FontRenderer:
             return true
         # No selected candidate: this config cannot be served -> false.
         if val Some(candidate) = _font_render_config_candidate(config):
-            val expected_identity = selected_font_asset_identity(candidate)
+            val expected_identity = selected_font_asset_normal_identity(candidate)
             if val Some(active) = self.ttf_rasterizer:
-                if active.cache_identity() == expected_identity:
+                # Any weight of the family: the config names no weight.
+                if selected_font_identity_is_asset(active.cache_identity(), candidate):
                     return true
             if self.try_load_registered_identity(expected_identity):
                 return self.current_font_identity() == expected_identity
             if font_renderer_registered_selected_bytes_only():
                 return false
-            if not self.try_load_runtime_ttf(candidate.local_path):
+            if not self.try_load_runtime_ttf(selected_font_asset_local_path_for_identity(expected_identity)):
                 return false
             return self.current_font_identity() == expected_identity
         false
@@ -2973,7 +3009,7 @@ class FontRenderer:
         if _font_render_config_default_selection(config):
             return true
         if val Some(candidate) = _font_render_config_candidate(config):
-            return font_face_identity(run.face_id, run.face_generation) == selected_font_asset_identity(candidate)
+            return selected_font_identity_is_asset(font_face_identity(run.face_id, run.face_generation), candidate)
         false
 
     me try_enable_browser_serif_default() -> bool:
@@ -5494,7 +5530,7 @@ fn _browser_skip_ink_face(family: text, bold: bool, italic: bool) -> text:
             if _browser_skip_ink_blobs.has(candidate):
                 return candidate
             val raw_blob = file_read_bytes(clean_path)
-            val blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_blob(raw_blob, face_idx)
+            val blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_spec_bytes(sfnt_face_blob(raw_blob, face_idx), candidate)
             if blob.len() == 0:
                 return ""
             if _browser_skip_ink_blob_order.len() as i64 >= _BROWSER_SKIP_INK_BLOB_LIMIT:
@@ -6126,7 +6162,7 @@ fn _resolve_font_metrics_with_language_config_uncached(family: text, content: te
     var expected_identity = ""
     if val Some(sc) = selected_candidate:
         resolved_family = sc.family
-        expected_identity = selected_font_asset_identity(sc)
+        expected_identity = selected_font_asset_normal_identity(sc)
     val cacheable = _resolved_font_metrics_cacheable(resolved_family, content)
     _fr_probe_add_cls(_fr_probe_now() - _fr_cls0)
     if cacheable and expected_identity != "":

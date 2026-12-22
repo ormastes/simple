@@ -7,7 +7,9 @@ use common.ui.glyph_bitmap_5x7.{glyph_row_bits, glyph_index_for_char_code}
 use std.gc_async_mut.gpu.engine2d.backend_emu.{gradient_corner_dir_q16, radial_gradient_pixels, linear_gradient_pixels}
 use std.gpu.engine2d.color.{blend as engine2d_color_blend}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.*
+use std.common.encoding.sfnt_instance.{sfnt_face_spec_bytes}
 use std.common.encoding.sfnt.{
+    font_face_spec_weight,
     OtFont, parse_offset_table, parse_ttc_offset_table, sfnt_is_ttc,
     read_u16_be, read_i16_be, font_face_spec_path, font_face_spec_index,
     font_unmanaged_identity_face_spec
@@ -885,6 +887,8 @@ fn _ttf_ceil_i32(v: f64) -> i32:
     if (i as f64) < v: i + 1 else: i
 
 fn _ttf_spec_has_bold(spec: text) -> bool:
+    if font_face_spec_weight(spec) > 500:
+        return true
     val lower = spec.to_lower()
     (
         lower.contains("-bold") or lower.contains("_bold") or
@@ -1268,6 +1272,24 @@ fn _pgt_read_blob(path: text) -> [u8]:
     _pgt_blob_bytes.push(bytes)
     bytes
 
+# The bytes a face spec names. A weight of a variable font is kept under its
+# spec, next to the plain files.
+fn _pgt_read_face(spec: text, path: text) -> [u8]:
+    if font_face_spec_weight(spec) == 0:
+        return _pgt_read_blob(path)
+    var i: i64 = 0
+    while i < _pgt_blob_paths.len():
+        if _pgt_blob_paths[i] == spec:
+            return _pgt_blob_bytes[i]
+        i = i + 1
+    val bytes = sfnt_face_spec_bytes(_pgt_read_blob(path), spec)
+    if _pgt_blob_paths.len() >= (_TTF_BLOB_CACHE_LIMIT as i64):
+        _pgt_blob_paths = []
+        _pgt_blob_bytes = []
+    _pgt_blob_paths.push(spec)
+    _pgt_blob_bytes.push(bytes)
+    bytes
+
 fn _pgt_load_face_spec(spec: text) -> i32:
     var i: i32 = 0
     val n = _pgt_face_specs.len() as i32
@@ -1277,7 +1299,7 @@ fn _pgt_load_face_spec(spec: text) -> i32:
         i = i + 1
     val path = font_face_spec_path(spec)
     val idx = font_face_spec_index(spec)
-    val raw = _pgt_read_blob(path)
+    val raw = _pgt_read_face(spec, path)
     if raw.len() < 12:
         return -1
     val font_opt = if sfnt_is_ttc(raw):
@@ -1424,7 +1446,7 @@ fn _pgt_resolve_face(identity: text, font_family: text, bold: bool, italic: bool
     candidates.push("/System/Library/Fonts/Supplemental/Arial.ttf")
     candidates.push("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
     candidates.push("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
-    candidates.push("assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf")
+    candidates.push("assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf" + (if bold: "@wght=700" else: "@wght=400"))
     candidates.push("assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf")
     var chosen: i32 = -1
     var ci: i64 = 0
