@@ -49,7 +49,12 @@ Declaring it would not have been enough:
 - `val c = a ** b` on two locals of the same `u8`, `u16` or `u32` type now has that type in MIR, as `+ - *` already had.
 - `simple_core` gained `rt_trap_negative_exponent`, which only the C and Rust runtimes had.
 
-Spec: `test/01_unit/compiler/backend/llvm_int_pow_local_body_spec.spl`, 0 of 6 pass before, 6 of 6 after. It lowers source to a whole LLVM module, then builds and runs that module with clang 23 on aarch64 Linux. Evidence is P1-seed: the Rust seed ran the compiler's `.spl` sources. No self-hosted `native-build` has run.
+- A function that contains `**` with a signed exponent is no longer marked `readonly`, because it can now print and exit.
+- The LLVM-library backend (`llvm_lib_translate_expr.spl`) widens narrow operands to `i64` before `__simple_pow` and truncates the answer. The MIR change above leaves `u8`, `u16` and `u32` operands narrow; without this the verifier refused the module.
+
+Spec: `test/01_unit/compiler/backend/llvm_int_pow_local_body_spec.spl`, 0 of 6 pass before, 7 of 7 after (the seventh covers `readonly`). It lowers source to a whole LLVM module, then builds and runs that module with clang 23 on aarch64 Linux. Evidence is P1-seed: the Rust seed ran the compiler's `.spl` sources. No self-hosted `native-build` has run.
+
+Spec for the LLVM-library backend: `test/01_unit/compiler/backend/llvm_lib_int_pow_width_spec.spl`, 1 of 4 pass before, 4 of 4 after. It calls the lowering helper, not `translate_binop_llvm`, because the seed cannot pass that function its operands.
 
 An `i32` local without a type annotation is still computed as `i64`, for `**` as for `+ - *`. That is older than this bug and is not changed here.
 

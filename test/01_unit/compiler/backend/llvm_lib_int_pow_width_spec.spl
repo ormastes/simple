@@ -1,0 +1,73 @@
+# @cover src/plugins/backend_llvm_lib/llvm_lib_translate_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# LLVM-library lowering of integer `**` on narrow operands
+
+`__simple_pow` is `i64 (i64, i64)`. MIR keeps same-width unsigned operands
+narrow (`fn f(b: u8, e: u8) -> u8: b ** e`), so the arm must widen the operands
+and narrow the answer; otherwise the verifier refuses the whole module.
+
+A child process builds one function per width through the real LLVM C API. This
+spec compiles that IR with clang, which rejects a mistyped call, and checks the
+values. The child's exit status is not checked: a compiler that links its own
+LLVM can crash while unloading a second one, after the files are written. A
+missing or mistyped file still fails the example.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{env_get, file_write, file_exists, file_delete, dir_create_all, cwd_process, process_run_timeout}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+val PROBE = "test/fixtures/compiler/llvm_lib_int_pow_width_probe.spl"
+
+fn lib_pow_dir() -> text:
+    cwd_process() + "/build/test/llvm_lib_int_pow_width"
+
+fn lib_pow_emit(name: text) -> text:
+    """Write the modules and return the path of `<name>.ll`."""
+    val dir = lib_pow_dir()
+    expect(dir_create_all(dir)).to_equal(true)
+    val ll = dir + "/" + name + ".ll"
+    if file_exists(ll):
+        file_delete(ll)
+    # The libLLVM that belongs to the clang in use.
+    val (resource, _, _) = process_run_timeout(find_clang_portable(), ["-print-resource-dir"], 60000)
+    val root = resource.trim()
+    val lib = root.substring(0, root.index_of("/clang/")) + "/libLLVM.so"
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    val binary = if env_bin != "": env_bin else: simple_binary()
+    process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=interpret", binary, "run", PROBE, lib, dir], 300000)
+    expect(file_exists(ll)).to_equal(true)
+    ll
+
+fn lib_pow_values(name: text, c_type: text, calls: [text]) -> text:
+    val ll = lib_pow_emit(name)
+    var main_c = "#include <stdio.h>\n#include <stdint.h>\n"
+    main_c = main_c + "int64_t __simple_pow(int64_t b, int64_t e) \{ uint64_t r = 1; while (e-- > 0) r *= (uint64_t)b; return (int64_t)r; \}\n"
+    main_c = main_c + c_type + " f_" + name + "(" + c_type + ", " + c_type + ");\nint main(void) \{\n"
+    for call_text in calls:
+        main_c = main_c + "  printf(\"%lld\\n\", (long long)f_" + name + "(" + call_text + "));\n"
+    main_c = main_c + "  return 0;\n\}\n"
+    val c_path = lib_pow_dir() + "/" + name + "_main.c"
+    expect(file_write(c_path, main_c)).to_equal(true)
+    val exe = lib_pow_dir() + "/" + name + ".exe"
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-Wno-override-module", ll, c_path, "-o", exe], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, _, _) = process_run_timeout(exe, [], 60000)
+    out
+
+describe "LLVM-library lowering of integer power":
+    it "zero-extends u8 operands and wraps the answer":
+        expect(lib_pow_values("u8", "uint8_t", ["3, 5", "2, 8", "3, 200", "200, 1"])).to_equal("243\n0\n161\n200\n")
+
+    it "zero-extends u16 and u32 operands":
+        expect(lib_pow_values("u16", "uint16_t", ["256, 2", "65535, 1"])).to_equal("0\n65535\n")
+        expect(lib_pow_values("u32", "uint32_t", ["65536, 2", "3, 20"])).to_equal("0\n3486784401\n")
+
+    it "sign-extends a signed narrow base":
+        expect(lib_pow_values("i32", "int32_t", ["-3, 3", "46341, 2"])).to_equal("-27\n-2147479015\n")
+
+    it "leaves i64 as it is":
+        expect(lib_pow_values("i64", "int64_t", ["-7, 2", "2, 62"])).to_equal("49\n4611686018427387904\n")

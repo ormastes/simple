@@ -1077,3 +1077,7 @@ symbol-table index it names, never by name alone:
   must be entered in `unknown_func_decls`, because the preamble in
   `llvm_backend.spl` is not used on this path. Spec:
   `test/01_unit/compiler/backend/llvm_int_pow_local_body_spec.spl`.
+- **Same-width `u8`/`u16`/`u32` operands of `+ - * **` reach every backend narrow.**
+  A backend that calls an `i64` helper must widen them and narrow the answer.
+  The llvm-lib plugin does this in `llvm_lib_int_pow`. Spec:
+  `test/01_unit/compiler/backend/llvm_lib_int_pow_width_spec.spl`.
