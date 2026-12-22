@@ -50,10 +50,9 @@ describe "portal login session":
         expect(logins.valid(mine, NOW)).to_equal(false)
         expect(logins.valid(other, NOW)).to_equal(true)
 
-    it "ends with a new password":
+    it "ends with a restart, and so with a new password":
         val cookie = _begin(_logins("right"))
-        expect(_logins("right").valid(cookie, NOW)).to_equal(true)
-        expect(_logins("changed").valid(cookie, NOW)).to_equal(false)
+        expect(_logins("right").valid(cookie, NOW)).to_equal(false)
 
     it "refuses a changed time, id or signature":
         val logins = _logins("right")
@@ -67,11 +66,42 @@ describe "portal login session":
     it "stops a peer for a minute after five wrong passwords":
         val logins = _logins("right")
         for i in 0..5:
-            expect(logins.attempt_allowed("192.0.2.1", NOW)).to_equal(true)
-            logins.failed("192.0.2.1", NOW)
-        expect(logins.attempt_allowed("192.0.2.1", NOW + 59)).to_equal(false)
-        expect(logins.attempt_allowed("192.0.2.2", NOW)).to_equal(true)
-        expect(logins.attempt_allowed("192.0.2.1", NOW + 60)).to_equal(true)
+            expect(logins.attempt_allowed("192.0.2.1:{4000 + i}", "", NOW)).to_equal(true)
+            logins.failed("192.0.2.1:{4000 + i}", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:9", "", NOW + 59)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.2:9", "", NOW)).to_equal(true)
+        expect(logins.attempt_allowed("192.0.2.1:9", "", NOW + 60)).to_equal(true)
+
+    it "lets a new address in once the minute has passed":
+        val logins = _logins("right")
+        for i in 0..1024:
+            logins.failed("10.0.{i / 256}.{i % 256}:1", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:1", "", NOW + 59)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.1:1", "", NOW + 60)).to_equal(true)
+
+    it "counts an IPv6 network of 64 bits as one address":
+        val logins = _logins("right")
+        for i in 0..5:
+            logins.failed("[2001:db8:0:1::{i}]:4000", NOW)
+        expect(logins.attempt_allowed("[2001:db8:0:1:ffff::9]:1", "", NOW)).to_equal(false)
+        expect(logins.attempt_allowed("[2001:db8:0:2::1]:1", "", NOW)).to_equal(true)
+
+    it "does not take all IPv4 clients of an IPv6 socket for one address":
+        val logins = _logins("right")
+        for i in 0..5:
+            logins.failed("[::ffff:192.0.2.1]:4000", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:1", "", NOW)).to_equal(false)
+        expect(logins.attempt_allowed("[::ffff:192.0.2.2]:1", "", NOW)).to_equal(true)
+
+    it "lets a browser try that was logged in before, also with an ended session":
+        val logins = _logins("right")
+        val cookie = _begin(logins)
+        logins.end(cookie, NOW)
+        for i in 0..5:
+            logins.failed("192.0.2.1:4000", NOW)
+        expect(logins.attempt_allowed("192.0.2.1:4000", "", NOW)).to_equal(false)
+        expect(logins.attempt_allowed("192.0.2.1:4000", cookie, NOW)).to_equal(true)
+        expect(logins.attempt_allowed("192.0.2.1:4000", _begin(_logins("right")), NOW)).to_equal(false)
 
 describe "portal login over HTTP":
     it "logs in, serves pages and logs out":
