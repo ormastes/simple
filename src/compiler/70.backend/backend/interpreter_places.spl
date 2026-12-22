@@ -11,7 +11,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_narrow_init}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter.{
@@ -531,14 +531,16 @@ impl InterpreterBackendImpl:
             if not is_named:
                 pos_i = pos_i + 1
             if fname != "" and i < n_vals:
+                var slot_type: HirType? = None
                 for df_chk_ in decl_fields:
                     val df_chk: HirField = df_chk_
                     if df_chk.name == fname:
-                        match self.validate_contextual_integer_slot(arg_t.value, df_chk.type_, ctx):
+                        match self.check_narrow_slot(arg_t.value, df_chk.type_, ctx):
                             case Err(e): return Some(Err(e))
-                            case Ok(_): ()
+                            case Ok(narrow):
+                                if narrow: slot_type = Some(df_chk.type_)
                         break
-                fields[fname] = arg_values[i]
+                fields[fname] = if slot_type.is_some(): interp_narrow_init(arg_t.value, arg_values[i], slot_type.unwrap()) else: arg_values[i]
             i = i + 1
         # A field the call omits takes its declared default, evaluated in the
         # declaring module (ctx is already that module's for an imported type).
@@ -551,7 +553,7 @@ impl InterpreterBackendImpl:
                     case Err(e): return Some(Err(e))
                     case Ok(_): ()
                 match self.eval_expr(dfield.default, ctx):
-                    case Ok(dv): fields[dfield.name] = dv
+                    case Ok(dv): fields[dfield.name] = interp_narrow_init(dfield.default, dv, dfield.type_)
                     case Err(e): return Some(Err(e))
         if is_class:
             # Allocate in the shared store; return a handle-carrying Value.Object.
@@ -1039,6 +1041,17 @@ impl InterpreterBackendImpl:
             case _: None
 
     fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
+        var stored_slot: HirType? = None
+        val may_be_narrow = target.has_type_ and match target.type_.kind:
+            case HirTypeKind.Int(bits, _): bits < 64
+            case _: true
+        if may_be_narrow:
+            # Bits and shifts take a literal as a pattern or a count.
+            val held_to_range = match op:
+                case None | Some(HirAssignOp.Add) | Some(HirAssignOp.Sub) | Some(HirAssignOp.Mul) | Some(HirAssignOp.Div) | Some(HirAssignOp.Mod): true
+                case _: false
+            if held_to_range and self.check_narrow_slot(value, target.type_, ctx)? and op.is_none():
+                stored_slot = Some(target.type_)
         if not op.?:
             var may_need_ctx_int = false
             if rt_heap_ref_wellformed(value):
@@ -1053,8 +1066,11 @@ impl InterpreterBackendImpl:
                         case _: true
             if may_need_ctx_int:
                 if val slot_type = self.resolve_assign_slot_type(target, ctx):
-                    self.validate_contextual_integer_slot(value, slot_type, ctx)?
-        val new_value = self.eval_expr(value, ctx)?
+                    if self.check_narrow_slot(value, slot_type, ctx)?:
+                        stored_slot = Some(slot_type)
+        var new_value = self.eval_expr(value, ctx)?
+        if val stored_type = stored_slot:
+            new_value = interp_narrow_init(value, new_value, stored_type)
         if interp_has_vs_frames_v1():
             interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
         # Task #112: field assignment on a CLASS instance (`c.x = v`).
