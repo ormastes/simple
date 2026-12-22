@@ -1,7 +1,7 @@
 # SimpleOS-WM cell: frame renders correctly but is rejected — `material_fallback_kind=none`, empty material digest
 
 - **ID:** simpleos_wm_content_provenance_material_fallback_none_2026-07-25
-- **Status:** OPEN — x86_64 boot-runtime causes found 2026-12-22, runtime not changed yet; two later blockers remain (see the 2026-12-22 section)
+- **Status:** OPEN — x86_64 boot-runtime causes fixed in source 2026-12-22; not yet confirmed by a clean boot (see the 2026-12-22 section)
 - **Severity:** medium — blocks the `SimpleOS-WM × QEMU` showcase-matrix cell at
   the *render-provenance* stage, which is the stage after disk staging (now
   passing)
@@ -326,16 +326,34 @@ Evidence, with candidate versions injected into the VM's memory by a debugger
 - plus the float functions: `cpu-entries-ready count=1` for all three windows and
   no `material-not-ready`.
 
-Still open after that, so no boot without degraded windows has been seen:
+With all of them injected, the guest then ran out of its 512 MiB heap before the
+first 3840x2160 frame completed (`heap_off=0x1dba9420 req=0x3f48020
+limit=0x20000000`). Two causes were found by reading the code:
 
-1. `[web-material-provenance] witness-unconverted cpu_witness=1 cpu_executed=0`
-   for all three windows. The witness exists but the Draw IR executor counts no
-   composited material, and none of the `[engine2d-glass]` receipts print. Cause
-   unknown.
-2. The 512 MiB guest heap runs out at 3840x2160 before the frame completes
-   (`heap_off=0x1dba9420 req=0x3f48020 limit=0x20000000`).
+- `rt_array_free` had no x86_64 definition, so every `heap_release_sole_*` call
+  was a no-op and scratch buffers leaked;
+- each CPU glass material copied the whole frame (66 MB of `[u32]`) to blur a
+  small box (`_engine2d_draw_ir_render_glass_material`, `draw_ir_adv.spl`).
 
-Regression test: `test/01_unit/os/x86_64_boot_runtime_contract_test.shs` runs the
-production boot runtime on a Linux host. It fails until the runtime is fixed. It
-also covers the framebuffer hand-off: `rt_gui_set_fb` reprograms the display to
-768 rows, so a 3840x2160 desktop is painted only down to row 767.
+The three `witness-unconverted cpu_executed=0 target= readback=` lines in that
+boot are not evidence of a lost material. They come from
+`simple_web_html_layout_renderer.spl`, which evaluates provenance while the Draw
+IR is still being built and always passes an executed count of 0. The heap ran
+out before any verdict on the windows was logged.
+
+### Fix (source only so far)
+
+- The functions in the table are implemented; `rt_value_float` came with PR
+  #19562.
+- `rt_gui_set_fb` keeps the height of the mode the display driver enabled. It
+  used to force 768 rows, so a 3840x2160 desktop was painted to row 767 only.
+- `rt_array_free` releases the array; the glass filter reads only its box plus
+  the blur margin on backends with a native region read.
+
+Not shown yet: a boot of a rebuilt kernel with no degraded windows, or that the
+4K frame now fits the heap.
+
+Regression tests: `test/01_unit/os/x86_64_boot_runtime_contract_test.shs` runs the
+production boot runtime on a Linux host;
+`draw_ir_glass_material_spec.spl` checks that the sampled window gives the same
+pixels as the whole frame.
