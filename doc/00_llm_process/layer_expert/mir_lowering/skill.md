@@ -2134,6 +2134,15 @@ static only, with no refcount and no struct header:
 - Still open: `/ %` and ordering of two u64 on the HIR interpreter are signed.
 - Bug: `selfhosted_u64_shift_right_sign_fills_2026-12-22`. Spec: `test/01_unit/compiler/mir/u64_shift_right_unsigned_spec.spl`.
 
+### Operators on a bare `T` are chosen at run time (2026-12-23)
+
+- In a generic body a `T` value is a tagged word. `+ - * / %`, unary `-` and `< <= > >=` with a bare `T` operand call `rt_any_*` (`lower_erased_dynamic_binop_v1`), as the Rust seed does; the inline operator computed on the boxes (`sum(5, 7)` = 96). A plain int or float beside the `T` is boxed first, and the arithmetic result stays a tagged `T`, so the return does not box it again.
+- "Bare `T`" is `local_is_unbound_type_param_word`: HIR type `TypeParam` and no entry in `erased_scalar_result_types`. A generic call result that bound `T` to a scalar keeps the decode path.
+- An `if` whose arms are all a bare `T` joins to that `T` (`remember_join_of_type_param_words_v1`). `x += rhs` decodes a tagged `rhs` of known scalar type and combines a bare `T` place at run time.
+- Limits: `rt_any_add` adds integers as raw words, so `+` is wrong outside -2^60..2^60; a generic struct's getter returns a raw i64 field that the caller decodes as tagged (`native_generic_struct_getter_int_field_zero_2026-12-23`).
+- To run generated IR against the real C runtime in a probe, link a `libsimple_rt.a` with `-Wl,--allow-multiple-definition`; the spec's C entry only stands in for the integer lane.
+- Bug: `native_generic_body_operator_on_tagged_words_2026-12-23`. Spec: `test/01_unit/compiler/mir/generic_body_operators_spec.spl`.
+
 ### `~` and `-` keep the operand's type (2026-12-22)
 
 - HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.

@@ -37,3 +37,7 @@ With the operands decoded to `i32`, the sum of two `i32` results wraps at 32 bit
 
 - `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl` on the Rust seed running `src/compiler` as source (HIR interpreter, and LLVM IR built with clang and run): 2 of 8 pass without the fix, 8 of 8 with it. The i64 boxing calls of the runtime are replaced by stand-ins in that spec, and the f64 case reads the IR text.
 - Pending: the reproducer through a self-hosted compiler built from this source, with `compile --format=native --backend=cranelift` and with `native-build --backend llvm`. Both must print the seed's line.
+
+## Later
+
+- 2026-12-23: a generic result held in a `var` (`s = s * idt(b)`, `s += b`, `s += idt(b)`) and operators inside a generic body are fixed under `native_generic_body_operator_on_tagged_words_2026-12-23`.
