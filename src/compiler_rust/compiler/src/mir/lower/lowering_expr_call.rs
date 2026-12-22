@@ -424,7 +424,7 @@ impl<'a> MirLowerer<'a> {
         bool_params_already_decoded: bool,
         release_for: Option<&str>,
         coerce_options_for_any: bool,
-    ) -> MirLowerResult<Vec<VReg>> {
+    ) -> MirLowerResult<Vec<(&'static str, VReg)>> {
         let mut release_tokens = Vec::new();
         if params.is_empty() {
             return Ok(release_tokens);
@@ -484,10 +484,10 @@ impl<'a> MirLowerer<'a> {
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
                 let track = release_for
                     .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
-                let (value, token) =
+                let (value, tokens) =
                     self.f64_option_some_as_tagged_float(*arg_reg, track, coerce_options_for_any)?;
                 *arg_reg = value;
-                release_tokens.extend(token);
+                release_tokens.extend(tokens);
                 continue;
             }
             if coerce_options_for_any && param_ty == TypeId::ANY && self.is_non_float_optional_for_any(arg_expr.ty) {
@@ -522,7 +522,7 @@ impl<'a> MirLowerer<'a> {
                         });
                         token
                     })?;
-                    release_tokens.push(token);
+                    release_tokens.push(("rt_float_release_fresh", token));
                 }
                 continue;
             }
@@ -699,12 +699,12 @@ impl<'a> MirLowerer<'a> {
         value: VReg,
         track: bool,
         wrap_for_any: bool,
-    ) -> MirLowerResult<(VReg, Option<VReg>)> {
+    ) -> MirLowerResult<(VReg, Vec<(&'static str, VReg)>)> {
         use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
 
         let some_disc = Self::enum_variant_discriminant("Some");
-        let (slot_addr, token_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
+        let (slot_addr, token_addrs, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
             let id_reg = func.new_vreg();
             let disc_reg = func.new_vreg();
             let is_some = func.new_vreg();
@@ -716,9 +716,16 @@ impl<'a> MirLowerer<'a> {
                 is_ghost: false,
             });
             let addr = func.new_vreg();
-            // A pass-through tagged float belongs to the caller. Its branch
-            // leaves zero in the token slot; only Some's fresh box writes it.
-            let token_addr = track.then(|| {
+            // A pass-through value belongs to the caller. Its branch leaves
+            // zero in the token slots; only the Some branch, which builds the
+            // float box (and the `Option::Some` around it), writes them. The
+            // wrapper is released before the payload it points to.
+            let releases: &[&'static str] = match (track, wrap_for_any) {
+                (false, _) => &[],
+                (true, false) => &["rt_float_release_fresh"],
+                (true, true) => &["rt_enum_release_fresh", "rt_float_release_fresh"],
+            };
+            let token_addrs: Vec<(&'static str, VReg)> = releases.iter().map(|release| {
                 let index = func.params.len() + func.locals.len();
                 func.locals.push(MirLocal {
                     name: format!("$f64_opt_token_{index}"),
@@ -732,8 +739,8 @@ impl<'a> MirLowerer<'a> {
                 block.instructions.push(MirInst::LocalAddr { dest: slot, local_index: index });
                 block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
                 block.instructions.push(MirInst::Store { addr: slot, value: zero, ty: TypeId::I64 });
-                slot
-            });
+                (*release, slot)
+            }).collect();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::ConstInt { dest: id_reg, value: 1 });
             block.instructions.push(MirInst::ConstInt {
@@ -757,14 +764,14 @@ impl<'a> MirLowerer<'a> {
                 then_block: then_id,
                 else_block: else_id,
             };
-            (addr, token_addr, then_id, else_id, merge_id)
+            (addr, token_addrs, then_id, else_id, merge_id)
         })?;
         self.set_current_block(then_id)?;
         self.with_func(|func, current_block| {
             let bits = func.new_vreg();
             let float = func.new_vreg();
             let boxed = func.new_vreg();
-            let token_slot = token_addr.map(|addr| (func.new_vreg(), addr));
+            let token_slot = token_addrs.last().map(|(_, addr)| (func.new_vreg(), *addr));
             let wrapped_opt = wrap_for_any.then(|| func.new_vreg());
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Call {
@@ -796,6 +803,9 @@ impl<'a> MirLowerer<'a> {
                     dest: wrapped,
                     value: boxed,
                 });
+                if let [(_, addr), _] = token_addrs[..] {
+                    block.instructions.push(MirInst::Store { addr, value: wrapped, ty: TypeId::I64 });
+                }
                 wrapped
             } else {
                 boxed
@@ -835,12 +845,12 @@ impl<'a> MirLowerer<'a> {
                 addr: slot_addr,
                 ty: TypeId::ANY,
             });
-            let token = token_addr.map(|addr| {
+            let tokens = token_addrs.iter().map(|&(release, addr)| {
                 let token = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Load { dest: token, addr, ty: TypeId::I64 });
-                token
-            });
-            (dest, token)
+                (release, token)
+            }).collect();
+            (dest, tokens)
         })
     }
 
@@ -1665,10 +1675,10 @@ impl<'a> MirLowerer<'a> {
                         ty: TypeId::STRING,
                     });
                 }
-                for token in release_tokens {
+                for (release, token) in release_tokens {
                     block.instructions.push(MirInst::Call {
                         dest: None,
-                        target: CallTarget::from_name("rt_float_release_fresh"),
+                        target: CallTarget::from_name(release),
                         args: vec![token],
                     });
                 }
