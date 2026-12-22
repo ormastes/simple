@@ -1,25 +1,32 @@
 """
 # Portal login sessions
 
-A session is a signed cookie `issued.id.signature`. The signature covers the
-user name and the password, so a new password ends all sessions. The time limit
-is checked on every request. Logout puts the id on a list that lives in memory
-until the session would have ended anyway; a restart forgets that list, so give
-PORTAL_AUTH_SECRET a new value to end every session for certain.
+A session is a signed cookie `issued.id.signature`. The signature covers a
+random value made at start, so a restart ends all sessions; the user name and the
+password are read at start, so a new password does the same. The time limit is
+checked on every request. Logout puts the id on a list that lives in memory
+until the session would have ended anyway.
 
 `now` is a parameter everywhere, in Unix seconds, so that specs need no clock.
 """
 
 use std.crypto.hmac.{hmac_sha256}
 use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.binary_inspect.{bytes_to_hex}
+use std.common.net.addr.{ip_addr_parse, ip_addr_to_bytes}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 
 pub val PORTAL_SESSION_MAX_SECONDS: i64 = 43200
+# How long the browser keeps the cookie. Longer than a session, because an ended
+# one still shows that this browser was logged in, see attempt_allowed.
+pub val PORTAL_COOKIE_SECONDS: i64 = 2592000
 pub val PORTAL_SECRET_MIN_BYTES: i64 = 32
 
+# TODO(portal-login-throttle): use the shared login policy of net_service once it
+# has landed, and delete the throttle here.
 val LOGIN_FAILURES_MAX: i64 = 5
 val LOGIN_FAILURE_SECONDS: i64 = 60
-# With more failing peers than this in one minute nobody new may try.
+# With more failing peers than this at a time nobody new may try.
 val LOGIN_PEERS_MAX: i64 = 1024
 
 class LoginFailures:
@@ -30,16 +37,23 @@ pub class PortalLogins:
     user: text
     password: text
     secret: text
+    # Empty when there was no random source: then no session begins and none is valid.
+    start: text
     ended: Dict<text, i64>
     failures: Dict<text, LoginFailures>
 
 impl PortalLogins:
     static fn new(user: text, password: text, secret: text) -> PortalLogins:
-        PortalLogins(user: user, password: password, secret: secret, ended: {}, failures: {})
+        PortalLogins(user: user, password: password, secret: secret, start: random_hex(32) ?? "", ended: {}, failures: {})
 
     fn _signature(issued: text, id: text) -> text:
-        val account = hmac_sha256(self.secret, "account|{self.user.byte_len()}|{self.user}|{self.password}")
-        hmac_sha256(self.secret, "session|{issued}|{id}|{account}")
+        hmac_sha256(self.secret, "session|{self.start}|{issued}|{id}")
+
+    fn _signed(cookie: text) -> bool:
+        if self.secret.byte_len() < PORTAL_SECRET_MIN_BYTES or self.start == "":
+            return false
+        val parts = cookie.split(".")
+        parts.len() == 3 and constant_time_compare(parts[2], self._signature(parts[0], parts[1]))
 
     fn password_matches(user: text, password: text) -> bool:
         """Both values are always compared, as hashes of one length, so the time
@@ -50,18 +64,16 @@ impl PortalLogins:
 
     fn begin(now: i64) -> Result<text, text>:
         """The cookie value of a new session."""
+        if self.start == "":
+            return Err("no secure random source")
         match random_hex(32):
             case Some(id): Ok("{now}.{id}.{self._signature(now.to_string(), id)}")
             case None: Err("no secure random source")
 
     fn valid(cookie: text, now: i64) -> bool:
-        if self.secret.byte_len() < PORTAL_SECRET_MIN_BYTES:
+        if not self._signed(cookie):
             return false
         val parts = cookie.split(".")
-        if parts.len() != 3:
-            return false
-        if not constant_time_compare(parts[2], self._signature(parts[0], parts[1])):
-            return false
         match parts[0].to_int():
             case Some(issued):
                 now >= issued and now - issued < PORTAL_SESSION_MAX_SECONDS and not self.ended.contains_key(parts[1])
@@ -79,19 +91,49 @@ impl PortalLogins:
         kept[cookie.split(".")[1]] = now
         self.ended = kept
 
-    fn attempt_allowed(peer: text, now: i64) -> bool:
-        if not self.failures.contains_key(peer):
+    me attempt_allowed(peer: text, cookie: text, now: i64) -> bool:
+        """`cookie` is what the browser sent. One that this server signed lets it
+        try, also after the session ended: behind a proxy all users share one
+        address, and a stranger must not lock out those who were here before."""
+        if self._signed(cookie):
+            return true
+        self._forget_old_failures(now)
+        val address = _peer_key(peer)
+        if not self.failures.contains_key(address):
             return self.failures.len() < LOGIN_PEERS_MAX
-        val seen = self.failures[peer]
-        seen.count < LOGIN_FAILURES_MAX or now - seen.since >= LOGIN_FAILURE_SECONDS
+        self.failures[address].count < LOGIN_FAILURES_MAX
 
     me failed(peer: text, now: i64):
+        self._forget_old_failures(now)
+        val address = _peer_key(peer)
+        if self.failures.contains_key(address):
+            val seen = self.failures[address]
+            self.failures[address] = LoginFailures(count: seen.count + 1, since: seen.since)
+        else:
+            self.failures[address] = LoginFailures(count: 1, since: now)
+
+    me _forget_old_failures(now: i64):
         var kept: Dict<text, LoginFailures> = {}
         for name in self.failures.keys():
             if now - self.failures[name].since < LOGIN_FAILURE_SECONDS:
                 kept[name] = self.failures[name]
-        if kept.contains_key(peer):
-            kept[peer] = LoginFailures(count: kept[peer].count + 1, since: kept[peer].since)
-        else:
-            kept[peer] = LoginFailures(count: 1, since: now)
         self.failures = kept
+
+# What counts as one client: an IPv4 address, or the 64-bit network of an IPv6
+# address, because one host may use all addresses of it. The port is new for
+# every connection.
+fn _peer_key(peer: text) -> text:
+    val parts = peer.split(":")
+    if parts.len() < 2:
+        return peer
+    val host = peer[0:peer.byte_len() - parts[parts.len() - 1].byte_len() - 1]
+    val address = host.replace("[", "").replace("]", "").split("%")[0]
+    match ip_addr_parse(address):
+        case Ok(ip):
+            val bytes = ip_addr_to_bytes(ip)
+            if bytes.len() != 16:
+                return address
+            if bytes[0:12] == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8]:
+                return "{bytes[12]}.{bytes[13]}.{bytes[14]}.{bytes[15]}"
+            bytes_to_hex(bytes[0:8])
+        case Err(_): address

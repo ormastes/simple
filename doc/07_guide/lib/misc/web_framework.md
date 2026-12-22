@@ -528,12 +528,18 @@ The compiler includes 6 security lint rules (activated by `bin/simple build lint
 
 Without them `PortalServer.start()` returns an error and binds no port.
 
-A login lasts 12 hours at most and ends at logout, with a new password and with
-a new secret. A restart forgets who logged out, so change the secret to end every
-session for certain. The cookie is `Secure`: put a TLS proxy in front, because
-browsers send it over plain HTTP to this machine at most. After five wrong logins
-in one minute an address has to wait for the rest of that minute; behind a proxy
-all users share one address.
+A login lasts 12 hours at most and ends at logout and at a restart of the server.
+
+The cookie is `Secure`, so put a TLS proxy in front. Over plain HTTP on any
+address other than this machine's own, the browser drops the cookie and the login
+returns to `/login` without a message. Safari may do so on 127.0.0.1 too (not
+tested).
+
+After five wrong logins an address has to wait until a minute has passed since
+the first of them. An IPv6 network of 64 bits counts as one address. Behind a
+proxy all users share the address of the proxy, so five wrong logins by anyone
+stop the others too. A browser that has logged in since the last restart may
+always try, for 30 days: it keeps its cookie after the session has ended. Limit the login path at the proxy as well.
 
 **API tokens made before 2026-12-23 are not accepted any more.** They were made
 from the clock and could be guessed. Create new ones. `expires_at` is UTC in the

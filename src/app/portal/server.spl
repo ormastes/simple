@@ -32,7 +32,7 @@ use app.portal.git_views.{
     render_blob, render_commits, render_commit_diff
 }
 use app.portal.template.{render_layout, render_home_page, render_error_page, render_login_page}
-use app.portal.services.login_session.{PortalLogins, PORTAL_SECRET_MIN_BYTES, PORTAL_SESSION_MAX_SECONDS}
+use app.portal.services.login_session.{PortalLogins, PORTAL_SECRET_MIN_BYTES, PORTAL_COOKIE_SECONDS}
 use std.web_framework.form_parser.{parse_url_encoded}
 
 use std.io_runtime.{file_exists}
@@ -174,7 +174,7 @@ impl PortalServer:
         val query = normalized.1
 
         if method == "POST" and clean_path == "/login":
-            return _finalize(self._handle_login(peer, body))
+            return _finalize(self._handle_login(peer, _extract_cookie(headers, SESSION_COOKIE_NAME) ?? "", body))
         if method == "POST" and clean_path == "/logout":
             self.logins.end(_extract_cookie(headers, SESSION_COOKIE_NAME) ?? "", _now_seconds())
             return _finalize(_logout_response())
@@ -208,20 +208,20 @@ impl PortalServer:
 
         _finalize(_error_response(404, "Not Found", "No such page: {clean_path}"))
 
-    fn _handle_login(peer: text, body: text) -> HttpResponseData:
+    fn _handle_login(peer: text, cookie: text, body: text) -> HttpResponseData:
         """Compare with the configured user and password and set a session
-        cookie. `peer` is slowed down after repeated failures."""
+        cookie. `peer` is slowed down after repeated failures, unless `cookie`
+        shows that the browser was logged in before."""
         if portal_auth_config_error(true, self.auth_user, self.auth_pass, self.auth_secret) != "":
             return _error_response(503, "Service Unavailable", "Login is not configured.")
         val now = _now_seconds()
-        val address = _peer_address(peer)
-        if not self.logins.attempt_allowed(address, now):
+        if not self.logins.attempt_allowed(peer, cookie, now):
             return _error_response(429, "Too Many Requests", "Too many failed logins. Try again in a minute.")
         val params = parse_url_encoded(body)
         val username = if params.contains_key("username"): params["username"] else: ""
         val password = if params.contains_key("password"): params["password"] else: ""
         if not self.logins.password_matches(username, password):
-            self.logins.failed(address, now)
+            self.logins.failed(peer, now)
             return _html_ok(
                 render_login_page("Invalid username or password.", username),
                 "text/html; charset=utf-8"
@@ -417,13 +417,6 @@ fn _slice_from(segments: [text], start: i64) -> [text]:
 fn _now_seconds() -> i64:
     time_now_unix_micros() / 1000000
 
-fn _peer_address(peer: text) -> text:
-    """The address without the port, which is new for every connection."""
-    val parts = peer.split(":")
-    if parts.len() < 2:
-        return peer
-    peer[0:peer.byte_len() - parts[parts.len() - 1].byte_len() - 1]
-
 fn _resolve_repo_ref_path(repo: RepoInfo, segments: [text]) -> Result<(text, text), text>:
     """Shared ref/path resolution for the tree view: with no ref segment at
     all, use the repo's default ref at its root; otherwise greedily match
@@ -566,7 +559,7 @@ fn _redirect_with_cookie(location: text, cookie_value: text) -> HttpResponseData
         reason: "Found",
         headers: [
             ("Location", location),
-            ("Set-Cookie", "{SESSION_COOKIE_NAME}={cookie_value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={PORTAL_SESSION_MAX_SECONDS}"),
+            ("Set-Cookie", "{SESSION_COOKIE_NAME}={cookie_value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={PORTAL_COOKIE_SECONDS}"),
             ("Server", "SimplePortal")
         ],
         body: "",
@@ -577,13 +570,14 @@ fn _redirect_with_cookie(location: text, cookie_value: text) -> HttpResponseData
         chunked: false
     )
 
+# The browser keeps the cookie: the session has ended on the server, and the
+# signature still lets this browser log in again while others are throttled.
 fn _logout_response() -> HttpResponseData:
     HttpResponseData(
         status: 302,
         reason: "Found",
         headers: [
             ("Location", "/login"),
-            ("Set-Cookie", "{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"),
             ("Server", "SimplePortal")
         ],
         body: "",
