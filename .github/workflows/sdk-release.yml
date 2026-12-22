@@ -285,31 +285,82 @@ jobs:
             *) TRIPLE="$PLATFORM" ;;
           esac
 
+          PUBLISHED_RELEASE_TAGS=""
+          find_release_asset() {
+            local _pref="$1" _tag_re="$2" _asset_re="$3" _asset="" _cand=""
+            _found_tag=""
+            _found_asset=""
+            if [ -n "$_pref" ]; then
+              _asset=$(gh release view "$_pref" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[].name' 2>/dev/null | grep -E "$_asset_re" | head -n 1 || true)
+              if [ -n "$_asset" ]; then
+                _found_tag="$_pref"
+                _found_asset="$_asset"
+                return 0
+              fi
+            fi
+            if [ -z "$PUBLISHED_RELEASE_TAGS" ]; then
+              PUBLISHED_RELEASE_TAGS=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 \
+                --json tagName,isDraft --jq '.[] | select(.isDraft == false) | .tagName' 2>/dev/null || true)
+            fi
+            while IFS= read -r _cand; do
+              [ -n "$_cand" ] || continue
+              [ "$_cand" = "$_pref" ] && continue
+              printf '%s\n' "$_cand" | grep -Eq "$_tag_re" || continue
+              _asset=$(gh release view "$_cand" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[].name' 2>/dev/null | grep -E "$_asset_re" | head -n 1 || true)
+              if [ -n "$_asset" ]; then
+                _found_tag="$_cand"
+                _found_asset="$_asset"
+                return 0
+              fi
+            done <<EOF
+          $PUBLISHED_RELEASE_TAGS
+          EOF
+            return 1
+          }
+
+          compiler_tag_re='^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$'
+          tools_tag_re='^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$'
+
           spk_pat="^simple-bootstrap-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.spk$"
-          spk_asset=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' | grep -E "$spk_pat" | head -n 1 || true)
-          [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG" >&2; exit 1; }
-          gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+          spk_tag=""
+          spk_asset=""
+          if find_release_asset "$SIMPLE_RC_TAG" "$compiler_tag_re" "$spk_pat"; then
+            spk_tag="$_found_tag"
+            spk_asset="$_found_asset"
+          fi
+          [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG or fallback RC releases" >&2; exit 1; }
+          if [ "$spk_tag" != "$SIMPLE_RC_TAG" ]; then
+            echo "NOTE: Using compiler SPK $spk_asset from fallback release $spk_tag (preferred $SIMPLE_RC_TAG had no match for $PLATFORM)" >&2
+          fi
+          gh release download "$spk_tag" --repo "$GITHUB_REPOSITORY" \
             -p "$spk_asset" -p "${spk_asset}.sha256" -D "$work/compiler_dl"
           verify_sha256_pair "$work/compiler_dl/$spk_asset" "$work/compiler_dl/${spk_asset}.sha256" || {
-            echo "SHA-256 verification failed for $spk_asset" >&2; exit 1
+            echo "SHA-256 verification failed for $spk_asset (from $spk_tag)" >&2; exit 1
           }
           "$tar_cmd" -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
           compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
           [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
 
           tools_pat="^simple-tools-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.tar\\.gz$"
+          tools_tag=""
           tools_asset=""
           tools_dir=""
           need_fallback_build="false"
           if [ -n "$TOOLS_RC_TAG" ]; then
-            tools_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name' | grep -E "$tools_pat" | head -n 1 || true)
+            if find_release_asset "$TOOLS_RC_TAG" "$tools_tag_re" "$tools_pat"; then
+              tools_tag="$_found_tag"
+              tools_asset="$_found_asset"
+            fi
             if [ -n "$tools_asset" ]; then
-              gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              if [ "$tools_tag" != "$TOOLS_RC_TAG" ]; then
+                echo "NOTE: Using tools archive $tools_asset from fallback release $tools_tag (preferred $TOOLS_RC_TAG had no match for $PLATFORM)" >&2
+              fi
+              gh release download "$tools_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$tools_asset" "$work/tools_dl/${tools_asset}.sha256" || {
-                echo "SHA-256 verification failed for $tools_asset" >&2; exit 1
+                echo "SHA-256 verification failed for $tools_asset (from $tools_tag)" >&2; exit 1
               }
               "$tar_cmd" -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
               tools_dir="$work/tools"
@@ -331,7 +382,7 @@ jobs:
               done
             else
               need_fallback_build="true"
-              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; will compile mandatory SDK binaries from pinned source SHA" >&2
+              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG or fallback tools releases; will compile mandatory SDK binaries from pinned source SHA" >&2
             fi
           else
             need_fallback_build="true"
@@ -339,15 +390,21 @@ jobs:
           fi
 
           libs_pat="^simple-libs-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
+          libs_tag=""
           libs_asset=""
           if [ -n "$TOOLS_RC_TAG" ]; then
-            libs_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name' | grep -E "$libs_pat" | head -n 1 || true)
+            if find_release_asset "$TOOLS_RC_TAG" "$tools_tag_re" "$libs_pat"; then
+              libs_tag="$_found_tag"
+              libs_asset="$_found_asset"
+            fi
             if [ -n "$libs_asset" ]; then
-              gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              if [ "$libs_tag" != "$TOOLS_RC_TAG" ]; then
+                echo "NOTE: Using libs archive $libs_asset from fallback release $libs_tag (preferred $TOOLS_RC_TAG had no match for $PLATFORM)" >&2
+              fi
+              gh release download "$libs_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$libs_asset" "$work/tools_dl/${libs_asset}.sha256" || {
-                echo "SHA-256 verification failed for $libs_asset" >&2; exit 1
+                echo "SHA-256 verification failed for $libs_asset (from $libs_tag)" >&2; exit 1
               }
               "$tar_cmd" -xzf "$work/tools_dl/$libs_asset" -C "$work/libs"
             fi
