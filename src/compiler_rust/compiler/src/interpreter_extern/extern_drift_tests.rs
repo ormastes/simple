@@ -438,7 +438,7 @@ fn posix_abi_serves_path_identity_externs() {
     // retained_file_abi.spl's Linux branch declares statx/openat/geteuid;
     // linux_machine_policy_abi_v1.spl's Linux branch declares the rest.
     for name in [
-        "statx", "openat", "geteuid", "getuid", "getgid", "getegid", "gettid", "getpid", "readlinkat", "fstatfs",
+        "statx", "openat", "geteuid", "getuid", "getgid", "getegid", "setuid", "setgid", "gettid", "getpid", "readlinkat", "fstatfs",
         "ioctl", "sysconf",
     ] {
         assert_eq!(
