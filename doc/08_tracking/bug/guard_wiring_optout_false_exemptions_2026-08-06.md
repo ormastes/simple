@@ -830,3 +830,13 @@ Landed the paired change the wave-5 sweep deferred: wiring the host guard alone 
 - **Removed** its line from `scripts/check/guard_wiring_optout.txt` (same commit).
 - **Removed** `check-llm-caret-native-closure.shs`'s row from `scripts/check/guard_wiring_unwired_baseline.txt` (549 -> 548 baselined) — the wave-4 convention for a now-wired guard. Its `non_vacuity_baseline.txt` and `fail_open_baseline.txt` rows stay: wiring does not change the base guard's non-vacuity or fail-open status, so those ratchets remain honest untouched.
 - **Verification:** `check-guard-wiring.shs` full scan PASS (`guard_total=2233 guard_unwired_new=0 guard_optout_duplicate=0 guard_optout_claim_unbacked=0 stale=0 guard_wiring_ok=true`, selftest 49/49); `guard_optout_wave4_batch_test.shs` shows only the 3 known pre-existing host-environmental failures (work-volume probe, stage3 RSS transfer, nm-on-binary); `sh -n` clean; `git diff --check` clean. Status remains **OPEN (P2)** for the remaining domain-owner RED lanes.
+
+## 2026-12-22 Wave S4 Verification (`linux_aarch64`, `source_sha=f9cad8f87e6452e170d8f3ae1db2c0830dd396a1`)
+
+- **Disposition:** Held `verification_pending` (P2); `tracking close --dry-run` refused (`rc=1`, `refused_contradictory_failure`).
+- `sh scripts/check/check-guard-wiring.shs`: `FAIL` (`rc=1`, selftest `49/49`, `guard_total=2277`, `guard_invoked=1127`, `guard_orphaned=1123`, `guard_optout_listed=554`, `guard_unwired_baselined=551`, `guard_unwired_new=18`, `guard_optout_duplicate=0`, `guard_optout_claim_unbacked=0`, `dead_dispatch_arms=0`, `guard_wiring_ok=false`).
+- `sh scripts/check/check-vulkan-provider-archive-retention.shs`: `PASS` (`rc=0`, `retained_provider_available=73`).
+- `sh scripts/check/riscv-fpga-preflight-common.shs --self-test`: `PASS` (`rc=0`, `RISCV_FPGA_PREFLIGHT_COMMON_SELF_TEST: PASS`).
+- `sh test/01_unit/scripts/guard_optout_wave4_batch_test.shs`: `FAIL` (`rc=1`, `30/31` pass; `llm_caret_claude_cli_trace_passes` failed `rc=1`: `71` files / `70` mapped, `1570` symbols / `1525` traced).
+- `sh test/01_unit/scripts/guard_optout_fail_closed_test.shs`: `FAIL` (`rc=1`, `16/17` pass; `nvme_firmware_selftest_passes` failed `rc=1`: `cosmos-package-boot` requires an admitted deployed Stage-4 `SIMPLE_BINARY`).
+- Historical `fail` receipt `rcpt_w6_l3_rem_20261218` preserved; new blockers recorded (`blk_s4_18_new_unwired_20261222`, `blk_s4_llm_caret_trace_20261222`, `blk_s4_nvme_stage4_selftest_20261222`).

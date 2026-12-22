@@ -80,3 +80,10 @@ natively and record non-zero allocation and capacity deltas.
 - `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`) `native-build` of minimal `heap_probe.spl` succeeded and produced non-zero live counters:
   `HEAP_PROBE a0=0 a1=1 delta_a=1 c0=0 c1=512 delta_c=512 len=50`, proving `heap_alloc_count()` and `heap_array_capacity_bytes()` work in native `STAGE2_TIP` binaries.
 - `STAGE2_TIP` `native-build` of `test/05_perf/graphics_2d/draw_ir_producer_storage_receipt_spec.spl` (completed in `task-564`, 37m15s) failed in HIR lowering (`rc=1`, `failed_modules=6`) with `unresolved type: WidgetDrawIrStorage (undeclared import from lib.common.ui.widget_draw_ir.WidgetDrawIrStorage)` at lines 48 and 62 (the spec is also `# @tag:in-development` importing `app.test.bench.*`).
+
+## 2026-12-22 Wave S4 Verification (`linux_aarch64`, `source_sha=f9cad8f87e6452e170d8f3ae1db2c0830dd396a1`)
+
+- **Disposition:** Held `verification_pending` (P2); `tracking close --dry-run` refused (`rc=1`, `refused_contradictory_failure`).
+- Source check confirms `WidgetDrawIrStorage` is absent from `src/` and referenced only in `test/05_perf/graphics_2d/draw_ir_producer_storage_receipt_spec.spl` lines `14, 36, 48, 62`.
+- `test/01_unit/runtime/heap_collection_counters_facade_spec.spl` on seed `<tip-seed>` interp: `FAIL` (`0/1`, `rc=1`, `expected 257 to be greater than 257` / `expected 0 to be greater than 0`; expected on seed because seed values do not use the core-C heap registry).
+- Added non-vacuous `bug_scope_selectors` matching `stage2_native_build` (`execution=native_build`, `backend=self_hosted_stage2`, `stage=stage2`, `host_os=linux`, `host_arch=aarch64`) while preserving prior Stage-2 receipts and `blk_draw_ir_receipt_hir_lowering`. The `WidgetDrawIrStorage` grep check and seed-interpreter `heap_collection_counters_facade_spec.spl` observation are kept in `bug_investigation_logs` only (not as required closure criteria or cross-route receipts).
