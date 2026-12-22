@@ -1,0 +1,237 @@
+#![allow(primitive_api)] # throttle API works on the pump clock in milliseconds and on failure counts; no unit type exists for either
+# Authentication throttle shared by every service (plan section D5).
+#
+# Failures are counted per peer host and per account. Each failure doubles the
+# wait before the next attempt, starting at one second; `max_failures` inside
+# `window_ms` locks the key for `lock_ms`. The answer never depends on whether
+# the account exists, so it does not reveal account names.
+#
+# Memory: entries are rows that are reused, with the key kept as bytes in the
+# row's own buffer. Nothing is allocated per attempt once THROTTLE_MAX_ENTRIES
+# rows exist, so a peer that sprays names cannot make the service grow.
+#
+# Restart: `save` writes the live rows and `load` reads them back, so a
+# restart (also one an attacker provoked) does not hand out fresh attempts.
+# Times are values of the pump clock, which continues from the wall clock.
+
+use std.io_runtime.{file_read, file_write, file_rename, file_exists}
+use std.nogc_async_mut.net_service.limits.{svc_peer_host}
+
+val THROTTLE_FIRST_DELAY_MS: i64 = 1000
+# Bounds the memory a peer can use by trying many account names.
+val THROTTLE_MAX_ENTRIES: i64 = 4096
+val THROTTLE_HEX: text = "0123456789abcdef"
+
+class ThrottleEntry:
+    used: bool
+    key: [u8]
+    failures: i64
+    first_ms: i64
+    last_ms: i64
+    locked_until_ms: i64
+
+    fn has_key(key: [u8]) -> bool:
+        if not self.used or self.key.len() != key.len():
+            return false
+        var i = 0
+        while i < key.len():
+            if self.key[i] != key[i]:
+                return false
+            i = i + 1
+        true
+
+    me start(key: [u8], now_ms: i64):
+        self.used = true
+        self.key.clear()
+        for byte in key:
+            self.key.push(byte)
+        self.failures = 0
+        self.first_ms = now_ms
+        self.last_ms = now_ms
+        self.locked_until_ms = 0
+
+pub class AuthThrottle:
+    max_failures: i64
+    window_ms: i64
+    lock_ms: i64
+    entries: [ThrottleEntry]
+
+    static fn new(max_failures: i64, window_ms: i64, lock_ms: i64) -> AuthThrottle:
+        AuthThrottle(max_failures: max_failures, window_ms: window_ms, lock_ms: lock_ms, entries: [])
+
+    # Rows in use.
+    fn count() -> i64:
+        var n = 0
+        var i = 0
+        while i < self.entries.len():
+            if self.entries[i].used:
+                n = n + 1
+            i = i + 1
+        n
+
+    fn _find(key: [u8]) -> i64:
+        var i = 0
+        while i < self.entries.len():
+            if self.entries[i].has_key(key):
+                return i
+            i = i + 1
+        -1
+
+    # 0 = may try now, -1 = locked, otherwise milliseconds to wait.
+    fn delay_ms(peer_addr: text, account: text, now_ms: i64) -> i64:
+        val by_peer = self._key_delay_ms(("peer:" + svc_peer_host(peer_addr)).bytes(), now_ms)
+        val by_account = self._key_delay_ms(("account:" + account).bytes(), now_ms)
+        if by_peer < 0 or by_account < 0:
+            return -1
+        if by_peer > by_account: by_peer else: by_account
+
+    fn _key_delay_ms(key: [u8], now_ms: i64) -> i64:
+        val i = self._find(key)
+        if i < 0:
+            return 0
+        if now_ms < self.entries[i].locked_until_ms:
+            return -1
+        if self._expired(i, now_ms):
+            return 0
+        var wait = THROTTLE_FIRST_DELAY_MS
+        var n = 1
+        while n < self.entries[i].failures and wait < self.lock_ms:
+            wait = wait * 2
+            n = n + 1
+        val left = self.entries[i].last_ms + wait - now_ms
+        if left > 0: left else: 0
+
+    fn _expired(i: i64, now_ms: i64) -> bool:
+        if self.entries[i].locked_until_ms > 0:
+            return now_ms >= self.entries[i].locked_until_ms
+        now_ms - self.entries[i].first_ms >= self.window_ms
+
+    # A success clears the account only: a peer that owns one valid account
+    # must not be able to reset its own counter between guesses.
+    me record(peer_addr: text, account: text, success: bool, now_ms: i64):
+        if success:
+            val i = self._find(("account:" + account).bytes())
+            if i >= 0:
+                self.entries[i].used = false
+            return
+        self._fail(("peer:" + svc_peer_host(peer_addr)).bytes(), now_ms)
+        self._fail(("account:" + account).bytes(), now_ms)
+
+    me _fail(key: [u8], now_ms: i64):
+        var i = self._find(key)
+        if i >= 0 and self._expired(i, now_ms):
+            self.entries[i].used = false
+            i = -1
+        if i < 0:
+            i = self._row(now_ms)
+            self.entries[i].start(key, now_ms)
+        var entry = self.entries[i]
+        entry.failures = entry.failures + 1
+        entry.last_ms = now_ms
+        if entry.failures >= self.max_failures and entry.locked_until_ms == 0:
+            entry.locked_until_ms = now_ms + self.lock_ms
+
+    # A row to (re)use: a free one, a new one below the bound, an expired
+    # one, else the unlocked row that failed longest ago (any row when all
+    # are locked).
+    me _row(now_ms: i64) -> i64:
+        var victim = -1
+        var i = 0
+        while i < self.entries.len():
+            if not self.entries[i].used or self._expired(i, now_ms):
+                return i
+            if victim < 0:
+                victim = i
+            else:
+                val a_open = self.entries[i].locked_until_ms == 0
+                val b_open = self.entries[victim].locked_until_ms == 0
+                if (a_open and not b_open) or (a_open == b_open and self.entries[i].last_ms < self.entries[victim].last_ms):
+                    victim = i
+            i = i + 1
+        if self.entries.len() < THROTTLE_MAX_ENTRIES:
+            self.entries.push(ThrottleEntry(used: false, key: [], failures: 0, first_ms: 0, last_ms: 0, locked_until_ms: 0))
+            return self.entries.len() - 1
+        victim
+
+    # ---- restart ----
+
+    # One line per live row: failures, first, last, locked-until, key in hex.
+    fn export_text(now_ms: i64) -> text:
+        var out = ""
+        var i = 0
+        while i < self.entries.len():
+            if self.entries[i].used and not self._expired(i, now_ms):
+                val entry = self.entries[i]
+                var hex = ""
+                for byte in entry.key:
+                    val b = byte.to_i64()
+                    hex = hex + THROTTLE_HEX.slice(b / 16, b / 16 + 1) + THROTTLE_HEX.slice(b % 16, b % 16 + 1)
+                out = out + "{entry.failures} {entry.first_ms} {entry.last_ms} {entry.locked_until_ms} {hex}\n"
+            i = i + 1
+        out
+
+    # Adds the rows of `source` and returns how many it took. A line that
+    # does not parse is skipped and makes the result -1: the rows that do
+    # parse are still taken (a lock must not be lost because another line is
+    # damaged), and the caller audits that the saved state was damaged.
+    me import_text(source: text, now_ms: i64) -> i64:
+        var taken = 0
+        var damaged = false
+        for line in source.split("\n"):
+            if line == "":
+                continue
+            val parts = line.split(" ")
+            if parts.len() != 5 or parts[4].byte_len() % 2 != 0:
+                damaged = true
+                continue
+            val failures = parts[0].to_int() ?? -1
+            val first_ms = parts[1].to_int() ?? -1
+            val last_ms = parts[2].to_int() ?? -1
+            val locked = parts[3].to_int() ?? -1
+            var key: [u8] = []
+            var ok = failures > 0 and first_ms >= 0 and last_ms >= 0 and locked >= 0
+            var k = 0
+            while ok and k < parts[4].byte_len():
+                val hi = _hex_value(parts[4].byte_at(k))
+                val lo = _hex_value(parts[4].byte_at(k + 1))
+                if hi < 0 or lo < 0:
+                    ok = false
+                else:
+                    key.push((hi * 16 + lo).to_u8())
+                k = k + 2
+            if not ok or key.len() == 0:
+                damaged = true
+                continue
+            if self._find(key) >= 0:
+                continue
+            val i = self._row(now_ms)
+            self.entries[i].start(key, first_ms)
+            self.entries[i].failures = failures
+            self.entries[i].last_ms = last_ms
+            self.entries[i].locked_until_ms = locked
+            if self._expired(i, now_ms):
+                self.entries[i].used = false
+            else:
+                taken = taken + 1
+        if damaged: -1 else: taken
+
+    # Writes the live rows beside `path` and renames over it.
+    fn save(path: text, now_ms: i64) -> bool:
+        val temp = path + ".tmp"
+        if not file_write(temp, self.export_text(now_ms)):
+            return false
+        file_rename(temp, path)
+
+    # Reads what `save` wrote. A missing file is an empty throttle (first
+    # start); -1 means the file was damaged, see import_text.
+    me load(path: text, now_ms: i64) -> i64:
+        if not file_exists(path):
+            return 0
+        self.import_text(file_read(path), now_ms)
+
+fn _hex_value(code: i64) -> i64:
+    if code >= 48 and code <= 57: return code - 48
+    if code >= 97 and code <= 102: return code - 87
+    return -1
+
+export AuthThrottle, ThrottleEntry, THROTTLE_MAX_ENTRIES

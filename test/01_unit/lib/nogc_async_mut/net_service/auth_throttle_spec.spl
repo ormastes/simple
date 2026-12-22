@@ -1,0 +1,108 @@
+"""
+## Purpose and audience
+Purpose: Prove delays, lockout and memory bound of the shared auth throttle.
+Audience: authors of SimpleOS services built on std.nogc_async_mut.net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle, THROTTLE_MAX_ENTRIES, ThrottleEntry}
+use std.io_runtime.{file_delete, getpid}
+
+describe "AuthThrottle":
+    it "doubles the delay from one second and counts the peer host, not the port":
+        var t = AuthThrottle.new(10, 600000, 900000)
+        expect(t.delay_ms("10.0.0.1:1", "bob", 0)).to_equal(0)
+        t.record("10.0.0.1:1", "bob", false, 0)
+        expect(t.delay_ms("10.0.0.1:2", "carol", 0)).to_equal(1000)
+        expect(t.delay_ms("10.0.0.1:2", "carol", 1000)).to_equal(0)
+        t.record("10.0.0.1:3", "carol", false, 1000)
+        expect(t.delay_ms("10.0.0.1:4", "dave", 1000)).to_equal(2000)
+
+    it "counts an account across peers":
+        var t = AuthThrottle.new(10, 600000, 900000)
+        t.record("10.0.0.1:1", "bob", false, 0)
+        expect(t.delay_ms("10.0.0.2:1", "bob", 400)).to_equal(600)
+        expect(t.delay_ms("10.0.0.2:1", "carol", 400)).to_equal(0)
+
+    it "locks after max_failures inside the window and unlocks after lock_ms":
+        var t = AuthThrottle.new(3, 600000, 900000)
+        t.record("p:1", "bob", false, 0)
+        t.record("p:1", "bob", false, 1000)
+        t.record("p:1", "bob", false, 3000)
+        expect(t.delay_ms("q:1", "bob", 3001)).to_equal(-1)
+        expect(t.delay_ms("q:1", "bob", 902999)).to_equal(-1)
+        expect(t.delay_ms("q:1", "bob", 903000)).to_equal(0)
+
+    it "forgets failures older than the window":
+        var t = AuthThrottle.new(3, 10000, 900000)
+        t.record("p:1", "bob", false, 0)
+        t.record("p:1", "bob", false, 1000)
+        t.record("p:1", "bob", false, 10000)
+        expect(t.delay_ms("p:1", "bob", 10000)).to_equal(1000)
+
+    it "a success clears the account but not the peer":
+        var t = AuthThrottle.new(10, 600000, 900000)
+        t.record("p:1", "bob", false, 0)
+        t.record("p:1", "bob", true, 1)
+        expect(t.delay_ms("q:1", "bob", 1)).to_equal(0)
+        expect(t.delay_ms("p:1", "mallory", 1)).to_equal(999)
+
+    it "stays bounded and keeps locks when a peer sprays account names":
+        var t = AuthThrottle.new(2, 600000, 900000)
+        t.record("v:1", "victim", false, 0)
+        t.record("v:1", "victim", false, 1)
+        var i = 0
+        while t.entries.len() < THROTTLE_MAX_ENTRIES:
+            t.entries.push(ThrottleEntry(used: true, key: "account:x{i}".bytes(), failures: 1, first_ms: 2, last_ms: 2, locked_until_ms: 0))
+            i = i + 1
+        t.record("s:1", "spray", false, 5)
+        expect(t.entries.len() <= THROTTLE_MAX_ENTRIES).to_equal(true)
+        expect(t.delay_ms("z:1", "victim", 6)).to_equal(-1)
+        expect(t.delay_ms("z:1", "spray", 6)).to_equal(999)
+
+
+    it "reuses its rows: a thousand names in turn allocate no more rows than are live at once":
+        var t = AuthThrottle.new(3, 1000, 5000)
+        var i = 0
+        while i < 1000:
+            # Each failure is older than the window when the next one comes.
+            t.record("10.0.{i}.1:1", "name{i}", false, i * 2000)
+            i = i + 1
+        expect(t.entries.len()).to_equal(2)
+        expect(t.count()).to_equal(2)
+        t.record("10.0.999.1:1", "name999", true, 1998001)
+        expect(t.count()).to_equal(1)
+        expect(t.entries.len()).to_equal(2)
+
+    it "carries locks and counts over a restart, and drops what has expired":
+        var old = AuthThrottle.new(2, 600000, 900000)
+        old.record("p:1", "bob", false, 0)
+        old.record("p:1", "bob", false, 1000)
+        old.record("q:1", "new\nline 5 5 5 00", false, 2000)
+        var fresh = AuthThrottle.new(2, 600000, 900000)
+        expect(fresh.import_text(old.export_text(3000), 3000)).to_equal(4)
+        expect(fresh.delay_ms("z:1", "bob", 3000)).to_equal(-1)
+        expect(fresh.delay_ms("z:1", "bob", 901000)).to_equal(0)
+        expect(fresh.delay_ms("q:9", "nobody", 2500)).to_equal(500)
+        expect(fresh.delay_ms("z:1", "new\nline 5 5 5 00", 2500)).to_equal(500)
+        var late = AuthThrottle.new(2, 600000, 900000)
+        expect(late.import_text(old.export_text(3000), 2000000)).to_equal(0)
+        expect(late.import_text("x\n1 2 3\n1 0 0 0 zz\n-1 0 0 0 61\n", 0)).to_equal(-1)
+        # A damaged line is reported, and the lock beside it is still taken.
+        var hurt = AuthThrottle.new(2, 600000, 900000)
+        expect(hurt.import_text("garbage\n" + old.export_text(3000), 3000)).to_equal(-1)
+        expect(hurt.delay_ms("z:1", "bob", 3000)).to_equal(-1)
+
+    it "saves to a file and loads it back":
+        var old = AuthThrottle.new(2, 600000, 900000)
+        old.record("p:1", "bob", false, 0)
+        old.record("p:1", "bob", false, 1000)
+        val path = "/tmp/auth_throttle_spec_{getpid()}.state"
+        expect(old.save(path, 2000)).to_equal(true)
+        var fresh = AuthThrottle.new(2, 600000, 900000)
+        expect(fresh.load(path, 2000)).to_equal(2)
+        expect(fresh.delay_ms("z:1", "bob", 2000)).to_equal(-1)
+        expect(fresh.load(path + ".none", 2000)).to_equal(0)
+        file_delete(path)
