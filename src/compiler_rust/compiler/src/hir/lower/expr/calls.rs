@@ -1843,6 +1843,24 @@ impl Lowerer {
             if args.iter().all(|a| a.name.is_none()) {
                 if let Some(params) = params {
                     self.fill_omitted_default_args(symbol, &params, &mut args_hir, ctx)?;
+                    let names = self.fn_param_names.get(symbol).or_else(|| {
+                        if own { return None; }
+                        self.current_file.as_ref().and_then(|path| {
+                            self.imported_fn_param_names
+                                .get(&crate::interpreter::normalize_path_key(path))
+                                .and_then(|contracts| contracts.get(name))
+                        })
+                    });
+                    if let Some(names) = names {
+                        let has_spread = args.iter().any(|a| matches!(a.value, Expr::Spread(_)));
+                        Self::check_positional_call_arity(
+                            symbol,
+                            names,
+                            Some(&params),
+                            args_hir.len(),
+                            has_spread,
+                        )?;
+                    }
                 }
             } else if let Some(params) = params {
                 // Named arguments: map every argument onto its declared slot
@@ -2307,6 +2325,47 @@ impl Lowerer {
     /// stage3 `lower_module` SIGSEGV on an omitted `[MirFunction] = []`).
     /// A slot without a default (a required parameter) stops the fill and is
     /// left to arity checking.
+    pub(super) fn check_positional_call_arity(
+        callee: &str,
+        names: &[String],
+        defaults: Option<&[Option<Expr>]>,
+        provided_len: usize,
+        has_spread: bool,
+    ) -> LowerResult<()> {
+        if has_spread {
+            return Ok(());
+        }
+        let expected_len = names.len();
+        if let Some(d) = defaults {
+            if d.len() != expected_len {
+                return Ok(());
+            }
+        }
+        if provided_len > expected_len {
+            return Err(LowerError::Unsupported(format!(
+                "function '{callee}' accepts at most {expected_len} argument(s), but {provided_len} were provided"
+            )));
+        }
+        if provided_len < expected_len {
+            let mut missing: Vec<&str> = Vec::new();
+            for (idx, name) in names.iter().enumerate().skip(provided_len) {
+                let has_default = defaults
+                    .and_then(|d| d.get(idx))
+                    .is_some_and(Option::is_some);
+                if !has_default {
+                    missing.push(name.as_str());
+                }
+            }
+            if !missing.is_empty() {
+                return Err(LowerError::Unsupported(format!(
+                    "function '{callee}' requires argument(s) {}, but {provided_len} were provided",
+                    missing.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn fill_omitted_default_args(
         &mut self,
         callee: &str,
