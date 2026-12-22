@@ -1,5 +1,6 @@
 #!/bin/sh
-# Compile argon2id_native_vectors.spl with a pure-Simple compiler and run it.
+# Compile argon2id_native_vectors.spl and argon2id_workspace_native.spl with a
+# pure-Simple compiler and run them.
 #   argon2id_native_vectors_test.shs <native-build-capable simple> [quick]
 # CI: component argon2id-native-vectors in config/ci/components.sdn.
 # ARGON2ID_OUT_DIR: keep the native-build cache and vectors.log there.
@@ -13,14 +14,51 @@ cd "$root"
 mkdir -p build
 work=$(mktemp -d "$root/build/argon2id-native.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-SIMPLE_BOOTSTRAP=1 "$producer" native-build --source src/lib --entry-closure \
-    ${ARGON2ID_OUT_DIR:+--cache-dir "$ARGON2ID_OUT_DIR/cache"} \
-    --entry test/02_integration/lib/crypto/argon2id_native_vectors.spl \
-    -o "$work/argon2id" > "$work/build.log" 2>&1 || { tail -15 "$work/build.log"; echo "FAIL: native build"; exit 1; }
+build() {
+    SIMPLE_BOOTSTRAP=1 "$producer" native-build --source src/lib --entry-closure \
+        ${ARGON2ID_OUT_DIR:+--cache-dir "$ARGON2ID_OUT_DIR/cache"} \
+        --entry "test/02_integration/lib/crypto/$1.spl" \
+        -o "$work/$2" > "$work/build.log" 2>&1 || { tail -15 "$work/build.log"; echo "FAIL: native build of $1"; exit 1; }
+}
+build argon2id_native_vectors argon2id
 rc=0
 "$work/argon2id" "$mode" > "$work/run.log" 2>&1 || rc=$?
 cat "$work/run.log"
 [ "$rc" -eq 0 ] || { echo "FAIL: vectors exit $rc"; exit 1; }
 grep -q '^argon2id vectors: all passed$' "$work/run.log" || { echo "FAIL: no verdict line"; exit 1; }
+
+build argon2id_workspace_native workspace
+"$work/workspace" > "$work/cases.log" || { grep FAIL "$work/cases.log"; echo "FAIL: workspace cases"; exit 1; }
+sum=$(sha256sum < "$work/cases.log" | cut -d' ' -f1)
+[ "$sum" = ec2aa06f8bf15c1fbac9b00dff5fcf60f046d964d630564a0f09166d3f9afd04 ] ||
+    { echo "FAIL: workspace cases differ from the reference library: $sum"; exit 1; }
+echo "PASS: $(wc -l < "$work/cases.log") workspace cases"
+
+# Heap use: count what malloc is asked for in 1 and in 1 + n hashes. Startup
+# differs by a few calls from run to run, so allow 64 KiB in total.
+cat > "$work/count.c" <<'C'
+#include <stddef.h>
+#include <stdio.h>
+extern void *__libc_malloc(size_t), *__libc_calloc(size_t, size_t), *__libc_realloc(void *, size_t);
+static unsigned long long bytes;
+void *malloc(size_t n) { bytes += n; return __libc_malloc(n); }
+void *calloc(size_t a, size_t b) { bytes += a * b; return __libc_calloc(a, b); }
+void *realloc(void *p, size_t n) { bytes += n; return __libc_realloc(p, n); }
+__attribute__((destructor)) static void report(void) { fprintf(stderr, "heap %llu\n", bytes); }
+C
+if [ "$(uname -s)" = Linux ] && ldd "$work/workspace" 2>/dev/null | grep -q libc.so.6; then
+    clang -O1 -shared -fPIC -o "$work/count.so" "$work/count.c"
+    heap() { LD_PRELOAD="$work/count.so" "$work/workspace" loop "$@" 2>&1 >/dev/null | sed -n 's/^heap //p'; }
+    grows() {
+        first=$(heap "$1" "$2" "$3" 1) && all=$(heap "$1" "$2" "$3" "$4")
+        [ -n "$first" ] && [ -n "$all" ] || { echo "FAIL: no heap count"; exit 1; }
+        echo "heap m=$1 t=$2 p=$3: 1 hash $first bytes, $4 hashes $all bytes"
+        [ "$all" -le $((first + 65536)) ] || { echo "FAIL: the workspace allocates per hash"; exit 1; }
+    }
+    grows 32 1 1 1001
+    [ "$mode" = quick ] || grows 65536 1 4 21
+else
+    echo "SKIP: heap count needs glibc"
+fi
 [ -z "${ARGON2ID_OUT_DIR:-}" ] || cp "$work/run.log" "$ARGON2ID_OUT_DIR/vectors.log"
 echo "PASS: native argon2id vectors"
