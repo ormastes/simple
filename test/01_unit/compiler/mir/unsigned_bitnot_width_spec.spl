@@ -1,0 +1,122 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `~` of an unsigned narrow value keeps its type
+
+Reproducer and prevention for
+`selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22`: `(~a) as i64` with a
+u32 `a` of 0 was 4294967295 in native code and -1 on the HIR interpreter.
+The value of the type is 4294967295; the interpreter now wraps the result as
+it does for `-a`.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. The Rust seed's two lanes disagree with each other here (see
+the bug document), so the expected values are those of the type.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn bn_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "bn.spl", "bn", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("bn.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn bn_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/unsigned_bitnot_width"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn bn_both(name: text, functions: text, answers: [text]) -> text:
+    bn_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn bn_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    bn_interpret(program + line + "\"\n") + " | " + bn_native(program, name, answers.len(), level)
+
+
+fn bn_twice(expected: text) -> text:
+    expected + " | " + expected
+
+describe "bitwise not of an unsigned narrow value":
+    it "stays inside u32":
+        val functions = "fn wide(a: u32) -> i64:\n    (~a) as i64\n\n" +
+            "fn stored(a: u32) -> i64:\n    val b: u32 = ~a\n    b as i64\n\n" +
+            "fn masked(a: u32) -> i64:\n    ((~a) & 255u32) as i64\n\n" +
+            "fn same(a: u32) -> i64:\n    if ~a == 4294967295u32: 1 else: 0\n\n" +
+            "fn shifted(a: u32) -> i64:\n    ((~a) >> 4u32) as i64\n\n" +
+            "fn back(a: u32) -> i64:\n    (~(~a)) as i64\n\n"
+        expect(bn_both("bn_u32", functions, ["wide(0u32)", "stored(0u32)", "masked(0u32)", "same(0u32)", "shifted(0u32)", "back(7u32)", "wide(4294967295u32)"])).to_equal(bn_twice("4294967295 4294967295 255 1 268435455 7 0"))
+
+    it "stays inside u8 and u16":
+        val functions = "fn wide8(a: u8) -> i64:\n    (~a) as i64\n\n" +
+            "fn wide16(a: u16) -> i64:\n    (~a) as i64\n\n"
+        expect(bn_both("bn_u8", functions, ["wide8(0u8)", "wide8(255u8)", "wide16(1u16)"])).to_equal(bn_twice("255 0 65534"))
+
+    it "is unchanged for signed and for 64-bit values":
+        val functions = "fn i32v(a: i32) -> i64:\n    (~a) as i64\n\n" +
+            "fn i64v(a: i64) -> i64:\n    ~a\n\n" +
+            "fn u64v(a: u64) -> i64:\n    ((~a) >> 60u64) as i64\n\n"
+        expect(bn_both("bn_signed", functions, ["i32v(0i32)", "i64v(5)", "u64v(0u64)"])).to_equal(bn_twice("-1 -6 15"))
+
+    it "stays inside the type in optimised native code":
+        val functions = "fn wide(a: u32) -> i64:\n    (~a) as i64\n\n" +
+            "fn shifted(a: u32) -> i64:\n    ((~a) >> 4u32) as i64\n\n" +
+            "fn wide8(a: u8) -> i64:\n    (~a) as i64\n\n"
+        expect(bn_both_at("bn_speed", functions, ["wide(0u32)", "shifted(0u32)", "wide8(0u8)"], OptLevel.Speed)).to_equal(bn_twice("4294967295 268435455 255"))
+
