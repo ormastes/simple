@@ -681,14 +681,36 @@ jobs:
       - name: Setup MSVC (windows-x86_64-msvc)
         if: matrix.target.platform == 'windows-x86_64-msvc'
         uses: ilammy/msvc-dev-cmd@v1
-      - name: Setup Homebrew LLVM (macOS)
+      - name: Setup Homebrew LLVM & Apple SDK (macOS)
         if: startsWith(matrix.target.platform, 'darwin-')
         run: |
           set -euo pipefail
           HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
           llvm_prefix=$(brew --prefix llvm)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "Missing macOS SDKROOT: '$sdkroot'" >&2; exit 1; }
+          [ -n "$macos_target" ] || { echo "Missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
           echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+      - name: Setup MinGW UCRT toolchain (windows-x86_64)
+        if: matrix.target.platform == 'windows-x86_64'
+        run: |
+          set -euo pipefail
+          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+          mingw_root="${SIMPLE_TOOLCHAINS_ROOT:-$HOME/.simple/toolchains}"
+          if command -v cygpath >/dev/null 2>&1; then
+            mingw_root=$(cygpath -u "$mingw_root")
+          fi
+          mingw_bin=$(find "$mingw_root" -maxdepth 3 -type f -name 'clang.exe' -path '*/llvm-mingw-*/bin/*' -exec dirname {} \; | sort | tail -n 1 || true)
+          [ -n "$mingw_bin" ] && [ -d "$mingw_bin" ] || { echo "Missing llvm-mingw bin dir under $mingw_root" >&2; exit 1; }
+          mingw_bin_win=$(cygpath -w "$mingw_bin")
+          mingw_home_win=$(cygpath -w "$(dirname "$mingw_bin")")
+          echo "$mingw_bin_win" >> "$GITHUB_PATH"
+          echo "SIMPLE_MINGW_ROOT=$mingw_home_win" >> "$GITHUB_ENV"
+          echo "SIMPLE_WINDOWS_ABI=gnu" >> "$GITHUB_ENV"
       - name: Setup LLVM 23.1.1 & hide Git link.exe (windows-x86_64-msvc)
         if: matrix.target.platform == 'windows-x86_64-msvc'
         shell: bash
