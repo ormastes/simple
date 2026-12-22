@@ -1,0 +1,47 @@
+# Isolated-thread inputs die with the spawner's scope
+
+Status: verification_pending (P2), fixed in `e1e6f71dd0ae601e0a20102ed72646f7d436f00c`. Rust runtime only; the C
+owner pins the closure and shares the argument handles.
+
+Open a transient scope, spawn, close the scope, then let the worker read. The
+Rust executor did not pin the closure, and its argument copies were registered in
+the spawner's scope, so the worker read freed memory: a captured 4242 read as 0,
+copied text was invalid under both worker ABIs, and a wide i64 was invalid under
+the value ABI.
+
+| Case (`executor_lifetime_tests.rs`) | Before | After |
+|---|---|---|
+| spawn forms reading freed inputs (scope ended first) | 9 of 9 | 0 of 9 |
+| detached workers with intact inputs | 0 of 2 | 2 of 2 |
+| objects leaked by five refused spawns | 17 | 0 |
+| result that is one of the worker's inputs, read after join | freed | valid |
+
+Each test opens the worker's gate only after the scope has ended, and runs in its
+own process so that the live-object count is exact.
+
+**Lifetime now.** The closure and the copies are pinned until the worker is done
+and its handle is joined or freed. A scope or session that ends earlier leaves
+them to the last pin.
+
+A returned input: if the spawner's scope has already ended, it moves to the
+joiner's scope (without one it is permanent). Join never walks the result. A
+returned text, float or boxed integer brings only itself; any other heap result
+brings all of that worker's inputs, because it may refer to them.
+
+A first version walked the result to find the inputs it referred to. Review found
+that this read containers without a lock while other workers were still writing to
+them: six workers sharing one array crashed in 9 of 9 runs, and joining a result of
+1M texts took about 400 ms. That version never landed.
+`join_does_not_walk_a_result_other_workers_mutate` fails on it in 9 of 10 runs and
+in 0 of 10 now.
+
+**Limits.**
+
+- Without a scope or session the copies are permanent, like any other unscoped
+  object, so each such spawn with a heap argument still keeps its copies.
+- Heap objects a closure captured are not pinned, in C or in Rust.
+- If the spawner's scope is still open when another thread joins, a returned input
+  stays with that scope and dies with it. The old code did the same.
+- A worker that stores an input elsewhere (for example in a channel) does not
+  extend its life past the later of the scope end and the worker's end.
+- Lean proofs were not rechecked (no `lake` on this host).

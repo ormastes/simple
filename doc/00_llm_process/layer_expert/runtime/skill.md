@@ -231,6 +231,9 @@ box can belong to the spawner's transient scope. Coverage:
 `check-rt-thread-owner-contract.shs`. The Rust twin is `native_worker_arg` in
 `executor.rs`, covered by `executor_tests.rs`. Never allocate a runtime object
 inside a `with_typed_ptr` closure: it holds a registry shard lock.
+An object a thread uses later must be pinned (`heap_pin` in `value/objects.rs`):
+the spawner's transient scope may end first. Tests that need exact live-object
+counts, or that cannot be undone, use `own_process_test.rs`, never `fork`.
 
 The closure word of a spawn or pool submit must name code or a readable record of
 code. `spl_native_callable_shape` (`rt_native_code_probe_private.h`) is the one check;
