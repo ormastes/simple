@@ -39,7 +39,9 @@ int main(void)
         CHECK(!rt_is_none(some) && rt_is_some(some) && !rt_is_none_variant(some));
         /* A present payload stays present whatever its word is. */
         CHECK(!rt_is_none(rt_enum_new(1, some_tags[i], 0)));
+        CHECK(rt_is_some(rt_enum_new(1, some_tags[i], 0)));
         CHECK(!rt_is_none(rt_enum_new(1, some_tags[i], NIL_VALUE)));
+        CHECK(rt_is_some(rt_enum_new(1, some_tags[i], NIL_VALUE)));
         /* The self-hosted compiler builds None with payload 0, not nil. */
         RuntimeValue payloads[2] = {0, NIL_VALUE};
         for (int j = 0; j < 2; j++) {
