@@ -39,7 +39,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_find_by_tag,
     be_dom_find_by_node_id,
     be_dom_get_attr, be_dom_get_text_content,
-    be_dom_has_attr,
+    be_dom_get_classes, be_dom_has_attr,
     be_dom_serialize_children, be_dom_serialize_html, be_dom_serialize_html_for_render,
     be_dom_set_children,
     be_dom_keyboard_activation_event_for_target,
@@ -4950,6 +4950,53 @@ impl BrowserSession:
         ):
             self.clear_dom_text_selection()
         Ok(blur_dispatch)
+
+    fn ui_state_owner_route(route: DomNodeRoute) -> DomNodeRoute?:
+        """Nearest element that carries hover, press and focus styling. The set
+        matches INTERACTIVE in src/app/ui.electron/motion_runtime.js."""
+        val index = match self._live_dom_index_for_route(route):
+            Ok(value): value
+            Err(_): return None
+        val path = index.event_path_for_route(route)
+        var i = path.len() - 1
+        while i >= 0:
+            if val Some(node) = be_dom_node_for_route(self.current_dom, index, path[i]):
+                val tag = node.tag_name
+                if (tag == "button" or tag == "input" or tag == "select" or
+                    tag == "textarea" or be_dom_has_attr(node, "data-action") or
+                    be_dom_get_attr(node, "role") == "button" or
+                    be_dom_has_attr(node, "tabindex")):
+                    return Some(path[i])
+                for class_name in be_dom_get_classes(node):
+                    if (class_name == "menu-item" or class_name == "tree-label" or
+                        class_name == "widget-card"):
+                        return Some(path[i])
+            i = i - 1
+        None
+
+    me set_ui_state_attribute(
+        route: DomNodeRoute, attribute: text, active: bool
+    ) -> bool:
+        """Set or remove one data-ui-* state mark; false when nothing changed."""
+        val index = match self._live_dom_index_for_route(route):
+            Ok(value): value
+            Err(_): return false
+        val node = match be_dom_node_for_route(self.current_dom, index, route):
+            Some(value): value
+            nil: return false
+        if be_dom_has_attr(node, attribute) == active:
+            return false
+        val before = _bsr_capture_pre_snapshots(self.current_dom, index, [route])
+        val action = if active:
+            "set-attr:" + attribute + "=true"
+        else:
+            "remove-attr:" + attribute
+        val marked = script_host_apply_action_to_route(
+            self.current_dom, index, route, action, false, false
+        )
+        self._publish_nonstructural_candidate(
+            marked, index.event_path_for_route(route), true, before
+        ).is_ok()
 
     me blur_dom_text_input_route(
         route: DomNodeRoute
