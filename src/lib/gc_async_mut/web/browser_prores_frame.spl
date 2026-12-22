@@ -1,6 +1,7 @@
 # Pixel conversion for progressive 10-bit ProRes 422 web media.
 use std.common.image.image_request.{DecodedImage}
 use std.common.media.core.{ResourceBudget}
+use std.common.media.mov_video.{mov_read_video_sample_bounded}
 use std.common.media.pixel.{ColorMatrix, ColorRange, yuv_u8_to_argb_pixel}
 use std.common.video.prores_frame.{prores_decode_progressive_422_frame}
 
@@ -31,3 +32,19 @@ pub fn browser_decode_prores_frame(bytes: [u8], max_pixels: i64) -> Result<Decod
             val ci = y * chroma_width + x / 2
             pixels.push(yuv_u8_to_argb_pixel(_to_byte(frame.y[y * frame.width + x]), _to_byte(frame.u[ci]), _to_byte(frame.v[ci]), ColorMatrix.BT709, ColorRange.Limited))
     Ok(DecodedImage(pixels: pixels, width: frame.width as i32, height: frame.height as i32))
+
+@allow(primitive_api) # The MIME type selects between an elementary frame and a QuickTime sample.
+pub fn browser_decode_video_surface(mime: text, bytes: [u8], max_pixels: i64) -> Result<DecodedImage, text>:
+    if mime == "video/prores":
+        return browser_decode_prores_frame(bytes, max_pixels)
+    if mime != "video/quicktime":
+        return Err("unsupported video content type")
+    val sample = match mov_read_video_sample_bounded(bytes, 0, ResourceBudget.strict_embedded()):
+        Ok(value): value
+        Err(_): return Err("unsupported QuickTime video track")
+    if sample.codec_tag != "apcn":
+        return Err("unsupported QuickTime video codec")
+    val image = browser_decode_prores_frame(sample.packet, max_pixels)?
+    if image.width.to_i64() != sample.width or image.height.to_i64() != sample.height:
+        return Err("QuickTime sample geometry mismatch")
+    Ok(image)
