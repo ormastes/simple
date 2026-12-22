@@ -1,7 +1,7 @@
 # JIT `run`: any program importing a comprehension runs fully interpreted (perf)
 
 - **Date:** 2026-11-06
-- **Status:** wait-verify (list & dict comprehensions fixed in `src/compiler_rust`, pending seed rebuild)
+- **Status:** FIXED (P2) — 2026-12-22 (`lane-vp-3`, `linux_aarch64`, `205bda09dc5ef79bfad6f29845e0e35584c1748b`): verified on rebuilt `bin/local/simple` (`380c1296513a66266a61d2ea6f57e28aea4a4a12`) across `dict_comprehension_repro_spec.spl` (2/2), `dict_comprehension_prevention_spec.spl` (2/2), `jit_list_comprehension_spec.spl` (3/3), `comprehension_eval_order_and_shadow_spec.spl` (5/5), live strict-JIT `DictComprehension` (`SIMPLE_JIT_STRICT=1`, `jit=true`), and `jit_dict_comprehension_import_spec.spl` (2/2) (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).
 - **Severity:** P2 (perf)
 - **Area:** `src/compiler_rust/driver/src/exec_core.rs` `run_file_jit`; HIR lowering of comprehensions
 
