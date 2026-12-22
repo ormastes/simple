@@ -1,0 +1,63 @@
+"""
+## Purpose and audience
+Purpose: Prove the shared audit shape: hash-chained, escaped, fail-closed.
+Audience: authors of SimpleOS services built on std.nogc_async_mut.net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.io_runtime.{file_read, file_delete, dir_create_all, dir_remove_all}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit_open, svc_audit, svc_audit_escape}
+use std.nogc_async_mut.security.audit_chain.{audit_chain_verify, audit_chain_test_tamper_byte}
+use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
+
+fn temp_path(name: text) -> text:
+    "/tmp/net_service_{name}_{time_now_unix_micros()}.log"
+
+fn event(principal: text, outcome: text) -> SvcAuditEvent:
+    SvcAuditEvent(service: "ftpd", peer_addr: "10.0.0.1:5", principal: principal,
+        action: "auth", target: "", outcome: outcome, reason: "bad password")
+
+describe "svc_audit":
+    it "writes a verifiable chain and continues it after a reopen":
+        val path = temp_path("chain")
+        expect(svc_audit_open(path, true).is_ok()).to_equal(true)
+        expect(svc_audit(event("alice", "ok"), 1000).is_ok()).to_equal(true)
+        expect(svc_audit(event("bob", "denied"), 2000).is_ok()).to_equal(true)
+        expect(svc_audit_open(path, true).is_ok()).to_equal(true)
+        expect(svc_audit(event("carol", "ok"), 3000).is_ok()).to_equal(true)
+        expect(audit_chain_verify(path)).to_equal(3)
+        val content = file_read(path)
+        expect(content.contains("principal=bob action=auth target= outcome=denied reason=bad%20password")).to_equal(true)
+        expect(content.contains("\"timestamp_ms\":2000")).to_equal(true)
+        file_delete(path)
+
+    it "refuses to open a chain with a flipped byte":
+        val path = temp_path("tamper")
+        svc_audit_open(path, true)
+        svc_audit(event("alice", "ok"), 1000)
+        svc_audit(event("bob", "ok"), 2000)
+        audit_chain_test_tamper_byte(path, 1, 40)
+        expect(audit_chain_verify(path) < 0).to_equal(true)
+        expect(svc_audit_open(path, true).is_err()).to_equal(true)
+        file_delete(path)
+
+    it "peer-controlled text cannot forge a field or a line":
+        expect(svc_audit_escape("a b\n\"\\=%")).to_equal("a%20b%0A%22%5C%3D%25")
+        val path = temp_path("inject")
+        svc_audit_open(path, true)
+        svc_audit(event("x outcome=ok\n\"seq\":9", "denied"), 1000)
+        expect(audit_chain_verify(path)).to_equal(1)
+        expect(file_read(path).contains("outcome=ok")).to_equal(false)
+        file_delete(path)
+
+    it "refuses a path it cannot create":
+        expect(svc_audit_open("/nonexistent-dir/x.log", true).is_err()).to_equal(true)
+
+    it "surfaces an append that cannot be written":
+        val dir = temp_path("gone")
+        dir_create_all(dir)
+        expect(svc_audit_open("{dir}/a.log", true).is_ok()).to_equal(true)
+        dir_remove_all(dir)
+        expect(svc_audit(event("alice", "ok"), 1000).is_err()).to_equal(true)
