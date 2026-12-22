@@ -6,7 +6,7 @@
 # sticky scroll clamping and 2D transform bounding-box math, and surfaces
 # snapshots for `BrowserSession` to publish to page scripts.
 
-use std.common.animation.timing.{TimingFunction, evaluate_timing, parse_timing_function}
+use std.common.animation.timing.{TimingFunction, parse_timing_function}
 use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
@@ -21,8 +21,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_animation_tracks.{
     WebTransitionItem, web_anim_style_value, web_style_transition_items}
 use std.gc_async_mut.gpu.browser_engine.style.value_interpolation.{
-    WEB_ANIM_NUMBER, WebAnimTransition, WebAnimValue, web_anim_interpolable,
-    web_anim_transition_value, web_anim_value_equal, web_anim_value_text}
+    WEB_ANIM_NUMBER, WebAnimTransition, WebAnimValue, web_anim_interpolable, web_anim_reversing_factor,
+    web_anim_transition_eased, web_anim_transition_value, web_anim_value_equal, web_anim_value_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
     simple_web_paint_transforms_build, simple_web_paint_transform_on, simple_web_transform_rect}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
@@ -63,15 +63,6 @@ pub class CssTransitionState:
         if v.kind == WEB_ANIM_NUMBER:
             return layout_format_f64_clean(v.num) + v.unit
         web_anim_value_text(v)
-
-    # Output of the timing function now, 0 in the delay and 1 at the end.
-    fn eased(now_ms: i64) -> f64:
-        val active = (now_ms - self.start_time_ms).to_f64() - self.track.delay_ms
-        if active < 0.0:
-            return 0.0
-        if active >= self.track.duration_ms:
-            return 1.0
-        evaluate_timing(self.timing, active / self.track.duration_ms, false)
 
     fn with_progress(target_key: text, fired_run: bool, fired_start: bool) -> CssTransitionState:
         CssTransitionState(
@@ -268,14 +259,12 @@ fn _layout_transition_step(
     if val timing = parse_timing_function(item.timing):
         if running.len() > 0 and web_anim_value_equal(running[0].reversing_start, target):
             val old = running[0]
-            var factor = old.eased(now_ms) * old.reversing_factor + (1.0 - old.reversing_factor)
-            if factor < 0.0:
-                factor = 0.0 - factor
-            if factor > 1.0:
-                factor = 1.0
+            val factor = web_anim_reversing_factor(
+                web_anim_transition_eased(old.track, old.timing, (now_ms - old.start_time_ms).to_f64()),
+                old.reversing_factor)
+            val scaled_delay: f64 = if delay < 0.0: delay * factor else: delay
             return [_layout_transition_start(
-                new_s, property, timing, from_value, target, duration * factor,
-                if delay < 0.0: delay * factor else: delay,
+                new_s, property, timing, from_value, target, duration * factor, scaled_delay,
                 old.track.to_value, factor, now_ms)]
         return [_layout_transition_start(
             new_s, property, timing, from_value, target, duration, delay, from_value, 1.0, now_ms)]

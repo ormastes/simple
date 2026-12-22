@@ -91,6 +91,64 @@ pub fn web_style_transition_items(st: Style) -> [WebTransitionItem]:
     out
 
 # ---------------------------------------------------------------------------
+# Iterations
+# ---------------------------------------------------------------------------
+
+fn _animation_direction_progress(progress: f64, direction: text, iteration: i64) -> f64:
+    if direction == "reverse":
+        return 1.0 - progress
+    if direction == "alternate" and iteration % 2 != 0:
+        return 1.0 - progress
+    if direction == "alternate-reverse" and iteration % 2 == 0:
+        return 1.0 - progress
+    progress
+
+fn _animation_direction_is_forwards(direction: text, iteration: i64) -> bool:
+    if direction == "reverse":
+        return false
+    if direction == "alternate":
+        return iteration % 2 == 0
+    if direction == "alternate-reverse":
+        return iteration % 2 != 0
+    true
+
+# Where one animation stands: the directed progress of its iteration before
+# easing, and the `before` flag of CSS Easing 1 for step functions.
+pub class WebAnimationPhase:
+    directed: f64
+    before: bool
+
+fn _wat_phase(item: WebAnimationItem, progress: f64, iteration: i64, at_start: bool) -> WebAnimationPhase:
+    # Playing towards 0 % from the start of the iteration, or away from it:
+    # `before` holds on the side where the first step has not been taken.
+    val forwards = _animation_direction_is_forwards(item.direction, iteration)
+    WebAnimationPhase(
+        directed: _animation_direction_progress(progress, item.direction, iteration),
+        before: forwards == at_start)
+
+# None while the animation has no effect. `elapsed_ms` counts from the end of
+# the delay; `iterations` is negative for `infinite`.
+pub fn web_animation_phase(item: WebAnimationItem, elapsed_ms: i64, iterations: f64) -> WebAnimationPhase?:
+    if elapsed_ms < 0:
+        if item.fill_mode != "backwards" and item.fill_mode != "both":
+            return None
+        return Some(_wat_phase(item, 0.0, 0, true))
+    val duration = item.duration_ms.to_f64()
+    if iterations >= 0.0 and elapsed_ms.to_f64() >= duration * iterations:
+        if item.fill_mode != "forwards" and item.fill_mode != "both":
+            return None
+        val whole = iterations.floor()
+        val fraction = iterations - whole
+        if fraction > 0.0 or whole == 0.0:
+            return Some(_wat_phase(item, fraction, whole.to_i64(), false))
+        return Some(_wat_phase(item, 1.0, whole.to_i64() - 1, false))
+    val iteration = elapsed_ms / item.duration_ms
+    Some(WebAnimationPhase(
+        directed: _animation_direction_progress(
+            (elapsed_ms % item.duration_ms).to_f64() / duration, item.direction, iteration),
+        before: false))
+
+# ---------------------------------------------------------------------------
 # Computed values
 # ---------------------------------------------------------------------------
 
@@ -110,7 +168,8 @@ fn _wat_size(is_auto: bool, px: i32, milli: i32) -> WebAnimValue:
         return web_anim_discrete("auto")
     if px < 0:
         return web_anim_number(0.0 - px.to_f64(), "%")
-    web_anim_number(px.to_f64() + (if milli > 0: milli.to_f64() / 1000.0 else: 0.0), "px")
+    val fraction: f64 = if milli > 0: milli.to_f64() / 1000.0 else: 0.0
+    web_anim_number(px.to_f64() + fraction, "px")
 
 # The computed value of an animatable longhand as an endpoint; discrete with
 # empty text when this renderer keeps no computed value for the property.
@@ -151,7 +210,9 @@ pub fn web_anim_style_value(st: Style, property: text) -> WebAnimValue:
     if property == "border-bottom-right-radius": return _wat_px(st.border_radius_br_px)
     if property == "border-bottom-left-radius": return _wat_px(st.border_radius_bl_px)
     if property == "font-size": return _wat_px(st.font_size)
-    if property == "font-weight": return web_anim_discrete(if st.bold: "bold" else: "normal")
+    if property == "font-weight": 
+        val weight: text = if st.bold: "bold" else: "normal"
+        return web_anim_discrete(weight)
     if property == "line-height": return _wat_px(style_line_h(st))
     if property == "letter-spacing": return _wat_px(st.letter_spacing_px)
     if property == "word-spacing": return _wat_px(st.word_spacing_px)
@@ -175,7 +236,7 @@ fn _wat_nonnegative(property: text) -> bool:
 # "property:value" for the style overlay. An overshooting timing function
 # is clamped to the property's range.
 pub fn web_anim_declaration(property: text, value: WebAnimValue) -> text:
-    val shown = if value.num < 0.0 and _wat_nonnegative(property): web_anim_number(0.0, value.unit) else: value
+    val shown: WebAnimValue = if value.num < 0.0 and _wat_nonnegative(property): web_anim_number(0.0, value.unit) else: value
     property + ":" + web_anim_value_text(shown, true)
 
 # ---------------------------------------------------------------------------
@@ -293,15 +354,17 @@ pub fn web_keyframe_track_value(
     if next == n and not open_end:
         next = n - 1
     val prev = next - 1
-    val from_offset = if prev >= 0: track.offsets[prev] else: 0.0
-    val to_offset = if next < n: track.offsets[next] else: 1.0
-    val own = if prev >= 0: track.timing_at[prev] else: -1
+    val from_offset: f64 = if prev >= 0: track.offsets[prev] else: 0.0
+    val to_offset: f64 = if next < n: track.offsets[next] else: 1.0
+    val own: i64 = if prev >= 0: track.timing_at[prev] else: -1
     val local = (p - from_offset) / (to_offset - from_offset)
-    val eased = evaluate_timing(if own >= 0: all.timings[own] else: timing, local, before)
+    val easing: TimingFunction = if own >= 0: all.timings[own] else: timing
+    val eased = evaluate_timing(easing, local, before)
     if (prev < 0 or next >= n) and not has_underlying:
         if (prev < 0) == (eased < 0.5):
             return []
-        return [_wat_track_value(track, if prev < 0: next else: prev, st)]
-    val a = if prev >= 0: _wat_track_value(track, prev, st) else: underlying
-    val b = if next < n: _wat_track_value(track, next, st) else: underlying
+        val nearest: i64 = if prev < 0: next else: prev
+        return [_wat_track_value(track, nearest, st)]
+    val a: WebAnimValue = if prev >= 0: _wat_track_value(track, prev, st) else: underlying
+    val b: WebAnimValue = if next < n: _wat_track_value(track, next, st) else: underlying
     [web_anim_value_at(a, b, eased)]
