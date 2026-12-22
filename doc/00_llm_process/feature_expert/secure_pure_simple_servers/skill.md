@@ -50,8 +50,9 @@ runs, hand-authored mirrors, and static fixtures are not substitutes.
 
 - `HttpServer` with one worker, a handler in `HandlerRegistry`, loopback only,
   TLS in a proxy. The server's own TLS listener does not work.
-- Native code never frees memory: scope read-only requests and exit at an RSS
-  limit. See `doc/08_tracking/bug/native_http_server_never_frees_memory_2026-12-23.md`.
+- Native code never frees memory: exit at an RSS limit under a service manager
+  that restarts. Transient scopes cost more than they save with much data in
+  memory. See `doc/08_tracking/bug/native_http_server_never_frees_memory_2026-12-23.md`.
 - Do not put an Option narrowed by `.?` in a tuple; native code keeps the
   Option. See `native_narrowed_option_in_tuple_2026-12-23.md`.
 - Two processes can bind the same port (SO_REUSEPORT): probe it before serving.
