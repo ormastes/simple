@@ -22,3 +22,6 @@ Also open:
   rename do. The ARM64 C handlers refuse every `/srv/data` path.
 - `shim_init` resets the positioned read and write route. An ARM64 program that
   launches another one gets its other owners back, but not that route.
+- Replay mode only: when the ARM64 launcher is refused because the scheduler
+  dispatched nothing, it still calls `yield_current()`, which queues the running
+  outer task. Yield only if the current task changed.
