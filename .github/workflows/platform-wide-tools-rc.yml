@@ -437,8 +437,13 @@ jobs:
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
+          TMPDIR: ${{ runner.temp }}/platform-tools-${{ matrix.platform }}-s${{ matrix.shard.id }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-tools-${{ matrix.platform }}-s${{ matrix.shard.id }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           set -- \
             --platform "$PLATFORM" \
             --compiler "${{ steps.producer.outputs.bin }}" \
@@ -463,27 +468,38 @@ jobs:
             windows-*) set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw ;;
             freebsd-*) set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM" ;;
           esac
-          sh scripts/release/cross-compile-platform-tools.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-tools.shs "$@"
       - name: Prepare tools incremental cache for save
         id: tools_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-tools/cache-${{ matrix.platform }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-tools-${{ matrix.platform }}-s${{ matrix.shard.id }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Tools build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save tools incremental cache
-        if: always() && matrix.shard.id == '1' && steps.tools_cache_prep.outputs.has_cache == 'true'
+        if: always() && matrix.shard.id == '1' && steps.tools_cache_prep.outputs.quiescent == 'true' && steps.tools_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-tools/cache-${{ matrix.platform }}
-          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload platform tools artifact
         if: always()
         uses: actions/upload-artifact@v6
@@ -579,12 +595,17 @@ jobs:
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
+          TMPDIR: ${{ runner.temp }}/platform-tools-darwin-${{ matrix.platform }}-s${{ matrix.shard.id }}
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-tools-darwin-${{ matrix.platform }}-s${{ matrix.shard.id }}-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
           # BUILD_THREADS: 1 uses the 1-worker inline file -> obj pool
           # (SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1, one_worker_inline_pool.spl).
           # Do not set SIMPLE_MIR_SHARDING=0, which disables the per-file worker
           # pool in native_build_main.spl:3145.
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           set -- \
             --platform "$PLATFORM" \
             --compiler "${{ steps.producer.outputs.bin }}" \
@@ -605,27 +626,38 @@ jobs:
           else
             set -- "$@" --no-library-units
           fi
-          sh scripts/release/cross-compile-platform-tools.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-tools.shs "$@"
       - name: Prepare macOS tools incremental cache for save
         id: macos_tools_cache_prep
         if: always()
         continue-on-error: true
         env:
           CACHE_PATH: build/platform-tools/cache-${{ matrix.platform }}
+          BUILD_RECEIPT: ${{ runner.temp }}/platform-tools-darwin-${{ matrix.platform }}-s${{ matrix.shard.id }}-owner.env
         run: |
-          if [ -d "$CACHE_PATH" ]; then
-            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find "$CACHE_PATH" -type f -print | head -n 1 | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d "$CACHE_PATH" ]; then
+              find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::macOS tools build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save tools incremental cache
-        if: always() && matrix.shard.id == '1' && steps.macos_tools_cache_prep.outputs.has_cache == 'true'
+        if: always() && matrix.shard.id == '1' && steps.macos_tools_cache_prep.outputs.quiescent == 'true' && steps.macos_tools_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-tools/cache-${{ matrix.platform }}
-          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload macOS tools artifact
         if: always()
         uses: actions/upload-artifact@v6
