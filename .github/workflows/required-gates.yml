@@ -625,6 +625,16 @@ jobs:
           set +e
           _promoted=0
           [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ] || _promoted=1
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$_promoted" -eq 0 ]; then
+            _candidate=$(git --no-replace-objects rev-parse --verify HEAD) || exit 2
+            [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && [ "$_candidate" = "$GITHUB_SHA" ] ||
+              { echo 'fast-gates: checkout or event endpoints differ from the PR candidate'; exit 2; }
+            _raw_commit=$(git --no-replace-objects cat-file commit "$_candidate") || exit 2
+            _parents=$(printf '%s\n' "$_raw_commit" | sed -n '/^$/q; /^parent /p')
+            [ "$_parents" = "$(printf 'parent %s\nparent %s' "$BASE_SHA" "$HEAD_SHA")" ] ||
+              { echo 'fast-gates: PR candidate parents differ from the exact base and author head'; exit 2; }
+            _candidate_range="$BASE_SHA..$_candidate"
+          fi
           if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && [ "$_promoted" -eq 0 ]; then
             case "$PR_COMMITS" in ''|*[!0-9]*) PR_COMMITS=1 ;; esac
             if [ ! -f "$RUNNER_TEMP/pr-endpoints-fetched" ]; then
@@ -684,7 +694,7 @@ jobs:
                 _frozen_manifest="$RUNNER_TEMP/frozen_migrated_sources.base.sdn"
               fi
               sh "$_frozen_script" --root "$PWD" --manifest "$_frozen_manifest" \
-                --range "$BASE_SHA..$HEAD_SHA"
+                --range "$_candidate_range"
             ) >"$RUNNER_TEMP/fg-frozen-migrated.log" 2>&1 </dev/null &
             _pid_frozen=$!
           elif [ "$_promoted" -eq 0 ]; then
@@ -843,13 +853,16 @@ jobs:
             # candidate HEAD cannot weaken the dispatcher or checker scripts.
             if git cat-file -e "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" 2>/dev/null; then
               _trusted_launcher="$RUNNER_TEMP/run-trusted-base-gate.shs"
-              git show "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" > "$_trusted_launcher"
-              sh "$_trusted_launcher" --base "$BASE_SHA" --ref "$HEAD_SHA" \
-                  --tier local --range "$BASE_SHA..$HEAD_SHA" --jobs 8 --budget 240
+              git show "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" > "$_trusted_launcher" || exit 2
+              set -- --base "$BASE_SHA" --ref "$HEAD_SHA" --tier local --range "$_candidate_range" --jobs 8 --budget 240
+              if grep -Fxq '# Capability: trusted-pr-candidate-ref-v1' "$_trusted_launcher"; then
+                set -- "$@" --candidate-ref "$_candidate"
+              fi
+              sh "$_trusted_launcher" "$@"
               _tier_rc=$?
             else
               PRIVATE_IMPORT_BASE="$BASE_SHA" sh scripts/check/run-gate-tier.shs --tier local \
-                  --range "$BASE_SHA..$HEAD_SHA" --ref "$HEAD_SHA" --base "$BASE_SHA" \
+                  --range "$_candidate_range" --ref "$HEAD_SHA" --base "$BASE_SHA" \
                   --manifest-rev "$BASE_SHA" --jobs 8 --budget 240
               _tier_rc=$?
             fi
