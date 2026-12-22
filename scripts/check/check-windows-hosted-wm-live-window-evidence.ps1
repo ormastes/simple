@@ -377,6 +377,11 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         $themeLine = @($log -match '^\[theme-evidence\] id=') | Select-Object -First 1
         if ("$themeLine" -match 'id=(\S+) source_manifest_sha256=([0-9a-f]{64})') { $result.theme_sha256 = $Matches[2] }
         Record 'theme' ("$themeLine" -match "id=$ThemeId " -and $result.theme_sha256) "$themeLine"
+        # Local test builds may contain traps or stubs for runtime functions that are not implemented yet.
+        $link = @($log) + @(Get-Content "$dir/stderr.log")
+        $traps = @($link -match 'LINK TRAP')
+        Record 'no-link-trap' ($traps.Count -eq 0) "$($traps | Select-Object -First 1)"
+        $result.link_stub = "$(@($link -match 'LINK STUB') | Select-Object -First 1)"
         Record 'scene' (@($log -match 'live-scene windows=4 ').Count -eq 1) 'four windows from the scene file'
         $hoverUs = [long[]]@($log | ForEach-Object { if ($_ -match '\[hosted-wm\] hover window=\d+ micros=(\d+)') { $Matches[1] } })
         if ($hoverUs.Count) { $result.hover_p50_ms = [Math]::Round((Percentile $hoverUs 0.5) / 1e3, 3); $result.hover_p95_ms = [Math]::Round((Percentile $hoverUs 0.95) / 1e3, 3) }
@@ -404,7 +409,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
     } catch {
         $result.reason = "$($_.Exception.Message)"
         if (Test-Path "$dir/stdout.log") {
-            $hint = @(Get-Content "$dir/stdout.log" | Where-Object { $_ -match 'adoption-failed|ERROR|rejected' }) | Select-Object -Last 3
+            $hint = @(Get-Content "$dir/stdout.log", "$dir/stderr.log" | Where-Object { $_ -match 'adoption-failed|ERROR|rejected|LINK TRAP' }) | Select-Object -Last 3
             if ($hint) { $result.log_hint = $hint -join ' || ' }
         }
     } finally {
