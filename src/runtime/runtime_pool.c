@@ -644,9 +644,8 @@ static RtPoolTask* rt_pool_task_create(int64_t arg0, int64_t arg1) {
         return btask;
     }
     /* Legacy raw record: first word is `int64_t entry(record)`. */
-    if ((((uint64_t)closure_ptr) & 7ULL) != 0) return NULL;
+    if (spl_native_callable_shape(closure_ptr) != SPL_CALLABLE_RECORD) return NULL;
     rt_pool_closure_fn_t entry = *(rt_pool_closure_fn_t*)(intptr_t)closure_ptr;
-    if (entry == NULL) return NULL;
     RtPoolTask* task = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
     if (task == NULL) return NULL;
     task->entry = entry;
