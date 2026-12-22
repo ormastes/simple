@@ -13,7 +13,8 @@ use compiler.backend.linker.smf_writer.{
 }
 use std.common.encoding.external_text.{bytes_to_text_checked}
 
-# Total bytes, zero-fill included, that one object's sections may expand to.
+# Total bytes, zero-fill and alignment padding included, that one object's
+# sections may expand to.
 # SMF stores zero-fill inline and the group loader refuses an SMF above this
 # size (smf_group_batch_load.spl), so a larger object could never be loaded.
 val GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES: i64 = 134217728
@@ -96,14 +97,20 @@ fn group_object_align(value: i64, alignment: i64) -> Result<i64, text>:
         return Err("object code layout exceeds bound")
     Ok(value + padding)
 
-# Lays code out as group_object_writer does, without writing the padding.
-fn group_object_check_code_layout(sections: [GroupObjectSectionV1]) -> Result<i64, text>:
+# Lays sections out as group_object_writer and SmfWriter.write do (all code,
+# then each data section aligned after it), without writing the padding.
+fn group_object_check_layout(sections: [GroupObjectSectionV1]) -> Result<i64, text>:
     var end = 0
     for section in sections:
         if section.kind == 1:
             end = group_object_align(end, section.alignment)? + section.data.len()
             if end > GROUP_OBJECT_MAX_CODE_BYTES:
                 return Err("object has no bounded machine code")
+    for section in sections:
+        if section.kind == 2 or section.kind == 3:
+            end = group_object_align(end, section.alignment)? + section.data.len()
+            if end > GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES:
+                return Err("object sections exceed total size bound")
     Ok(end)
 
 fn group_object_empty_symbol() -> GroupObjectSymbolV1:
@@ -216,7 +223,7 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
         index = index + 1
     if code_count == 0:
         return Err("ELF object has no allocated code section")
-    _ = group_object_check_code_layout(sections)?
+    _ = group_object_check_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     index = 0
     for symbol in object.symbols:
@@ -427,7 +434,7 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         i = i + 1
     if code_count == 0:
         return Err("COFF object has no executable section")
-    _ = group_object_check_code_layout(sections)?
+    _ = group_object_check_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     i = 0
     while i < sym_count:
