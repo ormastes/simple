@@ -17,6 +17,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "../runtime_oom_private.h"
 #include "async_driver.h"
 
 #include <sys/epoll.h>
@@ -355,10 +356,9 @@ static bool done_queue_push_locked(epoll_driver* ed, spl_completion c) {
     int64_t used = ed->done_tail - ed->done_head;
     if (used >= ed->done_cap) {
         int64_t new_cap = ed->done_cap * 2;
-        spl_completion* next = (spl_completion*)malloc(
-            (size_t)new_cap * sizeof(spl_completion));
-        if (!next)
-            return false;
+        /* A dropped completion would leave its waiter waiting for ever. */
+        spl_completion* next = (spl_completion*)rt_oom_malloc(
+            "completion queue", (size_t)new_cap * sizeof(spl_completion));
         int64_t mask = ed->done_cap - 1;
         for (int64_t i = 0; i < used; i++) {
             next[i] = ed->done_queue[(ed->done_head + i) & mask];

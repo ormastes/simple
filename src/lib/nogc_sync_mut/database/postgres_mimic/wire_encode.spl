@@ -1,7 +1,7 @@
 """Bounded PostgreSQL v3 backend-message encoding for the supported subset."""
 
 use std.database.postgres_mimic.server.{PgResponse, PgResponseKind}
-use std.database.sql.types.{DbValue}
+use std.database.sql.types.{DbRow, DbValue}
 
 const PGWIRE_DEFAULT_MAX_RESPONSE: i64 = 8 * 1024 * 1024
 
@@ -38,23 +38,84 @@ fn pgwire_error(sqlstate: text, message: text) -> [u8]:
         pgwire_cstring(sqlstate) + [77.to_u8()] + pgwire_cstring(message) + [0]
     pgwire_message(69, payload)
 
-fn pgwire_row_description(columns: [text]) -> [u8]:
+# Authentication request: 10 = SASL mechanisms, 11 = SASL continue, 12 = final.
+fn pgwire_authentication_sasl(step: i64, data: text) -> [u8]:
+    val payload = pgwire_be32(step) + pgwire_text_bytes(data)
+    pgwire_message(82, if step == 10: payload + [0, 0] else: payload)
+
+# Columns are dynamically typed. A column whose non-NULL values all have one
+# kind is announced with that type, any other column as text.
+fn _pgwire_value_oid(value: DbValue) -> i64:
+    match value:
+        DbValue.Integer(_): 20
+        DbValue.Real(_): 701
+        DbValue.Bool(_): 16
+        DbValue.Blob(_): 17
+        DbValue.Null: 0
+        _: 25
+
+fn pgwire_column_oid(rows: [DbRow], column: i64) -> i64:
+    var oid = 0
+    for row in rows:
+        val current = _pgwire_value_oid(row.values[column])
+        if current != 0:
+            if oid != 0 and oid != current: return 25
+            oid = current
+    if oid == 0: 25 else: oid
+
+fn pgwire_row_description(columns: [text], rows: [DbRow]) -> [u8]:
     var payload = pgwire_be16(columns.len())
-    for column in columns:
-        # Text format with unknown table/attribute and PostgreSQL TEXT OID.
-        payload = payload + pgwire_cstring(column) + pgwire_be32(0) + pgwire_be16(0) +
-            pgwire_be32(25) + pgwire_be16(65535) + pgwire_be32(4294967295) + pgwire_be16(0)
+    var i = 0
+    while i < columns.len():
+        # Text format with unknown table/attribute, variable width.
+        payload = payload + pgwire_cstring(columns[i]) + pgwire_be32(0) + pgwire_be16(0) +
+            pgwire_be32(pgwire_column_oid(rows, i)) + pgwire_be16(65535) + pgwire_be32(4294967295) + pgwire_be16(0)
+        i = i + 1
     pgwire_message(84, payload)
 
-fn pgwire_data_row(values: [DbValue]) -> [u8]:
-    var payload = pgwire_be16(values.len())
-    for value in values:
-        match value:
-            DbValue.Null: payload = payload + pgwire_be32(4294967295)
-            other:
-                val encoded = pgwire_text_bytes(other.to_text())
-                payload = payload + pgwire_be32(encoded.len()) + encoded
-    pgwire_message(68, payload)
+fn _pgwire_blob_text(bytes: [u8]) -> text:
+    val digits = "0123456789abcdef"
+    var out = "\\x"
+    for byte in bytes:
+        val value = byte.to_i64()
+        out = out + digits.slice(value / 16, value / 16 + 1) + digits.slice(value % 16, value % 16 + 1)
+    out
+
+# Appends in place: a result is one growing buffer, not a chain of copies.
+class PgWireRowWriter:
+    bytes: [u8]
+
+    me be32(value: i64):
+        self.bytes.push((value / 16777216 % 256).to_u8())
+        self.bytes.push((value / 65536 % 256).to_u8())
+        self.bytes.push((value / 256 % 256).to_u8())
+        self.bytes.push((value % 256).to_u8())
+
+    me append(part: [u8]):
+        for byte in part: self.bytes.push(byte)
+
+    me cell(shown: text):
+        val encoded = shown.bytes()
+        self.be32(encoded.len())
+        for byte in encoded: self.bytes.push(byte.to_u8())
+
+    me data_row(values: [DbValue]):
+        self.bytes.push(68.to_u8())
+        val start = self.bytes.len()
+        self.be32(0)
+        self.bytes.push((values.len() / 256 % 256).to_u8())
+        self.bytes.push((values.len() % 256).to_u8())
+        for value in values:
+            match value:
+                DbValue.Null: self.be32(4294967295)
+                DbValue.Bool(flag): self.cell(if flag: "t" else: "f")
+                DbValue.Blob(blob): self.cell(_pgwire_blob_text(blob))
+                other: self.cell(other.to_text())
+        val length = pgwire_be32(self.bytes.len() - start)
+        var i = 0
+        while i < 4:
+            self.bytes[start + i] = length[i]
+            i = i + 1
 
 fn pgwire_encode_startup(responses: [PgResponse], max_response: i64 = PGWIRE_DEFAULT_MAX_RESPONSE) -> Result<[u8], text>:
     var encoded: [u8] = []
@@ -70,23 +131,34 @@ fn pgwire_encode_startup(responses: [PgResponse], max_response: i64 = PGWIRE_DEF
     Ok(encoded)
 
 fn pgwire_encode_query(response: PgResponse, max_response: i64 = PGWIRE_DEFAULT_MAX_RESPONSE) -> Result<[u8], text>:
-    var encoded: [u8] = []
-    if response.kind == PgResponseKind.RowSet:
-        encoded = pgwire_row_description(response.columns)
-        for row in response.rows:
-            val part = pgwire_data_row(row.values)
-            if part.len() > max_response - encoded.len(): return Err("pgwire response exceeds configured limit")
-            encoded = encoded + part
-        encoded = encoded + pgwire_command_complete(response.tag)
-    elif response.kind == PgResponseKind.CommandComplete:
-        encoded = pgwire_command_complete(response.tag)
-    elif response.kind == PgResponseKind.ErrorResponse:
-        encoded = pgwire_error(response.sqlstate, response.message)
-    else:
-        return Err("unsupported pgwire response kind")
-    val ready = pgwire_ready(response.transaction_status)
-    if ready.len() > max_response - encoded.len(): return Err("pgwire response exceeds configured limit")
-    Ok(encoded + ready)
+    pgwire_encode_results([response], max_response)
+
+# The answer to one Query message: every statement's response, then one
+# ReadyForQuery.
+fn pgwire_encode_results(responses: [PgResponse], max_response: i64 = PGWIRE_DEFAULT_MAX_RESPONSE) -> Result<[u8], text>:
+    var out = PgWireRowWriter(bytes: [])
+    var status = "I"
+    for response in responses:
+        status = response.transaction_status
+        if response.kind == PgResponseKind.RowSet:
+            out.append(pgwire_row_description(response.columns, response.rows))
+            for row in response.rows:
+                out.data_row(row.values)
+                if out.bytes.len() > max_response: return Err("pgwire response exceeds configured limit")
+            out.append(pgwire_command_complete(response.tag))
+        elif response.kind == PgResponseKind.CommandComplete:
+            out.append(pgwire_command_complete(response.tag))
+        elif response.kind == PgResponseKind.EmptyQuery:
+            out.append(pgwire_message(73, []))
+        elif response.kind == PgResponseKind.ErrorResponse:
+            out.append(pgwire_error(response.sqlstate, response.message))
+        else:
+            return Err("unsupported pgwire response kind")
+    out.append(pgwire_ready(status))
+    if out.bytes.len() > max_response: return Err("pgwire response exceeds configured limit")
+    Ok(out.bytes)
 
 export PGWIRE_DEFAULT_MAX_RESPONSE
+export pgwire_authentication_ok, pgwire_authentication_sasl, pgwire_parameter_status
+export pgwire_error, pgwire_ready, pgwire_encode_results
 export pgwire_encode_startup, pgwire_encode_query

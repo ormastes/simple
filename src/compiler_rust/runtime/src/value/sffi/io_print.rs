@@ -49,9 +49,7 @@ fn stdin_read_bytes_v1<R: Read>(reader: &mut R, size: i64) -> Vec<u8> {
     }
     let requested = (size as u64).min(STDIN_READ_MAX_BYTES_V1 as u64) as usize;
     let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(requested).is_err() {
-        return bytes;
-    }
+    crate::oom::reserve("stdin read", &mut bytes, requested);
     bytes.resize(requested, 0);
     loop {
         match reader.read(&mut bytes) {
@@ -69,10 +67,10 @@ fn stdin_read_all_bytes_v1<R: Read>(reader: &mut R) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        // Reserve before reading: allocation failure must not discard bytes
-        // already consumed from stdin. Vec retains its previous prefix.
-        if bytes.try_reserve(chunk.len()).is_err() {
-            return bytes;
+        if bytes.capacity() - bytes.len() < chunk.len() {
+            // Doubling, as Vec would grow; out of memory stops.
+            let grow = bytes.len().max(chunk.len());
+            crate::oom::reserve("stdin read", &mut bytes, grow);
         }
         match reader.read(&mut chunk) {
             Ok(0) => return bytes,

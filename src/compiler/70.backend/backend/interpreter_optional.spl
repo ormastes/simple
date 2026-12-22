@@ -10,12 +10,27 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_bool_v1, 
 
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirType}
+use compiler.hir.hir_definitions.{hir_narrow_int_code}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_narrow_init, interp_narrow_to_slot}
+
+# `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
+# at its bounds and takes 0 for NaN, compared before the conversion so a native
+# interpreter never converts a value the machine instruction cannot hold.
+fn interp_float_to_int(f: f64, code: i64) -> i64:
+    if code == 0:
+        return f as i64
+    if f != f:
+        return 0
+    val high = if code > 0: (1 << (code - 1)) - 1 else: (1 << (0 - code)) - 1
+    val low = if code > 0: 0 - high - 1 else: 0
+    if f >= high as f64: high
+    elif f <= low as f64: low
+    else: f as i64
 
 fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
@@ -302,8 +317,9 @@ impl InterpreterBackendImpl:
         for df in decl_fields:
             val dfield: HirField = df
             if dfield.has_default and not res.has(dfield.name):
-                self.validate_contextual_integer_slot(dfield.default, dfield.type_, ctx)?
-                res[dfield.name] = self.eval_expr(dfield.default, ctx)?
+                val narrow = self.check_narrow_slot(dfield.default, dfield.type_, ctx)?
+                val dvalue = self.eval_expr(dfield.default, ctx)?
+                res[dfield.name] = if narrow: interp_narrow_init(dfield.default, dvalue, dfield.type_) else: dvalue
         Ok(res)
 
     fn eval_struct_lit(type_: HirType, fields: [(text, HirExpr)], ctx: EvalContext) -> Result<Value, BackendError>:
@@ -313,12 +329,15 @@ impl InterpreterBackendImpl:
         for f in fields:
             val fname: text = f[0]
             val fexpr: HirExpr = f[1]
+            var slot_type: HirType? = None
             for df_ in decl_fields:
                 val df: HirField = df_
                 if df.name == fname:
-                    self.validate_contextual_integer_slot(fexpr, df.type_, ctx)?
+                    if self.check_narrow_slot(fexpr, df.type_, ctx)?:
+                        slot_type = Some(df.type_)
                     break
-            out[fname] = self.eval_expr(fexpr, ctx)?
+            val fvalue = self.eval_expr(fexpr, ctx)?
+            out[fname] = if slot_type.is_some(): interp_narrow_init(fexpr, fvalue, slot_type.unwrap()) else: fvalue
         val filled = self.fill_struct_lit_defaults(type_name, out, ctx)?
         Ok(backend_value_struct_v1(type_name, filled))
 
@@ -378,9 +397,9 @@ impl InterpreterBackendImpl:
         match target.kind:
             case HirTypeKind.Int(_, _):
                 match v:
-                    case Value.Float(f): Ok(backend_value_int_v1(f as i64))
+                    case Value.Float(f): Ok(backend_value_int_v1(interp_float_to_int(f, hir_narrow_int_code(target))))
                     case Value.Bool(b): Ok(backend_value_int_v1(if b: 1 else: 0))
-                    case Value.Int(_): Ok(v)
+                    case Value.Int(_): Ok(interp_narrow_to_slot(v, target))
                     case _: Err(BackendError.type_error("cannot cast {v.type_name()} to an integer", Some(span)))
             case HirTypeKind.Float(bits):
                 # Value.Float stores f64. Round to the target width before

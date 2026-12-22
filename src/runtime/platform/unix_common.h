@@ -30,6 +30,7 @@
 #endif
 
 /* POSIX headers */
+#include "../runtime_oom_private.h"
 #include <ftw.h>
 #include <sys/file.h>
 #include <fcntl.h>
@@ -149,12 +150,7 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
     }
     
     if (count == 0) {
-        const char** empty = malloc(sizeof(char*));
-        if (!empty) {
-            closedir(dir);
-            *out_count = 0;
-            return NULL;
-        }
+        const char** empty = rt_oom_malloc("directory listing", sizeof(char*));
         empty[0] = NULL;
         closedir(dir);
         *out_count = 0;
@@ -162,19 +158,14 @@ const char** rt_dir_list_cpath(const char* path, int64_t* out_count) {
     }
     
     /* Allocate array (null-terminated) */
-    const char** result = malloc(sizeof(char*) * (count + 1));
-    if (!result) {
-        closedir(dir);
-        *out_count = 0;
-        return NULL;
-    }
+    const char** result = rt_oom_malloc("directory listing", sizeof(char*) * (count + 1));
     
     /* Read entries again */
     rewinddir(dir);
     int64_t i = 0;
     while ((ent = readdir(dir)) != NULL && i < count) {
         if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
-            result[i++] = strdup(ent->d_name);
+            result[i++] = rt_oom_strdup("directory listing", ent->d_name);
         }
     }
     result[count] = NULL;
@@ -271,11 +262,7 @@ SPL_RUNTIME_NATIVE_TWIN const char* rt_file_read_text_at(const char* path, int64
     if (fd < 0) return "";
 
     /* Allocate buffer with null terminator */
-    char* buffer = (char*)malloc((size_t)size + 1);
-    if (!buffer) {
-        close(fd);
-        return "";
-    }
+    char* buffer = (char*)rt_oom_malloc("file read", (size_t)size + 1);
 
     ssize_t bytes_read = pread(fd, buffer, (size_t)size, (off_t)offset);
     close(fd);
@@ -519,9 +506,9 @@ void spl_env_set(const char* key, const char* value) {
 char* rt_getcwd(void) {
     char buf[PATH_MAX];
     if (getcwd(buf, sizeof(buf))) {
-        return strdup(buf);
+        return rt_oom_strdup("text", buf);
     }
-    return strdup(".");
+    return rt_oom_strdup("text", ".");
 }
 
 bool rt_is_dir(const char* path) {
@@ -551,9 +538,9 @@ char* rt_hostname(void) {
     char buf[256];
     if (gethostname(buf, sizeof(buf)) == 0) {
         buf[sizeof(buf) - 1] = '\0';
-        return strdup(buf);
+        return rt_oom_strdup("text", buf);
     }
-    return strdup("localhost");
+    return rt_oom_strdup("text", "localhost");
 }
 
 int64_t rt_thread_available_parallelism(void) {
@@ -872,8 +859,7 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_fd_write(int64_t fd, const char* data, int64_
 SPL_RUNTIME_NATIVE_TWIN const char* rt_fd_read_until(int64_t fd, uint8_t stop_byte, int64_t max) {
     if (fd < 0 || max <= 0) return "";
 
-    char* buf = (char*)malloc((size_t)max + 1);
-    if (!buf) return "";
+    char* buf = (char*)rt_oom_malloc("file read", (size_t)max + 1);
 
     int64_t total = 0;
     while (total < max) {

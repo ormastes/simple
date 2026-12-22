@@ -70,6 +70,7 @@ enum SqlTokenKind:
     Minus
     Slash
     Percent
+    Concat
     Semicolon
     IntLit
     FloatLit
@@ -90,7 +91,10 @@ enum SqlColumnType:
 # ── Expression kinds ──────────────────────────────────────────────────────────
 
 enum SqlExprKind:
+    # Numeric literal or the NULL keyword, as spelled. A quoted string is Text,
+    # so 'NULL' and '007' are never mistaken for a keyword or a number.
     Literal
+    Text
     Column
     BinaryOp
     UnaryOp
@@ -116,6 +120,7 @@ enum JoinKind:
     Left
     Right
     Cross
+    Full
 
 # ── Select target ─────────────────────────────────────────────────────────────
 
@@ -131,6 +136,13 @@ enum SqlStmtKind:
     Update
     Delete
     CreateTable
+    CreateIndex
+    DropIndex
+    DropTable
+    AlterAddColumn
+    Begin
+    Commit
+    Rollback
 
 # ── AST structs ───────────────────────────────────────────────────────────────
 
@@ -155,7 +167,10 @@ struct SqlColumnDef:
     col_type: SqlColumnType
     nullable: bool
     primary_key: bool
+    unique: bool
+    autoincrement: bool
     default_value: text
+    default_expr: SqlExpr?
 
 struct SqlJoin:
     kind: JoinKind
@@ -175,11 +190,16 @@ struct SqlSelect:
     order_by: [SqlOrderBy]
     limit: i64
     offset: i64
+    # Parameter ordinals of `LIMIT ?` / `OFFSET ?`; -1 for a literal or absent.
+    limit_param: i64
+    offset_param: i64
 
 struct SqlInsert:
     table: text
     columns: [text]
     values: [[SqlExpr]]
+    # INSERT OR REPLACE / REPLACE INTO
+    or_replace: bool
 
 struct SqlUpdate:
     table: text
@@ -194,6 +214,19 @@ struct SqlCreateTable:
     table: text
     columns: [SqlColumnDef]
     if_not_exists: bool
+    # Table-level PRIMARY KEY (...) and UNIQUE (...) column lists.
+    primary_key: [text]
+    uniques: [[text]]
+
+# CREATE INDEX, DROP INDEX, DROP TABLE and ALTER TABLE ADD COLUMN.
+struct SqlDdl:
+    name: text
+    table: text
+    columns: [text]
+    unique: bool
+    # IF NOT EXISTS / IF EXISTS
+    conditional: bool
+    column: SqlColumnDef?
 
 struct SqlStatement:
     kind: SqlStmtKind
@@ -202,20 +235,28 @@ struct SqlStatement:
     update: SqlUpdate?
     delete: SqlDelete?
     create_table: SqlCreateTable?
+    ddl: SqlDdl?
 
 # ── Expression helpers ────────────────────────────────────────────────────────
 
 fn _expr_lit(v: text) -> SqlExpr:
     SqlExpr(kind: SqlExprKind.Literal, value: v, left: None, right: None, args: [])
 
+fn _expr_text(v: text) -> SqlExpr:
+    SqlExpr(kind: SqlExprKind.Text, value: v, left: None, right: None, args: [])
+
 fn _expr_col(name: text) -> SqlExpr:
     SqlExpr(kind: SqlExprKind.Column, value: name, left: None, right: None, args: [])
 
-fn _expr_star() -> SqlExpr:
-    SqlExpr(kind: SqlExprKind.Star, value: "*", left: None, right: None, args: [])
+# `value` is "*" or "table.*".
+fn _expr_star(value: text) -> SqlExpr:
+    SqlExpr(kind: SqlExprKind.Star, value: value, left: None, right: None, args: [])
 
-fn _expr_placeholder() -> SqlExpr:
-    SqlExpr(kind: SqlExprKind.Placeholder, value: "?", left: None, right: None, args: [])
+# `ordinal` is the 0-based position of this `?` in the statement text. Binding
+# goes by ordinal, never by evaluation order: a scan evaluates the same
+# placeholder once per row, and an UPDATE may evaluate WHERE before SET.
+fn _expr_placeholder(ordinal: i64) -> SqlExpr:
+    SqlExpr(kind: SqlExprKind.Placeholder, value: ordinal.to_text(), left: None, right: None, args: [])
 
 fn _expr_binop(op: text, l: SqlExpr, r: SqlExpr) -> SqlExpr:
     SqlExpr(kind: SqlExprKind.BinaryOp, value: op, left: l, right: r, args: [])
@@ -241,19 +282,25 @@ fn _expr_is_not_null(target: SqlExpr) -> SqlExpr:
 # ── Statement helpers ─────────────────────────────────────────────────────────
 
 fn _stmt_select(sel: SqlSelect) -> SqlStatement:
-    SqlStatement(kind: SqlStmtKind.Select, select: sel, insert: None, update: None, delete: None, create_table: None)
+    SqlStatement(kind: SqlStmtKind.Select, select: sel, insert: None, update: None, delete: None, create_table: None, ddl: None)
 
 fn _stmt_insert(ins: SqlInsert) -> SqlStatement:
-    SqlStatement(kind: SqlStmtKind.Insert, select: None, insert: ins, update: None, delete: None, create_table: None)
+    SqlStatement(kind: SqlStmtKind.Insert, select: None, insert: ins, update: None, delete: None, create_table: None, ddl: None)
 
 fn _stmt_update(upd: SqlUpdate) -> SqlStatement:
-    SqlStatement(kind: SqlStmtKind.Update, select: None, insert: None, update: upd, delete: None, create_table: None)
+    SqlStatement(kind: SqlStmtKind.Update, select: None, insert: None, update: upd, delete: None, create_table: None, ddl: None)
 
 fn _stmt_delete(del: SqlDelete) -> SqlStatement:
-    SqlStatement(kind: SqlStmtKind.Delete, select: None, insert: None, update: None, delete: del, create_table: None)
+    SqlStatement(kind: SqlStmtKind.Delete, select: None, insert: None, update: None, delete: del, create_table: None, ddl: None)
 
 fn _stmt_create(ct: SqlCreateTable) -> SqlStatement:
-    SqlStatement(kind: SqlStmtKind.CreateTable, select: None, insert: None, update: None, delete: None, create_table: ct)
+    SqlStatement(kind: SqlStmtKind.CreateTable, select: None, insert: None, update: None, delete: None, create_table: ct, ddl: None)
+
+fn _stmt_ddl(kind: SqlStmtKind, ddl: SqlDdl?) -> SqlStatement:
+    SqlStatement(kind: kind, select: None, insert: None, update: None, delete: None, create_table: None, ddl: ddl)
+
+fn _sql_ddl(name: text, table: text, columns: [text], unique: bool, conditional: bool) -> SqlDdl:
+    SqlDdl(name: name, table: table, columns: columns, unique: unique, conditional: conditional, column: None)
 
 # ── Tokenizer ─────────────────────────────────────────────────────────────────
 
@@ -408,6 +455,19 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
             tokens.push(SqlToken(kind: SqlTokenKind.Minus, value: "-", pos: i))
             i = i + 1
             continue
+        if c == "|" and i + 1 < n and input.substring(i + 1, i + 2) == "|":
+            tokens.push(SqlToken(kind: SqlTokenKind.Concat, value: "||", pos: i))
+            i = i + 2
+            continue
+        if c == "\"":
+            # Quoted identifier; an unterminated one stays an Unknown token.
+            var close = i + 1
+            while close < n and input.substring(close, close + 1) != "\"":
+                close = close + 1
+            if close < n and close > i + 1:
+                tokens.push(SqlToken(kind: SqlTokenKind.Ident, value: input.substring(i + 1, close), pos: i))
+                i = close + 1
+                continue
         if c == "'":
             # Accumulate literal content as whole SPANS between quotes,
             # never single bytes: the interpreter's strings are Rust
@@ -418,6 +478,7 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
             val start = i
             i = i + 1
             var run_start = i
+            var closed = false
             while i < n:
                 val sc = input.substring(i, i + 1)
                 if sc == "'" and i + 1 < n and input.substring(i + 1, i + 2) == "'":
@@ -427,12 +488,13 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
                 elif sc == "'":
                     lit = lit + input.substring(run_start, i)
                     i = i + 1
+                    closed = true
                     break
                 else:
                     i = i + 1
                     if i >= n:
                         lit = lit + input.substring(run_start, i)
-            tokens.push(SqlToken(kind: SqlTokenKind.StringLit, value: lit, pos: start))
+            tokens.push(SqlToken(kind: if closed: SqlTokenKind.StringLit else: SqlTokenKind.Unknown, value: lit, pos: start))
             continue
         if _is_digit(c):
             var num = ""
@@ -445,6 +507,17 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
                     has_dot = true
                 num = num + input.substring(i, i + 1)
                 i = i + 1
+            # Exponent: e or E, an optional sign, then at least one digit.
+            if i + 1 < n and (input.substring(i, i + 1) == "e" or input.substring(i, i + 1) == "E"):
+                var digits_at = i + 1
+                if input.substring(digits_at, digits_at + 1) == "-" or input.substring(digits_at, digits_at + 1) == "+":
+                    digits_at = digits_at + 1
+                if digits_at < n and _is_digit(input.substring(digits_at, digits_at + 1)):
+                    while digits_at < n and _is_digit(input.substring(digits_at, digits_at + 1)):
+                        digits_at = digits_at + 1
+                    num = num + input.substring(i, digits_at)
+                    i = digits_at
+                    has_dot = true
             if has_dot:
                 tokens.push(SqlToken(kind: SqlTokenKind.FloatLit, value: num, pos: start))
             else:
@@ -474,10 +547,11 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
 struct SqlParser:
     tokens: [SqlToken]
     pos: i64
+    param_count: i64
 
 impl SqlParser:
     static fn new(tokens: [SqlToken]) -> SqlParser:
-        SqlParser(tokens: tokens, pos: 0)
+        SqlParser(tokens: tokens, pos: 0, param_count: 0)
 
     fn _cur() -> SqlToken:
         if self.pos < self.tokens.len():
@@ -505,6 +579,14 @@ impl SqlParser:
     me fn _skip_if(k: SqlTokenKind) -> bool:
         if self._is_kind(k):
             self.pos = self.pos + 1
+            return true
+        false
+
+    me fn _skip_placeholder() -> bool:
+        val t = self._cur()
+        if t.kind == SqlTokenKind.Unknown and t.value == "?":
+            self.pos = self.pos + 1
+            self.param_count = self.param_count + 1
             return true
         false
 
@@ -682,15 +764,27 @@ impl SqlParser:
         Ok(node)
 
     me fn _parse_multiplication() -> Result<SqlExpr, text>:
-        var node = match self._parse_unary():
+        var node = match self._parse_concat():
             case Ok(value): value
             case Err(err): return Err(err)
         while self._is_kind(SqlTokenKind.Star) or self._is_kind(SqlTokenKind.Slash) or self._is_kind(SqlTokenKind.Percent):
             val op = self._advance()
-            val right = match self._parse_unary():
+            val right = match self._parse_concat():
                 case Ok(value): value
                 case Err(err): return Err(err)
             node = _expr_binop(op.value, node, right)
+        Ok(node)
+
+    # `||` binds tighter than the arithmetic operators.
+    me fn _parse_concat() -> Result<SqlExpr, text>:
+        var node = match self._parse_unary():
+            case Ok(value): value
+            case Err(err): return Err(err)
+        while self._skip_if(SqlTokenKind.Concat):
+            val right = match self._parse_unary():
+                case Ok(value): value
+                case Err(err): return Err(err)
+            node = _expr_binop("||", node, right)
         Ok(node)
 
     me fn _parse_unary() -> Result<SqlExpr, text>:
@@ -718,16 +812,17 @@ impl SqlParser:
             return Ok(_expr_lit(t.value))
         if t.kind == SqlTokenKind.StringLit:
             self._advance()
-            return Ok(_expr_lit(t.value))
+            return Ok(_expr_text(t.value))
         if t.kind == SqlTokenKind.Null:
             self._advance()
             return Ok(_expr_lit("NULL"))
         if t.kind == SqlTokenKind.Star:
             self._advance()
-            return Ok(_expr_star())
+            return Ok(_expr_star("*"))
         if t.kind == SqlTokenKind.Unknown and t.value == "?":
             self._advance()
-            return Ok(_expr_placeholder())
+            self.param_count = self.param_count + 1
+            return Ok(_expr_placeholder(self.param_count - 1))
         if t.kind == SqlTokenKind.LParen:
             self._advance()
             val inner = match self._parse_expr():
@@ -748,12 +843,15 @@ impl SqlParser:
                     self._advance()
                     name = name + "." + col.value
                     if col.kind == SqlTokenKind.Star:
-                        return Ok(_expr_star())
+                        return Ok(_expr_star(name))
                 else:
                     return Err("expected column name after dot at pos {col.pos}")
             # function call
             if self._is_kind(SqlTokenKind.LParen):
                 self._advance()
+                if name.to_lower() == "cast":
+                    return self._parse_cast()
+                val distinct = self._skip_if(SqlTokenKind.Distinct)
                 var arguments: [SqlExpr] = []
                 if not self._is_kind(SqlTokenKind.RParen):
                     val first = match self._parse_expr():
@@ -768,6 +866,9 @@ impl SqlParser:
                 match self._expect(SqlTokenKind.RParen):
                     case Ok(_): pass
                     case Err(err): return Err(err)
+                if distinct:
+                    # Aggregate over distinct values: `left` carries the marker.
+                    return Ok(SqlExpr(kind: SqlExprKind.FunctionCall, value: name, left: _expr_lit("DISTINCT"), right: None, args: arguments))
                 return Ok(_expr_call(name, arguments))
             return Ok(_expr_col(name))
         # Keywords that can be column names in some contexts
@@ -775,14 +876,39 @@ impl SqlParser:
             return self._parse_case()
         Err("unexpected token {t.value} at pos {t.pos}")
 
+    # After `CAST(`: an expression, AS, a type name, and the closing paren.
+    me fn _parse_cast() -> Result<SqlExpr, text>:
+        val operand = match self._parse_expr():
+            case Ok(value): value
+            case Err(err): return Err(err)
+        match self._expect(SqlTokenKind.As):
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        val target = self._cur()
+        match self._parse_column_type():
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        match self._expect(SqlTokenKind.RParen):
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        Ok(_expr_call("CAST", [operand, _expr_text(target.value)]))
+
     me fn _parse_case() -> Result<SqlExpr, text>:
         self._advance()
         var arguments: [SqlExpr] = []
+        # `CASE x WHEN a` is `CASE WHEN x = a`.
+        var subject: SqlExpr? = None
+        if not self._is_kind(SqlTokenKind.When):
+            subject = match self._parse_expr():
+                case Ok(value): Some(value)
+                case Err(err): return Err(err)
         while self._is_kind(SqlTokenKind.When):
             self._advance()
-            val cond = match self._parse_expr():
+            var cond = match self._parse_expr():
                 case Ok(value): value
                 case Err(err): return Err(err)
+            if val Some(operand) = subject:
+                cond = _expr_binop("=", operand, cond)
             match self._expect(SqlTokenKind.Then):
                 case Ok(_): pass
                 case Err(err): return Err(err)
@@ -815,8 +941,130 @@ impl SqlParser:
         if k == SqlTokenKind.Delete:
             return self._parse_delete()
         if k == SqlTokenKind.Create:
-            return self._parse_create_table()
-        Err("unexpected token at pos {self._cur().pos}")
+            if self._word_at(1) == "table":
+                return self._parse_create_table()
+            return self._parse_create_index()
+        if k == SqlTokenKind.Drop:
+            return self._parse_drop()
+        if k == SqlTokenKind.Alter:
+            return self._parse_alter_add_column()
+        if self._word_at(0) == "replace":
+            return self._parse_insert()
+        return self._parse_transaction()
+
+    # Lower-cased spelling of the token `ahead` of the cursor.
+    fn _word_at(ahead: i64) -> text:
+        if self.pos + ahead < self.tokens.len():
+            return self.tokens[(self.pos + ahead) as i32].value.to_lower()
+        ""
+
+    me fn _skip_word(word: text) -> bool:
+        if self._word_at(0) == word and self._cur().kind != SqlTokenKind.StringLit:
+            self.pos = self.pos + 1
+            return true
+        false
+
+    me fn _parse_transaction() -> Result<SqlStatement, text>:
+        var kind = SqlStmtKind.Begin
+        if self._skip_word("begin"):
+            if not self._skip_word("deferred") and not self._skip_word("immediate"):
+                self._skip_word("exclusive")
+        elif self._skip_word("commit") or self._skip_word("end"):
+            kind = SqlStmtKind.Commit
+        elif self._skip_word("rollback"):
+            kind = SqlStmtKind.Rollback
+        else:
+            return Err("unexpected token at pos {self._cur().pos}")
+        self._skip_word("transaction")
+        Ok(_stmt_ddl(kind, None))
+
+    # Optional IF NOT EXISTS (negated) or IF EXISTS.
+    me fn _parse_if_exists(negated: bool) -> Result<bool, text>:
+        if not self._skip_if(SqlTokenKind.If):
+            return Ok(false)
+        if negated:
+            match self._expect(SqlTokenKind.Not):
+                case Ok(_): pass
+                case Err(err): return Err(err)
+        match self._expect(SqlTokenKind.Exists):
+            case Ok(_): Ok(true)
+            case Err(err): Err(err)
+
+    # `(a, b)`; an index column may carry ASC or DESC, which a hash index ignores.
+    me fn _parse_name_list() -> Result<[text], text>:
+        match self._expect(SqlTokenKind.LParen):
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        var names: [text] = []
+        while true:
+            val name = match self._expect(SqlTokenKind.Ident):
+                case Ok(value): value
+                case Err(err): return Err(err)
+            names.push(name.value)
+            if not self._skip_if(SqlTokenKind.Asc):
+                self._skip_if(SqlTokenKind.Desc)
+            if not self._skip_if(SqlTokenKind.Comma):
+                break
+        match self._expect(SqlTokenKind.RParen):
+            case Ok(_): Ok(names)
+            case Err(err): Err(err)
+
+    me fn _parse_create_index() -> Result<SqlStatement, text>:
+        self._advance()
+        val unique = self._skip_word("unique")
+        match self._expect(SqlTokenKind.Index):
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        val conditional = match self._parse_if_exists(true):
+            case Ok(value): value
+            case Err(err): return Err(err)
+        val name = match self._expect(SqlTokenKind.Ident):
+            case Ok(value): value
+            case Err(err): return Err(err)
+        match self._expect(SqlTokenKind.On):
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        val table = match self._expect(SqlTokenKind.Ident):
+            case Ok(value): value
+            case Err(err): return Err(err)
+        val columns = match self._parse_name_list():
+            case Ok(value): value
+            case Err(err): return Err(err)
+        Ok(_stmt_ddl(SqlStmtKind.CreateIndex, _sql_ddl(name.value, table.value, columns, unique, conditional)))
+
+    me fn _parse_drop() -> Result<SqlStatement, text>:
+        self._advance()
+        var kind = SqlStmtKind.DropTable
+        if self._skip_if(SqlTokenKind.Index):
+            kind = SqlStmtKind.DropIndex
+        else:
+            match self._expect(SqlTokenKind.Table):
+                case Ok(_): pass
+                case Err(err): return Err(err)
+        val conditional = match self._parse_if_exists(false):
+            case Ok(value): value
+            case Err(err): return Err(err)
+        val name = match self._expect(SqlTokenKind.Ident):
+            case Ok(value): value
+            case Err(err): return Err(err)
+        Ok(_stmt_ddl(kind, _sql_ddl(name.value, name.value, [], false, conditional)))
+
+    me fn _parse_alter_add_column() -> Result<SqlStatement, text>:
+        self._advance()
+        match self._expect(SqlTokenKind.Table):
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        val table = match self._expect(SqlTokenKind.Ident):
+            case Ok(value): value
+            case Err(err): return Err(err)
+        match self._expect(SqlTokenKind.Add):
+            case Ok(_): pass
+            case Err(err): return Err(err)
+        self._skip_if(SqlTokenKind.Column)
+        val column = match self._parse_column_def():
+            case Ok(value): value
+            case Err(err): return Err(err)
+        Ok(_stmt_ddl(SqlStmtKind.AlterAddColumn, SqlDdl(name: column.name, table: table.value, columns: [], unique: false, conditional: false, column: column)))
 
     me fn _parse_select() -> Result<SqlStatement, text>:
         self._expect(SqlTokenKind.Select)
@@ -897,16 +1145,34 @@ impl SqlParser:
         # LIMIT / OFFSET
         var limit_val: i64 = -1
         var offset_val: i64 = -1
+        var limit_param: i64 = -1
+        var offset_param: i64 = -1
         if self._skip_if(SqlTokenKind.Limit):
-            val lv = match self._expect(SqlTokenKind.IntLit):
-                case Ok(value): value
-                case Err(err): return Err(err)
-            limit_val = lv.value.parse_int() ?? -1
+            if self._skip_placeholder():
+                limit_param = self.param_count - 1
+            elif self._skip_if(SqlTokenKind.Minus):
+                # A negative count means no limit, as an absent clause does.
+                match self._expect(SqlTokenKind.IntLit):
+                    case Ok(_): pass
+                    case Err(err): return Err(err)
+            else:
+                val lv = match self._expect(SqlTokenKind.IntLit):
+                    case Ok(value): value
+                    case Err(err): return Err(err)
+                limit_val = lv.value.parse_int() ?? -1
         if self._skip_if(SqlTokenKind.Offset):
-            val ov = match self._expect(SqlTokenKind.IntLit):
-                case Ok(value): value
-                case Err(err): return Err(err)
-            offset_val = ov.value.parse_int() ?? -1
+            if self._skip_placeholder():
+                offset_param = self.param_count - 1
+            elif self._skip_if(SqlTokenKind.Minus):
+                # A negative count means no offset, as an absent clause does.
+                match self._expect(SqlTokenKind.IntLit):
+                    case Ok(_): pass
+                    case Err(err): return Err(err)
+            else:
+                val ov = match self._expect(SqlTokenKind.IntLit):
+                    case Ok(value): value
+                    case Err(err): return Err(err)
+                offset_val = ov.value.parse_int() ?? -1
         self._skip_if(SqlTokenKind.Semicolon)
         val sel = SqlSelect(
             distinct: distinct,
@@ -919,7 +1185,9 @@ impl SqlParser:
             having: having,
             order_by: order_by,
             limit: limit_val,
-            offset: offset_val
+            offset: offset_val,
+            limit_param: limit_param,
+            offset_param: offset_param
         )
         Ok(_stmt_select(sel))
 
@@ -932,10 +1200,9 @@ impl SqlParser:
                 case Ok(value): value
                 case Err(err): return Err(err)
             node = _expr_binop("AS", node, _expr_col(alias.value))
-        elif node.kind == SqlExprKind.Column or node.kind == SqlExprKind.FunctionCall:
-            if self._is_kind(SqlTokenKind.Ident):
-                val alias_t = self._advance()
-                node = _expr_binop("AS", node, _expr_col(alias_t.value))
+        elif self._is_kind(SqlTokenKind.Ident):
+            val alias_t = self._advance()
+            node = _expr_binop("AS", node, _expr_col(alias_t.value))
         Ok(node)
 
     me fn _parse_order_item() -> Result<SqlOrderBy, text>:
@@ -957,6 +1224,7 @@ impl SqlParser:
         if k == SqlTokenKind.Right: return true
         if k == SqlTokenKind.Cross: return true
         if k == SqlTokenKind.Full: return true
+        if k == SqlTokenKind.Comma: return true
         false
 
     me fn _parse_optional_clause(kind: SqlTokenKind) -> Result<SqlExpr?, text>:
@@ -987,10 +1255,14 @@ impl SqlParser:
         elif k == SqlTokenKind.Full:
             self._advance()
             self._skip_if(SqlTokenKind.Outer)
-            jk = JoinKind.Left
-        match self._expect(SqlTokenKind.Join):
-            case Ok(_): pass
-            case Err(err): return Err(err)
+            jk = JoinKind.Full
+        # `FROM a, b` is a cross join.
+        if self._skip_if(SqlTokenKind.Comma):
+            jk = JoinKind.Cross
+        else:
+            match self._expect(SqlTokenKind.Join):
+                case Ok(_): pass
+                case Err(err): return Err(err)
         val tbl = match self._expect(SqlTokenKind.Ident):
             case Ok(value): value
             case Err(err): return Err(err)
@@ -1008,7 +1280,13 @@ impl SqlParser:
         Ok(SqlJoin(kind: jk, table: tbl.value, alias: alias, on_expr: on_expr))
 
     me fn _parse_insert() -> Result<SqlStatement, text>:
-        self._expect(SqlTokenKind.Insert)
+        var or_replace = self._skip_word("replace")
+        if not or_replace:
+            self._expect(SqlTokenKind.Insert)
+            if self._skip_if(SqlTokenKind.Or):
+                if not self._skip_word("replace"):
+                    return Err("only OR REPLACE is supported at pos {self._cur().pos}")
+                or_replace = true
         match self._expect(SqlTokenKind.Into):
             case Ok(_): pass
             case Err(err): return Err(err)
@@ -1045,7 +1323,7 @@ impl SqlParser:
                 case Err(err): return Err(err)
             all_rows.push(row)
         self._skip_if(SqlTokenKind.Semicolon)
-        Ok(_stmt_insert(SqlInsert(table: table_name, columns: col_names, values: all_rows)))
+        Ok(_stmt_insert(SqlInsert(table: table_name, columns: col_names, values: all_rows, or_replace: or_replace)))
 
     me fn _parse_value_row() -> Result<[SqlExpr], text>:
         match self._expect(SqlTokenKind.LParen):
@@ -1138,11 +1416,32 @@ impl SqlParser:
             case Ok(_): pass
             case Err(err): return Err(err)
         var cols: [SqlColumnDef] = []
+        var primary_key: [text] = []
+        var uniques: [[text]] = []
         val first_cd = match self._parse_column_def():
             case Ok(value): value
             case Err(err): return Err(err)
         cols.push(first_cd)
         while self._skip_if(SqlTokenKind.Comma):
+            val word = self._word_at(0)
+            val named = word == "constraint"
+            if named or ((word == "primary" or word == "unique") and self._starts_table_constraint()):
+                if named:
+                    self.pos = self.pos + 2
+                val is_key = self._skip_word("primary")
+                if is_key:
+                    if not self._skip_word("key") or primary_key.len() > 0:
+                        return Err("invalid PRIMARY KEY at pos {self._cur().pos}")
+                elif not self._skip_word("unique"):
+                    return Err("unsupported table constraint at pos {self._cur().pos}")
+                val names = match self._parse_name_list():
+                    case Ok(value): value
+                    case Err(err): return Err(err)
+                if is_key:
+                    primary_key = names
+                else:
+                    uniques.push(names)
+                continue
             val cd = match self._parse_column_def():
                 case Ok(value): value
                 case Err(err): return Err(err)
@@ -1151,7 +1450,11 @@ impl SqlParser:
             case Ok(_): pass
             case Err(err): return Err(err)
         self._skip_if(SqlTokenKind.Semicolon)
-        Ok(_stmt_create(SqlCreateTable(table: tbl.value, columns: cols, if_not_exists: if_not_exists)))
+        Ok(_stmt_create(SqlCreateTable(table: tbl.value, columns: cols, if_not_exists: if_not_exists, primary_key: primary_key, uniques: uniques)))
+
+    # PRIMARY KEY ( or UNIQUE ( rather than a column with that name.
+    fn _starts_table_constraint() -> bool:
+        self._word_at(1) == "(" or (self._word_at(1) == "key" and self._word_at(2) == "(")
 
     me fn _parse_column_def() -> Result<SqlColumnDef, text>:
         val name_t = match self._expect(SqlTokenKind.Ident):
@@ -1162,7 +1465,10 @@ impl SqlParser:
             case Err(err): return Err(err)
         var nullable = true
         var primary_key = false
+        var unique = false
+        var autoincrement = false
         var default_value = ""
+        var default_expr: SqlExpr? = None
         while true:
             if self._is_kind(SqlTokenKind.Not):
                 self._advance()
@@ -1181,53 +1487,87 @@ impl SqlParser:
                     primary_key = true
                 else:
                     return Err("expected KEY after PRIMARY")
+                if not self._skip_if(SqlTokenKind.Asc):
+                    self._skip_if(SqlTokenKind.Desc)
+            elif self._is_kind(SqlTokenKind.Ident) and self._cur().value.to_lower() == "unique":
+                self._advance()
+                unique = true
             elif self._is_kind(SqlTokenKind.Ident) and self._cur().value.to_lower() == "autoincrement":
-                # SQLite spelling of an INTEGER PRIMARY KEY that takes the next
-                # rowid when omitted; the engine already does that for every
-                # INTEGER PRIMARY KEY, so the keyword carries no extra state.
+                # Every INTEGER PRIMARY KEY takes the next rowid when omitted;
+                # AUTOINCREMENT additionally never reuses a deleted row's id.
                 if not primary_key or col_type != SqlColumnType.Integer:
                     return Err("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
                 self._advance()
+                autoincrement = true
             elif self._is_kind(SqlTokenKind.Ident) and self._cur().value.to_lower() == "default":
                 self._advance()
-                val dv = match self._parse_expr():
+                # A signed literal or a parenthesised expression; a full
+                # expression would swallow a following NOT NULL.
+                val dv = match self._parse_unary():
                     case Ok(value): value
                     case Err(err): return Err(err)
                 default_value = dv.value
+                default_expr = Some(dv)
             else:
                 break
-        Ok(SqlColumnDef(name: name_t.value, col_type: col_type, nullable: nullable, primary_key: primary_key, default_value: default_value))
+        Ok(SqlColumnDef(name: name_t.value, col_type: col_type, nullable: nullable, primary_key: primary_key, unique: unique, autoincrement: autoincrement, default_value: default_value, default_expr: default_expr))
 
     me fn _parse_column_type() -> Result<SqlColumnType, text>:
         val t = self._cur()
-        if t.kind == SqlTokenKind.Ident:
-            val lv = t.value.to_lower()
-            if lv == "integer" or lv == "int" or lv == "bigint" or lv == "smallint":
-                self._advance()
-                return Ok(SqlColumnType.Integer)
-            if lv == "real" or lv == "float" or lv == "double":
-                self._advance()
-                return Ok(SqlColumnType.Real)
-            if lv == "text" or lv == "varchar" or lv == "char" or lv == "string":
-                self._advance()
-                # skip optional (N)
-                if self._skip_if(SqlTokenKind.LParen):
-                    self._advance()
-                    self._expect(SqlTokenKind.RParen)
-                return Ok(SqlColumnType.Text)
-            if lv == "blob" or lv == "binary" or lv == "bytea":
-                self._advance()
-                return Ok(SqlColumnType.Blob)
-            if lv == "boolean" or lv == "bool":
-                self._advance()
-                return Ok(SqlColumnType.Boolean)
-            self._advance()
-            return Ok(SqlColumnType.Text)
-        Err("expected column type at pos {t.pos}")
+        if t.kind != SqlTokenKind.Ident:
+            return Err("expected column type at pos {t.pos}")
+        self._advance()
+        # optional (N) or (N, M)
+        if self._skip_if(SqlTokenKind.LParen):
+            match self._expect(SqlTokenKind.IntLit):
+                case Ok(_): pass
+                case Err(err): return Err(err)
+            if self._skip_if(SqlTokenKind.Comma):
+                match self._expect(SqlTokenKind.IntLit):
+                    case Ok(_): pass
+                    case Err(err): return Err(err)
+            match self._expect(SqlTokenKind.RParen):
+                case Ok(_): pass
+                case Err(err): return Err(err)
+        val lv = t.value.to_lower()
+        if lv == "integer" or lv == "int" or lv == "bigint" or lv == "smallint":
+            return Ok(SqlColumnType.Integer)
+        if lv == "real" or lv == "float" or lv == "double" or lv == "numeric" or lv == "decimal":
+            return Ok(SqlColumnType.Real)
+        if lv == "blob" or lv == "binary" or lv == "bytea":
+            return Ok(SqlColumnType.Blob)
+        if lv == "boolean" or lv == "bool":
+            return Ok(SqlColumnType.Boolean)
+        Ok(SqlColumnType.Text)
 
 # ── Top-level convenience ─────────────────────────────────────────────────────
 
 pub fn sql_parse(input: text) -> Result<SqlStatement, text>:
     val tokens = sql_tokenize(input)
     var parser = SqlParser.new(tokens)
-    parser.parse()
+    val parsed = match parser.parse():
+        case Ok(value): value
+        case Err(err): return Err(err)
+    while parser._skip_if(SqlTokenKind.Semicolon):
+        pass
+    # Anything left over was not understood; running the prefix alone would
+    # silently drop part of the statement.
+    if not parser._is_kind(SqlTokenKind.Eof):
+        return Err("unexpected token {parser._cur().value} at pos {parser._cur().pos}")
+    Ok(parsed)
+
+# Split a script on the semicolons that separate statements. One inside a
+# string literal or comment is part of its statement.
+pub fn sql_split_statements(script: text) -> [text]:
+    var statements: [text] = []
+    var start: i64 = 0
+    var has_token = false
+    for token in sql_tokenize(script):
+        if token.kind == SqlTokenKind.Semicolon or token.kind == SqlTokenKind.Eof:
+            if has_token:
+                statements.push(script.slice(start, token.pos))
+            start = token.pos + 1
+            has_token = false
+        else:
+            has_token = true
+    statements

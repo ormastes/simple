@@ -1,0 +1,245 @@
+# SQL cell semantics shared by storage, expressions and aggregates: column
+# affinity, the cross-type ordering, and the text key two equal cells share.
+use std.database.sql.types.{DbValue}
+use nogc_sync_mut.database.pure_sql.schema.{PureColumnTypeV1}
+use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{_pdb_i64_from_text, _pdb_i64_text_is_canonical}
+
+val _AFF_NONE: i32 = 0
+val _AFF_INTEGER: i32 = 1
+val _AFF_REAL: i32 = 2
+val _AFF_TEXT: i32 = 3
+# BOOLEAN columns: numbers and booleans are kept as given.
+val _AFF_NUMERIC: i32 = 4
+
+fn _cell_affinity(declared: PureColumnTypeV1) -> i32:
+    match declared:
+        PureColumnTypeV1.Integer: _AFF_INTEGER
+        PureColumnTypeV1.Real: _AFF_REAL
+        PureColumnTypeV1.Text: _AFF_TEXT
+        PureColumnTypeV1.Boolean: _AFF_NUMERIC
+        PureColumnTypeV1.Blob: _AFF_NONE
+
+# Byte length of the numeric prefix of `s` from `start`, and whether it is
+# spelled as an integer. 0 when there is none.
+fn _number_prefix(s: text, start: i64) -> (i64, bool):
+    val n = s.byte_len()
+    var i = start
+    if i < n and (s.byte_at(i) == 45 or s.byte_at(i) == 43):
+        i = i + 1
+    var digits: i64 = 0
+    var integral = true
+    while i < n and s.byte_at(i) >= 48 and s.byte_at(i) <= 57:
+        i = i + 1
+        digits = digits + 1
+    if i < n and s.byte_at(i) == 46:
+        var j = i + 1
+        while j < n and s.byte_at(j) >= 48 and s.byte_at(j) <= 57:
+            j = j + 1
+        if digits + (j - i - 1) > 0:
+            digits = digits + (j - i - 1)
+            integral = false
+            i = j
+    if digits == 0:
+        return (0, true)
+    if i < n and (s.byte_at(i) == 101 or s.byte_at(i) == 69):
+        var k = i + 1
+        if k < n and (s.byte_at(k) == 45 or s.byte_at(k) == 43):
+            k = k + 1
+        val exponent_at = k
+        while k < n and s.byte_at(k) >= 48 and s.byte_at(k) <= 57:
+            k = k + 1
+        if k > exponent_at:
+            integral = false
+            i = k
+    (i - start, integral)
+
+fn _number_from_spelling(spelling: text, integral: bool) -> DbValue:
+    if integral:
+        # Canonical form first: no '+', no leading zeros, no "-0".
+        val negative = spelling.starts_with("-")
+        val n = spelling.byte_len()
+        var i: i64 = if negative or spelling.starts_with("+"): 1 else: 0
+        while i < n - 1 and spelling.byte_at(i) == 48:
+            i = i + 1
+        val digits = spelling.slice(i, n)
+        val canonical = if negative and digits != "0": "-" + digits else: digits
+        if _pdb_i64_text_is_canonical(canonical):
+            return DbValue.Integer(value: _pdb_i64_from_text(canonical))
+    val unsigned = if spelling.starts_with("+"): spelling.slice(1, spelling.byte_len()) else: spelling
+    DbValue.Real(value: unsigned.to_f64())
+
+# The number a whole text spells (surrounding blanks allowed), else NULL.
+fn _number_from_text(s: text) -> DbValue:
+    val body = s.trim()
+    val prefix = _number_prefix(body, 0)
+    if prefix.0 == 0 or prefix.0 != body.byte_len():
+        return DbValue.Null
+    _number_from_spelling(body, prefix.1)
+
+# Numeric value of a cell in arithmetic: text contributes its numeric prefix.
+fn _cell_number(v: DbValue) -> DbValue:
+    match v:
+        DbValue.Integer(_): v
+        DbValue.Real(_): v
+        DbValue.Null: v
+        DbValue.Bool(b): DbValue.Integer(value: if b: 1 else: 0)
+        DbValue.Text(s):
+            val body = s.trim()
+            val prefix = _number_prefix(body, 0)
+            if prefix.0 == 0: DbValue.Integer(value: 0)
+            else: _number_from_spelling(body.slice(0, prefix.0), prefix.1)
+        DbValue.Blob(_): DbValue.Integer(value: 0)
+
+# As above for SUM, AVG and ABS, where text that is not wholly a number counts
+# as REAL.
+fn _cell_measure(v: DbValue) -> DbValue:
+    match v:
+        DbValue.Text(s):
+            val whole = _number_from_text(s)
+            if whole.is_null(): DbValue.Real(value: _cell_real(_cell_number(v)))
+            else: whole
+        DbValue.Blob(_): DbValue.Real(value: 0.0)
+        _: _cell_number(v)
+
+fn _cell_int(v: DbValue) -> i64:
+    match v:
+        DbValue.Integer(value): value
+        DbValue.Bool(b): if b: 1 else: 0
+        DbValue.Real(value): _real_to_i64(value)
+        _: 0
+
+fn _cell_real(v: DbValue) -> f64:
+    match v:
+        DbValue.Integer(value): value as f64
+        DbValue.Bool(b): if b: 1.0 else: 0.0
+        DbValue.Real(value): value
+        _: 0.0
+
+fn _cell_is_int(v: DbValue) -> bool:
+    match v:
+        DbValue.Integer(_): true
+        DbValue.Bool(_): true
+        _: false
+
+# Truncation toward zero, clamped to the i64 range.
+fn _real_to_i64(value: f64) -> i64:
+    val top: i64 = 9223372036854775807
+    if value >= 9223372036854775807.0:
+        return top
+    if value <= -9223372036854775807.0:
+        return 0 - top - 1
+    value as i64
+
+# An i64-valued Real as an Integer; any other Real unchanged.
+fn _real_as_cell(value: f64) -> DbValue:
+    if value > -9223372036854775000.0 and value < 9223372036854775000.0:
+        val whole = value as i64
+        if (whole as f64) == value:
+            return DbValue.Integer(value: whole)
+    DbValue.Real(value: value)
+
+# A value as a column of this affinity stores and compares it.
+fn _cell_apply(affinity: i32, v: DbValue) -> DbValue:
+    if affinity == _AFF_NONE:
+        return v
+    match v:
+        DbValue.Integer(value):
+            if affinity == _AFF_TEXT: return DbValue.Text(value: value.to_text())
+            if affinity == _AFF_REAL: return DbValue.Real(value: value as f64)
+            v
+        DbValue.Real(value):
+            if affinity == _AFF_TEXT: return DbValue.Text(value: value.to_text())
+            if affinity == _AFF_REAL: return v
+            _real_as_cell(value)
+        DbValue.Text(s):
+            if affinity == _AFF_TEXT: return v
+            val number = _number_from_text(s)
+            if number.is_null(): return v
+            _cell_apply(affinity, number)
+        _: v
+
+fn _cell_rank(v: DbValue) -> i32:
+    match v:
+        DbValue.Null: 0
+        DbValue.Text(_): 2
+        DbValue.Blob(_): 3
+        _: 1
+
+fn _int_real_cmp(a: i64, b: f64) -> i64:
+    if b >= 9223372036854775807.0: return -1
+    if b < -9223372036854775807.0: return 1
+    val whole = b as i64
+    if a != whole:
+        return if a > whole: 1 else: -1
+    val fraction = b - (whole as f64)
+    if fraction > 0.0: -1
+    elif fraction < 0.0: 1
+    else: 0
+
+# Total order: NULL, then numbers, then text by bytes, then blobs.
+fn _cell_cmp(a: DbValue, b: DbValue) -> i64:
+    if _cell_is_int(a):
+        if _cell_is_int(b):
+            val ai = _cell_int(a)
+            val bi = _cell_int(b)
+            return if ai > bi: 1 elif ai < bi: -1 else: 0
+        if val DbValue.Real(br) = b:
+            return _int_real_cmp(_cell_int(a), br)
+    val ra = _cell_rank(a)
+    val rb = _cell_rank(b)
+    if ra != rb:
+        return if ra > rb: 1 else: -1
+    match a:
+        DbValue.Text(at):
+            if val DbValue.Text(bt) = b:
+                return if at > bt: 1 elif at < bt: -1 else: 0
+            0
+        DbValue.Real(ar):
+            if _cell_is_int(b):
+                return 0 - _int_real_cmp(_cell_int(b), ar)
+            val br = _cell_real(b)
+            if ar > br: 1 elif ar < br: -1 else: 0
+        DbValue.Blob(ab):
+            if val DbValue.Blob(bb) = b:
+                var i: i64 = 0
+                while i < ab.len() and i < bb.len():
+                    if ab[i] != bb[i]:
+                        return if ab[i] > bb[i]: 1 else: -1
+                    i = i + 1
+                return if ab.len() > bb.len(): 1 elif ab.len() < bb.len(): -1 else: 0
+            0
+        _: 0
+
+# Two cells have the same key exactly when _cell_cmp calls them equal.
+fn _cell_key(v: DbValue) -> text:
+    match v:
+        DbValue.Integer(value): "i" + value.to_text()
+        DbValue.Text(value): "t" + value
+        DbValue.Null: "n"
+        DbValue.Bool(value): if value: "i1" else: "i0"
+        DbValue.Real(value):
+            match _real_as_cell(value):
+                DbValue.Integer(whole): "i" + whole.to_text()
+                _: "r" + value.to_text()
+        DbValue.Blob(value):
+            var parts: [text] = []
+            for byte in value: parts.push((byte as i64).to_text())
+            "b" + parts.join(",")
+
+# Key of several cells; each part is length-framed so none can imitate another.
+fn _cells_key(cells: [DbValue]) -> text:
+    if cells.len() == 1:
+        return _cell_key(cells[0])
+    var out = ""
+    for cell in cells:
+        val part = _cell_key(cell)
+        out = out + part.byte_len().to_text() + ":" + part
+    out
+
+fn _cell_type_name(v: DbValue) -> text:
+    match v:
+        DbValue.Null: "null"
+        DbValue.Real(_): "real"
+        DbValue.Text(_): "text"
+        DbValue.Blob(_): "blob"
+        _: "integer"
