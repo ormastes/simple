@@ -1261,7 +1261,20 @@ Everything above was written before any pixel existed. The items below were chan
 | Driven mode (10.6) | every track | window open, close and snap, and the mount of dialog, toast, sheet, popups and scrim, through the Web Animations API from frames sampled from `effectAt`; press, hover, focus and the rest are CSS only | Not done. |
 | Full tier (9) | six enhancements | inner glow, squircle and scrim blur only | Rim refraction, grain and pointer specular are not implemented. |
 
-### 17.4 Known limits found while rendering
+### 17.4 After the review of 2026-12-22
+
+`tools/electron-live-bitmap/theme_four_config_state_check.js` holds one computed-style or pixel check per item; it passes 112 of 112 on the current files and 41 of 112 on the files before these fixes.
+
+| Item | Was | Now | Reason |
+|---|---|---|---|
+| Focus ring (8) | one rule among the state rules | the ring rule is the last rule of the interaction layer and its shadow is `!important` | Later resets of equal specificity (`box-shadow: none` on bar and tray items, the hover shadow) removed the ring at rest on menu, tab, tab-bar and workspace-tab items and on hover elsewhere. |
+| liquid_dark shell, sheen, hover fill | 0.68; pools 0.05 + 0.05; hover 0.10 | 0.72; pools 0.03 + 0.03; hover 0.07; control highlight pool 0.03 | Section 12 had no row for a control label under the sheen. With it, rest, hover and selected were 4.1, 3.9 and 4.1 (computed) and 3.85, 3.53 and 4.25 (rendered, white backdrop). Now 4.90, 4.81 and 5.03 rendered. The spec has the three rows for all four configs. |
+| Increased contrast, both forms | every pseudo-element lost its background image | only the glint and caustic pseudo-elements do | The maximize box and anything else drawn on a pseudo-element vanished. |
+| Forced colours | every background image removed | surfaces and their rims only; the maximize box becomes a `ButtonText` border and the select returns to its native arrow | Both glyphs vanished and the select had no arrow. |
+| Hovered or pressed active item while the pill exists | own fill on top of the pill | transparent, like the resting active item | Double fill. |
+| Glare sweep and indeterminate progress (10.4 G10, 10.5 L33) | `left` keyframes | `transform: translateX()` keyframes | Compositor-only motion in Chromium. In the in-house renderer keyframed transforms wait for RW-3, where `left` worked today; the brief's RW table already lists RW-3 for transform keyframes. |
+
+### 17.5 Known limits found while rendering
 
 - The worst-case rule of section 12 (white behind dark themes, black behind light ones) caps how much shows through: the liquid shell passes 32% (dark) and 44% (light) of the backdrop and cannot go lower without failing "control label, hover, on chrome".
 - The wallpaper shows Chromium's gradient dither (neighbouring pixels differ by 1 to 2 levels) when magnified. It is not banding: there are no flat steps.
