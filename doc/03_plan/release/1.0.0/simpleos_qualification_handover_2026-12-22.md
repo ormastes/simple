@@ -118,7 +118,7 @@ power-cut states, each in a fresh ARM64 QEMU process with `-kernel` boot. All of
 them passed: the volume mounted, and the disk outside the journal matched the
 expected OLD or NEW disk byte for byte. The guest was built with the admitted
 Stage 2 compiler (`77ef6fae`) and `SIMPLE_LINKER=lld` from the
-sources merged in #19620 and the VirtIO limit below. The acceptance spec passes 10 of 10 on the Rust seed.
+sources of #19622, with `JOBS=3 BOOT_TIMEOUT=240`. The acceptance spec passes 10 of 10 on the Rust seed.
 
 - **Fixed:** a torn first journal header stopped the volume from mounting. Setup
   now writes an empty journal record, which the owner approved. An older volume
