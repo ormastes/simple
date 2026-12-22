@@ -326,6 +326,19 @@
         return Math.min(Math.max(index, 1) - 1, 10) * (family === 'glass' ? 16 : 24);
     }
 
+    // Keyframe for the tracks of an effect that map to CSS on the element itself.
+    // `base` is the transform the theme already gives the element.
+    function drivenKeyframe(values, base) {
+        const frame = {};
+        if ('opacity' in values) frame.opacity = values.opacity;
+        const parts = [];
+        if ('translateY' in values) parts.push(`translateY(${values.translateY}px)`);
+        if ('translateYPercent' in values) parts.push(`translateY(${values.translateYPercent}%)`);
+        if ('scale' in values) parts.push(`scale(${values.scale})`);
+        if (parts.length) frame.transform = (base ? [base, ...parts] : parts).join(' ');
+        return frame;
+    }
+
     function createMotionRuntime(env) {
         const effects = { 'tab-pill-slide': tabPillSlide, 'toast-timer': toastTimer };
         const active = [];
@@ -348,11 +361,39 @@
         const fx = () => (rootAttr('data-wm-fx') === 'full' ? 'full' : 'parity');
         const animations = () => (env.document && env.document.getAnimations ? env.document.getAnimations() : []);
 
+        // Value of an item at t ms: { style, done, carry? }.
+        function frameAt(item, t) {
+            if (!item.holder) return effects[item.name](item.state, t);
+            const effect = api.effectAt(item.name, t);
+            // The root switched to a family without this effect: nothing to draw.
+            if (!effect) return { style: {}, done: true };
+            return { style: drivenKeyframe(effect.values, item.state.base), done: effect.done, carry: effect.values };
+        }
+
+        // The only place that writes values: a frame tick, start() and seek() all
+        // evaluate the effect at their own t, so none of them can show a sample
+        // taken at another time.
         function paint(item, t) {
-            const frame = effects[item.name](item.state, t);
-            Object.assign(item.target.style, frame.style);
-            item.carry = frame.carry || null;
+            const frame = frameAt(item, t);
+            if (item.holder) {
+                const text = JSON.stringify(frame.style);
+                if (item.shown !== text) item.holder.effect.setKeyframes([frame.style, frame.style]);
+                item.shown = text;
+            } else {
+                Object.assign(item.target.style, frame.style);
+            }
             return frame.done;
+        }
+
+        function dropDisconnected() {
+            for (let i = active.length - 1; i >= 0; i--) if (active[i].target.isConnected === false) active.splice(i, 1);
+        }
+
+        function remove(match) {
+            const at = active.findIndex(match);
+            if (at < 0) return;
+            const [item] = active.splice(at, 1);
+            if (item.holder) item.holder.cancel();
         }
 
         function schedule() {
@@ -365,11 +406,12 @@
             scheduled = false;
             if (frozenAt !== null) return;
             const now = env.now();
+            dropDisconnected();
             for (let i = active.length - 1; i >= 0; i--) {
                 const item = active[i];
-                if (item.target.isConnected === false || paint(item, now - item.startedAt)) {
-                    active.splice(i, 1);
-                }
+                if (item.done || !paint(item, now - item.startedAt)) continue;
+                // A driven effect stays listed so that it can be sought after its end.
+                if (item.holder) item.done = true; else active.splice(i, 1);
             }
             schedule();
         }
@@ -392,14 +434,14 @@
             // for a retarget that must not lose momentum. null when at rest.
             current(name, target) {
                 const item = active.find(it => it.name === name && it.target === target);
-                if (!item) return null;
+                if (!item || (item.done && frozenAt === null)) return null;
                 const t = frozenAt === null ? env.now() - item.startedAt : frozenAt;
-                return effects[name](item.state, t).carry || null;
+                return frameAt(item, t).carry || null;
             },
             // Starts (or retargets) effect `name` on `target`.
             start(name, target, state) {
-                const old = active.findIndex(item => item.name === name && item.target === target);
-                if (old >= 0) active.splice(old, 1);
+                dropDisconnected();
+                remove(item => item.name === name && item.target === target);
                 const item = { name, target, state, startedAt: env.now() };
                 if (reduced()) {
                     paint(item, Infinity);
@@ -409,9 +451,26 @@
                 paint(item, frozenAt === null ? 0 : frozenAt);
                 schedule();
             },
+            // Plays table effect `name` on `target` (driven mode), one at a time per
+            // element. A paused animation holds the current value, because a render
+            // rewrites the inline style of server nodes. It has no timing of its own:
+            // paint() replaces its keyframes, so its currentTime never matters.
+            play(name, target, base) {
+                if (!target.animate || !api.effectAt(name, 0)) return false;
+                dropDisconnected();
+                remove(item => item.holder && item.target === target);
+                const holder = target.animate([{}, {}], { duration: 1, fill: 'both' });
+                holder.pause();
+                const item = { name, target, state: { base: base || '' }, startedAt: env.now(), holder };
+                active.push(item);
+                item.done = paint(item, frozenAt === null ? 0 : frozenAt) && frozenAt === null;
+                schedule();
+                return true;
+            },
             // Freezes every effect and document animation at local time ms.
             seek(ms) {
                 frozenAt = Number(ms) || 0;
+                dropDisconnected();
                 for (const animation of animations()) {
                     if (!stateBeforeSeek.has(animation)) stateBeforeSeek.set(animation, animation.playState);
                     animation.pause();
@@ -422,7 +481,9 @@
             resume() {
                 if (frozenAt === null) return;
                 const now = env.now();
-                for (const item of active) item.startedAt = now - frozenAt;
+                for (const item of active) {
+                    if (item.done) paint(item, Infinity); else item.startedAt = now - frozenAt;
+                }
                 frozenAt = null;
                 for (const [animation, state] of stateBeforeSeek) {
                     if (state === 'paused' || state === 'idle') continue;
@@ -577,31 +638,9 @@
         });
     }
 
-    // Driven mode (data-wm-motion-driver="js"): a class-triggered effect plays
-    // through the Web Animations API from frames sampled from effectAt, so the
-    // values are the quantised ones every engine is given and a render cannot
-    // overwrite them.
-    function drivenKeyframes(runtime, name, base) {
-        const first = runtime.effectAt(name, 0);
-        if (!first) return null;
-        const frames = [];
-        const end = Math.max(1, first.end);
-        const steps = Math.max(1, Math.ceil(end / (1000 / 60)));
-        for (let i = 0; i <= steps; i++) {
-            const v = runtime.effectAt(name, (end * i) / steps).values;
-            const frame = { offset: i / steps, easing: 'step-end' };
-            if ('opacity' in v) frame.opacity = v.opacity;
-            const parts = [];
-            if (base) parts.push(base);
-            if ('translateY' in v) parts.push(`translateY(${v.translateY}px)`);
-            if ('translateYPercent' in v) parts.push(`translateY(${v.translateYPercent}%)`);
-            if ('scale' in v) parts.push(`scale(${v.scale})`);
-            if (parts.length) frame.transform = parts.join(' ');
-            frames.push(frame);
-        }
-        return { frames, duration: end };
-    }
-
+    // Driven mode (data-wm-motion-driver="js"): a class-triggered effect is played
+    // by the runtime from effectAt, so its values are the quantised ones every
+    // engine is given.
     function bindDriven(runtime, win) {
         const doc = win.document;
         const WINDOW_CLASSES = { opening: 'window-open', closing: 'window-close', 'snap-committed': 'snap-settle' };
@@ -609,12 +648,7 @@
             ['.widget-context-menu,.widget-command-palette,.widget-dropdown-popup', 'popup-in', ''], ['.widget-dialog-overlay', 'scrim-in', '']];
         const played = new WeakMap();
         const play = (el, name, base) => {
-            if (!el.animate || played.get(el) === name) return;
-            const k = drivenKeyframes(runtime, name, base);
-            if (!k) return;
-            played.set(el, name);
-            el.animate(k.frames, { duration: k.duration, fill: 'both' });
-            if (runtime.frozenAt !== null) runtime.seek(runtime.frozenAt);
+            if (played.get(el) !== name && runtime.play(name, el, base)) played.set(el, name);
         };
         win.addEventListener('simple-render', () => {
             if (runtime.driver !== 'js') return;
