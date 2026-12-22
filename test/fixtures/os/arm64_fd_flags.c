@@ -1,5 +1,6 @@
 /* Exercise descriptor-local flags through the production EL0 SVC vector. */
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#include "arm64_allow_all_files.h"
 
 extern const unsigned char user_start[], user_end[];
 #define OPEN_FILE "adr x0, path\nmov x1, #8\nmov x8, #30\nsvc #0\n"

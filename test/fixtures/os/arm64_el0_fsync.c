@@ -1,6 +1,7 @@
 /* Real EL0 file calls via the production vector table. The fixture supplies
  * the user image and consumes its exit status, never installs descriptors. */
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#include "arm64_allow_all_files.h"
 
 extern const unsigned char fs_user_start[], fs_user_end[];
 __asm__(

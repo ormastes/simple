@@ -3,11 +3,26 @@
  * independently of guest media. Never derive authority from a directory entry.
  * No allocation, extension, directory writes or ordinary open upgrade. */
 
+/* The address space the running syscall came from. The recorded handoff root is
+ * only the last program prepared, which a nested launch changes. */
+static uint64_t svc_caller_root(void)
+{
+    uint64_t root;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(root));
+    return root & ARM64_PTE_OUTPUT_MASK;
+}
+
 static int svc_fd_visible(int fd)
 {
-    return g_svc_fds[fd].used &&
-        (!g_svc_fds[fd].grant_root ||
-         g_svc_fds[fd].grant_root == arm64_recorded_user_root);
+    return g_svc_fds[fd].used && g_svc_fds[fd].owner_root == svc_caller_root();
+}
+
+static void svc_fd_close(int fd)
+{
+    if (g_svc_fds[fd].bounce) free(g_svc_fds[fd].bounce);
+    int ri = g_svc_fds[fd].ram_index;
+    __builtin_memset(&g_svc_fds[fd], 0, sizeof(g_svc_fds[fd]));
+    svc_ram_collect(ri);
 }
 
 /* Admit only a small FAT32 volume with one-sector clusters, mirrored FATs
@@ -66,14 +81,14 @@ static int64_t svc_fat32_grant_validate(const uint8_t key[11], uint64_t lba,
     return 0;
 }
 
-/* Revoke on exit or failed entry. A custom kernel launcher that abandons a
- * pending handoff must revoke it as well. Grant reads never own a bounce. */
-void arm64_revoke_fat32_sector(uint64_t root)
+/* Close every file a program holds, sector grants included, on exit or failed
+ * entry. A custom kernel launcher that abandons a pending handoff must do the
+ * same. */
+void arm64_close_user_files(uint64_t root)
 {
     if (!root) return;
     for (int i = 3; i < SVC_MAX_FDS; i++)
-        if (g_svc_fds[i].grant_root == root)
-            __builtin_memset(&g_svc_fds[i], 0, sizeof(g_svc_fds[i]));
+        if (g_svc_fds[i].used && g_svc_fds[i].owner_root == root) svc_fd_close(i);
 }
 
 /* Called by the kernel after recording a handoff. */
@@ -95,6 +110,7 @@ int64_t arm64_preopen_fat32_sector(uint64_t root, const uint8_t key[11],
     int64_t rc = svc_fat32_grant_validate(key, lba, size, &cluster);
     if (rc) return rc;
     __builtin_memset(&g_svc_fds[fd], 0, sizeof(g_svc_fds[fd]));
+    g_svc_fds[fd].owner_root = root;
     g_svc_fds[fd].grant_root = root;
     g_svc_fds[fd].grant_base = g_arm_virtio_blk_mmio_base;
     g_svc_fds[fd].grant_lba = lba;
