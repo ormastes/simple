@@ -9,7 +9,8 @@ use std.spec.*
 use os.port.font_bundle.{SimpleOsFontBundleEntry, simpleos_font_bundle_entries,
     load_simpleos_font_bundle_entry}
 use std.common.encoding.font_registry.{selected_font_bundle_asset_pins,
-    _selected_font_bundle_asset_physical_path_from_root}
+    _selected_font_bundle_asset_physical_path_from_root, selected_font_asset_candidates}
+use std.io_runtime.{env_get, env_set, file_exists, read_file_text}
 
 fn short_leaf_is_83(name: text) -> bool:
     val parts = name.split(".")
@@ -123,3 +124,29 @@ describe "SimpleOS font legal bundle":
         ))
         expect(unpinned.valid).to_be(false)
         expect(unpinned.reason).to_equal("unpinned")
+
+    # @req REQ-004
+    it "should report a font that was never fetched as missing, not as corrupt":
+        step("Point the asset root at an empty place and load every font")
+        val saved_root = env_get("SIMPLE_ASSET_ROOT") ?? ""
+        env_set("SIMPLE_ASSET_ROOT", "build/no-such-asset-root")
+        var reasons = "|"
+        for font in selected_font_asset_candidates():
+            val loaded = load_simpleos_font_bundle_entry(SimpleOsFontBundleEntry(
+                source_path: font.local_path, guest_long_path: "/SYS/FONTS/X", guest_short_name: "X",
+            ))
+            if not reasons.contains("|" + loaded.reason + "|"): reasons = reasons + loaded.reason + "|"
+        env_set("SIMPLE_ASSET_ROOT", saved_root)
+        expect(reasons).to_equal("|missing|")
+
+    # @req REQ-004
+    it "should be able to obtain every font: committed, or pinned in the fetch manifest":
+        step("Look up each font in the tree and in config/assets/large_assets.sdn")
+        val manifest = read_file_text("config/assets/large_assets.sdn") ?? ""
+        var unobtainable = ""
+        for font in selected_font_asset_candidates():
+            if manifest.contains(font.local_path):
+                expect(manifest).to_contain("\"" + font.sha256 + "\", {font.byte_len}")
+            else if not file_exists(font.local_path):
+                unobtainable = unobtainable + font.local_path + " "
+        expect(unobtainable).to_equal("")
