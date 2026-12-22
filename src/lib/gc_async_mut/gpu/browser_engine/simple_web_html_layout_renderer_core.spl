@@ -2,6 +2,7 @@ export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_c
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{css_cascade_root_font_set, css_cascade_root_font_px, css_calc_token_valid, css_value_tokens, CSS_LENGTH_UNITS}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{web_style_cascade_memo_note_hit}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{selector_states_set_live}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{selector_group_generated_parts}
 use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
     SimpleWebInteractionState, simple_web_interaction_bits, simple_web_interaction_none
 }
@@ -3195,6 +3196,21 @@ pub fn simple_web_layout_debug_selector_parse_equivalence_with_state(
     selector_states_set_live(false)
     verdict
 
+# The text matcher's answer for one rule group. A `X::before` / `X::after` group
+# selects the generated box, which the pre-parsed path reaches through the
+# rewrite in selector_group_generated_parts; the text matcher has no
+# pseudo-element test, so X is matched on the element the box belongs to.
+fn _oracle_group_text(nodes: [HNode], ctx: SelectorContext, idx: i32, parts: [text]) -> bool:
+    val subject = selector_group_generated_parts(parts)
+    val kind = selector_rightmost_part(subject)
+    if kind != "::before" and kind != "::after":
+        return selector_group_matches_node_parts(nodes, ctx, idx, parts)
+    val origin = nodes[idx].parent as i32
+    if nodes[idx].tag != kind or origin < 0:
+        return false
+    # The rewrite appends exactly `>` and the kind to X.
+    selector_group_matches_node_parts(nodes, ctx, origin, subject.slice(0, subject.len() - 2))
+
 fn _selector_parse_equivalence(html: text, nodes: [HNode], max_nodes: i32, state_bits: [i32]) -> text:
     val rules = extract_css(html)
     val child_index = build_child_index(nodes)
@@ -3214,7 +3230,10 @@ fn _selector_parse_equivalence(html: text, nodes: [HNode], max_nodes: i32, state
             val gp_count = gp.len()
             while p < gp_count:  # cpu-lane-loop-ok: debug-only oracle: walks ONE group's parts
                 val txt = gp[p]
-                if part_count < 4096 and not text_seen_before(parts, part_count, txt):
+                # A bare `::before` / `::after` has no element part to compare;
+                # the group comparison below covers it.
+                val bare_generated = txt == "::before" or txt == "::after"
+                if part_count < 4096 and not bare_generated and not text_seen_before(parts, part_count, txt):
                     parts[part_count] = txt
                     part_count = part_count + 1
                 p = p + 1
@@ -3250,7 +3269,7 @@ fn _selector_parse_equivalence(html: text, nodes: [HNode], max_nodes: i32, state
             var gi = 0
             val tg_count = text_groups.len()
             while gi < tg_count:  # cpu-lane-loop-ok: debug-only oracle: walks ONE candidate rule's comma-groups
-                val group_text = selector_group_matches_node_parts(nodes, ctx, i, text_groups[gi])
+                val group_text = _oracle_group_text(nodes, ctx, i, text_groups[gi])
                 val group_parsed = selector_group_matches_node_parsed(nodes, ctx, i, parsed_rule_groups[gi])
                 if group_text != group_parsed:
                     return "MISMATCH group node={i} rule={ri} group={gi} text={group_text} parsed={group_parsed}"
