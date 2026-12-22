@@ -2772,7 +2772,7 @@ impl MirLowering:
         callee parameter position is in `literal_lend_params` with the literal's layout, so the callee
         either copies on entry and never keeps the incoming block or only reads scalar/text/array fields
         through it. Freed only when the call operand at that position is the literal's own Aggregate
-        register and appears nowhere else. Releases RC-counted fields (`text`/array/enum) and frees
+        register and appears nowhere else. Releases `text`/array fields and frees
         proven inline inner value-struct literal blocks recursively."""
         if positions.len() == 0 or not self.lit_arg_temp_enabled or resolved_name == "" or result.id < 0:
             return
@@ -5582,8 +5582,14 @@ impl MirLowering:
             return ""
         effective_struct_name
 
-    me rsf_rc3_counted_field_indices_v1(struct_type_name: text) -> [i64]:
-        """Field indices of `struct_type_name` that hold native RC stage-3 counted values (`Str`, `Array`, `Slice`, `Optional`, `Result`, `Enum`)."""
+    me rsf_rc3_counted_field_indices_v1(struct_type_name: text, entry_copy: bool) -> [i64]:
+        """Field indices of `struct_type_name` whose native RC stage-3 count a struct free may drop.
+
+        A read of a `text` / array field takes its own count (`rcs_counted_type`), so the field's count is the
+        struct's alone. A read of an `Optional` / `Result` / enum field takes none: the reader borrows the
+        field's count until a store or `Ret` retains it, and the struct may be freed in between. Those fields
+        are listed only for a parameter's `entry_copy`: its stores retained them, and the caller's original
+        holds its own count across the whole call. Elsewhere that count leaks, which is safe."""
         var out: [i64] = []
         val effective = self.rsf_effective_struct_layout_v1(struct_type_name)
         if effective == "":
@@ -5598,9 +5604,11 @@ impl MirLowering:
             val field_type = self.rsf_rebound_field_type_v1(effective, fi, raw_type)
             var is_counted = false
             match field_type.kind:
-                case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
+                case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                     is_counted = true
-                case HirTypeKind.Named(df_sym, _):
+                case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
+                    is_counted = entry_copy
+                case HirTypeKind.Named(df_sym, _) if entry_copy:
                     if val df_info = self.symbols.get_symbol_raw(df_sym.id):
                         if df_info.kind == SymbolKind.Enum:
                             is_counted = true
@@ -5615,10 +5623,10 @@ impl MirLowering:
             fi = fi + 1
         out
 
-    me emit_guarded_literal_struct_free_rc3_v1(struct_local: LocalId, layout: text, inner_fields: [i64]):
+    me emit_guarded_literal_struct_free_rc3_v1(struct_local: LocalId, layout: text, inner_fields: [i64], entry_copy: bool = false):
         """Native RC stage 3 guarded struct free: inside the heap-tag guard, recursively free listed inner
-        value-struct blocks, emit `rt_rc_release_value` for each RC-counted field (`text`/array/enum), then
-        call `rt_free` on the outer block."""
+        value-struct blocks, emit `rt_rc_release_value` for each field `rsf_rc3_counted_field_indices_v1`
+        lists, then call `rt_free` on the outer block."""
         var b = self.builder
         if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
             return
@@ -5649,8 +5657,8 @@ impl MirLowering:
                 var child_layout = ""
                 if effective != "" and node[0] >= 0 and node[0] < eff_types.len():
                     child_layout = self.rsf_value_struct_layout_key_v1(self.rsf_rebound_field_type_v1(effective, node[0], eff_types[node[0]]))
-                self.emit_guarded_literal_struct_free_rc3_v1(inner_word, child_layout, rsf_tree_children_v1(node))
-        val rc_fields = self.rsf_rc3_counted_field_indices_v1(effective)
+                self.emit_guarded_literal_struct_free_rc3_v1(inner_word, child_layout, rsf_tree_children_v1(node), entry_copy)
+        val rc_fields = self.rsf_rc3_counted_field_indices_v1(effective, entry_copy)
         b = self.builder
         for rc_fi in rc_fields:
             val rc_word = b.emit_get_field(mir_operand_copy(struct_local), rc_fi, MirType.i64())
