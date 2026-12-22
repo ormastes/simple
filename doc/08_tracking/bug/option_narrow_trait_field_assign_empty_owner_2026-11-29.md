@@ -151,3 +151,9 @@ runnable Simple runtime on the authoring host; CI runs the native spec.
 Returned to open. Option_narrow_trait_field_native_spec.spl with SIMPLE_SPEC_COMPILER set to Stage 2 gives 6 passed, 1 failed. The guarded shapes work; option_narrow_var_trait_field_none_traps.spl must be rejected with E-OPTION-UNGUARDED-ASSIGN but builds with exit 0 and the program ends in SIGSEGV (exit 139).
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.
+
+## 2026-12-22 Advisory Gate Fix (Kept `open` Pending Rebuilt Stage 2 Verification)
+
+- `src/compiler/80.driver/hir_typecheck_consumer_v1.spl`: added `_is_unguarded_option_assign_v1` and wired it into `collect_module_fn_value_receipt_v1` so default Advisory-profile builds promote `E-OPTION-UNGUARDED-ASSIGN` to `receipt.errors` (instead of only checking it under Warn/Deny profiles).
+- Added unit spec `test/01_unit/compiler/driver/option_unguarded_assign_advisory_gate_spec.spl` exercising `none_traps`, `var`, `val`, and `guarded_none` fixtures through `collect_module_fn_value_receipt_v1`.
+- Status stays `open` until verified end-to-end with a rebuilt Stage 2 binary.
