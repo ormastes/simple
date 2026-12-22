@@ -23,6 +23,13 @@ use std.spec.step
 
 use std.spec.{describe, it, expect, step}
 
+use app.io.mod (file_exists, file_read, dir_create, file_write)
+use compiler.driver.scv.store.{scv_init_repo}
+use compiler.driver.scv.core.{scv_meta_dir}
+use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_state}
+use compiler.driver.scv.identity_corrections.{scv_identity_correct_split, scv_identity_correct_link}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+
 extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
 
 fn _prelude(tag: text) -> [text]:
@@ -43,6 +50,21 @@ fn _run(lines: [text]) -> text:
     val combined = "{out}{err}\nexit={code}\n"
     expect(out == "" and err == "").to_equal(false)
     combined
+
+fn _split_repo(tag: text) -> text:
+    val root = "/tmp/scv-split-{tag}-{current_time_ms()}"
+    dir_create(root, true)
+    scv_init_repo(root)
+    expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+    root
+
+# Every identity file with its content.
+fn _store(root: text) -> text:
+    var out = ""
+    for name in ["file_identity_seq", "file_identity.sdn", "identity_edges.sdn", "identity_corrections.sdn"]:
+        val path = "{scv_meta_dir(root)}/{name}"
+        out = out + name + "=" + (if file_exists(path): file_read(path) else: "(none)") + "\n"
+    out
 
 describe "scv identity corrections (SCV-IMPL-I-06)":
     # @manual SCV commit gates
@@ -107,3 +129,35 @@ describe "scv identity corrections (SCV-IMPL-I-06)":
         expect(out).to_contain("ERROR — nothing was checked (unknown file id: file_99)")
         expect(out).to_contain("trace-rc=2")
         expect(out).to_contain("exit=0")
+
+describe "scv identity split refusals":
+    it "changes no store file when a path or the sequence is unusable":
+        val root = _split_repo("refuse")
+        val seq = scv_meta_dir(root) + "/file_identity_seq"
+        val before = _store(root)
+        for pair in [["a|b", "y.txt"], ["y.txt", "a|b"], ["", "y.txt"], ["y.txt", "a\nb"]]:
+            expect(scv_identity_correct_split(root, "file_1", pair[0], pair[1], "")).to_start_with("FAIL — identity split refused: ")
+            expect(_store(root)).to_equal(before)
+        # The last one has room for one id only.
+        for bad in ["-5", "99999999999999999999", "999999999999999999", "999999999999999998"]:
+            file_write(seq, bad)
+            val damaged = _store(root)
+            val out = scv_identity_correct_split(root, "file_1", "x.txt", "y.txt", "")
+            expect(out).to_start_with("FAIL — identity split refused: ")
+            expect(out).to_contain(seq)
+            expect(_store(root)).to_equal(damaged)
+
+    it "splits a file when one half keeps the old path":
+        val root = _split_repo("samepath")
+        val out = scv_identity_correct_split(root, "file_1", "a.txt", "y.txt", "")
+        expect(out).to_contain("file_1 -> file_2(a.txt) + file_3(y.txt)")
+        expect(scv_identity_state(root, "file_1")).to_equal("split")
+        expect(scv_identity_lookup_by_path(root, "a.txt")).to_equal("file_2")
+        expect(scv_identity_lookup_by_path(root, "y.txt")).to_equal("file_3")
+
+    it "refuses to link an id to a path that would shift its row":
+        val root = _split_repo("link")
+        val before = _store(root)
+        for path in ["a|b", "a\nb", ""]:
+            expect(scv_identity_correct_link(root, "file_1", path, "")).to_start_with("FAIL — identity link refused: ")
+            expect(_store(root)).to_equal(before)

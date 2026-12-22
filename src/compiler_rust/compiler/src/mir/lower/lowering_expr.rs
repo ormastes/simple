@@ -252,7 +252,15 @@ impl<'a> MirLowerer<'a> {
 
         match &expr.kind {
             HirExprKind::Integer(n) => self.lower_typed_integer_expr(*n, expr_ty),
-            HirExprKind::Float(f) => self.lower_float_expr(*f),
+            HirExprKind::Float(f) => {
+                let wide = self.lower_float_expr(*f)?;
+                // `0.1f32` as an operand must already have f32 width, or
+                // `x == 0.1f32` compares against the f64 value.
+                if expr_ty == TypeId::F32 {
+                    return Ok(self.convert_float_for_slot(TypeId::F32, TypeId::F64, wide)?.0);
+                }
+                Ok(wide)
+            }
             HirExprKind::Bool(b) => self.lower_bool_expr(*b),
             HirExprKind::String(s) => self.lower_string_expr(s.clone()),
             HirExprKind::Nil => self.lower_nil_expr(),

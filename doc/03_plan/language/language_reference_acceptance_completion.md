@@ -298,6 +298,8 @@ exported guard and its signed cursor corollary in Lean. J09 still requires conne
 to the formal gate and running the clean and uncovered reset on the qualified
 CLI.
 
+[PR #19523](https://github.com/ormastes/simple/pull/19523) (`841bc1524b968612010a09a2415d949a307e69ff`) added `--handwritten-proofs` source-bound custody checking (`scope: "handwritten_models_only"`, `grants_acceptance_credit: false`) to `check-cq-source-model.shs`. Local verification with Lean 4.33.0 (`lean_sha256: dd86e9b24990b1da425ea4af910f016e4db8f9a25c9ddad27bc6bee3690e677f`, `proofs_manifest_sha256: d22ec38c79c77915c222998cdc6246b2a7312010430236a8c1809b6996fed1b0`) passed 4/4 handwritten proofs with 0 trust bypasses and rejected both dirty `Queue.lean` and committed `sorry` negative controls. [PR #19533](https://github.com/ormastes/simple/pull/19533) (`49db65efea9fcd24e63f2f737c6f4fcda0cc8c5b`) retained J09 unbound `Runtime`-origin direct call-site diagnostics without granting proof credit (`NOT_CHECKED`). MIR-derived Lean export and J09 runtime SSpec execution remain pending an admitted Phase 3+/4 CLI.
+
 ### RV32 NVMe BRAM RTL analysis
 
 The J08 reduced-domain projection uses the real RV32 GHDL waveform. From the
@@ -2009,6 +2011,8 @@ and Node.js 20.20.2. It checked synthetic fixture generation and diagnostics,
 and handoff controls. The managed API test includes the missing and mismatched
 firmware-provider receipts introduced in [#19371](https://github.com/ormastes/simple/pull/19371).
 
+Following [PR #19532](https://github.com/ormastes/simple/pull/19532) (`4884017880627ff880c8044a5d0492bfea86c6cc`), the rerun [Typed Queue Offline Controls job](https://github.com/ormastes/simple/actions/runs/51016109374/job/157504219530) (`run 51016109374`, `db3a96212122f81ec96c3d548ad499688c3a93c2`, Ubuntu 24.04, `2026-12-22T09:04:24Z`) passed synthetic oracle and fixture generation, 345 lane and receipt controls (`run-whole-test-lanes.shs --selftest`), 11/11 managed-adapter controls (0 fail, 0 skipped, covering the `#19532` generic callback and firmware-receipt matrix), and 47/47 intake and handoff controls.
+
 Dispatch those stock controls on the current protected release revision with:
 
 ```sh
@@ -2030,3 +2034,5 @@ and native typed queue execution still require admitted tools.
 | D. Claim qualification | Firmware, platform and tool owners provide the evidence in Section 3. Publish only the routes and claims justified by their receipts, and leave open work linked to its owner. |
 
 Local smoke used the released Linux x86-64 rc.77 package, whose manifest and `PHASE` stamp identify it as Phase 1. Its slim CLI has no packaged `test` command. Running the extracted quick-reference programs with that binary is preliminary evidence about their output. It does not qualify the SDoctest runner, the current compiler build, or a native backend. Phase 4 Markdown and SSpec acceptance remain pending an admitted full CLI.
+
+Completed Wave A/D prerequisites landed on `release/1.0.0` include [#19520](https://github.com/ormastes/simple/pull/19520) (Required Gates `fetch-depth: 2` and `merge-base` fix), [#19521](https://github.com/ormastes/simple/pull/19521) (ARM64 `crt0.S` `entry-align.ld` linker alignment guard), [#19524](https://github.com/ormastes/simple/pull/19524) (`spipe_docgen` publish-time `INDEX.md` and duplicate output collision preflight), and [#19576](https://github.com/ormastes/simple/pull/19576) (`platform-wide-rc.yml` `linux-phase3-build` backfill archive, clang-only linker pins, swap, and stale peak-record pruning). Published `rc-1.0.0-rc.78`, `rc-1.0.0-rc.79`, and `rc-1.0.0-rc.80` remain `highest_phase: 1` per their attached `phase-ladder-release.sdn` manifests; `platform-wide-rc.yml` run `50945219814` produced only a Stage 2 (`PHASE=2`) `linux-x86_64` artifact before hitting its 340-minute timeout in `libbackend_c`. Phase 4 Markdown, SSpec, docgen, J09, and native typed-queue qualification remain pending an admitted Phase 3+/4 CLI.

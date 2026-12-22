@@ -6766,6 +6766,30 @@ mod tests {
         }
     }
 
+    /// A runtime callee that returns a C `double` answers in a float register.
+    /// Declared as a word, `sqrt(1.25)` printed 1.25 on LLVM native.
+    /// doc/08_tracking/bug/seed_llvm_extern_f64_return_read_as_word_2026-12-22.md
+    #[test]
+    fn extern_runtime_f64_return_is_declared_as_double() {
+        use crate::hir::TypeId;
+        for arch in [TargetArch::Aarch64, TargetArch::X86_64] {
+            let backend = LlvmBackend::new(Target::new(arch, TargetOS::Linux)).unwrap();
+            backend.create_module("f64_return").unwrap();
+            let mut func = MirFunction::new("root".to_string(), TypeId::F64, simple_parser::ast::Visibility::Public);
+            func.params.push(mir_param("x", TypeId::F64));
+            func.blocks[0].instructions.push(MirInst::Call {
+                dest: Some(VReg(1)),
+                target: CallTarget::from_name("rt_math_sqrt"),
+                args: vec![VReg(0)],
+            });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+            backend.compile_function(&func).unwrap();
+            backend.verify().unwrap();
+            let ir = backend.get_ir().unwrap();
+            assert!(ir.contains("declare double @rt_math_sqrt(double)"), "{ir}");
+        }
+    }
+
     /// A callee with no runtime spec keeps the word signature: the
     /// callee is Simple code compiled with the same all-word convention.
     #[test]

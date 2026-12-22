@@ -17,9 +17,9 @@ Audience: Maintainers of the SCV identity layer.
 use std.spec.step
 
 use std.spec.{describe, it, expect, step}
-use app.io.mod (file_exists, file_read, dir_create, file_write)
+use app.io.mod (file_exists, file_read, dir_create, file_write, file_delete)
 use compiler.driver.scv.store.{scv_init_repo}
-use compiler.driver.scv.core.{scv_chunk_path}
+use compiler.driver.scv.core.{scv_chunk_path, scv_meta_dir}
 use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_state, scv_identity_current_path, scv_identity_record_move, scv_identity_record_copy, scv_identity_record_delete, scv_identity_history, scv_identity_rows_path, scv_identity_edges_path}
 use compiler.driver.scv.entity_graph.{scv_entity_classify, scv_entity_apply, scv_entity_line_overlap_milli}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
@@ -116,6 +116,90 @@ describe "scv persistent file identity store":
         val re = scv_identity_allocate(root, "a.txt", "c3")
         expect(re == id).to_equal(false)
         expect(scv_identity_state(root, id)).to_equal("deleted")
+
+    it "never reuses an id after the sequence file is lost or damaged":
+        val root = _repo("seq")
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+        expect(scv_identity_allocate(root, "b.txt", "c1")).to_equal("file_2")
+        expect(scv_identity_record_delete(root, "b.txt", "c2")).to_equal("file_2")
+        val seq = scv_meta_dir(root) + "/file_identity_seq"
+        step("Delete the sequence file: the deleted id stays used")
+        expect(file_delete(seq)).to_equal(true)
+        expect(scv_identity_allocate(root, "c.txt", "c3")).to_equal("file_3")
+        step("Truncate and damage it: allocation goes on after the highest row")
+        file_write(seq, "")
+        expect(scv_identity_allocate(root, "d.txt", "c4")).to_equal("file_4")
+        file_write(seq, "4x")
+        expect(scv_identity_allocate(root, "e.txt", "c5")).to_equal("file_5")
+        step("A sequence ahead of the rows is kept")
+        file_write(seq, "9")
+        expect(scv_identity_allocate(root, "f.txt", "c6")).to_equal("file_10")
+
+    it "never reuses an id after the rows file is lost as well":
+        val root = _repo("rows_lost")
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+        expect(scv_identity_record_copy(root, "a.txt", "b.txt", "c1", "user_copy")).to_equal("file_2")
+        expect(file_delete(scv_meta_dir(root) + "/file_identity_seq")).to_equal(true)
+        expect(file_delete(scv_identity_rows_path(root))).to_equal(true)
+        expect(scv_identity_allocate(root, "c.txt", "c2")).to_equal("file_3")
+
+    it "gives out no id from a negative or overflowing sequence":
+        val root = _repo("seq_range")
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+        val seq = scv_meta_dir(root) + "/file_identity_seq"
+        for bad in ["-5", "9223372036854775807", "9223372036854775808", "99999999999999999999999", "999999999999999999"]:
+            file_write(seq, bad)
+            expect(scv_identity_allocate(root, "b.txt", "c2")).to_equal("")
+            expect(file_read(seq)).to_equal(bad)
+        expect(scv_identity_lookup_by_path(root, "b.txt")).to_equal("")
+
+    it "gives out the last id of the range once and never a longer one":
+        val root = _repo("seq_last")
+        val seq = scv_meta_dir(root) + "/file_identity_seq"
+        file_write(seq, "999999999999999998")
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_999999999999999999")
+        expect(scv_identity_allocate(root, "b.txt", "c1")).to_equal("")
+        expect(file_read(seq)).to_equal("999999999999999999")
+
+    it "goes on after the edge log when the rows and a valid sequence are stale":
+        val root = _repo("seq_stale")
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+        val old_rows = file_read(scv_identity_rows_path(root))
+        expect(scv_identity_allocate(root, "b.txt", "c1")).to_equal("file_2")
+        expect(scv_identity_allocate(root, "c.txt", "c1")).to_equal("file_3")
+        file_write(scv_meta_dir(root) + "/file_identity_seq", "1")
+        file_write(scv_identity_rows_path(root), old_rows)
+        expect(scv_identity_allocate(root, "d.txt", "c2")).to_equal("file_4")
+
+    it "goes on after the highest id when an old store gave out one twice":
+        val root = _repo("seq_dup")
+        for path in ["a.txt", "b.txt", "c.txt"]:
+            scv_identity_allocate(root, path, "c1")
+        step("What the old allocator left after a lost sequence: file_1 again, last")
+        file_write(scv_meta_dir(root) + "/file_identity_seq", "1")
+        file_write(scv_identity_rows_path(root), file_read(scv_identity_rows_path(root)) + "file_1|d.txt|c2|new|live\n")
+        file_write(scv_identity_edges_path(root), file_read(scv_identity_edges_path(root)) + "file_1|file_1|create|c2|1000|new|fim-1|accepted\n")
+        expect(scv_identity_allocate(root, "e.txt", "c3")).to_equal("file_4")
+
+    it "leaves a file that got no id out of the applied rows":
+        val root = _repo("apply_refused")
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+        file_write(scv_meta_dir(root) + "/file_identity_seq", "-5")
+        _chunk(root, "ck1", "a\n")
+        _chunk(root, "ck2", "b\n")
+        val rows = scv_entity_apply(root, "a.txt|f1|ck1|2|0", "a.txt|f1|ck1|2|0\nb.txt|f2|ck2|2|0", "c2")
+        expect(_joined(rows)).to_equal("unchanged|a.txt||1000\n")
+
+    it "refuses a path that would shift the fields of its row":
+        val root = _repo("unsafe")
+        expect(scv_identity_allocate(root, "a", "c1")).to_equal("file_1")
+        for path in ["b|c", "b\nc", "b\rc", ""]:
+            expect(scv_identity_allocate(root, path, "c1")).to_equal("")
+            expect(scv_identity_record_move(root, "a", path, "c2", "exact_content", 1000, "accepted")).to_equal("")
+            expect(scv_identity_record_copy(root, "a", path, "c2", "user_copy")).to_equal("")
+        expect(scv_identity_current_path(root, "file_1")).to_equal("a")
+        expect(file_read(scv_identity_rows_path(root))).to_equal("file_1|a|c1|new|live\n")
+        expect(file_read(scv_identity_edges_path(root)).split("\n").len()).to_equal(2)
 
     it "keeps ambiguous identical-content matches suggested, never accepted":
         # @req REQ-SSPEC-INTEGRATION
