@@ -14,6 +14,7 @@ use std.gc_async_mut.gpu.browser_engine.css_nth.{css_nth_parse, css_nth_index_ma
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_weight}
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
+use std.gc_async_mut.gpu.browser_engine.css_selector_list.{css_selector_list_split}
 fn unquote_css_attr_value(raw: text) -> text:
     val v = raw.trim()
     if v.byte_len() >= 2:
@@ -358,7 +359,7 @@ fn _pseudo_list_matches(
     if pseudo == "not":
         # :not(sel, ...) — match if NONE of the options match
         var j = 0
-        while j < opt_count:  # cpu-lane-loop-ok: walks the <=16 parsed :not() options, returning false at the first option that matches
+        while j < opt_count:  # cpu-lane-loop-ok: walks the parsed :not() options, returning false at the first option that matches
             val opt = options[j]
             # An option with a positional pseudo-class cannot be decided
             # without the node's sibling context; _list_ctx_matches() decides
@@ -375,7 +376,7 @@ fn _pseudo_list_matches(
     if pseudo == "is" or pseudo == "where":
         # :is(sel, ...) / :where(sel, ...) — match if ANY option matches
         var j = 0
-        while j < opt_count:  # cpu-lane-loop-ok: walks the <=16 parsed :is()/:where() options, returning true at the first option that matches
+        while j < opt_count:  # cpu-lane-loop-ok: walks the parsed :is()/:where() options, returning true at the first option that matches
             val opt = options[j]
             if opt.byte_len() > 0 and _option_needs_ctx(opt):
                 return true
@@ -682,7 +683,7 @@ fn _any_option_matches_ctx(opts: [text], nodes: [HNode], ctx: SelectorContext, i
     val nd = nodes[i]
     var j = 0
     val opt_count = opts.len()
-    while j < opt_count:  # cpu-lane-loop-ok: walks the <=16 options of ONE `of S` selector list for one node
+    while j < opt_count:  # cpu-lane-loop-ok: walks the options of ONE `of S` selector list for one node
         if opts[j].len() > 0 and simple_match_ctx(opts[j], nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw, nodes, ctx, i):
             return true
         j = j + 1
@@ -734,7 +735,7 @@ fn _nth_of_index(code: i32, opts: [text], nodes: [HNode], ctx: SelectorContext, 
         return if _any_option_matches_ctx(opts, nodes, ctx, idx): 1 else: 0 - 1
     # Length-prefixed selector list: no option text can imitate a key.
     var list_key = "|"
-    for opt in opts:  # cpu-lane-loop-ok: the <=16 options of ONE `of S` selector list
+    for opt in opts:  # cpu-lane-loop-ok: the options of ONE `of S` selector list
         list_key = list_key + opt.byte_len().to_string() + ":" + opt
     val node_key = "o" + idx.to_string() + list_key
     val total_key = "n" + parent.to_string() + list_key
@@ -1070,7 +1071,7 @@ fn _list_ctx_matches(negate: bool, opts: [text], nodes: [HNode], ctx: SelectorCo
     var matched = false
     var j = 0
     val opt_count = opts.len()
-    while j < opt_count:  # cpu-lane-loop-ok: walks the <=16 options of ONE :not()/:is()/:where() argument for one node
+    while j < opt_count:  # cpu-lane-loop-ok: walks the options of ONE :not()/:is()/:where() argument for one node
         val opt = opts[j]
         if opt.len() > 0:
             if _option_needs_ctx(opt):
@@ -1173,7 +1174,7 @@ fn _pseudo_ctx_matches(sel: text, nodes: [HNode], ctx: SelectorContext, idx: i32
                 return false
             var matched = false
             var j = 0
-            while j < opt_count and not matched:  # cpu-lane-loop-ok: walks the <=16 parsed :has() options, stopping at the first that matches
+            while j < opt_count and not matched:  # cpu-lane-loop-ok: walks the parsed :has() options, stopping at the first that matches
                 matched = _has_option_matches(
                     nodes, ctx, idx, opts[j]
                 )
@@ -1482,60 +1483,9 @@ fn parsed_attr_matches(attrs: text, t: ParsedAttr) -> bool:
 
 # Split a functional pseudo argument on top-level commas outside quotes,
 # escapes, parentheses, and attribute brackets. Returns an empty list on
-# unbalanced delimiters, unclosed quotes, >16 options, or empty options.
+# unbalanced delimiters, unclosed quotes, or empty options.
 fn _split_pseudo_options(arg: text) -> [text]:
-    var options: [text] = []
-    var opt_count = 0
-    var paren_depth = 0
-    var bracket_depth = 0
-    var quote = ""
-    var i = 0
-    val arg_len = arg.byte_len()
-    var option_start = 0
-    while i < arg_len:  # cpu-lane-loop-ok: splits ONE functional pseudo argument on top-level commas at parse/match time; bound is that argument's length
-        val ch = arg.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
-                i = i + 1
-            elif ch == quote:
-                quote = ""
-        elif ch == "\\":
-            i = i + 1
-        elif ch == "\"" or ch == "'":
-            quote = ch
-        elif ch == "(":
-            paren_depth = paren_depth + 1
-            if paren_depth + bracket_depth > 32:
-                return []
-        elif ch == ")":
-            paren_depth = paren_depth - 1
-            if paren_depth < 0:
-                return []
-        elif ch == "[":
-            bracket_depth = bracket_depth + 1
-            if paren_depth + bracket_depth > 32:
-                return []
-        elif ch == "]":
-            bracket_depth = bracket_depth - 1
-            if bracket_depth < 0:
-                return []
-        elif ch == "," and paren_depth == 0 and bracket_depth == 0:
-            if opt_count >= 16:
-                return []
-            val option = arg.substring(option_start, i).trim()
-            if option.byte_len() == 0:
-                return []
-            options.push(option)
-            opt_count = opt_count + 1
-            option_start = i + 1
-        i = i + 1
-    if paren_depth != 0 or bracket_depth != 0 or quote != "":
-        return []
-    val tail = arg.substring(option_start, arg_len).trim()
-    if tail.byte_len() == 0 or opt_count >= 16:
-        return []
-    options.push(tail)
-    options
+    css_selector_list_split(arg, CSS_SELECTOR_GROUP_CAP)
 
 fn _pseudo_code_for(name: text) -> i32:
     if name == "not":
@@ -1809,7 +1759,7 @@ fn simple_match_parsed(
             val opts = p.pseudo_opts[pi]
             var j = 0
             val opt_count = opts.len()
-            while j < opt_count:  # cpu-lane-loop-ok: walks the <=16 pre-split :not() options, returning false at the first that matches
+            while j < opt_count:  # cpu-lane-loop-ok: walks the pre-split :not() options, returning false at the first that matches
                 if not _option_needs_ctx(opts[j]) and simple_match(opts[j], tag, cls, class_words, id, attrs, 1):
                     return false
                 j = j + 1
@@ -1818,7 +1768,7 @@ fn simple_match_parsed(
             var any_matched = false
             var j = 0
             val opt_count = opts.len()
-            while j < opt_count and not any_matched:  # cpu-lane-loop-ok: walks the <=16 pre-split :is()/:where() options, stopping at the first that matches
+            while j < opt_count and not any_matched:  # cpu-lane-loop-ok: walks the pre-split :is()/:where() options, stopping at the first that matches
                 any_matched = _option_needs_ctx(opts[j]) or simple_match(opts[j], tag, cls, class_words, id, attrs, 1)
                 j = j + 1
             if not any_matched:
@@ -1891,7 +1841,7 @@ fn _pseudo_ctx_matches_parsed(
             var matched = false
             var j = 0
             val opt_count = opts.len()
-            while j < opt_count and not matched:  # cpu-lane-loop-ok: walks the <=16 pre-split :has() options, stopping at the first that matches
+            while j < opt_count and not matched:  # cpu-lane-loop-ok: walks the pre-split :has() options, stopping at the first that matches
                 matched = _has_option_matches(nodes, ctx, idx, opts[j])
                 j = j + 1
             if not matched:
@@ -2191,78 +2141,7 @@ fn selector_ancestor_keys_present(counts: Dict<text, i32>, keys: [text]) -> bool
     true
 
 fn split_selector_groups(sel: text) -> [text]:
-    var depth = 0
-    var i = 0
-    val sel_len = sel.byte_len()
-    var quote = ""
-    var group_count = 0
-    var group_start = 0
-    while i < sel_len:  # cpu-lane-loop-ok: counting pass over ONE selector's characters to size the comma-group array; bound is that selector's length
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
-                i = i + 1
-            elif ch == quote:
-                quote = ""
-        elif ch == "\\":
-            i = i + 1
-        elif ch == "\"" or ch == "'":
-            quote = ch
-        elif ch == "(" or ch == "[":
-            depth = depth + 1
-            if depth > 32:
-                return []
-        elif ch == ")" or ch == "]":
-            depth = depth - 1
-            if depth < 0:
-                return []
-        elif ch == "," and depth == 0:
-            if sel.substring(group_start, i).trim().byte_len() == 0:
-                return []
-            group_count = group_count + 1
-            if group_count >= CSS_SELECTOR_GROUP_CAP:
-                return []
-            group_start = i + 1
-        i = i + 1
-    if depth != 0 or quote != "":
-        return []
-    if sel.substring(group_start, sel_len).trim().byte_len() == 0:
-        return []
-    group_count = group_count + 1
-    if group_count == 0 or group_count > CSS_SELECTOR_GROUP_CAP:
-        return []
-    var groups: [text] = [""; group_count]
-    depth = 0
-    quote = ""
-    i = 0
-    var group_i = 0
-    group_start = 0
-    while i < sel_len and group_i < group_count:  # cpu-lane-loop-ok: emit pass over the same selector, filling the <=CSS_SELECTOR_GROUP_CAP group array
-        val ch = sel.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
-                i = i + 1
-            elif ch == quote:
-                quote = ""
-        elif ch == "\\":
-            i = i + 1
-        elif ch == "\"" or ch == "'":
-            quote = ch
-        elif ch == "(" or ch == "[":
-            depth = depth + 1
-        elif ch == ")" or ch == "]":
-            if depth > 0:
-                depth = depth - 1
-        elif ch == "," and depth == 0:
-            groups[group_i] = sel.substring(group_start, i).trim()
-            group_i = group_i + 1
-            group_start = i + 1
-        i = i + 1
-    if group_i < groups.len():
-        val tail = sel.substring(group_start, sel_len).trim()
-        if tail.byte_len() > 0:
-            groups[group_i] = tail
-    groups
+    css_selector_list_split(sel, CSS_SELECTOR_GROUP_CAP)
 
 # Surround every top-level combinator (`>`, `+`, `~`) with spaces so that
 # selector_group_parts() emits it as its own token. "Top level" excludes
