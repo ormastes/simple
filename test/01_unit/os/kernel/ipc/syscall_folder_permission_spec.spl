@@ -1,0 +1,352 @@
+"""
+## Purpose and audience
+Folder and file status system calls: a program may make, remove, list or look up
+only what its permission record allows. Runs the real handlers over a small
+FAT32 disk and simulated user memory, for kernel maintainers.
+"""
+# @req REQ-SSPEC-OS
+use std.spec.{describe, it, expect, step}
+use std.fs_driver.block_device.{BlockDevice}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read8, mmio_write64}
+use os.kernel.fs.fat32.{Fat32Filesystem, fat32_mount_publish, fat32_mount_clear}
+use os.kernel.ipc.capability.{CapabilityManager}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.syscall_file.{
+    _handle_file_mkdir, _handle_file_readdir, _handle_file_rmdir, _handle_file_stat,
+    _handle_file_unlink, cwd_set
+}
+use os.kernel.loader.spawn_recipes.{
+    spawn_recipe_grants, SPAWN_RECIPE_CLANG_COMPILE_DBFS, SPAWN_RECIPE_LLD_LINK_DBFS,
+    SPAWN_RECIPE_CLANG_HELLO_DBFS
+}
+use os.kernel.memory.vmm_core.{vmm_publish_kernel_pml4}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet, CapabilityToken}
+use os.kernel.types.syscall_types.{SyscallArgs}
+use os.kernel.types.task_types.{TaskId}
+
+val _STAT: u64 = 34
+val _MKDIR: u64 = 35
+val _READDIR: u64 = 36
+val _UNLINK: u64 = 39
+val _RMDIR: u64 = 45
+val _USER: u64 = 0x7000
+val _DATA: u64 = 0x124000
+val _BUFFER: u64 = 0x200
+
+struct MockSector:
+    lba: u64
+    data: [u8]
+
+class MockDev:
+    sectors: [MockSector]
+
+impl MockDev:
+    static fn new() -> MockDev:
+        MockDev(sectors: [])
+
+    me fn with_sector(lba: u64, data: [u8]) -> MockDev:
+        self.sectors.push(MockSector(lba: lba, data: data))
+        self
+
+impl BlockDevice for MockDev:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        var i = 0
+        while i < self.sectors.len():
+            if self.sectors[i].lba == lba:
+                return Ok(self.sectors[i].data)
+            i = i + 1
+        Ok(_poison_sector())
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        var i = 0
+        while i < self.sectors.len():
+            if self.sectors[i].lba == lba:
+                self.sectors[i] = MockSector(lba: lba, data: data)
+                return Ok(true)
+            i = i + 1
+        self.sectors.push(MockSector(lba: lba, data: data))
+        Ok(true)
+
+    fn sector_size() -> u32:
+        512u32
+
+fn _zero_sector() -> [u8]:
+    var b: [u8] = []
+    var i = 0
+    while i < 512:
+        b.push(0u8)
+        i = i + 1
+    b
+
+fn _poison_sector() -> [u8]:
+    var b: [u8] = []
+    var i = 0
+    while i < 512:
+        b.push(0xAAu8)
+        i = i + 1
+    b
+
+fn _poke32(buf: [u8], offset: i32, value: u32) -> [u8]:
+    buf[offset]     = (value & 0xFFu32).to_u8()
+    buf[offset + 1] = ((value >> 8u32)  & 0xFFu32).to_u8()
+    buf[offset + 2] = ((value >> 16u32) & 0xFFu32).to_u8()
+    buf[offset + 3] = ((value >> 24u32) & 0xFFu32).to_u8()
+    buf
+
+fn _put_entry(sec: [u8], off: i32, base: text, ext: text, attr: u8, cluster: u32, size: u32) -> [u8]:
+    var s = sec
+    var i = 0
+    while i < 8:
+        if i < base.len():
+            s[off + i] = base.char_code_at(i).to_u8()
+        else:
+            s[off + i] = 0x20u8
+        i = i + 1
+    var j = 0
+    while j < 3:
+        if j < ext.len():
+            s[off + 8 + j] = ext.char_code_at(j).to_u8()
+        else:
+            s[off + 8 + j] = 0x20u8
+        j = j + 1
+    s[off + 11] = attr
+    val hi = (cluster >> 16u32) & 0xFFFFu32
+    val lo = cluster & 0xFFFFu32
+    s[off + 20] = (hi & 0xFFu32).to_u8()
+    s[off + 21] = ((hi >> 8u32) & 0xFFu32).to_u8()
+    s[off + 26] = (lo & 0xFFu32).to_u8()
+    s[off + 27] = ((lo >> 8u32) & 0xFFu32).to_u8()
+    s = _poke32(s, off + 28, size)
+    s
+
+fn _fat_sector() -> [u8]:
+    var f = _zero_sector()
+    f = _poke32(f, 0,  0x0FFFFFF8u32)     # media descriptor
+    f = _poke32(f, 4,  0x0FFFFFFFu32)     # cluster 1 reserved
+    f = _poke32(f, 8,  0x0FFFFFFFu32)     # cluster 2 = root dir, EOC
+    f = _poke32(f, 60, 0x0FFFFFFFu32)     # cluster 15 = /FILE.O decoy, EOC
+    f
+
+fn _root_dir() -> [u8]:
+    var s = _zero_sector()
+    s = _put_entry(s, 0, "FILE", "O", 0x20u8, 15u32, 11u32)   # decoy, size 11
+    s
+
+fn _make_dev() -> MockDev:
+    var dev = MockDev.new()
+    dev = dev.with_sector(32u64, _fat_sector())
+    dev = dev.with_sector(64u64, _root_dir())
+    dev
+
+# A filesystem view built from whatever the device holds RIGHT NOW.
+fn _fs_from(dev: MockDev) -> Fat32Filesystem:
+    val r = dev.read_sector(64u64)
+    Fat32Filesystem.make_for_dirent_test(32u32, 64u32, 512u32, 1u32, 32u32, r.unwrap())
+
+# ============================================================================
+# One program, one disk
+# ============================================================================
+
+var _disk: MockDev = MockDev.new()
+var _sched: Scheduler = Scheduler.new_bootstrap()
+var _ipc: IpcManager = IpcManager.new()
+
+fn _grants(kinds: [CapabilityKind]) -> CapabilitySet:
+    var tokens: [CapabilityToken] = []
+    for kind in kinds:
+        tokens.push(CapabilityToken(kind: kind, generation: 1u64, owner: 0u64,
+            token_id: tokens.len() as u64 + 1u64, parent_token_id: 0u64, depth: 0))
+    CapabilitySet(caps: tokens, is_pledged: true)
+
+fn _launch(kinds: [CapabilityKind]):
+    """A disk holding /FILE.O, /usr/old and /srv/data/x, and a program with these grants."""
+    mmio_reset_for_test()
+    mmio_write64(0x120000, 0x121007)
+    mmio_write64(0x121000, 0x122007)
+    mmio_write64(0x122000, 0x123007)
+    mmio_write64(0x123038, 0x124007)
+    vmm_publish_kernel_pml4(0x120000, 0)
+    _disk = _make_dev()
+    var fs = _fs_from(_disk)
+    for folder in ["/usr", "/usr/old", "/srv", "/srv/data", "/srv/data/x"]:
+        val _made = fs.mkdir_at(_disk, folder)
+    fat32_mount_publish(fs, _disk)
+    _sched = Scheduler.new_bootstrap()
+    _ipc = IpcManager.new()
+    _ipc.cap_manager.init_task(_sched.get_current(), _grants(kinds))
+
+fn _call(id: u64, path: text) -> i64:
+    var word: u64 = 0
+    var i: u64 = 0
+    while i < path.byte_len() as u64:
+        word = word | ((path.byte_at(i as i64) as u64) << ((i % 8) * 8))
+        if i % 8 == 7 or i + 1 == path.byte_len() as u64:
+            mmio_write64(_DATA + i - (i % 8), word)
+            word = 0
+        i = i + 1
+    val args = SyscallArgs(id: id, arg0: _USER, arg1: path.byte_len() as u64,
+        arg2: _USER + _BUFFER, arg3: 256u64, arg4: 0u64, arg5: 0u64)
+    val result = if id == _STAT: _handle_file_stat(args, _sched, _ipc)
+    elif id == _MKDIR: _handle_file_mkdir(args, _sched, _ipc)
+    elif id == _READDIR: _handle_file_readdir(args, _sched, _ipc)
+    elif id == _RMDIR: _handle_file_rmdir(args, _sched, _ipc)
+    else: _handle_file_unlink(args, _sched, _ipc)
+    result.value
+
+fn _on_disk(path: text) -> bool:
+    """Look again through a fresh view, so a cached change does not count."""
+    var fs = _fs_from(_disk)
+    fs.stat_at(_disk, path).is_ok()
+
+fn _read(path: text) -> CapabilityKind:
+    CapabilityKind.FileRead(path_prefix: path)
+
+fn _write(path: text) -> CapabilityKind:
+    CapabilityKind.FileWrite(path_prefix: path)
+
+fn _create(path: text) -> CapabilityKind:
+    CapabilityKind.FileCreate(path_prefix: path)
+
+describe "folder calls":
+    it "makes a folder only with create permission":
+        step("Hold read and write, then create")
+        _launch([_read("/"), _write("/")])
+        expect(_call(_MKDIR, "/usr/new")).to_equal(-1)
+        expect(_on_disk("/usr/new")).to_equal(false)
+        _launch([_create("/usr")])
+        expect(_call(_MKDIR, "/usr/new")).to_equal(0)
+        expect(_on_disk("/usr/new")).to_equal(true)
+        expect(_call(_MKDIR, "/etc")).to_equal(-1)
+        expect(_on_disk("/etc")).to_equal(false)
+
+    it "removes a folder only with write permission":
+        step("Hold read and create, then write")
+        _launch([_read("/"), _create("/")])
+        expect(_call(_RMDIR, "/usr/old")).to_equal(-1)
+        expect(_on_disk("/usr/old")).to_equal(true)
+        _launch([_write("/usr/old")])
+        expect(_call(_RMDIR, "/usr/old")).to_equal(0)
+        expect(_on_disk("/usr/old")).to_equal(false)
+
+    it "lists a folder only with read permission":
+        step("Hold write and create, then read")
+        _launch([_write("/"), _create("/")])
+        expect(_call(_READDIR, "/usr")).to_equal(-1)
+        expect(mmio_read8(_DATA + _BUFFER).to_i64()).to_equal(0)
+        _launch([_read("/usr")])
+        expect(_call(_READDIR, "/usr")).to_equal(3)
+        expect(_call(_READDIR, "/")).to_equal(-1)
+
+    it "gives the same answer for a refused path that exists and one that does not":
+        step("Refusal must come before the disk is read")
+        _launch([_read("/tmp"), _write("/tmp"), _create("/tmp")])
+        for call in [_MKDIR, _READDIR, _RMDIR, _UNLINK]:
+            expect(_call(call, "/usr")).to_equal(-1)
+            expect(_call(call, "/nothere")).to_equal(-1)
+        expect(_call(_STAT, "/usr")).to_equal(-2)
+        expect(_call(_STAT, "/nothere")).to_equal(-2)
+
+    it "uses the path that was checked":
+        step("Use relative names, and climb out of the granted folder")
+        _launch([_create("/usr"), _read("/usr")])
+        expect(cwd_set(_sched.get_current().id, [47u8, 117u8, 115u8, 114u8])).to_equal(true)
+        expect(_call(_MKDIR, "new")).to_equal(0)
+        expect(_on_disk("/usr/new")).to_equal(true)
+        expect(_on_disk("/new")).to_equal(false)
+        expect(_call(_STAT, "old")).to_equal(0)
+        expect(_call(_MKDIR, "../evil")).to_equal(-1)
+        expect(_call(_STAT, "../FILE.O")).to_equal(-2)
+        expect(cwd_set(_sched.get_current().id, [47u8])).to_equal(true)
+
+    it "refuses protected data even with every file permission":
+        step("Nothing serves these calls under /srv/data")
+        _launch([_read("/"), _write("/"), _create("/")])
+        for call in [_MKDIR, _READDIR, _RMDIR, _UNLINK]:
+            expect(_call(call, "/srv/data/x")).to_equal(-1)
+        expect(_call(_STAT, "/srv/data/x")).to_equal(-2)
+        expect(_on_disk("/srv/data/x")).to_equal(true)
+
+describe "file status":
+    it "answers for a granted file, its folders, and nothing else":
+        step("Hold one permission on one file")
+        for grant in [_read("/usr/old"), _write("/usr/old"), _create("/usr/old"),
+                CapabilityKind.FileExec(path_prefix: "/usr/old")]:
+            _launch([grant])
+            expect(_call(_STAT, "/usr/old")).to_equal(0)
+            expect(_call(_STAT, "/usr")).to_equal(0)
+            expect(_call(_STAT, "/FILE.O")).to_equal(-2)
+        step("The size reaches the program")
+        _launch([_write("/FILE.O")])
+        expect(_call(_STAT, "/FILE.O")).to_equal(0)
+        expect(mmio_read8(_DATA + _BUFFER + 48).to_i64()).to_equal(11)
+
+    it "matches whole folder names, and needs a live record with a file grant":
+        step("Ask the permission owner directly")
+        val task = TaskId(id: 7u64)
+        var mgr = CapabilityManager.new()
+        expect(mgr.check_file_inspect(task, "/")).to_equal(false)
+        mgr.init_task(task, _grants([_read("/tmp/x")]))
+        expect(mgr.check_file_inspect(task, "/")).to_equal(true)
+        expect(mgr.check_file_inspect(task, "/tmp")).to_equal(true)
+        expect(mgr.check_file_inspect(task, "/tmp/x/y")).to_equal(true)
+        expect(mgr.check_file_inspect(task, "/tm")).to_equal(false)
+        expect(mgr.check_file_inspect(task, "/tmp/xy")).to_equal(false)
+        val networked = TaskId(id: 8u64)
+        mgr.init_task(networked, _grants([CapabilityKind.NetConnect(port: 80u16)]))
+        expect(mgr.check_file_inspect(networked, "/")).to_equal(false)
+        step("Only the first task may hold everything without listing it")
+        val first = TaskId(id: 1u64)
+        mgr.init_task(first, CapabilitySet.full())
+        expect(mgr.check_file_inspect(first, "/any")).to_equal(true)
+        val other = TaskId(id: 9u64)
+        mgr.init_task(other, CapabilitySet.full())
+        expect(mgr.check_file_inspect(other, "/any")).to_equal(false)
+
+    it "lets the in-guest compiler and linker look up what their recipes grant":
+        step("Use the real recipes; a missing include folder must read as missing")
+        for recipe in [SPAWN_RECIPE_CLANG_COMPILE_DBFS, SPAWN_RECIPE_LLD_LINK_DBFS,
+                SPAWN_RECIPE_CLANG_HELLO_DBFS]:
+            var kinds: [CapabilityKind] = []
+            for grant in spawn_recipe_grants(recipe):
+                kinds.push(grant.requested)
+            val task = TaskId(id: 7u64)
+            var mgr = CapabilityManager.new()
+            mgr.init_task(task, _grants(kinds))
+            val output = if recipe == SPAWN_RECIPE_CLANG_COMPILE_DBFS: "/dbfs/work/hello.o"
+            else: "/dbfs/work/hello.elf"
+            for path in ["/", "/dbfs", "/dbfs/work", output]:
+                expect(mgr.check_file_inspect(task, path)).to_equal(true)
+            expect(mgr.check_file_inspect(task, "/usr/include")).to_equal(false)
+            expect(mgr.check_file_inspect(task, "/dbfs/work/other.c")).to_equal(false)
+        step("The bring-up launcher gives its programs the full record")
+        val launched = TaskId(id: 8u64)
+        var full = CapabilityManager.new()
+        full.init_task_record(launched, true)
+        expect(full.check_file_inspect(launched, "/usr/include")).to_equal(true)
+
+    it "refuses once the program's session has ended":
+        step("Tear the session down after a successful look")
+        val task = TaskId(id: 7u64)
+        var mgr = CapabilityManager.new()
+        mgr.init_task(task, _grants([_read("/tmp")]))
+        val session = mgr.open_system("root", CapabilitySet.full(), 10u64)
+        mgr.bind_task_to_session(task, session.id)
+        expect(mgr.check_file_inspect(task, "/tmp")).to_equal(true)
+        mgr.session_teardown(session)
+        expect(mgr.check_file_inspect(task, "/tmp")).to_equal(false)
+
+    it "needs both the grant and the unveiled path":
+        step("Unveil one folder, and one path with no permission")
+        val task = TaskId(id: 7u64)
+        var mgr = CapabilityManager.new()
+        mgr.init_task(task, _grants([_read("/home")]))
+        mgr.unveil(task, "/home/me", "r")
+        mgr.unveil(task, "/home/hidden", "")
+        mgr.unveil(task, "/etc", "r")
+        expect(mgr.check_file_inspect(task, "/home/me/a")).to_equal(true)
+        expect(mgr.check_file_inspect(task, "/home")).to_equal(true)
+        expect(mgr.check_file_inspect(task, "/home/other")).to_equal(false)
+        expect(mgr.check_file_inspect(task, "/home/hidden")).to_equal(false)
+        expect(mgr.check_file_inspect(task, "/etc")).to_equal(false)
+        fat32_mount_clear()
