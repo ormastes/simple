@@ -1253,7 +1253,7 @@ impl InterpreterBackendImpl:
         ctx.env.take_lent_array()
         res
 
-    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span, bracket_slice: bool = false) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
         # A call-computed receiver index runs once; write-backs (um_pin, the
         # mutating builtins) reuse its value.
@@ -1343,6 +1343,16 @@ impl InterpreterBackendImpl:
         val um_kept = self.xfer_release(um_xfer, ctx)
         match recv:
             case Value.String(s):
+                # `s[a:b]` cuts by code point; `s.slice(a, b)` below by byte.
+                if bracket_slice and a.len() > 0:
+                    match a[0]:
+                        case Value.Int(cp0):
+                            if a.len() == 1:
+                                return Ok(backend_value_string_v1(s[cp0:]))
+                            match a[1]:
+                                case Value.Int(cp1): return Ok(backend_value_string_v1(s[cp0:cp1]))
+                                case _: return Ok(backend_value_string_v1(s[cp0:]))
+                        case _: ()
                 match method_name:
                     case "len" | "length": return Ok(backend_value_int_v1(s.len()))
                     case "is_empty": return Ok(backend_value_bool_v1(s.len() == 0))
@@ -1416,9 +1426,9 @@ impl InterpreterBackendImpl:
                                         case "slice": return Ok(backend_value_string_v1(s.slice(i0, i1)))
                                         case _: ()
                                 case _:
-                                    # Open-ended `s[a:]` arrives with a non-Int end bound.
+                                    # An end bound that is not an Int: cut to the last byte.
                                     if method_name == "slice":
-                                        return Ok(backend_value_string_v1(s.slice(i0, s.len())))
+                                        return Ok(backend_value_string_v1(s.slice(i0, s.byte_len())))
                         case Value.String(f0):
                             match a[1]:
                                 case Value.Int(start):
@@ -1441,7 +1451,7 @@ impl InterpreterBackendImpl:
                             match method_name:
                                 case "repeat": return Ok(backend_value_string_v1(s.repeat(n)))
                                 case "substring": return Ok(backend_value_string_v1(s.substring(n, s.byte_len())))
-                                case "slice": return Ok(backend_value_string_v1(s.slice(n, s.len())))
+                                case "slice": return Ok(backend_value_string_v1(s.slice(n, s.byte_len())))
                                 case "byte_at": return Ok(backend_value_int_v1(s.byte_at(n) as i64))
                                 case "char_code_at": return Ok(backend_value_int_v1(_interp_text_char_code_at(s, n)))
                                 case "char_at": return Ok(backend_value_string_v1(s.substring(n, n + 1)))
