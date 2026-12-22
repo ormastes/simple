@@ -5,7 +5,8 @@
 #   pump_reclaim_main pump <events> <slots> <fifo_bytes> <close_pct> <reuse 0|1> <text 0|1> <scoped 0|1> <batch>
 #   pump_reclaim_main u64 <events> <scoped 0|1>
 #   pump_reclaim_main kdf <logins> <nested 0|1|2>   (2: one batch scope with checkpoints)
-#   pump_reclaim_main escape | misuse | panic
+#   pump_reclaim_main shapes <accepts> <scoped 0|1>
+#   pump_reclaim_main escape | misuse | panic | oob
 #
 # Run under `/usr/bin/time -v` and with MALLOC_PERTURB_=165.
 
@@ -209,10 +210,12 @@ fn step(server: Server) -> i64:
 
 # One scope for several events (a run_once batch).
 fn pump_batch(server: Server, count: i64) -> i64:
-    val began = event_begin(server.meter)
+    var began = event_begin(server.meter)
     var done = 0
     while done < count:
         step(server)
+        # Only scalars are live here: a checkpoint frees like event_end.
+        began = event_checkpoint(server.meter, began, server, 1048576)
         done = done + 1
     event_end(server.meter, began, server)
     done
@@ -477,9 +480,18 @@ fn run_misuse() -> i64:
         return 1
     0
 
+# rc.78 behaviour a server author has to know: what an out-of-range index does.
+fn run_oob() -> i64:
+    val small = byte_zeros(4)
+    val got = small[100] as i64
+    print "oob read of index 100 in a 4 byte array returned {got}"
+    small[200] = 7u8
+    print "oob write of index 200 returned; len={small.len()}"
+    0
+
 fn panic_step(server: Server) -> i64:
-    val empty: [u8] = []
-    empty[next_rand(server) + 5] as i64
+    panic("boom inside an event scope")
+    1
 
 fn run_panic() -> i64:
     val server = new_server(1, 1024, 0, true, false)
@@ -487,6 +499,186 @@ fn run_panic() -> i64:
     val code = panic_step(server)
     event_end(server.meter, began, server)
     print "panic survived code={code} state={transient_array_scope_state_v1()}"
+    0
+
+# The shapes lane L1's pump keeps: a struct of function values per session, an
+# enum with array and text payloads queued across events, [text], optional
+# fields, objects created per accept and removed in place, and the event
+# wrapper as a `me` method passing `self`.
+enum Act:
+    Send(data: [u8])
+    Close(reason: text)
+    Note(code: i64)
+
+struct Sess:
+    on_bytes: fn([u8], i64) -> [Act]
+    on_close: fn(text, i64) -> i64
+    pending: fn() -> i64
+
+class SessState:
+    id: i64
+    peer: text
+    seen: i64
+    principal: text?
+
+fn sess_on_bytes(state: SessState, data: [u8], now: i64) -> [Act]:
+    state.seen = state.seen + 1
+    state.principal = Some("user-{state.id}-{now}")
+    var echo: [u8] = []
+    for b in data:
+        echo.push(b)
+    echo.push((state.id % 251).to_u8())
+    [Act.Send(echo), Act.Close("bye-{state.id}-{now}"), Act.Note(state.id * 7 + now)]
+
+fn sess_on_close(state: SessState, reason: text, now: i64) -> i64:
+    if reason != "closing-{state.id}":
+        return -1
+    state.id * 1000 + state.seen
+
+fn make_sess(state: SessState) -> Sess:
+    Sess(on_bytes: \data, now: sess_on_bytes(state, data, now),
+        on_close: \reason, now: sess_on_close(state, reason, now),
+        pending: \: state.seen)
+
+class ShapePump:
+    meter: EventReclaim
+    sessions: [Sess]
+    states: [SessState]
+    names: [text]
+    ops: [Act]
+    last: [u8]?
+    last_now: i64
+    errors: i64
+    accepted: i64
+    closed: i64
+
+    me bad(code: i64) -> i64:
+        self.errors = self.errors + 1
+        code
+
+    me accept(n: i64) -> i64:
+        val state = SessState(id: n, peer: "10.0.{n % 250}.{n % 199}:{40000 + n % 20000}", seen: 0, principal: None)
+        self.states.push(state)
+        self.sessions.push(make_sess(state))
+        self.names.push("conn-{n}")
+        self.accepted = self.accepted + 1
+        1
+
+    me deliver(n: i64) -> i64:
+        val data = request_line(n, n)
+        var i = 0
+        while i < self.sessions.len():
+            for act in self.sessions[i].on_bytes(data, n):
+                self.ops.push(act)
+            i = i + 1
+        self.last = Some(data)
+        self.last_now = n
+        self.ops.len()
+
+    # Runs in the event AFTER deliver: everything checked here crossed an
+    # event_end.
+    me drain(n: i64) -> i64:
+        val want = request_line(self.last_now, self.last_now)
+        if val kept = self.last:
+            if kept.len() != want.len() or kept[0] != want[0] or kept[kept.len() - 1] != want[want.len() - 1]:
+                return self.bad(-2)
+        else:
+            return self.bad(-3)
+        if self.ops.len() != self.sessions.len() * 3:
+            return self.bad(-4)
+        var i = 0
+        while i < self.states.len():
+            val state = self.states[i]
+            match self.ops[i * 3]:
+                Act.Send(data):
+                    if data.len() != want.len() + 1 or (data[want.len()] as i64) != state.id % 251 or data[3] != want[3]:
+                        self.bad(-5)
+                _:
+                    self.bad(-6)
+            match self.ops[i * 3 + 1]:
+                Act.Close(reason):
+                    if reason != "bye-{state.id}-{self.last_now}":
+                        self.bad(-7)
+                _:
+                    self.bad(-8)
+            match self.ops[i * 3 + 2]:
+                Act.Note(code):
+                    if code != state.id * 7 + self.last_now:
+                        self.bad(-9)
+                _:
+                    self.bad(-10)
+            if self.names[i] != "conn-{state.id}":
+                self.bad(-11)
+            if self.sessions[i].pending() != state.seen:
+                self.bad(-12)
+            if val who = state.principal:
+                if who != "user-{state.id}-{self.last_now}":
+                    self.bad(-13)
+            else:
+                self.bad(-14)
+            i = i + 1
+        while self.ops.len() > 0:
+            self.ops.pop()
+        1
+
+    # Removes the oldest session in place (swap with the last, pop).
+    me close_oldest(n: i64) -> i64:
+        val state = self.states[0]
+        if self.sessions[0].on_close("closing-{state.id}", n) != state.id * 1000 + state.seen:
+            self.bad(-15)
+        val tail = self.sessions.len() - 1
+        self.sessions[0] = self.sessions[tail]
+        self.states[0] = self.states[tail]
+        self.names[0] = self.names[tail]
+        self.sessions.pop()
+        self.states.pop()
+        self.names.pop()
+        self.closed = self.closed + 1
+        1
+
+    me step(kind: i64, n: i64) -> i64:
+        if kind == 0:
+            return self.accept(n)
+        if kind == 1:
+            return self.deliver(n)
+        if kind == 2:
+            return self.drain(n)
+        self.close_oldest(n)
+
+    me event(kind: i64, n: i64, scoped: bool) -> i64:
+        if not scoped:
+            return self.step(kind, n)
+        val began = event_begin(self.meter)
+        val code = self.step(kind, n)
+        event_end(self.meter, began, self)
+        code
+
+fn run_shapes(args: [text]) -> i64:
+    val accepts = to_i(args[2])
+    val scoped = args[3] == "1"
+    val pump = ShapePump(meter: EventReclaim.new(0), sessions: [], states: [], names: [], ops: [],
+        last: None, last_now: 0, errors: 0, accepted: 0, closed: 0)
+    var n = 1
+    while n <= 16:
+        pump.event(0, n, scoped)
+        pump.event(1, n, scoped)
+        pump.event(2, n, scoped)
+        if pump.sessions.len() > 8:
+            pump.event(3, n, scoped)
+        n = n + 1
+    pump.meter.rebase()
+    val base = pump.accepted
+    while n <= accepts + 16:
+        pump.event(0, n, scoped)
+        pump.event(1, n, scoped)
+        pump.event(2, n, scoped)
+        if pump.sessions.len() > 8:
+            pump.event(3, n, scoped)
+        n = n + 1
+    val made = pump.accepted - base
+    print "shapes accepts={made} scoped={scoped} errors={pump.errors} live={pump.sessions.len()} closed={pump.closed} events={pump.meter.events} unscoped={pump.meter.unscoped} poisoned={pump.meter.poisoned} kept_bytes={pump.meter.retained_bytes()} kept_objects={pump.meter.retained_objects()}"
+    if pump.errors != 0 or pump.meter.poisoned or pump.sessions.len() != 8:
+        return 1
     0
 
 fn main() -> i64:
@@ -504,5 +696,9 @@ fn main() -> i64:
         return run_misuse()
     if which == "panic":
         return run_panic()
+    if which == "oob":
+        return run_oob()
+    if which == "shapes" and args.len() > 3:
+        return run_shapes(args)
     print "usage: pump <events> <slots> <fifo_bytes> <close_pct> <reuse> <text> <scoped> | kdf <logins> <nested> | escape | misuse | panic"
     2

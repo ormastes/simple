@@ -126,9 +126,30 @@ Native specs for services run with `MALLOC_PERTURB_=165`: the escape case
 reach) then loses its data in most of 200 events (168 and 180 in two runs)
 instead of appearing to work.
 
-A runtime panic inside a scope was not exercised. Note that on rc.78 an
-out-of-range read of an empty `[u8]` returned 0 and the program continued
-(`pump_reclaim_main panic`); servers must bounds-check input themselves.
+6. **Other code on the event loop's thread.** A timer callback, a task or a
+   signal-driven handler that runs on that thread between `event_begin` and
+   `event_end` allocates into the event's scope. Whatever it keeps must hang
+   off the root too.
+7. **`event_checkpoint`.** It frees like `event_end`, in the middle of a
+   batch. No heap-valued local may be live across it; the function that calls
+   it holds scalars only.
+8. **The I/O driver's native side.** If a driver hands an event-allocated
+   buffer to native code that keeps the pointer past the event, it dangles.
+   The Simple-side tables of `IoDriver` hang off the pump; its native side was
+   not inspected here. Lane L1's acceptance is its own pump test under
+   `MALLOC_PERTURB_=165`.
+
+A panic inside a scope (`pump_reclaim_main panic`) prints `PANIC: ...`,
+writes a crash report and exits with status 1: the process ends, nothing is
+left half-freed. On rc.78 an out-of-range WRITE stops the program the same
+way (`array index out of bounds`), but an out-of-range READ returns 0 and the
+program continues (`pump_reclaim_main oob`): servers must check lengths of
+hostile input themselves.
+
+Runtime caches, by reading `src/runtime/runtime_native.c`: the short-string
+cache allocates its entries with the persistent allocator, and the codepoint
+count cache lives in the string's own header, so neither can point at freed
+event memory. The rc.78 binary's runtime was not diffed against that source.
 
 ## 5. Rules for service authors
 
@@ -142,6 +163,12 @@ out-of-range read of an empty `[u8]` returned 0 and the program continued
    filtered list, never `field = new_array`.
 4. Per-connection objects (connection record, session object, its closures,
    its buffers) are created once per slot and reset on open.
+   Anything that crosses even one `event_end` and is dropped later stays
+   allocated: a list of pending actions or blocks carried to the next event
+   leaks every element (measured: 71 objects and 5.2 KB per connection cycle
+   when three actions per session were queued across one event). Finish an
+   event's actions inside the event; copy bytes that must wait into a
+   `ByteFifo`.
 5. A text field of retained state leaks its old value on every assignment
    (about 67 bytes for a 40 byte text). Keep per-request text out of retained
    state; store names as bytes in a fixed buffer.
@@ -161,30 +188,57 @@ out-of-range read of an empty `[u8]` returned 0 and the program continued
 
 ### Pump integration (lane L1)
 
+`ServicePump` gains `reclaim: EventReclaim` (created in `ServicePump.new`,
+before any scope; `rebase()` once the slots are filled), `run_error: text`
+and `batch_began: bool`.
+
 ```
 me run_once(max_events: i64, timeout_ms: i64) -> Result<i64, text>:
-    val began = event_begin(self.reclaim)
-    val code = self._run_once_scoped(max_events, timeout_ms, began)   # i64; error text -> self.run_error
-    event_end(self.reclaim, began, self)
+    self.batch_began = event_begin(self.reclaim)
+    val code = self._run_once_scoped(max_events, timeout_ms)   # i64; < 0: text is in self.run_error
+    event_end(self.reclaim, self.batch_began, self)
     if code < 0:
-        return Err(self.run_error)
+        return Err(self.run_error)       # built after event_end, from a root field
     Ok(code)
+
+# inside _run_once_scoped, the completion loop holds scalars only:
+    var i = 0
+    while i < count:
+        self._complete(i, now)
+        self._perform(now)
+        self.batch_began = event_checkpoint(self.reclaim, self.batch_began, self, 8388608)
+        i = i + 1
 ```
 
-Inside `_run_once_scoped`, after each completion:
-`began = event_checkpoint(self.reclaim, began, self, 8388608)` so one key
-derivation does not sit in memory for the rest of the batch (the function
-then returns the last `began` through a field, or takes the checkpoint in a
-helper that stores it in `self`). `self.reclaim = EventReclaim.new(budget)`
-is created in `ServicePump.new`, before any scope; call `rebase()` when the
-connection slots are filled. `Err(self.run_error)` is built after
-`event_end`, from a field of the root.
+`_complete`/`_perform` must not leave a heap value in a local of
+`_run_once_scoped` across the checkpoint (index into `self` again instead).
+The 8 MB mark ends the scope after a key derivation, so a batch never holds
+more than one. `run_until_drained` checks `self.reclaim.healthy()` each turn
+and calls `begin_drain()` when it is false; `ServicePump.new` refuses to
+serve when it is false from the start.
+
+To bring the per-connection leak to zero the pump keeps slots, not objects:
+
+- `PumpConn`, `PumpSocket` and the `SvcSession` (its closures and session
+  object) are created once per slot index, up to `max_connections`, and
+  reused; `new_session` becomes `fn(slot: i64) -> SvcSession` and `on_open`
+  resets the session's state. A free list of slot indexes is an `[i64]` used
+  with `push`/`pop`.
+- `chunks: [[u8]]` and `held: [u8]` become `ByteFifo`s owned by the slot
+  (send queue sized by the service limit; a full queue is backpressure).
+- `peer_addr`, `host`, `principal`, `close_reason` are bytes in fixed slot
+  buffers (or are passed to the handlers as event-local text and not kept).
+- `[PumpOp]`/`[SvcAction]` lists are consumed in the event that produced
+  them.
 
 ## 6. Measurements
 
 Proof program: `test/03_system/native_reclaim/pump_reclaim_main.spl`
 (open, receive in pieces, parse with text/split/Dict, queue, send, close;
 every byte of every stream verified; names and closures checked at close).
+The `shapes` case keeps lane L1's shapes instead (a struct of function values
+per session, an enum with array and text payloads, `[text]`, optional
+fields, a `me` wrapper passing `self`): 400056 scoped events, 0 errors.
 64 connection slots, 8 KB send queue each, 5 % closes.
 
 | events | no scope: RSS | scope per event: RSS | scope per 64 events: RSS |
@@ -219,11 +273,13 @@ one `event_end` at 1000 connections is a 1.7 ms pause.
 | text field replaced per request | about 67 bytes per request |
 | `[u64]` store >= 2^60 into retained state | about 42 bytes per store |
 | replaced result stored in the root (a 32 byte tag) | about 260 bytes per event |
+| session struct of closures, state object and two texts created per accept (lane L1's shape today) | about 0.6 KB per connection, plus its buffers |
+| actions or blocks queued across an event and then dropped | their full size, per request |
 | event run unscoped (nested, other thread, poisoned) | everything it allocates |
 
 Without slot reuse, 1000 connections per second with 64 KB buffers is 65 MB
-per second; with 256 byte buffers 1.15 MB per second, so a 256 MB budget
-lasts under four minutes. An attacker can open and close connections
+per second (a 256 MB budget lasts 4 seconds); with no per-connection buffers
+about 0.6 MB per second (7 minutes); with slot reuse and the rules above, 0. An attacker can open and close connections
 cheaply, so the budget is a safety net only: slot reuse is required, and the
 budget should sit far above anything rule-following code retains.
 
@@ -280,10 +336,21 @@ SimpleOS has no working scope (simple-os 26466c0): x86_64
 `kernel/arch/arm64/text_runtime_shims.spl:239` return false from begin;
 riscv64 `examples/simple_os/arch/riscv64/boot/baremetal_runtime_core.inc.c:2177`
 returns true from every call and frees nothing, because its heap is a bump
-allocator. `EventReclaim.new` detects all three (`functional == false`), so a
-service refuses to run long-lived instead of leaking quietly.
+allocator. None of the three defines `rt_heap_aux_live_bytes` or
+`rt_heap_registry_count`, and x86_64 and arm64 define neither
+`rt_transient_array_scope_pause` nor `rt_transient_heap_promote` (grep, not a
+link test), so a service importing this module does not link there today.
+Once those symbols exist, even as stubs, `EventReclaim.new` reports
+`functional == false` for a scope that frees nothing, including riscv64's
+"always true" one, and a service refuses to run long-lived instead of leaking
+quietly.
 
 What SimpleOS needs, in order:
+
+0. The six symbols on every architecture (`rt_transient_array_scope_begin`,
+   `_pause`, `_end`, `_state_v1`, `rt_transient_heap_promote`,
+   `rt_heap_aux_live_bytes`, `rt_heap_registry_count`), honest stubs first:
+   begin false, counters 0. Services then link and refuse long-lived mode.
 
 1. A heap that can free (the bump allocator cannot; compiler drops will need
    this too).
@@ -330,4 +397,5 @@ sh scripts/check/check-event-scope-module-state.shs \
 Seed (interim): `simple test test/01_unit/lib/nogc_async_mut/service/event_reclaim_spec.spl`.
 On the seed the start-up probe reports `functional == false` (its heap counter
 does not move), so the spec exercises the unscoped path there; the reclaiming
-path is proven only by the native program.
+path, the nesting behaviour and every figure above are proven only by the
+native program, which no automated lane runs yet.
