@@ -391,17 +391,10 @@ int64_t rt_scilib_cuda_dgemm_bits(int64_t params_addr,
     int64_t a_bytes = m * k * (int64_t)sizeof(double);
     int64_t b_bytes = k * n * (int64_t)sizeof(double);
     int64_t c_bytes = m * n * (int64_t)sizeof(double);
-    int64_t *a_host = (int64_t *)malloc((size_t)a_bytes);
-    int64_t *b_host = (int64_t *)malloc((size_t)b_bytes);
-    int64_t *c_host = (int64_t *)malloc((size_t)c_bytes);
-    int64_t *out_host = (int64_t *)malloc((size_t)c_bytes);
-    if (a_host == NULL || b_host == NULL || c_host == NULL || out_host == NULL) {
-        free(a_host);
-        free(b_host);
-        free(c_host);
-        free(out_host);
-        return 0;
-    }
+    int64_t *a_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)a_bytes);
+    int64_t *b_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)b_bytes);
+    int64_t *c_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)c_bytes);
+    int64_t *out_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)c_bytes);
     for (int64_t i = 0; i < m * k; ++i) {
         a_host[i] = scilib_read_i64_arg(a_bits_addr, i);
     }
@@ -462,17 +455,10 @@ int64_t rt_scilib_cuda_dgemv_bits(int64_t params_addr,
     int64_t a_bytes = m * n * (int64_t)sizeof(double);
     int64_t x_bytes = n * (int64_t)sizeof(double);
     int64_t y_bytes = m * (int64_t)sizeof(double);
-    int64_t *a_host = (int64_t *)malloc((size_t)a_bytes);
-    int64_t *x_host = (int64_t *)malloc((size_t)x_bytes);
-    int64_t *y_host = (int64_t *)malloc((size_t)y_bytes);
-    int64_t *out_host = (int64_t *)malloc((size_t)y_bytes);
-    if (a_host == NULL || x_host == NULL || y_host == NULL || out_host == NULL) {
-        free(a_host);
-        free(x_host);
-        free(y_host);
-        free(out_host);
-        return 0;
-    }
+    int64_t *a_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)a_bytes);
+    int64_t *x_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)x_bytes);
+    int64_t *y_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)y_bytes);
+    int64_t *out_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)y_bytes);
 
     for (int64_t i = 0; i < m * n; ++i) {
         a_host[i] = scilib_read_i64_arg(a_bits_addr, i);
@@ -584,15 +570,9 @@ int64_t rt_scilib_cuda_dgesv_bits(int64_t params_addr,
     int64_t b_count = n * nrhs;
     int64_t a_bytes = a_count * (int64_t)sizeof(double);
     int64_t b_bytes = b_count * (int64_t)sizeof(double);
-    double *a_host = (double *)malloc((size_t)a_bytes);
-    double *b_host = (double *)malloc((size_t)b_bytes);
-    double *out_host = (double *)malloc((size_t)b_bytes);
-    if (a_host == NULL || b_host == NULL || out_host == NULL) {
-        free(a_host);
-        free(b_host);
-        free(out_host);
-        return -1000;
-    }
+    double *a_host = (double *)rt_oom_malloc("vector copy", (size_t)a_bytes);
+    double *b_host = (double *)rt_oom_malloc("vector copy", (size_t)b_bytes);
+    double *out_host = (double *)rt_oom_malloc("vector copy", (size_t)b_bytes);
 
     for (int64_t row = 0; row < n; ++row) {
         for (int64_t col = 0; col < n; ++col) {

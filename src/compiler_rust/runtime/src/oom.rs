@@ -65,3 +65,10 @@ pub(crate) unsafe fn realloc(what: &str, old: *mut u8, layout: Layout, bytes: us
     }
     ptr
 }
+
+/// `Vec::reserve_exact` that stops with the message instead of aborting.
+pub(crate) fn reserve(what: &str, bytes: &mut Vec<u8>, additional: usize) {
+    if bytes.try_reserve_exact(additional).is_err() {
+        stop(what, additional);
+    }
+}

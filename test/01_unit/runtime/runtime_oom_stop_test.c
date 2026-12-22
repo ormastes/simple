@@ -192,6 +192,21 @@ static int case_scoped_objects(void) {
     return 1;
 }
 
+/* runtime_db.c, linked from its own object */
+int64_t rt_db_table_create(const uint8_t* name, int64_t len, int64_t cols, int64_t pk);
+int64_t rt_db_put(int64_t table, const uint8_t* pk, int64_t len, int64_t cols);
+void rt_db_put_value_text(int64_t table, int64_t row, int64_t col, const uint8_t* text, int64_t len);
+static int case_db_table(void) {
+    int64_t table = rt_db_table_create((const uint8_t*)"t", 1, 3, 0);
+    if (table < 0) return 0;
+    for (int64_t i = 0; i < 200; i++) { /* rows and key index grow */
+        char pk[8]; int len = snprintf(pk, sizeof pk, "k%d", (int)i);
+        if (rt_db_put(table, (const uint8_t*)pk, len, 3) != i) return 0;
+        rt_db_put_value_text(table, i, 1, (const uint8_t*)"value", 5);
+    }
+    return 1;
+}
+
 typedef struct { const char* name; int (*run)(void); } OomCase;
 #define C(n) { #n, case_##n }
 static const OomCase cases[] = {
@@ -211,7 +226,7 @@ static const OomCase cases[] = {
     C(raw_alloc), C(raw_alloc_ptrmap), C(struct_alloc), C(struct_alloc_typed),
     C(raw_realloc), C(raw_realloc_grow),
     C(file_text), C(file_bytes), C(file_lines), C(fd_all), C(fd_read), C(fd_line),
-    C(recv_buffer), C(scoped_objects),
+    C(recv_buffer), C(scoped_objects), C(db_table),
 };
 
 /* ---- sizes no allocator can serve: always the same stop, no failure injected ---- */

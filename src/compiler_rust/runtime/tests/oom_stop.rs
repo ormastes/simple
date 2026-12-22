@@ -3,6 +3,7 @@
 //! Each case runs in a child of this test binary under an address-space limit.
 #![cfg(target_os = "linux")]
 
+use simple_runtime::value::sffi::file_io::io_file::{rt_io_file_open_read, rt_io_file_read};
 use simple_runtime::value::*;
 use std::process::Command;
 
@@ -55,6 +56,11 @@ fn run(case: &str) {
         }
         "object" => while !rt_object_new(1, 1000).is_nil() {},
         "tuple" => while !rt_tuple_new(1000).is_nil() {},
+        "file_read" => unsafe {
+            let path = "/dev/zero";
+            let fd = rt_io_file_open_read(path.as_ptr(), path.len() as u64);
+            rt_io_file_read(fd, 1_000_000_000);
+        },
         other => panic!("unknown case {other}"),
     }
 }
@@ -75,6 +81,7 @@ fn out_of_memory_stops_the_process() {
         "dict",
         "object",
         "tuple",
+        "file_read",
     ] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([

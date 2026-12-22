@@ -88,15 +88,9 @@ int64_t rt_scilib_cuda_dgemm_bits(int64_t params_addr,
     size_t a_count = (size_t)(g.m * g.k);
     size_t b_count = (size_t)(g.k * g.n);
     size_t c_count = (size_t)(g.m * g.n);
-    double *a = (double *)malloc(sizeof(double) * a_count);
-    double *b = (double *)malloc(sizeof(double) * b_count);
-    double *c = (double *)malloc(sizeof(double) * c_count);
-    if (a == NULL || b == NULL || c == NULL) {
-        free(a);
-        free(b);
-        free(c);
-        return 0;
-    }
+    double *a = (double *)rt_oom_malloc("vector copy", sizeof(double) * a_count);
+    double *b = (double *)rt_oom_malloc("vector copy", sizeof(double) * b_count);
+    double *c = (double *)rt_oom_malloc("vector copy", sizeof(double) * c_count);
     for (size_t i = 0; i < a_count; ++i) a[i] = scilib_bits_to_double(g.a_bits[i]);
     for (size_t i = 0; i < b_count; ++i) b[i] = scilib_bits_to_double(g.b_bits[i]);
     for (size_t i = 0; i < c_count; ++i) c[i] = scilib_bits_to_double(g.c_bits[i]);
@@ -118,15 +112,9 @@ int64_t rt_scilib_cuda_dgemv_bits(int64_t params_addr,
     if (!scilib_dgemv_bits_args_load(&g, params_addr, a_bits_addr, x_bits_addr,
                                      y_bits_addr, out_bits_addr)) return 0;
     size_t a_count = (size_t)(g.m * g.n);
-    double *a = (double *)malloc(sizeof(double) * a_count);
-    double *x = (double *)malloc(sizeof(double) * (size_t)g.n);
-    double *y = (double *)malloc(sizeof(double) * (size_t)g.m);
-    if (a == NULL || x == NULL || y == NULL) {
-        free(a);
-        free(x);
-        free(y);
-        return 0;
-    }
+    double *a = (double *)rt_oom_malloc("vector copy", sizeof(double) * a_count);
+    double *x = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)g.n);
+    double *y = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)g.m);
     for (size_t i = 0; i < a_count; ++i) a[i] = scilib_bits_to_double(g.a_bits[i]);
     for (int64_t i = 0; i < g.n; ++i) x[i] = scilib_bits_to_double(g.x_bits[i]);
     for (int64_t i = 0; i < g.m; ++i) y[i] = scilib_bits_to_double(g.y_bits[i]);
@@ -146,13 +134,8 @@ int64_t rt_scilib_openblas_daxpy_bits(int64_t params_addr,
     scilib_vec_bits_args g;
     if (!scilib_vec_bits_args_load(&g, params_addr, x_bits_addr, y_bits_addr,
                                    out_bits_addr)) return 0;
-    double *x = (double *)malloc(sizeof(double) * (size_t)g.n);
-    double *out = (double *)malloc(sizeof(double) * (size_t)g.n);
-    if (x == NULL || out == NULL) {
-        free(x);
-        free(out);
-        return 0;
-    }
+    double *x = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)g.n);
+    double *out = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)g.n);
     for (int64_t i = 0; i < g.n; ++i) {
         x[i] = scilib_bits_to_double(g.x_bits[i]);
         out[i] = scilib_bits_to_double(g.y_bits[i]);
@@ -171,8 +154,7 @@ int64_t rt_scilib_openblas_dscal_bits(int64_t params_addr,
     scilib_vec_bits_args g;
     if (!scilib_vec_bits_args_load(&g, params_addr, x_bits_addr, 0,
                                    out_bits_addr)) return 0;
-    double *x = (double *)malloc(sizeof(double) * (size_t)g.n);
-    if (x == NULL) return 0;
+    double *x = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)g.n);
     for (int64_t i = 0; i < g.n; ++i) x[i] = scilib_bits_to_double(g.x_bits[i]);
     rt_blas_dscal(g.n, g.alpha, x, 1);
     for (int64_t i = 0; i < g.n; ++i) g.out_bits[i] = scilib_double_to_bits(x[i]);
@@ -233,8 +215,7 @@ void rt_blas_dgemm(int trans_a, int trans_b,
 
 static lapack_int *copy_pivots_to_lapack(const int64_t *src, int64_t n)
 {
-    lapack_int *out = (lapack_int *)malloc(sizeof(lapack_int) * (size_t)n);
-    if (out == NULL) return NULL;
+    lapack_int *out = (lapack_int *)rt_oom_malloc("pivots", sizeof(lapack_int) * (size_t)n);
     for (int64_t i = 0; i < n; ++i) out[i] = (lapack_int)src[i];
     return out;
 }
@@ -250,11 +231,7 @@ void rt_lapack_dgetrf(int64_t m, int64_t n,
                       int64_t *info)
 {
     int64_t min_mn = (m < n) ? m : n;
-    lapack_int *piv = (lapack_int *)malloc(sizeof(lapack_int) * (size_t)min_mn);
-    if (piv == NULL) {
-        *info = -1000;
-        return;
-    }
+    lapack_int *piv = (lapack_int *)rt_oom_malloc("pivots", sizeof(lapack_int) * (size_t)min_mn);
     *info = (int64_t)LAPACKE_dgetrf(LAPACK_ROW_MAJOR, (lapack_int)m,
                                     (lapack_int)n, A, (lapack_int)lda, piv);
     copy_pivots_from_lapack(ipiv, piv, min_mn);
@@ -269,10 +246,6 @@ void rt_lapack_dgetrs(int trans,
                       int64_t *info)
 {
     lapack_int *piv = copy_pivots_to_lapack(ipiv, n);
-    if (piv == NULL) {
-        *info = -1000;
-        return;
-    }
     *info = (int64_t)LAPACKE_dgetrs(LAPACK_ROW_MAJOR,
                                     trans == 0 ? 'N' : 'T',
                                     (lapack_int)n, (lapack_int)nrhs, A,
@@ -286,11 +259,7 @@ void rt_lapack_dgesv(int64_t n, int64_t nrhs,
                      double *B, int64_t ldb,
                      int64_t *info)
 {
-    lapack_int *piv = (lapack_int *)malloc(sizeof(lapack_int) * (size_t)n);
-    if (piv == NULL) {
-        *info = -1000;
-        return;
-    }
+    lapack_int *piv = (lapack_int *)rt_oom_malloc("pivots", sizeof(lapack_int) * (size_t)n);
     *info = (int64_t)LAPACKE_dgesv(LAPACK_ROW_MAJOR, (lapack_int)n,
                                    (lapack_int)nrhs, A, (lapack_int)lda,
                                    piv, B, (lapack_int)ldb);

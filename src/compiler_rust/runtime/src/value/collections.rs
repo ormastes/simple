@@ -710,10 +710,17 @@ unsafe fn pack_tagged_words_in_place(arr: *mut RuntimeArray) -> bool {
 ///
 /// # Safety
 /// `arr` must point to a live `RuntimeArray`.
+#[inline(always)]
 pub(crate) unsafe fn unpack_lazy_words(arr: *mut RuntimeArray) {
-    if (*arr).header.gc_flags & gc_flags::LAZY_WORDS == 0 {
-        return;
+    if (*arr).header.gc_flags & gc_flags::LAZY_WORDS != 0 {
+        unpack_lazy_words_slow(arr);
     }
+}
+
+/// Out of line: every push checks the flag, few arrays carry it.
+#[cold]
+#[inline(never)]
+unsafe fn unpack_lazy_words_slow(arr: *mut RuntimeArray) {
     let len = (*arr).len as usize;
     for i in 0..len {
         let word = *((*arr).data as *const i64).add(i);
