@@ -21,6 +21,13 @@
 //      RENDER_JOBS_BUILD_NOTE labels the table and every sheet (e.g. a local link aid).
 //
 // Exact equality is the only pass. RGB is compared, not alpha.
+// Text: our glyphs are drawn like Chromium's on Linux; Chromium on Windows uses
+// DirectWrite. LINUX_REFERENCE_DIR = the folder set up by linux_reference_fetch.shs:
+// whole pages are then compared with Electron on Linux (WSL), and the Windows
+// picture is only shown beside it. Without it the reference is Windows, the text
+// areas are reported apart ("different rasteriser") and a page with text is never
+// equal as a whole. LINUX_REFERENCE_CAPTURE = linux_reference_capture.shs,
+// LINUX_REFERENCE_DISTRO = the WSL distribution (default ubuntu-p2).
 // A frame the CPU produced for a Vulkan request is reported as NOT-VULKAN.
 
 const { spawnSync } = require("child_process");
@@ -75,6 +82,33 @@ function compare(a, b) {
     x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
   }
   return { mismatches, over2, mean: sum / a.rgb.length, max, bbox: mismatches ? [x0, y0, x1, y1] : null };
+}
+
+const TEXT_PAD = 2; // px around a text box: hinting and LCD filtering reach outside it
+
+// Compares the pixels outside and inside the text boxes separately. Both exact.
+function compareApart(a, b, rects) {
+  const text = new Uint8Array(a.w * a.h);
+  for (const [x0, y0, x1, y1] of rects) {
+    for (let y = Math.max(0, Math.floor(y0) - TEXT_PAD); y < Math.min(a.h, Math.ceil(y1) + TEXT_PAD); y++) {
+      text.fill(1, y * a.w + Math.min(a.w, Math.max(0, Math.floor(x0) - TEXT_PAD)), y * a.w + Math.max(0, Math.min(a.w, Math.ceil(x1) + TEXT_PAD)));
+    }
+  }
+  const keep = want => {
+    const rgb = Buffer.from(b.rgb);
+    for (let i = 0; i < text.length; i++) if (text[i] !== want) a.rgb.copy(rgb, i * 3, i * 3, i * 3 + 3);
+    return compare(a, { w: b.w, h: b.h, rgb });
+  };
+  let area = 0;
+  for (const v of text) area += v;
+  return { outside: keep(0), inside: keep(1), textShare: area / text.length };
+}
+
+// "equal" needs the whole frame equal and no text drawn by another rasteriser.
+function verdict(whole, apart, hasText, otherRasteriser) {
+  if (!whole) return "no frame";
+  if (hasText && otherRasteriser) return apart.outside.mismatches ? "different" : "equal outside text; text: different rasteriser";
+  return whole.mismatches ? "different" : "equal";
 }
 
 function pngChunk(type, data) {
@@ -146,6 +180,7 @@ function notVulkan(f) {
 }
 
 function selftest() {
+  const same0 = () => ({ mismatches: 0, over2: 0, mean: 0, max: 0, bbox: null });
   const assert = require("assert");
   const img = (...px) => ({ w: px.length, h: 1, rgb: Buffer.from(px.flat()) });
   const a = img([255, 255, 255], [10, 20, 30]);
@@ -161,6 +196,19 @@ function selftest() {
   assert.strictEqual(colours(img([1, 1, 1], [1, 1, 1])), 1);
   assert.strictEqual(colours(a), 2);
   const line = "ok page=p t=50 lane=vulkan scale=1 out=x uniform=false size=2x1 px=2 us=5 resolved=vulkan source=device_readback handle=3 identity=9 degraded=false material=none submits=4 device_type=cpu device=llvmpipe (LLVM 23, 256 bits)|vendor=1";
+  const split = compareApart({ w: 9, h: 1, rgb: Buffer.alloc(27) }, { w: 9, h: 1, rgb: Buffer.alloc(27, 1) }, [[3.5, 0, 4.5, 1]]);
+  assert.strictEqual(split.inside.mismatches, 6); // px 1 to 6: the box, rounded out, and 2 px around it
+  assert.strictEqual(split.outside.mismatches, 3);
+  assert.strictEqual(compareApart(a, a, [[-50, -50, -40, -40], [90, 90, 99, 99]]).textShare, 0);
+  const apart = { outside: same0(), inside: r };
+  assert.strictEqual(verdict(same0(), apart, false, true), "equal");
+  assert.strictEqual(verdict(r, { outside: r }, false, true), "different");
+  assert.strictEqual(verdict(r, apart, true, true), "equal outside text; text: different rasteriser");
+  assert.notStrictEqual(verdict(same0(), { outside: same0(), inside: same0() }, true, true), "equal"); // never the whole page
+  assert.strictEqual(verdict(r, { outside: r }, true, true), "different");
+  assert.strictEqual(verdict(same0(), apart, true, false), "equal");
+  assert.strictEqual(verdict(null, null, false, true), "no frame");
+  assert.strictEqual(wslPath("C:\\a b\\c.html"), "/mnt/c/a b/c.html");
   const f = parseFrameLines(line)["50"];
   assert.strictEqual(f.device, "llvmpipe (LLVM 23, 256 bits)|vendor=1");
   assert.strictEqual(notVulkan(f), "");
@@ -190,7 +238,7 @@ function selftest() {
   assert.strictEqual(textSetting([0xffffffff, 0xff808080]), "greyscale");
   assert.strictEqual(textSetting([0xffffffff, 0xff80a0c0]), "LCD");
   assert.strictEqual(textSetting([0xffffffff]), "");
-  const good = { mode: "software", electron: "v1", scale: 1, text: "LCD", page: "x", untouched: true };
+  const good = { mode: "software", electron: "v1", scale: 1, text: "LCD", page: "x", untouched: true, platform: "win32", textBoxes: true };
   assert.strictEqual(badReference(good, "software", "x"), "");
   for (const k of Object.keys(good)) assert.match(badReference({ ...good, [k]: "" }, "software", "x"), new RegExp("lacks " + k));
   assert.match(badReference(null, "software", "x"), /no reference/);
@@ -228,7 +276,8 @@ function loadPages(o) {
 // Chromium paints differently with software and with GPU raster. The software
 // frames are the reference, because they do not depend on the graphics card.
 // The mode comes from app.getGPUFeatureStatus(), not from the flags.
-const REF_DIR = { software: "electron", gpu: "electron_gpu" };
+const REF_DIR = { software: "electron", gpu: "electron_gpu", linux: "electron_linux" };
+const wslPath = f => path.resolve(f).replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, d) => "/mnt/" + d.toLowerCase());
 // Opacity 0.2 of #336699 on white is exactly #d6e0eb; a frame that is a few
 // ms late is not.
 const SEEK_PROBE = '<!DOCTYPE html><html><head><style>body{margin:0;background:#fff}@keyframes f{from{opacity:0.2}to{opacity:1}}div{width:160px;height:40px;background:#336699;animation:f 1000ms linear forwards}</style></head><body><div></div></body></html>';
@@ -252,21 +301,29 @@ function textSetting(pixels) {
 // "" when the reference record names everything needed to repeat the capture.
 function badReference(ref, mode, pageSha) {
   if (!ref) return "no reference record";
-  const missing = ["mode", "electron", "scale", "text", "page", "untouched"].filter(k => !ref[k]);
+  const missing = ["mode", "electron", "scale", "text", "page", "untouched", "platform", "textBoxes"].filter(k => !ref[k]);
   if (missing.length) return "reference record lacks " + missing.join(", ");
   if (ref.mode !== mode) return `reference is ${ref.mode}, want ${mode}`;
   if (ref.page !== pageSha) return "reference was captured from another version of the page";
   return "";
 }
 
+// Same capture script and output files, run by Electron inside WSL.
+function linuxOnce(html, w, h, times, output, withStatic) {
+  const script = process.env.LINUX_REFERENCE_CAPTURE || path.join(repo, "tools/electron-live-bitmap/linux_reference_capture.shs");
+  if (path.basename(output, ".json") !== path.basename(html, ".html")) throw new Error("the Linux capture names its output after the page: " + output);
+  return spawnSync("wsl", ["-d", process.env.LINUX_REFERENCE_DISTRO || "ubuntu-p2", "--", "env", "REF_SEEK_MS=" + (times.join(",") || "0"), "ELECTRON_CAPTURE_STATIC_EQUIVALENT=" + (withStatic ? "1" : ""),
+    "sh", wslPath(script), wslPath(process.env.LINUX_REFERENCE_DIR), String(w), String(h), wslPath(path.dirname(output)), wslPath(html)], { encoding: "utf8", timeout: 120000 });
+}
+
 function electronOnce(mode, html, w, h, times, output, withStatic) {
   const proof = output.replace(/\.json$/, ".proof.json");
-  fs.rmSync(proof, { force: true });
+  for (const f of [proof, output, ...times.flatMap(t => ["", "_static"].map(x => output.replace(/\.json$/, `_t${t}${x}.json`)))]) fs.rmSync(f, { force: true });
   const env = { ...process.env, ELECTRON_CAPTURE_HTML: html, ELECTRON_CAPTURE_WIDTH: String(w), ELECTRON_CAPTURE_HEIGHT: String(h),
     ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_SEEK_MS: times.join(","), ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: "0", ELECTRON_CAPTURE_STATIC_EQUIVALENT: withStatic ? "1" : "", ELECTRON_CAPTURE_PROOF_PATH: proof };
   delete env.ELECTRON_RUN_AS_NODE;
-  const args = (mode === "software" ? ["--disable-gpu"] : []).concat(path.join(repo, "tools/electron-live-bitmap/capture_html_argb.js"));
-  const r = spawnSync(process.env.ELECTRON_BIN, args, { env, encoding: "utf8", timeout: 120000 });
+  const args = ["--user-data-dir=" + path.resolve(path.dirname(output), "profile")].concat(mode === "software" ? ["--disable-gpu"] : [], path.join(repo, "tools/electron-live-bitmap/capture_html_argb.js"));
+  const r = mode === "linux" ? linuxOnce(html, w, h, times, output, withStatic) : spawnSync(process.env.ELECTRON_BIN, args, { env, encoding: "utf8", timeout: 120000 });
   if (r.status !== 0) throw new Error(`electron ${html}: ${r.error || r.status}\n${r.stdout}\n${r.stderr}`);
   const main = JSON.parse(fs.readFileSync(output, "utf8"));
   // The capture script forces device scale 1; a native frame of another size means it did not hold.
@@ -300,36 +357,38 @@ function captureElectron(p, page, out, mode) {
     electronOnce(mode, seekPage, 160, 40, [0], path.join(dir, "seek_probe.json"));
     const at0 = readElectron(path.join(dir, "seek_probe_t0.json")).rgb.toString("hex", 0, 3);
     if (at0 !== "d6e0eb") throw new Error(`electron ${mode}: the seek to 0 ms gave ${at0}, want d6e0eb (stale frame)`);
-    const version = spawnSync(process.env.ELECTRON_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    const version = mode === "linux" ? "v" + fs.readFileSync(path.join(process.env.LINUX_REFERENCE_DIR, "electron/version"), "utf8").trim().replace(/^v/, "")
+      : spawnSync(process.env.ELECTRON_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
     captureSetup[mode] = { electron: version, text: textSetting(seen.pixels) };
   }
   const record = path.join(dir, p.id + ".ref.json");
   fs.rmSync(record, { force: true });
-  const shot = electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + ".json"), mode === "software");
+  const shot = electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + ".json"), mode !== "gpu");
   if (p.rest) {
     const moving = JSON.parse(fs.readFileSync(path.join(dir, `${p.id}_t${p.rest}.json`), "utf8")).unfinishedAnimations;
     if (moving !== 0) throw new Error(`electron ${p.id}: ${moving} finite animations unfinished at ${p.rest} ms, the page is not at rest`);
   }
   let frames;
-  if (mode === "software") {
-    electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + "_again.json"));
+  if (mode !== "gpu") {
+    fs.mkdirSync(path.join(dir, "again"), { recursive: true });
+    electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, "again", p.id + ".json"));
     frames = {};
     for (const t of p.times) {
       const file = x => path.join(dir, `${p.id}${x}.json`);
       const live = readElectron(file("_t" + t));
-      const liveTwice = compare(live, readElectron(file("_again_t" + t)));
+      const liveTwice = compare(live, readElectron(path.join(dir, "again", `${p.id}_t${t}.json`)));
       const liveVsStatic = compare(live, readElectron(file(`_t${t}_static`)));
       const { turning } = JSON.parse(fs.readFileSync(file("_t" + t), "utf8"));
       frames[t] = { reference: chooseReference(turning, liveTwice, liveVsStatic), turning, liveTwice, liveVsStatic };
     }
   }
-  fs.writeFileSync(record, JSON.stringify({ mode: shot.mode, gpu: shot.gpu, scale: shot.scale, untouched: true, ...captureSetup[mode], page: sha256(page), frames }, null, 1));
+  fs.writeFileSync(record, JSON.stringify({ mode: shot.mode, gpu: shot.gpu, scale: shot.scale, untouched: true, platform: mode === "linux" ? "linux" : process.platform, textBoxes: true, ...captureSetup[mode], page: sha256(page), frames }, null, 1));
 }
 
 function reference(out, mode, p, page) {
   const file = path.join(out, REF_DIR[mode], p.id + ".ref.json");
   const ref = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
-  return { ref, bad: badReference(ref, mode, sha256(page)) };
+  return { ref, bad: badReference(ref, mode === "gpu" ? "gpu" : "software", sha256(page)) };
 }
 
 // Runs one native program on a job list, under the memory cap when there is one.
@@ -385,39 +444,48 @@ function runSimple(p, page, backend, o) {
   return { frames: parseFrameLines(r.log), peakMB: r.peakMB, note: r.note };
 }
 
+const apartCells = (r, d, v) => d ? `${n(d.outside)} | ${r.hasText ? `${n(d.inside)} (${(d.textShare * 100).toFixed(1)} % of the frame)` : "no text"} | ${v}` : "- | - | -";
 const n = d => d ? `${d.mismatches} / ${d.over2} / ${d.mean.toFixed(3)} / ${d.max}` : "-";
 
 function main() {
   const o = options(process.argv.slice(2));
   if (o.selftest) return selftest();
   o.out = path.resolve(o.out);
-  for (const d of ["pages", "electron", "electron_gpu", "simple", "sheets"]) fs.mkdirSync(path.join(o.out, d), { recursive: true });
+  for (const d of ["pages", "electron", "electron_gpu", "electron_linux", "simple", "sheets"]) fs.mkdirSync(path.join(o.out, d), { recursive: true });
   const runtime = fs.readFileSync(path.join(repo, "src/app/ui.electron/motion_runtime.js"), "utf8");
+  const main = process.env.LINUX_REFERENCE_DIR ? "linux" : "software"; // which Chromium is the reference
   const rows = [];
   const setups = new Set();
   for (const p of loadPages(o)) {
     // Both renderers get this one composed file.
     const page = path.join(o.out, "pages", p.id + ".html");
     fs.writeFileSync(page, fs.readFileSync(p.src, "utf8").replace("/*MOTION_RUNTIME*/", () => runtime));
-    if (!o["skip-electron"]) for (const mode of ["software", "gpu"]) captureElectron(p, page, o.out, mode);
-    const soft = reference(o.out, "software", p, page);
-    if (soft.bad) throw new Error(`refused reference of ${p.id}: ${soft.bad}; capture it again without --skip-electron`);
+    if (!o["skip-electron"]) for (const mode of [...new Set([main, "software", "gpu"])]) captureElectron(p, page, o.out, mode);
+    const soft = reference(o.out, main, p, page);
+    const windows = reference(o.out, "software", p, page);
+    for (const r of [soft, windows]) if (r.bad) throw new Error(`refused reference of ${p.id}: ${r.bad}; capture it again without --skip-electron`);
     const gpu = reference(o.out, "gpu", p, page);
-    for (const r of [soft.ref, gpu.bad ? null : gpu.ref]) if (r) setups.add(`${r.mode} raster${r.mode === "gpu" ? " (second column only)" : " (reference)"}, Electron ${r.electron}, scale ${r.scale}, text ${r.text}, renderer ${r.gpu}`);
+    for (const r of new Set([soft.ref, ...(main === "linux" ? [windows.ref] : []), gpu.bad ? null : gpu.ref])) if (r) setups.add(`${r.mode} raster on ${r.platform}${r === soft.ref ? " (reference)" : " (for information)"}, Electron ${r.electron}, scale ${r.scale}, text ${r.text}, renderer ${r.gpu}`);
     const cpu = o["skip-simple"] ? null : runSimple(p, page, "cpu", o);
     const vk = o["skip-simple"] ? null : runSimple(p, page, "vulkan", o);
     for (const t of p.times) {
       const row = { page: p.id, t, notes: [] };
       rows.push(row);
-      const live = readElectron(path.join(o.out, "electron", `${p.id}_t${t}.json`));
+      const live = readElectron(path.join(o.out, REF_DIR[main], `${p.id}_t${t}.json`));
+      const winLive = readElectron(path.join(o.out, "electron", `${p.id}_t${t}.json`));
+      if (main === "linux") row.windowsVsReference = compare(live, winLive);
       const chosen = (soft.ref.frames || {})[t];
       if (!chosen) throw new Error(`refused reference of ${p.id}: no proof for t=${t}; capture it again without --skip-electron`);
-      const ref = chosen.reference === "static" ? readElectron(path.join(o.out, "electron", `${p.id}_t${t}_static.json`)) : live;
+      const ref = chosen.reference === "static" ? readElectron(path.join(o.out, REF_DIR[main], `${p.id}_t${t}_static.json`)) : live;
       Object.assign(row, chosen);
       if (chosen.reference === "unproven") row.notes.push(`REFERENCE-UNPROVEN live twice ${n(chosen.liveTwice)}, live vs static ${n(chosen.liveVsStatic)}`);
+      const { textRects } = JSON.parse(fs.readFileSync(path.join(o.out, "electron", `${p.id}_t${t}.json`), "utf8"));
+      if (!Array.isArray(textRects)) throw new Error(`refused reference of ${p.id}: no text boxes for t=${t}; capture it again without --skip-electron`);
+      const otherRasteriser = soft.ref.platform !== "linux";
+      row.hasText = textRects.length > 0;
       row.electronColours = colours(ref);
       if (gpu.bad) row.notes.push("no Chromium GPU frame: " + gpu.bad);
-      else row.gpuVsSoftware = compare(live, readElectron(path.join(o.out, "electron_gpu", `${p.id}_t${t}.json`)));
+      else row.gpuVsSoftware = compare(winLive, readElectron(path.join(o.out, "electron_gpu", `${p.id}_t${t}.json`)));
       const load = (lane, name) => {
         const file = path.join(o.out, "simple", `${p.id}_${name}_t${t}.argb`);
         if (!lane || !fs.existsSync(file)) return null;
@@ -431,7 +499,11 @@ function main() {
         row.cpuMs = cpu.frames[t] ? Number(cpu.frames[t].us) / 1000 : null;
         row.cpuPeakMB = cpu.peakMB;
         if (!c) row.notes.push("cpu: " + ((cpu.frames[t] && cpu.frames[t].reason) || cpu.note || "no frame"));
-        else row.electronVsCpu = compare(ref, c);
+        else {
+          row.electronVsCpu = compare(ref, c);
+          row.cpuApart = compareApart(ref, c, textRects);
+          row.cpuVerdict = verdict(row.electronVsCpu, row.cpuApart, row.hasText, otherRasteriser);
+        }
       }
       if (vk) {
         const why = notVulkan(vk.frames[t]);
@@ -440,6 +512,8 @@ function main() {
         if (why) row.notes.push(`NOT-VULKAN ${why} ${vk.note}`.trim());
         else if (v) {
           row.electronVsVulkan = compare(ref, v);
+          row.vulkanApart = compareApart(ref, v, textRects);
+          row.vulkanVerdict = verdict(row.electronVsVulkan, row.vulkanApart, row.hasText, otherRasteriser);
           if (c) row.cpuVsVulkan = compare(c, v);
         }
       }
@@ -448,19 +522,21 @@ function main() {
       else writeSheet(path.join(o.out, "sheets", `${p.id}_t${t}${noteTag}.png`), [ref], ref, ref);
     }
   }
-  const lines = ["| page | t ms | reference | Electron colours | live Electron vs static | Chromium GPU vs software (px / px over 2 levels / mean / max) | CPU vs Vulkan | reference vs CPU | reference vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"];
+  const lines = ["| page | t ms | reference | Electron colours | live Electron vs static | live Linux vs live Windows (information) | Chromium GPU vs software (px / px over 2 levels / mean / max) | CPU vs Vulkan | reference vs CPU: whole frame | CPU: outside text | CPU: text areas | CPU verdict | reference vs Vulkan: whole frame | Vulkan: outside text | Vulkan: text areas | Vulkan verdict | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"];
   lines.unshift(...[...setups].map(s => "- Chromium " + s), "");
   lines.unshift("Differences are: px / px over 2 levels / mean / max. Reference `live` = the paused Electron page. Reference `static` = Chromium's drawing of the same state (a scale or rotation is running); a match there is not equality with the running Electron animation.", "");
   if (buildNote) lines.unshift("**" + buildNote + "**", "");
   for (const r of rows) {
     const dev = r.vulkan ? `${r.vulkan.device.split("|")[0]} (${r.vulkan.device_type}), ${r.vulkan.newSubmits == null ? "no" : r.vulkan.newSubmits} submits` : "-";
-    lines.push(`| ${r.page} | ${r.t} | ${r.reference} | ${r.electronColours} | ${n(r.liveVsStatic)} | ${n(r.gpuVsSoftware)} | ${n(r.cpuVsVulkan)} | ${n(r.electronVsCpu)} | ${n(r.electronVsVulkan)} | ${r.cpuMs == null ? "-" : r.cpuMs.toFixed(1)} | ${r.cpuPeakMB || "-"}/${r.vulkanPeakMB || "-"} | ${dev} | ${r.notes.join("; ")} |`);
+    lines.push(`| ${r.page} | ${r.t} | ${r.reference} | ${r.electronColours} | ${n(r.liveVsStatic)} | ${n(r.windowsVsReference)} | ${n(r.gpuVsSoftware)} | ${n(r.cpuVsVulkan)} | ${n(r.electronVsCpu)} | ${apartCells(r, r.cpuApart, r.cpuVerdict)} | ${n(r.electronVsVulkan)} | ${apartCells(r, r.vulkanApart, r.vulkanVerdict)} | ${r.cpuMs == null ? "-" : r.cpuMs.toFixed(1)} | ${r.cpuPeakMB || "-"}/${r.vulkanPeakMB || "-"} | ${dev} | ${r.notes.join("; ")} |`);
   }
   fs.writeFileSync(path.join(o.out, "table.md"), lines.join("\n") + "\n");
   fs.writeFileSync(path.join(o.out, "results.json"), JSON.stringify({ build: buildNote, chromium: [...setups], rows }, null, 1));
   console.log(lines.join("\n"));
-  const equal = rows.filter(r => r.reference !== "unproven" && r.electronVsVulkan && r.electronVsVulkan.mismatches === 0 && r.cpuVsVulkan && r.cpuVsVulkan.mismatches === 0).length;
-  console.log(`equal_rows=${equal}/${rows.length}`);
+  const laneSame = r => r.reference !== "unproven" && r.cpuVsVulkan && r.cpuVsVulkan.mismatches === 0;
+  const equal = rows.filter(r => laneSame(r) && r.vulkanVerdict === "equal").length;
+  const apart = rows.filter(r => laneSame(r) && /^equal outside text/.test(r.vulkanVerdict)).length;
+  console.log(`equal_rows=${equal}/${rows.length} equal_outside_text_only=${apart} cpu_equal=${rows.filter(r => r.reference !== "unproven" && r.cpuVerdict === "equal").length} rows_with_text=${rows.filter(r => r.hasText).length}`);
   process.exitCode = equal === rows.length ? 0 : 1;
 }
 

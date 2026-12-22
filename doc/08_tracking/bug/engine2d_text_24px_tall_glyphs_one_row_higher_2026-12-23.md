@@ -14,4 +14,13 @@
 is right: the rows below it (82 to 86) carry nearly the same ink (995 and 1018, 1963 and 1964, 2324
 and 2327, 3747 and 3565, 2416 and 2393). So tall glyphs are one row higher; the line is not shifted.
 
-A likely cause is vertical grid fitting of the outline. That was not checked.
+## Cause (found by the RW-8 lane by calculation, not repeated here)
+
+Vertical hinting. The FreeType light autohinter, which our path copies from Chromium on Linux, fits
+the x-height overshoot of 12.73 px up to 13. That scales the cap height from 17.18 to 17.55, which
+rounds to 18 rows (`sfnt_af_latin.spl:1579-1582`). Chromium on Windows uses DirectWrite with the
+font's own hinting and gives 17. Both values match the pictures.
+
+Measured here against Electron 42.5.0 on Linux with the same font files: this line has 0 differing
+pixels. So it is a difference between the two Chromium platforms, not a fault. Do not change the hinter
+towards the Windows pictures: the chrome159 specs pin the Linux values.

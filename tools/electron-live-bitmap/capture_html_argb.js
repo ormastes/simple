@@ -839,6 +839,32 @@ async function captureStaticFrames(win, states) {
   }
 }
 
+// Where the page draws text, as [x0, y0, x1, y1] in CSS px. Reads only.
+// Text the boxes cannot be measured for (generated content, form values, SVG)
+// is covered by the box of its element.
+const textBoxes = `() => {
+  const out = [];
+  const add = r => { if (r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight) out.push([r.left, r.top, r.right, r.bottom]); };
+  const shown = e => { const s = getComputedStyle(e); return s.visibility === "visible" && s.display !== "none"; };
+  const range = document.createRange();
+  const walk = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  for (let n = walk.currentNode; n; n = walk.nextNode()) {
+    if (n.nodeType === 3) {
+      if (!n.data.trim() || !n.parentElement || !shown(n.parentElement)) continue;
+      range.selectNodeContents(n);
+      for (const r of range.getClientRects()) add(r);
+    } else {
+      const made = ["::before", "::after", "::marker"].some(p => { const c = getComputedStyle(n, p).content; return /["(]/.test(c) && c !== '""'; });
+      const list = getComputedStyle(n).display === "list-item" && getComputedStyle(n).listStyleType !== "none";
+      if ((made || list || /^(INPUT|TEXTAREA|SELECT|text)$/.test(n.tagName)) && shown(n)) {
+        add(n.getBoundingClientRect());
+        if (list) { const r = n.getBoundingClientRect(); add(new DOMRect(r.left - 40, r.top, 40, r.height)); }
+      }
+    }
+  }
+  return out;
+}`;
+
 async function captureSeekFrames(win) {
   const states = new Map();
   for (const t of seekTimesMs) {
@@ -863,6 +889,7 @@ async function captureSeekFrames(win) {
     })()`);
     const image = await win.capturePage({ x: 0, y: 0, width, height });
     if (staticEquivalent) states.set(t, await win.webContents.executeJavaScript(`(${freezeState})()`));
+    const textRects = await win.webContents.executeJavaScript(`(${textBoxes})()`);
     const frame = bitmapToLogicalArgb(image);
     const framePath = suffixedPath(outputPath, "_t" + t);
     fs.mkdirSync(path.dirname(framePath), { recursive: true });
@@ -875,6 +902,7 @@ async function captureSeekFrames(win) {
       animationCount: animations.count,
       unfinishedAnimations: animations.moving,
       turning: states.has(t) ? states.get(t).turning : undefined,
+      textRects,
       pixels: Array.from(frame.pixels, v => v >>> 0),
     }));
     if (pngOutputPath) {
