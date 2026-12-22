@@ -49,3 +49,51 @@ pub fn dnxhr_sq_row_windows(packet: [u8]) -> Result<[DnxHrRowWindow], CodecError
         windows.push(DnxHrRowWindow(first_byte: start, end_byte: end))
         start = end
     Ok(windows)
+
+@allow(primitive_api) # Quantizer, signed DC and packet-relative bit cursor are coded integers.
+pub struct DnxHrFirstDc:
+    quantizer: i64
+    coefficient: i64
+    next_bit: i64
+
+fn _row_bit(packet: [u8], bit: i64) -> i64:
+    ((packet[bit / 8] as i64) >> (7 - bit % 8)) & 1
+
+@allow(primitive_api) # The packet is a demuxed byte unit and row selects its macroblock row.
+pub fn dnxhr_sq_first_luma_dc(packet: [u8], row: i64) -> Result<DnxHrFirstDc, CodecError>:
+    val windows = dnxhr_sq_row_windows(packet)?
+    if row < 0 or row >= windows.len():
+        return Err(CodecError.InvalidHeader("DNxHR row outside scan index"))
+    if (packet[6] & 32u8) != 0:
+        return Err(CodecError.UnsupportedProfile("DNxHR adaptive field macroblock"))
+    val window = windows[row]
+    val limit = window.end_byte * 8
+    var pos = window.first_byte * 8
+    if limit - pos < 12:
+        return Err(CodecError.InvalidHeader("DNxHR incomplete macroblock header"))
+    val prefix = _be16(packet, window.first_byte)
+    val quantizer = prefix >> 5
+    if (prefix & 16) != 0:
+        return Err(CodecError.InvalidHeader("DNxHR unexpected color transform"))
+    pos = pos + 12
+    # SQ DC differences are classified by magnitude width, including zero.
+    val codes: [i64] = [0, 12, 13, 1, 2, 3, 4, 5, 14, 30, 62, 63]
+    val lengths: [i64] = [3, 4, 4, 3, 3, 3, 3, 3, 4, 5, 6, 6]
+    var code: i64 = 0
+    for width in 1..7:
+        if pos >= limit:
+            return Err(CodecError.InvalidHeader("DNxHR incomplete DC prefix"))
+        code = (code << 1) | _row_bit(packet, pos)
+        pos = pos + 1
+        for category in 0..12:
+            if lengths[category] == width and codes[category] == code:
+                if limit - pos < category:
+                    return Err(CodecError.InvalidHeader("DNxHR incomplete DC amplitude"))
+                var delta: i64 = 0
+                for i in 0..category:
+                    delta = (delta << 1) | _row_bit(packet, pos)
+                    pos = pos + 1
+                if category > 0 and delta < (1 << (category - 1)):
+                    delta = delta - ((1 << category) - 1)
+                return Ok(DnxHrFirstDc(quantizer: quantizer, coefficient: 1024 + delta, next_bit: pos))
+    Err(CodecError.InvalidHeader("DNxHR unknown DC category"))
