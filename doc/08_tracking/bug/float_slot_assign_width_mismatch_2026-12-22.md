@@ -1,5 +1,7 @@
 # Assignment stores a float with the value's width, not the slot's
 
+Status: verification_pending
+
 Found 2026-12-22 while verifying `BUG-NATIVE-F32-INTERP-WIDENED-DIGITS-20261209`
 on LLVM native. P1 (silent wrong value), Rust seed compiler.
 
