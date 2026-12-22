@@ -3,6 +3,12 @@
 
 use std.common.mcdc.model.{McdcEvaluation, McdcOverflowPolicy, McdcPolicy, mcdc_record_capacity}
 
+# A loop evaluates the same condition vector many times, and MC/DC needs each
+# vector once. The table maps a hash to a record; it takes 32 KiB per owner on top
+# of owner_bytes. When a probe run is full, the repeat is recorded again.
+val MCDC_REPEAT_TABLE_SIZE: i64 = 4096
+val MCDC_REPEAT_PROBES: i64 = 8
+
 pub class McdcRecorder:
     owner_id: i64
     capacity: i64
@@ -13,6 +19,7 @@ pub class McdcRecorder:
     overwritten: i64
     overflow: McdcOverflowPolicy
     slots: [McdcEvaluation]
+    repeat_index: [i64]
 
 impl McdcRecorder:
     static fn create(owner_id: i64, policy: McdcPolicy) -> McdcRecorder:
@@ -31,10 +38,15 @@ impl McdcRecorder:
         while i < capacity:
             slots.push(empty)
             i = i + 1
+        var repeat_index: [i64] = []
+        var r = 0
+        while r < MCDC_REPEAT_TABLE_SIZE:
+            repeat_index.push(-1)
+            r = r + 1
         McdcRecorder(
             owner_id: owner_id, capacity: capacity, write_index: 0, count: 0,
             next_sequence: 1, dropped: 0, overwritten: 0,
-            overflow: policy.overflow, slots: slots
+            overflow: policy.overflow, slots: slots, repeat_index: repeat_index
         )
 
     # O(1), allocation-free after create(). Only the owning execution domain
@@ -48,6 +60,29 @@ impl McdcRecorder:
         masked_mask0: i64, masked_mask1: i64,
         masked_mask2: i64, masked_mask3: i64
     ) -> bool:
+        # Overwriting records would leave stale table entries, so only DropNewest
+        # skips repeats. Its records never move.
+        var free_entry = -1
+        if self.overflow == McdcOverflowPolicy.DropNewest:
+            var entry = (decision_id ^ (evaluated_mask0 & 1023) * 31 ^
+                (true_mask0 & 1023) * 1031) & (MCDC_REPEAT_TABLE_SIZE - 1)
+            var probes = 0
+            while probes < MCDC_REPEAT_PROBES and free_entry < 0:
+                val index = self.repeat_index[entry]
+                if index < 0:
+                    free_entry = entry
+                else:
+                    val seen = self.slots[index]
+                    if seen.decision_id == decision_id and seen.outcome == outcome and
+                       seen.evaluated_mask0 == evaluated_mask0 and seen.evaluated_mask1 == evaluated_mask1 and
+                       seen.evaluated_mask2 == evaluated_mask2 and seen.evaluated_mask3 == evaluated_mask3 and
+                       seen.true_mask0 == true_mask0 and seen.true_mask1 == true_mask1 and
+                       seen.true_mask2 == true_mask2 and seen.true_mask3 == true_mask3 and
+                       seen.masked_mask0 == masked_mask0 and seen.masked_mask1 == masked_mask1 and
+                       seen.masked_mask2 == masked_mask2 and seen.masked_mask3 == masked_mask3:
+                        return true
+                entry = (entry + 1) & (MCDC_REPEAT_TABLE_SIZE - 1)
+                probes = probes + 1
         if self.count >= self.capacity and self.overflow == McdcOverflowPolicy.DropNewest:
             if self.dropped < 0x7fffffffffffffff:
                 self.dropped = self.dropped + 1
@@ -64,6 +99,7 @@ impl McdcRecorder:
             masked_mask0: masked_mask0, masked_mask1: masked_mask1,
             masked_mask2: masked_mask2, masked_mask3: masked_mask3
         )
+        if free_entry >= 0: self.repeat_index[free_entry] = self.write_index
         self.write_index = self.write_index + 1
         if self.write_index >= self.capacity:
             self.write_index = 0
