@@ -1,5 +1,5 @@
 use compiler.common.dependency.manifest_visibility_v1.{ParserManifestVisibilityV1}
-use compiler.core.ast.{decl_get_manifest_role_v1, decl_manifest_roles_refuse_v1}
+use compiler.core.ast.{decl_get_manifest_role_v1, decl_manifest_roles_refuse_v1, decl_get_impl_target_concrete_v1}
 use compiler.frontend.core.parser_preprocessor.{preprocess_conditionals}
 # Flat AST Bridge: module assembly (flat_ast_to_module, parse_and_build_module).
 use compiler.frontend.flat_ast_bridge.*
@@ -830,17 +830,18 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             val target_name = decl_get_name(idx)
             val method_ids = decl_get_body(idx)
             var methods: Dict<text, ParserFunction> = {}
+            var seen_method_keys: [text] = []
+            var seen_method_names: [text] = []
+            var seen_method_lines: [i64] = []
+            var seen_method_cols: [i64] = []
             var mi = 0
             while mi < method_ids.len():
                 val method_id = method_ids[mi]
                 val fn_: ParserFunction = convert_decl_method_fn(method_id, target_name)
-                val definition_key = parser_callable_definition_key_v1(target_name + " as " + decl_get_impl_trait(idx), fn_)
-                if method_definition_lines.contains(definition_key):
-                    parser_error_at(fn_.span.line, fn_.span.col, "duplicate method `" + fn_.name + "` of `" + target_name +
-                        "`: defined at line " + method_definition_lines[definition_key].to_text() + " and again at line " + fn_.span.line.to_text() +
-                        " with the same parameter types")
-                else:
-                    method_definition_lines[definition_key] = fn_.span.line
+                seen_method_keys.push(parser_callable_definition_key_v1("", fn_))
+                seen_method_names.push(fn_.name)
+                seen_method_lines.push(fn_.span.line)
+                seen_method_cols.push(fn_.span.col)
                 methods[fn_.name] = fn_
                 mi = mi + 1
             # decl_get_type_params(idx) here reads the type params threaded by
@@ -878,6 +879,24 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 Type(kind: TypeKind.Named(impl_with_trait_name, []), span: impl_span)
             else:
                 Type(kind: TypeKind.Infer, span: impl_span)
+            # The owner is the written target type and, for a trait impl, the
+            # written trait with its arguments: `impl Show for Box<i64>` and
+            # `impl Show for Box<text>`, or `impl Into<A> for Q` and
+            # `impl Into<B> for Q`, are different owners.
+            val definition_owner = parser_type_signature_text_v1(impl_target_type) + " as " +
+                (if impl_has_trait: parser_type_signature_text_v1(impl_trait_type) else: "")
+            # A target with concrete arguments (`Box<i64>`) lost them in the
+            # parser, so its methods are not compared.
+            var seen_index = if decl_get_impl_target_concrete_v1(idx): seen_method_keys.len() else: 0
+            while seen_index < seen_method_keys.len():
+                val definition_key = definition_owner + seen_method_keys[seen_index]
+                if method_definition_lines.contains(definition_key):
+                    parser_error_at(seen_method_lines[seen_index], seen_method_cols[seen_index], "duplicate method `" + seen_method_names[seen_index] + "` of `" + target_name +
+                        "`: defined at line " + method_definition_lines[definition_key].to_text() + " and again at line " + seen_method_lines[seen_index].to_text() +
+                        " with the same parameter types")
+                else:
+                    method_definition_lines[definition_key] = seen_method_lines[seen_index]
+                seen_index = seen_index + 1
             impls.push(Impl(
                 type_: impl_target_type,
                 has_trait_: impl_has_trait,
