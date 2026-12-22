@@ -60,6 +60,10 @@ const frame = (mode, body, extraHead, htmlAttrs) => `<!doctype html><html ${html
 // ---- ours ----
 // compose.js is untracked tooling (with its adapter CSS and fonts), so it has its own path.
 // Loaded only when an "ours" column is built, so references run without it.
+if ((!only || only.split(",").some(id => id.startsWith("ours"))) && !fs.existsSync(composeJs)) {
+  console.error("cannot build the 'ours' columns: composer not found at " + composeJs + ". Pass --compose <file>, or leave them out explicitly with --only.");
+  process.exit(2);
+}
 const ours = require(path.join(desc, "page_ours.js"));
 const oursMeta = { themesRoot: posix(themesRepo), ref: themesRef || "working files", capturedAt: new Date().toISOString(), themes: {} };
 const git = a => cp.spawnSync("git", ["-C", themesRepo, ...a], { encoding: "utf8" }).stdout.trim();
@@ -163,12 +167,15 @@ const COLUMNS = [
   { id: "material", label: "Material Web (M3)", wc: "material" },
   { id: "radix", label: "Radix Themes", react: "kit_radix.jsx", css: "@radix-ui/themes/styles.css" },
   { id: "shadcn", label: "shadcn/ui neutral", react: "kit_shadcn.jsx", shadcn: true },
-  { id: "catppuccin", label: "Catppuccin palette, mapped by us (on shadcn/ui)", react: "kit_shadcn.jsx", shadcn: true, palette: "catppuccin" },
-  { id: "nord", label: "Nord palette, mapped by us (on shadcn/ui)", react: "kit_shadcn.jsx", shadcn: true, palette: "nord" },
-  { id: "tokyonight", label: "Tokyo Night palette, mapped by us (on shadcn/ui)", react: "kit_shadcn.jsx", shadcn: true, palette: "tokyonight" },
+  { id: "catppuccin", label: "Catppuccin palette, own mapping (on shadcn/ui)", react: "kit_shadcn.jsx", shadcn: true, palette: "catppuccin" },
+  { id: "nord", label: "Nord palette, own mapping (on shadcn/ui)", react: "kit_shadcn.jsx", shadcn: true, palette: "nord" },
+  { id: "tokyonight", label: "Tokyo Night palette, own mapping (on shadcn/ui)", react: "kit_shadcn.jsx", shadcn: true, palette: "tokyonight" },
   { id: "glasscn", label: "glasscn-ui (glass)", react: "kit_glasscn.jsx", css: "glasscn-ui/dist/style.css" },
   { id: "liquidglass", label: "liquid-glass-react + shadcn/ui", react: "kit_liquid.jsx", shadcn: true },
 ].filter(c => !only || only.split(",").includes(c.id));
+// A column is never dropped in silence: a name that matches nothing is an error.
+const unknown = only.split(",").filter(id => id && !COLUMNS.some(c => c.id === id));
+if (unknown.length) throw new Error("unknown --only column: " + unknown.join(", "));
 
 const FONTS = {
   "ours-liquid": "none injected; CSS asks for Nunito, the host fallback is used unless the theme commit loads it",
@@ -220,6 +227,28 @@ function licences() {
   return rows;
 }
 
+// Host load before each pass: dropped frames and frame times depend on it.
+const hostLoad = () => {
+  const total = () => os.cpus().reduce((a, c) => ({ idle: a.idle + c.times.idle, all: a.all + Object.values(c.times).reduce((x, y) => x + y, 0) }), { idle: 0, all: 0 });
+  const a = total();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
+  const b = total();
+  const list = cp.spawnSync("tasklist", ["/fo", "csv", "/nh"], { encoding: "utf8" }).stdout || "";
+  const heavy = {};
+  for (const line of list.split("\n")) {
+    const n = (line.split('","')[0] || "").replace('"', "").toLowerCase();
+    if (/^(simple|simple_build_runner|cargo|rustc|clang|clang-cl|cl|lld-link|ninja|node|electron|qemu-system-x86_64)(\.exe)?$/.test(n)) heavy[n] = (heavy[n] || 0) + 1;
+  }
+  return { at: new Date().toISOString(), cpuBusyPct: Math.round(100 * (1 - (b.idle - a.idle) / (b.all - a.all))), freeGB: Math.round(os.freemem() / 1e9), processes: heavy };
+};
+const loads = [];
+function recordLoad(pass) {
+  const load = { pass, ...hostLoad() };
+  loads.push(load);
+  console.log("load", JSON.stringify(load));
+  const file = path.join(out, "meta.json");
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), loads }, null, 1));
+}
 function electronRun(env, flags) {
   return cp.spawnSync(electron, [...flags, path.join(__dirname, "theme_compare_capture.js")], { env: { ...process.env, ...env }, stdio: "inherit", timeout: 3600000 }).status;
 }
@@ -241,11 +270,12 @@ function electronRun(env, flags) {
   fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, licences: licences(), buildFailures: failures, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));
   console.log("built " + built.length + " columns, electron " + version);
   const base = { THEME_COMPARE_CFG: cfgFile };
-  for (const pass of passes.filter(p => p !== "frames" && p !== "montage")) console.log(pass, "exit", electronRun({ ...base, THEME_COMPARE_PASS: pass }, []));
+  for (const pass of passes.filter(p => p !== "frames" && p !== "montage")) { recordLoad(pass); console.log(pass, "exit", electronRun({ ...base, THEME_COMPARE_PASS: pass }, [])); }
   if (passes.includes("frames")) {
     // Three runs per setting, column order rotated, throttled (vsync) and unthrottled.
     for (let r = 0; r < runs; r++) {
       for (const [tag, flags] of [["vsync", []], ["unthrottled", ["--disable-frame-rate-limit", "--disable-gpu-vsync"]]]) {
+        recordLoad(`frames ${tag} ${r}`);
         console.log("frames", tag, r, "exit", electronRun({ ...base, THEME_COMPARE_PASS: "frames", THEME_COMPARE_RUN: `${tag}-${r}`, THEME_COMPARE_ROTATE: String(Math.round(r * cfg.columns.length / runs)) }, flags));
       }
     }
