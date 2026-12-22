@@ -28,6 +28,7 @@ use compiler.hir.hir_definitions.*
 use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_is_short_candidate, hir_type_ownership_is_known}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.binding_annotation_provenance.{hir_local_fn_calls_itself}
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.value_access.{compiler_value_discriminant}
@@ -1823,7 +1824,11 @@ impl MirLowering:
                             case _:
                                 false
                         if is_lambda_bind:
-                            self.lambda_bindings[symbol_value_id] = let_init
+                            # A function that calls itself has no finite inline
+                            # expansion: every call goes through its value.
+                            val calls_itself = hir_local_fn_calls_itself(symbol_value, let_init)
+                            if not calls_itself:
+                                self.lambda_bindings[symbol_value_id] = let_init
                             # By-value capture (match oracle semantics): freeze
                             # each free variable's CURRENT value into a new temp
                             # local NOW, at bind time (see
@@ -1831,9 +1836,16 @@ impl MirLowering:
                             # so a later mutation of a captured outer `var` (which
                             # this pipeline's MIR mutates in place, not via SSA
                             # renaming) does not leak into calls of this lambda.
-                            self.lambda_capture_snapshot[symbol_value_id] = self.snapshot_lambda_capture(let_init)
+                            if not calls_itself:
+                                self.lambda_capture_snapshot[symbol_value_id] = self.snapshot_lambda_capture(let_init)
                             val resolved_lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(let_init, let_type)
-                            val lambda_operand: MirOperand? = self.lower_lambda_value_for_type(let_init, resolved_lambda_type)
+                            val lambda_operand: MirOperand? = self.lower_lambda_value_for_type(let_init, resolved_lambda_type, self_symbol_id: if calls_itself: symbol_value_id else: -1)
+                            if calls_itself and lambda_operand == None:
+                                # There is no inline copy to fall back on, and
+                                # the name must not reach a module function.
+                                val self_name = self.symbols.symbol_display_name(symbol_value, "")
+                                self.error_fatal("cannot compile nested function `{self_name}`, which calls itself: unsupported capture or body shape", Some(span))
+                                return
                             if val lifted_lambda = lambda_operand:
                                 var bound_lambda_local: LocalId? = None
                                 match lifted_lambda.kind:

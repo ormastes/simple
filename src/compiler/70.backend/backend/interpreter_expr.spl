@@ -45,6 +45,16 @@ fn interp_enum_unit_value(enum_name: text, variant: text, ctx: EvalContext) -> V
                         case HirVariantKind.Struct(_): return None
     None
 
+# True when `name` is bound to a closure in the active frame.
+fn interp_local_closure(name: text, ctx: EvalContext) -> bool:
+    val slot = ctx.env.resolve_scope_index_peek(name)
+    if slot < 0:
+        return false
+    val scope: Dict<text, Value> = ctx.env.scopes[slot]
+    match scope[name]:
+        case Value.Closure(_): true
+        case _: false
+
 impl InterpreterBackendImpl:
     fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val hit = ctx.env.lookup(name)
@@ -449,7 +459,10 @@ impl InterpreterBackendImpl:
                         # so behavior is unchanged. Last-writer-wins in the index
                         # matches the old no-break loop.
                         val cf_named_hit = self.resolve_function_by_name(cname_t, ctx)
-                        if cf_named_hit.?:
+                        # A nested function or lambda shadows a module function of
+                        # its name; the call site then holds another symbol.
+                        val shadowed = cf_named_hit.? and cf_named_hit.unwrap().symbol.id != cs_sym.id and interp_local_closure(cname_t, ctx)
+                        if cf_named_hit.? and not shadowed:
                             if tracing:
                                 itrace("[EE] Call user-fn fast-path name={cname_t}")
                             val named_fn: HirFunction = cf_named_hit.unwrap()
