@@ -1,0 +1,83 @@
+use std.common.video.avc_input.{AvcInputError, AvcRbspBitOffset, avc_read_unsigned_golomb}
+
+pub struct AvcSequenceParameterSetId:
+    value: i64
+
+pub struct AvcPictureParameterSetId:
+    value: i64
+
+pub struct AvcLevelIdc:
+    value: i64
+
+pub struct AvcProfileConstraintFlags:
+    bits: i64
+
+pub struct AvcMacroblockAddress:
+    value: i64
+
+pub struct AvcSliceType:
+    value: i64
+
+pub struct AvcBaselineSpsPrefix:
+    id: AvcSequenceParameterSetId
+    constraints: AvcProfileConstraintFlags
+    level: AvcLevelIdc
+    next_bit: AvcRbspBitOffset
+
+pub struct AvcSliceHeaderPrefix:
+    first_macroblock: AvcMacroblockAddress
+    slice_type: AvcSliceType
+    picture_parameter_set: AvcPictureParameterSetId
+    next_bit: AvcRbspBitOffset
+
+pub enum AvcHeaderError:
+    TruncatedSequenceParameterSet
+    UnsupportedProfile
+    NonzeroReservedSpsBits
+    InvalidSequenceParameterSetId
+    InvalidPictureParameterSetId
+    InvalidSliceType
+    InvalidBitstream(AvcInputError)
+
+pub fn avc_read_baseline_sps_prefix(rbsp: [u8]) -> Result<AvcBaselineSpsPrefix, AvcHeaderError>:
+    """Read the profile 66 SPS prefix from unescaped bytes after the NAL header."""
+    if rbsp.len() < 3:
+        return Err(AvcHeaderError.TruncatedSequenceParameterSet)
+    if rbsp[0] != 66u8:
+        return Err(AvcHeaderError.UnsupportedProfile)
+    val constraints = rbsp[1] as i64
+    if (constraints & 3) != 0:
+        return Err(AvcHeaderError.NonzeroReservedSpsBits)
+    val id = match avc_read_unsigned_golomb(rbsp, AvcRbspBitOffset(value: 24)):
+        case Ok(value): value
+        case Err(error): return Err(AvcHeaderError.InvalidBitstream(error))
+    if id.code.value > 31:
+        return Err(AvcHeaderError.InvalidSequenceParameterSetId)
+    Ok(AvcBaselineSpsPrefix(
+        id: AvcSequenceParameterSetId(value: id.code.value),
+        constraints: AvcProfileConstraintFlags(bits: constraints),
+        level: AvcLevelIdc(value: rbsp[2] as i64),
+        next_bit: id.next_bit
+    ))
+
+pub fn avc_read_slice_header_prefix(rbsp: [u8]) -> Result<AvcSliceHeaderPrefix, AvcHeaderError>:
+    """Read the common slice-header prefix before any PPS-dependent syntax."""
+    val first = match avc_read_unsigned_golomb(rbsp, AvcRbspBitOffset(value: 0)):
+        case Ok(value): value
+        case Err(error): return Err(AvcHeaderError.InvalidBitstream(error))
+    val kind = match avc_read_unsigned_golomb(rbsp, first.next_bit):
+        case Ok(value): value
+        case Err(error): return Err(AvcHeaderError.InvalidBitstream(error))
+    if kind.code.value > 9:
+        return Err(AvcHeaderError.InvalidSliceType)
+    val pps = match avc_read_unsigned_golomb(rbsp, kind.next_bit):
+        case Ok(value): value
+        case Err(error): return Err(AvcHeaderError.InvalidBitstream(error))
+    if pps.code.value > 255:
+        return Err(AvcHeaderError.InvalidPictureParameterSetId)
+    Ok(AvcSliceHeaderPrefix(
+        first_macroblock: AvcMacroblockAddress(value: first.code.value),
+        slice_type: AvcSliceType(value: kind.code.value),
+        picture_parameter_set: AvcPictureParameterSetId(value: pps.code.value),
+        next_bit: pps.next_bit
+    ))

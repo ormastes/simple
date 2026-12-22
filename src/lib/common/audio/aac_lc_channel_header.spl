@@ -1,0 +1,76 @@
+"""Inspect the first single-channel element of an AAC-LC raw data block."""
+
+pub enum AacLcChannelHeaderError:
+    Truncated
+    UnsupportedElement
+    ReservedBit
+    UnsupportedPrediction
+
+pub enum AacLcWindowSequence:
+    OnlyLong
+    LongStart
+    EightShort
+    LongStop
+
+pub enum AacLcWindowShape:
+    Sine
+    KaiserBesselDerived
+
+pub struct AacLcElementTag:
+    value: i64
+
+pub struct AacLcGlobalGain:
+    value: i64
+
+pub struct AacLcScaleFactorBandCount:
+    value: i64
+
+pub struct AacLcShortWindowGrouping:
+    bits: i64
+
+pub struct AacLcChannelBitOffset:
+    value: i64
+
+pub struct AacLcChannelHeader:
+    tag: AacLcElementTag
+    global_gain: AacLcGlobalGain
+    sequence: AacLcWindowSequence
+    shape: AacLcWindowShape
+    max_sfb: AacLcScaleFactorBandCount
+    short_grouping: Option<AacLcShortWindowGrouping>
+    section_data_bit: AacLcChannelBitOffset
+
+pub fn aac_lc_parse_single_channel_header(data: [u8]) -> Result<AacLcChannelHeader, AacLcChannelHeaderError>:
+    """Read the channel and window fields before section and spectral data."""
+    if data.len() < 4:
+        return Err(AacLcChannelHeaderError.Truncated)
+    val prefix = ((data[0] as i64) << 24) | ((data[1] as i64) << 16) |
+        ((data[2] as i64) << 8) | (data[3] as i64)
+    if (prefix >> 29) != 0:
+        return Err(AacLcChannelHeaderError.UnsupportedElement)
+    if ((prefix >> 16) & 1) != 0:
+        return Err(AacLcChannelHeaderError.ReservedBit)
+    val sequence = match (prefix >> 14) & 3:
+        case 0: AacLcWindowSequence.OnlyLong
+        case 1: AacLcWindowSequence.LongStart
+        case 2: AacLcWindowSequence.EightShort
+        case _: AacLcWindowSequence.LongStop
+    val shape = if ((prefix >> 13) & 1) == 0:
+        AacLcWindowShape.Sine
+    else:
+        AacLcWindowShape.KaiserBesselDerived
+    val short = sequence == AacLcWindowSequence.EightShort
+    if not short and ((prefix >> 6) & 1) != 0:
+        return Err(AacLcChannelHeaderError.UnsupportedPrediction)
+    val max_sfb = if short: (prefix >> 9) & 15 else: (prefix >> 7) & 63
+    val grouping = if short: Some(AacLcShortWindowGrouping(bits: (prefix >> 2) & 127)) else: None
+    val section_bit = if short: 30 else: 26
+    Ok(AacLcChannelHeader(
+        tag: AacLcElementTag(value: (prefix >> 25) & 15),
+        global_gain: AacLcGlobalGain(value: (prefix >> 17) & 255),
+        sequence: sequence,
+        shape: shape,
+        max_sfb: AacLcScaleFactorBandCount(value: max_sfb),
+        short_grouping: grouping,
+        section_data_bit: AacLcChannelBitOffset(value: section_bit)
+    ))
