@@ -234,6 +234,12 @@ impl Lowerer {
 
         let lowered_receiver = self.lower_expr(receiver, ctx)?;
         let lowered_receiver = Self::narrowed_payload_read(lowered_receiver, ctx);
+        let lowered_receiver = if matches!(field, "len" | "length") {
+            self.guarded_sequence_read(lowered_receiver, ctx)
+        } else {
+            lowered_receiver
+        };
+        let pre_proj_ty = lowered_receiver.ty;
         // The bootstrap parser may erase an annotated Result local to i64
         // before expression lowering.  Recover the payload type from the
         // binding annotation recorded by statement lowering before asking the
@@ -298,6 +304,7 @@ impl Lowerer {
                 Some(HirType::String | HirType::Array { .. } | HirType::Dict { .. })
             )
         {
+            self.reject_optional_len_method(pre_proj_ty, field)?;
             return self.lower_method_call_on_hir_receiver(*recv_hir, field, &[], &[], None, ctx);
         }
 
@@ -582,6 +589,7 @@ impl Lowerer {
                 }
                 // Field not found - treat as no-paren method call
                 // This handles cases like container.resolve where resolve is a method
+                self.reject_optional_len_method(pre_proj_ty, field)?;
                 Ok(HirExpr {
                     kind: HirExprKind::MethodCall {
                         receiver: recv_hir,

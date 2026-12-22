@@ -834,7 +834,7 @@ impl Lowerer {
         matches!(self.module.types.get(inner), Some(HirType::String | HirType::Array { .. })).then_some(inner)
     }
 
-    fn guarded_sequence_read(&self, expr: HirExpr, ctx: &FunctionContext) -> HirExpr {
+    pub(super) fn guarded_sequence_read(&self, expr: HirExpr, ctx: &FunctionContext) -> HirExpr {
         let Some(ty) = self.guarded_sequence_inner(&expr, ctx) else { return expr };
         HirExpr {
             kind: HirExprKind::BuiltinCall {
@@ -2239,6 +2239,7 @@ impl Lowerer {
         }
 
         self.reject_unknown_result_method(receiver_hir.ty, method)?;
+        self.reject_optional_len_method(receiver_hir.ty, method)?;
 
         // Lower arguments for generic method call
         // A lambda passed positionally to a `fn(...)`-typed METHOD parameter
@@ -2535,6 +2536,36 @@ impl Lowerer {
             return Ok(());
         }
         Err(LowerError::ResultMethodNotFound { method: method.to_string() })
+    }
+
+    /// Reject `len(o)` / `o.len()` / `o.length()` directly on an optional `T?`
+    /// or `Option<T>` receiver unless `Option` itself declares that method.
+    pub(super) fn reject_optional_len_method(&self, recv_ty: TypeId, method: &str) -> LowerResult<()> {
+        if !matches!(method, "len" | "length") || self.suffix_guessed_return_types.contains(&recv_ty) {
+            return Ok(());
+        }
+        let is_option = self.module.types.optional_inner(recv_ty).is_some()
+            || matches!(self.module.types.get(recv_ty), Some(HirType::Enum { name, .. }) if name == "Option");
+        if !is_option {
+            return Ok(());
+        }
+        let option_method = format!("Option.{method}");
+        let qualified_option_method = format!(".{option_method}");
+        let declared_on_option = self
+            .method_return_types
+            .keys()
+            .any(|k| k == &option_method || k.ends_with(&qualified_option_method))
+            || self
+                .module
+                .functions
+                .iter()
+                .any(|f| f.name == option_method || f.name.ends_with(&qualified_option_method));
+        if declared_on_option {
+            return Ok(());
+        }
+        Err(LowerError::OptionMethodNotFound {
+            method: method.to_string(),
+        })
     }
 
     /// `lookup_method_return_type`, except that a suffix-search guess which
