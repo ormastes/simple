@@ -1,0 +1,31 @@
+# Scalar reconstruction of the single repeated luma sample of a DC-only
+# ProRes 422 10-bit block. Input coefficients are in de-scanned block order.
+use std.common.media.core.{CodecError}
+
+@allow(primitive_api) # Slice quantizer code, matrix weight and transform coefficients are bitstream numbers.
+pub fn prores_dc_only_luma_10bit(block: [i64], qscale_code: u8, matrix_dc: u8) -> Result<i64, CodecError>:
+    if block.len() != 64 or qscale_code == 0 or qscale_code > 224 or matrix_dc == 0:
+        return Err(CodecError.InvalidHeader("ProRes block or quantizer"))
+    var i = 1
+    while i < 64:
+        if block[i] != 0:
+            return Err(CodecError.UnsupportedProfile("ProRes block has AC coefficients"))
+        i = i + 1
+    var scale = qscale_code as i64
+    if scale > 128:
+        scale = 128 + (scale - 128) * 4
+    val dc = block[0]
+    if dc < -32768 or dc > 32767:
+        return Err(CodecError.UnsupportedProfile("ProRes DC exceeds transform range"))
+    val weighted = dc * scale * (matrix_dc as i64)
+    if weighted < -32768 or weighted > 32767:
+        return Err(CodecError.UnsupportedProfile("ProRes dequantization exceeds signed 16 bits"))
+    # DC-only row halves the weighted coefficient with rounding. The column
+    # scales by 1/16 with rounding. Apply the level shift and 10-bit limits.
+    val row = (weighted + 1) >> 1
+    val sample = 512 + ((row + 8) >> 4)
+    if sample < 4:
+        return Ok(4)
+    if sample > 1019:
+        return Ok(1019)
+    Ok(sample)

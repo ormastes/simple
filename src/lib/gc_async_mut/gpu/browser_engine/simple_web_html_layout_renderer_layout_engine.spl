@@ -1224,10 +1224,10 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
 # A flex item's percentage min-/max- sizes are of the flex container's
 # content box, as are a relative item's `%` insets; an abspos child
 # resolves its own in absolute_child_style.
-fn flex_item_percent_style(cst: Style, container_w: i32, container_h: i32) -> Style:
+fn flex_item_percent_style(cst: Style, container_w: i32, container_h: i32, rel_cb_h: i32) -> Style:
     if cst.position_absolute:
         return cst
-    val out = relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(cst, container_w), container_w, 0), container_w, container_h), container_w, container_h, false)
+    val out = relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(cst, container_w), container_w, 0), container_w, container_h), container_w, rel_cb_h, false)
     if cst.flex_basis_permille < 0 or container_w <= 0:
         return out
     # A percentage flex-basis is of the container content width (Flexbox 7.2.3).
@@ -4703,6 +4703,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     val table_spacing_y = if st.border_collapse == "collapse": 0 else: st.border_spacing_y_px
     val scrollbar_gutter = 15
     val content_height_limit = definite_content_height_limit(node, st)
+    val rel_cb_h = if st.height_px > 0: content_height_limit else: 0
     # border-collapse geometry (uniform-border slice, honest limits): the
     # grid tracks are sized with half-borders shared between neighbours
     # (see explicit_auto_table_column_offsets); the outer half-border of
@@ -5077,6 +5078,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # records 0 for itself); GRID_NO_FIT_EXTRA for any other item.
         var grid_item_fit_extra_w: [i32] = []
         var grid_item_origins: [i32] = []
+        var grid_item_rel_cb_ws: [i32] = []
+        var grid_item_rel_cb_hs: [i32] = []
         var max_grid_row = explicit_rows.len() as i32
         var grid_child = child_index.first_child[i]
         while grid_child >= 0:
@@ -5164,12 +5167,20 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 ) and
                 grid_child_style.height_px == 0
             )
-            # A relative item's `%` left / right is of its grid area. With no sized
-            # track for it (a template-less grid) the area is the content box:
-            # its single auto column stretches to it (Chrome 159).
+            # A relative item's `%` insets are of its grid area. With no sized
+            # column track (a template-less grid) the inline area is the content
+            # box (Chrome 159). Final row heights are resolved in the second
+            # pass for non-fixed rows.
+            var grid_rows_final = true
+            var grid_final_index = 0
+            while grid_final_index < grid_row_span:
+                if not grid_row_fixed[grid_row + grid_final_index]:
+                    grid_rows_final = false
+                grid_final_index = grid_final_index + 1
             val grid_rel_cb_w = if grid_child_width > 0: grid_child_width else: iw
+            val grid_rel_cb_h = if grid_rows_final: grid_track_span_size(grid_rows, st.row_gap_px, grid_row, grid_row_span) else: 0
             # Percentage min-/max- sizes are of the grid area.
-            var resolved_grid_child_style = relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(grid_child_style, grid_child_width), grid_child_width, viewport_h), grid_child_width, 0), grid_rel_cb_w, 0, false)
+            var resolved_grid_child_style = relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(grid_child_style, grid_child_width), grid_child_width, viewport_h), grid_child_width, 0), grid_rel_cb_w, grid_rel_cb_h, false)
             # An auto-width item's margin box fills the area; a specified
             # (px or percent) width still resolves against the whole area.
             val grid_auto_w = grid_child_style.width_px == 0 and not grid_child_style.width_zero
@@ -5267,12 +5278,6 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 not grid_child_style.margin_b_auto and
                 (nodes[grid_child].tag == "button" or not grid_child_is_replaced)
             )
-            var grid_rows_final = true
-            var grid_final_index = 0
-            while grid_final_index < grid_row_span:
-                if not grid_row_fixed[grid_row + grid_final_index]:
-                    grid_rows_final = false
-                grid_final_index = grid_final_index + 1
             if grid_stretches and grid_rows_final:
                 resolved_grid_child_style = grid_stretched_item_style(
                     nodes[grid_child], grid_child_style, resolved_grid_child_style,
@@ -5312,6 +5317,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             grid_item_styles.push(resolved_grid_child_style)
             grid_item_fit_extra_w.push(grid_fit_extra_w)
             grid_item_origins.push(grid_item_origin)
+            grid_item_rel_cb_ws.push(grid_rel_cb_w)
+            grid_item_rel_cb_hs.push(grid_rel_cb_h)
             grid_child = child_index.next_sibling[grid_child]
         # A row-spanning item shares what its rows still lack equally among
         # the content sized rows it spans (CSS Grid 12.5 step 3; Chrome 159).
@@ -5462,7 +5469,28 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 cursor_advance_px(origin_frac, final_place_frac)
             )
             val final_origin = cursor_advance_frac(origin_frac, final_place_frac)
-            if final_restretch or final_y != grid_item_ys[grid_final_item] or final_origin != grid_item_origins[grid_final_item]:
+            val final_area_h = grid_track_span_size(grid_rows, st.row_gap_px, final_row, final_span)
+            val raw_final_style = styles[final_node]
+            val final_rel_h_changed = (
+                raw_final_style.position_relative and
+                (raw_final_style.top_pct != 0 or raw_final_style.bottom_pct != 0) and
+                final_area_h != grid_item_rel_cb_hs[grid_final_item]
+            )
+            if final_rel_h_changed:
+                val final_rel_y_style = relative_percent_inset_style(
+                    raw_final_style, grid_item_rel_cb_ws[grid_final_item], final_area_h, false
+                )
+                val final_updated_style = style_with_width(final_style, final_style.width_px)
+                final_updated_style.top_px = final_rel_y_style.top_px
+                final_updated_style.top_milli = final_rel_y_style.top_milli
+                final_updated_style.top_auto = final_rel_y_style.top_auto
+                final_updated_style.top_pct = final_rel_y_style.top_pct
+                final_updated_style.bottom_px = final_rel_y_style.bottom_px
+                final_updated_style.bottom_milli = final_rel_y_style.bottom_milli
+                final_updated_style.bottom_auto = final_rel_y_style.bottom_auto
+                final_updated_style.bottom_pct = final_rel_y_style.bottom_pct
+                final_style = final_updated_style
+            if final_restretch or final_rel_h_changed or final_y != grid_item_ys[grid_final_item] or final_origin != grid_item_origins[grid_final_item]:
                 g_origin_frac_milli = final_origin
                 box_device_top_record(nodes.len() as i32, final_node, final_origin)
                 val final_result = layout_with_style(
@@ -5558,7 +5586,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             var fm_i = 0
             while fm_i < ordered_row_child_count:
                 val fm = ordered_row_children[fm_i]
-                val cst = flex_item_percent_style(styles[fm], iw, content_height_limit)
+                val cst = flex_item_percent_style(styles[fm], iw, content_height_limit, rel_cb_h)
                 if not cst.position_absolute:
                     val child_height_px = resolve_percent_height_px(cst.height_px, content_height_limit)
                     val resolved_cst = if child_height_px > 0 and child_height_px != cst.height_px:
@@ -5632,7 +5660,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     var zi = 0
                     while zi < ordered_row_child_count:
                         val zrow = ordered_row_children[zi]
-                        val zst = flex_item_percent_style(styles[zrow], iw, content_height_limit)
+                        val zst = flex_item_percent_style(styles[zrow], iw, content_height_limit, rel_cb_h)
                         val zis_zero = flex_item_zero_basis(zst)
                         if wrap_line_of[zi] == freeze_line and wrap_frozen[zi] == 0 and zst.flex_grow > 0:
                             val zframe = flex_item_frame_w(zst)
@@ -5774,7 +5802,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             var fc_wrap_i = 0
             while fc_wrap_i < ordered_row_child_count:
                 val fc_wrap = ordered_row_children[fc_wrap_i]
-                val cst = abs_percent_inset_style_cb(nodes, styles, i, fc_wrap, st, flex_item_percent_style(styles[fc_wrap], iw, content_height_limit), iw, content_height_limit, viewport_w, viewport_h, [], [])
+                val cst = abs_percent_inset_style_cb(nodes, styles, i, fc_wrap, st, flex_item_percent_style(styles[fc_wrap], iw, content_height_limit, rel_cb_h), iw, content_height_limit, viewport_w, viewport_h, [], [])
                 if cst.position_absolute:
                     # A fixed box is sized against its containing block: the nearest transformed box, else the viewport.
                     val absolute_containing_h = abs_cb_containing_height(styles, i, st, cst, iw, content_height_limit, viewport_h, [], [])
@@ -5991,7 +6019,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val al_line = wrap_item_line[al_i]
                     if al_line >= 0:
                         val al_n = ordered_row_children[al_i]
-                        val al_st = flex_item_percent_style(styles[al_n], iw, content_height_limit)
+                        val al_st = flex_item_percent_style(styles[al_n], iw, content_height_limit, rel_cb_h)
                         val al_outer = al_st.margin_t + lay_bh_at(al_n) + al_st.margin_b
                         val al_free = line_cross[al_line] - al_outer
                         val al_align = effective_item_align(st, al_st)
@@ -6090,7 +6118,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var ps_i = 0
         while ps_i < ordered_flex_child_count:
             val ps = ordered_flex_children[ps_i]
-            val pcst = flex_item_percent_style(styles[ps], iw, content_height_limit)
+            val pcst = flex_item_percent_style(styles[ps], iw, content_height_limit, rel_cb_h)
             if not pcst.position_absolute:
                 val pml = resolve_horizontal_margin(pcst.margin_l, pcst.margin_l_pct, iw)
                 val pmr = resolve_horizontal_margin(pcst.margin_r, pcst.margin_r_pct, iw)
@@ -6230,7 +6258,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 var zk = 0
                 while zk < ordered_flex_child_count:
                     val zc = ordered_flex_children[zk]
-                    val zst = flex_item_percent_style(styles[zc], iw, content_height_limit)
+                    val zst = flex_item_percent_style(styles[zc], iw, content_height_limit, rel_cb_h)
                     if not zst.position_absolute and flex_item_zero_basis(zst) and zst.flex_grow > 0 and zero_fixed_w[zk] < 0:
                         val zframe = flex_item_frame_w(zst)
                         val zshare = zframe + zero_space * zst.flex_grow / zero_grow_now
@@ -6328,7 +6356,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             var sf_i = 0
             while sf_i < ordered_flex_child_count:
                 val sf = ordered_flex_children[sf_i]
-                val sf_st = flex_item_percent_style(styles[sf], iw, content_height_limit)
+                val sf_st = flex_item_percent_style(styles[sf], iw, content_height_limit, rel_cb_h)
                 val sf_base = flex_item_definite_base_w(nodes[sf], sf_st, iw)
                 if not sf_st.position_absolute and sf_base > 0 and sf_st.flex_shrink > 0 and not flex_item_zero_basis(sf_st):
                     val sf_floor_m = flex_zero_basis_floor_milli(nodes, styles, child_index, sf, sf_st, iw)
@@ -6367,7 +6395,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             var ab_i = 0
             while ab_i < ordered_flex_child_count:
                 val ab = ordered_flex_children[ab_i]
-                val abst = flex_item_percent_style(styles[ab], iw, content_height_limit)
+                val abst = flex_item_percent_style(styles[ab], iw, content_height_limit, rel_cb_h)
                 if not abst.position_absolute and nodes[ab].tag == "button" and abst.width_px == 0 and not abst.width_zero and abst.flex_basis_px == 0 and abst.flex_grow <= 0 and abst.min_width_px <= 0 and abst.min_width_milli <= 0:
                     auto_button_err_total = auto_button_err_total + form_control_button_frac_delta_milli_px(nodes, styles, child_index, ab)
                 ab_i = ab_i + 1
@@ -6435,7 +6463,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var fc_i = 0
         while fc_i < ordered_flex_child_count:
             val fc = ordered_flex_children[fc_i]
-            val cst = abs_percent_inset_style_cb(nodes, styles, i, fc, st, flex_item_percent_style(styles[fc], iw, content_height_limit), iw, content_height_limit, viewport_w, viewport_h, [], [])
+            val cst = abs_percent_inset_style_cb(nodes, styles, i, fc, st, flex_item_percent_style(styles[fc], iw, content_height_limit, rel_cb_h), iw, content_height_limit, viewport_w, viewport_h, [], [])
             if cst.position_absolute:
                 # A fixed box is sized against its containing block: the nearest transformed box, else the viewport.
                 val absolute_containing_h = abs_cb_containing_height(styles, i, st, cst, iw, content_height_limit, viewport_h, [], [])
@@ -6872,7 +6900,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             var sl_i = 0
             while sl_i < ordered_flex_child_count:
                 val sl_n = ordered_flex_children[sl_i]
-                val sl_st = flex_item_percent_style(styles[sl_n], iw, content_height_limit)
+                val sl_st = flex_item_percent_style(styles[sl_n], iw, content_height_limit, rel_cb_h)
                 if not sl_st.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(sl_st)) and nodes[sl_n].tag != "#text" and not sl_st.margin_t_auto and not sl_st.margin_b_auto:
                     val sl_free = max_child_h - (sl_st.margin_t + lay_bh_at(sl_n) + sl_st.margin_b)
                     val sl_align = effective_item_align(st, sl_st)
@@ -7002,7 +7030,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var flex_child_count_col = 0
         while flex_c >= 0:
             # ponytail: a column percent basis needs a definite height; it stays auto.
-            val cst = if styles[flex_c].position_absolute: abs_percent_inset_style_cb(nodes, styles, i, flex_c, st, styles[flex_c], iw, content_height_limit, viewport_w, viewport_h, [], []) else: relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[flex_c], iw), iw, 0), iw, content_height_limit), iw, content_height_limit, false)
+            val cst = if styles[flex_c].position_absolute: abs_percent_inset_style_cb(nodes, styles, i, flex_c, st, styles[flex_c], iw, content_height_limit, viewport_w, viewport_h, [], []) else: relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[flex_c], iw), iw, 0), iw, content_height_limit), iw, rel_cb_h, false)
             if simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
                 if nodes[flex_c].tag == "::marker" and cst.display == "marker":
                     g_lay_saw_marker = true
@@ -7283,7 +7311,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         if rev_tk > 1:
                             box_device_extra_h_record(nodes.len() as i32, rc, box_device_top_px(bottom_frac * rev_tk) - box_device_top_px(new_frac * rev_tk))
                         cursor_frac = new_frac
-                    val flow_y = lay_by_at(rc) - (if rst.position_relative: relative_offset_y(relative_percent_inset_style(rst, iw, content_height_limit, false)) else: 0)
+                    val flow_y = lay_by_at(rc) - (if rst.position_relative: relative_offset_y(relative_percent_inset_style(rst, iw, rel_cb_h, false)) else: 0)
                     val moved = offset_layout_subtree(child_index, rc, 0, new_y - flow_y, [], [])
                     cursor = new_y - rst.margin_t
                     placed = placed + 1

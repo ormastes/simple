@@ -2641,6 +2641,14 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_simd_copy_row_u32", simd::rt_simd_copy_row_u32);
     insert_simple!("rt_simd_engine2d_neon_hits", simd::rt_simd_engine2d_neon_hits);
     insert_simple!("rt_simd_engine2d_neon_reset", simd::rt_simd_engine2d_neon_reset);
+    insert_simple!("rt_mlkem_ntt_simd_backend", simd::rt_mlkem_ntt_simd_backend);
+    insert_simple!("rt_mlkem_ntt_simd_batch", simd::rt_mlkem_ntt_simd_batch);
+    insert_simple!("rt_mlkem_ntt_simd_hits", simd::rt_mlkem_ntt_simd_hits);
+    insert_simple!(
+        "rt_mlkem_ntt_simd_observed_rvv_vlen_bits",
+        simd::rt_mlkem_ntt_simd_observed_rvv_vlen_bits
+    );
+    insert_simple!("rt_mlkem_ntt_simd_reset", simd::rt_mlkem_ntt_simd_reset);
     insert_simple!("rt_simd_fill_row_u32", simd::rt_simd_fill_row_u32);
     insert_simple!("rt_engine2d_simd_fill_row_u32", simd::rt_engine2d_simd_fill_row_u32);
     insert_simple!("rt_engine2d_simd_fill_rows_u32", simd::rt_engine2d_simd_fill_rows_u32);
@@ -3069,6 +3077,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_value_as_bool", sffi_value::rt_value_as_bool_fn);
     insert_simple!("rt_value_as_float", sffi_value::rt_value_as_float_fn);
     insert_simple!("rt_value_as_int", sffi_value::rt_value_as_int_fn);
+    insert_simple!("rt_value_as_int_wide", sffi_value::rt_value_as_int_wide_fn);
     insert_simple!("rt_value_unbox_int", sffi_value::rt_value_unbox_int_fn);
     insert_simple!("rt_value_bool", sffi_value::rt_value_bool_fn);
     insert_simple!("rt_value_float", sffi_value::rt_value_float_fn);
