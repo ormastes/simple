@@ -233,7 +233,54 @@ run_selftest() {
   sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/reuse-miss" --variant release --backends none --reuse-bin="$_st_tmp/does-not-exist" --phase 2 >/dev/null 2>&1 || _reuse_miss_rc=$?
   [ "$_reuse_miss_rc" -ne 0 ] || { echo "SELFTEST FAIL: missing --reuse-bin must fail" >&2; exit 1; }
   grep -Fq 'bin_status: failed' "$_st_tmp/reuse-miss/receipt.sdn" || { echo "SELFTEST FAIL: expected bin_status: failed for missing --reuse-bin" >&2; exit 1; }
-  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run + --reuse-bin verified)"
+  mkdir -p "$_st_tmp/mock-llvm/bin"
+  printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/mock-llvm/bin/clang"
+  chmod +x "$_st_tmp/mock-llvm/bin/clang"
+  _mock_llvm_abs=$(cd "$_st_tmp/mock-llvm" && pwd -P)
+  cat > "$_st_tmp/mock-darwin-compiler" <<'EOF'
+#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=${2:?}; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || exit 2
+mkdir -p "$(dirname -- "$out")"
+printf 'CC=%s\nSIMPLE_CC=%s\nPATH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nLLVM_PREFIX=%s\n' \
+  "${CC:-}" "${SIMPLE_CC:-}" "${PATH:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${LLVM_PREFIX:-}" > "${out}.env"
+printf 'mock-binary\n' > "$out"
+EOF
+  chmod +x "$_st_tmp/mock-darwin-compiler"
+  _mac_prefix_rc=0
+  env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+    LLVM_PREFIX="$_mock_llvm_abs" sh "$0" \
+    --platform darwin-arm64 \
+    --compiler "$_st_tmp/mock-darwin-compiler" \
+    --out "$_st_tmp/mac-prefix" \
+    --variant release \
+    --backends none >/dev/null || _mac_prefix_rc=$?
+  [ "$_mac_prefix_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin LLVM_PREFIX mock build failed rc=$_mac_prefix_rc" >&2; exit 1; }
+  _mac_prefix_env="$_st_tmp/mac-prefix/bin/simple.env"
+  grep -Fqx "CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fq "PATH=$_mock_llvm_abs/bin:" "$_mac_prefix_env" || { echo "SELFTEST FAIL: PATH missing LLVM_PREFIX/bin prefix" >&2; exit 1; }
+  grep -Eq '^MACOSX_DEPLOYMENT_TARGET=.+' "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+  _mac_override_rc=0
+  env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+    LLVM_PREFIX="$_mock_llvm_abs" SIMPLE_CC="$_mock_llvm_abs/bin/clang-override" sh "$0" \
+    --platform darwin-arm64 \
+    --compiler "$_st_tmp/mock-darwin-compiler" \
+    --out "$_st_tmp/mac-override" \
+    --variant release \
+    --backends none >/dev/null || _mac_override_rc=$?
+  [ "$_mac_override_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin SIMPLE_CC override mock build failed rc=$_mac_override_rc" >&2; exit 1; }
+  _mac_override_env="$_st_tmp/mac-override/bin/simple.env"
+  grep -Fqx "CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected CC override" >&2; exit 1; }
+  grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected SIMPLE_CC override" >&2; exit 1; }
+  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run + --reuse-bin + darwin clang env verified)"
   exit 0
 }
 
@@ -549,15 +596,40 @@ run_native_build() {
         "$COMPILER" native-build "$@"
     else
       # macOS clean env preserving Apple SDK + Homebrew LLVM variables
+      # (only HIR-profile-admitted keys: do NOT pass SIMPLE_LLVM_BIN or DYLD_LIBRARY_PATH)
+      _darwin_sdkroot="${SDKROOT:-}"
+      if [ -z "$_darwin_sdkroot" ] && command -v xcrun >/dev/null 2>&1; then
+        _darwin_sdkroot=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)
+      fi
+      if [ -z "$_darwin_sdkroot" ] && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" ]; then
+        _darwin_sdkroot="/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+      fi
+      _darwin_deploy_target="${MACOSX_DEPLOYMENT_TARGET:-}"
+      if [ -z "$_darwin_deploy_target" ] && command -v sw_vers >/dev/null 2>&1; then
+        _sw_major=$(sw_vers -productVersion 2>/dev/null | awk -F. 'NR==1 && $1 ~ /^[0-9]+$/ { print $1 }' || true)
+        [ -n "$_sw_major" ] && _darwin_deploy_target="${_sw_major}.0"
+      fi
+      [ -n "$_darwin_deploy_target" ] || _darwin_deploy_target="15.0"
+      _darwin_llvm_bin="${LLVM_BIN:-${SIMPLE_LLVM_BIN:-${LLVM_PREFIX:+$LLVM_PREFIX/bin}}}"
+      _darwin_cc="${SIMPLE_CC:-${CC:-}}"
+      if [ -z "$_darwin_cc" ] && [ -n "$_darwin_llvm_bin" ] && [ -x "$_darwin_llvm_bin/clang" ]; then
+        _darwin_cc="$_darwin_llvm_bin/clang"
+      elif [ -z "$_darwin_cc" ] && command -v clang >/dev/null 2>&1; then
+        _darwin_cc=$(command -v clang)
+      fi
+      _darwin_path="$PATH"
+      [ -n "$_darwin_llvm_bin" ] && _darwin_path="$_darwin_llvm_bin:$_darwin_path"
       env -i \
         HOME="$HOME" \
         USER="${USER:-builder}" \
-        PATH="$PATH" \
+        PATH="$_darwin_path" \
         LANG="en_US.UTF-8" \
         LC_ALL="en_US.UTF-8" \
         TMPDIR="$OUT_DIR/tmp/$_label" \
-        SDKROOT="${SDKROOT:-}" \
-        MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-}" \
+        ${_darwin_cc:+"CC=$_darwin_cc"} \
+        ${_darwin_cc:+"SIMPLE_CC=$_darwin_cc"} \
+        SDKROOT="$_darwin_sdkroot" \
+        MACOSX_DEPLOYMENT_TARGET="$_darwin_deploy_target" \
         LLVM_PREFIX="${LLVM_PREFIX:-}" \
         HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-}" \
         SIMPLE_LIB="$SOURCE_ROOT/src" \

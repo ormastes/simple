@@ -38,6 +38,17 @@ With the operands decoded to `i32`, the sum of two `i32` results wraps at 32 bit
 - `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl` on the Rust seed running `src/compiler` as source (HIR interpreter, and LLVM IR built with clang and run): 2 of 8 pass without the fix, 8 of 8 with it. The i64 boxing calls of the runtime are replaced by stand-ins in that spec, and the f64 case reads the IR text.
 - Pending: the reproducer through a self-hosted compiler built from this source, with `compile --format=native --backend=cranelift` and with `native-build --backend llvm`. Both must print the seed's line.
 
-## Later
+## A mutable variable bound to a generic result (fixed 2026-12-23)
 
-- 2026-12-23: a generic result held in a `var` (`s = s * idt(b)`, `s += b`, `s += idt(b)`) and operators inside a generic body are fixed under `native_generic_body_operator_on_tagged_words_2026-12-23`.
+The review of 2026-12-23 found these native results, the same before and after the fix, with `a = 5`, `b = 7` and `fn idt<T>(x: T) -> T: x`:
+
+| program | native | expected |
+|---|---|---|
+| `var s = idt(a)`, then `s = s * idt(b)` | 2240 | 35 |
+| `var s = idt(a)`, then `s = s + idt(b)` | 96 | 12 |
+| `var s = idt(a)`, then `s += b` | 47 | 12 |
+| `var s = idt(a)`, then `s += idt(b)` | lowers to `rt_array_extend_i64` | 12 |
+
+A declared `var s: i64` with the last form does the same. Results of type f32, f64, text and struct, and generic methods, were not run natively.
+
+Fixed under `native_generic_body_operator_on_tagged_words_2026-12-23`, together with operators inside a generic body: the four programs and the declared `var s: i64` form give 35, 12, 12 and 12 in `test/01_unit/compiler/mir/generic_body_operators_spec.spl`. f64, f32, text and struct results were run once against the real C runtime (that record, "Verification"); a generic struct's getter is `native_generic_struct_getter_int_field_zero_2026-12-23`.
