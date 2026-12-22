@@ -105,6 +105,26 @@ static void hidden_pointer_is_found(void)
     CHECK(col.held_written == 1 && col.held_reached == 1 && col.freed_blocks == 1);
 }
 
+/* Shared one-character texts: a static table filled on first use, which may
+ * happen in the middle of a repaint. The table is a root, so they stay. */
+static void shared_table_filled_late(void)
+{
+    static uint64_t table[256];
+    reset(1);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    unsigned char *text = take(40), *lost = take(40);
+    memset(text, 'x', 40);
+    table['x'] = raw(text) | 1;
+    memset(lost, 'y', 40);
+    SimpleosCollectSpan spans[2] = {{root, root + 8}, {table, table + 256}};
+    for (int i = 0; i < 3; i++)
+        CHECK(simpleos_collect_run(&col, spans, 2, release) == SIMPLEOS_COLLECT_OK);
+    CHECK(((unsigned char *)(uintptr_t)(table['x'] & ~7ULL))[39] == 'x');
+    CHECK(col.kept_blocks == 1 && heap.used < 40 * 3);
+    /* The same without the table as a root must be noticed. */
+    CHECK(collect() == SIMPLEOS_COLLECT_OK && text[39] == SIMPLEOS_COLLECT_PATTERN);
+}
+
 static void refuses_what_it_cannot_judge(void)
 {
     reset(0);
@@ -182,6 +202,7 @@ int main(void)
     every_reference_form();
     survivors_through_older_blocks();
     hidden_pointer_is_found();
+    shared_table_filled_late();
     refuses_what_it_cannot_judge();
     random_graph();
     printf("%s simpleos heap collector: %u checks, %u failures\n",
