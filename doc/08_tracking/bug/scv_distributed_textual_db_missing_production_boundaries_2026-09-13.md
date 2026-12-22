@@ -167,6 +167,19 @@ apply to address literals only. `scv_network_origin_authority_spec`: 3/9 before,
 9/9 after (Rust seed, diagnostic). This hardens part of L6/L8 only: auth and
 HTTP(S) settlement in that file are still simulated.
 
+Review follow-up, same day: `://` is now accepted only directly after an `http`
+or `https` scheme, so `http:/evil.example/x://127.0.0.1` has no usable host. The
+private exception takes strict IPv4 literals (`010.0.0.1` is refused, some
+parsers read it as 8.0.0.1) and `fc00::/7` IPv6 literals (`[fc::1]` is refused).
+A port must be a number from 1 to 65535, and brackets may hold only IPv6. Same
+spec: 9/13 before the follow-up, 13/13 after.
+
+**Behaviour change:** a base URL without a port now means the scheme's default
+port (443 or 80). A pack URL on any other port, for example
+`https://good.example:8443/p` for the base `https://good.example`, is refused
+with `ERROR ssrf port mismatch`. Before, a missing port matched every port. A
+remote that serves packs on another port must name that port in its base URL.
+
 Measured for L10 on the seed interpreter: one `insert_batch` of 512, 1024, 2048
 and 4096 rows took 1.2, 2.4, 5.1 and 10.5 s, so batch import is linear. Ten
 thousand rows need three batches (limit 4096) and about 26 s at that rate, over

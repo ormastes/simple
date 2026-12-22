@@ -61,3 +61,29 @@ describe "SCV loopback exceptions":
     it "keeps the existing exception for loopback and private literals":
         for base in ["https://127.0.0.1:8443", "https://10.0.0.1", "https://172.31.0.1", "https://[fd00::1]"]:
             expect(scv_network_config_set_tls_no_verify(base)).to_start_with("network-config set-tls-no-verify")
+
+describe "SCV malformed remote URLs":
+    it "finds the host only after a separator that directly follows the scheme":
+        for base in ["http:/evil.example/x://127.0.0.1", "http:evil.example://127.0.0.1"]:
+            step("Push to {base}, where 127.0.0.1 is only part of the path")
+            expect(scv_network_push_chunked(base, "", "../unsafe", 1))
+                .to_equal("ERROR network remote URL has no usable host\n")
+        expect(origin_result("https://h.example", "https:/evil.example/://h.example/p")).to_start_with("ERROR ssrf")
+
+    it "does not treat an IPv4 form with leading zeros as a private address":
+        for base in ["https://010.0.0.1", "https://127.0.0.01"]:
+            step("Ask to skip verification for {base}, which some parsers read as octal")
+            expect(scv_network_config_set_tls_no_verify(base)).to_equal("ERROR tls_verify=false only permitted for loopback\n")
+
+    it "limits the private IPv6 exception to fc00::/7 literals":
+        for base in ["https://[fc::1]", "https://[fd::1]", "https://[fd-evil.example:1]", "https://[fe00::1]"]:
+            step("Ask to skip verification for {base}")
+            expect(scv_network_config_set_tls_no_verify(base)).to_equal("ERROR tls_verify=false only permitted for loopback\n")
+        for base in ["https://[fc00::1]", "https://[fdff:1::1]:8443"]:
+            expect(scv_network_config_set_tls_no_verify(base)).to_start_with("network-config set-tls-no-verify")
+
+    it "refuses a port that is not a number and brackets around anything but IPv6":
+        for base in ["http://127.0.0.1:evil", "http://127.0.0.1:70000", "http://127.0.0.1:80:90", "http://[127.0.0.1]", "http://[::1]:evil"]:
+            step("Push to {base}")
+            expect(scv_network_push_chunked(base, "", "../unsafe", 1))
+                .to_equal("ERROR network remote URL has no usable host\n")
