@@ -74,3 +74,92 @@ pub fn aac_lc_parse_single_channel_header(data: [u8]) -> Result<AacLcChannelHead
         short_grouping: grouping,
         section_data_bit: AacLcChannelBitOffset(value: section_bit)
     ))
+
+pub enum AacLcSectionError:
+    InvalidHeader
+    Truncated
+    ReservedCodebook
+    InvalidSectionLength
+
+pub struct AacLcWindowGroupIndex:
+    value: i64
+
+pub struct AacLcScaleFactorBandIndex:
+    value: i64
+
+pub struct AacLcSectionCodebook:
+    value: i64
+
+pub struct AacLcSection:
+    group: AacLcWindowGroupIndex
+    first_band: AacLcScaleFactorBandIndex
+    band_count: AacLcScaleFactorBandCount
+    codebook: AacLcSectionCodebook
+
+pub struct AacLcSectionData:
+    sections: [AacLcSection]
+    scale_factor_data_bit: AacLcChannelBitOffset
+
+fn _aac_lc_read_section_bits(data: [u8], position: i64, width: i64) -> Result<i64, AacLcSectionError>:
+    var value: i64 = 0
+    for bit in position..(position + width):
+        val byte_index = bit / 8
+        if byte_index >= data.len():
+            return Err(AacLcSectionError.Truncated)
+        value = (value << 1) | (((data[byte_index] as i64) >> (7 - bit % 8)) & 1)
+    Ok(value)
+
+pub fn aac_lc_parse_section_data(data: [u8], header: AacLcChannelHeader) -> Result<AacLcSectionData, AacLcSectionError>:
+    """Read consecutive codebook runs through the start of scale-factor data."""
+    val short = header.sequence == AacLcWindowSequence.EightShort
+    val maximum = if short: 15 else: 63
+    val first_bit = if short: 30 else: 26
+    val max_sfb = header.max_sfb.value
+    if header.section_data_bit.value != first_bit or max_sfb < 0 or max_sfb > maximum:
+        return Err(AacLcSectionError.InvalidHeader)
+    var group_count: i64 = 1
+    if short:
+        val mask = match header.short_grouping:
+            case Some(grouping): grouping.bits
+            case None: return Err(AacLcSectionError.InvalidHeader)
+        if mask < 0 or mask > 127:
+            return Err(AacLcSectionError.InvalidHeader)
+        for bit in 0..7:
+            if ((mask >> bit) & 1) == 0:
+                group_count = group_count + 1
+    elif header.short_grouping.is_some():
+        return Err(AacLcSectionError.InvalidHeader)
+
+    val length_width = if short: 3 else: 5
+    val escape_length = (1 << length_width) - 1
+    var position = first_bit
+    var sections: [AacLcSection] = []
+    for group in 0..group_count:
+        var band: i64 = 0
+        while band < max_sfb:
+            val codebook = match _aac_lc_read_section_bits(data, position, 4):
+                case Ok(value): value
+                case Err(error): return Err(error)
+            position = position + 4
+            if codebook == 12:
+                return Err(AacLcSectionError.ReservedCodebook)
+            var length: i64 = 0
+            var increment = escape_length
+            while increment == escape_length:
+                increment = match _aac_lc_read_section_bits(data, position, length_width):
+                    case Ok(value): value
+                    case Err(error): return Err(error)
+                position = position + length_width
+                length = length + increment
+                if length > max_sfb - band:
+                    return Err(AacLcSectionError.InvalidSectionLength)
+            if length == 0:
+                return Err(AacLcSectionError.InvalidSectionLength)
+            sections.push(AacLcSection(
+                group: AacLcWindowGroupIndex(value: group),
+                first_band: AacLcScaleFactorBandIndex(value: band),
+                band_count: AacLcScaleFactorBandCount(value: length),
+                codebook: AacLcSectionCodebook(value: codebook)
+            ))
+            band = band + length
+    Ok(AacLcSectionData(sections: sections, scale_factor_data_bit: AacLcChannelBitOffset(value: position)))

@@ -1,7 +1,7 @@
 use std.spec.{describe, it, expect}
 use std.common.audio.aac_lc_channel_header.{
-    AacLcChannelHeaderError, AacLcWindowSequence, AacLcWindowShape,
-    aac_lc_parse_single_channel_header
+    AacLcChannelHeaderError, AacLcWindowSequence, AacLcWindowShape, AacLcSectionError,
+    aac_lc_parse_single_channel_header, aac_lc_parse_section_data
 }
 
 describe "AAC-LC single-channel header":
@@ -28,3 +28,30 @@ describe "AAC-LC single-channel header":
         expect(aac_lc_parse_single_channel_header([38u8, 200u8, 48u8, 0u8]).unwrap_err() == AacLcChannelHeaderError.UnsupportedElement).to_equal(true)
         expect(aac_lc_parse_single_channel_header([6u8, 201u8, 48u8, 0u8]).unwrap_err() == AacLcChannelHeaderError.ReservedBit).to_equal(true)
         expect(aac_lc_parse_single_channel_header([6u8, 200u8, 48u8, 64u8]).unwrap_err() == AacLcChannelHeaderError.UnsupportedPrediction).to_equal(true)
+
+describe "AAC-LC section data":
+    it "reads extended long-window section length through the scale-factor boundary":
+        val data: [u8] = [6u8, 200u8, 16u8, 7u8, 225u8]
+        val header = aac_lc_parse_single_channel_header(data).unwrap()
+        val sections = aac_lc_parse_section_data(data, header).unwrap()
+        expect(sections.sections.len()).to_equal(1)
+        expect(sections.sections[0].codebook.value).to_equal(1)
+        expect(sections.sections[0].band_count.value).to_equal(32)
+        expect(sections.scale_factor_data_bit.value).to_equal(40)
+
+    it "keeps sections in ordered short-window groups":
+        val data: [u8] = [6u8, 200u8, 130u8, 252u8, 10u8, 144u8]
+        val header = aac_lc_parse_single_channel_header(data).unwrap()
+        val sections = aac_lc_parse_section_data(data, header).unwrap()
+        expect(sections.sections.len()).to_equal(2)
+        expect(sections.sections[0].group.value).to_equal(0)
+        expect(sections.sections[1].group.value).to_equal(1)
+        expect(sections.sections[1].codebook.value).to_equal(5)
+        expect(sections.scale_factor_data_bit.value).to_equal(44)
+
+    it "rejects reserved codebooks, empty runs and truncated length increments":
+        val good: [u8] = [6u8, 200u8, 16u8, 7u8, 225u8]
+        val header = aac_lc_parse_single_channel_header(good).unwrap()
+        expect(aac_lc_parse_section_data([6u8, 200u8, 16u8, 51u8, 225u8], header).unwrap_err() == AacLcSectionError.ReservedCodebook).to_equal(true)
+        expect(aac_lc_parse_section_data([6u8, 200u8, 16u8, 4u8, 0u8], header).unwrap_err() == AacLcSectionError.InvalidSectionLength).to_equal(true)
+        expect(aac_lc_parse_section_data([6u8, 200u8, 16u8, 7u8], header).unwrap_err() == AacLcSectionError.Truncated).to_equal(true)
