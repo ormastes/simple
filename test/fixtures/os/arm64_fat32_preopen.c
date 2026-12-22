@@ -70,7 +70,7 @@ static void probe(void)
     *(uint64_t *)(uintptr_t)(code + 4096 + 0xff0) = fd;
     __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
         : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
-    uint64_t failure = arm64_enter_el0(root, 0x1000, 0x10ff0);
+    uint64_t failure = arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     if (failure) {
         serial_puts("PREOPEN_FAILURE_STEP=");
         serial_put_dec(failure);
