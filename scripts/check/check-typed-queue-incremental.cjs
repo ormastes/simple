@@ -296,7 +296,9 @@ function verifyFocused(bundle, scope, stage, out) {
             insist(!log.includes('[file-worker] aggregate failure'), name + ': contradictory link verdict');
             const folder = 'queue/' + name;
             const source = path.join(work, folder, name + '.spl');
-            const providers = name === 'queue_scope_valid' ? SCOPE_PROVIDERS : [];
+            // Both clients call the firmware implementation, even through the re-export.
+            const providers = name === 'queue_scope_valid' ? SCOPE_PROVIDERS
+                : name === 'nvme_queue_config_valid' || name === 'queue_exports_valid' ? ['nvme_queue_config'] : [];
             const minimum = 1 + providers.length;
             const [entry] = receipt(log, source, false, minimum, folder);
             for (const provider of providers) {
