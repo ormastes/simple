@@ -140,12 +140,21 @@ sub admit_auxiliary {
         shift(@rows) eq 'simple-compile-untracked-membership-v1' or die "SCV membership schema differs\n";
         shift(@rows) eq 'count=' . scalar(@rows) or die "SCV membership count differs\n";
         my %seen;
+        my (@src, @test);
         for my $path (@rows) {
             source_path($path);
             !$seen{$path}++ && -f "$overlay/$path" && !-l "$overlay/$path"
                 or die "duplicate or unavailable SCV membership\n";
+            if (index($path, 'src/') == 0) { push @src, $path; }
+            else { push @test, $path; }
         }
-        $memberships{$sha} = 1;
+        # Match the compiler's stored order and LF-joined family paths.
+        # Product membership currently permits just src/ and test/.
+        $memberships{$sha} = {
+            untracked_src_digest => sha256_hex(join("\n", @src)),
+            untracked_test_digest => sha256_hex(join("\n", @test)),
+            untracked_examples_tooling_digest => sha256_hex(''),
+        };
         $allowed->{$relative} = 1;
     }
     # Dirty-tracked sidecar, one per inventory digest. It names tracked paths
@@ -196,8 +205,16 @@ sub admit_auxiliary {
             # Product overlays do not retain the root .scv filesystem journal.
             $cursor{filesystem_rows} eq '0' or die "SCV cursor names unretained filesystem journal rows\n";
             $cursor{filesystem_digest} eq sha256_hex('') or die "SCV empty filesystem journal digest differs\n";
-            $v < 3 || $memberships{$cursor{untracked_membership_digest}}
-                or die "SCV cursor membership unavailable\n";
+            if ($v >= 3) {
+                my $membership = $memberships{$cursor{untracked_membership_digest}}
+                    or die "SCV cursor membership unavailable\n";
+                my @families = qw(untracked_src_digest untracked_test_digest);
+                push @families, 'untracked_examples_tooling_digest' if $v >= 4;
+                for my $key (@families) {
+                    $cursor{$key} eq $membership->{$key}
+                        or die "SCV cursor membership projection differs: $key\n";
+                }
+            }
         }
         $allowed->{$current} = 1;
     } elsif (keys %generations) { die "source inventory CURRENT missing\n"; }
