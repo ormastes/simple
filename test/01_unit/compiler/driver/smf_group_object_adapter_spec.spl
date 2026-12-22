@@ -263,6 +263,59 @@ fn group_test_elf_bss_object(sizes: [i64]) -> [u8]:
             bytes[at + part] = size[part]
     bytes
 
+fn group_test_u32_at(bytes: [u8], at: i64) -> i64:
+    (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8) |
+        ((bytes[at + 2] as i64) << 16) | ((bytes[at + 3] as i64) << 24)
+
+# Verbatim clang 23 output for
+#   int group_zero[6]; int group_fn(void) { return 7; }
+# clang --target=x86_64-pc-windows-msvc -O1 -fno-ident -fno-addrsig -c
+# Its .bss header (offset 100) has VirtualSize 0, SizeOfRawData 24 and
+# PointerToRawData 0; the -gnu object differs only in section alignment.
+fn group_test_clang_bss_object(virtual_size: i64 = 0, raw_size: i64 = 24,
+        raw_at: i64 = 0) -> [u8]:
+    val hex = (
+        "6486040034f3296bee0000000d000000000000002e74657874000000000000000000000006000000b400000000000000" +
+        "0000000000000000200050602e64617461000000000000000000000000000000ba000000000000000000000000000000" +
+        "400030c02e6273730000000000000000000000001800000000000000000000000000000000000000800040c02e646562" +
+        "75672453000000000000000034000000ba00000000000000000000000000000040003042b807000000c304000000f100" +
+        "0000280000000a00011100000000000000001a003c1100000000d0000000000000000000ea5900000000000000002e74" +
+        "65787400000000000000010000000301060000000000000002ded4460100000000002e64617461000000000000000200" +
+        "000003010000000000000000000000000200000000002e62737300000000000000000300000003011800000000000000" +
+        "000000000300000000002e6465627567245300000000040000000301340000000000000051961cef0400000000004066" +
+        "6561742e303000000000ffff0000030067726f75705f666e000000000100200002000000000004000000000000000300" +
+        "000002002e66696c6500000000000000feff00006701742e630000000000000000000000000000000f00000067726f75" +
+        "705f7a65726f00").bytes()
+    var out: [u8] = []
+    var i = 0
+    while i < hex.len():
+        val high = hex[i] as i64
+        val low = hex[i + 1] as i64
+        out.push(((if high > 57: high - 87 else: high - 48) * 16 +
+            (if low > 57: low - 87 else: low - 48)) as u8)
+        i = i + 2
+    val fields = group_test_u32(group_test_u32([], raw_size), raw_at)
+    val virtual_field = group_test_u32([], virtual_size)
+    for part in 0..4:
+        out[108 + part] = virtual_field[part]
+        out[116 + part] = fields[part]
+        out[120 + part] = fields[4 + part]
+    out
+
+# Bytes of the SMF section that holds the named symbol.
+fn group_test_symbol_section(wire: [u8], name: text) -> [u8]:
+    var reader = SmfReaderMemory.from_data(wire).unwrap()
+    val symbol = reader.lookup_symbol(name).unwrap()
+    val at = reader.header.section_table_offset + (symbol.section_index as i64) * 64
+    val start = group_test_u32_at(wire, at + 8)
+    wire[start:start + group_test_u32_at(wire, at + 16)]
+
+fn group_test_zeros(count: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..count:
+        out.push(0)
+    out
+
 describe "group object SMF adapter":
     it "round-trips two ELF functions and a real external relocation":
         step("Package the emitted ELF object and read its function extents and relocation")
@@ -345,6 +398,24 @@ describe "group object SMF adapter":
         expect(smf_group_object_from_bytes_v1(
             group_test_coff_extra_symbol_object([0x61, 0xFF]),
             "windows", "x86_64").unwrap_err()).to_equal("object string is not valid UTF-8")
+
+    it "zero-fills a clang COFF .bss instead of reading the object header":
+        step("The exact clang object: size in SizeOfRawData, raw pointer 0")
+        val converted = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(converted, "group_zero")).to_equal(group_test_zeros(24))
+        step("A raw pointer is ignored, and SizeOfRawData wins over VirtualSize")
+        val pointed = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(4096, 24, 180), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(pointed, "group_zero")).to_equal(group_test_zeros(24))
+        step("A .bss larger than the object file is accepted")
+        val large = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(0, 1000), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(large, "group_zero")).to_equal(group_test_zeros(1000))
+        step("VirtualSize is the size only when SizeOfRawData is 0")
+        val virtual_only = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(40, 0), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(virtual_only, "group_zero")).to_equal(group_test_zeros(40))
 
     it "caps total section bytes across the object before allocating":
         val section_cap = 67108864
