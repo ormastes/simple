@@ -1,0 +1,253 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+# The HIR interpreter narrows a cast and a store to a narrow integer
+
+Reproducer and prevention for
+`selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`: `256 as u8`
+stayed 256, and an `i64` stored in a `u8` slot kept all its bits.
+
+Casts: the values both Rust seed lanes print. Stores: the values the seed JIT
+and an LLVM `native-build` print; the seed interpreter keeps some of them wide.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val NS_ID = "fn id(x: i64) -> i64:\n    x\n\nfn fd(x: f64) -> f64:\n    x\n\n"
+
+fn ns_run(functions: text, answers: [text]) -> text:
+    """The answers printed by one interpreted program, or its first error."""
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        line = line + (if i > 0: " " else: "") + "\{" + answer + "\}"
+        i = i + 1
+    val ast = parse_full_frontend(NS_ID + functions + "\n" + line + "\"\n", "ns.spl", "ns", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ns.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn ns_casts(t: text, source: text, values: [text]) -> text:
+    var answers: [text] = []
+    for value in values:
+        answers = answers + ["(" + source + "(" + value + ") as " + t + ") as i64"]
+    ns_run("", answers)
+
+fn ns_stores(t: text, value: text) -> text:
+    """Argument, let, assignment, struct field, constructors, class field,
+    element, array literal, push, module variable, `return` and tail."""
+    val functions = "struct S:\n    f: T\nclass C:\n    f: T\nvar g: T = 1\n" +
+        "fn arg(a: T) -> i64:\n" +
+        "    a as i64\n" +
+        "fn ret(n: i64) -> T:\n" +
+        "    return n\n" +
+        "fn tail(n: i64) -> T:\n" +
+        "    n\n" +
+        "fn let(n: i64) -> i64:\n" +
+        "    val r: T = n\n" +
+        "    r as i64\n" +
+        "fn asg(n: i64) -> i64:\n" +
+        "    var r: T = 1\n" +
+        "    r = n\n" +
+        "    r as i64\n" +
+        "fn fld(n: i64) -> i64:\n" +
+        "    var s = S(f: 1)\n" +
+        "    s.f = n\n" +
+        "    s.f as i64\n" +
+        "fn ini(n: i64) -> i64:\n" +
+        "    val s = S(f: n)\n" +
+        "    s.f as i64\n" +
+        "fn cls(n: i64) -> i64:\n" +
+        "    val c = C(f: 1)\n" +
+        "    c.f = n\n" +
+        "    c.f as i64\n" +
+        "fn elt(n: i64) -> i64:\n" +
+        "    var xs: [T] = [1, 2]\n" +
+        "    xs[0] = n\n" +
+        "    xs[0] as i64\n" +
+        "fn lit(n: i64) -> i64:\n" +
+        "    val xs: [T] = [n, 2]\n" +
+        "    xs[0] as i64\n" +
+        "fn psh(n: i64) -> i64:\n" +
+        "    var xs: [T] = []\n" +
+        "    xs.push(n)\n" +
+        "    xs[0] as i64\n" +
+        "fn mod(n: i64) -> i64:\n" +
+        "    g = n\n" +
+        "    g as i64\n"
+    val n = "(id(" + value + "))"
+    ns_run(functions.replace(": T", ": " + t).replace("[T]", "[" + t + "]").replace("-> T", "-> " + t),
+        ["arg" + n, "let" + n, "asg" + n, "fld" + n, "ini" + n, "cls" + n, "elt" + n, "lit" + n, "psh" + n, "mod" + n, "ret" + n + " as i64", "tail" + n + " as i64"])
+
+fn ns_twelve(value: text) -> text:
+    var out = value
+    for i in 0..11:
+        out = out + " " + value
+    out
+
+describe "narrow casts and stores on the HIR interpreter":
+    it "casts an integer to each narrow type":
+        val values = ["256", "200", "0 - 1", "300", "0 - 129", "40000", "70000", "2147483648", "0 - 2147483649", "4294967296", "4294967295", "9223372036854775807"]
+        expect(ns_casts("i8", "id", values)).to_equal("0 -56 -1 44 127 64 112 0 -1 0 -1 -1")
+        expect(ns_casts("i16", "id", values)).to_equal("256 200 -1 300 -129 -25536 4464 0 -1 0 -1 -1")
+        expect(ns_casts("i32", "id", values)).to_equal("256 200 -1 300 -129 40000 70000 -2147483648 2147483647 0 -1 -1")
+        expect(ns_casts("u8", "id", values)).to_equal("0 200 255 44 127 64 112 0 255 0 255 255")
+        expect(ns_casts("u16", "id", values)).to_equal("256 200 65535 300 65407 40000 4464 0 65535 0 65535 65535")
+        expect(ns_casts("u32", "id", values)).to_equal("256 200 4294967295 300 4294967167 40000 70000 2147483648 2147483647 0 4294967295 4294967295")
+        expect(ns_casts("i64", "id", values)).to_equal("256 200 -1 300 -129 40000 70000 2147483648 -2147483649 4294967296 4294967295 9223372036854775807")
+        expect(ns_casts("u64", "id", values)).to_equal("256 200 -1 300 -129 40000 70000 2147483648 -2147483649 4294967296 4294967295 9223372036854775807")
+
+    it "casts a float to each narrow type, saturating at its bounds":
+        val values = ["1.9", "0.0 - 1.9", "200.7", "0.0 - 200.7", "300.5", "70000.5", "3000000000.0", "5000000000.0", "1e20", "0.0 - 1e20"]
+        expect(ns_casts("i8", "fd", values)).to_equal("1 -1 127 -128 127 127 127 127 127 -128")
+        expect(ns_casts("i16", "fd", values)).to_equal("1 -1 200 -200 300 32767 32767 32767 32767 -32768")
+        expect(ns_casts("i32", "fd", values)).to_equal("1 -1 200 -200 300 70000 2147483647 2147483647 2147483647 -2147483648")
+        expect(ns_casts("u8", "fd", values)).to_equal("1 0 200 0 255 255 255 255 255 0")
+        expect(ns_casts("u16", "fd", values)).to_equal("1 0 200 0 300 65535 65535 65535 65535 0")
+        expect(ns_casts("u32", "fd", values)).to_equal("1 0 200 0 300 70000 3000000000 4294967295 4294967295 0")
+        step("not a number casts to 0")
+        expect(ns_run("", ["((fd(0.0) / fd(0.0)) as u8) as i64", "((fd(0.0) / fd(0.0)) as i32) as i64"])).to_equal("0 0")
+
+    it "casts between narrow types, from bool, and by conversion call":
+        expect(ns_run("", ["((id(0 - 1) as i8) as u32) as i64", "((id(4294967295) as u32) as i16) as i64", "((id(200) as u8) as i8) as i64", "((id(1) == 1) as u8) as i64"])).to_equal("4294967295 -1 -56 1")
+        expect(ns_run("", ["u8(id(300)) as i64", "i8(id(200)) as i64", "i32(id(4294967297)) as i64", "id(300).to_u8() as i64", "id(200).to_i8() as i64", "id(4294967297).to_i32() as i64", "id(4294967297).to_u32() as i64"])).to_equal("44 -56 1 44 -56 1 1")
+
+    it "stores a wider value narrowed in every kind of slot":
+        expect(ns_stores("i8", "200")).to_equal(ns_twelve("-56"))
+        expect(ns_stores("i16", "40000")).to_equal(ns_twelve("-25536"))
+        expect(ns_stores("i32", "4294967297")).to_equal(ns_twelve("1"))
+        expect(ns_stores("u8", "300")).to_equal(ns_twelve("44"))
+        expect(ns_stores("u16", "70000")).to_equal(ns_twelve("4464"))
+        expect(ns_stores("u32", "0 - 1")).to_equal(ns_twelve("4294967295"))
+
+    it "narrows array literals, nested fields, branches and a module variable's initial value":
+        val functions = "struct In:\n" +
+            "    b: u8\n" +
+            "struct Out:\n" +
+            "    i: In\n" +
+            "class Box:\n" +
+            "    b: u8\n" +
+            "    fn put(n: i64) -> i64:\n" +
+            "        self.b = n\n" +
+            "        self.b as i64\n" +
+            "    fn get(n: i64) -> u8:\n" +
+            "        n\n" +
+            "val G: u8 = id(300)\n" +
+            "fn wantarr(xs: [u8]) -> i64:\n" +
+            "    xs[0] as i64\n" +
+            "fn arrarg(n: i64) -> i64:\n" +
+            "    wantarr([n, 1])\n" +
+            "fn arrret(n: i64) -> [u8]:\n" +
+            "    [n, 1]\n" +
+            "fn rep(n: i64) -> i64:\n" +
+            "    val xs: [u8] = [n; 3]\n" +
+            "    xs[2] as i64\n" +
+            "fn nest(n: i64) -> i64:\n" +
+            "    var o = Out(i: In(b: 1))\n" +
+            "    o.i.b = n\n" +
+            "    o.i.b as i64\n" +
+            "fn meth(n: i64) -> i64:\n" +
+            "    val b = Box(b: 1)\n" +
+            "    b.put(n) + (b.get(n) as i64) * 1000\n" +
+            "fn iff(n: i64) -> i64:\n" +
+            "    val r: u8 = if n > 0: n else: 0\n" +
+            "    r as i64\n"
+        expect(ns_run(functions, ["arrarg(id(300))", "arrret(id(300))[0] as i64", "rep(id(300))", "nest(id(300))", "meth(id(300))", "iff(id(300))", "G as i64"])).to_equal("44 44 44 44 44044 44 44")
+
+    it "narrows stores in inferred slots, a destructuring and a dict":
+        val functions = "fn infer(n: i64) -> i64:\n" +
+            "    var a = 5u8\n" +
+            "    var xs = [0 as u8]\n" +
+            "    xs[0] = n\n" +
+            "    var ys = [0 as u8; 3]\n" +
+            "    ys[2] = n\n" +
+            "    a = n\n" +
+            "    (a as i64) * 1000000 + (xs[0] as i64) * 1000 + (ys[2] as i64)\n" +
+            "fn tup(n: i64) -> i64:\n" +
+            "    var a: u8 = 1\n" +
+            "    var b: u8 = 2\n" +
+            "    (a, b) = (n, n + 1)\n" +
+            "    (a as i64) * 1000 + (b as i64)\n" +
+            "fn ins(n: i64) -> i64:\n" +
+            "    var d: Dict<text, u8> = \{\}\n" +
+            "    d[\"k\"] = n\n" +
+            "    (d[\"k\"] as i64)\n"
+        expect(ns_run(functions, ["infer(id(300))", "tup(id(300))", "ins(id(300))"])).to_equal("44044044 44045 44")
+
+    it "narrows a store in the interpreter's fast loops":
+        val functions = "fn loopstore(n: i64) -> i64:\n" +
+            "    var r: u8 = 0\n" +
+            "    var i = 0\n" +
+            "    while i < n:\n" +
+            "        r = i\n" +
+            "        i = i + 1\n" +
+            "    r as i64\n" +
+            "fn loopacc(n: i64, k: i64) -> i64:\n" +
+            "    var r: i32 = 1\n" +
+            "    var i = 0\n" +
+            "    while i < n:\n" +
+            "        r = k * i\n" +
+            "        i = i + 1\n" +
+            "    r as i64\n" +
+            "fn looppush(n: i64) -> i64:\n" +
+            "    var xs: [u8] = []\n" +
+            "    var s = 7\n" +
+            "    var i = 0\n" +
+            "    while i < n:\n" +
+            "        s = s * 31 + i\n" +
+            "        xs.push(s)\n" +
+            "        i = i + 1\n" +
+            "    (xs[2] as i64) * 1000000 + (xs[n - 1] as i64)\n" +
+            "fn loopnarrow(n: i64) -> i64:\n" +
+            "    var xs: [i64] = []\n" +
+            "    var s: u16 = 7\n" +
+            "    var i = 0\n" +
+            "    while i < n:\n" +
+            "        s = i * 9999\n" +
+            "        xs.push(s as i64)\n" +
+            "        i = i + 1\n" +
+            "    xs[n - 1]\n" +
+            "fn loopidx(k: i64) -> i64:\n" +
+            "    var i: u8 = 250\n" +
+            "    var c = 0\n" +
+            "    while i > 9 and c < 500:\n" +
+            "        c = c + 1\n" +
+            "        i = (i as i64) + k\n" +
+            "    c * 1000 + (i as i64)\n" +
+            "fn loopsum(xs: [i64]) -> i64:\n" +
+            "    var s: u8 = 0\n" +
+            "    var i = 0\n" +
+            "    while i < xs.len():\n" +
+            "        s = (s as i64) + xs[i]\n" +
+            "        i = i + 1\n" +
+            "    s as i64\n"
+        expect(ns_run(functions, ["loopstore(300)", "loopacc(5, id(2000000000))", "looppush(10)", "loopnarrow(20)", "loopidx(id(3))", "loopsum([200, 100, 7])"])).to_equal("43 -589934592 186000076 58909 2000 51")
+
+    it "keeps i64 and u64 stores and casts wide":
+        expect(ns_run("fn wide(n: i64) -> i64:\n" +
+            "    var a: i64 = 1\n" +
+            "    a = n\n" +
+            "    val b: u64 = n as u64\n" +
+            "    a + (b as i64)\n", ["wide(id(5000000000))", "(id(0 - 1) as u64) as i64", "id(0 - 1) as i64"])).to_equal("10000000000 -1 -1")
+
+    it "still refuses a literal that does not fit":
+        val slots = ["    val x: u8 = 256\n    x as i64", "    var x: i8 = 1\n    x = 200\n    x as i64", "    var xs: [u8] = [1]\n    xs[0] = 256\n    xs[0] as i64", "    val xs: [u8] = [256]\n    xs[0] as i64"]
+        for body in slots:
+            expect(ns_run("fn f() -> i64:\n" + body + "\n", ["f()"])).to_contain("out of range")
