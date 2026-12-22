@@ -93,3 +93,14 @@ research
 - rc.71 compiles `X = X + y` wrongly in three forms (module variable, f64 field, integer array element with a variable index). The third one shifts layout boxes. Test builds use an uncommitted local rewrite to `+=`. The source on release/1.0.0 no longer has the faulty compiler step.
 - RW-13 first native run: 28 of 32 tests passed. One failure was a test error; three have no known cause yet. Cycle 2 of 6.
 - No renderer pixel result from a native build yet.
+
+### 2026-12-23 00:25 - first native renderer pixels, themes frozen, window manager build
+
+- Theme CSS frozen at ca3d259371cc3 (work/rel100-theme-css-followup-20261222). On its merge with the bridge commit e14c9da233a6d: state check 344/344; contrast sweep 36 pages, 1478 runs, 0 below their need. Named exception: liquid dark focus ring is 2.0:1 against the thin shell on a white desktop; a dark edge outside the ring gives 3:1 against what touches it.
+- No claim of superiority yet: all earlier gallery numbers of our columns are void (fairness faults), the final comparison is still to run.
+- First renderer pixels from a native build, base tree without the RW work, against Electron software raster: 8 of 12 frames equal; gradient max 1 level, shadow max 2, 6 px corners more than 2, text at the same place but about 10 % heavier. Vulkan refused all 12 pages.
+- Vulkan cause: the provider call returned 0 without a message for unpacked byte arrays. Caller-side fix: 17 checks, 0 failures on llvmpipe, clear shader drew 256 right pixels. No whole page on Vulkan yet. This PC has no hardware Vulkan device, so real Vulkan speed cannot be measured here.
+- Corner fix (shift precedence and to_i64 faults of rc.71): 1 px border largest difference 144-255 before, 1-10 after; functions ran natively, pictures composed by script, not a page render.
+- Open: rounded overflow:hidden does not cut in either lane; the normal glyph batch fails for 16 px text; 9b91dcdb38c49 on the release tip scales boxes in layout and conflicts with the RW-1 paint-time design.
+- hosted_wm build started 00:18:17, cap 36 GB, 992 files, f806e9038dc93 plus uncommitted local patches (list in the hostwm lane's report). No result yet.
+- Not approved by the owner, asked: 16 CUDA/oneAPI names on designed_c_only_allowlist. None of the 3 extra SimpleOS boots used.
