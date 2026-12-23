@@ -372,10 +372,14 @@ fn mir_stmts_unambiguous_array_elem_hir(elem: MirType, symbols: SymbolTable, spa
             Some(HirType(kind: HirTypeKind.Float(64), span: span))
         case MirTypeKind.F32:
             Some(HirType(kind: HirTypeKind.Float(32), span: span))
+        case MirTypeKind.U8:
+            Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+        case MirTypeKind.Array(_, _):
+            mir_stmts_unambiguous_array_hir_type(elem, symbols)
         case _:
             None
 
-fn mir_stmts_unambiguous_array_hir_type(mir_ty: MirType, symbols: SymbolTable) -> HirType?:
+pub fn mir_stmts_unambiguous_array_hir_type(mir_ty: MirType, symbols: SymbolTable) -> HirType?:
     """Recover an HIR array/slice type from an unambiguous MIR array/slice without guessing from I64 or Any."""
     if mir_ty == None:
         return None
@@ -2921,8 +2925,9 @@ impl MirLowering:
                             self.maybe_register_struct_return_let_v1(symbol_id, reg_init_expr, init_local, self.find_local(symbol_id))
 
                     case Assign(target, op, value):
-                        val value_local: LocalId = self.lower_expr(value)
-                        self.lower_assign(target, op, value_local, value.kind)
+                        val stored = self.int_assigned_value_v1(target, value)
+                        val value_local: LocalId = self.lower_expr(stored)
+                        self.lower_assign(target, op, value_local, stored.kind)
 
                     case Block(block):
                         val stmt_blk_val = self.lower_block(block)
@@ -3726,7 +3731,148 @@ impl MirLowering:
             case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
             case HirTypeKind.Optional(payload): self.has_narrow_integer_elements(payload)
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): self.has_narrow_integer_elements(element)
+            case HirTypeKind.Dict(_, dict_value): self.has_narrow_integer_elements(dict_value)
+            case HirTypeKind.Tuple(slots):
+                for slot in slots:
+                    if self.has_narrow_integer_elements(slot):
+                        return true
+                false
             case _: false
+
+    me int_slot_value_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """Wrap the integers of `value` that land in a narrow slot INSIDE
+        `declared`: an optional payload, or an element of an array, tuple or
+        dict literal. A plain integer slot wraps where it is stored; these are
+        boxed at 64 bits, so `[300]` in `[[u8]]` kept 300."""
+        if not self.has_narrow_integer_elements(declared):
+            return value
+        var joined = value
+        match value.kind:
+            case HirExprKind.If(cond, then_, else_):
+                val else_block: HirBlock? = if val block = else_: Some(self.int_slot_block_v1(block, declared)) else: None
+                joined.kind = HirExprKind.If(cond, self.int_slot_block_v1(then_, declared), else_block)
+                return joined
+            case HirExprKind.IfChain(arms, else_):
+                var chain: [HirIfArm] = []
+                for arm in arms:
+                    chain.push(HirIfArm(cond: arm.cond, then_: self.int_slot_block_v1(arm.then_, declared), span: arm.span))
+                val else_block: HirBlock? = if val block = else_: Some(self.int_slot_block_v1(block, declared)) else: None
+                joined.kind = HirExprKind.IfChain(chain, else_block)
+                return joined
+            case HirExprKind.MatchCase(scrutinee, arms):
+                var cases: [HirMatchArm] = []
+                for arm in arms:
+                    cases.push(HirMatchArm(pattern: arm.pattern, has_guard: arm.has_guard, guard: arm.guard, body: self.int_slot_block_v1(arm.body, declared), span: arm.span))
+                joined.kind = HirExprKind.MatchCase(scrutinee, cases)
+                return joined
+            case HirExprKind.Block(block):
+                joined.kind = HirExprKind.Block(self.int_slot_block_v1(block, declared))
+                return joined
+            case _: ()
+        match declared.kind:
+            case HirTypeKind.Optional(payload):
+                return self.int_elem_value_v1(value, payload)
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                match value.kind:
+                    case HirExprKind.ArrayLit(elements, literal_type):
+                        var wrapped: [HirExpr] = []
+                        for item in elements:
+                            wrapped.push(self.int_elem_value_v1(item, element))
+                        return HirExpr(kind: HirExprKind.ArrayLit(wrapped, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                    case HirExprKind.ArrayRepeat(item, count, literal_type):
+                        var fill = self.int_elem_value_v1(item, element)
+                        match (fill.kind, element.kind):
+                            case (HirExprKind.IntLit(_, _), HirTypeKind.Int(8, false)):
+                                # `[0; n]` in a `[u8]` slot is `[0u8; n]`: one byte per element.
+                                fill = HirExpr(kind: HirExprKind.Cast(fill, element), has_type_: true, type_: element, span: item.span)
+                            case _: ()
+                        return HirExpr(kind: HirExprKind.ArrayRepeat(fill, count, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                    case HirExprKind.Binary(HirBinOp.Add, left, right):
+                        joined.kind = HirExprKind.Binary(HirBinOp.Add, self.int_slot_value_v1(left, declared), self.int_slot_value_v1(right, declared))
+                        return joined
+                    case _: ()
+            case HirTypeKind.Tuple(slots):
+                match value.kind:
+                    case HirExprKind.TupleLit(items):
+                        if items.len() == slots.len():
+                            var wrapped: [HirExpr] = []
+                            for i in 0..items.len():
+                                wrapped.push(self.int_elem_value_v1(items[i], slots[i]))
+                            return HirExpr(kind: HirExprKind.TupleLit(wrapped), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                    case _: ()
+            case HirTypeKind.Dict(_, dict_value):
+                match value.kind:
+                    case HirExprKind.DictLit(entries, key_type, value_type):
+                        var wrapped: [(HirExpr, HirExpr)] = []
+                        for entry in entries:
+                            wrapped.push((entry.0, self.int_elem_value_v1(entry.1, dict_value)))
+                        return HirExpr(kind: HirExprKind.DictLit(wrapped, key_type, value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                    case _: ()
+            case _: ()
+        value
+
+    me int_slot_block_v1(block: HirBlock, declared: HirType) -> HirBlock:
+        if not block.has or not self.has_narrow_integer_elements(declared):
+            return block
+        var wrapped = block
+        wrapped.value = self.int_slot_value_v1(block.value, declared)
+        wrapped
+
+    me int_elem_value_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """`value` as stored in a boxed slot of type `declared`: a proven
+        integer of another width is cast, a nested literal is wrapped inside."""
+        match declared.kind:
+            case HirTypeKind.Int(bits, signed):
+                if bits <= 0 or bits >= 64:
+                    return value
+                match value.kind:
+                    # `0u8` is a cast already; a second one hid it from the byte fill.
+                    case HirExprKind.Cast(_, target):
+                        if hir_types_equal(target, declared):
+                            return value
+                    case _: ()
+                if hir_unsuffixed_int_literal_value(value).?:
+                    return value
+                if val found = self.enum_match_expr_type(value):
+                    match found.kind:
+                        case HirTypeKind.Int(found_bits, found_signed):
+                            if found_bits == bits and found_signed == signed:
+                                return value
+                        case _: ()
+                val kind = self.builtin_numeric_expr_kind(value)
+                if kind == 1 or kind == 2:
+                    return HirExpr(kind: HirExprKind.Cast(value, declared), has_type_: true, type_: declared, span: value.span)
+                value
+            case _: self.int_slot_value_v1(value, declared)
+
+    me int_stored_value_v1(container: HirExpr, value: HirExpr) -> HirExpr:
+        """`value` as stored into an element of the array or dict `container`."""
+        if val container_type = self.enum_match_expr_type(container):
+            match container_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element):
+                    return self.int_elem_value_v1(value, element)
+                case _: ()
+        value
+
+    me int_assigned_value_v1(target: HirExpr, value: HirExpr) -> HirExpr:
+        """`value` as assigned to `target`: a whole variable or field, or an element."""
+        match target.kind:
+            case HirExprKind.Index(container, _): return self.int_stored_value_v1(container, value)
+            case _: ()
+        self.int_like_value_v1(target, value)
+
+    me int_like_value_v1(peer: HirExpr, value: HirExpr) -> HirExpr:
+        """`value` in a slot of the type of `peer`."""
+        if val declared = self.enum_match_expr_type(peer):
+            return self.int_slot_value_v1(value, declared)
+        value
+
+    me int_stored_args_v1(container: HirExpr, args: [HirCallArg]) -> [HirCallArg]:
+        """The arguments of push, insert or set: the last one is the element."""
+        var stored = args
+        val last = stored[stored.len() - 1]
+        stored[stored.len() - 1] = HirCallArg(has_name: last.has_name, name: last.name, value: self.int_stored_value_v1(container, last.value), span: last.span)
+        stored
 
     me check_integer_block_value(block: HirBlock, declared: HirType):
         if block.has:
@@ -3993,6 +4139,7 @@ impl MirLowering:
         var value = source_value
         if source_value != None and declared != None:
             value = hir_float_collection_literal(source_value, declared)
+            value = self.int_slot_value_v1(value, declared)
         if value != None and declared != None:
             if val float_literal = self.lower_literal_for_typed_slot(value, declared):
                 return float_literal
@@ -6934,7 +7081,8 @@ impl MirLowering:
         is classified and unwrapped by the existing if-val paths.
         doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
         val opt_ty = HirType(kind: HirTypeKind.Optional(payload), span: source_span)
-        val exists = HirExpr(kind: HirExprKind.ExistsCheck(iter), has_type_: true, type_: opt_ty, span: iter.span)
+        var exists = HirExpr(kind: HirExprKind.ExistsCheck(iter), has_type_: true, type_: opt_ty, span: iter.span)
+        exists.implicit_option_binding = true
         self.lower_stmt(HirStmt(kind: HirStmtKind.Let(var_, payload, exists), span: source_span))
         val binder_ref = HirExpr(kind: HirExprKind.Var(var_), has_type_: true, type_: payload, span: source_span)
         val nil_ref = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: source_span), span: source_span)
@@ -7358,7 +7506,21 @@ impl MirLowering:
                     match elem_t.kind:
                         case HirTypeKind.Error: elem_t_is_placeholder = true
                         case HirTypeKind.Infer(_, _): elem_t_is_placeholder = true
-                        case HirTypeKind.Any: elem_t_is_placeholder = true
+                        case HirTypeKind.Any:
+                            elem_t_is_placeholder = true
+                            val mir_elem_is_erased_i64 = match self.local_mir_type_of(collection_local):
+                                case Some(mt):
+                                    match mt.kind:
+                                        case MirTypeKind.Array(me_, _) | MirTypeKind.Slice(me_):
+                                            match me_.kind:
+                                                case MirTypeKind.I64: true
+                                                case _: false
+                                        case _: false
+                                case None: true
+                            val no_noted_elem = self.noted_runtime_elem_type(collection_local).is_none()
+                            val no_struct_elem = (self.array_element_struct_syms.get(collection_local.id) ?? "") == ""
+                            if mir_elem_is_erased_i64 and no_noted_elem and no_struct_elem:
+                                erased_element_hir = Some(elem_t)
                         case HirTypeKind.TypeParam(_, _):
                             elem_t_is_placeholder = true
                             erased_element_hir = Some(elem_t)

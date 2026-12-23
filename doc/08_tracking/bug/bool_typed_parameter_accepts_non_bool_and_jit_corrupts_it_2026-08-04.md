@@ -71,7 +71,7 @@ missing bool coercion measured above — `coerce_param` having no bool arm —
 together with the JIT's nil-truthiness.
 
 
-**Status:** wait-verify (2026-12-22: self-hosted HIR rejects non-bool literals and variables in source, not yet run on a self-hosted build; 2026-12-08 ARM64 interpreter specs 43/43 PASS; pure-Simple native Stage-2/3 gating & HM-parity identifier rejection pending). Previously: OPEN
+**Status:** OPEN (reopened 2026-12-23): the self-hosted compiler still accepts a call result, a field, an addition and an array element at a bool parameter. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 **Found:** 2026-08-04
 **Related — SAME root cause, found independently by parallel lanes the same day.
 Fix once, close all of these. This file is the UNIT-tier record; its unique

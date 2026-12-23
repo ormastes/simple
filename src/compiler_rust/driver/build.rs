@@ -48,7 +48,9 @@ fn main() {
     // same branch moves the ref (and packed-refs), not HEAD, and in a linked
     // worktree .git is a file so the real gitdir lives elsewhere
     // (OPUS-REVIEW on the seed-freshness gate, 2026-11-09).
-    for rel in ["HEAD", "packed-refs"] {
+    // A commit writes the loose ref of the branch, neither of HEAD and
+    // packed-refs; the log of HEAD changes with every commit and checkout.
+    for rel in ["HEAD", "packed-refs", "logs/HEAD"] {
         if let Some(path) = std::process::Command::new("git")
             .args(["rev-parse", "--git-path", rel])
             .current_dir(&project_root)

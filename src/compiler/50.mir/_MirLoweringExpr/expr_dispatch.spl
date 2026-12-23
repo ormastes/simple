@@ -4372,6 +4372,51 @@ impl MirLowering:
         self.error_fatal("unable to emit tagged interpolation concat", None)
         left
 
+    me presence_base_type_v1(base: HirExpr) -> HirType?:
+        match base.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                val held = self.find_local(symbol.id)
+                if held.id >= 0 and self.local_is_str(held):
+                    return Some(HirType(kind: HirTypeKind.Str, span: base.span))
+            case _: ()
+        self.enum_match_expr_type(base) ?? self.declared_container_read_type(base) ?? self.receiver_declared_type(base)
+
+    me interp_presence_operand_v1(hole: HirExpr) -> HirExpr:
+        """`x` for a hole `{x.?}` with a scalar or record payload: both are the
+        value of `x`, or nil. The merged result of `.?` does not say that it
+        can be absent, so an absent integer printed 3. A text or container
+        keeps `.?`, because an empty one is absent there."""
+        match hole.kind:
+            case HirExprKind.ExistsCheck(base):
+                if val declared = self.presence_base_type_v1(base):
+                    match declared.kind:
+                        case HirTypeKind.Optional(inner):
+                            match inner.kind:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: return base
+                                case HirTypeKind.Named(_, _):
+                                    if self.interp_enum_owner_id(inner) >= 0 or self.nominal_interp_label(inner) != "":
+                                        return base
+                                case _: ()
+                        case _: ()
+            case _: ()
+        hole
+
+    me type_presence_hole_v1(hole: HirExpr, value: LocalId):
+        """The result of `x.?` for a text or container is `x` or nil: say so, or
+        an absent one is rendered as present and crashes."""
+        match hole.kind:
+            case HirExprKind.ExistsCheck(base):
+                if val declared = self.presence_base_type_v1(base):
+                    val payload = match declared.kind:
+                        case HirTypeKind.Optional(inner): inner
+                        case _: declared
+                    match payload.kind:
+                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): ()
+                        case HirTypeKind.Str: self.mark_decoded_text_option_local(value.id)
+                        case _: return
+                    self.remember_local_hir_type(value.id, HirType(kind: HirTypeKind.Optional(payload), span: payload.span), 0, 0)
+            case _: ()
+
     me render_optional_interp_operand(local: LocalId, debug: bool) -> MirOperand?:
         """`"{x}"` with `x` typed Optional renders BARE: the payload, or `nil`
         when absent (owner decision 2026-12-05, Ruby-like; matches the seed's
@@ -4428,12 +4473,22 @@ impl MirLowering:
                                     nominal_label = self.nominal_interp_label(inner)
                                     if enum_owner >= 0 or nominal_label != "":
                                         inner_kind = 5
+                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): inner_kind = 6
                                 case _: ()
                         case _: ()
             case None: ()
         if inner_kind == 0:
             return None
         val bare = not debug
+        if inner_kind == 6:
+            # A container renders like a plain one, from the unwrapped handle.
+            val container_absent = self.scalar_optional_is_none_v1(local)
+            var b_container = self.builder
+            val container_present = b_container.emit_unary(MirUnaryOp.Not, mir_operand_copy(container_absent), MirType.bool())
+            self.builder = b_container
+            val container = self.option_payload_or_self(local)
+            self.runtime_array_locals[container.id] = true
+            return Some(mir_operand_copy(self.render_option_by_presence(container_present, container, 3, bare, "")))
         if inner_kind == 5:
             # A struct / class / user-enum Optional (TODO 889). Its MIR type is the
             # `(bool, T)` tuple, so the generic render read fields off the
@@ -5447,8 +5502,9 @@ impl MirLowering:
         var k = 0
         while k < slot_count:
             val interp_item: HirInterpolation = interps[k]
-            val interp_expr = interp_item.expr
+            val interp_expr = self.interp_presence_operand_v1(interp_item.expr)
             val interp_local = self.lower_expr(interp_expr)
+            self.type_presence_hole_v1(interp_expr, interp_local)
             # Separate mutable receiver calls; nested calls can rewind builder state.
             # Counted NUL literals may have an I64 MIR ABI despite being text.
             # Do not send those proven tagged handles through numeric rendering.
@@ -7090,6 +7146,13 @@ impl MirLowering:
                     match element_type.kind:
                         case HirTypeKind.Str:
                             result_type = self.bootstrap_text_type()
+                        case HirTypeKind.Any:
+                            val index_is_concrete = has_index_result_hir_type and index_result_hir_type.kind != HirTypeKind.Any
+                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none() and not index_is_concrete:
+                                result_type = MirType.i64()
+                                erased_element_hir = Some(element_type)
+                            else:
+                                result_type = self.lower_type(element_type)
                         case _:
                             if self.hir_type_is_bare_type_param(element_type):
                                 result_type = MirType.i64()
@@ -7645,6 +7708,25 @@ impl MirLowering:
                     val operand_local = self.lower_expr(cast_operand)
                     return self.lower_native_trait_as(operand_local, cast_operand, cast_target, base.span, true)
         self.lower_expr(base)
+
+    me optional_element_read_handle_v1(read: HirExpr, word: LocalId) -> LocalId:
+        """`word` as an option handle when `read` is `xs[i]` or `d[k]` with a
+        declared optional element. The slot holds an option (`Some(3)` in a
+        literal) or the bare tagged value (after `xs.push(3)`), and `??` took
+        the option for the value."""
+        if not self.is_runtime_value_local(word.id) or self.option_value_locals.contains(word.id):
+            return word
+        match read.kind:
+            case HirExprKind.Index(_, _):
+                if val element = self.declared_container_read_type(read):
+                    match element.kind:
+                        case HirTypeKind.Optional(_):
+                            val handle = self.normalize_flat_rv_optional_handle(word, element)
+                            self.option_value_locals[handle.id] = true
+                            return handle
+                        case _: ()
+            case _: ()
+        word
 
     me lower_optional_probe_operand(operand: HirExpr) -> LocalId:
         """Lower the left operand of `??`, whose nil-ness is about to be
@@ -11032,7 +11114,7 @@ impl MirLowering:
                 # ("PHI nodes not grouped at top of basic block!"). Mirror the
                 # ExistsCheck (`.?`) fix just below, which sidesteps this the
                 # same way `lower_if` (mir_lowering_stmts.spl) does.
-                val left_local = self.lower_optional_probe_operand(left)
+                var left_local = self.lower_optional_probe_operand(left)
                 # A STATICALLY non-optional primitive scalar on the left has
                 # no nil state: `v ?? d` is `v`. Branching on rt_is_some(v)
                 # here read the payload bits against the raw nil sentinel,
@@ -11042,6 +11124,7 @@ impl MirLowering:
                 # interpreter, which only evaluates the right side on nil.
                 if self.nil_compare_operand_is_plain_scalar(left, left_local):
                     return left_local
+                left_local = self.optional_element_read_handle_v1(left, left_local)
                 var result_type = MirType.i64()
                 var coalesce_missing_type = true
                 # Flat/cache HIR keeps a placeholder in type_ when absent.

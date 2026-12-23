@@ -1,6 +1,6 @@
 # Native: `filter`, `any` and `all` on an array of class objects crash when the lambda reads a field
 
-**Status:** OPEN (P1)
+**Status:** CLOSED (2026-12-23, fixed)
 **Date:** 2026-12-23
 
 ```

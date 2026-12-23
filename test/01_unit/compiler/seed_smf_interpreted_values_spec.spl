@@ -1,0 +1,130 @@
+# @req bug seed_smf_optional_param_force_unwrap_returns_zero_2026-12-23
+# @req bug seed_smf_struct_crossing_corrupts_memory_2026-12-23
+# @req bug seed_smf_unmarked_float_payload_crossing_2026-12-23
+# @req bug seed_smf_f32_argument_reads_wrong_2026-12-23
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @cover src/compiler_rust/compiler/src/mir/hybrid.rs
+# @cover src/compiler_rust/compiler/src/runtime_bridge.rs
+# @cover src/compiler_rust/compiler/src/interpreter_sffi.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/core.rs
+# A .smf file gives the same values as the interpreter when compiled code calls
+# an interpreted function.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val DIR = "test/fixtures/compiler/smf_interpreted_values/"
+
+fn runner() -> text: "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+fn interpreted(name: text) -> text:
+    shell(runner() + " run --mode=interpreter " + DIR + name + ".spl 2>&1; echo \"exit=$?\"").stdout
+
+fn compiled(name: text) -> text:
+    val module = "build/test/smf_interpreted_values_" + name + ".smf"
+    val built = shell("mkdir -p build/test && rm -f " + module + " && " + runner() +
+        " compile " + DIR + name + ".spl -o " + module + " 2>&1; echo \"exit=$?\"")
+    expect(built.stdout).to_contain("exit=0")
+    shell(runner() + " run " + module + " 2>&1; echo \"exit=$?\"").stdout
+
+val NIL_ARGS = """nil none none none none
+None none none
+forward none some
+3 none 4
+3 some 3
+given some some none none
+exit=0
+"""
+
+fn refused(name: text) -> text:
+    shell("mkdir -p build/test && " + runner() + " compile " + DIR + name +
+        ".spl -o build/test/smf_refused_" + name + ".smf 2>&1; echo \"exit=$?\"").stdout
+
+fn expect_refusal(name: text, call: text, type_name: text):
+    val out = refused(name)
+    expect(out).to_contain("compiled function `main` calls `" + call + "`")
+    expect(out).to_contain("holds the type `" + type_name + "`")
+    expect(out).to_contain("seed_smf_struct_crossing_corrupts_memory_2026-12-23")
+    expect(out).to_contain("exit=1")
+
+describe "values that cross between compiled and interpreted functions":
+    it "keep a nil argument nil and an integer 3 a 3":
+        expect(interpreted("nil_args")).to_equal(NIL_ARGS)
+        expect(compiled("nil_args")).to_equal(NIL_ARGS)
+
+val ENUMS = """arg red+ pair 1 2+ named x+ level 1.5+
+array red+;pair 3 4+;
+option 4 3 0
+result ok 3+ err no+
+back red level 2.5 pair 2 5
+back array pair 8 6
+float 2.5 none
+imported dark+ mixed 7 red+ mixed 9 blue+
+Color::Level(2.5)
+Color::Pair(2, 5)
+exit=0
+"""
+
+describe "enum values that cross between compiled and interpreted functions":
+    it "keep their variant and payload in both directions":
+        expect(interpreted("enums")).to_equal(ENUMS)
+        expect(compiled("enums")).to_equal(ENUMS)
+
+    it "are refused when a float payload carries no mark":
+        expect(interpreted("float_in_result")).to_equal("half 2.5\nexit=0\n")
+        val out = refused("float_in_result")
+        expect(out).to_contain("compiled function `main` calls `half`")
+        expect(out).to_contain("holds the type `Result`")
+        expect(out).to_contain("seed_smf_unmarked_float_payload_crossing_2026-12-23")
+        expect(out).to_contain("exit=1")
+
+describe "an f32 that crosses between compiled and interpreted functions":
+    it "is the same number as an argument and as a result":
+        val expected = "shown 1.5\nhalf 2.5\nfirst 2.5\nexit=0\n"
+        expect(interpreted("f32_values")).to_equal(expected)
+        expect(compiled("f32_values")).to_equal(expected)
+
+describe "a value without a form on the other side":
+    it "ends the program at the call of an interpreted function":
+        expect(interpreted("closure_argument")).to_equal("apply 7\nexit=0\n")
+        val out = compiled("closure_argument")
+        expect(out).to_contain("call of `apply`: a value of the kind Closure cannot cross")
+        expect(out).to_contain("exit=1")
+
+    it "ends the program at the call of an external function":
+        val out = shell(runner() + " run --mode=jit " + DIR + "closure_to_extern.spl 2>&1; echo \"exit=$?\"").stdout
+        expect(out).to_contain("call of `rt_no_such_bridge_target`: a value of the kind Closure cannot cross")
+        expect(out).to_contain("exit=1")
+
+describe "a struct that would cross the boundary":
+    it "is refused as an argument":
+        expect(interpreted("struct_argument")).to_equal("read 3\nexit=0\n")
+        expect_refusal("struct_argument", "read", "Point")
+
+    it "is refused as a result":
+        expect(interpreted("class_result")).to_equal("made 5 7\nexit=0\n")
+        expect_refusal("class_result", "made", "Point")
+
+    it "is refused inside a list and an optional":
+        expect(interpreted("struct_in_list")).to_equal("first 1\nexit=0\n")
+        expect_refusal("struct_in_list", "first", "Point")
+
+    it "is refused behind a trait type":
+        expect(interpreted("struct_as_trait")).to_equal("sum 3\nexit=0\n")
+        expect_refusal("struct_as_trait", "sum", "Total")
+
+    it "is not refused when no compiled call reaches the function":
+        val expected = "inner 3\nvalue 3\nmethod 6\nexit=0\n"
+        expect(interpreted("struct_not_crossing")).to_equal(expected)
+        expect(compiled("struct_not_crossing")).to_equal(expected)
+
+describe "a library with a struct call in an imported file":
+    it "compiles when the call is not reachable through the library":
+        expect(refused("library")).to_contain("exit=0")
+
+    it "is refused when the caller is re-exported":
+        val out = refused("library_reexport")
+        expect(out).to_contain("pair_total")
+        expect(out).to_contain("read_pair")
+        expect(out).to_contain("seed_smf_struct_crossing_corrupts_memory_2026-12-23")
+        expect(out).to_contain("exit=1")

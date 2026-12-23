@@ -4092,6 +4092,19 @@ impl<'a> MirLowerer<'a> {
         )
     }
 
+    /// The declared type of field `index` of a struct or class receiver.
+    pub(super) fn declared_field_type(&self, receiver_ty: TypeId, index: usize) -> Option<TypeId> {
+        let registry = self.type_registry?;
+        let owner = match registry.get(receiver_ty)? {
+            crate::hir::HirType::Pointer { inner, .. } => registry.get(*inner)?,
+            owner => owner,
+        };
+        match owner {
+            crate::hir::HirType::Struct { fields, .. } => fields.get(index).map(|(_, ty)| *ty),
+            _ => None,
+        }
+    }
+
     /// Box a raw scalar `value` (of static type `value_ty`) into a tagged
     /// `RuntimeValue` when `declared_ty` is a tagged-value slot; otherwise
     /// return `value` unchanged. Consolidates the int / u64 / float / bool
@@ -4104,6 +4117,9 @@ impl<'a> MirLowerer<'a> {
     ) -> MirLowerResult<VReg> {
         if !self.slot_holds_tagged_value(declared_ty) {
             return Ok(value);
+        }
+        if let Some(boxed) = self.box_int_for_optional_float(declared_ty, value_ty, value)? {
+            return Ok(boxed);
         }
         match value_ty {
             // Bool goes through `rt_value_bool`, not `BoxInt` -- see the note in
@@ -4137,6 +4153,80 @@ impl<'a> MirLowerer<'a> {
                 }),
             _ => Ok(value),
         }
+    }
+
+    /// An integer, or an optional integer, stored into an `f64?` / `f32?` is
+    /// the same number as a float; nil stays nil. The readers of such a slot
+    /// take the word for a float, so an integer tag read as 0.0.
+    /// `None` for every other pair of types.
+    /// seed_int_into_optional_float_reads_zero_2026-12-23
+    pub(super) fn box_int_for_optional_float(
+        &mut self,
+        declared_ty: TypeId,
+        value_ty: TypeId,
+        value: VReg,
+    ) -> MirLowerResult<Option<VReg>> {
+        let Some(registry) = self.type_registry else {
+            return Ok(None);
+        };
+        let to_ty = match registry.get(declared_ty) {
+            Some(crate::hir::HirType::Pointer { inner, .. }) if matches!(*inner, TypeId::F32 | TypeId::F64) => *inner,
+            _ => return Ok(None),
+        };
+        let optional_int = match registry.get(value_ty) {
+            Some(crate::hir::HirType::Pointer { inner, .. }) => Some(*inner),
+            Some(crate::hir::HirType::Enum { name, variants, .. }) if name == "Option" => variants
+                .iter()
+                .find(|(variant, _)| variant == "Some")
+                .and_then(|(_, fields)| fields.as_deref()?.first().copied()),
+            _ => None,
+        }
+        .filter(|inner| self.is_int_hir_type(*inner));
+
+        let Some(inner) = optional_int else {
+            if !self.is_int_hir_type(value_ty) {
+                return Ok(None);
+            }
+            return self.box_int_as_float(value, value_ty, to_ty).map(Some);
+        };
+        let is_none = self.call_with_one_arg("rt_is_none", value)?;
+        let payload = self.call_with_one_arg("rt_unwrap_or_self", value)?;
+        let from_ty = if inner == TypeId::U64 { TypeId::U64 } else { TypeId::I64 };
+        let raw = self.unbox_scalar_for_raw_slot(from_ty, TypeId::ANY, payload)?;
+        let boxed = self.box_int_as_float(raw, from_ty, to_ty)?;
+        let nil = self.lower_nil_expr()?;
+        self.lower_select_from_regs(is_none, nil, boxed, TypeId::ANY).map(Some)
+    }
+
+    fn box_int_as_float(&mut self, source: VReg, from_ty: TypeId, to_ty: TypeId) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let number = func.new_vreg();
+            let boxed = func.new_vreg();
+            let instructions = &mut func.block_mut(current_block).unwrap().instructions;
+            instructions.push(MirInst::Cast {
+                dest: number,
+                source,
+                from_ty,
+                to_ty,
+            });
+            instructions.push(MirInst::BoxFloat {
+                dest: boxed,
+                value: number,
+            });
+            boxed
+        })
+    }
+
+    fn call_with_one_arg(&mut self, name: &str, arg: VReg) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name(name),
+                args: vec![arg],
+            });
+            dest
+        })
     }
 
     /// Exact mirror of `box_scalar_for_tagged_slot`: recover a RAW scalar from a

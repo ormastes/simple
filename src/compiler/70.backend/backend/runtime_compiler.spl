@@ -30,7 +30,8 @@ use std.common.crypto.sha256.{sha256_text}
 use compiler.backend.runtime_c_source_manifest_v1.{
     RuntimeCSourceResolveRequestV1, runtime_c_manifest_parse_sdn_v1,
     runtime_c_manifest_select_sources_v1, runtime_c_manifest_known_names_v1,
-    runtime_c_fallback_known_names_v1, runtime_c_source_skew_diagnose_v1
+    runtime_c_fallback_known_names_v1, runtime_c_source_skew_diagnose_v1,
+    runtime_c_manifest_core_c_only_v1, runtime_c_text_defines_v1
 }
 use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_read_bytes, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all, dir_remove_all, dir_list_or_empty}
 use std.nogc_sync_mut.io_runtime.{rename_path}
@@ -509,12 +510,9 @@ pub fn c_driver_version_cached_v1(cc: text) -> text:
 
 fn _c_driver_probe_v1(name: text, explicit: bool) -> CDriverProbeV1:
     """I/O shell: resolve `name` on PATH, follow symlinks, read its banner."""
-    val (out, _err, code) = backend_shell_tuple("command -v {name} 2>/dev/null")
-    var resolved = ""
-    if code == 0:
-        for line in out.split("\n"):
-            if line.trim() != "" and resolved == "":
-                resolved = line.trim()
+    # In-process, not `command -v` in a shell: a shell that could not start was
+    # reported as "not on PATH", and an unquoted path with a space never matched.
+    var resolved = backend_tool_on_path([name])
     if resolved == "":
         return CDriverProbeV1(name: name, invoked_path: "", resolved_path: "", version_banner: "", explicit: explicit)
     # Banner from the path as INVOKED (a ccache/wrapper symlink answers as the
@@ -523,7 +521,9 @@ fn _c_driver_probe_v1(name: text, explicit: bool) -> CDriverProbeV1:
     val (real_out, _real_err, real_code) = backend_shell_tuple("readlink -f '{resolved}' 2>/dev/null")
     if real_code == 0 and real_out.trim() != "":
         resolved = real_out.trim()
-    val (banner_out, _banner_err, banner_code) = process_run(invoked, ["--version"])
+    val (banner_out, banner_err, banner_code) = process_run(invoked, ["--version"])
+    if banner_code != 0:
+        print "[cc-detect] '{invoked} --version' failed (exit {banner_code}): {banner_err.trim()}"
     # Keep the classifier's historical three-line view. Entry-object identity
     # uses all of stdout, including vendor build identifiers on later lines.
     var first_lines: [text] = []
@@ -620,13 +620,7 @@ fn _find_c_compiler_for_target_uncached(target: text) -> text:
                 return ""
 
     if plan.requires_cross:
-        val (out, err, code) = backend_shell_tuple("command -v {plan.command} 2>/dev/null")
-        if code == 0:
-            for path in out.split("\n"):
-                val resolved = path.trim()
-                if resolved != "":
-                    return resolved
-        return ""
+        return backend_tool_on_path([plan.command])
 
     if _is_windows():
         return _find_c_compiler_windows_for_target(target)
@@ -1316,7 +1310,7 @@ pub fn runtime_core_c_sources_v1() -> [text]:
     and the narrow core provider owners. Extra existing media/device providers
     retain their C ABI; this profile never adds Rust archives or trap stubs.
     """
-    ["runtime_native", "runtime_alloc_observer", "runtime_core_intrinsics", "runtime_file_view", "runtime_retained_private_credential_v1", "runtime_disk_headroom", "runtime_memory_headroom", "runtime_cache_host_authority_v1", "runtime_framebuffer", "runtime_directx_core", "runtime_d3d12_core", "runtime_legacy_core", "runtime_core_io_exports", "runtime_core_host_services", "runtime_package_chmod", "runtime_fork", "runtime_memtrack", "runtime_process", "runtime_process_tree", "runtime_memory", "runtime_process_owned", "runtime_coverage_core", "runtime_contracts", "runtime_font", "runtime_thread", "runtime_simd_utf8", "runtime_simd_case", "runtime_simd_search", "runtime_simd_dispatch", "runtime_packed_span", "runtime_terminal", "runtime_prof_sample", "runtime_core_exports", "runtime_backend_plugin", "runtime_rocm", "runtime_renderdoc", "runtime_timestamp", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio", "runtime_image", "runtime_socket_nonblock", "counterpart_abi_runtime", "runtime_cranelift_bridge_stub"]
+    ["runtime_native", "runtime_alloc_observer", "runtime_core_intrinsics", "runtime_file_view", "runtime_retained_private_credential_v1", "runtime_disk_headroom", "runtime_memory_headroom", "runtime_cache_host_authority_v1", "runtime_framebuffer", "runtime_directx_core", "runtime_d3d12_core", "runtime_legacy_core", "runtime_core_io_exports", "runtime_core_host_services", "runtime_privdrop_v1", "runtime_wire_hex", "runtime_package_chmod", "runtime_fork", "runtime_memtrack", "runtime_process", "runtime_process_tree", "runtime_memory", "runtime_process_owned", "runtime_coverage_core", "runtime_contracts", "runtime_font", "runtime_thread", "runtime_simd_utf8", "runtime_simd_case", "runtime_simd_search", "runtime_simd_dispatch", "runtime_packed_span", "runtime_terminal", "runtime_prof_sample", "runtime_core_exports", "runtime_backend_plugin", "runtime_rocm", "runtime_renderdoc", "runtime_timestamp", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio", "runtime_image", "runtime_socket_nonblock", "counterpart_abi_runtime", "runtime_cranelift_bridge_stub"]
 
 pub fn runtime_ui_gpu_media_c_sources_v1() -> [text]:
     """Optional UI, GPU, media, and hosted compositor C runtime owners excluded from minimal `rt_core`."""
@@ -1760,6 +1754,22 @@ pub fn runtime_resolve_c_sources_from_dir_v1(rt_dir: text, req: RuntimeCSourceRe
     """Resolve runtime C source stems from `{rt_dir}/runtime_c_sources.sdn` first, falling back to built-in lists, and diagnose missing or uncategorized `runtime_*.c` skew."""
     runtime_resolve_c_sources_with_entries_v1(rt_dir, req, fallback_sources, fallback_ordinary, dir_list_or_empty(rt_dir))
 
+pub fn runtime_core_c_only_owner_v1(symbol: text) -> text:
+    """The C file that has `symbol` when only `--runtime-bundle core-c-bootstrap` links it, else "".
+    Reads the sources; for a link that has already failed."""
+    val rt_dir = find_runtime_source_dir()
+    val manifest_path = "{rt_dir}/runtime_c_sources.sdn"
+    if rt_dir == "" or not file_exists(manifest_path):
+        return ""
+    val manifest = match runtime_c_manifest_parse_sdn_v1(file_read(manifest_path)):
+        case Ok(parsed): parsed
+        case Err(_): return ""
+    for name in runtime_c_manifest_core_c_only_v1(manifest, host_os()):
+        val path = "{rt_dir}/{name}.c"
+        if file_exists(path) and runtime_c_text_defines_v1(file_read(path), symbol):
+            return "{name}.c"
+    ""
+
 pub fn runtime_resolve_native_cpp_sources_v1(rt_dir: text) -> Result<[text], text>:
     """Resolve hosted C runtime file paths for `app.compile.native` from `{rt_dir}/runtime_c_sources.sdn` or fallback."""
     val fallback_native_cpp: [text] = [
@@ -1784,7 +1794,11 @@ pub fn runtime_resolve_native_cpp_sources_v1(rt_dir: text) -> Result<[text], tex
         "runtime_simd_search", "runtime_simd_case", "runtime_simd_dispatch", "runtime_packed_span",
         "runtime_font", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio",
         "runtime_framebuffer", "runtime_image", "runtime_socket_nonblock",
-        "counterpart_abi_runtime", "runtime_terminal", "runtime_prof_sample"
+        "counterpart_abi_runtime", "runtime_terminal", "runtime_prof_sample",
+        "runtime_cache_host_authority_v1", "runtime_core_io_exports", "runtime_core_host_services",
+        "runtime_privdrop_v1", "runtime_wire_hex",
+        "platform/async_driver", "platform/async_windows", "platform/async_linux_epoll",
+        "platform/async_linux_uring", "platform/async_macos", "platform/async_freebsd"
     ]
     val req = RuntimeCSourceResolveRequestV1(
         profile: "native-cpp",
@@ -1867,7 +1881,8 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     # this array's flat `{rt_dir}/{name}.c` naming does not support without
     # also teaching the object-path builder below to create nested
     # directories -- left as a follow-up, not silently dropped.
-    var sources: [text] = ["runtime", "runtime_native", "runtime_alloc_observer", "runtime_file_view", "runtime_retained_private_credential_v1", "runtime_disk_headroom", "runtime_memory_headroom", "runtime_backend_plugin", "runtime_contracts", "runtime_coverage_core", "runtime_rocm", "runtime_renderdoc", "runtime_directx_core", "runtime_d3d12_core", "runtime_thread", "runtime_memtrack", "runtime_timestamp", "runtime_fork", "runtime_process", "runtime_process_tree", "runtime_process_owned", "runtime_package_chmod", "runtime_memory", "runtime_simd_utf8", "runtime_simd_search", "runtime_simd_case", "runtime_simd_dispatch", "runtime_packed_span", "runtime_font", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio", "runtime_framebuffer", "runtime_image", "runtime_socket_nonblock", "counterpart_abi_runtime", "runtime_terminal", "runtime_prof_sample"]
+    # The async driver backends compile to nothing on another OS, so all of them are in the default list.
+    var sources: [text] = ["runtime", "runtime_native", "runtime_alloc_observer", "runtime_file_view", "runtime_retained_private_credential_v1", "runtime_disk_headroom", "runtime_memory_headroom", "runtime_backend_plugin", "runtime_contracts", "runtime_coverage_core", "runtime_rocm", "runtime_renderdoc", "runtime_directx_core", "runtime_d3d12_core", "runtime_thread", "runtime_memtrack", "runtime_timestamp", "runtime_fork", "runtime_process", "runtime_process_tree", "runtime_process_owned", "runtime_privdrop_v1", "runtime_wire_hex", "runtime_package_chmod", "runtime_memory", "runtime_simd_utf8", "runtime_simd_search", "runtime_simd_case", "runtime_simd_dispatch", "runtime_packed_span", "runtime_font", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio", "runtime_framebuffer", "runtime_image", "runtime_socket_nonblock", "counterpart_abi_runtime", "runtime_terminal", "runtime_prof_sample", "runtime_cache_host_authority_v1", "runtime_core_io_exports", "runtime_core_host_services", "platform/async_driver", "platform/async_windows", "platform/async_linux_epoll", "platform/async_linux_uring", "platform/async_macos", "platform/async_freebsd"]
     val fallback_ordinary = sources
     # Stage4 retains its separately admitted provider projection composition.
     val runtime_profile = runtime_object_profile_v1(runtime_bundle, include_stage4_legacy_compat)

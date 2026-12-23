@@ -1,6 +1,6 @@
 # Interpreter `uN op Int` arithmetic vs JIT: the JIT is the divergent lane, no HIR rule to copy (2026-11-06)
 
-Status: wait-verify — 2026-12-08 ARM64 audit; narrow source candidates exist; native acceptance and mixed/literal promotion residuals remain open. The original round-10 interpreter premise was disproven; no interpreter rule was changed.
+**Status:** OPEN (2026-12-23): the self-hosted routes agree; the Rust seed interpreter and JIT each give one different value. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 
 ## Measurement (seed from release tip, `SIMPLE_EXECUTION_MODE=jit`)
 
@@ -194,3 +194,18 @@ draft, verification pending, and must not land over these findings.
 Measured on seed sha256 `4656de10f253…`: `200u8 << 1u8` is 400 interpreted and 144 in the JIT; the `u16` case is 120000 and 54464. The count's type makes no difference. `i8`, `i16`, `i32` and `u32` wrap at the left operand's width in both lanes.
 
 The self-hosted compiler now follows the seed for those four and leaves `u8` and `u16` `<<` wide (`narrow_int_result_code`, see `selfhosted_signed_narrow_int_no_wrap_2026-12-22`). This question stays open here.
+
+## 2026-12-23: a literal on the left, and rc.78 native
+
+`fn f(b: u8) -> i64:` with `val a = <expr>` and then `a * 10`, called with 30u8.
+The rule stays: a literal that fits takes the type of the other operand, on
+either side, so the result is u8 and 300 wraps to 44.
+
+| lane | `0 + b` | `b + 0` |
+|---|---|---|
+| seed interpreter | 44 | 44 |
+| seed compiled (JIT) | **300** | 44 |
+| 1.0.0-rc.78 native, aarch64 | **300** | **300** |
+
+The interpreter is right. Open: the seed's compiled lane with the literal on the
+left, and rc.78 native on both sides.

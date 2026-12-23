@@ -5323,7 +5323,7 @@ impl MirLowering:
             val raw_key_local = self.lower_expr(args[0].value)
             self.refuse_struct_key_on_erased_dict_v1(receiver, raw_key_local)
             val key_local = self.box_struct_or_runtime_value_key_v1(raw_key_local)
-            val value_local = self.lower_expr(args[1].value)
+            val value_local = self.lower_expr(self.int_stored_value_v1(receiver, args[1].value))
             self.note_container_elem_type(receiver_local, value_local)
             val boxed_value = self.box_runtime_value(value_local)
             val set_op = MirOperand(kind: MirOperandKind.Const(
@@ -6613,17 +6613,17 @@ impl MirLowering:
                 val array_append_alias = method == "append" and args.len() == 1 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local)
                 if (method == "push" and args.len() == 1) or array_append_alias:
                     return self.lower_unresolved_array_push(
-                        unresolved_receiver_local, args[0].value,
+                        unresolved_receiver_local, self.int_stored_value_v1(receiver, args[0].value),
                         wb_kind, wb_base, wb_index, wb_field_idx, chain_depth_here == 2)
                 if method == "insert" and args.len() == 2 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):
-                    return self.lower_unresolved_array_insert_v1(unresolved_receiver_local, args, wb_kind, wb_base, wb_index, wb_field_idx)
+                    return self.lower_unresolved_array_insert_v1(unresolved_receiver_local, self.int_stored_args_v1(receiver, args), wb_kind, wb_base, wb_index, wb_field_idx)
                 if method == "__plus_merge__" and args.len() == 1:
                     return self.lower_desugared_plus_merge_v1(
-                        receiver, unresolved_receiver_local, args[0].value,
+                        receiver, unresolved_receiver_local, self.int_like_value_v1(receiver, args[0].value),
                         wb_kind, wb_base, wb_index, wb_field_idx)
                 if method == "merge" and args.len() == 1:
                     return self.lower_unresolved_array_merge(
-                        unresolved_receiver_local, args[0].value,
+                        unresolved_receiver_local, self.int_stored_value_v1(receiver, args[0].value),
                         wb_kind, wb_base, wb_index, wb_field_idx)
 
                 # Builtin Array.write_span, same no-method-symbol situation
@@ -7151,7 +7151,7 @@ impl MirLowering:
                         val insert_index_local = self.lower_expr(args[0].value)
                         # Element slot is the tagged runtime ABI: box exactly
                         # as lower_unresolved_array_push does.
-                        val insert_value_raw = self.lower_expr(args[1].value)
+                        val insert_value_raw = self.lower_expr(self.int_stored_value_v1(receiver, args[1].value))
                         self.note_container_elem_type(unresolved_receiver_local, insert_value_raw)
                         val insert_value_tagged = self.box_runtime_value(insert_value_raw)
                         val insert_value_op = self.aggregate_literal_operand(args[1].value, insert_value_raw, insert_value_tagged)
@@ -7303,10 +7303,10 @@ impl MirLowering:
                     # value instead of corrupting a small untagged int (e.g.
                     # push(7) stored raw 7, then read-side `7 >> 3 == 0`).
                     return self.lower_unresolved_array_push(
-                        unresolved_receiver_local, args[0].value,
+                        unresolved_receiver_local, self.int_stored_value_v1(receiver, args[0].value),
                         wb_kind, wb_base, wb_index, wb_field_idx, chain_depth_here == 2)
                 if method == "insert" and args.len() == 2 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):
-                    return self.lower_unresolved_array_insert_v1(unresolved_receiver_local, args, wb_kind, wb_base, wb_index, wb_field_idx)
+                    return self.lower_unresolved_array_insert_v1(unresolved_receiver_local, self.int_stored_args_v1(receiver, args), wb_kind, wb_base, wb_index, wb_field_idx)
                 if method == "concat" and args.len() == 1 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):
                     val left_element = self.array_concat_element_authority_v1(receiver, unresolved_receiver_local)
                     # Contextual literals use the existing element adaptation
@@ -7348,11 +7348,11 @@ impl MirLowering:
                     return self.lower_unresolved_array_concat_v1(unresolved_receiver_local, concat_other, Some(metadata_source), resolved_element)
                 if method == "__plus_merge__" and args.len() == 1:
                     return self.lower_desugared_plus_merge_v1(
-                        receiver, unresolved_receiver_local, args[0].value,
+                        receiver, unresolved_receiver_local, self.int_like_value_v1(receiver, args[0].value),
                         wb_kind, wb_base, wb_index, wb_field_idx)
                 if (method == "merge" or method == "extend") and args.len() == 1:
                     return self.lower_unresolved_array_merge(
-                        unresolved_receiver_local, args[0].value,
+                        unresolved_receiver_local, self.int_stored_value_v1(receiver, args[0].value),
                         wb_kind, wb_base, wb_index, wb_field_idx)
                 # Builtin Array.write_span, same no-method-symbol situation
                 # and same stable-handle writeback rationale as push above.
@@ -8630,6 +8630,13 @@ impl MirLowering:
             )))
         ), call_origin: MirCallOrigin.Runtime)
 
+    me hof_element_value_v1(arr: LocalId, word: LocalId, wanted: MirType) -> LocalId:
+        """An array element as a lambda takes it. A class or struct element is a
+        plain pointer in its slot; decoding it as an integer shifted it."""
+        if self.array_hof_element_record_owner(arr) != "":
+            return word
+        self.decode_runtime_value(word, wanted)
+
     me array_hof_element_record_owner(arr: LocalId) -> text:
         """Record owner of `arr`'s elements for an array-HOF lambda parameter, or "".
 
@@ -8928,7 +8935,7 @@ impl MirLowering:
         self.builder = b_cond
 
         val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
-        val elem_raw = self.decode_runtime_value(elem_tagged, predicate_input)
+        val elem_raw = self.hof_element_value_v1(arr, elem_tagged, predicate_input)
 
         var pred_raw: LocalId = 0
         if has_pred_value:
@@ -9049,7 +9056,7 @@ impl MirLowering:
         self.builder = b_cond
 
         val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
-        val elem_raw = self.decode_runtime_value(elem_tagged, MirType.i64())
+        val elem_raw = self.hof_element_value_v1(arr, elem_tagged, MirType.i64())
 
         var b_call = self.builder
         var call_result: LocalId? = None
@@ -9135,7 +9142,7 @@ impl MirLowering:
         self.builder = b_cond
 
         val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
-        val elem_raw = self.decode_runtime_value(elem_tagged, MirType.i64())
+        val elem_raw = self.hof_element_value_v1(arr, elem_tagged, MirType.i64())
 
         var b_call = self.builder
         val call_result = b_call.emit_call(lam_op, [mir_operand_copy(acc), mir_operand_copy(elem_raw)], MirType.i64())

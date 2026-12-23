@@ -81,8 +81,8 @@ pub(crate) fn construct_enum_variant(
         .or_else(|| enums.get(&enum_name).cloned())
         .or_else(|| crate::interpreter::BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(&enum_name).cloned()))
         .or_else(|| GLOBAL_ENUMS.with(|cell| cell.borrow().get(&enum_name).cloned()));
-    if let Some(enum_def) = enum_def {
-        validate_enum_variant_arity(&enum_def, &variant_name, args.len())?;
+    if let Some(enum_def) = &enum_def {
+        validate_enum_variant_arity(enum_def, &variant_name, args.len())?;
     }
     let payload = if args.is_empty() {
         None
@@ -95,13 +95,72 @@ pub(crate) fn construct_enum_variant(
             .iter()
             .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
             .collect();
-        Some(Box::new(Value::Tuple(vals?)))
+        let vals = match &enum_def {
+            Some(enum_def) => bind_enum_payload(enum_def, &variant_name, args, vals?)?,
+            None => vals?,
+        };
+        Some(Box::new(Value::Tuple(vals)))
     };
     Ok(Value::Enum {
         enum_name,
         variant: variant_name,
         payload,
     })
+}
+
+/// Payload values in declared field order. `values` are the arguments in
+/// written order, already evaluated and counted; a named one goes to the field
+/// of that name (`Shape.Rect(h: 9, w: 2)`), the others fill the remaining
+/// fields in order, as in a function call. A single value has one place, and a
+/// variant with unnamed fields has no names to bind: both stay as written.
+pub(crate) fn bind_enum_payload(
+    enum_def: &EnumDef,
+    variant_name: &str,
+    args: &[Argument],
+    values: Vec<Value>,
+) -> Result<Vec<Value>, CompileError> {
+    if values.len() < 2 || args.iter().all(|arg| arg.name.is_none()) {
+        return Ok(values);
+    }
+    let fields = enum_def
+        .variants
+        .iter()
+        .find(|variant| variant.name == variant_name)
+        .and_then(|variant| variant.fields.as_ref());
+    let names = fields.and_then(|fields| fields.iter().map(|f| f.name.as_deref()).collect::<Option<Vec<_>>>());
+    let Some(names) = names else {
+        return Ok(values);
+    };
+    let refuse = |problem: String| {
+        let ctx = ErrorContext::new()
+            .with_code(codes::UNDEFINED_VARIABLE)
+            .with_help(format!("the fields are: {}", names.join(", ")));
+        CompileError::semantic_with_context(
+            format!("enum construction `{}.{variant_name}`: {problem}", enum_def.name),
+            ctx,
+        )
+    };
+    let mut slots: Vec<Option<Value>> = vec![None; names.len()];
+    let mut positional = Vec::new();
+    for (arg, value) in args.iter().zip(values) {
+        let Some(name) = arg.name.as_deref() else {
+            positional.push(value);
+            continue;
+        };
+        let index = names
+            .iter()
+            .position(|field| *field == name)
+            .ok_or_else(|| refuse(format!("unknown argument '{name}'")))?;
+        if slots[index].replace(value).is_some() {
+            return Err(refuse(format!("argument '{name}' is given twice")));
+        }
+    }
+    let mut positional = positional.into_iter();
+    slots
+        .into_iter()
+        .map(|slot| slot.or_else(|| positional.next()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| refuse("a field has no argument".to_string()))
 }
 
 pub(crate) fn validate_enum_variant_arity(
@@ -2879,7 +2938,7 @@ pub(crate) fn evaluate_call(
                         for arg in args {
                             values.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
                         }
-                        Some(Box::new(Value::Tuple(values)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(&enum_def, field, args, values)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic
@@ -2920,7 +2979,7 @@ pub(crate) fn evaluate_call(
                         for arg in args {
                             values.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
                         }
-                        Some(Box::new(Value::Tuple(values)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(&enum_def, field, args, values)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic
@@ -3074,7 +3133,7 @@ pub(crate) fn evaluate_call(
                         for arg in args {
                             values.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
                         }
-                        Some(Box::new(Value::Tuple(values)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(enum_def, method_name, args, values)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic
@@ -3400,7 +3459,7 @@ pub(crate) fn evaluate_call(
                             .iter()
                             .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
                             .collect();
-                        Some(Box::new(Value::Tuple(vals?)))
+                        Some(Box::new(Value::Tuple(bind_enum_payload(enum_def, method_name, args, vals?)?)))
                     };
                     // WRITE side of the enum-payload provenance diagnostic
                     // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1): the generic

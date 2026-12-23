@@ -6,7 +6,7 @@ use std.spec.step
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir.*
-use compiler.backend.cranelift_codegen_adapter.{cl_translate_instruction}
+use compiler.backend.cranelift_codegen_adapter.{cl_translate_instruction, cl_translate_terminator}
 use std.nogc_sync_mut.sffi.codegen.*
 
 fn shift_metadata(type_: MirType) -> MirFunction:
@@ -47,6 +47,28 @@ fn execute_mir_shift(op: MirBinOp, value: i64, count: i64, source_type: MirType,
     val address = cranelift_get_function_ptr(module, "shift_probe")
     expect(address != 0).to_equal(true)
     val actual = cranelift_call_function_ptr(address, 0, 0)
+    cranelift_free_module(module)
+    actual
+
+fn execute_mir_return(value: i64, return_type: MirType) -> i64:
+    val module = cranelift_new_module("return_width", -1)
+    expect(module != 0).to_equal(true)
+    val sig = cranelift_new_signature(-1)
+    cranelift_sig_set_return(sig, 4)
+    val ctx = cranelift_begin_function(module, "shift_probe", sig)
+    val entry = cranelift_create_block(ctx)
+    cranelift_switch_to_block(ctx, entry)
+    var func = shift_metadata(MirType.i64())
+    func.signature = MirSignature(params: [], return_type: return_type, is_variadic: false)
+    val operand = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType.i64()))
+    var values: Dict<i64, i64> = {}
+    cl_translate_terminator(ctx, module, BlockId(id: 0), MirTerminator.Ret(Some(operand)), values, {}, {}, func)
+    cranelift_seal_all_blocks(ctx)
+    val finished = cranelift_end_function(ctx)
+    expect(finished != 0).to_equal(true)
+    expect(cranelift_define_function(module, 0, finished)).to_equal(true)
+    expect(cranelift_finalize_module(module) != 0).to_equal(true)
+    val actual = cranelift_call_function_ptr(cranelift_get_function_ptr(module, "shift_probe"), 0, 0)
     cranelift_free_module(module)
     actual
 
@@ -144,3 +166,12 @@ describe "Cranelift shifts mask by actual MIR destination width":
         step("Execute I64-result shifts with narrow source metadata")
         expect(execute_mir_shift(MirBinOp.Shl, 1, 8, MirType(kind: MirTypeKind.I8), MirType.i64())).to_equal(256)
         expect(execute_mir_shift(MirBinOp.Shr, 128, 8, MirType(kind: MirTypeKind.U8), MirType.i64())).to_equal(0)
+
+    it "returns a value at the declared return width":
+        step("Return 64-bit words from functions with narrow and wide return types")
+        expect(execute_mir_return(4080, MirType(kind: MirTypeKind.U8))).to_equal(240)
+        expect(execute_mir_return(65536 + 7, MirType(kind: MirTypeKind.U16))).to_equal(7)
+        expect(execute_mir_return(200, MirType(kind: MirTypeKind.I8))).to_equal(-56)
+        expect(execute_mir_return(2147483648, MirType(kind: MirTypeKind.I32))).to_equal(-2147483648)
+        expect(execute_mir_return(4294967295, MirType(kind: MirTypeKind.U32))).to_equal(4294967295)
+        expect(execute_mir_return(4294967296, MirType.i64())).to_equal(4294967296)

@@ -28,6 +28,8 @@
 #   F3 RETURNED_SKIP -- an example that ends with `return "skip: <reason>"`.
 #                      No runner sees the returned text, so the example counts
 #                      as PASSED. Write `skip(name, reason)` and `return`.
+#                      The same for an example that prints a skip text
+#                      (`print "SKIP: <reason>"`) and then returns.
 #                      A helper function may still return such a text; the
 #                      example that calls it must then call skip(). Scans the
 #                      given roots, by default test and examples. The only
@@ -173,21 +175,25 @@ END {
 }
 AWKEOF
 
-# returned_skip <list-file> -> prints path:line of every example that returns a skip text
+# returned_skip <list-file> -> prints path:line of every example that returns a
+# skip text, or that prints one and then returns
 RETURNED_SKIP_FIXTURE="test/fixtures/test_runner_single/all_skipped_spec.spl"
 returned_skip() {
-  tr '\n' '\0' < "$1" | xargs -0 grep -l 'return[[:space:]]*"skip:' /dev/null > "$WORK/skip.cand"
+  tr '\n' '\0' < "$1" | xargs -0 grep -lE 'return[[:space:]]*"skip:|print.*(SKIP|[Ss]kipped|\[skip\])' /dev/null > "$WORK/skip.cand"
   [ $? -le 123 ] || return 2
   while IFS= read -r spec; do
     [ "$spec" = "$RETURNED_SKIP_FIXTURE" ] && continue
     awk '
-      BEGIN { example = -1 }
+      BEGIN { example = -1; told = -1 }
       /^[ \t]*(#|$)/ { next }
       {
         match($0, /^ */); indent = RLENGTH
         if (example >= 0 && indent <= example) example = -1
         if ($0 ~ /^ *(it|slow_it|limited_it)[ (]/) example = indent
         if (example >= 0 && $0 ~ /(^|:)[ \t]*return[ \t]*"skip:/) print FILENAME ":" FNR
+        if (example < 0 || indent < told || $0 ~ /skip\(|expect|assert|fail\(|pending\(/) told = -1
+        if (example >= 0 && $0 ~ /^ *e?print(ln)?[ (].*(SKIP|[Ss]kipped|\[skip\])/ && $0 !~ /skip\(/) told = indent
+        else if (told >= 0 && indent == told && $0 ~ /^ *return[ \t]*$/) { print FILENAME ":" FNR; told = -1 }
       }' "$spec" || return 2
   done < "$WORK/skip.cand"
 }
@@ -265,6 +271,11 @@ describe "positive control: returned skip text":
             return "skip: no tool"
     slow_it "needs a device":
         if device == "": return "skip: no device"
+    it "prints and returns":
+        if tool == "":
+            print("SKIP: no tool")
+            delete_file(path)
+            return
 EOF
 
   cat > "$st/fp_returned_skip_spec.spl" <<'EOF'
@@ -276,6 +287,11 @@ describe "false-positive control: helper, comment, skip()":
         # never write: return "skip: no tool"
         skip("skips", probe())
         return
+    it "prints a count, then returns after a check":
+        if done:
+            print "3 rows skipped"
+            expect(rows).to_equal(3)
+            return
 
 fn after() -> text:
     return "skip: no tool"
@@ -303,7 +319,7 @@ EOF
   [ -s "$st/sound.hits" ] && { echo "selftest: FAILED -- sound spec was flagged (false positive): $(cat "$st/sound.hits")"; ok=0; }
   [ -s "$st/fp_bool.hits" ] && { echo "selftest: FAILED -- bare boolean expect was flagged (false positive)"; ok=0; }
   [ -s "$st/fp_chain.hits" ] && { echo "selftest: FAILED -- next-line-chained matcher was flagged (false positive)"; ok=0; }
-  [ "$(wc -l < "$st/vac_skip.hits" | tr -d ' ')" = "2" ] || { echo "selftest: FAILED -- a returned skip text was NOT flagged (F3 is vacuous)"; ok=0; }
+  [ "$(wc -l < "$st/vac_skip.hits" | tr -d ' ')" = "3" ] || { echo "selftest: FAILED -- a returned or printed skip text was NOT flagged (F3 is vacuous)"; ok=0; }
   [ -s "$st/fp_skip.hits" ] && { echo "selftest: FAILED -- a helper, comment or skip() was flagged as F3 (false positive)"; ok=0; }
   [ "$ok" = "1" ] || return 1
   echo "selftest: OK -- 3 positive controls flagged (F1, F2, F3), sound spec silent, 3 false-positive-shape controls silent"
@@ -391,7 +407,7 @@ if [ "$STALE_N" -gt 0 ]; then
 fi
 
 if [ "$SKIP_N" -gt 0 ]; then
-  echo "--- F3 examples that return a skip text (counted as passed; use skip(name, reason) and return) ---"
+  echo "--- F3 examples that return, or print and return, a skip text (counted as passed; use skip(name, reason) and return) ---"
   sed 's/^/  /' "$WORK/skip.hits"
 fi
 
