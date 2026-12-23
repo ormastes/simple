@@ -93,3 +93,13 @@ full run was not repeated. Native timing remains open.
 - macOS Rust seed (`target/bootstrap.generations/8f950c49.../simple`, sha256 `59de8c475ac8e364ebbd082d080e435a7aaffb4606d8fbc276a5372dcb3f87e6`, `Simple Language v1.0.0-rc.1`): fails fast at tip parse (`src/lib/common/types.spl: Unexpected token: expected As, found Newline`, `0.09s`).
 - Sibling spec `test/01_unit/compiler/cache/virtual_source_unavailable_store_v1_spec.spl`: PASS `1/1` in `34417ms` (`39.48s` wall, `1163149312` B max RSS).
 - Bug remains `verification_pending` (not closed).
+
+## 2026-12-23 linux aarch64, native build with rc.78
+
+- rc.78 (sha256 `737153014fed`), `native-build --entry-closure --backend llvm --threads 2 --runtime-bundle core-c-bootstrap` of the
+  spec's program, 4 GB limit, empty cache, other builds running on the host: stopped at the 2700 s limit, not finished.
+- The build has 235 modules. When it stopped, 53 worker processes had been started, each for a batch of at most 8 modules
+  (mostly 4), and each worker reads the whole snapshot (22,486 records) and lowers its imports again. The last lines of the
+  log are HIR lowering of a new worker. How many of the 235 modules were finished is not in the log.
+- For comparison, same compiler and host: a native build of the SQL engine took 1504 s, one of nvfs_posix 2026 s.
+- Not measured: the native running time of the spec, which this record asks for.
