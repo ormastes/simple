@@ -1,6 +1,6 @@
 # Two methods of one name: every lane runs one of them for both calls
 
-**Status:** VERIFICATION PENDING (P1): fixed in source 2026-12-23, needs the next Stage 2
+**Status:** VERIFICATION PENDING (P1): interim refusal in source since 2026-12-23, needs the next Stage 2; the language decision is open
 **Date:** 2026-12-23
 
 A type may define `fn show(v: i64)` and `fn show(v: text)`. No lane refuses it and no lane resolves it: the method table is keyed by name, so one definition answers every call.
@@ -25,8 +25,25 @@ Text scan of `src/compiler`, `src/lib`, `src/app`, `src/os` (20,284 files; pairs
 
 In each of these the first definition cannot be called on a self-hosted lane.
 
-## Fix of 2026-12-23
+## Interim rule of 2026-12-23
 
-A second method of the same name in one file is a compile error that names both lines, for instance and static methods. `@when`/`@cfg` alternatives, trait impls, and a static beside an instance method are accepted. The overloads above are gone: `Tensor` uses `sum_axis`, `mean_axis`, `std_axis`, `min_axis`, `max_axis`; `Canvas.draw(image, t)` is `draw_transformed`.
+A second method of the same name in one file is a compile error of the self-hosted compiler. It names both lines and says that overloads are not supported yet. It covers instance and static methods. `@when`/`@cfg` alternatives, trait impls, and a static beside an instance method are accepted. Refusing is better than running the last body without a word, so the rule stands until the decision below.
 
-Not covered: two definitions in different files. `doc/02_requirements/ml/tensor.md` and the in-development tensor specs still write `A.sum(axis: 0)`. `static_method_overload_dispatch_spec.spl` pins static overloads of the seed; a self-hosted lane now refuses that file instead of running the wrong body.
+The overloads above are gone: `Tensor` uses `sum_axis`, `mean_axis`, `std_axis`, `min_axis`, `max_axis`. `Canvas.draw(image, t: Transform2D)` only forwarded to `draw_transformed(image, t)`, which has the body and stays; `REQ-GAME-004` and `doc/05_design/ui/graphics/engine_2d.md` now name it.
+
+## Open language decision
+
+Does Simple have method overloads? The sources disagree:
+
+- The Rust seed picks a static method by argument type, and `static_method_overload_dispatch_spec.spl` pins that. The self-hosted compiler now refuses such a file. The spec is unchanged.
+- `doc/07_guide/language/syntax.md` (IP literals, step 5) speaks of "ordinary constructor overload resolution".
+- For instance methods no lane resolves an overload.
+
+Either the self-hosted compiler learns to resolve them, or the seed, that spec and the guide change.
+
+## Not covered by the interim rule
+
+- A trait body with two methods of one name is still accepted.
+- Definitions of one method in two files are not compared.
+- An `impl` for a concrete generic type (`impl Box<i64>`) is skipped.
+- `doc/02_requirements/ml/tensor.md` and the in-development tensor specs still write `A.sum(axis: 0)`.
