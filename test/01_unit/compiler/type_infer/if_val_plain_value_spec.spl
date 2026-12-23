@@ -1,0 +1,67 @@
+# Purpose and audience: compiler engineers who own type inference diagnostics.
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# `if val x = e` needs an optional value (SPL-PAT-001, warning stage)
+
+On a plain value the test is always true: the `else` branch never runs and a
+`while val` never ends. The reader wanted `val x = e`, or a value of type `T?`.
+A type that is not known is never reported.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:type_infer
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, HirTypecheckReceiptV1}
+
+val decls = "struct P:\n    x: i64\n    maybe: i64?\n\nenum Color:\n    Red\n    Blue\n\nfn opt() -> i64?: Some(1)\n\n"
+
+fn receipt(source: text) -> HirTypecheckReceiptV1:
+    val parsed = parse_full_frontend(decls + source, "if_val_plain.spl", "if_val_plain", Logger(level: 0))
+    var lowering = HirLowering.with_filename("if_val_plain.spl")
+    val module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    collect_module_fn_value_receipt_v1("if_val_plain", module)
+
+fn found(source: text) -> text:
+    """The type named in each warning of a default build, in order."""
+    val result = receipt(source)
+    expect(result.errors.len()).to_equal(0)
+    var types: [text] = []
+    for message in result.warnings:
+        if message.contains("warning[SPL-PAT-001]"):
+            types = types.push(message.split("found '")[1].split("'")[0])
+    types.join(" ")
+
+describe "`if val` and `while val` on a value that is never absent":
+    it "names the type of the value":
+        for case_ in [("n: i64", "n", "i64"), ("s: text", "s", "text"), ("b: bool", "b", "bool"), ("f: f64", "f", "f64"), ("p: P", "p", "P"), ("p: P", "p.x", "i64"), ("c: Color", "c", "Color"), ("a: [i64]", "a", "array")]:
+            val (param, value, name) = case_
+            expect(found("fn probe({param}) -> i64:\n    if val v = {value}:\n        return 1\n    2\n")).to_equal(name)
+
+    it "reports `while val`, `elif val` and an `if val` with a value":
+        expect(found("fn probe(n: i64) -> i64:\n    while val v = n:\n        return v\n    2\n")).to_equal("i64")
+        expect(found("fn probe(n: i64) -> i64:\n    if n > 5:\n        return 1\n    elif val v = n:\n        return v\n    2\n")).to_equal("i64")
+        expect(found("fn probe(n: i64) -> i64:\n    val r = if val v = n: v else: 2\n    r\n")).to_equal("i64")
+
+    it "does not stop a default build":
+        expect(receipt("fn probe(n: i64) -> i64:\n    if val v = n:\n        return v\n    2\n").errors.len()).to_equal(0)
+
+describe "what is not reported":
+    it "is an optional value":
+        for value in ["o", "p.maybe", "opt()", "d.get(1)"]:
+            expect(value + ": " + found("fn probe(o: i64?, p: P, d: Dict<i64, i64>) -> i64:\n    if val v = {value}:\n        return v\n    2\n")).to_equal(value + ": ")
+        expect(found("fn probe(o: text?) -> i64:\n    while val v = o:\n        return 1\n    2\n")).to_equal("")
+
+    it "is a value whose type is open":
+        expect(found("fn probe<T>(o: T) -> i64:\n    if val v = o:\n        return 1\n    2\n")).to_equal("")
+        expect(found("fn probe(o) -> i64:\n    if val v = o:\n        return 1\n    2\n")).to_equal("")
+
+    it "is an explicit presence test or a pattern with a constructor":
+        expect(found("fn probe(p: P) -> i64:\n    if val v = p.maybe.?:\n        return v\n    if val Some(w) = p.maybe:\n        return w\n    2\n")).to_equal("")
