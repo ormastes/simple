@@ -1,0 +1,133 @@
+#!/bin/sh
+# check-link-profile-externs.shs
+#
+# A native program is linked with one of two lists of runtime C files
+# (src/runtime/runtime_c_sources.sdn, columns `ordinary` and `core_c`). The
+# lists differ on purpose; the functions a program can call must not. Until
+# 2026-12-23 a default build lacked 181 functions that src/lib declares and
+# that a build with `--runtime-bundle core-c-bootstrap` has.
+#
+# Compiles the files of both lists and compares the defined rt_* names (`nm`)
+# that src/lib declares as extern. A name that only one list defines fails,
+# unless link_profile_externs_baseline.txt gives the reason. A baseline line
+# without a reason fails, and so does one that is no longer true.
+#
+# Usage: check-link-profile-externs.shs [--root DIR] [--selftest]
+# CC (default clang) compiles, NM (default nm) reads the objects.
+# Verdict (last line): PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+set -u
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../lib/host.shs"
+. "$here/lib/extern-census-symbol-sources.shs"
+CC=${CC:-clang}; NM=${NM:-nm}
+LC_ALL=C; export LC_ALL
+W=$(mktemp -d) || exit 2
+trap 'rm -rf "$W"' EXIT INT TERM
+
+nothing() { echo "ERROR — nothing was checked ($1)"; return 2; }
+
+scan() { # $1 = root, $2 = work directory
+    s_root=$1; s_w=$2; mkdir -p "$s_w"
+    s_list="$s_root/src/runtime/runtime_c_sources.sdn"
+    s_base="$s_root/scripts/check/link_profile_externs_baseline.txt"
+    [ -f "$s_list" ] || { nothing "missing $s_list"; return 2; }
+    [ -f "$s_base" ] || { nothing "missing $s_base"; return 2; }
+    # A file with a platform is in the core-C list on that platform only.
+    # runtime_https_openssl_core needs OpenSSL on the machine that links, so it
+    # stays out of the default list and of this comparison.
+    awk -F, -v os="$(host_os)" '/^    / { gsub(/[ "]/, "", $0)
+            if (("|" $7 "|") ~ ("[|]" os "[|]") && $8 == "-") $3 = "true"
+            if ($8 == "dynload") $2 = $3 = "true"
+            if ($9 == "active" && $1 != "runtime_https_openssl_core" && ($2 == "true" || $3 == "true")) print $1, $2, $3 }' "$s_list" > "$s_w/list"
+    census_declarations "$s_root/src/lib" | cut -f2 | grep '^rt_' | sort -u > "$s_w/declared"
+    [ -s "$s_w/list" ] && [ -s "$s_w/declared" ] || { nothing "no source list or no extern declaration"; return 2; }
+    : > "$s_w/defs"; s_bad=""
+    while read -r s_n s_o s_c; do
+        for s_side in o c; do
+            # The defines of compile_runtime_objects in runtime_compiler.spl;
+            # they decide which file defines a name.
+            s_def="-DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_DYNLOAD_OWNER=1"
+            if [ "$s_side" = c ]; then
+                [ "$s_c" = true ] || continue
+                s_def="$s_def -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1"
+            else
+                [ "$s_o" = true ] || continue
+                s_def="$s_def -DSIMPLE_RUNTIME_THREAD_CPU_COUNT_OWNER=1"
+            fi
+            # shellcheck disable=SC2086
+            if ! "$CC" -c -O0 -w $s_def -I"$s_root/src/runtime" -I"$s_root/src/runtime/platform" \
+                    "$s_root/src/runtime/$s_n.c" -o "$s_w/$s_side.o" 2> "$s_w/err"; then
+                s_bad="$s_bad $s_n"; break
+            fi
+            "$NM" -P "$s_w/$s_side.o" 2>/dev/null |
+                awk -v f="$s_n" -v l="$s_side" '$2 ~ /^[TDBRVW]$/ { sub(/^_/, "", $1); print $1, f, l }' >> "$s_w/defs"
+        done
+    done < "$s_w/list"
+    [ -z "$s_bad" ] || { nothing "does not compile here:$s_bad"; return 2; }
+    awk 'NR == FNR { d[$1] = 1; next }
+         $1 in d { if ($3 == "o") o[$1] = $2; else c[$1] = $2; seen[$1] = 1 }
+         END { for (n in seen) { all++
+                 if (!(n in o)) print n "|ordinary|" c[n]; else if (!(n in c)) print n "|core_c|" o[n] }
+               print all + 0 > "/dev/stderr" }' "$s_w/declared" "$s_w/defs" 2> "$s_w/count" | sort > "$s_w/now"
+    s_n=$(cat "$s_w/count")
+    [ "$s_n" -gt 0 ] || { nothing "no declared function is defined by either list"; return 2; }
+    grep -v '^#' "$s_base" | grep -v '^[[:space:]]*$' | sort > "$s_w/base"
+    awk -F'|' 'NF < 4 || $4 !~ /[a-z]/ { print $1 }' "$s_w/base" > "$s_w/noreason"
+    cut -d'|' -f1-3 "$s_w/base" | sort > "$s_w/keys"
+    comm -23 "$s_w/now" "$s_w/keys" > "$s_w/new"; comm -13 "$s_w/now" "$s_w/keys" > "$s_w/stale"
+    s_known=$(wc -l < "$s_w/base" | tr -d ' ')
+    if [ -s "$s_w/new" ] || [ -s "$s_w/stale" ] || [ -s "$s_w/noreason" ]; then
+        sed 's/^/new (function|list without it|file that has it): /' "$s_w/new"
+        sed 's/^/stale: /' "$s_w/stale"
+        echo "FAIL — $s_n declared function(s) checked; new: $(cut -d'|' -f1 "$s_w/new" | tr '\n' ' '); stale: $(cut -d'|' -f1 "$s_w/stale" | tr '\n' ' '); without a reason: $(tr '\n' ' ' < "$s_w/noreason")"
+        return 1
+    fi
+    echo "PASS — $s_n declared function(s) checked, $s_known in one list only with a reason, 0 new, 0 stale"
+}
+
+fixture() { # $1 = directory; the baseline comes on stdin
+    mkdir -p "$1/src/runtime/platform" "$1/src/lib" "$1/scripts/check"
+    cat > "$1/scripts/check/link_profile_externs_baseline.txt"
+    cat > "$1/src/runtime/runtime_c_sources.sdn" <<EOF
+sources |name, ordinary, core_c, stage4, native_cpp, ui_gpu_media, platform_os, optional_role, status, note|
+    both, true, true, true, true, false, -, -, active, "both"
+    long, false, true, true, true, false, -, -, active, "core-C only"
+    here, false, false, false, false, false, "nowhere|$(host_os)", -, active, "core-C only, on this platform"
+    gone, false, false, false, false, false, -, seed_only, excluded, "never read"
+EOF
+    echo 'int rt_both(void) { return 1; }' > "$1/src/runtime/both.c"
+    printf 'int rt_long(void) { return 1; }\nint rt_undeclared(void) { return 1; }\nstatic int rt_hidden(void) { return 1; }\nint use(void) { return rt_hidden(); }\n' > "$1/src/runtime/long.c"
+    echo 'int rt_here(void) { return 1; }' > "$1/src/runtime/here.c"
+    printf 'extern fn rt_here() -> i64\nextern fn rt_both() -> i64\nextern fn rt_long() -> i64\nextern fn rt_hidden() -> i64\n' > "$1/src/lib/a.spl"
+}
+
+expect() { # $1 = name, $2 = wanted exit, $3 = wanted text; runs scan on $W/$1
+    e_out=$(scan "$W/$1" "$W/$1.w"); e_rc=$?
+    case "$e_rc:$e_out" in "$2:"*"$3"*) ;; *) echo "selftest $1: wanted $2 [$3], got $e_rc [$e_out]" >&2; st_fail=1 ;; esac
+}
+
+selftest() {
+    st_fail=0
+    fixture "$W/new" < /dev/null;                                  expect new 1 "new: rt_here rt_long ;"
+    printf 'rt_here|ordinary|here|a trap\nrt_long|ordinary|long|a trap\n' | fixture "$W/known"; expect known 0 "3 declared function(s) checked, 2 in one list only"
+    echo 'rt_long|ordinary|long|' | fixture "$W/noreason";         expect noreason 1 "without a reason: rt_long"
+    printf 'rt_long|ordinary|long|a trap\nrt_both|core_c|both|old\n' | fixture "$W/stale"; expect stale 1 "stale: rt_both"
+    fixture "$W/broken" < /dev/null; echo 'int rt_both(' > "$W/broken/src/runtime/both.c"; expect broken 2 "does not compile here: both"
+    fixture "$W/empty" < /dev/null; : > "$W/empty/src/lib/a.spl";  expect empty 2 "nothing was checked"
+    [ "$st_fail" -eq 0 ]
+}
+
+root="$here/../.."; only=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) shift; root=${1:?--root needs a directory} ;;
+        --selftest) only=1 ;;
+        *) nothing "unknown argument $1"; exit 2 ;;
+    esac
+    shift
+done
+_host_have "$CC" && _host_have "$NM" || { nothing "needs $CC and $NM"; exit 2; }
+selftest || { nothing "selftest failed"; exit 2; }
+[ "$only" = 0 ] || { echo "PASS — selftest only, 6 fixtures checked"; exit 0; }
+scan "$root" "$W/real"
+exit $?
