@@ -9,7 +9,7 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_bool_v1, 
 # doc/08_tracking/bug/native_cli_test_cannot_run_std_spec_2026-11-15.md
 
 use compiler.hir.hir.*
-use compiler.hir.hir_types.{HirType}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind}
 use compiler.hir.hir_definitions.{hir_narrow_int_code}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
@@ -124,13 +124,15 @@ fn interp_type_keeps_option(t: HirType) -> bool:
         case HirTypeKind.Optional(_) | HirTypeKind.Any: true
         case _: false
 
+fn interp_is_accessor_call(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.MethodCall(_, method, args, _): args.len() == 0 and (method == "pop" or method == "first" or method == "last")
+        case _: false
+
 fn interp_is_array_accessor(e: HirExpr, ctx: EvalContext) -> bool:
     """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`
     or `a.last()` on an array."""
-    match e.kind:
-        case HirExprKind.MethodCall(_, method, args, _):
-            args.len() == 0 and (method == "pop" or method == "first" or method == "last") and ctx.env.take_array_accessor()
-        case _: false
+    interp_is_accessor_call(e) and ctx.env.take_array_accessor() != ""
 
 fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
     if interp_absent(v):
@@ -138,6 +140,31 @@ fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
             case HirExprKind.MethodCall(_, name, _, _): name
             case _: "access"
         return Err(BackendError.runtime_error("{method} on empty array", Some(e.span)))
+    Ok(interp_present_inner(v))
+
+fn interp_is_plain_slot(t: HirType, ctx: EvalContext) -> bool:
+    """Whether `t` names a type that cannot hold an option. A type parameter, an
+    alias and a trait can."""
+    match t.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str: true
+        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Result(_, _): true
+        case HirTypeKind.Named(symbol, _):
+            if val declared = ctx.module.symbols.get_symbol_raw(symbol.id):
+                val nominal = match declared.kind:
+                    case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum: true
+                    case _: false
+                nominal and declared.name != "Option"
+            else:
+                false
+        case _: false
+
+fn interp_open_into(v: Value, slot: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    """An option that reaches a place declared with a plain type opens there, as in
+    native code (decision 34, until such a program is refused)."""
+    if not interp_is_option(v) or not interp_is_plain_slot(slot, ctx):
+        return Ok(v)
+    if interp_absent(v):
+        return Err(BackendError.runtime_error("unwrap called on None", Some(span)))
     Ok(interp_present_inner(v))
 
 fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value, BackendError>:
