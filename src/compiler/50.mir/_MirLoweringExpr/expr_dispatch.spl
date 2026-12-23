@@ -206,6 +206,11 @@ fn hir_expr_static_unsigned(e: HirExpr) -> bool:
         case _:
             false
 
+fn mir_type_is_narrow_unsigned_v1(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32: true
+        case _: false
+
 fn mir_narrow_unsigned_integer_common_type(left: MirType, right: MirType) -> MirType?:
     # Every narrow unsigned value fits in i64, as does every signed integer
     # type here. Promote without truncating the other operand. U64 is kept
@@ -10050,11 +10055,15 @@ impl MirLowering:
                     match op:
                         case Shl | Shr: result_type = left_binop_type
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor:
-                            if (right_binop_type_known and right_binop_type.kind == MirTypeKind.U64) or hir_is_plain_int_literal(right.kind):
+                            # A narrower unsigned value beside a u64 leaves it a
+                            # u64 (decision 22).
+                            # Bug: selfhosted_u64_beside_narrow_unsigned_signed_2026-12-23
+                            if (right_binop_type_known and (right_binop_type.kind == MirTypeKind.U64 or mir_type_is_narrow_unsigned_v1(right_binop_type))) or hir_is_plain_int_literal(right.kind):
                                 result_type = left_binop_type
                         case _: ()
-                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and hir_is_plain_int_literal(left.kind):
-                    # `1 + a`: a plain literal takes the type of the u64 beside it.
+                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and (hir_is_plain_int_literal(left.kind) or (left_binop_type_known and mir_type_is_narrow_unsigned_v1(left_binop_type))):
+                    # `1 + a`: a plain literal takes the type of the u64 beside
+                    # it, and so does a narrower unsigned value (`b + a`).
                     match op:
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor: result_type = right_binop_type
                         case _: ()
