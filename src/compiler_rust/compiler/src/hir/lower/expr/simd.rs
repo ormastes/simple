@@ -357,7 +357,13 @@ impl Lowerer {
                 .unwrap_or_default();
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
-                    self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{bare_key}`", i + 1))?;
+                    let optional = self
+                        .method_param_optional_slots
+                        .get(&bare_key)
+                        .and_then(|row| row.get(i))
+                        .copied()
+                        .unwrap_or(false);
+                    self.reject_float_for_method_slot(*pty, optional, arg, &format!("argument {} of `{bare_key}`", i + 1))?;
                 }
             }
         }

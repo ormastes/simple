@@ -237,6 +237,115 @@ fn an_accessor_in_an_arm_of_an_optional_place_keeps_its_absence() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Every shape of an argument for a `T?` parameter against every kind of callee.
+/// `s.at(if c: nil else: 3)` was refused, because the name row of a method drops
+/// the `?`; an accessor in an arm gave 3 for an empty list.
+#[test]
+fn every_argument_shape_fits_an_optional_parameter_of_every_callee() {
+    // Type, a value, another value, how a result is read.
+    let types = [
+        ("i64", "3", "9", ""),
+        ("bool", "false", "true", ""),
+        ("f64", "3.5", "9.5", ""),
+        ("text", "\"v\"", "\"d\"", ""),
+        ("P", "P(k: 3)", "P(k: 9)", ".k"),
+    ];
+    // Argument (`n` is 0, `e` empty, `a` holds the value, `o` absent, `p` present), present?
+    let shapes = [
+        ("V", true),
+        ("nil", false),
+        ("e.last()", false),
+        ("a.last()", true),
+        ("o", false),
+        ("p", true),
+        ("if n == 0: nil else: V", false),
+        ("if n == 1: nil else: V", true),
+        ("if n == 0: e.last() else: V", false),
+        ("if n == 1: V else: e.last()", false),
+        ("if n == 0: a.last() else: nil", true),
+        ("if n == 0: e.last() else: nil", false),
+        ("match n:\n        case 0: nil\n        case _: V", false),
+        ("match n:\n        case 1: nil\n        case _: V", true),
+        ("match n:\n        case 0: e.last()\n        case _: V", false),
+        ("o ?? V", true),
+        ("e.last() ?? V", true),
+        ("p.?", true),
+        ("o.?", false),
+    ];
+    let calls = [
+        "keep(@)",
+        "keep(x: @)",
+        "either(@, D)R",
+        "later(@)",
+        "later(x: @)",
+        "later_any(@, D)R",
+        "S.st(@, D)R",
+        "s.sel(@, D)R",
+        "G<TY>(d: D).pick(@)R",
+        "S.pick(@)",
+        "S.pick(x: @)",
+        "s.at(@)",
+        "s.at(x: @)",
+        "s.two(1.5, @)",
+        "s.two(y: 1.5, x: @)",
+        "c.at(@)",
+        "c.at(x: @)",
+        "s.read(@)",
+        "s.read(x: @)",
+        "r.read(@)",
+        "r.read(x: @)",
+        "g(@)",
+        "keep(SF(v: @).v)",
+        "keep(CF(v: @).v)",
+    ];
+    let mut wrong = Vec::new();
+    for (ty, value, other, read) in types {
+        let result = if ty == "P" { "i64" } else { ty };
+        let body = format!("(x ?? {other}){read}");
+        for (shape, present) in shapes {
+            // `.?` in a value place is defined for a bool here; `[].last() ?? false`
+            // is seed_jit_bool_optional_unwrap_or_false_is_true_2026-12-24.
+            if (shape.ends_with(".?") && ty != "bool") || (shape == "e.last() ?? V" && ty == "bool") {
+                continue;
+            }
+            let want = format!("{}{read}", if present { value } else { other });
+            let mut source = format!(
+                "struct P:\n    k: i64\ntrait Rd:\n    fn read(x: {ty}?) -> {result}\nstruct S:\n    k: i64\n    fn at(x: {ty}?) -> {result}: {body}\n    fn two(y: f64, x: {ty}?) -> {result}: {body}\n    static fn pick(x: {ty}?) -> {result}: {body}\n    fn sel<A>(x: A?, d: A) -> A: x ?? d\n    static fn st<A>(x: A?, d: A) -> A: x ?? d\nclass G<A>:\n    d: A\n    fn pick(x: A?) -> A: x ?? self.d\nimpl Rd for S:\n    fn read(x: {ty}?) -> {result}: {body}\nclass C:\n    k: i64\n    fn at(x: {ty}?) -> {result}: {body}\nstruct SF:\n    v: {ty}?\nclass CF:\n    v: {ty}?\nfn keep(x: {ty}?) -> {result}: {body}\nfn either<A>(x: A?, d: A) -> A: x ?? d\nfn run(r: Rd, n: i64) -> i64:\n    val e: [{ty}] = []\n    val a: [{ty}] = [{value}]\n    val o: {ty}? = nil\n    val p: {ty}? = {value}\n    val s = S(k: 1)\n    val c = C(k: 1)\n    val g: fn({ty}?) -> {result} = \\x: {body}\n    val want: {result} = {want}\n    var bad = 0\n"
+            );
+            for (i, call) in calls.iter().enumerate() {
+                let call = call.replace("D)", &format!("{other})")).replace(")R", &format!("){read}")).replace("TY", ty);
+                let call = call.replace('@', &shape.replace('V', value));
+                // The result of a generic method into a typed local is a tagged word:
+                // seed_jit_generic_method_result_not_unboxed_2026-12-24.
+                let erased = call.starts_with("s.sel") || call.starts_with("G<");
+                // A field of an erased result is refused (`struct 'ANY' field 'k'`).
+                if ty == "P" && (erased || call.starts_with("S.st") || call.starts_with("later_any")) {
+                    continue;
+                }
+                let (declared, test) = match erased {
+                    true => (String::new(), format!("\"{{out{i}}}\" != \"{{want}}\"")),
+                    false => (format!(": {result}"), format!("out{i} != want")),
+                };
+                source += &format!("    val out{i}{declared} = {call}\n    if {test}: bad = bad + {}\n", 1u64 << i);
+            }
+            source += "    bad\nfn table() -> i64: run(S(k: 1), 0)\nfn later_any<A>(x: A?, d: A) -> A: x ?? d\n";
+            source += &format!("fn later(x: {ty}?) -> {result}: {body}\n");
+            let ast = Parser::new(&source).parse().expect("parse");
+            if let Err(error) = hir::lower(&ast) {
+                wrong.push(format!("{ty}, {shape}: {error}"));
+                continue;
+            }
+            let bad = run_jit_function(&source, "table");
+            for (i, call) in calls.iter().enumerate() {
+                if bad >> i & 1 == 1 {
+                    wrong.push(format!("{ty}, {shape}: {call}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
 /// Every way to read a present float: 0.1 has low mantissa bits, which a wrong
 /// decoder loses. `expect` still loses them, so it is only near:
 /// seed_jit_f64_option_unwrap_or_expect_try_readers_lossy_2026-11-27.

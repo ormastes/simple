@@ -224,10 +224,44 @@ impl Lowerer {
     }
 
     /// `expr` as the value of a `T?` place known only by its row (no `TypeId`):
-    /// a narrowed name gives its Option back, `a.pop()` stays absent.
-    pub(super) fn optional_slot_value(&mut self, expr: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
-        let expr = Self::narrowed_view_retarget(expr, true, ctx);
-        self.scalar_accessor_as_optional(expr)
+    /// a narrowed name gives its Option back, `a.pop()` stays absent. A type
+    /// parameter's `A?` (no known `inner` type) reads a tagged word, not the raw
+    /// bits of an `f64?`.
+    pub(super) fn optional_slot_value(&mut self, expr: HirExpr, inner: Option<TypeId>, ctx: &mut FunctionContext) -> HirExpr {
+        let mut expr = Self::narrowed_view_retarget(expr, true, ctx);
+        if self.yields_array_accessor(&expr) {
+            let payload = self.option_payload(expr.ty).unwrap_or(expr.ty);
+            let erased = inner.is_none_or(|ty| ty == TypeId::ANY);
+            let slot = self.module.types.register_optional(if erased { TypeId::ANY } else { payload });
+            self.retype_accessor_values(&mut expr, slot, payload);
+        }
+        expr
+    }
+
+    /// `expr` is a direct scalar accessor or has one as the value of an arm.
+    pub(super) fn yields_array_accessor(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.tail_yields_array_accessor(stmts),
+            HirExprKind::LetIn { body, .. } => self.yields_array_accessor(body),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => self.yields_array_accessor(then_branch) || self.yields_array_accessor(else_branch),
+            _ => self.is_scalar_array_accessor(expr),
+        }
+    }
+
+    fn tail_yields_array_accessor(&self, stmts: &[HirStmt]) -> bool {
+        match stmts.last() {
+            Some(HirStmt::Expr(tail)) => self.yields_array_accessor(tail),
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => self.tail_yields_array_accessor(then_block) || self.tail_yields_array_accessor(else_block),
+            _ => false,
+        }
     }
 
     /// Gives every direct accessor that is the value of `expr`, also through the
@@ -1043,7 +1077,7 @@ impl Lowerer {
             // `a.pop()` into a `T?` place: absent stays absent.
             // A type parameter's `A?` is erased, the value keeps its own type.
             match self.option_payload(slot) {
-                Some(TypeId::ANY) => self.scalar_accessor_as_optional(expr),
+                Some(TypeId::ANY) => self.optional_slot_value(expr, None, ctx),
                 Some(payload) => {
                     self.retype_accessor_values(&mut expr, slot, payload);
                     expr
@@ -2641,7 +2675,8 @@ impl Lowerer {
                         continue;
                     };
                     if param.is_optional {
-                        *arg = self.optional_slot_value(arg.clone(), ctx);
+                        let inner = param.type_name.as_deref().and_then(|n| self.module.types.lookup(n));
+                        *arg = self.optional_slot_value(arg.clone(), inner, ctx);
                     } else if param.is_dyn_trait
                         || self.is_non_optional_trait_method_param(&trait_key, slot)
                         || param
@@ -2733,6 +2768,7 @@ impl Lowerer {
                         .get(&format!("{bare_owner}.{method}"))
                         .map(|names| names.iter().map(|n| n.as_deref().and_then(|n| self.module.types.lookup(n))).collect())
                         .unwrap_or_default();
+                    let optional_row = self.method_param_optional_slots.get(&format!("{bare_owner}.{method}"));
                     for (i, (arg, pty)) in hir_args.iter().zip(slot_types.iter()).enumerate() {
                         if let Some(pty) = pty {
                             let slot = format!("argument {} of `{bare_owner}.{method}`", i + 1);
@@ -2745,7 +2781,8 @@ impl Lowerer {
                             // Preserve the existing positional float rule when a
                             // named integer literal triggers this admission pass.
                             if declared_here || has_float_arg {
-                                self.reject_float_for_int_slot(*pty, arg, &slot)?;
+                                let optional = optional_row.and_then(|row| row.get(i)).copied().unwrap_or(false);
+                                self.reject_float_for_method_slot(*pty, optional, arg, &slot)?;
                             }
                         }
                     }
@@ -2758,7 +2795,8 @@ impl Lowerer {
                     if positional && has_float_arg {
                         for (i, (arg, param)) in hir_args.iter().zip(&names).enumerate() {
                             if let Some(pty) = param.type_name.as_deref().and_then(|n| self.module.types.lookup(n)) {
-                                self.reject_float_for_int_slot(pty, arg, &format!("argument {} of `{trait_name}.{method}`", i + 1))?;
+                                let slot = format!("argument {} of `{trait_name}.{method}`", i + 1);
+                                self.reject_float_for_method_slot(pty, param.is_optional, arg, &slot)?;
                             }
                         }
                     }

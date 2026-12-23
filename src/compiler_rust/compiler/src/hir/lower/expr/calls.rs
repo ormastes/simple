@@ -1168,6 +1168,7 @@ impl Lowerer {
 
     pub(super) fn arg_needs_presence_narrowing(&self, arg: &HirExpr, ctx: &FunctionContext) -> bool {
         self.is_slot_yielding_array_accessor(arg)
+            || self.yields_array_accessor(arg)
             || matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
             || Self::tested_accessor_subject(arg, ctx).is_some()
             || self.guarded_sequence_inner(arg, ctx).is_some()
@@ -1193,7 +1194,9 @@ impl Lowerer {
                 .copied()
                 .unwrap_or(false);
             if is_opt {
-                *arg = self.optional_slot_value(arg.clone(), ctx);
+                let name = self.method_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
+                let inner = name.and_then(|n| self.module.types.lookup(n));
+                *arg = self.optional_slot_value(arg.clone(), inner, ctx);
             } else if self.is_non_optional_trait_method_param(key, i) {
                 *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
             } else if let Some(slot_ty) = self
@@ -1242,7 +1245,9 @@ impl Lowerer {
                 .copied()
                 .unwrap_or(false);
             if is_opt {
-                *arg = self.optional_slot_value(arg.clone(), ctx);
+                let name = self.fn_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
+                let inner = name.and_then(|n| self.module.types.lookup(n));
+                *arg = self.optional_slot_value(arg.clone(), inner, ctx);
             } else if self.is_non_optional_trait_param(key, i) {
                 *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
             } else if let Some(slot_ty) = self
@@ -1955,11 +1960,10 @@ impl Lowerer {
                 for (i, arg) in args_hir.iter_mut().enumerate() {
                     let slot = slot_types.get(i).and_then(|s| *s);
                     let is_trait_slot = callee_symbol.is_some_and(|sym| self.is_non_optional_trait_param(sym, i));
-                    if (slot.is_some() || is_trait_slot) && self.arg_needs_presence_narrowing(arg, ctx) {
-                        *arg = if is_forward_callee
-                            && optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false)
-                        {
-                            self.optional_slot_value(arg.clone(), ctx)
+                    let is_optional = is_forward_callee && optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false);
+                    if (slot.is_some() || is_optional || is_trait_slot) && self.arg_needs_presence_narrowing(arg, ctx) {
+                        *arg = if is_optional {
+                            self.optional_slot_value(arg.clone(), slot, ctx)
                         } else if is_trait_slot {
                             self.narrowed_value_for_trait_slot(arg.clone(), ctx)
                         } else if let Some(ty) = slot {

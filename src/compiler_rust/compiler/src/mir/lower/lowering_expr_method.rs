@@ -2544,7 +2544,10 @@ impl<'a> MirLowerer<'a> {
                     // `T?` holds: the tagged value, or nil. An Option around it
                     // would be made in every loop pass and never freed. A float
                     // still gets one: `expect` and `map` misread a bare float.
-                    if needs_int_unbox && self.type_registry.is_some_and(|tr| tr.optional_inner(expr_ty).is_some()) {
+                    // An erased `A?` place reads the tagged word of any type.
+                    if self.type_registry.is_some_and(|tr| {
+                        tr.optional_inner(expr_ty).is_some_and(|inner| needs_int_unbox || inner == TypeId::ANY)
+                    }) {
                         return self.with_func(|func, current_block| {
                             let stored = func.new_vreg();
                             func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {

@@ -543,8 +543,22 @@ impl Lowerer {
     /// `is_float_into_int`). Called beside `reject_callable_for_enum_slot` at
     /// every call site whose parameter types are resolved.
     pub(crate) fn reject_float_for_int_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        self.reject_float_for_method_slot(expected, false, value, slot)
+    }
+
+    /// The same for a slot of a method row, whose type name drops the `?`: a
+    /// join with a nil arm fits a parameter declared `T?`.
+    pub(crate) fn reject_float_for_method_slot(
+        &self,
+        expected: TypeId,
+        optional: bool,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        if !optional {
+            self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
+        }
         self.reject_array_element_mismatch(expected, value, slot)?;
-        self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
         // Census for seed_optional_accepted_in_plain_scalar_slot_2026-12-23:
         // these become errors when the sites in src are repaired and a value
         // behind a presence test is told apart.
