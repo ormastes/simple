@@ -17,7 +17,8 @@
 use std.spec.step
 
 use std.spec.{describe, it, assert_equal}
-use std.web_framework.auth_middleware.{JwtAuthConfig, verify_and_decode_jwt, compute_jwt_signature}
+use std.web_framework.auth_middleware.{JwtAuthConfig, jwt_auth_middleware, jwt_auth_middleware_v2, verify_and_decode_jwt, compute_jwt_signature}
+use std.http_server.types.{HttpRequestData}
 use std.web_framework.password_reset.{PasswordResetService}
 use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
 use std.common.crypto.hmac.{hmac_sha256_bytes}
@@ -36,6 +37,11 @@ fn signed(header_b64: text, payload_b64: text) -> text:
     """
     val si = "{header_b64}.{payload_b64}"
     si + "." + compute_jwt_signature(si, "s3cret")
+
+fn bearer(token: text) -> HttpRequestData:
+    HttpRequestData(method: "GET", path: "/", query: "", version: "HTTP/1.1",
+                    headers: [("Authorization", "Bearer {token}")], body: "",
+                    params: {}, peer_addr: "127.0.0.1:1234")
 
 describe "JWT/reset-token decode rejects malformed base64url segments":
     # @manual scenario evidence
@@ -91,6 +97,25 @@ describe "JWT/reset-token decode rejects malformed base64url segments":
         val h = base64url_encode("{\"alg\":\"HS256\"}")
         # 5 chars -> residue 1: no byte sequence encodes to such a length.
         assert_equal(verify_and_decode_jwt(signed(h, "QWJjZ"), cfg()).is_ok(), false)
+
+describe "JWT under an empty secret":
+
+    it "refuses a token signed with an empty key, and an empty signature":
+        # @req REQ-SSPEC-LIB
+        step("refuses a token signed with an empty key, and an empty signature")
+        val h = base64url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+        val p = base64url_encode("{\"sub\":\"admin\"}")
+        val unset = JwtAuthConfig(secret: "", algorithm: "HS256", required_claims: [], issuer: nil, audience: nil)
+        # What anyone can compute when the application forgot its secret.
+        val mac = base64url_encode_bytes(hmac_sha256_bytes(text_to_bytes(""), text_to_bytes("{h}.{p}")))
+        for token in ["{h}.{p}.{mac}", "{h}.{p}."]:
+            assert_equal(verify_and_decode_jwt(token, unset).is_ok(), false)
+            val request = bearer(token)
+            assert_equal(jwt_auth_middleware(request, "").is_ok(), false)
+            assert_equal(jwt_auth_middleware_v2(request, unset).is_ok(), false)
+        assert_equal(compute_jwt_signature("{h}.{p}", ""), "")
+        # The same request passes with a secret, so the refusals are about the key.
+        assert_equal(jwt_auth_middleware(bearer(signed(h, p)), "s3cret").unwrap(), "admin")
 
 describe "password reset token rejects malformed base64url payload":
 
