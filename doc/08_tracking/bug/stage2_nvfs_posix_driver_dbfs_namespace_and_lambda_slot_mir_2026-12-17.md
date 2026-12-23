@@ -26,3 +26,7 @@ Status: verification_pending (verified via pre/post T1 Stage 2 native-build LLVM
 - `test/01_unit/lib/nogc_sync_mut/fs_driver/nvfs_posix_driver_mir_prevention_spec.spl` (SEED): **2/2 PASS** (`rcpt_carb2_l1_nvfs_prev`)
 - `STAGE2 native-build` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`) 112-module `probe4_nvfs` lowered HIR 112/112 (0 errors) and partial MIR (`fork-m0` 14/14, `fork-m1` 14/14, 0 MIR errors) before 180s timeout (`exit 124`); `STAGE2 run` hit `unbound extern function: spl_mutex_create` in slim-core interpreter (`exit 1`).
 - **Blocker (`blk_stage2_nvfs_112mod_timeout`):** Full Stage 2 native link+run of the 112-module `nvfs_posix_driver` closure exceeds 180s on this loaded host and remains pending.
+
+## Stage 2 native check (2026-12-23)
+- The admitted Stage 2 `12300caf1aed` (source `eefba6a212f`) builds `test/fixtures/repro/bugclose_c1/nvfs_posix_driver_probe.spl` with LLVM (113 modules). The program runs and its 13 lines match the seed.
+- Still open: the full Stage 2 matrix and Stage 4. See `doc/08_tracking/evidence/bugclose_c1b_2026-12-23.md`.

@@ -1338,3 +1338,303 @@ impl ArrayMoveScan:
             if am_jumps_out(b.value, 0):
                 return false
         (self.let_list.get(s) ?? -1) == list_id
+
+# ----------------------------------------------------------------------------
+# Read-only array bindings that need no copy.
+#
+# `val x = holder.rows[0]` of a runtime array copies the array
+# (MirLowering.maybe_copy_array_value), because arrays are values. The copy
+# cannot be observed when nothing can change either name while `x` is visible.
+# This pass proves that from HIR, for every statement after the binding up to
+# the end of the block that declares `x`: each one only computes scalars and
+# reads `x` through `x[i]` and `x.len()`. `x` may also be an argument of a
+# function of the same module whose whole body meets the same rule.
+#
+# The source must be rooted in a variable, so that it outlives `x`: a field of
+# a call result can be freed at the end of the binding statement.
+# Everything the pass does not recognise keeps the copy.
+
+val AB_CALL_DEPTH = 3
+
+struct ArrayBorrowBlock:
+    block: HirBlock
+    # False for a block used as a statement: `val (a, b) = rows` is lowered to
+    # one, and its names stay visible after it.
+    owns_names: bool
+
+struct ArrayBorrowScan:
+    symbols: SymbolTable
+    functions: [HirFunction]
+    scalars: Dict<i64, bool>
+    # The binding under test, or the parameters it was passed to.
+    borrowed: [i64]
+    depth: i64
+
+pub fn array_borrow_lets_v1(body: HirBlock, symbols: SymbolTable, functions: [HirFunction]) -> [i64]:
+    """Symbol ids of the `val` bindings in `body` that can share their source."""
+    var found: [i64] = []
+    val blocks = ab_blocks_of(body)
+    var scalars: Dict<i64, bool> = {}
+    var scalars_known = false
+    for entry in blocks:
+        val block = entry.block
+        var index = 0
+        while entry.owns_names and index < block.stmts.len():
+            val kind = block.stmts[index].kind
+            index = index + 1
+            if am_stmt_tag(kind) == 1 and ab_is_borrowable(am_let_symbol(kind), am_let_init(kind), symbols):
+                if not scalars_known:
+                    scalars = ab_scalar_locals(blocks)
+                    scalars_known = true
+                val scan = ArrayBorrowScan(symbols: symbols, functions: functions, scalars: scalars,
+                    borrowed: [am_let_symbol(kind)], depth: 0)
+                if scan.block_is_quiet(block, index):
+                    found.push(am_let_symbol(kind))
+    found
+
+fn ab_blocks_of(body: HirBlock) -> [ArrayBorrowBlock]:
+    """`body` and every block nested in it, lambdas excluded."""
+    var blocks: [ArrayBorrowBlock] = [ArrayBorrowBlock(block: body, owns_names: true)]
+    var at = 0
+    while at < blocks.len():
+        val block = blocks[at].block
+        at = at + 1
+        var exprs: [HirExpr] = []
+        for stmt in block.stmts:
+            val tag = am_stmt_tag(stmt.kind)
+            if tag == 0:
+                exprs.push(am_stmt_expr(stmt.kind))
+            elif tag == 1:
+                exprs.push(am_let_init(stmt.kind))
+            elif tag == 2:
+                exprs.push(am_assign_value(stmt.kind))
+            elif tag == 3:
+                if val nested = am_stmt_block(stmt.kind):
+                    blocks.push(ArrayBorrowBlock(block: nested, owns_names: false))
+        if block.has:
+            exprs.push(block.value)
+        var next = 0
+        while next < exprs.len():
+            val kids = am_children(exprs[next])
+            next = next + 1
+            if not kids.lambda:
+                for x in kids.exprs:
+                    exprs.push(x)
+                for b in kids.blocks:
+                    blocks.push(ArrayBorrowBlock(block: b, owns_names: true))
+    blocks
+
+fn ab_scalar_locals(blocks: [ArrayBorrowBlock]) -> Dict<i64, bool>:
+    """Locals declared with a scalar type or a scalar literal."""
+    var scalars: Dict<i64, bool> = {}
+    for entry in blocks:
+        for stmt in entry.block.stmts:
+            if am_stmt_tag(stmt.kind) == 1:
+                if am_let_type_present(stmt.kind) and ab_type_is_known(am_let_type(stmt.kind)):
+                    if am_hir_slot_kind(am_let_type(stmt.kind)) == 0:
+                        scalars[am_let_symbol(stmt.kind)] = true
+                elif ab_is_scalar_literal(am_let_init(stmt.kind)):
+                    scalars[am_let_symbol(stmt.kind)] = true
+    scalars
+
+fn ab_type_is_known(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Infer(_, _): false
+        case HirTypeKind.Error: false
+        case _: true
+
+fn ab_is_scalar_literal(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.IntLit(_, _): true
+        case HirExprKind.FloatLit(_, _): true
+        case HirExprKind.FloatLexeme(_, _): true
+        case HirExprKind.StringLit(_, _): true
+        case HirExprKind.BoolLit(_): true
+        case HirExprKind.CharLit(_): true
+        case _: false
+
+fn ab_is_borrowable(symbol: i64, init: HirExpr, symbols: SymbolTable) -> bool:
+    """An immutable binding of a place, a slice of one, or an `if` over those."""
+    if symbol < 0 or not ab_is_source(init):
+        return false
+    if val info = symbols.get_symbol_raw(symbol):
+        return not info.is_mutable
+    false
+
+fn ab_is_source(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.If(_, then_, else_):
+            if val other = else_:
+                return ab_arm_is_source(then_) and ab_arm_is_source(other)
+            false
+        case HirExprKind.IfChain(arms, else_):
+            for arm in arms:
+                if not ab_arm_is_source(arm.then_):
+                    return false
+            if val other = else_:
+                return ab_arm_is_source(other)
+            false
+        case HirExprKind.MethodCall(receiver, _, _, _): e.bracket_slice and ab_is_place(receiver)
+        case _: ab_is_place(e)
+
+fn ab_arm_is_source(arm: HirBlock) -> bool:
+    arm.has and arm.stmts.len() == 0 and ab_is_source(arm.value)
+
+fn ab_is_place(e: HirExpr) -> bool:
+    """`s`, `s.f`, `s[i]` and chains of them."""
+    match e.kind:
+        case HirExprKind.Var(_): true
+        case HirExprKind.NamedVar(_, _): true
+        case HirExprKind.Field(base, _, _): ab_is_place(base)
+        case HirExprKind.Index(base, _): ab_is_place(base)
+        case _: false
+
+impl ArrayBorrowScan:
+    fn block_is_quiet(block: HirBlock, start: i64) -> bool:
+        """Nothing in `block` from statement `start` on changes an array or
+        lets a borrowed one out."""
+        var index = start
+        while index < block.stmts.len():
+            if not self.stmt_is_quiet(block.stmts[index].kind):
+                return false
+            index = index + 1
+        not block.has or self.expr_is_quiet(block.value)
+
+    fn stmt_is_quiet(kind: HirStmtKind) -> bool:
+        val tag = am_stmt_tag(kind)
+        if tag == 0:
+            return self.expr_is_quiet(am_stmt_expr(kind))
+        if tag == 1:
+            return self.scalars.contains(am_let_symbol(kind)) and self.expr_is_quiet(am_let_init(kind))
+        if tag == 2:
+            return self.is_scalar_variable(am_var_symbol(am_assign_target(kind))) and self.expr_is_quiet(am_assign_value(kind))
+        if tag == 3:
+            if val nested = am_stmt_block(kind):
+                return self.block_is_quiet(nested, 0)
+        false
+
+    fn is_scalar_variable(symbol: i64) -> bool:
+        if symbol < 0 or self.borrowed.contains(symbol):
+            return false
+        if self.scalars.contains(symbol):
+            return true
+        if val info = self.symbols.get_symbol_raw(symbol):
+            if val declared = info.type_:
+                return am_hir_slot_kind(declared) == 0
+        false
+
+    fn is_borrowed(e: HirExpr) -> bool:
+        self.borrowed.contains(am_var_symbol(e))
+
+    fn is_element_read(e: HirExpr) -> bool:
+        match e.kind:
+            case HirExprKind.Index(base, index): self.is_borrowed(base) and self.expr_is_quiet(index)
+            case _: false
+
+    fn element_is_scalar(e: HirExpr) -> bool:
+        """The declared element type of the array read by `x[i]` is scalar."""
+        if e.has_type_ and ab_type_is_known(e.type_):
+            return am_hir_slot_kind(e.type_) == 0
+        match e.kind:
+            case HirExprKind.Index(base, _):
+                if val info = self.symbols.get_symbol_raw(am_var_symbol(base)):
+                    if val declared = info.type_:
+                        return ab_element_is_scalar(declared)
+                false
+            case _: false
+
+    fn all_quiet(exprs: [HirExpr]) -> bool:
+        for e in exprs:
+            if not self.expr_is_quiet(e):
+                return false
+        true
+
+    fn expr_is_quiet(e: HirExpr) -> bool:
+        """`e` is a scalar, or control flow over scalars. An operator on a user
+        type calls user code, so an operand of unknown type is refused."""
+        if ab_is_scalar_literal(e):
+            # A text literal can hold interpolated expressions.
+            return self.all_quiet(am_children(e).exprs)
+        match e.kind:
+            case HirExprKind.UnitLit: true
+            case HirExprKind.Var(symbol): self.is_scalar_variable(symbol.id)
+            case HirExprKind.NamedVar(symbol, _): self.is_scalar_variable(symbol.id)
+            case HirExprKind.Index(_, _): self.is_element_read(e) and self.element_is_scalar(e)
+            case HirExprKind.Cast(inner, target): am_hir_slot_kind(target) == 0 and (self.is_element_read(inner) or self.expr_is_quiet(inner))
+            case HirExprKind.MethodCall(receiver, method, args, _): method == "len" and args.len() == 0 and self.is_borrowed(receiver)
+            case HirExprKind.Call(callee, args, _): self.call_is_quiet(callee, args)
+            case HirExprKind.Binary(_, left, right): self.expr_is_quiet(left) and self.expr_is_quiet(right)
+            case HirExprKind.Unary(_, operand): self.expr_is_quiet(operand)
+            case HirExprKind.If(_, _, _): self.children_are_quiet(e)
+            case HirExprKind.IfChain(_, _): self.children_are_quiet(e)
+            case HirExprKind.While(_, _, _): self.children_are_quiet(e)
+            case HirExprKind.Loop(_, _): self.children_are_quiet(e)
+            case HirExprKind.Block(_): self.children_are_quiet(e)
+            case HirExprKind.Return(_): self.children_are_quiet(e)
+            case HirExprKind.Break(_, _): self.children_are_quiet(e)
+            case HirExprKind.Continue(_): true
+            case _: false
+
+    fn children_are_quiet(e: HirExpr) -> bool:
+        val kids = am_children(e)
+        for b in kids.blocks:
+            if not self.block_is_quiet(b, 0):
+                return false
+        not kids.unknown and self.all_quiet(kids.exprs)
+
+    fn call_is_quiet(callee: HirExpr, args: [HirCallArg]) -> bool:
+        """`print` of scalars, or a plain function of this module whose body is
+        quiet. The function is found by symbol and must be the only one with
+        its name, because a second definition can win at link time."""
+        val symbol = am_var_symbol(callee)
+        var borrowed: [i64] = []
+        var found: HirFunction? = None
+        for candidate in self.functions:
+            if candidate.symbol.id == symbol:
+                found = Some(candidate)
+        if found.is_none():
+            if ab_callee_name(callee) != "print":
+                return false
+            for arg in args:
+                if arg.has_name or not self.expr_is_quiet(arg.value):
+                    return false
+            return true
+        val target: HirFunction = found.unwrap()
+        if self.depth >= AB_CALL_DEPTH or not ab_is_plain_function(target) or args.len() != target.params.len():
+            return false
+        var same_name = 0
+        for candidate in self.functions:
+            if candidate.name == target.name:
+                same_name = same_name + 1
+        if same_name != 1:
+            return false
+        var index = 0
+        while index < args.len():
+            val param = target.params[index]
+            val arg = args[index]
+            index = index + 1
+            if arg.has_name or param.is_mutable:
+                return false
+            if self.is_borrowed(arg.value):
+                borrowed.push(param.symbol.id)
+            elif am_hir_slot_kind(param.type_) != 0 or not self.expr_is_quiet(arg.value):
+                return false
+        val inner = ArrayBorrowScan(symbols: self.symbols, functions: self.functions,
+            scalars: ab_scalar_locals(ab_blocks_of(target.body)), borrowed: borrowed, depth: self.depth + 1)
+        inner.block_is_quiet(target.body, 0)
+
+fn ab_element_is_scalar(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Array(element, _): am_hir_slot_kind(element) == 0
+        case HirTypeKind.Slice(element): am_hir_slot_kind(element) == 0
+        case _: false
+
+fn ab_callee_name(e: HirExpr) -> text:
+    match e.kind:
+        case HirExprKind.NamedVar(_, name): name
+        case _: ""
+
+fn ab_is_plain_function(f: HirFunction) -> bool:
+    if f.is_method or f.is_extern or f.is_async or f.has_suspension or f.is_gpu_kernel:
+        return false
+    f.type_params.len() == 0 and am_hir_slot_kind(f.return_type) == 0

@@ -59,6 +59,63 @@ fn _e2d_box_style_value(props: [DrawIrStyleProp], key: text) -> text:
             return prop.value
     ""
 
+# Whether a styled rect paints its own colour over its whole box and nothing
+# else, decided in one pass. The browser emits about 170 properties per box,
+# nearly all at their initial value, and the general box path looks up some 40
+# keys with one scan each: 0.4 ms for a box that paints nothing.
+# "", "0" and "none" are inert for every key that path reads, except the keys
+# that select another branch by being present: dash runs, a text clip and any
+# gradient layer. Any other value passes only for a key listed here as
+# harmless; an unknown background, border, box, backdrop or outline key
+# answers false, which is the general path. A new key read by that path under
+# another prefix must be added here: draw_ir_plain_colour_box_keys_spec scans
+# the path's source and fails until it is.
+fn engine2d_draw_ir_box_is_plain_colour(props: [DrawIrStyleProp]) -> bool:
+    for prop in props:
+        val value: text = prop.value
+        if value == "":
+            continue
+        val key: text = prop.key
+        if key == "dash-runs" or key == "text-clip-key":
+            return false
+        if value == "0" or value == "none":
+            if key.starts_with("background-gradient-layer-"):
+                return false
+            continue
+        if key.starts_with("b"):
+            if not _e2d_box_value_is_harmless(key, value):
+                return false
+        elif key.starts_with("outline-"):
+            if key != "outline-color" and key != "outline-offset":
+                return false
+        elif key.starts_with("wm-"):
+            return false
+    true
+
+fn _e2d_box_value_is_harmless(key: text, value: text) -> bool:
+    if key.starts_with("background-"):
+        if key == "background-clip":
+            return value == "border-box"
+        # Position, size, repeat, attachment and origin act on an image or a
+        # gradient, and both have a key of their own; the colour is the
+        # command's.
+        return (key == "background-color" or key == "background-repeat" or
+            key == "background-attachment" or key == "background-origin" or
+            key == "background-gradient-angle-deg" or
+            key == "background-size-width" or key == "background-size-height" or
+            key == "background-position-x" or key == "background-position-y")
+    if key.starts_with("border-"):
+        # A side paints only with a width, which is not in this list.
+        return (key == "border-top-color" or key == "border-right-color" or
+            key == "border-bottom-color" or key == "border-left-color" or
+            key == "border-left-style" or key == "border-right-style" or
+            key == "border-collapse" or key == "border-spacing")
+    if key == "box-shadow-layer-schema":
+        return value == "web-box-shadow-layers-v1"
+    if key == "backdrop-filter-capability":
+        return value == "not-requested"
+    key == "bottom" or key == "box-geometry-unresolved"
+
 fn _e2d_box_unique_style_value(
     props: [DrawIrStyleProp], key: text
 ) -> text:
@@ -1288,6 +1345,7 @@ export engine2d_draw_ir_clamp_uniform_radius
 export engine2d_draw_ir_uniform_corners
 export engine2d_draw_ir_render_typed_border_ring
 export engine2d_draw_ir_legacy_uniform_radius
+export engine2d_draw_ir_box_is_plain_colour
 export engine2d_draw_ir_mask_geometry_safe
 export engine2d_draw_ir_typed_shadow_geometry_safe
 export engine2d_draw_ir_has_inset_shadow

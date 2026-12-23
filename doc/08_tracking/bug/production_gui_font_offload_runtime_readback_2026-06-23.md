@@ -121,3 +121,9 @@ Re-verified on Linux aarch64 (`NVIDIA GB10`, driver `580.173.02`):
 - Verified `REBUILT_SEED run src/app/portable_compute_emit/main.spl cuda` and `STAGE2_PURE native-build` binary run both emit exact matching SHA-256 digests (`5d998d7e4209e7f665c5ee170c314206c62976d511f5d9075baac1ae12e498fe` / `6c7edae9941f8ac2eb5d27280ee44232cf86d0fb79849af039ac4b7a15f73ba8`), `gpu_font_emission_spec.spl` `8/8 PASS`, and `portable_compute_emit_cli_args_{repro,prevention}_spec.spl` `2/2` + `2/2 PASS`.
 - Live `SIMPLE_LIB=src SIMPLE_BIN=$STAGE2_PURE sh scripts/check/check-vector-font-compute-evidence.shs` completed in 2m58s without timeout (exited 1 with `vector_font_compute_reason=simple-vector-font-evidence-failed`); observed that Stage-2 HIR interpreter `sha256_text` emits 64 NUL bytes (native-build binary unaffected).
 - Kept `verification_pending` due to host NVIDIA Thor GPU `ERR!` (`cuInit(0)=100`) and missing `nvcc`.
+
+## 2026-12-23 (vpclean-l9)
+
+- The Stage 2 `sha256_text` fault noted on 2026-12-19 no longer occurs on the admitted Stage 2 (sha256 `12300caf1aed9aeed21b232843595e7bdff750f95257bca5766b48df645b4eb7`, source `eefba6a212f`, library sources `97e8af07649`). `run` and `compile` give the known hashes of `abc` and of 1000 times `a`. `run src/app/portable_compute_emit/main.spl cuda` prints the two source hashes listed above.
+- Still needed: the live gate on a host with working CUDA, `nvcc` and a self-hosted full CLI. This host has none of them (`nvidia-smi` shows `ERR!`).
+- Status remains `verification_pending`.
