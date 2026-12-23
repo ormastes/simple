@@ -501,7 +501,7 @@ void spl_eprintln(const char* s) {
 }
 void spl_panic(const char* msg) {
     fprintf(stderr, "panic: %s\n", msg ? msg : "");
-    exit(1);
+    rt_panic_exit();
 }
 
 char* spl_file_read(const char* path) {
