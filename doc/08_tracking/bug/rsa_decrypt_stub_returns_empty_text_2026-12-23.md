@@ -27,13 +27,28 @@ decrypt a recorded secret (Bleichenbacher; `tls12_helpers_wrong_or_aborting_2026
 
 `usable_pre_master_secret` takes the decrypted secret only when it has 48 bytes and starts with version 3.3. Otherwise it
 takes 48 random bytes, made before the decryption, and the handshake fails at the client's Finished message (RFC 5246,
-7.4.7.1). `tls_pre_master_secret_spec` covers the four cases (seed). The whole handshake was not run.
+7.4.7.1). `tls_pre_master_secret_spec` covers this choice (seed). The whole handshake was not run.
 
-Two more limits of the C function: the encrypted secret and the plaintext cross as C strings, so a zero byte in either
-one cuts it. That is so for about six in ten encrypted secrets of 256 bytes, so with OpenSSL most handshakes would fail too.
+`runtime_tls_hosted.c` turned OpenSSL's implicit rejection off, so that bad padding was an error. That is the case an
+attacker can see in the time it takes. It stays on now: bad padding, a wrong key or a ciphertext of the wrong size gives a
+random plaintext of any length, and `usable_pre_master_secret` replaces it. The self check of that file (run by
+`scripts/check/check-web-tls-hosted-abi-provider.shs`) fails with the old code (exit 22) and passes now, with OpenSSL
+3.0.13 from Ubuntu, which has the option. In an older OpenSSL bad padding is still an error; the secret is replaced there
+too, but the time may differ.
+
+## With OpenSSL a correct handshake cannot complete either
+
+- The key never loads. `config.private_key.raw_der` holds the DER bytes decoded from the PEM file
+  (`src/lib/nogc_sync_mut/tls/certificate.spl`). Both C versions read it as PEM (`PEM_read_bio_PrivateKey`) and measure it
+  with `strlen`. The answer is always "".
+- The encrypted secret and the plaintext cross as C strings, so a zero byte in either one cuts it. That is so for about
+  six in ten encrypted secrets of 256 bytes.
+
+Before the repair such a server went on with keys from an empty or cut secret. Now it fails closed at Finished.
 
 ## Open
 
+- The key format and the lengths of the hosted version, see above.
 - No RSA decryption in Simple exists. `src/lib/common/crypto/rsa_pkcs1.spl` has the parts for the public side:
   `rsa_pkcs1_raw_modexp`, encryption and verification. `src/os/crypto/rsa_pss.spl` can read a PKCS#8 private key. A
   decryption needs both, the removal of the padding, and a decision about timing: the power function was not written to
