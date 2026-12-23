@@ -1,6 +1,6 @@
 # Cross-language source/SMF actual execution mode receipt missing
 
-**Status:** OPEN (2026-12-23): source receipts work in Stage 2; the SMF receipt fails because Stage 2 cannot load the SMF it writes. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
+**Status:** verification_pending (2026-12-23): the source receipts and the contract test pass; the SMF receipt waits for `selfhosted_run_refuses_smf_it_compiled_2026-12-23`. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 execution remains required before the rows are release-admitted.
 
