@@ -7,6 +7,10 @@
 narrow (`fn f(b: u8, e: u8) -> u8: b ** e`), so the arm must widen the operands
 and narrow the answer; otherwise the verifier refuses the whole module.
 
+`__simple_pow` answers 0 for a negative exponent, which every lane reports as an
+error (`selfhosted_int_pow_negative_exponent_answers_zero_2026-12-22`), so a
+signed power calls a checked body first.
+
 A child process builds one function per width through the real LLVM C API. This
 spec compiles that IR with clang, which rejects a mistyped call, and checks the
 values. The child's exit status is not checked: a compiler that links its own
@@ -16,7 +20,7 @@ missing or mistyped file still fails the example.
 
 use std.spec.{describe, it, expect}
 use std.spec.engine_probe.{simple_binary}
-use std.io_runtime.{env_get, file_write, file_exists, file_delete, dir_create_all, cwd_process, process_run_timeout}
+use std.io_runtime.{env_get, file_read, file_write, file_exists, file_delete, dir_create_all, cwd_process, process_run_timeout}
 use compiler.backend.llvm_capability.{find_clang_portable}
 
 val PROBE = "test/fixtures/compiler/llvm_lib_int_pow_width_probe.spl"
@@ -42,9 +46,15 @@ fn lib_pow_emit(name: text) -> text:
     ll
 
 fn lib_pow_values(name: text, c_type: text, calls: [text]) -> text:
+    val (out, _) = lib_pow_run(name, c_type, calls)
+    out
+
+fn lib_pow_run(name: text, c_type: text, calls: [text]) -> (text, i64):
     val ll = lib_pow_emit(name)
     var main_c = "#include <stdio.h>\n#include <stdint.h>\n"
-    main_c = main_c + "int64_t __simple_pow(int64_t b, int64_t e) \{ uint64_t r = 1; while (e-- > 0) r *= (uint64_t)b; return (int64_t)r; \}\n"
+    main_c = main_c + "int64_t __simple_pow(int64_t b, int64_t e) \{ uint64_t r = 1; if (e < 0) return 0; uint64_t x = (uint64_t)b; for (; e > 0; e >>= 1) \{ if (e & 1) r *= x; x *= x; \} return (int64_t)r; \}\n"
+    # The runtime's report exits 1; 71 tells this stand-in from a crash.
+    main_c = main_c + "#include <stdlib.h>\nvoid rt_trap_negative_exponent(void) \{ exit(71); \}\n"
     main_c = main_c + c_type + " f_" + name + "(" + c_type + ", " + c_type + ");\nint main(void) \{\n"
     for call_text in calls:
         main_c = main_c + "  printf(\"%lld\\n\", (long long)f_" + name + "(" + call_text + "));\n"
@@ -54,9 +64,9 @@ fn lib_pow_values(name: text, c_type: text, calls: [text]) -> text:
     val exe = lib_pow_dir() + "/" + name + ".exe"
     val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-Wno-override-module", ll, c_path, "-o", exe], 120000)
     if crc != 0:
-        return "clang: " + cerr
-    val (out, _, _) = process_run_timeout(exe, [], 60000)
-    out
+        return ("clang: " + cerr, crc)
+    val (out, _, run_code) = process_run_timeout(exe, [], 60000)
+    (out, run_code)
 
 describe "LLVM-library lowering of integer power":
     it "zero-extends u8 operands and wraps the answer":
@@ -71,3 +81,28 @@ describe "LLVM-library lowering of integer power":
 
     it "leaves i64 as it is":
         expect(lib_pow_values("i64", "int64_t", ["-7, 2", "2, 62"])).to_equal("49\n4611686018427387904\n")
+
+    it "stops on a negative signed exponent and not on a large unsigned one":
+        for (name, c_type) in [("i32", "int32_t"), ("i64", "int64_t")]:
+            val (out, code) = lib_pow_run(name, c_type, ["7, 0", "7, -1"])
+            expect(out + "code {code}").to_equal("1\ncode 71")
+        val (narrow, narrow_code) = lib_pow_run("u8", "uint8_t", ["1, 255"])
+        expect(narrow + "code {narrow_code}").to_equal("1\ncode 0")
+
+    it "computes an unsigned exponent of 2^63 and more":
+        expect(lib_pow_values("u64", "uint64_t", ["1, 1ull << 63", "3, (1ull << 63) + 1", "2, 1ull << 63", "3, 5", "7, 0", "0, 0"])).to_equal("1\n3\n0\n243\n1\n1\n")
+
+    it "names the runtime's report only for targets whose runtime has it":
+        # One child writes every module; `unknown` is the last.
+        val hosted = ["darwin", "macosx14", "windows", "freebsd"]
+        val others = ["simpleos", "none", "wasi", "unknown"]
+        for target_os in hosted + others:
+            file_delete(lib_pow_dir() + "/i64_" + target_os + ".ll")
+        lib_pow_emit("i64_unknown")
+        for target_os in hosted:
+            val ir = file_read(lib_pow_dir() + "/i64_" + target_os + ".ll") ?? ""
+            expect(ir).to_contain("call void @rt_trap_negative_exponent()")
+        for target_os in others:
+            val ir = file_read(lib_pow_dir() + "/i64_" + target_os + ".ll") ?? ""
+            expect(ir).to_contain("call void @llvm.trap()")
+            expect(ir.contains("rt_trap_negative_exponent")).to_equal(false)
