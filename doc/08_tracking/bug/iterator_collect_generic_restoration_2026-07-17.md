@@ -1,6 +1,8 @@
 # Iterator.collect generic restoration
 
-Status: fix-implemented-verification-pending
+Status: OPEN (reopened 2026-12-23, vpclean-l1). Stage 2 rejects const generic arguments in the spec. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+Previous status: fix-implemented-verification-pending
 
 ## Problem
 

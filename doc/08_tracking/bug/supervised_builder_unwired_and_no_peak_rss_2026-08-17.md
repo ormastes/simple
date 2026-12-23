@@ -1,7 +1,8 @@
 # Supervised builder: not yet wired to a front end, and peak RSS is always 0
 
 - **Filed:** 2026-08-17
-- **Status:** FIX IMPLEMENTED, VERIFICATION PENDING (2026-11-03, branch work/mem-child-rusage).
+- **Status:** OPEN (reopened 2026-12-23, vpclean-l1). No caller, and a small child reports the peak of an earlier large one. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+- **Previous status:** FIX IMPLEMENTED, VERIFICATION PENDING (2026-11-03, branch work/mem-child-rusage).
   Extern `rt_process_last_child_peak_rss_kib() -> i64` (-1 = not measured) added in the C runtime
   (`runtime_process.c`: POSIX wraps `rt_fork_parent_peak_rss_bytes` = wait4 `ru_maxrss`; Windows reads
   `PeakWorkingSetSize` from the child handle before close) and the Rust twins

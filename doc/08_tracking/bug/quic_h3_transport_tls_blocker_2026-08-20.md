@@ -1,6 +1,8 @@
 # QUIC/HTTP-3 transport blocker (2026-08-20)
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (held 2026-12-23, vpclean-l1). Missing: a Stage 4 run on linux_aarch64, and the wire spec on an idle host. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+Previous status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
 `nogc_async_mut.quic.quic_provider.quic_provider_check()` returning
 `QuicProvider.Unavailable`.
 

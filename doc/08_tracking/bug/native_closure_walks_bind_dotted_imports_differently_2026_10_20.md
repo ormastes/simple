@@ -1,6 +1,7 @@
 # Native closure walks bind imports differently (coordinator vs snapshot-root workers; spelling dedupe)
 
-- Status: fix-implemented-verification-pending (fixed by 7b595fe78d4, 2026-10-20; see bug_db description line 970)
+- Status: OPEN (reopened 2026-12-23, vpclean-l1). The parity check reports CLOSURE_PARITY_MISMATCH on the bootstrap entry when the worker walks. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+- Previous status: fix-implemented-verification-pending (fixed by 7b595fe78d4, 2026-10-20; see bug_db description line 970)
 - Date: 2026-10-20
 - Platform: aarch64-unknown-linux-gnu
 - Severity: P2
