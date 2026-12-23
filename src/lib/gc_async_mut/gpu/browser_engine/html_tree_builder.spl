@@ -33,6 +33,11 @@ class _TreeStack:
     afe_tags: [text]
     afe_attrs: [[HtmlAttr]]
     aa_other_end_tag: bool
+    # An svg or math element was opened; without one no content is foreign.
+    foreign_seen: bool
+    # Lowest slot whose element, parent link or children changed since the
+    # hand-off (`_arena_resume_stack`); the slots below it are untouched.
+    dirty_from: i32
 
     fn len() -> i32:
         self.length
@@ -53,6 +58,8 @@ class _TreeStack:
         and `desc`, the MathML text integration points, and `annotation-xml`
         with an HTML encoding. svg `title` is absent: the tokenizer reads
         every `title` as RCDATA, so it never has element children here."""
+        if not self.foreign_seen:
+            return false
         var i = self.length - 1
         while i >= 0:
             val tf = _tag_flags(self.tag_names[i])
@@ -103,11 +110,16 @@ class _TreeStack:
             self.nodes[parent_idx] = parent
             self.tag_names[completed_idx] = ""
             self.length = completed_idx
+            if parent_idx < self.dirty_from:
+                self.dirty_from = parent_idx
+        val tag = node.tag_name
         self.nodes[self.length] = node
-        self.tag_names[self.length] = node.tag_name
+        self.tag_names[self.length] = tag
         self.parent_indices[self.length] = self.length - 1
-        if node.tag_name == "p":
+        if tag == "p":
             self.open_p_count = self.open_p_count + 1
+        elif tag == "svg" or tag == "math":
+            self.foreign_seen = true
         self.length = self.length + 1
 
     me foster_push_open(node: BeDomNode):
@@ -122,6 +134,8 @@ class _TreeStack:
         self.parent_indices[self.length] = parent_idx
         if node.tag_name == "p":
             self.open_p_count = self.open_p_count + 1
+        elif node.tag_name == "svg" or node.tag_name == "math":
+            self.foreign_seen = true
         self.length = self.length + 1
 
     me replace_top(node: BeDomNode):
@@ -150,6 +164,8 @@ class _TreeStack:
         self.nodes[parent_idx] = parent
         self.tag_names[completed_idx] = ""
         self.length = completed_idx
+        if parent_idx < self.dirty_from:
+            self.dirty_from = parent_idx
 
     me close_through(tag: text):
         var limit = 200
@@ -168,6 +184,8 @@ class _TreeStack:
             self.nodes[parent_idx] = parent
             self.tag_names[completed_idx] = ""
             self.length = completed_idx
+            if parent_idx < self.dirty_from:
+                self.dirty_from = parent_idx
             if top_tag == tag:
                 limit = 0
 
@@ -180,6 +198,8 @@ class _TreeStack:
         self.nodes[parent_idx] = self.empty
         parent.children.push(child)
         self.nodes[parent_idx] = parent
+        if parent_idx < self.dirty_from:
+            self.dirty_from = parent_idx
 
     # ---- List of active formatting elements (WHATWG 13.2.4.3) ----
     # An entry is the node id of a formatting element plus the tag and
@@ -323,6 +343,8 @@ class _TreeStack:
         self.nodes[parent_idx] = self.empty
         parent.children.push(child)
         self.nodes[parent_idx] = parent
+        if parent_idx < self.dirty_from:
+            self.dirty_from = parent_idx
 
     me drop_open_at(idx: i32):
         """Take entry idx off the stack, leaving it in the tree; open
@@ -339,6 +361,8 @@ class _TreeStack:
     me _remove_open_at(idx: i32):
         """Drop entry idx from the stack without attaching it; entries above
         shift down and parent indices follow."""
+        if idx < self.dirty_from:
+            self.dirty_from = idx
         if self.tag_names[idx] == "p":
             self.open_p_count = self.open_p_count - 1
         var i = idx
@@ -359,6 +383,8 @@ class _TreeStack:
     me _insert_open_at(idx: i32, node: BeDomNode, parent_idx: i32):
         if self.length >= self.nodes.len():
             return
+        if idx < self.dirty_from:
+            self.dirty_from = idx
         var i = self.length
         while i > idx:
             self.nodes[i] = self.nodes[i - 1]
@@ -810,7 +836,8 @@ fn _tree_stack_new() -> _TreeStack:
         tag_names: [""; HTML_MAX_TREE_DEPTH],
         parent_indices: [-1; HTML_MAX_TREE_DEPTH],
         length: 0, open_p_count: 0, empty: empty_node,
-        afe_ids: [], afe_tags: [], afe_attrs: [], aa_other_end_tag: false
+        afe_ids: [], afe_tags: [], afe_attrs: [], aa_other_end_tag: false,
+        foreign_seen: false, dirty_from: 0
     )
 
 # reason: token index and node id counter of the parser state handed to the canonical builder
@@ -1387,6 +1414,14 @@ class _DirectHtmlArena:
     # Per stack slot, the BeDomNode a hand-off built for that slot's arena
     # node (valid while its node_id is -(arena index + 2)).
     st_dom: [BeDomNode]
+    # Slots below dirty_from match `resume_stacks[0]` (same element, parent
+    # in the slot below, same children, no formatting entry), so a hand-off
+    # and its hand-back skip them.
+    dirty_from: i32
+    # Lowest foster parent the last hand-off saw (HTML_MAX_TREE_DEPTH: none).
+    # Closing that child changes a slot well below the top, so the hand-back
+    # keeps `dirty_from` at or below it.
+    foster_from: i32
 
     me alloc_node(tag: text, text_data: text, node_attrs: [HtmlAttr]) -> i32:
         val id = self.tags.len() as i32
@@ -1465,6 +1500,10 @@ class _DirectHtmlArena:
         self.link_child(parent_id, completed_id)
         self.st_tag[completed_pos] = ""
         self.st_len = completed_pos
+        # A foster parent sits lower: the element's own push, or the hand-off
+        # that first saw it, already marked that slot.
+        if completed_pos <= self.dirty_from:
+            self.dirty_from = completed_pos - 1
 
     me close_through(tag: text):
         var limit = 200
@@ -1489,6 +1528,8 @@ class _DirectHtmlArena:
             self.st_len = completed_pos
             if top_t == tag:
                 limit = 0
+        if self.st_len <= self.dirty_from:
+            self.dirty_from = self.st_len - 1
 
     fn close_pops_afe(tag: text) -> bool:
         """`close_through(tag)` would pop an element that has a formatting
@@ -1565,9 +1606,15 @@ class _DirectHtmlArena:
         self.st_tag[self.st_len] = tag
         self.st_parent[self.st_len] = p_id
         self.st_afe[self.st_len] = 0
+        self.mark_dirty(parent_pos)
         if tag == "p":
             self.open_p_count = self.open_p_count + 1
         self.st_len = self.st_len + 1
+
+    me mark_dirty(pos: i32):
+        """Slot `pos` no longer matches the canonical stack."""
+        if pos < self.dirty_from:
+            self.dirty_from = if pos > 0: pos else: 0
 
     me set_top_afe(kind: i32):
         """0 none, 1 formatting entry, 2 marker, 3 marker element pushed
@@ -1603,14 +1650,25 @@ class _DirectHtmlArena:
         entry, since the canonical list is empty. An element that came from
         this arena keeps its arena node (its BeDomNode stays cached in
         `st_dom` for the next hand-off), and one the run left untouched --
-        same slot, same parent, no new children -- costs a few reads.
+        same slot, same parent, no new children -- costs a few reads, or
+        nothing below `stack.dirty_from`.
         Elements the run created, and `html`/`head`/`body` when the run set
         attributes on them (`attrs_changed`), become new arena nodes with the
         attributes the canonical node holds."""
         val old_len = self.st_len
         val recount_foreign = self.foreign_open > 0
         var foreign = 0
-        var pos = 0
+        val first_dirty = if attrs_changed: 0 else: stack.dirty_from
+        # The canonical list is empty: slots the run did not touch lose the
+        # entry they had at the hand-off.
+        var pos = self.dirty_from
+        while pos < first_dirty:
+            self.st_afe[pos] = 0
+            pos = pos + 1
+        var next_dirty = if first_dirty < self.foster_from: first_dirty else: self.foster_from
+        if next_dirty >= stack.length:
+            next_dirty = stack.length - 1
+        pos = first_dirty
         while pos < stack.length:
             val node = stack.nodes[pos]
             val nid = node.node_id
@@ -1656,6 +1714,8 @@ class _DirectHtmlArena:
             self.st_idx[pos] = aid
             self.st_tag[pos] = stack.tag_names[pos]
             val parent_pos = stack.parent_indices[pos]
+            if parent_pos >= 0 and parent_pos < pos - 1 and parent_pos < next_dirty:
+                next_dirty = parent_pos
             self.st_parent[pos] = if parent_pos >= 0: self.st_idx[parent_pos] else: -1
             # Dropping a 3 (marker element without its marker) is safe: the
             # list is empty here, so at its end tag the only entries to clear
@@ -1679,11 +1739,19 @@ class _DirectHtmlArena:
                     foreign = foreign + 1
                 fp = fp + 1
         self.foreign_open = foreign
+        self.dirty_from = next_dirty
 
     me append_child(child_id: i32):
+        # `link_child` inline: this runs once per text and void node.
         if self.st_len == 0:
             return
-        self.link_child(self.st_idx[self.st_len - 1], child_id)
+        val parent_id = self.st_idx[self.st_len - 1]
+        val prev_last = self.last_child[parent_id]
+        if prev_last < 0:
+            self.first_child[parent_id] = child_id
+        else:
+            self.next_sib[prev_last] = child_id
+        self.last_child[parent_id] = child_id
 
     me foster_append(child_id: i32):
         var table_pos = self.st_len - 1
@@ -1691,6 +1759,7 @@ class _DirectHtmlArena:
             table_pos = table_pos - 1
         val parent_pos = if table_pos > 0: table_pos - 1 else: self.st_len - 1
         if parent_pos >= 0:
+            self.mark_dirty(parent_pos)
             self.link_child(self.st_idx[parent_pos], child_id)
 
 fn _is_foreign_root(tag: text) -> bool:
@@ -1731,7 +1800,9 @@ fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
     """The arena's open elements as a canonical builder stack.
 
     Each open element keeps its completed children as one `_ARENA_REF_TAG`
-    placeholder, so the hand-off costs O(open elements). An element handed
+    placeholder. Slots below `arena.dirty_from` still match the stack of the
+    last hand-off and are kept, so a hand-off costs O(open elements changed
+    since then), not O(open elements). An element handed
     off before keeps its BeDomNode (`st_dom`). Its formatting
     entry or marker is replayed through the canonical builder's own
     `afe_push` / `afe_push_marker`. An open element
@@ -1744,12 +1815,12 @@ fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
         _tree_stack_new()
     if arena.resume_stacks.len() == 0:
         arena.resume_stacks.push(stack)
-    stack.length = 0
     stack.afe_ids = []
     stack.afe_tags = []
     stack.afe_attrs = []
     stack.aa_other_end_tag = false
-    var pos = 0
+    var foster_from = HTML_MAX_TREE_DEPTH
+    var pos = arena.dirty_from
     while pos < arena.st_len:
         val aid = arena.st_idx[pos]
         val tag = arena.tags[aid]
@@ -1774,16 +1845,21 @@ fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
                 q = q - 1
             if parent_pos < 0:
                 return None
+            if parent_pos < foster_from:
+                foster_from = parent_pos
         stack.nodes[pos] = node
         stack.tag_names[pos] = tag
         stack.parent_indices[pos] = parent_pos
-        stack.length = pos + 1
         if arena.st_afe[pos] == 1:
             stack.afe_push(node.node_id, tag, arena.attrs[aid])
         elif arena.st_afe[pos] == 2:
             stack.afe_push_marker()
         pos = pos + 1
+    stack.length = arena.st_len
     stack.open_p_count = arena.open_p_count
+    stack.foreign_seen = arena.foreign_open > 0
+    stack.dirty_from = arena.st_len - 1
+    arena.foster_from = foster_from
     stack
 
 fn _direct_projection_flatten(
@@ -1915,7 +1991,8 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_len: 0, open_p_count: 0, foreign_open: 0, afe_open: 0,
         empty_attrs: empty_attrs,
         needs_canonical: false, dom_refs: [], resume_stacks: [],
-        st_dom: [BeDomNode.element_with_id(0, ""); HTML_MAX_TREE_DEPTH]
+        st_dom: [BeDomNode.element_with_id(0, ""); HTML_MAX_TREE_DEPTH],
+        dirty_from: 0, foster_from: HTML_MAX_TREE_DEPTH
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
     val html_id = arena.alloc_node("html", "", empty_attrs)
@@ -1997,6 +2074,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     val open_id = arena.st_idx[open_pos]
                     arena.attrs[open_id] = _merge_direct_attrs(arena.attrs[open_id], tok.attrs)
                     arena.st_dom[open_pos] = BeDomNode.element_with_id(0, "")
+                    arena.mark_dirty(open_pos)
             elif t == "body":
                 if not in_body:
                     arena.close_top()
@@ -2009,6 +2087,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                         val open_body = arena.st_idx[body_pos]
                         arena.attrs[open_body] = _merge_direct_attrs(arena.attrs[open_body], tok.attrs)
                         arena.st_dom[body_pos] = BeDomNode.element_with_id(0, "")
+                        arena.mark_dirty(body_pos)
             elif t == "title":
                 next_node_id = next_node_id + 1
                 val tid = arena.alloc_node(t, "", tok.attrs)
@@ -2073,8 +2152,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     next_node_id = next_node_id + 1
                     val tb_id = arena.alloc_node("tbody", "", empty_attrs)
                     arena.push_open(tb_id, "tbody")
-                val top_tag = arena.top_tag()
-                val in_table_ctx = _is_table_context(top_tag)
+                val in_table_ctx = (_tag_flags(arena.st_tag[arena.st_len - 1]) & _TF_TABLE_CONTEXT) != 0
                 val is_table_content = (tf & _TF_TABLE_CONTENT) != 0
                 val is_void = (tf & _TF_VOID) != 0
                 val foreign_self_closing = if tok.self_closing and not is_void:
@@ -2172,7 +2250,7 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             else:
                 next_node_id = next_node_id + 1
                 val tn2 = arena.alloc_node("#text", data, empty_attrs)
-                if _is_table_context(arena.top_tag()) and data.trim().len() > 0:
+                if (_tag_flags(arena.st_tag[arena.st_len - 1]) & _TF_TABLE_CONTEXT) != 0 and data.trim().len() > 0:
                     arena.foster_append(tn2)
                 else:
                     arena.append_child(tn2)
