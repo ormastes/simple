@@ -1,0 +1,88 @@
+"""
+## Purpose and audience
+Purpose: Prove that `sb_find` returns the byte index the scan by cutting texts returned.
+Audience: compiler and tooling engineers who maintain the browser engine's CSS reader.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines;
+a failing scenario pinpoints the behavior that regressed.
+## Compatibility and limitations
+Covers byte indexes for well-formed UTF-8 text. A negative start is out of
+scope: no caller passes one.
+# @manual: primary
+REQ-LIB-GC-ASYNC-MUT-001
+doc/01_research/local/REQ-LIB-GC-ASYNC-MUT-001.md
+doc/03_plan/sys_test/REQ-LIB-GC-ASYNC-MUT-001.md
+doc/04_architecture/REQ-LIB-GC-ASYNC-MUT-001.md
+doc/05_design/REQ-LIB-GC-ASYNC-MUT-001.md
+"""
+# @req: REQ-LIB-GC-ASYNC-MUT-001
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style_block.spl
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.style_block.{sb_find}
+
+val NONE: i64 = 999999999
+
+# The scan `sb_find` replaced: it cut one text per position, 373,000 (24 MB) for
+# one theme switch of the SimpleOS desktop.
+fn _find_by_cutting(s: text, target: text, start: i64) -> i64:
+    var i = start
+    val tlen = target.byte_len()
+    val slen = s.byte_len()
+    while i + tlen <= slen:
+        if s.slice(i, i + tlen) == target:
+            return i
+        i = i + 1
+    NONE
+
+fn _haystacks() -> [text]:
+    ["", "a", "aaa", "aab", "aaab", "ababac", "xx@keyframes a", "@keyframe @keyframes",
+     "/* c */ b", "caf\u{e9} @media x", "\u{d55c}\u{ae00} * \u{1f600}*", "var(--a, var(--b))"]
+
+fn _needles() -> [text]:
+    ["", "a", "aab", "abac", "aaaaaaaaaaaaaaaaaaaaaaaa", "@keyframes", "*/", "*", "@media",
+     "\u{ae00}", "\u{1f600}", "var(", ")", "zz"]
+
+# Every pair at every start from 0 to 3 past the end; the number that differ.
+fn _differences() -> i64:
+    var wrong: i64 = 0
+    for s in _haystacks():
+        for needle in _needles():
+            var start: i64 = 0
+            val stop: i64 = s.byte_len() + 3
+            while start <= stop:
+                if sb_find(s, needle, start) != _find_by_cutting(s, needle, start):
+                    wrong = wrong + 1
+                start = start + 1
+    wrong
+
+describe "sb_find":
+    it "finds a match at the start, inside and at the end":
+        expect(sb_find("@media x", "@media", 0)).to_equal(0)
+        expect(sb_find("a @media x", "@media", 1)).to_equal(2)
+        expect(sb_find("top:1;", ";", 0)).to_equal(5)
+
+    it "starts over inside a prefix that repeats":
+        expect(sb_find("aaab", "aab", 0)).to_equal(1)
+        expect(sb_find("ababac", "abac", 0)).to_equal(2)
+
+    it "skips a match before the start index":
+        expect(sb_find("aba", "a", 1)).to_equal(2)
+        expect(sb_find("ab", "a", 1)).to_equal(NONE)
+
+    it "answers in bytes when the text before the match is not ASCII":
+        expect(sb_find("caf\u{e9} @media", "@media", 0)).to_equal(6)
+        expect(sb_find("\u{d55c}\u{ae00}*", "*", 0)).to_equal(6)
+
+    it "finds the empty text at the start index, up to the end of the text":
+        expect(sb_find("abc", "", 0)).to_equal(0)
+        expect(sb_find("abc", "", 3)).to_equal(3)
+        expect(sb_find("abc", "", 4)).to_equal(NONE)
+
+    it "finds nothing for a longer needle or a start past the end":
+        expect(sb_find("ab", "abc", 0)).to_equal(NONE)
+        expect(sb_find("ab", "a", 9)).to_equal(NONE)
+        expect(sb_find("", "a", 0)).to_equal(NONE)
+
+    it "agrees with the scan by cutting for every pair and start index":
+        expect(_differences()).to_equal(0)
