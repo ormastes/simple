@@ -24,13 +24,28 @@ parts itself. A first launch ended after one second, before the script, because 
   (log sha256 `bfd504d6e1d23b8450b496244c6f63dafe56582692922d00ef4eb7e237976d41`).
 - The TUI programs were not reached. There is no verdict on them.
 
-**The fault is another one.** Small builds of `hello_native.spl` with the same compiler and archive:
+**The fault is another one.** Small builds of `hello_native.spl` with the same compiler and archive, each with
+its own log, on `72a4ce60b78a33524b356d421918228da0b6040b`:
 
-| Build | Cache scope directory | Result |
-|---|---|---|
-| `--clean` | absent | exit 1, same error (twice) |
-| no `--clean` | absent | exit 0, prints Hello World |
-| `--clean` | made by hand | exit 0, prints Hello World |
+| Log | Build | Its cache scope directory | Result | Log sha256 |
+|---|---|---|---|---|
+| `build_1_clean_absent.log` | `--clean` | absent | exit 1, same error | `18283d741c91c0c8feadfb2389f16f9a7986803d272c05e1f1663ed551e6f73f` |
+| `build_2_noclean.log` | no `--clean` | another one | exit 0, prints Hello World | `f5f21870b817666a97a44c6e9a1fd31b60fa1b7ef43c1b2a9b08e58b16c2dc49` |
+| `build_3_clean_absent_again.log` | `--clean` | absent | exit 1, same error | `f73b3c0805771ca98acd2867f42976ebd5ca5c66b5ec05cb7c9c770ce97e880d` |
+| `build_4_clean_present.log` | `--clean` | absent (see below) | exit 1, same error | `61f75c115a087b63415ee0babc7b68770ec4bd388c70110000d31e1166d0fce0` |
+| `build_5_clean_present_right_scope.log` | `--clean` | made by hand, with a stale file | exit 0, prints Hello World; the stale file is gone | `32d1942ca12475cf6a52de60560ba679b780aa8a53d192680464c01d0fd57f8c` |
+| `build_6_noclean.log` | no `--clean` | another one | exit 0, prints Hello World | `1ade18d40ef6bb7ad4506392c16b3de85600b808f065ef2901f689415e7bb916` |
+
+Build 4 was meant to have the directory present, but I had made the one of an earlier commit; the scope name
+changes with the tree. Build 5 is the correct form. The first series, on `4a137f932b7`, wrote all builds
+to one `probe.log`, so only its last build is backed; this series replaces it.
+
+The logs, the scripts (`hello3.sh`, `hello4.sh`) and the summary `builds.txt` are on the host `linux_aarch64` in
+`~/.cache/vpclean-20261223/l2e/`; the smoke logs are there too (`run.log`, `hello_build.log`). They are not in git.
+
+The runtimes disagree about an absent root. `rt_dir_remove_all` in `src/runtime/runtime_legacy_core.c:956` reports
+it as removed; `rt_dir_remove_all_cpath` in `src/runtime/platform/unix_common.h:193` returns false. The Stage 2
+used here returns false.
 
 Filed as `native_build_clean_fails_when_cache_scope_absent_2026-12-24`. The fault was known in a comment of the
 smoke script and in `simpleos_userland_lint_test_runner_xc_gaps_2026-11-15.md`, but had no row.
