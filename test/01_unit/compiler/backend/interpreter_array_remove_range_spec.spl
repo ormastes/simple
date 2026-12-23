@@ -1,0 +1,50 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `remove(i)` and `insert(i, v)` in the self-hosted interpreter
+
+`remove(i)` gives the element, not an option. An index that names no element
+has no value to give, so the program stops with the message that `xs[i]` has.
+Before 2026-12-23 it gave nil, and native code gave 0
+(`native_array_remove_out_of_range_gives_zero_2026-12-23`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interpret(body: text) -> text:
+    val source = "fn main() -> i64:\n    var xs = [5, 6, 7]\n" + body
+    val module = parse_full_frontend(source, "remove_main.spl", "remove_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("remove_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Self-hosted interpreter array remove":
+    it "gives the element and shortens the array":
+        step("Remove the first and the last element")
+        expect(interpret("    xs.remove(0) * 100 + xs.remove(1) * 10 + xs.len()\n")).to_equal("int:571")
+
+    it "stops for an index past the end":
+        step("The length itself is the first index that names no element")
+        expect(interpret("    xs.remove(3)\n")).to_contain("array index out of bounds: index is 3 but length is 3")
+
+    it "stops for a negative index and does not count from the end":
+        step("A statement whose result is dropped stops too")
+        expect(interpret("    xs.remove(-1)\n    xs.len()\n")).to_contain("array index out of bounds: index is -1 but length is 3")
+
+    it "inserts at the length and stops outside 0..=length":
+        step("Insert at both ends, then behind the end and before the start")
+        expect(interpret("    xs.insert(3, 8)\n    xs.insert(0, 4)\n    xs[0] * 100 + xs[4] * 10 + xs.len()\n")).to_equal("int:485")
+        expect(interpret("    xs.insert(4, 8)\n    xs.len()\n")).to_contain("array index out of bounds: index is 4 but length is 3")
+        expect(interpret("    xs.insert(-1, 8)\n    xs.len()\n")).to_contain("array index out of bounds: index is -1 but length is 3")

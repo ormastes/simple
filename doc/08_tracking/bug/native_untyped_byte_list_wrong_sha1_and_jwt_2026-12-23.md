@@ -33,5 +33,14 @@ runs the spec. It fails, with the reason, when that is the bootstrap seed or whe
 - `get` of a class that returns `T` itself: `table.spl`, `tensor_ops`, `prefilter`, `bytes/span`, `core/collections`.
 - `src/os/crypto` (jwt, cose, cshake, bip39, hmac_ripemd160): the source is in the simple-os repository and frozen here. The same
   lines exist there and need the same change.
+- `list` parameters that remain in `src/lib/common/crypto`: `tls12_prf` (9 functions), `rsa_pkcs1` (14), `ml_dsa` (47),
+  `ml_dsa_ntt` (18), `ml_dsa_sample` (39), and some in `types`, `purpose_release_stream` and `jwt/encode`. They need the lowering of `native_list_element_untagged_twice_2026-12-23`.
 - `tls12_prf._prf_list_to_u8` and `purpose_release_stream._octet_list_to_u8` take a `list`. Their elements were untagged twice
   until `native_list_element_untagged_twice_2026-12-23`; they are right only when built by a compiler with that repair.
+
+## Follow-up
+
+- The native known-answer program also covers SHA-1 and SHA-256 at 55, 56, 63, 64 and 119 bytes, bytes from 0x80, changed header,
+  payload and signature, RFC 4231 cases 2 and 3, and RFC 7515 A.1.
+- `web_framework/auth_middleware.spl` compared the JWT signature with `!=`; both places use `constant_time_compare` now. It reads all
+  bytes of texts of equal length and refuses texts of different length.
