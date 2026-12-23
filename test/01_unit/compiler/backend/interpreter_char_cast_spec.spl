@@ -1,0 +1,67 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# doc/08_tracking/bug/db/selfhosted_interp_char_cast_to_int_refused_2026-12-23.sdn
+#
+# Single-character text/char casts to numeric types decode the single Unicode
+# scalar code point, matching the Rust seed (casting.rs:146) and native MIR
+# (lower_text_code_point_cast). Empty or multi-character strings remain errors.
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_expr_src(src: text) -> text:
+    val parsed = parse_full_frontend(src, "char_cast_probe.spl", "char_cast_probe", Logger(level: 0))
+    if parser_has_errors():
+        return "parse error: {parser_get_errors().join(" ")}"
+    var lowering = HirLowering.with_filename("char_cast_probe.spl")
+    val module = lowering.lower_parser_module_unstub(parsed, false)
+    for error in lowering.errors:
+        match error.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: return "hir error: {error.message}"
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(module, none, none):
+        case Ok(BackendResult.Value(value)):
+            match value:
+                case Value.Int(n): "{n}"
+                case Value.Float(f): "{f}"
+                case Value.String(s): s
+                case Value.Bool(b): "{b}"
+                case _: "other:{value.type_name()}"
+        case Ok(_): "no value"
+        case Err(error): "error: " + error.message
+
+describe "self-hosted interpreter char/single-code-point cast":
+    it "casts ASCII single-char literals to integer types":
+        expect(run_expr_src("fn main() -> i64:\n    ('a' as u8) as i64\n")).to_equal("97")
+        expect(run_expr_src("fn main() -> i64:\n    'a' as i64\n")).to_equal("97")
+        expect(run_expr_src("fn main() -> i64:\n    ('Z' as i32) as i64\n")).to_equal("90")
+
+    it "decodes multi-byte UTF-8 single-char literals":
+        expect(run_expr_src("fn main() -> i64:\n    ('é' as u32) as i64\n")).to_equal("233")
+        expect(run_expr_src("fn main() -> i64:\n    ('€' as u32) as i64\n")).to_equal("8364")
+        expect(run_expr_src("fn main() -> i64:\n    ('😀' as u32) as i64\n")).to_equal("128512")
+
+    it "narrows decoded code point to target integer width":
+        expect(run_expr_src("fn main() -> i64:\n    ('€' as u8) as i64\n")).to_equal("172")
+
+    it "casts single-char literal to float":
+        val res = run_expr_src("fn main() -> f64:\n    'a' as f64\n")
+        expect(res).to_start_with("97")
+
+    it "casts a char parameter to u8":
+        val src = "fn code(c: char) -> u8:\n    c as u8\nfn main() -> i64:\n    code('a') as i64\n"
+        expect(run_expr_src(src)).to_equal("97")
+
+    it "rejects empty and multi-character strings cast to numeric":
+        expect(run_expr_src("fn main() -> i64:\n    (\"\" as u8) as i64\n")).to_contain("cannot cast")
+        expect(run_expr_src("fn main() -> i64:\n    (\"ab\" as u8) as i64\n")).to_contain("cannot cast")
+        expect(run_expr_src("fn main() -> f64:\n    \"ab\" as f64\n")).to_contain("cannot cast")
+
+    it "preserves i64(\"42\") value parsing in eval_convert_call":
+        expect(run_expr_src("fn main() -> i64:\n    i64(\"42\")\n")).to_equal("42")
