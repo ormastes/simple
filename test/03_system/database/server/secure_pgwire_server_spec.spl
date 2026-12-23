@@ -96,6 +96,54 @@ fn login(wire: PgWireListener, port: i64) -> TcpStream:
     expect(tags(send_pgwire_exchange(wire, client, startup_packet("simple"), "Z"))).to_start_with("RS")
     client
 
+# Signs in and returns what the server says cancels this connection's work.
+# @inline
+fn login_for_cancel(wire: PgWireListener, client: TcpStream) -> [u8]:
+    expect(client.write_all(startup_packet("simple")).is_ok()).to_equal(true)
+    var received: [u8] = []
+    var rounds = 0
+    while rounds < 3000:
+        rounds = rounds + 1
+        wire.tick()
+        if io_tcp_probe_peer(client.fd) == 2:
+            for byte in client.read(65536).unwrap(): received.push(byte)
+        var at = 0
+        while at + 13 <= received.len():
+            if received[at] == 75: return received.slice(at + 5, at + 13)
+            at = at + received[at + 3].to_i64() * 256 + received[at + 4].to_i64() + 1
+    fail("no BackendKeyData")
+    []
+
+# A CancelRequest, on a connection of its own as every driver sends it.
+fn send_cancel(port: i64, key: [u8]) -> TcpStream:
+    val canceller = connect(port)
+    expect(canceller.write_all(frame(0, [4, 210, 22, 46] + key)).is_ok()).to_equal(true)
+    canceller
+
+# Sends a query and runs the listener until it has read, but not yet run it.
+# @inline
+fn queue_query(wire: PgWireListener, client: TcpStream, sql: text):
+    expect(client.write_all(query_packet(sql)).is_ok()).to_equal(true)
+    var rounds = 0
+    while not wire.conns[0].waiting() and rounds < 3000:
+        wire.tick()
+        rounds = rounds + 1
+    expect(wire.conns[0].waiting()).to_equal(true)
+
+# Asks the listener as the engine does, and has a CancelRequest sent once the
+# statement has asked twice, so when it is certainly running.
+class CancelMidway:
+    wire: PgWireListener
+    port: i64
+    key: [u8]
+    asked: i64
+    sent: [TcpStream]
+
+    me ask() -> bool:
+        self.asked = self.asked + 1
+        if self.asked == 3: self.sent.push(send_cancel(self.port, self.key))
+        self.wire.poll_cancel()
+
 fn rejected(wire: PgWireListener, port: i64, request: [u8]) -> text:
     val client = login(wire, port)
     val answer = send_pgwire_exchange(wire, client, request, "E")
@@ -326,7 +374,55 @@ describe "secure PostgreSQL subset server":
             val _listener = wire.listener.close()
 
         it "should cancel a running statement on CancelRequest":
-            fail("NOT IMPLEMENTED: CancelRequest is not acted on")
+            var wire = open_listener(PostgresMimicServer.memory().unwrap(), 47868, {}, pgwire_linux_limits())
+            val client = connect(47868)
+            val key = login_for_cancel(wire, client)
+            var values = "(0)"
+            for i in 1..60: values = values + ", ({i})"
+            send_pgwire_exchange(wire, client, query_packet("CREATE TABLE n (id INTEGER); INSERT INTO n VALUES {values}"), "Z")
+            step("ignore a request with a wrong key")
+            var wrong = key
+            wrong[7] = if key[7] == 0: 1 else: 0
+            queue_query(wire, client, "SELECT count(*) FROM n a CROSS JOIN n b")
+            val stranger = send_cancel(47868, wrong)
+            expect(tags(send_pgwire_exchange(wire, client, [], "Z"))).to_equal("TDCZ")
+            expect(send_pgwire_exchange(wire, stranger, [], "closed")).to_equal(["closed"])
+            step("stop a statement of 60 to the 6th rows after it began, on a server that is full")
+            val midway = CancelMidway(wire: wire, port: 47868, key: key, asked: 0, sent: [])
+            wire.server.db.stop_statements_when(\: midway.ask())
+            val limits = wire.cfg.limits
+            wire.cfg.limits.max_sessions = 1
+            queue_query(wire, client, "SELECT count(*) FROM n a CROSS JOIN n b CROSS JOIN n c CROSS JOIN n d CROSS JOIN n e CROSS JOIN n f")
+            val stopped = send_pgwire_exchange(wire, client, [], "Z")
+            expect(stopped[0]).to_contain("C57014|")
+            expect(stopped[1]).to_equal("ZI")
+            expect(midway.asked).to_be_greater_than(3)
+            wire.server.db.stop_statements_when(\: wire.poll_cancel())
+            wire.cfg.limits = limits
+            val canceller = midway.sent[0]
+            step("cancel a batch before it began, and a query still on its way")
+            val session = wire.conns[0].session
+            queue_query(wire, client, "DELETE FROM n; DELETE FROM n")
+            wire.server.request_cancel(session, wire.server.cancel_keys[session])
+            expect(send_pgwire_exchange(wire, client, [], "Z")[0]).to_contain("C57014|")
+            expect(client.write_all(query_packet("DELETE FROM n")).is_ok()).to_equal(true)
+            wire.server.request_cancel(session, wire.server.cancel_keys[session])
+            expect(send_pgwire_exchange(wire, client, [], "Z")[0]).to_contain("C57014|")
+            step("serve the connection on; a late request finds nothing to cancel")
+            val late = send_cancel(47868, key)
+            expect(send_pgwire_exchange(wire, late, [], "closed")).to_equal(["closed"])
+            expect(tags(send_pgwire_exchange(wire, client, query_packet("SELECT 1"), "Z"))).to_equal("TDCZ")
+            step("cancel a statement that waits for the transaction of another client")
+            val other = login(wire, 47868)
+            send_pgwire_exchange(wire, other, query_packet("BEGIN; INSERT INTO n VALUES (100)"), "ZT")
+            queue_query(wire, client, "DELETE FROM n")
+            val again = send_cancel(47868, key)
+            expect(send_pgwire_exchange(wire, client, [], "Z")[0]).to_contain("C57014|")
+            expect(send_pgwire_exchange(wire, other, query_packet("COMMIT"), "Z")).to_equal(["CCOMMIT|", "ZI"])
+            expect(send_pgwire_exchange(wire, client, query_packet("SELECT count(*) FROM n"), "Z")[1]).to_end_with("61")
+            for stream in [client, stranger, canceller, late, other, again]:
+                val _ = stream.close()
+            val _listener = wire.listener.close()
 
         it "should deny statements outside the capabilities of a user":
             val server = PostgresMimicServer.memory().unwrap()

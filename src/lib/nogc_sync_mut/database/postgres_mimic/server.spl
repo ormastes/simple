@@ -61,6 +61,7 @@ fn pg_engine_error(error: DbError, status: text) -> PgResponse:
         _: error.message()
     val sqlstate = if message.contains("UNIQUE constraint"): "23505"
         elif message.contains("NOT NULL constraint"): "23502"
+        elif message == "canceling statement due to user request": "57014"
         elif message.contains("no such table"): "42P01"
         elif message.contains("no such column"): "42703"
         elif message.contains("stale database handle") or message.contains("concurrent commit conflict"): "40001"
@@ -108,6 +109,11 @@ class PostgresMimicServer:
     transaction_session: i64
     # Type OIDs the last query declares for its columns; 0 where it declares none.
     row_types: [i64]
+    # What a CancelRequest must name for each session, the sessions named by
+    # one, and the session whose statement runs or ran last.
+    cancel_keys: Dict<i64, i64>
+    cancelled: Dict<i64, bool>
+    running: i64
     # What happened since the start, readable with `SHOW server_stats`.
     counters: Dict<text, i64>
     # Opt-in RowBitmap AND reducer (an admitted vector provider). None = the
@@ -125,7 +131,7 @@ class PostgresMimicServer:
         Ok(PostgresMimicServer.with_db(PureDatabase.open(path)?))
 
     static fn with_db(db: PureDatabase) -> PostgresMimicServer:
-        PostgresMimicServer(db: db, sessions: {}, next_session_id: 1, transaction_session: 0, row_types: [], counters: pg_new_counters(), bitmap: None,
+        PostgresMimicServer(db: db, sessions: {}, next_session_id: 1, transaction_session: 0, row_types: [], cancel_keys: {}, cancelled: {}, running: 0, counters: pg_new_counters(), bitmap: None,
             bitmap_provider_queries: 0, bitmap_provider_and_calls: 0,
             bitmap_ordinary_queries: 0, bitmap_last_reason: "")
 
@@ -140,6 +146,16 @@ class PostgresMimicServer:
 
     me count(name: text):
         self.counters[name] = self.counters[name] + 1
+
+    # A request with a wrong key is ignored, and as in PostgreSQL nobody is told.
+    me request_cancel(session_id: i64, key: i64):
+        if self.cancel_keys.has(session_id) and self.cancel_keys[session_id] == key: self.cancelled[session_id] = true
+
+    fn is_cancelled(session_id: i64) -> bool: self.cancelled.len() > 0 and self.cancelled.has(session_id)
+
+    # A request never outlives the statement it was meant for.
+    me clear_cancel(session_id: i64):
+        if self.is_cancelled(session_id): self.cancelled.remove(session_id)
 
     me make_read_only(session_id: i64):
         var session = self.sessions[session_id]
@@ -217,7 +233,17 @@ class PostgresMimicServer:
 
     me _statement(session_id: i64, sql: text, params: [DbValue]) -> PgResponse:
         self.count("statements")
-        val response = self._run_statement(session_id, sql, params)
+        self.running = session_id
+        # Stopping a COMMIT or ROLLBACK would leave its transaction open; a
+        # BEGIN can be stopped while it waits for the transaction of another.
+        val blocked = self.transaction_session != 0 and self.transaction_session != session_id
+        val stoppable = blocked or pg_transaction_command(sql) == ""
+        val stopped = stoppable and (self.db.stop_requested() or self.is_cancelled(session_id))
+        if stopped: self.fail_transaction(session_id)
+        val response = if stopped: pg_error("57014", "canceling statement due to user request", self.session_status(session_id))
+            else: self._run_statement(session_id, sql, params)
+        # The BEGIN put before a batch must not use up the request meant for it.
+        if stoppable: self.clear_cancel(session_id)
         if response.kind == PgResponseKind.ErrorResponse: self.count("statement_errors")
         response
 
@@ -339,6 +365,8 @@ class PostgresMimicServer:
         if not self.sessions.contains_key(session_id): return false
         if self.transaction_session == session_id: self._roll_back(session_id)
         self.sessions.remove(session_id)
+        self.cancel_keys.remove(session_id)
+        self.clear_cancel(session_id)
         true
 
     fn status_byte(state: PgSessionState) -> text:
