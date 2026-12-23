@@ -15,7 +15,7 @@ clang and run. The native run calls the module initializer first, as the
 startup code does, and links a C stand-in for the closure runtime functions.
 """
 
-use std.spec.{describe, it, skip_it, expect, step}
+use std.spec.{describe, it, expect, step}
 use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -44,11 +44,12 @@ val RUNTIME_C = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
     "void* rt_alloc(int64_t n) \{ return calloc(1, n); \}\n" +
     "void rt_panic(const char* p, int64_t n) \{ fwrite(p, 1, n, stderr); exit(9); \}\n"
 
-fn script_hir(source: text, name: text) -> HirModule:
+fn script_hir(source: text, name: text, is_entry: bool = true) -> HirModule:
     val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
     expect(parser_get_errors().join("; ")).to_equal("")
     var hir_lowering = HirLowering.with_filename(name + ".spl")
-    val hir = hir_lowering.lower_module(ast)
+    # The driver lowers a module that is not the entry this way.
+    val hir = if is_entry: hir_lowering.lower_module(ast) else: hir_lowering.lower_parser_module_unstub(ast, false)
     expect(hir_lowering.diagnostic_messages.join("; ")).to_equal("")
     hir
 
@@ -62,7 +63,7 @@ fn interpreted(source: text, name: text) -> text:
 
 # What `answer()` returns after the native program's `main` has ended.
 fn native_run(source: text, name: text, is_entry: bool = true) -> text:
-    val hir = script_hir(source, name)
+    val hir = script_hir(source, name, is_entry)
     var mir_lowering = MirLowering.new(hir.symbols)
     val lowered = mir_lowering.lower_module(hir, [], is_entry)
     for error in mir_lowering.errors:
@@ -181,8 +182,6 @@ describe "imported module with top-level statements":
         val source = "fn seven() -> i64:\n    7\nvar state = seven()\npub fn answer() -> i64:\n    state\nseven()\n"
         expect(native_run(source, "smv_imported", is_entry: false)).to_equal("7")
 
-    # Pending: the top-level statements of an imported module without `main` are
-    # not run yet (module_assembly.spl). Make this an `it` with that repair.
-    skip_it "sees the changes that its own top-level statements make":
+    it "sees the changes that its own top-level statements make":
         val source = "var state = 1\npub fn answer() -> i64:\n    state\nstate = state + 1\n"
         expect(native_run(source, "smv_imported_change", is_entry: false)).to_equal("2")
