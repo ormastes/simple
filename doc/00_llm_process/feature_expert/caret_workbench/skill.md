@@ -262,8 +262,10 @@ the clean 3-CLI run: #17781, #17818; PTY driver for specs: `src/lib/nogc_sync_mu
 Evidence class: two processes, one host, loopback, shared bearer token,
 plaintext. No second machine, network, filesystem or arch is involved.
 `cs_orchestrator_second_worker_live_spec` (slow_it) starts a second
-`caret-serve --worker-id sim-a --disable-direct-local` (own runtime dir and
-smux session), drives `cs`: `/orchestrator start` -> `register-worker sim-a
+`caret-serve --worker-id sim-a --controller-id <id> --disable-direct-local`
+(own runtime dir and smux session; for `<id>` use the `controllerId` that
+`/orchestrator status` prints, by default `caret-controller-<cs session>`),
+drives `cs`: `/orchestrator start` -> `register-worker sim-a
 <addr> <token from its server.sdn>` -> `probe-host sim-a --live` -> `status`
 (`workerCount:2`) -> 65 s wait -> `launch-plan` with `workerId: sim-a` ->
 `stop`. It asserts the receipt carries sim-a's `smuxSession`, the stub
