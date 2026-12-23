@@ -1803,6 +1803,30 @@ impl MirLowering:
                 case _: ()
         None
 
+    me owner_row_method_return_type_v1(expr: HirExpr) -> HirType?:
+        """Declared return type of `receiver.method(..)` found through the row
+        call lowering dispatches on, `{module.Owner}::{method}`. A method whose
+        `impl` sits in neither this module nor the type's own is registered
+        only there; `enum_match_expr_type` asks for the bare `{Owner}` row and
+        misses it. An ambiguous row stays None. Nothing is lowered here.
+        bug=mir_null_coalesce_third_module_method_default_2026-12-24"""
+        match expr.kind:
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                val receiver_type = self.method_call_receiver_declared_type_v1(receiver)
+                if val found_receiver = receiver_type:
+                    match found_receiver.kind:
+                        case HirTypeKind.Named(owner, _):
+                            val identity = mir_class_identity_raw(self.symbols, owner.id)
+                            if identity == "":
+                                return None
+                            val row_key = self.struct_owner_method_key(identity, method)
+                            if self.struct_method_key_present_v1(row_key) and not self.struct_method_ambiguous.has(row_key):
+                                val method_id: SymbolId = self.struct_method_syms[row_key]
+                                return self.resolved_method_return_hir_type_v1(method_id, Some(found_receiver))
+                        case _: ()
+            case _: ()
+        None
+
     me null_coalesce_optional_fallback_type(left: HirExpr, left_local: LocalId, right: HirExpr) -> HirType?:
         """`left ?? right` whose default is itself statically `T?` with the
         SAME nominal payload owner as left's Option (`opt ?? other_opt`, a
@@ -1815,7 +1839,10 @@ impl MirLowering:
         still rejects a mismatched owner). Nothing is lowered here."""
         val left_nominal = self.null_coalesce_nominal_join_type(left, left_local)
         if val present_left = left_nominal:
-            if val right_type = self.enum_match_expr_type(right):
+            var nominal_right = self.enum_match_expr_type(right)
+            if nominal_right.is_none():
+                nominal_right = self.owner_row_method_return_type_v1(right)
+            if val right_type = nominal_right:
                 match right_type.kind:
                     case HirTypeKind.Optional(right_inner):
                         if enum_payload_types_alias_compatible(present_left, right_inner, self.symbols):

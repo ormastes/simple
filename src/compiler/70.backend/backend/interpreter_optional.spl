@@ -15,7 +15,7 @@ use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
 use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
@@ -489,6 +489,21 @@ impl InterpreterBackendImpl:
 
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val v = self.eval_expr(inner, ctx)?
+        match target.kind:
+            case HirTypeKind.Float(bits):
+                match v:
+                    case Value.Int(n):
+                        if interp_hir_expr_unsigned_ctx(inner, ctx):
+                            if bits == 32:
+                                if n < 0:
+                                    # Fold low bit as sticky so rounding once to f32 avoids double rounding via f64.
+                                    val half = ((n >> 1) & 0x7FFFFFFFFFFFFFFF) | (n & 1)
+                                    val f32h = half as f32
+                                    return Ok(backend_value_float_v1((f32h + f32h) as f64))
+                                return Ok(backend_value_float_v1((n as f32) as f64))
+                            return Ok(backend_value_float_v1(interp_int_to_f64(n, true)))
+                    case _: ()
+            case _: ()
         self.eval_cast_value(v, target, span)
 
     fn eval_cast_value(v: Value, target: HirType, span: Span) -> Result<Value, BackendError>:

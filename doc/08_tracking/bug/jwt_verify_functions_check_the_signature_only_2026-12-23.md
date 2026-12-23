@@ -1,28 +1,32 @@
-# jwt_verify_hs256 and its siblings accept an expired token and any alg
+# jwt_verify_hs256 and its siblings accepted an expired token and any alg
 
-**Status:** OPEN (P1, security), found 2026-12-23 (review 73, N8). Header `alg` enforcement landed; `exp`/`nbf` claim policy pending owner decision.
+**Status:** FIXED 2026-12-23 (P1, security), found 2026-12-23 (review 73, N8).
 
-`jwt_verify_hs256`, `jwt_verify_rs256`, `jwt_verify_es256` (`src/lib/common/jwt/sign.spl`) and `jwt_verify_eddsa` (`eddsa.spl`) check the
-signature and give the payload back. They look neither at `alg` in the header nor at `exp` and `nbf`. `src/lib/common/jwt/mod.spl` exports
-them next to the checked verifiers, and the name says "verify". The comment at `jwt_verify_hs256` does say that the claims are the caller's
-work; the comments of the others do not.
-
-## Callers
-
-No caller in `src/`. In `test/`: `jwt_spec`, `helper_fn_match_return_repro_spec`, the fixtures `crypto_native_kat` and `jwt_eddsa_owner`.
-All of them test the signature. The product paths use `verify_and_decode_jwt` or `verify_jwt_with_jwks` plus `IdTokenValidator`.
-`src/os/crypto/jwt.spl` has functions of the same names; they refuse `alg` "none" and do not look at `exp` either. That directory is frozen.
+`jwt_verify_hs256`, `jwt_verify_rs256`, `jwt_verify_es256` (`src/lib/common/jwt/sign.spl`) and `jwt_verify_eddsa` (`eddsa.spl`) checked the
+signature and gave the payload back. They looked neither at `alg` in the header nor at `exp` and `nbf`, and the name said "verify". Nothing in
+`src/` called them.
 
 ## Repaired
 
-`is_token_expired` (`src/lib/common/jwt/utilities.spl`) answered false for every token. It reads `exp` now: true from that second on, and
-for a token or an `exp` that cannot be read; false for a token without `exp`. It had no caller. Case "reads exp, and calls a token it
-cannot read expired" in `test/01_unit/lib/nogc_sync_mut/oidc/required_claims_spec.spl`.
+- The names are `jwt_verify_signature_hs256`, `_rs256`, `_es256`, `_eddsa` and `_eddsa_v1`. They still check no claim; the name and the comment
+  say so, and `required_claims_spec` pins it: an expired token passes them and is refused by the validators and the
+  middleware. For a full check use `verify_jwt_with_jwks` with `IdTokenValidator`, or `verify_and_decode_jwt`. The old names are gone.
+- A header whose `alg` is missing, no string, twice there or not the one of the function is refused (`jwt_require_header_alg`, PR #20096), and
+  HS256 refuses an empty secret (PR #20102).
+- A header with `crit` is refused (RFC 7515, section 4.1.11), here and in `verify_jwt_with_jwks`, the JWT middleware and `verify_dpop_proof`.
+  All of them accepted it.
 
-- Header `alg` enforcement landed (`jwt_require_header_alg` in `src/lib/common/jwt/decode.spl`, called by `jwt_verify_hs256`, `jwt_verify_rs256`, `jwt_verify_es256`, and `jwt_verify_eddsa_v1`). Verified by `test/01_unit/lib/common/jwt_alg_enforcement_spec.spl` (0/2 -> 2/2), `jwt_spec.spl` (12/12), `jwt_rfc7519_kat_spec.spl` (8/8), and `helper_fn_match_return_repro_spec.spl` (6/6).
+Changed together with it in `IdTokenValidator`: a token is refused from `exp` plus the skew on (it was accepted in that second); `azp` of
+another client is refused with one audience too; another audience must be in `trusted_audiences`, which is empty by default (an empty entry
+in it counts for nothing); `validate_claims` refuses an expiry of 0.
 
-## To do
+## Open
 
-- Decide: check `exp` and `nbf` in these functions (note: RFC 7515 A.1 in `jwt_spec.spl` carries `exp: 1300819380`), or give them a name that says "signature" and keep the old names for a checked version.
-- The other functions of `utilities.spl` are placeholders that answer "", [] or false ("implemented in facade"; no facade does it).
-  Delete them or write them.
+- `src/os/crypto/jwt.spl` has functions of the old names; they refuse `alg` "none" and do not look at `exp`. That directory is frozen.
+- The other functions of `src/lib/common/jwt/utilities.spl` are placeholders that answer "", [] or false ("implemented in facade"; no facade
+  does it).
+
+## Runs
+
+Rust seed 21c05364c248, interpreter. `header_rules_spec`: 1 of 3 with the new names and without the rules, 3 of 3 now. `required_claims_spec`: 18 of 22
+without the rules, 24 of 24 now.

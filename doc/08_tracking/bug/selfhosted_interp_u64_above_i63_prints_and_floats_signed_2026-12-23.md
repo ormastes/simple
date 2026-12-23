@@ -1,6 +1,6 @@
 # The self-hosted interpreter prints and float-converts a u64 above 2^63 as signed
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2)
 **Date:** 2026-12-23
 
 ## What goes wrong

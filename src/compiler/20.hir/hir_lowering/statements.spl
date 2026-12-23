@@ -65,6 +65,15 @@ fn binding_join_arm_conflicts(left: HirType, right: HirType) -> bool:
         return false
     not hir_types_equal(left, right)
 
+fn hir_type_has_f32_part_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Float(bits): bits == 32
+        case HirTypeKind.Tuple(slots):
+            for slot in slots:
+                if hir_type_has_f32_part_v1(slot): return true
+            false
+        case _: false
+
 impl HirLowering:
     # Check the unprojected source: Some(Result) is optional, while a Result
     # itself is not a presence carrier. Keep the existing kind-only transport.
@@ -147,7 +156,8 @@ impl HirLowering:
                 match left_type.kind:
                     case HirTypeKind.Optional(inner): return inner
                     case _: ()
-                return self.binding_source_type(fallback)
+                # A left side of unknown type decides nothing: the fallback
+                # alone must not narrow `(d.get("k") ?? g) * 1.0` to f32.
             case _: ()
         direct
 
@@ -402,22 +412,74 @@ impl HirLowering:
             slot_types = slot_types.push(slot_type)
         if has_sized: HirType(kind: HirTypeKind.Tuple(slot_types), span: span) else: unknown
 
-    # `[T]` when every element is a cast to one narrow integer type `T`.
+    # `[T]` when every element is a cast to one narrow integer type `T`, or
+    # when every element has one settled nominal class/struct/enum type `T`.
+    # Bug: selfhosted_array_literal_of_instances_untyped_2026-12-23
     fn binding_narrow_cast_array_type(elements: [HirExpr], span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        if elements.len() == 0:
+            return unknown
         var code = 0
         var element_type = unknown
+        var all_narrow_cast = true
         for raw_element in elements:
             val element: HirExpr = raw_element
             match element.kind:
                 case HirExprKind.Cast(_, target):
                     val element_code = hir_narrow_int_code(target)
                     if element_code == 0 or (code != 0 and element_code != code):
-                        return unknown
+                        all_narrow_cast = false
+                        break
                     code = element_code
                     element_type = target
-                case _: return unknown
-        if code == 0: unknown else: HirType(kind: HirTypeKind.Array(element_type, None), span: span)
+                case _:
+                    all_narrow_cast = false
+                    break
+        if all_narrow_cast and code != 0:
+            return HirType(kind: HirTypeKind.Array(element_type, None), span: span)
+        # Fallback: homogeneous settled nominal instances (e.g. `[Maker(n: 1)]`).
+        var named_elem = unknown
+        for raw_element in elements:
+            val element: HirExpr = raw_element
+            val candidate: HirType = if element.has_type_:
+                element.type_
+            else:
+                val inferred = self.binding_kind_type(element.kind, span)
+                if not binding_type_is_unknown(inferred):
+                    inferred
+                else:
+                    var ctor_ty = unknown
+                    match element.kind:
+                        case HirExprKind.Call(callee, _, type_args):
+                            if type_args.len() == 0:
+                                val ctor_sym = _hir_expr_symbol_or_invalid(callee.kind)
+                                if ctor_sym.is_valid():
+                                    if val decl = self.symbols.get_symbol_raw(ctor_sym.id):
+                                        if decl.generic_param_count == 0 and self.owner_type_param_names_raw(ctor_sym.id).len() == 0 and (decl.kind == SymbolKind.Class or decl.kind == SymbolKind.Struct):
+                                            ctor_ty = HirType(kind: HirTypeKind.Named(ctor_sym, []), span: span)
+                        case _: ()
+                    ctor_ty
+            match candidate.kind:
+                case HirTypeKind.Named(sym_id, named_args):
+                    if not hir_const_type_settled(candidate):
+                        return unknown
+                    if named_args.len() == 0 and self.owner_type_param_names_raw(sym_id.id).len() > 0:
+                        return unknown
+                    var is_nominal = false
+                    if val sym = self.symbols.get_symbol_raw(sym_id.id):
+                        match sym.kind:
+                            case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum:
+                                is_nominal = true
+                            case _: ()
+                    if not is_nominal:
+                        return unknown
+                    if binding_type_is_unknown(named_elem):
+                        named_elem = candidate
+                    elif not hir_types_equal(named_elem, candidate):
+                        return unknown
+                case _:
+                    return unknown
+        if binding_type_is_unknown(named_elem): unknown else: HirType(kind: HirTypeKind.Array(named_elem, None), span: span)
 
     # Branch-tail / payload type for the `if` join (`type_` is read only when
     # `has_type_` is true):
@@ -1871,9 +1933,9 @@ impl HirLowering:
                 # be an f32 too (decision 13).
                 # The declared tuple type is asked: `local_tuple_types` of
                 # `val t: (f32, i64) = (0.1, 1)` holds the literal's f64.
-                val part_is_f32 = i < td_declared.len() and (match td_declared[i].kind:
-                    case HirTypeKind.Float(bits): bits == 32
-                    case _: false)
+                # A part that is itself a tuple with an f32 in it keeps its
+                # type too, for `val (a, b) = t; val (u, w) = a`.
+                val part_is_f32 = i < td_declared.len() and hir_type_has_f32_part_v1(td_declared[i])
                 val binding_type = if part_is_f32: td_declared[i] else: self.binding_payload_type(idx_expr)
                 val psym = self.symbols.define(pname, SymbolKind.Variable, binding_type, span, Visibility.Private, is_mut, nil)
                 self.local_annotation_provenance[psym.id] = false
