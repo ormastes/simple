@@ -1,0 +1,376 @@
+#![allow(primitive_api)] # wire codec: size, time and mode are -1 when the server did not send them, which no unit type can hold
+# Directory listings: LIST lines (Unix and DOS style, read-only for DOS),
+# MLSD/MLST facts and MDTM times (RFC 3659).
+#
+# The parsers work on bytes[0, end) in place and make a text only for the
+# name: compiled code keeps every temporary until the process ends, and a
+# listing can have many lines.
+
+use std.common.text_bytes.{text_to_bytes}
+use std.common.time_utils.{
+    days_in_month, timestamp_from_components, timestamp_get_year, timestamp_get_month, timestamp_get_day,
+    timestamp_get_hour, timestamp_get_minute, timestamp_get_second
+}
+use std.common.ftp.wire_text.{ftp_decimal, ftp_find_byte_before, ftp_text_slice}
+
+val _MAX_SIZE: i64 = 9223372036854775807
+val _DAY_US: i64 = 86400000000
+val _MONTHS: text = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+pub enum FtpEntryKind:
+    File
+    Dir
+    Link
+    Current                                   # MLSD cdir: the listed directory itself
+    Parent                                    # MLSD pdir
+    Other
+
+pub struct FtpListEntry:
+    """One listing entry. size, mtime_us (Unix microseconds, UTC) and mode
+    (permission bits) are -1 when the server did not say."""
+    name: text
+    kind: FtpEntryKind
+    size: i64
+    mtime_us: i64
+    mode: i64
+
+pub fn ftp_entry_kind_name(kind: FtpEntryKind) -> text:
+    match kind:
+        case FtpEntryKind.File: "file"
+        case FtpEntryKind.Dir: "dir"
+        case FtpEntryKind.Link: "link"
+        case FtpEntryKind.Current: "current"
+        case FtpEntryKind.Parent: "parent"
+        case FtpEntryKind.Other: "other"
+
+# ---------------------------------------------------------------- times
+
+# -1 when a component is out of range (ftp_decimal reports -1 as well).
+fn _time_us(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64:
+    if year < 1601 or year > 9999 or month < 1 or month > 12:
+        return -1
+    if day < 1 or day > days_in_month(year, month):
+        return -1
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59:
+        return -1
+    val us = timestamp_from_components(year, month, day, hour, minute, second, 0)
+    if us < 0: -1 else: us
+
+pub fn ftp_time_parse(value: text) -> i64:
+    """YYYYMMDDHHMMSS[.fraction] in UTC to Unix microseconds; -1 when invalid
+    or before 1970. The fraction is dropped."""
+    val bytes = text_to_bytes(value)
+    _time_parse(bytes, 0, bytes.len())
+
+fn _time_parse(b: [u8], at: i64, end: i64) -> i64:
+    if end - at < 14 or (end - at > 14 and (b[at + 14] as i64) != 46):
+        return -1
+    _time_us(ftp_decimal(b, at, at + 4, 9999), ftp_decimal(b, at + 4, at + 6, 99), ftp_decimal(b, at + 6, at + 8, 99),
+             ftp_decimal(b, at + 8, at + 10, 99), ftp_decimal(b, at + 10, at + 12, 99),
+             ftp_decimal(b, at + 12, at + 14, 99))
+
+fn _pad(value: i64, width: i64) -> text:
+    var out = "{value}"
+    while out.byte_len() < width:
+        out = "0{out}"
+    out
+
+pub fn ftp_time_render(us: i64) -> text:
+    """YYYYMMDDHHMMSS in UTC; "" for an unknown time."""
+    if us < 0:
+        return ""
+    val date = timestamp_get_year(us) * 10000 + timestamp_get_month(us) * 100 + timestamp_get_day(us)
+    val clock = timestamp_get_hour(us) * 10000 + timestamp_get_minute(us) * 100 + timestamp_get_second(us)
+    "{date * 1000000 + clock}"                # the year has four digits: 1970 to 9999
+
+# ---------------------------------------------------------------- LIST
+
+fn _token_start(bytes: [u8], from: i64, end: i64) -> i64:
+    var i = from
+    while i < end and (bytes[i] as i64) == 32:
+        i = i + 1
+    i
+
+fn _token_end(bytes: [u8], from: i64, end: i64) -> i64:
+    val space = ftp_find_byte_before(bytes, 32, from, end)
+    if space < 0: end else: space
+
+# bytes[start, end) begins with `wanted`; `wanted` is lower case when `any_case`.
+fn _starts_with(bytes: [u8], start: i64, end: i64, wanted: text, any_case: bool) -> bool:
+    val size = wanted.byte_len()
+    if end - start < size:
+        return false
+    var i = 0
+    while i < size:
+        var c = bytes[start + i] as i64
+        if any_case and c >= 65 and c <= 90:
+            c = c + 32
+        if c != (wanted.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
+fn _is_word(bytes: [u8], start: i64, end: i64, wanted: text) -> bool:
+    end - start == wanted.byte_len() and _starts_with(bytes, start, end, wanted, true)
+
+# 1..12, or -1.
+fn _month_number(bytes: [u8], start: i64, end: i64) -> i64:
+    if end - start != 3:
+        return -1
+    var month = 0
+    while month < 12:
+        if bytes[start] == _MONTHS.byte_at(month * 3) and bytes[start + 1] == _MONTHS.byte_at(month * 3 + 1)
+            and bytes[start + 2] == _MONTHS.byte_at(month * 3 + 2):
+            return month + 1
+        month = month + 1
+    -1
+
+# "2020" or "13:36" next to a month and a day.
+fn _list_time(bytes: [u8], start: i64, end: i64, month: i64, day: i64, now_us: i64) -> i64:
+    val colon = ftp_find_byte_before(bytes, 58, start, end)
+    if colon < 0:
+        return _time_us(ftp_decimal(bytes, start, end, 9999), month, day, 0, 0, 0)
+    val hour = ftp_decimal(bytes, start, colon, 23)
+    val minute = ftp_decimal(bytes, colon + 1, end, 59)
+    # No year: the latest such date that is not after tomorrow (clock skew,
+    # time zones). Two steps back also cover 29 February.
+    var year = timestamp_get_year(now_us) + 1
+    val oldest = year - 9
+    while year > oldest:
+        val us = _time_us(year, month, day, hour, minute, 0)
+        if us >= 0 and us <= now_us + _DAY_US:
+            return us
+        year = year - 1
+    -1
+
+# "rwxr-xr-x" after the type letter to permission bits.
+fn _mode_bits(bytes: [u8]) -> i64:
+    var bits = 0
+    var i = 1
+    while i < 10:
+        val c = bytes[i] as i64
+        # '-' is unset; S and T are set-id/sticky without execute.
+        bits = bits * 2 + (if c == 45 or c == 83 or c == 84: 0 else: 1)
+        i = i + 1
+    bits
+
+fn _unix_line(bytes: [u8], end: i64, now_us: i64) -> Result<FtpListEntry?, text>:
+    if _token_end(bytes, 0, end) < 10:
+        return Err("listing line is malformed")
+    val kind = match bytes[0] as i64:
+        case 45: FtpEntryKind.File
+        case 100: FtpEntryKind.Dir
+        case 108: FtpEntryKind.Link
+        case _: FtpEntryKind.Other
+    # The date follows the size. Searching for it copes with a missing group
+    # column and with device numbers. The window holds four tokens, the last
+    # of them number `token`: size, month, day, and year or time.
+    var size_at = 0
+    var size_end = 0
+    var month_at = 0
+    var month_end = 0
+    var day_at = 0
+    var day_end = 0
+    var at = 0
+    var stop = 0
+    var token = 0
+    while token < 12:
+        size_at = month_at
+        size_end = month_end
+        month_at = day_at
+        month_end = day_end
+        day_at = at
+        day_end = stop
+        at = _token_start(bytes, stop, end)
+        stop = _token_end(bytes, at, end)
+        if at >= end:
+            return Err("listing line has no date")
+        val month = if token < 5: -1 else: _month_number(bytes, month_at, month_end)
+        if month > 0:
+            val size = ftp_decimal(bytes, size_at, size_end, _MAX_SIZE)
+            val day = ftp_decimal(bytes, day_at, day_end, 31)
+            if size >= 0 and day > 0:
+                val mtime_us = _list_time(bytes, at, stop, month, day, now_us)
+                if mtime_us < 0:
+                    return Err("listing date is malformed")
+                if stop + 1 >= end:
+                    return Err("listing line has no name")
+                var name = ftp_text_slice(bytes, stop + 1, end)
+                if (bytes[0] as i64) == 108:
+                    name = name.split(" -> ")[0]
+                return Ok(Some(FtpListEntry(
+                    name: name, kind: kind, size: size, mtime_us: mtime_us, mode: _mode_bits(bytes)
+                )))
+        token = token + 1
+    Err("listing line has no date")
+
+# "01-05-20  10:07PM  <DIR>  name" or "01-05-2020  12:07AM  1234 name".
+fn _dos_line(bytes: [u8], end: i64) -> Result<FtpListEntry?, text>:
+    val date_end = _token_end(bytes, 0, end)
+    val start = _token_start(bytes, date_end, end)
+    val time_end = _token_end(bytes, start, end)
+    val size_at = _token_start(bytes, time_end, end)
+    val size_end = _token_end(bytes, size_at, end)
+    val name_at = _token_start(bytes, size_end, end)
+    if name_at >= end or date_end < 8 or (bytes[2] as i64) != 45 or (bytes[5] as i64) != 45:
+        return Err("listing line is malformed")
+    var year = ftp_decimal(bytes, 6, date_end, 9999)
+    if date_end == 8 and year >= 0:
+        year = year + (if year < 70: 2000 else: 1900)
+    val size_of_time = time_end - start
+    if (size_of_time != 5 and size_of_time != 7) or (bytes[start + 2] as i64) != 58:
+        return Err("listing time is malformed")
+    var hour = ftp_decimal(bytes, start, start + 2, 23)
+    if size_of_time == 7:
+        val is_pm = _is_word(bytes, start + 5, time_end, "pm")
+        if hour < 1 or hour > 12 or not (is_pm or _is_word(bytes, start + 5, time_end, "am")):
+            return Err("listing time is malformed")
+        hour = hour % 12 + (if is_pm: 12 else: 0)
+    val mtime_us = _time_us(year, ftp_decimal(bytes, 0, 2, 12), ftp_decimal(bytes, 3, 5, 31), hour,
+                            ftp_decimal(bytes, start + 3, start + 5, 59), 0)
+    if mtime_us < 0:
+        return Err("listing date is malformed")
+    if _is_word(bytes, size_at, size_end, "<dir>"):
+        return Ok(Some(FtpListEntry(
+            name: ftp_text_slice(bytes, name_at, end), kind: FtpEntryKind.Dir, size: -1, mtime_us: mtime_us, mode: -1
+        )))
+    val size = ftp_decimal(bytes, size_at, size_end, _MAX_SIZE)
+    if size < 0:
+        return Err("listing size is malformed")
+    Ok(Some(FtpListEntry(
+        name: ftp_text_slice(bytes, name_at, end), kind: FtpEntryKind.File, size: size, mtime_us: mtime_us, mode: -1
+    )))
+
+pub fn ftp_list_line_parse(line: text, now_us: i64) -> Result<FtpListEntry?, text>:
+    """Parse one LIST line without its terminator. Ok(None) is a blank or
+    `total` line. LIST times carry no zone; they are read as UTC. The name is
+    not checked: see ftp_entry_name_admitted."""
+    val bytes = text_to_bytes(line)
+    ftp_list_bytes_parse(bytes, bytes.len(), now_us)
+
+pub fn ftp_list_bytes_parse(bytes: [u8], end: i64, now_us: i64) -> Result<FtpListEntry?, text>:
+    """ftp_list_line_parse for the line in bytes[0, end)."""
+    if end == 0 or _starts_with(bytes, 0, end, "total ", false):
+        return Ok(None)
+    val first = bytes[0] as i64
+    if first >= 48 and first <= 57: _dos_line(bytes, end) else: _unix_line(bytes, end, now_us)
+
+fn _permission_text(mode: i64) -> text:
+    val letters = "rwxrwxrwx"
+    var out = ""
+    var i = 0
+    while i < 9:
+        val set = (mode >> (8 - i)) & 1
+        out = out + (if set == 1: letters.substring(i, i + 1) else: "-")
+        i = i + 1
+    out
+
+pub fn ftp_list_line_render(entry: FtpListEntry, now_us: i64) -> text:
+    """One Unix-style LIST line without its terminator. Owner and group are
+    fixed text, so account names do not leak."""
+    val is_dir = ftp_entry_kind_name(entry.kind) == "dir"
+    val mode = if entry.mode >= 0: entry.mode elif is_dir: 0o755 else: 0o644
+    val size = if entry.size >= 0: entry.size else: 0
+    val at = if entry.mtime_us >= 0: entry.mtime_us else: 0
+    val month = timestamp_get_month(at)
+    val month_name = _MONTHS.substring(month * 3 - 3, month * 3)
+    var day = "{timestamp_get_day(at)}"
+    if day.byte_len() < 2:
+        day = " {day}"
+    # `ls` rule: a clock time only for the last half year.
+    val recent = at <= now_us and now_us - at < 180 * _DAY_US
+    val clock = _pad(timestamp_get_hour(at), 2) + ":" + _pad(timestamp_get_minute(at), 2)
+    val tail = if recent: clock else: " " + _pad(timestamp_get_year(at), 4)
+    val letter = if is_dir: "d" else: "-"
+    "{letter}{_permission_text(mode)} 1 ftp ftp {size} {month_name} {day} {tail} {entry.name}"
+
+# ---------------------------------------------------------------- MLSD
+
+fn _fact_kind(bytes: [u8], start: i64, end: i64) -> FtpEntryKind:
+    if _is_word(bytes, start, end, "file"): return FtpEntryKind.File
+    if _is_word(bytes, start, end, "dir"): return FtpEntryKind.Dir
+    if _is_word(bytes, start, end, "cdir"): return FtpEntryKind.Current
+    if _is_word(bytes, start, end, "pdir"): return FtpEntryKind.Parent
+    if _starts_with(bytes, start, end, "os.unix=slink", true) or _starts_with(bytes, start, end, "os.unix=symlink", true):
+        return FtpEntryKind.Link
+    FtpEntryKind.Other
+
+# "0644" to bits; -1 when it is not octal.
+fn _octal(bytes: [u8], start: i64, end: i64) -> i64:
+    val digits = ftp_decimal(bytes, start, end, 77777)
+    if digits < 0:
+        return -1
+    var bits = 0
+    var place = 1
+    var rest = digits
+    while rest > 0:
+        if rest % 10 > 7:
+            return -1
+        bits = bits + (rest % 10) * place
+        place = place * 8
+        rest = rest / 10
+    bits & 0o7777
+
+pub fn ftp_mlsd_line_parse(line: text) -> Result<FtpListEntry, text>:
+    """Parse `fact=value;...; name`. An unknown fact is ignored; a missing
+    type, a missing name or a malformed known fact is an error."""
+    val bytes = text_to_bytes(line)
+    ftp_mlsd_bytes_parse(bytes, bytes.len())
+
+pub fn ftp_mlsd_bytes_parse(bytes: [u8], end: i64) -> Result<FtpListEntry, text>:
+    """ftp_mlsd_line_parse for the line in bytes[0, end)."""
+    val space = ftp_find_byte_before(bytes, 32, 0, end)
+    if space < 0 or space + 1 >= end:
+        return Err("MLSD line has no name")
+    var type_at = -1
+    var type_end = 0
+    var size = -1
+    var mtime_us = -1
+    var mode = -1
+    var start = 0
+    while start < space:
+        var stop = ftp_find_byte_before(bytes, 59, start, space)
+        if stop < 0:
+            stop = space
+        val equals = ftp_find_byte_before(bytes, 61, start, stop)
+        if equals < 0:
+            return Err("MLSD fact is malformed")
+        if _is_word(bytes, start, equals, "type"):
+            type_at = equals + 1
+            type_end = stop
+        elif _is_word(bytes, start, equals, "size"):
+            size = ftp_decimal(bytes, equals + 1, stop, _MAX_SIZE)
+            if size < 0:
+                return Err("MLSD size is malformed")
+        elif _is_word(bytes, start, equals, "modify"):
+            mtime_us = _time_parse(bytes, equals + 1, stop)
+            if mtime_us < 0:
+                return Err("MLSD time is malformed")
+        elif _is_word(bytes, start, equals, "unix.mode"):
+            mode = _octal(bytes, equals + 1, stop)
+        start = stop + 1
+    if type_at < 0:
+        return Err("MLSD line has no type")
+    Ok(FtpListEntry(
+        name: ftp_text_slice(bytes, space + 1, end), kind: _fact_kind(bytes, type_at, type_end), size: size,
+        mtime_us: mtime_us, mode: mode
+    ))
+
+pub fn ftp_mlsd_line_render(entry: FtpListEntry) -> text:
+    """One MLSD line without its terminator; unknown values are left out."""
+    val type_name = match entry.kind:
+        case FtpEntryKind.File: "file"
+        case FtpEntryKind.Dir: "dir"
+        case FtpEntryKind.Current: "cdir"
+        case FtpEntryKind.Parent: "pdir"
+        case FtpEntryKind.Link: "OS.unix=slink"
+        case FtpEntryKind.Other: "OS.unix=other"
+    var facts = "type={type_name};"
+    if entry.size >= 0:
+        facts = facts + "size={entry.size};"
+    if entry.mtime_us >= 0:
+        facts = facts + "modify=" + ftp_time_render(entry.mtime_us) + ";"
+    if entry.mode >= 0:
+        val m = entry.mode
+        facts = facts + "UNIX.mode=0{(m >> 6) & 7}{(m >> 3) & 7}{m & 7};"
+    facts + " " + entry.name

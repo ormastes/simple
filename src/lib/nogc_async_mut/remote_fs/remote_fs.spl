@@ -1,0 +1,108 @@
+#![allow(primitive_api)] # offsets, sizes and flags as in fs_driver FileStat; negative is unknown
+# RemoteFs: the contract a network file system client offers to a file
+# explorer or a transfer tool. It is a struct of function values over one
+# client object, not a trait: rc.78 native code cannot call a trait method on a
+# bounded type parameter. An implementation is a class with a method per field
+# and a `remote()` that returns the struct; callers write `fs.list(path)`.
+
+use std.common.ftp.path.{ftp_local_name}
+use std.common.ftp.wire_text.{ftp_display_text}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.fs_driver.types.{DirEntry, FileStat}
+
+pub struct RemoteListing:
+    """A directory without `.` and `..`. A name is the server's own text: pass
+    it on as it is in operations, show it through remote_display_name, and
+    store it under remote_local_name. `skipped` counts what the server sent
+    but could not be read or named something outside the directory; tell the
+    user when it is not 0, the listing is incomplete then."""
+    entries: [DirEntry]
+    skipped: i64
+
+pub struct RemoteFs:
+    # Paths are absolute, `/`-separated server paths.
+    scheme: text                              # "sftp" | "ftp" | "ftps"
+    is_connected: fn() -> bool
+    list: fn(text) -> Result<RemoteListing, FsError>
+    stat: fn(text) -> Result<FileStat, FsError>
+    # path, offset, max_bytes: 1..max_bytes bytes, possibly fewer than asked
+    # for. An empty array is the end of the file and is returned only after the
+    # server confirmed that the transfer was complete; a truncated transfer is
+    # an error.
+    read_range: fn(text, i64, i64) -> Result<[u8], FsError>
+    # path, offset, truncate: a transfer id; one transfer at a time.
+    # FsError.Unsupported when the server cannot write at that offset.
+    write_begin: fn(text, i64, bool) -> Result<i64, FsError>
+    write_chunk: fn(i64, [u8]) -> Result<(), FsError>
+    # transfer, commit: commit=false abandons the transfer and removes a file
+    # it created. With truncate at offset 0 an existing file is replaced only
+    # by a successful commit, and any failure leaves it as it was. An error
+    # when bytes it wrote stay in a file that was there before; the caller has
+    # to tell the user.
+    write_end: fn(i64, bool) -> Result<(), FsError>
+    mkdir: fn(text) -> Result<(), FsError>
+    remove: fn(text, bool) -> Result<(), FsError>   # path, is_dir
+    rename: fn(text, text) -> Result<(), FsError>   # from, to
+    close: fn() -> ()
+
+val _MODE_TYPE_MASK: u32 = 0o170000
+val _MODE_DIR: u32 = 0o040000
+val _MODE_FILE: u32 = 0o100000
+# Largest time that fits FileStat nanoseconds; a later one is not believed.
+val _MAX_MTIME_US: i64 = 9223372036854775
+
+pub fn remote_stat(is_dir: bool, size: i64, mtime_us: i64, permissions: i64) -> FileStat:
+    """FileStat from what a remote server tells. Unknown (negative) values
+    become 0, or the usual permissions for the kind."""
+    val kind = if is_dir: _MODE_DIR else: _MODE_FILE
+    val fallback = if is_dir: 0o755 else: 0o644
+    val bits = if permissions >= 0: permissions & 0o7777 else: fallback
+    val bytes = if size > 0: size else: 0
+    val mtime_ns = if mtime_us > 0 and mtime_us <= _MAX_MTIME_US: mtime_us * 1000 else: 0
+    FileStat(
+        inode: 0, size: bytes.to_u64(), blocks: ((bytes + 511) / 512).to_u64(), block_size: 512,
+        mode: kind | bits.to_u32(), uid: 0, gid: 0, nlinks: 1,
+        atime_ns: 0, mtime_ns: mtime_ns.to_u64(), ctime_ns: 0, birth_time_ns: 0
+    )
+
+pub fn remote_stat_is_dir(stat: FileStat) -> bool:
+    (stat.mode & _MODE_TYPE_MASK) == _MODE_DIR
+
+pub fn remote_display_name(name: text) -> text:
+    """A server's file name for a user interface: control characters and those
+    that change the text direction are spelled out, as in `<U+202E>`."""
+    ftp_display_text(name)
+
+pub fn remote_local_name(remote_path: text) -> Result<text, text>:
+    """Name for storing `remote_path` in a local directory: its last component,
+    refused when a host could read a separator, a drive or a stream into it."""
+    ftp_local_name(remote_path)
+
+# Components of an absolute path; refuses to climb above the root.
+fn _resolved(path: text) -> Result<text, FsError>:
+    var parts: [text] = []
+    for part in path.split("/"):
+        if part == "..":
+            if parts.len() == 0:
+                return Err(FsError.PathTraversal)
+            parts = parts[0:parts.len() - 1]
+        elif part != "" and part != ".":
+            parts.push(part)
+    val joined = parts.join("/")
+    Ok("/{joined}")
+
+pub fn remote_path_normalize(base: text, path: text) -> Result<text, FsError>:
+    """The one path-escape check, for clients and for a server jail.
+
+    `base` is absolute. A relative `path` is taken from `base`, an absolute one
+    as it stands. The result has no `.`, `..` or empty component and is `base`
+    or below it; anything else is FsError.PathTraversal. NUL and an empty or
+    relative base are FsError.InvalidArg. Symbolic links are the caller's.
+    """
+    if path.contains("\0") or base.contains("\0") or not base.starts_with("/"):
+        return Err(FsError.InvalidArg)
+    val root = _resolved(base)?
+    val full = _resolved(if path.starts_with("/"): path else: "{root}/{path}")?
+    if full == root or root == "/" or full.starts_with("{root}/"):
+        return Ok(full)
+    Err(FsError.PathTraversal)

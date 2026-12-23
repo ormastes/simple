@@ -1,11 +1,12 @@
 # Regression guard for native_tcp_packed_window_tagged_write_2026-12-07:
-# TcpStream.write and TcpStream.write_all (via tcp_packed_window) must transmit
+# TcpStream.write and TcpStream.write_all must transmit
 # raw byte values rather than 64-bit tagged RuntimeValue slots.
 #
 # @cover src/lib/nogc_sync_mut/io/tcp.spl
 # @cover src/runtime/runtime_native.c
 
 use std.spec.{describe, it, expect}
+use std.io.types.{IoErrorKind}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 
 describe "TcpStream.write packed window byte transfer":
@@ -51,6 +52,60 @@ describe "TcpStream.write packed window byte transfer":
         expect(got[2]).to_equal(128 as u8)
         expect(got[3]).to_equal(255 as u8)
 
+        val _ = client.close()
+        val _ = server.close()
+        val _ = listener.close()
+
+    it "transmits a large packed and a large word-backed buffer unchanged":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val server = listener.accept().unwrap()
+        var pushed: [u8] = []
+        for i in 0..50001:
+            pushed.push((i % 251) as u8)
+        client.write_all(pushed).unwrap()
+        val got = server.read_exact(50001).unwrap()
+        # What came off the socket is packed storage; send it back.
+        server.write_all(got).unwrap()
+        val back = client.read_exact(50001).unwrap()
+        var wrong = 0
+        for i in 0..50001:
+            if (got[i] as i64) != i % 251 or (back[i] as i64) != i % 251:
+                wrong = wrong + 1
+        expect(wrong).to_equal(0)
+        val _ = client.close()
+        val _ = server.close()
+        val _ = listener.close()
+
+    it "reports a peer that stops reading instead of claiming success":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val server = listener.accept().unwrap()
+        client.set_write_timeout(Some(200)).unwrap()
+        # More than both socket buffers can hold.
+        val payload = "0123456789abcdef".repeat(1048576).bytes()
+        expect(client.write_all(payload).is_err()).to_equal(true)
+        val _ = client.close()
+        val _ = server.close()
+        val _ = listener.close()
+
+    it "refuses a value outside 0..255 with InvalidInput and sends nothing":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val client = TcpStream.connect(listener.local_addr().unwrap()).unwrap()
+        val server = listener.accept().unwrap()
+        var bad: [u8] = [65]
+        val wide: i64 = 258
+        bad.push(wide)
+        for result in [client.write_all(bad), client.write(bad).map(\_n: ())]:
+            val kind = match result:
+                case Ok(_): "sent"
+                case Err(error):
+                    match error.kind:
+                        case IoErrorKind.InvalidInput: "invalid input"
+                        case _: "another error"
+            expect(kind).to_equal("invalid input")
+        client.write_all([66]).unwrap()
+        expect(server.read_exact(1).unwrap()[0] as i64).to_equal(66)
         val _ = client.close()
         val _ = server.close()
         val _ = listener.close()
