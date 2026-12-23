@@ -1465,7 +1465,7 @@ impl Lowerer {
             let found = self
                 .enum_loads
                 .get(import_key)
-                .and_then(|loads| loads.iter().rev().find(|(loaded, _, _)| *loaded == name))
+                .and_then(|loads| loads.iter().rev().find(|(loaded, ..)| *loaded == name))
                 .map(|(_, ty, file)| (ty.clone(), file.clone()));
             if let Some((ty, file)) = found {
                 self.module.types.update_named(name.clone(), ty);
@@ -1538,6 +1538,7 @@ impl Lowerer {
                 Node::Enum(enum_def) => {
                     if self.should_import_symbol(&enum_def.name, target) && self.claim_imported_enum_name(&enum_def.name, declaration_file) {
                         self.record_imported_method_names(&enum_def.name, &enum_def.methods, items, &own_consts, Some(declaration_file));
+                        self.record_enum_payload_field_names(enum_def);
                         let variants = enum_def
                             .variants
                             .iter()
@@ -2062,6 +2063,7 @@ impl Lowerer {
                             }
                         }
                         Node::Enum(enum_def) if enum_def.name == *name => {
+                            self.record_enum_payload_field_names(enum_def);
                             let variants = enum_def
                                 .variants
                                 .iter()

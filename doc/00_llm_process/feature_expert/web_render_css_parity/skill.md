@@ -6722,7 +6722,7 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   not land where the layout-time swap puts it.
 ## 2026-11-29 — form-control follow-ups (`work/webrender-p3-form-followups-20261129`, stacked on 007d5a931bd)
 
-- **Spec:** `test/01_unit/browser_engine/form_control_followups_chrome159_spec.spl` (5 ACs, k=1 and k=4, Chrome 159 chrome-headless-shell-1255). Base 0/5, lane 5/5.
+- **Spec:** `test/01_unit/browser_engine/form_control_followups_chrome159_spec.spl` (5 ACs, k=1 and k=4, Chrome 159 chrome-headless-shell-1255). Base 0/5, lane 5/5. Since 2026-12-23 AC-1 is in `form_control_submit_rows_chrome159_spec.spl` and fails at k=4 for the 14px submit (row 349 is missing), see `web_render_submit_14px_label_row_off_by_one_at_scale_4_2026-12-23`.
 - **Author-sized submit one device row high at k=4 (AC-1):** the previous lane gave an author `font-size` control the `normal` line (line_height_px 0), but `input_value_line_device_dy` still applied only to the UA 13.33px font, so the value kept the painter's rows. It now also applies when `line_height_px == 0`. 14 / 16 / 20px submits ink 310 / 304 / 293..349 like Chrome.
 - **Overflow is start-aligned (AC-2, AC-4):** `text_line_aligned_x` start-aligns a line wider than its line box (CSS Text 3). This fixes the padding-floored `width:20%;padding:0 50px` button (`Go` at 52, was 44) and the `max-width:10%` `Exercise controls` button.
 - **0 px content box (AC-3):** `_html_draw_ir_has_input_text` dropped every input whose content box was 0 px wide. A button label is clipped to the padding box, so it now needs only a non-empty padding box (`x` inks 236..240).

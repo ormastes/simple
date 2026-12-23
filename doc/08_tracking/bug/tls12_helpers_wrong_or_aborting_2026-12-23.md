@@ -20,8 +20,8 @@ PRF): `test/01_unit/lib/nogc_sync_mut/tls/tls12_key_derivation_spec.spl`.
 
 **Still true:** `tls_prf` is SHA-256 only, and the server side offers one suite,
 RSA key exchange with AES-128-GCM, which has no forward secrecy. That
-server (`src/lib/nogc_async_mut/io/tls_handshake.spl`, step 7) also sends an
-alert as soon as RSA decryption fails, a padding oracle; RFC 5246 7.4.7.1 asks
-for a random pre-master secret instead. Keep TLS in a proxy.
+server (`src/lib/nogc_async_mut/io/tls_handshake.spl`, step 7) now takes a
+random pre-master secret when RSA decryption fails (RFC 5246 7.4.7.1); see
+`rsa_decrypt_stub_returns_empty_text_2026-12-23.md`. Keep TLS in a proxy.
 `std.common.crypto.tls12_prf` has both PRFs; delegating to it would remove this
 copy.

@@ -212,6 +212,44 @@ fn bool_global_init(val: bool) -> i64 {
     i64::from(val)
 }
 
+/// The word a module-level slot of type `ty` starts with when its initializer
+/// is an integer, bool or nil constant. `None` leaves the initializer to the
+/// dynamic module initializer.
+///
+/// An `any` slot and an optional scalar hold a tagged value: the raw word 3 of
+/// `var limit: i64? = 3` read as nil, and 4 as a broken heap address
+/// (seed_module_optional_constant_untagged_2026-12-23).
+fn const_slot_word(types: &crate::hir::types::TypeRegistry, ty: TypeId, value: &Expr) -> Option<i64> {
+    let raw = match value {
+        Expr::Bool(val) => bool_global_init(*val),
+        _ => try_const_eval(value)?,
+    };
+    let inner = match types.get(ty) {
+        _ if ty == TypeId::ANY => TypeId::ANY,
+        // As `slot_holds_tagged_value` (mir/lower/lowering_core.rs).
+        Some(HirType::Pointer { inner, .. })
+            if *inner == TypeId::ANY
+                || matches!(
+                    types.get(*inner),
+                    Some(HirType::Bool | HirType::Int { .. } | HirType::Float { .. })
+                ) =>
+        {
+            *inner
+        }
+        _ => return Some(raw),
+    };
+    let tagged = match value {
+        Expr::Nil => return Some(raw),
+        Expr::Bool(val) if matches!(inner, TypeId::ANY | TypeId::BOOL) => {
+            simple_runtime::RuntimeValue::from_bool(*val).to_raw() as i64
+        }
+        // A float is boxed, so it is made at run time.
+        _ if matches!(inner, TypeId::F32 | TypeId::F64) => return None,
+        _ => raw.checked_mul(8)?,
+    };
+    Some(tagged)
+}
+
 /// Const-eval a float initializer. Globals are stored as i64 RuntimeValues and
 /// floats travel as f64 bits in i64 (see codegen instr/body.rs f32/f64 ABI), so
 /// callers store `result.to_bits()`. Int literals are accepted (`val x: f64 = 3`).
@@ -701,6 +739,7 @@ impl Lowerer {
             }
             Node::Enum(e) => {
                 self.check_not_builtin_type_name("enum", &e.name, &e.attributes)?;
+                self.record_enum_payload_field_names(e);
                 let variants: Vec<_> = e
                     .variants
                     .iter()
@@ -953,7 +992,7 @@ impl Lowerer {
                         };
                         self.global_init_values.insert(s.name.clone(), bits);
                     }
-                } else if let Some(val) = try_const_eval(&s.value) {
+                } else if let Some(val) = const_slot_word(&self.module.types, ty, &s.value) {
                     self.global_init_values.insert(s.name.clone(), val);
                 } else if let Expr::String(val) = &s.value {
                     self.global_init_strings.insert(s.name.clone(), val.clone());
@@ -965,8 +1004,6 @@ impl Lowerer {
                             self.global_init_strings.insert(s.name.clone(), val.clone());
                         }
                     }
-                } else if let Expr::Bool(val) = &s.value {
-                    self.global_init_values.insert(s.name.clone(), bool_global_init(*val));
                 }
                 record_const_array_init(
                     &mut self.global_init_arrays,
@@ -1022,7 +1059,7 @@ impl Lowerer {
                         };
                         self.global_init_values.insert(c.name.clone(), bits);
                     }
-                } else if let Some(val) = try_const_eval(&c.value) {
+                } else if let Some(val) = const_slot_word(&self.module.types, ty, &c.value) {
                     self.global_init_values.insert(c.name.clone(), val);
                 } else if let Expr::String(val) = &c.value {
                     self.global_init_strings.insert(c.name.clone(), val.clone());
@@ -1034,8 +1071,6 @@ impl Lowerer {
                             self.global_init_strings.insert(c.name.clone(), val.clone());
                         }
                     }
-                } else if let Expr::Bool(val) = &c.value {
-                    self.global_init_values.insert(c.name.clone(), bool_global_init(*val));
                 }
                 record_const_array_init(
                     &mut self.global_init_arrays,
@@ -1146,7 +1181,11 @@ impl Lowerer {
                             };
                             self.global_init_values.insert(n.clone(), bits);
                         }
-                    } else if let Some(val) = l.value.as_ref().and_then(try_const_eval) {
+                    } else if let Some(val) = l
+                        .value
+                        .as_ref()
+                        .and_then(|value| const_slot_word(&self.module.types, ty, value))
+                    {
                         self.global_init_values.insert(n.clone(), val);
                     } else if let Some(Expr::String(val)) = &l.value {
                         self.global_init_strings.insert(n.clone(), val.clone());
@@ -1158,8 +1197,6 @@ impl Lowerer {
                                 self.global_init_strings.insert(n.clone(), val.clone());
                             }
                         }
-                    } else if let Some(Expr::Bool(val)) = &l.value {
-                        self.global_init_values.insert(n.clone(), bool_global_init(*val));
                     }
                     record_const_array_init(
                         &mut self.global_init_arrays,
