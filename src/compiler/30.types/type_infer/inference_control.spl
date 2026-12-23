@@ -904,6 +904,45 @@ impl HmInferContext:
                 case _:
                     Err(TypeInferError.Other("Option pattern 'None' cannot have a payload pattern", span))
 
+    fn is_option_pattern(pattern: HirPattern) -> bool:
+        match pattern.kind:
+            case Enum(_, variant, _): variant == "Some" or variant == "None"
+            case Or(patterns): patterns.any(\p: self.is_option_pattern(p))
+            case _: false
+
+    me unnarrowed_optional_type(subject: HirExpr, subject_ty: HirType) -> HirType:
+        """The declared type of a local that a nil check narrowed from `T?` to `T`.
+
+        `Some(v)` or `is_some()` after the check is redundant, not wrong. An enum
+        with its own Some/None variant keeps the narrowed type. So does a name
+        bound by `if val`/`while val`: it is the payload, only its slot is `T?`."""
+        var sym_id = -1
+        var name = ""
+        match subject.kind:
+            case Var(symbol):
+                sym_id = symbol.id
+                if self.symbol_names.contains_key(symbol.id):
+                    name = self.symbol_names[symbol.id]
+            case NamedVar(symbol, var_name):
+                sym_id = symbol.id
+                name = var_name
+            case _: ()
+        if sym_id < 0 or self.if_val_locals.contains_key(sym_id) or self.narrowing.lookup(sym_id).is_none():
+            return subject_ty
+        match self.resolve(subject_ty).kind:
+            case Named(sym, _):
+                val owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                val enum_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                if self.enum_has_variant(sym.id, owner, enum_name, "Some") or self.enum_has_variant(sym.id, owner, enum_name, "None"):
+                    return subject_ty
+            case _: ()
+        match self.lookup_local_or_name(sym_id, name, subject.span):
+            case Ok(declared):
+                match self.resolve(declared).kind:
+                    case Optional(_): declared
+                    case _: subject_ty
+            case Err(_): subject_ty
+
     me infer_option_pattern(variant: text, payload: HirPatternPayload?, expected: HirType, span: Span) -> Result<(), TypeInferError>:
         self.infer_option_pattern_with_owner(false, variant, payload, expected, span)
 
