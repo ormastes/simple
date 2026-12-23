@@ -100,6 +100,22 @@ function table(theme, overrides) {
   row("Status chip label (worst of 4)", 4.5, s => Math.min(...["info", "success", "warning", "error"].map(k => ratio(c("--ui-fg"), over(c("--ui-chip-" + k), s.well)))));
   row("Control border on well", 3, edge(W));
   row("Control border on field fill", 3, edge(st("--ui-input-background", W)));
+  // Outline and text-only buttons (17.21) and the pressed steps of the 2026-12-23 review (17.22).
+  const edgeOf = (tok, bgf) => s => ratio(over(c(tok), bgf(s)), bgf(s));
+  for (const [where, f] of [["chrome", S], ["well", W], ["elevated", E]]) {
+    row(`Quiet button label, hover, on ${where}`, 4.5, on("--ui-fg", st("--ui-button-quiet-hover", f)));
+    row(`Quiet button label, pressed, on ${where}`, 4.5, on("--ui-fg", st("--ui-button-quiet-pressed", f)));
+    row(`Outline button edge on ${where}`, 3, edgeOf("--ui-button-outline-border", f));
+  }
+  row("Title button glyph and dock label, pressed, on chrome", 4.5, on("--ui-fg", st("--ui-chrome-pressed", S)));
+  row("Title button glyph and dock label, pressed, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-chrome-pressed", SH)));
+  row("Selected item label, pressed, on chrome", 4.5, on("--ui-fg", st("--ui-selected-pressed", S)));
+  row("Selected item label, pressed, on well", 4.5, on("--ui-fg", st("--ui-selected-pressed", W)));
+  row("Selected item label, pressed, on its tray", 4.5, on("--ui-fg", st("--ui-selected-pressed", s => s.well2)));
+  row("Row label, pressed, on well", 4.5, on("--ui-fg", st("--ui-row-pressed", W)));
+  row("Row label, pressed, on elevated", 4.5, on("--ui-fg", st("--ui-row-pressed", E)));
+  row("Off switch edge on chrome", 3, edgeOf("--ui-switch-border-off", S));
+  row("Off switch edge on well", 3, edgeOf("--ui-switch-border-off", W));
   const fixed = (name, need, a, b) => rows.push({ name, need, vals: Object.fromEntries(Object.keys(cols).map(k => [k, ratio(c(a), c(b))])) });
   fixed("Primary label rest", 4.5, "--ui-accent-text", "--ui-accent-cta");
   fixed("Primary label hover", 4.5, "--ui-accent-text", "--ui-accent-cta-hover");

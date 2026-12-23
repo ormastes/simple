@@ -59,8 +59,8 @@ q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--
 q("--ui-tab-pressed", "rgba(150,164,192,0.46)", "rgba(10,20,40,0.24)", "rgba(255,255,255,0.22)", "rgba(17,19,24,0.26)");
 // A press happens while the pointer is over the control, so these fills are bound to :hover:active as well and win over hover.
 // Pressed fill of title bar buttons and dock items, of a selected item, and of a row.
-q("--ui-chrome-pressed", "rgba(255,255,255,0.22)", "rgba(10,20,40,0.18)", "rgba(255,255,255,0.30)", "rgba(17,19,24,0.18)");
-q("--ui-selected-pressed", "rgba(98,198,255,0.32)", "rgba(10,106,230,0.28)", "rgba(155,168,255,0.36)", "rgba(68,80,208,0.28)");
+q("--ui-chrome-pressed", "rgba(3,7,15,0.50)", "rgba(10,20,40,0.13)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.18)");
+q("--ui-selected-pressed", "rgba(98,198,255,0.24)", "rgba(10,106,230,0.28)", "rgba(155,168,255,0.36)", "rgba(68,80,208,0.28)");
 q("--ui-row-pressed", "rgba(255,255,255,0.17)", "rgba(8,88,200,0.19)", "rgba(255,255,255,0.25)", "rgba(17,19,24,0.18)");
 q("--ui-row-hover", "rgba(255,255,255,0.07)", "rgba(8,88,200,0.08)", "rgba(255,255,255,0.12)", "rgba(17,19,24,0.08)");
 q("--ui-state-pressed", "rgba(0,0,0,0.18)", "rgba(10,20,40,0.10)", "rgba(0,0,0,0.20)", "rgba(17,19,24,0.08)");
@@ -199,7 +199,7 @@ all("--ui-disabled-shadow", "none");
 all("--ui-disabled-opacity", "0.45");
 // Outline and text-only buttons (17.21). Own values: the edge stands on the bare shell (3:1 over the worst backdrop),
 // where the field edge has a fill inside it; the hover must be seen without a fill at rest; pressed is darker than hover.
-q("--ui-button-outline-border", "rgba(255,255,255,0.56)", "rgba(10,20,40,0.60)", "rgba(255,255,255,0.50)", "rgba(17,19,24,0.58)");
+q("--ui-button-outline-border", "rgba(255,255,255,0.56)", "rgba(10,20,40,0.63)", "rgba(255,255,255,0.50)", "rgba(17,19,24,0.58)");
 q("--ui-button-quiet-hover", "rgba(255,255,255,0.13)", "rgba(8,88,200,0.17)", "rgba(255,255,255,0.14)", "rgba(17,19,24,0.10)");
 q("--ui-button-quiet-pressed", "var(--ui-control-pressed-background)", "rgba(8,88,200,0.26)", "var(--ui-control-pressed-background)", "rgba(17,19,24,0.18)");
 all("--ui-readonly-text", "var(--ui-dim)");
@@ -361,7 +361,7 @@ fam("--ui-internal-window-content-padding", "8px 16px 14px 16px", "6px 12px 10px
 // ---- switch (changed from the brief after rendering: see brief section 17) ----
 q("--ui-switch-track-off", "rgba(10,15,30,0.45)", "rgba(10,28,60,0.13)", "var(--ui-control-background)", "rgba(17,19,24,0.15)");
 q("--ui-switch-track-off-hover", "rgba(26,34,54,0.50)", "rgba(10,28,60,0.20)", "var(--ui-control-hover-background)", "rgba(17,19,24,0.22)");
-q("--ui-switch-border-off", "rgba(255,255,255,0.60)", "rgba(10,20,40,0.62)", "var(--ui-border-control)", "rgba(17,19,24,0.58)");
+q("--ui-switch-border-off", "rgba(255,255,255,0.60)", "rgba(10,20,40,0.62)", "rgba(255,255,255,0.44)", "rgba(17,19,24,0.58)");
 q("--ui-switch-thumb-off", "#8493a8", "#ffffff", "#a7acb9", "#ffffff");
 q("--ui-switch-thumb-border", "transparent", "#586880", "transparent", "#585d6a");
 
