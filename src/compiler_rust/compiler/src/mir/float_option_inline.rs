@@ -1198,6 +1198,38 @@ fn f(x: f64) -> f64:
         assert_eq!((some, boxed, pack, readers, unpack), (0, 0, 0, 0, 0));
     }
 
+    /// `first` / `last` / `pop` of an `[f64]` bound to a local allocate nothing:
+    /// neither the box of the element nor the Option around it. Returned, they
+    /// make the one Option that leaves.
+    /// Bug: seed_jit_float_array_accessor_leaks_box_per_call_2026-12-24
+    #[test]
+    fn f64_array_accessor_boxes_only_what_escapes() {
+        for method in ["first", "last", "pop"] {
+            let src = format!(
+                "
+fn bound(a: [f64]) -> f64:
+    var b = a
+    val p: f64? = b.{method}()
+    p ?? 9.0
+
+fn returned(a: [f64]) -> f64?:
+    var b = a
+    b.{method}()
+"
+            );
+            assert_eq!(counts(&src, "bound"), (0, 0, 0, 0, 0), "{method}");
+            assert_eq!(counts(&src, "returned"), (1, 0, 1, 0, 0), "{method}");
+            let mir = crate::mir::lower_to_mir(&parse_and_lower(&src)).expect("mir lowering");
+            let boxing = format!("rt_array_{method}");
+            assert!(
+                !mir.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).any(
+                    |inst| matches!(inst, MirInst::Call { target, .. } if target.name() == boxing)
+                ),
+                "{method}"
+            );
+        }
+    }
+
     /// Escapes keep the one-word form: a returned local is packed at the read
     /// that feeds the `return`, and a parameter is unpacked without allocating.
     #[test]
