@@ -1,0 +1,190 @@
+"""
+# Stretched pictures under their own clip
+
+**Category:** Engine2D / Draw IR
+
+A soft shadow draws its edges from one small picture: a single pixel of it is
+repeated along the whole window. The command is therefore as wide as the picture
+times the window's width, and its clip shows only one pixel's share. The
+executor must scale that share and not the whole command. A whole command does
+not fit into memory: on SimpleOS the first frame of a theme with shadows ended
+with a request for 439 MB.
+"""
+
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 1%
+# @tag: unit, ui, draw_ir, engine2d
+
+use std.spec
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    draw_ir_batch,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_image_command,
+    draw_ir_rect,
+    draw_ir_rect_bounds
+}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    engine2d_draw_ir_adv_batch_with_images,
+    engine2d_draw_ir_render_composition_damaged_with_images,
+    engine2d_resolved_draw_ir_image
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val BG: u32 = 0xff000000u32
+val RED: u32 = 0xffff0000u32
+val GREEN: u32 = 0xff00ff00u32
+val BLUE: u32 = 0xff0000ffu32
+
+# A 12 x 6 picture of a 3 x 1 image stretched so that every source pixel covers
+# `share` px; the clip shows 8 x 2 px of the green one, from 2, 3 on.
+fn _pixels(share: i32, offset: i32) -> [u32]:
+    var engine = Engine2D.create_with_backend(12, 6, "software")
+    engine.clear(BG)
+    var command = draw_ir_image_command(
+        "edge", 2 - share - 4 - offset, 3 - offset, share * 3, share,
+        "image://edge", [])
+    command.clip_rect = draw_ir_rect_bounds(2 - offset, 3 - offset, 8, 2)
+    val batch = draw_ir_batch(
+        "edge", DRAW_IR_BACKEND_CPU,
+        draw_ir_embedding_config(
+            "surface", "window", offset, offset, 12, 6, 0, 1000, false),
+        [command])
+    val image = engine2d_resolved_draw_ir_image("image://edge", 3, 1, [RED, GREEN, BLUE])
+    val result = engine2d_draw_ir_adv_batch_with_images(engine, batch, false, [image])
+    engine.shutdown()
+    result.readback.pixels
+
+fn _wrong(pixels: [u32]) -> i64:
+    if pixels.len() != 72:
+        return -1
+    var wrong: i64 = 0
+    var i: i64 = 0
+    while i < 72:
+        val x = i % 12
+        val y = i / 12
+        val inside = x >= 2 and x < 10 and y >= 3 and y < 5
+        val want = if inside: GREEN else: BG
+        if pixels[i] != want:
+            wrong = wrong + 1
+        i = i + 1
+    wrong
+
+val W: i32 = 40
+val H: i32 = 30
+
+# 7 x 5 pixels that all differ, in colour and in how transparent they are.
+fn _source() -> [u32]:
+    var out: [u32] = []
+    var i: i64 = 0
+    while i < 35:
+        val alpha = (i * 7 + 10) as u32
+        val red = (i * 37 % 256) as u32
+        val green = (i * 91 % 256) as u32
+        val blue = (i * 53 % 256) as u32
+        out.push((alpha << 24) | (red << 16) | (green << 8) | blue)
+        i = i + 1
+    out
+
+fn _scene_commands(clip: [i32]):
+    """A plain ground and the picture at -3, 2 stretched to 37 x 23: no whole
+    number of pixels per source pixel. `clip` empty means no clip."""
+    var picture = draw_ir_image_command(
+        "picture", -3, 2, 37, 23, "image://picture", [])
+    if clip.len() == 4:
+        picture.clip_rect = draw_ir_rect_bounds(clip[0], clip[1], clip[2], clip[3])
+    [draw_ir_rect("ground", 0, 0, W, H, 0xff406080u32), picture]
+
+fn _scene_batch(clip: [i32]):
+    draw_ir_batch(
+        "scene", DRAW_IR_BACKEND_CPU,
+        draw_ir_embedding_config("root", "root", 0, 0, W, H, 0, 1000, false),
+        _scene_commands(clip))
+
+fn _full_paint(clip: [i32]) -> [u32]:
+    var engine = Engine2D.create_with_backend(W, H, "software")
+    engine.clear(BG)
+    val image = engine2d_resolved_draw_ir_image("image://picture", 7, 5, _source())
+    val result = engine2d_draw_ir_adv_batch_with_images(
+        engine, _scene_batch(clip), false, [image])
+    engine.shutdown()
+    result.readback.pixels
+
+# `inside` of the clip the pixels of the whole picture, `ground` elsewhere.
+fn _wrong_against(made: [u32], whole: [u32], clip: [i32]) -> i64:
+    if made.len() != 1200 or whole.len() != 1200:
+        return -1
+    var wrong: i64 = 0
+    var i: i64 = 0
+    while i < 1200:
+        val x = (i % 40) as i32
+        val y = (i / 40) as i32
+        val inside = x >= clip[0] and x < clip[0] + clip[2] and y >= clip[1] and y < clip[1] + clip[3]
+        val want = if inside: whole[i] else: 0xff406080u32
+        if made[i] != want:
+            wrong = wrong + 1
+        i = i + 1
+    wrong
+
+describe "a stretched picture with its own clip":
+    it "gives the pixels of the whole scaled picture at every clip position":
+        # The reference is the same command without a clip: the backend scales
+        # the whole picture. Clips begin and end inside a source pixel, at the
+        # picture's edges, and past them.
+        val whole = _full_paint([])
+        expect(whole[2 * 40]).to_not_equal(0xff406080u32)
+        var wrong: i64 = 0
+        var tried: i64 = 0
+        var left: i32 = 0
+        while left < 36:
+            for size in [1, 2, 5, 11]:
+                val clip: [i32] = [left, (left % 9) + 1, size as i32, (size + 2) as i32]
+                wrong = wrong + _wrong_against(_full_paint(clip), whole, clip)
+                tried = tried + 1
+            left = left + 1
+        expect(tried).to_equal(144)
+        expect(wrong).to_equal(0)
+
+    it "gives the same pixels on both sides of the quarter that decides who scales":
+        # The picture has 37 x 23 = 851 pixels. A clip of 212 is scaled here, one
+        # of 216 and larger ones are left to the backend.
+        val whole = _full_paint([])
+        var wrong: i64 = 0
+        for size in [[4, 53], [53, 4], [12, 17], [12, 18], [18, 12], [27, 8], [33, 22], [34, 23]]:
+            val clip: [i32] = [0, 2, size[0] as i32, size[1] as i32]
+            val shown_w = if clip[2] > 34: 34 else: clip[2]
+            val shown_h = if clip[3] > 23: 23 else: clip[3]
+            val shown: [i32] = [0, 2, shown_w, shown_h]
+            wrong = wrong + _wrong_against(_full_paint(clip), whole, shown)
+        expect(wrong).to_equal(0)
+
+    it "gives the same pixels when only a part is painted again":
+        val whole = _full_paint([])
+        val clip: [i32] = [5, 4, 21, 13]
+        val before = _full_paint(clip)
+        var wrong: i64 = 0
+        for damage in [[0, 0, 9, 9], [6, 5, 3, 2], [13, 9, 20, 17], [25, 16, 2, 2]]:
+            var engine = Engine2D.create_with_backend(W, H, "software")
+            engine.clear(BG)
+            # The surface holds the finished frame; one part of it is repeated.
+            engine.draw_image(0, 0, W, H, before)
+            val image = engine2d_resolved_draw_ir_image("image://picture", 7, 5, _source())
+            val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
+                engine,
+                draw_ir_composition("damage", "scene", DRAW_IR_BACKEND_CPU, [_scene_batch(clip)]),
+                [image],
+                [damage[0] as i64, damage[1] as i64, damage[2] as i64, damage[3] as i64], true)
+            engine = outcome.engine
+            expect(outcome.unsupported_kinds).to_equal("none")
+            wrong = wrong + _wrong_against(engine.read_pixels(), whole, clip)
+            engine.shutdown()
+        expect(wrong).to_equal(0)
+
+    it "shows the clipped share when the whole command is small":
+        expect(_wrong(_pixels(20, 0))).to_equal(0)
+
+    it "shows the same share when the whole command has billions of pixels":
+        expect(_wrong(_pixels(40000, 0))).to_equal(0)
+
+    it "keeps the clip in the batch's own coordinates":
+        expect(_wrong(_pixels(40000, 1))).to_equal(0)
