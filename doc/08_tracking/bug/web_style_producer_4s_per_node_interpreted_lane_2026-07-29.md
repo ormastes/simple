@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** wait-verify (2026-12-08 ARM64: `web_style_cascade_linear_scaling_spec.spl` 3/3 PASS `memo_hits=957`, `merged_cascade_decl_quota_spec.spl` 2/2 PASS, `web_style_jit_identity_spec.spl` 4/4 PASS; waiting-for: `linux-x86_64` headless showcase benchmark check of `examples/06_io/ui/web_render_file_gui.spl`). **Severity:** blocks the web × headless showcase cell on linux-x86_64.
+**Status:** closed (2026-12-23: the interpreter styles all 3498 nodes of the showcase page at 0.03 s a node, see `doc/08_tracking/evidence/vpclean_l9_2026-12-23.md`; the showcase program is still held up by `browser_session_open_html_showcase_slow_2026-12-23`). **Severity:** blocked the web × headless showcase cell on linux-x86_64.
 **Component:** `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl`
 (style producer loop, `budget-break` at line ~1876).
 
