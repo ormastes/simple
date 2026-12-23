@@ -1,6 +1,6 @@
 # Native code: an operator on two results of a generic call computes on their boxes
 
-**Status:** CLOSED (P1), fixed. Evidence: `doc/08_tracking/evidence/bugclose_v1_2026-12-23.md`
+**Status:** VERIFICATION PENDING. Fixed in source; the closure of 2026-12-23 is withdrawn, see the log of the row.
 **Date:** 2026-12-22
 
 A free generic function returns its `T` as a tagged word (a small integer is `value * 8`). With such a word on both sides of an operator, MIR lowering decoded neither. The program is `test/fixtures/repro/rel100_value_gaps/generic_result_pair.spl`.

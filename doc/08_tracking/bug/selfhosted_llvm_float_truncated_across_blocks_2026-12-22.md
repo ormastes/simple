@@ -1,6 +1,6 @@
 # Self-hosted LLVM backend: a float used in a later block loses its value
 
-**Status:** CLOSED (P1, 2026-12-23): fixed, checked on a Stage 2 built from the fix. See `doc/08_tracking/evidence/bugclose_c1_2026-12-23.md`
+**Status:** VERIFICATION PENDING. Fixed in source; the closure of 2026-12-23 is withdrawn, see the log of the row.
 **Date:** 2026-12-22
 
 ```simple
