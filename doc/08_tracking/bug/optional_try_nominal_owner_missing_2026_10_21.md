@@ -2,7 +2,7 @@
 
 ## 2026-11-03 permanent owner-propagation source candidate
 
-Status: **RESOLVED (2026-11-25)**. Root MIR fix landed in PR #6304 (`efbd310e067`, `optional_try_nominal_owner_spec.spl`) and `array.take` landed in PR #5106 (`6f22badafed`); reverted the `: SdnTable` workaround annotation and tag in `src/lib/nogc_async_mut/database/bug.spl`.
+Status: **VERIFICATION PENDING (P2)** — synced with bug shard (`crit_db_probe` fails to link on LLVM per 2026-12-22 log; previously marked RESOLVED 2026-11-25). Root MIR fix landed in PR #6304 (`efbd310e067`, `optional_try_nominal_owner_spec.spl`) and `array.take` landed in PR #5106 (`6f22badafed`); reverted the `: SdnTable` workaround annotation and tag in `src/lib/nogc_async_mut/database/bug.spl`.
 
 Current source still had the actual root gap: `lower_try_expr` decoded Optional
 payload bits but returned a nominal payload without its HIR declaration or

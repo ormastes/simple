@@ -1,0 +1,27 @@
+# Prevention for native_array_alloc_failure_silent_short_array_rc78_2026-12-23
+# and native_rt_alloc_null_unchecked_before_field_store_rc78_2026-12-23.
+# @req REQ-SSPEC-UNIT
+# Builds a Simple program with a self-hosted compiler and runs seven allocation
+# shapes (fill, push growth, objects, concat, slice, dict, map) out of memory.
+# Set SIMPLE_NATIVE_COMPILER to that compiler; without it the case is skipped.
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+describe "a native program that runs out of memory":
+    it "stops with the message in every allocation shape":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        if compiler == "":
+            skip("stops with the message in every allocation shape", "needs a self-hosted compiler; SIMPLE_NATIVE_COMPILER is unset")
+            return
+        val directory = "build/test/oom_stop_native_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(directory)).to_equal(true)
+        # The test runner exports itself as SIMPLE_BINARY; a build refuses another producer.
+        val (_out, _err, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "native-build", "--backend", "llvm",
+            "--threads", "2", "--source", "src/lib", "--entry-closure", "--entry", "test/03_system/native_oom_stop/oom_stop_main.spl",
+            "-o", directory + "/probe"], 140000)
+        expect(build_code).to_equal(0)
+        val (out, _run_err, code) = process_run_timeout("sh", ["test/01_unit/runtime/run_oom_stop_native_test.shs", directory + "/probe"], 120000)
+        expect(dir_remove_all(directory)).to_equal(true)
+        expect(out).to_contain("PASS - 7 modes stopped with the message")
+        expect(code).to_equal(0)

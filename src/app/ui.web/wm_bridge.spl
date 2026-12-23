@@ -11,7 +11,7 @@ use common.ui.capability.{Capability}
 use common.ui.capability_policy.{require_for_window}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_SIMPLE_WEB, ui_surface_kind_is_native_host, ui_surface_kind_supports_embedded_surface}
 use common.ui.window.{WindowManager}
-use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome, shared_wm_dispatch_pointer, shared_wm_translate_pointer_dispatch}
+use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome, shared_wm_dispatch_pointer, shared_wm_dispatch_translation}
 use common.ui.wm_runtime_dispatch.{WmRuntimeDispatchCommand, WmRuntimeShellState, wm_runtime_shell_state_empty, wm_runtime_apply_command, wm_runtime_command_from_shared_dispatch}
 use common.ui.access.{ui_access_canonical_id, ui_access_resolve_action_name}
 use common.ui.builder.{column, label, button, build_tree_with_title, with_width, with_height}
@@ -55,9 +55,16 @@ class WmBridge:
     session: UISession
     runtime_state: WmRuntimeShellState
     last_loop_marker: text
+    # Pointer state of the connection this bridge serves (see HostWmPointerLane).
+    pointer_lane: HostWmPointerLane
 
     static fn new(session: UISession) -> WmBridge:
-        return WmBridge(session: session, runtime_state: wm_runtime_shell_state_empty(), last_loop_marker: "")
+        WmBridge.for_lane(session, HostWmPointerLane.new())
+
+    static fn for_lane(session: UISession, lane: HostWmPointerLane) -> WmBridge:
+        """Bridge for one frame of a connection: the session is shared by every
+        connection, the pointer lane belongs to this one."""
+        return WmBridge(session: session, runtime_state: wm_runtime_shell_state_empty(), last_loop_marker: "", pointer_lane: lane)
 
 impl WmBridge:
 
@@ -348,18 +355,6 @@ impl WmBridge:
     fn handle_host_wm_pointer_loop_step(self, x: i32, y: i32, button: text, kind: text, width: i32, height: i32) -> Result<text, AuthError>:
         self.handle_host_wm_pointer_event(x, y, button, kind, width, height, 0, 0)
 
-    fn reconcile_host_wm_press(self, kind: text, buttons: i32):
-        """Forget a held press whose release never reached us.
-
-        A hover or wheel that reports no button held (buttons == 0) proves the
-        press is over: it was released outside the browser window, or it was the
-        synthetic down a taskbar click sends after its mouseup. Without this the
-        chrome-press rule would swallow hover until some later release.
-        buttons < 0 means the client did not say; the press then stays held."""
-        val normalized_kind = _host_wm_normalize_pointer_kind(kind)
-        if buttons == 0 and (normalized_kind == "move" or normalized_kind == "wheel"):
-            self.session.host_wm_press_origin = ""
-
     fn handle_host_wm_pointer_event(self, x: i32, y: i32, button: text, kind: text, width: i32, height: i32, delta_x: i32, delta_y: i32) -> Result<text, AuthError>:
         """One host pointer event: chrome dispatch (button-down only), then
         delivery of hover / release / wheel / body click to the content of the
@@ -369,7 +364,7 @@ impl WmBridge:
         val normalized_kind = _host_wm_normalize_pointer_kind(kind)
         # No content hover while a chrome press (titlebar drag, resize, desktop)
         # is held: the move belongs to that press, not to the content under it.
-        val held_origin = self.session.host_wm_press_origin
+        val held_origin = self.pointer_lane.press_origin
         if normalized_kind == "move" and held_origin == "chrome":
             self.last_loop_marker = "[host-wm] loop-step command=none kind=move content=none press=chrome"
             return Ok(self.last_loop_marker)
@@ -382,7 +377,7 @@ impl WmBridge:
         # and the shell-state update (each used to recompute it).
         val dispatch = shared_wm_dispatch_pointer(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2)
         val command = wm_runtime_command_from_shared_dispatch(dispatch)
-        val translation = shared_wm_translate_pointer_dispatch(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2, "cpu", dispatch).translation
+        val translation = shared_wm_dispatch_translation(scene, x, y, "cpu", dispatch)
         self.runtime_state = wm_runtime_apply_command(self.runtime_state, command)
         match self.apply_host_wm_runtime_command(command):
             Err(e):
@@ -393,13 +388,13 @@ impl WmBridge:
         # press started in window content. A press on chrome (titlebar drag,
         # buttons, edges, taskbar, desktop) or a release with no press seen
         # (the client forwards every raw mouseup) must not end as a content
-        # mouse_up. The bridge is rebuilt per frame, so the press origin lives
-        # on the session.
+        # mouse_up. The bridge is rebuilt per frame and the session is shared by
+        # every connection, so the press origin lives on the connection's lane.
         val press_origin = held_origin
         if normalized_kind == "down":
-            self.session.host_wm_press_origin = if command.kind == "window_focus": "content" else: "chrome"
+            self.pointer_lane.press_origin = if command.kind == "window_focus": "content" else: "chrome"
         elif normalized_kind == "up":
-            self.session.host_wm_press_origin = ""
+            self.pointer_lane.press_origin = ""
         val release_origin = if press_origin == "": "none" else: press_origin
         val content = if normalized_kind == "up" and press_origin != "content": "content=none press={release_origin}" else: self.deliver_host_wm_content_pointer(scene, taskbar.pinned.len() + taskbar.running.len(), x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
         self.last_loop_marker = "[host-wm] loop-step command={command.kind} target={command.target_id} app={command.app_id} window={command.window_id} handled={command.handled} component={translation.component_kind} local={translation.local_x},{translation.local_y} backend={translation.backend_target} {content}"
@@ -462,7 +457,10 @@ impl WmBridge:
             val binding = self.session.window_surfaces.for_window(command.window_id)
             if binding.is_none():
                 return Err(AuthError.Forbidden)
-            self.session.set_active_surface(binding.surface_id)
+            # host_taskbar_runtime_focus activates every surface except the
+            # native-host ones, so activating here too would do it twice.
+            if ui_surface_kind_is_native_host(binding.surface_kind):
+                self.session.set_active_surface(binding.surface_id)
             match host_taskbar_runtime_focus(self.session, binding.surface_id):
                 Err(_): return Err(AuthError.Forbidden)
                 Ok(_): return Ok(())
@@ -518,6 +516,9 @@ impl WmBridge:
 #     (same-position dedupe). Nothing is held back, so the final hover
 #     position is always delivered even when the pointer stops. Any press,
 #     release or wheel clears the dedupe so the next move is always sent;
+#   - held press: where this connection's current press started. It is kept per
+#     connection because every connection shares one UISession: another
+#     client's hover or release must not end this client's press;
 #   - denial reporting: while the host WM loop is disabled, only the first
 #     denied frame of a streak is reported (one CAP_DENIED toast); the next
 #     successful frame ends the streak.
@@ -539,12 +540,28 @@ class HostWmPointerLane:
     last_move_x: i32
     last_move_y: i32
     denied_reported: bool
+    # "" = no press held, "content" = started in window content, "chrome" = other.
+    press_origin: text
 
     static fn new() -> HostWmPointerLane:
-        return HostWmPointerLane(has_last_move: false, last_move_x: 0, last_move_y: 0, denied_reported: false)
+        return HostWmPointerLane(has_last_move: false, last_move_x: 0, last_move_y: 0, denied_reported: false, press_origin: "")
+
+fn _host_wm_pointer_lane_reconcile(mut lane: HostWmPointerLane, event: HostWmPointerEvent):
+    """Forget a held press whose release never reached us.
+
+    A hover or wheel that reports no button held (buttons == 0) proves the press
+    is over: it was released outside the browser window, or it was the synthetic
+    down a taskbar click sends after its mouseup. Without this the chrome-press
+    rule would swallow hover until some later release. buttons < 0 means the
+    client did not say; the press then stays held."""
+    val kind = _host_wm_normalize_pointer_kind(event.kind)
+    if event.buttons == 0 and (kind == "move" or kind == "wheel"):
+        lane.press_origin = ""
 
 pub fn host_wm_pointer_lane_admit(mut lane: HostWmPointerLane, event: HostWmPointerEvent) -> [HostWmPointerEvent]:
     """Events to deliver for one raw frame (0 or 1 event)."""
+    # Before the dedupe: a repeated hover is dropped but still ends a lost press.
+    _host_wm_pointer_lane_reconcile(lane, event)
     var out: [HostWmPointerEvent] = []
     if _host_wm_normalize_pointer_kind(event.kind) == "move":
         if lane.has_last_move and event.x == lane.last_move_x and event.y == lane.last_move_y:

@@ -348,3 +348,9 @@ workers). One run at 4 workers; the host load during it was not controlled.
 ## 2026-12-18 — Carbon Wave A W2 Windows Verification
 
 - Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) verified `blk_w5_win_mcp_32worker_hir_inflation` (32-worker HIR contention on `main_dispatch.spl`) remains open/unfixed; status stays **BLOCKED**.
+
+## 2026-12-23 w5a-lane3 Update (`63867a0a3d88bc791b760e216578efddff020026`)
+
+- `P3A` (`66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`) exited `2` with `CORE-E-OPTIONAL-TOOL` (slim-core).
+- `SEED` (`f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`) `--mode=interpreter` (`stage=seed`) passed `mcp_native_rc_deploy_reproducer_spec.spl` (`2/2`) and `mcp_native_helper_imports_spec.spl` (`3/3`). No `--entry-closure` build attempted.
+- Added `win_interp` and `win_stage4` selector groups, normalized `route_ref`, and kept `verification_pending` for `5C-5`. Evidence: `doc/08_tracking/evidence/wave5a_lane3_2026-12-23.md`.

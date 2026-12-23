@@ -1,4 +1,7 @@
 # Call-site argument count is never checked before codegen (2026-08-04)
+
+**Status:** CLOSED (P2) 2026-12-23: the last condition, a Stage 2 that rejects extra constructor arguments, is met; see [the evidence](../evidence/bugclose_c2_2026-12-23.md). The sections below are history.
+
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
