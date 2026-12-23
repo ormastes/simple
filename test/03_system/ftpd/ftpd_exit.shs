@@ -247,30 +247,39 @@ done
 release; stop
 
 # ---- the cost of a command does not depend on who else is connected
+# CPU time of the server per NOOP. One value moves by a factor of two on a busy
+# host, so: 20000 commands a value, without and with a crowd in turn, medians.
 config "limits:" "  max_connections: 300" "  max_connections_per_peer: 300" "  preauth_deadline_ms: 300000"; start
 cpu_ns() { cut -d' ' -f1 "/proc/$server/schedstat"; }
-cost() { # microseconds of server CPU per NOOP, one command at a time
+cost() { # nanoseconds of server CPU per NOOP, one command at a time
     before=$(cpu_ns)
     perl -MSocket -e 'socket(S, PF_INET, SOCK_STREAM, 0); connect(S, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) or exit 1; <S>;
-        for (1 .. 3000) { syswrite(S, "NOOP\r\n"); <S> =~ /^200/ or exit 1; }' "$port" || { echo 0; return; }
-    echo $(( ($(cpu_ns) - before) / 3000000 ))
+        for (1 .. 20000) { syswrite(S, "NOOP\r\n"); <S> =~ /^200/ or exit 1; }' "$port" || { echo 0; return; }
+    echo $(( ($(cpu_ns) - before) / 20000 ))
 }
-cost >/dev/null; fresh=$(cost); rm -f "$work/open" "$work/done"
-perl -MSocket -e 'for (1 .. 250) { my $s; socket($s, PF_INET, SOCK_STREAM, 0); connect($s, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) or exit 1;
-    push @all, $s; readline($s) =~ /^220/ or exit 1; } open(F, ">", $ARGV[1]); close(F); until (-e $ARGV[2]) { select(undef, undef, undef, 0.1); }' "$port" "$work/open" "$work/done" & crowd=$!
-n=0; until [ -e "$work/open" ] || [ $n -gt 300 ]; do n=$((n + 1)); sleep 0.1; done; [ -e "$work/open" ]; opened=$?
-beside=$(cost); touch "$work/done"; wait $crowd; sleep 1; after=$(cost)
-[ $opened -eq 0 ] && [ "$fresh" -gt 0 ] && [ "$beside" -gt 0 ] && [ "$after" -gt 0 ] && [ $((beside * 2)) -le $((fresh * 3)) ] && [ $((after * 2)) -le $((fresh * 3)) ]
-item $? "a command costs the same beside 250 idle connections" "$fresh us fresh, $beside beside, $after after"; stop
+median() { printf '%s\n' "$@" | sort -n | sed -n "$((($# + 1) / 2))p"; }
+cost >/dev/null; alone=$(cost); beside=""; opened=0
+for turn in 1 2 3 4 5; do
+    rm -f "$work/open" "$work/done"
+    perl -MSocket -e 'for (1 .. 250) { my $s; socket($s, PF_INET, SOCK_STREAM, 0); connect($s, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) or exit 1;
+        push @all, $s; readline($s) =~ /^220/ or exit 1; } open(F, ">", $ARGV[1]); close(F); until (-e $ARGV[2]) { select(undef, undef, undef, 0.1); }' "$port" "$work/open" "$work/done" & crowd=$!
+    n=0; until [ -e "$work/open" ] || [ $n -gt 600 ]; do n=$((n + 1)); sleep 0.1; done; [ -e "$work/open" ] && opened=$((opened + 1))
+    beside="$beside $(cost)"; touch "$work/done"; wait $crowd; sleep 1; alone="$alone $(cost)"
+done
+# shellcheck disable=SC2086
+{ m_alone=$(median $alone); m_beside=$(median $beside); }
+[ $opened -eq 5 ] && ! echo " $alone $beside " | grep -q ' 0 ' && [ $((m_beside * 2)) -le $((m_alone * 3)) ]
+item $? "a command costs the same beside 250 idle connections" "median $m_alone ns alone, $m_beside beside; alone $alone, beside$beside"; stop
 
 # ---- limits of a transfer
 config "stall_timeout_ms: 2000" "max_upload_bytes: 1000000"; start; hold
 passive; printf 'STOR stalled\r\n' >&3; await '^150'; { printf x; sleep 9; } | nc 127.0.0.1 "$dport" >/dev/null & slow=$!; t0=$(now_ms); await '^426'; rc=$?; t1=$(now_ms); kill $slow 2>/dev/null
 [ $rc -eq 0 ] && [ $((t1 - t0)) -ge 1500 ] && [ $((t1 - t0)) -lt 5000 ] && [ ! -e "$home/stalled" ]; item $? "a stalled upload ends" "426 after $((t1 - t0)) ms, limit 2 s"
-# The queue of a stalled download cannot be sent: after stall_timeout_ms the
-# pump still waits PUMP_CLOSE_GRACE_MS (pump_core.spl) for it, 5 s more are for
-# the host. By the clock: the waits of processor_wait.shs are only printed. The client keeps the connection open and
-# never reads, so only the server can end it, and its entry has to say so.
+# The bytes queued for a stalled download get no closing grace: the end comes
+# after stall_timeout_ms, not PUMP_CLOSE_GRACE_MS (5 s, pump_core.spl) later. By
+# the clock: the waits of processor_wait.shs are only printed. The client keeps
+# the connection open and never reads, so only the server can end it, and its
+# entry has to say so.
 { processor_wait_py; cat <<'PY'
 import ftplib, re, socket, sys, time
 port, server, audit, word = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
@@ -282,9 +291,9 @@ answer = f.getmultiline()[:3]
 t = time.time() * 1000 - t0; w = [1000 * x for x in waits(w, server, 'self')]
 ends = [int(re.search(r'"timestamp_ms":(\d+)', l)[1]) - t0 for l in open(audit) if 'action=read target=/f64 outcome=error reason=incomplete' in l]
 ended = ends[-1] if ends else -1
-print('%s after %d ms (without a processor: server %d, client %d), entry of the server after %d ms; stall_timeout_ms %d and PUMP_CLOSE_GRACE_MS %d' %
+print('%s after %d ms (without a processor: server %d, client %d), entry of the server after %d ms; stall_timeout_ms %d, without the %d of a closing grace' %
     (answer, t, w[0], w[1], ended, stall_ms, grace_ms))
-sys.exit(0 if answer == '426' and 0 < ended <= t + 1 and stall_ms + grace_ms - 100 <= t < stall_ms + grace_ms + 5000 else 1)
+sys.exit(0 if answer == '426' and 0 < ended <= t + 1 and stall_ms - 100 <= t < stall_ms + grace_ms - 500 else 1)
 PY
 } >"$work/unread.py"
 said=$(python3 -I "$work/unread.py" "$port" "$server" "$work/audit.log" "$work/pw" 2>&1); item $? "a download nobody reads ends" "$(echo "$said" | tail -1)"
@@ -312,14 +321,6 @@ nc 127.0.0.1 "$dport" | { i=0; while [ $i -lt 16 ]; do dd bs=1048576 count=1 ifl
 await '^226' && [ "$(cat "$work/out/slow")" = "$(cksum <"$work/f64")" ]; item $? "8 s download with a 3 s idle timeout" "$(( $(now_ms) - t0 )) ms"
 : >"$work/ctl"; sleep 5; (trap '' PIPE; printf 'NOOP\r\n' >&3) 2>/dev/null; sleep 0.5; ! grep -q '^200' "$work/ctl" && grep -q '^421' "$work/ctl"; item $? "the timeout still ends an idle session" "$(grep '^421' "$work/ctl" | tr -d '\r')"
 release; stop
-
-# ---- failed logins outlive a killed server: after three the next waits 4 s
-config; start; : >"$work/out/r"
-{ printf 'USER zed\r\nPASS no1\r\nPASS no2\r\nPASS no3\r\n'; sleep 15; } | nc -s 127.0.0.9 127.0.0.1 "$port" >"$work/out/r" & guess=$!
-n=0; until [ "$(grep -c '^530' "$work/out/r")" -eq 3 ] || [ $n -gt 140 ]; do n=$((n + 1)); sleep 0.1; done
-kill -9 "$server"; wait "$server" 2>/dev/null; kill $guess 2>/dev/null; start; t0=$(now_ms)
-{ printf 'USER zed\r\nPASS no4\r\n'; sleep 7; } | nc -s 127.0.0.9 127.0.0.1 "$port" | while read -r line; do echo "$(( $(now_ms) - t0 )) $line"; done >"$work/out/s"
-again=$(awk '/ 530/{print $1; exit}' "$work/out/s"); [ "${again:-0}" -ge 2500 ]; item $? "failed logins still count after a kill" "530 after ${again:-none} ms"; stop
 
 # ---- the table of failed logins is read back after an orderly end and after a
 # kill. Six failures: the address has to wait 32 s, and above 5 s the answer is
