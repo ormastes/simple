@@ -154,6 +154,38 @@ describe "PostgreSQL extended query protocol":
         expect(bad[5]).to_equal("ZI")
         expect(count_rows(peer)).to_equal(4)
 
+    it "undoes the batch when a later message is refused before it runs":
+        val peer = new_peer()
+        val insert = parse_message("", "INSERT INTO t (id) VALUES ($1)", [])
+        val refused = peer.send([(80, insert), (66, bind_message(["5"])), (69, EXECUTE_ALL),
+            (66, bind_message(["abc"])), (69, EXECUTE_ALL), (83, [])])
+        expect(tags(refused)).to_equal("12CEZ")
+        expect(count_rows(peer)).to_equal(2)
+        peer.query("BEGIN", [])
+        peer.query("DELETE FROM t", [])
+        expect(peer.query("SELECT id FROM t WHERE id = $1", ["abc"])[2]).to_equal("ZE")
+        expect(peer.query("COMMIT", [])[3]).to_equal("CROLLBACK|")
+        expect(count_rows(peer)).to_equal(2)
+
+    it "sends binary values in the type it announced":
+        val peer = new_peer()
+        # No row has id 0, so the sum is announced as text before a value is bound.
+        peer.send([(80, parse_message("s", "SELECT sum(n) FROM t WHERE id = $1", [])), (68, [83] + cstr("s")), (83, [])])
+        val sum = peer.send([(66, bind_message(["1"], [1], "", "s")), (69, EXECUTE_ALL), (83, [])])
+        expect(sum[1]).to_equal("D|~|||~10")
+        peer.server.simple_query(peer.session.session, "INSERT INTO t (id, x) VALUES (8, 5), (9, 'abc')")
+        val mixed = peer.query("SELECT x FROM t WHERE id > $1 ORDER BY id", ["7"], [], [1])
+        expect(mixed[3]).to_equal("D|~|||~5")
+        expect(mixed[4]).to_equal("D|~|||~abc")
+
+    it "compares an untyped parameter alike with and without a join":
+        val peer = new_peer()
+        peer.server.simple_query(peer.session.session, "CREATE TABLE m (id INTEGER, v BLOB); INSERT INTO m VALUES (1, 5)")
+        peer.server.simple_query(peer.session.session, "CREATE TABLE j (id INTEGER, mid INTEGER); INSERT INTO j VALUES (7, 1)")
+        # Declared as text, so that the column does not decide the type.
+        expect(tags(peer.query("SELECT id FROM m WHERE v = $1", ["5"], [25]))).to_equal("12TDCZ")
+        expect(tags(peer.query("SELECT j.id FROM j JOIN m ON m.id = j.mid WHERE m.v = $1", ["5"], [25]))).to_equal("12TDCZ")
+
     it "leaves a transaction the client opened to the client":
         val peer = new_peer()
         expect(peer.query("BEGIN", [])[4]).to_equal("ZT")

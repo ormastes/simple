@@ -24,6 +24,10 @@ class PgPrepared:
     sql: text
     # One type OID per parameter, 0 where neither the client nor a column tells.
     types: [i64]
+    # Result types announced by Describe; empty before that.
+    announced: [i64]
+
+    fn size() -> i64: self.sql.byte_len() + self.types.len() * 8
 
 class PgPortal:
     sql: text
@@ -31,7 +35,8 @@ class PgPortal:
     size: i64
     # Result formats as sent by Bind: none, one for all columns, or one each.
     formats: [i64]
-    # Type OIDs of the result columns, set with `response`.
+    # Type OIDs of the result columns: as announced for the statement, else set
+    # with `response`.
     oids: [i64]
     # Set once the statement ran: by Execute, for a query already by Describe.
     response: PgResponse?
@@ -98,13 +103,12 @@ class PgExtendedSession:
         self.skipping = true
         pgwire_error(sqlstate, message)
 
-    # A statement of the client failed: also its open transaction, if any.
     me _failed(response: PgResponse) -> [u8]:
         self._refuse(response.sqlstate, response.message)
 
     fn _kept_bytes() -> i64:
         var total = 0
-        for name in self.statements.keys(): total = total + self.statements[name].sql.byte_len()
+        for name in self.statements.keys(): total = total + name.byte_len() + self.statements[name].size()
         for name in self.portals.keys(): total = total + self.portals[name].size
         total
 
@@ -113,12 +117,14 @@ class PgExtendedSession:
         if tag == 83: return self._sync(server)
         if self.skipping or tag == 72: return []
         val input = PgPayload(bytes: payload, at: 0, ok: true)
-        match tag:
+        val answer = match tag:
             80: self._parse(server, input)
             66: self._bind(input)
             68: self._describe(server, input)
             69: self._execute(server, input, sync_follows, max_response)
             _: self._close(input)
+        if self.skipping: server.fail_transaction(self.session)
+        answer
 
     me _parse(server: PostgresMimicServer, input: PgPayload) -> [u8]:
         val name = input.string()
@@ -134,8 +140,6 @@ class PgExtendedSession:
             return self._refuse("42P05", "prepared statement \"{name}\" already exists")
         val only = if parts.len() == 0: "" else: parts[0]
         val full = self.statements.keys().len() >= PG_MAX_STATEMENTS
-        if full or self._kept_bytes() + only.byte_len() > PG_MAX_KEPT_BYTES:
-            return self._refuse("53000", "too many prepared statements; close some")
         val needed = sql_parameter_count(only)
         if needed > 65535: return self._refuse("54023", "too many parameters")
         while types.len() < needed: types.push(0)
@@ -143,7 +147,10 @@ class PgExtendedSession:
             val inferred = server.parameter_types(only)
             for i in 0..min(types.len(), inferred.len()):
                 if types[i] == 0: types[i] = inferred[i]
-        self.statements[name] = PgPrepared(sql: only, types: types)
+        val wanted = PgPrepared(sql: only, types: types, announced: [])
+        if full or self._kept_bytes() + name.byte_len() + wanted.size() > PG_MAX_KEPT_BYTES:
+            return self._refuse("53000", "too many prepared statements; close some")
+        self.statements[name] = wanted
         pgwire_message(49, [])
 
     me _bind(input: PgPayload) -> [u8]:
@@ -177,7 +184,7 @@ class PgExtendedSession:
             else:
                 params.push(DbValue.Null)
         self.portals[name] = PgPortal(sql: prepared.sql, params: params, size: input.bytes.len(),
-            formats: results, oids: [], response: None, sent: 0, done: false)
+            formats: results, oids: prepared.announced, response: None, sent: 0, done: false)
         pgwire_message(50, [])
 
     me _describe(server: PostgresMimicServer, input: PgPayload) -> [u8]:
@@ -198,9 +205,9 @@ class PgExtendedSession:
         if not self.statements.contains_key(name):
             return self._refuse("26000", "prepared statement \"{name}\" does not exist")
         val prepared = self.statements[name]
-        var out = pgwire_be16(prepared.types.len())
-        for oid in prepared.types: out = out + pgwire_be32(if oid == 0: 25 else: oid)
-        out = pgwire_message(116, out)
+        val listed = PgWireRowWriter(bytes: pgwire_be16(prepared.types.len()))
+        for oid in prepared.types: listed.be32(if oid == 0: 25 else: oid)
+        val out = pgwire_message(116, listed.bytes)
         if not server.returns_rows(prepared.sql): return out + pgwire_message(110, [])
         # ponytail: names and types come from a run with every parameter 0. A
         # computed column without a value in that run is announced as text; a
@@ -209,7 +216,9 @@ class PgExtendedSession:
         for oid in prepared.types: zeros.push(DbValue.Integer(value: 0))
         val probe = server.execute(self.session, prepared.sql, zeros)
         if probe.kind == PgResponseKind.ErrorResponse: return self._failed(probe)
-        out + pgwire_describe_columns(probe.columns, pgwire_column_oids(probe.columns, probe.rows, server.row_types), [])
+        prepared.announced = pgwire_column_oids(probe.columns, probe.rows, server.row_types)
+        self.statements[name] = prepared
+        out + pgwire_describe_columns(probe.columns, prepared.announced, [])
 
     # The rows of a portal, read once.
     me _read(server: PostgresMimicServer, name: text) -> PgResponse:
@@ -217,7 +226,10 @@ class PgExtendedSession:
         if val Some(before) = portal.response: return before
         val response = server.execute(self.session, portal.sql, portal.params)
         portal.response = Some(response)
-        portal.oids = pgwire_column_oids(response.columns, response.rows, server.row_types)
+        if portal.oids.len() != response.columns.len():
+            portal.oids = pgwire_column_oids(response.columns, response.rows, server.row_types)
+        # Roughly what the rows take until the next Sync.
+        portal.size = portal.size + response.rows.len() * response.columns.len() * 16
         self.portals[name] = portal
         response
 
@@ -249,7 +261,8 @@ class PgExtendedSession:
         var out = PgWireRowWriter(bytes: [])
         var i = portal.sent
         while i < end:
-            out.data_row(response.rows[i].values, binary)
+            if not out.data_row(response.rows[i].values, binary, portal.oids):
+                return self._refuse("22P03", "a value does not fit the announced type of its column; ask for text")
             if out.bytes.len() > max_response:
                 return self._refuse("54000", "the result is larger than {max_response} bytes; use LIMIT")
             i = i + 1

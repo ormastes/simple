@@ -76,15 +76,15 @@ fn pgwire_row_description(columns: [text], rows: [DbRow]) -> [u8]:
 
 # `binary` says per column whether its values follow in binary; [] = none do.
 fn pgwire_describe_columns(columns: [text], oids: [i64], binary: [bool]) -> [u8]:
-    var payload = pgwire_be16(columns.len())
+    var payload = PgWireRowWriter(bytes: pgwire_be16(columns.len()))
     var i = 0
     while i < columns.len():
         # Text format with unknown table/attribute, variable width.
-        payload = payload + pgwire_cstring(columns[i]) + pgwire_be32(0) + pgwire_be16(0) +
+        payload.append(pgwire_cstring(columns[i]) + pgwire_be32(0) + pgwire_be16(0) +
             pgwire_be32(oids[i]) + pgwire_be16(65535) + pgwire_be32(4294967295) +
-            pgwire_be16(if i < binary.len() and binary[i]: 1 else: 0)
+            pgwire_be16(if i < binary.len() and binary[i]: 1 else: 0))
         i = i + 1
-    pgwire_message(84, payload)
+    pgwire_message(84, payload.bytes)
 
 fn _pgwire_blob_text(bytes: [u8]) -> text:
     val digits = "0123456789abcdef"
@@ -116,25 +116,45 @@ class PgWireRowWriter:
         self.be32((value >> 32) & 4294967295)
         self.be32(value & 4294967295)
 
-    # One value in the binary format of its kind.
-    me binary_cell(value: DbValue):
+    # One value in the binary format of the announced type `oid`, whatever kind
+    # the value has. False when it cannot be written as that type.
+    me binary_cell(value: DbValue, oid: i64) -> bool:
+        if value.is_null():
+            self.be32(4294967295)
+            return true
+        if oid == 25:
+            self.text_cell(value)
+            return true
         match value:
-            DbValue.Null: self.be32(4294967295)
             DbValue.Integer(number):
+                if oid != 20 and oid != 701: return false
                 self.be32(8)
-                self.be64(number)
+                self.be64(if oid == 20: number else: f64_to_bits(number as f64) as i64)
             DbValue.Real(number):
+                if oid != 701: return false
                 self.be32(8)
                 self.be64(f64_to_bits(number) as i64)
             DbValue.Bool(flag):
+                if oid != 16: return false
                 self.be32(1)
                 self.bytes.push(if flag: 1.to_u8() else: 0.to_u8())
             DbValue.Blob(blob):
+                if oid != 17: return false
                 self.be32(blob.len())
                 self.append(blob)
-            DbValue.Text(shown): self.cell(shown)
+            _: return false
+        true
 
-    me data_row(values: [DbValue], binary: [bool] = []):
+    me text_cell(value: DbValue):
+        match value:
+            DbValue.Null: self.be32(4294967295)
+            DbValue.Bool(flag): self.cell(if flag: "t" else: "f")
+            DbValue.Blob(blob): self.cell(_pgwire_blob_text(blob))
+            other: self.cell(other.to_text())
+
+    # `binary` and `oids` per column; without them every value is text. False
+    # when a value does not fit the type announced for its binary column.
+    me data_row(values: [DbValue], binary: [bool] = [], oids: [i64] = []) -> bool:
         self.bytes.push(68.to_u8())
         val start = self.bytes.len()
         self.be32(0)
@@ -143,18 +163,15 @@ class PgWireRowWriter:
         for column in 0..values.len():
             val value = values[column]
             if column < binary.len() and binary[column]:
-                self.binary_cell(value)
-                continue
-            match value:
-                DbValue.Null: self.be32(4294967295)
-                DbValue.Bool(flag): self.cell(if flag: "t" else: "f")
-                DbValue.Blob(blob): self.cell(_pgwire_blob_text(blob))
-                other: self.cell(other.to_text())
+                if not self.binary_cell(value, oids[column]): return false
+            else:
+                self.text_cell(value)
         val length = pgwire_be32(self.bytes.len() - start)
         var i = 0
         while i < 4:
             self.bytes[start + i] = length[i]
             i = i + 1
+        true
 
 fn pgwire_encode_startup(responses: [PgResponse], max_response: i64 = PGWIRE_DEFAULT_MAX_RESPONSE) -> Result<[u8], text>:
     var encoded: [u8] = []
