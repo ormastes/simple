@@ -6,6 +6,7 @@
 use compiler.hir.hir_types.*
 use compiler.hir.primitive_method_identity.{hir_primitive_impl_method_name}
 use compiler.hir.hir_definitions.*
+use compiler.hir.module_initialization_order.{initializer_is_assignment, initializer_is_statement}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserFunction, ImportItem, Param}
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
@@ -945,10 +946,17 @@ impl HirLowering:
             symbol = self.symbols.define(const_.name, SymbolKind.Const, None, const_.span, effective_visibility, false, mod_name)
         val shape_type = if const_.has_type_:
             self.lower_type(const_.type_)
+        elif initializer_is_statement(const_.name):
+            # A top-level statement runs for its effect; its value is dropped.
+            HirType(kind: HirTypeKind.Unit, span: const_.span)
         else:
             self.unannotated_const_type(const_.value, const_.span)
         val value = if const_.has_type_:
             self.lower_hir_contextual_integer_initializer(const_.value, shape_type)
+        elif initializer_is_statement(const_.name) and initializer_is_assignment(const_.value):
+            # Only a statement can assign, so it goes in a block of its own.
+            val assignment = Stmt(kind: StmtKind.Expr(const_.value), span: const_.span)
+            self.lower_hir_expr(Expr(kind: ExprKind.Block(Block(stmts: [assignment], span: const_.span)), span: const_.span))
         else:
             self.lower_hir_expr(const_.value)
         val type_ = match shape_type.kind:

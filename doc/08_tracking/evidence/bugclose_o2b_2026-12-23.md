@@ -83,13 +83,13 @@ The Rust edit in `driver/src/main.rs` was not compiled.
 ### Child output and pids
 
 The test program of the C runtime runs with a 64 KiB limit and with `kill` replaced by a recorder.
-Unfixed, it ends with `panic: out of memory` on endless output, and it records `kill(-1)` for pid
-4294967295. The real limit is 256 MiB on one stream, on POSIX only; the Windows path stays unlimited.
+Unfixed, it ends with `panic: out of memory` on endless output. The real limit is 256 MiB on one stream, on POSIX only; the Windows path stays unlimited.
 The child is not killed at the limit: one that ignores SIGPIPE, or stops writing without ending,
 keeps the caller waiting. The buffer no longer doubles past the limit (it reached 512 MiB). A program that needs more from one child
 now gets an error. The C compile
 gate passes (495 files) and the out-of-memory test still passes.
-The pid checks in `platform/unix_common.h` were compiled but not run.
+The check of a pid above INT32_MAX landed from another lane at the same time (1ace898b134); the
+merge keeps that version.
 
 ### Block-device open
 
@@ -104,7 +104,7 @@ Old seed, with the fixes: debug_broker owner_loop 3/3, worker_default_isolation 
 owner_worker_isolation 3/3; bootstrap_builder transport 3/3, transport_identity 5/5; SCV
 split_live_path 2/2, writer_lock_prevention 2/2, writer_lock_repro 1/1, file_identity 16/16,
 identity_corrections 7/7; privdrop_v1 16/16; text_extern_abi_ptr_len_registry 5/5;
-retained_file_metadata_record 3/3, retained_file_windows_abi 2/2. identity_merge 3/3. New seed: 14 session, CSRF and web_framework specs, 98 examples, all pass.
+retained_file_metadata_record 3/3, retained_file_windows_abi 2/2. identity_merge 3/3 (after the review again: two examples in one run, which then met its 900 s limit, and the third alone). New seed: 14 session, CSRF and web_framework specs, 98 examples, all pass.
 No new direct `rt_*` call: 6537 at the base and at the tip. The recorded baseline of 6290 was
 already exceeded at the base.
 
