@@ -346,6 +346,14 @@ fn every_argument_shape_fits_an_optional_parameter_of_every_callee() {
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
 
+/// The default of an absent `bool?` came as a raw word and was read as an integer:
+/// `false` gave true as an argument, `true` gave false as a result.
+#[test]
+fn a_bool_default_of_an_absent_optional_is_itself() {
+    let source = "fn none() -> bool?: nil\nfn ask(b: bool) -> i64: if b: 1 else: 0\nfn or(x: bool?, d: bool) -> bool: x.unwrap_or(d)\nfn yes(x: bool?) -> bool: x.unwrap_or(true)\nfn no(x: bool?) -> bool: x.unwrap_or(false)\nfn probe() -> i64:\n    val p = none()\n    val q: bool? = false\n    val w: bool? = true\n    val r = p.unwrap_or(false)\n    var s = ask(p.unwrap_or(false)) + 2 * ask(r) + 4 * ask(no(p)) + 8 * ask(or(p, false))\n    s = s + 16 * ask(q.unwrap_or(true)) + 32 * ask(or(q, true)) + 64 * ask(yes(q))\n    s = s + 128 * ask(not p.unwrap_or(true)) + 256 * ask(not yes(p)) + 512 * ask(not or(p, true)) + 1024 * ask(not no(w))\n    if p.unwrap_or(false): s = s + 2048\n    s\n";
+    assert_eq!(run_jit_function(source, "probe"), 0);
+}
+
 /// Every way to read a present float: 0.1 has low mantissa bits, which a wrong
 /// decoder loses. `expect` still loses them, so it is only near:
 /// seed_jit_f64_option_unwrap_or_expect_try_readers_lossy_2026-11-27.
