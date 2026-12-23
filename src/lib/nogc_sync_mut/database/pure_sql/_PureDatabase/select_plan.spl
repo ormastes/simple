@@ -447,15 +447,33 @@ fn _bound_count(literal: i64, param: i64, params: [DbValue], scope: _PxScope) ->
     scope.error = if scope.error != "": scope.error else: "LIMIT and OFFSET need an integer"
     0
 
-# Type a table declares for this output column; None for a computed one.
-fn _declared_type_of(px: _Px, sources: [_PureTable], offsets: [i32]) -> PureColumnTypeV1?:
+# Type of this output column as far as the statement alone fixes it: that of a
+# table column, constant, CAST or simple aggregate. None for anything else.
+fn _declared_type_of(px: _Px, scope: _PxScope, sources: [_PureTable], offsets: [i32]) -> PureColumnTypeV1?:
+    if px.op == _PX_CONST and px.name != "$":
+        return match px.value:
+            DbValue.Integer(_): Some(PureColumnTypeV1.Integer)
+            DbValue.Real(_): Some(PureColumnTypeV1.Real)
+            DbValue.Bool(_): Some(PureColumnTypeV1.Boolean)
+            _: None
+    if px.op == _PX_CAST:
+        if px.affinity == _AFF_INTEGER: return Some(PureColumnTypeV1.Integer)
+        if px.affinity == _AFF_REAL: return Some(PureColumnTypeV1.Real)
+        return None
     if px.op != _PX_SLOT: return None
+    # The slots after the tables' own hold the aggregates.
+    val extra = px.slot as i64 - scope.names.len()
+    if extra >= 0:
+        if extra >= scope.aggregates.len(): return None
+        val aggregate = scope.aggregates[extra]
+        if aggregate.name == "count": return Some(PureColumnTypeV1.Integer)
+        if aggregate.name == "avg" or aggregate.name == "total": return Some(PureColumnTypeV1.Real)
+        if aggregate.args.len() != 1 or aggregate.args[0].slot >= scope.names.len(): return None
+        return _declared_type_of(aggregate.args[0], scope, sources, offsets)
     var si = sources.len() - 1
     while si > 0 and offsets[si] > px.slot: si = si - 1
     if si < 0 or not sources[si].schema_known: return None
-    # The slots after the last table hold the aggregates.
-    val at = px.slot - offsets[si]
-    if at < sources[si].types.len(): Some(sources[si].types[at]) else: None
+    Some(sources[si].types[px.slot - offsets[si]])
 
 fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureSelectRun) -> Result<[DbRow], DbError>:
     val scope = _px_scope(params)
@@ -523,7 +541,7 @@ fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureS
                 named_px.push(px)
     run.columns = columns
     run.column_types = []
-    for px in outputs: run.column_types.push(_declared_type_of(px, sources, offsets))
+    for px in outputs: run.column_types.push(_declared_type_of(px, scope, sources, offsets))
     scope.alias_names = named
     scope.aliases = named_px
     scope.allow_aggregates = false
