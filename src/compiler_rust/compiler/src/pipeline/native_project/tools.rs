@@ -778,11 +778,18 @@ fn build_c_runtime_library(
         // rt_array_*/rt_value_int owners already in runtime_native.c.
         "runtime_socket_nonblock.c",
         "runtime_retained_private_credential_v1.c",
+        // Privilege drop and dropping spawn (18 rt_privcred_*_v1 and
+        // rt_privspawn_*_v1 functions), self-contained; hosts other than Linux
+        // and FreeBSD get an unsupported status.
+        "runtime_privdrop_v1.c",
+        // The hex pair: weak here, a hosted web server brings its own.
+        "runtime_wire_hex.c",
         "runtime_local_unix_v1.h",
         "runtime_local_unix_transfer_v1.h",
         "runtime_local_unix_bridge_v1.h",
         "runtime_process_tree.h",
         "runtime_retained_private_credential_v1.h",
+        "runtime_privdrop_v1.h",
         "runtime_workspace_storage_v1.h",
         "runtime_value.h",
         "runtime.h",

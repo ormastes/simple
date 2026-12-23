@@ -8,6 +8,29 @@ use crate::value::{format_f64_display, Env, Value};
 use simple_parser::ast::{Argument, ClassDef, FunctionDef};
 use std::collections::HashMap;
 
+/// The arguments of an integer method, evaluated: only as many as it reads.
+#[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
+fn int_method_args(
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Vec<Value>, CompileError> {
+    let arity = match method {
+        "clamp" => 2,
+        "min" | "max" | "pow" | "up_to" | "down_to" | "gcd" | "lcm" | "digits" | "fdiv" => 1,
+        _ => 0,
+    };
+    let mut evaluated = Vec::with_capacity(arity);
+    for arg in args.iter().take(arity) {
+        evaluated.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
+    }
+    Ok(evaluated)
+}
+
 /// Handle Int methods
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub fn handle_int_methods(
@@ -20,6 +43,70 @@ pub fn handle_int_methods(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
+    if method == "times" {
+        let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+        return int_times(n, func, functions, classes, enums, impl_methods).map(Some);
+    }
+    let values = int_method_args(method, args, env, functions, classes, enums, impl_methods)?;
+    handle_int_method_values(n, method, &values)
+}
+
+/// Handle the methods of an unsigned integer
+#[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
+pub fn handle_uint_methods(
+    value: u64,
+    width: u8,
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    if method == "times" {
+        return handle_int_methods(value as i64, method, args, env, functions, classes, enums, impl_methods);
+    }
+    let values = int_method_args(method, args, env, functions, classes, enums, impl_methods)?;
+    handle_uint_method_values(value, width, method, &values)
+}
+
+/// `n.times(f)`: calls `f` with 0 to n - 1 and gives the array of the results.
+pub(crate) fn int_times(
+    n: i64,
+    func: Value,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    // Call a function n times, returning array of results
+    let mut results = Vec::new();
+    if let Value::Lambda {
+        params,
+        body,
+        env: captured,
+    } = func
+    {
+        let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
+        for i in 0..n.max(0) {
+            let mut local_env = Env::clone(&captured);
+            if let Some(param) = params.first() {
+                local_env.insert(param.clone(), Value::Int(i));
+            }
+            let result = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+            results.push(result);
+        }
+    }
+    Ok(Value::array(results))
+}
+
+/// Integer methods on arguments that are values already: the one list for a
+/// direct call (`handle_int_methods`) and for a call on the result of another
+/// call (`method_dispatch`). `times` calls a function and is `int_times`.
+/// Bug: seed_interp_chained_int_methods_missing_2026-12-23
+pub(crate) fn handle_int_method_values(n: i64, method: &str, args: &[Value]) -> Result<Option<Value>, CompileError> {
+    let arg_int = |index: usize, default: i64| args.get(index).and_then(|v| v.as_int().ok()).unwrap_or(default);
     let result = match method {
         "abs" => Value::Int(n.abs()),
         "sign" | "signum" => Value::Int(n.signum()),
@@ -46,48 +133,20 @@ pub fn handle_int_methods(
         }
         "to_string" | "to_text" => Value::text(n.to_string()),
         "clamp" => {
-            let min = eval_arg(
-                args,
-                0,
-                Value::Int(i64::MIN),
-                env,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?
-            .as_int()
-            .unwrap_or(i64::MIN);
-            let max = eval_arg(
-                args,
-                1,
-                Value::Int(i64::MAX),
-                env,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?
-            .as_int()
-            .unwrap_or(i64::MAX);
+            let min = arg_int(0, i64::MIN);
+            let max = arg_int(1, i64::MAX);
             Value::Int(n.clamp(min, max))
         }
         "min" => {
-            let other = eval_arg(args, 0, Value::Int(n), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(n);
+            let other = arg_int(0, n);
             Value::Int(n.min(other))
         }
         "max" => {
-            let other = eval_arg(args, 0, Value::Int(n), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(n);
+            let other = arg_int(0, n);
             Value::Int(n.max(other))
         }
         "pow" => {
-            let exp = eval_arg(args, 0, Value::Int(1), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(1) as u32;
+            let exp = arg_int(0, 1) as u32;
             Value::Int(n.saturating_pow(exp))
         }
         "bit_count" | "count_ones" => Value::Int(n.count_ones() as i64),
@@ -96,49 +155,21 @@ pub fn handle_int_methods(
         "to_hex" => Value::text(format!("{:x}", n)),
         "to_bin" => Value::text(format!("{:b}", n)),
         "to_oct" => Value::text(format!("{:o}", n)),
-        "times" => {
-            // Call a function n times, returning array of results
-            let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            let mut results = Vec::new();
-            if let Value::Lambda {
-                params,
-                body,
-                env: captured,
-            } = func
-            {
-                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                for i in 0..n.max(0) {
-                    let mut local_env = Env::clone(&captured);
-                    if let Some(param) = params.first() {
-                        local_env.insert(param.clone(), Value::Int(i));
-                    }
-                    let result = evaluate_expr(&body, &mut local_env, functions, classes, enums, impl_methods)?;
-                    results.push(result);
-                }
-            }
-            Value::array(results)
-        }
         "up_to" => {
             // Create range from self to n (exclusive)
-            let end = eval_arg(args, 0, Value::Int(n), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(n);
+            let end = arg_int(0, n);
             let range: Vec<Value> = (n..end).map(Value::Int).collect();
             Value::array(range)
         }
         "down_to" => {
             // Create range from self down to n (exclusive)
-            let end = eval_arg(args, 0, Value::Int(0), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(0);
+            let end = arg_int(0, 0);
             let range: Vec<Value> = (end..n).rev().map(Value::Int).collect();
             Value::array(range)
         }
         "gcd" => {
             // Greatest common divisor
-            let other = eval_arg(args, 0, Value::Int(0), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(0);
+            let other = arg_int(0, 0);
             fn gcd(mut a: i64, mut b: i64) -> i64 {
                 // Use Euclidean algorithm
                 a = a.abs();
@@ -154,9 +185,7 @@ pub fn handle_int_methods(
         }
         "lcm" => {
             // Least common multiple
-            let other = eval_arg(args, 0, Value::Int(0), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(0);
+            let other = arg_int(0, 0);
             fn gcd(mut a: i64, mut b: i64) -> i64 {
                 a = a.abs();
                 b = b.abs();
@@ -177,9 +206,7 @@ pub fn handle_int_methods(
         "digits" => {
             // Return array of digits (least significant first)
             // Optional base argument (default 10)
-            let base = eval_arg(args, 0, Value::Int(10), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(10);
+            let base = arg_int(0, 10);
 
             if base < 2 {
                 return Err(CompileError::Runtime(format!("base must be >= 2, got {}", base)));
@@ -236,9 +263,7 @@ pub fn handle_int_methods(
         }
         "fdiv" => {
             // Floor division - rounds towards negative infinity
-            let divisor = eval_arg(args, 0, Value::Int(1), env, functions, classes, enums, impl_methods)?
-                .as_int()
-                .unwrap_or(1);
+            let divisor = arg_int(0, 1);
 
             if divisor == 0 {
                 return Err(CompileError::Runtime("division by zero in fdiv".to_string()));
@@ -255,6 +280,58 @@ pub fn handle_int_methods(
             }
         }
         _ => return Ok(None),
+    };
+    Ok(Some(result))
+}
+
+/// [`handle_int_method_values`] for an unsigned receiver. What depends on the
+/// sign bit or on the width is answered here; the rest is the signed list.
+pub(crate) fn handle_uint_method_values(
+    value: u64,
+    width: u8,
+    method: &str,
+    args: &[Value],
+) -> Result<Option<Value>, CompileError> {
+    let same_width = |value: u64| Value::UInt { value, width };
+    // `min`, `max` and `clamp` compare as numbers: `u64::MAX.min(5)` is 5, and a
+    // negative argument is below every receiver. The result has the width of
+    // the receiver; an argument that does not fit it keeps its own value.
+    let number = |index: usize| match args.get(index) {
+        Some(Value::UInt { value, .. }) => Some(i128::from(*value)),
+        Some(other) => other.as_int().ok().map(i128::from),
+        None => None,
+    };
+    let ranged = |result: i128| {
+        let max = if width >= 64 { i128::from(u64::MAX) } else { (1i128 << width) - 1 };
+        if (0..=max).contains(&result) {
+            same_width(result as u64)
+        } else {
+            Value::Int(result as i64)
+        }
+    };
+    let own = i128::from(value);
+    let result = match method {
+        "abs" => same_width(value),
+        "sign" | "signum" => same_width(u64::from(value != 0)),
+        "is_positive" => Value::Bool(value > 0),
+        "is_negative" => Value::Bool(false),
+        "is_zero" => Value::Bool(value == 0),
+        "is_even" => Value::Bool(value % 2 == 0),
+        "is_odd" => Value::Bool(value % 2 != 0),
+        "min" => ranged(own.min(number(0).unwrap_or(own))),
+        "max" => ranged(own.max(number(0).unwrap_or(own))),
+        "clamp" => ranged(own.max(number(0).unwrap_or(own)).min(number(1).unwrap_or(i128::MAX))),
+        "to_float" | "to_f64" => Value::Float(value as f64),
+        "to_f32" => Value::Float32(value as f32),
+        "to_u8" => Value::UInt { value: u64::from(value as u8), width: 8 },
+        "to_u16" => Value::UInt { value: u64::from(value as u16), width: 16 },
+        "to_u32" => Value::UInt { value: u64::from(value as u32), width: 32 },
+        "to_u64" => Value::UInt { value, width: 64 },
+        "to_string" | "to_text" => Value::text(value.to_string()),
+        "bit_count" | "count_ones" => Value::Int(i64::from(value.count_ones())),
+        "leading_zeros" => Value::Int(i64::from(value.leading_zeros())),
+        "trailing_zeros" => Value::Int(i64::from(value.trailing_zeros())),
+        _ => return handle_int_method_values(value as i64, method, args),
     };
     Ok(Some(result))
 }

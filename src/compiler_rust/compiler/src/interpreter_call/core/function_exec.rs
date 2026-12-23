@@ -1259,6 +1259,7 @@ pub(crate) fn exec_function(
     impl_methods: &ImplMethods,
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
+    super::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
     with_effect_check!(func, {
         exec_function_inner(func, args, outer_env, functions, classes, enums, impl_methods, self_ctx)
     })
