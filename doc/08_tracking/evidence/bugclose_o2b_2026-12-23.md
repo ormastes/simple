@@ -22,7 +22,7 @@ source on a seed. The C runtime changes were compiled with clang 23 and run in a
 
 | Row | Spec | With the fix | Without it |
 |---|---|---|---|
-| scv_identity_correction_not_atomic_2026-12-22 | test/01_unit/compiler/driver/scv_identity_correction_recovery_spec.spl | 6/6, new seed | 0/5 (without the sixth) |
+| scv_identity_correction_not_atomic_2026-12-22 | test/01_unit/compiler/driver/scv_identity_correction_recovery_spec.spl | 7/7, new seed | 0/5 (without the last two) |
 | same | test/01_unit/compiler/driver/scv_identity_correction_write_failure_spec.spl | 6/6, new seed | 0/5 (without the delete example) |
 | seed_interpolation_reads_int_dict_literal_as_format_2026-12-22 | test/01_unit/compiler/parser/fstring_brace_reader_spec.spl | 3/3, new seed | 0/3, old seed |
 | same | test/01_unit/bugs/f64_contains_and_format_spec_spec.spl | 14/14, new seed | 5/14, old seed |
@@ -42,7 +42,8 @@ write. The next writer finds it and repeats the writes, so a retry prints the re
 try. A pending file that is cut off or cannot be replayed stops all identity writes; the
 message names the file and the way out (`doc/05_design/app/tools/scv.md`, "Unfinished identity
 correction"). A split or merge that another writer finished before the retry answers `already
-recorded`; an unlink in that case answers that no id is at the path, and a link is logged twice. Each example runs the four commands; writes to the pending file, the rows, the edges and
+recorded`; an unlink in that case answers that no id is at the path, and a link is logged twice. A
+retried split with a comma in a path is not compared, and answers that the id is terminal. Each example runs the four commands; writes to the pending file, the rows, the edges and
 the corrections log and the delete of the pending file are each made to fail; the delete fails
 through a function that the spec passes in, the others through a directory in the way. A crash is imitated by stopping after a step, not by
 killing a process. The directory is not synced after the rename or the delete, so a loss of power is
@@ -70,7 +71,8 @@ still take an empty key.
 
 The one-call open is used on Linux aarch64, x86_64 and riscv64. The riscv64 flags are those of
 `asm-generic/fcntl.h`, which its `asm/fcntl.h` includes; they were not run on riscv64. Any other
-Linux architecture keeps the check followed by the open, and is not protected against the race.
+Linux architecture keeps the check followed by the open, and is not protected against the race;
+the caller is not told.
 
 ### Privilege-dropping spawn
 
