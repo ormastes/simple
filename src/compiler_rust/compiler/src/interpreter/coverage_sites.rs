@@ -408,7 +408,7 @@ impl SiteWalker {
             Expr::FString { parts, .. } => {
                 for p in parts {
                     match p {
-                        FStringPart::Expr(x) | FStringPart::ExprWithFormat(x, _) => self.expr(x),
+                        FStringPart::Expr(x) => self.expr(x),
                         FStringPart::Literal(_) => {}
                     }
                 }

@@ -1,7 +1,8 @@
 # Bug closure lane O2b, 2026-12-23
 
 Host thor, linux aarch64. Branch `work/rel100-bugclose-o2b-20261223`, cut from release/1.0.0
-at afb344b7d0d. Not reviewed by anyone else yet. The scope of the closed rows was assessed by
+at afb344b7d0d and merged with it again at the end. The runs below are from before that merge,
+except where it says so. Not reviewed by anyone else yet. The scope of the closed rows was assessed by
 this lane; that is what `reviewed` with this file as reference means.
 
 Binaries:
@@ -42,7 +43,6 @@ killing a process. An older compiler does not know the pending file and ignores 
 | Row | Spec | With the fix | Without it |
 |---|---|---|---|
 | credentials_from_clock_or_source_text_2026-12-23 | test/01_unit/app/debug_broker/broker_tokens_random_spec.spl | 2/2 | 0/2 |
-| privspawn_text_arguments_refused_in_compiled_code_2026-12-23 | test/01_unit/compiler/backend/privspawn_text_extern_abi_spec.spl | 3/3 | 0/3 |
 | process_run_reads_child_output_without_limit_2026-12-23 | test/01_unit/runtime/process_limits_runtime_spec.spl | 1/1 | its harness fails |
 | file_handle_no_follow_writable_open_missing_2026-12-22 | test/01_unit/lib/fs_driver/file_block_device_open_race_spec.spl | 2/2 | 1/2 |
 | cli_depgraph_routed_to_missing_app_2026-12-22 | test/01_unit/app/cli/pure_simple_tool_dispatch_reachability_spec.spl | 4/4 | not run |
@@ -55,15 +55,11 @@ fixed text cannot sign until it sets a key.
 
 ### Privilege-dropping spawn
 
-A program built with S2A calls `rt_privspawn_new_v1` with a text and is refused; the same call with
-an explicit pointer and length succeeds. The parity spec of the two text-argument tables was
-already red: the self-hosted table lacked `rt_value_format_string`, `rt_pty_write` and
-`rt_path_normalize`. They are added from the C signatures, and the spec is 5/5. This changes what compiled code
-passes to those three functions; no compiled program tested it. In
-`boxed_text_extern_abi_source_spec` three expected source lines were stale and now match the code.
-The Rust edits in `calls.rs` and `driver/src/main.rs` were not compiled. The program
-`test/02_integration/lib/io/privdrop_v1_native.spl` compiles with S2A; it was only run as an ordinary user,
-where it stops at its first check.
+Another lane landed the same fix in 9819084e73c, with a native run as uid 0. The merge keeps that
+version; the version of this branch and its spec are gone, and with them a table row for
+`rt_path_normalize` that was wrong. `text_extern_abi_seed_parity_spec` is 5/5 after the merge.
+In `boxed_text_extern_abi_source_spec` three expected source lines were stale and now match the code.
+The Rust edit in `driver/src/main.rs` was not compiled.
 
 ### Child output and pids
 
@@ -119,7 +115,7 @@ sorted by reading the row and its last log line, not by running anything.
 | Row | Note |
 |---|---|
 | credentials_from_clock_or_source_text_2026-12-23 | broker and builder tokens fixed; payment vault and llm_caret are frozen, portal login needs a design |
-| privspawn_text_arguments_refused_in_compiled_code_2026-12-23 | fixed in source; needs a compiler built with it and a run as uid 0 |
+| privspawn_text_arguments_refused_in_compiled_code_2026-12-23 | fixed on release/1.0.0 by another lane while this one ran; its row waits for the JIT |
 | process_run_reads_child_output_without_limit_2026-12-23 | C runtime fixed; Rust seed runtime and a child with endless error output remain |
 | file_handle_no_follow_writable_open_missing_2026-12-22 | fixed on Linux; other systems keep the race |
 | scv_identity_correction_not_atomic_2026-12-22 | closed |

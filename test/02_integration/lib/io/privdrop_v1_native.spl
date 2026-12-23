@@ -1,4 +1,4 @@
-# Privilege drop in COMPILED code, in a spawned child and in process; the interpreted twin is
+# In-process privilege drop in COMPILED code; the interpreted twin is
 # test/01_unit/lib/nogc_sync_mut/io/privdrop_v1_root_spec.spl. Needs uid 0, for
 # which a user namespace is enough:
 #   bin/simple native-build --source src/lib --entry-closure --entry <this> -o /tmp/pd
@@ -16,29 +16,21 @@ fn uid_now() -> i64:
     unsafe(capabilities: [ffi]):
         geteuid() as i64
 
-# The child checks its own ids, argument and environment: 0 when all are right.
-fn spawned_child_status() -> i64:
-    val request = PrivSpawnRequestV1(
-        path: "/bin/sh",
-        args: ["-c", "test \"$(id -u):$(id -g):$1:$MARK\" = 1234:1235:arg:env", "sh", "arg"],
-        env: ["PATH=/usr/bin:/bin", "MARK=env"],
-        credential: target(), session: PrivSpawnSessionV1.Inherit, procs_join: None)
-    val pid = match privdrop_spawn_v1(request):
-        case Err(error):
-            print "privdrop: spawn refused at {error.step} errno {error.errno}"
-            return -1
-        case Ok(value): value
-    match privdrop_wait_v1(pid):
-        case Err(_): -1
-        case Ok(status): status
-
 fn main() -> i64:
     if uid_now() != 0:
         print "privdrop: start this as uid 0"
         return 4
-    if spawned_child_status() != 0:
-        print "privdrop: the spawned child did not run with the dropped ids"
-        return 5
+    val script = "test $(id -u) = 1234 && test $(id -g) = 1235 && test $MARK = seen && exit 7"
+    match privdrop_spawn_v1(PrivSpawnRequestV1(path: "/bin/sh", args: ["-c", script], env: ["PATH=/usr/bin:/bin", "MARK=seen"], credential: target(), session: PrivSpawnSessionV1.Inherit, procs_join: None)):
+        case Err(error):
+            print "privdrop: spawn refused at {error.step} errno {error.errno}"
+            return 5
+        case Ok(pid):
+            val status = privdrop_wait_v1(pid) ?? -1
+            # Raw wait status: exit code 7 in the second byte.
+            if status != 7 * 256:
+                print "privdrop: the child saw other ids or arguments, status {status}"
+                return 6
     match privdrop_self_v1(target()):
         case Err(error):
             print "privdrop: refused at {error.step} errno {error.errno}"

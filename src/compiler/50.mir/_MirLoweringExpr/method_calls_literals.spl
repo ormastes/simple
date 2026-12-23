@@ -2273,6 +2273,25 @@ impl MirLowering:
         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
         actual_recv
 
+    me array_slot_word_v1(array: LocalId, index: LocalId) -> LocalId:
+        """Read one element as a tagged word, for a decode or for `rt_array_set`.
+        Packed `[u8]` storage hands back the raw byte, and both read a
+        multiple of 8 as already tagged, so a byte is tagged here first."""
+        var b = self.builder
+        if not self.array_push_receiver_is_u8_v1(array):
+            val word = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(array), mir_operand_copy(index)], MirType.i64())
+            self.builder = b
+            return word
+        val byte_getter = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_bytes_u8_at"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false)), MirType.i64()],
+                return_type: MirType.i64(), is_variadic: false, params_known: true)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val raw_byte = b.emit_call_value(byte_getter, [mir_operand_copy(array), mir_operand_copy(index)], MirType.i64())
+        self.builder = b
+        self.box_runtime_value(raw_byte)
+
     me lower_unresolved_array_insert_v1(receiver_local: LocalId, args: [HirCallArg], wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
         if not self.runtime_array_locals.contains(receiver_local.id):
             return self.reject_runtime_array_slice("array insert requires a proven runtime array handle", None)
@@ -2329,7 +2348,9 @@ impl MirLowering:
         b.switch_to_block(retain)
         # The source may have moved into push. Read its stored tagged slot
         # once before shifting, rather than moving the source a second time.
-        val inserted_slot = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(receiver_local), mir_operand_copy(old_len)], MirType.i64())
+        self.builder = b
+        val inserted_slot = self.array_slot_word_v1(receiver_local, old_len)
+        b = self.builder
         b.terminate_goto(condition)
         b.switch_to_block(condition)
         val more = b.emit_binop(MirBinOp.Gt, mir_operand_copy(cursor), mir_operand_copy(index), MirType.bool())
@@ -2337,7 +2358,9 @@ impl MirLowering:
         b.switch_to_block(shift)
         val previous = b.emit_binop(MirBinOp.Sub, mir_operand_copy(cursor), mir_operand_copy(one), MirType.i64())
         # Preserve tagged slots without an additional decode/box operation.
-        val slot = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(receiver_local), mir_operand_copy(previous)], MirType.i64())
+        self.builder = b
+        val slot = self.array_slot_word_v1(receiver_local, previous)
+        b = self.builder
         b.emit_call(set_op, [mir_operand_copy(receiver_local), mir_operand_copy(cursor), mir_operand_copy(slot)], MirType(kind: MirTypeKind.I8))
         b.emit_copy(cursor, previous)
         b.terminate_goto(condition)
@@ -8328,6 +8351,10 @@ impl MirLowering:
             case IntLit(cv, _): static_size = cv
             case _: static_size = 0
 
+        if val value_mir = self.local_mir_type_of(value_local):
+            match value_mir.kind:
+                case MirTypeKind.U8: elem_type = value_mir
+                case _: ()
         var is_f64_elem = false
         match elem_type.kind:
             case MirTypeKind.F64: is_f64_elem = true
@@ -8415,6 +8442,39 @@ impl MirLowering:
             self.remember_local_hir_type(arr_local.id,
                 HirType(kind: HirTypeKind.Array(elem_hir, None), span: value.span), 0, 0)
             return arr_local
+
+        var fills_zero_byte = false
+        match elem_type.kind:
+            case MirTypeKind.U8:
+                match value.kind:
+                    case IntLit(fill, _): fills_zero_byte = fill == 0
+                    case Cast(inner, _):
+                        match inner.kind:
+                            case IntLit(fill, _): fills_zero_byte = fill == 0
+                            case _: ()
+                    case _: ()
+            case _: ()
+        if fills_zero_byte and self.packed_f64_lane_target_v1():
+            # `[0u8; count]` is packed storage, one byte per element, like a
+            # pushed or literal `[u8]`. A negative count is an empty array
+            # (count & (count >> 63) is the count itself when negative).
+            # ponytail: other fills keep a word per element; the simple-core
+            # runtime has no bulk byte fill to call for them.
+            var b_u8 = self.builder
+            val sign_bits = b_u8.emit_const_int(63)
+            val sign = b_u8.emit_binop(MirBinOp.Shr, mir_operand_copy(count_i64), mir_operand_copy(sign_bits), MirType.i64())
+            val below_zero = b_u8.emit_binop(MirBinOp.BitAnd, mir_operand_copy(count_i64), mir_operand_copy(sign), MirType.i64())
+            val length = b_u8.emit_binop(MirBinOp.Sub, mir_operand_copy(count_i64), mir_operand_copy(below_zero), MirType.i64())
+            val bytes_call = b_u8.emit_call(MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_byte_array_new_len"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(length)], array_type)
+            val bytes_local = bytes_call ?? b_u8.new_temp(array_type)
+            self.builder = b_u8
+            self.runtime_array_locals[bytes_local.id] = true
+            self.runtime_elem_value_type[bytes_local.id] = elem_type
+            self.mark_runtime_value_local(bytes_local.id)
+            return bytes_local
 
         val value_i64 = self.box_runtime_value(value_local)
 
@@ -8573,10 +8633,7 @@ impl MirLowering:
             # supplies a double directly, with no temporary heap box to free.
             self.emit_typed_f64_at_v1(arr, counter)
         else:
-            var b_get = self.builder
-            val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-            val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-            self.builder = b_get
+            val elem_tagged = self.array_slot_word_v1(arr, counter)
             self.decode_runtime_value(elem_tagged, elem_type)
         # The untyped lambda parameter is bound to this element: give it the
         # element record, as the for-loop binding does, or `\f: f.c` reads
@@ -8775,10 +8832,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
+        val elem_tagged = self.array_slot_word_v1(arr, counter)
         val elem_raw = self.decode_runtime_value(elem_tagged, predicate_input)
 
         var pred_raw: LocalId = 0
@@ -8899,10 +8953,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
+        val elem_tagged = self.array_slot_word_v1(arr, counter)
         val elem_raw = self.decode_runtime_value(elem_tagged, MirType.i64())
 
         var b_call = self.builder
@@ -8988,10 +9039,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
+        val elem_tagged = self.array_slot_word_v1(arr, counter)
         val elem_raw = self.decode_runtime_value(elem_tagged, MirType.i64())
 
         var b_call = self.builder
@@ -9153,10 +9201,7 @@ impl MirLowering:
             val one = b_idx.emit_const_int(1)
             idx_local = b_idx.emit_binop(MirBinOp.Sub, mir_operand_copy(len_local), mir_operand_copy(one), MirType.i64())
         self.builder = b_idx
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(idx_local)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
+        val elem_tagged = self.array_slot_word_v1(arr, idx_local)
         val elem_decoded = self.decode_runtime_value(elem_tagged, elem_type)
         # The some-arm is reached only after the bounds check, so the element
         # is present by construction: build Some statically. Re-deriving

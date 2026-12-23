@@ -3596,10 +3596,28 @@ pub(crate) fn evaluate_call(
             )
         }
         Value::BlockClosure { nodes, env: captured } => {
-            let captured_clone = Env::clone(&captured);
             let _closure_origin =
                 crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-            block_execution::exec_block_closure(&nodes, &captured_clone, functions, classes, enums, impl_methods)
+            core::publish_and_repoint(env);
+            let mut local_env = Env::clone(&captured);
+            core::refresh_live_bound_globals(&mut local_env);
+            env.release_scope();
+            core::mark_nodes_locals(&nodes, &mut local_env);
+            let result = match block_execution::exec_block_closure_into(
+                &nodes,
+                &mut local_env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            ) {
+                Err(CompileError::BlockReturn(value)) => Ok(value),
+                Err(CompileError::ArmReturn(value)) => Ok(*value),
+                other => other,
+            };
+            local_env.release_scope();
+            core::sync_live_bound_globals(&local_env, env);
+            result
         }
         Value::Function { def, captured_env, .. } => {
             let mut captured_env_clone = Env::clone(&captured_env);
