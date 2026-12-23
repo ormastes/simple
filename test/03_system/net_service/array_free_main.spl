@@ -1,0 +1,92 @@
+# Array ownership reproducer: a program that drops 1000 arrays of 64 KB must
+# not keep them. Usage: array_free_main <case>; run it under `/usr/bin/time -v`
+# and compare the maximum resident set size and time with the `none` case.
+# The second half of the cases shows which ways of reading a stored array copy
+# it byte by byte, and which in-place operations keep their memory.
+
+use std.sffi.cli_args.{cli_get_args}
+
+fn pushed(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(120.to_u8())
+        i = i + 1
+    out
+
+class Holder:
+    line: [u8]
+    items: [[u8]]
+    ids: [i64]
+
+    fn first() -> [u8]:
+        self.items[0]
+
+    me fill_ids():
+        var i = 0
+        while i < 65536:
+            self.ids.push(i)
+            i = i + 1
+
+    me absorb(data: [u8]):
+        for byte in data:
+            self.line.push(byte)
+
+fn size_of(data: [u8]) -> i64:
+    data.len()
+
+fn slice_once(block: [u8]) -> i64:
+    val part = block[0:65536]
+    part.len()
+
+fn holder_once(block: [u8]) -> i64:
+    val holder = Holder(line: [], items: [], ids: [])
+    holder.absorb(block)
+    holder.line.len()
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val which = if args.len() > 1: args[1] else: "none"
+    val block = pushed(65536)
+    val keep = Holder(line: [], items: [], ids: [])
+    keep.items.push(pushed(65536))
+    var total = 0
+    var n = 0
+    while n < 1000:
+        if which == "local":
+            total = total + pushed(65536).len()
+        elif which == "slice":
+            total = total + slice_once(block)
+        elif which == "object":
+            total = total + holder_once(block)
+        elif which == "field":
+            keep.absorb(block)
+            keep.line = []
+        elif which == "queue":
+            keep.items.push(block[0:65536])
+            keep.items = keep.items[1:keep.items.len()]
+        elif which == "bind":
+            val chunk = keep.items[0]
+            total = total + chunk.len()
+        elif which == "argument":
+            total = total + size_of(keep.items[0])
+        elif which == "element_slice":
+            total = total + size_of(keep.items[0][0:65536])
+        elif which == "returned":
+            val chunk = keep.first()
+            total = total + chunk.len()
+        elif which == "swap":
+            keep.items.push(block[0:16])
+            keep.items[0] = keep.items[1]
+            keep.items.pop()
+        elif which == "pop" and n < 100:
+            keep.fill_ids()
+            while keep.ids.len() > 0:
+                keep.ids.pop()
+        elif which == "clear":
+            keep.fill_ids()
+            keep.ids.clear()
+            total = total + keep.ids.len()
+        n = n + 1
+    print "case={which} total={total}"
+    0
