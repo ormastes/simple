@@ -50,10 +50,14 @@ function box4(v) { const p = v.trim().split(/\s+/); return p.length === 1 ? [p[0
 function declarations(pkg, selector) {
   const d = {};
   const set = (k, v) => { d[k] = v.replace(/\s*!important\s*$/, "").trim(); };
-  for (const r of pkg.rules) {
-    if (!r.selectors.includes(selector)) continue;
-    for (const decl of splitTop(r.body, ";")) {
+  for (const r of pkg.rules) if (r.selectors.includes(selector)) expand(r.body, set);
+  return d;
+}
+// Every declaration of a rule body as set(longhand, value, important).
+function expand(body, put) {
+    for (const decl of splitTop(body, ";")) {
       const i = decl.indexOf(":"); if (i < 0) continue;
+      const important = /!important\s*$/.test(decl); const set = (k, v) => put(k, v, important);
       const k = decl.slice(0, i).trim(); const v = decl.slice(i + 1).replace(/\s*!important\s*$/, "").trim();
       if (k === "padding" || k === "margin") { const b = box4(v); SIDES.forEach((s, n) => set(`${k}-${s}`, b[n])); }
       else if (k === "border") { const m = /^(\S+)\s+(\S+)\s+(.+)$/.exec(v); if (m) { set("border-width", m[1]); set("border-style", m[2]); set("border-color", m[3]); } else set("border", v); }
@@ -61,8 +65,84 @@ function declarations(pkg, selector) {
       else if (k === "background") { if (/gradient\(/.test(v)) { set("background-image", v); } else { set("background-color", v); set("background-image", "none"); } }
       else set(k, v);
     }
+}
+
+// ---- the cascade for one element in a state ----
+// declarations() above asks for one selector by its text, which is enough for a resting part. In a state several rules
+// match the same element, and CSS picks by !important, then specificity, then order. An element is the list of its
+// ancestors and itself, outermost first, each a list of simple selectors: tag, .class, #id, [attribute="value"], and the
+// states it is in. Known: these, "*", :is(), :where(), :not() with compound selectors, the descendant and the child
+// combinator, one pseudo-element at the end. A selector with anything else (sibling combinators, [a*="b"], :nth-child)
+// does not match.
+function selectorParts(compound) { return compound.match(/::?[a-z-]+(?:\((?:[^()]|\([^()]*\))*\))?|\[[^\]]*\]|[.#]?[\w-]+|\*|./gi) || []; }
+function compoundMatches(element, compound) {
+  const parts = selectorParts(compound);
+  return parts.length > 0 && parts.every(p => {
+    if (p === "*") return true;
+    const m = /^:(is|where|not)\(([\s\S]*)\)$/.exec(p);
+    if (m) return splitTop(m[2], ",").map(s => s.trim()).some(s => compoundMatches(element, s)) !== (m[1] === "not");
+    return element.includes(p.replace(/'/g, '"')); });
+}
+function specificity(compounds) {
+  let n = 0;
+  for (const c of compounds) for (const p of selectorParts(c)) {
+    const m = /^:(is|where|not)\(([\s\S]*)\)$/.exec(p);
+    if (m) n += m[1] === "where" ? 0 : Math.max(...splitTop(m[2], ",").map(s => specificity([s.trim()])));
+    else if (p[0] === "#") n += 10000; else if (p.startsWith("::") || /^[a-z]/i.test(p)) n += 1; else if (p !== "*") n += 100;
+  }
+  return n;
+}
+// The specificity of `selector` when it selects `pseudo` ("" for the element itself) of the element, else -1.
+function selectorMatch(selector, chain, pseudo) {
+  let s = selector; const at = s.lastIndexOf("::");
+  if ((at < 0 ? "" : s.slice(at)) !== pseudo) return -1;
+  if (at >= 0) s = s.slice(0, at);
+  const compounds = [], joins = []; let join = "";
+  for (const word of splitTop(s.replace(/>/g, " > ").trim(), " ").map(w => w.trim()).filter(Boolean)) {
+    if (word === ">") { join = ">"; continue; }
+    joins.push(join); compounds.push(word); join = " ";
+  }
+  if (!compounds.length) return -1;
+  const from = (c, e) => {                       // compound c on element e, and the rest to the left on its ancestors
+    if (e < 0 || !compoundMatches(chain[e], compounds[c])) return false;
+    if (c === 0) return true;
+    if (joins[c] === ">") return from(c - 1, e - 1);
+    for (let up = e - 1; up >= 0; up--) if (from(c - 1, up)) return true;
+    return false; };
+  return from(compounds.length - 1, chain.length - 1) ? specificity(compounds) + (pseudo ? 1 : 0) : -1;
+}
+function cascade(pkg, chain, pseudo) {
+  const d = {}, won = {};
+  for (const r of pkg.rules) {
+    const spec = Math.max(...r.selectors.map(s => selectorMatch(s, chain, pseudo)));
+    if (spec < 0) continue;
+    expand(r.body, (k, v, important) => { const rank = spec + (important ? 1e9 : 0); if (!(won[k] > rank)) { won[k] = rank; d[k] = v; } });
   }
   return d;
+}
+// A transform of translateY(Npx) and scale(N) as { lift, scale } (px upwards, 1/1000); null when it has anything else.
+function movement(v) {
+  const out = { lift: 0, scale: 1000 }; if (!v || v === "none") return out;
+  for (const f of splitTop(v, " ").map(w => w.trim()).filter(Boolean)) {
+    const t = /^translateY\((-?\d+)(?:px)?\)$/.exec(f), s = /^scale\((\d*\.?\d+)\)$/.exec(f);
+    if (t) out.lift = 0 - Number(t[1]); else if (s) out.scale = Math.round(parseFloat(s[1]) * 1000); else return null;
+  }
+  return out;
+}
+// The transition of one property: { ms, curve: [x1, y1, x2, y2] in 1/1000 }, ms 0 without one.
+const EASES = { ease: [250, 100, 250, 1000], linear: [0, 0, 1000, 1000], "ease-in": [420, 0, 1000, 1000], "ease-out": [0, 0, 580, 1000], "ease-in-out": [420, 0, 580, 1000] };
+function fadeOf(v, property) {
+  let out = { ms: 0, curve: [0, 0, 0, 0] };
+  for (const layer of splitTop(v || "", ",")) {
+    const words = splitTop(layer.trim(), " ").map(w => w.trim()).filter(Boolean);
+    if (words[0] !== property && words[0] !== "all" && !(words[0] === "background" && property === "background-color")) continue;
+    const time = words.slice(1).find(w => /^\d*\.?\d+m?s$/.test(w)); if (!time) continue;
+    const ms = time.endsWith("ms") ? Math.floor(parseFloat(time)) : Math.floor(parseFloat(time) * 1000 + 1e-6);
+    let curve = EASES.ease;
+    for (const w of words.slice(1)) { if (EASES[w]) curve = EASES[w]; const m = /^cubic-bezier\((.*)\)$/.exec(w); if (m) curve = m[1].split(",").map(n => Math.round(parseFloat(n) * 1000)); }
+    out = { ms, curve };
+  }
+  return out;
 }
 function splitTop(s, sep) { const out = []; let depth = 0, cur = ""; for (const ch of s) { if (ch === "(") depth++; if (ch === ")") depth--; if (ch === sep && depth === 0) { out.push(cur); cur = ""; } else cur += ch; } if (cur.trim()) out.push(cur); return out; }
 
@@ -187,7 +267,10 @@ function chrome(id) {
     content_margin_x_px: 0, content_margin_bottom_px: 0, content_radius_top_px: 0, content_radius_bottom_px: 0, content_fill_rgba: 0, content_padding_px: 0,
     bar: DEFAULT_SURFACE(), bar_left_px: 0, bar_right_px: 0, bar_top_px: 0, bar_height_px: 0, bar_padding_x_px: 0, bar_item_padding_x_px: 0, item_border_px: 0, bar_font_size_px: 0,
     dock: DEFAULT_SURFACE(), dock_bottom_px: 0, dock_padding_x_px: 0, dock_padding_y_px: 0, dock_gap_px: 0, dock_item_px: 0, dock_item_padding_x_px: 0, dock_item_gap_px: 0, dock_item_radius_px: 0,
-    dock_icon_px: 0, dock_font_size_px: 0, dock_active_fill_rgba: 0, dock_dot_px: 0, dock_dot_width_px: 0, dock_dot_bottom_px: 0, dock_dot_active_rgba: 0, dock_dot_running_rgba: 0, glyph_rgba: 0, glyph_stroke_256: 0, glyph_px: 0 };
+    dock_icon_px: 0, dock_font_size_px: 0, dock_active_fill_rgba: 0, dock_dot_px: 0, dock_dot_width_px: 0, dock_dot_bottom_px: 0, dock_dot_active_rgba: 0, dock_dot_running_rgba: 0, glyph_rgba: 0, glyph_stroke_256: 0, glyph_px: 0,
+    button_hover_overlay_rgba: 0, button_pressed_overlay_rgba: 0, button_close_hover_overlay_rgba: 0, button_close_pressed_overlay_rgba: 0, button_close_hover_glyph_rgba: 0, button_pressed_scale_milli: 1000,
+    dock_hover_fill_rgba: 0, dock_hover_border_rgba: 0, dock_hover_lift_px: 0, dock_pressed_fill_rgba: 0, dock_pressed_lift_px: 0, dock_pressed_scale_milli: 1000, dock_active_hover_fill_rgba: 0, dock_active_hover_border_rgba: 0, dock_active_pressed_fill_rgba: 0, dock_active_pressed_border_rgba: 0, dock_active_hover_shadows: [],
+    state_fade_ms: 0, state_curve_x1_milli: 0, state_curve_y1_milli: 0, state_curve_x2_milli: 0, state_curve_y2_milli: 0, state_move_ms: 0, state_move_curve_x1_milli: 0, state_move_curve_y1_milli: 0, state_move_curve_x2_milli: 0, state_move_curve_y2_milli: 0, dock_pressed_ms: 0 };
   if (!present) return { id, block, notes };
   const D = sel => declarations(pkg, sel);
   const R = (d, k) => resolve(pkg, d[k]);
@@ -303,6 +386,42 @@ function chrome(id) {
   block.dock_dot_bottom_px = num("dock dot bottom", px(R(dotA, "bottom")));
   block.dock_dot_active_rgba = col("dock dot active colour", R(dotA, "background-color"));
   block.dock_dot_running_rgba = col("dock dot running colour", R(dotR, "background-color"));
+  // Pointer states of the window buttons and the dock items.
+  { const over = l => l.map((e, n) => n === 0 ? e : [...e, ":hover"]), press = l => over(l).map((e, n) => n === 0 ? e : [...e, ":active"]);
+    const top = [["html", ":root"], ["body"], ["#wm-desktop"]];
+    const button = name => [...top, [".wm-window", ".focused"], [".wm-titlebar"], [".wm-traffic-lights"], ["button", `.wm-btn-${name}`, `[data-action="${name}"]`]];
+    const dockItem = (...more) => [...top, ["#wm-taskbar"], [".wm-taskbar-item", '[role="button"]', ...more]];
+    const C = (chain, pseudo) => cascade(pkg, chain, pseudo || "");
+    const bg = (field, d) => d["background-color"] == null ? 0 : col(field, R(d, "background-color"));
+    const line = (field, d) => d["border-color"] == null ? 0 : col(field, R(d, "border-color"));
+    const min = C(over(button("minimize")), "::before"), minP = C(press(button("minimize")), "::before");
+    block.button_hover_overlay_rgba = bg("button hover overlay", min);
+    block.button_pressed_overlay_rgba = bg("button pressed overlay", minP);
+    if (R(C(over(button("maximize")), "::before"), "background-color") !== R(min, "background-color")) notes.push("button hover overlay: maximise differs from minimise; minimise is used");
+    block.button_close_hover_overlay_rgba = bg("close button hover overlay", C(over(button("close")), "::before"));
+    block.button_close_pressed_overlay_rgba = bg("close button pressed overlay", C(press(button("close")), "::before"));
+    { const d = C(over(button("close")), "::after"); block.button_close_hover_glyph_rgba = d.color == null ? 0 : col("close button hover glyph", R(d, "color")); }
+    const move = (field, d) => { const m = movement(R(d, "transform")); if (!m) notes.push(`${field}: transform ${R(d, "transform")} has no field`); return m || movement("none"); };
+    const pressedButton = C(press(button("minimize"))), mb = move("pressed button", pressedButton);
+    block.button_pressed_scale_milli = mb.scale; if (mb.lift) notes.push("pressed button: moves, which has no field");
+    const it = C(over(dockItem())), itP = C(press(dockItem())), act = C(over(dockItem(".active"))), actP = C(press(dockItem(".active")));
+    block.dock_hover_fill_rgba = bg("dock hover fill", it); block.dock_hover_border_rgba = line("dock hover border", it);
+    block.dock_pressed_fill_rgba = bg("dock pressed fill", itP);
+    block.dock_active_hover_fill_rgba = bg("active dock item hover fill", act); block.dock_active_hover_border_rgba = line("active dock item hover border", act);
+    block.dock_active_pressed_fill_rgba = bg("active dock item pressed fill", actP);
+    block.dock_active_pressed_border_rgba = line("active dock item pressed border", actP);
+    block.dock_active_hover_shadows = sh("active dock item hover shadows", R(act, "box-shadow"));
+    for (const [n, d] of [["dock item hover", it], ["dock item pressed", itP], ["active dock item pressed", actP]]) if (sh(n, R(d, "box-shadow")).length) notes.push(`${n}: a shadow, which has no field`);
+    if (line("dock item pressed border", itP)) notes.push("dock item pressed: a border colour, which has no field");
+    const up = move("dock item hover", it), down = move("dock item pressed", itP);
+    if (up.scale !== 1000) notes.push("dock item hover: scales, which has no field");
+    block.dock_hover_lift_px = up.lift; block.dock_pressed_lift_px = down.lift; block.dock_pressed_scale_milli = down.scale;
+    const curve = (name, f) => ["x1", "y1", "x2", "y2"].forEach((c, n) => { block[`${name}_${c}_milli`] = f.curve[n]; });
+    const T = (d, p) => fadeOf(R(d, "transition"), p), same = (what, a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) notes.push(`${what}: ${JSON.stringify(a)}, recorded is ${JSON.stringify(b)}`); };
+    const fade = T(min, "background-color"), moving = T(pressedButton, "transform"), downFade = T(itP, "background-color");
+    block.state_fade_ms = fade.ms; curve("state_curve", fade); block.state_move_ms = moving.ms; curve("state_move_curve", moving); block.dock_pressed_ms = downFade.ms;
+    same("fade of a hovered dock item", T(it, "background-color"), fade); same("movement of a hovered dock item", T(it, "transform"), moving); same("fade of a pressed button", T(minP, "background-color"), fade);
+    same("fade curve of a pressed dock item", downFade.curve, fade.curve); same("movement of a pressed dock item", T(itP, "transform"), { ms: downFade.ms, curve: moving.curve }); }
   // App glyphs: stroke colour and width as the --ui-glyph-files token draws it, size from the rule that places a
   // glyph in a round icon. The shapes are in the shared table (glyphs.js). All three 0: no glyphs.
   { const token = (new RegExp("^\\s*--ui-glyph-files:\\s*(.*?);?\\s*$", "m").exec(pkg.base) || [])[1] || "";
@@ -318,7 +437,7 @@ function chrome(id) {
   return { id, block, notes };
 }
 
-module.exports = { chrome, loadPackage, rules, declarations, resolve, argb, px, shadows, gradients, backdrop };
+module.exports = { chrome, cascade, fadeOf, movement, loadPackage, rules, declarations, resolve, argb, px, shadows, gradients, backdrop };
 if (require.main === module) {
   const ids = process.argv.slice(2).length ? process.argv.slice(2) : ["liquid_dark", "liquid_light", "glass_dark", "glass_light"];
   for (const id of ids) { const c = chrome(id); console.log(JSON.stringify(c)); }

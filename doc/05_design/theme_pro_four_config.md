@@ -1658,3 +1658,21 @@ stops are all transparent (the glow of glass) is left out, and so is one the rec
 in a release yet, so it grows in place; version 1 is unchanged.
 
 Not touched: the package CSS, `material`, both hashes, and the five themes without a chrome block.
+
+### 17.23 Pointer states in the chrome block (2026-12-23)
+
+`ThemeDesktopChrome` gets 28 fields for a hovered and a pressed window button and dock item: overlay colours of the
+buttons, the glyph colour of a hovered close button, fill and border of dock items (normal and active), scale and lift,
+the shadow of a hovered active dock item, and duration and curve of the change, separately for colour and movement.
+
+- "Pressed" is hovered and pressed together. Without the pointer on it neither part is shown pressed.
+- A button's state colour is the `::before` layer over the resting button, inside its border, not a new fill.
+- In a state several rules match one element. The value is the one CSS picks: `!important`, then specificity, then
+  order. The generator matches the selectors against the element with its ancestors and states; which selectors it
+  knows is said at the code (`theme_package.spl`, and `cascade()` in `chrome_model.js`, the reference).
+- Rules inside `@media` and the reduced-motion variants (`data-wm-motion`) are not recorded. A reader that honours
+  reduced motion leaves out scale and lift itself.
+- `snapshot_chrome.js --notes` names what the fields cannot say: other transforms, or a part whose duration or curve
+  differs from the recorded one.
+
+The four generated snapshots do not have these fields yet; they are written once, from the frozen package CSS.
