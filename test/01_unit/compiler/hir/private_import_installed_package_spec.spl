@@ -1,0 +1,107 @@
+# An installed package has no `.git`. Its library must still import its own
+# baselined private functions, and a user program must still be refused.
+# (private_stdlib_imports_refused_outside_baseline_checkout_2026-12-23)
+# Run WITHOUT SIMPLE_BOOTSTRAP=1: under it import resolution is skipped.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{write_file, dir_create_all, dir_remove_all, env_set_process}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val PKG_PROVIDER = "fn listed() -> i64:\n    7\nfn unlisted() -> i64:\n    8\n"
+
+fn pkg_base() -> text:
+    get_temp_dir().replace("\\", "/") + "/simple_private_import_pkg"
+
+# Lays out <base>/pkg like a release package (no `.git` anywhere).
+fn pkg_layout(with_baseline: bool) -> text:
+    pkg_layout_at(pkg_base(), with_baseline)
+
+fn pkg_layout_at(base: text, with_baseline: bool) -> text:
+    val _clean = dir_remove_all(pkg_base())
+    val pkg = base + "/pkg"
+    expect(dir_create_all(pkg + "/src/lib/a")).to_equal(true)
+    expect(dir_create_all(pkg + "/src/lib/b")).to_equal(true)
+    expect(dir_create_all(pkg_base() + "/user")).to_equal(true)
+    expect(write_file(pkg + "/src/lib/a/provider.spl", PKG_PROVIDER)).to_equal(true)
+    if with_baseline:
+        expect(dir_create_all(pkg + "/scripts/check")).to_equal(true)
+        expect(write_file(pkg + "/scripts/check/private_import_baseline.txt", "src/lib/a/provider.spl|listed\n")).to_equal(true)
+    pkg
+
+# Strict lowering of an importer of `name`: [error count, messages].
+fn pkg_import(pkg: text, importer_path: text, name: text) -> [text]:
+    val source = "use lib.a.provider.\{{name}\}\nfn run() -> i64:\n    {name}()"
+    expect(write_file(importer_path, source)).to_equal(true)
+    val consumer_name = if importer_path.contains("/src/lib/b/"): "lib.b.user" else: "consumer"
+    val log = Logger(level: 0)
+    val provider = parse_full_frontend(PKG_PROVIDER, "lib.a.provider", "lib.a.provider", log)
+    val consumer = parse_full_frontend(source, consumer_name, consumer_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.a.provider"] = provider
+    modules[consumer_name] = consumer
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: pkg + "/src/lib/a/provider.spl", content: PKG_PROVIDER, module_name: "lib.a.provider"),
+            SourceFile(path: importer_path, content: source, module_name: consumer_name)
+        ]):
+        case Ok(value): surfaces = value
+        case Err(reason): expect("surface fixture: {reason}").to_equal("built")
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "1")
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    val _hir = lowering.lower_module(consumer)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    var errors = 0
+    var i = 0
+    while i < lowering.diagnostic_messages.len():
+        if not lowering.diagnostic_recovered[i]:
+            errors = errors + 1
+        i = i + 1
+    ["{errors}", lowering.diagnostic_messages.join("\n")]
+
+describe "private imports in an installed package without .git":
+    it "lets the library import its own baselined private function":
+        val pkg = pkg_layout(true)
+        val res = pkg_import(pkg, pkg + "/src/lib/b/user.spl", "listed")
+        expect(res[0]).to_equal("0")
+        expect(res[1]).to_contain("[visibility-warning]")
+        val _rm = dir_remove_all(pkg_base())
+
+    it "refuses a user program that imports the same function":
+        val pkg = pkg_layout(true)
+        val outside = pkg_import(pkg, pkg_base() + "/user/main.spl", "listed")
+        expect(outside[0]).to_equal("1")
+        expect(outside[1]).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+        val at_root = pkg_import(pkg, pkg + "/main.spl", "listed")
+        expect(at_root[1]).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+        val dotted = pkg_import(pkg, pkg + "/src/../../user/main.spl", "listed")
+        expect(dotted[1]).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+        val _rm = dir_remove_all(pkg_base())
+
+    it "refuses a library pair that is not in the baseline":
+        val pkg = pkg_layout(true)
+        val res = pkg_import(pkg, pkg + "/src/lib/b/user.spl", "unlisted")
+        expect(res[1]).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+        val _rm = dir_remove_all(pkg_base())
+
+    it "refuses every pair when the package lacks the baseline":
+        val pkg = pkg_layout(false)
+        val res = pkg_import(pkg, pkg + "/src/lib/b/user.spl", "listed")
+        expect(res[1]).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+        val _rm = dir_remove_all(pkg_base())
+
+    it "ignores a nested baseline inside a repository":
+        # Its own directory: the compiler caches the repository root per
+        # directory, and the cases above looked here before `.git` existed.
+        val pkg = pkg_layout_at(pkg_base() + "/repo", true)
+        expect(dir_create_all(pkg_base() + "/repo/.git")).to_equal(true)
+        val res = pkg_import(pkg, pkg + "/src/lib/b/user.spl", "listed")
+        expect(res[1]).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+        val _rm = dir_remove_all(pkg_base())
