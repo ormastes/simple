@@ -2641,13 +2641,19 @@ impl Lowerer {
                         .get(&format!("{bare_owner}.{method}"))
                         .map(|names| names.iter().map(|n| n.as_deref().and_then(|n| self.module.types.lookup(n))).collect())
                         .unwrap_or_default();
+                    // The name row above drops a declared `?`.
+                    let optional_slots = self
+                        .method_param_optional_slots
+                        .get(&format!("{bare_owner}.{method}"))
+                        .cloned()
+                        .unwrap_or_default();
                     for (i, (arg, pty)) in hir_args.iter().zip(slot_types.iter()).enumerate() {
                         if let Some(pty) = pty {
                             let slot = format!("argument {} of `{bare_owner}.{method}`", i + 1);
                             if declared_here {
                                 self.reject_callable_for_enum_slot(*pty, arg, &slot)?;
                             }
-                            if has_accessor_arg {
+                            if has_accessor_arg && !optional_slots.get(i).copied().unwrap_or(false) {
                                 self.reject_accessor_argument(*pty, arg, i, &format!("{bare_owner}.{method}"))?;
                             }
                             if positional || row_args.is_none() {
@@ -2669,7 +2675,9 @@ impl Lowerer {
                     if positional && (has_float_arg || has_accessor_arg) {
                         for (i, (arg, param)) in hir_args.iter().zip(&names).enumerate() {
                             if let Some(pty) = param.type_name.as_deref().and_then(|n| self.module.types.lookup(n)) {
-                                self.reject_accessor_argument(pty, arg, i, &format!("{trait_name}.{method}"))?;
+                                if !param.is_optional {
+                                    self.reject_accessor_argument(pty, arg, i, &format!("{trait_name}.{method}"))?;
+                                }
                                 self.reject_float_for_int_slot(pty, arg, &format!("argument {} of `{trait_name}.{method}`", i + 1))?;
                             }
                         }

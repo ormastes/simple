@@ -355,10 +355,14 @@ impl Lowerer {
                 .get(&bare_key)
                 .map(|names| names.iter().map(|n| n.as_deref().and_then(|n| self.module.types.lookup(n))).collect())
                 .unwrap_or_default();
+            // The name row above drops a declared `?`.
+            let optional_slots = self.method_param_optional_slots.get(&bare_key).cloned().unwrap_or_default();
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{bare_key}`", i + 1))?;
-                    self.reject_accessor_argument(*pty, arg, i, &bare_key)?;
+                    if !optional_slots.get(i).copied().unwrap_or(false) {
+                        self.reject_accessor_argument(*pty, arg, i, &bare_key)?;
+                    }
                 }
             }
         }

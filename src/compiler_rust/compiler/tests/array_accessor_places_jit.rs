@@ -86,3 +86,22 @@ fn an_optional_generic_or_checked_argument_is_accepted() {
         assert_eq!(refusal(body), "accepted", "{body}");
     }
 }
+
+/// `T(k: 1).m(xs.last())` with `m(x: i64?)`, for every kind of method. The
+/// name row of a method drops the `?`, so the refusal has to ask the optional row.
+#[test]
+fn a_direct_argument_into_an_optional_method_parameter_is_accepted() {
+    const DECLS: &str = "trait Reader:\n    fn read(x: i64?) -> i64\nstruct Slot:\n    k: i64\n    fn or_nine(x: i64?) -> i64: x ?? 9\n    fn plus(x: i64?, y: i64 = 2) -> i64: (x ?? 9) + y\n    static fn pick(x: i64?) -> i64: x ?? 9\nimpl Reader for Slot:\n    fn read(x: i64?) -> i64: x ?? 9\nclass Holder:\n    k: i64\n    fn or_nine(x: i64?) -> i64: x ?? 9\nfn through(r: Reader, xs: [i64]) -> i64:\n    r.read(xs.last())\n";
+    for (call, want) in [
+        ("Slot(k: 1).or_nine(xs.last())", 6),
+        ("Slot(k: 1).or_nine(x: xs.first())", 4),
+        ("Slot(k: 1).or_nine(xs.pop())", 6),
+        ("Slot(k: 1).plus(xs.last())", 8),
+        ("Slot.pick(xs.last())", 6),
+        ("Holder(k: 1).or_nine(xs.last())", 6),
+        ("Slot(k: 1).read(xs.last())", 6),
+        ("through(Slot(k: 1), xs)", 6),
+    ] {
+        assert_eq!(run_jit(&format!("{DECLS}fn main() -> i64:\n    var xs: [i64] = [4, 6]\n    {call}\n")), want, "{call}");
+    }
+}
