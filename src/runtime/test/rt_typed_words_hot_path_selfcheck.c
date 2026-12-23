@@ -24,8 +24,9 @@ int main(void) { puts("SKIP: rt_typed_words_hot_path_selfcheck is POSIX-only; no
  *   5. a freed array is refused, even though it was in the cache;
  *   6. flat scalars 9, 17, -7 and small pointers are refused without a crash;
  *   7. a word write into a cached [u8] array still traps (fork child);
- *   8. with a second thread alive the cache is not consulted, and an array
- *      another thread freed is refused;
+ *   8. with a second thread alive this cache is not consulted (the epoch-bound
+ *      per-thread entries answer instead, rt_array_recent_members_selfcheck),
+ *      and an array another thread freed is refused;
  *   9. registry: a removed pointer is never answered from the cache;
  *      re-registration, alternate probing, and the fork-child freeze overlay.
  *
@@ -357,11 +358,11 @@ static void check_second_thread(void) {
     CHECK(probes() > before, "with a second thread alive the cache must not answer");
     before = probes();
     CHECK(rt_array_len(a) == 8, "length reads remain correct with a second thread alive");
-    CHECK(probes() > before, "multi-threaded length uses the registry");
+    CHECK(probes() == before, "multi-threaded length repeats this thread's own answer");
     before = probes();
     CHECK(rt_core_numeric_arg(rt_array_get(a, 0)) == 2, "generic read with a second thread alive");
     CHECK(rt_array_set(a, 0, rt_value_int(3)), "generic store with a second thread alive");
-    CHECK(probes() > before, "multi-threaded generic access uses the registry");
+    CHECK(probes() == before, "multi-threaded generic access repeats this thread's own answer");
     atomic_store(&phase, 1);
     await_phase(2);
     CHECK(!rt_typed_words_i64_set(a, 0, 4), "an array another thread freed must be refused");

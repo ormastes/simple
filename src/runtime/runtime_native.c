@@ -2507,12 +2507,29 @@ typedef struct RtCoreImmortalShard {
 
 SPL_BSS_SECTION("spl_immortal_shards") static RtCoreImmortalShard rt_core_immortal_shards[RT_CORE_IMMORTAL_SHARDS];
 /* A positive membership check may be reused until the shard removes an
- * address. This stores no table pointer or object lifetime reference. */
-static _Thread_local struct {
+ * address. This stores no table pointer or object lifetime reference.
+ * One entry per address slot: a loop over a few arrays keeps each of them.
+ * Only positive answers from the table are stored (never a slab float: its
+ * release raises no epoch); every removal raises the
+ * shard's erase_epoch before the object can be freed, which voids the entry. */
+#define RT_CORE_IMMORTAL_RECENT_MEMBERS 16
+typedef struct {
     uintptr_t ptr;
     RtCoreImmortalShard* shard;
     uint64_t erase_epoch;
-} rt_core_immortal_last_member;
+} RtCoreImmortalMember;
+static _Thread_local RtCoreImmortalMember rt_core_immortal_recent_members[RT_CORE_IMMORTAL_RECENT_MEMBERS];
+
+static inline RtCoreImmortalMember* core_immortal_recent_member(uintptr_t p) {
+    return &rt_core_immortal_recent_members[(p >> 4) & (RT_CORE_IMMORTAL_RECENT_MEMBERS - 1)];
+}
+
+/* p must be nonzero: an empty entry is 0 and has no shard. */
+static inline int core_immortal_recent_member_has(uintptr_t p) {
+    const RtCoreImmortalMember* m = core_immortal_recent_member(p);
+    return m->ptr == p &&
+        atomic_load_explicit(&m->shard->erase_epoch, memory_order_acquire) == m->erase_epoch;
+}
 /* Single-threaded recent-member cache: the last few pointers a
  * single-threaded table probe found. A hit is a registered pointer without a
  * hash, a shard load or a table probe. Typed array stores validate their
@@ -3445,11 +3462,7 @@ static int rt_core_register_immortal_ptr(void* ptr) {
 static __attribute__((noinline)) int rt_core_is_registered_immortal_ptr_shared(
         uintptr_t p, uint64_t h, RtCoreImmortalShard* s) {
     int found = 0;
-    if (rt_core_immortal_last_member.ptr == p &&
-        atomic_load_explicit(&rt_core_immortal_last_member.shard->erase_epoch,
-            memory_order_acquire) == rt_core_immortal_last_member.erase_epoch) {
-        return 1;
-    }
+    if (core_immortal_recent_member_has(p)) return 1;
     /* Record the epoch before probing. An overlapping removal cannot stamp
      * an older positive result with the new epoch. */
     uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_acquire);
@@ -3474,9 +3487,7 @@ static __attribute__((noinline)) int rt_core_is_registered_immortal_ptr_shared(
         core_immortal_shard_release(s);
     }
     if (found) {
-        rt_core_immortal_last_member.ptr = p;
-        rt_core_immortal_last_member.shard = s;
-        rt_core_immortal_last_member.erase_epoch = epoch;
+        *core_immortal_recent_member(p) = (RtCoreImmortalMember){ p, s, epoch };
     }
     return found;
 }
@@ -3496,8 +3507,8 @@ static int core_immortal_table_has_ptr(void* ptr) {
     /* Single-threaded fast path: glibc clears __libc_single_threaded before any
      * child thread starts (even via raw pthread_create), so no concurrent
      * table resize or retire can occur and we can skip seq_cst RMWs. This
-     * path keeps core_immortal_st_recent, not the thread-local last-member
-     * cache of the shared path below. */
+     * path keeps core_immortal_st_recent, not the thread-local recent members
+     * of the shared path below. */
     if (__builtin_expect(__libc_single_threaded != 0, 1)) {
         uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_relaxed);
         if (slots) {
@@ -4077,16 +4088,18 @@ static inline RtCoreArray* rt_core_array_ptr(SplArray* value) {
 }
 
 /* rt_core_array_ptr for per-element hot paths (typed word get/set). A handle
- * that a single-threaded registry probe just found (core_immortal_st_recent)
- * skips the out-of-line registry call; the header is still validated exactly
+ * that a registry probe just found (core_immortal_st_recent while the program
+ * has one thread, else this thread's core_immortal_recent_member) skips the
+ * out-of-line registry call; the header is still validated exactly
  * as rt_core_as_array does. Anything else -- a miss, a tag other than 0 or
- * HEAP, a second thread -- takes rt_core_array_ptr unchanged. The 4096 test
+ * HEAP -- takes rt_core_array_ptr unchanged. The 4096 test
  * comes first because an empty cache entry is 0: without it a NULL handle
  * would "hit" and be dereferenced. */
 static inline __attribute__((always_inline)) RtCoreArray* rt_core_array_ptr_hot(SplArray* value) {
     uintptr_t raw = (uintptr_t)value;
     if (raw >= 4096 && (raw & RT_VALUE_TAG_MASK) <= RT_VALUE_TAG_HEAP &&
-            core_immortal_st_recent_has(raw & ~(uintptr_t)RT_VALUE_TAG_MASK)) {
+            (core_immortal_st_recent_has(raw & ~(uintptr_t)RT_VALUE_TAG_MASK) ||
+             core_immortal_recent_member_has(raw & ~(uintptr_t)RT_VALUE_TAG_MASK))) {
         RtCoreArray* a = (RtCoreArray*)(raw & ~(uintptr_t)RT_VALUE_TAG_MASK);
         return rt_core_array_header_valid(a) ? a : NULL;
     }
