@@ -1,0 +1,29 @@
+# @covers .github/workflows/windows-build.yml
+"""
+# The Windows bootstrap step ends before the hosted job does
+
+Prevention for windows_stage2_tests_exceed_hosted_job_limit_2026-12-23.
+GitHub stops a hosted job at 360 minutes, and a stopped job skips the steps that
+save the logs. The bootstrap step must therefore stop first, and it must print
+how far the compiler tests are. The second example runs the workflow's own
+progress code on a small log.
+"""
+use std.spec.{describe, it, expect}
+use std.io.{process_run}
+
+fn shell(script: text) -> text:
+    val (out, err, code) = process_run("bash", ["-c", script])
+    if code != 0: return "failed: {err}"
+    out.trim()
+
+describe "Windows strict bootstrap step":
+    it "stops at least 45 minutes before the 360 minute job limit":
+        val minutes = shell("awk '/id: strict_full_bootstrap/\{s=1\} s&&/^        timeout-minutes:/\{print $2;exit\} s&&/^        run:/\{exit\}' .github/workflows/windows-build.yml")
+        val limit = minutes.to_int() ?? 0
+        expect(limit > 0).to_equal(true)
+        expect(limit <= 315).to_equal(true)
+
+    it "reports started modules from the newest build log":
+        val program = "awk '/^ +awk -v row=/\{s=1;next\} s\{line=$0; if (line ~ /END \{/) \{sub(/. \"[$]row_log.*/,\"\",line); print line; exit\} print line\}' .github/workflows/windows-build.yml"
+        val log = "printf '[file-worker] unit-dispatch total=40 pure=0\\n[file-worker] unit picked=16\\n[file-worker] unit picked=8\\n'"
+        expect(shell("p=$({program}); {log} | awk -v row=cli_build.log \"$p\"")).to_equal("compiler-tests progress: cli_build.log batch=2 modules_started=24/40")
