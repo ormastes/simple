@@ -1,6 +1,6 @@
 # Stage 2 native-build: codegen worker dies with signal 6 and no diagnostic (2026-11-12)
 
-Status: fix-implemented-verification-pending (`waiting-for:` aarch64 Stage 2 Cranelift repro; prior status: OPEN, 2026-11-12). Severity P1 (the full-CLI closure contains the modules that
+Status: OPEN (P1), returned to open 2026-12-24: part of the diagnostic is missing (see the end). Severity P1 (the full-CLI closure contains the modules that
 triggered it; any `compiler_cli_build` row is exposed, and the failure carries no diagnostic).
 
 ## Symptom
@@ -80,5 +80,16 @@ Implemented deterministic abnormal-exit stderr capture, module/batch attribution
 
 Stage 2 `e5941fe64de1` accepts Cranelift with `--runtime-bundle core-c-bootstrap`. A unit child was aborted from outside while
 it compiled a module. The output named the module and the signal, and the stderr of the child goes to the output of the
-build. The route of the original fault (`SIMPLE_FILE_WORKERS=0`), `--threads 1` and units with several modules are still
-open. Details and method: `doc/08_tracking/evidence/vpclean_l1_checkclose_2026-12-24.md`.
+build. Details and method: `doc/08_tracking/evidence/vpclean_l1_checkclose_2026-12-24.md`.
+
+The row is open again, because code is missing. Gaps, read from the source at `52511d7e419`:
+
+1. The stderr capture of the codegen pool (`native_codegen_pool_v1.spl:738`) is never reached with Cranelift. That backend
+   always gets the serial lane (`driver_aot_codegen_pool_v1.spl:126-130`).
+2. `native_mir_shard_attribute_abort_v1` (`native_mir_shard.spl:795`) is called from the fork route only
+   (`native_mir_fork_v1.spl:760`).
+3. When a unit has several modules, the summary lists every claimed module without a pass, not the one in codegen
+   (`native_build_main.spl:2482-2483`). The line about the dead unit gives only counts (`native_file_unit_loop_v1.spl:144-147`).
+4. The trigger of the original abort is not known.
+
+Not run: the route of the original fault (`SIMPLE_FILE_WORKERS=0`, needs the approval of the user) and `--threads 1`.
