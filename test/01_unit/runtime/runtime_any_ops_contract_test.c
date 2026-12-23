@@ -30,6 +30,10 @@ double rt_value_as_float(int64_t value) {
     return result;
 }
 
+/* No text goes through this program. */
+int64_t rt_string_eq(int64_t left, int64_t right) { (void)left; (void)right; return 0; }
+int64_t rt_text_cmp_any(int64_t left, int64_t right) { return left - right; }
+
 int main(void) {
     int64_t eight = rt_value_int(8), three = rt_value_int(3);
     if (rt_value_as_int(rt_any_sub(eight, three)) != 5) return 1;
@@ -42,7 +46,7 @@ int main(void) {
     if (fabs(rt_value_as_float(rt_any_mul(half, two)) - 1.0) > 1e-12) return 8;
     if (rt_any_le(half, two) != 1 || rt_any_gt(half, two) != 0) return 9;
     char foreign[] = "hello";
-    if (rt_cstring_to_text((int64_t)(uintptr_t)foreign) != 77) return 10;
+    if (rt_cstring_to_text(foreign) != 77) return 10;
     if (copied_len != 5 || memcmp(copied_text, "hello", 5) != 0) return 11;
     foreign[0] = 'X';
     if (copied_text[0] != 'h') return 12;
