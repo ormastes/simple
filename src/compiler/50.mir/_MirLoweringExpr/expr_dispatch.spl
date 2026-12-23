@@ -2520,6 +2520,19 @@ impl MirLowering:
                         is_aggregate = true
                     case _: ()
         if is_aggregate:
+            if val arr_hir = self.find_local_hir_type(local.id):
+                match arr_hir.kind:
+                    case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                        var is_opt_elem = false
+                        match elem.kind:
+                            case HirTypeKind.Optional(_): is_opt_elem = true
+                            case _: ()
+                        if is_opt_elem and self.enum_payload_element_renderable_v1(elem):
+                            val opt_arr_str = self.render_enum_payload_array_elements_v1(local, elem)
+                            self.mark_tagged_text_local(opt_arr_str.id)
+                            self.fresh_text_temps[opt_arr_str.id] = true
+                            return mir_operand_copy(opt_arr_str)
+                    case _: ()
             self.emit_enum_name_registrations_v1(local)
             val agg_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_to_string"),
@@ -2705,6 +2718,11 @@ impl MirLowering:
         var b_open = self.builder
         var acc = b_open.emit_const_str("(")
         self.builder = b_open
+        var tuple_hir_members: [HirType] = []
+        if val tuple_hir = self.find_local_hir_type(local.id):
+            match tuple_hir.kind:
+                case HirTypeKind.Tuple(members): tuple_hir_members = members
+                case _: ()
         var i = 0
         while i < field_types.len():
             if i > 0:
@@ -2713,7 +2731,28 @@ impl MirLowering:
                 self.builder = b_sep
                 acc = self.emit_raw_strcat(acc, sep)
             val field_local = self.lower_tuple_field_raw(local, field_types[i], i)
-            val field_raw = self.bootstrap_coerce_to_raw_str(field_local)
+            var field_raw = LocalId(id: -1)
+            if i < tuple_hir_members.len():
+                val member_hir = tuple_hir_members[i]
+                val member_label = self.nominal_interp_label(member_hir)
+                val member_enum_owner = self.interp_enum_owner_id(member_hir)
+                if member_label != "":
+                    var b_lbl = self.builder
+                    field_raw = b_lbl.emit_const_str(member_label)
+                    self.builder = b_lbl
+                elif member_enum_owner >= 0:
+                    val enum_txt = self.render_enum_interp_text(field_local, member_enum_owner, Some(member_hir))
+                    field_raw = self.bootstrap_coerce_to_raw_str(enum_txt)
+                else:
+                    if self.find_local_hir_type(field_local.id).is_none():
+                        self.remember_local_hir_type(field_local.id, member_hir, 0, 0)
+                    if val opt_op = self.render_optional_interp_operand(field_local, false):
+                        match opt_op.kind:
+                            case MirOperandKind.Copy(opt_txt) | MirOperandKind.Move(opt_txt):
+                                field_raw = self.bootstrap_coerce_to_raw_str(opt_txt)
+                            case _: ()
+            if field_raw.id < 0:
+                field_raw = self.bootstrap_coerce_to_raw_str(field_local)
             acc = self.emit_raw_strcat(acc, field_raw)
             i = i + 1
         var b_close = self.builder
@@ -5039,8 +5078,10 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var is_u64 = false
+        var is_opt_elem = false
         match element.kind:
             case HirTypeKind.Int(64, false): is_u64 = true
+            case HirTypeKind.Optional(_): is_opt_elem = true
             case _: ()
         val get_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str(if is_u64: "rt_typed_words_u64_at" else: "rt_array_get"),
@@ -5091,6 +5132,34 @@ impl MirLowering:
                 item_text = u64_text
             else:
                 item_text = self.emit_interpolation_segment("<?>")
+        elif is_opt_elem:
+            var b_nil = self.builder
+            val nil_slot = b_nil.new_temp(MirType.i64())
+            val nil_word = b_nil.emit_const_int(3)
+            val is_raw_nil = b_nil.emit_binop(MirBinOp.Eq, mir_operand_copy(item), mir_operand_copy(nil_word), MirType.bool())
+            val nil_block = b_nil.new_block(Some("enum_array_opt_nil"))
+            val some_block = b_nil.new_block(Some("enum_array_opt_val"))
+            val join_block = b_nil.new_block(Some("enum_array_opt_join"))
+            b_nil.terminate_if(mir_operand_copy(is_raw_nil), nil_block, some_block)
+            b_nil.switch_to_block(nil_block)
+            self.builder = b_nil
+            val nil_text = self.emit_interpolation_segment("nil")
+            self.fresh_text_temps[nil_text.id] = false
+            var b_nil_end = self.builder
+            b_nil_end.emit_copy(nil_slot, nil_text)
+            b_nil_end.terminate_goto(join_block)
+            b_nil_end.switch_to_block(some_block)
+            self.builder = b_nil_end
+            val opt_text = self.render_enum_payload_slot_text(item, element, true)
+            self.fresh_text_temps[opt_text.id] = false
+            var b_some_end = self.builder
+            b_some_end.emit_copy(nil_slot, opt_text)
+            b_some_end.terminate_goto(join_block)
+            b_some_end.switch_to_block(join_block)
+            self.builder = b_some_end
+            self.mark_tagged_text_local(nil_slot.id)
+            self.fresh_text_temps[nil_slot.id] = true
+            item_text = nil_slot
         else:
             item_text = self.render_enum_payload_slot_text(item, element, true)
         val with_item = self.emit_interpolation_concat(acc, mir_operand_copy(item_text))
