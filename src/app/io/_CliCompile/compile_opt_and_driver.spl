@@ -363,6 +363,26 @@ fn cli_layout_optimize_route_error(backend: text, target: text, emit: text, outp
         return "{prefix} cannot be combined with --lto or --march"
     ""
 
+fn cli_backend_is_llvm_v1(backend: text) -> bool:
+    backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib"
+
+# The one route decision for a native executable: compile in this process, or
+# hand the source to compile_native_source. Plain `--backend=llvm` used to do the
+# latter, which starts a second `simple compile` of the same command. A
+# self-hosted compiler can never answer that: the child is the same program, or
+# an absent `bin/simple`. `needs_driver` is any option only the driver carries.
+fn cli_native_compiles_in_process_v1(backend: text, needs_driver: bool) -> bool:
+    needs_driver or cli_backend_is_llvm_v1(backend)
+
+# The in-process LLVM route has no ThinLTO and no CPU-target option. An explicit
+# --lto/--march is refused; it was accepted and dropped before ("" = carried).
+fn cli_llvm_tuning_error_v1(backend: text, lto_explicit: bool, march_explicit: bool) -> text:
+    if not cli_backend_is_llvm_v1(backend) or not (lto_explicit or march_explicit):
+        return ""
+    val flag = if lto_explicit: "--lto" else: "--march"
+    val instead = if lto_explicit: "--lto=thin" else: "--cpu=<name>"
+    "Error: {flag} is not supported by compile --backend={backend}; use native-build {instead}, or remove the option"
+
 fn cli_xray_route_error(backend: text, target: text, emit: text, output_format: text, emit_c: bool, driver_mode: text) -> text:
     val prefix = "XRAY-E-UNSUPPORTED-TARGET: --xray"
     if emit_c or driver_mode != "":
@@ -487,6 +507,8 @@ pub fn cli_compile(args: [text]) -> i64:
     var release: bool = false
     var use_lto: bool = false
     var march_target: text = ""
+    var lto_explicit: bool = false
+    var march_explicit: bool = false
     var pgo_generate: bool = false
     var pgo_use_path: text = ""
     var release_optimized: bool = false
@@ -553,8 +575,8 @@ pub fn cli_compile(args: [text]) -> i64:
             print "                        'line-tables' -- per-instruction locations pending)"
             print "  --profile=<name>      Compile profile: dev, test, prod"
             print "  --list-optimizations  Print implemented optimization groups and levels"
-            print "  --lto                 Enable ThinLTO (+2-3% speed)"
-            print "  --march=<target>      CPU target: native, x86-64-v2, x86-64-v3, x86-64-v4"
+            print "  --lto                 Enable ThinLTO (+2-3% speed; not with --backend=llvm)"
+            print "  --march=<target>      CPU target: native, x86-64-v2, x86-64-v3, x86-64-v4 (not with --backend=llvm)"
             print "  --pgo-generate        Build instrumented binary for PGO"
             print "  --pgo-use=<path>      Use PGO profile for optimization (+5-20% speed)"
             print "  -o <output>           Output file path"
@@ -751,8 +773,10 @@ pub fn cli_compile(args: [text]) -> i64:
             env_set("SIMPLE_DEBUG_INFO_LEVEL", di_val)
         elif arg == "--lto":
             use_lto = true
+            lto_explicit = true
         elif arg.starts_with("--march="):
             march_target = arg.substring(8)
+            march_explicit = true
         elif arg == "--pgo-generate":
             pgo_generate = true
         elif arg.starts_with("--pgo-use="):
@@ -973,7 +997,13 @@ pub fn cli_compile(args: [text]) -> i64:
             mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, "", false, closure_mode, source_dirs)
 
     # LLVM and native compilation — route through Pure Simple driver or native pipeline
-    if backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib" or emit == "native":
+    if cli_backend_is_llvm_v1(backend) or emit == "native":
+        val tuning_error = cli_llvm_tuning_error_v1(backend, lto_explicit, march_explicit)
+        if tuning_error != "":
+            _cli_eprint(tuning_error)
+            return 1
+        if release_optimized and cli_backend_is_llvm_v1(backend):
+            _cli_eprint("note: compile --backend={backend} applies only -O3 of --release-optimized, not ThinLTO or x86-64-v3")
         if not optimization_requested:
             if not debug_explicit:
                 opt_level = cli_native_default_opt_level()
@@ -984,8 +1014,8 @@ pub fn cli_compile(args: [text]) -> i64:
         if out == "":
             out = source_file.replace(".spl", "")
         # Use Pure Simple compiler driver for all LLVM backends
-        if (backend == "llvm-lib" or backend == "llvmlib" or coverage_enabled or xray_enabled or mcdc_mode_text != "" or
-            mcdc_owner_bytes > 0 or mcdc_global_bytes > 0 or layout_optimize):
+        if cli_native_compiles_in_process_v1(backend, coverage_enabled or xray_enabled or mcdc_mode_text != "" or
+                mcdc_owner_bytes > 0 or mcdc_global_bytes > 0 or layout_optimize):
             if xray_enabled and backend == "native":
                 return cli_compile_xray_native(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
             val pure_native_target = if xray_enabled: cli_xray_native_target(target) else: ""
