@@ -16,7 +16,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
 # at its bounds and takes 0 for NaN, compared before the conversion so a native
@@ -91,6 +91,30 @@ fn interp_enum_struct_fields_in_module(mod_: HirModule, type_name: text, variant
                             return out
                         case _: ()
     out
+
+# The declared slot types of `variant`; empty when its enum is not found.
+fn interp_enum_payload_types(identity: text, variant: text, ctx: EvalContext) -> [HirType]:
+    val parts = identity.split("\u001f")
+    var module_ = ctx.module
+    if parts.len() > 1 and parts[1] != hir_symbol_owner_module(ctx.module.name):
+        if val provider = ctx.env.modules_by_name.get(parts[1]):
+            module_ = provider
+    for e_ in module_.enums.values():
+        val e: HirEnum = e_
+        if e.name == parts[0]:
+            for v_ in e.variants:
+                val v: HirVariant = v_
+                if v.name == variant:
+                    match v.kind:
+                        case HirVariantKind.Tuple(types): return types
+                        case HirVariantKind.Struct(fields):
+                            var types: [HirType] = []
+                            for f_ in fields:
+                                val f: HirField = f_
+                                types.push(f.type_)
+                            return types
+                        case _: ()
+    []
 
 fn interp_enum_struct_variant_field_names(pat_type: HirType, val_type_identity: text, variant: text, ctx: EvalContext) -> [text]:
     val identity_parts = val_type_identity.split("\u001f")
@@ -355,10 +379,14 @@ impl InterpreterBackendImpl:
             match p:
                 case HirEnumPayload.Tuple(exprs):
                     var values: [Value] = []
+                    var may_be_wide = false
                     val payload_exprs: [HirExpr] = exprs
                     for e in payload_exprs:
                         val e_t: HirExpr = e
-                        values.push(self.eval_expr(e_t, ctx)?)
+                        val payload_value = self.eval_expr(e_t, ctx)?
+                        if interp_may_need_narrowing(e_t, payload_value):
+                            may_be_wide = true
+                        values.push(payload_value)
                     if values.len() == 1 and ((option_owner and variant == "Some") or
                             (result_owner and (variant == "Ok" or variant == "Err"))):
                         val wrapped = self.construct_wrapper(variant, values)
@@ -367,6 +395,11 @@ impl InterpreterBackendImpl:
                     if option_owner and variant == "None" and values.len() == 0:
                         val none_v: Value? = None
                         return Ok(backend_value_option_v1(none_v))
+                    if may_be_wide:
+                        val slots = interp_enum_payload_types(type_identity, variant, ctx)
+                        if slots.len() == values.len():
+                            for at in 0..slots.len():
+                                values[at] = interp_narrow_init(payload_exprs[at], values[at], slots[at])
                     val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
                     val ep_opt: EnumPayloadValue? = Some(ep)
                     return Ok(Value.Enum(type_identity, variant, ep_opt))

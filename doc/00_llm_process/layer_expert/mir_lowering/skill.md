@@ -2127,6 +2127,8 @@ static only, with no refcount and no struct header:
 - Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
 - A store narrows too. The HIR interpreter asks `check_narrow_slot` at each slot (it also raises E1003) and then calls `interp_narrow_init`; a new kind of slot needs both. HIR lowering gives an assignment target its narrow type (`narrow_typed_assign_target`), which is how the interpreter knows the slot of an inferred name.
 - `[0 as u8]` and `[0 as u8; n]` are `[u8]` (`binding_narrow_cast_array_type`). A literal that does not fit is E1003 in a declared or inferred slot and as an arithmetic compound operand, stricter than the seed; a bit pattern or shift count is not checked.
+- An array or tuple narrows only where it is built: `interp_builds_wide_elements` names the expressions that build one (literal, repeat, comprehension, `map`). A new builder of an array must be added there, or its elements stay wide. A tuple type is a narrow slot when any of its slots is.
+- A literal added by `push`/`append`/`insert`/`extend` is checked by `validate_added_element_literals` (HIR lowering, all lanes).
 - Bug: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. Spec: `test/01_unit/compiler/backend/interpreter_narrow_cast_store_spec.spl`.
 
 ### Two generic call results under one operator (2026-12-22)

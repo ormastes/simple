@@ -1490,33 +1490,62 @@ pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
             if code == 0: value else: backend_value_int_v1(narrow_int_wrap(v, code))
         case _: value
 
-# The same for an initializer. Only an array literal can still hold wide
-# elements: every other array was narrowed when its elements were stored.
-# An optional slot is left alone: native code keeps the wide value there.
+# True when `init` builds an array whose elements were never stored in a narrow
+# slot. Every other array was narrowed when its elements were stored.
+fn interp_builds_wide_elements(init: HirExpr) -> bool:
+    match init.kind:
+        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Comprehension(_, _, _): true
+        case HirExprKind.MethodCall(_, method, _, _): method == "map"
+        case _: false
+
+# False when `value` surely fits every narrow slot it could be stored in.
+pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
+    match value:
+        case Value.Int(v): v < 0 or v >= 128
+        case Value.Array(_): interp_builds_wide_elements(init)
+        case Value.Tuple(_): true
+        case _: false
+
+# `interp_narrow_to_slot` for an initializer, also inside the array or tuple it
+# builds. An optional slot is left alone: native code keeps the wide value there.
 pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
     match slot.kind:
         case HirTypeKind.Int(_, _): interp_narrow_to_slot(value, slot)
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-            if hir_narrow_int_code(element) == 0:
-                return value
-            val is_literal = match init.kind:
-                case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
-                case _: false
-            if not is_literal:
+            if not interp_builds_wide_elements(init) or not interp_admits_narrow_int_slot(element):
                 return value
             match value:
                 case Value.Array(items):
                     var narrowed: [Value] = []
                     for item in items:
-                        narrowed.push(interp_narrow_to_slot(item, element))
+                        narrowed.push(interp_narrow_init(interp_part_init(init, narrowed.len()), item, element))
                     backend_value_array_v1(narrowed)
+                case _: value
+        case HirTypeKind.Tuple(slots):
+            match value:
+                case Value.Tuple(items):
+                    if items.len() != slots.len():
+                        return value
+                    var narrowed: [Value] = []
+                    for item in items:
+                        val at = narrowed.len()
+                        narrowed.push(interp_narrow_init(interp_part_init(init, at), item, slots[at]))
+                    Value.Tuple(narrowed)
                 case _: value
         case _: value
 
+# The expression that builds part `at` of `init`; `init` when it has none.
+fn interp_part_init(init: HirExpr, at: i64) -> HirExpr:
+    match init.kind:
+        case HirExprKind.ArrayLit(parts, _) | HirExprKind.TupleLit(parts):
+            if at < parts.len(): parts[at] else: init
+        case HirExprKind.ArrayRepeat(part, _, _): part
+        case _: init
+
 impl InterpreterBackendImpl:
     fn narrow_array_literal_args(params: [HirParam], hir_args: [HirCallArg], param_offset: i64, args: [Value]) -> [Value]:
-        """Arguments with each array literal narrowed to its parameter's
-        element type. Named arguments keep today's elements."""
+        """Arguments with each array or tuple built in the call narrowed to its
+        parameter's type. Named arguments keep today's elements."""
         var out: [Value] = args
         var copied = false
         var i = 0
@@ -1524,16 +1553,17 @@ impl InterpreterBackendImpl:
             val arg: HirCallArg = hir_args[i]
             if arg.has_name:
                 break
-            match arg.value.kind:
-                case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _):
-                    if not copied:
-                        out = []
-                        for kept in args:
-                            out.push(kept)
-                        copied = true
-                    val param: HirParam = params[i + param_offset]
-                    out[i] = interp_narrow_init(arg.value, args[i], param.type_)
-                case _: ()
+            val builds = match args[i]:
+                case Value.Array(_) | Value.Tuple(_): interp_may_need_narrowing(arg.value, args[i])
+                case _: false
+            if builds:
+                if not copied:
+                    out = []
+                    for kept in args:
+                        out.push(kept)
+                    copied = true
+                val param: HirParam = params[i + param_offset]
+                out[i] = interp_narrow_init(arg.value, args[i], param.type_)
             i = i + 1
         out
 
