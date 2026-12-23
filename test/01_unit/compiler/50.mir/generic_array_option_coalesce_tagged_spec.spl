@@ -1,0 +1,155 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl 1%
+# @req REQ-SSPEC-COMPILER
+"""
+# Erased TypeParam NullCoalesce keeps tagged RuntimeValue
+
+Regression coverage for bug native_generic_array_option_of_text_reads_handle_2026-12-23:
+1. Inside a free generic function (`fn first_or<T>(d: [T], other: T) -> T`),
+   `d.first() ?? other`, `d.last() ?? other`, and `d.get(i) ?? other` must keep
+   the unwrapped `Some` payload as a tagged `RuntimeValue` (the `T` ABI) and box
+   `other` as a tagged `RuntimeValue`, instead of decoding through
+   `rt_value_as_int_wide` / re-boxing with `rt_value_int_wide` / `rt_value_int`.
+2. Early-return fallback (`val x = d.first() ?? return other; x`) must likewise
+   keep the unwrapped `Some` payload tagged.
+3. Concrete non-generic coalesce (`ch.recv() ?? -1` returning `i64`) must still
+   decode through `rt_value_as_int_wide`.
+4. Generic function with a concrete scalar literal fallback (`ch.recv() ?? -1`
+   returning `i64`) must still decode through `rt_value_as_int_wide`.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct LoweringResult:
+    callees: [text]
+    ir: text
+    errors: i64
+
+fn lower_and_llvm(src: text, target_fn: text) -> LoweringResult:
+    val file = "testdata/generic_array_option_coalesce_tagged_spec.spl"
+    val parsed = parse_full_frontend(src, file, "generic_array_option_coalesce_tagged_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    for function in mir.functions.values():
+        if function.name == target_fn or function.name.ends_with(".{target_fn}"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    callees = callees.push(name)
+                                case _: pass
+                        case _: pass
+    val ir = MirToLlvm.create("generic_array_option_coalesce_tagged_spec", CodegenTarget.AArch64, nil).translate_module(mir)
+    LoweringResult(callees: callees, ir: ir, errors: lowering.errors.len())
+
+fn count_callee(callees: [text], name: text) -> i64:
+    var count: i64 = 0
+    for callee in callees:
+        if callee == name:
+            count = count + 1
+    count
+
+fn has_callee_after(callees: [text], anchor: text, target: text) -> bool:
+    var seen_anchor = false
+    for callee in callees:
+        if seen_anchor and callee == target:
+            return true
+        if callee == anchor:
+            seen_anchor = true
+    false
+
+val MINI_CHANNEL_PRELUDE = """
+class MiniChannel:
+    _id: i64
+    fn recv<T>() -> T?:
+        None
+"""
+
+describe "erased TypeParam NullCoalesce tagged RuntimeValue ABI":
+    it "keeps first, last, and get coalesced with T tagged inside free generic functions":
+        # @req REQ-SSPEC-COMPILER
+        val src = """
+fn first_or<T>(d: [T], other: T) -> T:
+    d.first() ?? other
+
+fn last_or<T>(d: [T], other: T) -> T:
+    d.last() ?? other
+
+fn get_or<T>(d: [T], i: i64, other: T) -> T:
+    d.get(i) ?? other
+"""
+        val res_first = lower_and_llvm(src, "first_or")
+        expect(res_first.errors).to_equal(0)
+        expect(res_first.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res_first.callees.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(count_callee(res_first.callees, "rt_value_int_wide")).to_equal(1)
+        expect(has_callee_after(res_first.callees, "rt_unwrap_or_self", "rt_value_int_wide")).to_equal(false)
+        expect(res_first.callees.contains("rt_value_int")).to_equal(false)
+
+        val res_last = lower_and_llvm(src, "last_or")
+        expect(res_last.errors).to_equal(0)
+        expect(res_last.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res_last.callees.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(count_callee(res_last.callees, "rt_value_int_wide")).to_equal(1)
+        expect(has_callee_after(res_last.callees, "rt_unwrap_or_self", "rt_value_int_wide")).to_equal(false)
+        expect(res_last.callees.contains("rt_value_int")).to_equal(false)
+
+        val res_get = lower_and_llvm(src, "get_or")
+        expect(res_get.errors).to_equal(0)
+        expect(res_get.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res_get.callees.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(count_callee(res_get.callees, "rt_value_int_wide")).to_equal(1)
+        expect(has_callee_after(res_get.callees, "rt_unwrap_or_self", "rt_value_int_wide")).to_equal(false)
+        expect(res_get.callees.contains("rt_value_int")).to_equal(false)
+
+    it "keeps first coalesced with early return T tagged inside free generic function":
+        # @req REQ-SSPEC-COMPILER
+        val src = """
+fn first_or_return<T>(d: [T], other: T) -> T:
+    val x = d.first() ?? return other
+    x
+"""
+        val res = lower_and_llvm(src, "first_or_return")
+        expect(res.errors).to_equal(0)
+        expect(res.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res.callees.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(count_callee(res.callees, "rt_value_int_wide")).to_equal(1)
+        expect(has_callee_after(res.callees, "rt_unwrap_or_self", "rt_value_int_wide")).to_equal(false)
+        expect(res.callees.contains("rt_value_int")).to_equal(false)
+
+    it "still decodes erased Optional(TypeParam) payload for concrete non-generic coalesce":
+        # @req REQ-SSPEC-COMPILER
+        val src = MINI_CHANNEL_PRELUDE + """
+fn f_direct(ch: MiniChannel) -> i64:
+    ch.recv() ?? -1
+"""
+        val res = lower_and_llvm(src, "f_direct")
+        expect(res.errors).to_equal(0)
+        expect(res.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res.callees.contains("rt_value_as_int_wide")).to_equal(true)
+
+    it "still decodes erased Optional(TypeParam) payload for generic fn with concrete literal fallback":
+        # @req REQ-SSPEC-COMPILER
+        val src = MINI_CHANNEL_PRELUDE + """
+fn f_generic_concrete<T>(ch: MiniChannel, _unused: T) -> i64:
+    ch.recv() ?? -1
+"""
+        val res = lower_and_llvm(src, "f_generic_concrete")
+        expect(res.errors).to_equal(0)
+        expect(res.callees.contains("rt_unwrap_or_self")).to_equal(true)
+        expect(res.callees.contains("rt_value_as_int_wide")).to_equal(true)

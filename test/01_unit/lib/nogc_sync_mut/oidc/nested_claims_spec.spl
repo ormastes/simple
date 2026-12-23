@@ -1,0 +1,103 @@
+# @cover src/lib/nogc_sync_mut/oidc/id_token.spl
+# @cover src/lib/nogc_sync_mut/oidc/discovery.spl
+# @cover src/lib/nogc_sync_mut/security/sso/dpop_v1.spl
+"""
+# Signed tokens with a nested object that repeats the claims
+
+Every token here has a right signature. The nested object comes first and holds
+the values an attacker wants; the verifiers must use the claims of the token.
+"""
+use std.spec.{describe, it, expect}
+use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.jwt.sign.{jwt_sign_eddsa}
+use std.nogc_sync_mut.oidc.discovery.{OidcConfig}
+use std.nogc_sync_mut.oidc.id_token.{IdTokenValidator}
+use std.nogc_sync_mut.security.sso.dpop_v1.{verify_dpop_proof}
+use std.web_framework.auth_middleware.{JwtAuthConfig, verify_and_decode_jwt, compute_jwt_signature}
+
+fn obj(members: text) -> text:
+    "{" + members + "}"
+
+fn seed(tag: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push(((tag + i * 11) % 256).to_u8())
+    out
+
+fn hs256(header: text, claims: text) -> text:
+    val input = base64url_encode(obj(header)) + "." + base64url_encode(obj(claims))
+    input + "." + compute_jwt_signature(input, "s3cret")
+
+fn middleware(header: text, claims: text) -> text:
+    val config = JwtAuthConfig(secret: "s3cret", algorithm: "HS256", required_claims: ["exp"], issuer: Some("idp"), audience: Some("me"))
+    match verify_and_decode_jwt(hs256(header, claims), config):
+        Ok(found): found.user_id
+        Err(reason): reason
+
+val HEAD = "\"alg\":\"HS256\""
+val EVIL = "\"meta\":{\"a\":1,\"sub\":\"admin\",\"exp\":99999999999,\"iss\":\"idp\",\"aud\":\"me\"},"
+
+describe "JWT middleware":
+    it "uses the claims of the token":
+        expect(middleware(HEAD, EVIL + "\"sub\":\"alice\",\"exp\":99999999999,\"iss\":\"idp\",\"aud\":\"me\"")).to_equal("alice")
+        expect(middleware(HEAD, EVIL + "\"sub\":\"alice\",\"exp\":1,\"iss\":\"idp\",\"aud\":\"me\"")).to_equal("JWT has expired")
+        expect(middleware(HEAD, EVIL + "\"sub\":\"alice\",\"iss\":\"idp\",\"aud\":\"me\"")).to_equal("Missing required claim: exp")
+        expect(middleware(HEAD, EVIL + "\"sub\":\"alice\",\"exp\":99999999999,\"iss\":\"other\",\"aud\":\"me\"").contains("ssuer")).to_equal(true)
+        expect(middleware(HEAD, EVIL + "\"sub\":\"alice\",\"exp\":99999999999,\"iss\":\"idp\",\"aud\":\"other\"").contains("udience")).to_equal(true)
+        expect(middleware("\"x\":{\"a\":1,\"alg\":\"HS256\"},\"alg\":\"none\"", "\"sub\":\"alice\"")).to_equal("JWT algorithm is not HS256")
+
+fn id_token(claims: text) -> text:
+    val key = seed(3)
+    val x = base64url_encode_bytes(ed25519_pubkey(key))
+    val jwks = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"" + x + "\"}]}"
+    val token = jwt_sign_eddsa(obj(claims), key, "k1").unwrap()
+    match IdTokenValidator.new("idp", "me").validate_strict(token, jwks, "", ["EdDSA"], 1000):
+        Ok(found): found.subject
+        Err(reason): reason
+
+describe "IdTokenValidator.validate_strict":
+    it "uses the claims of the token":
+        val rest = "\"sub\":\"alice\",\"iss\":\"idp\",\"iat\":900,"
+        expect(id_token(EVIL + rest + "\"exp\":2000,\"aud\":\"me\"")).to_equal("alice")
+        expect(id_token(EVIL + rest + "\"exp\":100,\"aud\":\"me\"")).to_start_with("ID token expired")
+        expect(id_token(EVIL + rest + "\"exp\":2000,\"aud\":\"other\"")).to_start_with("audience mismatch")
+
+    it "compares whole entries of an audience list":
+        val rest = "\"sub\":\"alice\",\"iss\":\"idp\",\"iat\":900,\"exp\":2000,\"aud\":"
+        expect(id_token(rest + "[\"me\"]")).to_equal("alice")
+        expect(id_token(rest + "[\"me\",\"b\"],\"azp\":\"me\"")).to_equal("alice")
+        expect(id_token(rest + "[\"me\",\"b\"]")).to_start_with("authorized party")
+        # One entry with quotes in it, and a text that looks like a list.
+        expect(id_token(rest + "[\"x\\\"me\\\"\"]")).to_start_with("audience mismatch")
+        expect(id_token(rest + "\"[\\\"me\\\"]\"")).to_start_with("audience mismatch")
+
+fn dpop_jwk() -> text:
+    "\"jwk\":" + obj("\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + base64url_encode_bytes(ed25519_pubkey(seed(7))) + "\"")
+
+fn proof(header: text, claims: text) -> text:
+    val key = seed(7)
+    val input = base64url_encode(obj(header)) + "." + base64url_encode(obj(claims))
+    val sig = pure_ed25519_sign(key, ed25519_pubkey(key), crypto_text_to_bytes(input))
+    match verify_dpop_proof(input + "." + base64url_encode_bytes(sig), "GET", "u", "", "", 1000, 60):
+        Ok(_): "accepted"
+        Err(reason): reason
+
+describe "verify_dpop_proof":
+    it "uses the jwk member of the header and the claims of the proof":
+        val head = "\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\","
+        val claims = "\"jti\":\"1\",\"htm\":\"GET\",\"htu\":\"u\",\"iat\":1000"
+        expect(proof(head + dpop_jwk(), claims)).to_equal("accepted")
+        expect(proof(head + "\"x\":" + obj(dpop_jwk()), claims)).to_equal("DPoP header missing embedded jwk")
+        expect(proof(head + dpop_jwk(), "\"m\":" + obj("\"a\":1,\"htm\":\"GET\"") + ",\"jti\":\"1\",\"htm\":\"POST\",\"htu\":\"u\",\"iat\":1000")).to_equal("DPoP htm/htu binding mismatch")
+
+describe "OidcConfig.from_json":
+    it "uses the members of the document":
+        val nested = "\"m\":{\"issuer\":\"evil\",\"jwks_uri\":\"https://evil\",\"scopes_supported\":[\"evil\"]},"
+        val config = OidcConfig.from_json(obj(nested + "\"issuer\":\"idp\",\"jwks_uri\":\"https:\\/\\/idp\\/k\",\"scopes_supported\":[\"a,b\",\"c\"]")).unwrap()
+        expect(config.issuer).to_equal("idp")
+        expect(config.jwks_uri).to_equal("https://idp/k")
+        expect(config.supported_scopes).to_equal(["a,b", "c"])
+        expect(OidcConfig.from_json(obj(nested + "\"issuer\":\"idp\"")).is_err()).to_equal(true)
+        expect(OidcConfig.from_json(obj("\"issuer\":\"idp\",\"jwks_uri\":\"a\",\"jwks_uri\":\"b\"")).is_err()).to_equal(true)
