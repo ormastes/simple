@@ -53,7 +53,24 @@ EOF
     echo "SELFTEST FAIL: invalid tag bad-tag was accepted" >&2
     exit 1
   fi
-  echo "PASS — platform-wide-rc-manifest selftest (rc-* + compiler-v* tags accepted, invalid tag rejected)"
+  grep -Fq '    phase: unknown' "$_st_tmp/manifest-rc-1.0.0-rc.80.sdn" || { echo "SELFTEST FAIL: missing phase: unknown fallback" >&2; exit 1; }
+  cat > "$_st_tmp/in/platform-rc-linux-x86_64-release/receipt.sdn" <<EOF
+schema: simple-cross-platform-rc-receipt-v1
+source_revision: $_sha
+platform: linux-x86_64
+phase: 4
+overall_status: ok
+bin_status: ok
+bin_sha256: $_sha
+dynlib_ok_count: 0
+dynlib_total_count: 0
+EOF
+  _spk_p="simple-bootstrap-1.0.0-rc.81-linux-x86_64.spk"
+  printf 'spk-p4\n' > "$_st_tmp/pkg/$_spk_p"
+  printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/pkg/$_spk_p")" "$_spk_p" > "$_st_tmp/pkg/${_spk_p}.sha256"
+  sh "$0" "rc-1.0.0-rc.81" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/manifest-phase.sdn" release >/dev/null
+  grep -Fq '    phase: 4' "$_st_tmp/manifest-phase.sdn" || { echo "SELFTEST FAIL: expected phase: 4 in manifest" >&2; exit 1; }
+  echo "PASS — platform-wide-rc-manifest selftest (rc-* + compiler-v* tags accepted, invalid tag rejected, phase emitted)"
   exit 0
 }
 
@@ -193,6 +210,7 @@ for platform in $all_platforms; do
       echo "    tier: $tier"
       echo "    selection: not_selected"
       echo "    status: not_selected"
+      echo "    phase: none"
       echo "    source_revision: $source_revision"
       echo "    bin_sha256: none"
       echo "    debug_bin_sha256: none"
@@ -219,6 +237,7 @@ for platform in $all_platforms; do
         echo "    tier: $tier"
         echo "    selection: selected"
         echo "    status: missing"
+        echo "    phase: none"
         echo "    source_revision: $source_revision"
         echo "    bin_sha256: none"
         echo "    debug_bin_sha256: none"
@@ -266,6 +285,7 @@ for platform in $all_platforms; do
       echo "    tier: $tier"
       echo "    selection: selected"
       echo "    status: $o_status"
+      echo "    phase: none"
       echo "    source_revision: $source_revision"
       echo "    bin_sha256: ${o_kernel_sha:-none}"
       echo "    debug_bin_sha256: none"
@@ -298,6 +318,7 @@ for platform in $all_platforms; do
       echo "    tier: $tier"
       echo "    selection: selected"
       echo "    status: missing"
+      echo "    phase: none"
       echo "    source_revision: $source_revision"
       echo "    bin_sha256: none"
       echo "    debug_bin_sha256: none"
@@ -315,6 +336,7 @@ for platform in $all_platforms; do
     continue
   fi
 
+  r_phase="unknown"
   r_bin_sha="none"
   r_dbg_sha="none"
   r_dyn_ok=0
@@ -335,6 +357,13 @@ for platform in $all_platforms; do
     r_plat=$(line_value "$rel_receipt" platform)
     r_overall=$(line_value "$rel_receipt" overall_status)
     r_bin_status=$(line_value "$rel_receipt" bin_status)
+    r_phase_cand=$(line_value "$rel_receipt" phase)
+    if printf '%s\n' "$r_phase_cand" | grep -Eq '^[0-9]+$'; then
+      r_phase="$r_phase_cand"
+    elif [ -f "$(dirname -- "$rel_receipt")/PHASE" ]; then
+      r_phase_cand=$(tr -d '\r \t' < "$(dirname -- "$rel_receipt")/PHASE" | awk 'NR == 1 { print }')
+      printf '%s\n' "$r_phase_cand" | grep -Eq '^[0-9]+$' && r_phase="$r_phase_cand"
+    fi
     r_bin_sha=$(line_value "$rel_receipt" bin_sha256)
     r_dyn_ok=$(line_value "$rel_receipt" dynlib_ok_count)
     r_dyn_total=$(line_value "$rel_receipt" dynlib_total_count)
@@ -378,6 +407,13 @@ for platform in $all_platforms; do
     d_sha=$(line_value "$dbg_receipt" source_revision)
     d_plat=$(line_value "$dbg_receipt" platform)
     d_bin_status=$(line_value "$dbg_receipt" debug_bin_status)
+    d_phase_cand=$(line_value "$dbg_receipt" phase)
+    if [ "$r_phase" = "unknown" ] && printf '%s\n' "$d_phase_cand" | grep -Eq '^[0-9]+$'; then
+      r_phase="$d_phase_cand"
+    elif [ "$r_phase" = "unknown" ] && [ -f "$(dirname -- "$dbg_receipt")/PHASE" ]; then
+      d_phase_cand=$(tr -d '\r \t' < "$(dirname -- "$dbg_receipt")/PHASE" | awk 'NR == 1 { print }')
+      printf '%s\n' "$d_phase_cand" | grep -Eq '^[0-9]+$' && r_phase="$d_phase_cand"
+    fi
     r_dbg_sha=$(line_value "$dbg_receipt" debug_bin_sha256)
 
     if [ "$d_schema" != "simple-cross-platform-rc-receipt-v1" ] ||
@@ -444,6 +480,7 @@ for platform in $all_platforms; do
     echo "    tier: $tier"
     echo "    selection: selected"
     echo "    status: $status"
+    echo "    phase: $r_phase"
     echo "    source_revision: $source_revision"
     echo "    bin_sha256: ${r_bin_sha:-none}"
     echo "    debug_bin_sha256: ${r_dbg_sha:-none}"
