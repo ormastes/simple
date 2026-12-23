@@ -29,7 +29,9 @@ times say nothing about speed. Lane l6 saw exit 139 in the same phase once, with
 
 ## Trees, memory and related rows
 
-Run 1 started at 12:57:44 at `0bff2b40c59`, run 2 at 22:08:59 at `ca27f916dca`. No peak RSS was recorded.
+Run 1 started at 12:57:44 at `0bff2b40c59`, run 2 at 22:08:59 at `ca27f916dca`. The runs did not record their commit; both
+were reconstructed from the run times and the branch log of lane l3. No peak RSS was recorded. The logs are kept on the
+host of lane l3 in `~/.cache/vpclean-20261223/l1/`: `s2_check.log` (run 1) and `s2_check2.log` (run 2).
 
 | row | how it ended | same fault? |
 |---|---|---|
