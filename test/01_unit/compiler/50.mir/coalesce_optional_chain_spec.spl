@@ -1,0 +1,146 @@
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_types.{MirTypeKind}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+
+fn lower_coalesce_mir(source: text) -> (MirModule, text):
+    val filename = "coalesce_optional_chain.spl"
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors = errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors = errors.push("MIR: " + error.message)
+    (mir, errors.join("\n"))
+
+fn find_fn(mir: MirModule, name: text) -> MirFunction?:
+    for func in mir.functions.values():
+        if func.name == name or func.name.ends_with("__" + name) or func.name.ends_with("." + name):
+            return Some(func)
+    None
+
+fn fn_call_count(func: MirFunction, rt_name: text) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == rt_name:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn fn_inner_coalesce_left_has_call(func: MirFunction, rt_name: text) -> bool:
+    var seen = 0
+    for block in func.blocks:
+        if val lbl = block.label:
+            if lbl == "null_coalesce_left":
+                seen = seen + 1
+                if seen == 1:
+                    for inst in block.instructions:
+                        match inst.kind:
+                            case MirInstKind.Call(_, callee, _):
+                                match callee.kind:
+                                    case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                        if name == rt_name:
+                                            return true
+                                    case _: ()
+                            case _: ()
+    false
+
+fn fn_outer_coalesce_left_has_call(func: MirFunction, rt_name: text) -> bool:
+    var seen = 0
+    for block in func.blocks:
+        if val lbl = block.label:
+            if lbl == "null_coalesce_left":
+                seen = seen + 1
+                if seen > 1:
+                    for inst in block.instructions:
+                        match inst.kind:
+                            case MirInstKind.Call(_, callee, _):
+                                match callee.kind:
+                                    case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                        if name == rt_name:
+                                            return true
+                                    case _: ()
+                            case _: ()
+    false
+
+describe "chained scalar optional coalesce":
+    it "keeps i64? handle across inner ?? so payload 3 is not confused with nil":
+        val source = "fn pick(a: i64?, b: i64?) -> i64:\n    a ?? b ?? 9\n"
+        val (mir, errs) = lower_coalesce_mir(source)
+        expect(errs).to_equal("")
+        val f_opt = find_fn(mir, "pick")
+        expect(f_opt != None).to_equal(true)
+        val f = f_opt.unwrap()
+        expect(fn_call_count(f, "rt_is_some")).to_be_greater_than(1)
+        expect(fn_inner_coalesce_left_has_call(f, "rt_unwrap_or_self")).to_equal(false)
+        expect(fn_inner_coalesce_left_has_call(f, "rt_value_as_int_wide")).to_equal(false)
+        expect(fn_outer_coalesce_left_has_call(f, "rt_unwrap_or_self")).to_equal(true)
+
+    it "keeps i32?, bool?, and f64? handles across inner ?? chains":
+        val source = "fn pick_i32(a: i32?, b: i32?) -> i32:\n    a ?? b ?? 9i32\nfn pick_bool(a: bool?, b: bool?) -> bool:\n    a ?? b ?? true\nfn pick_f64(a: f64?, b: f64?) -> f64:\n    a ?? b ?? 9.5\n"
+        val (mir, errs) = lower_coalesce_mir(source)
+        expect(errs).to_equal("")
+        for fname in ["pick_i32", "pick_bool", "pick_f64"]:
+            val f = find_fn(mir, fname).unwrap()
+            expect(fn_call_count(f, "rt_is_some")).to_be_greater_than(1)
+            expect(fn_inner_coalesce_left_has_call(f, "rt_unwrap_or_self")).to_equal(false)
+            expect(fn_outer_coalesce_left_has_call(f, "rt_unwrap_or_self")).to_equal(true)
+
+    it "keeps handle across three-way a ?? b ?? c ?? 9 chain":
+        val source = "fn pick3(a: i64?, b: i64?, c: i64?) -> i64:\n    a ?? b ?? c ?? 9\n"
+        val (mir, errs) = lower_coalesce_mir(source)
+        expect(errs).to_equal("")
+        val f = find_fn(mir, "pick3").unwrap()
+        expect(fn_call_count(f, "rt_is_some")).to_be_greater_than(2)
+        expect(fn_call_count(f, "rt_unwrap_or_self")).to_equal(1)
+
+    it "still unwraps directly for single non-optional fallback a ?? 9":
+        val source = "fn single(a: i64?) -> i64:\n    a ?? 9\n"
+        val (mir, errs) = lower_coalesce_mir(source)
+        expect(errs).to_equal("")
+        val f = find_fn(mir, "single").unwrap()
+        expect(fn_call_count(f, "rt_is_some")).to_equal(1)
+        expect(fn_call_count(f, "rt_unwrap_or_self")).to_equal(1)
+
+    it "keeps handle across builtin None fallback a ?? None ?? 9":
+        val source = "fn pick_none(a: i64?) -> i64:\n    a ?? None ?? 9\n"
+        val (mir, errs) = lower_coalesce_mir(source)
+        expect(errs).to_equal("")
+        val f = find_fn(mir, "pick_none").unwrap()
+        expect(fn_inner_coalesce_left_has_call(f, "rt_unwrap_or_self")).to_equal(false)
+        expect(fn_outer_coalesce_left_has_call(f, "rt_unwrap_or_self")).to_equal(true)
+
+    it "wraps Dict.get presence-bit i64 and u64 scalars via rt_enum_new and boxes u64":
+        val source = "fn pick_di64(d: Dict<text, i64>) -> i64:\n    d.get(\"a\") ?? d.get(\"b\") ?? 9\nfn pick_du64(d: Dict<text, u64>) -> u64:\n    d.get(\"a\") ?? d.get(\"b\") ?? 9u64\n"
+        val (mir, errs) = lower_coalesce_mir(source)
+        expect(errs).to_equal("")
+        val fi = find_fn(mir, "pick_di64").unwrap()
+        expect(fn_call_count(fi, "rt_enum_new")).to_be_greater_than(1)
+        expect(fn_inner_coalesce_left_has_call(fi, "rt_unwrap_or_self")).to_equal(false)
+        val fu = find_fn(mir, "pick_du64").unwrap()
+        expect(fn_call_count(fu, "rt_enum_new")).to_be_greater_than(1)
+        expect(fn_call_count(fu, "rt_value_u64")).to_be_greater_than(1)
+
+    it "marks merged scalar optional handle as runtime value so container boxing skips rt_value_int_wide":
+        val source = "fn box_chain(a: i64?, b: i64?) -> [i64?]:\n    val x = a ?? b\n    [x]\n"
+        val (mir, errs) = lower_coalesce_mir(source)
+        expect(errs).to_equal("")
+        val f = find_fn(mir, "box_chain").unwrap()
+        expect(fn_call_count(f, "rt_value_int_wide")).to_equal(0)

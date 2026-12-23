@@ -251,6 +251,12 @@ safe_extract_bundle() {
         cp -R "$_seb_root/src/lib/." "$_seb_dest/src/lib/"
         _seb_copied=$((_seb_copied + 1))
       fi
+      # Excuses the library's own private imports outside a checkout.
+      _seb_baseline=scripts/check/private_import_baseline.txt
+      if [ -f "$_seb_root/$_seb_baseline" ] && [ ! -L "$_seb_root/$_seb_baseline" ]; then
+        mkdir -p "$_seb_dest/scripts/check"
+        cp "$_seb_root/$_seb_baseline" "$_seb_dest/$_seb_baseline"
+      fi
       ;;
     backends)
       _seb_src_dir="$_seb_root"
@@ -487,6 +493,20 @@ run_selftest() {
   }
   grep -Fq "caret-ok" "$_st_tmp/dest_ok/caret" || {
     echo "SELFTEST FAIL: extracted caret binary content mismatch" >&2
+    exit 1
+  }
+
+  # 3b. The libs bundle keeps the private-import baseline beside src/lib
+  _st_lname="simple-libs-1.0.0-rc.1-noarch"
+  mkdir -p "$_st_tmp/src/$_st_lname/src/lib/common" "$_st_tmp/src/$_st_lname/scripts/check" "$_st_tmp/dest_libs"
+  printf 'fn quiet() -> i64:\n    1\n' > "$_st_tmp/src/$_st_lname/src/lib/common/hello.spl"
+  printf 'src/lib/common/hello.spl|quiet\n' > "$_st_tmp/src/$_st_lname/scripts/check/private_import_baseline.txt"
+  (cd "$_st_tmp/src" && tar -czf "${_st_lname}.tar.gz" "$_st_lname")
+  printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/src/${_st_lname}.tar.gz" | tr 'A-F' 'a-f')" "${_st_lname}.tar.gz" \
+    > "$_st_tmp/src/${_st_lname}.tar.gz.sha256"
+  safe_extract_bundle "$_st_tmp/src/${_st_lname}.tar.gz" "$_st_tmp/src/${_st_lname}.tar.gz.sha256" "libs" "$_st_tmp/dest_libs" >/dev/null
+  [ -f "$_st_tmp/dest_libs/src/lib/common/hello.spl" ] && [ -f "$_st_tmp/dest_libs/scripts/check/private_import_baseline.txt" ] || {
+    echo "SELFTEST FAIL: libs bundle lost src/lib or the private-import baseline" >&2
     exit 1
   }
 

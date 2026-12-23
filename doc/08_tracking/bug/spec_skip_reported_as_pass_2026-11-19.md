@@ -299,6 +299,8 @@ import path, on a host without TRACE32 and without a board. The change is on the
   that function. With a working connection test and no other change they would pass on `expect("skipped").to_contain("skip")`.
 - Not proposed: five checks that accept both answers of the board ("error accepted" and "accepted ok") in 13, 15 and 26, and
   one in 40. What the board must answer has to be read from its manual.
+- In doubt: `40_window_reopen_spec.spl`, line 52, is red when TRACE32 refuses `Register /SpotLight`. A TRACE32 without a
+  screen may refuse the window although the board is good. The manual, or a run without a screen, has to tell.
 
 ## Limits of the check
 
@@ -334,7 +336,7 @@ of either version. `draw_text_bg` was red before; the failed comparison is now o
 | `test/01_unit/lib/gc_async_mut/gpu/engine2d/draw_text_bg_spec.spl` | 3 / 1 / 0 | 3 / 2 / 0 |
 | `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_font_lcd_trailer_cache_pixel_parity_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
 | `test/01_unit/lib/gpu/engine2d/ffi_dispatch_platform_spec.spl` | 5 / 0 / 0 | 4 / 0 / 1 |
-| `test/02_integration/app/jupyter_kernel_export_comm_spec.spl` | 2 / 0 / 0 | 0 / 0 / 2 |
+| `test/02_integration/app/jupyter_kernel_export_comm_spec.spl` (no `bin/simple`; with it 1 / 1 / 0, see `notebook_export_fails_sdoctest_without_captured_output_2026-12-23.md`) | 2 / 0 / 0 | 0 / 0 / 2 |
 | `test/02_integration/compiler/core_interpreter_intensive_spec.spl` | 6 / 0 / 0 | 0 / 0 / 6 |
 | `test/02_integration/compiler/riscv_scalar_alu_product_cycle_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
 | `test/02_integration/compiler/riscv_scalar_aspect_product_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |

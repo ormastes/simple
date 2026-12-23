@@ -1,0 +1,73 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl 5%
+# bug: stage2_tool_build_omits_default_argument_in_call_2026-12-23
+"""
+## Purpose and audience
+
+A low-memory build prescans a module from its interface, which has no
+unreferenced private functions, and lowers its full HIR later. A private call
+that omitted a trailing default was then emitted with too few arguments. This
+spec replays that order, for the maintainers of the native build.
+"""
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_hir_cache.{hir_cache_interface_dead_weight_prune_v1}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn rpd_hir(source: text, name: text) -> HirModule:
+    val path = name.replace(".", "/") + ".spl"
+    val ast = parse_full_frontend(source, path, name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = ast
+    val sources = [SourceFile(path: path, content: source, module_name: name)]
+    var lowering = hirlowering_for_module(name, module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_module(ast)
+
+fn rpd_has_function(hir: HirModule, name: text) -> bool:
+    for f in hir.functions.values():
+        if f.name == name:
+            return true
+    false
+
+# Argument counts of every call to a callee whose link name ends in `leaf`.
+fn rpd_call_arities(mir: MirModule, leaf: text) -> [i64]:
+    var found: [i64] = []
+    for f in mir.functions.values():
+        for block in f.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, args):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(called), _):
+                                if called.ends_with(leaf): found = found.push(args.len())
+                            case _: ()
+                    case _: ()
+    found
+
+describe "private callee of a module prescanned from its interface":
+    it "gets its omitted trailing defaults":
+        # @req REQ-SSPEC-UNIT
+        val source = "fn _scan(n: i64, depth: i64 = 3) -> i64:\n    n + depth\n\npub fn run(n: i64) -> i64:\n    val got = _scan(n)\n    got * 2\n"
+        val full = rpd_hir(source, "app.rpd_scan")
+        step("prescan the interface, which has lost the private function")
+        val (surface, _stats) = hir_cache_interface_dead_weight_prune_v1(full)
+        expect(rpd_has_function(surface, "_scan")).to_equal(false)
+        expect(rpd_has_function(full, "_scan")).to_equal(true)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.rpd_scan"] = surface
+        var lowering = MirLowering.new(full.symbols)
+        lowering.prescan_module_struct_names(providers, "app.rpd_scan")
+        step("lower the reloaded module")
+        val mir = lowering.lower_module(full, [], false)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(rpd_call_arities(mir, "_scan")).to_equal([2])

@@ -1,6 +1,6 @@
 # Site 12: the Stage-2 candidate freezes every native capsule's source identity as sha256("")
 
-- **Status:** FIX-IMPLEMENTED, VERIFICATION PENDING (2026-11-04; was OPEN 2026-09-13) — cause ISOLATED to `SIMPLE_STAGE3_STREAMING_SURFACES=1`, fix blocked (fenced files)
+- **Status:** CLOSED (2026-12-23; see the last section). Fixed 2026-11-04; the cause was `SIMPLE_STAGE3_STREAMING_SURFACES=1`
 - **Lane:** BOOT-10, measured on the pinned Stage-2 candidate
   `build/bootstrap-boot9b/stage2-rejected/aarch64-unknown-linux-gnu/simple`,
   sha256 `99ba0cf430d255a4141edfc7…`, 152198272 B (pin
@@ -130,3 +130,11 @@ error: --stop-after-stage2 requires a successful admitted Stage 2 compiler
 
 Same sha256("") identity for two different sources on a freshly built compiler, so this is
 reproducible across candidates and is what blocks Stage-2 admission now.
+
+## Closed 2026-12-23 (vpclean L7, linux aarch64)
+
+The admitted Stage 2 (source `eefba6a212f`) built the two-source fixture of this report with
+`SIMPLE_STAGE3_STREAMING_SURFACES=1`. It released the sources in phase 3, and each
+capsule receipt still holds the sha256 of its own source file. Nothing reports
+`native-capsule-source-mutated`. A full bootstrap was not run. Evidence:
+`doc/08_tracking/evidence/vpclean_l7_2026-12-23.md`.

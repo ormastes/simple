@@ -9,7 +9,7 @@ use compiler.mir.mir_instructions.{MirInst, MirOperand, MirPlace, MirBinOp, MirU
 use compiler.mir.mir_types.{LocalId, MirConstValue, MirType, MirTypeKind}
 use plugins.backend_llvm_lib.llvm_lib_type_mapper.{LlvmLibTypeMapper}
 use std.nogc_sync_mut.sffi.llvm.*
-use std.nogc_sync_mut.sffi.llvm.{LLVM_PRIVATE_LINKAGE}
+use std.nogc_sync_mut.sffi.llvm.{LLVM_PRIVATE_LINKAGE, LLVM_INTERNAL_LINKAGE}
 use compiler.backend.common.mir_inst_variant_name.{mir_instkind_variant_name}
 use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_uses_local_symbols}
 use compiler.mir.mir_call_ownership.{mir_runtime_owned_call_name, mir_runtime_owned_local_symbol}
@@ -520,10 +520,63 @@ pub fn llvm_lib_int_pow(ctx: i64, mod_: i64, builder: i64, lhs: i64, rhs: i64,
     # `__simple_pow` is i64 (i64, i64); operands and answer may be narrower.
     val base = widen_int_to_i64(ctx, builder, lhs, left_unsigned)
     val exponent = widen_int_to_i64(ctx, builder, rhs, right_unsigned)
-    val wide = llvm_build_call2(builder, llvm_global_get_value_type(pow_fn), pow_fn, [base, exponent], "pow")
+    var wide = 0
+    if right_unsigned:
+        # `__simple_pow` answers 0 from 2^63 on, so it gets half the exponent:
+        # b ** e == (b*b) ** (e/2) * (b if e is odd).
+        val one = llvm_const_int(llvm_int64_type_in_context(ctx), 1, false)
+        val half = llvm_build_call2(builder, llvm_global_get_value_type(pow_fn), pow_fn,
+            [llvm_build_mul(builder, base, base, "pow_square"), llvm_build_lshr(builder, exponent, one, "pow_half")], "pow")
+        val odd = llvm_build_trunc(builder, exponent, llvm_int1_type_in_context(ctx), "pow_odd")
+        wide = llvm_build_mul(builder, half, llvm_build_select(builder, odd, base, one, "pow_rest"), "pow")
+    else:
+        val signed_fn = llvm_lib_signed_pow_function(ctx, mod_, pow_fn)
+        wide = llvm_build_call2(builder, llvm_global_get_value_type(signed_fn), signed_fn, [base, exponent], "pow")
     if is_int_type_ref(ctx, dest_ty) and llvm_get_int_type_width(dest_ty) < 64:
         return llvm_build_trunc(builder, wide, dest_ty, "pow_narrow")
     wide
+
+# Only the hosted runtimes define `rt_trap_negative_exponent`; SimpleOS, WASI,
+# wasm and bare-metal images link none of them, and a module without this
+# declaration stops through `llvm.trap`. Same rule as int_pow_stop_symbol in
+# 70.backend/backend/_MirToLlvm/core_codegen.spl.
+# @allow(primitive_api) reason: Raw LLVM C API handles and a triple component.
+pub fn llvm_lib_declare_pow_stop(ctx: i64, mod_: i64, target_os: text):
+    for hosted in ["linux", "freebsd", "darwin", "macos", "windows"]:
+        if target_os.starts_with(hosted):
+            llvm_add_function(mod_, "rt_trap_negative_exponent", llvm_function_type(llvm_void_type_in_context(ctx), [], false))
+            return
+
+fn llvm_lib_signed_pow_function(ctx: i64, mod_: i64, pow_fn: i64) -> i64:
+    """The module's `i64 (i64, i64)` body that reports a negative exponent and
+    exits 1, as every other lane does; `__simple_pow` answers 0 for it. A
+    function of its own keeps the caller's basic blocks as MIR numbered them."""
+    val name = "__simple_pow_signed"
+    val existing = llvm_get_named_function(mod_, name)
+    if existing != 0:
+        return existing
+    val i64_ty = llvm_int64_type_in_context(ctx)
+    var stop_fn = llvm_get_named_function(mod_, "rt_trap_negative_exponent")
+    if stop_fn == 0:
+        stop_fn = llvm_get_named_function(mod_, "llvm.trap")
+    if stop_fn == 0:
+        stop_fn = llvm_add_function(mod_, "llvm.trap", llvm_function_type(llvm_void_type_in_context(ctx), [], false))
+    val body_fn = llvm_add_function(mod_, name, llvm_function_type(i64_ty, [i64_ty, i64_ty], false))
+    llvm_set_linkage(body_fn, LLVM_INTERNAL_LINKAGE)
+    val entry = llvm_append_basic_block_in_context(ctx, body_fn, "entry\0")
+    val negative = llvm_append_basic_block_in_context(ctx, body_fn, "negative\0")
+    val power = llvm_append_basic_block_in_context(ctx, body_fn, "power\0")
+    val builder = llvm_create_builder_in_context(ctx)
+    llvm_position_builder_at_end(builder, entry)
+    val is_negative = llvm_build_icmp(builder, LLVM_INT_SLT, llvm_get_param(body_fn, 1), llvm_const_int(i64_ty, 0, false), "is_negative")
+    llvm_build_cond_br(builder, is_negative, negative, power)
+    llvm_position_builder_at_end(builder, negative)
+    llvm_build_call2(builder, llvm_global_get_value_type(stop_fn), stop_fn, [], "")
+    llvm_build_unreachable(builder)
+    llvm_position_builder_at_end(builder, power)
+    llvm_build_ret(builder, llvm_build_call2(builder, llvm_global_get_value_type(pow_fn), pow_fn, [llvm_get_param(body_fn, 0), llvm_get_param(body_fn, 1)], "pow"))
+    llvm_dispose_builder(builder)
+    body_fn
 
 fn widen_int_to_i64(ctx: i64, builder: i64, value: i64, unsigned: bool) -> i64:
     val ty = llvm_type_of(value)

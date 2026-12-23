@@ -19,11 +19,14 @@ var _log: [text] = []
 var _reasons: [text] = []
 var _sockets: [SvcSocket] = []
 var _answer_input_end = false
+# Checks that are running.
+var _places: i64 = 0
 
 # First byte of the input selects the behaviour under test.
 class FakeSession:
     id: i64
     frame: i64
+    holds: bool
 
     me on_open(peer: SvcPeer, now_ms: i64) -> [SvcAction]:
         self.id = peer.conn_id / PUMP_SLOT_SPAN
@@ -45,6 +48,12 @@ class FakeSession:
         if code == 66: return [SvcAction.AuthFailed("alice")]
         if code == 67: return [SvcAction.Send(data), SvcAction.Close("bye")]
         if code == 68: return [SvcAction.SetDeadline(now_ms + 50)]
+        if code == 88: return [SvcAction.Send(data), SvcAction.Abort("stuck"), SvcAction.Abort("twice"), SvcAction.Send(data)]
+        if code == 75:
+            # A check of this connection is running and holds a place.
+            self.holds = true
+            _places = _places + 1
+            return []
         if code == 70:
             self.frame = self.frame + data.len()
             return []
@@ -92,6 +101,9 @@ class FakeSession:
 
     me on_close(reason: text, now_ms: i64):
         _log.push("close {self.id} {reason}")
+        if self.holds:
+            self.holds = false
+            _places = _places - 1
 
     fn pending_frame_bytes() -> i64:
         self.frame
@@ -100,7 +112,7 @@ var _sessions_made: i64 = 0
 
 fn new_fake(slot: i64) -> SvcSession:
     _sessions_made = _sessions_made + 1
-    val session = FakeSession(id: 0, frame: 0)
+    val session = FakeSession(id: 0, frame: 0, holds: false)
     SvcSession(
         on_open: \peer, now: session.on_open(peer, now),
         on_bytes: \data, now: session.on_bytes(data, now),
@@ -129,6 +141,7 @@ fn id(n: i64) -> i64:
 fn new_core() -> PumpCore:
     _log = []
     _sessions_made = 0
+    _places = 0
     PumpCore.new("fake", small_limits(), new_fake)
 
 fn bytes_of(code: i64, count: i64) -> [u8]:
@@ -291,6 +304,51 @@ describe "PumpCore data flow":
         expect(core.active).to_equal(1)
         core.tick(PUMP_CLOSE_GRACE_MS + 1)
         expect(core.active).to_equal(0)
+
+    it "ends an aborted connection at once, with output still waiting":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        val conn = core.accepted(2, 0, 0, "10.0.0.2:1", "l", 0)
+        core.received(conn, bytes_of(42, 5), 1)
+        core.take_ops()
+        # 42 left a write under way; 88 queues more, aborts twice, sends again.
+        core.received(conn, bytes_of(88, 5), 2)
+        expect(core.active).to_equal(1)
+        expect(core.find(conn)).to_equal(-1)
+        val ops = core.take_ops()
+        expect(count_ops(ops, "write")).to_equal(0)
+        expect(count_ops(ops, "drop")).to_equal(1)
+        # The other one logs in, or its own login time would end it below.
+        core.received(id(1), [65u8], 900)
+        # The write under way and the grace time end after it: nothing is left.
+        core.sent(conn, 5, 3)
+        core.tick(2 + PUMP_CLOSE_GRACE_MS)
+        core.finish(conn, "again", 9000)
+        expect(count_ops(core.take_ops(), "drop")).to_equal(0)
+        expect(_log.filter(\line: line.starts_with("close 2 "))).to_equal(["close 2 stuck"])
+        expect(core.active).to_equal(1)
+
+    it "drops the answer to a check of an aborted connection and gives its place back":
+        var core = new_core()
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.accepted(2, 0, 0, "10.0.0.1:2", "l", 0)
+        core.received(conn, [75u8], 1)
+        expect(_places).to_equal(1)
+        core.received(conn, bytes_of(88, 5), 2)
+        expect(_places).to_equal(0)
+        expect(core.active).to_equal(1)
+        # The address is at its limit of two again only with a new client, who
+        # gets the slot; the late answer reaches neither of them.
+        val next = core.accepted(3, 0, 0, "10.0.0.1:3", "l", 3)
+        expect(next % PUMP_SLOT_SPAN).to_equal(conn % PUMP_SLOT_SPAN)
+        expect(core.active).to_equal(2)
+        core.take_ops()
+        core.apply(conn, [SvcAction.Authenticated("alice"), SvcAction.Send([1u8])], 4)
+        core.settle(conn, 4)
+        val ops = core.take_ops()
+        expect(count_ops(ops, "write") + count_ops(ops, "audit")).to_equal(0)
+        expect(core.conns[core.find(next)].established).to_equal(false)
+        expect(_places).to_equal(0)
 
     it "holds input that was already requested when reading is paused":
         var core = new_core()
@@ -552,7 +610,7 @@ describe "PumpCore slots":
         expect(core.next_deadline()).to_equal(1000 + 2 * 60000)
 
     it "calls on_close exactly once for every way a connection ends":
-        val ways = ["peer_eof", "reset", "close_action", "login_time", "idle_time", "auth_attempts",
+        val ways = ["peer_eof", "reset", "close_action", "abort_action", "login_time", "idle_time", "auth_attempts",
             "frame", "send_queue", "parent", "drain_timeout", "refused_after_open"]
         for way in ways:
             var core = new_core()
@@ -564,6 +622,7 @@ describe "PumpCore slots":
             if way == "close_action":
                 core.received(conn, [67u8], 1)
                 core.sent(conn, 1, 2)
+            if way == "abort_action": core.received(conn, [88u8], 1)
             if way == "login_time": core.tick(1000)
             if way == "idle_time":
                 core.received(conn, [65u8], 1)

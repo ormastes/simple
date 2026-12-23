@@ -11,14 +11,15 @@
 
 int64_t __simple_pow(int64_t base, int64_t exp) {
     if (exp < 0) return 0;
-    int64_t result = 1;
+    /* Unsigned: an answer that does not fit wraps; signed overflow is undefined. */
+    uint64_t result = 1;
+    uint64_t square = (uint64_t)base;
     while (exp > 0) {
-        if (exp & 1) result *= base;
+        if (exp & 1) result *= square;
         exp >>= 1;
-        /* The terminal square is unused and can overflow even when base^exp fits. */
-        if (exp > 0) base *= base;
+        square *= square;
     }
-    return result;
+    return (int64_t)result;
 }
 
 int64_t __simple_intrinsic_unreachable(void) {
