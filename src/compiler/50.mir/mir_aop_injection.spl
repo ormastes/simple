@@ -69,9 +69,13 @@ fn inject_before_advice(func: MirFunction, advice_fn_name: text) -> MirFunction:
 # ============================================================================
 
 fn inject_after_success_advice(func: MirFunction, advice_fn_name: text) -> MirFunction:
-    """Insert a call to advice_fn before every Return terminator."""
+    """Insert a call to advice_fn before every non-denial Return terminator."""
     var new_blocks: [MirBlock] = []
     for block in func.blocks:
+        val lbl = block.label ?? ""
+        if lbl.starts_with("aop_denied_"):
+            new_blocks.push(block)
+            continue
         match block.terminator:
             case MirTerminator.Ret(_):
                 val call_inst = make_advice_call_inst(advice_fn_name)
@@ -298,10 +302,25 @@ pub struct StaticAspectPlacementV1:
 impl Placement for StaticAspectPlacementV1:
     fn apply(func: MirFunction) -> Result<MirFunction, text>:
         val validated = _validate_static_placement_v1(func, self)?
-        if self.before and self.on_error != AdviceDenial.Ignored:
-            val at_entry = self.kind == AspectPlacementKindV1.Before
-            return Ok(inject_denying_advice(func, if at_entry: func.entry_block.id else: self.block_id,
-                if at_entry: 0 else: self.instruction_index, self.advice_function, self.on_error))
+        if self.on_error != AdviceDenial.Ignored:
+            if self.kind == AspectPlacementKindV1.Before:
+                return Ok(inject_denying_advice(func, func.entry_block.id, 0, self.advice_function, self.on_error))
+            if self.kind == AspectPlacementKindV1.AtInstruction:
+                val anchor = if self.before: self.instruction_index else: self.instruction_index + 1
+                return Ok(inject_denying_advice(func, self.block_id, anchor, self.advice_function, self.on_error))
+            if self.kind == AspectPlacementKindV1.AfterSuccess:
+                var ret_anchors: [(i64, i64)] = []
+                for block in func.blocks:
+                    val lbl = block.label ?? ""
+                    if not lbl.starts_with("aop_denied_"):
+                        match block.terminator:
+                            case MirTerminator.Ret(_):
+                                ret_anchors.push((block.id.id, block.instructions.len()))
+                            case _: ()
+                var woven = func
+                for anchor in ret_anchors:
+                    woven = inject_denying_advice(woven, anchor.0, anchor.1, self.advice_function, self.on_error)
+                return Ok(woven)
         match self.kind:
             case AspectPlacementKindV1.Before:
                 Ok(inject_before_advice(func, self.advice_function))
