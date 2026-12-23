@@ -70,7 +70,14 @@ bool rt_io_tcp_set_reuseport(int64_t fd, bool enabled) {
 int64_t rt_io_tcp_socket_create(int64_t family) {
     if (family != 0 && family != 1) return -1;
     int af = family == 1 ? AF_INET6 : AF_INET;
-    return (int64_t)socket(af, SOCK_STREAM, 0);
+    /* Close-on-exec, as runtime_native.c: a child must not hold the listener. */
+#if defined(SOCK_CLOEXEC)
+    return (int64_t)socket(af, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(af, SOCK_STREAM, 0);
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return (int64_t)fd;
+#endif
 }
 
 bool rt_io_tcp_listen(int64_t fd, int64_t backlog) {

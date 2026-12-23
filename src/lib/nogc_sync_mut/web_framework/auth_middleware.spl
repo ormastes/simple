@@ -40,6 +40,7 @@ match auth_result:
 use std.http_server.types.{HttpRequestData}
 use std.web_framework.session.{SessionStore}
 use std.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 use std.common.base_encoding.base64.{base64url_decode_strict, base64url_encode_bytes}
 use std.common.jwt.decode.{split_token, json_decode}
@@ -142,6 +143,8 @@ fn jwt_auth_middleware(request: HttpRequestData, secret: text) -> Result<text, t
     Returns:
         Ok(user_id) from the JWT subject claim, Err(reason) otherwise
     """
+    if secret == "":
+        return Err("JWT secret is not configured")
     val token = extract_bearer_token(request)
     if token == nil:
         return Err("No Bearer token found")
@@ -169,7 +172,7 @@ fn jwt_auth_middleware(request: HttpRequestData, secret: text) -> Result<text, t
     # Verify signature
     val signing_input = "{header}.{payload}"
     val expected_sig = compute_jwt_signature(signing_input, secret)
-    if signature != expected_sig:
+    if not constant_time_compare(signature, expected_sig):
         return Err("Invalid JWT signature")
 
     val decoded_payload = payload_res.unwrap()
@@ -219,6 +222,8 @@ fn verify_and_decode_jwt(raw_token: text,
     Returns:
         Ok(JwtAuthResult) on success, Err(reason) on failure
     """
+    if config.secret == "":
+        return Err("JWT secret is not configured")
     val parts = raw_token.split(".")
     if parts.len() != 3:
         return Err("Invalid JWT format: expected 3 dot-separated parts")
@@ -239,7 +244,7 @@ fn verify_and_decode_jwt(raw_token: text,
     val signing_input = "{header_b64}.{payload_b64}"
     if config.algorithm == "HS256":
         val expected_sig = compute_jwt_signature(signing_input, config.secret)
-        if signature_b64 != expected_sig:
+        if not constant_time_compare(signature_b64, expected_sig):
             return Err("JWT signature verification failed")
     else:
         return Err("Unsupported algorithm: " + config.algorithm + " (only HS256 supported)")
@@ -377,7 +382,12 @@ fn parse_cookies(cookie_header: text) -> Dict<text, text>:
 # ============================================================================
 
 fn compute_jwt_signature(signing_input: text, secret: text) -> text:
-    """Compute HMAC-SHA256 JWT signature and return base64url-encoded."""
+    """Compute HMAC-SHA256 JWT signature and return base64url-encoded.
+
+    An empty secret signs nothing: the result is empty, and the verifiers
+    refuse an empty secret before they compare."""
+    if secret == "":
+        return ""
     val hash_bytes = hmac_sha256_bytes(text_to_bytes(secret), text_to_bytes(signing_input))
     base64url_encode_bytes(hash_bytes)
 

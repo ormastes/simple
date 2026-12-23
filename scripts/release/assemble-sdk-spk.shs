@@ -487,22 +487,13 @@ assemble_sdk() {
     *:debug)
       cp "$_compiler" "$_pkg/bin/simple-debug"
       chmod +x "$_pkg/bin/simple-debug"
-      printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)' \
-        'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' \
-        'export SIMPLE_LIB="${SIMPLE_LIB:-$SCRIPT_DIR/../src/lib}"' \
-        'exec "$SCRIPT_DIR/simple-debug" "$@"' > "$_pkg/bin/simple"
-      chmod +x "$_pkg/bin/simple"
+      sh "$SCRIPT_DIR/write-package-launcher.shs" "$_pkg/bin/simple" simple-debug --sdk
       _cap_compiler="bin/simple"
       ;;
     *)
       cp "$_compiler" "$_pkg/bin/simple-runtime"
       chmod +x "$_pkg/bin/simple-runtime"
-      printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)' \
-        'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' \
-        'export SIMPLE_LIB="${SIMPLE_LIB:-$SCRIPT_DIR/../src/lib}"' \
-        'if [ "${1:-}" = spm ] && [ -x "$SCRIPT_DIR/spm" ]; then shift; exec "$SCRIPT_DIR/spm" "$@"; fi' \
-        'exec "$SCRIPT_DIR/simple-runtime" "$@"' > "$_pkg/bin/simple"
-      chmod +x "$_pkg/bin/simple"
+      sh "$SCRIPT_DIR/write-package-launcher.shs" "$_pkg/bin/simple" simple-runtime --sdk
       _cap_compiler="bin/simple"
       ;;
   esac
@@ -547,6 +538,12 @@ assemble_sdk() {
   find "$_pkg/src/lib" -type l -exec rm -f {} + 2>/dev/null || true
   find "$_pkg/src/lib" -type f \( -name '*.o' -o -name '*.obj' -o -name '*.tmp' -o -name '*.bak' -o -name '.DS_Store' \) -exec rm -f {} +
 
+  # src/runtime/counterpart_abi_runtime.c includes this header by relative path.
+  if [ -d "$_source_root/tools/counterpart/sdk/c" ]; then
+    mkdir -p "$_pkg/tools/counterpart/sdk"
+    cp -RL "$_source_root/tools/counterpart/sdk/c" "$_pkg/tools/counterpart/sdk/c"
+  fi
+
   # Also bundle the sources a checkout would provide: src/app/ (embedded CLI apps),
   # src/runtime/ (native-build compiles the C runtime from it) and src/compiler/
   # (imported by both src/app and parts of src/lib).
@@ -557,6 +554,11 @@ assemble_sdk() {
     find "$_pkg/src/$_tree" -type l -exec rm -f {} + 2>/dev/null || true
     find "$_pkg/src/$_tree" -type f \( -name '*.o' -o -name '*.obj' -o -name '*.tmp' -o -name '*.bak' -o -name '.DS_Store' \) -exec rm -f {} +
   done
+  # Excuses the library's own private imports outside a checkout.
+  if [ -f "$_source_root/scripts/check/private_import_baseline.txt" ]; then
+    mkdir -p "$_pkg/scripts/check"
+    cp "$_source_root/scripts/check/private_import_baseline.txt" "$_pkg/scripts/check/"
+  fi
   rm -rf "$_pkg/src/runtime/test" "$_pkg/src/app/vscode_extension/node_modules" "$_pkg/src/app/vscode_extension/.vscode-test"
 
   # Required metadata & legal files
@@ -632,10 +634,13 @@ run_selftest() {
   _sha="0123456789abcdef0123456789abcdef01234567"
   mkdir -p "$_st_tmp/repo/src/lib/core" "$_st_tmp/lib/core" "$_st_tmp/bin" "$_st_tmp/out"
   mkdir -p "$_st_tmp/repo/src/runtime"; printf 'int rt;\n' > "$_st_tmp/repo/src/runtime/runtime.c"
+  printf 'int cp;\n' > "$_st_tmp/repo/src/runtime/counterpart_abi_runtime.c"
+  mkdir -p "$_st_tmp/repo/tools/counterpart/sdk/c"; printf 'int cp;\n' > "$_st_tmp/repo/tools/counterpart/sdk/c/simple_counterpart_abi.h"
   cp "$DEFAULT_SOURCE_ROOT/LICENSE" "$_st_tmp/repo/LICENSE"
   cp "$DEFAULT_SOURCE_ROOT/THIRD_PARTY_NOTICES.md" "$_st_tmp/repo/THIRD_PARTY_NOTICES.md"
   cp "$DEFAULT_SOURCE_ROOT/scripts/check_release_payload.shs" "$_st_tmp/repo/"
-  mkdir -p "$_st_tmp/repo/scripts"
+  mkdir -p "$_st_tmp/repo/scripts/check"
+  printf 'src/lib/core/hello.spl|quiet\n' > "$_st_tmp/repo/scripts/check/private_import_baseline.txt"
   cp "$DEFAULT_SOURCE_ROOT/scripts/check_release_payload.shs" "$_st_tmp/repo/scripts/check_release_payload.shs"
   printf 'pub fn hello() -> text:\n    "ok"\n' > "$_st_tmp/repo/src/lib/core/hello.spl"
   printf 'rt-v1\n' > "$_st_tmp/lib/core/libsimple_rt.a"
@@ -710,7 +715,7 @@ EOF
   mkdir -p "$_st_tmp/inspect"
   tar -xzf "$_spk" -C "$_st_tmp/inspect"
   _top="$_st_tmp/inspect/simple-sdk-1.0.0-rc.77-linux-x86_64"
-  for _req in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm bin/simple_lint src/runtime/runtime.c; do
+  for _req in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm bin/simple_lint src/runtime/runtime.c scripts/check/private_import_baseline.txt; do
     [ -f "$_top/$_req" ] || { echo "SELFTEST FAIL: missing $_req in archive" >&2; exit 1; }
   done
   grep -Fq "cap_check_fmt_lint_doc: bin/simple_lint" "$_top/SDK_INVENTORY.sdn" || {
@@ -720,6 +725,7 @@ EOF
     echo "SELFTEST FAIL: missing cap_scv_local in SDK_INVENTORY.sdn" >&2; exit 1;
   }
 
+  [ -f "$_top/tools/counterpart/sdk/c/simple_counterpart_abi.h" ] || { echo "SELFTEST FAIL: counterpart header not packaged" >&2; exit 1; }
   grep -Fq 'exec "$SCRIPT_DIR/spm"' "$_top/bin/simple" || { echo "SELFTEST FAIL: launcher does not route spm" >&2; exit 1; }
 
   # 2. Partial assembly missing build_runner fails non-zero

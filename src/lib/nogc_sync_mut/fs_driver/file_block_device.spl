@@ -8,6 +8,7 @@ use std.fs_driver.block_device.{BlockDevice}
 use std.common.path_pure.{path_dirname}
 use std.nogc_sync_mut.io.file.{FileHandle}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.retained_file.{retained_existing_file_fd_v1, retained_existing_file_fd_supported_v1}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_publish_noreplace, secure_temp_dir}
 use std.nogc_sync_mut.sffi.fs.{dir_sync}
 use std.common.io.types.{FileMode, SeekFrom}
@@ -55,18 +56,28 @@ fn _file_bd_create_in(staging: text, path: text, byte_length: i64) -> Result<Fil
         return Err(failure)
     Ok(handle)
 
-fn _file_bd_open(path: text, sector_size: u32, writable: bool) -> Result<FileBlockDevice, text>:
-    _file_bd_byte_length(1u64, sector_size)?
-    # Checked first: FileMode.ReadWrite would create a missing file.
+# Opens a regular file that exists; a link is refused, nothing is created.
+# `one_call` is false where the system has no no-follow open.
+@allow(primitive_api) # a path and two switches
+fn file_block_device_open_existing_v1(path: text, writable: bool, one_call: bool) -> Result<FileHandle, text>:
+    val mode = if writable: FileMode.ReadWrite else: FileMode.ReadOnly
+    if one_call:
+        val fd = retained_existing_file_fd_v1(path, writable)?
+        return Ok(FileHandle(fd: fd, mode: mode, open: true))
     # ponytail: between this check and the open, a link swapped in is followed
     # and a file deleted is created again, empty. Closing the gap needs a
-    # no-follow open mode in FileHandle
+    # no-follow open for this system in retained_existing_file_fd_v1
     # (file_handle_no_follow_writable_open_missing_2026-12-22).
     if not file_is_regular_no_follow(path):
-        return Err("FileBlockDevice.open: not a regular file: {path}")
-    val mode = if writable: FileMode.ReadWrite else: FileMode.ReadOnly
-    var handle: FileHandle = match FileHandle.open(path, mode):
-        case Err(error): return Err("FileBlockDevice.open: {error.message}")
+        return Err("not a regular file: {path}")
+    match FileHandle.open(path, mode):
+        case Err(error): Err(error.message)
+        case Ok(opened): Ok(opened)
+
+fn _file_bd_open(path: text, sector_size: u32, writable: bool) -> Result<FileBlockDevice, text>:
+    _file_bd_byte_length(1u64, sector_size)?
+    var handle: FileHandle = match file_block_device_open_existing_v1(path, writable, retained_existing_file_fd_supported_v1()):
+        case Err(message): return Err("FileBlockDevice.open: {message}")
         case Ok(opened): opened
     val byte_length = match handle.size():
         case Err(error): -1

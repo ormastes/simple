@@ -1,6 +1,6 @@
 # Audit: non-`Result` declared return type, body returns `Ok()`/`Err()`
 
-- **Status: wait-verify
+- **Status:** verification_pending — waits for `simple check src/compiler` with a self-hosted compiler that contains `75268f7c578`; eight union-typed functions in `99.loader/module_resolver` still return `Ok`/`Err` (2026-12-23)
 - **Found:** 2026-08-08, follow-up to
   `try_operator_early_return_matches_neither_ok_nor_err_2026-08-07.md`
 - **Claimed count going in:** 1,385 repo-wide / 888 in `src/` (unverified,
