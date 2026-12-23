@@ -31,19 +31,47 @@ that never enters this dispatcher. The new route is therefore compared with `nat
 
 The two programs' symbols and linked libraries were not compared.
 
+Every option that `compile` knows, on this route (`--backend=llvm`, `llvm-lib`, `llvmlib`). From reading, except where a run is named.
+
+| Option | Result |
+|---|---|
+| `-o`, `--verbose`, `--low-memory`, `--source`, `--entry-closure`, `--whole-source` | used |
+| `--release`, `--debug`, `-g`, `--opt-level`, `--profile`, `--debug-info`, `--debug-trace` | used |
+| `--coverage`, `--mcdc`, `--no-mcdc`, `--mcdc-mode`, `--mcdc-owner-bytes`, `--mcdc-global-bytes` | used |
+| `--layout-optimize`, `--nogc-strict` | used |
+| `--xray`, and `--target` together with it | used, after the checks of `cli_xray_route_error` |
+| `--native`, `--emit=elf`, `--emit=native` | harmless: this route builds an executable |
+| `--format=native`, `smf`, `self-contained`, `sc`, `both` | passed to the driver; see the runs below |
+| `--release-optimized` | `-O3` used; a note says that ThinLTO and x86-64-v3 are not applied |
+| `--target` without `--xray` | refused. A triple: use `native-build --target`. Bare metal, SimpleOS, WASM: remove `--backend=llvm` |
+| any other `--emit` | refused; `object` names `native-build --emit-object` |
+| `--lto`, `--march` | refused; the message names `native-build --lto=thin` or `--cpu=<name>` |
+| `--coverage-output` | refused; other routes still ignore it |
+| `--pgo-generate`, `--pgo-use` | refused on every route: nothing read them. Removed from the help |
+| `--format=<unknown>` | refused; now also on the `--native` route |
+| `--backend-plugin`, `--driver-mode`, `--emit-c`, `--emit-vulkan-spirv-assembly` | select another route, or are refused before this one |
+| a second source file | ignored, with a message, on every route |
+
+`--format` on S2A with the new route, `plain_main.spl`: `native` rc 0, an executable; `smf` rc 0, an SMF file; `both` rc 0, an
+executable, with the SMF in the project cache; `self-contained` was run as `sc`: rc 1, `Runtime binary not found`, because this
+checkout has no `bin/simple`.
+
 What changes for a caller:
 
-- `--lto` and `--march` with an LLVM backend return 1 and name the `native-build` option. The old route accepted them and
-  never passed them on: `aot_native_file_with_backend` sends only the backend, `--native`, the level and `--release`.
-  Nobody loses a working command: plain `compile --backend=llvm` failed on S2A in every form tried. The message names
-  `native-build --lto=thin` or `--cpu=<name>`. A search of `scripts`, `test`, `examples`, `tools`, `config`, `.github`,
-  `doc/07_guide` and `.claude/rules` found no `compile` call that passes them with an LLVM backend.
-- `--release-optimized` with an LLVM backend prints that only `-O3` applies.
-- `--target` is still used only with `--xray`, as before. The closure mode and `--source` now reach the compiler.
+- Nobody loses a working command: plain `compile --backend=llvm` failed on S2A in every form tried. The old route accepted
+  `--lto`, `--march`, `--target` and `--emit` and never passed them on: `aot_native_file_with_backend` sends only the
+  backend, `--native`, the level and `--release`.
+- `--target` is refused and not passed through, because no cross build on this route was proved. The review of the first version
+  found that it gave a host executable with exit code 0.
+- `--format=smf` with LLVM now reaches the driver. The closure mode and `--source` reach it too.
+- A search of `scripts`, `test`, `src/app`, `examples`, `tools`, `.github`, `doc/07_guide` and `.claude/rules` found no
+  LLVM `compile` call with a refused option. `doc/07_guide/infra/testing/coverage.md` shows `--coverage-output` without a backend.
+- `SIMPLE_NATIVE_BUILD_TARGET` in the environment is still read by the driver, as on the other routes.
 - `src/app/compile/native.spl` keeps its LLVM branch for its own `main`; the compiler it starts now answers in process.
 
-`llvm_compile_in_process_spec` on the seed: 4/4. It checks the function that picks the route and the refusals. It does not
-compile a program: in the seed's interpreter the in-process route stops at an extern that the seed does not have.
+`llvm_compile_in_process_spec` on the seed: 10/10. It checks the function that picks the route, the refusals, and that the
+real command returns 1 for each of 11 refused forms. It does not compile a program: in the seed's interpreter the in-process
+route stops at an extern that the seed does not have.
 
 Specs that read the changed files, on the seed: `cli_compile_driver_provider_wiring_spec` 3/3, `cli_xray_flag_spec` 5/5,
 `cli_nogc_strict_flag_spec` 6/6, `cli_compile_entry_closure_contract_spec` 3/3, `cli_native_build_main_contract_spec` 16/16.

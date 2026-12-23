@@ -50,8 +50,8 @@ Expected: rc 0, and the program prints `a`.
    The second `main` came from `--layout-optimize` alone (`selfhosted_inprocess_llvm_compile_defines_main_twice_2026-12-23`). With `--mcdc-mode=static-off`, which adds no
    instrumentation, the same Stage 2 compiles in process and four programs build and print the right output.
 
-   **Fixed in the source:** plain `--backend=llvm` takes the in-process route. `--lto` and `--march` with an LLVM backend are
-   refused, because neither route ever applied them. `--release-optimized` prints that only `-O3` applies.
+   **Fixed in the source:** plain `--backend=llvm` takes the in-process route. Options that it
+   cannot carry are refused: `--lto`, `--march`, `--target` without `--xray`, `--emit` except an executable, `--coverage-output`. `--release-optimized` prints that only `-O3` applies.
    Spec: `test/01_unit/app/compile/llvm_compile_in_process_spec.spl`. Open until a Stage 2 built from the change passes the reproducer.
 2. **The reason was lost.** A child that cannot start, or is killed, may leave no output, or only an unrelated warning, and
    the exit code was not reported. In the source every failure of a delegated compile now names the child and its exit code,

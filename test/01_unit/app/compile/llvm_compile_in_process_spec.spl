@@ -9,7 +9,7 @@ the route. A compiled program is checked with a Stage 2 (see the bug record).
 
 use std.spec
 use std.spec.step
-use app.io.cli_compile.{cli_compile, cli_native_compiles_in_process_v1, cli_llvm_tuning_error_v1}
+use app.io.cli_compile.{cli_compile, cli_native_compiles_in_process_v1, cli_llvm_route_error_v1, cli_output_format_error_v1}
 
 describe "compile native route":
     it "keeps every LLVM spelling in this process":
@@ -23,18 +23,53 @@ describe "compile native route":
             expect(cli_native_compiles_in_process_v1(name, false)).to_be(false)
             expect(cli_native_compiles_in_process_v1(name, true)).to_be(true)
 
-describe "compile --backend=llvm with --lto or --march":
-    it "names the option it refuses and leaves other backends alone":
-        step("names the option it refuses and leaves other backends alone")
-        expect(cli_llvm_tuning_error_v1("llvm", true, false)).to_contain("--lto is not supported")
-        expect(cli_llvm_tuning_error_v1("llvm-lib", false, true)).to_contain("--march is not supported")
-        expect(cli_llvm_tuning_error_v1("llvm", false, true)).to_contain("native-build --cpu=")
-        expect(cli_llvm_tuning_error_v1("llvm", false, false)).to_equal("")
-        expect(cli_llvm_tuning_error_v1("auto", true, true)).to_equal("")
+val SOURCE = "test/fixtures/repro/bugclose_c1/plain_main.spl"
+
+fn refusal(target: text, emit: text) -> text:
+    cli_llvm_route_error_v1("llvm", false, false, target, emit, "", false)
+
+describe "options that compile --backend=llvm cannot carry":
+    it "refuses --lto and --march and names the native-build option":
+        step("refuses --lto and --march and names the native-build option")
+        expect(cli_llvm_route_error_v1("llvm", true, false, "", "elf", "", false)).to_contain("native-build --lto=thin")
+        expect(cli_llvm_route_error_v1("llvm-lib", false, true, "", "elf", "", false)).to_contain("native-build --cpu=")
+
+    it "refuses every --target, which would otherwise give a host executable":
+        step("refuses every --target, which would otherwise give a host executable")
+        expect(refusal("x86_64-unknown-linux-gnu", "elf")).to_contain("native-build --backend=llvm --target=x86_64-unknown-linux-gnu")
+        for target in ["baremetal-x86", "x86_64-simpleos", "wasm32-unknown-unknown"]:
+            expect(refusal(target, "elf")).to_contain("remove --backend=llvm")
+
+    it "leaves --target to the --xray checks":
+        step("leaves --target to the --xray checks")
+        expect(cli_llvm_route_error_v1("llvm", false, false, "x86_64-unknown-linux-gnu", "elf", "", true)).to_equal("")
+
+    it "refuses every --emit except an executable":
+        step("refuses every --emit except an executable")
+        expect(refusal("", "object")).to_contain("native-build --backend=llvm --emit-object")
+        for emit in ["llvm-ir", "bogus", ""]:
+            expect(refusal("", emit)).to_contain("does not support --emit={emit}")
+        expect(refusal("", "elf")).to_equal("")
+        expect(refusal("", "native")).to_equal("")
+
+    it "refuses --coverage-output":
+        step("refuses --coverage-output")
+        expect(cli_llvm_route_error_v1("llvm", false, false, "", "elf", "c.sdn", false)).to_contain("--coverage-output")
+
+    it "leaves other backends alone":
+        step("leaves other backends alone")
+        expect(cli_llvm_route_error_v1("auto", true, true, "baremetal-x86", "object", "c.sdn", false)).to_equal("")
+
+    it "knows the output formats":
+        step("knows the output formats")
+        for name in ["", "native", "smf", "self-contained", "sc", "both"]:
+            expect(cli_output_format_error_v1(name)).to_equal("")
+        expect(cli_output_format_error_v1("bogus")).to_contain("Unknown format: bogus")
 
     it "stops the command before it compiles":
         step("stops the command before it compiles")
-        # Without the refusal this would reach the compiler driver.
-        val source = "test/fixtures/repro/bugclose_c1/plain_main.spl"
-        expect(cli_compile([source, "--backend=llvm", "--lto"])).to_equal(1)
-        expect(cli_compile([source, "--backend=llvm", "--march=native"])).to_equal(1)
+        # Without the refusal each of these would reach the compiler driver.
+        for option in ["--lto", "--march=native", "--target=x86_64-unknown-linux-gnu", "--target=baremetal-x86",
+                "--target=wasm32-unknown-unknown", "--emit=object", "--emit=llvm-ir", "--coverage-output=c.sdn",
+                "--format=bogus", "--pgo-generate", "--pgo-use=p.profdata"]:
+            expect(cli_compile([SOURCE, "--backend=llvm", option])).to_equal(1)
