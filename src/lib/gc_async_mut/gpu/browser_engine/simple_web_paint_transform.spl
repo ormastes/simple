@@ -73,6 +73,18 @@ fn simple_web_transform_snapped_size(st: Style, w: i32, h: i32) -> [i32]:
     val sh: i32 = ((_wpt_height_milli(st, h) + 500) / 1000) as i32
     [if sw > w: sw else: w, if sh > h: sh else: h]
 
+# The [w, h] of a transformed box that clips, in CSS px: its far edges on the
+# device px grid before the matrix, as Chrome 159 has them (a 10.5px clip under
+# scale 2 shows 22, 42 and 84 rows at device scale 1, 2 and 4).
+fn _wpt_clip_size(st: Style, w: i32, h: i32, k: i32) -> [f64]:
+    if k <= 1:
+        val size = simple_web_transform_snapped_size(st, w, h)
+        return [size[0] as f64, size[1] as f64]
+    val kl: i64 = k as i64
+    val dw: i64 = (_wpt_width_milli(st, w) * kl + 500) / 1000
+    val dh: i64 = (_wpt_height_milli(st, h) * kl + 500) / 1000
+    [(dw as f64) / (k as f64), (dh as f64) / (k as f64)]
+
 # T(origin) . own . T(-origin) in page px; identity when it has no transform.
 fn _wpt_own_matrix(nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i32, axis_only: bool) -> [f64]:
     if not _wpt_style_set(st) or not _wpt_transformable(nd, st):
@@ -220,7 +232,13 @@ fn simple_web_transform_clips(
                 val y0 = boxes.by[src] + sst.border_t
                 val x1 = boxes.bx[src] + boxes.bw[src] - sst.border_r
                 val y1 = boxes.by[src] + boxes.bh[src] - sst.border_b
-                val r = simple_web_transform_rect(xf.m[src], x0 as f64, y0 as f64, x1 as f64, y1 as f64)
+                var fx1: f64 = x1 as f64
+                var fy1: f64 = y1 as f64
+                if simple_web_paint_transform_on(xf, src):
+                    val size = _wpt_clip_size(sst, boxes.bw[src], boxes.bh[src], k)
+                    fx1 = (boxes.bx[src] as f64) + size[0] - (sst.border_r as f64)
+                    fy1 = (boxes.by[src] as f64) + size[1] - (sst.border_b as f64)
+                val r = simple_web_transform_rect(xf.m[src], x0 as f64, y0 as f64, fx1, fy1)
                 pc = clip_intersect(pc,
                     simple_web_transform_round(r[0] * kf), simple_web_transform_round(r[1] * kf),
                     simple_web_transform_round(r[2] * kf), simple_web_transform_round(r[3] * kf))
