@@ -38,6 +38,15 @@ the count of HIR shards is not one per module (`[hir-cache] disabled reason=no-c
 
 Seven held rows had a condition in words. Each now has the command and the line or file that decides it.
 
+## Four rows held
+
+| Row | What passes now | What is missing |
+|---|---|---|
+| native_build_hir_sigsegv_under_20g_cgroup_cuda_port_closure_2026-11-22 | specs 3/3, 2/2 on the seed | the build under 20 GB |
+| llvm_plugin_pipeline_optional_raw_cast_2026-11-09 | `llvm_plugin_optional_raw_cast_spec` 1/1 (0/1 unfixed), prevention 2/2 (1/2 unfixed), 9/9 and 2/2 with `SIMPLE_JIT_STRICT=1` | the plugin object from a self-hosted compiler; its rule is `E-OPT-CAST-001`, not the variable |
+| native_build_default_worker_budget_26gib_refuses_pool_at_49gb_free_2026-11-09 | specs 4/4, 4/4 | the live build in a 49 GB scope |
+| native_optional_fn_payload_binding_arity_mir_2026_10_20 | `b05_b3.spl` prints PASS three times on `S2A` | a build without the 7 workarounds |
+
 ## New row: selfhosted_run_for_in_text_yields_empty_elements_2026-12-23
 
 `for ch in text` in `run` of the self-hosted compiler gives empty texts. See its `.md`.
