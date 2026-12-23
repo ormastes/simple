@@ -177,6 +177,23 @@ impl MirLowering:
             return false
         self.builtin_array_elem_hir_type(receiver, arr) != None
 
+    me builtin_iterable_is_text(iterable: HirExpr, local: LocalId) -> bool:
+        """A text local, or an erased word whose DECLARED type is text; the
+        texts lower_for_iterator admits."""
+        if self.local_is_str(local):
+            return true
+        var erased_word = false
+        if val local_mir = self.local_mir_type_of(local):
+            match local_mir.kind:
+                case MirTypeKind.I64: erased_word = true
+                case _: ()
+        if erased_word:
+            if val declared = self.for_collection_declared_type(local, iterable):
+                match declared.kind:
+                    case HirTypeKind.Str: return true
+                    case _: ()
+        false
+
     me builtin_array_elem_mir_type(receiver: HirExpr, arr: LocalId) -> MirType?:
         """Element MIR type used to DECODE a tagged element. The declared HIR
         element type wins (an array born from `[]` carries the erased
@@ -2096,7 +2113,7 @@ impl MirLowering:
         """`[f(x) for x in xs if c]` -> counted loop + push into a fresh array.
 
         Lowered: a LIST comprehension with exactly one `for` clause (first)
-        over a runtime array or an integer range, followed by any number of
+        over a runtime array, a text or an integer range, followed by any number of
         `if` filters (seed: `[y*y for y in [1,-2,3] if y > 0] == [1, 9]`).
         Dict/set/generator comprehensions, nested `for` clauses and other
         iterables fail CLOSED with an error naming the construct."""
@@ -2166,6 +2183,10 @@ impl MirLowering:
                 bound_local = self.lower_expr(end_expr)
         else:
             collection_local = self.lower_expr(iter_expr)
+            if self.builtin_iterable_is_text(iter_expr, collection_local):
+                # The characters, as in a `for` loop over a text.
+                val chars_local = self.text_chars_array_v1(collection_local)
+                collection_local = self.builtin_mark_array_result(chars_local, Some(self.bootstrap_text_type()), None, chars_local)
             if not self.builtin_array_receiver_proven(iter_expr, collection_local):
                 return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an iterable that is not a typed array or an integer range", Some(span))
             var known_elem = self.builtin_array_elem_mir_type(iter_expr, collection_local)
