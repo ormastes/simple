@@ -38,6 +38,17 @@ const BODY = `<div id="app">
 </div></div>
 <div class="wm-window focused" id="win" style="position:relative;width:300px;height:80px"><div class="wm-titlebar"><span class="wm-title">W</span></div><div class="wm-body"></div></div>
 <div class="widget-card" id="card_open" style="width:300px"><div class="card-content">Open</div></div><div class="widget-panel" style="width:300px"><div class="panel-content"><div class="widget-card" id="card_in"><div class="card-content">Inside</div></div></div></div>
+<div class="wm-window focused" id="win2" style="position:relative;width:420px;height:90px"><div class="wm-titlebar"><div class="wm-traffic-lights"><button class="wm-btn-close" id="p_close" data-action="close"></button><button class="wm-btn-minimize" id="p_min" data-action="minimize"></button><button class="wm-btn-maximize" id="p_max" data-action="maximize"></button></div><span class="wm-title">Press</span></div><div class="wm-body"><div class="widget-command-bar"><button class="widget-button" id="p_plain">Plain</button><button class="widget-button primary" id="p_primary">Primary</button><button class="widget-button danger" id="p_danger">Danger</button><button class="widget-button outline" id="p_outline">Outline</button><button class="widget-button text" id="p_text">Text</button><button class="widget-button active" id="p_active">Active</button></div></div></div>
+<div id="wm-taskbar" style="position:relative"><div class="wm-taskbar-section"><div class="wm-taskbar-item" id="p_dock">Files</div><div class="wm-taskbar-item running active" id="p_dock_active">Editor</div></div></div>
+<header class="wm-top-menu-bar" style="position:relative"><button class="wm-top-menu-item" id="p_top">Menu</button><button class="wm-top-menu-item primary" id="p_top_primary">Simple</button></header>
+<div class="widget-menubar"><span class="menu-item" id="p_menu">File</span></div>
+<div class="widget-tabs"><span class="tab-item" id="p_tab">One</span><span class="tab-item active" id="p_tab_active">Two</span></div>
+<div class="widget-tab-bar"><div class="tab-bar-item" id="p_tabbar"><span class="tab-bar-label">Home</span></div><div class="tab-bar-item tab-bar-item-active" id="p_tabbar_active"><span class="tab-bar-label">Search</span></div></div>
+<div class="widget-workspace-tabs"><div class="ws-tab" id="p_ws">Editor</div><div class="ws-tab active" id="p_ws_active">Preview</div></div>
+<div class="layout-hbox" style="display:flex;gap:8px"><div class="widget-segmented-control"><div class="segment-item" id="p_seg">Day</div><div class="segment-item segment-active" id="p_seg_active">Week</div></div><div class="widget-selection-pill"><div class="pill-item" id="p_pill">All</div></div><div class="widget-utility-rail"><div class="rail-icon" id="p_rail">*</div><div class="rail-icon active" id="p_rail_active">*</div></div>
+<div class="widget-checkbox" id="p_cb"><div class="check-box"></div><span>Box</span></div><div class="widget-checkbox checked" id="p_cb_on"><div class="check-box"></div><span>Box</span></div><div class="widget-radio" id="p_ra"><div class="radio-mark"></div><span>R</span></div><div class="widget-switch" id="p_sw"><span class="switch-label">S</span><div class="switch-track"><div class="switch-thumb"></div></div></div><div class="widget-switch switch-on" id="p_sw_on"><span class="switch-label">S</span><div class="switch-track"><div class="switch-thumb"></div></div></div></div>
+<div class="widget-card" style="width:300px"><ul class="widget-list"><li class="list-item" id="p_row">Row</li><li class="list-item selected" id="p_row_sel">Selected</li></ul></div>
+<div class="widget-context-menu" style="position:relative;width:200px"><div class="context-item" id="p_ctx">Open</div></div>
 <div class="widget-toast success" id="toast" style="position:relative;width:300px">Saved</div>
 </div>`;
 const lin = v => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
@@ -82,6 +93,26 @@ async function main() {
     // A card on the wallpaper has its own rim; in glass dark that rim is the stronger one. Inside a shell a card keeps the common rim.
     const cards = await js(`(() => { const c = id => getComputedStyle(document.getElementById(id)).borderTopColor; const alpha = v => { const m = v.match(/[\\d.]+/g); return m.length > 3 ? Number(m[3]) : 1; }; return { open: alpha(c("card_open")), inside: alpha(c("card_in")) }; })()`);
     check(cards.inside < cards.open && (theme !== "glass_dark" || cards.open >= 0.26), `${theme}: rim of a card on the wallpaper (${cards.open}) against a card inside a shell (${cards.inside})`, "");
+    // A press happens while the pointer is over the control: with the real pointer (:hover, then :hover:active) the pressed
+    // picture must differ from the hovered one. Largest change of one pixel, as a sum over the three channels (of 765); need 30.
+    const ids = await js(`[...document.querySelectorAll("[id^=p_]")].map(e => e.id)`);
+    const mouse = (type, x, y) => win.webContents.sendInputEvent({ type, x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1 });
+    for (const id of ids) {
+      const q = await js(`(() => { const e = document.getElementById("${id}"); e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
+      const cx = q.x + q.w / 2, cy = q.y + q.h / 2;
+      mouse("mouseMove", cx, cy);
+      const a = await grab();
+      const hov = await js(`document.getElementById("${id}").matches(":hover")`);
+      mouse("mouseDown", cx, cy);
+      const b = await grab();
+      const act = await js(`document.getElementById("${id}").matches(":hover:active")`);
+      mouse("mouseUp", cx, cy); mouse("mouseMove", 1, 1);
+      await js("new Promise(r => requestAnimationFrame(() => r(1)))");
+      let max = 0; for (let y = q.y - 4; y < q.y + q.h + 4; y += 1) for (let x = q.x - 4; x < q.x + q.w + 4; x += 1) { const u = a.px(x, y), v = b.px(x, y); max = Math.max(max, Math.abs(u[0] - v[0]) + Math.abs(u[1] - v[1]) + Math.abs(u[2] - v[2])); }
+      check(hov && act && max >= 30, `${theme}: pressing the hovered #${id} is seen (largest change ${max} of 765, need 30)`, JSON.stringify({ hover: hov, active: act }));
+      if (process.env.BEAUTY_VERBOSE) console.log(`     ${theme} ${id} ${max}`);
+    }
+    await js(`scrollTo(0, 0)`);
     // Motion, from the style sheet's own timing.
     const m = await js(`(async () => { document.getElementById("still").disabled = true; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))); const o = {};
       const dur = (e, prop) => { const c = getComputedStyle(e); const props = c.transitionProperty.split(",").map(s => s.trim()), ds = c.transitionDuration.split(",").map(s => parseFloat(s) * (s.trim().endsWith("ms") ? 1 : 1000)); let best = 0; props.forEach((p, i) => { if (p === prop || p === "all") best = Math.max(best, ds[i % ds.length]); }); return best; };
