@@ -1,0 +1,108 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+# doc/08_tracking/bug/db/hir_bare_use_of_missing_module_item_silent_2026-12-23.sdn
+#
+# With module surfaces loaded, a bare dotted import (`use path.un_none.thing`)
+# whose module and parent module are absent must report a non-recovered error,
+# matching the braced form (`use path.un_none.{thing}`).
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules, ModuleSurfacesByName}
+
+fn build_surfaces(entries: [(text, text)]) -> (Dict<text, ParserModule>, ModuleSurfacesByName):
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for entry in entries:
+        val mod_name: text = entry[0]
+        val src: text = entry[1]
+        val path = mod_name.replace(".", "/") + ".spl"
+        modules[mod_name] = parse_full_frontend(src, path, mod_name, log)
+        sources.push(SourceFile(path: path, content: src, module_name: mod_name))
+    (modules, module_surfaces_from_modules(modules, sources).unwrap())
+
+fn non_recovered_errors(lowering: HirLowering) -> [text]:
+    var out: [text] = []
+    for err in lowering.errors:
+        match err.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: out.push(err.message)
+    out
+
+describe "bare dotted use of missing module surface":
+    it "reports a non-recovered error for bare dotted import of missing module":
+        val src = "use path.un_none.thing\nfn main() -> i64:\n    0\n"
+        val (modules, surfaces) = build_surfaces([("app.entry", src)])
+        var lowering = hirlowering_for_module("app.entry", surfaces)
+        lowering.lower_module(modules["app.entry"])
+        val errs = non_recovered_errors(lowering)
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("missing module surface for path.un_none.thing")
+
+    it "reports a non-recovered error for braced import of missing module":
+        val src = "use path.un_none.\{thing\}\nfn main() -> i64:\n    0\n"
+        val (modules, surfaces) = build_surfaces([("app.entry", src)])
+        var lowering = hirlowering_for_module("app.entry", surfaces)
+        lowering.lower_module(modules["app.entry"])
+        val errs = non_recovered_errors(lowering)
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("missing module surface for path.un_none")
+
+    it "binds a bare dotted import when its parent module surface exists":
+        val helper_src = "pub fn helper() -> i64:\n    7\n"
+        val entry_src = "use existing.mod.helper\nfn main() -> i64:\n    helper()\n"
+        val (modules, surfaces) = build_surfaces([
+            ("existing.mod", helper_src),
+            ("app.entry", entry_src)
+        ])
+        var lowering = hirlowering_for_module("app.entry", surfaces)
+        lowering.lower_module(modules["app.entry"])
+        val errs = non_recovered_errors(lowering)
+        expect(errs.len()).to_equal(0)
+        expect(lowering.symbols.lookup("helper") != nil).to_equal(true)
+
+    it "allows a module-only import when its surface exists":
+        val mod_src = "pub fn helper() -> i64:\n    7\n"
+        val entry_src = "use existing.mod\nfn main() -> i64:\n    0\n"
+        val (modules, surfaces) = build_surfaces([
+            ("existing.mod", mod_src),
+            ("app.entry", entry_src)
+        ])
+        var lowering = hirlowering_for_module("app.entry", surfaces)
+        lowering.lower_module(modules["app.entry"])
+        val errs = non_recovered_errors(lowering)
+        expect(errs.len()).to_equal(0)
+
+    it "keeps empty-surface single-module embedders quiet for itemless imports":
+        val src = "use path.un_none.thing\nfn main() -> i64:\n    0\n"
+        val parsed = parse_full_frontend(src, "entry.spl", "entry", Logger(level: 0))
+        var lowering = HirLowering.with_filename("entry.spl")
+        lowering.lower_module(parsed)
+        expect(non_recovered_errors(lowering).join("\n")).not_to_contain("missing module surface")
+
+    it "does not misfire on mod declarations lowered to leading-dot single segments":
+        val src = "mod header_gen\nfn main() -> i64:\n    0\n"
+        val (modules, surfaces) = build_surfaces([("app.entry", src)])
+        var lowering = hirlowering_for_module("app.entry", surfaces)
+        lowering.lower_module(modules["app.entry"])
+        expect(non_recovered_errors(lowering).join("\n")).not_to_contain("missing module surface")
+
+    it "reports a non-recovered error for a relative dotted import of a missing module":
+        val src = "use .missing.item\nfn main() -> i64:\n    0\n"
+        val (modules, surfaces) = build_surfaces([("app.entry", src)])
+        var lowering = hirlowering_for_module("app.entry", surfaces)
+        lowering.lower_module(modules["app.entry"])
+        val errs = non_recovered_errors(lowering)
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("missing module surface for .missing.item")
+
+    it "leaves single-segment bare imports untouched":
+        val src = "use single_segment\nfn main() -> i64:\n    0\n"
+        val (modules, surfaces) = build_surfaces([("app.entry", src)])
+        var lowering = hirlowering_for_module("app.entry", surfaces)
+        lowering.lower_module(modules["app.entry"])
+        expect(non_recovered_errors(lowering).join("\n")).not_to_contain("missing module surface")
