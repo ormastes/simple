@@ -9,7 +9,8 @@
  * crate, which cannot compile all of runtime_native.c -- see its header).
  *
  * No real OpenGL or oneAPI/SYCL binding exists anywhere in this tree, so each
- * body is a fail-closed constant: bool -> false, counts -> 0, handles -> -3.
+ * body is a fail-closed constant: bool -> false, counts -> 0, handles -> -3,
+ * optional text -> nil.
  * Pinned by src/runtime/test/rt_hosted_backend_stubs_selfcheck.c and
  * scripts/check/check-runtime-misc-dedup-selfcheck.shs.
  */
@@ -115,5 +116,7 @@ bool rt_opengl_read_pixels(int64_t ctx, int64_t pixels, int64_t width, int64_t h
     (void)ctx; (void)pixels; (void)width; (void)height;
     return false;
 }
+/* text?: 3 is RT_NIL, "no provider message is available". */
+int64_t rt_opengl_get_last_error(void) { return 3; }
 
 #endif /* SIMPLE_RUNTIME_HOSTED_BACKEND_STUBS_IMPL_H */

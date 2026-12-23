@@ -1,7 +1,7 @@
 /*
  * rt_opengl_* / rt_oneapi_* -- interpreter/seed-only satellite copy.
  *
- * Canonical source: the same 32 function bodies also live in
+ * Canonical source: the same 33 function bodies also live in
  * runtime_native.c ("Optional hosted backends are unavailable in the core C
  * runtime" / "OpenGL backfill (unavailable in core C runtime; fail closed)").
  * runtime_native.c is what native product builds link (see
@@ -34,7 +34,7 @@
  * doc/08_tracking/bug/rt_file_is_char_device_dejit_and_dual_abi_2026-08-10.md
  *
  * Both families are fixed-value capability stubs (no real GL or oneAPI/SYCL
- * binding exists anywhere in this tree). The 32 bodies live ONCE in
+ * binding exists anywhere in this tree). The 33 bodies live ONCE in
  * runtime_hosted_backend_stubs_impl.h, which this file and runtime_native.c
  * both include, so the two lanes cannot drift apart.
  */

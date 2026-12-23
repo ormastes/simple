@@ -1,0 +1,81 @@
+#!/bin/sh
+# Two link checks that need only a C compiler:
+# 1. When runtime_dynload is linked, runtime_native is compiled with
+#    SIMPLE_RUNTIME_DYNLOAD_OWNER and drops its fallback definitions. Every
+#    function dropped that way must be defined by runtime_dynload.
+# 2. Every extern of the GPU facades below must be defined by one of the two
+#    objects; otherwise no native program that imports the facade links. The
+#    functions in `awaiting_review` have no definition on purpose, see
+#    scripts/audit/engine2d-cuda-sffi-contracts.shs and
+#    scripts/audit/oneapi-sffi-contracts.shs. The list must match exactly.
+#   sh test/01_unit/runtime/dynload_owner_symbol_parity_test.shs
+# Env: CC (default clang), NM (default llvm-nm).
+set -eu
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+cc=${CC:-clang}
+nm=${NM:-llvm-nm}
+work=$(mktemp -d "${TMPDIR:-/tmp}/dynload_parity.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export LC_ALL=C
+
+defined() { "$nm" --defined-only --extern-only "$1" | tr -d '\r' | awk '$2 != "U" && $NF ~ /^_?(rt|spl)_/ { sub(/^_rt_/, "rt_", $NF); print $NF }' | sort -u; }
+compile() { out=$1; src=$2; shift 2; "$cc" -w -O0 -DSIMPLE_CORE_C_STANDALONE=1 -c "$root/src/runtime/$src" -I "$root/src/runtime" -I "$root/src/runtime/platform" -o "$work/$out.o" "$@"; defined "$work/$out.o" > "$work/$out.txt"; }
+
+compile alone runtime_native.c
+compile owned runtime_native.c -DSIMPLE_RUNTIME_DYNLOAD_OWNER=1
+compile dynload runtime_dynload.c
+failed=0
+
+comm -23 "$work/alone.txt" "$work/owned.txt" > "$work/dropped.txt"
+count=$(wc -l < "$work/dropped.txt" | tr -d ' ')
+[ "$count" -gt 0 ] || { echo "FAIL: the owner macro drops nothing; this test checks nothing"; exit 1; }
+missing=$(comm -23 "$work/dropped.txt" "$work/dynload.txt")
+if [ -n "$missing" ]; then
+    echo "FAIL: dropped by runtime_native, not defined by runtime_dynload:"
+    echo "$missing"
+    failed=1
+fi
+
+lib="$root/src/lib/nogc_sync_mut"
+: > "$work/declared.raw"
+for facade in gpu/engine2d/sffi_cuda gpu/engine2d/sffi_intel gpu/engine2d/webgpu_sffi io/oneapi_sffi io/opengl_sffi; do
+    names=$(tr -d '\r' < "$lib/$facade.spl" | sed -n 's/^[[:space:]]*extern fn \(rt_[A-Za-z0-9_]*\)(.*/\1/p')
+    [ -n "$names" ] || { echo "FAIL: no extern found in $facade.spl"; exit 1; }
+    echo "$names" >> "$work/declared.raw"
+done
+sort -u "$work/declared.raw" > "$work/declared.txt"
+sort -u "$work/owned.txt" "$work/dynload.txt" > "$work/both.txt"
+sort > "$work/awaiting_review.txt" <<'NAMES'
+rt_cuda_shutdown
+rt_engine2d_download_pixels
+rt_engine2d_pack_args_4
+rt_engine2d_pack_args_8
+rt_engine2d_upload_host_buf
+rt_engine2d_upload_pixels
+rt_oneapi_device_memory
+rt_oneapi_device_name
+rt_oneapi_device_type
+rt_oneapi_get_device
+rt_oneapi_get_last_error
+rt_oneapi_malloc_shared
+rt_oneapi_memcpy_d2h
+rt_oneapi_memcpy_h2d
+rt_oneapi_set_device
+rt_oneapi_synchronize
+NAMES
+comm -23 "$work/declared.txt" "$work/both.txt" > "$work/unowned.txt"
+new=$(comm -23 "$work/unowned.txt" "$work/awaiting_review.txt")
+stale=$(comm -13 "$work/unowned.txt" "$work/awaiting_review.txt")
+if [ -n "$new" ]; then
+    echo "FAIL: declared by a GPU facade, not defined by the runtime:"
+    echo "$new"
+    failed=1
+fi
+if [ -n "$stale" ]; then
+    echo "FAIL: listed as awaiting review, but now defined or no longer declared:"
+    echo "$stale"
+    failed=1
+fi
+[ "$failed" -eq 0 ] || exit 1
+echo "PASS: runtime_dynload defines all $count dropped functions"
+echo "PASS: $(wc -l < "$work/declared.txt" | tr -d ' ') facade externs checked, $(wc -l < "$work/awaiting_review.txt" | tr -d ' ') without a definition await contract review"

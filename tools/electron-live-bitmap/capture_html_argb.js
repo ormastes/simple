@@ -38,6 +38,12 @@ const seekTimesMs = (process.env.ELECTRON_CAPTURE_SEEK_MS || "")
   .filter(Boolean)
   .map(Number)
   .filter(t => Number.isFinite(t) && t >= 0);
+// The event proof clicks the first button and types into the first text field,
+// so the picture shows a changed page. Set 0 for a picture of the page as loaded.
+const runEventProof = !/^(0|false|no)$/i.test(process.env.ELECTRON_CAPTURE_EVENT_PROOF || "");
+// 1: for every seek time also write <output>_t<ms>_static.json, Chromium's
+// drawing of the same state in a fresh page without animation and script.
+const staticEquivalent = process.env.ELECTRON_CAPTURE_STATIC_EQUIVALENT === "1";
 const showWindow = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_SHOW_WINDOW || "");
 const auditSelectors = (process.env.ELECTRON_CAPTURE_AUDIT_SELECTORS || "")
   .split(",")
@@ -755,19 +761,135 @@ function suffixedPath(file, suffix) {
   return file.slice(0, file.length - ext.length) + suffix + ext;
 }
 
+// What an input event or an added style rule would change.
+function pageState(win) {
+  return win.webContents.executeJavaScript(`JSON.stringify({
+    caret: getComputedStyle(document.body).caretColor,
+    active: [...document.querySelectorAll("*")].indexOf(document.activeElement),
+    fields: [...document.querySelectorAll("input, textarea, select, [contenteditable]")]
+      .map(e => [String(e.value ?? e.textContent), Boolean(e.checked)]),
+  })`);
+}
+
+// Runs in the page at the paused time. All values come from getComputedStyle.
+function freezeState() {
+  const kebab = k => k.startsWith("--") ? k : k === "cssFloat" ? "float" : k === "cssOffset" ? "offset" : k.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
+  const all = [...document.querySelectorAll("*")];
+  const notes = new Map(); // element index + pseudo -> properties
+  const add = (el, pseudo, props) => {
+    const key = all.indexOf(el) + (pseudo || "");
+    if (!notes.has(key)) notes.set(key, { i: all.indexOf(el), pseudo: pseudo || "", props: {} });
+    const style = getComputedStyle(el, pseudo || undefined);
+    for (const p of props) notes.get(key).props[p] = style.getPropertyValue(p);
+  };
+  // A scaled or rotated layer is drawn from an earlier raster, so the live
+  // frame depends on the frames before it.
+  let turning = false;
+  const turns = /scale|rotate|skew|matrix|perspective/;
+  for (const a of document.getAnimations()) {
+    if (!a.effect || !a.effect.target) continue;
+    const frames = a.effect.getKeyframes();
+    const props = [...new Set(frames.flatMap(f => Object.keys(f)))].filter(k => !["offset", "computedOffset", "easing", "composite"].includes(k));
+    add(a.effect.target, a.effect.pseudoElement, props.map(kebab));
+    if (Number(a.currentTime) < a.effect.getComputedTiming().endTime &&
+        frames.some(f => turns.test(f.transform || "") || f.scale || f.rotate)) turning = true;
+  }
+  for (const el of all) {
+    for (const pseudo of ["", "::before", "::after"]) {
+      const style = getComputedStyle(el, pseudo || undefined);
+      if (style.animationName !== "none") add(el, pseudo, []);
+    }
+    // Script motion has no Animation object, only an inline transform.
+    const m = window.__simpleMotion && el.style && el.style.transform ? new DOMMatrix(getComputedStyle(el).transform) : null;
+    if (m && (m.a !== 1 || m.b !== 0 || m.c !== 0 || m.d !== 1)) turning = true;
+  }
+  const root = document.documentElement.cloneNode(true);
+  const copy = [root, ...root.querySelectorAll("*")];
+  let rules = "";
+  for (const { i, pseudo, props } of notes.values()) {
+    const values = { ...props, animation: "none", transition: "none" };
+    if (pseudo) {
+      copy[i].setAttribute("data-frozen", i);
+      rules += '[data-frozen="' + i + '"]' + pseudo + "{" + Object.entries(values).map(([k, v]) => k + ":" + v + " !important").join(";") + "} ";
+    } else for (const [k, v] of Object.entries(values)) copy[i].style.setProperty(k, v, "important");
+  }
+  for (const script of root.querySelectorAll("script")) script.remove();
+  const head = root.querySelector("head");
+  const base = document.createElement("base");
+  base.href = document.baseURI;
+  head.prepend(base);
+  if (rules) head.append(Object.assign(document.createElement("style"), { textContent: rules }));
+  return { turning, html: (document.doctype ? "<!DOCTYPE html>" : "") + root.outerHTML };
+}
+
+async function captureStaticFrames(win, states) {
+  for (const [t, state] of states) {
+    const file = suffixedPath(outputPath, "_t" + t + "_static");
+    const page = file.replace(/\.json$/, "") + ".html";
+    fs.writeFileSync(page, state.html);
+    await withTimeout(win.loadFile(path.resolve(page)), loadTimeoutMs, "load-static");
+    await new Promise(r => setTimeout(r, settleMs));
+    const left = await win.webContents.executeJavaScript("document.fonts.ready.then(() => document.getAnimations().length)");
+    if (left) throw new Error("static-equivalent-has-" + left + "-animations");
+    const frame = bitmapToLogicalArgb(await win.capturePage({ x: 0, y: 0, width, height }));
+    fs.writeFileSync(file, JSON.stringify({
+      width, height, format: "argb-u32", producer: "electron-chromium-capture", seekMs: t, staticEquivalent: true,
+      pixels: Array.from(frame.pixels, v => v >>> 0),
+    }));
+  }
+}
+
+// Where the page draws text, as [x0, y0, x1, y1] in CSS px. Reads only.
+// Text the boxes cannot be measured for (generated content, form values, SVG)
+// is covered by the box of its element.
+const textBoxes = `() => {
+  const out = [];
+  const add = r => { if (r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight) out.push([r.left, r.top, r.right, r.bottom]); };
+  const shown = e => { const s = getComputedStyle(e); return s.visibility === "visible" && s.display !== "none"; };
+  const range = document.createRange();
+  const walk = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  for (let n = walk.currentNode; n; n = walk.nextNode()) {
+    if (n.nodeType === 3) {
+      if (!n.data.trim() || !n.parentElement || !shown(n.parentElement)) continue;
+      range.selectNodeContents(n);
+      for (const r of range.getClientRects()) add(r);
+    } else {
+      const made = ["::before", "::after", "::marker"].some(p => { const c = getComputedStyle(n, p).content; return /["(]/.test(c) && c !== '""'; });
+      const list = getComputedStyle(n).display === "list-item" && getComputedStyle(n).listStyleType !== "none";
+      if ((made || list || /^(INPUT|TEXTAREA|SELECT|text)$/.test(n.tagName)) && shown(n)) {
+        add(n.getBoundingClientRect());
+        if (list) { const r = n.getBoundingClientRect(); add(new DOMRect(r.left - 40, r.top, 40, r.height)); }
+      }
+    }
+  }
+  return out;
+}`;
+
 async function captureSeekFrames(win) {
+  const states = new Map();
   for (const t of seekTimesMs) {
     // Pause and seek so the frame depends on t, not on the wall clock.
     const animations = await win.webContents.executeJavaScript(`(async () => {
       const list = document.getAnimations();
-      for (const a of list) { a.pause(); a.currentTime = ${t}; }
+      // Chromium keeps the old frame when the first seek is only a few ms away
+      // from the time where the animation was paused. Seek far first.
+      for (const a of list) { a.pause(); a.currentTime = ${t} + 500; }
+      if (list.length) await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      for (const a of list) a.currentTime = ${t};
       if (window.__simpleMotion && typeof window.__simpleMotion.seek === "function") {
         await window.__simpleMotion.seek(${t});
       }
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-      return list.length;
+      // Finite animations that have not reached their end: the page is not at rest.
+      const moving = document.getAnimations().filter(a => {
+        const end = a.effect ? a.effect.getComputedTiming().endTime : 0;
+        return Number.isFinite(end) && (a.playState === "running" || Number(a.currentTime) < end);
+      }).length;
+      return { count: list.length, moving };
     })()`);
     const image = await win.capturePage({ x: 0, y: 0, width, height });
+    if (staticEquivalent) states.set(t, await win.webContents.executeJavaScript(`(${freezeState})()`));
+    const textRects = await win.webContents.executeJavaScript(`(${textBoxes})()`);
     const frame = bitmapToLogicalArgb(image);
     const framePath = suffixedPath(outputPath, "_t" + t);
     fs.mkdirSync(path.dirname(framePath), { recursive: true });
@@ -777,7 +899,10 @@ async function captureSeekFrames(win) {
       format: "argb-u32",
       producer: "electron-chromium-capture",
       seekMs: t,
-      animationCount: animations,
+      animationCount: animations.count,
+      unfinishedAnimations: animations.moving,
+      turning: states.has(t) ? states.get(t).turning : undefined,
+      textRects,
       pixels: Array.from(frame.pixels, v => v >>> 0),
     }));
     if (pngOutputPath) {
@@ -785,8 +910,9 @@ async function captureSeekFrames(win) {
       fs.mkdirSync(path.dirname(pngPath), { recursive: true });
       fs.writeFileSync(pngPath, image.toPNG());
     }
-    console.log("seek_frame=" + t + " animations=" + animations);
+    console.log("seek_frame=" + t + " animations=" + animations.count + " unfinished=" + animations.moving);
   }
+  return states;
 }
 
 async function main() {
@@ -877,7 +1003,21 @@ async function main() {
   const geometry = geometryOutputPath ? await collectGeometry(win) : null;
   stage("after-geometry");
   stage("before-event-proof");
-  const eventProof = await collectEventProof(win);
+  const stateBefore = await pageState(win);
+  const eventProof = runEventProof ? await collectEventProof(win) : { status: "skipped", reason: "disabled" };
+  if (!runEventProof) {
+    // Only the focused field: a rule for every element makes Chromium raster a
+    // paused, scaled layer differently.
+    await win.webContents.executeJavaScript(`(() => {
+      const e = document.activeElement;
+      if (e && e.matches("input, textarea, [contenteditable]")) e.style.caretColor = "transparent";
+    })()`);
+    await win.webContents.executeJavaScript("document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))");
+  }
+  const eventProofActed = Boolean(eventProof.button_found && eventProof.input_found);
+  if (eventProofActed) {
+    console.log("event proof acted: yes (clicked the first button and typed into the first field; this picture does not show the page as loaded)");
+  }
   stage("after-event-proof");
   let image = null;
   if (useOffscreenPaint && latestPaintImage) {
@@ -921,6 +1061,7 @@ async function main() {
   if (audit) payload.audit = audit;
   if (geometry) payload.geometry = geometry;
   payload.event_proof = eventProof;
+  payload["event proof acted"] = eventProofActed ? "yes" : "no";
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, JSON.stringify(payload));
@@ -937,6 +1078,9 @@ async function main() {
     fs.mkdirSync(path.dirname(geometryOutputPath), { recursive: true });
     fs.writeFileSync(geometryOutputPath, JSON.stringify(geometry, null, 2));
   }
+  const staticStates = seekTimesMs.length ? await captureSeekFrames(win) : new Map();
+  const stateUnchanged = (await pageState(win)) === stateBefore;
+  if (staticStates.size) await captureStaticFrames(win, staticStates);
   if (proofPath) {
     fs.mkdirSync(path.dirname(proofPath), { recursive: true });
     fs.writeFileSync(proofPath, JSON.stringify({
@@ -956,6 +1100,8 @@ async function main() {
       browser_target_gpu_info_status: browserTargetGpuInfo && !browserTargetGpuInfo.error ? "pass" : (remoteDebuggingPort ? "fail" : "not-run"),
       remote_debugging_port: remoteDebuggingPort,
       event_proof: eventProof,
+      "event proof acted": eventProofActed ? "yes" : "no",
+      page_state_unchanged: stateUnchanged,
       event_status: eventProof.status,
       event_reason: eventProof.reason,
       event_sequence: Array.isArray(eventProof.sequence) ? eventProof.sequence.join(",") : "",
@@ -967,7 +1113,6 @@ async function main() {
       click_event_count: eventProof.click_count || 0,
     }));
   }
-  if (seekTimesMs.length) await captureSeekFrames(win);
   console.log("captured=" + outputPath);
   console.log("size=" + width + "x" + height);
   console.log("native=" + result.nativeWidth + "x" + result.nativeHeight);

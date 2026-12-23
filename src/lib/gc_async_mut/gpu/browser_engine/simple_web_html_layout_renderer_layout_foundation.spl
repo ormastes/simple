@@ -22,7 +22,7 @@ use std.common.encoding.utf8.{text_codepoints}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_is_monospace, browser_face_x_height_units}
 use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, browser_face_ascent_descent_px, browser_normal_line_height_milli_px, browser_face_ascent_descent_milli_px, browser_face_ascent_descent_device_px}
 use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli}
-use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
+use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_css_weight}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, svg_number_milli, spaced_extra_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{css_layout_unit_device_scale_set}
@@ -1369,7 +1369,7 @@ fn _select_label_width_px(st: Style, label: text) -> i32:
         over = FORM_CONTROL_MEASURE_MAX_PX / num
     if over < 1:
         return form_control_label_width_px(st, label)
-    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val family = browser_font_family_for_css_weight(st.font_family, st.bold, st.font_weight, st.font_style_italic)
     val total_w = _select_label_words_width_scaled(family, label, num * over)
     if total_w < 0:
         return form_control_label_width_px(st, label)
@@ -1387,7 +1387,7 @@ fn _measure_control_label_width_milli(st: Style, label: text, fallback_px: i32, 
     if st.font_size == FORM_CONTROL_UA_FONT_TRUNCATED_PX:
         num = FORM_CONTROL_UA_FONT_NUM
         den = FORM_CONTROL_UA_FONT_DEN
-    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val family = browser_font_family_for_css_weight(st.font_family, st.bold, st.font_weight, st.font_style_italic)
     val spacing = _control_label_spacing_milli(st, label)
     # Device scale k > 1: Chrome shapes the label at the device font size
     # (13.3333 px x k) and keeps the sum in LayoutUnits of a DEVICE px, capped
@@ -1822,6 +1822,8 @@ fn style_with_height(st: Style, height_px: i32) -> Style:
     # Restore them here so a temporarily height-resolved item can remain a
     # nested Grid container and retain its own placement metadata.
     val out = style_with_height_without_grid_fields(st, height_px)
+    out.font_weight = st.font_weight
+    out.inherit_font_weight = st.inherit_font_weight
     out.grid_template_columns = st.grid_template_columns
     out.grid_template_rows = st.grid_template_rows
     out.grid_column = st.grid_column
@@ -1863,6 +1865,7 @@ fn style_with_height(st: Style, height_px: i32) -> Style:
     out.filter_raw = st.filter_raw
     out.width_zero = st.width_zero
     out.font_size_authored = st.font_size_authored
+    out.color_scheme_dark = st.color_scheme_dark
     out.inherit_font_size_authored = st.inherit_font_size_authored
     out.transform_raw = st.transform_raw
     out.translate_raw = st.translate_raw
@@ -1877,6 +1880,8 @@ fn style_with_width_without_height_metadata(
 
 fn style_with_width(st: Style, width_px: i32) -> Style:
     val out = style_with_width_without_height_metadata(st, width_px)
+    out.font_weight = st.font_weight
+    out.inherit_font_weight = st.inherit_font_weight
     out.height_frac_milli = st.height_frac_milli
     # The clone above predates the Grid fields: restore them so a grid container
     # or item whose percent padding / margin / min-max was resolved stays one.
@@ -1920,6 +1925,7 @@ fn style_with_width(st: Style, width_px: i32) -> Style:
     out.filter_raw = st.filter_raw
     out.width_zero = st.width_zero and width_px == 0
     out.font_size_authored = st.font_size_authored
+    out.color_scheme_dark = st.color_scheme_dark
     out.inherit_font_size_authored = st.inherit_font_size_authored
     out.transform_raw = st.transform_raw
     out.translate_raw = st.translate_raw
@@ -4385,7 +4391,9 @@ fn block_margin_milli(st: Style, top: bool, viewport_h: i32, containing_w: i32) 
     val px = if top: st.margin_t else: st.margin_b
     val milli: i32 = if top: st.margin_t_milli else: st.margin_b_milli
     if milli < 0:
-        val exact = (containing_w as i64) * (0 - milli).to_i64() / 100
+        # WA-NATIVE-TOI64-TEXT: `as i64`, not `.to_i64()`, on values of an untyped if/match/?? local
+        # (doc/08_tracking/bug/native_to_i64_untyped_if_local_parsed_as_text_2026-12-23.md)
+        val exact = (containing_w as i64) * ((0 - milli) as i64) / 100
         return ((exact * 64) / 1000 * 1000 / 64) as i32
     if milli != 0 and px >= 0:
         return milli
@@ -5438,16 +5446,16 @@ fn authored_px_frac_milli(st: Style, prefix: text, whole_px: i32, root_font_px: 
 pub fn svg_exact_content_size_milli(node: HNode, st: Style, root_font_px: i32, content_w_px: i32) -> [i64]:
     val inset_x: i32 = if st.border_box: st.pad_l + st.pad_r + st.border_l + st.border_r else: 0
     val inset_y: i32 = if st.border_box: st.pad_t + st.pad_b + st.border_t + st.border_b else: 0
-    val max_w: i64 = if st.max_width_px > 0: (st.max_width_px - inset_x).to_i64() * 1000 else: 9223372036854775807
-    val min_w: i64 = if st.min_width_px > 0: (st.min_width_px - inset_x).to_i64() * 1000 + (if st.min_width_milli > 0: st.min_width_milli.to_i64() else: 0) else: 0
-    val max_h: i64 = if st.max_height_px > 0: (st.max_height_px - inset_y).to_i64() * 1000 else: 9223372036854775807
-    val min_h: i64 = if st.min_height_px > 0: (st.min_height_px - inset_y).to_i64() * 1000 else: 0
+    val max_w: i64 = if st.max_width_px > 0: ((st.max_width_px - inset_x) as i64) * 1000 else: 9223372036854775807
+    val min_w: i64 = if st.min_width_px > 0: ((st.min_width_px - inset_x) as i64) * 1000 + (if st.min_width_milli > 0: st.min_width_milli.to_i64() else: 0) else: 0
+    val max_h: i64 = if st.max_height_px > 0: ((st.max_height_px - inset_y) as i64) * 1000 else: 9223372036854775807
+    val min_h: i64 = if st.min_height_px > 0: ((st.min_height_px - inset_y) as i64) * 1000 else: 0
     var w: i64 = content_w_px.to_i64() * 1000
     if st.width_px > 0 and st.width_milli > 0:
-        w = (st.width_px - inset_x).to_i64() * 1000 + st.width_milli.to_i64()
+        w = ((st.width_px - inset_x) as i64) * 1000 + st.width_milli.to_i64()
     var h: i64 = 0
     if st.height_px > 0:
-        h = (st.height_px - inset_y).to_i64() * 1000 + authored_height_frac_milli(st, root_font_px).to_i64()
+        h = ((st.height_px - inset_y) as i64) * 1000 + authored_height_frac_milli(st, root_font_px).to_i64()
         if h > max_h:
             h = max_h
         if h < min_h:

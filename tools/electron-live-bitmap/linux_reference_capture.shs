@@ -1,0 +1,36 @@
+#!/bin/sh
+# Captures pages with the Linux Chromium text reference (linux_reference_fetch.shs), software raster.
+# usage: sh linux_reference_capture.shs <folder> <width> <height> <output folder> <page.html>...
+# Writes <page>_t0.json (and .json, .log) for each page; exit 1 if any page failed.
+# REF_FONTS=fonts      the platform fonts, the same files our renderer opens (default)
+# REF_FONTS=fonts_pin  Liberation only, the font set of the chrome159 spec hosts
+# REF_SEEK_MS=0        capture times, passed to capture_html_argb.js
+# Needs an X display (WSL has :0); the window is never shown. --ozone-platform=headless blocks
+# before the first page in Electron 42.5.0, so it is not used.
+set -u
+[ $# -ge 5 ] || { sed -n 3p "$0"; exit 2; }
+B=$1 W=$2 H=$3 O=$4; shift 4
+[ -x "$B/electron/electron" ] || { echo "run linux_reference_fetch.shs first" >&2; exit 2; }
+SHM=/dev/shm; [ -w $SHM ] || SHM=${TMPDIR:-/tmp}
+R=$SHM/linux-reference-$$
+mkdir -p "$R/home" "$R/cache" "$R/run" "$R/tmp" "$O" && chmod 700 "$R/run" || exit 2
+trap 'rm -rf "$R"' EXIT; trap 'exit 130' INT TERM
+sed -e "s|@FONTS@|$B/${REF_FONTS:-fonts}|" -e "s|@CACHE@|$R/cache|" "$B/linux_reference_fonts.conf.in" > "$R/fonts.conf"
+# No desktop settings may reach the text: own font set-up, empty home, no settings services.
+export FONTCONFIG_FILE="$R/fonts.conf" HOME="$R/home" XDG_CONFIG_HOME="$R/home" XDG_CACHE_HOME="$R/cache" \
+    XDG_RUNTIME_DIR="$R/run" TMPDIR="$R/tmp" LANG=C.UTF-8 TZ=UTC GSETTINGS_BACKEND=memory GIO_USE_VFS=local \
+    NO_AT_BRIDGE=1 DBUS_SESSION_BUS_ADDRESS="unix:path=$R/run/none" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$R/run/none" \
+    DISPLAY="${DISPLAY:-:0}"
+unset WAYLAND_DISPLAY ELECTRON_RUN_AS_NODE GTK_THEME
+fail=0
+for p in "$@"; do
+    n=$(basename "$p" .html); rm -f "$O/$n.json" "$O/${n}_t0.json"
+    ELECTRON_CAPTURE_HTML=$p ELECTRON_CAPTURE_WIDTH=$W ELECTRON_CAPTURE_HEIGHT=$H ELECTRON_CAPTURE_OUTPUT="$O/$n.json" \
+    ELECTRON_CAPTURE_PROOF_PATH="$O/$n.proof.json" ELECTRON_CAPTURE_SEEK_MS=${REF_SEEK_MS:-0} \
+    ELECTRON_CAPTURE_SETTLE_MS=300 ELECTRON_CAPTURE_EVENT_PROOF=0 \
+        timeout -k 3 60 "$B/electron/electron" --no-sandbox --disable-gpu --ozone-platform=x11 \
+        --user-data-dir="$R/home/u" "$B/capture_html_argb.js" > "$O/$n.log" 2>&1
+    rc=$?; echo "$n rc=$rc"
+    { [ $rc -eq 0 ] && [ -s "$O/$n.json" ]; } || fail=1
+done
+exit $fail
