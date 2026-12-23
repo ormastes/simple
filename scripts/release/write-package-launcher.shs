@@ -9,6 +9,10 @@
 # routes `simple spm` to bin/spm. The launcher follows links to itself, so
 # `ln -s <package>/bin/simple ~/bin/simple` works; plain `readlink` is used
 # because older macOS cannot canonicalize with it.
+#
+# The launcher overwrites a SIMPLE_ASSET_ROOT that is already set, on purpose:
+# a compiler works only with the library of its own package. SIMPLE_LIB (--sdk)
+# stays as the user set it.
 set -eu
 
 write_launcher() {
@@ -24,7 +28,12 @@ write_launcher() {
   {
     cat <<'EOF'
 #!/bin/sh
-self=$0
+# Without a slash the package directory is unknown (`bash simple` found
+# through PATH); "." would then start a ./simple-runtime of somebody else.
+case "$0" in
+  */*) self=$0 ;;
+  *) echo "error: cannot find the Simple package from the name '$0'; run simple directly or give its path" >&2; exit 127 ;;
+esac
 while [ -L "$self" ]; do
   link=$(readlink "$self") || exit 127
   case "$link" in
@@ -33,6 +42,7 @@ while [ -L "$self" ]; do
   esac
 done
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P) || exit 127
+# Always the library of this package, also when the variable is already set.
 EOF
     printf 'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/%s"\n' "$_wl_assets"
     if [ "$_wl_sdk" -eq 1 ]; then
@@ -81,6 +91,22 @@ run_selftest() {
   expect "$_ok" "$_st/pkg/bin/simple" run "a b"
   expect "$_ok" env PATH="$_st/links:$PATH" simple run "a b"
   expect "$_ok" env PATH="../my pkg/bin:$PATH" simple run "a b"
+  expect "$_ok" env SIMPLE_ASSET_ROOT=/other "$_bin/simple" run "a b"
+  expect "$_ok" sh "$_bin/simple" run "a b"
+
+  # A shell that is given the bare name passes no path (bash also searches PATH
+  # for it): refuse, and never start the program of the current directory.
+  printf '%s\n' '#!/bin/sh' 'echo planted' > "$_st/elsewhere/simple-runtime"
+  chmod +x "$_st/elsewhere/simple-runtime"
+  _want_rc=127
+  _refusal="error: cannot find the Simple package from the name 'simple'; run simple directly or give its path"
+  if command -v bash >/dev/null 2>&1; then
+    expect "$_refusal" env PATH="$_bin:$PATH" bash -c 'exec bash simple run 2>&1'
+  fi
+  cp "$_bin/simple" "$_st/elsewhere/simple"
+  expect "$_refusal" sh -c 'exec sh simple run 2>&1'
+  rm "$_st/elsewhere/simple" "$_st/elsewhere/simple-runtime"
+  _want_rc=7
 
   write_launcher "$_bin/simple" simple-runtime --sdk
   expect "$_st/my pkg|$_bin/../src/lib|1|spmx" "$_st/links/simple" spmx
