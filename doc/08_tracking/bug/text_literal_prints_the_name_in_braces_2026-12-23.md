@@ -1,18 +1,28 @@
-# A register name in inline assembly reaches LLVM as the text `{name}`
+# A register name in inline assembly reached LLVM as the text `{name}`
 
-**Status:** OPEN (P2), found 2026-12-23.
+**Status:** FIXED 2026-12-23 (P2), found the same day.
 
 `{{` in a text literal is one brace and starts no interpolation, so `"{{name}}"` prints `{name}`, not `{eax}`. The seed and rc.78 (native) print
 the same. A search over `src`, `scripts`, `examples`, `tools` and `test` found these places where the value is meant:
 
-| place | gives | meant |
+| place | gave | meant |
 |---|---|---|
-| `src/compiler/70.backend/backend/mir_to_llvm_helpers.spl:100` | `{name}` | `{eax}` |
-| `src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl:1232` | `{name}` | `{eax}` |
-| `src/compiler/70.backend/arch_rules.spl:158` | `pc{pred_str}` | `pc{` + predicate + `}` |
+| `src/compiler/70.backend/backend/mir_to_llvm_helpers.spl:100` | `{name}` | `{x0}` |
+| `src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl:1232` | `{name}` | `{x0}` |
+| `src/compiler/70.backend/arch_rules.spl:158` | `pc{pred_str}` | the predicate |
 | `src/app/ffi_gen.specs/*.spl`, 13 files, 138 lines | `{NL}` in generated Rust | a brace and a new line |
+| `data_mod.spl`, `io_full.spl` (2), `process_mod.spl` there | `join("{NL}")`, `split('{NL}')` in Rust | `"\n"`, `'\n'` |
+| `cranelift_core.spl:267` there | the call in `unsafe { f() }` was evaluated, "function not found" | the text |
 
-`AsmLocation.RegSpec` is what the front end makes of a named register (`_FlatAstBridge/convert_nodes.spl:873`). The results were read and
-rendered in a small program. No inline assembly was compiled, and `ffi-gen --gen-intern` was not run.
+## Effect
 
-Repair: `"{" + "{name}" + "}"`, with a spec that reads the constraint text of a named register.
+rc.78 on AArch64, `native-build --backend llvm`: `asm volatile("add x0, x9, 1", in(x9) input, out(x0) result)` stops the build with
+`llc: could not allocate output register for constraint '{name}'`. The same function with `in(reg)`, `out(reg)` builds and runs. `{name}` is
+no register of any target, so the build stops and no wrong code comes out: P2. Nothing in the tree uses a named register operand.
+`parse_arch_rules_block` refused every rule ("expected '(' after selector 'pred_str'"); only a spec calls it.
+
+## Runs
+
+Rust seed 21c05364c248, interpreter. `text_brace_names_spec`: 1 of 3 before, 3 of 3 now. `generated_rust_braces_spec`: 0 of 12 before, 12 of
+12 now; it looks at the braces, no Rust compiler reads the text. The LLVM text of the repaired compiler for the function above goes through
+llc 23 and gives `mov x9, x0; add x0, x9, #1`. No self-hosted compiler was built with the repair.

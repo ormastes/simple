@@ -1,0 +1,51 @@
+# @cover src/compiler/70.backend/arch_rules.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/70.backend/backend/mir_to_llvm_helpers.spl
+"""
+# A value between braces is the value, not its name
+
+Two opening braces in a text literal are one brace and start no interpolation,
+so such a literal holds the name of the variable. LLVM refused each named
+register for that reason ("could not allocate output register for constraint
+'{name}'"), and an architecture rule had the predicate `pred_str`.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir.*
+use compiler.backend.arch_rules.{Token, TokenKind, parse_arch_rules_block}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.predicate.{Predicate, Selector}
+
+fn llvm(source: text) -> text:
+    val ast = parse_and_build_module(source, "text_brace_names.spl")
+    var hir = HirLowering.new()
+    val module = hir.lower_module(ast)
+    var mir = MirLowering.new(hir.symbols)
+    MirToLlvm.create("text.brace.names", CodegenTarget.AArch64, nil).translate_module(mir.lower_module(module))
+
+fn token(kind: TokenKind, content: text) -> Token:
+    Token(kind: kind, text: content, line: 1, column: 1)
+
+describe "A named register in inline assembly":
+    it "is the constraint of each operand":
+        val body = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"add x0, x9, 1\", in(x9) input, out(x0) output)\n"
+        expect(llvm(body)).to_contain("\"=" + "{" + "x0" + "}" + "," + "{" + "x9" + "}" + "\"")
+
+    it "leaves the general constraints as they are":
+        val body = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"nop\", in(reg) input, out(reg) output)\n"
+        expect(llvm(body)).to_contain("\"=r,r\"")
+
+describe "parse_arch_rules_block":
+    it "takes the predicate between the braces":
+        val rules = parse_arch_rules_block([
+            token(TokenKind.Identifier, "arch_rules"), token(TokenKind.Colon, ":"), token(TokenKind.Indent, ""),
+            token(TokenKind.Identifier, "forbid"), token(TokenKind.Identifier, "pc"), token(TokenKind.LBrace, "{"),
+            token(TokenKind.Identifier, "within"), token(TokenKind.Other, "("), token(TokenKind.Identifier, "app"), token(TokenKind.Other, ")"),
+            token(TokenKind.RBrace, "}"), token(TokenKind.Dedent, "")
+        ]).unwrap()
+        expect(rules.len()).to_equal(1)
+        match rules[0].predicate:
+            case Sel(Selector.Within(module_path)): expect(module_path).to_equal("app")
+            case _: expect("another predicate").to_equal("within(app)")
