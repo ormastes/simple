@@ -1765,6 +1765,13 @@ and a text field, weakest side against the surface outside it: 1.80 to 2.06:1 at
 the desktop scene are the same pixel for pixel. A renderer that does not know the resolution feature drops the block; the
 chrome model for the snapshots skips rules inside `@media`. `theme_edge_scale_check.js <scale>` holds both sides. An offscreen
 Electron page reports a device pixel ratio of 1 at every scale, so this check uses a real hidden window.
+For the next design round, not changed at the freeze: the usual control edge at 100 %. The contrast table gives it nominally,
+over the worst backdrop and against the fill it encloses: 3.27, 3.05, 3.25, 3.17 (liquid dark, liquid light, glass dark, glass
+light). Measured on the picture of a real window over the theme's own wallpaper, weakest side of an unchecked box or a text
+field against the surface outside it: 3.00, 2.99, 3.23, 2.90. The two are different measures (inside fill against outside
+surface, worst backdrop against the theme's wallpaper), and the second is under 3:1 in three configs by up to 0.10. A round
+that wants 3:1 by the picture measure too needs about 0.02 to 0.04 more alpha on `--ui-border-control`.
+
 Rendered glyph strokes do not lose at these scales: the strongest stroke level of each text run against its background rises
 from 1 to 1.25 to 1.5 in all four configs (small text, weakest run: 3.19, 4.13, 4.38 in liquid dark; 3.02, 3.36, 3.33 in glass
 dark; light configs 3.86 to 6.48).
