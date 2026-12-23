@@ -201,3 +201,35 @@ Fix:
 Not changed: `scripts/release/cross-compile-platform-tools.shs` and
 `scripts/release/native-platform-rc.shs` (MSVC lane) still default to 64; the
 planner clamp now covers them on low-memory hosts.
+
+## Follow-up 2026-12-24: batch sized for the workers that are admitted
+
+The planner divided the units by the configured workers, 14 here, although the
+memory budget admits one or two at a time. A closure of 99 units got batches of
+about 10 and paid the setup again for each. The batch, and the choice to finish
+in one round, now use the workers that share the work.
+
+Measured with Stage 2 S2C (sha256 e5941fe64de1), `src/app/info/main.spl`, 202
+modules, 99 of them units, one worker admitted, other jobs on the host (load 49),
+each run stopped after 1750 s:
+
+| batch | modules written | largest process | whole tree |
+|---|---|---|---|
+| 64 (one child took 67) | 48 | 2.7 GiB | 3.1 GiB |
+| 10 (children took 10, 10 and 18) | 16 to 20 | 2.4 GiB | 3.0 GiB |
+
+- Neither run finished, so these are not the times of a whole build. The child
+  with 67 modules still grew when it was stopped, by about 0.3 GiB per 16 modules.
+- The default budget of the tree is 6 GiB, and this child stayed well below it, so
+  the planner still does not apply the cap of 16 modules for small trees to the
+  default budget. Modules of `src/compiler` may need more; that was not measured.
+- A recorded peak only rises and is not kept per batch size. After a build with
+  batches of 64 a later build with smaller ones can admit fewer workers than it could.
+- `SIMPLE_FILE_WORKER_BATCH=600` cannot work: the paths go to the child in one
+  environment value, and `rt_env_set` refuses more than 65,535 bytes. The error
+  now says so.
+- `--timeout` (default 21,600 s) is for one child, which can now have 64 modules.
+  At the speed above such a child needs about 40 minutes, so the default stays.
+- Not changed: a unit child still sizes its own code generation for the
+  configured workers (`peer_shards=14` in its log), so it generates code with one
+  thread even when it is alone.

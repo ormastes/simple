@@ -133,7 +133,7 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
     shard_worker_subtree_peak_kib_v1, shard_worker_exported_cap_kib_v1,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
-    shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1,
+    shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1, shard_pool_joining_peer_count_v1,
     shard_commit_live_per_worker_kib_v1, shard_worker_peak_select_kib_v1,
     shard_worker_peak_source_v1, shard_worker_live_peak_source_v1, shard_worker_override_warning_v1,
     shard_worker_record_peak_kib_v1, shard_worker_inrun_record_kib_v1,
@@ -1899,6 +1899,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var peers_window: i64 = -1
         var peers_headroom: i64 = -1
         var peers_est: i64 = -1
+        var peers_live: i64 = -1
         var peers_exported: i64 = -1
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
@@ -2040,12 +2041,17 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             # reap): every ~10 ms round left ~170 B of count array and
             # formatted text behind in the native coordinator.
             if (label == "mir-shard" or label == "file-worker") and (peers_exported < 0 or dynamic_window != peers_window or
-                    admit_headroom != peers_headroom or est_kib != peers_est):
+                    admit_headroom != peers_headroom or est_kib != peers_est or pids.len() != peers_live):
                 peers_window = dynamic_window
                 peers_headroom = admit_headroom
                 peers_est = est_kib
-                val actual_peers = shard_pool_admitted_peer_count_v1(window_size, dynamic_window,
+                peers_live = pids.len()
+                val admitted_peers = shard_pool_admitted_peer_count_v1(window_size, dynamic_window,
                     admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib)
+                val actual_peers = if label == "file-worker":
+                    shard_pool_joining_peer_count_v1(admitted_peers, pids.len(), window_size)
+                else:
+                    admitted_peers
                 if actual_peers != peers_exported:
                     env_set("SIMPLE_NATIVE_FILE_WORKERS", "{actual_peers}")
                     peers_exported = actual_peers
@@ -4272,7 +4278,7 @@ pub fn run_native_file_worker_v1(args: [text]) -> i64:
             unit_explicit_raw, "0/{unit_live_workers}", [unit_effective_units], unit_host_kib, unit_tree_cap_kib)
         val unit_batch = unit_plan.batch_size
         val unit_single_round = native_file_unit_direct_single_round_closure_v1(
-            unit_effective_units, native_file_worker_live_count_v1(spec, ""), unit_batch)
+            unit_effective_units, unit_plan.worker_count, unit_batch)
         val unit_explicit = unit_explicit_raw.trim().to_int() ?? 0
         if unit_explicit > unit_batch:
             eprint "[file-worker] {NATIVE_FILE_WORKER_BATCH_ENV_V1}={unit_explicit} clamped to {unit_batch} by low-memory host/tree cap (host_total_kib={unit_host_kib} tree_cap_kib={unit_tree_cap_kib})"
