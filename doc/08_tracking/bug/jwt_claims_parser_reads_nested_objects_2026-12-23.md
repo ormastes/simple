@@ -54,4 +54,7 @@ Rust seed 21c05364c248, interpreter.
 
 - `top_level_members_spec`: 1 of 10 cases passed on the old code, 11 of 11 now (one case added).
 - `nested_claims_spec` (signed tokens, all callers): 0 of 5 on the old code, 5 of 5 now.
-@@RUNS@@
+- The existing JWT, OIDC, middleware, sign-on server and end-to-end security specs pass.
+
+rc.78, native build (LLVM, core-C bundle): a small program with `json_parse_object` and `parse_jwks_json` gives the same answers for a nested
+object, a repeated name, a `\u` name and a second array of keys. The middleware, ID token and DPoP code were not compiled.
