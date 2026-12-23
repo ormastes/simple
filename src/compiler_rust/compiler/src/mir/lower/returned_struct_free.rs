@@ -854,6 +854,17 @@ pub(crate) fn compute_fresh_float_option_returns(
                 }
                 matches!(e.ty, TypeId::F32 | TypeId::F64)
             }
+            // `lower_method_call_expr` builds a new Option around the element.
+            HirExprKind::MethodCall { receiver, method, args, .. }
+                if args.is_empty()
+                    && matches!(method.as_str(), "first" | "last" | "pop")
+                    && crate::mir::float_option_inline::is_float_option_type(registry, e.ty) =>
+            {
+                matches!(
+                    registry.get(receiver.ty),
+                    Some(HirType::Array { element: TypeId::F32 | TypeId::F64, .. })
+                )
+            }
             HirExprKind::Local(idx) if *idx >= def.params.len() => {
                 if !visited_locals.insert(*idx) {
                     return false;
