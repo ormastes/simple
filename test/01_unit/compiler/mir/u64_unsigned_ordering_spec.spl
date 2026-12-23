@@ -1,0 +1,171 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# u64 division, remainder and ordering are unsigned
+
+Reproducer and prevention for
+`selfhosted_u64_divide_and_order_signed_2026-12-23`: a `u64` of 2^63 or more
+was divided and ordered as a negative `i64`. `16000000000000000000 / 4294967296`
+gave -569676997 and `16000000000000000000 > 5` gave false.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn uo_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "uo.spl", "uo", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("uo.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn uo_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/u64_unsigned_ordering"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn uo_both(name: text, functions: text, answers: [text]) -> text:
+    uo_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn uo_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    uo_interpret(program + line + "\"\n") + " | " + uo_native(program, name, answers.len(), level)
+
+
+fn uo_twice(expected: text) -> text:
+    expected + " | " + expected
+
+val US_TOP = "9223372036854775807"
+
+val UO_BIG = "16000000000000000000u64"
+
+fn uo_flag(call: text) -> text:
+    "(if " + call + ": 1 else: 0)"
+
+val UO_FNS = "fn quo(a: u64, b: u64) -> i64:\n    (a / b) as i64\n\n" +
+    "fn rem(a: u64, b: u64) -> i64:\n    (a % b) as i64\n\n" +
+    "fn lt(a: u64, b: u64) -> bool:\n    a < b\n\n" +
+    "fn le(a: u64, b: u64) -> bool:\n    a <= b\n\n" +
+    "fn gt(a: u64, b: u64) -> bool:\n    a > b\n\n" +
+    "fn ge(a: u64, b: u64) -> bool:\n    a >= b\n\n"
+
+describe "u64 division, remainder and ordering":
+    it "divides and takes the remainder unsigned":
+        expect(uo_both("uo_div", UO_FNS, ["quo(" + UO_BIG + ", 4294967296u64)", "rem(" + UO_BIG + ", 1000000007u64)", "quo(" + UO_BIG + ", 9223372036854775808u64)", "quo(18446744073709551615u64, 2u64)", "quo(100u64, 7u64)", "rem(100u64, 7u64)"])).to_equal(uo_twice("3725290298 784 1 9223372036854775807 14 2"))
+
+    it "orders unsigned":
+        expect(uo_both("uo_order", UO_FNS, [uo_flag("lt(" + UO_BIG + ", 5u64)"), uo_flag("lt(5u64, " + UO_BIG + ")"), uo_flag("le(" + UO_BIG + ", " + UO_BIG + ")"), uo_flag("le(" + UO_BIG + ", 5u64)"), uo_flag("gt(" + UO_BIG + ", 5u64)"), uo_flag("gt(5u64, " + UO_BIG + ")"), uo_flag("ge(" + UO_BIG + ", 5u64)"), uo_flag("ge(5u64, " + UO_BIG + ")"), uo_flag("lt(3u64, 5u64)")])).to_equal(uo_twice("0 1 1 0 1 0 1 0 1"))
+
+    it "takes a plain literal beside a u64 and a typed local":
+        val functions = "fn third(a: u64) -> i64:\n    (a / 3) as i64\n\n" +
+            "fn last(a: u64) -> i64:\n    (a % 10) as i64\n\n" +
+            "fn large(a: u64) -> bool:\n    a > 5\n\n" +
+            "fn small(a: u64) -> bool:\n    5 > a\n\n" +
+            "fn local(a: u32, b: u32) -> i64:\n    val wide: u64 = (a as u64) * (b as u64)\n    val part: u64 = wide / 4294967296u64\n    if wide > 5u64: part as i64 else: 0 - 1\n\n"
+        expect(uo_both("uo_literal", functions, ["third(" + UO_BIG + ")", "last(18446744073709551615u64)", uo_flag("large(" + UO_BIG + ")"), uo_flag("small(" + UO_BIG + ")"), "local(4000000000u32, 4000000000u32)"])).to_equal(uo_twice("5333333333333333333 5 1 0 3725290298"))
+
+    it "orders a signed value against a u64 by value":
+        val functions = "fn below(a: i64, b: u64) -> bool:\n    a < b\n\n" +
+            "fn above(a: u64, b: i64) -> bool:\n    a > b\n\n" +
+            "fn under(a: u64, b: i64) -> bool:\n    a < b\n\n"
+        expect(uo_both("uo_mixed", functions, [uo_flag("below(0 - 1, 5u64)"), uo_flag("below(0 - 1, " + UO_BIG + ")"), uo_flag("below(7, 5u64)"), uo_flag("below(7, " + UO_BIG + ")"), uo_flag("above(" + UO_BIG + ", 0 - 1)"), uo_flag("above(" + UO_BIG + ", 7)"), uo_flag("under(" + UO_BIG + ", 7)"), uo_flag("under(5u64, 0 - 1)")])).to_equal(uo_twice("1 1 0 1 1 1 0 0"))
+
+    it "orders a narrow signed value against a u64 by value":
+        val functions = "fn below(a: i32, b: u64) -> bool:\n    a < b\n\n" +
+            "fn least(a: u64, b: i8) -> bool:\n    a >= b\n\n"
+        expect(uo_both("uo_narrow", functions, [uo_flag("below(0 - 1, 5u64)"), uo_flag("below(7, 5u64)"), uo_flag("below(3, " + UO_BIG + ")"), uo_flag("least(5u64, 0 - 1)"), uo_flag("least(5u64, 9)"), uo_flag("least(" + UO_BIG + ", 9)")])).to_equal(uo_twice("1 0 1 1 0 1"))
+
+    it "orders a u64 against a plain literal of 2^63 or more":
+        val functions = "fn lt_max(a: u64) -> bool:\n    a < 18446744073709551615\n\n" +
+            "fn ge_half(a: u64) -> bool:\n    a >= 9223372036854775808\n\n" +
+            "fn gt_hex(a: u64) -> bool:\n    a > 0x8000000000000000\n\n" +
+            "fn quo(a: u64) -> u64:\n    18446744073709551615 / a\n\n"
+        expect(uo_both("uo_literal", functions, [uo_flag("lt_max(5u64)"), uo_flag("lt_max(" + UO_BIG + ")"), uo_flag("ge_half(5u64)"), uo_flag("ge_half(" + UO_BIG + ")"), uo_flag("gt_hex(5u64)"), uo_flag("gt_hex(" + UO_BIG + ")"), "(quo(4294967296u64) as i64)"])).to_equal(uo_twice("1 1 0 1 0 1 4294967295"))
+
+    it "compares a signed value and a u64 for equality by value":
+        val functions = "fn eq(a: i64, b: u64) -> bool:\n    a == b\n\n" +
+            "fn ne(a: u64, b: i64) -> bool:\n    a != b\n\n" +
+            "fn eq32(a: i32, b: u64) -> bool:\n    a == b\n\n"
+        val all = "18446744073709551615u64"
+        expect(uo_both("uo_equal", functions, [uo_flag("eq(0 - 1, " + all + ")"), uo_flag("eq(5, 5u64)"), uo_flag("eq(0 - 1, 5u64)"), uo_flag("ne(" + all + ", 0 - 1)"), uo_flag("ne(5u64, 5)"), uo_flag("ne(5u64, 7)"), uo_flag("eq32(0 - 1, " + all + ")"), uo_flag("eq32(7, 7u64)")])).to_equal(uo_twice("0 1 0 1 0 1 0 1"))
+
+    it "refuses / and % between a signed value and a u64":
+        val div = "fn dv(a: i64, b: u64) -> u64:\n    a / b\n\n"
+        val rem = "fn md(a: u64, b: i64) -> u64:\n    a % b\n\n"
+        expect(uo_both("uo_refuse_div", div, ["(dv(10, 5u64) as i64)"]).contains("E-HIR-MIXED-SIGN-DIV")).to_equal(true)
+        expect(uo_both("uo_refuse_rem", rem, ["(md(10u64, 3) as i64)"]).contains("E-HIR-MIXED-SIGN-DIV")).to_equal(true)
+        val cast = "fn dv(a: i64, b: u64) -> u64:\n    (a as u64) / b\n\n" +
+            "fn lit(b: u64) -> u64:\n    b / 2\n\n"
+        expect(uo_both("uo_cast_div", cast, ["(dv(10, 5u64) as i64)", "(lit(10u64) as i64)"])).to_equal(uo_twice("2 5"))
+
+    it "is unsigned for constants and in optimised native code":
+        val functions = "fn folded() -> i64:\n    val big: u64 = 18446744073709551615\n    (big / 2) as i64\n\n" +
+            "fn test() -> i64:\n    val big: u64 = 18446744073709551615\n    if big > 5: 1 else: 0\n\n" +
+            "fn quo(a: u64, b: u64) -> i64:\n    (a / b) as i64\n\n"
+        expect(uo_both_at("uo_speed", functions, ["folded()", "test()", "quo(" + UO_BIG + ", 4294967296u64)"], OptLevel.Speed)).to_equal(uo_twice("9223372036854775807 1 3725290298"))
+
+    it "stays signed for i64":
+        val functions = "fn quo(a: i64, b: i64) -> i64:\n    a / b\n\n" +
+            "fn lt(a: i64, b: i64) -> bool:\n    a < b\n\n"
+        expect(uo_both("uo_signed", functions, ["quo(0 - 9, 2)", uo_flag("lt(0 - 1, 5)")])).to_equal(uo_twice("-4 1"))

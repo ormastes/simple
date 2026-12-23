@@ -3034,6 +3034,13 @@ impl MirLowering:
                     self.nil_locals = marker_map_without(self.nil_locals, local.id)
                     self.option_value_locals = marker_map_without(self.option_value_locals, local.id)
                     return
+                # A run-time combine of a bare `T` leaves a tagged `T` in the
+                # slot: it keeps its type and its mark.
+                if self.local_is_unbound_type_param_word(result):
+                    if val combined_hir = self.find_local_hir_type(result.id):
+                        self.remember_local_hir_type(local.id, combined_hir, 0, 0)
+                    self.mark_runtime_value_local(local.id)
+                    return
                 self.unmark_runtime_value_local(local.id)
                 self.exists_collection_locals = marker_map_without(self.exists_collection_locals, local.id)
                 self.option_value_locals = marker_map_without(self.option_value_locals, local.id)
@@ -4719,6 +4726,27 @@ impl MirLowering:
         `t += f()` into `t.merge(f())`, so this is the only place that keeps
         text and array `+=` from becoming an integer add of two handles. Bug:
         doc/08_tracking/bug/compound_plus_assign_call_rhs_rewritten_to_merge_2026-11-06.md"""
+        # The result of a generic call is a tagged word. With a known scalar
+        # type (`s += idt(b)`) it is decoded first; it was taken for a
+        # non-numeric right-hand side and `+=` became an array extend. A place
+        # that still holds a bare `T` (`var s = idt(a)`) is combined at run
+        # time from the tags: `s += 7` added the raw 7 to the tagged word.
+        # Bug: native_generic_body_operator_on_tagged_words_2026-12-23
+        var rhs = rhs
+        if self.erased_scalar_result_types.contains(rhs.id):
+            if val rhs_hir = self.find_local_hir_type(rhs.id):
+                if self.local_needs_erased_decode(rhs.id, rhs_hir):
+                    rhs = self.decode_runtime_value(rhs, self.lower_type(self.erased_scalar_result_types[rhs.id]))
+        var dynamic_op = HirBinOp.BitAnd
+        match op:
+            case HirAssignOp.Add: dynamic_op = HirBinOp.Add
+            case HirAssignOp.Sub: dynamic_op = HirBinOp.Sub
+            case HirAssignOp.Mul: dynamic_op = HirBinOp.Mul
+            case HirAssignOp.Div: dynamic_op = HirBinOp.Div
+            case HirAssignOp.Mod: dynamic_op = HirBinOp.Mod
+            case _: ()
+        if val dynamic_result = self.lower_erased_dynamic_binop_v1(dynamic_op, current, rhs):
+            return dynamic_result
         val is_add = match op:
             case HirAssignOp.Add: true
             case _: false
@@ -6141,6 +6169,21 @@ impl MirLowering:
                 return
         self.builder.set_local_type(result, inferred_ty)
 
+    me remember_join_of_type_param_words_v1(result: LocalId, arms: [LocalId]):
+        """`if c: a else: b` with every arm a bare `T` joins to that `T`: the
+        slot holds the tagged word of whichever arm ran. Without the type the
+        generic body's return boxed the word a second time (`pick(true, 5, 7)`
+        gave 40, a text arm gave its address).
+        Bug: native_generic_body_operator_on_tagged_words_2026-12-23"""
+        if arms.len() == 0:
+            return
+        for arm in arms:
+            if not self.local_is_unbound_type_param_word(arm):
+                return
+        if val arm_hir = self.find_local_hir_type(arms[0].id):
+            self.remember_local_hir_type(result.id, arm_hir, 0, 0)
+            self.mark_runtime_value_local(result.id)
+
     me lower_if(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?) -> LocalId:
         """Lower if expression."""
         val effective_expected = mir_expected_join_type_v1(expected_type)
@@ -6381,6 +6424,8 @@ impl MirLowering:
                     ()
 
         val reaching_arms = (if then_reaches_merge: 1 else: 0) + (if else_reaches_merge: 1 else: 0)
+        if effective_expected == None and joined_result.id == result.id:
+            self.remember_join_of_type_param_words_v1(result, merged_arm_locals)
         self.rsf_mark_joined_fresh_object_v1(joined_result, if_has_else and else_ != None, reaching_arms, merged_arm_locals)
 
         joined_result
@@ -6629,6 +6674,8 @@ impl MirLowering:
                             self.struct_value_syms[result.id] = expected_record
                 case _:
                     ()
+        if effective_expected == None and joined_result.id == result.id:
+            self.remember_join_of_type_param_words_v1(result, merged_arm_locals)
         self.rsf_mark_joined_fresh_object_v1(joined_result, chain_has_else, reaching_arms, merged_arm_locals)
         joined_result
 
