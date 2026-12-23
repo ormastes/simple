@@ -1,33 +1,44 @@
 # Rust seed: the code that formats a value by a spec is unreachable
 
 - **Date:** 2026-12-23
-- **Status:** OPEN
+- **Status:** verification pending (front end removed; runtime symbol kept, see below)
 - **Severity:** P3
 - **Component:** Rust seed (parser, HIR, MIR, code generation, runtime) and the C runtime
 
 The seed keeps `{x:.2f}` and the other Python-style specs as text
-(`python_style_format_specs_literal_on_self_hosted_2026-12-23`). So the lexer
-never makes an `ExprWithFormat` token, and nothing calls
-`rt_value_format_string`. The code is still there.
+(`python_style_format_specs_literal_on_self_hosted_2026-12-23`).
 
-## What a removal meets
+## State after the removal of 2026-12-23 (boot-seed-s1)
 
-- `ExprWithFormat` in the parser (`token.rs`, `ast/nodes/core.rs`) and in every
-  pass that matches on it: `git grep -l ExprWithFormat` gives the files.
-- `src/compiler_rust/parser/src/expressions/primary/i18n.rs:131` still builds
-  `FStringPart::ExprWithFormat` from the token.
-- `rt_value_format_string`: `src/compiler_rust/runtime/src/value/sffi/io_print.rs:791`
-  and its C twin, `src/runtime/runtime_native.c:28196`.
-- The symbol tables of the seed: `common/src/runtime_symbols.rs:2465` and
-  `compiler/src/codegen/runtime_sffi.rs:827`.
-- `config/api/api_registry.sdn:3999` lists the symbol.
-- `test/01_unit/runtime/c_runtime_unwrap_entrypoints_spec.spl:228` expects the C
-  definition, and `test/01_unit/runtime/value_format_string_runtime_test.shs:16`
-  calls it.
-- The census of `scripts/check/check-rt-dual-implementation-ratchet.shs` counts
-  the symbol; remove both twins in one commit.
-- An older compiler can still emit a call to `rt_value_format_string`. Objects
-  that it built need the symbol when they are linked again.
+The first form of this record said that the lexer never makes an
+`ExprWithFormat` token. That was wrong. There are three things with this name:
+
+- `FStringToken::ExprWithFormat` (lexer, `parser/src/lexer/strings.rs`) is made
+  for every `{a:b}` whose right side looks like a spec. The parser needs it to
+  keep the text and to choose the warning. **Kept.**
+- `FStringPart::ExprWithFormat` of the AST had one construction from source,
+  in `parser/src/expressions/primary/i18n.rs`, for a token that the i18n lexer
+  never makes. **Removed**, with every arm that matched it, the HIR lowering to
+  `rt_value_format_string`, and the interpreter's `format_value_with_spec_interp`.
+- `FStringPart::ExprWithFormat` of the MIR was never constructed. **Removed**,
+  with its Cranelift and LLVM arms and the mirror in
+  `lib/std/src/tooling/compiler/mir_types.spl`.
+
+## What is left, and why
+
+- `rt_value_format_string` in both runtimes
+  (`src/compiler_rust/runtime/src/value/sffi/io_print.rs`,
+  `src/runtime/runtime_native.c`), the symbol tables
+  (`common/src/runtime_symbols.rs`, `compiler/src/codegen/runtime_sffi.rs`,
+  `compiler/src/interpreter_extern/jit_sandbox_native.rs`),
+  `config/api/api_registry.sdn`, the simple-os stubs and the two tests that pin
+  the C definition. An object built by an older compiler can still call the
+  symbol, so its removal is a decision about the runtime ABI, not dead code.
+- The seed's MIR rules keyed on the name `rt_value_format_string`
+  (`mir/lower/array_move.rs`, `mir/lower/lowering_expr_builtin.rs`,
+  `codegen/instr/calls.rs`, `codegen/common_backend.rs`) and their unit tests.
+  No seed lowering emits that call any more. They are text-ownership rules of
+  the JIT and were left to the lane that owns those files.
 
 ## i18n templates
 
@@ -36,6 +47,6 @@ never makes an `ExprWithFormat` token, and nothing calls
     print("{t}")
 
 prints `n {x} w {x:5} f {x:.2f}` on the seed before and after the change, on the
-interpreter and the JIT, and gives no warning. The specs are text there too, but
+interpreter and the JIT, and gives no warning (run again after the removal: same text). The specs are text there too, but
 so is the plain `{x}`: without arguments the template is not filled in at all.
 The self-hosted rc.78 does not parse this form.
