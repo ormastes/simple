@@ -1,6 +1,6 @@
 # `skip(name, reason)` called inside an `it` body is dropped and the example reports as passed
 
-**Status:** OPEN (P2). `skip()` called in the body and the form `return "skip: <reason>"` are repaired. Open: cases that only print a skip message (section "Open").
+**Status:** OPEN (P2). `skip()` called in the body and the form `return "skip: <reason>"` are repaired, and most cases that print a skip message and return. Open: 390 places that print one without a return (section "Open").
 
 ## Symptom
 
@@ -229,56 +229,132 @@ Not in the table: `callback_roundtrip`, `direction_a_c`, `direction_a_cpp`, `dir
 skips and the counts are the same. `rv32_multi_backend_boot_spec.spl` and the t32_hw specs 23 and 30 run no case, before
 and after (own row for imports that do not resolve).
 
-## Open: cases that print a skip message and return
+## Cases that print a skip message and return (2026-12-23)
 
 A third form: `if not ghdl_available(): print "SKIP: GHDL not available"; return` inside a case. Nothing calls `skip()`,
-so the case counts as passed on a machine without the tool. Found by a text search (an `if` whose body prints a word
-with "skip" and ends with `return`, without `skip(`, `expect` or `assert`): 82 places in 38 files. Not converted yet and
-not refused by `check-spec-vacuity.shs`: the message has no fixed form, and some places are in helpers, where a return is
-right. `ch32v307_composite_runner_path_spec.spl:157` skips because the hardware is present.
+so the case counts as passed on a machine without the tool. 62 spec files are changed: 150 places
+call `skip(name, reason)` now, and 18 are failures (first point below). `check-spec-vacuity.shs`
+refuses the form inside a case, without a baseline; it found 66 of these places after a text search had missed them.
 
-Each place becomes `skip(name, reason)` plus `return`, as above. After that the check can refuse the search pattern.
+A case that ran and failed must stay red, and the seed lets `skip()` win over an earlier failed check. So:
 
-| file | places |
-|---|---|
-| `examples/10_tooling/mcpgdb/test/unit/cleanup_spec.spl` | 3 |
-| `test/01_unit/lib/gpu/engine2d/ffi_dispatch_platform_spec.spl` | 2 |
-| `test/01_unit/lib/nogc_sync_mut/sosix/app_container_v1_spec.spl` | 1 |
-| `test/02_integration/app/jupyter_kernel_export_comm_spec.spl` | 2 |
-| `test/02_integration/app/tools/notebook/lsp_bridge_spec.spl` | 2 |
-| `test/02_integration/compiler/riscv_scalar_alu_product_cycle_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_aspect_product_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_control_product_cycle_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_csr_cycle_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_decoded_uop_skid_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_decoder_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_fence_product_cycle_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_muldiv_cycle_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_product_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_runtime_alu_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/riscv_scalar_system_cycle_ghdl_spec.spl` | 1 |
-| `test/02_integration/compiler/vhdl_backend_e2e_spec.spl` | 8 |
-| `test/02_integration/gpu/engine2d/directx_draw_ir_parity_spec.spl` | 1 |
-| `test/02_integration/gpu/engine2d/directx_dxvk_provider_probe_live_spec.spl` | 2 |
-| `test/02_integration/remote_jit/arduino_r4_composite_runner_spec.spl` | 6 |
-| `test/02_integration/remote_jit/ch32v307_composite_runner_path_spec.spl` | 3 |
-| `test/02_integration/remote_jit/esp32_composite_runner_spec.spl` | 4 |
-| `test/02_integration/rendering/web_engine2d_lane_matrix_parity_spec.spl` | 2 |
-| `test/03_system/app/container/feature/macos_seatbelt_benchmark_v1_spec.spl` | 1 |
-| `test/03_system/app/container/feature/windows_container_benchmark_v1_spec.spl` | 1 |
-| `test/03_system/app/debug/remote/protocol/gdb_mi_transport_spec.spl` | 3 |
-| `test/03_system/browser_engine/docker_vulkan_browser_spec.spl` | 3 |
-| `test/03_system/compiler/backend_system_spec.spl` | 6 |
-| `test/03_system/compiler/native_backend_e2e_system_spec.spl` | 7 |
-| `test/03_system/compiler/native_cross_module_val_array_spec.spl` | 4 |
-| `test/03_system/compiler/vhdl_source_facade_spec.spl` | 2 |
-| `test/03_system/feature/baremetal/boot_test_spec.spl` | 1 |
-| `test/03_system/feature/baremetal/ghdl_riscv32_semihost_spec.spl` | 2 |
-| `test/03_system/os/qemu/rv64_authenticated_execution_evidence_live_spec.spl` | 1 |
-| `test/03_system/os/qemu_x64_freestanding_argv_and_packed_bytes_spec.spl` | 1 |
-| `test/03_system/os/qemu_x64_freestanding_deep_starts_with_spec.spl` | 1 |
-| `test/03_system/os/qemu_x64_freestanding_dynamic_text_char_code_at_spec.spl` | 1 |
-| `test/03_system/os/qemu_x64_freestanding_imported_class_spec.spl` | 1 |
+- Six composite runner specs in `02_integration/remote_jit`: once the board or emulator is connected, a failed manager,
+  layout, upload, register write, resume or run fails the case (18 places); it was a printed skip. A connection that is
+  refused still skips. An unreadable workload fixture is a failure too.
+- `draw_text_bg_spec.spl`: one case checked the CPU and then left without the Vulkan part. The Vulkan part is a case of
+  its own now, so a skip there does not hide the CPU result.
+- `simpleos_riscv_network_gate_spec.spl`: the checks of the script text are a case of their own, for the same reason.
+- `native_cross_module_val_array_spec.spl`: only a missing toolchain skips; every other build failure is red, as before.
+- `lsp_bridge_spec.spl` and `vhdl_source_facade_spec.spl`: no skip when the check in front of it failed.
+
+The notebook specs vulkan_exec, cuda_exec and remote_exec_qemu_rv32 no longer pass on a skipped lane: without the device
+or the tools they skip, and a lane that is unavailable on a host that has them fails. They still accept a cell that
+answers with an error on an available lane (`is_ok() or error != ""`).
+
+Old and new code with the same seed and host, passed / failed / skipped. 71 cases are skipped now. In the other 24 files
+the counts are the same: the tool is here, or the file does not load (three RISC-V specs, modules set aside). Vulkan did
+not start in one of the runs of `form_control_authored_size` and `input_ua_box_sizing`; both were green in three more runs
+of either version. `draw_text_bg` was red before; the failed comparison is now one case for the CPU and one for Vulkan.
+
+| spec | before | after |
+|---|---|---|
+| `test/01_unit/lib/gc_async_mut/gpu/engine2d/draw_text_bg_spec.spl` | 3 / 1 / 0 | 3 / 2 / 0 |
+| `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_font_lcd_trailer_cache_pixel_parity_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/01_unit/lib/gpu/engine2d/ffi_dispatch_platform_spec.spl` | 5 / 0 / 0 | 4 / 0 / 1 |
+| `test/02_integration/app/jupyter_kernel_export_comm_spec.spl` | 2 / 0 / 0 | 0 / 0 / 2 |
+| `test/02_integration/app/tools/notebook/remote_exec_qemu_rv32_spec.spl` | 2 / 0 / 0 | 0 / 0 / 2 |
+| `test/02_integration/compiler/core_interpreter_intensive_spec.spl` | 6 / 0 / 0 | 0 / 0 / 6 |
+| `test/02_integration/compiler/riscv_scalar_alu_product_cycle_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/riscv_scalar_aspect_product_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/riscv_scalar_control_product_cycle_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/riscv_scalar_csr_cycle_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/riscv_scalar_fence_product_cycle_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/riscv_scalar_muldiv_cycle_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/riscv_scalar_product_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/riscv_scalar_system_cycle_ghdl_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/compiler/vhdl_backend_e2e_spec.spl` | 28 / 13 / 0 | 20 / 13 / 8 |
+| `test/02_integration/gpu/engine2d/directx_draw_ir_parity_spec.spl` | 4 / 0 / 0 | 3 / 0 / 1 |
+| `test/02_integration/gpu/engine2d/directx_dxvk_provider_probe_live_spec.spl` | 3 / 0 / 0 | 1 / 0 / 2 |
+| `test/02_integration/lib/database_core_spec.spl` | 35 / 0 / 0 | 33 / 0 / 2 |
+| `test/02_integration/remote_jit/arduino_r4_composite_runner_spec.spl` | 4 / 0 / 0 | 0 / 0 / 4 |
+| `test/02_integration/remote_jit/ch32v307_composite_runner_path_spec.spl` | 3 / 0 / 0 | 2 / 0 / 1 |
+| `test/02_integration/remote_jit/ch32v307_composite_runner_spec.spl` | 4 / 1 / 0 | 0 / 1 / 4 |
+| `test/02_integration/remote_jit/esp32_composite_runner_spec.spl` | 4 / 0 / 0 | 0 / 0 / 4 |
+| `test/02_integration/remote_jit/ghdl_rv32_composite_runner_spec.spl` | 7 / 0 / 0 | 5 / 0 / 2 |
+| `test/02_integration/remote_jit/qemu_arm_composite_runner_spec.spl` | 2 / 0 / 0 | 0 / 0 / 2 |
+| `test/02_integration/remote_jit/qemu_rv32_raw_injected_regression_spec.spl` | 2 / 0 / 0 | 0 / 0 / 2 |
+| `test/02_integration/remote_jit/stm32h7_composite_runner_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/02_integration/remote_jit/stm32wb_composite_runner_spec.spl` | 2 / 0 / 0 | 0 / 0 / 2 |
+| `test/03_system/app/container/feature/macos_seatbelt_benchmark_v1_spec.spl` | 4 / 0 / 0 | 3 / 0 / 1 |
+| `test/03_system/app/container/feature/windows_container_benchmark_v1_spec.spl` | 3 / 0 / 1 | 2 / 0 / 2 |
+| `test/03_system/browser_engine/docker_vulkan_browser_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/03_system/compiler/native_cross_module_val_array_spec.spl` | 2 / 1 / 0 | 0 / 1 / 2 |
+| `test/03_system/compiler/vhdl_source_facade_spec.spl` | 42 / 0 / 0 | 40 / 0 / 2 |
+| `test/03_system/feature/app/remote_jit/stm32h7_jit_e2e_spec.spl` | 4 / 0 / 0 | 2 / 0 / 2 |
+| `test/03_system/feature/app/remote_jit/stm32wb_jit_e2e_spec.spl` | 4 / 0 / 0 | 2 / 0 / 2 |
+| `test/03_system/feature/baremetal/ghdl_riscv32_semihost_spec.spl` | 13 / 0 / 0 | 12 / 0 / 1 |
+| `test/03_system/os/qemu/rv64_authenticated_execution_evidence_live_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 |
+| `test/03_system/os/simpleos_riscv_network_gate_spec.spl` | 19 / 3 / 0 | 19 / 3 / 1 |
+| `test/03_system/stdlib/dynload/dynload_macos_system_spec.spl` | 2 / 0 / 0 | 0 / 0 / 2 |
+
+## Open: places that print a skip message without a return
+
+390 places in 95 files print a skip message in an `else`, a match arm or a helper and go on. A text search found them; each
+needs reading. Many only disclose something next to real checks (the `GPU BRANCH SKIPPED` lines), others leave the case
+without any check. The two places in the helper `_compare_lane` of `web_engine2d_lane_matrix_parity_spec.spl` are here
+too: it is called for several lanes in one case, so a skip there would hide a failure of the other lane.
+
+Read first: the 32 places in the 7 specs that a P0 or P1 row names (six of these rows are closed).
+
+- 11 were cases that passed without a check and call `skip()` now: `core_interpreter_intensive_spec.spl` (6, `_can_run` is
+  the constant false), `database_core_spec.spl` in `02_integration/lib` (2; the file tests a stub `SdnDatabase` of its
+  own, not the product), `simpleos_riscv_network_gate_spec.spl` (1), `dynload_macos_system_spec.spl` (2).
+- 21 stay: disclosures in `web_render_pixel_backend_queue_spec.spl`, `cuda_strict_spec.spl` and `vulkan_strict_spec.spl`.
+  The checks beside them still run, but a green file without a `GPU-PROVEN` line says nothing about the device.
+
+| directory | places | files |
+|---|---|---|
+| `test/01_unit/compiler/bootstrap` | 1 | driver_symlink_source_dedup 1 |
+| `test/01_unit/compiler/driver` | 2 | cfg_dup_signature_dispatch 2 |
+| `test/01_unit/gpu` | 1 | render_2d_riscv 1 |
+| `test/01_unit/lib/editor/extensions` | 2 | runtime_security 2 |
+| `test/01_unit/lib/gc_async_mut/gpu/browser_engine` | 1 | browser_engine_vulkan_readback 1 |
+| `test/01_unit/lib/gc_async_mut/gpu/engine2d` | 5 | vulkan_first_frame_barrier_prevention 1, vulkan_font_atlas_overflow_parity 1, vulkan_font_lcd_trailer_cache_pixel_parity 1, vulkan_single_pass_readback_checksum 1, vulkan_text_advances_clip_parity 1 |
+| `test/01_unit/lib/gc_async_mut/slang/model_executor/pure` | 1 | tensor_ops_rocm 1 |
+| `test/01_unit/lib/gc_async_mut/ui` | 6 | web_render_pixel_backend_queue 6 |
+| `test/01_unit/lib/gpu/engine2d` | 8 | backend_opencl_facade 5, backend_probe_strict 1, ffi_vulkan 2 |
+| `test/01_unit/lib/gpu_lane` | 2 | metal_debug_session 2 |
+| `test/01_unit/lib/nogc_sync_mut/text_layout` | 1 | font_atlas_size_switch_retention 1 |
+| `test/01_unit/lib/terminal` | 2 | credential_hardening_provider_rotation 1, credential_store_aead_v3 1 |
+| `test/01_unit/os/vulkan` | 2 | headless_readback_capture_lavapipe 2 |
+| `test/02_integration/compiler` | 15 | c_backend_e2e 15 |
+| `test/02_integration/compiler/cache` | 4 | phase2_phase3_compatibility_manifest 4 |
+| `test/02_integration/gpu` | 11 | engine2d_backend_matrix 5, engine2d_vulkan_cpu_render_diff 4, engine2d_web_gpu_offload 2 |
+| `test/02_integration/lib` | 16 | database_atomic 1, database_e2e 5, persistence_intensive 3, protocol_intensive 7 |
+| `test/02_integration/os` | 3 | wm_gate_artifact_evidence 3 |
+| `test/02_integration/os/crypto` | 1 | x25519mlkem768_backend_matrix 1 |
+| `test/02_integration/remote_jit` | 32 | arduino_r4_composite_runner 7, ch32v307_composite_runner 1, esp32_composite_runner 9, ghdl_rv32_composite_runner 2, qemu_arm_composite_runner 2, qemu_rv32_composite_runner 2, qemu_rv32_library_semihost 1, qemu_rv32_raw_injected_regression 2, stm32h7_composite_runner 2, stm32h7_e2e_jit 4 |
+| `test/02_integration/rendering` | 47 | cpu_vulkan_skia_vulkan_fps_parity 1, cuda_strict 8, vulkan_instance_reuse 1, vulkan_strict 7, web_engine2d_gpu_offload_parity 9, web_engine2d_lane_matrix_parity 13, webgpu_strict 8 |
+| `test/02_integration/runtime` | 1 | excl_copy_link_no_follow 1 |
+| `test/03_system/app/hardware/feature` | 1 | riscv_gen2_scalar_control_projection 1 |
+| `test/03_system/feature/app/remote_baremetal` | 4 | remote_baremetal_qemu_hello 4 |
+| `test/03_system/feature/app/remote_jit` | 51 | ch32v307_jit_e2e 11, ghdl_rv32_jit_e2e 4, qemu_arm_jit_e2e 11, qemu_rv32_jit_e2e 3, stm32h7_jit_e2e 8, stm32wb_jit_e2e 8, trace32_stm32h7_jit_e2e 3, trace32_stm32wb_jit_e2e 3 |
+| `test/03_system/feature/baremetal` | 34 | collections_qemu 4, compressed_logging 5, ghdl_riscv32_semihost 10, hello_riscv32_semihost 11, scheduler_qemu 4 |
+| `test/03_system/gpu` | 1 | vulkan_glyph_outline_raster_renderdoc 1 |
+| `test/03_system/gpu_lane` | 1 | metal_vm_executor_conformance 1 |
+| `test/03_system/gui` | 1 | engine2d_gpu_offload_contract 1 |
+| `test/03_system/gui/draw_backend_matrix` | 1 | proc_draw_combo 1 |
+| `test/03_system/os` | 1 | simpleos_x86_64_network_gate 1 |
+| `test/03_system/stdlib/dynload` | 16 | dynload_freebsd_elf_system 1, dynload_linux_elf_system 10, dynload_simpleos_smf_system 4, dynload_windows_pe_system 1 |
+| `test/03_system/tools/daemon_sdk` | 5 | daemon_sdk_lock_system 5 |
+| `test/03_system/tools/dap` | 13 | dap_breakpoint_system 4, dap_stack_trace_system 3, dap_stepping_system 3, dap_variables_system 3 |
+| `test/03_system/tools/lint` | 9 | app_lint 3, compiler_lint 3, lib_lint 3 |
+| `test/03_system/tools/lsp` | 74 | app_lsp 8, compiler_00_15_lsp 8, compiler_20_35_lsp 8, compiler_40_60_lsp 8, compiler_70_lsp 8, compiler_80_99_lsp 8, lib_async_lsp 8, lib_common_lsp 8, lib_nogc_sync_lsp 10 |
+| `test/05_perf` | 2 | llvm_lib_ffi_perf 2 |
+| `test/05_perf/graphics_2d` | 8 | backend_probe 8 |
+| `test/perf` | 2 | llvm_lib_ffi_perf 2 |
+| `test/perf/bench` | 1 | pure_db_micro 1 |
+| `test/perf/graphics_2d` | 1 | backend_probe 1 |
 
 ## GPU cases that printed the skip line themselves (2026-12-23)
 
@@ -298,5 +374,4 @@ The one failure before was "function `gpu_lane_report_skip` not found"; `metal_l
 `skip:vulkan-instance-init-failed` or with wrong data. The old code calls that a failure too.
 
 Not converted, because the text is what the case checks: the routing case of `metal_vm_executor_conformance_spec.spl`,
-`metal_debug_session_spec.spl`, and the notebook specs vulkan_exec, cuda_exec and remote_exec_qemu_rv32, whose
-`lane_outcome_is_acceptable` accepts `skip:` and `blocked:`. The notebook specs still count a skipped lane as passed.
+`metal_debug_session_spec.spl`.
