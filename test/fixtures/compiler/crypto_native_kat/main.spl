@@ -1,9 +1,14 @@
 # Known answers of the pure Simple SHA-1, SHA-256 and JWT code, run as a native
-# program. The expected values are from Python's hashlib and hmac.
+# program. The expected values are from Python's hashlib and hmac,
+# or from RFC 4231 and RFC 7515 where a line says so.
 # Many message bytes are multiples of eight: a byte that is untagged once too
 # often loses exactly those (native_u8_array_insert_stores_an_eighth_2026-12-23).
 
-use std.common.crypto.sha1.{sha1_hex, sha1_init, sha1_tuple_update, sha1_tuple_final, sha1_digest_to_hex, sha1_x4_message}
+use std.common.crypto.sha1.{sha1_hex, sha1_init, sha1_tuple_update, sha1_tuple_final, sha1_digest_to_hex, sha1_u8_hex, sha1_x4_message}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.jwt.encode.{base64url_decode_to_bytes}
 use std.common.crypto.sha256_simd.{sha256_x4_message, sha256_digest_to_hex}
 use std.common.jwt.sign.{jwt_sign_hs256, jwt_sign_hs256_bytes, jwt_verify_hs256, sign_hs256}
 
@@ -28,6 +33,19 @@ fn octets(source: [u8]) -> [i64]:
     var out: [i64] = []
     for b in source:
         out.push(b.to_i64())
+    out
+
+fn spread(count: i64) -> [u8]:
+    """Bytes 200, 237, 18, ...: every value, also those from 0x80."""
+    var out: [u8] = []
+    for i in 0..count:
+        out.push(((200 + i * 37) % 256) as u8)
+    out
+
+fn repeated(value: u8, count: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..count:
+        out.push(value)
     out
 
 fn incremental(source: [u8], cuts: [i64]) -> text:
@@ -75,4 +93,29 @@ fn main():
     bad = bad + check("jwt hs256 verify", verdict(token, key), "ok " + payload)
     bad = bad + check("jwt hs256 wrong key", verdict(token, long_key), "signature verification failed")
     bad = bad + check("hs256 hex", sign_hs256("The quick brown fox jumps over the lazy dog", "key"), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+    bad = bad + check("sha1 55 bytes", sha1_u8_hex(spread(55)), "f001f277ffdf143fa1a1bb3fcf62be470d7ae1cb")
+    bad = bad + check("sha256 55 bytes", sha256_u8_hex(spread(55)), "ffe5d986d602da5ca1e5281b255f8de39c91e9933a584bb2b021ee9274492bea")
+    bad = bad + check("sha1 56 bytes", sha1_u8_hex(spread(56)), "2967a2def54a5403e6d62dfac34535c3b9d78413")
+    bad = bad + check("sha256 56 bytes", sha256_u8_hex(spread(56)), "24485b06c396c056e179fd953bb9ac810a6817ecc552042e6c1015eb2f97f7e2")
+    bad = bad + check("sha1 63 bytes", sha1_u8_hex(spread(63)), "887d106995270ccb642128a8a97d997b10a1837a")
+    bad = bad + check("sha256 63 bytes", sha256_u8_hex(spread(63)), "93e665f38d8f566b861f67b31c3a0737d8d390cd13197c0629c654fbf296f9a2")
+    bad = bad + check("sha1 64 bytes", sha1_u8_hex(spread(64)), "ff90b7cdcbaf921d106ac765642e935e4deea63a")
+    bad = bad + check("sha256 64 bytes", sha256_u8_hex(spread(64)), "0c774560f0959e8fa82d8e37846426f31508c24e67abb4ed2b54bf3ccb6fc4d1")
+    bad = bad + check("sha1 119 bytes", sha1_u8_hex(spread(119)), "1ee7b7cd4b66b8c35279f44f5eb5b2ac4ea12bcc")
+    bad = bad + check("sha256 119 bytes", sha256_u8_hex(spread(119)), "0fa6ed310ab881d0254ce2828fe5d582c243bcad5ddff46e5270ee6b01c0ca0a")
+    val high: [u8] = [128, 200, 255, 136]
+    bad = bad + check("sha1 bytes from 0x80", sha1_u8_hex(high), "d97b4cd4d356b7cfd98d3c1bc0ff310281b7ae19")
+    bad = bad + check("sha256 bytes from 0x80", sha256_u8_hex(high), "bf110e23ea7db355c81223b8ef73ef6bc21db805107b6fd87193bbbbb7c3ee8a")
+    bad = bad + check("jwt hs256 changed header", verdict("eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.wY8iGAZCDjLGr_CU9zmTa__v1jSzgg05iQ9aucDBB8o", key), "signature verification failed")
+    bad = bad + check("jwt hs256 changed payload", verdict("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIyIn0.wY8iGAZCDjLGr_CU9zmTa__v1jSzgg05iQ9aucDBB8o", key), "signature verification failed")
+    bad = bad + check("jwt hs256 changed signature, first character", verdict("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.xY8iGAZCDjLGr_CU9zmTa__v1jSzgg05iQ9aucDBB8o", key), "signature verification failed")
+    bad = bad + check("jwt hs256 changed signature, last character", verdict("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.wY8iGAZCDjLGr_CU9zmTa__v1jSzgg05iQ9aucDBB8p", key), "signature verification failed")
+    bad = bad + check("jwt hs256 empty signature", verdict("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.", key), "signature verification failed")
+    # RFC 4231, test cases 2 and 3.
+    bad = bad + check("rfc 4231 case 2", sign_hs256("what do ya want for nothing?", "Jefe"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    bad = bad + check("rfc 4231 case 3", bytes_to_hex(hmac_sha256_bytes(repeated(0xaa, 20), repeated(0xdd, 50))), "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+    # RFC 7515, appendix A.1.
+    val rfc_key = base64url_decode_to_bytes("AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow")
+    val rfc_payload = "\{\"iss\":\"joe\",\r\n \"exp\":1300819380,\r\n \"http://example.com/is_root\":true\}"
+    bad = bad + check("rfc 7515 a.1", verdict("eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", rfc_key), "ok " + rfc_payload)
     print "KAT FAILURES {bad}"

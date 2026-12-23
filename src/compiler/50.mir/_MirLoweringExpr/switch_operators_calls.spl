@@ -1626,6 +1626,26 @@ impl MirLowering:
         sentinel, and a handle is never wrapped twice."""
         self.classify_option_word(local, option_type, true)
 
+    fn scalar_optional_element_type(arr: LocalId) -> HirType?:
+        """`T?` when `arr` is a `[T?]` of numbers or bools."""
+        if val arr_hir = self.find_local_hir_type(arr.id):
+            match arr_hir.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    if self.is_scalar_optional_type(element):
+                        return Some(element)
+                case _: ()
+        None
+
+    me optional_slot_value_v1(word: LocalId, element: HirType) -> LocalId:
+        """A slot of a `[T?]` as an option. The slot holds an option (`Some(3)` in
+        a literal) or the bare tagged value (`3` in a literal, `xs.push(3)`)."""
+        self.mark_runtime_value_local(word.id)
+        val handle = self.normalize_flat_rv_optional_handle(word, element)
+        self.option_value_locals[handle.id] = true
+        self.mark_runtime_value_local(handle.id)
+        self.remember_local_hir_type(handle.id, element, 2, 0)
+        handle
+
     me normalize_flat_rv_optional_handle(local: LocalId, option_type: HirType) -> LocalId:
         """Promote a flat tagged-RuntimeValue scalar optional (or a mix of
         canonical handles and flat tagged-RuntimeValue scalars) into the canonical
@@ -3960,8 +3980,12 @@ impl MirLowering:
         var element: HirType? = None
         var optional_read = false
         match expr.kind:
-            case HirExprKind.Index(index_base, _):
-                if val container = self.receiver_declared_type(index_base):
+            case HirExprKind.Index(index_base, index):
+                if val container = self.method_call_receiver_declared_type_v1(index_base):
+                    # `xs[a..b]` is a container of the same type, not an element.
+                    match index.kind:
+                        case HirExprKind.Range(_, _, _, _): return Some(container)
+                        case _: ()
                     match container.kind:
                         case HirTypeKind.Dict(_, dict_value): element = Some(dict_value)
                         case HirTypeKind.Array(array_element, _): element = Some(array_element)
@@ -7908,9 +7932,14 @@ impl MirLowering:
         # ordinary uncontextualized [] retain their existing lowering path.
         if val expected = declared:
             match expected.kind:
-                case HirTypeKind.Array(_, _):
+                case HirTypeKind.Array(element, _):
                     match expression.kind:
                         case HirExprKind.ArrayLit(_, _):
+                            # An optional element is built like in a declared
+                            # variable; the check below knows only its payload.
+                            match element.kind:
+                                case HirTypeKind.Optional(_): return self.lower_expr(self.int_slot_value_v1(expression, expected))
+                                case _: ()
                             # `items: [T]` of a generic struct: the template's
                             # element type is no context (generics are erased;
                             # the literal's own elements type the instance),
@@ -8831,6 +8860,7 @@ impl MirLowering:
                         val frozen = b.new_temp(ty)
                         b.emit_copy(frozen, live_local)
                         self.builder = b
+                        self.copy_local_hir_type_metadata(live_local.id, frozen.id)
                         snap[fsid] = frozen
                     fi = fi + 1
                 snap

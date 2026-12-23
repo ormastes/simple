@@ -376,7 +376,6 @@ fn command_is_pure_simple_tool(name: &str) -> bool {
             | "dashboard"
             | "coverage"
             | "spl-coverage"
-            | "depgraph"
             | "lsp"
             | "dap"
             | "spipe-docgen"
@@ -1061,17 +1060,6 @@ const COMMAND_TABLE: &[CommandEntry] = &[
         app_path: "src/app/spl_coverage/main.spl",
         rust_handler: Handler::Custom(|_| {
             eprintln!("error: spl-coverage app not found (install Simple or run from project root)");
-            1
-        }),
-        env_override: "",
-        needs_rust_flags: &[],
-    },
-    // Dependency graph (app-only)
-    CommandEntry {
-        name: "depgraph",
-        app_path: "src/app/depgraph/main.spl",
-        rust_handler: Handler::Custom(|_| {
-            eprintln!("error: depgraph app not found (install Simple or run from project root)");
             1
         }),
         env_override: "",
