@@ -27,6 +27,9 @@ static void serve_one(SOCKET client) {
         const char* head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 6\r\nX-Probe: yes\r\n\r\n";
         send(client, head, (int)strlen(head), 0);
         send(client, (const char*)payload, 6, 0);
+    } else if (strncmp(req, "GET /bucket/dir/../direct.bin ", 30) == 0) {
+        const char* r = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nverbatim";
+        send(client, r, (int)strlen(r), 0);
     } else if (strncmp(req, "GET /redir", 10) == 0) {
         const char* r = "HTTP/1.1 302 Found\r\nLocation: /bin\r\nContent-Length: 0\r\n\r\n";
         send(client, r, (int)strlen(r), 0);
@@ -86,6 +89,12 @@ int main(void) {
     CHECK(ok && out_len == 6 && memcmp(out, expect, 6) == 0, "exact binary body");
     CHECK(ok && reason_len == 2 && memcmp(reason, "OK", 2) == 0, "reason OK");
     CHECK(ok && hdrs && strstr((char*)hdrs, "X-Probe: yes") && strncmp((char*)hdrs, "HTTP/", 5) != 0, "headers block");
+    if (ok) { free(out); free(reason); free(hdrs); }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/bucket/dir/../direct.bin", port);
+    ok = run("GET", url, NULL, 0, 5000, &st, &out, &out_len, &reason, &reason_len, &hdrs, &hdrs_len, err);
+    CHECK(ok && st == 200 && out_len == 8 && memcmp(out, "verbatim", 8) == 0, "dot-segment verbatim request-target");
+    CHECK(ok && reason_len == 2 && memcmp(reason, "OK", 2) == 0, "dot-segment reason OK");
     if (ok) { free(out); free(reason); free(hdrs); }
 
     snprintf(url, sizeof(url), "http://127.0.0.1:%d/redir", port);
