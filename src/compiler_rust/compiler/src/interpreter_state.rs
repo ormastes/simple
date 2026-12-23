@@ -724,7 +724,7 @@ pub(crate) fn record_global_declared_slot_type(owner: Option<&str>, name: &str, 
     let key = (owner.map(str::to_owned), name.to_owned());
     GLOBAL_DECLARED_SLOT_TYPES.with(|cell| {
         let mut map = cell.borrow_mut();
-        match ty.filter(|t| crate::impl_duplicate_check::has_narrow_integer_payload(t)) {
+        match ty.filter(|t| crate::interpreter::should_record_declared_slot_type(t)) {
             Some(narrow) => {
                 map.insert(key, narrow.clone());
             }
