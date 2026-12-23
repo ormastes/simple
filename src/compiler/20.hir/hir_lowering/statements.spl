@@ -74,6 +74,11 @@ fn hir_type_has_f32_part_v1(type_: HirType) -> bool:
             false
         case _: false
 
+fn hir_type_is_known_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Infer(_, _): false
+        case _: true
+
 impl HirLowering:
     # Check the unprojected source: Some(Result) is optional, while a Result
     # itself is not a presence carrier. Keep the existing kind-only transport.
@@ -1729,14 +1734,16 @@ impl HirLowering:
                     # Native AV (field_tuple_element_type+0x160, s3_fable50): an
                     # untyped `Some(HirType)/nil` match + `if val` was typed i64
                     # and pushed the pointer via rt_value_int_wide. Typed kind,
-                    # direct push; the fallback was Int(64) on both paths anyway.
+                    # direct push.
                     val elem_kind: HirTypeKind = match elem.kind:
                         case ExprKind.IntLit(_): HirTypeKind.Int(64, true)
                         case ExprKind.FloatLit(_): HirTypeKind.Float(64)
                         case ExprKind.FloatLexeme(_): HirTypeKind.Float(64)
                         case ExprKind.StringLit(_, _): HirTypeKind.Str
                         case ExprKind.BoolLit(_): HirTypeKind.Bool
-                        case _: HirTypeKind.Int(64, true)
+                        # Not known here. It used to say Int(64), which made a binding of
+                        # an optional member unwrap it; the read finds the type itself.
+                        case _: HirTypeKind.Infer(0, 0)
                     elem_types = elem_types.push(HirType(kind: elem_kind, span: elem.span))
                 # A declared tuple type is the type of the parts: the f64 of
                 # the literal `0.1` is not the part's type in
@@ -2056,11 +2063,11 @@ impl HirLowering:
                 case ExprKind.Ident(ta_nm): ta_nm == "_"
                 case _: false
             if not ta_is_hole:
-                val ta_idx_type: HirType = if i < ta_elem_types.len(): ta_elem_types[i] else: HirType(kind: HirTypeKind.Unit, span: span)
+                val ta_idx_type: HirType = if i < ta_elem_types.len(): ta_elem_types[i] else: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
                 val ta_idx_expr = HirExpr(kind: HirExprKind.Index(
                     HirExpr(kind: HirExprKind.Var(tmp_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span),
                     HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
-                ), has_type_: i < ta_elem_types.len(), type_: ta_idx_type, span: span)
+                ), has_type_: hir_type_is_known_v1(ta_idx_type), type_: ta_idx_type, span: span)
                 stmts = stmts.push(HirStmt(kind: HirStmtKind.Assign(
                     self.narrow_typed_assign_target(self.lower_hir_expr(targets[i])), None, ta_idx_expr), span: span))
             i = i + 1
@@ -2119,11 +2126,11 @@ impl HirLowering:
         while i < parts.len():
             val pname = parts[i]
             if pname != "_":
-                val td_idx_type: HirType = if i < td_elem_types.len(): td_elem_types[i] else: HirType(kind: HirTypeKind.Unit, span: span)
+                val td_idx_type: HirType = if i < td_elem_types.len(): td_elem_types[i] else: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
                 val idx_expr = HirExpr(kind: HirExprKind.Index(
                     HirExpr(kind: HirExprKind.Var(tmp_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span),
                     HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
-                ), has_type_: i < td_elem_types.len(), type_: td_idx_type, span: span)
+                ), has_type_: hir_type_is_known_v1(td_idx_type), type_: td_idx_type, span: span)
                 # An f32 part keeps its type (`val (u, w) = t; u == 0.1`): the
                 # stored value is the f32 value, so a literal beside it must
                 # be an f32 too (decision 13).
