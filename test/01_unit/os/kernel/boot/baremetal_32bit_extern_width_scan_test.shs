@@ -1,0 +1,78 @@
+#!/bin/sh
+# Compares every `extern fn rt_*` declaration of a 32-bit SimpleOS kernel with
+# the C definition in its boot runtime, parameter by parameter. Compiled code
+# passes u8, u16, u32 and a pointer in one 32-bit slot and i64 in two, so one
+# wrong width moves every parameter after it. The named contract in
+# baremetal_32bit_call_width_contract_test.c pins known functions; this scan
+# also covers functions that are added later.
+# usage: baremetal_32bit_extern_width_scan_test.shs x86_32|arm32 [root]
+set -eu
+arch=${1:?arch}
+root=${2:-$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)}
+case $arch in x86_32 | arm32) ;; *) echo "unknown arch: $arch" >&2; exit 2 ;; esac
+kernel=$root/src/os/kernel/arch/$arch
+example=$root/examples/09_embedded/simple_os/arch/$arch
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+find "$kernel" "$example" -name '*.spl' -exec grep -hE '^[[:space:]]*(pub )?extern fn rt_[a-z0-9_]+\(' {} + | sort -u > "$work/decls"
+awk -v arch="$arch" '
+function slots_simple(t) {
+    if (t ~ /^(u8|u16|u32|i8|i16|i32|bool|f32|usize|isize)$/) return 1
+    if (t ~ /^(u64|i64|f64)$/) return 2
+    return 0                                # text, arrays, records: not judged here
+}
+function slots_c(p) {
+    if (p ~ /\*/) return 1
+    if (p ~ /(^|[^a-z0-9_])(u?int64_t|RuntimeValue|double|long long)([^a-z0-9_]|$)/) return 2
+    if (p ~ /(^|[^a-z0-9_])(u?int(8|16|32)_t|int|unsigned|char|bool|float|size_t|uintptr_t|intptr_t)([^a-z0-9_]|$)/) return 1
+    return 0
+}
+function widths(list, is_c,    n, i, a, t, s, out) {
+    gsub(/[ \t]+/, " ", list); sub(/^ /, "", list); sub(/ $/, "", list)
+    if (list == "" || list == "void") return "-"
+    n = split(list, a, ","); out = ""
+    for (i = 1; i <= n; i++) {
+        t = a[i]
+        if (!is_c) { sub(/^[^:]*:/, "", t); gsub(/ /, "", t) }
+        s = is_c ? slots_c(t) : slots_simple(t)
+        if (!s) return "?"
+        out = out s
+    }
+    return out
+}
+NR == FNR {
+    name = $0; sub(/^.*extern fn /, "", name); list = name; sub(/\(.*/, "", name)
+    sub(/^[^(]*\(/, "", list); sub(/\).*/, "", list)
+    want[++count] = name; declared[count] = widths(list, 0); text[count] = $0
+    next
+}
+# A definition starts in column one and may run over several lines, up to "{"
+# or to the alias attribute that ends it.
+!open && /^([A-Za-z_].*[ *])?rt_[a-z0-9_]+\(/ { open = 1; buffer = "" }
+open {
+    buffer = buffer " " $0
+    alias = ($0 ~ /alias\(.*;/)
+    if ($0 ~ /;/ && $0 !~ /\{/ && !alias) { open = 0; next }
+    if ($0 ~ /\{/ || alias) {
+        open = 0; list = buffer; sub(/\).*/, "", list)
+        name = list; sub(/\(.*/, "", name); sub(/^.*[ *]/, "", name); sub(/^[^(]*\(/, "", list)
+        defined[name] = widths(list, 1)
+    }
+}
+END {
+    for (i = 1; i <= count; i++) {
+        name = want[i]
+        if (!(name in defined) || defined[name] == "?" || declared[i] == "?") { skipped++; continue }
+        # A lone argument starts in the first slot on both ABIs, low half first.
+        if (length(declared[i]) < 2 && length(defined[name]) < 2) { lone++; continue }
+        checked++
+        if (declared[i] != defined[name]) {
+            bad++
+            sub(/^[ \t]+/, "", text[i])
+            print "WIDTH " arch " " text[i] ": declared slots " declared[i] ", C definition " defined[name]
+        }
+    }
+    if (!checked) { print "ERROR - nothing was checked"; exit 2 }
+    if (bad) { print "FAIL " arch ": " bad " of " checked " declarations differ from the boot runtime"; exit 1 }
+    print "PASS " arch ": " checked " declarations match the boot runtime, " skipped + 0 " not judged, " lone + 0 " with one or no parameter"
+}' "$work/decls" "$example/boot/baremetal_stubs.c"
