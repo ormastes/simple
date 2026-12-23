@@ -20,6 +20,10 @@ set -eu
 # because the X display is virtual — deterministic and acceptable; the exact
 # device string is recorded in the renderer log.
 #
+# NOT RELEASE EVIDENCE FOR HARDWARE: overall=pass is accepted from a software
+# Vulkan device (see above) and does not require a non-blank window capture. The
+# output says so on its hardware_evidence= line, next to every overall= line.
+#
 # LIMITATION (recorded, not faked): the full 18-widget showcase is still too
 # slow under the Vulkan text fallback on llvmpipe at this gate size. This G1.1
 # wrapper asks the app for its compact top-of-frame showcase mode: menubar,
@@ -45,6 +49,19 @@ if [ -n "${HOME:-}" ] && [ -d "$HOME/toolchains/xvfb-root/root/usr/bin" ]; then
         export LD_LIBRARY_PATH
     fi
 fi
+
+HARDWARE_EVIDENCE_LINE="hardware_evidence=none (software Vulkan accepted; not release evidence for GPU hardware)"
+
+emit_ev() {
+    printf '%s\n' "$1"
+    printf '%s\n' "$1" >>"$EVIDENCE_LOG"
+}
+
+# emit_overall <pass|fail>
+emit_overall() {
+    emit_ev "$HARDWARE_EVIDENCE_LINE"
+    emit_ev "overall=$1"
+}
 
 renderer_probe_passed() {
     [ "$1" -eq 0 ] && [ "$(wc -l <"$2")" -eq 1 ] && \
@@ -199,7 +216,7 @@ PERL
 provenance_self_check() (
     work=$(mktemp -d "${TMPDIR:-/tmp}/gui-vulkan-provenance.XXXXXX")
     work=$(CDPATH= cd -- "$work" && pwd -P)
-    trap 'rm -f "$work/fake-simple" "$work/output" "$work/evidence.log" "$work/launch" "$work/renderer.log" "$work/fixture.xwd" "$work/fixture.ppm" "$work/fixture.png"; rmdir "$work"' EXIT
+    trap 'rm -f "$work/verdict.log" "$work/fake-simple" "$work/output" "$work/evidence.log" "$work/launch" "$work/renderer.log" "$work/fixture.xwd" "$work/fixture.ppm" "$work/fixture.png"; rmdir "$work"' EXIT
     cat >"$work/fake-simple" <<'EOF'
 #!/bin/sh
 printf 'called\n' >"$SIMPLE_GUI_VULKAN_WORK_DIR/launch"
@@ -213,6 +230,11 @@ EOF
     [ "$status" -eq 2 ]
     grep -Fqx "error=unprovenanced-simple-bin:$work/fake-simple" "$work/output"
     grep -Fqx 'prior evidence' "$work/evidence.log"
+    grep -q '^hardware_evidence=none ' "$work/output"
+    EVIDENCE_LOG="$work/verdict.log"
+    emit_overall pass >/dev/null
+    grep -q '^hardware_evidence=none ' "$work/verdict.log"
+    grep -Fqx 'overall=pass' "$work/verdict.log"
     [ ! -e "$work/launch" ]
 
     printf 'showcase_renderer_backend=vulkan;requested=vulkan;vulkan_device=fixture\n' >"$work/renderer.log"
@@ -280,6 +302,7 @@ OFFSCREEN_PPM="$WORK_DIR/showcase_vulkan_offscreen.ppm"
 have() { command -v "$1" >/dev/null 2>&1; }
 
 untestable() {
+    echo "$HARDWARE_EVIDENCE_LINE"
     echo "overall=fail"
     echo "error=$1"
     exit 2
@@ -315,11 +338,6 @@ fi
 mkdir -p "$WORK_DIR"
 rm -f "$EVIDENCE_LOG" "$ENV_PATH" "$APP_LOG" "$RENDER_PROBE_LOG" "$RENDER_LOG" "$WIN_PNG" "$WIN_PPM" "$OFFSCREEN_PPM" "$WORK_DIR/oracle.log"
 : >"$EVIDENCE_LOG"
-
-emit_ev() {
-    printf '%s\n' "$1"
-    printf '%s\n' "$1" >>"$EVIDENCE_LOG"
-}
 
 app_pid=""
 xvfb_pid=""
@@ -396,7 +414,7 @@ while [ "$xvfb_try" -lt 10 ]; do
 done
 if [ "$xvfb_ready" -ne 1 ] || ! kill -0 "$xvfb_pid" 2>/dev/null; then
     emit_ev "error=xvfb_start_failed:$DISPLAY"
-    emit_ev "overall=fail"
+    emit_overall fail
     cp "$EVIDENCE_LOG" "$ENV_PATH"
     exit 1
 fi
@@ -549,7 +567,7 @@ if [ "$off_bytes" -gt 1000 ]; then emit_ev "assert_vulkan_frame=pass"; else emit
 if [ "$oracle_status" = "pass" ]; then emit_ev "assert_widget_content=pass"; else emit_ev "assert_widget_content=fail"; ok=false; fi
 if [ "$win_status" = "captured" ]; then emit_ev "assert_window_capture=pass"; else emit_ev "assert_window_capture=$win_status"; fi
 
-if [ "$ok" = "true" ]; then emit_ev "overall=pass"; else emit_ev "overall=fail"; fi
+if [ "$ok" = "true" ]; then emit_overall pass; else emit_overall fail; fi
 
 cp "$EVIDENCE_LOG" "$ENV_PATH"
 echo "evidence_log=$EVIDENCE_LOG"
