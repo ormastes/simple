@@ -22,6 +22,11 @@
 # or run (the candidate tree, the candidate script data, the BASE programs) is
 # written with no attribute or conversion and then hashed against the blob id
 # of its index entry. A file that is missing, extra or different stops the run.
+# The gates are started with the same attribute source and configuration, so a
+# gate that writes files from a commit with checkout-index gets blob bytes too.
+# `git archive` reads the attributes of the tree it archives whatever the
+# environment says; only a repository-level rule ($GIT_DIR/info/attributes, as
+# the required workflow job writes) makes an archive-based gate read blob bytes.
 #
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
@@ -105,6 +110,23 @@ overlay_shrink_only_baselines() {
             echo "run-trusted-base-gate: $so_path: $so_removed BASE row(s) the candidate removed are dropped (shrink-only)"
         fi
     done
+}
+
+# export_neutral_git_environment REPO
+# Every Git command started after this call, the gates included, reads no
+# attribute from a tree, an index or a working file and applies no line-ending
+# default. Set for the process, never written to a repository.
+export_neutral_git_environment() {
+    ng_empty=$(git -C "$1" hash-object -t tree --stdin < /dev/null) || die "cannot name the empty tree"
+    ng_count=${GIT_CONFIG_COUNT:-0}
+    case "$ng_count" in *[!0-9]*) die "GIT_CONFIG_COUNT is not a number" ;; esac
+    eval "GIT_CONFIG_KEY_$ng_count=core.autocrlf GIT_CONFIG_VALUE_$ng_count=false"
+    eval "export GIT_CONFIG_KEY_$ng_count GIT_CONFIG_VALUE_$ng_count"
+    ng_count=$((ng_count + 1))
+    eval "GIT_CONFIG_KEY_$ng_count=core.attributesFile GIT_CONFIG_VALUE_$ng_count=/dev/null"
+    eval "export GIT_CONFIG_KEY_$ng_count GIT_CONFIG_VALUE_$ng_count"
+    GIT_CONFIG_COUNT=$((ng_count + 1)) GIT_ATTR_SOURCE=$ng_empty GIT_ATTR_NOSYSTEM=1
+    export GIT_CONFIG_COUNT GIT_ATTR_SOURCE GIT_ATTR_NOSYSTEM
 }
 
 # materialize_index_blobs TROOT DEST WORK KIND [PATHSPEC...]
@@ -423,7 +445,7 @@ run_selftest() (
     gitcfg_case gitcfg-neutered-checker-not-trusted "$gbase" 1 "$addgitbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-no-global-git-config-write.shs" ||
         fails=$((fails + 1))
     gitcfg_case gitcfg-src-still-scanned "$gbase" 1 "$addgitsrc" || fails=$((fails + 1))
-    gitcfg_case gitcfg-script-data-equals-blob "$gbase" 1 "git config core.safecrlf false; $addgitbad; git add scripts; printf '*.shs text eol=crlf\n' > scripts/check/.gitattributes" ||
+    gitcfg_case gitcfg-script-data-bytes "$gbase" 1 "git config core.safecrlf false; $addgitbad; git add scripts; printf '*.shs text eol=crlf\n' > scripts/check/.gitattributes" ||
         fails=$((fails + 1))
 
     # Gate input is blob bytes, whatever attribute rule the candidate or the
@@ -467,19 +489,41 @@ run_selftest() (
         fi
         echo "selftest: ok $c_name ($c_rc)"
     }
-    blob_case blob-plain 1 "put src/a.txt 'BAD\n'" || fails=$((fails + 1))
-    blob_case blob-eol-rule 1 "put .gitattributes '*.txt text eol=crlf\n'; put src/a.txt 'BAD\n'" || fails=$((fails + 1))
-    blob_case blob-encoding-rule 1 "put .gitattributes '*.txt working-tree-encoding=UTF-16\n'; put src/a.txt 'BAD\n'" ||
+    blob_case bytes-1 1 "put src/a.txt 'BAD\n'" || fails=$((fails + 1))
+    blob_case bytes-2 1 "put .gitattributes '*.txt text eol=crlf\n'; put src/a.txt 'BAD\n'" || fails=$((fails + 1))
+    blob_case bytes-3 1 "put .gitattributes '*.txt working-tree-encoding=UTF-16\n'; put src/a.txt 'BAD\n'" ||
         fails=$((fails + 1))
-    blob_case blob-ident-rule 1 "put .gitattributes '*.txt ident\n'; put src/a.txt 'BAD \$Id\$\n'" || fails=$((fails + 1))
-    blob_case blob-filter-rule 1 "put .gitattributes '*.txt filter=selftest\n'; put src/a.txt 'BAD\n'" || fails=$((fails + 1))
-    blob_case blob-nested-eol-rule 1 "put src/sub/.gitattributes '*.txt text eol=crlf\n'; put src/sub/a.txt 'BAD\n'" ||
+    blob_case bytes-4 1 "put .gitattributes '*.txt ident\n'; put src/a.txt 'BAD \$Id\$\n'" || fails=$((fails + 1))
+    blob_case bytes-5 1 "put .gitattributes '*.txt filter=selftest\n'; put src/a.txt 'BAD\n'" || fails=$((fails + 1))
+    blob_case bytes-6 1 "put src/sub/.gitattributes '*.txt text eol=crlf\n'; put src/sub/a.txt 'BAD\n'" ||
         fails=$((fails + 1))
-    blob_case blob-nested-encoding-rule 1 "put src/sub/.gitattributes '*.txt working-tree-encoding=UTF-16\n'; put src/sub/a.txt 'BAD\n'" ||
+    blob_case bytes-7 1 "put src/sub/.gitattributes '*.txt working-tree-encoding=UTF-16\n'; put src/sub/a.txt 'BAD\n'" ||
         fails=$((fails + 1))
-    blob_case blob-attributes-edited-clean 0 "put .gitattributes '*.txt text eol=lf\n*.md text\n'; put src/sub/.gitattributes '*.bin -text\n'; put src/a.txt 'fine\n'" ||
+    blob_case bytes-8 0 "put .gitattributes '*.txt text eol=lf\n*.md text\n'; put src/sub/.gitattributes '*.bin -text\n'; put src/a.txt 'fine\n'" ||
         fails=$((fails + 1))
-    blob_case blob-host-rule-refused stop ":" '*.txt text eol=crlf' || fails=$((fails + 1))
+    blob_case bytes-9 stop ":" '*.txt text eol=crlf' || fails=$((fails + 1))
+    # A gate that writes files from a commit itself (private index, plain
+    # checkout-index) gets blob bytes in the environment the launcher exports.
+    gb read-tree "$bbase" &&
+        put .gitattributes '*.t1 text eol=crlf\n*.t2 working-tree-encoding=UTF-16\n*.t3 ident\n*.t4 filter=selftest\n' &&
+        put src/a.t1 'BAD\n' && put src/a.t2 'BAD\n' && put src/a.t3 'BAD $Id$\n' && put src/a.t4 'BAD\n' &&
+        put src/sub/.gitattributes '*.t5 text eol=crlf\n' && put src/sub/a.t5 'BAD\n' &&
+        gb commit -q -m gate-reads-commit || { rm -rf "$st"; echo "selftest: ERROR — commit fixture"; return 2; }
+    if (
+        export_neutral_git_environment "$b"
+        GIT_INDEX_FILE="$st/gate.index"; export GIT_INDEX_FILE
+        git -C "$b" read-tree HEAD && mkdir "$st/gate-tree" &&
+            git -C "$b" ls-files -- src > "$st/gate.paths" &&
+            git -C "$b" checkout-index --prefix="$st/gate-tree/" --stdin < "$st/gate.paths" || exit 1
+        while IFS= read -r c_path; do
+            git -C "$b" cat-file blob "HEAD:$c_path" | cmp -s - "$st/gate-tree/$c_path" || exit 1
+        done < "$st/gate.paths"
+    ) > "$st/gate.log" 2>&1; then
+        echo "selftest: ok gate-reads-commit"
+    else
+        echo "selftest: FAIL gate-reads-commit: a file written by a gate differs from its blob"
+        fails=$((fails + 1))
+    fi
     # prog_case NAME EXPECT EDIT [HOST_RULE] — extract the BASE programs, apply
     # EDIT to the extracted tree, then compare it with BASE again.
     prog_case() {
@@ -503,14 +547,14 @@ run_selftest() (
     prog_case programs-file-dropped stop "rm scripts/check/ok.shs" || fails=$((fails + 1))
     prog_case programs-file-changed stop "echo 'exit 0' >> scripts/check/ok.shs" || fails=$((fails + 1))
     prog_case programs-file-added stop "echo x > config/check/extra.sdn" || fails=$((fails + 1))
-    prog_case programs-host-rule-refused stop ":" '*.txt text eol=crlf' || fails=$((fails + 1))
+    prog_case programs-bytes stop ":" '*.txt text eol=crlf' || fails=$((fails + 1))
     for wt in "$st"/bt-* "$st"/pt-*; do [ -d "$wt" ] && git -C "$b" worktree remove --force "$wt" 2>/dev/null; done
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
-        echo "FAIL — run-trusted-base-gate selftest: $fails of 33 fixture(s) failed"
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 34 fixture(s) failed"
         return 1
     fi
-    echo "PASS — run-trusted-base-gate selftest: 33 fixture(s) checked"
+    echo "PASS — run-trusted-base-gate selftest: 34 fixture(s) checked"
 )
 
 while [ "$#" -gt 0 ]; do
@@ -576,6 +620,8 @@ if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:config/check/must_check_gates.sd
     echo "run-trusted-base-gate: ERROR — BASE $BASE_SHA lacks config/check/must_check_gates.sdn" >&2
     exit 2
 fi
+
+export_neutral_git_environment "$REPO_ROOT"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
 scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
