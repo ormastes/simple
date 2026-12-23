@@ -1087,6 +1087,16 @@ impl<'a> MirLowerer<'a> {
                             // authoritative module-qualified layout decision.
                             let owner_has_vtable = None;
 
+                            // A field declared `T?` or `any` holds a tagged
+                            // value, as struct construction stores it: the raw
+                            // word 3 of `p.n = 3` read as nil.
+                            let boxed = match self.declared_field_type(receiver_ty, field_index) {
+                                Some(declared) => self.box_scalar_for_tagged_slot(declared, ty, val_reg)?,
+                                None => val_reg,
+                            };
+                            let ty = if boxed == val_reg { ty } else { target.ty };
+                            let val_reg = boxed;
+
                             // F1/S5 site H — storing an existing declared
                             // value-type PLACE into a field must snapshot it.
                             // A fresh constructor/call/enum result transfers

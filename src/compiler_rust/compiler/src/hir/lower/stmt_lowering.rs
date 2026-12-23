@@ -2390,6 +2390,12 @@ impl Lowerer {
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
                 if is_user_val {
                     ctx.immutable_val_locals.insert(local_index);
+                    // `val r = @address(a) @volatile var: u32` names a device
+                    // register: `r = 1` writes to it.
+                    let device = matches!(let_stmt.value, Some(Expr::VolatileAccess { mutable: true, .. }));
+                    if value.is_some() && !device {
+                        ctx.initialized_val_locals.insert(local_index);
+                    }
                 }
                 if value.as_ref().is_some_and(|v| self.value_has_unproven_array(v, ctx)) {
                     ctx.unproven_value_locals.insert(local_index);
@@ -2617,6 +2623,15 @@ impl Lowerer {
                 }
 
                 let target = self.lower_expr(assign_target, ctx)?;
+                if let HirExprKind::Local(local_index) = target.kind {
+                    if ctx.initialized_val_locals.contains(&local_index) {
+                        self.locate_in_function(Err(LowerError::Unsupported(format!(
+                            "{}: cannot assign to const '{}'",
+                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                            ctx.locals[local_index].name
+                        ))))?;
+                    }
+                }
                 // A lambda (or a `>>` composition) written into a
                 // function-typed local takes its parameter and result types
                 // from the local, as a `let` with an annotation does (todo 1110).
@@ -6383,6 +6398,7 @@ impl Lowerer {
                 let local_idx = ctx.add_local(name, elem_ty, mutability);
                 if is_user_val {
                     ctx.immutable_val_locals.insert(local_idx);
+                    ctx.initialized_val_locals.insert(local_idx);
                 }
                 stmts.push(HirStmt::Let {
                     local_index: local_idx,
