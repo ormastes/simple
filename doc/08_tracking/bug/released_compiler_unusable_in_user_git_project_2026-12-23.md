@@ -65,7 +65,7 @@ The package is a second source authority with the same checks, not an exemption
 - A driver load refuses (`package-stdlib-request-not-opened`) when
   `SIMPLE_PARSE_CLOSURE_REQUEST` is set but this process neither opened nor
   wrote a request, whether or not the sources use the package.
-- Cross-job unit resume records are keyed by the package digest as well.
+- Cross-job unit resume records and the MIR shard run key bind the package digest as well.
 - The digest is part of the source identities in the closure receipt, of the
   unit action keys and of the warm-receipt key. The warm receipt lists the
   inventory file with its sha256.
