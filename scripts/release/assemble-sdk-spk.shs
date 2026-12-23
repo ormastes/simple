@@ -408,7 +408,9 @@ assemble_sdk() {
   fi
 
   # Verify cap_check_fmt_lint_doc and cap_doctor
-  _cap_cfld="${_cap_cfld_override:-embedded:cli}"
+  _cap_cfld_default=embedded:cli
+  [ -z "$_tools_dir" ] || [ ! -s "$_tools_dir/simple_lint${_exe}" ] || _cap_cfld_default="bin/simple_lint${_exe}"
+  _cap_cfld="${_cap_cfld_override:-$_cap_cfld_default}"
   _cap_doctor="${_cap_doctor_override:-embedded:doctor}"
   case "$(printf '%s' "$_cap_cfld" | tr 'A-Z' 'a-z')" in
     ''|none|missing) fail_refuse "missing capability cap_check_fmt_lint_doc" ;;
@@ -509,6 +511,13 @@ assemble_sdk() {
   chmod +x "$_pkg/bin/simple_build_runner${_exe}"
   cp "$_test_runner" "$_pkg/bin/simple_test_runner${_exe}"
   chmod +x "$_pkg/bin/simple_test_runner${_exe}"
+  # The slim compiler finds these commands as executables beside it.
+  for _opt in simple_lint simple_smf_run simple_doc_coverage; do
+    if [ -n "$_tools_dir" ] && [ -s "$_tools_dir/$_opt${_exe}" ]; then
+      cp "$_tools_dir/$_opt${_exe}" "$_pkg/bin/$_opt${_exe}"
+      chmod +x "$_pkg/bin/$_opt${_exe}"
+    fi
+  done
   if [ -n "$_spm" ] && [ -f "$_spm" ]; then
     cp "$_spm" "$_pkg/bin/spm${_exe}"
     chmod +x "$_pkg/bin/spm${_exe}"
@@ -674,6 +683,7 @@ EOF
   chmod +x "$_st_tmp/bin/"*
 
   # 1. Valid non-seed SDK assembly passes
+  mkdir -p "$_st_tmp/tools"; cp "$_st_tmp/bin/simple-ok" "$_st_tmp/tools/simple_lint"
   _res=$(sh "$0" \
     --version "1.0.0-rc.77" \
     --platform "linux-x86_64" \
@@ -684,6 +694,7 @@ EOF
     --build-runner "$_st_tmp/bin/build_runner-ok" \
     --test-runner "$_st_tmp/bin/test_runner-ok" \
     --spm "$_st_tmp/bin/spm-ok" \
+    --tools-dir "$_st_tmp/tools" \
     --lib-dir "$_st_tmp/lib" \
     --source-root "$_st_tmp/repo" \
     --out-dir "$_st_tmp/out")
@@ -698,9 +709,12 @@ EOF
   mkdir -p "$_st_tmp/inspect"
   tar -xzf "$_spk" -C "$_st_tmp/inspect"
   _top="$_st_tmp/inspect/simple-sdk-1.0.0-rc.77-linux-x86_64"
-  for _req in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm src/runtime/runtime.c; do
+  for _req in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm bin/simple_lint src/runtime/runtime.c; do
     [ -f "$_top/$_req" ] || { echo "SELFTEST FAIL: missing $_req in archive" >&2; exit 1; }
   done
+  grep -Fq "cap_check_fmt_lint_doc: bin/simple_lint" "$_top/SDK_INVENTORY.sdn" || {
+    echo "SELFTEST FAIL: lint capability does not name the packaged tool" >&2; exit 1;
+  }
   grep -Fq 'cap_scv_local: embedded:buildrunner-scv' "$_top/SDK_INVENTORY.sdn" || {
     echo "SELFTEST FAIL: missing cap_scv_local in SDK_INVENTORY.sdn" >&2; exit 1;
   }
