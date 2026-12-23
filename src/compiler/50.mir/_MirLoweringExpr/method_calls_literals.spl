@@ -2253,6 +2253,26 @@ impl MirLowering:
         self.builder = builder
         value
 
+    me emit_u64_word_at_v1(array: LocalId, index: LocalId) -> LocalId:
+        """Element `index` of a `[u64]` as its raw word, without a box."""
+        val getter = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_typed_words_u64_at"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.ptr(MirType.i64(), false), MirType.i64()],
+                return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var builder = self.builder
+        val word = builder.emit_call_value(getter, [mir_operand_copy(array), mir_operand_copy(index)], MirType.i64())
+        self.builder = builder
+        word
+
+    me emit_typed_u64_at_v1(array: LocalId, index: LocalId) -> LocalId:
+        val word = self.emit_u64_word_at_v1(array, index)
+        var builder = self.builder
+        val value = builder.emit_cast(mir_operand_copy(word), MirType(kind: MirTypeKind.U64))
+        self.builder = builder
+        value
+
     me local_is_raw_f64_v1(local: LocalId) -> bool:
         # A raw double vreg: MIR type exactly F64 and not a tagged RuntimeValue.
         if self.is_runtime_value_local(local.id):
@@ -2740,6 +2760,34 @@ impl MirLowering:
                         case _: return Some(element)
                 case _: ()
         None
+
+    me operand_is_u64_array_v1(operand: HirExpr) -> bool:
+        """Is this operand, not lowered yet, statically a `[u64]`?"""
+        match operand.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                val bound = self.find_local(mir_expr_symbol_id_value(symbol))
+                if bound.id >= 0:
+                    return self.array_receiver_is_u64_v1(bound)
+            case _: ()
+        if not operand.has_type_:
+            return false
+        match operand.type_.kind:
+            case HirTypeKind.Array(element, _):
+                match element.kind:
+                    case HirTypeKind.Int(64, false): true
+                    case _: false
+            case _: false
+
+    me lower_concat_operand_v1(op: HirBinOp, operand: HirExpr, beside_u64_array: bool) -> LocalId:
+        """An operand of a binary operator. The literal in `xs + [1u64]` or
+        `[1u64] + xs` with `xs: [u64]` is stored as raw words, like `xs`."""
+        if op == HirBinOp.Add and beside_u64_array and self.packed_f64_lane_target_v1():
+            match operand.kind:
+                case HirExprKind.ArrayLit(_, _):
+                    val element = HirType(kind: HirTypeKind.Int(64, false), span: operand.span)
+                    return self.lower_expr_for_slot(operand, HirType(kind: HirTypeKind.Array(element, None), span: operand.span))
+                case _: ()
+        self.lower_expr(operand)
 
     fn array_concat_is_empty_literal_v1(expression: HirExpr) -> bool:
         match expression.kind:
@@ -9261,6 +9309,16 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
 
+    me rt_u64_push_operand() -> MirOperand:
+        MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_typed_words_u64_push"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.ptr(MirType.i64(), false), MirType.i64()],
+                return_type: MirType(kind: MirTypeKind.I8),
+                is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Runtime)
+
     me rt_array_push_operand() -> MirOperand:
         MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_push"),
@@ -9285,6 +9343,13 @@ impl MirLowering:
         if self.array_hof_element_record_owner(arr) != "":
             return word
         self.decode_runtime_value(word, wanted)
+
+    me hof_element_at_v1(arr: LocalId, index: LocalId) -> LocalId:
+        """Element `index` as a word-ABI lambda takes it. A `[u64]` slot gives
+        its raw word: a box would be passed on as a pointer, and never freed."""
+        if self.array_receiver_is_u64_v1(arr):
+            return self.emit_u64_word_at_v1(arr, index)
+        self.hof_element_value_v1(arr, self.emit_array_slot_word_v1(arr, index, None), MirType.i64())
 
     me array_hof_element_record_owner(arr: LocalId) -> text:
         """Record owner of `arr`'s elements for an array-HOF lambda parameter, or "".
@@ -9383,6 +9448,8 @@ impl MirLowering:
             # The raw getter also accepts tagged float arrays. A packed slot
             # supplies a double directly, with no temporary heap box to free.
             self.emit_typed_f64_at_v1(arr, counter)
+        elif elem_type.kind == MirTypeKind.U64 and elem_owner == "" and self.array_receiver_is_u64_v1(arr):
+            self.emit_typed_u64_at_v1(arr, counter)
         else:
             val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
             if val optional_element = self.scalar_optional_element_type(arr): self.optional_slot_value_v1(elem_tagged, optional_element) else: self.decode_runtime_value(elem_tagged, elem_type)
@@ -9498,7 +9565,8 @@ impl MirLowering:
         The legacy word predicate is tested against zero. A proven f64
         predicate gets the decoded double and returns Bool. In either case
         the retained element is the tagged word read before the predicate,
-        including when the predicate changes the input array.
+        including when the predicate changes the input array. A `[u64]` is
+        read and collected as raw words, so its result is packed too.
         """
         val loop_ty = MirType.i64()
         val predicate_input = if typed_f64: MirType.f64() else: MirType.i64()
@@ -9545,10 +9613,11 @@ impl MirLowering:
         val len_local = len_call ?? b_len.new_temp(MirType.i64())
         self.builder = b_len
 
-        val array_type = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
+        val u64_elements = self.array_receiver_is_u64_v1(arr)
+        val array_type = MirType(kind: MirTypeKind.Array(if u64_elements: MirType(kind: MirTypeKind.U64) else: MirType.i64(), 0))
         var b_new = self.builder
         val new_call = b_new.emit_call(MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_array_new"),
+            MirConstValue.Str(if u64_elements: "rt_array_new_with_cap_u64" else: "rt_array_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(len_local)], array_type)
         val result_arr = new_call ?? b_new.new_temp(array_type)
@@ -9583,8 +9652,8 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
-        val elem_raw = self.hof_element_value_v1(arr, elem_tagged, predicate_input)
+        val elem_word = if u64_elements: self.emit_u64_word_at_v1(arr, counter) else: self.emit_array_slot_word_v1(arr, counter, None)
+        val elem_raw = if u64_elements: elem_word else: self.hof_element_value_v1(arr, elem_word, predicate_input)
 
         var pred_raw: LocalId = 0
         if has_pred_value:
@@ -9610,7 +9679,8 @@ impl MirLowering:
         self.builder = b_call
 
         var b_push = self.builder
-        b_push.emit_call(self.rt_array_push_operand(), [mir_operand_copy(result_arr), mir_operand_copy(elem_tagged)], MirType(kind: MirTypeKind.I8))
+        val push_op = if u64_elements: self.rt_u64_push_operand() else: self.rt_array_push_operand()
+        b_push.emit_call(push_op, [mir_operand_copy(result_arr), mir_operand_copy(elem_word)], MirType(kind: MirTypeKind.I8))
         b_push.terminate_goto(inc_block)
         self.builder = b_push
 
@@ -9704,8 +9774,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
-        val elem_raw = self.hof_element_value_v1(arr, elem_tagged, MirType.i64())
+        val elem_raw = self.hof_element_at_v1(arr, counter)
 
         var b_call = self.builder
         var call_result: LocalId? = None
@@ -9790,8 +9859,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
-        val elem_raw = self.hof_element_value_v1(arr, elem_tagged, MirType.i64())
+        val elem_raw = self.hof_element_at_v1(arr, counter)
 
         var b_call = self.builder
         val call_result = b_call.emit_call(lam_op, [mir_operand_copy(acc), mir_operand_copy(elem_raw)], MirType.i64())

@@ -3395,10 +3395,13 @@ impl MirLowering:
             var get_builder = self.builder
             val index_local = get_builder.emit_const_int(element_index)
             val runtime_array = self.local_is_runtime_array(value_local)
-            val typed_u8_runtime_read = (runtime_array and
+            val u64_source = self.array_receiver_is_u64_v1(value_local)
+            if u64_source:
+                element_type = MirType(kind: MirTypeKind.U64)
+            val raw_runtime_read = u64_source or (runtime_array and
                 rt_enum_discriminant(element_type.kind) == rt_enum_discriminant(MirTypeKind.U8))
-            val getter_name = if typed_u8_runtime_read: "rt_bytes_u8_at" else: "rt_array_get"
-            val getter_params: [MirType] = if typed_u8_runtime_read: [MirType.ptr(element_type, false), MirType.i64()] else: [MirType.ptr(MirType.i64(), false), MirType.i64()]
+            val getter_name = if u64_source: "rt_typed_words_u64_at" elif raw_runtime_read: "rt_bytes_u8_at" else: "rt_array_get"
+            val getter_params: [MirType] = if raw_runtime_read: [MirType.ptr(element_type, false), MirType.i64()] else: [MirType.ptr(MirType.i64(), false), MirType.i64()]
             val get_operand = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str(getter_name),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -3412,7 +3415,7 @@ impl MirLowering:
             self.builder = get_builder
             if val raw_element = raw_result:
                 var decoded_element = raw_element
-                if typed_u8_runtime_read:
+                if raw_runtime_read:
                     var decode_builder = self.builder
                     decoded_element = decode_builder.emit_cast(mir_operand_copy(raw_element), element_type)
                     self.builder = decode_builder
@@ -3753,7 +3756,12 @@ impl MirLowering:
                 # `xs[i] = v` with `v: T?` into a `[T]` receiver stores the
                 # record, not its Option box (`target` is the `T` slot).
                 var elem_value = if op.?: value_local else: self.option_record_element_payload_v1(receiver, assigned_expression_v1(value_kind, target.span), value_local)
-                if op.?:
+                if op.? and self.array_receiver_is_u64_v1(receiver):
+                    # A `[u64]` slot is a raw word; the tagged read below would
+                    # shift it. This also needs no box for a wide value.
+                    val u64_type = MirType(kind: MirTypeKind.U64)
+                    elem_value = self.lower_compound_combine(self.emit_typed_u64_at_v1(receiver, index_local), op.unwrap(), value_local, u64_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
+                elif op.?:
                     # Bug jit_struct_field_compound_assign_loads_zero: `arr[i]
                     # += v` stored `v` (probe: [1,2,3] then `arr[1] += 10`
                     # printed 10, not 12). rt_array_get is the exact inverse of
@@ -4688,9 +4696,10 @@ impl MirLowering:
                             val use_typed_u8 = match inner_mir_type.kind:
                                 case MirTypeKind.U8: true
                                 case _: false
+                            val use_raw_u64 = self.array_receiver_is_u64_v1(base_local)
                             if not use_typed_u8:
                                 self.emit_bounds_check_for_index(base.type_, base_local, idx_local)
-                            val getter_name = if use_typed_u8: "rt_bytes_u8_at" else: "rt_array_get"
+                            val getter_name = if use_raw_u64: "rt_typed_words_u64_at" elif use_typed_u8: "rt_bytes_u8_at" else: "rt_array_get"
                             val array_get_op = MirOperand(kind: MirOperandKind.Const(
                                 MirConstValue.Str(getter_name),
                                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(inner_mir_type, false), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -4700,7 +4709,7 @@ impl MirLowering:
                             self.builder = b_aget
                             if val array_raw = array_res:
                                 var init_local = LocalId(id: -1)
-                                if use_typed_u8:
+                                if use_typed_u8 or use_raw_u64:
                                     var b_u8 = self.builder
                                     val cast_u8 = b_u8.emit_cast(mir_operand_copy(array_raw), inner_mir_type)
                                     self.builder = b_u8
@@ -4778,13 +4787,14 @@ impl MirLowering:
                 self.builder = b_field
             elif wb.place_kind == 3:
                 self.note_container_elem_type(wb.base_local, updated)
-                val boxed = self.box_runtime_value(updated)
+                val raw_u64 = self.array_receiver_is_u64_v1(wb.base_local) and self.local_is_raw_u64_v1(updated)
+                val stored = if raw_u64: updated else: self.box_runtime_value(updated)
                 val set_op = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("rt_array_set"),
+                    MirConstValue.Str(if raw_u64: "rt_typed_words_u64_set" else: "rt_array_set"),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64(), MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
                 ), call_origin: MirCallOrigin.Runtime)
                 var b_aset = self.builder
-                b_aset.emit_call(set_op, [mir_operand_copy(wb.base_local), mir_operand_copy(wb.index_local), mir_operand_copy(boxed)], MirType.unit())
+                b_aset.emit_call(set_op, [mir_operand_copy(wb.base_local), mir_operand_copy(wb.index_local), mir_operand_copy(stored)], MirType.unit())
                 self.builder = b_aset
             elif wb.place_kind == 4:
                 val boxed = self.box_runtime_value(updated)
