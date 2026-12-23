@@ -58,13 +58,18 @@ Silent wrong values, on release as well unless the table says otherwise. `d` is 
 | `if c: "a" else: d[0]`, a text arm beside a number | empty text | 200 |
 | `if c: 1 else: d[0]` with `d[0]` a bool | 1 (release: 11) | true |
 | `val t = ((d[0], 2), d[1])`, inner element after two destructurings | 1600 | 200 |
+| `idt((d[0], 7)).0` with a generic `idt<T>`, `firstof([(d[0], 1)]).0` (release 21577677e0e gives the same) | 1600 | 200 |
 
 `d[0] * 2` on `[u8]` elements is calculated as i64 (400), the interpreter wraps it to 144: the width of an element is not known here.
 
 So compound assignment, unary minus and tuples of a `list` element with numbers or texts are repaired, but a tuple that has a declared type,
 a nested tuple and a tuple printed as a whole are not.
 
-419 programs against the interpreter: release 2f27e95dcbb 204 right, the branch 357.
+The last row: #20231 repaired this form for tuples of texts, numbers and structs. Its `tuple_bound_call_result_v1` gives the result the MIR types of the argument's members, and there an element of a `list` and a
+plain integer are both i64. The result needs the declared member types as well. With a float or a text element it prints an address. Out of 42
+programs with an element in a tuple, native code gives 30 like the interpreter, the other 12 are this form with four shapes and three element types.
+
+419 programs against the interpreter: release 2f27e95dcbb 204 right, the branch 357; 360 after the merge with release 21577677e0e.
 
 
 Loud on the branch: a float element in an integer place. `var s = 0; s = d[0]` on `[1.5, 2.5]` stops with "list element is not an
