@@ -78,3 +78,24 @@ Rust seed (source and tests written, **not built and not run**; the seed follows
 Not decided and not changed: the implicit f64 to f32 store (`val y: f32 = <f64 expression>`).
 
 Open until the twelve examples agree on LLVM and Cranelift native binaries of a self-hosted compiler and on the redeployed seed.
+
+### The store rule for f32 slots (2026-12-23, review 45, rel100-f32-slots-c21f)
+
+With the literal beside an f32 read as f32, a slot that kept the f64 bits of a literal no longer compared equal to it: `val x: f32 = 0.1; x == 0.1` was false on the HIR interpreter (true on the base), and on the native lane for a field, a field assignment, an array literal, an index store, a tuple part and an optional. Rule for every lane: **a value that enters an f32 slot is the f32 value**: declaration, assignment, parameter, return, field, array (literal, push, index store), dict (literal, `d[k] = v`), tuple, optional, and the result of a compound assignment.
+
+- Native (`50.mir/mir_lowering_stmts.spl`): the store functions of the narrow-slots change cast it. `has_narrow_integer_elements` accepts an f32, `int_slot_value_v1` ends in `f32_slot_literal_v1`, and `int_assigned_value_v1` reads the declared type of a field. Only a **plain** literal is cast (also negated): a suffixed literal and a cast have their type already, and a second cast would hide `0u8` from the byte fill; an f64 **value** stored into an f32 slot is not decided and not touched.
+- HIR interpreter (`70.backend/backend`): `Value.Float` holds an f64, so `interp_narrow_to_slot` rounds a float for an f32 slot, at the sites that wrap a narrow integer, and additionally for a parameter, an assignment whose target carries no type, a push onto a declared `[f32]`, a dict literal, an optional and a compound assignment.
+- HIR (`20.hir/hir_lowering/statements.spl`): the literal rule did not see the type of a tuple part (`t.0`) or of `o ?? d`, so `t.0 == 0.1` stayed an f64 comparison on both lanes; `f32_operand_type_v1` types these two for this rule only.
+- A dict of f64 is not touched and stays exact.
+
+Measured (irprobe: HIR interpreter and LLVM IR linked with the C runtime, seed 471f3e4839dc), 29 answers over these slots: base without decision 13: interpreter all right, native right only for the array literal and index store; decision 13 without the store rule: interpreter wrong for 11, native for 6; with it: all right on both lanes.
+
+### An explicit check refused every plain literal in an f32 slot (2026-12-23)
+
+`simple check` gave `E1003 type mismatch: expected f32, found f64` for `val x: f32 = 0.1`, and the same for an assignment, an argument, a field, a return, an array, a tuple, an optional and a dict (11 forms measured, 11 refused; `xs.push(0.5)` alone passed). Check mode adopted an unsuffixed integer literal to the declared integer type and had no arm for a float literal. It now has one (`float_literal_takes_declared` in `30.types/type_infer/inference_expr.spl`): a plain float literal, also negated, where a float or an optional float is declared, is that float; the values of a dict literal and the value of `return` the same. `val x: i32 = 0.5` stays an error. A default build was not affected (its gate keeps named classes only).
+
+`test/01_unit/compiler/mir/f32_literal_operand_type_spec.spl`: 16 of 18 without it, 18 of 18 with it. Still refused by an explicit check, not changed here: `fn c() -> [f32]: return [0.5, 1.5]` as `[W-TYPE-ARRAY-ELEM] (return)` (silent with the literal-return repair of the array rule, another branch), and an integer literal in a float array (`[-0.5, 1]`, "expected f64, found i64").
+
+The slot cases of that spec run on both lanes for a declaration, an assignment, a parameter, a return and a compound assignment, and on the interpreter only for a field, an array, a dict, a tuple and an optional: the clang harness of the spec links no runtime. Their native results are from the irprobe programs above. 9 of 15 without the store rule, 15 of 15 with it.
+
+**Seed: not done.** The Rust seed keeps the f64 in a dict value and a tuple part (`{text: f32}`, `d[k] = v`, `insert`, `(f32, i64)`); lane A reverted decision 13 on the seed branch until those are written. `chk_f32` in `test/01_unit/language/dict_f64_literal_value_exact_payload_spec.spl` pins the old f64 bits and changes with that work.
