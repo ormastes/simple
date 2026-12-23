@@ -105,3 +105,33 @@ fn a_direct_argument_into_an_optional_method_parameter_is_accepted() {
         assert_eq!(run_jit(&format!("{DECLS}fn main() -> i64:\n    var xs: [i64] = [4, 6]\n    {call}\n")), want, "{call}");
     }
 }
+
+/// The value in a `T?` place, not only that the program is accepted: 9 for an
+/// empty array (the JIT gave 3, the nil word), 3 for a present 3.
+#[test]
+fn a_direct_accessor_in_an_optional_place_keeps_its_absence() {
+    const DECLS: &str = "struct Slot:\n    v: i64?\n    fn or_nine(x: i64?) -> i64: x ?? 9\n    static fn pick(x: i64?) -> i64: x ?? 9\nenum Shape:\n    Dot(v: i64?)\n    Bare\nfn keep(x: i64?) -> i64: x ?? 9\nfn either<A>(x: A?, d: A) -> A: x ?? d\nfn tail(a: [i64]) -> i64?:\n    a.last()\n";
+    for expr in [
+        "keep(xs.last())",
+        "keep(x: xs.first())",
+        "keep(xs.pop())",
+        "either(xs.last(), 9)",
+        "Slot(v: 1).or_nine(xs.last())",
+        "Slot(v: 1).or_nine(x: xs.last())",
+        "Slot.pick(xs.last())",
+        "tail(xs) ?? 9",
+        "Slot(v: xs.last()).v ?? 9",
+        "if xs.last().is_none(): 9 else: 3",
+    ] {
+        for (array, want) in [("[3]", 3), ("[]", 9)] {
+            let source = format!("{DECLS}fn main() -> i64:\n    var xs: [i64] = {array}\n    {expr}\n");
+            assert_eq!(run_jit(&source), want, "{expr} of {array}");
+        }
+    }
+}
+
+#[test]
+fn a_method_on_an_optional_field_reads_the_payload() {
+    let source = "class Counter:\n    n: i64\n    fn value() -> i64: self.n\nclass Holder:\n    c: Counter?\nfn find(k: i64) -> Counter?:\n    if k > 0: return Some(Counter(n: k))\n    None\nfn main() -> i64:\n    val h = Holder(c: find(8))\n    if h.c != None: return h.c.value()\n    0\n";
+    assert_eq!(run_jit(source), 8);
+}

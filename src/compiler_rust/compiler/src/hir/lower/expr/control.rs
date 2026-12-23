@@ -1558,7 +1558,9 @@ impl Lowerer {
         );
         ctx.presence_guarded_places.clone_from(&base_places);
         self.expected_target_type = saved_target;
-        let mut then_hir = Box::new(then_result?);
+        // `val i: i64? = if c: a.last() else: 1`
+        let accessor_slot = saved_target.filter(|ty| self.is_optional_source_type(*ty));
+        let mut then_hir = Box::new(self.accessor_for_optional_slot(then_result?, accessor_slot, ctx));
         let mut else_hir = if let Some(eb) = else_branch {
             let mut else_names = Vec::new();
             super::super::stmt_lowering::collect_absence_guard_subjects(condition, &mut else_names);
@@ -1597,14 +1599,18 @@ impl Lowerer {
                 &mut cleared_places,
             );
             self.expected_target_type = saved_target;
-            Some(Box::new(else_result?))
+            Some(Box::new(self.accessor_for_optional_slot(else_result?, accessor_slot, ctx)))
         } else {
             None
         };
         ctx.presence_guarded_places = base_places;
         super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
 
-        let mut ty = then_hir.ty;
+        // `if c: 1 else: a.last()` into a `T?` place joins as `T?`.
+        let mut ty = match accessor_slot {
+            Some(slot) if else_hir.as_ref().is_some_and(|other| other.ty == slot) => slot,
+            _ => then_hir.ty,
+        };
         // Class 5: a bottom then-arm (bare `nil`, `panic(...)`, or a
         // definitely-returning branch) must not win the join over a real
         // else-arm value. The symmetric case (else bottom, then real) needs
