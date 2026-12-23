@@ -7005,6 +7005,9 @@ impl MirLowering:
         total
 
     me lower_return_expr(value: HirExpr?) -> LocalId:
+        self.lower_return_expr_impl_v1(value, false)
+
+    me lower_return_expr_impl_v1(value: HirExpr?, discard_result: bool) -> LocalId:
         # Return's payload is HirExpr? (Optional): Some(expr) for
         # `return expr`, nil for a bare `return`.
         # `return <expr>` inside a function whose MIR signature returns Unit
@@ -7152,10 +7155,74 @@ impl MirLowering:
             var br_void = self.builder
             br_void.terminate_return(None)
             self.builder = br_void
+        if discard_result:
+            return LocalId(id: -1)
         var br2 = self.builder
         val ret_temp = br2.new_temp(MirType.unit())
         self.builder = br2
         ret_temp
+
+    me lower_discarded_stmt_expr_v1(expr: HirExpr):
+        """Lower a statement-position expression whose result is discarded.
+
+        For else-less `if`/`if-chain` and `return` statements, routes through
+        the discard-context lowering helpers so no unreferenced Unit Temp local
+        is allocated (and no sentinel LocalId(-1) can ever escape into value
+        position). Every other expression lowers through `lower_expr` normally.
+        """
+        if expr != None:
+            val nil_span = Span.empty()
+            val nil_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: HirType(kind: HirTypeKind.Unit, span: nil_span), span: nil_span)
+            val empty_block = HirBlock(stmts: [], has: false, value: nil_expr, span: nil_span)
+            val expr_disc = _sffi_enum_discriminant<HirExprKind>(expr.kind)
+            val if_disc = _sffi_enum_discriminant<HirExprKind>(HirExprKind.If(nil_expr, empty_block, None))
+            val if_chain_disc = _sffi_enum_discriminant<HirExprKind>(HirExprKind.IfChain([], None))
+            val return_disc = _sffi_enum_discriminant<HirExprKind>(HirExprKind.Return(None))
+            if expr_disc == if_disc:
+                match expr.kind:
+                    case HirExprKind.If(if_cond, if_then, if_else):
+                        if if_cond != None and if_then != None and if_else == None:
+                            var b_save = self.builder
+                            val saved_span = b_save.current_span
+                            b_save.current_span = Some(expr.span)
+                            self.builder = b_save
+                            val _ = self.lower_if_impl_v1(if_cond, if_then, None, None, true)
+                            var b_restore = self.builder
+                            b_restore.current_span = saved_span
+                            self.builder = b_restore
+                            return
+                    case _:
+                        ()
+            elif expr_disc == if_chain_disc:
+                val payload = _sffi_enum_payload<HirExprKind>(expr.kind)
+                val arms: [HirIfArm] = _sffi_tuple_get<[HirIfArm]>(payload, 0) ?? []
+                val else_blk: HirBlock? = _sffi_tuple_get<HirBlock>(payload, 1)
+                if arms.len() > 0 and else_blk == None:
+                    var b_save = self.builder
+                    val saved_span = b_save.current_span
+                    b_save.current_span = Some(expr.span)
+                    self.builder = b_save
+                    val _ = self.lower_if_chain_impl_v1(arms, None, None, true)
+                    var b_restore = self.builder
+                    b_restore.current_span = saved_span
+                    self.builder = b_restore
+                    return
+            elif expr_disc == return_disc:
+                match expr.kind:
+                    case HirExprKind.Return(value):
+                        var b_save = self.builder
+                        val saved_span = b_save.current_span
+                        b_save.current_span = Some(expr.span)
+                        self.builder = b_save
+                        val _ = self.lower_return_expr_impl_v1(value, true)
+                        var b_restore = self.builder
+                        b_restore.current_span = saved_span
+                        self.builder = b_restore
+                        return
+                    case _:
+                        ()
+        val stmt_expr_local = self.lower_expr(expr)
+        self.maybe_free_discarded_call_stmt_v1(expr, stmt_expr_local)
 
     me current_mir_signature_returns_unit() -> bool:
         # Mirrors the backend's build_signature: `main` always returns i64.

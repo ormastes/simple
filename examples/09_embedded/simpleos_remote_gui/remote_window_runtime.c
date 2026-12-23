@@ -45,15 +45,43 @@ extern int64_t simpleos_syscall(int64_t id, int64_t a0, int64_t a1,
 #define APP_RUNTIME_CONTENT(argc, argv) APP_CONTENT
 #endif
 
+/* Input reaction. An app that defines none of these ignores input events. */
+#ifndef APP_EVENT_CONTENT
+#define APP_EVENT_CONTENT ""
+#endif
+
+#ifndef APP_EVENT_MARKER
+#define APP_EVENT_MARKER ""
+#endif
+
+#ifndef APP_EVENT_MARKER_SUFFIX
+#define APP_EVENT_MARKER_SUFFIX ""
+#endif
+
+#define SYS_YIELD 1
+#define SYS_DEBUG_WRITE 60
 #define SYS_IPC_SEND 20
-#define SYS_IPC_RECV 21
 #define SYS_IPC_CREATE_PORT 22
 #define SYS_IPC_CONNECT 23
+#define SYS_IPC_RECV_OWNED 133
 
 #define COMP_CREATE_WINDOW 1
 #define COMP_DESTROY_WINDOW 2
 #define COMP_UPDATE_TREE 3
+#define COMP_INPUT_EVENT 11
 #define COMP_CLOSE_REQUEST 12
+
+/* Syscall 20 copies the message bytes only when a4 holds this tag; any other
+ * value sends metadata alone (src/os/kernel/ipc/syscall_ipc.spl). */
+#define IPC_COPIED_SERVICE_TAG (-1)
+
+/* Largest envelope: 32-byte header and one 4 KiB payload page. */
+#define IPC_WIRE_HEADER 32
+#define IPC_WIRE_CAPACITY 4128
+#define IPC_EAGAIN 11
+
+/* WmEventType.MouseDown.to_u32() (src/lib/common/window_protocol/geometry.spl) */
+#define WM_EVENT_MOUSE_DOWN 2
 
 static size_t _strlen_local(const char *s) {
     size_t n = 0;
@@ -103,36 +131,67 @@ static uint64_t _read_u64(const uint8_t *ptr) {
 
 static int _ipc_send(uint64_t dst_port, uint64_t src_port, const uint8_t *data, uint64_t len) {
     return (int)simpleos_syscall(SYS_IPC_SEND, (int64_t)dst_port, (int64_t)src_port,
-                                 (int64_t)(uintptr_t)data, (int64_t)len, 0);
+                                 (int64_t)(uintptr_t)data, (int64_t)len,
+                                 IPC_COPIED_SERVICE_TAG);
 }
 
-static int _ipc_recv_payload(uint64_t app_port, int blocking, uint8_t *out, size_t out_cap) {
-    int64_t msg_raw = simpleos_syscall(
-        SYS_IPC_RECV,
-        (int64_t)app_port,
-        blocking ? (int64_t)0xFFFFFFFFu : 0,
-        blocking ? 0 : 1,
-        0,
-        0
-    );
-    if (msg_raw <= 0) {
+static void _debug_write(const char *s) {
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        simpleos_syscall(SYS_DEBUG_WRITE, (int64_t)(uint8_t)s[i], 0, 0, 0, 0);
+    }
+}
+
+static void _debug_write_u64(uint64_t value) {
+    char digits[21];
+    size_t at = sizeof(digits) - 1;
+    digits[at] = '\0';
+    do {
+        digits[--at] = (char)('0' + (int)(value % 10u));
+        value /= 10u;
+    } while (value > 0);
+    _debug_write(digits + at);
+}
+
+/* Wait for one message and copy its payload to `out`. Returns the payload
+ * length (cut to out_cap), or -1 when the port can no longer be read.
+ *
+ * Syscall 133 copies the envelope into this process: a 32-byte header with the
+ * payload length at +24, then the payload. Syscall 21 returns a kernel address
+ * instead, which a ring-3 program may not read. 133 never blocks, so yield
+ * while the queue is empty (same loop as src/os/userlib/fs.spl). */
+static int _ipc_recv_payload(uint64_t app_port, uint8_t *out, size_t out_cap) {
+    /* .bss, not the small guest stack; the client has one thread. */
+    static uint8_t wire[IPC_WIRE_CAPACITY];
+    int64_t received;
+    for (;;) {
+        received = simpleos_syscall(SYS_IPC_RECV_OWNED, (int64_t)app_port,
+                                    (int64_t)(uintptr_t)wire, (int64_t)sizeof(wire), 0, 0);
+        if (received != -IPC_EAGAIN) {
+            break;
+        }
+        simpleos_syscall(SYS_YIELD, 0, 0, 0, 0, 0);
+    }
+    if (received < IPC_WIRE_HEADER || received > IPC_WIRE_CAPACITY) {
         return -1;
     }
 
-    const uint8_t *msg = (const uint8_t *)(uintptr_t)msg_raw;
-    uint32_t payload_len = _read_u32(msg + 24);
-    const uint8_t *payload = msg + 32;
-    if ((size_t)payload_len > out_cap) {
-        payload_len = (uint32_t)out_cap;
+    size_t payload_len = _read_u32(wire + 24);
+    if (payload_len > (size_t)received - IPC_WIRE_HEADER) {
+        return -1;
     }
-    for (uint32_t i = 0; i < payload_len; i++) {
-        out[i] = payload[i];
+    if (payload_len > out_cap) {
+        payload_len = out_cap;
+    }
+    for (size_t i = 0; i < payload_len; i++) {
+        out[i] = wire[IPC_WIRE_HEADER + i];
     }
     return (int)payload_len;
 }
 
 static uint64_t _connect_compositor(uint64_t *app_port_out) {
     static const char kPortName[] = "compositor";
+    /* Anonymous on purpose: the kernel reads the method word only from an
+     * anonymous port's message, and naming a port needs IpcListen. */
     int64_t app_port = simpleos_syscall(SYS_IPC_CREATE_PORT, 0, 0, 0, 0, 0);
     if (app_port <= 0) {
         return 0;
@@ -176,7 +235,7 @@ static uint64_t _create_window(uint64_t compositor_port, uint64_t app_port) {
     }
 
     uint8_t reply[64];
-    int reply_len = _ipc_recv_payload(app_port, 1, reply, sizeof(reply));
+    int reply_len = _ipc_recv_payload(app_port, reply, sizeof(reply));
     if (reply_len < 12) {
         return 0;
     }
@@ -186,8 +245,8 @@ static uint64_t _create_window(uint64_t compositor_port, uint64_t app_port) {
     return _read_u64(reply + 4);
 }
 
-static void _update_content(uint64_t compositor_port, uint64_t app_port, uint64_t window_id,
-                            const char *content) {
+static int _send_content(uint64_t compositor_port, uint64_t app_port, uint64_t window_id,
+                         const char *content) {
     uint8_t msg[2048];
     size_t off = 0;
     size_t content_len = _strlen_local(content);
@@ -203,9 +262,14 @@ static void _update_content(uint64_t compositor_port, uint64_t app_port, uint64_
         msg[off++] = (uint8_t)content[i];
     }
 
-    if (_ipc_send(compositor_port, app_port, msg, (uint64_t)off) >= 0) {
+    return _ipc_send(compositor_port, app_port, msg, (uint64_t)off);
+}
+
+static void _update_content(uint64_t compositor_port, uint64_t app_port, uint64_t window_id,
+                            const char *content) {
+    if (_send_content(compositor_port, app_port, window_id, content) >= 0) {
         uint8_t reply[32];
-        (void)_ipc_recv_payload(app_port, 1, reply, sizeof(reply));
+        (void)_ipc_recv_payload(app_port, reply, sizeof(reply));
     }
 }
 
@@ -216,14 +280,31 @@ static void _destroy_window(uint64_t compositor_port, uint64_t app_port, uint64_
     _push_u64(msg, &off, window_id);
     if (_ipc_send(compositor_port, app_port, msg, (uint64_t)off) >= 0) {
         uint8_t reply[32];
-        (void)_ipc_recv_payload(app_port, 1, reply, sizeof(reply));
+        (void)_ipc_recv_payload(app_port, reply, sizeof(reply));
     }
 }
 
-static int _wait_for_close(uint64_t app_port, uint64_t window_id) {
+static void _write_event_marker(uint64_t window_id) {
+    if (APP_EVENT_MARKER[0] == '\0') {
+        return;
+    }
+    _debug_write(APP_EVENT_MARKER);
+    _debug_write_u64(window_id);
+    _debug_write(APP_EVENT_MARKER_SUFFIX);
+}
+
+/* Serve compositor events until the window is closed or the port is gone.
+ *   COMP_INPUT_EVENT:   method(u32) | window_id(u64) | event_type(u32) | ...
+ *   COMP_CLOSE_REQUEST: method(u32) | window_id(u64)
+ * The status reply to _send_content also arrives here; it is 4 bytes long and
+ * is skipped, so no queued event can be consumed in its place. */
+static int _serve_events(uint64_t compositor_port, uint64_t app_port, uint64_t window_id) {
     uint8_t msg[64];
     for (;;) {
-        int len = _ipc_recv_payload(app_port, 1, msg, sizeof(msg));
+        int len = _ipc_recv_payload(app_port, msg, sizeof(msg));
+        if (len < 0) {
+            return -1;
+        }
         if (len < 12) {
             continue;
         }
@@ -234,6 +315,15 @@ static int _wait_for_close(uint64_t app_port, uint64_t window_id) {
         }
         if (method == COMP_CLOSE_REQUEST) {
             return 0;
+        }
+        if (method == COMP_INPUT_EVENT && len >= 16 &&
+            _read_u32(msg + 12) == WM_EVENT_MOUSE_DOWN) {
+            /* No yield between the two: the fullscreen check wants the marker
+             * before the compositor's presented receipt. */
+            if (APP_EVENT_CONTENT[0] != '\0' &&
+                _send_content(compositor_port, app_port, window_id, APP_EVENT_CONTENT) >= 0) {
+                _write_event_marker(window_id);
+            }
         }
     }
 }
@@ -270,7 +360,7 @@ int main(int argc, char **argv) {
     }
 
     _update_content(compositor_port, app_port, window_id, content);
-    _wait_for_close(app_port, window_id);
+    _serve_events(compositor_port, app_port, window_id);
     _destroy_window(compositor_port, app_port, window_id);
     return 0;
 }
