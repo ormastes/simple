@@ -9,8 +9,9 @@ the link or made an empty file.
 use std.spec.*
 use std.nogc_sync_mut.spec.{skip}
 use std.nogc_sync_mut.io_runtime.{getpid, process_run, process_spawn_async, process_wait}
-use std.nogc_sync_mut.fs_driver.file_block_device.{FileBlockDevice}
+use std.nogc_sync_mut.fs_driver.file_block_device.{FileBlockDevice, file_block_device_open_existing_v1}
 use std.nogc_sync_mut.io.retained_file.{retained_existing_file_fd_v1}
+use std.nogc_sync_mut.io.retained_file_flags_v1.{retained_linux_file_flags_for_v1}
 
 val DIR = "/tmp/simple_block_open_race_{getpid()}"
 
@@ -57,4 +58,22 @@ describe "FileBlockDevice.open while the path changes":
         expect(retained_existing_file_fd_v1("{DIR}/real", true).is_ok()).to_equal(true)
         val (_a, _b, missing) = process_run("test", ["-e", "{DIR}/missing"])
         expect(missing).to_equal(1)
+        val _ = process_run("rm", ["-r", DIR])
+
+    it "keeps the checked open where the architecture has no known flags":
+        # O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC from the kernel headers of each one.
+        expect(retained_linux_file_flags_for_v1("aarch64")).to_equal(0o4000 + 0o100000 + 0o2000000)
+        for arch in ["x86_64", "riscv64"]:
+            expect(retained_linux_file_flags_for_v1(arch)).to_equal(0o4000 + 0o400000 + 0o2000000)
+        expect(retained_linux_file_flags_for_v1("ppc64le")).to_equal(0)
+        # What FileBlockDevice.open does there: it opens, and refuses a link.
+        val (_o, _r, made) = process_run("sh", ["-c", "mkdir {DIR} && cd {DIR} && echo x > real && ln -s real link"])
+        expect(made).to_equal(0)
+        match file_block_device_open_existing_v1("{DIR}/real", true, false):
+            case Err(message): expect(message).to_equal("")
+            case Ok(handle):
+                expect(handle.write_all([65u8]).is_ok()).to_equal(true)
+                expect(handle.close().is_ok()).to_equal(true)
+        expect(file_block_device_open_existing_v1("{DIR}/link", true, false).is_err()).to_equal(true)
+        expect(file_block_device_open_existing_v1("{DIR}/missing", true, false).is_err()).to_equal(true)
         val _ = process_run("rm", ["-r", DIR])
