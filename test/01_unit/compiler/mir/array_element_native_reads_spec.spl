@@ -74,9 +74,12 @@ fn ae_run(source: text, name: text) -> text:
     val dir = root + "/build/test/array_element_reads"
     expect(dir_create_all(dir)).to_equal(true)
     val base = dir + "/" + name
-    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ return (int)__simple_main(); \}\n"
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\n"
     expect(file_write(base + ".ll", ir)).to_equal(true)
-    expect(file_write(dir + "/shim.c", shim)).to_equal(true)
+    # The variables of the module get their first values before `main`.
+    val prepare = if ir.contains("@__simple_global_initialize_ae("): "void __simple_global_initialize_ae(void);\n#define PREPARE __simple_global_initialize_ae()\n" else: "#define PREPARE\n"
+    val entry = prepare + "int main(void) \{ PREPARE; return (int)__simple_main(); \}\n"
+    expect(file_write(dir + "/shim.c", shim + entry)).to_equal(true)
     var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
         "-ffunction-sections", "-fdata-sections", base + ".ll", dir + "/shim.c"]
     for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
@@ -103,6 +106,18 @@ describe "Elements read from an array, native":
         it "reads characters like the interpreter does":
             step("Run the [char] fixture: compare, print and store the element")
             expect(ae_run(file_read(AE_DIR + "chars.spl"), "chars")).to_equal(AE_CHARS)
+        it "stops past the end after a function made the array shorter":
+            step("The length is 1 after the call, so the second read of index 1 stops")
+            expect(ae_run(file_read(AE_DIR + "shrunk_by_function.spl"), "shrunk_by_function")).to_equal("exit 97 after: in range 5\nlength 1\n")
+        it "stops past the end after another function made an array of the module shorter":
+            step("Each read loads the array of the module again; its first size is no proof")
+            expect(ae_run(file_read(AE_DIR + "shrunk_module_array.spl"), "shrunk_module_array")).to_equal("exit 97 after: in range 5\nlength 1\n")
+        for name in ["shrunk_by_method", "shrunk_through_row"]:
+            it "never reads past the end of an array that something else made shorter: {name}":
+                step("The read gives the element or stops; it does not give 0")
+                val shrunk = ae_run(file_read(AE_DIR + name + ".spl"), name)
+                expect(shrunk).to_contain("in range 5\n")
+                expect(shrunk == "in range 5\npast the end 5\n" or shrunk == "exit 97 after: in range 5\n").to_equal(true)
         for (name, before) in AE_STOPS:
             it "stops at an index that names no element: {name}":
                 step("The line before prints, then the bounds check stops the program")
