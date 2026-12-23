@@ -371,7 +371,7 @@ fn mir_stmts_hir_types_agree(a: HirType, b: HirType, symbols: SymbolTable) -> bo
         case _:
             false
 
-fn mir_stmts_unambiguous_array_elem_hir(elem: MirType, symbols: SymbolTable, span: Span) -> HirType?:
+pub fn mir_stmts_unambiguous_array_elem_hir(elem: MirType, symbols: SymbolTable, span: Span) -> HirType?:
     match elem.kind:
         case MirTypeKind.Struct(sym):
             if enum_payload_nominal_kind(sym, symbols) != 0:
@@ -1411,6 +1411,17 @@ impl MirLowering:
             return copied
         None
 
+    me note_element_alias_v1(symbol_id: i64, init: HirExpr, init_local: LocalId, struct_sym: text?, copied: bool, span: Span):
+        """Remember a binding that shares a record with the array or dictionary it was read from."""
+        if copied or struct_sym == None:
+            return
+        val record: text = struct_sym ?? ""
+        if self.class_type_names.contains(record):
+            return
+        match init.kind:
+            case HirExprKind.Index(_, _): self.element_alias_lines[symbol_id] = init.span.line
+            case _: ()
+
     fn struct_symbol_for_layout_key(layout_key: text) -> SymbolId?:
         """Resolve a module-qualified record layout key (`mod::Name`) back to
         its HIR struct symbol. Since c269515e62b the for-in element owner is
@@ -2422,6 +2433,7 @@ impl MirLowering:
                             None
                         else:
                             self.maybe_copy_struct_value(init_local, struct_sym, alias_reads_existing_record)
+                        self.note_element_alias_v1(symbol_value_id, let_init, init_local, struct_sym, struct_copy.is_some(), span)
                         if val copy_local = struct_copy:
                             self.bind_local(symbol_value_id, copy_local)
                         elif struct_is_place_iso:
@@ -3037,6 +3049,8 @@ impl MirLowering:
         self.ensure_imported_global_initialized(symbol_id)
         """Emit the write-back for an assignment to a local variable target
         (shared by the `Var` and `NamedVar` lvalue cases)."""
+        if op.is_none() and self.element_alias_lines.contains(symbol_id):
+            self.element_alias_lines[symbol_id] = -1
         if symbol_id < 0:
             self.error_fatal("assignment target has no resolved symbol", Some(span))
         elif self.global_symbol_ids.contains(symbol_id) and self.find_global_static(symbol_id).?:
@@ -3525,6 +3539,7 @@ impl MirLowering:
                 # lowered `receiver` and the SAME `field_index` the store uses:
                 # the place is resolved exactly once, so a receiver expression
                 # with side effects still runs exactly once.
+                self.warn_element_alias_write_v1(target)
                 # A `T?` record receiver stores into the record, not its Option box.
                 val receiver: LocalId = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
                 var rhs_value = value_local
