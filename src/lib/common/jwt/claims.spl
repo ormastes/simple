@@ -1,6 +1,6 @@
 # JWT Claims — helpers for inspecting a decoded JWT claims list.
 #
-# Provides: get_claim, has_claim, current_timestamp.
+# Provides: get_claim, has_claim, current_timestamp, numeric_date_seconds.
 
 @unsafe(reason: "raw wall-clock microsecond provider; negative i64 sentinel is failure", capabilities: [ffi])
 extern fn rt_time_now_unix_micros() -> i64
@@ -14,6 +14,31 @@ fn current_timestamp() -> Result<i64, text>:
     if micros < 0:
         return Err("JWT clock unavailable")
     Ok(micros / 1000000)
+
+# The whole seconds of a NumericDate (RFC 7519, section 2: a number, with a
+# fraction or without). A fraction counts as a full second with `round_up`,
+# which nbf needs, and is dropped otherwise. Refused: a sign, an exponent, and
+# more than 15 digits of whole seconds, which might not fit an i64.
+@allow(primitive_api)  # reason: seconds since the epoch, as in the claim
+pub fn numeric_date_seconds(raw: text, round_up: bool) -> Result<i64, text>:
+    var seconds: i64 = 0
+    var point = -1
+    var fraction = false
+    for i in 0..raw.byte_len():
+        val code = raw.byte_at(i) as i64
+        if code == 46 and point < 0:
+            point = i
+        elif code < 48 or code > 57:
+            return Err("not a number of seconds")
+        elif point >= 0:
+            fraction = fraction or code != 48
+        else:
+            if i >= 15:
+                return Err("time out of range")
+            seconds = seconds * 10 + (code - 48)
+    if raw == "" or point == 0:
+        return Err("not a number of seconds")
+    Ok(if round_up and fraction: seconds + 1 else: seconds)
 
 # Look up a claim by key in the decoded pairs list.
 # Returns the claim value as text, or "" if not found.
