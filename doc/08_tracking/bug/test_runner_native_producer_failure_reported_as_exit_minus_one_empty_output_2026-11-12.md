@@ -1,6 +1,6 @@
 # Test runner reports a failed native producer as `exit=-1, limit=infrastructure` with empty output (2026-11-12)
 
-Status: CLOSED 2026-12-23 (a real failing Stage 2 compile returns exit=1 and its error text). Earlier: WAIT-VERIFY (P2) — pure-Simple + C runtime fixes landed; awaiting rebuilt toolchain binary + Stage 2 native producer recheck
+Status: WAIT-VERIFY (P2) — pure-Simple + C runtime fixes landed; awaiting rebuilt toolchain binary + Stage 2 native producer recheck
 
 ## Symptom
 Four specs of `test/01_unit/lib/common/config_core` through the Stage 2-built runner (PR #8510

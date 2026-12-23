@@ -1,7 +1,7 @@
 # Phase 2: private SFFI helper imports reach the linker undeclared
 
 Canonical ID: `phase2_private_sffi_cross_owner_export_unresolved_2026-10-27`.
-Status: CLOSED 2026-12-23 (native facade program links and runs on the admitted Stage 2). Resolution (owner decision 7: cross-module private access is an error): the proper path is public owner facades (driver_parse_*_v1) with explicit imports, now the permanent design, not a workaround; private-inline wildcard export is intentionally unsupported. Compile retry pending.
+Status: VERIFICATION PENDING (2026-12-23: the original form builds and runs on an admitted Stage 2; a regression spec for it is missing, see the last section). The consumers use public owner facades (driver_parse_*_v1) with explicit imports, and that design stays.
 Severity: build-blocking. DB reconciliation pending: no admitted full CLI is
 available to update the authoritative bug DB in this lane.
 
@@ -60,4 +60,25 @@ evidence; a successful public-facade build does not prove the language bug fixed
 Evidence (2026-11-09): test/01_unit/compiler/driver/source_parse_public_boundary_spec.spl pins the decision (public driver_parse_*_v1 facades exist; selected/streaming/retained consumers use explicit imports, no wildcard import, no consumer SFFI aliases). Run from a worktree of this head (CWD=worktree): GREEN outcome=OK executed=1 passed=1; RED with `pub` removed from driver_parse_exit_v1: outcome=ERROR failed=1. Compile retry of the Phase 2 command still pending (hence verification-pending).
 
 ## Status 2026-11-25 — stale `@workaround` tags removed (permanent public facade retained)
-- Per owner decision 7, the public `driver_parse_*_v1` facades and explicit imports in `driver_source_parse_{support,retained,selected,streaming}.spl` are permanent architecture (pinned by `source_parse_public_boundary_spec.spl`, 1/1 PASS). Replaced the 4 stale `@workaround` comments with normal design comments.
+- The public `driver_parse_*_v1` facades and explicit imports in `driver_source_parse_{support,retained,selected,streaming}.spl` are permanent architecture (pinned by `source_parse_public_boundary_spec.spl`, 1/1 PASS). Replaced the 4 stale `@workaround` comments with normal design comments.
+
+## 2026-12-23: the original form on an admitted Stage 2
+
+`test/fixtures/repro/vpclean_l2/private_original/` has the original form: private `@always_inline` helpers whose names
+start with `_sffi_`, an explicit `export` of them, and a consumer in the same directory with `use owner.*`. It was copied
+out of `test/`, because an importer below `test/` is exempt from the private import rule.
+
+Compiler: admitted Stage 2, sha256 `12300caf1aed`, source `eefba6a212f`.
+
+| Command | Result |
+|---|---|
+| `native-build --entry-closure --backend llvm` | exit 0, program prints PASS |
+| `compile --format=native --backend=cranelift` | exit 0, program prints PASS |
+| the same `compile` with `SIMPLE_STRICT_PRIVATE_IMPORTS=1` | exit 0, program prints PASS |
+
+No log has an undeclared global. The fixture has two of the seven helpers, calls the externs directly, and was never seen
+failing on an affected producer. The row stays held until a regression spec builds this form, and a run on an affected
+producer fails or the owner accepts the passing run alone.
+
+This record cited an "owner decision 7" for the rule that cross-module private access is an error. No owner document with
+that decision was found, so the citation is removed here. Four comments in `driver_source_parse_*.spl` still have it.
