@@ -3207,6 +3207,43 @@ fn test_runtime_inputs_fingerprint_tracks_unlisted_runtime_files() {
     assert_ne!(last, runtime_inputs_fingerprint(&root, &["a.c"]).unwrap());
 }
 
+/// Two edits of the same length must not cancel. A digest that only multiplies
+/// keeps a change in the last byte of a word in its top byte, and one value of
+/// the last byte of the next word then restores the old digest.
+#[test]
+fn test_runtime_inputs_fingerprint_sees_two_edits_in_one_unlisted_file() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.c"), b"int a;\n").unwrap();
+    let header = temp.path().join("b.h");
+    let original = *b"#define A 0\n#define B 0\n";
+    std::fs::write(&header, original).unwrap();
+    let first = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+
+    let mut edited = original;
+    edited[7] = b'4';
+    for last in 0..=255_u8 {
+        edited[15] = last;
+        std::fs::write(&header, edited).unwrap();
+        let next = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+        assert_ne!(first, next, "byte 7 changed and byte 15 set to {last} gave the first digest");
+    }
+}
+
+/// An unlisted file that cannot be read does not stop the build; its name is
+/// still part of the digest.
+#[cfg(unix)]
+#[test]
+fn test_runtime_inputs_fingerprint_survives_a_dangling_link() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.c"), b"int a;\n").unwrap();
+    let first = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+
+    std::os::unix::fs::symlink("user@host.1234:1", temp.path().join(".#a.c")).unwrap();
+    let linked = runtime_inputs_fingerprint(temp.path(), &["a.c"]).expect("a dangling link is not an error");
+    assert_ne!(first, linked);
+    assert!(runtime_inputs_fingerprint(temp.path(), &["a.c", "gone.c"]).is_none());
+}
+
 #[test]
 fn test_core_c_runtime_target_flags_cover_aarch64_atomics_and_riscv_vectors() {
     use simple_common::target::{Target, TargetArch, TargetOS};
