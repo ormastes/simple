@@ -24,8 +24,6 @@
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#include <openssl/core_names.h>
-#include <openssl/params.h>
 #endif
 
 const char *rt_byte_char(int64_t value) {
@@ -78,21 +76,10 @@ const char *rt_rsa_decrypt_with_len(const char *ciphertext, int64_t ct_len,
         EVP_PKEY_CTX_set_rsa_padding(context, RSA_PKCS1_PADDING) <= 0) {
         goto done;
     }
-#if defined(OSSL_ASYM_CIPHER_PARAM_IMPLICIT_REJECTION)
-    {
-        unsigned int implicit_rejection = 0;
-        OSSL_PARAM params[] = {
-            OSSL_PARAM_construct_uint(OSSL_ASYM_CIPHER_PARAM_IMPLICIT_REJECTION,
-                                      &implicit_rejection),
-            OSSL_PARAM_construct_end()
-        };
-        /* OpenSSL 3.2+ defaults to implicit rejection for PKCS#1 v1.5
-         * decryption. That can return synthetic plaintext on bad padding,
-         * which this legacy ABI cannot distinguish from real plaintext. Keep
-         * explicit-error behavior; if the provider cannot honor it, fail. */
-        if (EVP_PKEY_CTX_set_params(context, params) <= 0) goto done;
-    }
-#endif
+    /* Implicit rejection stays on where OpenSSL has it (3.2+ and backports):
+     * bad padding gives a random plaintext of any length, not an error, so the
+     * time does not tell whether the padding was right. The caller must check
+     * the content (usable_pre_master_secret). */
 
     if (EVP_PKEY_decrypt(context, NULL, &plaintext_len,
                          (const unsigned char *)ciphertext,
