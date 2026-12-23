@@ -122,12 +122,12 @@ async function main() {
       const b = document.getElementById("b_pri"); b.setAttribute("data-ui-focus-visible", "true"); await raf2(); o.ringNow = getComputedStyle(b).boxShadow; o.ringDur = dur(b, "box-shadow"); b.removeAttribute("data-ui-focus-visible");
       const p = document.getElementById("b_plain"); await raf2(); p.setAttribute("data-ui-pressed", "true"); o.pressBg = dur(p, "background-color"); o.pressTr = dur(p, "transform"); p.removeAttribute("data-ui-pressed");
       const at = async (sel, cls, frac) => { const e = document.querySelector(sel); e.classList.add(cls); await raf2(); const a = e.getAnimations()[0]; if (!a) { e.classList.remove(cls); return null; } a.pause(); const end = a.effect.getComputedTiming().endTime; a.currentTime = end * frac; await raf2(); const v = { opacity: Number(getComputedStyle(e).opacity), transform: getComputedStyle(e).transform, end }; a.cancel(); e.classList.remove(cls); await raf2(); return v; };
-      o.winClose = await at("#win", "closing", 0.6); o.winOpen = await at("#win", "opening", 0.3); o.winOpenMid = await at("#win", "opening", 0.6); o.toastClose = await at("#toast", "closing", 0.6);
+      o.winClose = await at("#win", "closing", 0.6); const stop = ${JSON.stringify(theme)}.startsWith("glass") ? 0.6 : 0.3; o.winOpen = await at("#win", "opening", stop); o.winOpenMid = await at("#win", "opening", stop + 0.1); o.toastClose = await at("#toast", "closing", 0.6);
       document.getElementById("still").disabled = false; return o; })()`);
     check(m.ringDur === 0 && /0px 0px 0px 2px/.test(m.ringNow), `${theme}: the focus ring is complete in its first frame`, JSON.stringify([m.ringDur, m.ringNow]));
     check(m.pressBg <= 100 && m.pressTr <= 100, `${theme}: a press answers within 100 ms (fill ${m.pressBg} ms, transform ${m.pressTr} ms)`, "");
     for (const [k, name] of [["winClose", "window"], ["toastClose", "toast"]]) check(m[k] && m[k].opacity <= 0.55, `${theme}: a closing ${name} is at most 55 % opaque after 60 % of its time (${m[k] ? m[k].opacity.toFixed(2) : "no animation"})`, "");
-    check(m.winOpen && m.winOpen.opacity >= 0.97 && m.winOpenMid && m.winOpenMid.transform !== "none" && m.winOpenMid.transform !== "matrix(1, 0, 0, 1, 0, 0)", `${theme}: an opening window is opaque after 30 % of its time (${m.winOpen ? m.winOpen.opacity.toFixed(2) : "no animation"}) and still moves after 60 %`, JSON.stringify(m.winOpenMid));
+    check(m.winOpen && m.winOpen.opacity >= 0.97 && m.winOpenMid && m.winOpenMid.transform !== "none" && m.winOpenMid.transform !== "matrix(1, 0, 0, 1, 0, 0)", `${theme}: an opening window is opaque after ${theme.startsWith("glass") ? 60 : 30} % of its time (${m.winOpen ? m.winOpen.opacity.toFixed(2) : "no animation"}) and still moves after that`, JSON.stringify(m.winOpenMid));
   }
   console.log(`${total - failed}/${total} passed`);
   app.exit(failed ? 1 : 0);

@@ -170,7 +170,7 @@ q("--ui-control-border", "rgba(255,255,255,0.12)", "rgba(10,20,40,0.14)", "rgba(
 fam("--ui-control-radius", "999px", "6px");
 q("--ui-control-shadow", "none", "var(--ui-shadow-1)", "none", "var(--ui-shadow-1)");
 all("--ui-control-hover-text", "var(--ui-fg)");
-q("--ui-control-hover-background", "rgba(58,61,69,0.56)", "rgba(214,224,238,0.88)", "var(--app-surface-hover)", "rgba(210,214,226,0.88)");
+q("--ui-control-hover-background", "rgba(58,61,69,0.56)", "rgba(230,238,250,0.92)", "var(--app-surface-hover)", "rgba(210,214,226,0.88)");
 q("--ui-control-hover-border", "var(--app-border-strong)", "rgba(10,20,40,0.34)", "var(--app-border-strong)", "rgba(17,19,24,0.34)");
 all("--ui-control-hover-shadow", "var(--ui-shadow-1)");
 fam("--ui-interaction-transition",
