@@ -66,8 +66,10 @@ Limits:
   repository root and do not get the setting: `live-kms-security.yml` (4), `pure-simple-cross-host-qualification.yml` (3),
   `simple-strict-lints.yml` (1). They use the seed to run specs or lints. Release builds, `build-seed.shs` and the
   bootstrap do get it.
+- Library builds from the repository root miss it too: `simple-runtime` in `rust-bootstrap-multiplatform.yml` (uploaded),
+  `build-coherent-frozen-provider.shs`, `check-native-all-atomic-write-provider.shs`, `check-simpleos-qemu-host-gpu-2d.shs`.
 - A `SOURCE_DATE_EPOCH` set by the caller wins.
 - An existing target directory keeps the old time until a clean build.
 - MSVC `cl.exe` ignores the variable. `clang-cl` was not tested.
 
-Remaining: these eight calls, the same two builds on Windows, and the Stage 3 check. Details: `doc/08_tracking/evidence/vpclean_l3b_2026-12-23.md`.
+Remaining: these eight calls and the library builds, the same two builds on Windows, and the Stage 3 check. Details: `doc/08_tracking/evidence/vpclean_l3b_2026-12-23.md`.
