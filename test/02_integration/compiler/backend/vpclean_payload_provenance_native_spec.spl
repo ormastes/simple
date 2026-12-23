@@ -1,0 +1,68 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Native payload and receiver provenance
+
+Compiles small programs to native code, runs them and checks their exit status
+and final line. Each program holds the original source form of one reported
+fault, without the library workaround that once hid it:
+
+- a174_aggregate_receiver_provenance_2026_10_16
+- gzip_optional_collection_payload_provenance_2026_10_21
+- gzip_untyped_reader_byte_array_text_dispatch_2026_10_21
+- phase2_runner_empty_limit_classification_2026_10_28
+- adaptive_map_nil_payload_key_presence_2026-09-27
+- enum_named_payload_default_dropped_2026_10_16
+
+`SIMPLE_BIN` selects the compiler under test and must name a self-hosted
+compiler. The Rust bootstrap seed is refused, not skipped, because a run that
+builds nothing native proves nothing.
+"""
+
+# @tag: integration, compiler, native
+
+use std.spec.*
+use std.io_runtime.{process_run_timeout, env_get_opt, file_exists, dir_create_all}
+use app.io.sysinfo_ops.{getpid}
+
+val FIXTURES = "test/fixtures/repro/vpclean_l2"
+
+fn compiler_under_test() -> text:
+    env_get_opt("SIMPLE_BIN") ?? ""
+
+fn native_last_line(name: text) -> text:
+    val compiler = compiler_under_test()
+    if compiler == "":
+        return "SIMPLE_BIN is not set"
+    val output_dir = "build/tmp/vpclean_payload_provenance_{getpid()}"
+    if not dir_create_all(output_dir):
+        return "cannot create {output_dir}"
+    val binary = "{output_dir}/{name}"
+    val (_out, build_err, build_code) = process_run_timeout(compiler, [
+        "compile", "{FIXTURES}/{name}.spl", "--format=native", "--backend=cranelift", "-o", binary
+    ], 2400000)
+    if build_code != 0 or not file_exists(binary):
+        return "build exit {build_code}: {build_err}"
+    val (run_out, run_err, run_code) = process_run_timeout(binary, [], 60000)
+    val lines = run_out.trim().split("\n")
+    if run_code != 0:
+        return "run exit {run_code}: {run_out} {run_err}"
+    lines[lines.len() - 1]
+
+describe "native payload and receiver provenance":
+    slow_it "keeps the row type through a dictionary of tables":
+        expect(native_last_line("a174_aggregate_receiver")).to_equal("PASS a174 aggregate receiver")
+
+    slow_it "keeps the payload of a guarded optional collection":
+        expect(native_last_line("optional_collection_local_counter")).to_equal("PASS optional collection provenance checks=20")
+
+    slow_it "converts an untyped byte element as a number":
+        expect(native_last_line("untyped_byte_reader")).to_equal("PASS untyped byte reader checks=6")
+
+    slow_it "binds both fields of a Result tuple pattern":
+        expect(native_last_line("result_tuple_pattern")).to_equal("PASS result tuple pattern checks=8")
+
+    slow_it "keeps a key whose optional value is nil until it is removed":
+        expect(native_last_line("adaptive_map_nil_payload")).to_equal("PASS adaptive map nil payload")
+
+    slow_it "gives an omitted enum payload field its declared default":
+        expect(native_last_line("enum_named_default")).to_equal("PASS enum named default checks=3")
