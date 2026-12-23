@@ -65,6 +65,15 @@ fn binding_join_arm_conflicts(left: HirType, right: HirType) -> bool:
         return false
     not hir_types_equal(left, right)
 
+fn hir_type_has_f32_part_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Float(bits): bits == 32
+        case HirTypeKind.Tuple(slots):
+            for slot in slots:
+                if hir_type_has_f32_part_v1(slot): return true
+            false
+        case _: false
+
 impl HirLowering:
     # Check the unprojected source: Some(Result) is optional, while a Result
     # itself is not a presence carrier. Keep the existing kind-only transport.
@@ -147,7 +156,8 @@ impl HirLowering:
                 match left_type.kind:
                     case HirTypeKind.Optional(inner): return inner
                     case _: ()
-                return self.binding_source_type(fallback)
+                # A left side of unknown type decides nothing: the fallback
+                # alone must not narrow `(d.get("k") ?? g) * 1.0` to f32.
             case _: ()
         direct
 
@@ -1871,9 +1881,9 @@ impl HirLowering:
                 # be an f32 too (decision 13).
                 # The declared tuple type is asked: `local_tuple_types` of
                 # `val t: (f32, i64) = (0.1, 1)` holds the literal's f64.
-                val part_is_f32 = i < td_declared.len() and (match td_declared[i].kind:
-                    case HirTypeKind.Float(bits): bits == 32
-                    case _: false)
+                # A part that is itself a tuple with an f32 in it keeps its
+                # type too, for `val (a, b) = t; val (u, w) = a`.
+                val part_is_f32 = i < td_declared.len() and hir_type_has_f32_part_v1(td_declared[i])
                 val binding_type = if part_is_f32: td_declared[i] else: self.binding_payload_type(idx_expr)
                 val psym = self.symbols.define(pname, SymbolKind.Variable, binding_type, span, Visibility.Private, is_mut, nil)
                 self.local_annotation_provenance[psym.id] = false
