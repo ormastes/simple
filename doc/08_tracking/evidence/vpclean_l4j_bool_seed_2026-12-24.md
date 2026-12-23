@@ -1,6 +1,6 @@
 # Bool parameter on a Rust seed, 2026-12-24
 
-Lane vpclean-l4, linux_aarch64. Row `bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04`. Held.
+Lane vpclean-l4, linux_aarch64. Row `bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04`. Open: the seed fault below is not repaired on release.
 
 Seed `seed-rel-4741e5d`, sha256 `3165b851551b9dd259f617314fd6e2aaaac9d4d7cf94415d54deef340207207d`. Tree `ae37f33d51d13d4bea7f005690e8ae1d89bfc4ce`.
 
@@ -21,7 +21,8 @@ Seed `seed-rel-4741e5d`, sha256 `3165b851551b9dd259f617314fd6e2aaaac9d4d7cf94415
 | `opt_nil().?`, and `o.?` with `o = opt_nil()` | `got=false` | **refused, E1003** |
 
 The last line is the same without `SIMPLE_JIT_STRICT` and on seed `457c6e4a4ba5`. Seed `7822808ad2d7` (5 December)
-prints `got=false` in both modes.
+prints `got=false` in both modes. The row `seed_presence_test_of_false_or_zero_in_bool_slot_2026-12-24` of lane rel100-c21f-lane-a names this
+refusal and reports its repair in progress; release `c47042a8a51` does not have the repair.
 
 ## Why the literal scenarios fail
 
