@@ -1,7 +1,7 @@
 # Self-hosted compiler: `**` on floats answers 1.0
 
 - **Date:** 2026-12-23
-- **Status:** VERIFICATION_PENDING (repaired in source; needs a runtime archive built from the repaired source)
+- **Status:** VERIFICATION_PENDING (2026-12-23: right on Stage 2 `e5941fe64de1`; `power_remainder.spl` still stops there at a u64 exponent, `selfhosted_run_u64_pow_large_exponent_refused_2026-12-23`)
 - **Severity:** P1, a wrong value without an error
 - **Component:** Rust runtime archive `libsimple_native_all.a`
 

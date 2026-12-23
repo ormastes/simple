@@ -1175,6 +1175,10 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         _hir_cache_reject("absent")
         return None
     val raw = hir_cache_entry_read_v1(path)
+    # Removed between the check above and the read: absent, not damaged.
+    if raw == "" and not file_exists(path):
+        _hir_cache_reject("absent")
+        return None
     val expected_header = if parser_binding != "": "spl-hircache-v5-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
     val entry = hir_cache_entry_parse(raw, expected_header, parser_binding)
     if entry.reason != "":
@@ -2560,6 +2564,8 @@ pub fn hir_unit_import_iface_wait_ms_v1(raw: text) -> i64:
         index = index + 1
     trimmed.to_int() ?? 60000
 
+var _hir_unit_import_entry_vanished: bool = false
+
 # Interface-only provider HIR for an import row the unit does not own, via the
 # provider's .hirkey sidecar. None on a missing/corrupt sidecar or cache miss.
 # reason: raw ledger path/key/binding strings matching sibling hir_shard_* helpers
@@ -2569,16 +2575,29 @@ pub fn hir_unit_import_interface_load_v1(queue: text, path: text, library_mode: 
         val _settled = hir_shard_provider_settle_wait_v1(queue, path, wait_ms)
     val (key, binding) = hir_shard_key_sidecar_read_v1(queue, path)
     if key == "":
+        _hir_unit_import_entry_vanished = false
         print "[unit-tldr] import interface-hir miss reason=no-sidecar path={path}"
         return None
     # A per-file unit import: this is the arm that keeps forwarder bodies,
     # and can safely prune unreferenced foreign callable replica rows.
+    val absent_before = hir_cache_rejected("absent")
     val loaded = hir_cache_load_parsed_v1(key, binding, path, library_mode, true, true, true)
+    _hir_unit_import_entry_vanished = hir_cache_rejected("absent") > absent_before
     if loaded.?:
         print "[unit-tldr] import interface-hir hit path={path}"
     else:
         print "[unit-tldr] import interface-hir miss reason=cache path={path}"
     loaded
+
+# True when the last hir_unit_import_interface_load_v1 missed because the entry
+# its sidecar names is gone: the cache directory is shared, so another build's
+# sweep can remove an entry this build published. Recorded by the load itself,
+# so a peer that stores the entry again meanwhile cannot hide the miss. An entry
+# that is there but does not load (corrupt, foreign) is not "vanished".
+# reason: yes/no predicate about the last load, as the sibling hir_unit_import_* helpers
+@allow(primitive_api)
+pub fn hir_unit_import_entry_vanished_v1() -> bool:
+    _hir_unit_import_entry_vanished
 
 # Number of concurrent unit owners encoded in a ledger owner id
 # ("<i>/<n>@<gen>~h<round>"), or 0 when the id has no "/<n>" part.

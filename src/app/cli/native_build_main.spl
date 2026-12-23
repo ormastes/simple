@@ -106,7 +106,8 @@ use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
 use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_reaped_stopped_v1, parse_shard_reap_v1, PARSE_SHARD_DEATH_GRACE_MS_V1,
     shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1, shard_child_wait_bounded_rss_v1,
-    SHARD_CHILD_RSS_CAP_CODE_V1, shard_proc_children_v1, shard_proc_subtree_rss_kib_v1}
+    SHARD_CHILD_RSS_CAP_CODE_V1, shard_proc_children_v1, shard_proc_subtree_rss_kib_v1,
+    shard_cgroup_used_kib_v1, shard_pool_breach_confirmed_v1, shard_worker_kill_tree_v1}
 use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
     shard_pool_live_probe_scope_end_v1}
 use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1, native_build_pool_crash_summary_v1, native_build_file_worker_pool_fail_reason_v1, native_build_spawn_starvation_reason_v1}
@@ -1855,6 +1856,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # Says once per pool when the probe ran unscoped (its garbage then leaks).
     var probe_scope_noted = false
     # Same, once per pool, for the HIR steady-tick check's scope.
+    # Says once per pool that an over-cap sum was not confirmed by the cgroup.
+    var overcount_noted = false
     while pending.len() > 0 and not hir_shard_recovery_blocked(queue_dir):
         var replacements: [i64] = []
         # Slot pool, not waves: a worker starts as soon as any of the
@@ -1887,6 +1890,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var rss_breach_pid: i64 = -1
         var rss_breach_slot_kib: i64 = 0
         var rss_breach_total_kib: i64 = 0
+        var rss_breach_cgroup_kib: i64 = 0
         # Inputs and value of the last exported MIR peer count (-1 = none yet).
         var peers_window: i64 = -1
         var peers_headroom: i64 = -1
@@ -1920,6 +1924,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 var breach_pid: i64 = -1
                 var breach_slot_kib: i64 = 0
                 var breach_total_kib: i64 = 0
+                var breach_cgroup_kib: i64 = 0
                 if on_linux and label == "hir-shard":
                     children_peak_kib = native_build_live_children_peak_kib_v1(native_build_proc_children_v1(getpid()))
                 elif on_linux:
@@ -1949,9 +1954,15 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                         val coord_rss_kib = proc_status_kib(self_status, "VmRSS:")
                         val total_tree_rss_kib = workers_rss_kib + (if coord_rss_kib > 0: coord_rss_kib else: 0)
                         if shard_pool_subtree_rss_breach_kib_v1(enforced_tree_cap_kib, total_tree_rss_kib):
-                            breach_pid = heaviest_slot_pid
-                            breach_slot_kib = heaviest_slot_kib
-                            breach_total_kib = total_tree_rss_kib
+                            # Fork races inflate the sum; the cgroup decides.
+                            breach_cgroup_kib = shard_cgroup_used_kib_v1(pids)
+                            if shard_pool_breach_confirmed_v1(enforced_tree_cap_kib, total_tree_rss_kib, breach_cgroup_kib):
+                                breach_pid = heaviest_slot_pid
+                                breach_slot_kib = heaviest_slot_kib
+                                breach_total_kib = total_tree_rss_kib
+                            elif not overcount_noted:
+                                overcount_noted = true
+                                eprint("[{label}] tree_rss_kib={total_tree_rss_kib} is over the kill threshold of cap_kib={enforced_tree_cap_kib} but cgroup_used_kib={breach_cgroup_kib} is not; no worker killed")
                 val live_parent_peak = process_peak_rss_kb()
                 tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
                     if live_parent_peak > 0: live_parent_peak else: -1)
@@ -1959,6 +1970,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 rss_breach_pid = breach_pid
                 rss_breach_slot_kib = breach_slot_kib
                 rss_breach_total_kib = breach_total_kib
+                rss_breach_cgroup_kib = breach_cgroup_kib
                 if (not probe_scope or not probe_scope_closed) and not probe_scope_noted:
                     probe_scope_noted = true
                     eprint("[{label}] live host probe ran without a transient scope (begin={probe_scope} end={probe_scope_closed}); its garbage is not reclaimed")
@@ -2274,7 +2286,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             var b: i64 = 0
             while b < batch_pids.len():
                 if label != "hir-shard" and batch_pids[b] > 0 and batch_codes[b] == -2:
-                    batch_kills = batch_kills.push(process_kill(batch_pids[b]))
+                    batch_kills = batch_kills.push(shard_worker_kill_tree_v1(batch_pids[b]))
                 else:
                     batch_kills = batch_kills.push(false)
                 b = b + 1
@@ -2335,7 +2347,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     if first_error_line == "":
                         first_error_line = native_file_worker_first_error_line_v1(label, owner, native_file_worker_error_reason_read_v1(queue_dir, owner))
                     val exit_cause = native_build_exit_cause_field_v1(code)
-                    val rss_fields = if rss_breach_hit: " subtree_rss_kib={rss_breach_slot_kib} tree_rss_kib={rss_breach_total_kib} cap_kib={enforced_tree_cap_kib}" else: ""
+                    val rss_fields = if rss_breach_hit: " subtree_rss_kib={rss_breach_slot_kib} tree_rss_kib={rss_breach_total_kib} cap_kib={enforced_tree_cap_kib} cgroup_used_kib={rss_breach_cgroup_kib}" else: ""
                     if worker_termination == "" and (deadline_hit or rss_breach_hit or exit_cause != ""):
                         worker_termination = "owner={owner} status={state_label} exit={code}{rss_fields}{exit_cause}"
                     failed_workers = failed_workers + 1

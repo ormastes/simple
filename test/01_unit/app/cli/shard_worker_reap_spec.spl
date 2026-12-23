@@ -18,9 +18,11 @@ use app.io.env_ops.{host_os}
 use app.cli.shard_worker_reap_v1.{shard_worker_kill_stopped_v1, shard_worker_reaped_stopped_v1, shard_worker_confirm_kill_v1, parse_shard_reap_v1,
     parse_shard_abnormal_exit_v1, parse_shard_death_deadline_v1,
     shard_pool_poll_quantum_v1, shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1, shard_child_wait_bounded_rss_v1,
-    SHARD_CHILD_RSS_CAP_CODE_V1, shard_child_wait_verdict_v1, shard_exit_code_sign_restored_v1}
+    SHARD_CHILD_RSS_CAP_CODE_V1, shard_child_wait_verdict_v1, shard_exit_code_sign_restored_v1,
+    shard_cgroup_used_kib_from_v1, shard_cgroup_used_kib_v1, shard_pool_breach_confirmed_v1,
+    shard_proc_start_from_stat_v1, shard_worker_kill_tree_v1, shard_proc_children_v1}
 use app.io.process_ops.{process_spawn_async, process_wait, process_kill, process_is_running}
-use std.io_runtime.{time_now_monotonic_ms}
+use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
 use std.nogc_sync_mut.io.file_ops.{file_read}
 
 describe "shard worker kill confirmation":
@@ -187,6 +189,70 @@ describe "bounded shard child wait with enforced RSS cap":
             expect(code).to_equal(SHARD_CHILD_RSS_CAP_CODE_V1)
             expect(process_is_running(pid)).to_equal(false)
             expect(elapsed < 10000).to_equal(true)
+
+# 2026-12-23: the pool summed 27765521 KiB under a 27262976 KiB cap in a scope
+# whose lifetime memory.peak was 25017232 KiB, and killed a healthy worker.
+describe "over-cap subtree sum is confirmed by the cgroup before a kill":
+    it "does not kill when the sum is over the cap but the cgroup is under the threshold":
+        expect(shard_pool_breach_confirmed_v1(27262976, 27765521, 25017232)).to_equal(false)
+
+    it "kills a true breach":
+        expect(shard_pool_breach_confirmed_v1(27262976, 27765521, 27100000)).to_equal(true)
+
+    it "keeps the kill when the cgroup figure is unavailable":
+        expect(shard_pool_breach_confirmed_v1(27262976, 27765521, -1)).to_equal(true)
+        expect(shard_pool_breach_confirmed_v1(27262976, 27765521, 0)).to_equal(true)
+
+    it "never kills on the cgroup figure alone":
+        expect(shard_pool_breach_confirmed_v1(27262976, 20000000, 27262976)).to_equal(false)
+        expect(shard_pool_breach_confirmed_v1(0, 27765521, 27262976)).to_equal(false)
+
+    it "counts memory.current without inactive_file, and refuses unreadable input":
+        val stat = "anon 1048576\nfile 4194304\ninactive_file 2097152\nactive_file 2097152\n"
+        expect(shard_cgroup_used_kib_from_v1("8388608\n", stat)).to_equal(6144)
+        expect(shard_cgroup_used_kib_from_v1("", stat)).to_equal(-1)
+        expect(shard_cgroup_used_kib_from_v1("8388608\n", "")).to_equal(-1)
+        expect(shard_cgroup_used_kib_from_v1("8388608\n", "anon 1048576\n")).to_equal(-1)
+
+    it "answers unknown when a process lives outside this cgroup":
+        if host_os() == "linux":
+            # init is never in the test's own cgroup or below it, except in a
+            # container where both sit in the root cgroup.
+            val own = file_read("/proc/self/cgroup") ?? ""
+            val init = file_read("/proc/1/cgroup") ?? ""
+            if own != "" and init != "" and own != init and not own.contains("0::/\n"):
+                expect(shard_cgroup_used_kib_v1([1])).to_equal(-1)
+
+    it "the pool asks the cgroup before it names a worker to kill":
+        val src = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(src).to_contain("if shard_pool_breach_confirmed_v1(enforced_tree_cap_kib, total_tree_rss_kib, breach_cgroup_kib):\n                                breach_pid = heaviest_slot_pid")
+        expect(src).to_contain("batch_kills.push(shard_worker_kill_tree_v1(batch_pids[b]))")
+
+describe "worker subtree kill":
+    it "reads the start time past a command name with spaces and parentheses":
+        val tail = " 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20 21"
+        expect(shard_proc_start_from_stat_v1("42 (a b) c) S{tail}")).to_equal("777")
+        expect(shard_proc_start_from_stat_v1("42 (sh) Z{tail}")).to_equal("")
+        expect(shard_proc_start_from_stat_v1("")).to_equal("")
+
+    it "kills a worker that has no children":
+        val pid = process_spawn_async("sh", ["-c", "exec sleep 30"])
+        expect(shard_worker_kill_tree_v1(pid)).to_equal(true)
+        expect(process_is_running(pid)).to_equal(false)
+
+    it "kills the grandchildren too, including one in its own session":
+        if host_os() == "linux":
+            val pid = process_spawn_async("sh", ["-c", "setsid sleep 60 & sh -c 'sleep 60; true' & wait"])
+            thread_sleep(1000)
+            var tree: [i64] = []
+            for child in shard_proc_children_v1(pid):
+                tree = tree.push(child)
+                for grandchild in shard_proc_children_v1(child):
+                    tree = tree.push(grandchild)
+            expect(tree.len()).to_equal(3)
+            expect(shard_worker_kill_tree_v1(pid)).to_equal(true)
+            for member in tree:
+                expect(shard_proc_start_from_stat_v1(file_read("/proc/{member}/stat") ?? "")).to_equal("")
 
 describe "bounded wait verdict on the RAW process_wait return":
     it "sign-restores a zero-extended status before deciding (a live child must trigger the kill)":

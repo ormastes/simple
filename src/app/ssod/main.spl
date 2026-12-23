@@ -1,11 +1,11 @@
 # `ssod` — Optional Private Identity Authority & SSO Server CLI (Phase 2/3)
 #
 # Never started during ordinary compiler or local build paths.
-# Supports `status`, `discovery`, `jwks`, and loopback HTTP `serve <port>`.
+# Supports `status`, `discovery` and `jwks`. There is no server: the keys below are
+# made by a formula that anybody can read, so whatever they sign can be forged
+# (doc/08_tracking/bug/ssod_serve_signs_with_public_keys_2026-12-23.md).
 
 use std.sffi.cli_args.{cli_get_args}
-use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
-use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
 
 fn _deterministic_seed(tag: u8) -> [u8]:
@@ -28,23 +28,14 @@ fn _build_default_ssod() -> Result<SsodServerV1, text>:
         ["https://caret.local.lan"]
     )
 
-fn _parse_http_first_line(raw: text) -> (text, text, text):
-    val header_end = raw.index_of("\r\n\r\n") ?? -1
-    val head = if header_end >= 0: raw.slice(0, header_end) else: raw
-    val body = if header_end >= 0: raw.slice(header_end + 4, raw.byte_len()) else: ""
-    val lines = head.split("\r\n")
-    if lines.len() == 0:
-        return ("GET", "/", body)
-    val parts = lines[0].split(" ")
-    val method = if parts.len() >= 1: parts[0] else: "GET"
-    val path = if parts.len() >= 2: parts[1] else: "/"
-    (method, path, body)
-
 fn main() -> i64:
     val args = cli_get_args()
     var cmd = "status"
     if args.len() > 1:
         cmd = args[1]
+    if cmd == "serve":
+        eprint "ssod: serve is refused: there is no server until ssod has a key file of its own"
+        return 1
 
     val srv_res = _build_default_ssod()
     val srv = match srv_res:
@@ -60,38 +51,8 @@ fn main() -> i64:
         print srv.discovery_json()
         return 0
     if cmd == "jwks":
+        eprint "ssod: these are fixed demonstration keys that everybody has; nobody may trust them"
         print srv.jwks_json()
         return 0
-    if cmd == "serve":
-        val addr = if args.len() > 2: args[2] else: "127.0.0.1:8443"
-        val listener_res = TcpListener.bind(addr)
-        val listener = match listener_res:
-            Ok(l): l
-            Err(e):
-                print "ssod bind failed on {addr}: {e.message}"
-                return 1
-        print "ssod listening on {addr}"
-        while true:
-            match listener.accept():
-                Ok(accepted):
-                    # TcpStream is a class: this `var` aliases the accepted
-                    # stream (no copy) so `me fn close()` can run. The
-                    # pure-Simple parser has no `Ok(mut x)` binding mode; see
-                    # doc/08_tracking/bug/pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09.md
-                    var stream = accepted
-                    match stream.read_text(65536):
-                        Ok(raw_req):
-                            val parsed = _parse_http_first_line(raw_req)
-                            val now_sec = current_time_ms() / 1000
-                            val resp = srv.handle_http_request(parsed.0, parsed.1, parsed.2, now_sec)
-                            val http_out = "HTTP/1.1 {resp.status} OK\r\nContent-Type: {resp.content_type}\r\nConnection: close\r\n\r\n{resp.body}"
-                            val _w = stream.write_text(http_out)
-                        Err(_):
-                            pass_do_nothing
-                    val _c = stream.close()
-                Err(_):
-                    break
-        return 0
-
-    print "usage: ssod [status|discovery|jwks|serve <host:port>]"
+    print "usage: ssod [status|discovery|jwks]"
     1

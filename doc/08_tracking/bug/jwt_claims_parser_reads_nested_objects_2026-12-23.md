@@ -41,11 +41,26 @@ Read in the tags, not run:
   It writes a complete header now. A proof made by an older build is refused.
 - The middleware says "JWT claims are not a JSON object with unique names" when the payload is refused.
 
+## Repaired after that
+
+- Claim types (RFC 7519, section 4.1): `iss`, `sub`, `jti` must be strings, `exp`, `nbf`, `iat` numbers, `aud` a string or a list of
+  strings. `json_parse_claims` refuses the token otherwise; before, `"sub":null` was the user `null` and `"exp":"9999999999"` a time.
+  Used by the middleware, the ID token check and DPoP.
+- `IdTokenValidator.validate` refuses a token without `iss`, `sub`, `aud`, `exp` or `iat` (OpenID Connect Core 1.0, section 2). It does the
+  same checks as `validate_strict` now, so it also honours `nbf` and accepts a list of audiences.
+- `OidcDiscovery.discover` refuses a document whose `issuer` is missing or not identical to the issuer asked for (OpenID Connect
+  Discovery 1.0, section 4.3). A last `/` of the issuer is left out of the address, as section 4.1 says.
+- `nonce`, `azp`, `email` and `name` of an ID token must be strings too, and so must `alg` and `kid` of a token header. A key of a key set
+  with a member of another type is left out. A NUL character in one of these texts is refused.
+- `exp`, `nbf` and `iat` may have a fraction (RFC 7519, section 2). One function reads them all, `numeric_date_seconds`: `exp` is rounded
+  down and `nbf` up, a sign, an exponent and more than 15 digits are refused. Before, 20 digits wrapped in the ID token check and in DPoP.
+- The middleware accepts a list of audiences that holds the expected one (RFC 7519, section 4.1.3).
+- `parse_i64_safe` of the ID token module skipped every character that is no digit (`-5` was 5). It had no caller left and is deleted.
+
 ## Open
 
-- A pair is text only: `"sub":null` gives the user `null` and `"sub":5` the user `5`, as before.
-- `IdTokenValidator.validate` (not `validate_strict`) accepts a token without `exp`, as before.
-- `OidcDiscovery.discover` does not compare the `issuer` of the document with the address it asked.
+- A negative `nbf` is refused.
+- `IdTokenValidator.validate_claims` takes claims built by hand; there an expiry of 0 still means no expiry.
 - `src/app/llm_caret/claude_full/bridge/jwtUtils.spl` has its own search for `exp`. It only plans when to refresh a token.
 
 ## Runs
@@ -54,6 +69,8 @@ Rust seed 21c05364c248, interpreter.
 
 - `top_level_members_spec`: 1 of 10 cases passed on the old code, 11 of 11 now (one case added).
 - `nested_claims_spec` (signed tokens, all callers): 0 of 5 on the old code, 5 of 5 now.
+- `required_claims_spec`: 2 of 10 cases passed before the second repair, 9 of 18 before the third (review 73), 18 of 18 now.
+  `discover` itself was not run against a server; its check is the function `OidcConfig.from_issuer_json`.
 - The existing JWT, OIDC, middleware, sign-on server and end-to-end security specs pass.
 
 rc.78, native build (LLVM, core-C bundle): a small program with `json_parse_object` and `parse_jwks_json` gives the same answers for a nested
