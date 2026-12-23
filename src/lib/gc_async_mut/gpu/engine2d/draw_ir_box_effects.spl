@@ -15,6 +15,7 @@ use std.common.render_scene.executor.{effect_engine_override_code, effect_engine
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{_rrf_block, _E2D_STROKE_CONIC_W, _e2d_stroke_corner_conic, _e2d_conic_stroke, _e2d_corner_stroke_path}
 export use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_mix256, engine2d_backdrop_color_matrices, engine2d_backdrop_color_filter_pixels, engine2d_rrect_fill_aaa_corner_cells, engine2d_oval_fill_aaa_grid, engine2d_stroked_rrect_path, engine2d_stroked_rrect_corner_blocks}
 use std.gc_async_mut.gpu.engine2d.helpers.path_edge_clip.{engine2d_path_clip_open}
+use std.gc_async_mut.gpu.engine2d.helpers.shadow_knockout.{engine2d_shadow_knockout_plane}
 use std.gc_async_mut.gpu.engine2d.helpers.inset_shadow.{Engine2dInsetShadow, engine2d_inset_shadow, engine2d_inset_shadow_row}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 
@@ -649,57 +650,19 @@ fn engine2d_draw_ir_has_outer_shadow(
             return true
     false
 
-# CSS Backgrounds 3 §7.1: an outer shadow is clipped to outside the border
-# box, so a translucent box shows what was under it, not its own shadow.
-# `pre` / `post` are the region (kx, ky, kw, kh) read before / after the
-# shadows; returns `post` with `pre` restored inside the rounded border box
-# (x, y, width, height). Corner pixels are mixed by their coverage of the
-# box (Chrome anti-aliases the clip), one span per row elsewhere.
+# The region (kx, ky, kw, kh) of `post`, read back after the outer shadows, with
+# `pre`, read before them, restored inside the rounded border box. Written into
+# `post` itself and returned: the caller owns one plane.
 fn engine2d_draw_ir_shadow_knockout_pixels(
-    pre: [u32], post: [u32], kx: i32, ky: i32, kw: i32, kh: i32,
+    pre: [u32], mut post: [u32], kx: i32, ky: i32, kw: i32, kh: i32,
     x: i32, y: i32, width: i32, height: i32,
     corners: Engine2dDrawIrCornerRadii
 ) -> [u32]:
-    var out = post
-    if kw <= 0 or kh <= 0 or pre.len() != post.len() or post.len() != (kw as i64) * (kh as i64):
-        return out
-    val tl = _e2d_box_corner_radius(corners.top_left, width, height)
-    val tr = _e2d_box_corner_radius(corners.top_right, width, height)
-    val br = _e2d_box_corner_radius(corners.bottom_right, width, height)
-    val bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
-    val left = if tl > bl: tl else: bl
-    val right = if tr > br: tr else: br
-    var row = 0
-    # cpu-lane-loop-ok: one span copy per row of one shadowed translucent box; bound kh
-    while row < kh:
-        val py = ky + row
-        val off = (row as i64) * (kw as i64)
-        out.write_span(pre, off, off, kw as i64)
-        val top_band = py < y + (if tl > tr: tl else: tr)
-        val bottom_band = py >= y + height - (if bl > br: bl else: br)
-        if top_band or bottom_band:
-            var left_end = x + left - kx
-            if left_end > kw:
-                left_end = kw
-            var col = 0
-            while col < left_end:
-                val px = kx + col
-                val cov = rounded_rect_coverage256(px, py, x, y, width, height, tl, tr, br, bl)
-                if cov < 256:
-                    out[off + (col as i64)] = engine2d_mix256(pre[off + (col as i64)], post[off + (col as i64)], cov)
-                col = col + 1
-            var right_start = x + width - right - kx
-            if right_start < (if left_end > 0: left_end else: 0):
-                right_start = if left_end > 0: left_end else: 0
-            col = right_start
-            while col < kw:
-                val px = kx + col
-                val cov = rounded_rect_coverage256(px, py, x, y, width, height, tl, tr, br, bl)
-                if cov < 256:
-                    out[off + (col as i64)] = engine2d_mix256(pre[off + (col as i64)], post[off + (col as i64)], cov)
-                col = col + 1
-        row = row + 1
-    out
+    engine2d_shadow_knockout_plane(pre, post, kx, ky, kw, kh, x, y, width, height,
+        _e2d_box_corner_radius(corners.top_left, width, height),
+        _e2d_box_corner_radius(corners.top_right, width, height),
+        _e2d_box_corner_radius(corners.bottom_right, width, height),
+        _e2d_box_corner_radius(corners.bottom_left, width, height))
 
 # The rows [y0, y1) of the border box (y, width, height) below its top corner
 # bands and above its bottom ones, radii clamped as the knockout above clamps
