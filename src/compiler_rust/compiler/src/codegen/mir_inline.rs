@@ -597,14 +597,19 @@ fn remap_param_load(
     // an integer: `floor(-0.41)` gave -1610612736 and bitmap text_bg glyphs
     // lost most of their coverage under the JIT.
     // doc/08_tracking/bug/jit_inlined_float_param_cast_reads_f64_bits_as_int_2026-10-05.md
-    // Forwarding an i64 caller argument also loses an i8/i16/i32 parameter's
-    // declared width, so arithmetic such as unary negation stops wrapping.
+    // Forwarding an i64 caller argument also loses an i8/i16/i32 or
+    // u8/u16/u32/u64 parameter's declared width/signedness, so ops such as
+    // unary negation, bitwise not, and shifts stop honoring the parameter type.
     if callee_params.get(*local_index).is_some_and(|param| {
         matches!(
             param.ty,
             crate::hir::TypeId::I8
                 | crate::hir::TypeId::I16
                 | crate::hir::TypeId::I32
+                | crate::hir::TypeId::U8
+                | crate::hir::TypeId::U16
+                | crate::hir::TypeId::U32
+                | crate::hir::TypeId::U64
                 | crate::hir::TypeId::F32
                 | crate::hir::TypeId::F64
         )
