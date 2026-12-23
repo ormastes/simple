@@ -130,3 +130,12 @@ Verified with `test/01_unit/app/cli/native_build_coordinator_diagnostics_spec.sp
 
 - Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) re-verified `sh test/01_unit/scripts/coordinator_exit_observer_test.shs` (`PASS — all coordinator exit observer controls checked (a-e + Win32 DWORD/hook)`) and `sh test/01_unit/scripts/phase3_coordinator_status_test.shs` (`PASS — 5 Phase 3 coordinator status controls checked`).
 - Held **OPEN** pending full 1,713-module Windows Phase 3b reproduction under `TODO 1278` (`blk_w3_todo1278_full_cli_observer`).
+
+## 2026-12-23 — Wave 5A Lane 5A-4 Pre-verification
+
+- Source `63867a0a3d88bc791b760e216578efddff020026` (`windows_x86_64`, `SEED` sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`):
+  - `sh test/01_unit/scripts/coordinator_exit_observer_test.shs`: PASS (`rc=0`)
+  - `sh test/01_unit/scripts/phase3_coordinator_status_test.shs`: PASS (5/5, `rc=0`)
+  - `SEED test test/01_unit/app/cli/native_build_exit_status_spec.spl test/01_unit/app/cli/native_build_coordinator_silent_death_prevention_spec.spl --mode=interpreter`: 10/10 + 3/3 PASS (`rc=0`)
+- Normalized `bug_acceptance.route_ref=primary` (PR #19470).
+- Held **OPEN** for Wave `5B-1` (`todo:1278`). Evidence: `doc/08_tracking/evidence/wave5a_lane4_2026-12-23.md`.

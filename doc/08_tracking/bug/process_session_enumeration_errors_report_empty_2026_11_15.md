@@ -1,6 +1,6 @@
 # Process session inspection failures reported as complete enumeration
 
-Status: wait-verify (2026-12-08 ARM64: `process_owned_child_selfcheck.c` 0 failures and `process_enumeration_failure_selfcheck.c` 0 failures; gated on macOS/FreeBSD native verification and Simple-wrapper spec)
+Status: wait-verify (2026-12-08 ARM64: `process_owned_child_selfcheck.c` 0 failures and `process_enumeration_failure_selfcheck.c` 0 failures; 2026-12-23 macOS: both 0 failures after one more fix, see the end; gated on FreeBSD native verification and Simple-wrapper spec)
 
 Linux session enumeration skipped every failed `getsid` and treated any `readdir` NULL as end of directory. macOS also skipped all failed `getsid` calls. Consequently permission or I/O errors could produce a successful empty/member count even though inspection was incomplete. Only ESRCH means an entry vanished benignly.
 
@@ -32,3 +32,9 @@ PR9261's post-merge Code Idiom gate failed local-rt-dual-implementation; it must
   - `src/runtime/test/process_owned_child_selfcheck.c` + `src/runtime/runtime_process_tree.c`: `owned-child physical API: 0 failures` (`rc=0`).
   - `src/runtime/test/process_enumeration_failure_selfcheck.c` + `src/runtime/runtime_process_tree.c` (`-Wl,--wrap=getsid -Wl,--wrap=readdir`): `enumeration injected errors: 0 failures` (`rc=0`).
 - **Blockers:** Windows `rc.1` failures on both process specs (`2026-12-18`), macOS non-`ld64` enumeration failure check, FreeBSD native POSIX verification, and compiled Simple-wrapper execution remain pending.
+
+## macOS run 2026-12-23
+
+`proc_listallpids` answers 0 with `errno` set when it fails, not -1, and the macOS branch tested `filled < 0`. A failed
+listing was therefore still reported as an empty process table. It now tests `filled <= 0`. The selfcheck injects this
+failure on macOS (build line in its header): 1 failure before, 0 after.
