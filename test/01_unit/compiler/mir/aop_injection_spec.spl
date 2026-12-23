@@ -512,3 +512,45 @@ describe "MIR advice injection: placement order and attribute-site edge cases":
         step("Observe the before-advice precedes its instruction, the after-advices follow it in request order")
         expect(names(woven_mixed.blocks[0])).to_equal(["before_one", "original", "after_one", "original"])
         expect(names(woven_after.blocks[0])).to_equal(["original", "original", "after_one", "after_two"])
+
+describe "MIR advice injection: an after advice that returns Err":
+    it "checks an after instruction advice's Err right after the instruction":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave a denying after-advice at the first instruction, once returning Err and once stopping")
+        val f = mir_fn("target", 1, [block(4, [nop(), get_field()], MirTerminator.Ret(None))], 4)
+        val after_deny = AdviceCallInfo(join_point_kind: JoinPointKind.FieldGet, advice_function: "after_deny", form: AdviceForm.AfterSuccess,
+            block_id: 4, instruction_index: 0, on_error: AdviceDenial.ReturnErr)
+        val returned = apply_weaving_result_checked_v1(f, one(after_deny)).unwrap()
+        val stopped = apply_weaving_result_checked_v1(f, one(AdviceCallInfo(..after_deny, on_error: AdviceDenial.Stop))).unwrap()
+        expect(returned.blocks.len()).to_equal(3)
+        expect(names(returned.blocks[0])).to_equal(["original", "after_deny", "rt_enum_discriminant", "original", "original"])
+        match returned.blocks[0].terminator:
+            case MirTerminator.If(_, denied, allowed):
+                expect(denied.id).to_equal(returned.blocks[2].id.id)
+                expect(allowed.id).to_equal(returned.blocks[1].id.id)
+            case _: fail("the advised block must branch on the after-advice denial")
+        expect(names(returned.blocks[1])).to_equal(["original"])
+        match returned.blocks[2].terminator:
+            case MirTerminator.Ret(value): expect(value.is_some()).to_equal(true)
+            case _: fail("the denied block must return the Err")
+        match stopped.blocks[2].terminator:
+            case MirTerminator.Abort(message): expect(message).to_equal("advice after_deny denied target")
+            case _: fail("the denied block must stop the program")
+
+    it "checks an after execution advice's Err before Ret and skips earlier aop_denied blocks":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave a denying after execution advice followed by a logging after execution advice")
+        val f = mir_fn("target", 1, [block(4, [nop()], MirTerminator.Ret(None))], 4)
+        val calls = [
+            AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: "after_deny", form: AdviceForm.AfterSuccess,
+                block_id: 0, instruction_index: 0, on_error: AdviceDenial.ReturnErr),
+            AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: "after_log", form: AdviceForm.AfterSuccess,
+                block_id: 0, instruction_index: 0, on_error: AdviceDenial.Ignored)]
+        val woven = apply_weaving_result_checked_v1(f, WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: calls, diagnostics: [])).unwrap()
+        expect(woven.blocks.len()).to_equal(3)
+        expect(names(woven.blocks[0])).to_equal(["original", "after_deny", "rt_enum_discriminant", "original", "original"])
+        expect(names(woven.blocks[1])).to_equal(["after_log"])
+        expect(names(woven.blocks[2])).to_equal([])
+        match woven.blocks[2].terminator:
+            case MirTerminator.Ret(value): expect(value.is_some()).to_equal(true)
+            case _: fail("the denied block must return the Err without running after_log")
