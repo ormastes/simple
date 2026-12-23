@@ -1,6 +1,6 @@
 # Untyped gzip byte reader dispatch
 
-Status: candidate implementation; TEST_BLOCKED (2026-11-03).
+Status: CLOSED 2026-12-23 (native run on the admitted Stage 2 passes).
 
 Commit b402f7d6e99 typed the gzip reader argument and extracted an explicit
 `[u8]` match binding. This preserves production behavior but bypasses the

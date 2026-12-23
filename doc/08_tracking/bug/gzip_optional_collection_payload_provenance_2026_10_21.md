@@ -1,6 +1,6 @@
 # Optional gzip collection payload provenance
 
-Status: candidate implementation; TEST_BLOCKED (2026-11-03).
+Status: CLOSED 2026-12-23 (native run on the admitted Stage 2 passes).
 
 The original `val header = gzip_header_parse_at(data, pos); if header == nil:
 return nil` form lost the optional array payload owner before indexing or
