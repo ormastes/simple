@@ -220,6 +220,12 @@ seed sees absolute paths - every file of a checkout that itself lives under a
 rules and the HIR mirror) is an open owner question. A directory whose name merely contains `test` (for example
 `contest/`) is not a test directory. Only the importer is exempt: the
 module's fn stays private, and product code importing it is still rejected.
+The baseline counts at the root of the repository (the first ancestor with a
+`.git` entry). An installed package has no `.git`: there the baseline shipped
+at `<package>/scripts/check/private_import_baseline.txt` counts, but only when
+the importing file is itself in the package's `src/` or `examples/`. A program
+of your own gets no exemption from it.
+
 In the self-hosted compiler the non-baselined case is the staged warning
 `W-HIR-PRIVATE-IMPORT-001` (error `E-HIR-PRIVATE-IMPORT-001` under
 `SIMPLE_STRICT_PRIVATE_IMPORTS=1`).
