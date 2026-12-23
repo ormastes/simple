@@ -225,6 +225,50 @@ fn jit_coerced_optionals_survive_escaping_calls_and_later_reads() {
     }
 }
 
+/// A lambda capture and a cast to anything but a native scalar keep the
+/// same word alive past the call: neither callee may have its argument's
+/// temporary released.
+const ALIASING_CALLEES: &str = "fn mk(x):\n    \\y: x == y\n\nfn keep_i(x) -> i64?:\n    x as i64?\n\nfn keep_f(x) -> f64?:\n    x as f64?\n\nfn keep_b(x) -> bool?:\n    x as bool?\n\nfn keep_t(x) -> text?:\n    x as text?\n\nfn use_mk_i(n: i64?):\n    mk(n)\n\nfn use_mk_f(n: f64?):\n    mk(n)\n\nfn use_mk_plain(n: f64):\n    mk(n)\n\nfn use_keep_i(n: i64?) -> i64?:\n    keep_i(n)\n\nfn use_keep_f(n: f64?) -> f64?:\n    keep_f(n)\n\nfn use_keep_plain(n: f64) -> f64?:\n    keep_f(n)\n\nfn use_keep_b(n: bool?) -> bool?:\n    keep_b(n)\n\nfn use_keep_t(n: text?) -> text?:\n    keep_t(n)\n";
+
+#[test]
+fn a_captured_or_recast_erased_param_is_an_escape() {
+    for mir in [lower_jit(ALIASING_CALLEES).expect("lowers"), lower(ALIASING_CALLEES).expect("lowers")] {
+        for caller in [
+            "use_mk_i",
+            "use_mk_f",
+            "use_mk_plain",
+            "use_keep_i",
+            "use_keep_f",
+            "use_keep_plain",
+            "use_keep_b",
+            "use_keep_t",
+        ] {
+            for release in ["rt_enum_release_fresh", "rt_float_release_fresh", "rt_float_release_fresh_unless_returned"] {
+                assert_eq!(calls_of(&mir, caller, release), 0, "{release} in {caller}");
+            }
+        }
+    }
+}
+
+#[test]
+fn jit_recast_optionals_are_read_after_later_allocations() {
+    for (ty, declare, read, expected) in [
+        ("i64?", "val a: i64? = 5", "k ?? -1", 5),
+        ("i64?", "val a: i64? = None", "k ?? -1", -1),
+        ("f64?", "val a: f64? = 0.5", "if (k ?? 0.0) == 0.5: 7 else: 0", 7),
+        ("f64?", "val a: f64? = None", "if (k ?? 9.0) == 9.0: 7 else: 0", 7),
+    ] {
+        let mir_module = lower_jit(&format!(
+            "fn keep(x) -> {ty}:\n    x as {ty}\n\nfn count(x) -> i64:\n    match x:\n        case Some(_): 1\n        case None: 0\n\nfn main() -> i64:\n    {declare}\n    val k = keep(a)\n    var acc: i64 = 0\n    var i: i64 = 0\n    while i < 2000:\n        val t: {ty} = a\n        acc = acc + count(t) + count(a)\n        i = i + 1\n    {read}\n"
+        ))
+        .expect("lowers");
+        let mut jit = JitCompiler::new_static().expect("JIT");
+        jit.compile_module(&mir_module).expect("JIT compile");
+        let result = unsafe { jit.call_i64_void("main").expect("run") };
+        assert_eq!(result, expected, "{declare}");
+    }
+}
+
 const REPLACED_ADD: &str = r#"fn rt_any_add(x: any, y: any) -> any:
     x
 

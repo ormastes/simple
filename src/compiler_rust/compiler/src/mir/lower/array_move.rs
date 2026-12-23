@@ -1366,9 +1366,35 @@ fn expr_uses_tracked_safely(
         }
         HirExprKind::Unary { operand, .. } => expr_uses_tracked_safely(operand, false, tracked, table, excluded),
         HirExprKind::Cast { expr, target } => {
-            let inner_escapes = if *target == TypeId::ANY { value_escapes } else { false };
+            // Only a cast to a native scalar reads the box and yields a new
+            // word. Any other target (`any as i64?`, text, a class) is the
+            // same word under another type.
+            let reads_scalar = matches!(
+                *target,
+                TypeId::BOOL
+                    | TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::F32
+                    | TypeId::F64
+            );
+            let inner_escapes = if reads_scalar { false } else { value_escapes };
             expr_uses_tracked_safely(expr, inner_escapes, tracked, table, excluded)
         }
+        // A deferred body runs after this frame, and its captures are not
+        // expression children; a suspension point hands the frame out. Either
+        // may outlive the call, whatever the body does with the value.
+        HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. }
+        | HirExprKind::Yield(_)
+        | HirExprKind::Await(_) => tracked.is_empty(),
         HirExprKind::BuiltinCall { name, args } => {
             let unboxed_reader = matches!(
                 name.as_str(),

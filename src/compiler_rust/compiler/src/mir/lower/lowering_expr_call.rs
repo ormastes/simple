@@ -687,12 +687,6 @@ impl<'a> MirLowerer<'a> {
         Ok(value)
     }
 
-    /// `rt_box_tagged_option_for_any(v)` and, with `track`, the box to release
-    /// after the call. The coercion returns a `Some` box as it is and allocates
-    /// an `Option` box for every other value (`None`, a flat payload), so its
-    /// result is the caller's temporary exactly when it is not `v` itself; the
-    /// token slot stays zero otherwise.
-    /// seed_jit_option_wrapper_per_call_not_released_2026-12-22
     /// Whether the `Option` box the runtime builds for an erased parameter is
     /// released after the call. JIT lane only: the Rust runtime allocates one
     /// per call, while the C runtime of a native build interns them, where the
@@ -701,6 +695,12 @@ impl<'a> MirLowerer<'a> {
         self.block_array_release
     }
 
+    /// `rt_box_tagged_option_for_any(v)` and, with `track`, the box to release
+    /// after the call. The coercion returns a `Some` box as it is and allocates
+    /// an `Option` box for every other value (`None`, a flat payload), so its
+    /// result is the caller's temporary exactly when it is not `v` itself; the
+    /// token slot stays zero otherwise.
+    /// seed_jit_option_wrapper_per_call_not_released_2026-12-22
     fn tagged_option_for_any(
         &mut self,
         value: VReg,
