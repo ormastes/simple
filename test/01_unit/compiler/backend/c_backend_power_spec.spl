@@ -1,0 +1,73 @@
+# @cover src/plugins/backend_c/_CBackendTranslate/class_core.spl
+# @cover src/plugins/backend_c/c_backend_translate_ops.spl
+# @req REQ-SSPEC-UNIT
+"""
+# C backend: `**` stops on a negative integer exponent
+
+Reproducer for `selfhosted_int_pow_negative_exponent_answers_zero_2026-12-22`:
+the backend called `__simple_pow`, which answers 0 for a negative exponent. Each
+example lowers one MIR instruction, compiles the C++ text with clang and runs it.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.backend.llvm_capability.{find_clang_portable}
+use plugins.backend_c.c_backend_translate.{MirToC}
+use plugins.backend_c.c_backend_stubs.*
+use compiler.mir.mir_types.*
+use compiler.mir.mir_instructions.*
+
+fn local_operand(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn const_operand(value: i64, kind: MirTypeKind) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType(kind: kind)))
+
+fn power_run(name: text, c_type: text, exponent: MirOperand, call_args: text) -> (text, text, i64):
+    """Builds `f(_l1, _l2) = _l1 ** exponent` over `c_type` and prints one call."""
+    val translator = MirToC.create("power_" + name)
+    for id in [0, 1, 2]:
+        translator.local_types[id] = c_type
+    translator.translate_instruction(MirInst(
+        kind: MirInstKind.BinOp(LocalId(id: 0), MirBinOp.Pow, local_operand(1), exponent), span: nil))
+    var source = "#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n"
+    # Same answers as src/runtime/runtime_core_intrinsics_impl.h.
+    source = source + "static int64_t __simple_pow(int64_t b, int64_t e) \{ int64_t r = 1; if (e < 0) return 0; while (e-- > 0) r *= b; return r; \}\n"
+    source = source + "static {c_type} f({c_type} _l1, {c_type} _l2) \{\n  {c_type} _l0;\n" + translator.builder.build() + "\n  return _l0;\n\}\n"
+    source = source + "int main() \{ printf(\"%g\\n\", (double)f({call_args})); return 0; \}\n"
+    val dir = cwd_process() + "/build/test/c_backend_power"
+    expect(dir_create_all(dir)).to_equal(true)
+    expect(file_write(dir + "/" + name + ".cpp", source)).to_equal(true)
+    val exe = dir + "/" + name + ".exe"
+    val (_, build_err, build_code) = process_run_timeout(find_clang_portable(),
+        ["-x", "c++", "-std=c++20", dir + "/" + name + ".cpp", "-o", exe, "-lm"], 120000)
+    if build_code != 0:
+        return ("clang", build_err, build_code)
+    process_run_timeout(exe, [], 60000)
+
+fn expect_stop(result: (text, text, i64)):
+    val (out, err, code) = result
+    expect(out).to_equal("")
+    expect(err).to_equal("error: semantic: invalid operation: negative exponent not supported for integers\n")
+    expect(code).to_equal(1)
+
+fn expect_value(result: (text, text, i64), value: text):
+    val (out, err, code) = result
+    expect(err).to_equal("")
+    expect(out).to_equal(value + "\n")
+    expect(code).to_equal(0)
+
+describe "C backend integer power":
+    it "reports a negative exponent and exits 1":
+        step("Exponent in a variable, then as a constant, then narrow")
+        expect_stop(power_run("i64_var", "int64_t", local_operand(2), "7, -1"))
+        expect_stop(power_run("i64_const", "int64_t", const_operand(-2, MirTypeKind.I64), "7, 0"))
+        expect_stop(power_run("i32_var", "int32_t", local_operand(2), "7, -1"))
+
+    it "keeps the powers that have a value":
+        expect_value(power_run("i64_five", "int64_t", local_operand(2), "-2, 5"), "-32")
+        expect_value(power_run("i64_zero", "int64_t", local_operand(2), "7, 0"), "1")
+        expect_value(power_run("u8_large", "uint8_t", local_operand(2), "1, 255"), "1")
+
+    it "computes a float power, also for a negative exponent":
+        expect_value(power_run("f64_neg", "double", local_operand(2), "2.0, -1.0"), "0.5")
+        expect_value(power_run("f64_half", "double", local_operand(2), "9.0, 0.5"), "3")

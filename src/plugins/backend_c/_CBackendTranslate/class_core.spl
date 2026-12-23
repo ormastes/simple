@@ -16,7 +16,7 @@ use plugins.backend_c.c_backend_translate.*
 #   clang++ -std=c++20 -O2 generated.cpp runtime.c -o output
 
 use compiler.mir.mir_data.*
-use compiler.mir.mir_types.{MirType}
+use compiler.mir.mir_types.{MirType, MirTypeKind}
 use compiler.mir.mir_instructions.{MirModule, MirBody, MirBlock, MirAsmOperand, MirOperand, MirUnaryOp, MirBinOp}
 use compiler.mir.mir_instruction_graph.{MirFunction}
 use compiler.mir.mir_instruction_support.{mir_call_origin_uses_local_symbols}
@@ -50,6 +50,14 @@ pub fn sanitize_c_name(name: text) -> text:
     s = s.split(" ").join("")
     s = s.split("::").join("_")
     s
+
+fn c_operand_is_unsigned_const(operand: MirOperand) -> bool:
+    match operand.kind:
+        case Const(_, type_):
+            match type_.kind:
+                case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: true
+                case _: false
+        case _: false
 
 # ============================================================================
 # MIR to C++ Translator
@@ -454,6 +462,22 @@ impl MirToC:
 
     # === Binary Operations ===
 
+    me emit_power(dest_name: text, ty: text, left_val: text, right: MirOperand, right_val: text):
+        """`**`. A negative integer exponent is a runtime error on every lane
+        (int_pow_negative_exponent_lanes_differ_2026-12-09), while
+        `__simple_pow` answers 0 for it. The report is written out here because
+        the documented link line uses runtime.c, which has no
+        `rt_trap_negative_exponent`. A C variable carries its own signedness;
+        a large unsigned constant prints as a negative number, so it is not
+        checked. `__simple_pow` takes integers, so a float power does not use it."""
+        self.builder.emit_comment("pow")
+        if ty == "double" or ty == "float":
+            self.builder.emit_assign(dest_name, r"(" + ty + r")__builtin_pow(" + left_val + r", " + right_val + r")")
+            return
+        if not c_operand_is_unsigned_const(right):
+            self.builder.emit(r"if (" + right_val + r" < 0) { fputs(" + "\"error: semantic: invalid operation: negative exponent not supported for integers\\n\"" + r", stderr); exit(1); }")
+        self.builder.emit_assign(dest_name, r"(" + ty + r")__simple_pow(" + left_val + r", " + right_val + r")")
+
     me translate_binop(dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand):
         val dest_name = self.get_local(dest.id)
         val left_val = self.translate_operand(left)
@@ -472,8 +496,7 @@ impl MirToC:
             case Rem:
                 self.builder.emit_binop(dest_name, ty, "%", left_val, right_val)
             case Pow:
-                self.builder.emit_comment("pow")
-                self.builder.emit_assign(dest_name, r"(" + ty + r")__simple_pow(" + left_val + r", " + right_val + r")")
+                self.emit_power(dest_name, ty, left_val, right, right_val)
 
             case BitAnd:
                 self.builder.emit_binop(dest_name, ty, "&", left_val, right_val)
