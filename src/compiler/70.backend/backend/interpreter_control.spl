@@ -23,7 +23,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope,
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -610,18 +610,21 @@ fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCa
                 val v: HirVariant = v_
                 if v.name == variant:
                     var slot_names: [text] = []
+                    var slot_types: [HirType] = []
                     match v.kind:
                         case HirVariantKind.Unit:
                             if values.len() != 0: return None
                         case HirVariantKind.Tuple(types):
                             val tuple_types: [HirType] = types
                             if values.len() != tuple_types.len(): return None
+                            slot_types = tuple_types
                         case HirVariantKind.Struct(fields):
                             val struct_fields: [HirField] = fields
                             if values.len() != struct_fields.len(): return None
                             for f_ in struct_fields:
                                 val f: HirField = f_
                                 slot_names.push(f.name)
+                                slot_types.push(f.type_)
                     var index = 0
                     for a_ in args:
                         val arg: HirCallArg = a_
@@ -631,7 +634,12 @@ fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCa
                     if values.len() == 0:
                         val no_payload: EnumPayloadValue? = None
                         return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, no_payload))
-                    val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
+                    var stored: [Value] = []
+                    for value in values:
+                        val at = stored.len()
+                        val arg_at: HirCallArg = args[at]
+                        stored.push(interp_narrow_init(arg_at.value, value, slot_types[at]))
+                    val ep: EnumPayloadValue = EnumPayloadValue.Tuple(stored)
                     val ep_opt: EnumPayloadValue? = Some(ep)
                     return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, ep_opt))
             return None
@@ -1606,7 +1614,8 @@ impl InterpreterBackendImpl:
                     case "push" | "append":
                         if a.len() != 1:
                             return Err(BackendError.runtime_error("{method_name} takes one argument", Some(span)))
-                        val grown = backend_value_array_v1(_interp_push_value(elements, a[0], false))
+                        val pushed_item = self.narrow_for_receiver(receiver, args[0].value, a[0], ctx)
+                        val grown = backend_value_array_v1(_interp_push_value(elements, pushed_item, false))
                         self.write_back(receiver, grown, ctx, span)?
                         # `xs = xs.push(v)` is the common idiom: return the
                         # grown array, not Nil, or the assignment erases xs.
@@ -1616,9 +1625,10 @@ impl InterpreterBackendImpl:
                             return Err(BackendError.runtime_error("{method_name} takes one array argument", Some(span)))
                         match a[0]:
                             case Value.Array(other):
-                                val out = backend_value_array_v1(elements + other)
-                                if method_name == "extend":
-                                    self.write_back(receiver, out, ctx, span)?
+                                if method_name == "concat":
+                                    return Ok(backend_value_array_v1(elements + other))
+                                val out = backend_value_array_v1(elements + self.narrow_all_for_receiver(receiver, other, ctx))
+                                self.write_back(receiver, out, ctx, span)?
                                 return Ok(out)
                             case _:
                                 return Err(BackendError.type_error("{method_name} expects an array argument", Some(span)))
@@ -1634,7 +1644,7 @@ impl InterpreterBackendImpl:
                                 while ii < idx:
                                     inserted = inserted.push(elements[ii])
                                     ii = ii + 1
-                                inserted = inserted.push(a[1])
+                                inserted = inserted.push(self.narrow_for_receiver(receiver, args[1].value, a[1], ctx))
                                 while ii < elements.len():
                                     inserted = inserted.push(elements[ii])
                                     ii = ii + 1
@@ -2369,6 +2379,29 @@ impl InterpreterBackendImpl:
                 case _:
                     return 0
         0
+
+    fn narrow_for_receiver(receiver: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Value:
+        """`value` as an element of the array type `receiver` is declared with."""
+        if not interp_may_need_narrowing(init, value):
+            return value
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    return interp_narrow_init(init, value, element)
+                case _: ()
+        value
+
+    fn narrow_all_for_receiver(receiver: HirExpr, values: [Value], ctx: EvalContext) -> [Value]:
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    if hir_narrow_int_code(element) != 0:
+                        var narrowed: [Value] = []
+                        for value in values:
+                            narrowed.push(interp_narrow_to_slot(value, element))
+                        return narrowed
+                case _: ()
+        values
 
     fn eval_named_array_push(name: text, item_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
         """`name.push(v)` on a plain variable holding an array, with value
