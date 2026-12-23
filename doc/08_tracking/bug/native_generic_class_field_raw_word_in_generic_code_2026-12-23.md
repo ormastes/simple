@@ -12,6 +12,19 @@ A generic class keeps a bare `T` field as a raw word and its methods take and re
 | 9 | `wrap(1.5).get()` | an address | 150 |
 | 12 | `fn twice() -> T: self.v + self.v` on `Box(v: 1.5)` | 9223372036854775807 | 300 |
 
+Further cases, wrong on every tree (review 32, `~/.cache/c21f/review26/fx32/c_*.spl`, base e8fe34b6523 and both batch tips give the same answers), all inside a method of the generic class `Box<T>` with `v: T`:
+
+| program | native | right |
+|---|---|---|
+| `self.v - o`, `self.v * o`, `self.v / o`, `self.v % o` for 5 and 7 (35 / 7 for the last two) | 0 | -2, 35, 5, 5 |
+| `self.v < o` | 0 | 1 |
+| `self.v += o`, `self.v -= o` | 47, 40 | 12, -2 |
+| a method that calls a generic free function (`fsum(self.v, o)`) | 96 (200 and 40 in two other forms) | 12 |
+| `self.v + 1` for 5 (a literal beside the field) | 13 | 6 |
+| `self.v + self.v` on f64 | garbage | the sum |
+
+`self.v + self.v` is right on integers (10) and on text (`"abab"`): `+` keeps `rt_any_add`.
+
 The other ten answers are right. With `struct` in place of `class` all fourteen are right since `native_generic_struct_getter_int_field_zero_2026-12-23`: a generic struct keeps the tagged word in the field.
 
 ## Not fixed
