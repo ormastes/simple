@@ -1,7 +1,7 @@
 # A grid gives an absolutely positioned child a cell
 
 **Bug ID:** `web_grid_places_absolute_children_in_cells_2026-12-23`
-**Status:** verification-pending (P2)
+**Status:** open (P2)
 **Created:** 2026-12-23
 **Updated:** 2026-12-23
 **File:** `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl`
@@ -37,7 +37,7 @@ header is 84 px high instead of 40 and its first navigation starts at x 1206 ins
 
 Commit `1d8d1bcce2af7`: such a child takes no cell and is placed after the grid has its height, in the padding box, in the area of
 the lines it names, or aligned there when it has no insets. Test:
-`test/01_unit/browser_engine/grid_absolute_children_spec.spl`. The fix was not compiled when this record was written.
+`test/01_unit/browser_engine/grid_absolute_children_spec.spl`. The fix is neither compiled nor landed yet; the record stays open until the test has passed and the fix has landed.
 
 ## Not covered
 
