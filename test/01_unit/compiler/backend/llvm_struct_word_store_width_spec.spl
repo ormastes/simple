@@ -1,6 +1,7 @@
 use std.spec.*
 use compiler.backend.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.mir.mir_data.*
 
 # These tests exercise the actual conversion owner, including the stale map
 # entry that motivated the verbatim path. Native execution remains required.
@@ -17,16 +18,23 @@ describe "LLVM verbatim struct field word widths":
             expect(ir).to_contain("store i64 {stored}, ptr %field")
             expect(ir.contains("ptrtoint")).to_equal(false)
 
-    it "truncates a 64-bit SSA integer into a 32-bit physical word":
-        val llvm = MirToLlvm.create("test.struct.word32", CodegenTarget.X86, nil)
-        llvm.value_types["%input"] = "ptr"
-        val stored = llvm.store_field_bits_verbatim("%input", "i64", "i32")
-        llvm.builder.emit_store("i32", stored, "%field")
-        val ir = llvm.builder.build()
-        expect(stored == "%input").to_equal(false)
-        expect(ir).to_contain("trunc i64 %input to i32")
-        expect(ir).to_contain("store i32 {stored}, ptr %field")
-        expect(ir.contains("ptrtoint")).to_equal(false)
+    it "stores a 64-bit value whole in a field slot of a 32-bit target":
+        for field_type in ["i64", "double"]:
+            val llvm = MirToLlvm.create("test.struct.slot32", CodegenTarget.X86, nil)
+            llvm.local_types[0] = "ptr"
+            llvm.ptr_locals[0] = true
+            llvm.defined_locals[0] = true
+            llvm.local_types[1] = field_type
+            llvm.defined_locals[1] = true
+            llvm.local_types[2] = field_type
+            val base = mir_operand_copy(LocalId(id: 0))
+            llvm.llvm_set_field_impl(base, 1, mir_operand_copy(LocalId(id: 1)))
+            llvm.llvm_get_field_impl(LocalId(id: 2), base, 1)
+            val ir = llvm.builder.build()
+            expect(ir).to_contain("getelementptr inbounds i64")
+            expect(ir).to_contain("store i64 ")
+            expect(ir).to_contain("load i64, ptr")
+            expect(ir.contains("trunc")).to_equal(false)
 
     it "keeps equal-width native SSA operands unchanged even with a stale pointer tag":
         val llvm = MirToLlvm.create("test.struct.equal", CodegenTarget.X86_64, nil)
