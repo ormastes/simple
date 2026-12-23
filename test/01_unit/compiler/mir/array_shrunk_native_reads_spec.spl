@@ -1,0 +1,35 @@
+# @cover src/compiler/60.mir_opt/mir_opt/bounds_check_elim.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A read past the end of an array that became shorter stops, natively
+
+The size of an array literal removed the bounds check of a later read, also when
+a function, a method, a holder or an assignment had made the array shorter. The
+read then gave 0 or an old value. Each fixture prints its reads in range, then
+reads past the end; `exit 97` is the bounds check of the linked program.
+Row: `native_bounds_check_dropped_after_call_shrinks_array_2026-12-23`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.array_element_program.{AE_DIR, ae_run}
+
+describe "Reads of an array that became shorter, native":
+    if host_os() != "linux":
+        skip("stops past the end", "the link line uses Linux linker flags")
+    else:
+        it "stops past the end after a function made the array shorter":
+            step("The length is 1 after the call, so the second read of index 1 stops")
+            expect(ae_run(file_read(AE_DIR + "shrunk_by_function.spl"), "shrunk_by_function")).to_equal("exit 97 after: in range 5\nlength 1\n")
+        it "stops past the end after another function made an array of the module shorter":
+            step("Each read loads the array of the module again; its first size is no proof")
+            expect(ae_run(file_read(AE_DIR + "shrunk_module_array.spl"), "shrunk_module_array")).to_equal("exit 97 after: in range 5\nlength 1\n")
+        for name in ["shrunk_by_method", "shrunk_through_row"]:
+            it "never reads past the end of an array that something else made shorter: {name}":
+                step("The read gives the element or stops; it does not give 0")
+                expect(ae_run(file_read(AE_DIR + name + ".spl"), name)).to_equal("exit 97 after: in range 5\n")
+        for (name, before) in [("shrunk_module_val", "in range 5\nlength 1\n"), ("reassigned_shorter", "in range 5\nlength 1\n"), ("reassigned_in_branch", "in range 6\n"), ("swapped_shorter", "in range 3\nlength 1 3\n")]:
+            it "stops at an index past the end of an array that changed: {name}":
+                step("The reads in range print, the first literal's size is no proof for the last one")
+                expect(ae_run(file_read(AE_DIR + name + ".spl"), name)).to_equal("exit 97 after: " + before)
