@@ -1,6 +1,6 @@
 # Native pure-Simple XXH3 is ~35-40x slower than the runtime: every 8-byte load is a locked registry lookup + 8-slot gather (2026-10-27)
 
-**Status:** OPEN (perf; compiler/runtime, not fixed here)
+**Status:** VERIFICATION PENDING (P2) — synced with bug shard (`wave3-lane8` 2026-12-22 held pending native benchmark parity; perf; compiler/runtime)
 **Severity:** P2. Correct output, but the pure-Simple fallback hashes at ~200 MB/s vs ~7000 MB/s for `rt_xxh3_128_text`.
 **Found by:** XXH3 lane native benchmark, stage2 `C:/dev/p3new/stage2.exe` `native-build`, Windows x64, clang64 + MSVC link.
 

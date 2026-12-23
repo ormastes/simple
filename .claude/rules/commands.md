@@ -91,9 +91,9 @@ entry; unset ⇒ `default`, identical to previous behaviour. Bootstrap stages ge
 `build/bootstrap/native_cache/<lane>/` plus a fail-closed ownership guard
 (`scripts/check/check-cache-scope-ownership.shs`, `.cache_scope` marker).
 What is NOT superseded: dependency-aware / partial rebuild. That still needs
-`interface_digest_of` and `simple.sdn` traversal
-— both still uncalled. (Row-level manifest verification is NOT in that list: it
-already runs on the interpret path, see above.) Design:
+`simple.sdn` `dependencies:` traversal on the compile/link path. (Not in that
+list: `interface_digest_of`, which the cache keys above already use, and
+row-level manifest verification, which runs on the interpret path.) Design:
 `doc/05_design/compiler/incremental_build/per_lane_private_caches.md`.
 
 ## Fast Path (measured 2026-08-09)
