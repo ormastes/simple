@@ -185,7 +185,8 @@ describe "PostgreSQL extended query protocol":
         # Statement, parameter, type OID and value in text.
         for item in [("SELECT count(*) FROM e WHERE id > $1", "0", 20, "2"), ("SELECT avg(id) FROM e WHERE id > $1", "0", 701, "2.5"),
                 ("SELECT sum(amount) FROM e WHERE id = $1", "1", 701, "13.5"), ("SELECT max(id) FROM e WHERE id > $1", "0", 20, "4"),
-                ("SELECT coalesce(sum(amount), 0) FROM e WHERE id = $1", "1", 25, "13.5"), ("SELECT ok FROM e WHERE id = $1", "1", 16, "t")]:
+                ("SELECT coalesce(sum(amount), 0) FROM e WHERE id = $1", "1", 25, "13.5"), ("SELECT ok FROM e WHERE id = $1", "1", 16, "t"),
+                ("SELECT sum(ok) FROM e WHERE id = $1", "1", 25, "1")]:
             peer.send([(80, parse_message("", item.0, [])), (83, [])])
             val raw = peer.session.handle(server, 68, DESCRIBE_STATEMENT, false, 100000)
             # The type OID stands 12 bytes before the end of the only column.
@@ -208,6 +209,21 @@ describe "PostgreSQL extended query protocol":
         expect(tags(peer.query("ROLLBACK", []))).to_equal("12nCZ")
         expect(peer.session.portals.len()).to_equal(0)
         expect(count_rows(peer)).to_equal(2)
+
+    it "keeps every other transaction command within the limits":
+        val peer = new_peer()
+        peer.query("BEGIN", [])
+        peer.send([(80, parse_message("big", "SELECT id FROM t", [])), (66, bind_message([], [], "", "big")), (83, [])])
+        val portal = peer.session.portals[""]
+        portal.size = 100000000
+        peer.session.portals[""] = portal
+        # The unnamed portal is about to be replaced, a named one is not.
+        expect(tags(peer.query("SELECT 1", []))).to_equal("12TDCZ")
+        peer.send([(66, bind_message([], [], "p", "big")), (83, [])])
+        peer.session.portals["p"] = portal
+        expect(peer.query("BEGIN", [])[0]).to_contain("C53000|")
+        expect(peer.send([(80, parse_message("named", "ROLLBACK", [])), (83, [])])[0]).to_contain("C53000|")
+        expect(tags(peer.query("ROLLBACK", []))).to_equal("12nCZ")
 
     it "keeps no rows once they are sent":
         val peer = new_peer()

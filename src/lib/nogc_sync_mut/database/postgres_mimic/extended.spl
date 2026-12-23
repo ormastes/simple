@@ -152,9 +152,10 @@ class PgExtendedSession:
             for i in 0..min(types.len(), inferred.len()):
                 if types[i] == 0: types[i] = inferred[i]
         val wanted = PgPrepared(sql: only, types: types, announced: [])
-        # Ending a transaction must stay possible whatever is kept.
-        if pg_transaction_command(only) == "" and
-                (full or self._kept_bytes() + name.byte_len() + wanted.size() > PG_MAX_KEPT_BYTES):
+        # The next Bind replaces the unnamed portal, so its rows do not count.
+        val replaced = if self.portals.contains_key(""): self.portals[""].size else: 0
+        if not _pg_only_ends(name, only, types.len()) and
+                (full or self._kept_bytes() - replaced + name.byte_len() + wanted.size() > PG_MAX_KEPT_BYTES):
             return self._refuse("53000", "too many prepared statements; close some")
         self.statements[name] = wanted
         pgwire_message(49, [])
@@ -180,7 +181,7 @@ class PgExtendedSession:
         if name != "" and self.portals.contains_key(name):
             return self._refuse("42P03", "portal \"{name}\" already exists")
         if name == "": self.portals.remove("")
-        if pg_transaction_command(prepared.sql) == "" and
+        if not _pg_only_ends(name, prepared.sql, count) and
                 (self.portals.len() >= PG_MAX_PORTALS or self._kept_bytes() + input.bytes.len() > PG_MAX_KEPT_BYTES):
             return self._refuse("53000", "too many open portals; close some or send Sync")
         var params: [DbValue] = []
@@ -318,6 +319,12 @@ class PgExtendedSession:
         # Portals live as long as their transaction.
         if server.is_idle(self.session): self.portals = {}
         ended + pgwire_ready(server.session_status(self.session))
+
+# Ending a transaction must stay possible whatever is kept: an unnamed COMMIT or
+# ROLLBACK without parameters, which keeps next to nothing itself.
+fn _pg_only_ends(name: text, sql: text, parameters: i64) -> bool:
+    val command = pg_transaction_command(sql)
+    name == "" and parameters == 0 and sql.byte_len() < 100 and (command == "COMMIT" or command == "ROLLBACK")
 
 # Roughly what the rows of a portal take.
 fn _pg_rows_size(response: PgResponse) -> i64: response.rows.len() * response.columns.len() * 16
