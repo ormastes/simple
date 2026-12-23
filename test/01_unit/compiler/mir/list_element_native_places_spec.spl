@@ -1,0 +1,59 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An integer place takes only an integer from a `list`
+
+nil, a bool, a float, a text or a list in a place declared as an integer stops
+the program; before, the tagged word was read as a number. An integer above 2^60
+passes. Row: `native_list_element_kind_unchecked_places_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.array_element_program.{AE_DIR, ae_run, ae_native_ir, ae_link_run}
+
+describe "An element of a list in an integer place, native":
+    if host_os() != "linux":
+        skip("reads elements like the interpreter does", "the link line uses Linux linker flags")
+    else:
+        it "stops when a float element is returned as an integer":
+            step("Three lines print, the return of 4.5 as i64 stops with its message")
+            val stopped = ae_run(file_read(AE_DIR + "list_float_beside_int.spl"), "list_float_beside_int")
+            expect(stopped).to_start_with("exit ")
+            expect(stopped).to_contain("after: 6\n6.5\n4\n")
+            expect(stopped).to_contain("list element is not an integer")
+        for wrong in [("return", "nil"), ("binding", "true"), ("field", "[1, 2]"), ("parameter", "[Pt(x: 7)]")]:
+            it "stops when {wrong.1} meets a declared integer place: {wrong.0}":
+                step("A wide integer passes the place, then {wrong.1} stops with the message")
+                val calls = "fn main():\n    print by_" + wrong.0 + "([4611686018427387904])\n    print by_" + wrong.0 + "([" + wrong.1 + "])\n"
+                val refused = ae_run(file_read(AE_DIR + "list_int_places.spl") + calls, "list_int_place_" + wrong.0)
+                expect(refused).to_start_with("exit ")
+                expect(refused).to_contain("4611686018427387904\n")
+                expect(refused).to_contain("list element is not an integer")
+        it "stops when nil, true or a float is assigned to an integer local":
+            step("Lower one program that runs the assignment its number names")
+            var calls = "fn run(n: i64):\n"
+            var cases: [(text, text)] = []
+            for place in ["assignment", "inferred", "sum", "inferred_sum"]:
+                for element in ["nil", "true", "4.5"]:
+                    calls = calls + "    if n == " + cases.len().to_text() + ":\n        print by_" + place + "([4611686018427387904])\n        print by_" + place + "([" + element + "])\n"
+                    cases.push((place, element))
+            val ir = ae_native_ir(file_read(AE_DIR + "list_int_places.spl") + calls + "fn main():\n    run(777001)\n")
+            expect(ir).to_contain("777001")
+            step("A wide integer passes each local, then the other element stops")
+            var number = 0
+            for (place, element) in cases:
+                val refused = ae_link_run(ir.replace("777001", number.to_text()), "list_int_local")
+                val runtime_refuses = place.ends_with("sum") and element != "4.5"
+                val reason = if runtime_refuses: "operands require signed integer, float or text" else: "list element is not an integer"
+                val stops = refused.starts_with("exit ") and refused.contains("after: 4611686018427387904\n") and refused.contains(reason)
+                expect("{place} {element} " + (if stops: "stops" else: refused)).to_equal("{place} {element} stops")
+                number = number + 1
+            expect(number).to_equal(12)
+        it "stops when an element is divided by an element that is zero":
+            step("The first line prints, the second division stops")
+            val divided = ae_run(file_read(AE_DIR + "list_div_zero.spl"), "list_div_zero")
+            expect(divided).to_start_with("exit ")
+            expect(divided).to_contain("after: 2\n")
+            expect(divided).to_contain("division by zero")

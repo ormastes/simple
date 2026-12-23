@@ -1,0 +1,85 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+"""
+# Exported private helpers behind a wildcard import, in a native build
+
+Regression for phase2_private_sffi_cross_owner_export_unresolved_2026-10-27.
+An owner module has private `@always_inline` helpers whose names start with
+`_sffi_` and lists them in an explicit `export`; the program imports them with
+`use owner.*`.
+
+- One owner: a plain regression. The affected compiler built this form right.
+- Two owners: another module of the program has a private helper of the same
+  name. The affected compiler (a Rust seed of bd7ce676d81) lowered the helper to
+  an undeclared global and the link failed. The program must run the owner's
+  helper, or the compiler must refuse the call and name it. Which of the two is
+  the rule is still open in the bug row.
+
+Run it with `SIMPLE_BINARY` set to the compiler under test; `simple test` sets it
+to itself. Without one the spec fails: a skip would read as a pass.
+
+The spec sets `SIMPLE_NATIVE_BUILD_RUST=1` unless the caller has set it. A Rust
+seed then uses its own native build, the route of the original report. Without
+it a seed interprets the self-hosted driver: that takes over 15 minutes in a
+suite run and tests the current sources, not the seed. A self-hosted compiler
+does not read the variable.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set_process, file_exists, file_read, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+fn copy_out_of_test(fixture: text, names: [text], label: text) -> text:
+    val root = "build/tmp/private_inline_{label}_{getpid()}"
+    expect(dir_create_all(root)).to_equal(true)
+    for name in names:
+        expect(file_write(root + "/" + name, file_read(fixture + "/" + name))).to_equal(true)
+    root
+
+fn native_build(root: text) -> (text, i32):
+    val producer = env_get("SIMPLE_BINARY") ?? ""
+    expect(producer).to_not_equal("")
+    expect(file_exists(producer)).to_equal(true)
+    if (env_get("SIMPLE_NATIVE_BUILD_RUST") ?? "") == "":
+        expect(env_set_process("SIMPLE_NATIVE_BUILD_RUST", "1")).to_equal(true)
+    val (out, err, code) = process_run_timeout(producer, ["native-build", "--source", root,
+        "--entry-closure", "--entry", root + "/main.spl", "--cache-dir", root + "/cache",
+        "-o", root + "/probe"], 900000)
+    (out + err, code)
+
+fn run_probe(root: text) -> (text, i32):
+    val (out, _err, code) = process_run_timeout(root + "/probe", [], 30000)
+    (out.replace("\r\n", "\n").trim(), code)
+
+describe "private always-inline helpers behind an explicit export":
+    it "one owner: a wildcard import of them builds natively, links and runs":
+        step("Copy the program out of test/: importers there are exempt from the private import rule")
+        val root = copy_out_of_test("test/fixtures/repro/vpclean_l2/private_original",
+            ["main.spl", "owner.spl"], "one")
+        step("Build it natively")
+        val (log, code) = native_build(root)
+        expect(log.contains("reached the linker undeclared")).to_equal(false)
+        expect(log.contains("resolved to nothing")).to_equal(false)
+        if code != 0:
+            print log
+        expect(code).to_equal(0)
+        step("Run it")
+        val (out, run_code) = run_probe(root)
+        expect(out).to_equal(
+            "stored=true value=forty-one\nPASS private inline helpers through a wildcard import")
+        expect(run_code).to_equal(0)
+
+    it "two owners: the program runs the exporting owner's helper, or the build names the call and refuses it":
+        val root = copy_out_of_test("test/fixtures/repro/vpclean_l3/private_two_owners",
+            ["main.spl", "owner.spl", "other.spl"], "two")
+        step("Build it natively")
+        val (log, code) = native_build(root)
+        expect(log.contains("reached the linker undeclared")).to_equal(false)
+        expect(log.contains("undefined reference")).to_equal(false)
+        if code == 0:
+            step("Run it")
+            val (out, run_code) = run_probe(root)
+            expect(out).to_equal("stored=true value=forty-one other=none")
+            expect(run_code).to_equal(0)
+        else:
+            expect(log).to_contain("ambiguous private call `_sffi_env_get`")
