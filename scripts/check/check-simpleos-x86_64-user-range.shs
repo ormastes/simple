@@ -1,7 +1,7 @@
 #!/bin/sh
 # An x86_64 SimpleOS program can place pages only in the user window
 # [0x40000000,0x50000000) or the high range [0x8000000000,0x800000000000),
-# never over the kernel, and its pages are its own.
+# never over the kernel; its pages are its own, and a launch gives them back.
 # Needs SIMPLE_BIN: a compiler that can native-build a freestanding kernel.
 # PASS exit 0 / FAIL exit 1 / ERROR exit 2: nothing was checked.
 set -eu
@@ -46,9 +46,8 @@ timeout "${BOOT_TIMEOUT:-120}" "$qemu" -machine q35 -cpu qemu64 -m 2G -display n
     -nodefaults -monitor none -no-reboot -serial "file:$log" -kernel "$work/probe.elf" 2>/dev/null &
 guest=$!
 trap 'kill "$guest" 2>/dev/null || true' EXIT
-# The last launch never returns to the kernel; its exit(7) is the end marker.
 while kill -0 "$guest" 2>/dev/null; do
-    sed '1,/^RANGE_DONE/d' "$log" | grep -aFq '[sc] n=0 a0=0x7' && break
+    grep -aq '^RANGE_DONE' "$log" && break
     sleep 1
 done
 kill "$guest" 2>/dev/null || true
@@ -85,7 +84,7 @@ RANGE map 0x7FFFFFFFF000: mapped
 RANGE map_in 0x600000: false
 RANGE map_rw 0x1000: false
 RANGE isolation: own=true other=false root=false
-RANGE teardown frees: 2
+RANGE teardown frees: mapped 4
 RANGE root user 0x8000000: refused
 RANGE root user 0x40000000: refused
 RANGE root user 0x200000000: refused
@@ -98,9 +97,15 @@ RANGE protect kernel page: mapped -14
 RANGE munmap kernel page: kept=true freed=0
 RANGE vma munmap kernel page: rc=0 kept=true
 RANGE mmap kernel page: false kept=true
-RANGE frames 2G: inside=0 plenty=true
-RANGE frames 512M: inside=0 plenty=true
-RANGE frames 1280M: inside=0 plenty=true
+RANGE frames 2G: inside=0 kernel=0 plenty=true
+RANGE frames 896M: inside=0 kernel=0 plenty=true
+RANGE frames 1280M: inside=0 kernel=0 plenty=true
+RANGE owned teardown: mapped=true frees=5 refs=0,1,1 data=0,7,7
+RANGE launch first: rc=7 lost=0
+RANGE launch window: rc=7 lost=0
+RANGE launch high: rc=7 lost=0
+RANGE launch heap: rc=7 lost=0
+RANGE launch long argument: rc=-4 lost=0
 RANGE_DONE
 EOF
 if ! diff -u "$work/expected" "$work/actual" >&2; then
@@ -108,6 +113,4 @@ if ! diff -u "$work/expected" "$work/actual" >&2; then
     echo "FAIL x86_64 user range" >&2
     exit 1
 fi
-sed '1,/^RANGE_DONE/d' "$log" | grep -aFq '[sc] n=0 a0=0x7' ||
-    { tail -c 400 "$log" >&2; echo "FAIL x86_64 user range: the loader launch did not run" >&2; exit 1; }
 echo "PASS x86_64 user range: $(wc -l < "$work/expected") results"

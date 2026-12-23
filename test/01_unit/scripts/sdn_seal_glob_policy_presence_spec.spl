@@ -1,0 +1,65 @@
+# @cover scripts/check/check-sdn-crc32-sealed.shs 80%
+# @req REQ-SSPEC-UNIT
+# bug: seal_checker_skips_unsealed_glob_policy_files_2026-12-23
+"""
+## Purpose and audience
+
+Merge 77c51a411d1 deleted the seals of 3226 bug shards and every gate passed,
+because the seal checker only looked at files that still had a seal. This spec
+replays that loss in a temporary git repository, for the maintainers of the
+seal gates.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv}
+
+# Three sealed shards; a second commit deletes two of the seals and leaves the
+# shards. `check` runs the real checker in the given mode.
+val SEAL_LOSS_FIXTURE = "set -eu\n" +
+    "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n" +
+    "export SDN_SEAL_ALGO=crc32\n" +
+    "ROOT=$(pwd -P); R=\"$1/repo\"\n" +
+    "git init -q \"$R\"; cd \"$R\"\n" +
+    "git config user.name fixture; git config user.email fixture@example.invalid\n" +
+    "git config core.autocrlf false; git config core.hooksPath /dev/null; git config commit.gpgsign false\n" +
+    "mkdir -p config/check doc/db\n" +
+    "printf 'seal_policy |glob, algo|\\n    doc/db/*.sdn, crc32\\n' > config/check/sdn_seal_policy.sdn\n" +
+    "for n in a b c; do printf 'bugs |id|\\n    %s\\n' $n > doc/db/$n.sdn; sh \"$ROOT/scripts/check/reseal-sdn-crc32.shs\" --no-selftest doc/db/$n.sdn >/dev/null; done\n" +
+    "git add -A; git commit -qm sealed\n" +
+    "rm doc/db/a.*.csm doc/db/b.*.csm; git add -A; git commit -qm lost\n" +
+    "check() { rc=0; sh \"$ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --root \"$R\" \"$@\" || rc=$?; echo \"rc=$rc\"; }\n"
+
+fn run_seal_loss(command: text) -> text:
+    val tmp = secure_temp_dir(get_temp_dir(), "sdn-seal-glob-").unwrap()
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    val (out, err, _code) = process_run_bounded(sh_bin, ["-c", SEAL_LOSS_FIXTURE + command, "sdn-seal-glob", tmp], 60000, 1048576)
+    dir_remove_all(tmp)
+    out + err
+
+describe "seal checker on files a glob policy row covers":
+
+    it "fails a full scan when the seals of covered files were deleted":
+        # @req REQ-SSPEC-UNIT
+        step("scan the commit that lost two seals")
+        val out = run_seal_loss("check --rev HEAD\n")
+        expect(out).to_contain("MISSING seal for policy-listed doc/db/a.sdn")
+        expect(out).to_contain("MISSING seal for policy-listed doc/db/b.sdn")
+        expect(out).to_contain("rc=1")
+
+    it "fails a range scan whose only change is the deleted seals":
+        # @req REQ-SSPEC-UNIT
+        step("scan the range that lost two seals")
+        val out = run_seal_loss("check --range HEAD~1..HEAD\n")
+        expect(out).to_contain("2 stale: doc/db/a.sdn doc/db/b.sdn")
+        expect(out).to_contain("rc=1")
+
+    it "passes the commit before the loss":
+        # @req REQ-SSPEC-UNIT
+        step("scan the sealed commit")
+        val out = run_seal_loss("check --rev HEAD~1\n")
+        expect(out).to_contain("PASS — 3 sealed .sdn file(s) checked")
+        expect(out).to_contain("rc=0")
