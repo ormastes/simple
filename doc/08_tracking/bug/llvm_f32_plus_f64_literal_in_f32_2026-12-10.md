@@ -117,3 +117,20 @@ The slot cases of that spec run on both lanes for a declaration, an assignment, 
 Spec: 18 of 22 before these two repairs on the merged tip, 22 of 22 after; the fixture `test/fixtures/compiler/f32_literal/coalesce.spl` is compiled, linked and run (`coalesce 2 2 2`, `tuple 1` before; `coalesce 1 2 2`, `tuple 11` after).
 
 Audit of one-sided guesses (probe, both lanes): an `if` or `match` value with an f32 arm and an f64 arm gives the f64 value on the interpreter and loses digits natively, on release before this branch too (decision 26: first-arm type for floats). A method result, an element of an untyped list, a generic result and a part of an untyped tuple stay exact on both lanes.
+
+## Review 95: the table of sources against uses (2026-12-24)
+
+`test/fixtures/compiler/f32_literal/source_by_use.spl` holds ten sources of an f32 value (a literal binding, `Some(0.1)`, an empty `f32?` with a literal, an f32 and an f64 fallback, a tuple part, a field, an element, a call result, an `if` with an f32 arm and a literal arm) against eight uses (bound first, `==`, `<`, `+`, `*`, argument, return, inside text). A cell is 1 when the value behaves as the f32 value of 0.1.
+
+| lane | release | tip before | after |
+|---|---|---|---|
+| interpreter | 80 of 80 | 65 of 80 | 80 of 80 |
+| native | 31 of 80 | 71 of 80 | 79 of 80 |
+
+Repaired where the value enters:
+- the literal fallback of an `f32?` is rounded in the `??` expression, and the `??` value carries its type (f32, or f64 beside a typed f64 fallback), so a binding from it is typed;
+- the payload of `Some(0.1)` into an `f32?` is rounded in the interpreter (native code did it already);
+- a plain literal arm beside f32 arms of an `if` or `match` is an f32, and the `if` value is typed f32.
+
+Open cell (wrong on release too): natively `fn r() -> f64: (o ?? g)` with `o: f32?` and an f64 `g` returns the f32 value.
+
