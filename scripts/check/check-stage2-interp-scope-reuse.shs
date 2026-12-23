@@ -1,0 +1,92 @@
+#!/bin/sh
+# check-stage2-interp-scope-reuse.shs --stage2 <compiler> | --selftest
+#
+# `<compiler> run` must not let a block see the variables of a call that has
+# already returned. A Stage 2 built by a seed older than b5432743bec did: the
+# seed compiled Dict.clear() to rt_array_clear, so the interpreter reused scopes
+# that still held old names. The program ended with exit code 0 and wrong
+# numbers (since 6d6fa645021).
+#
+# Run this on every new Stage 2 before it is shared. It takes about a second.
+# The last line on stdout is the verdict:
+#   PASS  exit 0 / FAIL  exit 1 / ERROR, nothing was checked  exit 2
+set -u
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
+fixture="$root/test/fixtures/repro/interp_scope_reuse/finished_call_names.spl"
+expected='for 6
+while 6
+if 11
+match 21
+closure 2
+nested 100
+self 1'
+work=""
+trap 'if [ -n "$work" ]; then rm -rf "$work"; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# probe <compiler>: sets verdict and returns 0, 1 or 2.
+probe() {
+    if [ ! -f "$1" ] || [ ! -x "$1" ]; then
+        verdict="ERROR - nothing was checked (not an executable file: $1)"
+        return 2
+    fi
+    # A directory outside the checkout: inside it, `run` first indexes the tree.
+    cp "$fixture" "$work/names.spl" || { verdict="ERROR - nothing was checked (no fixture)"; return 2; }
+    (cd "$work" && SIMPLE_LIB="$root/src" timeout "${SCOPE_REUSE_TIMEOUT:-120}" "$1" run names.spl) >"$work/out" 2>"$work/err"
+    rc=$?
+    got=$(grep -E '^(for|while|if|match|closure|nested|self) -?[0-9]+$' "$work/out")
+    if [ "$rc" -eq 0 ] && [ "$got" = "$expected" ]; then
+        verdict="PASS - 7 form(s) checked, no name of a finished call is visible"
+        return 0
+    fi
+    verdict="FAIL - 7 form(s) checked, exit code $rc, printed: $(printf '%s' "$got" | tr '\n' ',')"
+    return 1
+}
+
+# expect <wanted rc> <name> <stub body>
+expect() {
+    printf '#!/bin/sh\n%s\n' "$3" >"$work/stub"
+    chmod +x "$work/stub"
+    probe "$work/stub"
+    if [ $? -ne "$1" ]; then
+        echo "selftest $2: wanted exit $1, got: $verdict" >&2
+        return 1
+    fi
+    cases=$((cases + 1))
+}
+
+selftest() {
+    cases=0
+    good=$(printf '%s\n' "$expected" | sed 's/.*/echo "&"/')
+    expect 0 right-output "$good" || return 1
+    expect 1 stale-value "$(printf '%s\n' "$good" | sed 's/for 6/for 0/')" || return 1
+    expect 1 missing-line "$(printf '%s\n' "$good" | sed '$d')" || return 1
+    expect 1 right-output-bad-exit "$good
+exit 1" || return 1
+    expect 1 no-output "exit 0" || return 1
+    probe "$work/absent"
+    [ $? -eq 2 ] || { echo "selftest absent-compiler: wanted exit 2" >&2; return 1; }
+    cases=$((cases + 1))
+}
+
+work=$(mktemp -d) || { echo "ERROR - nothing was checked (mktemp failed)"; exit 2; }
+if ! selftest; then
+    echo "ERROR - nothing was checked (selftest failed)"
+    exit 2
+fi
+case "${1:-}" in
+    --selftest) echo "PASS - $cases selftest case(s) checked"; exit 0 ;;
+    --stage2) ;;
+    *) echo "ERROR - nothing was checked (usage: --stage2 <compiler> | --selftest)"; exit 2 ;;
+esac
+compiler=${2:-}
+case "$compiler" in
+    /*) ;;
+    *) compiler="$PWD/$compiler" ;;
+esac
+probe "$compiler"
+rc=$?
+echo "$verdict"
+exit "$rc"
