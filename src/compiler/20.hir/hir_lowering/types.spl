@@ -1171,10 +1171,17 @@ fn hirlowering_for_module_with_diagnostics(filename: text, module_surfaces: Modu
 
 # @allow(primitive_api) bare bool slot predicate shared by HIR lowering files
 pub fn hir_float_array_slot_v1(declared: HirType) -> bool:
-    """A slot declared as an array of f32 / f64 (also nested, a slice, or an
-    optional of one)."""
+    """A slot declared as f32 / f64 or as an array of them (also nested, a
+    slice, a tuple part, a dictionary value, or an optional of one)."""
     match declared.kind:
+        case HirTypeKind.Float(_): true
         case HirTypeKind.Optional(inner): hir_float_array_slot_v1(inner)
+        case HirTypeKind.Dict(_, dict_value): hir_float_array_slot_v1(dict_value)
+        case HirTypeKind.Tuple(parts):
+            for part in parts:
+                if hir_float_array_slot_v1(part):
+                    return true
+            false
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
             match element.kind:
                 case HirTypeKind.Float(_): true
@@ -1189,8 +1196,9 @@ pub fn hir_float_slot_block_v1(block: HirBlock, declared: HirType) -> HirBlock:
     converted
 
 pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
-    """A plain integer literal that is an element or the fill of an array
-    whose declared element type is f32 / f64 is the float value, in every
+    """A plain integer literal that enters a slot declared f32 / f64, alone
+    or as an element or the fill of an array, a tuple part or a dictionary
+    value of that type, is the float literal of the slot's type, in every
     position (declaration, assignment, return, tail, branch, match arm) and
     for both lanes. The interpreter kept the integer (`xs[0] / 2` gave 1 for
     3) and native code stored the raw integer bits outside a direct return.
@@ -1223,7 +1231,28 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
             return HirExpr(kind: HirExprKind.MatchCase(scrutinee, converted_arms), has_type_: value.has_type_, type_: value.type_, span: value.span)
         case _: ()
     match declared.kind:
+        case HirTypeKind.Float(_): hir_float_element_literal_v1(value, declared)
         case HirTypeKind.Optional(inner): hir_float_slot_literal_v1(value, inner)
+        case HirTypeKind.Tuple(parts):
+            match value.kind:
+                case HirExprKind.TupleLit(items):
+                    if items.len() != parts.len():
+                        return value
+                    var converted: [HirExpr] = []
+                    var at = 0
+                    while at < items.len():
+                        converted.push(hir_float_slot_literal_v1(items[at], parts[at]))
+                        at = at + 1
+                    HirExpr(kind: HirExprKind.TupleLit(converted), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: value
+        case HirTypeKind.Dict(_, dict_value):
+            match value.kind:
+                case HirExprKind.DictLit(entries, key_type, value_type):
+                    var converted: [(HirExpr, HirExpr)] = []
+                    for entry in entries:
+                        converted.push((entry.0, hir_float_slot_literal_v1(entry.1, dict_value)))
+                    HirExpr(kind: HirExprKind.DictLit(converted, key_type, value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: value
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
             match value.kind:
                 case HirExprKind.ArrayLit(elements, literal_type):

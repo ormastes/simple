@@ -1604,17 +1604,28 @@ impl HirLowering:
             case _: ()
         false
 
-    # `a = [3, 4]` for a variable or field declared as an array of floats.
+    # `a = [3, 4]` for a variable or field declared as an array of floats, and
+    # `x = 4` / `x += 1` for one declared f32 / f64.
     fn float_slot_assigned_v1(target: HirExpr, op: HirAssignOp?, value: HirExpr) -> HirExpr:
-        if op.?:
-            return value
         match target.kind:
             case HirExprKind.Field(base, name, _):
-                return hir_float_slot_literal_v1(value, self.binding_field_type(base.kind, name, target.span))
+                return hir_float_slot_stored_v1(value, self.binding_field_type(base.kind, name, target.span), op.?)
             case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
                 if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
                     if val declared_type = self.symbols.get_symbol_type_raw(sym.id):
-                        return hir_float_slot_literal_v1(value, declared_type)
+                        return hir_float_slot_stored_v1(value, declared_type, op.?)
+            case HirExprKind.Index(indexed, _):
+                var indexed_type: HirType? = if indexed.has_type_: Some(indexed.type_) else: None
+                match indexed.kind:
+                    case HirExprKind.NamedVar(indexed_sym, _) | HirExprKind.Var(indexed_sym):
+                        if self.local_annotation_provenance.contains_key(indexed_sym.id) and self.local_annotation_provenance[indexed_sym.id]:
+                            indexed_type = self.symbols.get_symbol_type_raw(indexed_sym.id)
+                    case _: ()
+                if val container = indexed_type:
+                    match container.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                            return hir_float_slot_stored_v1(value, element, op.?)
+                        case _: ()
             case _: ()
         value
 
@@ -2966,3 +2977,12 @@ fn accessor_pure_receiver_path(e: Expr) -> bool:
                 return accessor_pure_receiver_path(inner_e)
             case _: ()
     false
+
+# The value of `slot = value` or `slot op= value`: with an operator only the
+# operand of a scalar float slot is converted (`xs += [1]` is another rule).
+fn hir_float_slot_stored_v1(value: HirExpr, declared: HirType, compound: bool) -> HirExpr:
+    if compound:
+        match declared.kind:
+            case HirTypeKind.Float(_): return hir_float_slot_literal_v1(value, declared)
+            case _: return value
+    hir_float_slot_literal_v1(value, declared)
