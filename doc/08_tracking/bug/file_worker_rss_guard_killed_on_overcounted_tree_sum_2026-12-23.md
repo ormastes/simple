@@ -1,7 +1,7 @@
 # native-build: RSS guard killed a file worker on an overcounted tree sum
 
-Status: parts 1 and 2 fixed in source, not yet observed in a build (needs a
-compiler rebuild). Part 3 (retry after a memory kill) is open.
+Status: fixed in source (three parts), not yet observed in a build (needs a
+compiler rebuild). The retry after a memory kill is open.
 
 ## Incident (2026-12-23 20:40 KST, compiler source efde393263a)
 
@@ -47,9 +47,15 @@ fork explains 1.5x of the batch child; the rest was not decomposed.
    each by start time, and answers true only once they are gone. Otherwise the
    rows are not sealed and the ledger is BLOCKED.
 
-The batch child is meant to die with its worker already
-(`native_build_child_bind_parent_v1`, parent-death SIGKILL). It did not here;
-why was not established.
+3. A batch child now dies with its worker (parent-death SIGKILL). The arm,
+   `native_build_child_bind_parent_v1`, was called only from two functions in
+   `native_build_main.spl` that a batch child's route
+   (`run_native_build_worker_entry` -> `_cli_native_build`) never reaches, so a
+   worker that died by itself, for example by the kernel OOM killer, was sealed
+   while its child ran on. The entry now calls it first. That also clears
+   `SIMPLE_NATIVE_WORKER_CHILD_PARENT_PID` in the child: it used to stay set and
+   put a per-run pid in the full environment fingerprint. The module key uses
+   an allowlist without it and does not change.
 
 ## Open: no retry after a confirmed memory kill
 
@@ -64,6 +70,12 @@ why was not established.
 
 ## Also open
 
+- `shard_child_wait_bounded_rss_v1` returns -3 even when a descendant survived
+  the 30 s kill wait (it prints `stopped=false`), and the unit loop then seals
+  the rows. Blocking the ledger there would not prevent that seal. A survivor
+  cannot publish over the sealed rows.
+- `active_file` counts as used, so a large active page cache confirms a kill
+  more readily.
 - The worker peak used to price pool admission comes from the same sum, so a
   fork race can record a peak that is too high and admit fewer workers.
 - With `SIMPLE_PROCESS_TREE_RSS_CAP_KIB` in a cgroup shared with other
