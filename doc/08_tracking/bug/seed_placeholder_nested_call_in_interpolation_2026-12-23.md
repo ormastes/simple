@@ -26,3 +26,19 @@ call becomes the lambda, and the text around it stays a plain value.
 Found because a test in `f64_contains_and_format_spec_spec.spl` had a placeholder
 inside a format spec. That test was replaced. Its converted form is row 2 above, so
 no test covers it now.
+
+## Resolution (2026-12-23, source fix pending rebuilt seed deployment)
+
+Root cause: when parsing an FString interpolation inside a higher-order call
+such as `[7].map("b:{pad3(str(_1), 5)}")`, the outer parser sets
+`self.ho_arg_depth = 1`, but `literals.rs` and `i18n.rs` created fresh
+`Parser::new_expression(...)` sub-parsers with `ho_arg_depth = 0`, so
+`postfix.rs` transformed the inner `str(_1)` into its own lambda instead of
+leaving `_1` for the enclosing FString.
+
+Fix: propagate `self.ho_arg_depth` into the FString sub-parsers in
+`src/compiler_rust/parser/src/expressions/primary/literals.rs` and
+`src/compiler_rust/parser/src/expressions/primary/i18n.rs`, with full-parser AST
+tests in `src/compiler_rust/parser/src/expressions/placeholder.rs`. Status
+remains `open` until a rebuilt seed binary is deployed and verified end-to-end
+in both interpreter and JIT lanes.
