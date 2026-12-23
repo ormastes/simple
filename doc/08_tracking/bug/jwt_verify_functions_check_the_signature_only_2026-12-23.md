@@ -9,14 +9,16 @@ signature and gave the payload back. They looked neither at `alg` in the header 
 ## Repaired
 
 - The names are `jwt_verify_signature_hs256`, `_rs256`, `_es256`, `_eddsa` and `_eddsa_v1`. They still check no claim; the name and the comment
-  say so, and `required_claims_spec` pins it: an expired token passes them and is refused by the validators and the middleware. For a full check use `verify_jwt_with_jwks` with `IdTokenValidator`, or `verify_and_decode_jwt`. The old names are gone.
-- A header whose `alg` is not the one of the function is refused.
+  say so, and `required_claims_spec` pins it: an expired token passes them and is refused by the validators and the
+  middleware. For a full check use `verify_jwt_with_jwks` with `IdTokenValidator`, or `verify_and_decode_jwt`. The old names are gone.
+- A header whose `alg` is missing, no string, twice there or not the one of the function is refused (`jwt_require_header_alg`, PR #20096), and
+  HS256 refuses an empty secret (PR #20102).
 - A header with `crit` is refused (RFC 7515, section 4.1.11), here and in `verify_jwt_with_jwks`, the JWT middleware and `verify_dpop_proof`.
   All of them accepted it.
 
 Changed together with it in `IdTokenValidator`: a token is refused from `exp` plus the skew on (it was accepted in that second); `azp` of
-another client is refused with one audience too; another audience must be in `trusted_audiences`, which is empty by default (an empty entry in it counts for nothing); `validate_claims`
-refuses an expiry of 0.
+another client is refused with one audience too; another audience must be in `trusted_audiences`, which is empty by default (an empty entry
+in it counts for nothing); `validate_claims` refuses an expiry of 0.
 
 ## Open
 

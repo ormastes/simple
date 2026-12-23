@@ -1,6 +1,6 @@
 # Native: a container keeps a wide integer in a narrow slot
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2)
 **Date:** 2026-12-23
 
 The id names the first case that was found, `val xs: [[u8]] = [[n]]`. The defect is wider: LLVM native code narrows a
@@ -37,3 +37,13 @@ arguments, fields, results, branch arms and module variables now wrap. Spec:
 Still wide: `val s = xs + [n]` without an annotation, `concat` and `extend` with a wide array, and an array value of
 another element type, such as a comprehension or a `map` result bound to a narrow array. These need a rule first: an
 element-wise conversion, or a type error.
+
+## 2026-12-23: annotated narrow-int array literals preserve declared element width
+
+`let_declared_type_override_v1` in `src/compiler/50.mir/mir_lowering_stmts.spl` now returns `4` for
+`HirTypeKind.Array(_, _)` when the declared annotation is a narrow-int container (`declared_container == 2` and
+`self.has_narrow_integer_elements(declared)`), preserving the explicit `[i32]` / `[[u8]]` annotation over an unsuffixed
+integer literal's inferred `[i64]` / `[[i64]]` while retaining runtime/ownership metadata. Prevention spec:
+`test/01_unit/compiler/mir/container_narrow_int_annotated_init_prevention_spec.spl` with fixture
+`test/fixtures/compiler/narrow_slots/annotated_init.spl`. Rebuilt Stage-2 binary verification and the design rule for
+unannotated `concat`/`extend`/comprehension/`map` conversions remain pending before closure.

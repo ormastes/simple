@@ -6,11 +6,11 @@
 #                     jwt_verify_signature_hs256, jwt_verify_signature_rs256, jwt_verify_signature_es256.
 
 use std.common.jwt.encode.{base64url_encode, base64url_decode, base64url_encode_bytes, base64url_decode_to_bytes, jwt_signing_input_bytes_v1}
+use std.common.jwt.decode.{jwt_require_header_alg}
 use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.crypto.hmac.{hmac_sha256_bytes}
 use std.common.crypto.types.{bytes_to_hex}
 use std.common.jwt.eddsa.{jwt_sign_eddsa_v1, jwt_verify_signature_eddsa_v1}
-use std.common.jwt.verify_policy_v1.{jwt_check_header_alg}
 use os.crypto.rsa.{rsa_sha256_sign, rsa_sha256_verify}
 use os.crypto.ecdsa_p256.{ecdsa_p256_sign_fixed, ecdsa_p256_verify_fixed}
 
@@ -21,6 +21,8 @@ use os.crypto.ecdsa_p256.{ecdsa_p256_sign_fixed, ecdsa_p256_verify_fixed}
 
 # Sign data with HS256 (text key, returns hex string — legacy interface)
 fn sign_hs256(data: text, secret: text) -> text:
+    if secret == "":
+        return ""
     bytes_to_hex(hmac_sha256_bytes(jwt_signing_input_bytes_v1(secret), jwt_signing_input_bytes_v1(data)))
 
 # Sign data with specified algorithm (legacy interface)
@@ -51,6 +53,8 @@ fn _list_to_u8(lst: [i64]) -> [u8]:
 # key_list: list of i64 byte values (0..255).
 # Returns compact JWT: base64url(header).base64url(payload).base64url(sig)
 fn jwt_sign_hs256_bytes(header_json: text, payload_json: text, key_list: [i64]) -> text:
+    if key_list.len() == 0:
+        return ""
     val header_b64 = base64url_encode(header_json)
     val payload_b64 = base64url_encode(payload_json)
     val signing_input = header_b64 + "." + payload_b64
@@ -61,7 +65,10 @@ fn _hs256_signature(signing_input: text, key: [u8]) -> text:
     base64url_encode_bytes(hmac_sha256_bytes(key, jwt_signing_input_bytes_v1(signing_input)))
 
 # Sign with HS256 using [u8] key. Builds standard {"typ":"JWT","alg":"HS256"} header.
+# Returns "" if key is empty (signature is text, not Result; never emit an empty-key token).
 fn jwt_sign_hs256(payload_json: text, key: [u8]) -> text:
+    if key.len() == 0:
+        return ""
     val header_json = "{\"typ\":\"JWT\",\"alg\":\"HS256\"}"
     val signing_input = base64url_encode(header_json) + "." + base64url_encode(payload_json)
     signing_input + "." + _hs256_signature(signing_input, key)
@@ -71,13 +78,15 @@ fn jwt_sign_hs256(payload_json: text, key: [u8]) -> text:
 # an expired token passes. verify_jwt_with_jwks plus IdTokenValidator, or verify_and_decode_jwt, check the claims.
 # Returns Ok(payload_json) on success, Err(reason) on failure.
 pub fn jwt_verify_signature_hs256(compact: text, key: [u8]) -> Result<text, text>:
+    if key.len() == 0:
+        return Err("JWT HS256 secret must not be empty")
     var parts = compact.split(".")
     if parts.len() != 3:
         return Err("invalid JWT: expected 3 segments")
     val header_b64 = parts[0]
     val payload_b64 = parts[1]
     val sig_b64 = parts[2]
-    jwt_check_header_alg(header_b64, "HS256")?
+    jwt_require_header_alg(header_b64, "HS256")?
 
     val expected_b64 = _hs256_signature(header_b64 + "." + payload_b64, key)
 
@@ -100,6 +109,8 @@ fn jwt_sign_rs256(payload_json: text, pkcs8: [u8]) -> Result<text, text>:
     Ok(header_b64 + "." + payload_b64 + "." + sig_b64)
 
 # Verify RS256 compact JWT.
+# Checks header `alg == "RS256"` and signature only: expiry (`exp`), `nbf`,
+# issuer and other claims are the caller's work.
 # spki: SPKI DER-encoded RSA public key bytes.
 # Returns Ok(payload_json) or Err(reason).
 pub fn jwt_verify_signature_rs256(compact: text, spki: [u8]) -> Result<text, text>:
@@ -109,7 +120,7 @@ pub fn jwt_verify_signature_rs256(compact: text, spki: [u8]) -> Result<text, tex
     val header_b64 = parts[0]
     val payload_b64 = parts[1]
     val sig_b64 = parts[2]
-    jwt_check_header_alg(header_b64, "RS256")?
+    jwt_require_header_alg(header_b64, "RS256")?
     val signing_input = jwt_signing_input_bytes_v1(header_b64 + "." + payload_b64)
     val sig = base64url_decode_to_bytes(sig_b64)
     val valid = rsa_sha256_verify(spki, signing_input, sig)?
@@ -133,6 +144,8 @@ fn jwt_sign_es256(payload_json: text, pkcs8: [u8]) -> Result<text, text>:
     Ok(header_b64 + "." + payload_b64 + "." + sig_b64)
 
 # Verify ES256 compact JWT.
+# Checks header `alg == "ES256"` and signature only: expiry (`exp`), `nbf`,
+# issuer and other claims are the caller's work.
 # spki: SPKI DER-encoded ECDSA P-256 public key bytes.
 # Returns Ok(payload_json) or Err(reason).
 pub fn jwt_verify_signature_es256(compact: text, spki: [u8]) -> Result<text, text>:
@@ -142,7 +155,7 @@ pub fn jwt_verify_signature_es256(compact: text, spki: [u8]) -> Result<text, tex
     val header_b64 = parts[0]
     val payload_b64 = parts[1]
     val sig_b64 = parts[2]
-    jwt_check_header_alg(header_b64, "ES256")?
+    jwt_require_header_alg(header_b64, "ES256")?
     val signing_input = jwt_signing_input_bytes_v1(header_b64 + "." + payload_b64)
     val sig = base64url_decode_to_bytes(sig_b64)
     val valid = ecdsa_p256_verify_fixed(spki, signing_input, sig)
