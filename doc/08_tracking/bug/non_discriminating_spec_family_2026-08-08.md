@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-08
-**Status:** VERIFICATION_PENDING — detector `--selftest` (24 fixtures) and remediated compiler unit specs (`96/96`, `45/45`, `9/9`) PASS; full flagged V3 corpus remediation and `.spipe/p2_vacuous_lex_20261108` Opus re-review remain pending.
+**Status:** OPEN (reopened 2026-12-23): the detector works (selftest 24/24, re-reviewed), but the corpus scan fails with 73 assertion-free files of 26908. See `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`.
 Pre-push sweep reliability fixed 2026-08-09 (see update below): full sweep now
 completes in ~1m35s with a real PASS verdict (was ERRORing every run, ~6-9min,
 due to scanning gitignored `build/` scratch worktrees).

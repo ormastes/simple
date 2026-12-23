@@ -1,0 +1,76 @@
+"""
+## Purpose and audience
+Purpose: Prove that ftpd refuses to start in an unsafe configuration.
+Audience: authors and operators of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.common.account.{AccountStore, AccountRecord}
+use std.nogc_async_mut.ftp.server.{ftpd_options, ftpd_limits, ftpd_warnings, FTPD_CONFIG_KEYS}
+use std.nogc_async_mut.net_service.config.{svc_config_parse}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+
+fn store(count: i64) -> AccountStore:
+    if count == 0:
+        return AccountStore(records: [])
+    AccountStore(records: [AccountRecord(name: "alice", password_verifier: "x", authorized_keys: [], home: "/home/alice", roles: if count == 1: ["ftp"] else: ["ssh-shell"], disabled: false)])
+
+# "" when the server may start with this configuration.
+fn problem(source: text, accounts: i64) -> text:
+    match svc_config_parse(source, FTPD_CONFIG_KEYS):
+        case Err(why): "config: " + why
+        case Ok(config):
+            match ftpd_options(config, store(accounts)):
+                case Ok(_): ""
+                case Err(why): why
+
+describe "ftpd start conditions":
+    it "listens on loopback only unless cleartext is allowed":
+        expect(problem("listen: [\"127.0.0.1:2121\", \"127.0.0.2:2121\"]\n", 1)).to_equal("")
+        expect(problem("listen: [\"[::1]:2121\"]\n", 1)).to_contain("[::1]:2121: the native runtime has no IPv6 yet")
+        expect(problem("listen: [\"0.0.0.0:21\"]\n", 1)).to_contain("allow_cleartext")
+        expect(problem("listen: [\"127.0.0.1:2121\", \"192.0.2.1:21\"]\n", 1)).to_contain("192.0.2.1:21")
+        for name in ["localhost:21", "127.example.org:21", "127.0.0.1.example.org:21"]:
+            expect(problem("listen: [\"{name}\"]\n", 1)).to_contain(name)
+        expect(problem("listen: [\"0.0.0.0:21\"]\ntls:\n  allow_cleartext: true\n", 1)).to_equal("")
+
+    it "refuses TLS settings it cannot honour":
+        expect(problem("listen: [\"127.0.0.1:21\"]\ntls:\n  cert: \"/c\"\n  key: \"/k\"\n", 1)).to_contain("TLS")
+
+    it "sets the send queue, which every slot allocates, to what a transfer needs":
+        var limits = svc_limits_default()
+        for configured in [65536, 131072, 1048576]:
+            limits.max_send_queue_bytes = configured
+            expect(ftpd_limits(limits).unwrap().max_send_queue_bytes).to_equal(131072)
+        limits.max_connections = 65536
+        expect(ftpd_limits(limits).is_err()).to_equal(true)
+
+    it "refuses an empty account store":
+        expect(problem("listen: [\"127.0.0.1:21\"]\n", 0)).to_contain("account")
+        expect(problem("listen: [\"127.0.0.1:21\"]\n", 2)).to_contain("role ftp")
+
+    it "reads the limits of a transfer":
+        val base = "listen: [\"127.0.0.1:21\"]\n"
+        val config = svc_config_parse(base + "stall_timeout_ms: 5000\nmax_upload_bytes: 1000\nmin_free_bytes: 0\n", FTPD_CONFIG_KEYS).unwrap()
+        val options = ftpd_options(config, store(1)).unwrap()
+        expect([options.stall_ms, options.max_upload_bytes, options.min_free_bytes]).to_equal([5000, 1000, 0])
+        val defaults = ftpd_options(svc_config_parse(base, FTPD_CONFIG_KEYS).unwrap(), store(1)).unwrap()
+        expect([defaults.stall_ms, defaults.max_upload_bytes, defaults.min_free_bytes]).to_equal([60000, 0, 104857600])
+        for bad in ["stall_timeout_ms: 0", "stall_timeout_ms: \"1m\"", "max_upload_bytes: -1", "min_free_bytes: \"\""]:
+            expect(problem(base + bad + "\n", 1)).to_contain(bad.split(":")[0])
+
+    it "names an address that is served without encryption":
+        val open = svc_config_parse("listen: [\"127.0.0.1:21\", \"0.0.0.0:21\"]\ntls:\n  allow_cleartext: true\n", FTPD_CONFIG_KEYS).unwrap()
+        expect(ftpd_warnings(open)[0]).to_contain("0.0.0.0:21")
+        val local = svc_config_parse("listen: [\"127.0.0.1:21\"]\ntls:\n  allow_cleartext: true\n", FTPD_CONFIG_KEYS).unwrap()
+        expect(ftpd_warnings(local).len()).to_equal(0)
+
+    it "reads the passive range and active mode":
+        val base = "listen: [\"127.0.0.1:21\"]\n"
+        expect(problem(base + "passive_ports: \"50000-50010\"\nactive_mode: true\n", 1)).to_equal("")
+        for bad in ["50010-50000", "80-90", "50000", "50000-70000", "a-b", "50000-"]:
+            expect(problem(base + "passive_ports: \"{bad}\"\n", 1)).to_contain("passive_ports")
+        expect(problem(base + "active_mode: \"maybe\"\n", 1)).to_contain("active_mode")
+        expect(problem(base + "pasive_ports: \"1-2\"\n", 1)).to_contain("pasive_ports")

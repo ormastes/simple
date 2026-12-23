@@ -94,7 +94,9 @@ path))` with assigning and with returning arms. `check-native-scoped-result.shs`
 built by rc.78. `result_tuple_record_text_spec.spl` checks the lowering and passes 1/1 on the seed. No Windows
 run was made; the record says why the failure of 2026-11-07 there is not part of the condition.
 
-## single_run_all_body_skips_reported_failed_2026-12-23: fixed in source
+## single_run_all_body_skips_reported_failed_2026-12-23: closed
+
+The review of 295bd9d6f3c before its landing (PR #19843) confirmed the class `common` and the repair.
 
 Rust seed 21c05364c248, linux aarch64, commit 414491e07c832f7f85576e2d8c55f4ce42b80a4e:
 
