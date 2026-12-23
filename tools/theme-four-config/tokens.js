@@ -99,7 +99,7 @@ q("--ui-rim-strong", "rgba(255,255,255,0.24)", "rgba(255,255,255,0.95)", "rgba(2
 q("--ui-glint", "linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.95) 22%, rgba(255,255,255,0.40) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0) 0%, #ffffff 22%, rgba(255,255,255,0.80) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.26) 100%)", "linear-gradient(90deg, #ffffff 0%, #ffffff 100%)");
 q("--ui-caustic", "linear-gradient(90deg, rgba(98,198,255,0) 34%, rgba(98,198,255,0.50) 68%, rgba(98,198,255,0) 94%)", "linear-gradient(90deg, rgba(10,106,230,0) 34%, rgba(10,106,230,0.30) 68%, rgba(10,106,230,0) 94%)", "none", "none");
 q("--ui-sheen", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0) 96px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 60%)", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.60) 0px, rgba(255,255,255,0) 110px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0) 60%)", "linear-gradient(180deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.40) 0%, rgba(255,255,255,0) 100%)");
-q("--ui-control-highlight", "linear-gradient(180deg, rgba(255,255,255,0.16) 0px, rgba(255,255,255,0) 3px), radial-gradient(60% 36% at 30% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(0,0,0,0) 62%, rgba(0,0,0,0.14) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.50) 0px, rgba(255,255,255,0) 3px), radial-gradient(60% 46% at 30% 0%, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(20,60,130,0) 62%, rgba(20,60,130,0.07) 100%)", "none", "none");
+q("--ui-control-highlight", "radial-gradient(60% 36% at 30% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(0,0,0,0) 62%, rgba(0,0,0,0.14) 100%)", "radial-gradient(60% 46% at 30% 0%, rgba(255,255,255,0.30) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(20,60,130,0) 62%, rgba(20,60,130,0.07) 100%)", "none", "none");
 q("--ui-glare",
   "none", "none",
   "linear-gradient(105deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.22) 50%, rgba(255,255,255,0) 100%)",
@@ -307,6 +307,9 @@ all("--simple-tab-pill-background", "var(--ui-accent-dim)");
 
 // ---- composite paint tokens used by the family widget files (widget CSS defines no tokens) ----
 q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.60), rgba(4,8,18,0.60))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(8,9,12,0.42), rgba(8,9,12,0.42))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
+// A card on the wallpaper (outside any shell): in glass dark its edge reaches 2:1 against the wallpaper and its fill is a little lighter.
+q("--ui-card-open-rim", "var(--ui-rim)", "var(--ui-rim)", "rgba(255,255,255,0.28)", "var(--ui-rim)");
+q("--ui-card-open-well", "var(--ui-well-layer)", "var(--ui-well-layer)", "linear-gradient(rgba(8,9,12,0.14), rgba(8,9,12,0.14))", "var(--ui-well-layer)");
 q("--ui-error-layer", "linear-gradient(rgba(255,185,185,0.08), rgba(255,185,185,0.08))", "linear-gradient(rgba(156,15,26,0.08), rgba(156,15,26,0.08))", "linear-gradient(rgba(255,138,138,0.08), rgba(255,138,138,0.08))", "linear-gradient(rgba(161,22,29,0.08), rgba(161,22,29,0.08))");
 const chev = c => `linear-gradient(45deg, rgba(0,0,0,0) 50%, ${c} 50%), linear-gradient(135deg, ${c} 50%, rgba(0,0,0,0) 50%)`;
 q("--ui-dropdown-chevron", chev("#f3f7ff"), chev("#0a1428"), chev("#eeeef1"), chev("#111318"));

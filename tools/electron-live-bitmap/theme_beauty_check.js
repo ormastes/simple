@@ -37,6 +37,7 @@ const BODY = `<div id="app">
 <div class="widget-segmented-control"><div class="segment-item segment-active">Day</div><div class="segment-item" id="seg">Week</div></div>
 </div></div>
 <div class="wm-window focused" id="win" style="position:relative;width:300px;height:80px"><div class="wm-titlebar"><span class="wm-title">W</span></div><div class="wm-body"></div></div>
+<div class="widget-card" id="card_open" style="width:300px"><div class="card-content">Open</div></div><div class="widget-panel" style="width:300px"><div class="panel-content"><div class="widget-card" id="card_in"><div class="card-content">Inside</div></div></div></div>
 <div class="widget-toast success" id="toast" style="position:relative;width:300px">Saved</div>
 </div>`;
 const lin = v => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
@@ -78,17 +79,21 @@ async function main() {
     for (const id of ["cb_dis", "ra_dis", "sw_dis"]) { const b = r[id]; const x = b.x + b.w * (id === "sw_dis" ? 0.25 : 0.75); const edge = Math.max(...[0, 0.5, 1].map(d => ratio(g.px(x, b.y + d), g.px(x, b.y - 3))), ...[0, 0.5, 1].map(d => ratio(g.px(x, b.y + b.h - d), g.px(x, b.y + b.h + 3)))); check(edge < 1.03 && b.bg === CLEAR && b.shadow === "none" && (b.edge === CLEAR || b.edgeW === "0px"), `${theme}: no box around the disabled #${id} and its label`, JSON.stringify({ edge: edge.toFixed(3), bg: b.bg, border: b.edge, shadow: b.shadow })); }
     // Disabled field and button keep a boundary.
     for (const id of ["in_dis", "b_dis"]) { const b = r[id]; const my = b.y + b.h / 2, outside = g.px(b.x - 3, my); const e = Math.max(...[-0.5, 0, 0.5, 1, 1.5].map(d => ratio(g.px(b.x + d, my), outside))); check(e >= 1.4 && e < 3, `${theme}: edge of the disabled #${id} is ${e.toFixed(2)}:1 against the surface (1.4 to 3)`, ""); }
+    // A card on the wallpaper has its own rim; in glass dark that rim is the stronger one. Inside a shell a card keeps the common rim.
+    const cards = await js(`(() => { const c = id => getComputedStyle(document.getElementById(id)).borderTopColor; const alpha = v => { const m = v.match(/[\\d.]+/g); return m.length > 3 ? Number(m[3]) : 1; }; return { open: alpha(c("card_open")), inside: alpha(c("card_in")) }; })()`);
+    check(cards.inside < cards.open && (theme !== "glass_dark" || cards.open >= 0.26), `${theme}: rim of a card on the wallpaper (${cards.open}) against a card inside a shell (${cards.inside})`, "");
     // Motion, from the style sheet's own timing.
     const m = await js(`(async () => { document.getElementById("still").disabled = true; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))); const o = {};
       const dur = (e, prop) => { const c = getComputedStyle(e); const props = c.transitionProperty.split(",").map(s => s.trim()), ds = c.transitionDuration.split(",").map(s => parseFloat(s) * (s.trim().endsWith("ms") ? 1 : 1000)); let best = 0; props.forEach((p, i) => { if (p === prop || p === "all") best = Math.max(best, ds[i % ds.length]); }); return best; };
       const b = document.getElementById("b_pri"); b.setAttribute("data-ui-focus-visible", "true"); await raf2(); o.ringNow = getComputedStyle(b).boxShadow; o.ringDur = dur(b, "box-shadow"); b.removeAttribute("data-ui-focus-visible");
       const p = document.getElementById("b_plain"); await raf2(); p.setAttribute("data-ui-pressed", "true"); o.pressBg = dur(p, "background-color"); o.pressTr = dur(p, "transform"); p.removeAttribute("data-ui-pressed");
-      const at = async (sel, cls, frac) => { const e = document.querySelector(sel); e.classList.add(cls); await raf2(); const a = e.getAnimations()[0]; if (!a) { e.classList.remove(cls); return null; } a.pause(); const end = a.effect.getComputedTiming().endTime; a.currentTime = end * frac; await raf2(); const v = { opacity: Number(getComputedStyle(e).opacity), end }; a.cancel(); e.classList.remove(cls); await raf2(); return v; };
-      o.winClose = await at("#win", "closing", 0.6); o.toastClose = await at("#toast", "closing", 0.6);
+      const at = async (sel, cls, frac) => { const e = document.querySelector(sel); e.classList.add(cls); await raf2(); const a = e.getAnimations()[0]; if (!a) { e.classList.remove(cls); return null; } a.pause(); const end = a.effect.getComputedTiming().endTime; a.currentTime = end * frac; await raf2(); const v = { opacity: Number(getComputedStyle(e).opacity), transform: getComputedStyle(e).transform, end }; a.cancel(); e.classList.remove(cls); await raf2(); return v; };
+      o.winClose = await at("#win", "closing", 0.6); o.winOpen = await at("#win", "opening", 0.3); o.winOpenMid = await at("#win", "opening", 0.6); o.toastClose = await at("#toast", "closing", 0.6);
       document.getElementById("still").disabled = false; return o; })()`);
     check(m.ringDur === 0 && /0px 0px 0px 2px/.test(m.ringNow), `${theme}: the focus ring is complete in its first frame`, JSON.stringify([m.ringDur, m.ringNow]));
     check(m.pressBg <= 100 && m.pressTr <= 100, `${theme}: a press answers within 100 ms (fill ${m.pressBg} ms, transform ${m.pressTr} ms)`, "");
     for (const [k, name] of [["winClose", "window"], ["toastClose", "toast"]]) check(m[k] && m[k].opacity <= 0.55, `${theme}: a closing ${name} is at most 55 % opaque after 60 % of its time (${m[k] ? m[k].opacity.toFixed(2) : "no animation"})`, "");
+    check(m.winOpen && m.winOpen.opacity >= 0.97 && m.winOpenMid && m.winOpenMid.transform !== "none" && m.winOpenMid.transform !== "matrix(1, 0, 0, 1, 0, 0)", `${theme}: an opening window is opaque after 30 % of its time (${m.winOpen ? m.winOpen.opacity.toFixed(2) : "no animation"}) and still moves after 60 %`, JSON.stringify(m.winOpenMid));
   }
   console.log(`${total - failed}/${total} passed`);
   app.exit(failed ? 1 : 0);
