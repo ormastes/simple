@@ -4477,9 +4477,9 @@ impl MirLowering:
     me emit_deep_literal_test(value_local: LocalId, lit_expr: HirExpr, next_block: BlockId, span: Span, typed_value: MirType? = None, nil_optional_slot: bool = false):
         """Runtime test for a LITERAL sub-pattern inside an enum payload:
         compare the extracted payload slot word against the literal and fall
-        through to `next_block` (the next arm) when it differs. Int and bool
-        payload slots hold the raw value word, so a plain i64 compare is
-        exact; text slots hold a text handle, compared by content via
+        through to `next_block` (the next arm) when it differs. Int payload
+        slots hold the raw value word, so a plain i64 compare is exact; text
+        slots hold a text handle, compared by content via
         rt_text_eq_any (the same normalizing helper the general text-Eq
         lowering in expr_dispatch.spl uses). Anything else is a loud error,
         never an always-match."""
@@ -4514,16 +4514,18 @@ impl MirLowering:
                     ik = bt.emit_const_int(int_want)
                 cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ik), MirType.bool())
             case BoolLit(bool_want):
-                var bool_word = 0
-                if bool_want:
-                    bool_word = 1
-                var bk = LocalId(id: -1)
                 if val actual_type = typed_value:
-                    bk = bt.new_temp(actual_type)
+                    val bk = bt.new_temp(actual_type)
                     bt.emit_const(bk, MirConstValue.Bool(bool_want), actual_type)
+                    cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(bk), MirType.bool())
                 else:
-                    bk = bt.emit_const_int(bool_word)
-                cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(bk), MirType.bool())
+                    # 0 or 1, or tagged when it comes from `d.get(k)`. Any other word
+                    # is no bool (a nil, a handle) and takes the next arm.
+                    val raw_word = bt.emit_const_int(if bool_want: 1 else: 0)
+                    val tagged_word = bt.emit_const_int(if bool_want: 11 else: 19)
+                    val is_raw = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(raw_word), MirType.bool())
+                    val is_tagged = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(tagged_word), MirType.bool())
+                    cmp_local = bt.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_raw), mir_operand_copy(is_tagged), MirType.bool())
             case CharLit(ch_want):
                 var ck = LocalId(id: -1)
                 if val actual_type = typed_value:

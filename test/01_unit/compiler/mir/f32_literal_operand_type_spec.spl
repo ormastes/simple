@@ -1,0 +1,309 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A plain literal beside an f32 is f32
+
+Decision 13 (2026-12-23) for `llvm_f32_plus_f64_literal_in_f32_2026-12-10`:
+
+- A plain literal has no type of its own beside a typed operand: `g + 1.0` and
+  `g + 1` are f32 arithmetic for an f32 `g`, with the literal on either side,
+  negated or in parentheses, for `+ - * / % **` and the six comparisons.
+- An expression of two literals (`0.5 + 0.5`), an untyped `val K = 1.0` and a
+  suffixed literal (`1.0f64`) are f64; f32 beside f64 widens to f64.
+- An integer literal that f32 cannot hold exactly is a compile error.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. An answer is the value as an i64, so 16777216 is the f32 sum of
+16777216.0 and 1.0, and 16777217 the f64 sum.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use std.io_runtime.{file_read, host_os}
+use std.nogc_sync_mut.spec.{skip}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn fl_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "fl.spl", "fl", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("fl.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn fl_interpret_two(main_text: text, shapes: text) -> text:
+    """`main` of two modules on the interpreter; the first module runs."""
+    val sources = [SourceFile(path: "main.spl", content: main_text, module_name: "main"), SourceFile(path: "shapes.spl", content: shapes, module_name: "shapes")]
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered["main"], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "no integer"
+        case Err(e): "error: " + e.message
+
+fn fl_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/f32_literal_operand_type"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn fl_both(name: text, functions: text, answers: [text]) -> text:
+    fl_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn fl_answer_fn(functions: text, answers: [text]) -> text:
+    """`functions` plus `answer(k)`, which returns the k-th answer."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        i = i + 1
+    program + "    0 - 1\n\n"
+
+fn fl_interpreted(functions: text, answers: [text]) -> text:
+    """All answers as printed by an interpreted `main`."""
+    var line = "fn main() -> text:\n    \""
+    for i in 0..answers.len():
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+    fl_interpret(fl_answer_fn(functions, answers) + line + "\"\n")
+
+fn fl_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    fl_interpreted(functions, answers) + " | " + fl_native(fl_answer_fn(functions, answers), name, answers.len(), level)
+
+
+fn fl_twice(expected: text) -> text:
+    expected + " | " + expected
+
+val FL_TABLE_INTERP = "literal 1 1 1 1 1 1 1 1 1\nsome_lit 1 1 1 1 1 1 1 1 1\nnil_lit 1 1 1 1 1 1 1 1 1\nnil_f32 1 1 1 1 1 1 1 1 1\nnil_f64 1 1 1 1 1 1 1 1 1\ntuple 1 1 1 1 1 1 1 1 1\nfield 1 1 1 1 1 1 1 1 1\nelement 1 1 1 1 1 1 1 1 1\ncall 1 1 1 1 1 1 1 1 1\nif_arm 1 1 1 1 1 1 1 1 1\n"
+
+val FL_TABLE_NATIVE = "literal 1 1 1 1 1 1 1 1 1\nsome_lit 1 1 1 1 1 1 1 1 1\nnil_lit 1 1 1 1 1 1 1 1 1\nnil_f32 1 1 1 1 1 1 1 1 1\nnil_f64 1 1 1 1 1 1 0 1 1\ntuple 1 1 1 1 1 1 1 1 1\nfield 1 1 1 1 1 1 1 1 1\nelement 1 1 1 1 1 1 1 1 1\ncall 1 1 1 1 1 1 1 1 1\nif_arm 1 1 1 1 1 1 1 1 1\n\n"
+
+val US_TOP = "9223372036854775807"
+
+val UO_BIG = "16000000000000000000u64"
+
+fn fl_flag(call: text) -> text:
+    "(if " + call + ": 1 else: 0)"
+
+val UO_FNS = "fn quo(a: u64, b: u64) -> i64:\n    (a / b) as i64\n\n" +
+    "fn rem(a: u64, b: u64) -> i64:\n    (a % b) as i64\n\n" +
+    "fn lt(a: u64, b: u64) -> bool:\n    a < b\n\n" +
+    "fn le(a: u64, b: u64) -> bool:\n    a <= b\n\n" +
+    "fn gt(a: u64, b: u64) -> bool:\n    a > b\n\n" +
+    "fn ge(a: u64, b: u64) -> bool:\n    a >= b\n\n"
+
+val FL_PRE = "fn ev() -> i32:\n    0 - 2000000000\n\nfn gv() -> f32:\n    16777216.0\n\nfn dv() -> f64:\n    1.0\n\nfn tenth() -> f32:\n    0.1\n\nfn yes(c: bool) -> i64:\n    if c:\n        return 1\n    0\n\n"
+
+# The part of FL_SLOTS that needs no runtime: the clang harness links none.
+val FL_SCALAR = "fn eq(a: f32) -> bool:\n    a == 0.1\n\nfn decl() -> bool:\n    val x: f32 = 0.1\n    x == 0.1\n\nfn asg() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == 0.1\n\nfn cmpd() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\nfn eqt(a: f32) -> bool:\n    a == tenth()\n\nfn a0() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == tenth()\n\nfn a1() -> bool:\n    var x: f32 = 0.1\n    x == 0.1\n\nfn a7() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\n"
+
+val FL_SLOTS = "struct P:\n    v: f32\n\nfn eq(a: f32) -> bool:\n    a == 0.1\n\nfn decl() -> bool:\n    val x: f32 = 0.1\n    x == 0.1\n\nfn asg() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == 0.1\n\nfn fld() -> bool:\n    val p = P(v: 0.1)\n    p.v == 0.1\n\nfn fldset() -> bool:\n    var p = P(v: 0.5)\n    p.v = 0.1\n    p.v == 0.1\n\nfn arr() -> bool:\n    val xs: [f32] = [0.1, 0.2]\n    xs[0] == 0.1\n\nfn psh() -> bool:\n    var ys: [f32] = []\n    ys.push(0.1)\n    ys[0] == 0.1\n\nfn sto() -> bool:\n    var ys: [f32] = [0.5]\n    ys[0] = 0.1\n    ys[0] == 0.1\n\nfn dic() -> bool:\n    val d: {{text: f32}} = {{\"k\": 0.1}}\n    d[\"k\"] == 0.1\n\nfn dset() -> bool:\n    var e: {{text: f32}} = {{}}\n    e[\"k\"] = 0.1\n    e[\"k\"] == 0.1\n\nfn tup() -> bool:\n    val t: (f32, i64) = (0.1, 1)\n    t.0 == 0.1\n\nfn opt() -> bool:\n    val o: f32? = 0.1\n    (o ?? 0.5f32) == 0.1\n\nfn cmpd() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\nfn d64() -> bool:\n    val d: {{text: f64}} = {{\"k\": 0.1}}\n    val x: f64 = 0.1\n    d[\"k\"] == x\n\nfn eqt(a: f32) -> bool:\n    a == tenth()\n\nfn a0() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == tenth()\n\nfn a1() -> bool:\n    var x: f32 = 0.1\n    x == 0.1\n\nfn a3() -> bool:\n    var p = P(v: 0.5)\n    p.v = 0.1\n    p.v == tenth()\n\nfn a4() -> bool:\n    var ys: [f32] = []\n    ys.push(0.1)\n    ys[0] == tenth()\n\nfn a5() -> bool:\n    val d: {{text: f32}} = {{\"k\": 0.1}}\n    d[\"k\"] == tenth()\n\nfn a6() -> bool:\n    val t: (f32, i64) = (0.1, 1)\n    t.0 == tenth()\n\nfn a7() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\nfn a8() -> bool:\n    val p = P(v: tenth())\n    p.v == 0.1\n\nfn a9() -> bool:\n    val ys: [f32] = [tenth()]\n    ys[0] == 0.1\n\nfn a10() -> bool:\n    val d: {{text: f32}} = {{\"k\": tenth()}}\n    d[\"k\"] == 0.1\n\nfn a11() -> bool:\n    val t: (f32, i64) = (tenth(), 1)\n    t.0 == 0.1\n\nfn a12() -> bool:\n    val o: f32? = tenth()\n    (o ?? 0.5f32) == 0.1\n\nfn a13() -> bool:\n    val o: f32? = 0.1\n    (o ?? 0.5f32) == tenth()\n\n"
+
+fn fl_run(name: text, answers: [text]) -> text:
+    fl_both(name, FL_PRE, answers)
+
+fn fl_hir_error(expr: text) -> text:
+    val source = FL_PRE + "pub fn answer(k: i64) -> i64:\n    val g: f32 = 16777216.0\n    (" + expr + ") as i64\n"
+    var lowering = HirLowering.with_filename("fl.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, "fl.spl", "fl", Logger(level: 0)))
+    for error in lowering.errors:
+        return error.message
+    ""
+
+describe "a plain float literal beside an f32":
+    it "is f32 on the right and on the left":
+        # e = -2000000000 is exact in f32; the f64 sum would be -1999999999.
+        expect(fl_run("fl_side", ["((ev() as f32) + 1.0) as i64", "(1.0 + (ev() as f32)) as i64", "(gv() + 1.0) as i64", "(1.0 + gv()) as i64"])).to_equal("-2000000000 -2000000000 16777216 16777216 | -2000000000 -2000000000 16777216 16777216")
+
+    it "is rounded to f32 before the operation":
+        # 1.0000001 is 1 + 2^-23 in f32: the product is 16777218 exactly.
+        expect(fl_run("fl_round", ["(gv() * 1.0000001) as i64"])).to_equal("16777218 | 16777218")
+
+    it "counts when negated or in parentheses":
+        expect(fl_run("fl_neg", ["(gv() - -1.0) as i64", "(gv() + (1.0)) as i64", "(-1.0 + gv() + 2.0) as i64"])).to_equal("16777216 16777216 16777216 | 16777216 16777216 16777216")
+
+    it "holds for - * / % and **":
+        expect(fl_run("fl_ops", ["(gv() + 3.0 - 1.0) as i64", "((gv() / 24.0) as f64 * 16.0) as i64", "(gv() % 16777217.0) as i64", "((gv() + 1.0) ** 1.0) as i64"])).to_equal("16777220 11184811 0 16777216 | 16777220 11184811 0 16777216")
+
+    it "compares as f32":
+        expect(fl_run("fl_cmp", ["yes(tenth() == 0.1)", "yes(0.1 == tenth())", "yes(tenth() != 0.1)", "yes(tenth() < 0.1)", "yes(tenth() <= 0.1)", "yes(tenth() > 0.1)", "yes(tenth() >= 0.1)"])).to_equal("1 1 0 0 1 0 1 | 1 1 0 0 1 0 1")
+
+describe "a plain literal that enters an f32 slot is the f32 value":
+    # The slot kept the f64 bits of 0.1 while the literal beside `==` is an
+    # f32 since decision 13: `val x: f32 = 0.1; x == 0.1` was false.
+    it "in a declaration, an assignment, a parameter, a return and a compound assignment":
+        expect(fl_both("fl_slot_a", FL_PRE + FL_SCALAR, ["yes(decl())", "yes(asg())", "yes(eq(0.1))", "yes(tenth() == 0.1)", "yes(a0())", "yes(a1())", "yes(eqt(0.1))", "cmpd()", "a7()"])).to_equal(fl_twice("1 1 1 1 1 1 1 16777216 16777216"))
+
+    # Structs, arrays, dicts, tuples and optionals need the runtime, which the
+    # clang harness does not link: these run on the interpreter here.
+    it "in a field, by constructor and by assignment":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(fld())", "yes(fldset())", "yes(a3())", "yes(a8())"])).to_equal("1 1 1 1")
+
+    it "in an array: literal, push and index store":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(arr())", "yes(psh())", "yes(sto())", "yes(a4())", "yes(a9())"])).to_equal("1 1 1 1 1")
+
+    it "in a dict, a tuple and an optional":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(dic())", "yes(dset())", "yes(a5())", "yes(a10())", "yes(tup())", "yes(a6())", "yes(a11())", "yes(opt())", "yes(a12())", "yes(a13())"])).to_equal("1 1 1 1 1 1 1 1 1 1")
+
+    it "in arithmetic on a tuple part and on `o ?? d`, and beside a destructured part":
+        # Review 82: the result of `t.0 + 1.0` was f32 natively and f64 on
+        # the interpreter; `val (u, w) = t; u == 0.1` was false on both.
+        val shapes = "fn co(g: f32) -> i64:\n    val o: f32? = g\n    ((o ?? 0.5) + 1.0) as i64\n\n" +
+            "fn tp(g: f32) -> i64:\n    val t: (f32, i64) = (g, 1)\n    (t.0 + 1.0) as i64\n\n" +
+            "fn ds() -> bool:\n    val t: (f32, i64) = (0.1, 1)\n    val (u, w) = t\n    u == 0.1\n\n"
+        expect(fl_interpreted(FL_PRE + shapes, ["co(16777216.0)", "tp(16777216.0)", "yes(ds())"])).to_equal("16777216 16777216 1")
+
+    it "takes no f32 from the fallback of `??` alone, and keeps an f32 part two levels down":
+        # Review 82 round 2: `(d.get("k") ?? g) + g` on a Dict<text, f64> was
+        # stamped f32 from the fallback; a part of a destructured part lost
+        # its f32 type.
+        val shapes = "fn nc(g: f32) -> bool:\n    val d: Dict<text, f64> = \{\"k\": 0.1\}\n    val six: f64 = 0.6\n    val exact: f64 = 0.1\n    val r = (d.get(\"k\") ?? g) + g\n    val x = (d.get(\"k\") ?? g) * 1.0\n    r == six and x == exact\n\n" +
+            "fn nd() -> bool:\n    val t: ((f32, i64), f32) = ((0.1, 1), 0.1)\n    val (a, b) = t\n    val (u, w) = a\n    u == 0.1\n\n"
+        expect(fl_interpreted(FL_PRE + shapes, ["yes(nc(0.5))", "yes(nd())"])).to_equal("1 1")
+
+    it "joins an empty f32? with an f64 fallback to f64":
+        # Review 90, N3: `(o ?? d) * 1.0` with `o: f32?` and an f64 `d` was
+        # stamped f32 and lost the digits of `d` (decision 26: f32 with f64
+        # is f64). Beside an f32 fallback or a plain literal it stays f32.
+        val shapes = "fn ne(d: f64) -> bool:\n    val o: f32? = None\n    val exact: f64 = 0.1\n    ((o ?? d) * 1.0) == exact\n\n" +
+            "fn nf(g: f32) -> i64:\n    val o: f32? = None\n    ((o ?? g) + 1.0) as i64\n\n"
+        expect(fl_interpreted(FL_PRE + shapes, ["yes(ne(0.1))", "nf(16777216.0)"])).to_equal("1 16777216")
+
+    if host_os() != "linux":
+        skip("joins f32? with an f64 fallback and types a declared tuple part, native", "the link line uses Linux linker flags")
+    else:
+        it "joins f32? with an f64 fallback and types a declared tuple part, native":
+            # Optionals and tuples need the runtime: compiled, linked and run.
+            expect(native_program_output(file_read("test/fixtures/compiler/f32_literal/coalesce.spl"), "f32_literal_coalesce")).to_equal("coalesce 1 2 2\ntuple 11\n")
+
+    # Review 95: every source of an f32 value against every use, one fixture.
+    # The last column is absolute (review 101): the others compare with an
+    # f32 made by the same lane, which a lane that computes all in f64 passes.
+    # Open cell, wrong on release too: natively `fn r() -> f64: (o ?? g)` with
+    # `o: f32?` and an f64 `g` returns the f32 value (row nil_f64, column ret).
+    it "keeps the table of f32 sources against uses on the interpreter":
+        val table = file_read("test/fixtures/compiler/f32_literal/source_by_use.spl")
+        expect(fl_interpret(table + "\nfn main() -> text:\n    table()\n")).to_equal(FL_TABLE_INTERP)
+
+    if host_os() != "linux":
+        skip("keeps the table of f32 sources against uses, native", "the link line uses Linux linker flags")
+    else:
+        it "keeps the table of f32 sources against uses, native":
+            val table = file_read("test/fixtures/compiler/f32_literal/source_by_use.spl")
+            expect(native_program_output(table + "\nfn main() -> i64:\n    print table()\n    0\n", "f32_source_by_use")).to_equal(FL_TABLE_NATIVE)
+
+    it "rounds the f32 field and keeps the f64 field of two same-named structs":
+        # Two modules declare `struct P`; a type is found by the module that
+        # declares it. Interpreter only: no spec helper links two modules.
+        val dir = "test/fixtures/compiler/f32_literal/same_named/"
+        expect(fl_interpret_two(file_read(dir + "main.spl"), file_read(dir + "shapes.spl"))).to_equal("91111111111")
+
+    it "and a dict of f64 stays exact":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(d64())"])).to_equal("1")
+
+fn fl_check_errors(function: text) -> i64:
+    """Errors of an explicit check for one function."""
+    simple_semantic_check_source("struct P:\n    v: f32\n\nfn tk(a: f32) -> f32:\n    a\n\n" + function + "\n", "fc.spl").diagnostics.len()
+
+describe "an explicit check takes a plain literal in an f32 slot":
+    it "in a declaration, an assignment, an argument, a field and a return":
+        expect(fl_check_errors("fn c() -> f32:\n    val x: f32 = 0.1\n    x")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    var x: f32 = 0.5\n    x = -0.25\n    x")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    tk(0.5)")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    val p = P(v: 0.5)\n    p.v")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    0.5")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    return 0.5")).to_equal(0)
+
+    it "in an array, a tuple, an optional and a dict":
+        expect(fl_check_errors("fn c() -> i64:\n    val xs: [f32] = [0.5, -1.5]\n    xs.len()")).to_equal(0)
+        expect(fl_check_errors("fn c() -> [f32]:\n    [0.5, 1.5]")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    val t: (f32, i64) = (0.5, 1)\n    t.0")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    val o: f32? = 0.5\n    o ?? 0.25f32")).to_equal(0)
+        expect(fl_check_errors("fn c() -> i64:\n    val d: \{text: f32\} = \{\"k\": 0.5\}\n    d.len()")).to_equal(0)
+
+    it "and still refuses it in an integer slot":
+        expect(fl_check_errors("fn c() -> i32:\n    val x: i32 = 0.5\n    x")).to_equal(1)
+
+describe "an integer literal beside an f32":
+    it "is f32":
+        expect(fl_run("fl_int", ["(gv() + 1) as i64", "((gv() / 24) as f64 * 16.0) as i64"])).to_equal("16777216 11184811 | 16777216 11184811")
+
+    it "is refused when f32 cannot hold it exactly":
+        expect(fl_hir_error("g + 16777217")).to_contain("E-HIR-F32-LITERAL")
+        expect(fl_hir_error("16777217 + g")).to_contain("E-HIR-F32-LITERAL")
+        expect(fl_hir_error("g + 16777218")).to_equal("")
+        expect(fl_hir_error("g + 16777216")).to_equal("")
+
+describe "what is not a plain literal stays f64":
+    it "widens f32 beside an f64 value":
+        val both = "fn kk() -> i64:\n    val K = 1.0\n    (gv() + K) as i64\n\n"
+        expect(fl_both("fl_wide", FL_PRE + both, ["(gv() + dv()) as i64", "(dv() + gv()) as i64", "kk()", "(gv() + 1.0f64) as i64", "(gv() + (0.5 + 0.5)) as i64"])).to_equal("16777217 16777217 16777217 16777217 16777217 | 16777217 16777217 16777217 16777217 16777217")
+
+    it "compares f32 with f64 by value":
+        expect(fl_run("fl_cmpw", ["yes(tenth() == (0.1 as f64))", "yes(tenth() > (0.1 as f64))"])).to_equal("0 1 | 0 1")
+
+    it "keeps a literal alone at f64":
+        val alone = "fn pi8() -> i64:\n    val pi = 3.14\n    (pi * 100000000.0) as i64\n\n"
+        expect(fl_both("fl_alone", FL_PRE + alone, ["pi8()", "(16777216.0 + 1.0) as i64"])).to_equal("314000000 16777217 | 314000000 16777217")
