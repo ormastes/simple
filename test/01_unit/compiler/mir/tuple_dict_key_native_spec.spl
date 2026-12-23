@@ -1,0 +1,72 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Tuples as dictionary keys, native
+
+A native tuple is a block of fields without a type, so the runtime compared
+such a key by address and an equal key built elsewhere was not found.
+Bug: native_container_struct_tuple_equality_by_address_2026-12-23
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Tuple keys of a dictionary, native":
+    if host_os() != "linux":
+        skip("finds an equal tuple and gives the tuple back", "the link line uses Linux linker flags")
+    else:
+        it "finds an equal tuple and gives the tuple back":
+            step("Compile and run the fixture with every way in and out")
+            val src = file_read("test/fixtures/compiler/tuple_equality/tuple_dict_keys.spl")
+            val expected = "literal true false v\n" +
+                "overwrite 2 16 30 -1\n" +
+                "keys 1 2 16\nkeys 3 4 30\n" +
+                "for 1 2 16\nfor 3 4 30\n" +
+                "entry 1 2 16\nentry 3 4 30\n" +
+                "item 2 16\nitem 4 30\n" +
+                "remove 1 false true\n" +
+                "text 2 2 1\n" +
+                "text entry ab 2 2\ntext entry c 1 1\n" +
+                "class key 1 2 y\nclass key 0 5 z\n" +
+                "class 2 y z -\n" +
+                "mixed 1 false\n" +
+                "mixed key true 1.5 200\nmixed key false 1.5 200\n" +
+                "computed true false\n" +
+                "computed entry true false 3\ncomputed entry false false 4\n" +
+                "optional set true\n" +
+                "nested true false\n" +
+                "nested key 1 a 2\n" +
+                "word struct true false\n" +
+                "word struct key 4 1\n" +
+                "enum 1 2 -1\n" +
+                "array 3 4 -1\n" +
+                "lifetime 200 200 200 true\n" +
+                "equal true true\n"
+            expect(native_program_output(src, "tuple_dict_keys")).to_equal(expected)
+
+        it "stops with a message when an optional tuple key is absent":
+            val source = "fn find(row: i64) -> (i64, i64)?:\n    if row > 0: Some((row, 2)) else: None\n\nfn main() -> i64:\n    var d: Dict<(i64, i64), i64> = \{\}\n    d[(1, 2)] = 5\n    print \"\{d.contains(find(1))\}\"\n    print \"\{d.contains(find(0))\}\"\n    0\n"
+            val got = native_program_output(source, "tuple_dict_key_absent")
+            expect(got).to_start_with("exit 1 after: true\n")
+            expect(got).to_contain("is None; an Optional struct key must be Some")
+
+        it "refuses a member that native code compares by address, by name":
+            val head = "struct Pt:\n    x: i64\n    y: i64\n\nenum Box:\n    Full(p: Pt)\n\nfn main() -> i64:\n    var d: Dict<("
+            val tail = ", i64), i64> = \{\}\n    print \"\{d.contains((MEMBER, 1))\}\"\n    0\n"
+            val cases = [
+                ["Pt", "Pt(x: 1, y: 2)", "struct 'Pt'"],
+                ["Pt?", "Some(Pt(x: 1, y: 2))", "struct 'Pt'"],
+                ["[Pt]", "[Pt(x: 1, y: 2)]", "struct 'Pt'"],
+                ["Box", "Box.Full(Pt(x: 1, y: 2))", "struct 'Pt'"],
+                ["(i64, i64)?", "Some((1, 2))", "tuple inside another value"],
+                ["Dict<text, i64>", "\{\"a\": 1\}", "dictionary"]
+            ]
+            var wrong = ""
+            for row in cases:
+                val got = native_program_output(head + row[0] + tail.replace("MEMBER", row[1]), "tuple_dict_key_refused")
+                if not (got.contains("E-MIR-STRUCT-DICT-KEY: member 0 of a tuple dictionary key") and got.contains(row[2])):
+                    wrong = wrong + row[0] + ": " + got + "; "
+            expect(wrong).to_equal("")
