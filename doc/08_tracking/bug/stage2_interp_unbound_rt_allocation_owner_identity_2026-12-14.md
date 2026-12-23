@@ -1,7 +1,7 @@
 # Stage 2 interpreter: extern `rt_allocation_owner_identity_v1` has no runtime binding
 
 **Filed:** 2026-12-14 (lane sub4-s2-push-own, Fable final review)
-**Status:** fix-implemented-verification-pending
+**Status:** fix-implemented-verification-pending (2026-12-23: the required spec now stops on another fault, `selfhosted_interp_is_some_nil_receiver_in_hir_lowering_2026-12-23`)
 **Area:** self-hosted backend interpreter extern binding table
 
 `test/01_unit/compiler/backend/interpreter_backend_frame_scope_push_spec.spl`

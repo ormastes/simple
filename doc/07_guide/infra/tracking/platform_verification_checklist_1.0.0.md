@@ -1,0 +1,126 @@
+# Platform verification checklist for 1.0.0
+
+These 34 bugs have a fix that nobody has verified on the platform where the bug occurs. Linux aarch64 cannot settle them. Use this list if you have a Windows, macOS or FreeBSD machine.
+
+State of 2026-12-23. The bug shards in `doc/08_tracking/bug/db/<bug id>.sdn` hold the same conditions and have priority over this list.
+
+## How to record a result
+
+1. Use a commit of `release/1.0.0` and write down its full SHA and the SHA-256 of the compiler you ran.
+2. If the result is as expected, add a `pass` receipt to `bug_acceptance_receipts`. Close the bug only if `tracking_acceptance_policy.md` allows it. A close also needs two spec files that you ran.
+3. If you see the reported fault again, add a `fail` receipt and set the bug to `open`.
+4. A timeout, a missing tool or a refused build is not a result. Write it in the log and leave the status.
+5. Reseal the shard: `sh scripts/check/reseal-sdn-crc32.shs <shard>`.
+
+`<Stage 2 simple.exe>`, `<output>` and similar names in angle brackets are paths from your own build. Never build with GCC.
+
+## 1. Windows x86_64: Stage 4, MSVC
+
+Build once: `sh scripts/bootstrap/bootstrap.shs --full --msvc`. The first row is this build. The other rows use its `simple.exe`.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `windows_stage4_compiler_backfill_capsule_missing_2026-12-15` | sh scripts/bootstrap/bootstrap.shs --full --msvc | the Stage 4 self-link passes and does not print: Stage4 compiler backfill has no capsule producer for target OS windows |
+| `simple_run_any_spec_invalid_operands_ge_windows_2026-12-16` | bin/release/x86_64-pc-windows-msvc/simple.exe run and bin/release/x86_64-pc-windows-msvc/simple.exe test on test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl and test/01_unit/app/mcp/ctx_parse_string_array_spec.spl | all examples pass, exit 0, no invalid operands for any comparison |
+| `2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout` | bin/release/x86_64-pc-windows-msvc/simple.exe test on the four test/01_unit/app/mcp/ctx_capture_*_spec.spl files of this row, with Git usr/bin on PATH | 4/4, 2/2, 4/4 and 5/5; no WallTimeout with 0 bytes |
+| `test_single_spec_dir_mcdc_manifest_contract_panic_2026-11-07` | SIMPLE_MCDC_TEST_RUNNER=<Stage 4 simple.exe> SIMPLE_MCDC_TEST_RUNNER_SHA256=<its sha256> bin/release/x86_64-pc-windows-msvc/simple.exe test test/02_integration/app/test_runner/interpreter_mcdc_manifest_acceptance.spl | 4/4, and no panic: invalid MC/DC manifest contract. This replaces the timeout receipt of 2026-12-19 |
+| `windows_core_http_client_unavailable_2026_10_27` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build --entry test/fixtures/devhub/native_minio_binary_put/main.spl -o minio_put.exe, then verify_loopback.py in the same directory; then test/03_system/app/devhub/feature/minio_binary_put_spec.spl | text, binary and SigV4 transfers are byte-exact and the script reports failures=[] |
+| `windows_mcp_native_build_blocked_at_hir_entry_2026-09-01` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/mcp/main.spl -o simple_mcp.exe, without SIMPLE_NATIVE_BUILD_RUST | exit 0 and a linked simple_mcp.exe; record the hir time of main_dispatch.spl (42 s at 4 threads, 284 to 348 s at 32 when filed) |
+| `windows_production_dynamic_backend_provider_incomplete_2026-10-05` | sh scripts/bootstrap/bootstrap.shs --full --msvc, then build one program through the LLVM DLL and one through the Cranelift DLL | both backend DLLs link without undefined rt_ symbols, load, and the two programs run |
+| `cross_target_link_no_runtime_2026_10_26` | sh scripts/check/check-cross-target-link.shs --bin bin/release/x86_64-pc-windows-msvc/simple.exe --target i686-w64-mingw32 | PASS, and the result is a PE32 Intel 80386 executable |
+| `os_crypto_native_failures_2026_10_31` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build --entry test/fixtures/devhub/native_os_crypto_kat/main.spl -o os_crypto_kat.exe, then run it | no undefined rt_tls13_aes256_gcm symbol, 20/20 vectors, KAT FAILURES 0, exit 0 |
+| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build a program that uses one compatibility alias, run it, then llvm-nm on the .exe | the program runs, and unreachable alias targets are not in the .exe |
+
+## 2. Windows x86_64: Stage 2, mingw
+
+Build once: `sh scripts/bootstrap/phase2.shs --mingw`. Two rows only read the log `compiler_cli_build.log` of this run.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `phase2_candidate_native_smokes_access_violation_2026_11_02` | with a fresh SIMPLE_HIR_CACHE_DIR, <Stage 2 simple.exe> native-build test/fixtures/repro/rel100_c21f_b/hello.spl and variable.spl, then run both | both exit 0 and print hello native and total=42; no 0xC0000005 |
+| `win32_process_observation_v4_unimplemented_hir_warmup_pool_refused_stage2_timeout_2026-12-16` | read compiler_cli_build.log of the Stage 2 compiler tests | no [hir-shard] BLOCKED: HIR worker process observation unavailable, and the HIR pool starts more than one worker |
+| `stage2_matrix_compiler_cli_build_exceeds_campaign_serial_nm_codegen_2026-12-14` | read compiler_cli_build.log and the campaign summary of the same run | the codegen pool uses more than one worker and the row passes inside the default campaign time |
+| `stage2_hir_lower_worker_dies_exit_minus1_no_diagnostic_2026-12-16` | <Stage 2 simple.exe> native-build of src/app/cli/main.spl with a native-internal timeout of 60 s | the ICE receipt and the last lines say timed out, not exited abnormally |
+| `windows_stage_runnable_pe_admission_2026-11-07` | put the Stage 2 simple.exe (GNU, and MSVC if there is one) at bootstrap/stage2/<triple>/simple.exe, git add it in the index only, and run sh scripts/check/check-stage-binaries-runnable.shs | PASS with 0 crashes; --version, compile and native-build all exit 0. The MSVC Stage 3 of 2026-12-23 failed compile (180 s timeout) and native-build (exit 2) |
+
+## 3. Windows x86_64: Stage 2, mingw, one thread
+
+A second build with one thread. The command is in the table.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `phase2_one_thread_mir_admission_frontend_share_2026-12-15` | BOOTSTRAP_VERIFY_BUILD_THREADS=1 sh scripts/bootstrap/phase2.shs --mingw | no line: memory budget cannot fit a MIR worker alongside the coordinator; the Stage 2 tool rows build |
+
+## 4. Windows x86_64: Stage 3
+
+Needs the Stage 2 of section 2 and a receipt with the target `//bootstrap:stage3`. See `doc/07_guide/tooling/bootstrap_options.md`, "Stage-3 admission runbook". Run the first row first; the resume row uses its output.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `bootstrap_older_compiler_runtime_source_list_skew_2026-12-15` | sh scripts/bootstrap/phase2.shs --mingw --produce-receipt=verify-landed-compiler-fix, from a Stage 2 at b930779c4dfa or later and a newer src/runtime | the Stage 3 link reports no unimplemented extern function (rt_package_chmod when filed) |
+| `BUG-STAGE3-RESUME-SOURCE-POLICY-20261011` | sh scripts/bootstrap/bootstrap-from-scratch.sh --resume-stage3-from-admitted=<output> --bootstrap-receipt=<stage3 receipt> --jobs=1 | VERDICT is a pass, and the Stage 3 source digest contains the ordered source roots and the entry-closure policy of Stage 2 |
+| `host_config_stage3_file_workers_zero_refused_2026-12-17` | on DESKTOP-VMF96U6: the same Stage 3 run, without a SIMPLE_FILE_WORKERS override | Stage 3 starts with stage3_file_workers 1 and is not refused as a debug-only build. The two specs that a close needs exist since 2026-12-19 |
+
+## 5. Windows x86_64: other checks
+
+These rows do not share a build.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `nativeall_process_capture_tuple_provider_missing_2026_11_06` | SIMPLE_MEM_HARDEN=1; build test/fixtures/compiler/process_capture_owned_block/main.spl against the Windows native-all archive with a Stage 2 or later, and run it | exit 0 and the line: process capture owned block OK |
+| `bug_claim_cross_namespace_lock_recovery_2026_11_29` | run sh scripts/check/bug-claim.shs claim and heartbeat on one test row from Git Bash and from WSL ubuntu-p2 at the same time, on a scratch copy of the tracker | neither side removes the live lock of the other. A close also needs two specs for this case, which do not exist |
+| `host_env_wsl_inherits_windows_host_config_2026-12-17` | in a WSL2 distro with LLVM 23 and more than 32 GiB: sh scripts/bootstrap/phase2.shs --backend=llvm | the log skips DESKTOP-VMF96U6.sdn (platform windows), and Stage 2 and its compiler tests pass |
+| `engine2d_vulkan_swapchain_registry_disconnect_2026-08-11` | on a Windows machine with a Vulkan driver: simple test test/03_system/app/game/feature/live_window_vulkan_present_spec.spl | the examples pass with a Vulkan window backend. offscreen_compositor in the output means that no window was used, and is not a pass |
+
+## 6. macOS arm64: Stage 2 and Stage 3
+
+Start the first row. The next three rows read the Stage 2 and the Stage 3 log of the same run. The resume row needs its admitted Stage 2.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `bootstrap_macos_blocked_seed_compile_and_linux_only_stage3_authority_2026-09-06` | sh scripts/bootstrap/bootstrap-from-scratch.sh --full-bootstrap --deploy, with nothing else running | the Stage 3 manifest verifies. On 2026-12 CI (run 50893076788) it stopped earlier: could not publish the admitted Phase 2 runtime capsule |
+| `stage3_macos_full_graph_hir_sigsegv_2026_09_21` | read the Stage 3 log of the same run | HIR finishes every module of the graph (848 when filed) without exit 139 |
+| `stage3_selfhost_zerokind_compile_specialized_template_release_macos_2026-09-05` | grep -c E-MIR-TYPE-ZeroKind in the Stage 3 log of the same run | 0, and the log reaches phase5:mode_dispatch |
+| `self_hosted_symbol_table_hirtype_garbage_at_rest_2026-08-31` | SIMPLE_MIR_TAG_PROBE=1 <Stage 2 simple> native-build scripts/check/cert/redeploy_gate/fixtures/stage2_module_path_naming.spl, and the Stage 3 log of the same run | no HirType with disc=-1, and 0 ZeroKind errors |
+| `stage3_resume_darwin_rss_cap_and_self_count_admission_traps_2026-11-13` | sh scripts/bootstrap/bootstrap-from-scratch.sh --resume-stage3-from-admitted=<output> --bootstrap-receipt=<stage3 receipt> --jobs=1 | VERDICT is a pass; no exit 88 (rss-cap-exceeded), and the wrapper processes are not counted as other builds |
+
+## 7. macOS arm64, 24 GB: Stage 2 compiler tests
+
+Check first whether the rerun of 2026-12-23 has a result.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `stage2_matrix_hir_worker_crash_and_internal_timeout_24gb_macos_2026-12-16` | on the 24 GB arm64 Mac: BOOTSTRAP_VERIFY_* limits 57600, 61200 and 172800 s; sh scripts/bootstrap/admit-built-stage2-compiler-tests.shs --source-root=<checkout> --output=<output> --platform=aarch64-apple-darwin | compiler_cli_build result=PASS and no worker exit -1. The run of 2026-12-23 hit the 4500 s limit; a rerun at 67a0e56aaf4 was started that day |
+
+## 8. macOS arm64: Stage 4
+
+Needs the Stage 4 compiler of the run in section 6.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `native_backend_spec_compile_killed_wall_timeout_macos_2026-10-30` | <Stage 4 simple> test test/02_integration/app/test_runner_native_backend_spec.spl --mode=interpreter | 2/2 inside the test deadline, no unbound extern malloc |
+| `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` | with MoltenVK 1.4.1: <Stage 4 simple> native-build --entry test/01_unit/lib/gpu/engine2d/vulkan_font_empty_batch_native_probe_spec.spl, then run it | the empty batch is refused by the guard, the program exits 0, no native fault |
+| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | <Stage 4 simple> native-build a program that uses one compatibility alias, run it, then nm on the binary | the program runs, and unreachable alias targets are not in the binary |
+
+## 9. FreeBSD 14.4: no Stage 2 needed
+
+The first row downloads the FreeBSD image and proves that the guest starts.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `bootstrap_portability_prefix_owner_drift_2026_10_12` | sh scripts/check/check-freebsd-bootstrap-qemu.shs --smoke (any Linux host with QEMU; it downloads the FreeBSD 14.4 image) | exit 0 after SSH and uname in the guest. A close also needs acceptance rows and two specs, which do not exist |
+| `smf_aarch64_elf_relocations_dropped_2026-11-13` | in a FreeBSD 14.4 arm64 guest with a seed: simple compile smf_sum.spl --emit-smf -o smf_sum.smf (an add function in a for loop), then simple run smf_sum.smf | it prints sum=45, exit 0 |
+
+## 10. FreeBSD 14.4: Stage 2
+
+Needs an admitted Stage 2 in the guest.
+
+| Bug | Command or check | Expected result |
+|---|---|---|
+| `stage3_scv_inventory_noncanonical_2026_09_20` | in a FreeBSD amd64 guest with 32 GB: SIMPLE_SCV_INVENTORY_COLD_INIT=1 and a Stage 3 start from an admitted Stage 2 | no inventory-noncanonical when the inventory is read back; record the peak memory (26 GiB when filed) |
+
+## Not in this list
+
+- `mem_infra_parity_specs_cranelift_arm_demotes_to_interpreter_2026-08-09` is open: guard pages for Windows are not written.
+- `windows_p4_scv_admission_compiler_import_rss_2026_11_30` is open: the compiler import still needs too much memory.
+- `compiler_lib_order_flakes_condvar_snapshot_discriminants_2026-12-13` needs no machine: both platform runs passed, but the two spec files for a close do not exist.

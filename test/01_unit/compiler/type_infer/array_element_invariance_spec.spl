@@ -1,0 +1,169 @@
+# @req REQ-SSPEC-UNIT
+"""
+# W-TYPE-ARRAY-ELEM: an array type is invariant in its element type
+
+Decision 20 (2026-12-23). `[u8]` is packed bytes and `[i64]` is words: an array
+of one where the other is declared shares storage of another layout, and native
+code reads 25 for 200. Type inference reports `[W-TYPE-ARRAY-ELEM]` with the
+kind of crossing; it is a warning until the census of the tree is done.
+
+One refused and one allowed program per kind: argument, return, declaration,
+assignment, field, element of an outer array or tuple, a slice of an array, and
+an optional value given to `push` / `insert`. Allowed everywhere: an untyped literal, a generic
+`[T]`, an alias, the same type, a single value that widens.
+Bug: doc/08_tracking/bug/array_element_type_invariance_warning_2026-12-23.md
+"""
+
+# @tag: unit, compiler, type_infer, array
+
+use std.spec.*
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source, SimpleSemanticCheckResult}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val AE_PRE = "type Byte = u8\n\nfn pair<T>(a: [T], b: [T]) -> i64:\n    a.len() + b.len()\n\nstruct Hold:\n    ws: [i64]\n\nfn take(ws: [i64]) -> i64:\n    ws.len()\n\nfn takeb(bs: [u8]) -> i64:\n    bs.len()\n\nfn gen<T>(xs: [T]) -> i64:\n    xs.len()\n\nfn mk() -> [u8]:\n    [1u8, 2u8]\n\nfn opt(i: i64) -> i64?:\n    if i > 0: Some(i) else: None\n\n"
+
+fn ae_check(body: text) -> SimpleSemanticCheckResult:
+    simple_semantic_check_source(AE_PRE + "fn f(bs: [u8], ws: [i64], b: u8, hs: [i32], ys: [Byte], ob: [u8]?) -> i64:\n" + body + "\n", "ae.spl")
+
+fn ae_kinds(body: text) -> text:
+    """The kinds of crossing reported by an explicit check, in order, and
+    "ERR" for any other error. A pair of number types is an error of the
+    check (it was the generic mismatch before); see `ae_refused`."""
+    val r = ae_check(body)
+    var out = ""
+    var other = false
+    for w in r.warnings:
+        if w.contains("[W-TYPE-ARRAY-ELEM] ("):
+            val rest = w.split("[W-TYPE-ARRAY-ELEM] (")[1]
+            out = out + rest.split(")")[0] + ";"
+    for d in r.diagnostics:
+        if d.contains("[W-TYPE-ARRAY-ELEM] ("):
+            val rest = d.split("[W-TYPE-ARRAY-ELEM] (")[1]
+            out = out + rest.split(")")[0] + ";"
+        else:
+            other = true
+    if other:
+        out = out + "ERR"
+    out
+
+fn ae_refused(body: text) -> i64:
+    """Errors of an explicit check."""
+    ae_check(body).diagnostics.len()
+
+fn ae_receipt(body: text) -> HirTypecheckReceiptV1:
+    """What a default build (no typecheck profile) gets."""
+    val source = AE_PRE + "fn f(bs: [u8], ws: [i64], b: u8, hs: [i32], ys: [Byte], ob: [u8]?) -> i64:\n" + body + "\n"
+    var lowering = HirLowering.with_filename("ae.spl")
+    val hir = lowering.lower_module(parse_and_build_module(source, "ae.spl"))
+    collect_module_fn_value_receipt_v1("ae", hir)
+
+fn ae_count(lines: [text]) -> i64:
+    var count = 0
+    for line in lines:
+        if line.contains("[W-TYPE-ARRAY-ELEM]"):
+            count = count + 1
+    count
+
+fn ae_first(body: text) -> text:
+    val r = ae_check(body)
+    for w in r.warnings:
+        if w.contains("[W-TYPE-ARRAY-ELEM]"):
+            return w
+    for d in r.diagnostics:
+        if d.contains("[W-TYPE-ARRAY-ELEM]"):
+            return d
+    ""
+
+describe "an array where an array of another element type is declared":
+    it "warns at an argument":
+        expect(ae_kinds("    take(bs)")).to_equal("argument;")
+        expect(ae_kinds("    take(ws) + takeb(bs) + takeb(mk()) + take([1, 2]) + takeb([200, 100])")).to_equal("")
+
+    it "warns at a return, as the tail value and with return":
+        expect(ae_kinds("    bs.len()\n\nfn r1(bs: [u8]) -> [i64]:\n    bs\n\nfn r2(bs: [u8]) -> [i64]:\n    return bs")).to_equal("return;return;")
+        expect(ae_kinds("    bs.len()\n\nfn r1(bs: [u8]) -> [u8]:\n    bs\n\nfn r2() -> [i64]:\n    return [1, 2]")).to_equal("")
+
+    it "warns at a declaration with a type":
+        expect(ae_kinds("    val xs: [i64] = bs\n    xs.len()")).to_equal("declaration;")
+        expect(ae_kinds("    val xs: [i64] = mk()\n    xs.len()")).to_equal("declaration;")
+        expect(ae_kinds("    val xs: [u8] = [200, 100]\n    val e: [u8] = []\n    val zs: [u8] = bs\n    xs.len() + e.len() + zs.len()")).to_equal("")
+
+    it "warns at an assignment":
+        expect(ae_kinds("    var xs: [i64] = ws\n    xs = bs\n    xs.len()")).to_equal("assignment;")
+        expect(ae_kinds("    var xs: [i64] = ws\n    xs = [1, 2]\n    xs = ws\n    xs.len()")).to_equal("")
+
+    it "warns at a field":
+        expect(ae_kinds("    val h = Hold(ws: bs)\n    h.ws.len()")).to_equal("field;")
+        expect(ae_kinds("    val h = Hold(ws: ws)\n    val k = Hold(ws: [1, 2])\n    h.ws.len() + k.ws.len()")).to_equal("")
+
+    it "warns at an element of an outer array":
+        expect(ae_kinds("    val n: [[i64]] = [bs, ws]\n    n.len()")).to_equal("element of an outer array;")
+        expect(ae_kinds("    val n: [[u8]] = [[1, 2], [], bs]\n    n.len()")).to_equal("")
+
+    it "warns at an element of a tuple":
+        expect(ae_kinds("    val t: ([i64], i64) = (bs, 1)\n    t[1]")).to_equal("element of a tuple;")
+        expect(ae_kinds("    val t: ([u8], i64) = (bs, 1)\n    val u: ([i64], i64) = ([1, 2], 1)\n    t[1] + u[1]")).to_equal("")
+
+    it "warns for a slice of an array":
+        expect(ae_kinds("    take(bs[0:1])")).to_equal("argument;")
+        expect(ae_kinds("    val xs: [i64] = bs[1:]\n    xs.len()")).to_equal("declaration;")
+        expect(ae_kinds("    takeb(bs[0:1]) + take(ws[0:1]) + takeb(bs.slice(0, 1))")).to_equal("")
+
+    it "warns for element types of the same size":
+        expect(ae_kinds("    val xs: [u32] = hs\n    xs.len()")).to_equal("declaration;")
+        expect(ae_kinds("    val fs: [f32] = [1.0f32]\n    val ds: [f64] = fs\n    ds.len()")).to_equal("declaration;")
+
+    it "warns for an optional value given to push and insert":
+        expect(ae_kinds("    var xs: [i64] = []\n    xs.push(opt(1))\n    xs.len()")).to_equal("element;")
+        expect(ae_kinds("    var xs: [i64] = [0]\n    xs.insert(0, opt(1))\n    xs.len()")).to_equal("element;")
+        expect(ae_kinds("    var xs: [i64] = []\n    xs.push(b)\n    xs.push(7)\n    var os: [i64?] = []\n    os.push(opt(1))\n    xs.len() + os.len()")).to_equal("")
+
+    it "stays silent for a generic parameter, an alias, a method and an optional array":
+        expect(ae_kinds("    gen(bs) + gen(ws)")).to_equal("")
+        expect(ae_kinds("    takeb(ys)")).to_equal("")
+        expect(ae_kinds("    bs.len() + bs.map(\\x: x).len()")).to_equal("")
+        expect(ae_kinds("    if val v = ob: takeb(v) else: 0")).to_equal("")
+
+    it "keeps the generic mismatch when bool or text is on one side":
+        # `[bool]` beside `[text?]` is E-TYPE-BOOL-TEXT in a build: the
+        # warning is added, the mismatch is not replaced.
+        expect(ae_kinds("    val ts: [text] = [\"a\"]\n    val fl: [bool] = [true]\n    val z: [[bool]] = [fl, ts]\n    z.len()")).to_equal("element of an outer array;ERR")
+
+    it "is an error of an explicit check, as the mismatch was before":
+        expect(ae_refused("    take(bs)")).to_equal(1)
+        expect(ae_refused("    val xs: [u32] = hs\n    xs.len()")).to_equal(1)
+        expect(ae_refused("    take(ws) + takeb(bs)")).to_equal(0)
+        # The optional given to push was never reported: a warning for now.
+        expect(ae_refused("    var xs: [i64] = []\n    xs.push(opt(1))\n    xs.len()")).to_equal(0)
+
+    it "stays silent for a fill literal":
+        expect(ae_kinds("    val a: [u8] = [0; 4]\n    val z: [u8] = [0u8; 4]\n    a.len() + z.len()")).to_equal("")
+
+    it "stays silent for a generic slot, whatever the order of the arguments":
+        # What `T` stands for comes from the first argument, so only one
+        # order would warn. An explicit check still gives the generic
+        # mismatch for `pair([1, 2], bs)`, as it did before the rule.
+        val first = ae_receipt("    pair([1, 2], bs)")
+        expect(ae_count(first.warnings)).to_equal(0)
+        expect(first.errors.len()).to_equal(0)
+        val second = ae_receipt("    pair(bs, [1, 2])")
+        expect(ae_count(second.warnings)).to_equal(0)
+        expect(ae_kinds("    pair(bs, [1, 2]) + pair(ws, [1, 2])")).to_equal("")
+        expect(ae_kinds("    pair([1, 2], bs)")).to_equal("ERR")
+
+    it "shows the warning in a default build and does not fail it":
+        val r = ae_receipt("    take(bs)")
+        expect(ae_count(r.warnings)).to_equal(1)
+        expect(r.errors.len()).to_equal(0)
+        val clean = ae_receipt("    take(ws) + takeb(bs)")
+        expect(ae_count(clean.warnings)).to_equal(0)
+        expect(clean.errors.len()).to_equal(0)
+
+    it "names both types and the way out":
+        val w = ae_first("    take(bs)")
+        expect(w.contains("an array of `u8` where an array of `i64` is declared")).to_equal(true)
+        expect(w.contains("xs.map(\\x: x as i64)")).to_equal(true)
+        expect(w.contains("change the declaration")).to_equal(true)
