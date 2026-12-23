@@ -3935,6 +3935,24 @@ impl MirLowering:
         b_go.switch_to_block(go_block)
         self.builder = b_go
 
+    me emit_bool_element_check_v1(word: LocalId):
+        """Stop when the element of a `list` in a place declared `bool` is not one:
+        everything but the word of true was read as false."""
+        var b = self.builder
+        # The words of true and false, as box_runtime_value writes them.
+        val is_true = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_const_int(11), MirType.bool())
+        val is_false = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_const_int(19), MirType.bool())
+        val is_bool = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_true), mir_operand_copy(is_false), MirType.bool())
+        val stop_block = b.new_block(Some("list_element_not_bool"))
+        val go_block = b.new_block(Some("list_element_bool"))
+        b.terminate_if(mir_operand_copy(is_bool), go_block, stop_block)
+        b.switch_to_block(stop_block)
+        self.builder = b
+        self.emit_runtime_panic_unreachable("list element is not a bool, but a bool is needed here")
+        var b_go = self.builder
+        b_go.switch_to_block(go_block)
+        self.builder = b_go
+
     me decode_erased_binop_operands(left: LocalId, right: LocalId) -> (LocalId, LocalId):
         """Arithmetic / ordering / bitwise operands: when exactly ONE side is
         an erased tagged word (`T` / Any, see local_needs_erased_decode) and
@@ -10188,8 +10206,16 @@ impl MirLowering:
                         val truth_op = match op:
                             case NotEq: MirBinOp.Eq
                             case _: MirBinOp.Ne
+                        # A struct in a `list` is a plain address, which rt_text_eq_any
+                        # reads as a C text: `d[0] == ""` was true for `Pt(x: 0)`.
+                        var truth_word = eq_local
+                        for side in [left_local, right_local]:
+                            if self.local_is_list_element_word_v1(side):
+                                val side_is_text = self.emit_rt_is_tagged_string_cond(side)
+                                val side_truth = self.builder.emit_cast(mir_operand_copy(side_is_text), MirType.i64())
+                                truth_word = self.builder.emit_binop(MirBinOp.Mul, mir_operand_copy(truth_word), mir_operand_copy(side_truth), MirType.i64())
                         var b_narrow = self.builder
-                        val bool_local = b_narrow.emit_binop(truth_op, mir_operand_copy(eq_local), mir_operand_const_int(0), MirType.bool())
+                        val bool_local = b_narrow.emit_binop(truth_op, mir_operand_copy(truth_word), mir_operand_const_int(0), MirType.bool())
                         self.builder = b_narrow
                         return bool_local
 
