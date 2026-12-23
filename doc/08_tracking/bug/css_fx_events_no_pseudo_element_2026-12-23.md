@@ -14,17 +14,13 @@ That is right for an ordinary element. For a transition or animation on `::befor
 `::after` the event has to go to the owning element with `pseudoElement` set to
 `"::before"` or `"::after"`. `CssFxEvent` has no field that could carry it.
 
-Today nothing wrong is delivered, because no such event is sent at all: generated boxes
-have no animation target key, so they get neither a transition nor an animation instance
-(see `css_transitions_never_reach_pixels_2026-12-22`). A page that waits for
-`animationend` of a generated box waits for ever.
+On this branch generated boxes do get transitions and keyframe animations (8dc2428101156,
+169a59849075d; not compiled yet), and their events reach the owning element in Chromium's
+order. Only the name of the box is missing: a listener cannot tell an event of `::after` from
+one of the element itself.
 
 ## Next steps
 
-1. Goes together with transitions and animation instances for generated boxes; there is
-   nothing to deliver before that.
-2. Failing test first: one page with a transition on `::after` and one with a keyframe
-   animation on `::before`; the listener on the owner reads `pseudoElement`. Take the
-   expected events and their order from Chromium.
-3. Carry the pseudo element in `CssFxEvent`, and remove it from the target key before the
-   owner is looked up.
+1. Failing test first: a transition on `::after` and a keyframe animation on `::before`; the
+   listener on the owner reads `pseudoElement`.
+2. Carry the pseudo element in `CssFxEvent` and set it on the event object.
