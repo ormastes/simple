@@ -1,0 +1,211 @@
+"""
+## Purpose and audience
+Purpose: Pin that the kept image of a rounded CSS gradient layer list is the
+image painted layer by layer and tile by tile, that every input which changes
+the picture misses, and that neither a tile nor a repaint copies an image.
+Audience: Engine2D and browser-engine maintainers.
+
+An unchanged page evaluated all its gradients again on every frame, and the
+native compiler copied the layer image once per tile.
+doc/08_tracking/bug/gradients_evaluated_again_every_frame_2026-12-23.md
+
+`gll_oracle` paints the list again with one store per pixel, using only the
+evaluators, the tile grid, the corner coverage and the blend rule. The copy
+checks read the runtime's array-capacity counter; the interpreter does not
+feed it, so there they pin the pixels only.
+"""
+# @cover src/lib/gc_async_mut/gpu/engine2d/gradient_layer_list.spl
+use std.spec.{describe, it, expect}
+use std.gpu.engine2d.color.{blend}
+use std.gc_async_mut.gpu.engine2d.backend_emu.{radial_gradient_pixels, linear_gradient_pixels}
+use std.gc_async_mut.gpu.engine2d.gradient_image_cache.{gradient_image_cache_limit_set, gradient_image_cache_stats}
+use std.gc_async_mut.gpu.engine2d.gradient_layer_list.{gradient_layer_list_round_image}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans, gradient_pixels_round_clip, gradient_layer_stack_over}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_arrays_owned_by_value}
+
+# A box of 120 x 90 px at (40, 30): a line over an ellipse, both translucent.
+val GLL_GEOM: text = "0,0,122880,92160,0,0,122880,92160,30000,20000,70000,50000"
+val GLL_STOPS: text = "L:2149613760,4294951040:0,1000;R:4280311007,1073807104,2097152:0,400,1000"
+# Tiles of 24 x 20 px from (3, 2) and of 50 x 40 px from (0, 0).
+val GLL_TILES: text = "3072,2048,24576,20480,0,0,51200,40960"
+
+fn gll_shape(x: i32, y: i32) -> [i32]:
+    [x, y, 120, 90, 14, 9, 20, 5]
+
+fn gll_image(x: i32, y: i32, base: u32, geom: text, stops: text, tiles: text, repeat: text) -> [u32]:
+    gradient_layer_list_round_image(x, y, x, y, 120, 90, base, gll_shape(x, y), geom, stops, tiles, repeat)
+
+fn gll_over(acc: [u32], layer: [u32]) -> [u32]:
+    var out: [u32] = []
+    var i: i64 = 0
+    while i < acc.len():
+        val p = layer[i]
+        if (p >> 24) != 0u32:
+            out.push(blend(p, acc[i]))
+        else:
+            out.push(acc[i])
+        i = i + 1
+    out
+
+# One layer over 120 x 90 px; tw = 0: untiled.
+fn gll_oracle_layer(radial: bool, x: i32, y: i32, geom: [i64], colors: [u32], stops: [i32], tx: i64, ty: i64, tw: i64, th: i64, rep_x: bool, rep_y: bool) -> [u32]:
+    val ox: i64 = (x as i64) * 1024
+    val oy: i64 = (y as i64) * 1024
+    var layer: [u32] = [0u32; 10800]
+    var xs: [i64] = [x as i64, (x + 120) as i64, 0]
+    var ys: [i64] = [y as i64, (y + 90) as i64, 0]
+    if tw > 0:
+        xs = gradient_tile_spans(x, 120, ox + tx, tw, rep_x)
+        ys = gradient_tile_spans(y, 90, oy + ty, th, rep_y)
+    var yi: i64 = 0
+    while yi < ys.len():
+        var xi: i64 = 0
+        while xi < xs.len():
+            val dx: i64 = xs[xi + 2] * tw
+            val dy: i64 = ys[yi + 2] * th
+            val w: i64 = xs[xi + 1] - xs[xi]
+            val h: i64 = ys[yi + 1] - ys[yi]
+            val px = if radial:
+                radial_gradient_pixels(xs[xi] as i32, ys[yi] as i32, w as i32, h as i32, ox + geom[0] + dx, oy + geom[1] + dy, geom[2], geom[3], colors, stops)
+            else:
+                linear_gradient_pixels(xs[xi] as i32, ys[yi] as i32, w as i32, h as i32, ox + geom[0] + dx, oy + geom[1] + dy, ox + geom[2] + dx, oy + geom[3] + dy, colors, stops)
+            var i: i64 = 0
+            while i < px.len():
+                val at: i64 = (ys[yi] - (y as i64) + i / w) * 120 + xs[xi] - (x as i64) + i % w
+                layer[at] = px[i]
+                i = i + 1
+            xi = xi + 3
+        yi = yi + 3
+    layer
+
+# The list of GLL_GEOM / GLL_STOPS, bottom layer (the ellipse) first.
+fn gll_oracle(x: i32, y: i32, base: u32, tiled: bool, line_repeats: bool) -> [u32]:
+    val ellipse: [i64] = [30000, 20000, 70000, 50000]
+    val line: [i64] = [0, 0, 122880, 92160]
+    val ec: [u32] = [4280311007u32, 1073807104u32, 2097152u32]
+    val es: [i32] = [0, 400, 1000]
+    val lc: [u32] = [2149613760u32, 4294951040u32]
+    val ls: [i32] = [0, 1000]
+    var acc: [u32] = [base; 10800]
+    if tiled:
+        acc = gll_over(acc, gll_oracle_layer(true, x, y, ellipse, ec, es, 0, 0, 51200, 40960, true, true))
+        acc = gll_over(acc, gll_oracle_layer(false, x, y, line, lc, ls, 3072, 2048, 24576, 20480, line_repeats, line_repeats))
+    else:
+        acc = gll_over(acc, gll_oracle_layer(true, x, y, ellipse, ec, es, 0, 0, 0, 0, false, false))
+        acc = gll_over(acc, gll_oracle_layer(false, x, y, line, lc, ls, 0, 0, 0, 0, false, false))
+    gradient_pixels_round_clip(acc, x, y, 120, 90, gll_shape(x, y))
+
+# Elements that differ; -1 for another length or an empty image.
+fn gll_differs(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+# Different neighbours along the image: a flat or blank image has almost none.
+fn gll_detail(a: [u32]) -> i64:
+    var n: i64 = 0
+    var i: i64 = 1
+    while i < a.len():
+        if a[i] != a[i - 1]:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "rounded gradient layer list image":
+    it "untiled layers match the layer by layer painting, kept, moved and over a colour":
+        gradient_image_cache_limit_set(1000000)
+        val want = gll_oracle(40, 30, 0u32, false, false)
+        expect(gll_detail(want)).to_be_greater_than(5000)
+        expect(gll_differs(gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, "", ""), want)).to_equal(0)
+        expect(gll_differs(gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, "", ""), want)).to_equal(0)
+        expect(gll_differs(gll_image(701, 333, 0u32, GLL_GEOM, GLL_STOPS, "", ""), gll_oracle(701, 333, 0u32, false, false))).to_equal(0)
+        expect(gradient_image_cache_stats()[2]).to_equal(2)
+        val colored = gll_oracle(40, 30, 0xFF336699u32, false, false)
+        expect(gll_differs(colored, want)).to_be_greater_than(5000)
+        expect(gll_differs(gll_image(40, 30, 0xFF336699u32, GLL_GEOM, GLL_STOPS, "", ""), colored)).to_equal(0)
+
+    it "tiled layers match the tile by tile painting, kept and moved":
+        gradient_image_cache_limit_set(1000000)
+        val want = gll_oracle(40, 30, 0u32, true, true)
+        expect(gll_detail(want)).to_be_greater_than(5000)
+        expect(gll_differs(gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "11,11"), want)).to_equal(0)
+        expect(gll_differs(gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "11,11"), want)).to_equal(0)
+        expect(gll_differs(gll_image(9, 200, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "11,11"), gll_oracle(9, 200, 0u32, true, true))).to_equal(0)
+        expect(gradient_image_cache_stats()[2]).to_equal(2)
+        val single = gll_oracle(40, 30, 0u32, true, false)
+        expect(gll_differs(single, want)).to_be_greater_than(1000)
+        expect(gll_differs(gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "00,11"), single)).to_equal(0)
+
+    it "a box cut by the screen edge takes its visible part":
+        gradient_image_cache_limit_set(1000000)
+        val whole = gll_oracle(-50, -20, 0u32, false, false)
+        val part = gradient_layer_list_round_image(-50, -20, 0, 0, 70, 70, 0u32, gll_shape(-50, -20), GLL_GEOM, GLL_STOPS, "", "")
+        var differs: i64 = if part.len() == 4900: 0 else: -1
+        var i: i64 = 0
+        while i < part.len():
+            if part[i] != whole[(i / 70 + 20) * 120 + i % 70 + 50]:
+                differs = differs + 1
+            i = i + 1
+        expect(differs).to_equal(0)
+        expect(gll_differs(gll_image(0, 0, 0u32, GLL_GEOM, GLL_STOPS, "", ""), gll_oracle(0, 0, 0u32, false, false))).to_equal(0)
+        expect(gradient_image_cache_stats()[2]).to_equal(0)
+
+    it "misses when any input changes":
+        gradient_image_cache_limit_set(1000000)
+        gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, "", "")
+        gll_image(40, 30, 1u32, GLL_GEOM, GLL_STOPS, "", "")
+        gll_image(40, 30, 0u32, GLL_GEOM.replace("30000", "30001"), GLL_STOPS, "", "")
+        gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS.replace("400", "401"), "", "")
+        gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "11,11")
+        gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "11,00")
+        gradient_layer_list_round_image(40, 30, 40, 30, 120, 90, 0u32, [40, 30, 120, 90, 14, 9, 20, 6], GLL_GEOM, GLL_STOPS, "", "")
+        val s = gradient_image_cache_stats()
+        expect(s[2]).to_equal(0)
+        expect(s[3]).to_equal(7)
+        expect(s[0]).to_equal(7)
+
+    it "stacks a layer and clips the corners in the array it is given":
+        val shape = gll_shape(0, 0)
+        var acc: [u32] = [0xFF204060u32; 10800]
+        val layer: [u32] = [0x80FFFFFFu32; 10800]
+        val before = heap_array_capacity_bytes()
+        var i: i64 = 0
+        while i < 10:
+            acc = gradient_layer_stack_over(acc, layer)
+            i = i + 1
+        val stacked = heap_array_capacity_bytes() - before
+        i = 0
+        while i < 10:
+            acc = gradient_pixels_round_clip(acc, 0, 0, 120, 90, shape)
+            i = i + 1
+        val clipped = heap_array_capacity_bytes() - before - stacked
+        print("gradient tiles: ten stacks={stacked} ten clips={clipped}")
+        # One image is 86,400 bytes; a copy per call is ten times that.
+        expect(stacked).to_be_less_than(86400)
+        expect(clipped).to_be_less_than(86400)
+        expect(acc[0] >> 24).to_equal(0u32)
+        expect(acc[45 * 120 + 60] >> 24).to_equal(255u32)
+
+    it "copies no image per tile, and a repaint makes none":
+        gradient_image_cache_limit_set(1000000)
+        val before = heap_array_capacity_bytes()
+        gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "11,11")
+        val first = heap_array_capacity_bytes() - before
+        var i: i64 = 0
+        while i < 20:
+            gll_image(40, 30, 0u32, GLL_GEOM, GLL_STOPS, GLL_TILES, "11,11")
+            i = i + 1
+        val again = heap_array_capacity_bytes() - before - first
+        print("gradient list: counter={before} first={first} twenty more={again}")
+        # One image is 86,400 bytes and there are 39 tiles: a copy per tile is
+        # 3.4 MB. The evaluators keep about 18.6 KB of tables per call.
+        expect(first).to_be_less_than(1500000)
+        expect(again).to_be_less_than(86400)
+        if not heap_arrays_owned_by_value():
+            expect(first).to_be_greater_than(80000)
