@@ -113,6 +113,44 @@ impl HirLowering:
                 if inner.has_type_: 0 else: self.plain_number_literal_class_v1(inner.kind)
             case _: 0
 
+    me f32_tuple_part_type_v1(base: HirExpr, index: i64, unknown: HirType) -> HirType:
+        val base_type: HirType = self.binding_source_type(base)
+        match base_type.kind:
+            case HirTypeKind.Tuple(slots):
+                if index >= 0 and index < slots.len():
+                    return slots[index]
+            case _: ()
+        unknown
+
+    me f32_operand_type_v1(other: HirExpr) -> HirType:
+        """The type of the operand beside a plain literal, for decision 13
+        only: also a tuple part (`t.0`) and `o ?? d`, which a binding does not
+        type. Kept apart from binding_source_type so that no binding changes."""
+        val direct: HirType = self.binding_source_type(other)
+        match direct.kind:
+            case HirTypeKind.Error: ()
+            case _: return direct
+        match other.kind:
+            case HirExprKind.TupleIndex(base, index):
+                return self.f32_tuple_part_type_v1(base, index, direct)
+            case HirExprKind.Index(base, at):
+                match at.kind:
+                    case HirExprKind.IntLit(index, _): return self.f32_tuple_part_type_v1(base, index, direct)
+                    case _: ()
+            case HirExprKind.Field(base, name, _):
+                if name == "0": return self.f32_tuple_part_type_v1(base, 0, direct)
+                if name == "1": return self.f32_tuple_part_type_v1(base, 1, direct)
+                if name == "2": return self.f32_tuple_part_type_v1(base, 2, direct)
+                if name == "3": return self.f32_tuple_part_type_v1(base, 3, direct)
+            case HirExprKind.NullCoalesce(left, fallback):
+                val left_type: HirType = self.binding_source_type(left)
+                match left_type.kind:
+                    case HirTypeKind.Optional(inner): return inner
+                    case _: ()
+                return self.binding_source_type(fallback)
+            case _: ()
+        direct
+
     me f32_literal_operand_v1(op: HirBinOp, operand: HirExpr, other: HirExpr, span: Span) -> HirExpr:
         """Decision 13: a plain literal has no type of its own beside a typed
         operand. Beside an f32 it is an f32 (`g + 1.0`, `1.0 + g`, `g == 0.1`,
@@ -129,7 +167,7 @@ impl HirLowering:
         val literal_class = self.plain_number_literal_class_v1(operand.kind)
         if literal_class == 0 or self.plain_number_literal_class_v1(other.kind) != 0:
             return operand
-        val other_type: HirType = self.binding_source_type(other)
+        val other_type: HirType = self.f32_operand_type_v1(other)
         match other_type.kind:
             case HirTypeKind.Float(bits):
                 if bits != 32:
