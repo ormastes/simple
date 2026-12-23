@@ -63,6 +63,14 @@ fn _perf_batch() -> FontRenderBatch:
             width: 1, height: 1, atlas_x: 0, atlas_y: 0, color: 0xffffffffu32)],
         atlas_generation: 1, dirty_rects: [])
 
+fn _origin_batch(dst_x: i32, width: i32) -> FontRenderBatch:
+    var batch = _perf_batch()
+    batch.quads = [FontRenderQuad(codepoint: 66, byte_offset: 0, dst_x: dst_x, dst_y: 0,
+        width: width, height: 1, atlas_x: 0, atlas_y: 0, color: 0xffffffffu32),
+        FontRenderQuad(codepoint: 65, byte_offset: 1, dst_x: 0, dst_y: 0,
+        width: 1, height: 1, atlas_x: 0, atlas_y: 0, color: 0xffffffffu32)]
+    batch
+
 describe "Vulkan font performance evidence counters":
     it "admits exactly one command submission and fence for any nonempty text frame":
         # @req REQ-GPU-VKFONT-001
@@ -95,6 +103,15 @@ describe "Vulkan font performance evidence counters":
         expect(packed[28]).to_equal(1u8)  # oracle: header slot 28 carries the face generation
         expect(packed[48]).to_equal(3u8)  # oracle: the first glyph record carries this frame's glyph count
         expect(packed[52]).to_equal(4u8)  # oracle: the first glyph record carries the stride of four bytes
+
+    it "packs nothing for a batch whose quad has no destination origin":
+        # @req REQ-GPU-VKFONT-003
+        # @capture(protocol_binary): the packed length for an empty quad and for quads outside i32, retained for review
+        step("Pack a good quad behind one without an origin and check that the batch is refused")
+        expect(vulkan_font_packed_params(_origin_batch(0, 1), 3, 4, 8, 8).len()).to_equal(88)  # oracle: 32-byte header plus two seven-word records when both origins exist
+        expect(vulkan_font_packed_params(_origin_batch(0, 0), 3, 4, 8, 8).len()).to_equal(0)  # oracle: a quad of width 0 has no origin
+        expect(vulkan_font_packed_params(_origin_batch(1, 1), 2147483647, 4, 8, 8).len()).to_equal(0)  # oracle: origin 2147483647 plus offset 1 is outside i32
+        expect(vulkan_font_packed_params(_origin_batch(-1, 1), -2147483648, 4, 8, 8).len()).to_equal(0)  # oracle: the lowest i32 minus 1 is outside i32
 
     it "queues glyphs into the shared frame command without hot-path evidence work":
         # @req REQ-GPU-VKFONT-004
