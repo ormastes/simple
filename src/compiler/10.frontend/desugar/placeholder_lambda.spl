@@ -21,7 +21,9 @@
 #   `_.items.any(_ > 3)` -> outer `\__p0: __p0.items.any(INNER)`,
 #                           inner `\__p0: __p0 > 3`
 # Outside any higher-order argument, each call argument keeps its own
-# transform (`xs.find(_ > 3)` -> `xs.find(\__p0: __p0 > 3)`).
+# transform (`xs.find(_ > 3)` -> `xs.find(\__p0: __p0 > 3)`), except that a bare
+# `_` or `_N` belongs to the argument around the call:
+#   `apply(dbl(_1), 5)` -> `apply(\__p0: dbl(__p0), 5)`
 #
 # Operates on the compiler's arena-based AST (expr_owner_tag(), expr_owner_left(), etc.).
 # Applied to each call argument after parsing.
@@ -158,7 +160,55 @@ fn transform_placeholder_call_arg(eid: i64, callee_is_higher_order: bool) -> i64
     if not callee_is_higher_order and _ph_ho_arg_depth > 0:
         # An enclosing higher-order argument's lambda will capture these.
         return eid
+    # One scan for the common argument without a placeholder.
+    if _ph_suppress_transform or not expr_has_placeholder(eid):
+        return eid
+    if not callee_is_higher_order and (expr_is_bare_placeholder(eid) or expr_has_open_call_arg(eid)):
+        # Whether the nested call takes a callback is known only after the
+        # parse; placeholder_bind_typed_calls_in_range decides.
+        return eid
     transform_placeholder_lambda(eid)
+
+fn expr_is_bare_placeholder(eid: i64) -> bool:
+    """`_` or `_N` alone (seed is_exact_placeholder_expr). As an argument of an
+    ordinary call it belongs to the argument around that call: `dbl(_1)` passes
+    the value on, only `apply(_1 + 1, 4)` makes a callback."""
+    if eid < 0 or eid >= expr_owner_len() or expr_owner_tag(eid) != EXPR_IDENT:
+        return false
+    val name = expr_owner_str(eid)
+    name == "_" or is_numbered_placeholder(name)
+
+fn expr_has_open_call_arg(eid: i64) -> bool:
+    """Whether a call inside `eid` still has a bare placeholder argument."""
+    if eid < 0 or eid >= expr_owner_len():
+        return false
+    val tag = expr_owner_tag(eid)
+    if tag == EXPR_IDENT or tag == EXPR_LAMBDA:
+        return false
+    if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL or tag == EXPR_BINARY or tag == EXPR_UNARY or
+            tag == EXPR_FIELD_ACCESS or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or
+            tag == EXPR_NULL_COALESCE or tag == EXPR_CAST or tag == EXPR_SPREAD or tag == EXPR_MATCH):
+        if expr_has_open_call_arg(expr_owner_left(eid)):
+            return true
+    if tag == EXPR_CALL or tag == EXPR_METHOD_CALL:
+        for arg in expr_owner_args(eid):
+            if expr_is_bare_placeholder(arg) or expr_has_open_call_arg(arg):
+                return true
+        return false
+    if tag == EXPR_BINARY or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or tag == EXPR_NULL_COALESCE:
+        if expr_has_open_call_arg(expr_owner_right(eid)):
+            return true
+    if tag == EXPR_SLICE or tag == EXPR_IF:
+        return expr_has_open_call_arg(expr_owner_extra(eid))
+    if tag == EXPR_ARRAY_LIT or tag == EXPR_TUPLE or tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT:
+        for part in expr_owner_args(eid):
+            if expr_has_open_call_arg(part):
+                return true
+    if tag == EXPR_DICT_LIT:
+        for value in expr_owner_stmts(eid):
+            if expr_has_open_call_arg(value):
+                return true
+    false
 
 # ===== Helper: Check if identifier is a numbered placeholder =====
 
@@ -546,7 +596,8 @@ fn placeholder_bind_nested_calls_by_kind(eid: i64, limit: i64, allow_unknown: bo
     (`kind == 1`) arguments are wrapped, leaving calls like `dbl(_1)` raw so an
     enclosing higher-order template argument captures `_1`.
     When `allow_unknown` is true, untyped/unknown (`kind == 0`) nested calls are
-    also eligible, while definitely non-function (`kind == -1`) calls stay raw.
+    also eligible, while definitely non-function (`kind == -1`) calls and bare
+    placeholders stay raw.
     """
     if eid < 0 or eid >= expr_owner_len():
         return
@@ -567,7 +618,7 @@ fn placeholder_bind_nested_calls_by_kind(eid: i64, limit: i64, allow_unknown: bo
                     expr_has_placeholder(old_arg)):
                 val kind = placeholder_call_arg_callback_kind(eid, arg_index)
                 placeholder_bind_nested_calls_by_kind(old_arg, limit, allow_unknown and kind != 1)
-                val should_bind = (kind == 1) or (allow_unknown and kind == 0)
+                val should_bind = (kind == 1) or (allow_unknown and kind == 0 and not expr_is_bare_placeholder(old_arg))
                 if should_bind and expr_has_placeholder(old_arg):
                     new_arg = transform_placeholder_lambda(old_arg)
                     if new_arg != old_arg:
@@ -653,9 +704,10 @@ fn placeholder_bind_typed_calls_in_range(start_expr: i64, limit: i64, interp_onl
                 if (old_arg >= 0 and old_arg < limit and
                         expr_owner_tag(old_arg) != EXPR_LAMBDA):
                     val is_interp = expr_owner_tag(old_arg) == EXPR_INTERPOLATED_STRING
-                    if (not interp_only or is_interp):
+                    if (not interp_only or is_interp or (expr_has_placeholder(old_arg) and expr_has_open_call_arg(old_arg))):
                         val kind = placeholder_call_arg_callback_kind(eid, arg_index)
-                        if kind != -1 and expr_has_placeholder(old_arg):
+                        val bare = kind == 0 and expr_is_bare_placeholder(old_arg)
+                        if kind != -1 and not bare and expr_has_placeholder(old_arg):
                             if is_interp and kind == 0:
                                 placeholder_bind_nested_calls_by_kind(old_arg, limit, true)
                             if expr_has_placeholder(old_arg):
