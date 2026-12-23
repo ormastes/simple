@@ -1,0 +1,78 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native `if` / `match` integer arm join follows Decision 22 amendment 1
+
+Reproducer and prevention for `native_if_match_value_takes_first_arm_type_2026-12-23`:
+- same integer type stays that type
+- `u64` beside a narrower unsigned type (`u8`/`u16`/`u32`) stays `u64`
+- two different integer types otherwise give `i64`
+- a declared type on the binding wins over the joined arm type
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "if/match integer arm join, native":
+    if host_os() != "linux":
+        skip("joins integer arms of if, if/elif, and match per Decision 22", "the link line uses Linux linker flags")
+    else:
+        it "joins u8/u64, declared u64, u8/u16, u64/i64, u64/i8, 3-way if, and match":
+            val src =
+                "fn t_u8_u64(c: bool, b: u8, a: u64) -> text:\n" +
+                "    val s = if c: b else: a\n" +
+                "    val half = (s / 2) as i64\n" +
+                "    val gt = s > 300\n" +
+                "    \"\{half}|\{gt}\"\n" +
+                "fn t_decl_u64(c: bool, b: u8, a: u64) -> i64:\n" +
+                "    val s: u64 = if c: b else: a\n" +
+                "    (s / 2) as i64\n" +
+                "fn t_u8_u16(c: bool, b: u8, a: u16) -> i64:\n" +
+                "    val s = if c: b else: a\n" +
+                "    (s + s) * 2\n" +
+                "fn t_u64_i64(c: bool, a: u64, b: i64) -> bool:\n" +
+                "    val s = if c: a else: b\n" +
+                "    s < 0\n" +
+                "fn t_u64_i8(c: bool, a: u64, b: i8) -> bool:\n" +
+                "    val s = if c: a else: b\n" +
+                "    s < 0\n" +
+                "fn t_if3(k: i64, a: u64, b: u8, c: i8) -> bool:\n" +
+                "    val s = if k == 0:\n" +
+                "        a\n" +
+                "    elif k == 1:\n" +
+                "        b\n" +
+                "    else:\n" +
+                "        c\n" +
+                "    s < 0\n" +
+                "fn t_match(k: i64, a: u64, b: u8, c: i8) -> bool:\n" +
+                "    val s = match k:\n" +
+                "        case 0: a\n" +
+                "        case 1: b\n" +
+                "        case _: c\n" +
+                "    s < 0\n" +
+                "fn main():\n" +
+                "    val hi: u64 = 9223372036854776808\n" +
+                "    val b8: u8 = 200\n" +
+                "    val b16: u16 = 65535\n" +
+                "    val n64: i64 = 0 - 1\n" +
+                "    val n8: i8 = 0 - 1\n" +
+                "    print \"\{t_u8_u64(false, b8, hi)}\"\n" +
+                "    print \"\{t_u8_u64(true, b8, hi)}\"\n" +
+                "    print \"\{t_decl_u64(false, b8, hi)}\"\n" +
+                "    print \"\{t_u8_u16(false, b8, b16)}\"\n" +
+                "    print \"\{t_u64_i64(false, hi, n64)}\"\n" +
+                "    print \"\{t_u64_i8(false, hi, n8)}\"\n" +
+                "    print \"\{t_if3(2, hi, b8, n8)}\"\n" +
+                "    print \"\{t_match(2, hi, b8, n8)}\"\n"
+            val expected =
+                "4611686018427388404|true\n" +
+                "100|false\n" +
+                "4611686018427388404\n" +
+                "262140\n" +
+                "true\n" +
+                "true\n" +
+                "true\n" +
+                "true\n"
+            expect(native_program_output(src, "if_match_int_join")).to_equal(expected)

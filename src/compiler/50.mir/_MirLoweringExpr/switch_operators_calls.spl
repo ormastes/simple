@@ -2598,7 +2598,13 @@ impl MirLowering:
         if not result_defined and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = mir_expected_join_type_v1(expected_type):
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         if val found_expected = mir_expected_join_type_v1(expected_type):
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
@@ -2750,7 +2756,13 @@ impl MirLowering:
         if not result_defined and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = mir_expected_join_type_v1(expected_type):
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         if val found_expected = mir_expected_join_type_v1(expected_type):
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
@@ -5081,7 +5093,13 @@ impl MirLowering:
         if not result_defined and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = mir_expected_join_type_v1(expected_type):
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
         if val found_expected = mir_expected_join_type_v1(expected_type):
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
             match found_expected.kind:
@@ -6971,7 +6989,13 @@ impl MirLowering:
         if not result_defined and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = mir_expected_join_type_v1(expected_type):
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
         # Only live value-producing edges participate: a returning arm has no
         # value at this merge. Reuse the if/elif all-arm identity join before
         # admitting collection operations on the copied runtime handle.
@@ -7327,7 +7351,8 @@ impl MirLowering:
 
     me enum_payload_argument_slots(construct_key: text, args: [HirCallArg]) -> Result<[i64], text>:
         """Declared payload slot of each constructor argument, in written order.
-        Payload fields have no defaults, so every field must be supplied."""
+        Struct payload fields may declare defaults; omitted defaulted fields are
+        filled by the caller from `enum_payload::{construct_key}`."""
         var names: [text] = []
         var slots: [i64] = []
         var has_named = false
@@ -7336,7 +7361,9 @@ impl MirLowering:
             names.push(if arg.has_name: arg.name else: "")
             if arg.has_name:
                 has_named = true
-        if not has_named:
+        val default_key = "enum_payload::{construct_key}"
+        val has_registered_defaults = construct_key != "" and self.struct_field_has_default.has(default_key)
+        if not has_named and not has_registered_defaults:
             return Ok(slots)
         if construct_key == "":
             return Err("the declaration of the enum is not known, so its named arguments cannot be bound")
@@ -7344,9 +7371,14 @@ impl MirLowering:
         if not self.enum_variant_payload_names.has(construct_key):
             return Err("missing declared payload names")
         val declared: [text] = self.enum_variant_payload_names[construct_key]
+        if not has_named and args.len() == declared.len():
+            return Ok(slots)
         var defaults: [bool] = []
-        for _field in declared:
-            defaults.push(false)
+        if has_registered_defaults and self.struct_field_has_default[default_key].len() == declared.len():
+            defaults = self.struct_field_has_default[default_key]
+        else:
+            for _field in declared:
+                defaults.push(false)
         mir_call_argument_slots_v1(declared, defaults, names)
 
     me box_tuple_payload(values: [HirExpr], construct_key: text, slots: [i64]) -> LocalId:
@@ -7479,11 +7511,29 @@ impl MirLowering:
                 case HirEnumPayload.Struct(_):
                     self.error_fatal("named enum construction requires declared field binding", Some(type_.span))
                     return self.builder.emit_const_int(0)
+        val payload_key = "{enum_key}::{variant}"
+        val lit_default_key = "enum_payload::{payload_key}"
+        if self.struct_field_has_default.has(lit_default_key):
+            val lit_default_flags: [bool] = self.struct_field_has_default[lit_default_key]
+            var fill_i = payload_values.len()
+            var can_fill = fill_i < lit_default_flags.len()
+            while can_fill and fill_i < lit_default_flags.len():
+                if not lit_default_flags[fill_i]:
+                    can_fill = false
+                fill_i = fill_i + 1
+            if can_fill:
+                var next_fill = payload_values.len()
+                while next_fill < lit_default_flags.len():
+                    val maybe_def = self.resolve_struct_field_default_expr_v1(lit_default_key, next_fill)
+                    if maybe_def == None:
+                        self.error_fatal("enum construction '{enum_key}.{variant}': missing default expression for field slot {next_fill}", Some(type_.span))
+                        return self.builder.emit_const_int(0)
+                    payload_values.push(maybe_def.unwrap())
+                    next_fill = next_fill + 1
         val payload_reason = self.enum_positional_payload_reason(enum_key, variant, payload_values.len())
         if payload_reason != "":
             self.error_fatal("enum construction '{enum_key}.{variant}': {payload_reason}", Some(type_.span))
             return self.builder.emit_const_int(0)
-        val payload_key = "{enum_key}::{variant}"
         val declared_payload_types = self.enum_variant_payload_types[payload_key]
         # Existing generic EnumLit nodes keep their path.
         # The new HIR classifier excludes generic declarations; do not compare
@@ -7518,32 +7568,26 @@ impl MirLowering:
         self.builder = b
         var payload_local = LocalId(id: 0)
         var has_payload = false
-        if val present_literal_payload = payload:
-            val payload_v: HirEnumPayload = present_literal_payload
-            match payload_v:
-                case HirEnumPayload.Tuple(values):
-                    if values.len() == 1:
-                        payload_local = lowered_payload_values[0]
-                        val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_key), variant)
-                        payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
-                        payload_local = self.bitcast_float_enum_payload(payload_local)
-                        has_payload = true
-                        # Same struct-value chain fix as lower_enum_construct_named
-                        # -- see enum_payload_struct_names' own field comment.
-                        val lit_payload_struct_name = self.struct_value_syms.get(payload_local.id)
-                        if (lit_payload_struct_name ?? "") != "":
-                            self.enum_payload_struct_names[payload_key] = lit_payload_struct_name ?? ""
-                        elif self.local_is_str(payload_local):
-                            # Enum-text bug: record that this variant's payload
-                            # is TEXT so lower_enum_match's single-payload bind
-                            # arm retypes the bound local instead of leaving it
-                            # (wrongly) i64. See enum_text_payload_marker.
-                            self.enum_payload_struct_names[payload_key] = enum_text_payload_marker()
-                    elif values.len() > 1:
-                        payload_local = self.box_lowered_enum_tuple_payload(lowered_payload_values, payload_key, payload_values)
-                        has_payload = true
-                case _:
-                    ()
+        if payload_values.len() == 1:
+            payload_local = lowered_payload_values[0]
+            val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_key), variant)
+            payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
+            payload_local = self.bitcast_float_enum_payload(payload_local)
+            has_payload = true
+            # Same struct-value chain fix as lower_enum_construct_named
+            # -- see enum_payload_struct_names' own field comment.
+            val lit_payload_struct_name = self.struct_value_syms.get(payload_local.id)
+            if (lit_payload_struct_name ?? "") != "":
+                self.enum_payload_struct_names[payload_key] = lit_payload_struct_name ?? ""
+            elif self.local_is_str(payload_local):
+                # Enum-text bug: record that this variant's payload
+                # is TEXT so lower_enum_match's single-payload bind
+                # arm retypes the bound local instead of leaving it
+                # (wrongly) i64. See enum_text_payload_marker.
+                self.enum_payload_struct_names[payload_key] = enum_text_payload_marker()
+        elif payload_values.len() > 1:
+            payload_local = self.box_lowered_enum_tuple_payload(lowered_payload_values, payload_key, payload_values)
+            has_payload = true
         if not has_payload:
             var bz = self.builder
             payload_local = bz.emit_const_int(0)
@@ -7696,7 +7740,15 @@ impl MirLowering:
         # Missing declared slots are not generic authority. A known owner
         # without an explicit generic exemption must fail closed before any
         # argument lowering or untyped tuple boxing can bypass validation.
-        if metadata_owner != "" and not self.is_generic_enum_constructor_owner(metadata_owner):
+        val default_key = if metadata_key != "": "enum_payload::{metadata_key}" else: ""
+        var has_any_default = false
+        var default_flags: [bool] = []
+        if default_key != "" and self.struct_field_has_default.has(default_key):
+            default_flags = self.struct_field_has_default[default_key]
+            for df in default_flags:
+                if df:
+                    has_any_default = true
+        if metadata_owner != "" and not self.is_generic_enum_constructor_owner(metadata_owner) and not has_any_default:
             val payload_reason = self.enum_positional_payload_reason(metadata_owner, variant, args.len())
             if payload_reason != "":
                 self.error_fatal("enum construction '{metadata_key}': {payload_reason}", None)
@@ -7705,8 +7757,30 @@ impl MirLowering:
         match self.enum_payload_argument_slots(metadata_key, args):
             case Ok(slots): payload_slots = slots
             case Err(reason):
-                self.error_fatal("enum construction '{enum_name}.{variant}': {reason}", Some(args[0].span))
+                val err_span: Span? = if args.len() > 0: Some(args[0].span) else: None
+                self.error_fatal("enum construction '{enum_name}.{variant}': {reason}", err_span)
                 return self.builder.emit_const_int(0)
+        var payload_values: [HirExpr] = []
+        var filled_slots: [i64] = []
+        var claimed_slots: Dict<i64, bool> = {}
+        var ai_fill = 0
+        while ai_fill < args.len():
+            payload_values.push(args[ai_fill].value)
+            val s_idx = payload_slots[ai_fill]
+            filled_slots.push(s_idx)
+            claimed_slots[s_idx] = true
+            ai_fill = ai_fill + 1
+        if has_any_default:
+            var fi_def = 0
+            while fi_def < default_flags.len():
+                if not claimed_slots.has(fi_def) and default_flags[fi_def]:
+                    val maybe_def = self.resolve_struct_field_default_expr_v1(default_key, fi_def)
+                    if maybe_def == None:
+                        self.error_fatal("enum construction '{metadata_key}': missing default expression for field slot {fi_def}", None)
+                        return self.builder.emit_const_int(0)
+                    payload_values.push(maybe_def.unwrap())
+                    filled_slots.push(fi_def)
+                fi_def = fi_def + 1
         val disc = self.enum_variant_discriminant(enum_name, variant)
         if disc < 0:
             # Was a FULLY SILENT -1 (this site had no guard at all, not even the
@@ -7727,18 +7801,19 @@ impl MirLowering:
         self.builder = b
         var payload_local = LocalId(id: 0)
         var option_payload_type: HirType? = None
-        if args.len() == 1:
-            val arg0_value: HirExpr = args[0].value
+        if payload_values.len() == 1:
+            val arg0_value: HirExpr = payload_values[0]
+            val arg0_span: Span = arg0_value.span
             val untyped_owner = if metadata_owner != "": metadata_owner else: enum_name
-            val maybe_payload_local = self.lower_enum_constructor_slot_v1(metadata_key, 0, typed_slots, untyped_owner, arg0_value, args[0].span, metadata_key)
+            val maybe_payload_local = self.lower_enum_constructor_slot_v1(metadata_key, 0, typed_slots, untyped_owner, arg0_value, arg0_span, metadata_key)
             if maybe_payload_local == None:
                 return self.builder.emit_const_int(0)
             payload_local = maybe_payload_local.unwrap()
             if enum_name == "Option" and variant == "Some":
-                option_payload_type = self.explicit_some_payload_hir_type(payload_local, args[0].value)
+                option_payload_type = self.explicit_some_payload_hir_type(payload_local, arg0_value)
             val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_name), variant)
             if expected_u64 and self.enum_bare_of(enum_name) == "Option" and variant == "Some":
-                option_payload_type = Some(HirType(kind: HirTypeKind.Int(64, false), span: args[0].span))
+                option_payload_type = Some(HirType(kind: HirTypeKind.Int(64, false), span: arg0_span))
             payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
             payload_local = self.bitcast_float_enum_payload(payload_local)
             # Struct-value chain fix: a single-field payload (`Ok(make(3))`,
@@ -7758,15 +7833,10 @@ impl MirLowering:
                 # MethodCall-style construction path (`Shape.Circle(7)` via
                 # receiver=Shape/method=Circle).
                 self.enum_payload_struct_names[metadata_key] = enum_text_payload_marker()
-        elif args.len() > 1:
+        elif payload_values.len() > 1:
             # #164: 2+ constructor args -- box them into a heap tuple so the
             # single scalar payload slot can still carry all of them.
-            var values: [HirExpr] = []
-            var ai = 0
-            while ai < args.len():
-                values.push(args[ai].value)
-                ai = ai + 1
-            payload_local = self.box_tuple_payload(values, metadata_key, payload_slots)
+            payload_local = self.box_tuple_payload(payload_values, metadata_key, filled_slots)
         else:
             var bz = self.builder
             payload_local = bz.emit_const_int(0)
@@ -7775,10 +7845,10 @@ impl MirLowering:
             MirConstValue.Str(self.enum_constructor_symbol_v1(enum_name, variant)),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
-        var payload_moves = args.len() > 1
-        if args.len() == 1:
+        var payload_moves = payload_values.len() > 1
+        if payload_values.len() == 1:
             val declared_slot = self.declared_enum_payload_slot_for_construct(metadata_key, 0, typed_slots)
-            payload_moves = self.struct_field_requires_move(args[0].value, declared_slot)
+            payload_moves = self.struct_field_requires_move(payload_values[0], declared_slot)
         val payload_operand = if payload_moves: mir_operand_move(payload_local) else: mir_operand_copy(payload_local)
         var b2 = self.builder
         val result = b2.emit_call(func_operand, [mir_operand_copy(enum_id_local), mir_operand_copy(disc_local), payload_operand], MirType.i64())
