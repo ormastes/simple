@@ -2253,6 +2253,10 @@ emitted entry is `__simple_main`.
   bare words instead does not help: `d.values()` and generic code write handles.
   The runtime still compares by word for a `[T?]` inside a list, struct or enum
   (`native_optional_list_copy_unequal_inside_containers_2026-12-23`).
+- 3 is also the nil word. A needle not known to be optional is boxed as a plain value, never
+  sent through `ensure_option_handle`; `x.?` of a number asks `rt_is_some`, not `rt_is_present`.
+- A kept integer `x.?` is `T?` with a presence bit. The binder of `if val v = x.?` is the number:
+  HIR gives its unknown type `Infer(0, 1)`, and the Let drops the `T?` (`binds_exists_payload_v1`).
 - Do not turn elements into handles in the literal: text, `contains`, `==` and
   generic code take the word as the runtime has it, and all of them broke.
 - `??` after a slice takes the type of the container; HIR types it as one element.

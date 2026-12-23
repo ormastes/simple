@@ -976,6 +976,17 @@ impl MirLowering:
         self.remember_local_hir_type(result.id, option_type, 2, 0)
         result
 
+    me exists_check_predicate_v1(implicit_binding: bool, base: HirExpr, local: LocalId) -> text:
+        """The runtime test of `x.?`. `rt_is_present` also asks whether the
+        payload is an empty collection or nil, so it calls Some(3) of a number
+        absent: a scalar payload is present whenever the option is."""
+        if implicit_binding:
+            return "rt_is_some"
+        if val inner = self.option_inner_hir_type_for_local(base, local):
+            if hir_type_is_plain_scalar(inner):
+                return "rt_is_some"
+        "rt_is_present"
+
     me presence_scalar_word_bit(local: LocalId) -> i64:
         """The presence bit of an INTEGER payload-or-nil word (`d.get(k)` over
         ints, a `var` holding one, an inline `.ok`/`.err`), or -1. Such a word
@@ -1696,7 +1707,13 @@ impl MirLowering:
                 self.builder = b_present
                 needle_payload = self.optional_compare_payload_v1(other)
             else:
-                val word = if self.is_runtime_value_local(other.id) and not self.option_value_locals.contains(other.id) and not self.local_declared_hir_type_is_optional(other.id): other else: self.ensure_option_handle(other, element)
+                # A needle not known to be optional is a plain value, as for any
+                # other list: its raw 3 must not be read as nil.
+                var word = other
+                if self.option_value_locals.contains(other.id) or self.local_declared_hir_type_is_optional(other.id) or self.nil_locals.contains(other.id) or self.presence_word_bit(other.id) >= 0:
+                    word = self.ensure_option_handle(other, element)
+                elif not self.is_runtime_value_local(other.id):
+                    word = self.box_runtime_value(other)
                 val needle_parts = self.optional_word_parts_v1(word, element)
                 needle_absent = needle_parts.0
                 needle_payload = needle_parts.1
