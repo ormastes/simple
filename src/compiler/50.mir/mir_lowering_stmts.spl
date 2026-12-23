@@ -45,7 +45,7 @@ use std.common.mcdc.model.{McdcSyntheticDecisionKeyV1, mcdc_authored_path_v1, mc
 use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
 use std.io_runtime.{env_get_opt}
 use compiler.mir.array_move.mir_array_move.{am_var_symbol, am_field_base_symbol, am_field_name, am_hir_type_is_array, am_default_is_fresh,
-    am_hir_slot_kind, am_call_name_intercepted, am_collect_ctor_refs, ArrayMoveCtorInfo, ArrayMoveCtorTables}
+    am_hir_slot_kind, am_call_name_intercepted, am_collect_ctor_refs, ArrayMoveCtorInfo, ArrayMoveCtorTables, array_borrow_lets_v1}
 
 pub fn mir_ownership_return_operand(local: LocalId, source_type: HirType,
         nogc_strict: bool, short_borrow: bool) -> MirOperand:
@@ -1660,6 +1660,21 @@ impl MirLowering:
                 base_symbol >= 0 and self.symbols.symbol_name_scalar_raw(base_symbol) == "__mp_nested_flat"
             case _: false
 
+    me approve_array_borrows_v1():
+        """Record the read-only bindings of this function that share their
+        source (mir_array_move.spl) as `false` in `array_move_let_symbols`;
+        an approved move is `true`. Computed at the first array binding. A
+        binding that a release pass frees keeps its copy, and so does every
+        binding when arrays are reference counted or ownership is strict, or when
+        advice or a mock can run code that HIR does not show."""
+        if val body = self.array_borrow_body:
+            self.array_borrow_body = None
+            if self.nogc_strict or self.literal_object_release_blocked or (env_get_opt("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+                return
+            for symbol_id in array_borrow_lets_v1(body, self.symbols, self.lower_emit_fn_values):
+                if not self.array_move_let_symbols.contains(symbol_id) and not self.array_release_syms.contains(symbol_id):
+                    self.array_move_let_symbols[symbol_id] = false
+
     me array_move_let_skips_copy(symbol_id: i64, init: HirExpr) -> bool:
         """Site A of mir_array_move.spl: `var o = s` / `var o = s.f` whose
         source the analysis proved owned and dead after this binding moves
@@ -1667,8 +1682,11 @@ impl MirLowering:
         field type to be an array/slice whose default (if any) is an array
         literal or nil, so the buffer can only have come from a constructor
         arg the analysis accounted for. Anything unresolved keeps the copy."""
+        self.approve_array_borrows_v1()
         if not self.array_move_let_symbols.contains(symbol_id):
             return false
+        if not self.array_move_let_symbols[symbol_id]:
+            return true
         if am_var_symbol(init) >= 0:
             return true
         val base_symbol = am_field_base_symbol(init)
@@ -2394,7 +2412,7 @@ impl MirLowering:
                             # path: the handle moves instead of being copied.
                             self.last_array_value_copy_local = -1
                             val is_push_copy_single = self.push_copy_let_syms.contains(symbol_value_id) and push_chain_depth < 2
-                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not self.array_move_let_skips_copy(symbol_value_id, let_init) and not self.nested_pattern_slot_let(let_init)))
+                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not (self.local_is_runtime_array(init_local) and self.array_move_let_skips_copy(symbol_value_id, let_init)) and not self.nested_pattern_slot_let(let_init)))
                             if val array_copy_local = array_copy:
                                 self.last_array_value_copy_local = array_copy_local.id
                                 self.bind_local(symbol_value_id, array_copy_local)

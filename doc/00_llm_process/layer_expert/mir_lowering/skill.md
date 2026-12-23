@@ -2246,9 +2246,16 @@ emitted entry is `__simple_main`.
   an element of type `i64?`). A read must accept all three:
   `optional_slot_value_v1(word, element)`, with `scalar_optional_element_type(arr)`
   to find `element`. Decoding the word as `T` gave 56 for 7.
-- Index, `for`, `map`, `filter`, `any`, `all` and `fold` use it. `first`, `last`,
-  `get`, `pop`, captured arrays, comprehensions and tuple members do not yet
+- Index, `for`, `map`, `filter`, `any`, `all` and `fold`, `enumerate` and
+  comprehensions use it. `first`, `last`, `get` and `pop` do not yet
   (`native_optional_element_other_reads_tagged_2026-12-23`).
 - Do not turn elements into handles in the literal: text, `contains`, `==` and
   generic code take the word as the runtime has it, and all of them broke.
 - `??` after a slice takes the type of the container; HIR types it as one element.
+
+## Index rules (2026-12-23)
+
+- `xs[-1]` is the last element, for a read and for a write. `remove(i)` and `insert(i, v)` do not count from the end: a negative
+  index stops. `insert` at the length appends (`emit_insert_index_check_v1`).
+- One text in every lane: "array index out of bounds: index is I but length is N". The C runtime functions ignore a bad index, so
+  lowering has to emit the check before the call.

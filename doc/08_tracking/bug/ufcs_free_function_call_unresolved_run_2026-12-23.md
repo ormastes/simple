@@ -27,7 +27,7 @@ same way, and so does a call on a field (`self.inner.take(v)`).
 | Route | Result |
 |---|---|
 | Stage 2 `run` (source `eefba6a212f`, sha256 `12300caf...`) | rc 1, `unresolved method call: addto (receiver kind Box)` |
-| Stage 2 `run` (source `92c632e24ed`, sha256 `c977f89e...`, not admitted) | rc 1, same error |
+| Stage 2 `run` (source `92c632e24ed`, sha256 `c977f89e...`, not admitted); not evidence: this binary was built by a faulty seed | rc 1, same error |
 | Stage 2 `compile`, Cranelift (source `eefba6a212f`), the `me take` form on a local and on a field | rc 0, program prints `local=2` and `field=2` |
 | Seed `run` (sha256 `7822808a...`, 5 Dec) | rc 70, `Function 'Box.addto' not found`; for a function named `take`, `str.take was called on a receiver that is not text` |
 
