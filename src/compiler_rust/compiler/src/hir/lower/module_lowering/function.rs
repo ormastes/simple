@@ -543,8 +543,22 @@ impl Lowerer {
     /// `is_float_into_int`). Called beside `reject_callable_for_enum_slot` at
     /// every call site whose parameter types are resolved.
     pub(crate) fn reject_float_for_int_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        self.reject_float_for_method_slot(expected, false, value, slot)
+    }
+
+    /// The same for a slot of a method row, whose type name drops the `?`: a
+    /// join with a nil arm fits a parameter declared `T?`.
+    pub(crate) fn reject_float_for_method_slot(
+        &self,
+        expected: TypeId,
+        optional: bool,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        if !optional {
+            self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
+        }
         self.reject_array_element_mismatch(expected, value, slot)?;
-        self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
         // Census for seed_optional_accepted_in_plain_scalar_slot_2026-12-23:
         // these become errors when the sites in src are repaired and a value
         // behind a presence test is told apart.
@@ -1951,6 +1965,9 @@ impl Lowerer {
                 }
         }) {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
+        } else if declared_return_type.is_some_and(|ty| self.is_optional_source_type(ty)) {
+            // `a.last()` at the end of a `-> T?` function: absent stays absent.
+            super::super::stmt_lowering::collect_tail_accessor_values(&effective_body.statements, &mut tail_value_names);
         }
         let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
         // `-> T` with `T` a generic parameter: see `reject_generic_option_return`.
