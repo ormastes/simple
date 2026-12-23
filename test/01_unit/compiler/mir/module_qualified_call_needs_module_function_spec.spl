@@ -1,0 +1,77 @@
+"""`module.name()` calls a function of the module, never a static method of a
+type the module declares.
+
+Reproducer for `module_qualified_call_takes_method_by_leaf_name_2026-12-23`:
+`shapes3.only()` ran `Counter.only()` although `shapes3` has no function
+`only`. MIR picked the static because its bare name was unique.
+@req: REQ-SSPEC-UNIT
+@cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val COUNTER = "pub struct Counter:\n    n: i64\n    static fn only() -> i64: 111\n"
+val ONLY = "pub fn only() -> i64: 222\n"
+val QUALIFIED = "use shapes3\n"
+val SELECTIVE = "use shapes3.\{Counter}\n"
+
+# (body of `probe`, HIR and MIR error messages)
+fn lower_probe(provider: text, imports: text, expression: text) -> (text, text):
+    val source = imports + "\nfn probe() -> i64:\n    " + expression + "\n\nfn main():\n    print probe()\n"
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules["shapes3"] = parse_full_frontend(provider, "shapes3.spl", "shapes3", log)
+    modules["main"] = parse_full_frontend(source, "main.spl", "main", log)
+    val sources = [SourceFile(path: "shapes3.spl", content: provider, module_name: "shapes3"),
+        SourceFile(path: "main.spl", content: source, module_name: "main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var provider_lowering = hirlowering_for_module("shapes3", surfaces)
+    val provider_hir = provider_lowering.lower_module(modules["shapes3"])
+    var lowering = hirlowering_for_module("main", surfaces)
+    val hir = lowering.lower_module(modules["main"])
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["shapes3_hir"] = provider_hir
+    prescan["main_hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan, "main_hir")
+    val mir = mir_lowering.lower_module(hir, [provider_hir, hir])
+    var errors = ""
+    for error in lowering.errors:
+        errors = errors + error.message + "\n"
+    for error in mir_lowering.errors:
+        errors = errors + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            return ("{function.blocks}", errors)
+    ("", errors)
+
+describe "module-qualified call beside a type of the module":
+    it "refuses a name that only a static method of a type has":
+        for imports in [QUALIFIED, QUALIFIED + SELECTIVE]:
+            val (body, errors) = lower_probe(COUNTER, imports, "shapes3.only()")
+            expect(errors).to_contain("unresolved method call: only")
+            expect(body.contains("Counter.only")).to_equal(false)
+
+    it "calls the module's own function in both declaration orders":
+        for provider in [COUNTER + ONLY, ONLY + COUNTER]:
+            for imports in [QUALIFIED, QUALIFIED + SELECTIVE]:
+                val (body, errors) = lower_probe(provider, imports, "shapes3.only()")
+                expect(errors).to_equal("")
+                expect(body).to_contain("only")
+                expect(body.contains("Counter.only")).to_equal(false)
+
+    it "still calls the static through its type":
+        val (body, errors) = lower_probe(COUNTER, QUALIFIED + SELECTIVE, "Counter.only()")
+        expect(errors).to_equal("")
+        expect(body).to_contain("Counter.only")

@@ -4,7 +4,18 @@
 
 use std.async_core.{AsyncError, Poll}
 use std.async_host.waker.{Waker, Context}
-use std.sffi.system.{time_now_unix_millis}
+use std.sffi.system.{time_now_unix_micros}
+
+fn _future_now_millis() -> i64:
+    # The microsecond clock is in every native runtime; the millisecond one is
+    # only in the hosted-services object.
+    time_now_unix_micros() / 1000
+
+fn _future_error_text(error: AsyncError) -> text:
+    match error:
+        case AsyncError.CapacityExceeded: "capacity exceeded"
+        case AsyncError.Timeout: "timeout"
+        case AsyncError.JoinError(reason): reason
 
 class HostFuture<T>:
     """Heap-allocated future with waker support.
@@ -38,13 +49,13 @@ impl HostFuture<T>:
         """Create a future that completes after millis milliseconds."""
         if millis <= 0:
             return HostFuture.ready(())
-        val deadline = time_now_unix_millis() + millis
+        val deadline = _future_now_millis() + millis
         HostFuture(state: FutureState.Pending, wakers: [], deadline: deadline)
 
     fn poll(cx: Context) -> Poll<T>:
         """Poll with context (waker)."""
         # Auto-complete deadline-based futures
-        if self.deadline > 0 and time_now_unix_millis() >= self.deadline:
+        if self.deadline > 0 and _future_now_millis() >= self.deadline:
             self.deadline = 0
             self.state = FutureState.Ready(())
             for waker in self.wakers:
@@ -60,10 +71,10 @@ impl HostFuture<T>:
                 self.wakers = self.wakers.push(cx.waker())
                 Poll.Pending
             case FutureState.Failed(e):
-                panic("Future failed: {e.message()}")
+                panic("Future failed: {_future_error_text(e)}")
 
     fn is_ready() -> bool:
-        if self.deadline > 0 and time_now_unix_millis() >= self.deadline:
+        if self.deadline > 0 and _future_now_millis() >= self.deadline:
             return true
         val ready_state = self.state
         match ready_state:
@@ -72,7 +83,7 @@ impl HostFuture<T>:
 
     fn is_terminal() -> bool:
         """True after publication, failure, or an expired delay deadline."""
-        if self.deadline > 0 and time_now_unix_millis() >= self.deadline:
+        if self.deadline > 0 and _future_now_millis() >= self.deadline:
             return true
         val terminal_state = self.state
         match terminal_state:

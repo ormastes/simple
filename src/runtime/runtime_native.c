@@ -23941,11 +23941,21 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
     *w = '\0';
 
     FILE* pipe = popen(full_command, "r");
+    int saved_errno = pipe ? 0 : errno;
     free(full_command);
     if (!pipe) {
         if (err_fd >= 0) unlink(err_path);
+        char err_msg[256];
+        int err_n = snprintf(err_msg, sizeof(err_msg), "process spawn failed: %s (errno=%d)", strerror(saved_errno), saved_errno);
+        size_t msg_len = (err_n > 0)
+            ? ((size_t)err_n < sizeof(err_msg) ? (size_t)err_n : sizeof(err_msg) - 1)
+            : 0;
         rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-        rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
+        if (msg_len > 0) {
+            rt_array_push(result, rt_string_new((const uint8_t*)err_msg, msg_len));
+        } else {
+            rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
+        }
         rt_array_push(result, rt_value_int(-1));
         return result;
     }

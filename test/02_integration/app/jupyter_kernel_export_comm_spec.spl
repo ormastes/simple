@@ -28,27 +28,32 @@ use std.io.{file_write, file_read, file_exists, file_delete, shell_output_trimme
 use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
 use std.nogc_sync_mut.io.{process_spawn_piped, process_write_stdin, process_read_stdout, process_close_piped}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.io_runtime.{dir_create_all, dir_remove_all, getpid}
 use app.notebook.nogc_sync_mut.ipynb.{NbNotebook, NbCell, ipynb_serialize}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
 
-val FIXTURE_DIR = "test/02_integration/app/fixtures/jupyter_kernel_export"
+val FIXTURE_DIR = "{TMP_ROOT}/simple_jupyter_kernel_export_{getpid()}"
 val FIXTURE_IPYNB = "{FIXTURE_DIR}/export_hello.ipynb"
 val FIXTURE_SDOCTEST_MD = "{FIXTURE_DIR}/export_hello.sdoctest.md"
 
-fn _piped_process_extern_available() -> bool:
-    """Same capability probe as lsp_bridge_spec.spl: `rt_process_spawn_piped`
+fn _missing_capability() -> text:
+    """Why no kernel can be started here, or "" when it can. Same capability probe as lsp_bridge_spec.spl: `rt_process_spawn_piped`
     is a pre-existing gap in the interpreter build's extern dispatch table
     (doc/08_tracking/bug/interpreter_sffi_missing_piped_process_externs_2026-07-29.md).
     Probe out-of-process first so a missing capability skips cleanly instead
     of hard-failing every `it` in this file."""
+    if not file_exists("bin/simple"):
+        return "bin/simple is missing in this checkout"
     val probe_path = "{TMP_ROOT}/simple_lsp_test_export_comm_capability_probe.spl"
     val probe_src = "use std.nogc_sync_mut.io.\{process_spawn_piped}\n\nfn main():\n    val pid = process_spawn_piped(\"true\", [])\n    if pid > 0:\n        print \"PIPED_OK\"\n    else:\n        print \"PIPED_FAIL\"\n"
     file_write(probe_path, probe_src)
     val output = shell_output_trimmed("bin/simple run {probe_path} 2>/dev/null", "")
     file_delete(probe_path)
-    output.contains("PIPED_OK")
+    if output.contains("PIPED_OK"):
+        return ""
+    "bin/simple cannot start a piped process (see doc/08_tracking/bug/interpreter_sffi_missing_piped_process_externs_2026-07-29.md)"
 
 fn _make_hello_notebook_json() -> text:
     val cell = NbCell(
@@ -94,10 +99,12 @@ fn _read_line_containing(pid: i64, needles: [text], timeout_ms: i64) -> text:
 
 describe "jupyter kernel `simple_export` comm (X4)":
     it "runs the L1 exporter and replies status:ok with the written sdoctest path":
-        if not _piped_process_extern_available():
-            skip("runs the L1 exporter and replies status:ok with the written sdoctest path", "rt_process_spawn_piped is not registered in this interpreter build's extern dispatch table (pre-existing gap, not caused by this change — see doc/08_tracking/bug/interpreter_sffi_missing_piped_process_externs_2026-07-29.md)")
+        val missing = _missing_capability()
+        if missing != "":
+            skip("runs the L1 exporter and replies status:ok with the written sdoctest path", missing)
             return
 
+        expect(dir_create_all(FIXTURE_DIR)).to_equal(true)
         val nb_json = _make_hello_notebook_json()
         val wrote = file_write(FIXTURE_IPYNB, nb_json)
         expect(wrote).to_equal(true)
@@ -120,8 +127,9 @@ describe "jupyter kernel `simple_export` comm (X4)":
         expect(written).to_contain(">>> print(\"Hello, Simple Lab!\")")
 
     it "the exported file passes `simple test --sdoctest`":
-        if not _piped_process_extern_available():
-            skip("the exported file passes `simple test --sdoctest`", "rt_process_spawn_piped is not registered in this interpreter build's extern dispatch table")
+        val missing = _missing_capability()
+        if missing != "":
+            skip("the exported file passes `simple test --sdoctest`", missing)
             return
         if not file_exists(FIXTURE_SDOCTEST_MD):
             skip("the exported file passes `simple test --sdoctest`", "previous `it` did not produce {FIXTURE_SDOCTEST_MD} (see its own assertions for the real failure)")
@@ -134,3 +142,4 @@ describe "jupyter kernel `simple_export` comm (X4)":
         if exit_code != 0:
             fail("bin/simple test --sdoctest {FIXTURE_SDOCTEST_MD} exited {exit_code}\nstdout: {stdout}\nstderr: {stderr}")
         expect(exit_code).to_equal(0)
+        dir_remove_all(FIXTURE_DIR)
