@@ -2399,11 +2399,12 @@ impl Lowerer {
             let receiver_hir = self.guarded_sequence_read(receiver_hir, ctx);
             self.optional_receiver_payload(receiver_hir, method)
         };
-        // `a.last().is_some()`: the test needs the Option, not the plain word.
-        // Retyped here, so a test that no builtin arm takes still sees it.
+        // `a.last().is_some()`: the reader needs the Option, not the plain word
+        // (`[3].last().unwrap_or(9)` gave 9). Retyped here, so a reader that no
+        // builtin arm takes still sees it.
         let receiver_hir = match method {
             "is_some" | "is_none" => self.array_accessor_as_optional(receiver_hir),
-            "expect" => self.scalar_accessor_as_optional(receiver_hir),
+            "expect" | "unwrap_or" => self.scalar_accessor_as_optional(receiver_hir),
             _ => receiver_hir,
         };
 

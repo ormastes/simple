@@ -2540,10 +2540,11 @@ impl<'a> MirLowerer<'a> {
                             || matches!(tr.get(expr_ty), Some(HirType::Enum { name, .. }) if name == "Option")
                     })
                 {
-                    // The slot word is already what a `T?` holds: the tagged
-                    // value, or nil (`box_scalar_for_tagged_slot`). An Option
-                    // around it would be made in every loop pass and never freed.
-                    if self.type_registry.is_some_and(|tr| tr.optional_inner(expr_ty).is_some()) {
+                    // The slot word of an integer or bool is already what a
+                    // `T?` holds: the tagged value, or nil. An Option around it
+                    // would be made in every loop pass and never freed. A float
+                    // still gets one: `expect` and `map` misread a bare float.
+                    if needs_int_unbox && self.type_registry.is_some_and(|tr| tr.optional_inner(expr_ty).is_some()) {
                         return self.with_func(|func, current_block| {
                             let stored = func.new_vreg();
                             func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {

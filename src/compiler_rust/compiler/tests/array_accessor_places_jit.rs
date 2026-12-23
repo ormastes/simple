@@ -237,6 +237,70 @@ fn an_accessor_in_an_arm_of_an_optional_place_keeps_its_absence() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Every way to read a present float: 0.1 has low mantissa bits, which a wrong
+/// decoder loses. `expect` still loses them, so it is only near:
+/// seed_jit_f64_option_unwrap_or_expect_try_readers_lossy_2026-11-27.
+#[test]
+fn a_float_accessor_is_read_exactly_in_every_form() {
+    let mut wrong = Vec::new();
+    for element in ["f64", "f32"] {
+        for body in [
+            "    val p = a.last()\n    if p.is_none(): return 9.0\n    p",
+            "    val p = a.last()\n    if p.is_none(): return 9.0\n    p.unwrap()",
+            "    val p: T? = a.last()\n    if p.is_none(): return 9.0\n    p.unwrap()",
+            "    val p = a.last()\n    p.unwrap_or(9.0)",
+            "    val p = a.last()\n    p ?? 9.0",
+            "    val p = a.last()\n    match p:\n        case Some(v): v\n        case None: 9.0",
+            "    if val v = a.last(): v else: 9.0",
+            "    a.last().unwrap()",
+            "    a.last().unwrap_or(9.0)",
+            "    a.last() ?? 9.0",
+            "    val p = a.last()\n    if p == nil: return 9.0\n    val l: [T] = [p, 2.5]\n    l[0]",
+        ] {
+            let body = body.replace('T', element);
+            let source = format!(
+                "fn read(a: [{element}]) -> {element}:\n{body}\nfn main() -> i64:\n    val a: [{element}] = [2.5, 0.1]\n    if read(a) == a[1]: 1 else: 0\n"
+            );
+            if run_jit(&source) != 1 {
+                wrong.push(source);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let near = "fn main() -> i64:\n    val a: [f64] = [0.1]\n    val e = a.last().expect(\"no value\")\n    if e > 0.0999 and e < 0.1001: 1 else: 0\n";
+    assert_eq!(run_jit(near), 1);
+}
+
+/// `[3].last().unwrap_or(9)` gave 9: the plain word 3 was taken for nil.
+#[test]
+fn a_default_after_an_accessor_is_used_for_an_empty_list_only() {
+    let mut wrong = Vec::new();
+    for (element, three, nine) in [("i64", "3", "9"), ("u8", "3u8", "9u8"), ("u8", "3u8", "9"), ("i32", "3i32", "9i32"), ("f64", "3.0", "9.0")] {
+        for method in ["last", "first", "pop"] {
+            for (list, want) in [(three, 3), ("", 9)] {
+                let source = format!(
+                    "fn main() -> i64:\n    var a: [{element}] = [{list}]\n    a.{method}().unwrap_or({nine}) as i64\n"
+                );
+                let got = run_jit(&source);
+                if got != want {
+                    wrong.push(format!("[{list}] of {element}, {method}, {nine}: {got}"));
+                }
+            }
+        }
+    }
+    let code = "fn code(x: bool) -> i64:\n    if x: 1 else: 0\n";
+    // `false` as the default of an absent `bool?` reads as true, for a variable too:
+    // seed_jit_bool_optional_unwrap_or_false_is_true_2026-12-24.
+    for (list, default, want) in [("", "true", 1), ("false", "true", 0), ("true", "false", 1)] {
+        let source = format!("{code}fn main() -> i64:\n    val a: [bool] = [{list}]\n    code(a.last().unwrap_or({default}))\n");
+        let got = run_jit(&source);
+        if got != want {
+            wrong.push(format!("[{list}] of bool, {default}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `x.?` lowers to "the payload or nil", which a bool slot must not refuse as a
 /// join with a nil arm; an i64 slot must.
 #[test]

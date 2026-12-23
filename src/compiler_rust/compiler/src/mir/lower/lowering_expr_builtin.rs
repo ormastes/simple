@@ -592,6 +592,13 @@ impl<'a> MirLowerer<'a> {
                         unboxed
                     }
                 })?
+            } else if needs_float_unbox
+                && name == "rt_unwrap_or_trap"
+                && (defers_accessor_unbox || (args[0].ty != TypeId::ANY && self.slot_holds_tagged_optional(args[0].ty)))
+            {
+                // The checked value may be the bare boxed float (an array slot
+                // word, a flat `f64?`) or a Some with raw bits.
+                self.read_present_float_option_payload(arg_reg, expr_ty)?
             } else if expr_ty == TypeId::F64 {
                 // Enum f64 payloads are stored RAW in the enum's 64-bit payload
                 // slot: every construct site (Some/Ok/Err and user-enum
