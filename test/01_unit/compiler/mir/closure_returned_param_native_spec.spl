@@ -1,0 +1,96 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A returned closure knows the types of its parameters in native code
+
+`fn r(v: text) -> fn(text) -> text: \\x: x + v` returns a lambda whose parameter type
+stands only in the declared return type. Without it a text parameter was printed as an
+address, a float as bits, and a struct parameter gave its first field.
+Row: `native_returned_closure_param_untyped_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+val RC_TAIL = "struct P:
+    a: i64
+    c: i64
+fn line(v: text) -> fn(text) -> text: \\x: x + v
+fn block(v: text) -> fn(text) -> text:
+    \\x: x + v
+fn branch(v: text, b: bool) -> fn(text) -> text:
+    if b: \\x: x + v
+    else: \\x: v + x
+fn cases(v: text, k: i64) -> fn(text) -> text:
+    match k:
+        case 0: \\x: x + v
+        case _: \\x: v + x
+fn half() -> fn(f64) -> f64: \\x: x + 1.5
+fn second(v: i64) -> fn(P) -> i64: \\p: p.c + v
+fn option(v: text) -> fn(text?) -> text: \\x: (x ?? \"n\") + v
+fn twice(v: text) -> fn(text) -> fn(text) -> text: \\x: \\y: x + y + v
+fn number(v: i64) -> fn(i64) -> i64: \\x: x + v
+fn main():
+    print line(\"q\")(\"t\") + \" \" + block(\"q\")(\"t\")
+    print branch(\"q\", true)(\"t\") + \" \" + branch(\"q\", false)(\"t\")
+    print cases(\"q\", 0)(\"t\") + \" \" + cases(\"q\", 1)(\"t\")
+    print half()(2.0)
+    print second(4)(P(a: 1, c: 9))
+    print option(\"q\")(\"t\") + \" \" + option(\"q\")(nil)
+    print twice(\"q\")(\"a\")(\"b\")
+    print number(4)(3)
+"
+
+val RC_NAMED = "struct P:
+    a: i64
+    c: i64
+struct F:
+    f: fn(text) -> text
+fn tail(v: text) -> fn(text) -> text:
+    val g = \\x: x + v
+    g
+fn explicit(v: text) -> fn(text) -> text:
+    val g = \\x: x + v
+    return g
+fn half() -> fn(f64) -> f64:
+    val g = \\x: x + 1.5
+    g
+fn second(v: i64) -> fn(P) -> i64:
+    val g = \\p: p.c + v
+    g
+fn changed() -> fn(text) -> text:
+    var n = \"a\"
+    val g = \\x: x + n
+    n = \"b\"
+    g
+fn apply(f: fn(text) -> text) -> text: f(\"t\")
+fn main():
+    print tail(\"q\")(\"t\") + \" \" + explicit(\"q\")(\"t\")
+    print half()(2.0)
+    print second(4)(P(a: 1, c: 9))
+    print changed()(\"t\")
+    val v = \"q\"
+    val g = \\x: x + v
+    print apply(g) + \" \" + g(\"u\")
+    val held = F(f: g)
+    val again = held.f
+    print again(\"t\")
+    val typed: fn(text) -> text = g
+    print typed(\"t\")
+"
+
+describe "A returned closure, native":
+    if host_os() != "linux":
+        skip("knows the types of its parameters", "the link line uses Linux linker flags")
+    else:
+        it "takes the parameter types of the declared return type":
+            step("One line, a block, both arms of an if, a match, float, struct, option, nested, integer")
+            expect(ae_run(RC_TAIL, "closure_returned_tail")).to_equal("tq tq\ntq qt\ntq qt\n3.5\n13\ntq nq\nabq\n7\n")
+        it "takes them for a lambda that has a name first":
+            step("Tail, return, argument, struct field and a typed binding; the capture keeps its value")
+            expect(ae_run(RC_NAMED, "closure_returned_named")).to_equal("tq tq\n3.5\n13\nta\ntq uq\ntq\ntq\n")
+        it "still refuses a captured float":
+            step("No environment slot for a float yet: the build stops, no wrong value")
+            expect(ae_run("fn r(v: f64) -> fn(f64) -> f64: \\x: x + v\nfn main():\n    print r(1.5)(2.0)\n", "closure_returned_float")).to_contain("cannot materialize lambda")

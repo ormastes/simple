@@ -4308,6 +4308,39 @@ impl MirLowering:
                 self.builder = b_push
         Some(arr_local)
 
+    me bound_untyped_lambda_symbol_v1(value: HirExpr, declared: HirType) -> i64:
+        """The symbol of `g` after `val g = \\x: x + v`, when `g` fills a function
+        slot that names every type and the lambda itself does not; else -1."""
+        var symbol_id = -1
+        match value.kind:
+            case HirExprKind.Var(symbol): symbol_id = symbol.id
+            case HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
+            case _: ()
+        if symbol_id < 0 or not self.lambda_bindings.has(symbol_id):
+            return -1
+        if not lambda_abi_type_resolved(declared) or self.hir_type_mentions_type_param(declared, self.symbols):
+            return -1
+        val lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(self.lambda_bindings[symbol_id], None)
+        if lambda_type == None: symbol_id else: -1
+
+    me lower_bound_lambda_for_slot_v1(symbol_id: i64, declared: HirType) -> LocalId:
+        """Lift a bound lambda again, with the types of the slot. It sees the
+        values that it captured where it was bound, not the current ones.
+        Bug: native_returned_closure_param_untyped_2026-12-24"""
+        val saved_ids = self.local_symbol_ids
+        val saved_values = self.local_symbol_values
+        val saved_index_slots = self.local_symbol_index_slots
+        if self.lambda_capture_snapshot.has(symbol_id):
+            match self.lambda_bindings[symbol_id].kind:
+                case HirExprKind.Lambda(params, body, _):
+                    self.bind_lambda_snapshot_v1(params, body, self.lambda_capture_snapshot[symbol_id])
+                case _: ()
+        val lifted = self.lower_expr_for_slot(self.lambda_bindings[symbol_id], declared)
+        self.local_symbol_ids = saved_ids
+        self.local_symbol_values = saved_values
+        self.local_symbol_index_slots = saved_index_slots
+        lifted
+
     me lower_expr_for_slot(source_value: HirExpr, declared: HirType) -> LocalId:
         """Lower `value` for a slot of DECLARED type `declared` (annotated
         binding, parameter, return type).
@@ -4360,6 +4393,9 @@ impl MirLowering:
                         case _:
                             if val adapted_local = self.adapt_erased_typeparam_callable_local_v1(value, declared):
                                 return adapted_local
+                            val bound_symbol = self.bound_untyped_lambda_symbol_v1(value, declared)
+                            if bound_symbol >= 0:
+                                return self.lower_bound_lambda_for_slot_v1(bound_symbol, declared)
                 case _: ()
         # `.?` flowing into a DECLARED `bool` slot (annotated binding, call
         # argument, parameter default, return) is the PRESENCE predicate, not
