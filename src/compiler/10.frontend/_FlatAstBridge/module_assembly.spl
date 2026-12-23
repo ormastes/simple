@@ -440,6 +440,11 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
     # definition under one key is an error; the name-keyed tables below would
     # otherwise keep the later one and drop the earlier silently.
     var method_definition_lines: Dict<text, i64> = {}
+    # The same without the parameter types: calls find a method by name, so an
+    # overload would run one body for every call. Interim rule until overloads
+    # are supported or ruled out:
+    # selfhosted_method_overload_runs_last_definition_2026-12-23.
+    var method_name_lines: Dict<text, i64> = {}
     var aop_advices: [AopAdvice] = []
     var di_bindings: [DiBinding] = []
     var arch_rules: [ArchRule] = []
@@ -831,6 +836,7 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             val method_ids = decl_get_body(idx)
             var methods: Dict<text, ParserFunction> = {}
             var seen_method_keys: [text] = []
+            var seen_method_name_keys: [text] = []
             var seen_method_names: [text] = []
             var seen_method_lines: [i64] = []
             var seen_method_cols: [i64] = []
@@ -839,6 +845,7 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 val method_id = method_ids[mi]
                 val fn_: ParserFunction = convert_decl_method_fn(method_id, target_name)
                 seen_method_keys.push(parser_callable_definition_key_v1("", fn_))
+                seen_method_name_keys.push((if fn_.is_static: "|static|" else: "|instance|") + fn_.name)
                 seen_method_names.push(fn_.name)
                 seen_method_lines.push(fn_.span.line)
                 seen_method_cols.push(fn_.span.col)
@@ -890,12 +897,19 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             var seen_index = if decl_get_impl_target_concrete_v1(idx): seen_method_keys.len() else: 0
             while seen_index < seen_method_keys.len():
                 val definition_key = definition_owner + seen_method_keys[seen_index]
+                val name_key = definition_owner + seen_method_name_keys[seen_index]
                 if method_definition_lines.contains(definition_key):
                     parser_error_at(seen_method_lines[seen_index], seen_method_cols[seen_index], "duplicate method `" + seen_method_names[seen_index] + "` of `" + target_name +
                         "`: defined at line " + method_definition_lines[definition_key].to_text() + " and again at line " + seen_method_lines[seen_index].to_text() +
                         " with the same parameter types")
                 else:
                     method_definition_lines[definition_key] = seen_method_lines[seen_index]
+                    if method_name_lines.contains(name_key):
+                        parser_error_at(seen_method_lines[seen_index], seen_method_cols[seen_index], "method `" + seen_method_names[seen_index] + "` of `" + target_name +
+                            "` is overloaded: defined at line " + method_name_lines[name_key].to_text() + " and again at line " + seen_method_lines[seen_index].to_text() +
+                            " with other parameters; the self-hosted compiler does not support method overloads yet, so give each its own name")
+                    else:
+                        method_name_lines[name_key] = seen_method_lines[seen_index]
                 seen_index = seen_index + 1
             impls.push(Impl(
                 type_: impl_target_type,

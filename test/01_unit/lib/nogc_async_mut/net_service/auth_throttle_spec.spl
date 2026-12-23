@@ -6,6 +6,7 @@
 use std.spec.*
 use std.nogc_async_mut.net_service.policy.{AuthThrottle}
 use std.nogc_async_mut.net_service.auth_throttle.{THROTTLE_NAME_DELAY_MAX_MS}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.io_runtime.{file_delete, file_exists, file_write_bytes, getpid}
 
 fn secret() -> [u8]:
@@ -163,10 +164,36 @@ describe "AuthThrottle":
         var other = AuthThrottle.with_rows(3, 60000, 300000, "another secret of the same size!".bytes(), 64)
         expect(other.load(path, 50)).to_equal(-1)
         expect(other.count()).to_equal(0)
-        # Not silently empty: one strict window for everybody.
-        expect(other.delay_ms("10.0.0.9:1", "x", 50)).to_equal(1000)
-        expect(other.delay_ms("10.0.0.9:1", "x", 50 + 60000)).to_equal(0)
+        # Not silently empty: for one window all new addresses share one check
+        # a second, so nobody is shut out either.
+        expect(other.delay_ms("10.0.0.9:1", "x", 50)).to_equal(0)
+        expect(other.grant("10.0.0.9:1", "x", 50)).to_equal(0)
+        expect(other.grant("10.0.0.8:1", "y", 60)).to_equal(990)
+        expect(other.delay_ms("10.0.0.8:1", "y", 60)).to_equal(990)
+        expect(other.grant("10.0.0.8:1", "y", 1050)).to_equal(0)
+        expect(other.grant("10.0.0.7:1", "z", 1050)).to_equal(1000)
+        # The checker was busy: the shared check is free again.
+        other.release("10.0.0.8:1", "y", 1050)
+        expect(other.grant("10.0.0.7:1", "z", 1050)).to_equal(0)
+        # An address with a row of its own does not use the shared check.
+        other.record("10.0.0.9:1", "x", false, 1050)
+        expect(other.grant("10.0.0.9:1", "w", 2050)).to_equal(0)
+        expect(other.grant("10.0.0.7:1", "z", 2050)).to_equal(0)
+        expect(other.grant("10.0.0.6:1", "u", 60050)).to_equal(0)
+        expect(other.grant("10.0.0.5:1", "v", 60050)).to_equal(0)
+        # The file is kept for the operator, under another name.
+        expect(file_exists(path)).to_equal(false)
+        expect(small().load(path + ".damaged", 50)).to_equal(t.count())
+        file_delete(path + ".damaged")
+        # It says so when the file cannot be kept, and is as strict.
+        expect(file_write_bytes(path, [1u8])).to_equal(true)
+        expect(dir_create_all(path + ".damaged/taken")).to_equal(true)
+        var stuck = small()
+        expect(stuck.load(path, 50)).to_equal(-2)
+        expect(stuck.grant("10.0.0.9:1", "x", 50)).to_equal(0)
+        expect(stuck.grant("10.0.0.8:1", "y", 50)).to_equal(1000)
         file_delete(path)
+        expect(dir_remove_all(path + ".damaged")).to_equal(true)
 
     it "a missing file is an empty table; a damaged one reports it and keeps the sound rows":
         var t = small()
@@ -187,6 +214,9 @@ describe "AuthThrottle":
         expect(cut.import_bytes(dump[0:dump.len() - 7], 0)).to_equal(-1)
         expect(cut.count()).to_equal(t.count() - 1)
         expect(cut.delay_ms("10.0.0.1:1", "x", 0)).to_equal(1000)
+        # A part is missing, so the addresses that are not in it are strict.
+        expect(cut.grant("10.0.0.8:1", "y", 0)).to_equal(0)
+        expect(cut.grant("10.0.0.7:1", "z", 0)).to_equal(1000)
         var none = small()
         expect(none.import_bytes(dump[0:10], 0)).to_equal(-1)
         expect(none.count()).to_equal(0)

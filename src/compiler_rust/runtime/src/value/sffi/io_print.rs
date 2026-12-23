@@ -1100,8 +1100,7 @@ fn format_runtime_value(v: RuntimeValue, spec: &str) -> String {
         Some('%') => format_percent(v, fs),
         // A float with a precision and no type code is fixed point: `.2` ==
         // `.2f`, as the stdlib's `"{ms:.2} ms"` call sites expect. The C twin
-        // (`rt_value_format_string`, runtime_native.c) and the interpreter
-        // (`format_value_with_spec_interp`) apply the same rule.
+        // (`rt_value_format_string`, runtime_native.c) applies the same rule.
         None if fs.precision.is_some() && v.is_float() => format_fixed(v, fs),
         _ => {
             let mut text = value_to_display_string(v);

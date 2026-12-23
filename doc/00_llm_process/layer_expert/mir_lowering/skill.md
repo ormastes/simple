@@ -2127,6 +2127,8 @@ static only, with no refcount and no struct header:
 - Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
 - A store narrows too. The HIR interpreter asks `check_narrow_slot` at each slot (it also raises E1003) and then calls `interp_narrow_init`; a new kind of slot needs both. HIR lowering gives an assignment target its narrow type (`narrow_typed_assign_target`), which is how the interpreter knows the slot of an inferred name.
 - `[0 as u8]` and `[0 as u8; n]` are `[u8]` (`binding_narrow_cast_array_type`). A literal that does not fit is E1003 in a declared or inferred slot and as an arithmetic compound operand, stricter than the seed; a bit pattern or shift count is not checked.
+- An array or tuple narrows only where it is built: `interp_builds_wide_elements` names the expressions that build one (literal, repeat, comprehension, `map`). A new builder of an array must be added there, or its elements stay wide. A tuple type is a narrow slot when any of its slots is.
+- A literal added by `push`/`append`/`insert`/`extend` is checked by `validate_added_element_literals` (HIR lowering, all lanes).
 - Bug: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. Spec: `test/01_unit/compiler/backend/interpreter_narrow_cast_store_spec.spl`.
 
 ### Two generic call results under one operator (2026-12-22)
@@ -2184,6 +2186,13 @@ static only, with no refcount and no struct header:
 - Such a binding never enters `lambda_bindings`: inline expansion would not end. In the lifted body the name is the hidden environment argument, or the code pointer without captures (`self_symbol_id` in `lower_lambda_value_for_type`), and never a capture.
 - Specs: `test/01_unit/compiler/mir/nested_fn_self_call_spec.spl` (HIR interpreter, and LLVM IR built with clang and run).
 
+### Top-level statements of a module (2026-12-23)
+
+- A file without `fn main` keeps its statements in a synthetic `main` (zero span). For an imported module `lower_parser_module_unstub(module, false)` turns them into `_expr_` initializers of type Unit, in source order; before that they were lost without an error. A direct `lower_module` call does not do this. An assignment is lowered in a block of its own (`lower_hir_const_decl`) and writes the symbol of the module variable; MIR refuses it for a `val`.
+- Order between modules: `hir_module_initializations_in_order` (`20.hir/module_initialization_order.spl`): imports first, depth first, once each, as the Rust seed; a `use` inside a function counts, after the module-level ones; a module that no `use` names binds its variables and runs no statement. It reads `HirModule.initialization_imports`: the module names as import resolution found them. `HirModule.imports` has the module-level lines only; about twenty readers bind or digest them, so a `use` inside a function must not go there. The interpreter uses the order; when nothing else makes progress, a `val` of literals and of numbers, bools and texts in bound `val`s may be bound before an earlier statement (`is_free_of_statements`); any other stays an error. Statements keep their order. Native code still sorts the initializers by symbol name, which can give a wrong value: `native_module_initializers_sorted_by_name_2026-12-23`.
+- An imported file that ends with `main()` or `exit(main())` therefore runs on import. Guard such a line on the program arguments, or keep it out of files that others import.
+- Specs: `test/01_unit/compiler/backend/imported_module_statements_run_spec.spl`, `test/01_unit/compiler/50.mir/module_statement_initializers_spec.spl`.
+
 ### Script bindings have one copy, set at their place (2026-12-23)
 
 A script (a file with a non-declaration top-level statement and no `main`) gets a
@@ -2202,9 +2211,30 @@ changed different copies, and every initializer ran twice.
   its `Let`, and is left out of the startup initializer.
 - A folded constant keeps its compile-time storage and gets no step.
 - An imported module keeps the startup initializer. Its own `main` never runs
-  (`script_main_never_runs`), so statements between its bindings are still lost.
+  (`script_main_never_runs`); its statements are initializers (see above).
 - A second assignment to a top-level `val` is refused, as inside a function.
 
 Spec: `test/01_unit/compiler/mir/script_module_var_one_copy_spec.spl` runs the
 emitted LLVM IR through clang. Its C stand-ins must define `rt_alloc`, and the
 emitted entry is `__simple_main`.
+
+## An element that leaves an array (2026-12-23)
+
+- An array slot holds a tagged word, a `[u8]` slot holds the raw byte. `rt_array_get` gives the slot as it is stored;
+  `rt_array_remove` and `rt_array_pop` give a tagged word for every storage. Decode a tagged word where it leaves the array
+  (`decode_runtime_value` with the element type, `struct_value_syms` for a record); `mark_runtime_value_local` alone let
+  `xs.remove(0)` read as eight times the value (`native_array_remove_returns_tagged_word_2026-12-23`).
+- Read a slot for a decode with `emit_array_slot_word_v1`, never with a bare `rt_array_get`: it is right for `[u8]`, and for a
+  `list` or `[T]` that holds one at run time (`rt_index_get`). An element of `[T]` keeps its tagged word, it is not decoded.
+- A `[char]` slot holds a text handle while the type `char` is a 32-bit code point
+  (`native_char_value_is_text_handle_2026-12-23`): decode the element as text.
+- To see ownership in a native harness set `free_returned_structs = true` on the lowering and `SIMPLE_NATIVE_TEXT_RC=3`;
+  without the first nothing is ever released.
+- Test with a multiple of eight and with a number that is not one: `rt_array_set` untags only words whose low three bits are
+  zero, so 100 and 7 stay right by luck. An own native harness must call `prescan_module_struct_names`, or every
+  omitted default argument reads 0. Spec: `array_element_native_reads_spec`.
+
+## A new field of `MirLowering` or `MirBuilder` (2026-12-23)
+
+- Add it to `promote_transient_owner` (`_MirLowering/transient_owner.spl`), also when it is a per-function table. `transient_owner_promotes_every_field_spec` checks the list.
+- A table keyed by `LocalId` must also be emptied in `reset_function_local_tracking`.

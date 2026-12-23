@@ -3173,6 +3173,77 @@ fn test_runtime_inputs_fingerprint_tracks_names_and_content() {
     assert_ne!(changed_content, changed_names);
 }
 
+/// A listed source includes files that the list does not name. A change in one
+/// of them, in a subdirectory too, must not leave the old archive in the cache.
+#[test]
+fn test_runtime_inputs_fingerprint_tracks_unlisted_runtime_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src").join("runtime");
+    let abi = temp.path().join("src/compiler/70.backend/backend_plugin/abi");
+    std::fs::create_dir_all(root.join("platform")).unwrap();
+    std::fs::create_dir_all(&abi).unwrap();
+    std::fs::write(root.join("a.c"), b"#include \"b.h\"\n").unwrap();
+    let unlisted = [
+        root.join("b.h"),
+        root.join("included.c"),
+        root.join("platform").join("p.h"),
+        abi.join("simple_backend_plugin_v1.h"),
+    ];
+    for path in &unlisted {
+        std::fs::write(path, b"one").unwrap();
+    }
+    std::fs::write(root.join("notes.md"), b"one").unwrap();
+
+    let mut last = runtime_inputs_fingerprint(&root, &["a.c"]).unwrap();
+    for path in &unlisted {
+        std::fs::write(path, b"two").unwrap();
+        let next = runtime_inputs_fingerprint(&root, &["a.c"]).unwrap();
+        assert_ne!(last, next, "a change in {} was not seen", path.display());
+        last = next;
+    }
+    std::fs::write(root.join("notes.md"), b"two").unwrap();
+    assert_eq!(last, runtime_inputs_fingerprint(&root, &["a.c"]).unwrap());
+    std::fs::remove_file(&unlisted[3]).unwrap();
+    assert_ne!(last, runtime_inputs_fingerprint(&root, &["a.c"]).unwrap());
+}
+
+/// Two edits of the same length must not cancel. A digest that only multiplies
+/// keeps a change in the last byte of a word in its top byte, and one value of
+/// the last byte of the next word then restores the old digest.
+#[test]
+fn test_runtime_inputs_fingerprint_sees_two_edits_in_one_unlisted_file() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.c"), b"int a;\n").unwrap();
+    let header = temp.path().join("b.h");
+    let original = *b"#define A 0\n#define B 0\n";
+    std::fs::write(&header, original).unwrap();
+    let first = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+
+    let mut edited = original;
+    edited[7] = b'4';
+    for last in 0..=255_u8 {
+        edited[15] = last;
+        std::fs::write(&header, edited).unwrap();
+        let next = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+        assert_ne!(first, next, "byte 7 changed and byte 15 set to {last} gave the first digest");
+    }
+}
+
+/// An unlisted file that cannot be read does not stop the build; its name is
+/// still part of the digest.
+#[cfg(unix)]
+#[test]
+fn test_runtime_inputs_fingerprint_survives_a_dangling_link() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.c"), b"int a;\n").unwrap();
+    let first = runtime_inputs_fingerprint(temp.path(), &["a.c"]).unwrap();
+
+    std::os::unix::fs::symlink("user@host.1234:1", temp.path().join(".#a.c")).unwrap();
+    let linked = runtime_inputs_fingerprint(temp.path(), &["a.c"]).expect("a dangling link is not an error");
+    assert_ne!(first, linked);
+    assert!(runtime_inputs_fingerprint(temp.path(), &["a.c", "gone.c"]).is_none());
+}
+
 #[test]
 fn test_core_c_runtime_target_flags_cover_aarch64_atomics_and_riscv_vectors() {
     use simple_common::target::{Target, TargetArch, TargetOS};
@@ -10809,6 +10880,154 @@ fn test_jitalias_module_alias_resolves_qualified_call() {
     let answer = lowered.functions.iter().find(|function| function.name == "answer").unwrap();
     let result = answer.locals.iter().find(|local| local.name == "result").unwrap();
     assert_eq!(result.ty, crate::hir::TypeId::I64);
+}
+
+/// `use shapes as g` then `g.Thing(b: 2, a: 1)`: the use map binds a class of
+/// the aliased module under `g.Thing` like a free function, and the lowerer
+/// emitted a call to the class symbol (Cranelift: "resolved to data/type
+/// export"; LLVM: a binary that segfaults). The constructor must lower to the
+/// same StructInit as `use shapes.{Thing}`, for the aliased module's own class
+/// and not a same-named one elsewhere in the project.
+/// doc/08_tracking/bug/seed_native_module_alias_constructor_2026-12-22.md
+#[test]
+fn native_module_alias_constructor_lowers_to_struct_init() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    // `false`: no project struct tables (plain native-build); `true`: the
+    // tables an `--entry-closure` build hands the lowerer.
+    for with_struct_tables in [false, true] {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let entry = "use shapes as g\n\nfn build() -> i64:\n    val t = g.Thing(b: 2, a: 1)\n    t.a + g.run(41)\n";
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("shapes.spl", "class Thing:\n    a: i64\n    b: i64\n\npub fn run(value: i64) -> i64:\n    value + 1\n"),
+            ("decoy.spl", "class Thing:\n    z: text\n\npub fn run(value: i64) -> i64:\n    -1\n"),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        assert_eq!(use_map.get("g.Thing").map(String::as_str), Some("shapes__Thing"));
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        if with_struct_tables {
+            lowerer.set_global_struct_defs(Arc::new(imports.struct_defs.clone()));
+            lowerer.set_unique_global_struct_owners(Arc::new(imports.unique_struct_owners.clone()));
+            lowerer.set_struct_module_owners(Arc::new(imports.struct_module_owners.clone()));
+            lowerer.set_duplicate_global_struct_defs(Arc::new(imports.duplicate_struct_defs.clone()));
+        }
+        lowerer.set_qualified_import_functions(Arc::new(use_map.clone()));
+        let hir = lowerer.lower_module(&ast).expect("alias constructor must lower");
+        let mut mir = crate::mir::lower_to_mir(&hir).expect("lower alias constructor to MIR");
+        super::mangle::mangle_mir(
+            &mut mir,
+            "main",
+            false,
+            &imports.map,
+            &imports.ambiguous,
+            &use_map,
+            &std::collections::HashMap::new(),
+        );
+        let build = mir.functions.iter().find(|function| function.name == "main__build").unwrap();
+        let instructions: Vec<_> = build.blocks.iter().flat_map(|block| &block.instructions).collect();
+        let field_counts: Vec<_> = instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::mir::MirInst::StructInit { field_values, .. } => Some(field_values.len()),
+                _ => None,
+            })
+            .collect();
+        let targets: Vec<_> = instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::mir::MirInst::Call { target, .. } => Some(target.name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            field_counts,
+            [2],
+            "g.Thing(..) must build shapes.Thing (2 fields) (struct tables: {with_struct_tables}); calls: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|target| target.contains("Thing")),
+            "constructor lowered to a call of the class symbol (struct tables: {with_struct_tables}): {targets:?}"
+        );
+        assert!(targets.contains(&"shapes__run"), "g.run lost its owner: {targets:?}");
+    }
+}
+
+/// `alias.Type(...)` must never change what a bare `Type` means in the
+/// module: a same-named class bound there (imported from a module with the
+/// same file stem, or declared locally) refuses the construction, and a plain
+/// `alias.fn(...)` call loads nothing.
+#[test]
+fn native_module_alias_constructor_never_rebinds_a_bare_name() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const LOCAL: &str = "class Thing:\n    z: text\n    w: i64\n    v: i64\n\n";
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("a/util.spl", "class Thing:\n    a: i64\n    b: i64\n\npub fn run(value: i64) -> i64:\n    value + 1\n"),
+            ("b/util.spl", LOCAL),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast)
+    };
+
+    for entry in [
+        "use b.util.{Thing}\nuse a.util as g\n\nfn build() -> i64:\n    val t = g.Thing(1, 2)\n    t.a\n".to_string(),
+        format!("use a.util as g\n\n{LOCAL}fn build() -> i64:\n    val t = g.Thing(1, 2)\n    t.a\n"),
+    ] {
+        let error = format!("{:?}", lower(&entry).err().expect("a bound bare name must refuse the alias constructor"));
+        assert!(error.contains("already names another type"), "{error}");
+    }
+
+    let hir = lower(&format!(
+        "use a.util as g\n\n{LOCAL}fn build() -> i64:\n    val n = g.run(1)\n    val t = Thing(\"x\", 3, 4)\n    t.v + n\n"
+    ))
+    .expect("alias function call beside a local class");
+    let mir = crate::mir::lower_to_mir(&hir).expect("lower to MIR");
+    let build = mir.functions.iter().find(|function| function.name == "build").unwrap();
+    let field_counts: Vec<_> = build
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|inst| match inst {
+            crate::mir::MirInst::StructInit { field_values, .. } => Some(field_values.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_counts, [3], "the local Thing has three fields");
 }
 
 #[test]

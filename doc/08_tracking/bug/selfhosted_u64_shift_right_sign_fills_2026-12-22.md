@@ -37,6 +37,7 @@ Not the same defect, so that record stays closed. It is about the Rust seed's in
 
 ## Not fixed
 
+- With `run`, `>>` still sign-fills when the left operand is a tuple element, a branch value or a coalesced `u64?` (`test/fixtures/repro/bugclose_c1/u64_shift_untyped_operand.spl`, 2026-12-23). Cranelift is right.
 - On the HIR interpreter `/`, `%` and `< <= > >=` of two u64 values are still signed: for `wide` = 16000000000000000000, `wide / 4294967296` is -569676997, `wide % 1000` is -616 and `wide > 5` is false (rc.78 `run` and the current source). Both native lanes are right there. `Value.Int` has no sign, and those operators take no type from their operands.
 - A negative signed value compared with a u64, as listed in `selfhosted_signed_narrow_int_no_wrap_2026-12-22`.
 
@@ -44,4 +45,4 @@ Not the same defect, so that record stays closed. It is about the Rust seed's in
 
 - `test/01_unit/compiler/mir/u64_shift_right_unsigned_spec.spl` on the Rust seed running `src/compiler` as source (HIR interpreter, and LLVM IR built with clang and run): 1 of 4 pass without the fix, 4 of 4 with it.
 - HIR lowering time on the seed, 3 alternated pairs, ms without / with the fix: `sha256.spl` 1762 1715 1760 / 1755 1770 1814; `statements.spl` 4072 6372 4145 / 3747 3730 4132. No slowdown.
-- Pending: the reproducer through a self-hosted compiler built from this source, with `run`, with `compile --format=native --backend=cranelift` and with `native-build --backend llvm`. All three must print the seed's line.
+- Met on 2026-12-23 by a Stage 2 built from 92c632e24ed: the reproducer through a self-hosted compiler built from this source, with `run`, with `compile --format=native --backend=cranelift` and with `native-build --backend llvm`. All three must print the seed's line.

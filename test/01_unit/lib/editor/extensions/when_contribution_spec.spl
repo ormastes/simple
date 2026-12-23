@@ -20,6 +20,17 @@ fn when_sdn() -> text:
     '  view_containers: [{id: "when.box", title: "Box", location: "activitybar", order: 1}]' + "\n" +
     '  views: [{id: "when.gated", kind: "list", container: "when.box", provider: "p.gated", when: "demo.on"}, {id: "when.always", kind: "list", container: "when.box", provider: "p.always"}]' + "\n"
 
+fn _when_echo(payload: text) -> Result<text, text>:
+    Ok(payload)
+
+fn _lazy_when_host() -> ExtensionHost:
+    var host = ExtensionHost.new()
+    val load = extension_manifest_decode(when_sdn())
+    var manifest = load.manifest
+    manifest.activation_events = ["onCommand:when.go"]
+    host.register_manifest(manifest, "<test>")
+    host
+
 fn when_host() -> ExtensionHost:
     val host = extension_host_with_builtin_handlers()
     val load = extension_manifest_decode(when_sdn())
@@ -66,6 +77,60 @@ describe "when on views and commands":
         match host.dispatch_command("when.go", ""):
             case Ok(_): expect("Ok").to_equal("Err")
             case Err(e): expect(e).to_equal("command disabled by when clause: when.go")
+        host.set_context_keys(["demo.on"])
+        expect(host.command_enabled("when.go")).to_equal(true)
+
+    it "lazy typed dispatch uses the registered handler owner's predicate":
+        # @req CU-006
+        step("first dispatch activates the owner but refuses its disabled command")
+        var host = _lazy_when_host()
+        host.register_command_handler("when.demo", "when.go", "Go", _when_echo)
+        expect(host.is_active("when.demo")).to_equal(false)
+        match host.dispatch_command("when.go", "typed"):
+            case Ok(_): fail("disabled command ran")
+            case Err(reason): expect(reason).to_equal("command disabled by when clause: when.go")
+        expect(host.is_active("when.demo")).to_equal(true)
+
+        step("enable the same owner's contribution and dispatch once")
+        host.set_context_keys(["demo.on"])
+        match host.dispatch_command("when.go", "typed"):
+            case Ok(result): expect(result).to_equal("typed")
+            case Err(reason): fail(reason)
+
+    it "external lazy dispatch refuses the disabled contribution without consuming a queue slot":
+        # @req CU-006
+        step("activate on demand and reject admission")
+        var host = _lazy_when_host()
+        val refused = host.dispatch_external_command("when.go", "external")
+        expect(refused.status).to_equal("disabled")
+        expect(refused.id).to_equal(-1)
+        expect(host.pending_invocation_count()).to_equal(0)
+
+        step("enable the contribution and enqueue the original payload")
+        host.set_context_keys(["demo.on"])
+        val accepted = host.dispatch_external_command("when.go", "external")
+        expect(accepted.status).to_equal("pending-runtime")
+        expect(accepted.id).to_equal(0)
+        expect(accepted.payload).to_equal("external")
+        expect(host.pending_invocation_count()).to_equal(1)
+
+    it "command availability follows the selected handler when declarations share an ID":
+        # @req CU-006
+        step("activate an ungated declaration before the gated handler owner")
+        var host = _lazy_when_host()
+        val load = extension_manifest_decode(when_sdn())
+        var other = load.manifest
+        other.name = "when.other"
+        other.contributes_commands = [ExtensionCommand(id: "when.go", title: "Other Go", category: "Demo")]
+        host.register_manifest(other, "<other>")
+        expect(host.activate("when.other")).to_equal(true)
+        host.register_command_handler("when.demo", "when.go", "Go", _when_echo)
+
+        step("query and dispatch use the same gated owner")
+        expect(host.command_enabled("when.go")).to_equal(false)
+        match host.dispatch_command("when.go", "typed"):
+            case Ok(_): fail("ungated declaration authorized the wrong handler")
+            case Err(reason): expect(reason).to_equal("command disabled by when clause: when.go")
         host.set_context_keys(["demo.on"])
         expect(host.command_enabled("when.go")).to_equal(true)
 
