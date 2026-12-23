@@ -20,6 +20,10 @@ val PG_MAX_KEPT_BYTES: i64 = 8 * 1024 * 1024
 val PG_MAX_PORTALS: i64 = 64
 val PG_MAX_STATEMENTS: i64 = 1000
 
+# Native builds have no built-in `min`.
+fn _smaller(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
 class PgPrepared:
     sql: text
     # One type OID per parameter, 0 where neither the client nor a column tells.
@@ -75,7 +79,7 @@ class PgPayload:
     # A 16-bit count and that many 16-bit values.
     me shorts() -> [i64]:
         var out: [i64] = []
-        for i in 0..min(self.int(2), self.bytes.len()): out.push(self.int(2))
+        for i in 0.._smaller(self.int(2), self.bytes.len()): out.push(self.int(2))
         out
 
     me take(count: i64) -> [i64]:
@@ -133,7 +137,7 @@ class PgExtendedSession:
         val sql = input.string()
         val declared = input.int(2)
         var types: [i64] = []
-        for i in 0..min(declared, input.bytes.len()): types.push(input.int(4))
+        for i in 0.._smaller(declared, input.bytes.len()): types.push(input.int(4))
         if not input.complete(): return self._refuse("08P01", "malformed Parse message")
         val parts = pg_split_statements(sql)
         if parts.len() > 1:
@@ -149,7 +153,7 @@ class PgExtendedSession:
         while types.len() < needed: types.push(0)
         if types.contains(0):
             val inferred = server.parameter_types(only)
-            for i in 0..min(types.len(), inferred.len()):
+            for i in 0.._smaller(types.len(), inferred.len()):
                 if types[i] == 0: types[i] = inferred[i]
         val wanted = PgPrepared(sql: only, types: types, announced: [])
         # The next Bind replaces the unnamed portal, so its rows do not count.
@@ -166,7 +170,7 @@ class PgExtendedSession:
         val formats = input.shorts()
         val count = input.int(2)
         var raw: [[i64]?] = []
-        for i in 0..min(count, input.bytes.len()):
+        for i in 0.._smaller(count, input.bytes.len()):
             val size = input.int(4)
             raw.push(if size == 4294967295: None else: Some(input.take(size)))
         val results = input.shorts()
@@ -273,7 +277,7 @@ class PgExtendedSession:
             return pgwire_command_complete(response.tag)
         val response = self._read(server, name)
         if response.kind == PgResponseKind.ErrorResponse: return self._failed(response)
-        val end = if limit == 0: response.rows.len() else: min(portal.sent + limit, response.rows.len())
+        val end = if limit == 0: response.rows.len() else: _smaller(portal.sent + limit, response.rows.len())
         val binary = _pg_binary(portal.formats, response.columns.len())
         var out = PgWireRowWriter(bytes: [])
         var i = portal.sent
