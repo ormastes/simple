@@ -51,12 +51,12 @@ q("--app-content-well", "rgba(4,8,18,0.60)", "rgba(255,255,255,0.70)", "rgba(8,9
 q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(8,9,12,0.21)", "rgba(255,255,255,0.25)");
 q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(34,37,46,0.92)", "rgba(252,252,253,0.86)");
 q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.16)", "rgba(255,255,255,0.85)");
-// Hover of an unselected tab, segment or pill: a neutral tint, clearly seen on the tray and unlike the accent fill of the selected one.
-q("--ui-tab-hover", "rgba(255,255,255,0.14)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.18)", "rgba(17,19,24,0.11)");
-// A pressed tab, segment or pill: clearly stronger than its hover tint.
+// Hover of an unselected tab, segment or pill: a calm tonal step, clearly seen on the tray and unlike the accent fill of the selected one.
+q("--ui-tab-hover", "rgba(132,144,168,0.22)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.08)", "rgba(17,19,24,0.11)");
+// A pressed tab, segment or pill: a second calm tonal step in the same direction as hover.
 // Focus of a field: one accent ring (the border plus one pixel outside). It reaches 3:1 against every surface in all four.
 q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)");
-q("--ui-tab-pressed", "rgba(0,0,0,0.30)", "rgba(10,20,40,0.22)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.24)");
+q("--ui-tab-pressed", "rgba(128,140,164,0.42)", "rgba(10,20,40,0.22)", "rgba(255,255,255,0.16)", "rgba(17,19,24,0.24)");
 q("--ui-row-hover", "rgba(255,255,255,0.07)", "rgba(8,88,200,0.08)", "rgba(255,255,255,0.12)", "rgba(17,19,24,0.08)");
 q("--ui-state-pressed", "rgba(0,0,0,0.18)", "rgba(10,20,40,0.10)", "rgba(0,0,0,0.20)", "rgba(17,19,24,0.08)");
 q("--app-border", "rgba(255,255,255,0.10)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.11)", "rgba(17,19,24,0.10)");
@@ -97,9 +97,9 @@ all("--ui-desktop-backdrop-opacity", "1");
 q("--ui-rim", "rgba(255,255,255,0.14)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.14)", "rgba(255,255,255,0.85)");
 q("--ui-rim-strong", "rgba(255,255,255,0.24)", "rgba(255,255,255,0.95)", "rgba(255,255,255,0.18)", "#ffffff");
 q("--ui-glint", "linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.95) 22%, rgba(255,255,255,0.40) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0) 0%, #ffffff 22%, rgba(255,255,255,0.80) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.26) 100%)", "linear-gradient(90deg, #ffffff 0%, #ffffff 100%)");
-q("--ui-caustic", "linear-gradient(90deg, rgba(98,198,255,0) 30%, rgba(98,198,255,0.85) 70%, rgba(98,198,255,0) 98%)", "linear-gradient(90deg, rgba(10,106,230,0) 30%, rgba(10,106,230,0.60) 70%, rgba(10,106,230,0) 98%)", "none", "none");
+q("--ui-caustic", "linear-gradient(90deg, rgba(98,198,255,0) 34%, rgba(98,198,255,0.50) 68%, rgba(98,198,255,0) 94%)", "linear-gradient(90deg, rgba(10,106,230,0) 34%, rgba(10,106,230,0.30) 68%, rgba(10,106,230,0) 94%)", "none", "none");
 q("--ui-sheen", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0) 96px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 60%)", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.60) 0px, rgba(255,255,255,0) 110px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0) 60%)", "linear-gradient(180deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.40) 0%, rgba(255,255,255,0) 100%)");
-q("--ui-control-highlight", "linear-gradient(180deg, rgba(255,255,255,0.18) 0px, rgba(255,255,255,0.18) 1px, rgba(255,255,255,0) 1px), radial-gradient(60% 36% at 30% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(0,0,0,0) 62%, rgba(0,0,0,0.14) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.95) 0px, rgba(255,255,255,0.95) 1px, rgba(255,255,255,0) 1px), radial-gradient(60% 46% at 30% 0%, rgba(255,255,255,0.70) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(20,60,130,0) 62%, rgba(20,60,130,0.07) 100%)", "none", "none");
+q("--ui-control-highlight", "linear-gradient(180deg, rgba(255,255,255,0.16) 0px, rgba(255,255,255,0) 3px), radial-gradient(60% 36% at 30% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(0,0,0,0) 62%, rgba(0,0,0,0.14) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.50) 0px, rgba(255,255,255,0) 3px), radial-gradient(60% 46% at 30% 0%, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(20,60,130,0) 62%, rgba(20,60,130,0.07) 100%)", "none", "none");
 q("--ui-glare",
   "none", "none",
   "linear-gradient(105deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.22) 50%, rgba(255,255,255,0) 100%)",
@@ -123,7 +123,7 @@ fam("--motion-fast", "120ms", "90ms");
 fam("--motion-normal", "220ms", "160ms");
 fam("--motion-slow", "360ms", "240ms");
 fam("--motion-ease", "cubic-bezier(0.22, 1, 0.36, 1)", "cubic-bezier(0.2, 0.8, 0.2, 1)");
-fam("--motion-exit", "cubic-bezier(0.5, 0, 0.9, 0.4)", "cubic-bezier(0.6, 0, 0.9, 0.3)");
+fam("--motion-exit", "cubic-bezier(0.3, 0, 0.8, 0.9)", "cubic-bezier(0.35, 0, 0.75, 0.9)");
 fam("--motion-move", "cubic-bezier(0.5, 0, 0.2, 1)", "cubic-bezier(0.45, 0, 0.15, 1)");
 all("--motion-color-ease", "cubic-bezier(0.3, 0, 0.2, 1)");
 const SPRING = {
@@ -165,12 +165,16 @@ q("--ui-control-border", "rgba(255,255,255,0.12)", "rgba(10,20,40,0.14)", "rgba(
 fam("--ui-control-radius", "999px", "6px");
 q("--ui-control-shadow", "none", "var(--ui-shadow-1)", "none", "var(--ui-shadow-1)");
 all("--ui-control-hover-text", "var(--ui-fg)");
-q("--ui-control-hover-background", "rgba(58,61,69,0.56)", "var(--app-surface-hover)", "var(--app-surface-hover)", "var(--app-surface-hover)");
-all("--ui-control-hover-border", "var(--app-border-strong)");
+q("--ui-control-hover-background", "rgba(58,61,69,0.56)", "rgba(214,224,238,0.88)", "var(--app-surface-hover)", "rgba(210,214,226,0.88)");
+q("--ui-control-hover-border", "var(--app-border-strong)", "rgba(10,20,40,0.34)", "var(--app-border-strong)", "rgba(17,19,24,0.34)");
 all("--ui-control-hover-shadow", "var(--ui-shadow-1)");
 fam("--ui-interaction-transition",
   "background-color 120ms var(--motion-color-ease), border-color 120ms var(--motion-color-ease), box-shadow 120ms var(--motion-color-ease), color 120ms var(--motion-color-ease), transform 120ms var(--motion-ease)",
   "background-color 90ms var(--motion-color-ease), border-color 90ms var(--motion-color-ease), box-shadow 90ms var(--motion-color-ease), color 90ms var(--motion-color-ease), transform 90ms var(--motion-ease)");
+// The focus ring is complete in its first frame: the transition of a focused control leaves box-shadow out.
+fam("--ui-focus-transition",
+  "background-color 120ms var(--motion-color-ease), border-color 120ms var(--motion-color-ease), color 120ms var(--motion-color-ease), transform 120ms var(--motion-ease)",
+  "background-color 90ms var(--motion-color-ease), border-color 90ms var(--motion-color-ease), color 90ms var(--motion-color-ease), transform 90ms var(--motion-ease)");
 all("--ui-selection-text", "var(--ui-fg)");
 all("--ui-selection-background", "var(--ui-accent-dim)");
 q("--ui-selection-border", "rgba(98,198,255,0.45)", "rgba(10,106,230,0.40)", "rgba(155,168,255,0.45)", "rgba(68,80,208,0.40)");
@@ -185,7 +189,7 @@ all("--ui-input-shadow", "none");
 all("--ui-input-backdrop-filter", "none");
 all("--ui-disabled-text", "var(--ui-fg)");
 all("--ui-disabled-background", "transparent");
-all("--ui-disabled-border", "var(--app-border)");
+q("--ui-disabled-border", "rgba(255,255,255,0.34)", "rgba(10,20,40,0.44)", "rgba(255,255,255,0.32)", "rgba(17,19,24,0.44)");
 all("--ui-disabled-shadow", "none");
 all("--ui-disabled-opacity", "0.45");
 // Outline and text-only buttons (17.21). Own values: the edge stands on the bare shell (3:1 over the worst backdrop),
@@ -211,8 +215,8 @@ all("--ui-progress-bar-shadow", "none");
 all("--ui-badge-text", "var(--ui-on-error)");
 all("--ui-badge-background", "var(--ui-error-fill)");
 all("--ui-badge-shadow", "none");
-q("--ui-toggle-halo", "rgba(98,198,255,0.24)", "rgba(8,88,200,0.16)", "rgba(170,181,255,0.22)", "rgba(68,80,208,0.15)");
-q("--ui-toggle-halo-pressed", "rgba(98,198,255,0.42)", "rgba(8,88,200,0.30)", "rgba(170,181,255,0.40)", "rgba(68,80,208,0.30)");
+q("--ui-toggle-halo", "rgba(98,198,255,0.15)", "rgba(8,88,200,0.11)", "rgba(170,181,255,0.14)", "rgba(68,80,208,0.11)");
+q("--ui-toggle-halo-pressed", "rgba(98,198,255,0.26)", "rgba(8,88,200,0.20)", "rgba(170,181,255,0.24)", "rgba(68,80,208,0.20)");
 q("--ui-dialog-overlay-background", "rgba(2,4,10,0.48)", "rgba(20,40,80,0.22)", "rgba(0,0,0,0.52)", "rgba(17,19,24,0.24)");
 all("--ui-dialog-overlay-backdrop-filter", "none");
 all("--ui-tree-toggle-color", "var(--ui-fg)");
@@ -347,9 +351,11 @@ all("--ui-internal-window-title-text", "var(--ui-fg)");
 fam("--ui-internal-window-content-padding", "8px 16px 14px 16px", "6px 12px 10px 12px");
 
 // ---- switch (changed from the brief after rendering: see brief section 17) ----
-q("--ui-switch-track-off", "var(--ui-control-background)", "#8793a8", "var(--ui-control-background)", "#878c98");
-q("--ui-switch-track-off-hover", "var(--ui-control-hover-background)", "#76829a", "var(--ui-control-hover-background)", "#767b88");
-q("--ui-switch-thumb-off", "var(--ui-fg)", "#ffffff", "var(--ui-fg)", "#ffffff");
+q("--ui-switch-track-off", "rgba(10,15,30,0.45)", "rgba(10,28,60,0.13)", "var(--ui-control-background)", "rgba(17,19,24,0.15)");
+q("--ui-switch-track-off-hover", "rgba(26,34,54,0.50)", "rgba(10,28,60,0.20)", "var(--ui-control-hover-background)", "rgba(17,19,24,0.22)");
+q("--ui-switch-border-off", "rgba(255,255,255,0.60)", "rgba(10,20,40,0.62)", "var(--ui-border-control)", "rgba(17,19,24,0.58)");
+q("--ui-switch-thumb-off", "#8493a8", "#ffffff", "#a7acb9", "#ffffff");
+q("--ui-switch-thumb-border", "transparent", "#586880", "transparent", "#585d6a");
 
 q("--ui-glint-glow", "radial-gradient(26% 100% at 28% 0%, rgba(255,255,255,0.20) 0%, rgba(255,255,255,0) 100%)", "radial-gradient(26% 100% at 28% 0%, rgba(255,255,255,0.95) 0%, rgba(255,255,255,0) 100%)", "linear-gradient(rgba(255,255,255,0), rgba(255,255,255,0))", "linear-gradient(rgba(255,255,255,0), rgba(255,255,255,0))");
 q("--ui-caustic-glow", "radial-gradient(26% 100% at 70% 100%, rgba(98,198,255,0.26) 0%, rgba(98,198,255,0) 100%)", "radial-gradient(26% 100% at 70% 100%, rgba(10,106,230,0.20) 0%, rgba(10,106,230,0) 100%)", "none", "none");
@@ -388,5 +394,5 @@ for (const [k, body] of Object.entries(GLYPH)) q("--ui-glyph-" + k, ...FG.map(c 
 all("--ui-font-label", "var(--font-main)");
 q("--ui-label-plate", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
 q("--ui-control-selected-background", "rgba(27,55,76,0.57)", "rgba(177,208,248,0.52)", "var(--ui-accent-dim)", "var(--ui-accent-dim)");
-q("--ui-control-pressed-background", "rgba(3,7,15,0.59)", "rgba(195,197,202,0.41)", "var(--ui-state-pressed)", "var(--ui-state-pressed)");
+q("--ui-control-pressed-background", "rgba(3,7,15,0.59)", "rgba(190,203,222,0.88)", "var(--ui-state-pressed)", "rgba(192,197,212,0.90)");
 module.exports = { T, THEMES: ["liquid_dark", "liquid_light", "glass_dark", "glass_light"] };

@@ -71,7 +71,7 @@ motion:
   normal: 220ms
   slow: 360ms
   ease: 'cubic-bezier(0.22, 1, 0.36, 1)'
-  exit: 'cubic-bezier(0.5, 0, 0.9, 0.4)'
+  exit: 'cubic-bezier(0.3, 0, 0.8, 0.9)'
   move: 'cubic-bezier(0.5, 0, 0.2, 1)'
 ---
 
