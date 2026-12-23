@@ -277,13 +277,14 @@ fn parse_gsub_skeleton(font: OtFont) -> [GsubLookup]:
             return []
     val base = tbl.offset as i64
     val end = base + tbl.length as i64
-    val blob = font.blob
-    val header_size = _layout_header_size(blob, base, end)
-    if base < 0 or end < base or end > blob.len() as i64 or end > 4294967295 or header_size < 0:
+    # Read through `font.blob`: compiled `val blob = font.blob` copies the whole
+    # font file, and nothing frees that copy.
+    val header_size = _layout_header_size(font.blob, base, end)
+    if base < 0 or end < base or end > font.blob.len() as i64 or end > 4294967295 or header_size < 0:
         return []
-    val script_list_off = read_u16_be(blob, base + 4) as i64
-    val feature_list_off = read_u16_be(blob, base + 6) as i64
-    val lookup_list_off = read_u16_be(blob, base + 8) as i64
+    val script_list_off = read_u16_be(font.blob, base + 4) as i64
+    val feature_list_off = read_u16_be(font.blob, base + 6) as i64
+    val lookup_list_off = read_u16_be(font.blob, base + 8) as i64
     if (script_list_off < header_size or feature_list_off < header_size or lookup_list_off < header_size or
         script_list_off == feature_list_off or script_list_off == lookup_list_off or
         feature_list_off == lookup_list_off):
@@ -292,20 +293,20 @@ fn parse_gsub_skeleton(font: OtFont) -> [GsubLookup]:
         return []
     val lookup_list_abs = base + lookup_list_off
     var top_offsets: [i64] = [script_list_off, feature_list_off, lookup_list_off]
-    val variations_offset = if read_u32_be(blob, base) == 65537u32: (read_u32_be(blob, base + 10) as i64) else: 0
+    val variations_offset = if read_u32_be(font.blob, base) == 65537u32: (read_u32_be(font.blob, base + 10) as i64) else: 0
     if variations_offset != 0:
         if top_offsets.contains(variations_offset): return []
         top_offsets.push(variations_offset)
     val lookup_list_end = _subtable_reach_end(end)
     if lookup_list_abs + 2 > lookup_list_end: return []
-    val count = read_u16_be(blob, lookup_list_abs) as i64
+    val count = read_u16_be(font.blob, lookup_list_abs) as i64
     if lookup_list_abs + 2 + count * 2 > lookup_list_end:
         return []
     val lookup_list_metadata_end = lookup_list_abs + 2 + count * 2
     var lookup_offsets: [i64] = []
     var i: i64 = 0
     while i < count:
-        val off = read_u16_be(blob, lookup_list_abs + 2 + i * 2) as i64
+        val off = read_u16_be(font.blob, lookup_list_abs + 2 + i * 2) as i64
         if off == 0:
             return []
         lookup_offsets.push(off)
@@ -318,9 +319,9 @@ fn parse_gsub_skeleton(font: OtFont) -> [GsubLookup]:
         val lookup_end = _subtable_reach_end(lookup_list_end)
         if lkp_abs < lookup_list_metadata_end or lkp_abs + 6 > lookup_end:
             return []
-        val ltype = read_u16_be(blob, lkp_abs)
-        val flag = read_u16_be(blob, lkp_abs + 2)
-        val sub_count = read_u16_be(blob, lkp_abs + 4) as i64
+        val ltype = read_u16_be(font.blob, lkp_abs)
+        val flag = read_u16_be(font.blob, lkp_abs + 2)
+        val sub_count = read_u16_be(font.blob, lkp_abs + 4) as i64
         val lookup_bytes = 6 + sub_count * 2 + (if (flag & 0x0010u32) != 0u32: 2 else: 0)
         if lkp_abs + lookup_bytes > lookup_end:
             return []
@@ -329,7 +330,7 @@ fn parse_gsub_skeleton(font: OtFont) -> [GsubLookup]:
         var subtable_offsets: [i64] = []
         var j: i64 = 0
         while j < sub_count:
-            val soff = read_u16_be(blob, lkp_abs + 6 + j * 2) as i64
+            val soff = read_u16_be(font.blob, lkp_abs + 6 + j * 2) as i64
             if soff == 0:
                 return []
             subtable_offsets.push(soff)
@@ -341,7 +342,7 @@ fn parse_gsub_skeleton(font: OtFont) -> [GsubLookup]:
             if sub_abs < lookup_metadata_end or sub_abs + 2 > sub_end: return []
             subs.push(sub_abs as u32)
             subtable_ends.push(sub_end as u32)
-        val mark_filtering_set = if (flag & 16u32) != 0u32: (read_u16_be(blob, lkp_abs + 6 + sub_count * 2) as i64) else: -1
+        val mark_filtering_set = if (flag & 16u32) != 0u32: (read_u16_be(font.blob, lkp_abs + 6 + sub_count * 2) as i64) else: -1
         val lkp = GsubLookup(lookup_index: i, lookup_type: ltype, flag: flag, lookup_offset: lkp_abs as u32, table_start: base as u32, table_end: lookup_end as u32, subtable_offsets: subs, subtable_ends: subtable_ends, mark_filtering_set: mark_filtering_set)
         results.append(lkp)
         i = i + 1
@@ -370,31 +371,32 @@ fn parse_gpos_skeleton(font: OtFont) -> [GposLookup]:
             return []
     val base = tbl.offset as i64
     val end = base + tbl.length as i64
-    val blob = font.blob
-    val header_size = _layout_header_size(blob, base, end)
-    if base < 0 or end < base or end > blob.len() as i64 or header_size < 0: return []
-    val script_list_off = read_u16_be(blob, base + 4) as i64
-    val feature_list_off = read_u16_be(blob, base + 6) as i64
-    val lookup_list_off = read_u16_be(blob, base + 8) as i64
+    # Read through `font.blob`: compiled `val blob = font.blob` copies the whole
+    # font file, and nothing frees that copy.
+    val header_size = _layout_header_size(font.blob, base, end)
+    if base < 0 or end < base or end > font.blob.len() as i64 or header_size < 0: return []
+    val script_list_off = read_u16_be(font.blob, base + 4) as i64
+    val feature_list_off = read_u16_be(font.blob, base + 6) as i64
+    val lookup_list_off = read_u16_be(font.blob, base + 8) as i64
     if (script_list_off < header_size or feature_list_off < header_size or lookup_list_off < header_size or
         script_list_off == feature_list_off or script_list_off == lookup_list_off or
         feature_list_off == lookup_list_off): return []
     if base + script_list_off + 2 > end or base + feature_list_off + 2 > end: return []
     val lookup_list_abs = base + lookup_list_off
     var top_offsets: [i64] = [script_list_off, feature_list_off, lookup_list_off]
-    val variations_offset = if read_u32_be(blob, base) == 65537u32: (read_u32_be(blob, base + 10) as i64) else: 0
+    val variations_offset = if read_u32_be(font.blob, base) == 65537u32: (read_u32_be(font.blob, base + 10) as i64) else: 0
     if variations_offset != 0:
         if top_offsets.contains(variations_offset): return []
         top_offsets.push(variations_offset)
     val lookup_list_end = _subtable_reach_end(end)
     if lookup_list_abs + 2 > lookup_list_end: return []
-    val count = read_u16_be(blob, lookup_list_abs) as i64
+    val count = read_u16_be(font.blob, lookup_list_abs) as i64
     if lookup_list_abs + 2 + count * 2 > lookup_list_end: return []
     val list_metadata_end = lookup_list_abs + 2 + count * 2
     var lookup_offsets: [i64] = []
     var i: i64 = 0
     while i < count:
-        val off = read_u16_be(blob, lookup_list_abs + 2 + i * 2) as i64
+        val off = read_u16_be(font.blob, lookup_list_abs + 2 + i * 2) as i64
         if off == 0: return []
         lookup_offsets.push(off)
         i = i + 1
@@ -405,9 +407,9 @@ fn parse_gpos_skeleton(font: OtFont) -> [GposLookup]:
         val lkp_abs = lookup_list_abs + off
         val lookup_end = _subtable_reach_end(lookup_list_end)
         if lkp_abs < list_metadata_end or lkp_abs + 6 > lookup_end: return []
-        val ltype = read_u16_be(blob, lkp_abs)
-        val flag = read_u16_be(blob, lkp_abs + 2)
-        val sub_count = read_u16_be(blob, lkp_abs + 4) as i64
+        val ltype = read_u16_be(font.blob, lkp_abs)
+        val flag = read_u16_be(font.blob, lkp_abs + 2)
+        val sub_count = read_u16_be(font.blob, lkp_abs + 4) as i64
         val lookup_bytes = 6 + sub_count * 2 + (if (flag & 16u32) != 0u32: 2 else: 0)
         if lkp_abs + lookup_bytes > lookup_end: return []
         val lookup_metadata_end = lkp_abs + lookup_bytes
@@ -415,7 +417,7 @@ fn parse_gpos_skeleton(font: OtFont) -> [GposLookup]:
         var subtable_offsets: [i64] = []
         var j: i64 = 0
         while j < sub_count:
-            val soff = read_u16_be(blob, lkp_abs + 6 + j * 2) as i64
+            val soff = read_u16_be(font.blob, lkp_abs + 6 + j * 2) as i64
             if soff == 0: return []
             subtable_offsets.push(soff)
             j = j + 1
@@ -429,7 +431,7 @@ fn parse_gpos_skeleton(font: OtFont) -> [GposLookup]:
         val lkp = GposLookup(lookup_index: i, lookup_type: ltype, flag: flag,
             lookup_offset: lkp_abs as u32, table_start: base as u32,
             table_end: lookup_end as u32, subtable_offsets: subs, subtable_ends: subtable_ends,
-            mark_filtering_set: if (flag & 16u32) != 0u32: (read_u16_be(blob, lkp_abs + 6 + sub_count * 2) as i64) else: -1)
+            mark_filtering_set: if (flag & 16u32) != 0u32: (read_u16_be(font.blob, lkp_abs + 6 + sub_count * 2) as i64) else: -1)
         results.append(lkp)
         i = i + 1
     results
@@ -443,12 +445,13 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
         None: return LayoutLookupPlan(valid: true, lookup_indices: [], activations: [], features: [])
     val base = table.offset as i64
     val limit = base + table.length as i64
-    val blob = font.blob
-    val header_size = _layout_header_size(blob, base, limit)
-    if base < 0 or limit < base or limit > blob.len() as i64 or header_size < 0: return invalid
-    val script_offset = read_u16_be(blob, base + 4) as i64
-    val feature_offset = read_u16_be(blob, base + 6) as i64
-    val lookup_offset = read_u16_be(blob, base + 8) as i64
+    # Read through `font.blob`: compiled `val blob = font.blob` copies the whole
+    # font file, and nothing frees that copy.
+    val header_size = _layout_header_size(font.blob, base, limit)
+    if base < 0 or limit < base or limit > font.blob.len() as i64 or header_size < 0: return invalid
+    val script_offset = read_u16_be(font.blob, base + 4) as i64
+    val feature_offset = read_u16_be(font.blob, base + 6) as i64
+    val lookup_offset = read_u16_be(font.blob, base + 8) as i64
     if (script_offset < header_size or feature_offset < header_size or lookup_offset < header_size or
         script_offset == feature_offset or script_offset == lookup_offset or
         feature_offset == lookup_offset): return invalid
@@ -456,7 +459,7 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     val feature_list = base + feature_offset
     val lookup_list = base + lookup_offset
     var top_offsets: [i64] = [script_offset, feature_offset, lookup_offset]
-    val variations_offset = if read_u32_be(blob, base) == 65537u32: (read_u32_be(blob, base + 10) as i64) else: 0
+    val variations_offset = if read_u32_be(font.blob, base) == 65537u32: (read_u32_be(font.blob, base + 10) as i64) else: 0
     if variations_offset != 0:
         if top_offsets.contains(variations_offset): return invalid
         top_offsets.push(variations_offset)
@@ -464,17 +467,17 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     val feature_limit = _subtable_reach_end(limit)
     val lookup_limit = _subtable_reach_end(limit)
     if script_list + 2 > script_limit or feature_list + 2 > feature_limit or lookup_list + 2 > lookup_limit: return invalid
-    val feature_count = read_u16_be(blob, feature_list) as i64
+    val feature_count = read_u16_be(font.blob, feature_list) as i64
     val feature_records_end = feature_list + 2 + feature_count * 6
     if feature_records_end > feature_limit: return invalid
-    val lookup_count = read_u16_be(blob, lookup_list) as i64
+    val lookup_count = read_u16_be(font.blob, lookup_list) as i64
     val lookup_records_end = lookup_list + 2 + lookup_count * 2
     if lookup_records_end > lookup_limit: return invalid
     if variations_offset != 0:
         val variations_limit = _subtable_reach_end(limit)
-        if not _layout_feature_variations_valid(blob, base, variations_limit, variations_offset, feature_count, lookup_count):
+        if not _layout_feature_variations_valid(font.blob, base, variations_limit, variations_offset, feature_count, lookup_count):
             return invalid
-    val script_count = read_u16_be(blob, script_list) as i64
+    val script_count = read_u16_be(font.blob, script_list) as i64
     val script_records_end = script_list + 2 + script_count * 6
     if script_records_end > script_limit: return invalid
     var script_offset_selected: i64 = -1
@@ -484,8 +487,8 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     var index: i64 = 0
     while index < script_count:
         val record = script_list + 2 + index * 6
-        val tag = read_u32_be(blob, record)
-        val offset = read_u16_be(blob, record + 4) as i64
+        val tag = read_u32_be(font.blob, record)
+        val offset = read_u16_be(font.blob, record + 4) as i64
         if (offset == 0 or tag as i64 <= previous_tag or
             script_list + offset < script_records_end or script_list + offset + 4 > script_limit): return invalid
         previous_tag = tag as i64
@@ -497,8 +500,8 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     if script_offset_selected < 0: return LayoutLookupPlan(valid: true, lookup_indices: [], activations: [], features: [])
     val script = script_list + script_offset_selected
     val script_end = _subtable_reach_end(script_limit)
-    val default_offset = read_u16_be(blob, script) as i64
-    val language_count = read_u16_be(blob, script + 2) as i64
+    val default_offset = read_u16_be(font.blob, script) as i64
+    val language_count = read_u16_be(font.blob, script + 2) as i64
     val language_records_end = script + 4 + language_count * 6
     if language_records_end > script_end: return invalid
     var language_offsets: [i64] = []
@@ -510,8 +513,8 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     index = 0
     while index < language_count:
         val record = script + 4 + index * 6
-        val tag = read_u32_be(blob, record)
-        val offset = read_u16_be(blob, record + 4) as i64
+        val tag = read_u32_be(font.blob, record)
+        val offset = read_u16_be(font.blob, record + 4) as i64
         if (offset == 0 or tag as i64 <= previous_tag or
             script + offset < language_records_end or script + offset + 6 > script_end): return invalid
         previous_tag = tag as i64
@@ -522,9 +525,9 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     if language_offset_selected <= 0: return LayoutLookupPlan(valid: true, lookup_indices: [], activations: [], features: [])
     val language_system = script + language_offset_selected
     val language_end = _subtable_reach_end(script_end)
-    if language_system + 6 > language_end or read_u16_be(blob, language_system) != 0u32: return invalid
-    val required = read_u16_be(blob, language_system + 2)
-    val listed_count = read_u16_be(blob, language_system + 4) as i64
+    if language_system + 6 > language_end or read_u16_be(font.blob, language_system) != 0u32: return invalid
+    val required = read_u16_be(font.blob, language_system + 2)
+    val listed_count = read_u16_be(font.blob, language_system + 4) as i64
     if language_system + 6 + listed_count * 2 > language_end: return invalid
     var feature_tags: [u32] = []
     var feature_offsets: [i64] = []
@@ -532,8 +535,8 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     index = 0
     while index < feature_count:
         val record = feature_list + 2 + index * 6
-        val tag = read_u32_be(blob, record)
-        val offset = read_u16_be(blob, record + 4) as i64
+        val tag = read_u32_be(font.blob, record)
+        val offset = read_u16_be(font.blob, record + 4) as i64
         if (offset == 0 or tag as i64 < previous_tag or
             feature_list + offset < feature_records_end or feature_list + offset + 4 > feature_limit): return invalid
         previous_tag = tag as i64
@@ -543,7 +546,7 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
     var listed_features: [u32] = []
     index = 0
     while index < listed_count:
-        val available = read_u16_be(blob, language_system + 6 + index * 2)
+        val available = read_u16_be(font.blob, language_system + 6 + index * 2)
         if available as i64 >= feature_count or listed_features.contains(available): return invalid
         listed_features.push(available)
         index = index + 1
@@ -555,7 +558,7 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
         for available in listed_features:
             val available_record = feature_list + 2 + available as i64 * 6
             if (available != required and not feature_indices.contains(available) and
-                read_u32_be(blob, available_record) == wanted_tag):
+                read_u32_be(font.blob, available_record) == wanted_tag):
                 feature_indices.push(available)
     if feature_indices.len() > 64: return invalid
     var active_feature_indices: [u32] = []
@@ -585,11 +588,11 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
         else:
             active_tag_masks[active_tag_index] = active_tag_masks[active_tag_index] | feature_mask
         val record = feature_list + 2 + feature_index as i64 * 6
-        val offset = read_u16_be(blob, record + 4) as i64
+        val offset = read_u16_be(font.blob, record + 4) as i64
         val feature = feature_list + offset
         val feature_end = _subtable_reach_end(feature_limit)
-        val params_offset = read_u16_be(blob, feature) as i64
-        val lookup_count = read_u16_be(blob, feature + 2) as i64
+        val params_offset = read_u16_be(font.blob, feature) as i64
+        val lookup_count = read_u16_be(font.blob, feature + 2) as i64
         val feature_lookup_end = feature + 4 + lookup_count * 2
         if feature_lookup_end > feature_end: return invalid
         if params_offset != 0:
@@ -597,7 +600,7 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
             return invalid
         index = 0
         while index < lookup_count:
-            val selected = read_u16_be(blob, feature + 4 + index * 2) as i64
+            val selected = read_u16_be(font.blob, feature + 4 + index * 2) as i64
             if selected < 0 or selected >= lookup_feature_masks.len(): return invalid
             lookup_feature_masks[selected] = lookup_feature_masks[selected] | feature_mask
             if not result.contains(selected): result.push(selected)
@@ -605,12 +608,12 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
         active_feature_index = active_feature_index + 1
     # A zero-record FeatureVariations table is a no-op. Nonempty records remain
     # unsupported for an active plan until default-instance evaluation lands.
-    if (variations_offset != 0 and read_u32_be(blob, base + variations_offset + 4) > 0u32 and
+    if (variations_offset != 0 and read_u32_be(font.blob, base + variations_offset + 4) > 0u32 and
         result.len() > 0): return invalid
     var lookup_offsets: [i64] = []
     index = 0
     while index < lookup_count:
-        val offset = read_u16_be(blob, lookup_list + 2 + index * 2) as i64
+        val offset = read_u16_be(font.blob, lookup_list + 2 + index * 2) as i64
         if offset == 0 or lookup_list + offset < lookup_records_end:
             return invalid
         lookup_offsets.push(offset)
@@ -621,14 +624,14 @@ fn _active_layout_lookup_indices(font: OtFont, table_tag: u32,
         val lookup = lookup_list + offset
         val lookup_end = _subtable_reach_end(lookup_limit)
         if lookup + 6 > lookup_end: return invalid
-        val flag = read_u16_be(blob, lookup + 2)
-        val subtable_count = read_u16_be(blob, lookup + 4) as i64
+        val flag = read_u16_be(font.blob, lookup + 2)
+        val subtable_count = read_u16_be(font.blob, lookup + 4) as i64
         val lookup_bytes = 6 + subtable_count * 2 + (if (flag & 16u32) != 0u32: 2 else: 0)
         if lookup + lookup_bytes > lookup_end: return invalid
         var subtable_offsets: [i64] = []
         index = 0
         while index < subtable_count:
-            val subtable_offset = read_u16_be(blob, lookup + 6 + index * 2) as i64
+            val subtable_offset = read_u16_be(font.blob, lookup + 6 + index * 2) as i64
             if subtable_offset == 0: return invalid
             subtable_offsets.push(subtable_offset)
             index = index + 1
@@ -691,32 +694,33 @@ fn parse_gdef_glyph_class(font: OtFont, glyph_id: u32) -> GlyphClass:
         None:
             return GlyphClass.Unknown
     val base = tbl.offset as i64
-    val blob = font.blob
-    if base + 13 >= blob.len() as i64:
+    # Read through `font.blob`: compiled `val blob = font.blob` copies the whole
+    # font file, and nothing frees that copy.
+    if base + 13 >= font.blob.len() as i64:
         return GlyphClass.Unknown
     # GlyphClassDef offset at bytes 4-5
-    val glyph_class_def_off = read_u16_be(blob, base + 4) as i64
+    val glyph_class_def_off = read_u16_be(font.blob, base + 4) as i64
     if glyph_class_def_off == 0:
         return GlyphClass.Unknown
     val class_def_abs = base + glyph_class_def_off
-    if class_def_abs + 1 >= blob.len() as i64:
+    if class_def_abs + 1 >= font.blob.len() as i64:
         return GlyphClass.Unknown
-    val format = read_u16_be(blob, class_def_abs)
+    val format = read_u16_be(font.blob, class_def_abs)
     var class_val: u32 = 0
     if format == 1:
-        val start_glyph = read_u16_be(blob, class_def_abs + 2) as i64
-        val glyph_count = read_u16_be(blob, class_def_abs + 4) as i64
+        val start_glyph = read_u16_be(font.blob, class_def_abs + 2) as i64
+        val glyph_count = read_u16_be(font.blob, class_def_abs + 4) as i64
         val idx = glyph_id as i64 - start_glyph
         if idx >= 0 and idx < glyph_count:
-            class_val = read_u16_be(blob, class_def_abs + 6 + idx * 2)
+            class_val = read_u16_be(font.blob, class_def_abs + 6 + idx * 2)
     else if format == 2:
-        val range_count = read_u16_be(blob, class_def_abs + 2) as i64
+        val range_count = read_u16_be(font.blob, class_def_abs + 2) as i64
         var ri: i64 = 0
         while ri < range_count:
             val rbase = class_def_abs + 4 + ri * 6
-            val start_g = read_u16_be(blob, rbase) as i64
-            val end_g = read_u16_be(blob, rbase + 2) as i64
-            val cls = read_u16_be(blob, rbase + 4)
+            val start_g = read_u16_be(font.blob, rbase) as i64
+            val end_g = read_u16_be(font.blob, rbase + 2) as i64
+            val cls = read_u16_be(font.blob, rbase + 4)
             if (glyph_id as i64) >= start_g and (glyph_id as i64) <= end_g:
                 class_val = cls
             ri = ri + 1
