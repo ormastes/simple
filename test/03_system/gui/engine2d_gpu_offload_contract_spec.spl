@@ -75,8 +75,8 @@ describe "GPU offload wiring contract (showcase + WM compositor)":
         # (a) metal lane must be device_readback — cpu_mirror fails the gate
         expect(src).to_contain("if metal_rb.source != \"device_readback\":")
         # (b) bit-exact pixel compare of independently produced CPU/Metal frames
-        expect(src).to_contain("compare_exact(\"primitives\", cpu_prim, metal_prim)")
-        expect(src).to_contain("compare_exact(\"wm_composite\", cpu_rb, metal_rb)")
+        expect(src).to_contain("compare_exact(\"primitives\", pw, ph, cpu_prim, metal_prim)")
+        expect(src).to_contain("compare_exact(\"wm_composite\", w, h, cpu_rb, metal_rb)")
 
     it "keeps the Metal circle-outline kernel on the canonical d<0 midpoint tie-break":
         val src = file_read(METAL_MSL_SRC)
@@ -85,12 +85,15 @@ describe "GPU offload wiring contract (showcase + WM compositor)":
         # `d <= 0` diverges by 16 ring pixels at midpoint-tie radii (r=4, r=14)
         expect(src).to_contain("midpoint-tie radii")
 
-    it "gates the one-call draw_image upload on its own runtime capability flag":
+    it "defaults to the one-call pixel upload and never copies past the host buffer":
         val src = file_read(METAL_BACKEND_SRC)
-        # upload extern (rt_write_u32s_to_raw) is newer than the download
-        # extern; sharing the readback flag hard-errors mid-frame on runtimes
-        # that export only the download side
+        # its own opt-out flag, separate from the readback flag
         expect(src).to_contain("SIMPLE_ONE_CALL_UPLOAD")
+        # rt_write_u32s_to_raw copies the WHOLE array, so an array longer than
+        # the host buffer must take the counted scalar loop
+        expect(src).to_contain("!= \"0\" and pixels.len().to_i64() == count")
+        # one shared packer: the framebuffer, blit and composite uploads
+        expect(src.split("if not _metal_pack_pixels(").len()).to_equal(4)
 
     it "offers a deployed-binary bulk upload via the spl_gpu_transfer cdylib, off by default, loud on missing":
         val src = file_read(METAL_BACKEND_SRC)
@@ -104,8 +107,8 @@ describe "GPU offload wiring contract (showcase + WM compositor)":
         # loud error, never a silent per-pixel fallback, when the mode is
         # requested but the cdylib cannot be loaded
         expect(src).to_contain("could not be loaded")
-        # the per-pixel loop remains the default (no env set) path
-        expect(src).to_contain("metal_host_write_i32(host, i * 4, v)")
+        # the per-pixel loop remains the fallback when the one-call copy is short
+        expect(src).to_contain("metal_host_write_i32(host, i * 4, pixels[i as i32].to_i64())")
 
 # Task #28-A: live WM lane adoption of the persistent Engine2D compositor
 # backend (src/os/hosted/hosted_entry.spl). hosted_entry.spl is a winit-

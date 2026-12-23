@@ -1,0 +1,274 @@
+# CPU vs Metal parity through the public Engine2D API, for the operations that
+# engine.spl routes to dedicated Metal device paths: box shadow, rounded
+# outline, blended scaled image, device layer and CSS opacity group composite.
+# The backend-level twin is engine2d_cpu_metal_parity_run.spl.
+#
+# Native build only (the Metal provider refuses interpreter mode), macOS only.
+# Last line is `ENGINE PARITY: pass` or `ENGINE PARITY: fail failures=<n>`.
+
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.common.render_scene.executor.{set_effect_engine_override}
+
+val W: i32 = 64
+val H: i32 = 64
+val LW: i32 = 24
+val LH: i32 = 20
+
+fn sprite() -> [u32]:
+    var px: [u32] = []
+    var i = 0
+    while i < 64:
+        px.push(if i % 3 == 0: 0x80FF4020u32 else: 0xFF2060C0u32)
+        i = i + 1
+    px
+
+fn background(e: Engine2D):
+    e.clear(0xFF203040u32)
+    e.draw_rect_filled(0, 32, 64, 32, 0xFFD0C0A0u32)
+
+fn layer_scene(e: Engine2D):
+    e.clear(0x00000000u32)
+    e.draw_rect_filled(2, 3, 12, 9, 0xFFE04020u32)
+    e.draw_rect_filled(8, 8, 14, 10, 0xFF20C060u32)
+
+fn scene(e: Engine2D, name: text):
+    background(e)
+    if name == "shadow_blur":
+        e.draw_shadow_rect(12, 14, 30, 24, 3, 4, 6, 0x90203050u32)
+    elif name == "shadow_sharp":
+        e.draw_shadow_rect(12, 14, 30, 24, 3, 4, 0, 0xFF203050u32)
+    elif name == "shadow_clipped":
+        e.set_clip(16, 20, 21, 17)
+        e.draw_shadow_rect(12, 14, 30, 24, 3, 4, 6, 0x90203050u32)
+        e.clear_clip()
+    elif name == "shadow_off_frame_top_left":
+        e.draw_shadow_rect(-9, -7, 30, 24, 0, 0, 6, 0x90203050u32)
+    elif name == "shadow_off_frame_bottom_right":
+        e.draw_shadow_rect(44, 46, 30, 24, 3, 4, 6, 0x90203050u32)
+    elif name == "outline_clipped":
+        e.set_clip(10, 4, 30, 25)
+        e.draw_rounded_rect_outline(6, 8, 44, 40, 10, 0xC0F0F0F0u32, 3)
+        e.clear_clip()
+    elif name == "image_scaled_blend_off_frame":
+        e.draw_image_scaled_blend(-6, 45, 30, 34, 8, 8, sprite())
+        e.draw_image_scaled_blend(50, -8, 30, 34, 8, 8, sprite())
+        e.draw_image_scaled_blend(64, 10, 12, 12, 8, 8, sprite())
+    elif name == "text_bg":
+        e.draw_text_bg(3, 6, "Ab", 0xFFFFFFFFu32, 0xFF112233u32, 16)
+        e.draw_text_bg(-5, 30, "Wm", 0xFF102030u32, 0xFFE0E0E0u32, 16)
+        e.draw_text_bg(50, 54, "Zq", 0xFFFFE060u32, 0xFF301020u32, 16)
+        e.set_clip(20, 40, 15, 9)
+        e.draw_text_bg(14, 38, "Clip", 0xFFFFFFFFu32, 0xFF005080u32, 16)
+        e.clear_clip()
+    elif name == "outline_overlapping_edges":
+        e.draw_rounded_rect_outline(4, 4, 20, 14, 0, 0x80FF8000u32, 1)
+        e.draw_rounded_rect_outline(30, 6, 26, 22, 3, 0x8000FF80u32, 4)
+        e.draw_rounded_rect_outline(6, 40, 30, 4, 1, 0x60FFFFFFu32, 2)
+    elif name == "outline":
+        e.draw_rounded_rect_outline(6, 8, 44, 40, 10, 0xFFF0F0F0u32, 3)
+        e.draw_rounded_rect_outline(14, 16, 28, 24, 6, 0x80FF8000u32, 2)
+    elif name == "image_scaled_blend":
+        e.draw_image_scaled_blend(10, 12, 30, 34, 8, 8, sprite())
+
+fn compare(name: text, cpu: [u32], metal: [u32], source: text) -> i64:
+    compare_from(name, cpu, metal, source, "device_readback")
+
+fn compare_from(name: text, cpu: [u32], metal: [u32], source: text, want: text) -> i64:
+    if source != want:
+        print "{name}: DIVERGE reason=source want={want} source={source}"
+        return 1
+    if cpu.len() != metal.len() or cpu.len() == 0:
+        print "{name}: DIVERGE reason=length cpu={cpu.len()} metal={metal.len()}"
+        return 1
+    var mism = 0
+    var first = -1
+    var i = 0
+    while i < cpu.len():
+        if cpu[i] != metal[i]:
+            if first < 0:
+                first = i
+            mism = mism + 1
+        i = i + 1
+    if mism == 0:
+        print "{name}: MATCH mismatches=0/{cpu.len()}"
+        return 0
+    print "{name}: DIVERGE mismatches={mism}/{cpu.len()} first_idx={first} cpu={cpu[first]} metal={metal[first]}"
+    1
+
+fn background_pixels() -> [u32]:
+    var e = Engine2D.create_with_backend(W, H, "software")
+    background(e)
+    val px = e.read_pixels()
+    e.shutdown()
+    px
+
+fn scene_parity(name: text) -> i64:
+    var c = Engine2D.create_with_backend(W, H, "software")
+    scene(c, name)
+    val cpu = c.read_pixels_with_source()
+    c.shutdown()
+    if name != "background" and cpu.pixels == background_pixels():
+        print "{name}: DIVERGE reason=scene-draws-nothing"
+        return 1
+    var m = Engine2D.create_with_backend_fast(W, H, "metal")
+    scene(m, name)
+    val metal = m.read_pixels_with_source()
+    m.shutdown()
+    compare(name, cpu.pixels, metal.pixels, metal.source)
+
+# The CPU side takes the readback composite, which is the documented fallback
+# of the device composite and must paint the same pixels.
+fn layer_parity(name: text, css_group: bool, opacity_milli: i32, x: i32, y: i32, clipped: bool) -> i64:
+    var c = Engine2D.create_with_backend(W, H, "software")
+    background(c)
+    var cl = Engine2D.create_with_backend(LW, LH, "software")
+    layer_scene(cl)
+    val crb = cl.read_pixels_with_source()
+    if clipped:
+        c.set_clip(14, 26, 13, 9)
+    val cpu_ok = if css_group: c.draw_ir_composite_readback_css_group(x, y, LW, LH, crb, opacity_milli) else: c.draw_ir_composite_readback(x, y, LW, LH, crb, opacity_milli)
+    val cpu = c.read_pixels_with_source()
+    cl.shutdown()
+    c.shutdown()
+
+    var m = Engine2D.create_with_backend_fast(W, H, "metal")
+    background(m)
+    val made = m.create_shared_metal_offscreen(LW, LH)
+    if made.is_err():
+        print "{name}: DIVERGE reason=shared-metal-offscreen"
+        return 1
+    var ml = made.unwrap()
+    layer_scene(ml)
+    if clipped:
+        m.set_clip(14, 26, 13, 9)
+    val dev_ok = if css_group: m.draw_ir_composite_device_css_group(ml, x, y, LW, LH, opacity_milli) else: m.draw_ir_composite_device_milli(ml, x, y, LW, LH, opacity_milli)
+    val metal = m.read_pixels_with_source()
+    ml.shutdown()
+    m.shutdown()
+    if not cpu_ok or not dev_ok:
+        print "{name}: DIVERGE reason=composite-declined cpu={cpu_ok} device={dev_ok}"
+        return 1
+    compare(name, cpu.pixels, metal.pixels, metal.source)
+
+# The kernels only implement the default blend rule, so the device path must
+# decline and leave the readback path to the caller.
+fn css_group_declined_under_override() -> i64:
+    var m = Engine2D.create_with_backend_fast(W, H, "metal")
+    background(m)
+    val made = m.create_shared_metal_offscreen(LW, LH)
+    if made.is_err():
+        print "css_group_override: DIVERGE reason=shared-metal-offscreen"
+        return 1
+    var ml = made.unwrap()
+    layer_scene(ml)
+    val dev_ok = m.draw_ir_composite_device_css_group(ml, 9, 22, LW, LH, 500)
+    ml.shutdown()
+    m.shutdown()
+    if dev_ok:
+        print "css_group_override: DIVERGE reason=override-ignored"
+        return 1
+    print "css_group_override: MATCH declined"
+    0
+
+# With a CPU mirror (the default backend mode) the mirror must follow a checked
+# composite: an all-open mask afterwards makes the mirror the readback source.
+fn mirrored_layer_parity(name: text, opacity_milli: i32, x: i32, y: i32) -> i64:
+    var c = Engine2D.create_with_backend(W, H, "software")
+    background(c)
+    var cl = Engine2D.create_with_backend(LW, LH, "software")
+    layer_scene(cl)
+    val cpu_ok = c.draw_ir_composite_readback(x, y, LW, LH, cl.read_pixels_with_source(), opacity_milli)
+    c.set_mask([255u8; 4096], W, H)
+    val cpu = c.read_pixels_with_source()
+    cl.shutdown()
+    c.shutdown()
+
+    var m = Engine2D.create_with_backend(W, H, "metal")
+    if no_metal(name, m):
+        return 1
+    background(m)
+    var ml = Engine2D.create_with_backend_fast(LW, LH, "metal")
+    layer_scene(ml)
+    val dev_ok = m.draw_ir_composite_readback(x, y, LW, LH, ml.read_pixels_with_source(), opacity_milli)
+    m.set_mask([255u8; 4096], W, H)
+    val metal = m.read_pixels_with_source()
+    ml.shutdown()
+    m.shutdown()
+    if not cpu_ok or not dev_ok:
+        print "{name}: DIVERGE reason=composite-declined cpu={cpu_ok} device={dev_ok}"
+        return 1
+    compare_from(name, cpu.pixels, metal.pixels, metal.source, "cpu_mirror")
+
+fn no_metal(name: text, e: Engine2D) -> bool:
+    if e.backend_name() == "metal":
+        return false
+    print "{name}: DIVERGE reason=metal-not-active backend={e.backend_name()}"
+    true
+
+fn masked_scene(e: Engine2D):
+    var mask = [255u8; 4096]
+    var i = 0
+    while i < 4096:
+        if i % 64 < 20:
+            mask[i] = 0u8
+        i = i + 1
+    e.set_mask(mask, W, H)
+    background(e)
+    e.draw_text_bg(8, 6, "Mask", 0xFFFFFFFFu32, 0xFF112233u32, 16)
+
+# clear() must not hand a masked frame back to the device, which has no mask.
+fn mirrored_mask_parity() -> i64:
+    var c = Engine2D.create_with_backend(W, H, "software")
+    masked_scene(c)
+    val cpu = c.read_pixels_with_source()
+    c.shutdown()
+    var m = Engine2D.create_with_backend(W, H, "metal")
+    if no_metal("mirrored_mask", m):
+        return 1
+    masked_scene(m)
+    val metal = m.read_pixels_with_source()
+    m.shutdown()
+    compare_from("mirrored_mask", cpu.pixels, metal.pixels, metal.source, "cpu_mirror")
+
+# A layer wholly outside the frame draws nothing and keeps the device frame.
+fn off_frame_layer_keeps_frame() -> i64:
+    var m = Engine2D.create_with_backend_fast(W, H, "metal")
+    background(m)
+    var ml = Engine2D.create_with_backend_fast(LW, LH, "metal")
+    layer_scene(ml)
+    val ok = m.draw_ir_composite_readback(W, 4, LW, LH, ml.read_pixels_with_source(), 500)
+    val metal = m.read_pixels_with_source()
+    ml.shutdown()
+    m.shutdown()
+    if not ok:
+        print "layer_off_frame: DIVERGE reason=composite-declined"
+        return 1
+    compare("layer_off_frame", background_pixels(), metal.pixels, metal.source)
+
+fn main() -> i64:
+    var failures = 0
+    for name in ["background", "shadow_blur", "shadow_sharp", "outline", "image_scaled_blend", "shadow_clipped", "shadow_off_frame_top_left", "shadow_off_frame_bottom_right", "outline_clipped", "outline_overlapping_edges", "image_scaled_blend_off_frame", "text_bg"]:
+        failures = failures + scene_parity(name)
+    failures = failures + layer_parity("layer_opaque", false, 1000, 9, 22, false)
+    failures = failures + layer_parity("layer_half", false, 500, 9, 22, false)
+    failures = failures + layer_parity("layer_half_clipped", false, 500, 9, 22, true)
+    failures = failures + layer_parity("layer_half_top_left", false, 500, -5, -4, false)
+    failures = failures + layer_parity("layer_half_bottom_right", false, 500, 50, 52, false)
+    failures = failures + layer_parity("css_group_half", true, 500, 9, 22, false)
+    failures = failures + layer_parity("css_group_half_clipped", true, 500, 9, 22, true)
+    failures = failures + layer_parity("css_group_half_top_left", true, 500, -5, -4, false)
+    failures = failures + layer_parity("css_group_half_bottom_right", true, 500, 50, 52, false)
+    failures = failures + mirrored_layer_parity("mirrored_layer_opaque", 1000, 9, 22)
+    failures = failures + mirrored_layer_parity("mirrored_layer_half", 500, 9, 22)
+    failures = failures + mirrored_layer_parity("mirrored_layer_half_top_left", 500, -5, -4)
+    failures = failures + mirrored_mask_parity()
+    failures = failures + off_frame_layer_keeps_frame()
+    set_effect_engine_override("float")
+    failures = failures + scene_parity("shadow_blur")
+    failures = failures + css_group_declined_under_override()
+    set_effect_engine_override("")
+    if failures == 0:
+        print "ENGINE PARITY: pass"
+        return 0
+    print "ENGINE PARITY: fail failures={failures}"
+    1

@@ -96,6 +96,12 @@ Rules, each one found the hard way:
   the part itself: `AuthThrottle`, `WaitRows`, the socket numbers of a slot.
 - A table that a poll scans grows the cost per event even when nobody walks
   it: `IoDriver` looks only at the rows of ready descriptors.
+  The due times of the connections are such a table: `PumpCore.due_floor` is
+  a time before which none is due, touched slots fold in earlier times only,
+  and all are looked at when it is reached. rc.78 `--release`, median of 3,
+  per echo beside 250 / 1,000 / 5,000 idle connections: 28 / 40 / 52 us
+  (fresh 44 / 49 / 50); before: 93 / 233 / 784. A method that changes a due
+  time must take its slot from `slot_of`, or the deadline comes late.
 - Data of a kept object that is REPLACED stays allocated for ever (21.9 KB per
   event for 20 arrays of 1 KB; `test/03_system/net_service/replace_cost_main.spl`).
   Change in place, or use the owning slot and table of

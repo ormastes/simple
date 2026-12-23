@@ -1,0 +1,173 @@
+# The synthetic `main` of a script and the module variables it initializes.
+#
+# HIR binds a replayed top-level `val`/`var` to the module's own symbol
+# (hir_lowering/statements.spl). When that `main` is the program's entry, each
+# initializer runs once, at its place among the top-level statements, and never
+# in the startup initializer. Bug native_script_module_var_two_copies_2026-12-23.
+
+use compiler.common.dependency.visibility.Visibility
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_types.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block, hir_children_of_param}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.MirLowering
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.bootstrap_globals.bootstrap_mir_functions_add
+
+fn script_main_note_symbols(roots: [HirNode], only_closures: bool, seen: Dict<i64, bool>) -> Dict<i64, bool>:
+    """`seen` plus every symbol `roots` name; with `only_closures`, only the
+    symbols named inside a lambda."""
+    var found = seen
+    var pending: [HirNode] = []
+    var counted: [bool] = []
+    for root in roots:
+        pending.push(root)
+        counted.push(not only_closures)
+    var index = 0
+    while index < pending.len():
+        val node: HirNode = pending[index]
+        var inside = counted[index]
+        index = index + 1
+        match node:
+            case HirNode.Expr(expression):
+                match expression.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if inside:
+                            found[symbol.id] = true
+                    case HirExprKind.Lambda(_, _, _): inside = true
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            pending.push(child)
+            counted.push(inside)
+    found
+
+fn script_main_replayed(module: HirModule) -> Dict<i64, HirConst>:
+    """The module constants whose `val`/`var` the synthetic `main` replays."""
+    var constants: Dict<i64, HirConst> = {}
+    for raw_const in module.constants.values():
+        val constant: HirConst = raw_const
+        constants[constant.symbol.id] = constant
+    var replayed: Dict<i64, HirConst> = {}
+    if constants.len() == 0:
+        return replayed
+    for raw_function in module.functions.values():
+        val function: HirFunction = raw_function
+        if function.name != "main" or function.is_method or function.is_extern:
+            continue
+        for stmt in function.body.stmts:
+            match stmt.kind:
+                case HirStmtKind.Let(symbol, _, _):
+                    if constants.contains_key(symbol.id):
+                        replayed[symbol.id] = constants[symbol.id]
+                case _: ()
+    replayed
+
+impl MirLowering:
+    me script_main_prepare_v1(module: HirModule, is_entry_module: bool) -> HirModule:
+        """Record which module variables the entry script's `main` initializes.
+
+        A private binding that no function and no closure names stays a plain
+        local of `main`: it leaves the module's constants, so it costs no
+        storage and keeps the metadata and speed of a local."""
+        self.script_init_steps = {}
+        if not is_entry_module or self.script_main_never_runs:
+            return module
+        val replayed = script_main_replayed(module)
+        if replayed.len() == 0:
+            return module
+        var shared: Dict<i64, bool> = {}
+        for raw_function in module.functions.values():
+            val function: HirFunction = raw_function
+            if function.is_extern:
+                continue
+            var roots = hir_children_of_block(function.body)
+            for param in function.params:
+                for child in hir_children_of_param(param):
+                    roots.push(child)
+            shared = script_main_note_symbols(roots, function.name == "main" and not function.is_method, shared)
+        for raw_trait in module.traits.values():
+            val trait_: HirTrait = raw_trait
+            for default_method in trait_.defaults:
+                shared = script_main_note_symbols(hir_children_of_block(default_method.body), false, shared)
+        for raw_class in module.classes.values():
+            val class_: HirClass = raw_class
+            for field in class_.fields:
+                if field.has_default:
+                    shared = script_main_note_symbols([HirNode.Expr(field.default)], false, shared)
+        for raw_struct in module.structs.values():
+            val struct_: HirStruct = raw_struct
+            for field in struct_.fields:
+                if field.has_default:
+                    shared = script_main_note_symbols([HirNode.Expr(field.default)], false, shared)
+        # A shared initializer runs in a function of its own, so what it names
+        # is shared as well.
+        var pending: [HirConst] = []
+        for constant in replayed.values():
+            if shared.contains_key(constant.symbol.id) or not constant.visibility.is_private():
+                pending.push(constant)
+        var index = 0
+        while index < pending.len():
+            val constant: HirConst = pending[index]
+            index = index + 1
+            if self.script_init_steps.contains_key(constant.symbol.id):
+                continue
+            self.script_init_steps[constant.symbol.id] = ""
+            for named in script_main_note_symbols([HirNode.Expr(constant.value)], false, {}).keys():
+                if replayed.contains_key(named):
+                    pending.push(replayed[named])
+        var constants: Dict<SymbolId, HirConst> = {}
+        for raw_const in module.constants.values():
+            val constant: HirConst = raw_const
+            if not replayed.contains_key(constant.symbol.id) or self.script_init_steps.contains_key(constant.symbol.id):
+                constants[constant.symbol] = constant
+        var prepared = module
+        prepared.constants = constants
+        prepared
+
+    me lower_script_init_step_v1(const_: HirConst, module_name: text, init_name: text, bootstrap_module_index: i64) -> MirStatic?:
+        """The function that evaluates one initializer at its `Let`."""
+        val name = "__script_step_" + init_name.replace("__module_init_", "") + "_" + const_.symbol.id.to_text()
+        var symbols = self.symbols
+        val symbol = symbols.define(name, SymbolKind.Function, None, const_.span, Visibility.Private, false, None)
+        self.symbols = symbols
+        self.reset_function_local_tracking()
+        val signature = MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)
+        var builder = self.builder
+        builder.begin_function(symbol, name, signature, const_.span)
+        self.builder = builder
+        val storage = self.lower_module_initializer_v1(const_, module_name)
+        var finish = self.builder
+        finish.terminate_return(None)
+        var step = finish.end_function()
+        # Keep the name through the backend's nonentry-module qualification,
+        # like the generated initializer itself.
+        step.is_export_c = true
+        step.export_name = name
+        var result_module = finish.module
+        var functions = result_module.functions
+        functions[step.symbol] = step
+        result_module.functions = functions
+        finish.module = result_module
+        self.builder = finish
+        if bootstrap_module_index >= 0:
+            bootstrap_mir_functions_add(name, step, bootstrap_module_index)
+        self.script_init_steps[const_.symbol.id] = name
+        storage
+
+    me lower_script_global_let_v1(symbol_id: i64) -> bool:
+        """Lower the replayed binding of a module variable; false for a local."""
+        if not self.global_symbol_ids.contains(symbol_id):
+            return false
+        if self.script_init_steps.contains_key(symbol_id):
+            val step = self.script_init_steps[symbol_id]
+            if step != "":
+                val signature = MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)
+                val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(step), MirType(kind: MirTypeKind.FuncPtr(signature))))
+                var builder = self.builder
+                builder.emit_call(callee, [], MirType.unit())
+                self.builder = builder
+                return true
+        # Otherwise its storage was set at compile time or by the startup
+        # initializer; a binding with no storage at all is a plain local.
+        self.find_global_static(symbol_id).? or self.global_constants_by_id.contains(symbol_id)

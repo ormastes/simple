@@ -53,6 +53,7 @@ class FakeSession:
         if code == 80: return [SvcAction.PauseRead(true), SvcAction.SetDeadline(now_ms + 10)]
         if code == 82: return [SvcAction.ReceiveSize(1000000)]
         if code == 84: return [SvcAction.LoginDelay(data[1].to_i64() * 1000)]
+        if code == 73: return [SvcAction.IdleTimeout(data[1].to_i64() * 1000)]
         if code == 87:
             # Wakes the connection whose serial and slot follow, twice.
             val target = data[1].to_i64() * PUMP_SLOT_SPAN + data[2].to_i64()
@@ -431,6 +432,11 @@ describe "PumpCore slots":
         # The child is bounded by its own idle timeout.
         expect(core.next_deadline()).to_equal(9000)
         core.finish(child, "done", 7000)
+        # The old time may still be asked for; the tick at it finds nothing
+        # due and takes the true earliest.
+        expect(core.next_deadline() <= 12000).to_equal(true)
+        core.tick(9000)
+        expect(core.find(parent) >= 0).to_equal(true)
         expect(core.next_deadline()).to_equal(12000)
         core.tick(12000)
         expect(_log.contains("close 1 idle_timeout")).to_equal(true)
@@ -541,6 +547,8 @@ describe "PumpCore slots":
         core.received(conn, [84u8, 200u8], 200)
         core.received(conn, [84u8, 200u8], 300)
         core.received(conn, [84u8, 200u8], 400)
+        core.tick(5000)
+        expect(core.find(conn) >= 0).to_equal(true)
         expect(core.next_deadline()).to_equal(1000 + 2 * 60000)
 
     it "calls on_close exactly once for every way a connection ends":
@@ -622,3 +630,58 @@ describe "PumpCore slots":
         core.sent(conn, 1, 6)
         expect(core.find(conn)).to_equal(-1)
         expect(_log[_log.len() - 1]).to_equal("close 1 peer_closed")
+
+describe "PumpCore due time":
+    it "a busy connection with the shortest limit beside 1,000 idle ones causes no look at all per message":
+        var limits = small_limits()
+        limits.max_connections = 1100
+        limits.max_connections_per_peer = 1100
+        limits.idle_timeout_ms = 600000
+        _log = []
+        var core = PumpCore.new("fake", limits, new_fake)
+        var n = 0
+        while n < 1000:
+            val idle = core.accepted(1, 0, 0, "10.0.{n / 250}.{n % 250}:1", "l", 0)
+            core.received(idle, [65u8], 0)                # logged in: idle for 600 s
+            n = n + 1
+        val busy = core.accepted(1, 0, 0, "10.9.9.9:1", "l", 0)
+        core.received(busy, [65u8], 0)
+        core.received(busy, [73u8, 2u8], 0)               # its own idle timeout: 2 s
+        core.clear_touched()
+        core.tick(1)
+        val before = core.full_looks()
+        var now = 1
+        var echoes = 0
+        while echoes < 500:
+            now = now + 10
+            core.received(busy, [120u8], now)
+            core.sent(busy, 1, now)
+            core.clear_touched()
+            core.tick(now)
+            echoes = echoes + 1
+        # 5 s of traffic: one look each time the old floor of the busy
+        # connection (2 s) was reached; not one per message.
+        expect(core.full_looks() - before).to_equal(2)
+        expect(core.find(busy) >= 0).to_equal(true)
+        # It stops: its own limit still closes it at the right tick.
+        core.tick(now + 1999)
+        expect(core.find(busy) >= 0).to_equal(true)
+        core.tick(now + 2000)
+        core.peer_eof(busy, now + 2001)
+        expect(core.find(busy)).to_equal(-1)
+
+    it "keeps a deadline that moves earlier to the tick":
+        var core = new_core()
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(conn, [65u8], 0)
+        core.clear_touched()
+        core.tick(1)
+        expect(core.next_deadline()).to_equal(5000)
+        core.received(conn, bytes_of(68, 1), 100)         # SetDeadline(now + 50)
+        core.clear_touched()
+        expect(core.next_deadline()).to_equal(150)
+        _log.clear()
+        core.tick(149)
+        expect(_log.len()).to_equal(0)
+        core.tick(150)
+        expect(_log.contains("deadline 1 150")).to_equal(true)

@@ -239,9 +239,23 @@ fn _handle_window_cmd(frame: text, session: UISession, session_id: text, out_ch:
                 for client_frame in host_taskbar_runtime_take_client_frames(session_id):
                     out_ch.send(client_frame)
 
+fn _reported_buttons(raw: text) -> i32:
+    """MouseEvent.buttons bitmask, or -1 (not reported) for a missing, null or
+    otherwise malformed value: only a real 0 may say that no button is held."""
+    val n = raw.byte_len()
+    if n < 1 or n > 3:
+        return -1
+    var mask: i32 = 0
+    for i in 0..n:
+        val b = raw.byte_at(i)
+        if b < 48u8 or b > 57u8:
+            return -1
+        mask = mask * 10 + (b as i32) - 48
+    mask
+
 pub fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>, mut lane: HostWmPointerLane):
-    """One raw host_wm_pointer frame from wm.js. The lane coalesces hover and
-    collapses denial streaks; the bridge owns press/release pairing."""
+    """One raw host_wm_pointer frame from wm.js. The lane holds this
+    connection's pointer state; the bridge pairs releases with presses."""
     val payload = _extract_object(frame, "payload")
     val x = _json_field(payload, "x")
     val y = _json_field(payload, "y")
@@ -261,11 +275,10 @@ pub fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text
         kind: if kind == "": "down" else: kind,
         delta_x: if delta_x == "": 0 else: delta_x.parse_i32(),
         delta_y: if delta_y == "": 0 else: delta_y.parse_i32(),
-        buttons: if buttons == "": -1 else: buttons.parse_i32()
+        buttons: _reported_buttons(buttons)
     )
     for ev in host_wm_pointer_lane_admit(lane, event):
-        val bridge = WmBridge.new(session)
-        bridge.reconcile_host_wm_press(ev.kind, ev.buttons)
+        val bridge = WmBridge.for_lane(session, lane)
         val result = bridge.handle_host_wm_pointer_event(ev.x, ev.y, ev.button, ev.kind, ev.width, ev.height, ev.delta_x, ev.delta_y)
         match result:
             Err(_):
@@ -275,7 +288,7 @@ pub fn _handle_host_wm_pointer(frame: text, session: UISession, session_id: text
             Ok(marker):
                 host_wm_pointer_lane_mark_ok(lane)
                 # A hover during a held chrome press was swallowed, not delivered.
-                if session.host_wm_press_origin != "chrome":
+                if lane.press_origin != "chrome":
                     host_wm_pointer_lane_mark_delivered(lane, ev)
                 out_ch.send(make_wire_frame("host_wm_loop_step", session_id, "null", "{\"marker\":\"{marker}\"}"))
                 if host_taskbar_runtime_is_enabled():

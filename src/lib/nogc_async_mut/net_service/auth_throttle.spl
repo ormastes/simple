@@ -18,7 +18,8 @@
 # them in. When the secret is missing or unreadable while a state file
 # exists, the service writes an audit entry and starts with an empty table
 # (no refusal); `load` with another secret or an unknown format takes nothing,
-# answers -1 and makes every address wait the first delay for one window.
+# answers -1. For one window all addresses that it does not know then share
+# one check per first delay, and the damaged file is kept as "<path>.damaged".
 #
 # Memory: two byte tables of fixed size, made once and changed in place. No
 # object per row, so a server's event scope has nothing to walk here and
@@ -86,9 +87,11 @@ pub class AuthThrottle:
     used: i64
     left_cells: i64
     next_free: i64
-    # After a state file that could not be used: until then every address
-    # without a row waits the first delay (never silently an empty table).
+    # After a state file that could not be used: until then the addresses
+    # without a row share one check per first delay (never silently an empty
+    # table, and nobody is shut out); the next one is free at strict_next_ms.
     strict_until_ms: i64
+    strict_next_ms: i64
     # The state file this instance loaded: it is that file's one writer.
     owned_path: text
 
@@ -107,7 +110,7 @@ pub class AuthThrottle:
         val rows = _zeros(HEADER_BYTES + capacity * ROW_BYTES)
         val index = _zeros(cells * 2)
         var made = AuthThrottle(max_failures: max_failures, window_ms: window_ms, lock_ms: lock_ms, capacity: capacity,
-            secret: secret, rows: rows, index: index, cells: cells, used: 0, left_cells: 0, next_free: 0, strict_until_ms: 0, owned_path: "")
+            secret: secret, rows: rows, index: index, cells: cells, used: 0, left_cells: 0, next_free: 0, strict_until_ms: 0, strict_next_ms: 0, owned_path: "")
         val head = HEADER.bytes()
         val mark = made._key(3, "state file")
         var k = 0
@@ -308,7 +311,7 @@ pub class AuthThrottle:
     fn delay_ms(peer_addr: text, account: text, now_ms: i64) -> i64:
         val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
         val a = self._find(address_key)
-        var by_address = if a < 0 and now_ms < self.strict_until_ms: THROTTLE_FIRST_DELAY_MS else: 0
+        var by_address = if a < 0 and now_ms < self.strict_until_ms: self.strict_next_ms - now_ms else: 0
         if a >= 0:
             if self._locked(a, now_ms):
                 return -1
@@ -345,12 +348,17 @@ pub class AuthThrottle:
                 val by_address = self._get(a, AT_LAST) + self._doubled_wait(a, self.lock_ms) - now_ms
                 if by_address > 0:
                     return by_address
+        val shared = a < 0 and now_ms < self.strict_until_ms
+        if shared and now_ms < self.strict_next_ms:
+            return self.strict_next_ms - now_ms
         val n = self._find(self._key(KIND_NAME, account))
-        if n < 0 or self._failures_over(n, now_ms) or self._knows(n, address_key):
+        val free = n < 0 or self._failures_over(n, now_ms) or self._knows(n, address_key)
+        if not free and now_ms < self._name_free_at(n):
+            return self._name_free_at(n) - now_ms
+        if shared:
+            self.strict_next_ms = now_ms + THROTTLE_FIRST_DELAY_MS
+        if free:
             return 0
-        val free_at = self._name_free_at(n)
-        if now_ms < free_at:
-            return free_at - now_ms
         self._put(n, AT_LOCKED, now_ms + self._doubled_wait(n, THROTTLE_NAME_DELAY_MAX_MS))
         self._set_holder(n, address_key)
         0
@@ -384,16 +392,22 @@ pub class AuthThrottle:
     # Gives a granted attempt back when NO check was started for it (the
     # checker was busy or not there). Only the address that holds the grant
     # frees it, once: a stranger, a second release, and a known address
-    # (which was granted without a reservation) change nothing.
+    # (which was granted without a reservation) change nothing. In the strict
+    # window the shared check of that second is given back as well.
     #
     # After a check has STARTED there is no release, also when the client
     # hangs up: the check finishes and its result counts. Wrong:
     # record(.., false, ..) as usual. Right: record nothing. A service that
     # cancels a started check calls record_cancelled. Otherwise one address
     # could keep a name reserved by granting and hanging up.
+    # Release only after a 0 from grant for this same attempt: otherwise it
+    # frees the running check of another connection of the same address.
     me release(peer_addr: text, account: text, now_ms: i64):
+        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+        if now_ms < self.strict_until_ms and self._find(address_key) < 0:
+            self.strict_next_ms = now_ms
         val n = self._find(self._key(KIND_NAME, account))
-        if n >= 0 and self._holds(n, self._key(KIND_ADDRESS, svc_peer_host(peer_addr))):
+        if n >= 0 and self._holds(n, address_key):
             self._put(n, AT_LOCKED, 0)
             self._clear_holder(n)
 
@@ -554,6 +568,7 @@ pub class AuthThrottle:
             row = row + 1
         self.next_free = 0
         self.strict_until_ms = now_ms + self.window_ms
+        self.strict_next_ms = now_ms
         if data.len() < HEADER_BYTES:
             return -1
         var k = 0
@@ -561,7 +576,6 @@ pub class AuthThrottle:
             if data[k] != self.rows[k]:
                 return -1
             k = k + 1
-        self.strict_until_ms = 0
         # A file that was cut: the whole rows it still has are taken, and the
         # answer is -1. Bytes past the table are damage as well.
         var whole = HEADER_BYTES + (data.len() - HEADER_BYTES) / ROW_BYTES * ROW_BYTES
@@ -609,7 +623,10 @@ pub class AuthThrottle:
                         self.rows[base + z] = 0u8
                         z = z + 1
             row = row + 1
-        if damaged: -1 else: taken
+        if damaged:
+            return -1
+        self.strict_until_ms = 0
+        taken
 
     # A row already in the index with the key of `row`, or -1.
     fn _find_row_key(row: i64) -> i64:
@@ -618,6 +635,7 @@ pub class AuthThrottle:
 
     # False: the file could not be written or put in place; the caller names
     # `path` in its error and refuses logins (plan 4.2).
+    @must_use
     fn save(path: text, now_ms: i64) -> bool:
         # One instance per state directory is the rule (a service loads its
         # throttle after its listen succeeded, so a second instance has failed
@@ -641,7 +659,12 @@ pub class AuthThrottle:
             return false
         true
 
-    # 0 without a file; else as import_bytes.
+    # 0 without a file; else as import_bytes. A service loads its table only
+    # after its listen has succeeded (one instance per state directory).
+    # A damaged file is moved to "<path>.damaged" for the operator, over an
+    # older one; -2 when that failed: the next save then overwrites it. The
+    # strict window is not saved: after a crash between load and the next save
+    # the service starts without a file and without that window.
     me load(path: text, now_ms: i64) -> i64:
         # This instance is the owner of the file from now on; what a save
         # that did not finish left behind goes.
@@ -652,8 +675,11 @@ pub class AuthThrottle:
         val data = file_read_bytes_at(path, 0, file_size(path))
         if data.is_none():
             self.strict_until_ms = now_ms + self.window_ms
-            return -1
-        self.import_bytes(data.unwrap(), now_ms)
+            self.strict_next_ms = now_ms
+        val taken = if data.is_none(): -1 else: self.import_bytes(data.unwrap(), now_ms)
+        if taken < 0 and not file_rename(path, path + ".damaged"):
+            return -2
+        taken
 
 fn _zeros(count: i64) -> [u8]:
     var out: [u8] = []
