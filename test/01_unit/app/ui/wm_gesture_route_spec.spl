@@ -1,0 +1,326 @@
+# @cover src/app/ui.web/wm_gesture_route.spl 90%
+# @tag: unit, ui, wm
+#
+# /ui window gesture route
+#
+# wm.js forwards raw pointer events as `window_gesture` frames. The route keeps
+# the gesture per connection, answers with the geometry to paint, and commits the
+# final rect to the session through the ordinary window commands.
+use std.spec
+use app.ui.web.ui_routes.{_handle_window_gesture}
+use app.ui.web.wm_bridge.{WmBridge}
+use app.ui.web.bounded_channel.{BoundedChannel}
+use app.ui.web.wm_gesture_route.{WmGestureEvent, WmGestureLane, WmGestureReply, WmCommitOutcome, wm_gesture_handle_event, wm_gesture_held_rect}
+use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.window_scene.{SharedWmRect}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+
+fn _tree(title: text):
+    build_tree_with_title(column("{title}_root", [label("{title}_label", title)]), title, "glass_dark")
+
+# win1 (surface surf1) at 100,100 400x300 on a 1200x800 desktop.
+fn _bridge() -> WmBridge:
+    host_taskbar_runtime_reset()
+    var session = new_session(_tree("main"))
+    val _one = session.open_surface("surf1", _tree("one"))
+    val _x = session.set_surface_widget_prop("surf1", "one_root", "x", "100")
+    val _y = session.set_surface_widget_prop("surf1", "one_root", "y", "100")
+    val _w = session.set_surface_widget_prop("surf1", "one_root", "width", "400")
+    val _h = session.set_surface_widget_prop("surf1", "one_root", "height", "300")
+    session.bind_window_surface_with_kind("win1", "surf1", 42u64, "demo.one", "Window One", UI_SURFACE_KIND_SIMPLE_WEB)
+    WmBridge.new(session)
+
+fn _event(kind: text, window_id: text, direction: text, zone: text, x: i32, y: i32) -> WmGestureEvent:
+    WmGestureEvent(kind: kind, gesture: 7, window_id: window_id, source: "", direction: direction, zone: zone, x: x, y: y, buttons: 1, window: SharedWmRect(x: 100, y: 100, width: 400, height: 300), desktop_w: 1200, desktop_h: 800)
+
+fn _unsized(event: WmGestureEvent) -> WmGestureEvent:
+    var bad = event
+    bad.desktop_w = 0
+    bad.desktop_h = 0
+    bad
+
+fn _geometry(bridge: WmBridge) -> text:
+    val tree = bridge.session.get_surface("surf1")
+    val g = tree.root_node().get_props(["x", "y", "width", "height"])
+    "{g[0]},{g[1]} {g[2]}x{g[3]}"
+
+fn _surface_props(bridge: WmBridge, keys: [text]) -> [text]:
+    match bridge.session.get_surface("surf1"):
+        case Some(tree): tree.root_node().get_props(keys)
+        case None: []
+
+describe "window gesture route":
+    it "previews a drag without touching the session, then commits on release":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 110))
+        expect(begin.payload).to_contain("\"phase\":\"begin\",\"kind\":\"drag\",\"gesture\":7,\"window_id_hint\":\"win1\"")
+        val moved = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 336, 136))
+        expect(moved.payload).to_contain("\"phase\":\"move\"")
+        expect(moved.payload).to_contain("\"x\":136,\"y\":126,\"w\":400,\"h\":300")
+        expect(moved.committed).to_equal(false)
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 336, 136))
+        expect(done.payload).to_contain("\"phase\":\"end\"")
+        expect(done.committed).to_equal(true)
+        expect(_geometry(bridge)).to_equal("136,126 400x300")
+
+    it "replies with one well-formed JSON object":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 110))
+        val over = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 4, 300))
+        expect(over.payload).to_equal("{{\"phase\":\"move\",\"kind\":\"drag\",\"gesture\":7,\"window_id_hint\":\"win1\",\"direction\":\"\",\"changed\":true,\"x\":0,\"y\":290,\"w\":400,\"h\":300,\"readout\":\"400 x 300\",\"snap_zone\":\"left\",\"snap_x\":10,\"snap_y\":10,\"snap_w\":585,\"snap_h\":712,\"snap_label\":\"Snap left\",\"snap_hint\":\"Release or press Left\"}}")
+
+    it "commits the zone rect when released over a snap zone":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 110))
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 1190, 300))
+        expect(done.payload).to_contain("\"snap_zone\":\"right\"")
+        expect(_geometry(bridge)).to_equal("605,10 585x712")
+
+    it "resizes from the west edge and reports the readout":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("resize_begin", "win1", "w", "", 100, 200))
+        val moved = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 60, 200))
+        expect(moved.payload).to_contain("\"direction\":\"w\"")
+        expect(moved.payload).to_contain("\"readout\":\"440 x 300\"")
+        val _done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 60, 200))
+        expect(_geometry(bridge)).to_equal("60,100 440x300")
+
+    it "commits nothing for a click without movement":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 20))
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 300, 20))
+        expect(done.payload).to_contain("\"phase\":\"end\"")
+        expect(done.committed).to_equal(false)
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+
+    it "cancels a gesture on an unknown window":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "nope", "", "", 300, 110))
+        expect(begin.error).to_equal("CAP_DENIED")
+        expect(begin.payload).to_contain("\"phase\":\"cancel\"")
+        val moved = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 336, 136))
+        expect(moved.payload).to_contain("\"phase\":\"cancel\"")
+        expect(wm_gesture_handle_event(bridge, lane, _event("drag_begin", "", "", "", 1, 1)).error).to_equal("CAP_DENIED")
+
+    it "restores the origin when the window closes before the release":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 110))
+        val _closed = bridge.handle_window_cmd("close", "{{\"window_id_hint\":\"win1\"}}")
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 336, 136))
+        expect(done.error).to_equal("CAP_DENIED")
+        expect(done.payload).to_contain("\"phase\":\"cancel\"")
+        expect(done.payload).to_contain("\"x\":100,\"y\":100,\"w\":400,\"h\":300")
+
+    it "previews and applies a snap layout menu choice":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val preview = wm_gesture_handle_event(bridge, lane, _event("snap_preview", "win1", "", "full", 0, 0))
+        expect(preview.payload).to_contain("\"phase\":\"preview\"")
+        expect(preview.payload).to_contain("\"snap_label\":\"Fill workspace\"")
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+        val applied = wm_gesture_handle_event(bridge, lane, _event("snap_apply", "win1", "", "left", 0, 0))
+        expect(applied.committed).to_equal(true)
+        expect(_geometry(bridge)).to_equal("10,10 585x712")
+        expect(wm_gesture_handle_event(bridge, lane, _event("snap_apply", "nope", "", "left", 0, 0)).error).to_equal("CAP_DENIED")
+        expect(wm_gesture_handle_event(bridge, lane, _event("snap_apply", "win1", "", "bogus", 0, 0)).payload).to_equal("")
+        expect(wm_gesture_handle_event(bridge, lane, _event("bogus", "win1", "", "", 0, 0)).payload).to_equal("")
+
+    it "parses the raw /ui frame and sends one window_geometry frame":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        var channel: BoundedChannel<text> = BoundedChannel.new(8)
+        _handle_window_gesture("{{\"t\":\"window_gesture\",\"v\":1,\"s\":\"s1\",\"seq\":null,\"payload\":{{\"kind\":\"resize_begin\",\"x\":500,\"y\":400,\"width\":1200,\"height\":800,\"window_id_hint\":\"win1\",\"direction\":\"se\",\"win_x\":100,\"win_y\":100,\"win_w\":400,\"win_h\":300}}}}", bridge.session, "s1", channel, lane)
+        val begin = channel.try_recv() ?? ""
+        expect(begin).to_contain("\"t\": \"window_geometry\"")
+        expect(begin).to_contain("\"phase\":\"begin\",\"kind\":\"resize\"")
+        _handle_window_gesture("{{\"t\":\"window_gesture\",\"v\":1,\"s\":\"s1\",\"seq\":null,\"payload\":{{\"kind\":\"pointer_up\",\"x\":-5,\"y\":450,\"width\":1200,\"height\":800}}}}", bridge.session, "s1", channel, lane)
+        expect(channel.try_recv() ?? "").to_contain("\"readout\":\"200 x 350\"")
+        expect(channel.try_recv().is_none()).to_equal(true)
+        expect(_geometry(bridge)).to_equal("100,100 200x350")
+
+    it "cancels a drag whose frame has no desktop size":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 110))
+        val _moved = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 336, 136))
+        val done = wm_gesture_handle_event(bridge, lane, _unsized(_event("pointer_up", "", "", "", 336, 136)))
+        expect(done.payload).to_contain("\"phase\":\"cancel\"")
+        expect(done.payload).to_contain("\"changed\":true,\"x\":100,\"y\":100,\"w\":400,\"h\":300")
+        expect(done.error).to_equal("BAD_REQUEST")
+        expect(done.committed).to_equal(false)
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+
+    it "refuses a snap choice without a desktop size":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val applied = wm_gesture_handle_event(bridge, lane, _unsized(_event("snap_apply", "win1", "", "right", 0, 0)))
+        expect(applied.committed).to_equal(false)
+        expect(applied.payload).to_contain("\"phase\":\"cancel\"")
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+
+    it "repaints and commits a resize that ends where it started":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("resize_begin", "win1", "e", "", 500, 200))
+        val _out = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 560, 200))
+        val back = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 500, 200))
+        expect(back.payload).to_contain("\"changed\":true,\"x\":100,\"y\":100,\"w\":400,\"h\":300")
+        expect(back.committed).to_equal(true)
+
+    it "refuses a gesture whose window has no size":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        var bad = _event("drag_begin", "win1", "", "", 300, 110)
+        bad.window = SharedWmRect(x: 0, y: 0, width: 0, height: 0)
+        expect(wm_gesture_handle_event(bridge, lane, bad).error).to_equal("BAD_REQUEST")
+        expect(lane.state.active).to_equal(false)
+        bad.kind = "snap_apply"
+        bad.zone = "left"
+        expect(wm_gesture_handle_event(bridge, lane, bad).error).to_equal("BAD_REQUEST")
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+
+    it "ends the gesture where it was last held when the mouseup was lost":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 110))
+        val _moved = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 336, 136))
+        var back = _event("pointer_move", "", "", "", 2, 500)
+        back.buttons = 0
+        val done = wm_gesture_handle_event(bridge, lane, back)
+        expect(done.payload).to_contain("\"phase\":\"end\"")
+        expect(done.committed).to_equal(true)
+        expect(lane.state.active).to_equal(false)
+        expect(_geometry(bridge)).to_equal("136,126 400x300")
+
+    it "keeps dragging for a client that does not send buttons":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _begin = wm_gesture_handle_event(bridge, lane, _event("drag_begin", "win1", "", "", 300, 110))
+        var move = _event("pointer_move", "", "", "", 336, 136)
+        move.buttons = -1
+        expect(wm_gesture_handle_event(bridge, lane, move).payload).to_contain("\"phase\":\"move\"")
+
+    it "reports the rect the session holds when only one command is accepted":
+        val origin = SharedWmRect(x: 100, y: 100, width: 400, height: 300)
+        val target = SharedWmRect(x: 10, y: 10, width: 585, height: 712)
+        val resized = wm_gesture_held_rect(origin, target, WmCommitOutcome.SizeOnly)
+        expect("{resized.x},{resized.y} {resized.width}x{resized.height}").to_equal("100,100 585x712")
+        val refused = wm_gesture_held_rect(origin, target, WmCommitOutcome.Refused)
+        expect("{refused.x},{refused.y} {refused.width}x{refused.height}").to_equal("100,100 400x300")
+
+    it "answers a raw frame with null sizes with BAD_REQUEST and a cancel":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        var channel: BoundedChannel<text> = BoundedChannel.new(8)
+        _handle_window_gesture("{{\"t\":\"window_gesture\",\"payload\":{{\"kind\":\"snap_apply\",\"gesture\":0,\"width\":null,\"height\":800,\"window_id_hint\":\"win1\",\"zone\":\"right\",\"win_x\":100,\"win_y\":100,\"win_w\":400,\"win_h\":300}}}}", bridge.session, "s1", channel, lane)
+        expect(channel.try_recv() ?? "").to_contain("BAD_REQUEST")
+        expect(channel.try_recv() ?? "").to_contain("\"phase\":\"cancel\"")
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+
+    it "saves a restore rect on snap and restores size when dragged away":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val snapped_left = wm_gesture_handle_event(bridge, lane, _event("snap_apply", "win1", "", "left", 0, 0))
+        expect(snapped_left.committed).to_equal(true)
+        expect(_geometry(bridge)).to_equal("10,10 585x712")
+        expect(_surface_props(bridge, ["restore_x", "restore_y", "restore_width", "restore_height"])).to_equal(["100", "100", "400", "300"])
+        # Re-snapping keeps the original pre-snap rect.
+        var to_right = _event("snap_apply", "win1", "", "right", 0, 0)
+        to_right.window = SharedWmRect(x: 10, y: 10, width: 585, height: 712)
+        val _snapped_right = wm_gesture_handle_event(bridge, lane, to_right)
+        expect(_surface_props(bridge, ["restore_x", "restore_y", "restore_width", "restore_height"])).to_equal(["100", "100", "400", "300"])
+        # Dragging away restores 400x300 in preview and commit, and clears restore props.
+        var drag_start = _event("drag_begin", "win1", "", "", 700, 20)
+        drag_start.window = SharedWmRect(x: 605, y: 10, width: 585, height: 712)
+        val _begin = wm_gesture_handle_event(bridge, lane, drag_start)
+        val moving = wm_gesture_handle_event(bridge, lane, _event("pointer_move", "", "", "", 650, 120))
+        expect(moving.payload).to_contain("\"w\":400,\"h\":300")
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 650, 120))
+        expect(done.committed).to_equal(true)
+        expect(done.payload).to_contain("\"x\":555,\"y\":110,\"w\":400,\"h\":300")
+        expect(_geometry(bridge)).to_equal("555,110 400x300")
+        expect(_surface_props(bridge, ["restore_width", "restore_height"])).to_equal(["", ""])
+
+    it "clears maximized on drag move and preserves it on an unmoved click":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _max = bridge.session.set_surface_widget_prop("surf1", "one_root", "maximized", "true")
+        val _rx = bridge.session.set_surface_widget_prop("surf1", "one_root", "restore_x", "100")
+        val _ry = bridge.session.set_surface_widget_prop("surf1", "one_root", "restore_y", "100")
+        val _rw = bridge.session.set_surface_widget_prop("surf1", "one_root", "restore_width", "400")
+        val _rh = bridge.session.set_surface_widget_prop("surf1", "one_root", "restore_height", "300")
+        # Clicking without moving leaves maximized set and restore rect intact.
+        var click = _event("drag_begin", "win1", "", "", 300, 20)
+        click.window = SharedWmRect(x: 0, y: 0, width: 1200, height: 800)
+        val _b1 = wm_gesture_handle_event(bridge, lane, click)
+        val _u1 = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 300, 20))
+        expect(_surface_props(bridge, ["maximized"])).to_equal(["true"])
+        # Dragging clears maximized, restores 400x300, and clears restore props.
+        val _b2 = wm_gesture_handle_event(bridge, lane, click)
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 360, 90))
+        expect(done.committed).to_equal(true)
+        expect(done.payload).to_contain("\"x\":60,\"y\":70,\"w\":400,\"h\":300")
+        expect(_geometry(bridge)).to_equal("60,70 400x300")
+        expect(_surface_props(bridge, ["maximized", "restore_width", "restore_height"])).to_equal(["false", "", ""])
+
+    it "clears maximized on drag even without a pre-saved restore rect":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _max = bridge.session.set_surface_widget_prop("surf1", "one_root", "maximized", "true")
+        var drag = _event("drag_begin", "win1", "", "", 300, 20)
+        drag.window = SharedWmRect(x: 0, y: 0, width: 1200, height: 800)
+        val _b = wm_gesture_handle_event(bridge, lane, drag)
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 340, 80))
+        expect(done.committed).to_equal(true)
+        expect(_surface_props(bridge, ["maximized"])).to_equal(["false"])
+
+    it "clears stale restore rect on a manual resize of a snapped window":
+        val bridge = _bridge()
+        var lane = WmGestureLane.new()
+        val _snapped = wm_gesture_handle_event(bridge, lane, _event("snap_apply", "win1", "", "left", 0, 0))
+        expect(_surface_props(bridge, ["restore_width", "restore_height"])).to_equal(["400", "300"])
+        var resize_start = _event("resize_begin", "win1", "e", "", 595, 200)
+        resize_start.window = SharedWmRect(x: 10, y: 10, width: 585, height: 712)
+        val _rb = wm_gesture_handle_event(bridge, lane, resize_start)
+        val resized = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 655, 200))
+        expect(resized.committed).to_equal(true)
+        expect(_surface_props(bridge, ["restore_width", "restore_height"])).to_equal(["", ""])
+        # Dragging afterward keeps the manually resized 645x712 size instead of 400x300.
+        var drag_start = _event("drag_begin", "win1", "", "", 100, 100)
+        drag_start.window = SharedWmRect(x: 10, y: 10, width: 645, height: 712)
+        val _db = wm_gesture_handle_event(bridge, lane, drag_start)
+        val dragged = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 140, 120))
+        expect(dragged.committed).to_equal(true)
+        expect(dragged.payload).to_contain("\"w\":645,\"h\":712")
+
+    it "saves restore rect on non-native maximize without overwriting existing values":
+        val bridge = _bridge()
+        expect(_geometry(bridge)).to_equal("100,100 400x300")
+        val first = bridge.handle_window_cmd("maximize", "{{\"window_id_hint\":\"win1\"}}")
+        expect(first.is_ok()).to_equal(true)
+        expect(_surface_props(bridge, ["maximized", "restore_x", "restore_y", "restore_width", "restore_height"])).to_equal(["true", "100", "100", "400", "300"])
+        # Change geometry while maximized and re-maximize: original restore rect stays intact.
+        val _w = bridge.session.set_surface_widget_prop("surf1", "one_root", "width", "1200")
+        val _h = bridge.session.set_surface_widget_prop("surf1", "one_root", "height", "800")
+        val second = bridge.handle_window_cmd("maximize", "{{\"window_id_hint\":\"win1\"}}")
+        expect(second.is_ok()).to_equal(true)
+        expect(_surface_props(bridge, ["restore_x", "restore_y", "restore_width", "restore_height"])).to_equal(["100", "100", "400", "300"])
+        # Dragging restores the saved 400x300 size and clears maximized + restore_*.
+        var lane = WmGestureLane.new()
+        var drag = _event("drag_begin", "win1", "", "", 300, 20)
+        drag.window = SharedWmRect(x: 0, y: 0, width: 1200, height: 800)
+        val _db = wm_gesture_handle_event(bridge, lane, drag)
+        val done = wm_gesture_handle_event(bridge, lane, _event("pointer_up", "", "", "", 360, 90))
+        expect(done.committed).to_equal(true)
+        expect(_geometry(bridge)).to_equal("60,70 400x300")
+        expect(_surface_props(bridge, ["maximized", "restore_width", "restore_height"])).to_equal(["false", "", ""])

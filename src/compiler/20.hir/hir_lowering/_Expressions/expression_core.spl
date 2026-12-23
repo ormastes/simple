@@ -1267,7 +1267,7 @@ impl HirLowering:
                                 if val static_sym = self.symbols.lookup_static_method_raw(owner.id, method):
                                     if val fn_sym_ty = self.symbols.get_symbol_type_raw(static_sym.id):
                                         return self.infer_generic_callable_return_from_args(fn_sym_ty, names, args, static_sym)
-                                return None
+                                return self.plain_method_return_type(owner.id, method)
                             val names = self.owner_type_param_names_raw(owner.id)
                             if names.len() != arguments.len():
                                 return None
@@ -1284,6 +1284,7 @@ impl HirLowering:
                             if val fn_sym_ty = self.symbols.get_symbol_type_raw(static_method_id.id):
                                 return self.infer_generic_callable_return_from_args(fn_sym_ty, names, args, static_method_id)
                     case _: ()
+                return self.plain_method_return_type(self.constructed_receiver_owner_raw(receiver.kind), method)
             case _: ()
         None
 
@@ -1507,7 +1508,22 @@ impl HirLowering:
                                     )
                     case ExprKind.OptionalChain(oc_receiver, oc_method):
                         # `recv?.m(args)` parses as Call(OptionalChain(recv, m), args).
-                        return self.lower_hir_expr(optional_chain_desugar(oc_receiver, oc_method, true, call_args_t, e.explicit_call_types, e.span, self.optional_chain_receiver_is_result(oc_receiver)))
+                        val oc_call_lowered = self.lower_hir_expr(optional_chain_desugar(oc_receiver, oc_method, true, call_args_t, e.explicit_call_types, e.span, self.optional_chain_receiver_is_result(oc_receiver)))
+                        if not oc_call_lowered.has_type_:
+                            if val oc_access = _oc_access_expr(oc_call_lowered):
+                                var oc_ret_opt: HirType? = None
+                                if oc_access.has_type_:
+                                    oc_ret_opt = Some(oc_access.type_)
+                                else:
+                                    match oc_access.kind:
+                                        case HirExprKind.MethodCall(_, _, _, _):
+                                            oc_ret_opt = self.instantiated_method_call_return_kind(oc_access.kind)
+                                        case HirExprKind.Call(_, _, _):
+                                            oc_ret_opt = self.instantiated_direct_call_return_kind(oc_access.kind)
+                                        case _: ()
+                                if val oc_ret = oc_ret_opt:
+                                    return _oc_wrap_optional(oc_call_lowered, oc_ret, e.span)
+                        return oc_call_lowered
                     case _:
                         pass
                 var hir_args: [HirCallArg] = []
@@ -1548,7 +1564,20 @@ impl HirLowering:
                     self.flag_immutable_receiver_call_args(lowered_call_callee, hir_args, e.span)
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
             case ExprKind.OptionalChain(oc_base, oc_field):
-                return self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
+                val oc_field_lowered = self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
+                if not oc_field_lowered.has_type_:
+                    if val oc_access = _oc_access_expr(oc_field_lowered):
+                        var oc_fty_opt: HirType? = None
+                        if oc_access.has_type_:
+                            oc_fty_opt = Some(oc_access.type_)
+                        else:
+                            match oc_access.kind:
+                                case HirExprKind.Field(oc_fb, oc_fname, _):
+                                    oc_fty_opt = Some(self.binding_field_type(oc_fb.kind, oc_fname, e.span))
+                                case _: ()
+                        if val oc_fty = oc_fty_opt:
+                            return _oc_wrap_optional(oc_field_lowered, oc_fty, e.span)
+                return oc_field_lowered
             case _:
                 pass
         # SEED PATTERN HAZARD (bug doc iteration 18): when a variant pattern's
@@ -1577,6 +1606,7 @@ impl HirLowering:
                     # arguments; nested lowering may advance interpreter-owned
                     # enum payload storage.
                     val mc_lowered_receiver = self.lower_static_owner_receiver(method_receiver_t)
+                    self.note_foreign_method_return(mc_lowered_receiver, method_name_t, e.span)
                     self.check_char_int_method(mc_lowered_receiver, method_name_t, e.span)
                     val mc_static_resolution = self.declared_static_method_resolution(mc_lowered_receiver.kind, method_name_t)
                     val mc_enum_owner = self.declared_enum_constructor_owner(mc_lowered_receiver, mc_static_resolution)
@@ -2393,6 +2423,15 @@ impl HirLowering:
                                 return HirExpr(kind: HirExprKind.Binary(hir_op, self.int_typed_operand_v1(lowered_left, wide_left_type), self.int_typed_operand_v1(lowered_right, wide_left_type)), has_type_: true, type_: wide_left_type, span: e.span)
                             if hir_type_is_u64(wide_right_type) and hir_is_plain_int_literal(lowered_left.kind):
                                 return HirExpr(kind: HirExprKind.Binary(hir_op, self.int_typed_operand_v1(lowered_left, wide_right_type), self.int_typed_operand_v1(lowered_right, wide_right_type)), has_type_: true, type_: wide_right_type, span: e.span)
+                            # A u64 beside a narrower unsigned value stays a u64
+                            # (decision 22): each operand keeps its own type, the
+                            # result is the u64. Without it the result had no
+                            # type and the next `/` or ordering read it signed.
+                            # Bug: selfhosted_u64_beside_narrow_unsigned_signed_2026-12-23
+                            val u64_beside_narrow_left = hir_type_is_u64(wide_left_type) and hir_narrow_int_code(wide_right_type) < 0
+                            val u64_beside_narrow_right = hir_type_is_u64(wide_right_type) and hir_narrow_int_code(wide_left_type) < 0
+                            if u64_beside_narrow_left or u64_beside_narrow_right:
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, self.int_typed_operand_v1(lowered_left, wide_left_type), self.int_typed_operand_v1(lowered_right, wide_right_type)), has_type_: true, type_: (if u64_beside_narrow_left: wide_left_type else: wide_right_type), span: e.span)
                         case _: ()
                     # `/ % < <= > >=` with a u64 operand: both operands carry
                     # the type of their binding, so the interpreter can tell an
@@ -2458,6 +2497,7 @@ impl HirLowering:
                 # still authoritative. Lowering argument expressions can
                 # advance interpreter-owned enum payload storage.
                 val lowered_method_receiver = self.lower_static_owner_receiver(method_receiver_t)
+                self.note_foreign_method_return(lowered_method_receiver, method_name_t, e.span)
                 self.check_char_int_method(lowered_method_receiver, method_name_t, e.span)
                 val fallback_static_resolution = self.declared_static_method_resolution(lowered_method_receiver.kind, method_name_t)
                 val fallback_enum_owner = self.declared_enum_constructor_owner(lowered_method_receiver, fallback_static_resolution)
@@ -2897,6 +2937,26 @@ impl HirLowering:
         match probe_type.kind:
             case HirTypeKind.Result(_, _): return true
             case _: return false
+
+fn _oc_access_expr(lowered: HirExpr) -> HirExpr?:
+    match lowered.kind:
+        case HirExprKind.Block(block):
+            if block.has:
+                match block.value.kind:
+                    case HirExprKind.If(_, then_block, _):
+                        if then_block.has:
+                            return Some(then_block.value)
+                    case _: ()
+        case _: ()
+    None
+
+fn _oc_wrap_optional(lowered: HirExpr, payload: HirType, span: Span) -> HirExpr:
+    match payload.kind:
+        case HirTypeKind.Error | HirTypeKind.Infer(_, _): return lowered
+        case HirTypeKind.Optional(_):
+            return HirExpr(kind: lowered.kind, has_type_: true, type_: payload, span: lowered.span)
+        case _:
+            return HirExpr(kind: lowered.kind, has_type_: true, type_: HirType(kind: HirTypeKind.Optional(payload), span: span), span: lowered.span)
 
 fn optional_chain_desugar(receiver: Expr, member: text, is_call: bool, args: [CallArg], call_types: [Type], span: Span, receiver_is_result: bool = false) -> Expr:
     val tmp = "__optchain_{span.line}_{span.col}_{optional_chain_spine_depth(receiver)}"
