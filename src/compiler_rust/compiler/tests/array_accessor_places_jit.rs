@@ -318,8 +318,8 @@ fn every_argument_shape_fits_an_optional_parameter_of_every_callee() {
                 // The result of a generic method into a typed local is a tagged word:
                 // seed_jit_generic_method_result_not_unboxed_2026-12-24.
                 let erased = call.starts_with("s.sel") || call.starts_with("G<");
-                // A field of an erased result is refused (`struct 'ANY' field 'k'`).
-                if ty == "P" && (erased || call.starts_with("S.st") || call.starts_with("later_any")) {
+                // A field of the erased result of a method is refused (`struct 'ANY' field 'k'`).
+                if ty == "P" && (erased || call.starts_with("S.st")) {
                     continue;
                 }
                 let (declared, test) = match erased {
