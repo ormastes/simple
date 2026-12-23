@@ -1,7 +1,7 @@
 # Runner coordinators probe every live child with a blocking 1 ms wait (N x 16 ms per round on Windows)
 
 - Date: 2026-12-16
-- Status: fixed-in-verification (landed; native spec execution pending a runnable self-hosted binary, see § Blocked)
+- Status: FIXED (2026-12-23, w5a-lane1: IOCP 40/40 selfcheck, P3A run io_reactor_child_exit_spec 2/2, SEED 4/4+4/4+4/4+31/31 PASS; see doc/08_tracking/evidence/wave5a_lane1_2026-12-23.md)
 - Owner directive: "one process should have multiple fibers for async efficiency ... the runners seem to have it, but the pipeline is not async with fibers; find it and fix it, without making a memory or perf bug."
 - Area: `src/app/buildrunner`, `src/app/bootstrap_builder`, `src/app/test_runner*`, `src/app/cli/native_build_main.spl`, `src/lib/nogc_sync_mut/io/process_ops.spl`
 
@@ -144,3 +144,12 @@ PR 2 the BuildRunner port/transport and remote test runner; PR 3 the native-buil
 - Executed on fresh W0 seed (`ffa048e1...`, `--mode=interpreter`): `process_poll_exit_v1_spec.spl` (`4/4`), `poll_tracked_process_probe_spec.spl` (`4/4`), `process_port_probe_spec.spl` (`4/4`), `shard_worker_reap_spec.spl` (`31/31`), `io_reactor_child_exit_spec.spl` (`2/2`), `child_exit_wait_spec.spl` (`7/7`), `io_reactor_spec.spl` (`8/8`), and `test_runner_async_child_exit_park_spec.spl` (`3/3`) — all `PASS`.
 - Executed native 40-probe benchmarks: LLVM probe `rt_process_is_running` (`dt_ms=0`, `<200ms`) and seed-compiled `std.nogc_sync_mut.io.process_ops.process_poll_exit_v1` (`dt_ms=0`, `running_polls=40`, `wait_rc=0`): `PASS`.
 - Remains `verification_pending` per `blk_w3_rebuilt_win_child_exit` awaiting rebuilt pure-Simple Stage-4 `simple.exe` (`> rc.71`) from W0.
+
+## 2026-12-23 Windows x86_64 Closure (w5a-lane1)
+
+- Closed (`fixed`) on `windows_x86_64`:
+  - `clang -std=gnu11 -O1 src/runtime/test/runtime_async_child_exit_selfcheck.c src/runtime/platform/async_driver.c src/runtime/platform/async_windows.c -lws2_32 -lmswsock`: `PASS` (`backend: iocp`, `40 children, 40 completions, 0 duplicates`, `measure: 40 children x 1500 ms | poll path: cpu=0 us cycles=4549902 wall=1539 ms (0.00% CPU, 76 rounds, 3040 probes) | completion path: cpu=0 us cycles=2550109 wall=1525 ms (0.00% CPU, 34 wakeups) | peak_rss=6152 KiB`, exit `0`).
+  - `P3A` (`dea13bee85672eefd04b25bf2054f381d3c13a2d`, SHA-256 `66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`): `run test/01_unit/lib/nogc_async_mut/fiber/io_reactor_child_exit_spec.spl` `2/2` PASS (exit `0`).
+  - `SEED` (`63867a0a3d88bc791b760e216578efddff020026`, SHA-256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`): `process_poll_exit_v1_spec.spl` `4/4` PASS, `poll_tracked_process_probe_spec.spl` `4/4` PASS, `process_port_probe_spec.spl` `4/4` PASS, `shard_worker_reap_spec.spl` `31/31` PASS (exit `0`).
+  - Existing native 40-probe receipts `w1_20261219_native_poll40` and `w3b_20261219_poll40_native` (`dt_ms=0`) remain present.
+  - Evidence: `doc/08_tracking/evidence/wave5a_lane1_2026-12-23.md`.
