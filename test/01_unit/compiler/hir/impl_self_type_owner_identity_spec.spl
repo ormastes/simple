@@ -1,0 +1,88 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `self` of an impl method is the impl's owner, on every module path
+
+Baseline and mechanism for
+`2026-12-22_stage3_mir_erased_generic_record_identity_divergence`: a Stage 3
+compiler lowered `self` of `impl Sock` to a type parameter named `Sock` when
+the module path was an SCV snapshot path, and MIR then refused every
+`self.field` with "no record identity could be inferred".
+
+The healthy shape is pinned for a plain path and for a snapshot path (the file
+path changes, the module name does not): `self`
+is the owner, methods carry owner-qualified names, and MIR lowers the field
+accesses. The last group shows the one way HIR lowering produces the failing
+shape: the parsed impl lists its own owner as a type parameter. Then `self`
+is that parameter, the methods get bare names, and MIR fails closed with the
+reported message. The parser never writes such a list for `impl Sock:`, so a
+compiler that shows this shape received a corrupt impl header.
+"""
+
+use std.spec.{describe, it, expect, expect_not}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserTypeParam, Impl}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.MirLowering
+
+val ISO_SOURCE = "pub class Sock:\n    fd: i64\n\nimpl Sock:\n    pub fn is_valid() -> bool:\n        self.fd >= 0\n\n    pub fn set_fd(v: i64):\n        self.fd = v\n\nfn main():\n    val s = Sock(fd: 3)\n    if s.is_valid():\n        s.set_fd(-1)\n"
+val ISO_SNAPSHOT_PATH = "/d/wb/build/fx2-git/build/scv/snapshots/scv-revision-v2-8dbfd0783d8bdb721a0d0996b9777caa089eac3efa26978a56216244bb22e777/src/repro.spl"
+
+fn iso_kind(kind: HirTypeKind) -> text:
+    match kind:
+        case HirTypeKind.Named(_, _): "Named"
+        case HirTypeKind.TypeParam(name, _): "TypeParam({name})"
+        case _: "other"
+
+fn iso_shape(path: text, owner_as_type_param: bool) -> text:
+    """`<method symbol>:self=<kind>` per impl method, then the MIR errors."""
+    var module = parse_full_frontend(ISO_SOURCE, path, "repro", Logger(level: 0))
+    var out = "impl_type_params={module.impls[0].type_params.len()}"
+    if owner_as_type_param:
+        var first: Impl = module.impls[0]
+        first.type_params = [ParserTypeParam(name: "Sock", bounds: [], has_default: false, default: first.type_, span: first.span, const_type: None, associated_bindings: [])]
+        module.impls[0] = first
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(module)
+    for id in hir_lowering.lowered_impl_functions.keys():
+        val function_ = hir_lowering.lowered_impl_functions[id]
+        var name = "?"
+        if val symbol = hir_lowering.symbols.get_symbol_raw(id):
+            name = symbol.name
+        out = out + " {name}:self=" + (if function_.params.len() > 0: iso_kind(function_.params[0].type_.kind) else: "none")
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _mir = mir_lowering.lower_module(hir)
+    var mir_errors = ""
+    for error in mir_lowering.errors:
+        mir_errors = mir_errors + error.message + ";"
+    out + " hir_diagnostics=" + hir_lowering.diagnostic_messages.join(";") + " mir_errors=" + mir_errors
+
+describe "self of an impl method":
+    it "is the owner on a plain module path":
+        val shape = iso_shape("repro.spl", false)
+        expect(shape).to_contain("impl_type_params=0")
+        expect(shape).to_contain("repro.Sock::is_valid:self=Named")
+        expect(shape).to_contain("repro.Sock::set_fd:self=Named")
+        expect(shape).to_contain("mir_errors=")
+        expect_not(shape.contains("no record identity"))
+        expect_not(shape.contains("TypeParam"))
+
+    it "is the owner on an SCV snapshot module path":
+        val shape = iso_shape(ISO_SNAPSHOT_PATH, false)
+        expect(shape).to_contain("impl_type_params=0")
+        expect(shape).to_contain("repro.Sock::is_valid:self=Named")
+        expect(shape).to_contain("repro.Sock::set_fd:self=Named")
+        expect_not(shape.contains("no record identity"))
+        expect_not(shape.contains("TypeParam"))
+
+describe "an impl that lists its own owner as a type parameter":
+    it "gives the failing Stage 3 shape, and MIR fails closed":
+        val shape = iso_shape("repro.spl", true)
+        expect(shape).to_contain(" is_valid:self=TypeParam(Sock)")
+        expect(shape).to_contain(" set_fd:self=TypeParam(Sock)")
+        expect(shape).to_contain("field 'fd' on erased generic value 'Sock': no record identity could be inferred at this call site")
