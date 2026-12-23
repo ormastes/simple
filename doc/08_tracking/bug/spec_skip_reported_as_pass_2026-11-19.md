@@ -218,7 +218,7 @@ column names what it needs.
 | `test/03_system/os/vulkan/board_vulkan_intel_gen12_submit_readback_system_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 | an Intel Gen12 GPU (i915) |
 | `test/05_perf/bench/pure_db_micro_spec.spl` | 7 / 0 / 0 | 6 / 0 / 1 |  |
 
-The two `remote_baremetal` specs are not changed, see the next section.
+The two `remote_baremetal` specs came later, see group A of the next section.
 
 `x86_64_elf_load_spec.spl` had one case for two things. It is two cases now: the build case fails, as before, and the
 boot case is skipped.
@@ -228,16 +228,15 @@ Not in the table: `callback_roundtrip`, `direction_a_c`, `direction_a_cpp`, `dir
 skips and the counts are the same. `rv32_multi_backend_boot_spec.spl` and the t32_hw specs 23 and 30 run no case, before
 and after (own row for imports that do not resolve).
 
-## Open for a decision of the user: when may a case skip?
+## Decided 2026-12-23 by the user: when may a case skip?
 
-Three groups. In each the proposal gives a case a new condition, or a skip where it is red today, so none is changed here.
+Three groups, done as proposed. The column "proposed" is what the specs do now. No other case got a new skip.
 
 ### A. The `blocked:` texts of the two remote_baremetal specs
 
 `remote_baremetal_library_spec.spl` and `remote_baremetal_runtime_spec.spl` build a status text and accept `ok`, `ready`,
 `skip:` and `blocked:`. A case with a `blocked:` text therefore passes. To skip or to fail in these cases is a new
-condition, so both specs stay as they are here. The change is on the branch `work/rel100-remote-baremetal-skip-c21f`.
-14 texts would become a skip or a failure of the host:
+condition. 14 texts become a skip or a failure of the host:
 
 | # | text after `blocked:` | proposed result |
 |---|---|---|
@@ -256,10 +255,11 @@ condition, so both specs stay as they are here. The change is on the branch `wor
 | 13 | wlink usb permission denied | failure: the board is there, the host is set up wrongly |
 | 14 | wlink device not connected | skip |
 
-Every other `blocked:` text becomes a failure: missing fixture ELF, no compiler backend, no or wrong output, a rejected or
+A text counts the same in every case that calls the same tool: the CH32V307 reads and the live cpuid cases skip on
+7, 8, 9 and 14 like the readiness cases. Every other `blocked:` text becomes a failure: missing fixture ELF, no compiler backend, no or wrong output, a rejected or
 lost memory write, a timeout, unknown tool output.
 
-With that branch 14 cases are skipped on this host (linux aarch64, no board): 2 by texts 1 and 2, 1 by text 3, and 11
+14 cases are skipped on this host (linux aarch64, no board): 2 by texts 1 and 2, 1 by text 3, and 11
 because `t32rem`, `openocd`, `st-info` or `wlink` is not installed. These 11 had a `skip:` text before and passed.
 
 ### B. Three notebook specs that accept a missing device
@@ -274,13 +274,12 @@ ask the lane for its status. When it is not available, they check that the statu
 | Vulkan, 3 cases | runs (this host) | passes | the same |
 | QEMU RV32, 2 cases | not seen | passes (this host) | skip when QEMU or GDB is missing, failure otherwise |
 
-The change is in commit f124f48396f of `work/rel100-printed-skip-c21f` and was taken back.
+"The driver finds a device" is `gpu_lane_probe_verdict`: the NVIDIA driver files, or a vendor Vulkan ICD and a render node.
 
 ### C. The 32 TRACE32 specs in `test/02_integration/t32_hw`
 
-146 cases. Today none runs: the import path is old, and all are tagged in-development. The results below are with a repaired
-import path, on a host without TRACE32 and without a board. The change is on the branch
-`work/rel100-t32-skip-proposal-c21f`. In every group an error that comes after the connection becomes a failure.
+146 cases, all tagged in-development; the tags stay. The results below are with the repaired import path, on a host
+without TRACE32 and without a board. In every group an error that comes after the connection becomes a failure.
 
 | specs | cases | with repaired imports, no board | proposed |
 |---|---|---|---|
@@ -297,10 +296,36 @@ import path, on a host without TRACE32 and without a board. The change is on the
   nothing skips and a missing board is red.
 - 30 cases in 40, 50, the backends and the modes are red only because the helper calls `rt_tcp_connect`, and no runtime has
   that function. With a working connection test and no other change they would pass on `expect("skipped").to_contain("skip")`.
-- Not proposed: five checks that accept both answers of the board ("error accepted" and "accepted ok") in 13, 15 and 26, and
+- With a board, a feature that is absent (AREA, DIALOG, ctypes, python, a GUI) is a failure too: a missing board is the
+  only skip condition. The dialog and screenshot cases of 23 and 30 that were never written are red then.
+- Not changed: five checks that accept both answers of the board ("error accepted" and "accepted ok") in 13, 15 and 26, and
   one in 40. What the board must answer has to be read from its manual.
 - In doubt: `40_window_reopen_spec.spl`, line 52, is red when TRACE32 refuses `Register /SpotLight`. A TRACE32 without a
   screen may refuse the window although the board is good. The manual, or a run without a screen, has to tell.
+
+### Tried in both directions
+
+Rust seed 21c05364c248, linux aarch64, no board, release aa1432a187d before and after this change, cases passed / failed / skipped:
+
+| group | before | after |
+|---|---|---|
+| A, 2 specs | 38 / 1 / 0 | 24 / 1 / 14 |
+| B, 3 specs, with the CUDA and Vulkan device | 11 / 0 / 0 | 9 / 0 / 2 |
+| C, 32 specs | 21 / 43 / 0, and 21 files stop before a case | 3 / 0 / 143 |
+
+The failure in A is old: the rv32 ELF fixture is not in the tree.
+
+- A: small programs named `t32rem`, `openocd`, `st-info`, `st-flash` and `wlink` printed the texts. 4, 5, 7 to 12 and 14
+  skip; 6, 13, an empty answer and unknown texts fail; a good answer passes the readiness cases. 1 and 2 are constants and
+  3 was seen on this host, so for these only the skip was seen.
+- B: with the device all 9 cases run. With the device hidden from the library (`CUDA_VISIBLE_DEVICES=-1`, no ICD) but the
+  driver present, all 9 fail. With the driver paths of `lane_probe_verdict.spl` changed for the test to absent files, all 9
+  skip. QEMU RV32: both cases skip without the tools; with stand-ins for QEMU and GDB both fail. A working QEMU lane was
+  not seen.
+- C: nothing at the port: 143 skip, 3 run. With `T32_HW_HOST=127.0.0.1` and no board: 0 skips, all 32 files red. With a
+  listener at the port that closes each connection: 0 skips, all 32 files red. No board was seen.
+- Vulkan sometimes does not start on this host (`vulkan-instance-init-failed`, 1 of 8 runs of the new spec). The old spec
+  passed over that; it is a failure now, because the device is there.
 
 ## Limits of the check
 
