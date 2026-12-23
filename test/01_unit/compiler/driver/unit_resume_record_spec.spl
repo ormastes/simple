@@ -44,7 +44,8 @@ use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_dir_v1, unit
     unit_resume_record_path_v1, unit_resume_record_parse_v1, unit_resume_record_publish_v1,
     unit_resume_record_load_v1, unit_resume_sweep_due_v1, unit_order_resume_adopt_v1,
     unit_order_resume_note_picks_v1,
-    unit_resume_producer_v1, unit_resume_environment_v1}
+    unit_resume_producer_v1, unit_resume_environment_v1,
+    unit_resume_environment_reason_v1, unit_resume_status_line_v1}
 
 fn ur_identity() -> text:
     "iface-fingerprint-a"
@@ -357,8 +358,9 @@ describe "cross-job unit resume":
     it "keys the record directory on the build environment":
         # @req REQ-SSPEC-COMPILER
         step("SIMPLE_NATIVE_CPU and SIMPLE_BOOTSTRAP_SKIP_MIR_OPT each move the producer")
-        val plain = unit_resume_environment_v1([("PATH", "/usr/bin")])
-        val v3 = unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_NATIVE_CPU", "x86-64-v3")])
+        val plain = unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_NATIVE_BUILD_TARGET", "x86_64-unknown-linux-gnu")])
+        val v3 = unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_NATIVE_CPU", "x86-64-v3"),
+            ("SIMPLE_NATIVE_BUILD_TARGET", "x86_64-unknown-linux-gnu")])
         val skip_opt = unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_BOOTSTRAP_SKIP_MIR_OPT", "1")])
         assert_true(plain != "" and v3 != "" and skip_opt != "")
         val args = ["native-build", "--entry", "main.spl", "-o", "out"]
@@ -389,6 +391,7 @@ describe "cross-job unit resume":
         assert_equal(unit_resume_producer_v1("scope", ["native-build", "-o", "out"], "object-producer", env), base)
         assert_true(unit_resume_producer_v1("scope", ["native-build", "-o", "other"], "object-producer", env) != base)
         assert_equal(unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_NATIVE_BUILD_THREADS", "4"),
+            ("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "1"),
             ("SIMPLE_SCV_INVENTORY_GENERATION", "7"), ("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "abc")]), env)
 
     it "turns resume off when the environment fingerprint is unavailable":
@@ -406,4 +409,21 @@ describe "cross-job unit resume":
         assert_equal(ur_job_one(root, "", [0, 1], ["capsule", "capsule"], false), 0)
         assert_equal(ur_adopt("", ur_queue(root, "queue-2"), ur_queue(root, "mir-queue-2"),
             ur_identity(), ur_contents(), false), 0)
+
+    it "turns resume off when objects depend on the host CPU":
+        # @req REQ-SSPEC-COMPILER
+        step("SIMPLE_NATIVE_CPU=native, with or without a target")
+        val native_cpu = [("PATH", "/usr/bin"), ("SIMPLE_NATIVE_CPU", " native "),
+            ("SIMPLE_NATIVE_BUILD_TARGET", "x86_64-unknown-linux-gnu")]
+        assert_equal(unit_resume_environment_v1(native_cpu), "")
+        assert_true(unit_resume_environment_reason_v1(native_cpu).contains("native"))
+        step("a CPU with no target takes the host-AVX2 path")
+        val no_target = [("PATH", "/usr/bin"), ("SIMPLE_NATIVE_CPU", "x86-64-v3")]
+        assert_equal(unit_resume_environment_v1(no_target), "")
+        assert_true(unit_resume_environment_reason_v1(no_target).contains("AVX2"))
+        step("the coordinator line names the reason, and the key parts when resume is on")
+        assert_equal(unit_resume_status_line_v1("", "scope", "object-producer", "", unit_resume_environment_reason_v1(native_cpu)),
+            "[file-worker] unit resume off (SIMPLE_NATIVE_CPU=native depends on the host CPU)")
+        assert_true(unit_resume_status_line_v1("root/unit-resume-v1/0123456789abcdef", "scope", "object-producer",
+            "fedcba9876543210", "").starts_with("[file-worker] unit resume on producer=0123456789ab scope="))
 

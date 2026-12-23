@@ -77,8 +77,6 @@ pub struct UnitResumeRecordV1:
     smf_digest: text        # sha256 of the SMF part ("" = the build wrote none)
     deps: [text]
 
-# "" = off: explicit SIMPLE_UNIT_RESUME=0/false/off, no ledger root, or no
-# producer identity (an uncacheable compiler has none).
 # The unit-resume producer: everything outside the sources that can change an
 # object. `scope` + argv is the P-E incremental producer (compiler and
 # frontend identity, lane, flags) with the thread-count flags dropped as the
@@ -101,26 +99,72 @@ pub fn unit_resume_producer_v1(scope: text, args: [text], object_producer: text,
 #   closure source's digest itself; the object witness drops the same two
 #   (native_build_ordinary_scv_environment_pair_from_snapshot_v1).
 # - SIMPLE_NATIVE_BUILD_THREADS: process count, as --threads.
+# - SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY: read only by worker admission
+#   (native_file_worker_single_unit_low_memory_admitted_from_env_v1) and the
+#   HIR-profile argument check; the release scripts set it for a 1-thread run.
 val UNIT_RESUME_ENVIRONMENT_DROPPED_V1: [text] = ["SIMPLE_SCV_INVENTORY_GENERATION",
-    "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_NATIVE_BUILD_THREADS"]
+    "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_NATIVE_BUILD_THREADS",
+    "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY"]
+
+# Why this environment cannot key a record, "" when it can. The host CPU is
+# not in the key, so the two builds whose objects depend on it get no resume:
+# SIMPLE_NATIVE_CPU=native (reaches -mcpu), and a CPU set with no
+# SIMPLE_NATIVE_BUILD_TARGET (the LLVM no-session path then asks has_avx2()).
+pub fn unit_resume_environment_reason_v1(snapshot: [(text, text)]) -> text:
+    var cpu = ""
+    var target = ""
+    var kept: [(text, text)] = []
+    for pair in snapshot:
+        if pair.0 == "SIMPLE_NATIVE_CPU":
+            cpu = pair.1.trim()
+        if pair.0 == "SIMPLE_NATIVE_BUILD_TARGET":
+            target = pair.1.trim()
+        if not UNIT_RESUME_ENVIRONMENT_DROPPED_V1.contains(pair.0):
+            kept.push(pair)
+    if cpu == "native":
+        return "SIMPLE_NATIVE_CPU=native depends on the host CPU"
+    if cpu != "" and target == "":
+        return "SIMPLE_NATIVE_CPU without SIMPLE_NATIVE_BUILD_TARGET depends on host AVX2"
+    val fingerprint = native_build_module_environment_snapshot_fingerprint_v1(kept)
+    if not fingerprint.valid:
+        return "environment fingerprint unavailable: {fingerprint.reason}"
+    ""
 
 # The module environment fingerprint (the allowlist the object cache and the
-# MIR run key use) of `snapshot` without the rows above. "" = unavailable.
+# MIR run key use) of `snapshot` without the rows above. "" = resume is off
+# (unit_resume_environment_reason_v1 says why).
 pub fn unit_resume_environment_v1(snapshot: [(text, text)]) -> text:
+    if unit_resume_environment_reason_v1(snapshot) != "":
+        return ""
     var kept: [(text, text)] = []
     for pair in snapshot:
         if not UNIT_RESUME_ENVIRONMENT_DROPPED_V1.contains(pair.0):
             kept.push(pair)
-    val fingerprint = native_build_module_environment_snapshot_fingerprint_v1(kept)
-    if not fingerprint.valid:
-        return ""
-    fingerprint.digest
+    native_build_module_environment_snapshot_fingerprint_v1(kept).digest
 
-pub fn unit_resume_environment_from_env_v1() -> text:
+# (environment, reason) of this process; exactly one of the two is "".
+pub fn unit_resume_environment_from_env_v1() -> (text, text):
     match env_list_checked():
-        case Err(_): ""
-        case Ok(snapshot): unit_resume_environment_v1(snapshot)
+        case Err(reason): ("", "environment snapshot unavailable: {reason}")
+        case Ok(snapshot): (unit_resume_environment_v1(snapshot), unit_resume_environment_reason_v1(snapshot))
 
+# The coordinator's one line per pool: the key parts as short digests, or why
+# resume is off. `dir` is unit_resume_dir_v1's answer for the same inputs.
+pub fn unit_resume_status_line_v1(dir: text, scope: text, object_producer: text, environment: text,
+        environment_reason: text) -> text:
+    if dir != "":
+        return "[file-worker] unit resume on producer={_unit_resume_producer_v1(dir).substring(0, 12)} scope={sha256_text(scope).substring(0, 12)} object={sha256_text(object_producer).substring(0, 12)} environment={environment.substring(0, 12)}"
+    var reason = "SIMPLE_UNIT_RESUME switch or no ledger root"
+    if environment_reason != "":
+        reason = environment_reason
+    elif scope == "":
+        reason = "no cache scope identity"
+    elif object_producer == "" or object_producer.starts_with("uncacheable") or object_producer.contains("unavailable"):
+        reason = "object producer identity is not cacheable"
+    "[file-worker] unit resume off ({reason})"
+
+# "" = off: explicit SIMPLE_UNIT_RESUME=0/false/off, no ledger root, or no
+# producer (unit_resume_producer_v1 gave none).
 pub fn unit_resume_dir_v1(switch_raw: text, ledger_root: text, producer: text) -> text:
     val switch = switch_raw.trim()
     if switch == "0" or switch == "false" or switch == "off":
