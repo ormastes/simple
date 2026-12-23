@@ -1,6 +1,6 @@
 # SimpleRing async-base open evidence
 
-Status: VERIFICATION_PENDING (P3) — 2026-12-20 bug-lane-4: F2 contract/overflow guards & F3 non-blocking `AsyncScheduler` poll landed; F1 (admitted Stage-4 pure-Simple binary), F2 compiler `[T; N]` static placement proof, F3 `desugar_async.spl` lowering, and F4 admitted perf/RSS baseline remain open.
+Status: OPEN (P3; 2026-12-24, vpclean-l2). Await is still lowered to block_on and there is no static placement proof; see blk_vpl2_await_poll_lowering. Earlier: VERIFICATION_PENDING (P3) — 2026-12-20 bug-lane-4: F2 contract/overflow guards & F3 non-blocking `AsyncScheduler` poll landed; F1 (admitted Stage-4 pure-Simple binary), F2 compiler `[T; N]` static placement proof, F3 `desugar_async.spl` lowering, and F4 admitted perf/RSS baseline remain open.
 
 Owner: async runtime/compiler maintainers
 

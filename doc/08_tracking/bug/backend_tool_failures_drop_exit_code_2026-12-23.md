@@ -1,6 +1,6 @@
 # Backend tool failures drop the exit code
 
-Status: open, P3. Found 2026-12-23 by reading; not reproduced.
+Status: VERIFICATION PENDING, P3. Found 2026-12-23 by reading; fixed 2026-12-24 (lane-b62) across 28 sites in 8 files under `src/compiler/70.backend`.
 
 About 30 places in `src/compiler/70.backend` report a failed clang, lld, nm or objcopy with its stderr only. A tool that
 cannot start, or is killed, leaves no stderr, and the error then ends without a reason. Examples: `baremetal_native_link.spl`

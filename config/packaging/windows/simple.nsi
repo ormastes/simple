@@ -48,6 +48,9 @@ Section "Simple Language" SEC01
     SetOutPath "$INSTDIR\src\lib"
     File /r "${SOURCE_DIR}\lib\*.*"
 
+    SetOutPath "$INSTDIR\scripts\check"
+    File "${SOURCE_DIR}\scripts\check\private_import_baseline.txt"
+
     SetOutPath "$INSTDIR\doc"
     File /nonfatal "${SOURCE_DIR}\doc\README.md"
     File /nonfatal "${SOURCE_DIR}\doc\LICENSE"
@@ -97,6 +100,8 @@ Section Uninstall
     RMDir /r "$INSTDIR\bin"
     RMDir /r "$INSTDIR\src\lib"
     RMDir "$INSTDIR\src"
+    RMDir /r "$INSTDIR\scripts\check"
+    RMDir "$INSTDIR\scripts"
     RMDir /r "$INSTDIR\doc"
     Delete "$INSTDIR\uninst.exe"
     RMDir "$INSTDIR"

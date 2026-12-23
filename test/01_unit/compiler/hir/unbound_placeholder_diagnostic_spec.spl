@@ -1,0 +1,55 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl
+# doc/08_tracking/bug/db/placeholder_without_enclosing_argument_unclear_error_2026-12-24.sdn
+#
+# When a numbered placeholder (`_1`, `_2`, ...) reaches HIR lowering unresolved
+# (no enclosing call argument or `val` initializer accepted a function), emit a
+# dedicated diagnostic naming the placeholder rule and offering an explicit
+# lambda instead of the generic `unresolved name: _1`.
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+fn lower_errors(name: text, src: text) -> [text]:
+    val parsed = parse_full_frontend(src, name, name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name)
+    lowering.lower_parser_module_unstub(parsed, false)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        msgs.push(e.message)
+    msgs
+
+describe "unbound numbered placeholder diagnostic":
+    it "reports the placeholder rule and explicit lambda hint for bare _1":
+        val src = "fn ap(f: i64, x: i64) -> i64: f + x\nfn show(v: i64) -> i64: v\nfn main() -> i64:\n    show(ap(_1, 4))\n"
+        val msgs = lower_errors("ph_unbound_1.spl", src)
+        expect(msgs.len() > 0).to_equal(true)
+        expect(msgs[0]).to_contain("E-HIR-PLACEHOLDER-001")
+        expect(msgs[0]).to_contain("_1")
+        expect(msgs[0]).to_contain("explicit lambda")
+
+    it "reports the same rule for multi-digit numbered placeholders like _12":
+        val src = "fn ap(f: i64, x: i64) -> i64: f + x\nfn show(v: i64) -> i64: v\nfn main() -> i64:\n    show(ap(_12, 4))\n"
+        val msgs = lower_errors("ph_unbound_12.spl", src)
+        expect(msgs.len() > 0).to_equal(true)
+        expect(msgs[0]).to_contain("E-HIR-PLACEHOLDER-001")
+        expect(msgs[0]).to_contain("_12")
+        expect(msgs[0]).to_contain("explicit lambda")
+
+    it "keeps ordinary underscore-prefixed names and _0 on unresolved name":
+        val msgs_0 = lower_errors("ph_zero.spl", "fn main() -> i64:\n    _0\n")
+        expect(msgs_0.len() > 0).to_equal(true)
+        expect(msgs_0[0]).to_contain("unresolved name: _0")
+        val msgs_pp = lower_errors("ph_pp.spl", "fn main() -> i64:\n    _pp\n")
+        expect(msgs_pp.len() > 0).to_equal(true)
+        expect(msgs_pp[0]).to_contain("unresolved name: _pp")
+        val msgs_1a = lower_errors("ph_1a.spl", "fn main() -> i64:\n    _1a\n")
+        expect(msgs_1a.len() > 0).to_equal(true)
+        expect(msgs_1a[0]).to_contain("unresolved name: _1a")
+
+    it "still keeps bare _ on unresolved name":
+        val msgs = lower_errors("ph_bare.spl", "fn main() -> i64:\n    _\n")
+        expect(msgs.len() > 0).to_equal(true)
+        expect(msgs[0]).to_contain("unresolved name: _")

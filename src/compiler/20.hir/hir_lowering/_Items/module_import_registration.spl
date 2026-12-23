@@ -645,7 +645,9 @@ impl HirLowering:
         val requester_path = self.module_source_path_v1()
         if private_import_is_test_importer(requester_path):
             return
-        val requester_package = module_surface_package_name_from_name(module_logical_name_from_path(self.module_filename))
+        # From the path, as the provider's: a selected composition overlay is
+        # named as the module it replaces, but its package is its own directory.
+        val requester_package = module_surface_package_name_from_name(module_logical_name_from_path(requester_path))
         val scope = member_access_scope_for_modules(
             requester_path, requester_package, imported_mod.canonical_path,
             module_surface_package_name(imported_mod), imported_mod.friends,
@@ -797,7 +799,7 @@ impl HirLowering:
             if composite.kind == "actor":
                 self.error("imported actor `{imported_name}` has no HIR SymbolKind surface mapping", import_span)
                 return selected_category
-            if composite.kind != "class" and composite.kind != "struct":
+            if composite.kind != "class" and composite.kind != "struct" and composite.kind != "bitfield":
                 self.error("unknown imported composite kind `{composite.kind}` for `{imported_name}`", import_span)
                 return selected_category
             val kind = if composite.kind == "class": SymbolKind.Class else: SymbolKind.Struct
@@ -1667,6 +1669,13 @@ impl HirLowering:
         # `false` here means `name` is still unbound.
         if self.try_register_glob_reachable_symbol(name, span):
             return true
+        # prelude_builtins_rebindable_by_transitive_import_2026-08-10 (Fable decision 7):
+        # Never bind fenced prelude builtins (`exit`, `dprint`, `panic`) from an
+        # unimported transitive module surface. Same-module definitions (e.g.
+        # kernel cstart.spl) and explicit/glob imports (e.g. `use std.io_runtime.{exit}`)
+        # are already bound before reaching this unique-owner fallback.
+        if name == "exit" or name == "dprint" or name == "panic":
+            return false
         # PKGIDX (2026-08-21): this runs per UNBOUND NAME in every function
         # body, and the sweep it replaces had no early exit (it must prove the
         # owner is unique), so the pass was O(bodies x names x registry). The
@@ -1728,7 +1737,40 @@ impl HirLowering:
         self.registering_import_symbols = true
         self.register_imported_symbol(matching_index, owner.module_name, name, name, span, true)
         self.registering_import_symbols = saved_registering_import_symbols
-        self.symbols.lookup_or_invalid(name).is_valid()
+        val resolved_ok = self.symbols.lookup_or_invalid(name).is_valid()
+        if resolved_ok and not saved_registering_import_symbols:
+            # selective_import_makes_all_functions_callable_2026-12-23 (Fable decision 10, Step 1):
+            # Warn when a bare name resolves via the unique-owner fallback from a
+            # module that this file only imported selectively (`use m.{...}` without `name`).
+            # Skip during Pass 0 (`saved_registering_import_symbols`): lowering field types
+            # of an explicitly imported struct/enum re-enters here for unlisted field types.
+            val imp_idx_self = self.lowered_surface_index()
+            if imp_idx_self >= 0 and imp_idx_self < self.module_surfaces.surfaces.len():
+                val importer_surface: ModuleSurface = self.module_surfaces.surfaces[imp_idx_self]
+                var saw_selective = false
+                var saw_glob = false
+                var ui = 0
+                while ui < importer_surface.imports.len() and
+                        ui < importer_surface.import_target_indices.len() and
+                        ui + 1 < importer_surface.import_item_offsets.len():
+                    if importer_surface.import_target_indices[ui] == matching_index:
+                        val u_start = importer_surface.import_item_offsets[ui]
+                        val u_end = importer_surface.import_item_offsets[ui + 1]
+                        if u_start == u_end:
+                            saw_glob = true
+                        else:
+                            val is_mod_alias = u_end == u_start + 1 and
+                                u_start >= 0 and
+                                u_start < importer_surface.import_item_has_alias.len() and
+                                u_start < importer_surface.import_item_names.len() and
+                                importer_surface.import_item_has_alias[u_start] and
+                                importer_surface.import_item_names[u_start] == importer_surface.imports[ui].module
+                            if not is_mod_alias:
+                                saw_selective = true
+                    ui = ui + 1
+                if saw_selective and not saw_glob:
+                    self.warning("[W-IMPORT-UNLISTED] `" + name + "` is declared in `" + owner.module_name + "` which is imported selectively without listing `" + name + "` (importer " + self.module_filename + ")", span)
+        resolved_ok
 
     me resolve_module_key(name: text) -> text:
         """Canonical modules_by_name key for an import path, or "".

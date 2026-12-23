@@ -408,6 +408,7 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
     if flat_bootstrap_enabled() and flat_bridge_trace_enabled():
         eprint("[flat-bridge] decl_count {decl_count}")
     var declaration_target_ids: Dict<text, i64> = {}
+    var dup_first_lines: Dict<text, i64> = {}
     var functions: Dict<text, ParserFunction> = {}
     var function_headers: Dict<text, ParserFunctionHeader> = {}
     var function_order: [text] = []
@@ -458,6 +459,7 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
     # source order so they can be wrapped into a synthetic `fn main` when the
     # module defines none (e.g. `-c "print(1+1)"` snippets / script-style files).
     var top_level_stmt_names: [text] = []
+    var top_assign_before_decl_lines: Dict<text, i64> = {}
     var top_level_stmt_consts: [ParserConst] = []
     var top_level_stmts: [Stmt] = []
     # M0 wiring (doc/03_plan/compiler/forwarding/
@@ -528,7 +530,15 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 var t_methods: [ParserFunction] = []
                 for t_method_id in decl_get_body(idx):
                     t_methods.push(convert_decl_method_fn(t_method_id, s_name))
-                declaration_target_ids["trait:" + s_name] = idx
+                val t_dup_key = "trait:" + s_name
+                val t_flat_span = decl_get_span(idx)
+                val t_line = if span_is_valid(t_flat_span): span_line(t_flat_span) else: span.line
+                val t_col = if span_is_valid(t_flat_span): span_col(t_flat_span) else: span.col
+                if dup_first_lines.contains(t_dup_key):
+                    parser_error_at(t_line, t_col, "duplicate trait `" + s_name + "`: defined at line " + dup_first_lines[t_dup_key].to_text() + " and again at line " + t_line.to_text())
+                else:
+                    dup_first_lines[t_dup_key] = t_line
+                declaration_target_ids[t_dup_key] = idx
                 traits[s_name] = ParserTrait(
                     name: s_name,
                     type_params: convert_decl_function_type_params(idx, span),
@@ -663,7 +673,12 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                     # `methods` stays empty: class methods are carried via the
                     # synthesized `impl` block (tag_text == "9" below), the
                     # same mechanism plain structs already use.
-                    declaration_target_ids["class:" + s_name] = idx
+                    val c_dup_key = "class:" + s_name
+                    if dup_first_lines.contains(c_dup_key):
+                        parser_error_at(s_span.line, s_span.col, "duplicate class `" + s_name + "`: defined at line " + dup_first_lines[c_dup_key].to_text() + " and again at line " + s_span.line.to_text())
+                    else:
+                        dup_first_lines[c_dup_key] = s_span.line
+                    declaration_target_ids[c_dup_key] = idx
                     classes[s_name] = ParserClass(
                         name: s_name,
                         type_params: s_type_params,
@@ -677,7 +692,12 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                         span: s_span
                     )
                 else:
-                    declaration_target_ids["struct:" + s_name] = idx
+                    val st_dup_key = "struct:" + s_name
+                    if dup_first_lines.contains(st_dup_key):
+                        parser_error_at(s_span.line, s_span.col, "duplicate struct `" + s_name + "`: defined at line " + dup_first_lines[st_dup_key].to_text() + " and again at line " + s_span.line.to_text())
+                    else:
+                        dup_first_lines[st_dup_key] = s_span.line
+                    declaration_target_ids[st_dup_key] = idx
                     structs[s_name] = ParserStruct(
                         name: s_name,
                         type_params: s_type_params,
@@ -817,7 +837,15 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             # before default fragments are parsed by that conversion.
             val e_span = make_span()
             val e_type_params = convert_decl_function_type_params(idx, e_span)
-            declaration_target_ids["enum:" + e_name] = idx
+            val e_dup_key = "enum:" + e_name
+            val e_flat_span = decl_get_span(idx)
+            val e_line = if span_is_valid(e_flat_span): span_line(e_flat_span) else: e_span.line
+            val e_col = if span_is_valid(e_flat_span): span_col(e_flat_span) else: e_span.col
+            if dup_first_lines.contains(e_dup_key):
+                parser_error_at(e_line, e_col, "duplicate enum `" + e_name + "`: defined at line " + dup_first_lines[e_dup_key].to_text() + " and again at line " + e_line.to_text())
+            else:
+                dup_first_lines[e_dup_key] = e_line
+            declaration_target_ids[e_dup_key] = idx
             enums[e_name] = ParserEnum(
                 name: e_name,
                 type_params: e_type_params,
@@ -1241,12 +1269,44 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 # Bare top-level statement: defer. If the module has no `fn main`
                 # these become a synthetic main body; otherwise they are restored
                 # as constants (previous behavior).
+                match init.kind:
+                    case ExprKind.Assign(a_target, _, _):
+                        match a_target.kind:
+                            case ExprKind.Ident(a_name):
+                                if a_name != "_" and not constants.contains(a_name) and not top_assign_before_decl_lines.contains(a_name):
+                                    val a_flat_span = decl_get_span(idx)
+                                    val a_line = if span_is_valid(a_flat_span): span_line(a_flat_span) else: 0
+                                    top_assign_before_decl_lines[a_name] = a_line
+                            case _:
+                                pass
+                    case _:
+                        pass
                 top_level_stmt_names.push(c_name)
                 top_level_stmt_consts.push(decl_const)
                 top_level_stmts.push(Stmt(kind: StmtKind.Expr(init), span: span))
             else:
-                declaration_target_ids["constant:" + c_name] = idx
+                val k_dup_key = "constant:" + c_name
+                if c_name != "_":
+                    val k_flat_span = decl_get_span(idx)
+                    val k_line = if span_is_valid(k_flat_span): span_line(k_flat_span) else: span.line
+                    val k_col = if span_is_valid(k_flat_span): span_col(k_flat_span) else: span.col
+                    if dup_first_lines.contains(k_dup_key):
+                        val k_kind = if tag_text == "5": "var" else: "val"
+                        parser_error_at(k_line, k_col, "duplicate module-level " + k_kind + " `" + c_name + "`: defined at line " + dup_first_lines[k_dup_key].to_text() + " and again at line " + k_line.to_text())
+                    else:
+                        dup_first_lines[k_dup_key] = k_line
+                declaration_target_ids[k_dup_key] = idx
                 constants[c_name] = decl_const
+                if c_name != "_" and top_assign_before_decl_lines.contains(c_name):
+                    val d_flat_span = decl_get_span(idx)
+                    val d_line = if span_is_valid(d_flat_span): span_line(d_flat_span) else: 0
+                    val d_col = if span_is_valid(d_flat_span): span_col(d_flat_span) else: 0
+                    val prev_line = top_assign_before_decl_lines[c_name]
+                    val ab_msg = if prev_line > 0 and d_line > 0:
+                        "top-level assignment to `" + c_name + "` at line " + prev_line.to_text() + " appears before its declaration at line " + d_line.to_text()
+                    else:
+                        "top-level assignment to `" + c_name + "` appears before its declaration"
+                    parser_error_at(d_line, d_col, ab_msg)
                 # If this file is later recognized as a script (it has bare
                 # expressions and no explicit main), replay its bindings in
                 # the synthetic main too. That preserves source order and
@@ -1359,7 +1419,17 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             # conversion used by other generic declarations.
             val ta_name = decl_get_name(idx)
             val ta_type = convert_flat_type(decl_get_ret_type(idx))
-            declaration_target_ids["type_alias:" + ta_name] = idx
+            val ta_dup_key = "type_alias:" + ta_name
+            val ta_flat_span = decl_get_span(idx)
+            val ta_line = if span_is_valid(ta_flat_span): span_line(ta_flat_span) else: span.line
+            val ta_col = if span_is_valid(ta_flat_span): span_col(ta_flat_span) else: span.col
+            if dup_first_lines.contains(ta_dup_key):
+                val ta_prev = dup_first_lines[ta_dup_key]
+                val ta_msg = if ta_prev > 0 and ta_line > 0: "duplicate type alias `" + ta_name + "`: defined at line " + ta_prev.to_text() + " and again at line " + ta_line.to_text() else: "duplicate type alias `" + ta_name + "`"
+                parser_error_at(ta_line, ta_col, ta_msg)
+            else:
+                dup_first_lines[ta_dup_key] = ta_line
+            declaration_target_ids[ta_dup_key] = idx
             type_aliases[ta_name] = ParserTypeAlias(
                 name: ta_name,
                 type_params: convert_decl_function_type_params(idx, span),

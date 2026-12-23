@@ -270,6 +270,9 @@ impl HirLowering:
                 val element_types: [HirType] = self.local_tuple_types.get(base_symbol_raw) ?? []
                 if index >= 0 and index < element_types.len():
                     val element_type: HirType = element_types[index]
+                    match element_type.kind:
+                        case HirTypeKind.Infer(_, _): return None
+                        case _: ()
                     return HirType(kind: element_type.kind, span: element_type.span)
         None
 
@@ -589,7 +592,7 @@ impl HirLowering:
         if self.forbid_interp_builtin_fallback and is_interp_only_builtin_fn(name):
             self.error("[E-HIR-BUILTIN-IMPORT-001] `{name}` is not imported here: it resolves only to the interpreter-only builtin, which has no native lowering; import it from its std module (e.g. `use std.io_runtime` accessors) at {span.file}:{span.line}:{span.col}", span)
             return HirExprKind.Error
-        if is_interp_builtin_fn(name) or is_bootstrap_builtin or is_result_variant or is_option_variant or is_result_or_option_type_name or is_gpu_builtin:
+        if is_interp_builtin_fn(name) or name == "exit" or is_bootstrap_builtin or is_result_variant or is_option_variant or is_result_or_option_type_name or is_gpu_builtin:
             val symbol_type = if is_bootstrap_builtin:
                 bootstrap_builtin_signature(name, span)
             else:
@@ -626,6 +629,25 @@ impl HirLowering:
                     "unresolved name: {name} at {span.file}:{span.line}:{span.col} (undeclared import from `{undecl_import_origin}`)",
                     span)
                 return HirExprKind.Error
+            # Bare numbered placeholder (`_1`, `_2`, ...) with no enclosing
+            # call argument or `val` initializer that accepts a function:
+            # emit a dedicated diagnostic naming the rule and offering an
+            # explicit lambda (decision 27). Leave bare `_` on the generic
+            # unresolved-name path (discard_assignment_spec.spl).
+            if name.len() >= 2 and name[0:1] == "_" and name[1:2] != "0":
+                var is_ph_num = true
+                var ph_i = 1
+                while ph_i < name.len():
+                    val ch = name[ph_i:ph_i + 1]
+                    if ch != "0" and ch != "1" and ch != "2" and ch != "3" and ch != "4" and ch != "5" and ch != "6" and ch != "7" and ch != "8" and ch != "9":
+                        is_ph_num = false
+                        break
+                    ph_i = ph_i + 1
+                if is_ph_num:
+                    self.error(
+                        "[E-HIR-PLACEHOLDER-001] placeholder `{name}` at {span.file}:{span.line}:{span.col} has no enclosing call argument or `val` initializer that accepts a function; use an explicit lambda (e.g. `fn(x): ...`)",
+                        span)
+                    return HirExprKind.Error
             self.error(
                 "unresolved name: {name} at {span.file}:{span.line}:{span.col}",
                 span)

@@ -28,7 +28,7 @@ Warnings are capped per rule per build: the first 10 lines, then one count
 line. Errors are never capped. The `mir_verify` pass receipt carries the
 module and diagnostic counts (`SIMPLE_PASS_RECEIPT`).
 
-## Two lowering advisories share the switch
+## Three lowering advisories share the switch
 
 `E-MIR-TYPE-Error` (an unresolved `HirTypeKind.Error` type erased to `i64` in
 `lower_type`) and `E-MIR-MATCH-GUARD` (guard-count invariant of enum-match
@@ -39,6 +39,22 @@ lowering compares `errors.len()` around each element. The driver prints them as
 capped warnings and records a `mir_lowering_advisory` receipt; other routes drop
 them. `E-MIR-TYPE-Error` advisories are rate-limited to 3 per module + function
 plus one summary line.
+
+`W-RECORD-ALIAS` reports the first write through a binding that shares a record
+with the array or dictionary it was read from:
+
+```simple
+val p = xs[0]
+p.a = 9        # native code also changes xs[0]; the interpreter does not
+```
+
+A later release gives such a `p` its own copy. Write `xs[0].a = 9` if the element
+should change, or store `p` back (`xs[0] = p`). Not reported: a write inside a
+`me` method called on `p`, in a function that takes `p` as `mut`, or in a lambda,
+and records shared by assignment, by a store or by
+`first()` / `get()`. Lines beyond the first 10 of a build are only counted
+(`SIMPLE_MIR_VERIFY_WARNING_CAP=100000` prints them all);
+`SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
 
 ## Level switch
 
