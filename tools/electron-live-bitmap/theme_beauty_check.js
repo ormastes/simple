@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+"use strict";
+// State and motion rules from the 2026-12-23 beauty review of the four theme configs.
+//   electron tools/electron-live-bitmap/theme_beauty_check.js [--root <dir holding config/themes>]
+// Each row failed on the CSS of 9ad03aad1397c.
+const { app, BrowserWindow } = require("electron");
+const fs = require("fs");
+const path = require("path");
+const repo = path.resolve(__dirname, "../..");
+const args = process.argv.slice(2);
+const rootArg = args.indexOf("--root");
+const themeRoot = rootArg >= 0 ? path.resolve(args[rootArg + 1]) : repo;
+const THEMES = ["liquid_dark", "liquid_light", "glass_dark", "glass_light"];
+function adapterCss() {
+  const spl = fs.readFileSync(path.join(repo, "src/app/ui.web/html_css.spl"), "utf8");
+  const parts = [...spl.matchAll(/^ {4}parts\.push\("((?:[^"\\]|\\.)*)"\)\r?$/gm)].map(m => JSON.parse('"' + m[1].replace(/\\'/g, "'") + '"'));
+  if (parts.length < 40) throw new Error("html_css.spl adapter shape changed");
+  return parts.join("");
+}
+function packageCss(theme) {
+  const read = p => fs.readFileSync(path.join(themeRoot, p), "utf8");
+  const family = theme.startsWith("liquid") ? "liquid" : "glass";
+  return [read(`config/themes/families/${family}/shape.css`), read(`config/themes/families/${family}/widgets/defaults.css`), read(`config/themes/${theme}/base.css`)].join("\n");
+}
+const BODY = `<div id="app">
+<div class="widget-card" style="width:860px"><div class="card-content">
+<div class="layout-hbox" style="display:flex;gap:24px;align-items:center">
+<div class="widget-switch switch-on" id="sw_on"><span class="switch-label">On</span><div class="switch-track"><div class="switch-thumb"></div></div></div>
+<div class="widget-switch" id="sw_off"><span class="switch-label">Off</span><div class="switch-track"><div class="switch-thumb"></div></div></div>
+<div class="widget-checkbox disabled" id="cb_dis"><div class="check-box"></div><span>Disabled</span></div>
+<div class="widget-radio disabled" id="ra_dis"><div class="radio-mark"></div><span>Disabled</span></div>
+<div class="widget-switch disabled" id="sw_dis"><span class="switch-label">Disabled</span><div class="switch-track"><div class="switch-thumb"></div></div></div>
+<div class="widget-checkbox" id="cb"><div class="check-box"></div><span>Box</span></div>
+</div>
+<input type="text" class="widget-textfield" id="in_dis" value="Disabled" disabled style="width:300px">
+<div class="layout-hbox" style="display:flex;gap:8px"><button class="widget-button" id="b_plain">Plain</button><button class="widget-button" id="b_dis" disabled>Locked</button><button class="widget-button primary" id="b_pri">Primary</button></div>
+<div class="widget-segmented-control"><div class="segment-item segment-active">Day</div><div class="segment-item" id="seg">Week</div></div>
+</div></div>
+<div class="wm-window focused" id="win" style="position:relative;width:300px;height:80px"><div class="wm-titlebar"><span class="wm-title">W</span></div><div class="wm-body"></div></div>
+<div class="widget-toast success" id="toast" style="position:relative;width:300px">Saved</div>
+</div>`;
+const lin = v => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+const lum = c => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+const CLEAR = "rgba(0, 0, 0, 0)";
+
+async function main() {
+  await app.whenReady();
+  const win = new BrowserWindow({ width: 900, height: 700, show: false, webPreferences: { offscreen: true } });
+  const js = code => win.webContents.executeJavaScript(code);
+  const adapter = adapterCss();
+  let failed = 0, total = 0;
+  const check = (ok, name, detail) => { total++; if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} - ${name}${ok ? "" : " :: " + detail}`); };
+  const tmp = path.join(app.getPath("temp"), "theme_beauty_check");
+  fs.mkdirSync(tmp, { recursive: true });
+  const grab = async () => { await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))"); const im = await win.webContents.capturePage(); const s = im.getSize(); const b = im.toBitmap(); const k = s.width / 900; return { ok: s.width > 0 && b.length > 0, px: (x, y) => { const i = (Math.round(y * k) * s.width + Math.round(x * k)) * 4; return [b[i + 2], b[i + 1], b[i]]; } }; };
+  for (const theme of THEMES) {
+    const dark = theme.endsWith("dark");
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${adapter}\n${packageCss(theme)}</style>
+<style id="backdrop">html, body { background: ${dark ? "#ffffff" : "#000000"} !important; } body::before, body::after { display: none !important; }</style><style>#app { padding: 0 !important; gap: 8px; }</style><style id="still">* { transition: none !important; animation: none !important; }</style></head><body>${BODY}</body></html>`;
+    const file = path.join(tmp, theme + ".html");
+    fs.writeFileSync(file, html);
+    await win.loadFile(file);
+    const g = await grab();
+    check(g.ok, `${theme}: capture is not empty`, "");
+    const r = await js(`(() => { const o = {}; for (const [k, sel] of [["on_track", "#sw_on .switch-track"], ["on_thumb", "#sw_on .switch-thumb"], ["off_track", "#sw_off .switch-track"], ["off_thumb", "#sw_off .switch-thumb"], ["in_dis", "#in_dis"], ["b_dis", "#b_dis"], ["cb_dis", "#cb_dis"], ["ra_dis", "#ra_dis"], ["sw_dis", "#sw_dis"]]) { const e = document.querySelector(sel); const q = e.getBoundingClientRect(); const c = getComputedStyle(e); o[k] = { x: q.left, y: q.top, w: q.width, h: q.height, bg: c.backgroundColor, edge: c.borderTopColor, edgeW: c.borderTopWidth, shadow: c.boxShadow, outline: c.outlineStyle }; } return o; })()`);
+    // Switch: the thumb is read against its track in both states, and "off" is never the stronger of the two.
+    const mid = b => g.px(b.x + b.w / 2, b.y + b.h / 2);
+    const onThumb = mid(r.on_thumb), offThumb = mid(r.off_thumb);
+    const onTrack = g.px(r.on_track.x + 8, r.on_track.y + r.on_track.h / 2), offTrack = g.px(r.off_track.x + r.off_track.w - 8, r.off_track.y + r.off_track.h / 2);
+    const cOn = ratio(onThumb, onTrack), cOff = ratio(offThumb, offTrack);
+    check(cOn >= 3 && cOff >= 3, `${theme}: switch thumb against its track is ${cOn.toFixed(2)}:1 on and ${cOff.toFixed(2)}:1 off (need 3)`, JSON.stringify([onThumb, onTrack, offThumb, offTrack]));
+    check(lum(offThumb) <= lum(onThumb) + 0.02, `${theme}: the off thumb is not lighter than the on thumb, so off never looks stronger than on`, JSON.stringify([onThumb, offThumb]));
+    // Disabled toggles: no box around mark and label.
+    for (const id of ["cb_dis", "ra_dis", "sw_dis"]) { const b = r[id]; const x = b.x + b.w * (id === "sw_dis" ? 0.25 : 0.75); const edge = Math.max(...[0, 0.5, 1].map(d => ratio(g.px(x, b.y + d), g.px(x, b.y - 3))), ...[0, 0.5, 1].map(d => ratio(g.px(x, b.y + b.h - d), g.px(x, b.y + b.h + 3)))); check(edge < 1.03 && b.bg === CLEAR && b.shadow === "none" && (b.edge === CLEAR || b.edgeW === "0px"), `${theme}: no box around the disabled #${id} and its label`, JSON.stringify({ edge: edge.toFixed(3), bg: b.bg, border: b.edge, shadow: b.shadow })); }
+    // Disabled field and button keep a boundary.
+    for (const id of ["in_dis", "b_dis"]) { const b = r[id]; const my = b.y + b.h / 2, outside = g.px(b.x - 3, my); const e = Math.max(...[-0.5, 0, 0.5, 1, 1.5].map(d => ratio(g.px(b.x + d, my), outside))); check(e >= 1.4 && e < 3, `${theme}: edge of the disabled #${id} is ${e.toFixed(2)}:1 against the surface (1.4 to 3)`, ""); }
+    // Motion, from the style sheet's own timing.
+    const m = await js(`(async () => { document.getElementById("still").disabled = true; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))); const o = {};
+      const dur = (e, prop) => { const c = getComputedStyle(e); const props = c.transitionProperty.split(",").map(s => s.trim()), ds = c.transitionDuration.split(",").map(s => parseFloat(s) * (s.trim().endsWith("ms") ? 1 : 1000)); let best = 0; props.forEach((p, i) => { if (p === prop || p === "all") best = Math.max(best, ds[i % ds.length]); }); return best; };
+      const b = document.getElementById("b_pri"); b.setAttribute("data-ui-focus-visible", "true"); await raf2(); o.ringNow = getComputedStyle(b).boxShadow; o.ringDur = dur(b, "box-shadow"); b.removeAttribute("data-ui-focus-visible");
+      const p = document.getElementById("b_plain"); await raf2(); p.setAttribute("data-ui-pressed", "true"); o.pressBg = dur(p, "background-color"); o.pressTr = dur(p, "transform"); p.removeAttribute("data-ui-pressed");
+      const at = async (sel, cls, frac) => { const e = document.querySelector(sel); e.classList.add(cls); await raf2(); const a = e.getAnimations()[0]; if (!a) { e.classList.remove(cls); return null; } a.pause(); const end = a.effect.getComputedTiming().endTime; a.currentTime = end * frac; await raf2(); const v = { opacity: Number(getComputedStyle(e).opacity), end }; a.cancel(); e.classList.remove(cls); await raf2(); return v; };
+      o.winClose = await at("#win", "closing", 0.6); o.toastClose = await at("#toast", "closing", 0.6); o.winOpen = await at("#win", "opening", 0.3);
+      document.getElementById("still").disabled = false; return o; })()`);
+    check(m.ringDur === 0 && /0px 0px 0px 2px/.test(m.ringNow), `${theme}: the focus ring is complete in its first frame`, JSON.stringify([m.ringDur, m.ringNow]));
+    check(m.pressBg <= 100 && m.pressTr <= 100, `${theme}: a press answers within 100 ms (fill ${m.pressBg} ms, transform ${m.pressTr} ms)`, "");
+    for (const [k, name] of [["winClose", "window"], ["toastClose", "toast"]]) check(m[k] && m[k].opacity <= 0.55, `${theme}: a closing ${name} is at most 55 % opaque after 60 % of its time (${m[k] ? m[k].opacity.toFixed(2) : "no animation"})`, "");
+    check(m.winOpen && m.winOpen.opacity >= 0.97, `${theme}: an opening window is opaque after 30 % of its time (${m.winOpen ? m.winOpen.opacity.toFixed(2) : "no animation"})`, "");
+  }
+  console.log(`${total - failed}/${total} passed`);
+  app.exit(failed ? 1 : 0);
+}
+main().catch(e => { console.error(e); app.exit(1); });
