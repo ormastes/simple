@@ -34,7 +34,13 @@ case "$0" in
   */*) self=$0 ;;
   *) echo "error: cannot find the Simple package from the name '$0'; run simple directly or give its path" >&2; exit 127 ;;
 esac
+hops=0
 while [ -L "$self" ]; do
+  hops=$((hops + 1))
+  if [ "$hops" -gt 40 ]; then
+    echo "error: too many symbolic links while resolving '$0'" >&2
+    exit 127
+  fi
   link=$(readlink "$self") || exit 127
   case "$link" in
     /*) self=$link ;;
@@ -106,6 +112,21 @@ run_selftest() {
   cp "$_bin/simple" "$_st/elsewhere/simple"
   expect "$_refusal" sh -c 'exec sh simple run 2>&1'
   rm "$_st/elsewhere/simple" "$_st/elsewhere/simple-runtime"
+
+  # A circular symlink must fail cleanly instead of looping forever.
+  # Pass the loop path as $0 via `sh -c` so the launcher's own guard runs
+  # (direct execve would hit the kernel's ELOOP before reaching the script).
+  host_symlink "$_st/links/loop_b" "$_st/links/loop_a"
+  host_symlink "$_st/links/loop_a" "$_st/links/loop_b"
+  _want_rc=127
+  _loop_err="error: too many symbolic links while resolving '$_st/links/loop_a'"
+  _got_loop=""
+  _rc_loop=0
+  _got_loop=$(cd "$_st/elsewhere" && sh -c "$(cat "$_bin/simple")" "$_st/links/loop_a" --version 2>&1) || _rc_loop=$?
+  [ "$_got_loop" = "$_loop_err" ] && [ "$_rc_loop" -eq 127 ] || {
+    echo "SELFTEST FAIL: loop_a gave rc=$_rc_loop '$_got_loop', wanted rc=127 '$_loop_err'" >&2; exit 1
+  }
+  _n=$((_n + 1))
   _want_rc=7
 
   write_launcher "$_bin/simple" simple-runtime --sdk

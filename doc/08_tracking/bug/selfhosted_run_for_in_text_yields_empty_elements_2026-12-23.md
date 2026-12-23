@@ -1,6 +1,6 @@
 # `for ch in text` gives empty texts in `run` of the self-hosted compiler
 
-- **Status:** OPEN
+- **Status:** VERIFICATION PENDING
 - **Severity:** P1 (silent wrong values)
 - **Found:** 2026-12-23 on linux aarch64, Stage 2 `12300caf1aed` (source `eefba6a212f`), command `run`
 
@@ -24,6 +24,14 @@ interpreter of the Rust seed are right too.
 The `chars` method in the same file, which works, builds its elements with `"{ch}"`. Suspected, not proven: the text
 that `to_text()` returns is freed after the call while the list still points to it. `"{ch}"` in `eval_for` is a
 candidate fix. It needs a rebuilt Stage 2 to verify; the code is the same on `release/1.0.0` today.
+
+## Fix (pending rebuilt Stage 2)
+
+`src/compiler/10.frontend/desugar/collection_desugar.spl` Pattern F rewrites `for b in s.chars()` to `for b in s`,
+which explains why both `for a in "gab"` and inline `for b in s.chars()` hit `eval_for` (`Value.String`) at
+`interpreter_control.spl:1135`, while `val cs = s.chars(); for c in cs:` hits `case "chars"` at line 1554.
+Line 1135 now uses `"{ch}"` to match `case "chars"`. Exact Stage-2 root cause and formal closure remain pending a
+rebuilt Stage 2 binary running `test/01_unit/compiler/interpreter/for_in_text_elements_spec.spl`.
 
 ## Effect on other checks
 
