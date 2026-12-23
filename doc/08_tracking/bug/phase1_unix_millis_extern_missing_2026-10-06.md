@@ -1,6 +1,6 @@
 # Phase1 Unix millisecond clock extern missing
 
-Status: verification_pending
+Status: closed
 
 The original Linux seed sweep failed the JavaScript compatibility spec with unknown extern rt_time_now_unix_millis. Its Date.now example explicitly requires registering the existing native clock rather than changing the assertion.
 
@@ -24,3 +24,5 @@ A program compiled by the admitted Stage 2 (source eefba6a212f, Cranelift) faile
 | `layout_recorder.spl` | difference times 1000 | ms in, microseconds out |
 
 The C function divides the Unix microsecond clock by 1000. No timeout, log stamp or file name is built from these functions. `clock_units.spl` compares the clocks in a native program, `js_compat_spec` in the interpreter.
+
+Closed 2026-12-23: the admitted Stage 2 (source eefba6a212f, sha256 12300caf1aed) passes `default_runtime_functions_native_spec` 8/8 with the changed list. It reads the list from the source tree, so the old compiler tests the repair.
