@@ -24,7 +24,24 @@ static void *take(size_t n)
      * the exact counts below. stale_padding_only_keeps covers that case. */
     void *p = simpleos_reclaim_alloc(&heap, n);
     memset(p, 0, simpleos_reclaim_span((SimpleosHeapBlock *)p - 1) - sizeof(SimpleosHeapBlock));
+    simpleos_collect_allocated(&col, p);
     return p;
+}
+/* free and realloc with the hooks, as the kernel calls them. */
+static void drop(void *p)
+{
+    simpleos_collect_leaving(&col, p);
+    simpleos_reclaim_free(&heap, p);
+}
+static void *resize(void *p, size_t n)
+{
+    simpleos_collect_leaving(&col, p);
+    void *q = simpleos_reclaim_realloc(&heap, p, n);
+    simpleos_collect_allocated(&col, q);
+    /* As the kernel does: old headers in the padding would read as references. */
+    size_t room = simpleos_reclaim_span((SimpleosHeapBlock *)q - 1) - sizeof(SimpleosHeapBlock);
+    memset((unsigned char *)q + n, 0, room - n);
+    return q;
 }
 static void reset(int pattern)
 {
@@ -36,6 +53,11 @@ static SimpleosCollectStatus collect(void)
 {
     SimpleosCollectSpan span = {root, root + 8};
     return simpleos_collect_run(&col, &span, 1, release);
+}
+static SimpleosCollectStatus mark(void)
+{
+    SimpleosCollectSpan span = {root, root + 8};
+    return simpleos_collect_begin(&col, &span, 1);
 }
 static uint64_t raw(const void *p) { return (uint64_t)(uintptr_t)p; }
 
@@ -136,10 +158,10 @@ static void survivors_through_older_blocks(void)
     CHECK(col.freed_blocks == 2 && c[7] == 0x77 && device[0] == 0);
     /* A young device buffer is known only to the device: pinned, it stays. */
     void *young = take(4096);
-    simpleos_collect_pin(&heap, young);
+    simpleos_collect_pin(&col, young);
     CHECK(collect() == SIMPLEOS_COLLECT_OK && col.freed_blocks == 0);
     /* Grown storage: the new block lives, the old one was released by realloc. */
-    uint64_t *grown = simpleos_reclaim_realloc(&heap, c, 4000);
+    uint64_t *grown = resize(c, 4000);
     b[0] = raw(grown) | 1;
     CHECK(collect() == SIMPLEOS_COLLECT_OK && col.freed_blocks == 0 && grown[7] == 0x77);
     older[2] = 0;
@@ -206,14 +228,201 @@ static void refuses_what_it_cannot_judge(void)
     CHECK(collect() == SIMPLEOS_COLLECT_UNARMED);
     CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
     take(64);
-    uint64_t *last = take(64);
-    size_t used = heap.used;
     SimpleosCollectSpan bad = {root + 8, root};
     CHECK(simpleos_collect_run(&col, &bad, 1, release) == SIMPLEOS_COLLECT_NO_ROOTS);
     CHECK(simpleos_collect_run(&col, NULL, 0, release) == SIMPLEOS_COLLECT_NO_ROOTS);
-    ((SimpleosHeapBlock *)last - 1)->previous = NULL;
+}
+
+/* ---- Damaged headers ---- */
+
+static SimpleosHeapBlock *head(void *p) { return (SimpleosHeapBlock *)p - 1; }
+
+/* After a bad header the collector stays off, and malloc and free go on. */
+static void stays_off(SimpleosHeapBlock *bad)
+{
+    CHECK(col.damaged == bad && !col.armed && col.cursor == NULL);
+    uint64_t freed = col.freed_blocks;
+    size_t used = heap.used;
+    CHECK(simpleos_collect_sweep(&col, SIZE_MAX, release) == 1);
+    CHECK(collect() == SIMPLEOS_COLLECT_DAMAGED && col.freed_blocks == freed && heap.used == used);
+    drop(take(CAPACITY / 2));
+}
+
+/* Block `who` of five gets the length `length`. Block 1 names 3 from its last
+ * word: believed, a length that is too short would hide that reference. */
+static void wrong_length(int who, size_t length, int reached)
+{
+    reset(0);
+    take(64);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    uint64_t *b[5];
+    for (int i = 0; i < 5; i++) { b[i] = take(256); b[i][0] = 0x10u + (unsigned)i; }
+    root[0] = raw(b[1]);
+    b[1][31] = raw(b[3]);
+    if (reached) root[1] = raw(b[who]) + 200; /* a place a short length does not cover */
+    size_t right = head(b[who])->span_flags;
+    head(b[who])->span_flags = length | SIMPLEOS_HEAP_LIVE;
+    int seen_by_mark = reached || who == 1 || who == 3;
     CHECK(collect() == SIMPLEOS_COLLECT_DAMAGED);
-    CHECK(heap.used == used && col.freed_blocks == 0);
+    if (seen_by_mark) CHECK(col.freed_blocks == 0);
+    CHECK(col.freed_blocks <= (uint64_t)who);
+    /* Never one that is still named, and nothing from the bad header on. */
+    for (int i = 0; i < 5; i++)
+        if (i == 1 || i == 3 || i >= who || seen_by_mark)
+            CHECK(b[i][0] == 0x10u + (unsigned)i && (head(b[i])->span_flags & SIMPLEOS_HEAP_LIVE));
+    head(b[who])->span_flags = right; /* or the allocator itself would trip over it */
+    stays_off(head(b[who]));
+}
+static void wrong_lengths(void)
+{
+    static const size_t lengths[] = {0, 16, 48, 96, 272, 304, 576, 592, 4096, CAPACITY * (size_t)2};
+    for (int who = 0; who < 5; who++)
+        for (int reached = 0; reached < 2; reached++)
+            for (unsigned i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++)
+                wrong_length(who, lengths[i], reached);
+}
+
+/* Bad headers between dead blocks: only the sweep gets there. */
+static void bad_header_of_a_dead_block(void)
+{
+    for (int kind = 0; kind < 4; kind++) {
+        reset(0);
+        CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+        unsigned char *b[6];
+        for (int i = 0; i < 6; i++) { b[i] = take(64); memset(b[i], 0x20 + i, 64); }
+        root[0] = raw(b[1]);
+        root[1] = raw(b[5]);
+        SimpleosHeapBlock saved = *head(b[3]);
+        if (kind == 0) head(b[3])->previous = NULL;
+        if (kind == 1) head(b[3])->previous = head(b[0]);
+        if (kind == 2) head(b[3])->span_flags |= 4;
+        if (kind == 3) head(b[3])->span_flags &= ~SIMPLEOS_HEAP_LIVE;
+        CHECK(mark() == SIMPLEOS_COLLECT_OK);
+        while (!simpleos_collect_sweep(&col, 1, release)) {}
+        CHECK(col.freed_blocks == 1 && col.kept_blocks == 1); /* 0 and 1; 2 stands beside the bad one */
+        CHECK(b[1][0] == 0x21 && b[1][63] == 0x21 && b[5][0] == 0x25 && b[5][63] == 0x25);
+        CHECK(b[2][40] == 0x22 && b[3][40] == 0x23 && b[4][40] == 0x24);
+        *head(b[3]) = saved;
+        stays_off(head(b[2]));
+    }
+}
+
+/* A free merges with free neighbours and believes their lengths. */
+static void bad_length_of_a_free_neighbour(void)
+{
+    static const size_t lengths[] = {0, 48, 256, 4096, CAPACITY * (size_t)2};
+    for (int before = 0; before < 2; before++)
+        for (unsigned i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+            reset(0);
+            CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+            void *first = take(64), *hole_before = take(256), *dead = take(256), *hole_after = take(256), *end = take(64);
+            root[0] = raw(first);
+            root[1] = raw(end);
+            drop(hole_before);
+            drop(hole_after);
+            CHECK(mark() == SIMPLEOS_COLLECT_OK);
+            SimpleosHeapBlock *bad = head(before ? hole_before : hole_after);
+            size_t right = bad->span_flags;
+            bad->span_flags = lengths[i];
+            CHECK(simpleos_collect_sweep(&col, SIZE_MAX, release) == 1 && col.freed_blocks == 0);
+            bad->span_flags = right;
+            stays_off(head(dead));
+        }
+}
+
+/* A pinned block is searched from end to end, so its length matters too. */
+static void bad_length_of_a_pinned_block(void)
+{
+    reset(0);
+    uint64_t *old = take(256);
+    take(64);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    uint64_t *young = take(64);
+    young[0] = 0x55;
+    old[31] = raw(young);
+    size_t right = head(old)->span_flags;
+    head(old)->span_flags = 96 | SIMPLEOS_HEAP_LIVE;
+    CHECK(collect() == SIMPLEOS_COLLECT_DAMAGED && col.freed_blocks == 0 && young[0] == 0x55);
+    head(old)->span_flags = right;
+    stays_off(head(old));
+}
+
+/* One bit per live block, whatever malloc, free and realloc do to the others. */
+static void bits_follow_the_blocks(void)
+{
+    reset(0);
+    void *old = take(100);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK && simpleos_collect_verify(&col));
+    void *a = take(1000), *b = take(1000), *c = take(1000), *d = take(1000);
+    CHECK(simpleos_collect_verify(&col));
+    drop(b); CHECK(simpleos_collect_verify(&col)); /* a hole */
+    void *part = take(100); CHECK(part == b && simpleos_collect_verify(&col)); /* split */
+    drop(part); CHECK(simpleos_collect_verify(&col)); /* merged with the rest behind it */
+    drop(c); CHECK(simpleos_collect_verify(&col)); /* and with the hole before it */
+    void *both = take(2000); CHECK(both == b && simpleos_collect_verify(&col));
+    a = resize(a, 200); CHECK(simpleos_collect_verify(&col)); /* smaller in place */
+    a = resize(a, 5000); CHECK(simpleos_collect_verify(&col)); /* moved */
+    a = resize(a, 9000); CHECK(simpleos_collect_verify(&col)); /* longer at the end */
+    drop(old); drop(d); drop(a); drop(both);
+    CHECK(heap.used == 0 && simpleos_collect_verify(&col));
+    /* The check must be able to fail, or it proves nothing. */
+    take(64); take(64);
+    starts[0] ^= 1;
+    CHECK(!simpleos_collect_verify(&col)); /* one missing */
+    starts[0] ^= 1 | 2;
+    CHECK(!simpleos_collect_verify(&col)); /* one too many */
+}
+
+/* An address in free space belongs to no block; one past the end still does. */
+static void address_in_free_space(void)
+{
+    reset(0);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    unsigned char *a = take(64), *hole = take(20000);
+    take(64);
+    drop(hole);
+    root[0] = raw(a) + 64;
+    root[1] = raw(hole) + 15000;
+    CHECK(collect() == SIMPLEOS_COLLECT_OK && col.kept_blocks == 1 && col.freed_blocks == 1);
+    take(20000); take(64);
+    root[0] = 0;
+    root[1] = raw(a) + 64 + 32 + 8;
+    drop(hole);
+    CHECK(collect() == SIMPLEOS_COLLECT_OK && col.kept_blocks == 0 && heap.used == 0);
+}
+
+/* Blocks pinned when the collector was armed lie at the start of the heap: the
+ * search for pinned blocks must not visit everything made since. */
+static void pinned_blocks_are_found_without_a_full_walk(void)
+{
+    reset(0);
+    uint64_t *old = take(64);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    for (int i = 0; i < 2000; i++) take(32);
+    old[1] = raw(take(64));
+    CHECK(mark() == SIMPLEOS_COLLECT_OK && col.pin_visits == 1);
+    simpleos_collect_sweep(&col, SIZE_MAX, release);
+    CHECK(col.kept_blocks == 2 && col.freed_blocks == 2000);
+    uint64_t *young = take(64);
+    simpleos_collect_pin(&col, young);
+    young[1] = raw(take(64));
+    CHECK(collect() == SIMPLEOS_COLLECT_OK && col.kept_blocks == 4 && col.freed_blocks == 0);
+}
+
+static uint64_t ticks;
+static uint64_t slow_clock(void) { return ticks += 10; }
+static void a_portion_ends_in_time(void)
+{
+    reset(0);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    for (int i = 0; i < 1000; i++) take(32);
+    CHECK(mark() == SIMPLEOS_COLLECT_OK);
+    col.clock = slow_clock;
+    col.portion_ticks = 20; /* reached at the second look */
+    CHECK(simpleos_collect_sweep(&col, SIZE_MAX, release) == 0 && col.freed_blocks == 128);
+    CHECK(simpleos_collect_sweep(&col, 5, release) == 0 && col.freed_blocks == 133);
+    col.portion_ticks = 0;
+    CHECK(simpleos_collect_sweep(&col, SIZE_MAX, release) == 1 && col.freed_blocks == 1000);
 }
 
 /* Random graph against a plain model: exactly the unreachable blocks go. The
@@ -267,39 +476,12 @@ static void random_graph(void)
             if (!live[i]) node[i] = NULL;
             else CHECK(node[i][3] == (uint64_t)i);
         }
-        CHECK(simpleos_collect_index(&col));
+        CHECK(simpleos_collect_verify(&col));
     }
 }
 
 /* ---- Between the mark and the end of the sweep ---- */
 
-/* The kernel's malloc, free and realloc, with the hooks. */
-static void *grab(size_t n)
-{
-    void *p = take(n);
-    simpleos_collect_allocated(&col, p);
-    return p;
-}
-static void drop(void *p)
-{
-    simpleos_collect_leaving(&col, p);
-    simpleos_reclaim_free(&heap, p);
-}
-static void *resize(void *p, size_t n)
-{
-    simpleos_collect_leaving(&col, p);
-    void *q = simpleos_reclaim_realloc(&heap, p, n);
-    simpleos_collect_allocated(&col, q);
-    /* As the kernel does: old headers in the padding would read as references. */
-    size_t room = simpleos_reclaim_span((SimpleosHeapBlock *)q - 1) - sizeof(SimpleosHeapBlock);
-    memset((unsigned char *)q + n, 0, room - n);
-    return q;
-}
-static SimpleosCollectStatus mark(void)
-{
-    SimpleosCollectSpan span = {root, root + 8};
-    return simpleos_collect_begin(&col, &span, 1);
-}
 static void sweep_all(void) { while (!simpleos_collect_sweep(&col, 1, release)) {} }
 static int marks_left(void)
 {
@@ -332,11 +514,11 @@ static void one_step_during_the_sweep(void)
                 if (what == 1) { b[who] = resize(b[who], 30); root[who] = raw(b[who]); }
                 if (what == 2) { b[who] = resize(b[who], 900); root[who] = raw(b[who]); }
                 unsigned char *fresh = NULL;
-                if (what >= 3) { fresh = grab(what == 3 ? 16 : 3000); memset(fresh, 0x77, 16); root[7] = raw(fresh); }
+                if (what >= 3) { fresh = take(what == 3 ? 16 : 3000); memset(fresh, 0x77, 16); root[7] = raw(fresh); }
                 CHECK(!col.cursor || simpleos_collect_is_live(col.cursor));
                 sweep_all();
                 CHECK(col.cursor == NULL && marks_left() == 0);
-                CHECK(simpleos_collect_index(&col));
+                CHECK(simpleos_collect_verify(&col));
                 int live = 0;
                 for (SimpleosHeapBlock *x = (SimpleosHeapBlock *)heap.storage; x && heap.used;
                      x = simpleos_reclaim_next(&heap, x)) live += simpleos_collect_is_live(x);
@@ -345,7 +527,7 @@ static void one_step_during_the_sweep(void)
                     if (b[i] && i != 4) CHECK(b[i][0] == 0x10 + i && b[i][29] == 0x10 + i);
                 if (fresh) CHECK(fresh[0] == 0x77 && fresh[15] == 0x77);
                 /* The next one still follows what the survivors name. */
-                uint64_t *child = grab(64);
+                uint64_t *child = take(64);
                 child[0] = 5;
                 if (b[2]) {
                     memset(b[2], 0, 24);
@@ -421,7 +603,7 @@ static void random_work_during_the_sweep(int pattern)
         unsigned what = NEXT() % 8;
         if (!p[i]) {
             size[i] = 24 + NEXT() % 2000;
-            p[i] = grab(size[i]);
+            p[i] = take(size[i]);
             memset(p[i], i & 0x3f, size[i]);
         } else if (what < 3) { p[i] = NULL; lost_since++; /* forgotten */
         } else if (what < 5) { drop(p[i]); p[i] = NULL;
@@ -446,7 +628,7 @@ static void random_work_during_the_sweep(int pattern)
         }
     }
     sweep_all();
-    CHECK(simpleos_collect_index(&col));
+    CHECK(simpleos_collect_verify(&col));
 }
 
 int main(void)
@@ -460,6 +642,14 @@ int main(void)
     shared_table_filled_late();
     stale_padding_only_keeps();
     refuses_what_it_cannot_judge();
+    wrong_lengths();
+    bad_header_of_a_dead_block();
+    bad_length_of_a_free_neighbour();
+    bad_length_of_a_pinned_block();
+    bits_follow_the_blocks();
+    address_in_free_space();
+    pinned_blocks_are_found_without_a_full_walk();
+    a_portion_ends_in_time();
     random_graph();
     one_step_during_the_sweep();
     a_second_request_waits();

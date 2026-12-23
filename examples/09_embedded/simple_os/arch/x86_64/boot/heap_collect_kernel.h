@@ -21,12 +21,14 @@ uint64_t simpleos_heap_collect_stack_top;
 #define HEAP_COLLECT_QUIET_MS 250
 #define HEAP_COLLECT_QUIET_POLLS 200000 /* without a clock */
 #define HEAP_COLLECT_PLANES 5       /* the most screen-sized buffers one repaint holds */
-#define HEAP_COLLECT_PORTION 16384  /* blocks judged between two events */
+#define HEAP_COLLECT_PORTION 16384  /* the most blocks judged between two events, */
+#define HEAP_COLLECT_PORTION_MS 4   /* and the longest time spent on them */
 #define HEAP_COLLECT_PER_ALLOCATION (SIMPLEOS_HEAP_COLLECT >= 3 ? 1 : 2)
 
 static uint64_t heap_collect_starts[SIMPLEOS_COLLECT_BITS_WORDS(SIMPLEOS_BAREMETAL_HEAP_BYTES)];
 static uint32_t heap_collect_pages[SIMPLEOS_COLLECT_PAGES(SIMPLEOS_BAREMETAL_HEAP_BYTES)];
 static void heap_collect_report_sweep(void);
+static void heap_collect_field(const char *name, uint64_t value);
 static SimpleosCollector heap_collector = {
     .heap = &_heap_state, .starts = heap_collect_starts, .pages = heap_collect_pages,
     .pattern = SIMPLEOS_HEAP_COLLECT >= 2, .clock = _bm_rdtsc,
@@ -62,6 +64,20 @@ static void heap_collect_release(void *p)
     heap_live -= heap_span(p);
     simpleos_reclaim_free(&_heap_state, p);
 }
+/* Once: after this the collector does nothing any more. */
+static void heap_collect_report_damage(const char *during)
+{
+    static int said;
+    if (!heap_collector.damaged || said) return;
+    said = 1;
+    _serial_puts_impl("[heap] collect off: bad header during=");
+    _serial_puts_impl(during);
+    heap_collect_field(" at=", (uint64_t)(uintptr_t)heap_collector.damaged);
+    heap_collect_field(" previous=", (uint64_t)(uintptr_t)heap_collector.damaged->previous);
+    heap_collect_field(" span_flags=", heap_collector.damaged->span_flags);
+    heap_collect_field(" used=", _heap_state.used);
+    _serial_puts_impl("\r\n");
+}
 static void heap_collect_sweep(size_t blocks)
 {
     uint64_t begin = _bm_rdtsc();
@@ -70,13 +86,13 @@ static void heap_collect_sweep(size_t blocks)
     heap_collect_sweep_cycles += cycles;
     if (cycles > heap_collect_longest_portion) heap_collect_longest_portion = cycles;
     if (over) heap_collect_report_sweep();
+    heap_collect_report_damage("sweep");
 }
 static void heap_collect_allocated(void *p)
 {
     if (p && heap_span(p) > heap_collect_event_request) heap_collect_event_request = heap_span(p);
-    if (!heap_collector.cursor) return;
     simpleos_collect_allocated(&heap_collector, p);
-    heap_collect_sweep(HEAP_COLLECT_PER_ALLOCATION);
+    if (heap_collector.cursor) heap_collect_sweep(HEAP_COLLECT_PER_ALLOCATION);
 }
 static void heap_collect_leaving(void *p) { simpleos_collect_leaving(&heap_collector, p); }
 static int heap_collect_finish(void)
@@ -170,6 +186,7 @@ static void heap_collect_print_finds(void)
         heap_collect_field(" owner=", (uint64_t)(uintptr_t)f.target->free_next);
         if (at < _heap_state.used) {
             const SimpleosHeapBlock *b = simpleos_collect_find(&heap_collector, (size_t)at);
+            if (!b) continue;
             const uint64_t *w = (const uint64_t *)(b + 1);
             heap_collect_field(" in=", (uint64_t)(uintptr_t)b->free_next);
             heap_collect_field(" span=", simpleos_reclaim_span(b));
@@ -216,9 +233,11 @@ static void heap_collect(const char *reason)
         heap_collect_field(" held_stack=", heap_collector.held_from_stack);
     }
     if (heap_collector.page_bitmap) heap_collect_field(" pages=", heap_collector.pages_read);
+    heap_collect_field(" pin_visits=", heap_collector.pin_visits);
     heap_collect_field(" held_owner=", (uint64_t)(uintptr_t)heap_collector.held_example_owner);
     _serial_puts_impl("\r\n");
-    if (heap_collector.pattern) heap_collect_print_finds();
+    heap_collect_report_damage("mark");
+    if (heap_collector.pattern && !heap_collector.damaged) heap_collect_print_finds();
 }
 
 static void heap_collect_report_sweep(void)
@@ -275,7 +294,9 @@ void rt_baremetal_heap_collect_tick(int64_t waiting)
     }
     if (heap_collector.cursor) {
         heap_enter();
+        heap_collector.portion_ticks = _bm_tsc_frequency_hz() / 1000 * HEAP_COLLECT_PORTION_MS;
         heap_collect_sweep(HEAP_COLLECT_PORTION);
+        heap_collector.portion_ticks = 0;
         heap_leave();
         return;
     }

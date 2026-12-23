@@ -19964,7 +19964,7 @@ int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
 
 #if SIMPLEOS_HEAP_COLLECT
 #include "heap_collect_kernel.h"
-static void heap_collect_pin(void *payload) { simpleos_collect_pin(&_heap_state, payload); }
+static void heap_collect_pin(void *payload) { simpleos_collect_pin(&heap_collector, payload); }
 #else
 void rt_baremetal_heap_collect_pages(int64_t bitmap, int64_t first, int64_t end) { (void)bitmap; (void)first; (void)end; }
 void rt_baremetal_heap_collect_arm(void) {}

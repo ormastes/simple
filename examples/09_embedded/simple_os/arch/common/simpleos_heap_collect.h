@@ -24,9 +24,15 @@
  *
  * Two phases. simpleos_collect_begin marks in one piece, with nothing running in
  * between. simpleos_collect_sweep then frees in portions while the program goes
- * on; `cursor` is the next live block to judge, NULL when the sweep is over. In
- * that time every allocation calls simpleos_collect_allocated afterwards, every
- * free and realloc simpleos_collect_leaving before. */
+ * on; `cursor` is the next live block to judge, NULL when the sweep is over.
+ * From arming on every allocation calls simpleos_collect_allocated afterwards,
+ * every free and realloc simpleos_collect_leaving before: that keeps the bits.
+ *
+ * No length is believed unchecked. The mark compares each block it reaches with
+ * the header behind it, the sweep each block it frees with both neighbours. The
+ * first one that does not fit turns the collector off for good (`damaged`).
+ * A bad header that nothing refers to is found by the sweep, when blocks before
+ * it are already free. */
 #include "simpleos_reclaim_heap.h"
 
 #define SIMPLEOS_COLLECT_PIN  ((SimpleosHeapBlock *)(uintptr_t)1) /* never freed, always scanned */
@@ -35,9 +41,9 @@
 #define SIMPLEOS_COLLECT_EXPIRED ((SimpleosHeapBlock *)(uintptr_t)4) /* held since the last mark: the sweep frees it */
 #define SIMPLEOS_COLLECT_PATTERN 0xDBu
 
-/* Side tables for a heap of `bytes`: one bit per 16 bytes for block starts,
- * and per 4 KiB page the start (in 16-byte units, plus one) of the last block
- * that begins before the page. */
+/* Side tables for a heap of `bytes`: one bit per 16 bytes, set where a live block
+ * starts, and per 4 KiB page the start (in 16-byte units, plus one) of the last
+ * live block that begins before the page. */
 #define SIMPLEOS_COLLECT_BITS_WORDS(bytes) ((bytes) / 1024 + 1)
 #define SIMPLEOS_COLLECT_PAGES(bytes) ((bytes) / 4096 + 1)
 
@@ -46,7 +52,7 @@ typedef struct { const void *from, *to; } SimpleosCollectSpan;
 typedef enum {
     SIMPLEOS_COLLECT_OK = 0,
     SIMPLEOS_COLLECT_UNARMED,
-    SIMPLEOS_COLLECT_DAMAGED,  /* a header does not add up: nothing was freed */
+    SIMPLEOS_COLLECT_DAMAGED,  /* a header does not add up: nothing is freed any more */
     SIMPLEOS_COLLECT_NO_ROOTS, /* a root range is empty or reversed: nothing was freed */
     SIMPLEOS_COLLECT_SWEEPING, /* the last sweep is not over: nothing was marked */
 } SimpleosCollectStatus;
@@ -62,9 +68,12 @@ typedef struct {
 
 typedef struct {
     SimpleosReclaimHeap *heap;
-    uint64_t *starts;       /* SIMPLEOS_COLLECT_BITS_WORDS(capacity) */
+    uint64_t *starts;       /* SIMPLEOS_COLLECT_BITS_WORDS(capacity), kept by the hooks */
     uint32_t *pages;        /* SIMPLEOS_COLLECT_PAGES(capacity) */
     int armed, pattern;
+    const SimpleosHeapBlock *damaged; /* the first header that did not add up: off for good */
+    size_t pin_end;         /* no pinned block begins at this heap offset or behind it */
+    uint64_t portion_ticks; /* of `clock`: a portion ends after this time; 0: no limit */
     SimpleosHeapBlock *work;
     SimpleosHeapBlock *cursor;
     const void *page_bitmap; /* pages of the page allocator to read as roots, or NULL */
@@ -72,6 +81,7 @@ typedef struct {
     uint64_t (*clock)(void); /* or NULL: no times */
     uint64_t took[4];        /* of the last mark: headers, roots, blocks, pattern */
     /* results of the last mark */
+    uint64_t pin_visits;               /* blocks looked at to find the pinned ones */
     uint64_t marked_bytes, held_bytes; /* reached or pinned; filled and still allocated */
     uint64_t stale_marks; /* marks an earlier sweep left behind: must stay 0 */
     /* results of its sweep so far */
@@ -102,31 +112,113 @@ static inline int simpleos_collect_is_live(const SimpleosHeapBlock *b)
     return (b->span_flags & SIMPLEOS_HEAP_LIVE) != 0;
 }
 
-/* Checks every header and builds the side tables. 0: the heap is damaged. */
-static inline int simpleos_collect_index(SimpleosCollector *c)
+/* The bits: one for the start of every live block. */
+static inline int simpleos_collect_bit(const SimpleosCollector *c, size_t at)
+{
+    return (int)(c->starts[at / 1024] >> (at / 16 % 64) & 1);
+}
+static inline void simpleos_collect_set_bit(SimpleosCollector *c, const SimpleosHeapBlock *b, int live)
+{
+    size_t at = simpleos_collect_at(c->heap, b);
+    uint64_t bit = (uint64_t)1 << (at / 16 % 64);
+    if (live) c->starts[at / 1024] |= bit;
+    else c->starts[at / 1024] &= ~bit;
+}
+/* The first live block at heap offset `at` or behind it. Reads no header, so a
+ * damaged one cannot lead it astray. */
+static inline SimpleosHeapBlock *simpleos_collect_next_live(const SimpleosCollector *c, size_t at)
+{
+    size_t word = at / 1024, end = (c->heap->used + 1023) / 1024;
+    if (word >= end) return NULL;
+    uint64_t bits = c->starts[word] & (~(uint64_t)0 << (at / 16 % 64));
+    while (!bits) {
+        if (++word >= end) return NULL;
+        bits = c->starts[word];
+    }
+    return (SimpleosHeapBlock *)(c->heap->storage + word * 1024 + (size_t)__builtin_ctzll(bits) * 16);
+}
+static inline SimpleosHeapBlock *simpleos_collect_after(const SimpleosCollector *c, const SimpleosHeapBlock *b)
+{
+    return simpleos_collect_next_live(c, simpleos_collect_at(c->heap, b) + 16);
+}
+static inline int simpleos_collect_agrees(const SimpleosCollector *c, const SimpleosHeapBlock *b)
+{
+    return (b->span_flags & 15) == (simpleos_collect_bit(c, simpleos_collect_at(c->heap, b)) ? SIMPLEOS_HEAP_LIVE : 0);
+}
+/* Do the length of `b` and the header behind it fit together? Every length is
+ * asked this before it is believed. */
+static inline int simpleos_collect_sound(const SimpleosCollector *c, const SimpleosHeapBlock *b)
+{
+    const SimpleosReclaimHeap *h = c->heap;
+    size_t at = simpleos_collect_at(h, b), span = simpleos_reclaim_span(b);
+    if (!simpleos_collect_agrees(c, b) || span < sizeof(*b) + 16 || span > h->used - at) return 0;
+    if (at + span == h->used) return h->last == b;
+    const SimpleosHeapBlock *next = (const SimpleosHeapBlock *)(h->storage + at + span);
+    return next->previous == b && simpleos_collect_agrees(c, next);
+}
+/* The same for all that a free of `b` reads: it may merge with both neighbours. */
+static inline int simpleos_collect_may_free(const SimpleosCollector *c, const SimpleosHeapBlock *b)
+{
+    const SimpleosReclaimHeap *h = c->heap;
+    size_t at = simpleos_collect_at(h, b), span = simpleos_reclaim_span(b);
+    if (!simpleos_collect_sound(c, b)) return 0;
+    if (at + span < h->used) {
+        const SimpleosHeapBlock *next = (const SimpleosHeapBlock *)(h->storage + at + span);
+        if (!simpleos_collect_is_live(next) && !simpleos_collect_sound(c, next)) return 0;
+    }
+    if (at == 0) return b->previous == NULL;
+    uint64_t before = (uint64_t)(uintptr_t)b->previous - (uint64_t)(uintptr_t)h->storage;
+    if (before >= at || (before & 15)) return 0;
+    return simpleos_reclaim_span(b->previous) == at - before && simpleos_collect_agrees(c, b->previous);
+}
+/* A header does not add up. Nothing is freed from here on, for good: the mark
+ * may have missed a reference, and a free could merge with anything. */
+static inline void simpleos_collect_damage(SimpleosCollector *c, const SimpleosHeapBlock *b)
+{
+    if (!c->damaged) c->damaged = b;
+    c->armed = 0;
+    c->cursor = NULL;
+    c->work = SIMPLEOS_COLLECT_END;
+}
+/* Walks all headers: is the heap whole, and do the bits name exactly its live
+ * blocks? For arming, pattern mode and tests; a plain mark does not do this. */
+static inline int simpleos_collect_walk(SimpleosCollector *c, int build)
 {
     SimpleosReclaimHeap *h = c->heap;
     if (h->used > h->capacity || (h->used & 15)) return 0;
-    for (size_t i = 0; i < SIMPLEOS_COLLECT_BITS_WORDS(h->used); i++) c->starts[i] = 0;
     SimpleosHeapBlock *before = NULL;
-    size_t at = 0, page = 0;
-    while (at < h->used) {
+    size_t live = 0;
+    for (size_t at = 0; at < h->used;) {
         SimpleosHeapBlock *b = (SimpleosHeapBlock *)(h->storage + at);
         size_t span = simpleos_reclaim_span(b);
         if (span < sizeof(*b) + 16 || span > h->used - at || (b->span_flags & 14) ||
             b->previous != before) return 0;
-        for (; page * 4096 <= at; page++)
-            c->pages[page] = before ? (uint32_t)(simpleos_collect_at(h, before) / 16) + 1 : 0;
-        c->starts[at / 1024] |= (uint64_t)1 << (at / 16 % 64);
+        if (build && simpleos_collect_is_live(b)) c->starts[at / 1024] |= (uint64_t)1 << (at / 16 % 64);
+        if (!simpleos_collect_agrees(c, b)) return 0;
+        live += simpleos_collect_is_live(b);
         before = b;
         at += span;
     }
-    for (; page <= h->used / 4096; page++)
-        c->pages[page] = before ? (uint32_t)(simpleos_collect_at(h, before) / 16) + 1 : 0;
-    return h->last == before;
+    for (size_t i = 0; i < SIMPLEOS_COLLECT_BITS_WORDS(h->capacity); i++)
+        for (uint64_t bits = c->starts[i]; bits; bits &= bits - 1) live--;
+    return h->last == before && live == 0;
 }
-
-/* The block that holds heap offset `at` (at < used). Needs the index. */
+static inline int simpleos_collect_verify(SimpleosCollector *c) { return simpleos_collect_walk(c, 0); }
+/* The page table for one mark, from the bits alone. */
+static inline void simpleos_collect_index_pages(SimpleosCollector *c)
+{
+    uint32_t last = 0;
+    for (size_t page = 0; page <= c->heap->used / 4096; page++) {
+        c->pages[page] = last;
+        for (size_t i = page * 4 + 4; i-- > page * 4;)
+            if (i < SIMPLEOS_COLLECT_BITS_WORDS(c->heap->capacity) && c->starts[i]) {
+                last = (uint32_t)(i * 64 + 64 - (size_t)__builtin_clzll(c->starts[i]));
+                break;
+            }
+    }
+}
+/* The last live block that begins at heap offset `at` (< used) or before it. It
+ * may end before `at`. Needs the page table. */
 static inline SimpleosHeapBlock *simpleos_collect_find(const SimpleosCollector *c, size_t at)
 {
     size_t unit = at / 16, word = unit / 64, first = at / 4096 * 4;
@@ -142,7 +234,6 @@ static inline SimpleosHeapBlock *simpleos_collect_find(const SimpleosCollector *
     uint32_t start = c->pages[at / 4096];
     return start ? (SimpleosHeapBlock *)(c->heap->storage + (size_t)(start - 1) * 16) : NULL;
 }
-
 static inline void simpleos_collect_note(SimpleosCollector *c, const SimpleosHeapBlock *b, int unaligned)
 {
     if (c->find_count == SIMPLEOS_COLLECT_FINDS) return;
@@ -155,7 +246,7 @@ static inline void simpleos_collect_note(SimpleosCollector *c, const SimpleosHea
 
 static inline void simpleos_collect_reach(SimpleosCollector *c, SimpleosHeapBlock *b)
 {
-    if (!b || !simpleos_collect_is_live(b)) return;
+    if (c->damaged) return;
     if (c->audit) {
         if (b->free_previous) return;
         uint64_t w, start = (uint64_t)(uintptr_t)(b + 1);
@@ -176,31 +267,36 @@ static inline void simpleos_collect_reach(SimpleosCollector *c, SimpleosHeapBloc
         return;
     }
     if (b->free_previous) return; /* pinned or reached already */
+    if (!simpleos_collect_sound(c, b)) { simpleos_collect_damage(c, b); return; }
     b->free_previous = c->work;
     c->work = b;
 }
 
+/* `at` lies behind the start of `b`: inside, or one past the end, which may be
+ * the header of the next block. Anything further is free space. */
+static inline void simpleos_collect_reach_from(SimpleosCollector *c, SimpleosHeapBlock *b, size_t at)
+{
+    if (!b) return;
+    if (at - simpleos_collect_at(c->heap, b) < simpleos_reclaim_span(b) + sizeof(*b))
+        simpleos_collect_reach(c, b);
+    else if (!c->damaged && !simpleos_collect_sound(c, b))
+        simpleos_collect_damage(c, b); /* too short, perhaps: it may hold `at` after all */
+}
 static inline void simpleos_collect_address(SimpleosCollector *c, size_t at)
 {
-    SimpleosHeapBlock *b = simpleos_collect_find(c, at);
-    if (!b) return;
-    simpleos_collect_reach(c, b);
+    SimpleosHeapBlock *b = simpleos_collect_find(c, at < c->heap->used ? at : c->heap->used - 1);
+    simpleos_collect_reach_from(c, b, at);
     /* Inside a header can only be one past the end of the block before. */
-    if (at - simpleos_collect_at(c->heap, b) < sizeof(*b)) simpleos_collect_reach(c, b->previous);
+    if (b && b != (SimpleosHeapBlock *)c->heap->storage && at - simpleos_collect_at(c->heap, b) < sizeof(*b))
+        simpleos_collect_reach_from(c, simpleos_collect_find(c, simpleos_collect_at(c->heap, b) - 1), at);
 }
-
 static inline void simpleos_collect_word(SimpleosCollector *c, uint64_t w)
 {
-    uint64_t base = (uint64_t)(uintptr_t)c->heap->storage, used = c->heap->used;
-    if (w - base < used) simpleos_collect_address(c, (size_t)(w - base));
-    else if (w - base < used + 8 && c->heap->last) simpleos_collect_reach(c, c->heap->last);
-    else if ((w & 7) == 0) {
-        w >>= 3;
-        if (w - base < used) simpleos_collect_address(c, (size_t)(w - base));
-        else if (w - base < used + 8 && c->heap->last) simpleos_collect_reach(c, c->heap->last);
-    }
+    uint64_t base = (uint64_t)(uintptr_t)c->heap->storage, limit = c->heap->used + 8;
+    if (c->heap->used == 0) return;
+    if (w - base < limit) simpleos_collect_address(c, (size_t)(w - base));
+    else if ((w & 7) == 0 && (w >> 3) - base < limit) simpleos_collect_address(c, (size_t)((w >> 3) - base));
 }
-
 /* Whole 8-byte words from `p`, which need not be aligned. */
 static inline void simpleos_collect_words(SimpleosCollector *c, const unsigned char *p,
                                           size_t words)
@@ -260,9 +356,8 @@ static inline void simpleos_collect_mark(SimpleosCollector *c)
 static inline void simpleos_collect_audit(SimpleosCollector *c, SimpleosHeapBlock *first)
 {
     c->audit = 1;
-    for (SimpleosHeapBlock *b = first; b; b = simpleos_reclaim_next(c->heap, b)) {
-        if (!simpleos_collect_is_live(b) || !b->free_previous ||
-            b->free_previous == SIMPLEOS_COLLECT_HELD) continue;
+    for (SimpleosHeapBlock *b = first; b; b = simpleos_collect_after(c, b)) {
+        if (!b->free_previous || b->free_previous == SIMPLEOS_COLLECT_HELD) continue;
         size_t bytes = simpleos_reclaim_span(b) - sizeof(*b);
         for (size_t shift = 1; shift < 8; shift++)
             simpleos_collect_words(c, (const unsigned char *)(b + 1) + shift, (bytes - shift) / 8);
@@ -295,36 +390,32 @@ static inline void simpleos_collect_pages(SimpleosCollector *c)
 
 /* Never free this block. `payload` must be the address the allocator returned,
  * not the aligned start of a device buffer inside it. */
-static inline void simpleos_collect_pin(SimpleosReclaimHeap *h, void *payload)
+static inline void simpleos_collect_pin(SimpleosCollector *c, void *payload)
 {
-    if (payload && (unsigned char *)payload >= h->storage &&
-        (unsigned char *)payload < h->storage + h->used)
-        ((SimpleosHeapBlock *)payload - 1)->free_previous = SIMPLEOS_COLLECT_PIN;
+    SimpleosReclaimHeap *h = c->heap;
+    if (!payload || (unsigned char *)payload < h->storage ||
+        (unsigned char *)payload >= h->storage + h->used) return;
+    SimpleosHeapBlock *b = (SimpleosHeapBlock *)payload - 1;
+    b->free_previous = SIMPLEOS_COLLECT_PIN;
+    if (simpleos_collect_at(h, b) >= c->pin_end) c->pin_end = simpleos_collect_at(h, b) + 1;
 }
-
 /* From here on newly made blocks may be freed; everything live now is pinned. */
 static inline SimpleosCollectStatus simpleos_collect_arm(SimpleosCollector *c)
 {
-    if (!simpleos_collect_index(c)) return SIMPLEOS_COLLECT_DAMAGED;
-    for (SimpleosHeapBlock *b = c->heap->used ? (SimpleosHeapBlock *)c->heap->storage : NULL; b;
-         b = simpleos_reclaim_next(c->heap, b))
-        if (simpleos_collect_is_live(b)) b->free_previous = SIMPLEOS_COLLECT_PIN;
+    for (size_t i = 0; i < SIMPLEOS_COLLECT_BITS_WORDS(c->heap->capacity); i++) c->starts[i] = 0;
+    if (!simpleos_collect_walk(c, 1)) return SIMPLEOS_COLLECT_DAMAGED;
+    for (SimpleosHeapBlock *b = simpleos_collect_next_live(c, 0); b; b = simpleos_collect_after(c, b))
+        b->free_previous = SIMPLEOS_COLLECT_PIN;
+    c->pin_end = c->heap->used;
     c->armed = 1;
     return SIMPLEOS_COLLECT_OK;
 }
-
 static inline int simpleos_collect_pattern_whole(const SimpleosHeapBlock *b)
 {
     const uint64_t *p = (const uint64_t *)(b + 1);
     const uint64_t *end = (const uint64_t *)((const unsigned char *)b + simpleos_reclaim_span(b));
     for (; p < end; p++) if (*p != 0x0101010101010101ULL * SIMPLEOS_COLLECT_PATTERN) return 0;
     return 1;
-}
-
-static inline SimpleosHeapBlock *simpleos_collect_next_live(SimpleosReclaimHeap *h, SimpleosHeapBlock *b)
-{
-    do b = simpleos_reclaim_next(h, b); while (b && !simpleos_collect_is_live(b));
-    return b;
 }
 
 static inline uint64_t simpleos_collect_time(SimpleosCollector *c, unsigned phase, uint64_t since)
@@ -340,6 +431,7 @@ static inline uint64_t simpleos_collect_time(SimpleosCollector *c, unsigned phas
 static inline SimpleosCollectStatus simpleos_collect_begin(SimpleosCollector *c,
     const SimpleosCollectSpan *roots, unsigned count)
 {
+    if (c->damaged) return SIMPLEOS_COLLECT_DAMAGED;
     if (!c->armed) return SIMPLEOS_COLLECT_UNARMED;
     if (c->cursor) return SIMPLEOS_COLLECT_SWEEPING;
     c->freed_bytes = c->freed_blocks = c->kept_bytes = c->kept_blocks = 0;
@@ -354,15 +446,18 @@ static inline SimpleosCollectStatus simpleos_collect_begin(SimpleosCollector *c,
         if (!roots[i].from || (uintptr_t)roots[i].from >= (uintptr_t)roots[i].to)
             return SIMPLEOS_COLLECT_NO_ROOTS;
     uint64_t since = simpleos_collect_time(c, 4, 0);
-    if (!simpleos_collect_index(c)) return SIMPLEOS_COLLECT_DAMAGED;
-    since = simpleos_collect_time(c, 0, since);
     SimpleosReclaimHeap *h = c->heap;
+    if (c->pattern && !simpleos_collect_verify(c)) {
+        simpleos_collect_damage(c, (SimpleosHeapBlock *)h->storage);
+        return SIMPLEOS_COLLECT_DAMAGED;
+    }
+    simpleos_collect_index_pages(c);
+    since = simpleos_collect_time(c, 0, since);
     if (!h->used) return SIMPLEOS_COLLECT_OK;
-    SimpleosHeapBlock *first = (SimpleosHeapBlock *)h->storage;
-    if (!simpleos_collect_is_live(first)) first = simpleos_collect_next_live(h, first);
+    SimpleosHeapBlock *first = simpleos_collect_next_live(c, 0);
 
     if (c->pattern)
-        for (SimpleosHeapBlock *b = first; b; b = simpleos_collect_next_live(h, b))
+        for (SimpleosHeapBlock *b = first; b; b = simpleos_collect_after(c, b))
             if (b->free_previous && b->free_previous != SIMPLEOS_COLLECT_PIN &&
                 b->free_previous != SIMPLEOS_COLLECT_HELD) {
                 c->stale_marks++;
@@ -372,18 +467,23 @@ static inline SimpleosCollectStatus simpleos_collect_begin(SimpleosCollector *c,
     for (unsigned i = 0; i < count; i++) simpleos_collect_root(c, roots[i]);
     if (c->page_bitmap) simpleos_collect_pages(c);
     since = simpleos_collect_time(c, 1, since);
-    for (SimpleosHeapBlock *b = first; b; b = simpleos_collect_next_live(h, b))
-        if (b->free_previous == SIMPLEOS_COLLECT_PIN) {
-            c->marked_bytes += simpleos_reclaim_span(b);
-            simpleos_collect_block(c, b);
-        }
+    c->pin_visits = 0;
+    for (SimpleosHeapBlock *b = first; b && !c->damaged && simpleos_collect_at(h, b) < c->pin_end;
+         b = simpleos_collect_after(c, b)) {
+        c->pin_visits++;
+        if (b->free_previous != SIMPLEOS_COLLECT_PIN) continue;
+        if (!simpleos_collect_sound(c, b)) { simpleos_collect_damage(c, b); break; }
+        c->marked_bytes += simpleos_reclaim_span(b);
+        simpleos_collect_block(c, b);
+    }
     simpleos_collect_mark(c);
+    if (c->damaged) return SIMPLEOS_COLLECT_DAMAGED;
     since = simpleos_collect_time(c, 2, since);
     if (c->pattern) {
         simpleos_collect_audit(c, first);
-        for (SimpleosHeapBlock *b = first; b; b = simpleos_collect_next_live(h, b)) {
+        for (SimpleosHeapBlock *b = first; b; b = simpleos_collect_after(c, b)) {
             if (b->free_previous == SIMPLEOS_COLLECT_HELD) b->free_previous = SIMPLEOS_COLLECT_EXPIRED;
-            else if (!b->free_previous) {
+            else if (!b->free_previous) { /* its length: verified above */
                 size_t span = simpleos_reclaim_span(b);
                 __builtin_memset(b + 1, SIMPLEOS_COLLECT_PATTERN, span - sizeof(*b));
                 b->free_previous = SIMPLEOS_COLLECT_HELD;
@@ -405,56 +505,69 @@ static inline void simpleos_collect_keep(SimpleosCollector *c, SimpleosHeapBlock
     c->kept_blocks++;
 }
 
-/* Judges up to `blocks` live blocks. `release` frees a payload (the kernel's free
- * keeps its own counters). 1: the sweep is over. */
+/* Judges up to `blocks` live blocks and stops early when `portion_ticks` have
+ * passed. `release` frees a payload (the kernel's free keeps its own counters).
+ * 1: the sweep is over. */
 static inline int simpleos_collect_sweep(SimpleosCollector *c, size_t blocks, void (*release)(void *))
 {
-    for (; c->cursor && blocks; blocks--) {
+    uint64_t begin = c->clock && c->portion_ticks ? c->clock() : 0;
+    for (size_t n = 1; c->cursor && blocks; blocks--, n++) {
         SimpleosHeapBlock *b = c->cursor;
         /* Before the release: that may merge the header of `b` away. */
-        c->cursor = simpleos_collect_next_live(c->heap, b);
-        if (b->free_previous == SIMPLEOS_COLLECT_HELD) continue;
-        if (b->free_previous && b->free_previous != SIMPLEOS_COLLECT_EXPIRED) {
+        SimpleosHeapBlock *next = simpleos_collect_after(c, b);
+        if (b->free_previous == SIMPLEOS_COLLECT_HELD) {
+            /* stays until the next mark */
+        } else if (b->free_previous && b->free_previous != SIMPLEOS_COLLECT_EXPIRED) {
             simpleos_collect_keep(c, b);
-            continue;
+        } else {
+            /* Nothing refers to `b`, so the mark never looked at its header. */
+            if (!simpleos_collect_may_free(c, b)) { simpleos_collect_damage(c, b); return 1; }
+            if (b->free_previous && !simpleos_collect_pattern_whole(b)) {
+                c->held_written++;
+                c->held_example_owner = b->free_next;
+            }
+            c->freed_bytes += simpleos_reclaim_span(b);
+            c->freed_blocks++;
+            b->free_previous = NULL;
+            simpleos_collect_set_bit(c, b, 0);
+            release(b + 1);
         }
-        if (b->free_previous && !simpleos_collect_pattern_whole(b)) {
-            c->held_written++;
-            c->held_example_owner = b->free_next;
-        }
-        c->freed_bytes += simpleos_reclaim_span(b);
-        c->freed_blocks++;
-        b->free_previous = NULL;
-        release(b + 1);
+        c->cursor = next;
+        if (begin && n % 64 == 0 && c->clock() - begin >= c->portion_ticks) break;
     }
     return c->cursor == NULL;
 }
-
-/* A new block behind the cursor would look dead to the sweep. */
+/* After every malloc and realloc. A new block behind the cursor would look dead
+ * to the sweep. */
 static inline void simpleos_collect_allocated(SimpleosCollector *c, void *payload)
 {
     SimpleosHeapBlock *b = (SimpleosHeapBlock *)payload - 1;
-    if (c->cursor && payload && b >= c->cursor && !b->free_previous)
-        b->free_previous = SIMPLEOS_COLLECT_END;
+    if (!c->armed || !payload) return;
+    simpleos_collect_set_bit(c, b, 1);
+    /* A realloc in place may have been judged already, or not yet. */
+    if (b->free_previous != SIMPLEOS_COLLECT_PIN && b->free_previous != SIMPLEOS_COLLECT_HELD)
+        b->free_previous = c->cursor && b >= c->cursor ? SIMPLEOS_COLLECT_END : NULL;
 }
-
-/* The program frees or resizes this block: its header may vanish, so the cursor
- * must not stay on it. */
+/* Before every free and realloc: the header may vanish, so the cursor must not
+ * stay on it. */
 static inline void simpleos_collect_leaving(SimpleosCollector *c, void *payload)
 {
     SimpleosHeapBlock *b = (SimpleosHeapBlock *)payload - 1;
-    if (!payload || b != c->cursor) return;
-    c->cursor = simpleos_collect_next_live(c->heap, b);
-    simpleos_collect_keep(c, b);
+    if (!c->armed || !payload) return;
+    if (b == c->cursor) {
+        c->cursor = simpleos_collect_after(c, b);
+        simpleos_collect_keep(c, b);
+    }
+    simpleos_collect_set_bit(c, b, 0);
 }
-
 /* One full collection in one piece. */
 static inline SimpleosCollectStatus simpleos_collect_run(SimpleosCollector *c,
     const SimpleosCollectSpan *roots, unsigned count, void (*release)(void *))
 {
     SimpleosCollectStatus status = simpleos_collect_begin(c, roots, count);
-    if (status == SIMPLEOS_COLLECT_OK) simpleos_collect_sweep(c, SIZE_MAX, release);
-    return status;
+    if (status != SIMPLEOS_COLLECT_OK) return status;
+    simpleos_collect_sweep(c, SIZE_MAX, release);
+    return c->damaged ? SIMPLEOS_COLLECT_DAMAGED : SIMPLEOS_COLLECT_OK;
 }
 
 #endif

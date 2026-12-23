@@ -32,7 +32,8 @@ kernel structs lack. The kernel's `rt_gc_*` functions are empty.
 - A collection runs when the live heap grew by 32 MB and no input came for 250 ms,
   or at once when less than a quarter of the heap plus 32 MB is free.
 - Interrupts are masked during a collection.
-- A damaged block header or an unusable root frees nothing and is reported.
+- An unusable root frees nothing and is reported. The first damaged block header turns
+  the collector off for good, with one line (see Damaged headers).
 
 | `SIMPLEOS_HEAP_COLLECT` | |
 |---|---|
@@ -112,8 +113,8 @@ A collection becomes two phases:
 
 1. **Mark**, between two events, interrupts masked, nothing on the stack. Every live
    block ends up reached, pinned, or dead (`free_previous` NULL).
-2. **Sweep**, from low to high addresses, in portions: some blocks per idle tick, two
-   per allocation. `cursor` names the next block to judge. Blocks before it are done.
+2. **Sweep**, from low to high addresses, in portions: per idle tick at most 16,384
+   blocks and 4 ms (the clock is read every 64 blocks), two blocks per allocation. `cursor` names the next block to judge. Blocks before it are done.
 
 ### What must hold between the two
 
@@ -129,7 +130,7 @@ A collection becomes two phases:
 | A dead block cannot come back to life | no root or reached block named it, and a program can only copy addresses it has |
 | No mark starts while `cursor` is set | the marks of the last one are still needed. A request sweeps a portion instead |
 | When an allocation fails, the whole sweep is finished and the allocation tried once more | the marks are complete, so this is safe in the middle of a repaint |
-| All headers are checked before anything is freed | a damaged heap frees nothing. The check is part of the pause for now (`headers=` in the report) |
+| No length is believed unchecked | see Damaged headers |
 
 An interrupt handler must not allocate. In the linked desktop kernel all 256 gates of
 the interrupt table lead to `_fault_handler` in `crt0.s`: assembler, serial port only,
@@ -142,15 +143,44 @@ interrupts, so no rehearsal shows this. Two checks replace the assumption:
 - malloc, free and realloc entered while one of them is running: a line on the serial
   port and halt.
 
-### The index leaves the pause as well
+### The bits
 
-One bit per live block start is kept up to date by malloc, free and realloc. The
-pause then only derives the page table from the bits and visits no dead block. The
-check of all headers then runs in portions as well, all of them before the first
-portion that frees. Only worth it if `headers=` turns out large; not written yet. An
-address in free space must not count for the live block before it, so the search
-checks the end of the block. Pattern mode also builds the bits the old way, from all
-headers, and compares. This is a commit of its own.
+One bit per 16 bytes says where a live block starts. Arming builds the bits in the only
+walk over all headers. After that malloc and realloc set the bit of the block they
+return, and free, realloc and the sweep clear the bit of the block they are about to
+give up. A split or a merge concerns free blocks only and changes no bit.
+
+- The pause derives the page table from the bits and visits no dead block.
+- The sweep and the search for pinned blocks go from bit to bit, not from length to
+  length. No pinned block begins at or behind `pin_end`, so the search ends there.
+- An address belongs to the last live block before it only if it lies inside that block
+  or at most one header past its end. Otherwise it lies in free space and names nothing.
+
+Pattern mode walks all headers before each mark and compares: every live block has its
+bit, and there are no others. A difference counts as damage.
+
+### Damaged headers
+
+A length that is too short hides references at the end of the block, and a sweep that
+followed it would free live objects. So each length is compared before it is used:
+
+| When | What must fit |
+|---|---|
+| the mark reaches a block, or starts from a pinned one | its length and flags, its bit, and the back link of the header behind it (or `last` at the end of the heap) |
+| an address lies behind the end of the block before it | the same: the length may be wrong and the address inside after all |
+| the sweep is about to free a block | the same, the length of the block before it, and the length of a free block behind it, because the free merges with both |
+
+The first header that does not fit stops the mark or the sweep. From then on the
+collector is off and malloc and free work as without it. One line is printed:
+`[heap] collect off: bad header during=mark|sweep at= previous= span_flags= used=`.
+
+What this finds later than a check of all headers would:
+
+- A bad header in a block that nothing names is found when the sweep gets there. Dead
+  blocks before it are already free by then. No reference was missed, because the mark
+  read only blocks that were compared.
+- A bad header between free blocks that no dead block touches is not found at all. The
+  allocator does not check it either, with or without the collector.
 
 ### When a collection starts
 
@@ -176,6 +206,11 @@ failed at the seventh press.
   order; free of the cursor's neighbours; a second request during the sweep; an
   allocation that only fits after the sweep; a random graph with a portion of one
   block between any two operations, compared with the collection in one piece.
+- Damaged headers: ten wrong lengths in each of five blocks, named and unnamed; wrong
+  back link, flags and live bit in a dead block; wrong length of a free neighbour and of
+  a pinned block. Each time nothing that is still named is freed, and the collector
+  stays off while malloc and free go on.
+- Bits after free, split, merge and realloc, compared with a walk over all headers.
 - Pattern mode with portions of a few blocks, so that repaints run in between.
 - Many collections in one run, so that a start that moves later each time shows.
 - Report separately, from time stamps and not from a fit: roots, mark, fill, and the
