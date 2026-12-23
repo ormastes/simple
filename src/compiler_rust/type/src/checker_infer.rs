@@ -265,14 +265,20 @@ impl TypeChecker {
                 }
             }
             Expr::If {
+                let_pattern,
                 condition,
                 then_branch,
                 else_branch,
-                ..
             } => {
                 let cond_ty = self.infer_expr(condition)?;
-                // Condition should be Bool
-                let _ = self.unify(&cond_ty, &Type::Bool);
+                match let_pattern {
+                    // `if val n = v: ..` as a value: v is an Optional, n is bound.
+                    Some(pattern) => self.bind_pattern(pattern),
+                    // Condition should be Bool
+                    None => {
+                        let _ = self.unify(&cond_ty, &Type::Bool);
+                    }
+                }
                 let then_ty = self.infer_expr(then_branch)?;
                 if let Some(else_b) = else_branch {
                     let else_ty = self.infer_expr(else_b)?;

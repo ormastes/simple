@@ -814,7 +814,7 @@ impl InterpreterBackendImpl:
                     if target_name == "" or target_name == idx_name or (end_var_name != "" and target_name == end_var_name):
                         return Ok(false)
                     val target_binding: ResolvedBinding = ctx.env.resolve_binding(target_name)
-                    if target_binding.value.is_none():
+                    if target_binding.value.is_none() or target_binding.scope_index < 0 or idx_binding.scope_index < 0:
                         return Ok(false)
                     val target_val = target_binding.value.unwrap()
 
@@ -996,7 +996,7 @@ impl InterpreterBackendImpl:
         val arr_owned = ctx.env.owns_array(arr_name, ctx.env.resolve_binding_peek(arr_name).scope_index)
         val s_binding: ResolvedBinding = ctx.env.resolve_binding(s_name)
         val arr_binding: ResolvedBinding = ctx.env.resolve_binding(arr_name)
-        if s_binding.value.is_none() or arr_binding.value.is_none():
+        if s_binding.value.is_none() or arr_binding.value.is_none() or s_binding.scope_index < 0 or arr_binding.scope_index < 0 or idx_binding.scope_index < 0:
             return Ok(false)
         var cur_s: i64 = 0
         match s_binding.value.unwrap():
@@ -1132,7 +1132,7 @@ impl InterpreterBackendImpl:
             case Value.Array(elements): items = elements
             case Value.String(s):
                 for ch in s.chars():
-                    items = items.push(backend_value_string_v1(ch.to_text()))
+                    items = items.push(backend_value_string_v1("{ch}"))
             case Value.Dict(entries):
                 for k in entries.keys():
                     items = items.push(backend_dict_key_decode_v1(k))
@@ -1634,10 +1634,10 @@ impl InterpreterBackendImpl:
                         return Ok(cleared)
                     case "pop":
                         if elements.len() == 0:
-                            return Err(BackendError.runtime_error("pop on empty array", Some(span)))
+                            return Ok(backend_value_option_v1(None))
                         val popped = elements[elements.len() - 1]
                         self.write_back(receiver, backend_value_array_v1(elements.slice(0, elements.len() - 1)), ctx, span)?
-                        return Ok(popped)
+                        return Ok(backend_value_option_v1(Some(popped)))
                     case "reverse":
                         var rev: [Value] = []
                         var ri = elements.len() - 1
@@ -1893,10 +1893,10 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_array_v1(rev2))
                     case "first":
                         if a.len() == 0:
-                            return Ok(if elements.len() == 0: Value.Nil else: elements[0])
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[0])))
                     case "last":
                         if a.len() == 0:
-                            return Ok(if elements.len() == 0: Value.Nil else: elements[elements.len() - 1])
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[elements.len() - 1])))
                     case "count_of":
                         if a.len() == 1:
                             var cnt_i = 0
@@ -2121,6 +2121,13 @@ impl InterpreterBackendImpl:
                     if val x = inner:
                         return Ok(x)
                     return Ok(a[0])
+                if a.len() == 1 and method_name == "expect":
+                    if val x = inner:
+                        return Ok(x)
+                    val expect_msg = match a[0]:
+                        case Value.String(ms): ms
+                        case _: "expect of None"
+                    return Err(BackendError.runtime_error(expect_msg, Some(span)))
             case Value.Result(ok, err):
                 if a.len() == 0:
                     match method_name:

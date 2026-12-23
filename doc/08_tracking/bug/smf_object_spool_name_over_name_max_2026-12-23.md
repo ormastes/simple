@@ -1,6 +1,6 @@
 # The SMF object spool cannot store a module with a long name
 
-- **Status:** open (fixed in source; the compiler-test gate has not been rerun)
+- **Status:** VERIFICATION PENDING (fixed in source `f08f418f3b540968b6106afbbecef7a3af723681`; the Stage 2 compiler-test gate has not been rerun)
 - **Severity:** P1 (stops the Stage 2 compiler-test gate)
 - **Component:** `src/compiler/80.driver/driver_build/smf_object_spool_v1.spl`
 
@@ -28,4 +28,13 @@ name. Shorter names are unchanged.
 ## Evidence (2026-12-23, macOS arm64, Rust seed)
 
 `test/01_unit/compiler/driver/smf_object_spool_spec.spl`: 9 of 10 without the
-fix, 10 of 10 with it. Not run on Linux, Windows or BSD; the limit is the same.
+fix, 10 of 10 with it (macOS arm64, Rust seed).
+
+## Evidence (2026-12-23, Lane A9, linux_aarch64, tip seed)
+
+Verified `f08f418f3b540968b6106afbbecef7a3af723681` on `origin/release/1.0.0 @ 417b29c71408fb3fef606a573b895401d896037c`
+(tip seed `471f3e48...`, `SIMPLE_LIB=src`, `--mode=interpreter`):
+- `test/01_unit/compiler/driver/smf_object_spool_spec.spl`: 10/10 PASS (rc 0).
+- Collision audit: `_h` is never emitted by the escaper (`__`, `_d`, `_s`, `_b`, `_c` only), so hashed stems
+  (`stem[0:120] + "_h" + sha256(name)`, 186 bytes / 188 bytes with `.o` <= 255) are disjoint from unhashed stems.
+- Remaining gate: rerun Stage 2 `compiler_cli_build`.

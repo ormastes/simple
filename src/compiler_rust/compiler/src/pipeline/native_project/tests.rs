@@ -10967,6 +10967,62 @@ fn native_module_alias_constructor_lowers_to_struct_init() {
     }
 }
 
+/// `use shapes as g` then `g.Thing.make(5)`: `g.Thing` was lowered as a value
+/// and became the receiver of a `MethodCallStatic`, so the static function got
+/// that word as its first argument (LLVM printed a pointer-sized number for
+/// the field `make` filled from `n`). It must lower to the same plain call as
+/// `use shapes.{Thing}` then `Thing.make(5)`.
+/// doc/08_tracking/bug/seed_llvm_module_alias_static_call_wrong_value_2026-12-23.md
+#[test]
+fn native_module_alias_static_call_lowers_as_a_plain_call() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const SHAPES: &str = "class Thing:\n    a: i64\n    b: i64\n\nimpl Thing:\n    static fn make(n: i64) -> Thing:\n        Thing(a: n, b: 0)\n";
+    // (static calls, plain calls of `make` with their argument counts)
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [("main.spl", entry), ("shapes.spl", SHAPES)]
+            .into_iter()
+            .map(|(name, source)| {
+                let path = root.join(name);
+                fs::write(&path, source).unwrap();
+                (path, source.to_string())
+            })
+            .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map.clone()));
+        let hir = lowerer.lower_module(&ast).expect("static call must lower");
+        let mir = crate::mir::lower_to_mir(&hir).expect("lower static call to MIR");
+        let build = mir.functions.iter().find(|function| function.name == "build").unwrap();
+        let mut static_calls = Vec::new();
+        let mut plain_calls = Vec::new();
+        for inst in build.blocks.iter().flat_map(|block| &block.instructions) {
+            match inst {
+                crate::mir::MirInst::MethodCallStatic { func_name, .. } if func_name.contains("make") => {
+                    static_calls.push(func_name.clone())
+                }
+                crate::mir::MirInst::Call { target, args, .. } if target.name().contains("make") => {
+                    plain_calls.push(args.len())
+                }
+                _ => {}
+            }
+        }
+        (static_calls, plain_calls)
+    };
+    let direct = lower("use shapes.{Thing}\n\nfn build() -> i64:\n    val t = Thing.make(5)\n    t.a\n");
+    assert_eq!(direct, (Vec::new(), vec![1]), "control: the selective import is a plain one-argument call");
+    let aliased = lower("use shapes as g\n\nfn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n");
+    assert_eq!(aliased, direct, "g.Thing.make(5) must lower like Thing.make(5)");
+}
+
 /// `alias.Type(...)` must never change what a bare `Type` means in the
 /// module: a same-named class bound there (imported from a module with the
 /// same file stem, or declared locally) refuses the construction, and a plain

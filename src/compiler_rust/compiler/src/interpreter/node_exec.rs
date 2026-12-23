@@ -13,7 +13,9 @@ use super::core_types::{
 };
 use super::async_support::await_value;
 use super::expr::evaluate_expr;
-use super::interpreter_helpers::{bind_pattern_value, handle_method_call_with_self_update, handle_functional_update};
+use super::interpreter_helpers::{
+    bind_pattern_value, counted_from_end, handle_functional_update, handle_method_call_with_self_update, write_index,
+};
 use super::interpreter_control::{
     assert_stmt_failure, exec_if, exec_while, exec_loop, exec_for, exec_match, exec_context, exec_with,
     is_condition_present,
@@ -1706,8 +1708,8 @@ fn try_assign_module_global_index(
         };
         match container {
             Value::Array(arc) => {
-                let idx = index_val.as_int()? as usize;
                 let arr = Arc::make_mut(arc);
+                let idx = write_index(index_val.as_int()?, arr.len())?;
                 arr.assign_index(idx, value);
                 synced_container = Some(container.clone());
                 Ok(None)
@@ -1720,7 +1722,7 @@ fn try_assign_module_global_index(
                 Ok(None)
             }
             Value::Tuple(tuple) => {
-                let idx = index_val.as_int()? as usize;
+                let idx = counted_from_end(index_val.as_int()?, tuple.len());
                 if idx >= tuple.len() {
                     let ctx = ErrorContext::new()
                         .with_code(codes::INDEX_OUT_OF_BOUNDS)
@@ -2427,8 +2429,8 @@ pub(crate) fn exec_assignment(
                     // used to run first, so `d["k"].v = 2` on a dict died with
                     // "cannot convert string to int" before the place path
                     // below could handle it.
-                    let idx = index_value.as_int()? as usize;
                     let items = Arc::make_mut(&mut values);
+                    let idx = counted_from_end(index_value.as_int()?, items.len());
                     if idx >= items.len() {
                         let ctx = ErrorContext::new()
                             .with_code(codes::INVALID_ASSIGNMENT)
@@ -2824,7 +2826,11 @@ pub(crate) fn exec_assignment(
                 && matches!(env.get(container_name), Some(Value::Array(_)))
                 && super::interpreter_helpers::owns_global_binding(container_name, env)
             {
-                let idx = index_val.as_int()? as usize;
+                let len = match env.get(container_name) {
+                    Some(Value::Array(items)) => items.len(),
+                    _ => 0,
+                };
+                let idx = write_index(index_val.as_int()?, len)?;
                 if super::interpreter_helpers::release_global_aliases(container_name, env) {
                     if let Some(Value::Array(arc)) = env.get_mut(container_name) {
                         crate::perf_counters::bump(&crate::perf_counters::INDEX_STORE_GLOBAL_IN_PLACE, 1);
@@ -2861,22 +2867,15 @@ pub(crate) fn exec_assignment(
                     match slot {
                         Value::ByteArray(arc) => {
                             if let Some(bytes) = Arc::get_mut(arc) {
-                                let idx = index_val.as_int()? as usize;
                                 let byte = value.as_int()? as u8;
-                                if idx < bytes.len() {
-                                    bytes[idx] = byte;
-                                } else {
-                                    while bytes.len() < idx {
-                                        bytes.push(0);
-                                    }
-                                    bytes.push(byte);
-                                }
+                                let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                bytes[idx] = byte;
                                 return Ok(Control::Next);
                             }
                         }
                         Value::Array(arc) => {
                             if let Some(arr) = Arc::get_mut(arc) {
-                                let idx = index_val.as_int()? as usize;
+                                let idx = write_index(index_val.as_int()?, arr.len())?;
                                 arr.assign_index(idx, value);
                                 return Ok(Control::Next);
                             }
@@ -2910,14 +2909,14 @@ pub(crate) fn exec_assignment(
                             crate::perf_counters::trace_array("index_store_cow", container_name, arc.len());
                         }
                         let arr = Arc::make_mut(&mut arc);
-                        let idx = index_val.as_int()? as usize;
+                        let idx = write_index(index_val.as_int()?, arr.len())?;
                         arr.assign_index(idx, value);
                         Value::Array(arc)
                     }
                     // Fixed-size array module state (`var t: [T; N]`): in-bounds
                     // element write only; the size is part of the type.
                     Value::FixedSizeArray { size, mut data } => {
-                        let idx = index_val.as_int()? as usize;
+                        let idx = counted_from_end(index_val.as_int()?, data.len());
                         if idx >= data.len() {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INDEX_OUT_OF_BOUNDS)
@@ -2939,17 +2938,10 @@ pub(crate) fn exec_assignment(
                     // `Value::ByteArray`; `var buf = rt_bytes_alloc(n); buf[i] = b`
                     // must work like the field paths below. Frozen stays rejected.
                     Value::ByteArray(mut arc) => {
-                        let idx = index_val.as_int()? as usize;
                         let byte = value.as_int()? as u8;
                         let bytes = Arc::make_mut(&mut arc);
-                        if idx < bytes.len() {
-                            bytes[idx] = byte;
-                        } else {
-                            while bytes.len() < idx {
-                                bytes.push(0);
-                            }
-                            bytes.push(byte);
-                        }
+                        let idx = write_index(index_val.as_int()?, bytes.len())?;
+                        bytes[idx] = byte;
                         Value::ByteArray(arc)
                     }
                     Value::Dict(mut dict) => {
@@ -2959,7 +2951,7 @@ pub(crate) fn exec_assignment(
                         Value::Dict(dict)
                     }
                     Value::Tuple(mut tup) => {
-                        let idx = index_val.as_int()? as usize;
+                        let idx = counted_from_end(index_val.as_int()?, tup.len());
                         if idx < tup.len() {
                             tup[idx] = value;
                             Value::Tuple(tup)
@@ -3087,7 +3079,7 @@ pub(crate) fn exec_assignment(
                                 match slot {
                                     Value::Array(arc) => {
                                         if let Some(arr) = Arc::get_mut(arc) {
-                                            let idx = index_val.as_int()? as usize;
+                                            let idx = write_index(index_val.as_int()?, arr.len())?;
                                             arr.assign_index(idx, value);
                                             return Ok(Control::Next);
                                         }
@@ -3099,16 +3091,9 @@ pub(crate) fn exec_assignment(
                                     // 33 MB fill loop into a hang.
                                     Value::ByteArray(arc) => {
                                         if let Some(bytes) = Arc::get_mut(arc) {
-                                            let idx = index_val.as_int()? as usize;
                                             let byte = value.as_int()? as u8;
-                                            if idx < bytes.len() {
-                                                bytes[idx] = byte;
-                                            } else {
-                                                while bytes.len() < idx {
-                                                    bytes.push(0);
-                                                }
-                                                bytes.push(byte);
-                                            }
+                                            let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                            bytes[idx] = byte;
                                             return Ok(Control::Next);
                                         }
                                     }
@@ -3136,15 +3121,16 @@ pub(crate) fn exec_assignment(
                             // taking the field lock: index_val could reference this
                             // same instance, and re-entering its RwLock inside
                             // field_mut would deadlock.
-                            let pre_idx = index_val.as_int().ok().map(|v| v as usize);
+                            let pre_idx = index_val.as_int().ok();
                             let pre_key = index_val.to_key_string();
                             let mutated = instance.field_mut(field_name, |slot| -> Result<(), CompileError> {
                                 match slot {
                                     Value::Array(arc) => {
-                                        let idx = pre_idx.ok_or_else(|| {
+                                        let raw = pre_idx.ok_or_else(|| {
                                             CompileError::semantic("array index must be an integer".to_string())
                                         })?;
                                         let arr = Arc::make_mut(arc);
+                                        let idx = write_index(raw, arr.len())?;
                                         arr.assign_index(idx, value.clone());
                                         Ok(())
                                     }
@@ -3161,28 +3147,23 @@ pub(crate) fn exec_assignment(
                                     // Frozen variants are deliberately NOT accepted:
                                     // rejecting a write to a frozen buffer is correct.
                                     Value::ByteArray(arc) => {
-                                        let idx = pre_idx.ok_or_else(|| {
+                                        let raw = pre_idx.ok_or_else(|| {
                                             CompileError::semantic("array index must be an integer".to_string())
                                         })?;
                                         let byte = value.as_int()? as u8;
                                         let bytes = Arc::make_mut(arc);
-                                        if idx < bytes.len() {
-                                            bytes[idx] = byte;
-                                        } else {
-                                            while bytes.len() < idx {
-                                                bytes.push(0);
-                                            }
-                                            bytes.push(byte);
-                                        }
+                                        let idx = write_index(raw, bytes.len())?;
+                                        bytes[idx] = byte;
                                         Ok(())
                                     }
                                     // A fixed-size array has a declared length that an
                                     // index assignment must not change, so an
                                     // out-of-range index is an error rather than a grow.
                                     Value::FixedSizeArray { data, .. } => {
-                                        let idx = pre_idx.ok_or_else(|| {
+                                        let raw = pre_idx.ok_or_else(|| {
                                             CompileError::semantic("array index must be an integer".to_string())
                                         })?;
+                                        let idx = counted_from_end(raw, data.len());
                                         if idx < data.len() {
                                             data[idx] = value.clone();
                                             Ok(())
@@ -3207,9 +3188,10 @@ pub(crate) fn exec_assignment(
                                         Ok(())
                                     }
                                     Value::Tuple(tup) => {
-                                        let idx = pre_idx.ok_or_else(|| {
+                                        let raw = pre_idx.ok_or_else(|| {
                                             CompileError::semantic("tuple index must be an integer".to_string())
                                         })?;
+                                        let idx = counted_from_end(raw, tup.len());
                                         if idx < tup.len() {
                                             tup[idx] = value.clone();
                                             Ok(())
@@ -3265,7 +3247,7 @@ pub(crate) fn exec_assignment(
                                 let new_container = match container {
                                     Value::Array(mut arc) => {
                                         let arr = Arc::make_mut(&mut arc);
-                                        let idx = index_val.as_int()? as usize;
+                                        let idx = write_index(index_val.as_int()?, arr.len())?;
                                         arr.assign_index(idx, value);
                                         Value::Array(arc)
                                     }
@@ -3275,21 +3257,14 @@ pub(crate) fn exec_assignment(
                                     // not a `Value::Array`). Frozen variants stay
                                     // rejected on purpose.
                                     Value::ByteArray(mut arc) => {
-                                        let idx = index_val.as_int()? as usize;
                                         let byte = value.as_int()? as u8;
                                         let bytes = Arc::make_mut(&mut arc);
-                                        if idx < bytes.len() {
-                                            bytes[idx] = byte;
-                                        } else {
-                                            while bytes.len() < idx {
-                                                bytes.push(0);
-                                            }
-                                            bytes.push(byte);
-                                        }
+                                        let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                        bytes[idx] = byte;
                                         Value::ByteArray(arc)
                                     }
                                     Value::FixedSizeArray { mut data, size } => {
-                                        let idx = index_val.as_int()? as usize;
+                                        let idx = counted_from_end(index_val.as_int()?, data.len());
                                         if idx < data.len() {
                                             data[idx] = value;
                                             Value::FixedSizeArray { data, size }
@@ -3315,7 +3290,7 @@ pub(crate) fn exec_assignment(
                                         Value::Dict(dict)
                                     }
                                     Value::Tuple(mut tup) => {
-                                        let idx = index_val.as_int()? as usize;
+                                        let idx = counted_from_end(index_val.as_int()?, tup.len());
                                         if idx < tup.len() {
                                             tup[idx] = value;
                                             Value::Tuple(tup)
@@ -3418,7 +3393,7 @@ pub(crate) fn exec_assignment(
                         match slot {
                             Value::Array(arc) => {
                                 let arr = Arc::make_mut(arc);
-                                let idx = index_val.as_int()? as usize;
+                                let idx = write_index(index_val.as_int()?, arr.len())?;
                                 arr.assign_index(idx, value);
                             }
                             // Same runtime-allocator buffer case as the
@@ -3427,20 +3402,13 @@ pub(crate) fn exec_assignment(
                             // not a `Value::Array`). Frozen variants stay
                             // rejected on purpose.
                             Value::ByteArray(arc) => {
-                                let idx = index_val.as_int()? as usize;
                                 let byte = value.as_int()? as u8;
                                 let bytes = Arc::make_mut(arc);
-                                if idx < bytes.len() {
-                                    bytes[idx] = byte;
-                                } else {
-                                    while bytes.len() < idx {
-                                        bytes.push(0);
-                                    }
-                                    bytes.push(byte);
-                                }
+                                let idx = write_index(index_val.as_int()?, bytes.len())?;
+                                bytes[idx] = byte;
                             }
                             Value::FixedSizeArray { data, .. } => {
-                                let idx = index_val.as_int()? as usize;
+                                let idx = counted_from_end(index_val.as_int()?, data.len());
                                 if idx < data.len() {
                                     data[idx] = value;
                                 } else {
