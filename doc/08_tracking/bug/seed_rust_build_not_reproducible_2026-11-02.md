@@ -1,7 +1,7 @@
 # seed_rust_build_not_reproducible_2026-11-02
 
 **Severity:** P3 (perf and reproducibility. Blocks the fixpoint/reproducible-bootstrap story.)
-**Status: wait-verify
+**Status: wait-verify** (2026-12-23: fixed and proven on Linux; Windows and Stage 3 checks remain)
 
 ## Observation
 I built `cargo build --profile bootstrap -p simple-driver --features llvm` twice from identical
@@ -53,3 +53,11 @@ probe for this lane. No in-lane change.
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `/Brepro` and `/DEBUG:NONE` verified in source and `seed_rust_build_reproducible_spec.spl` 3/3 PASS; awaits full two-build digest compare and stage3 verification.
+
+## 2026-12-23: second cause found and fixed (linux_aarch64)
+
+The vendored mimalloc compiles `__DATE__` and `__TIME__` into its banner, so two builds of one commit differed in that
+string and in the build ID. `SOURCE_DATE_EPOCH = "0"` under `[env]` in `src/compiler_rust/.cargo/config.toml` fixes it:
+two clean builds of `fe4c5656b3438f52eafa26ecd4afc735981e8332` are byte-identical.
+
+Remaining: the same two builds on Windows, and the Stage 3 check. Details: `doc/08_tracking/evidence/vpclean_l3b_2026-12-23.md`.

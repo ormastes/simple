@@ -19,7 +19,7 @@ Expected: rc 0, and the program prints `a`.
 | Route | Result |
 |---|---|
 | `compile --backend=llvm`, Stage 2 `12300caf...` (source `eefba6a212f`), this fixture and hello world | rc 1, empty error |
-| the same, hello world, Stage 2 `c977f89e...` (source `92c632e24ed`, not admitted) | rc 1, empty error |
+| the same, hello world, Stage 2 `c977f89e...` (source `92c632e24ed`, not admitted; not evidence: built by a faulty seed) | rc 1, empty error |
 | hello world without `--format`, or with `--emit=object`, `--emit=llvm-ir` or `--opt-level=none` (`12300caf...`) | rc 1, empty error |
 | `compile --backend=cranelift` (`12300caf...`), fixture and hello world | rc 0, output correct |
 | `native-build --backend llvm` (`12300caf...`), fixture and hello world | rc 0, output correct |
