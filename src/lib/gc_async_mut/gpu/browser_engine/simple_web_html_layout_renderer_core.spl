@@ -1183,7 +1183,8 @@ fn compute_styles(nodes: [HNode], rules: Rules, child_index: HtmlChildIndex, tra
 # The #text leaf at the `first` (or last) edge of node `idx` when `idx` is a
 # text node or a chain of plain inline elements ending in one; -1 otherwise
 # (a block, an inline-block, a replaced element, a `<br>`, a gap of display
-# none, or an edge that is whitespace).
+# none, an edge that is whitespace, or an inline element with margin, border
+# or padding on that edge: Chrome shapes across none of these).
 fn _xnode_edge_leaf(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], idx: i32, first: bool) -> i32:
     if nodes[idx].tag == "#text":
         val b = nodes[idx].text_data.bytes()
@@ -1195,36 +1196,54 @@ fn _xnode_edge_leaf(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style]
                 return idx
             return -1
         return idx
-    if styles[idx].display != "inline":
+    if styles[idx].display != "inline" or _xnode_edge_is_spaced(styles[idx], first):
         return -1
     var c = child_index.first_child[idx]
     if not first:
         var last = -1
         while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
             if styles[c].display != "none" and styles[c].display != "marker":
-                last = c
+                last = if _xnode_out_of_flow(styles[c]): -1 else: c
             c = child_index.next_sibling[c]
         return if last >= 0: _xnode_edge_leaf(nodes, child_index, styles, last, false) else: -1
     while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
         if styles[c].display != "none" and styles[c].display != "marker":
+            if _xnode_out_of_flow(styles[c]):
+                return -1
             return _xnode_edge_leaf(nodes, child_index, styles, c, true)
         c = child_index.next_sibling[c]
     -1
+
+# True for a box that is not on its parent's line of text: a float, an
+# absolutely positioned or a fixed box. It also ends the run before it.
+fn _xnode_out_of_flow(st: Style) -> bool:
+    st.float_mode != 0 or st.position_absolute or st.position_fixed
+
+# True when an inline element has margin, border or padding on its start
+# (`first`) or end edge, so its text does not touch the text beside it.
+fn _xnode_edge_is_spaced(st: Style, first: bool) -> bool:
+    if first:
+        return st.margin_l != 0 or st.margin_l_milli != 0 or st.border_l != 0 or st.pad_l != 0 or st.pad_l_milli != 0
+    st.margin_r != 0 or st.margin_r_milli != 0 or st.border_r != 0 or st.pad_r != 0 or st.pad_r_milli != 0
 
 # Chrome shapes a whole inline run at once, so the glyph pair that straddles an
 # inline element boundary (`<a>anchor</a>.`) kerns like any other. Each #text
 # node is measured alone, so the LEFT leaf of every such pair gets the pair's
 # kern added to its exact width (Blink charges the kern to the left glyph's
-# advance). Only same-font leaves with no letter/word spacing qualify.
+# advance). Only same-font leaves with no letter/word spacing qualify. The
+# children of a flex or grid container are separate boxes, never one run.
 fn _apply_cross_node_kerning(nodes: [HNode], child_index: HtmlChildIndex, mut styles: [Style]):
     val node_count = nodes.len()
     var p = 0
     while p < node_count:  # cpu-lane-loop-ok: one pass over the document per style recompute; each child is visited once, from its parent
         var prev = -1
         var c = child_index.first_child[p]
-        if c >= 0 and child_index.next_sibling[c] >= 0:
+        val is_item_parent = display_is_flex(styles[p].display) or display_is_grid(styles[p].display)
+        if c >= 0 and child_index.next_sibling[c] >= 0 and not is_item_parent:
             while c >= 0:  # cpu-lane-loop-ok: walks direct child siblings of one parent for cross-node kerning
-                if styles[c].display != "none" and styles[c].display != "marker":
+                if _xnode_out_of_flow(styles[c]) and styles[c].display != "none":
+                    prev = -1
+                elif styles[c].display != "none" and styles[c].display != "marker":
                     if prev >= 0:
                         val left = _xnode_edge_leaf(nodes, child_index, styles, prev, false)
                         val right = _xnode_edge_leaf(nodes, child_index, styles, c, true)
@@ -1290,8 +1309,22 @@ fn _xnode_kern_pair(nodes: [HNode], left: i32, right: i32, mut styles: [Style]):
     val old_milli = st.resolved_font_width_milli
     st.resolved_font_width_milli = old_milli + k[0]
     st.resolved_font_width = (st.resolved_font_width_milli + 499) / 1000
-    if st.resolved_font_width_q20 >= 0 and k[1] != 0:
-        st.resolved_font_width_q20 = st.resolved_font_width_q20 + k[1]
+    # `k[0]` is not 0 here, so a zero second part means that the pair's width in
+    # font units is unknown. The old value would leave the kern out, and the
+    # next run would start too far right: use the milli-px width instead.
+    if st.resolved_font_width_q20 >= 0:
+        st.resolved_font_width_q20 = if k[1] != 0: st.resolved_font_width_q20 + k[1] else: -1
+    # The advances add up to the width; the last glyph takes the kern.
+    val old_adv = ls.resolved_font_advances
+    val adv_n = old_adv.len()
+    val adv_diff = st.resolved_font_width - ls.resolved_font_width
+    if adv_diff != 0 and adv_n > 0 and old_adv[adv_n - 1] + adv_diff >= 0:
+        var new_adv: [i32] = []
+        var ai = 0
+        while ai < adv_n:  # cpu-lane-loop-ok: copies one text node's advances, only when the kern moves its width by a whole px
+            new_adv.push(if ai == adv_n - 1: old_adv[ai] + adv_diff else: old_adv[ai])
+            ai = ai + 1
+        st.resolved_font_advances = new_adv
     styles[left] = st
 
 fn _filtered_anc_feature_keys(nd: HNode, wanted_tags: Dict<text, bool>, wanted_ids: Dict<text, bool>, wanted_classes: Dict<text, bool>) -> [text]:
