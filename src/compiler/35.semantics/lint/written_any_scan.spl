@@ -17,6 +17,10 @@
 # declaration and is never returned. A declaration inside an `unsafe:` /
 # `danger:` block is skipped, matching the carve-out of E-ANY-COMPILE-001
 # (hir_lowering/types.spl `written_any_unsafe_depth`).
+# The parameter and return types of a function under a one-line
+# `@unsafe(.., capabilities: [type_erasure])` are skipped too, by the same
+# test as HIR lowering (every name known, `type_erasure` among them); its
+# body is still scanned. An attribute split over several lines grants nothing here.
 #
 # Cost: lines that contain neither spelling are only trimmed and indent-
 # counted; the per-character work runs on fn-header lines and on lines that
@@ -26,6 +30,8 @@
 # enum variant payloads, lambda parameters and `for` binders are not
 # declaration slots here; two methods with the same name in one file share
 # an owner key.
+
+use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names}
 
 pub struct WrittenAnySite:
     line: i64
@@ -142,6 +148,21 @@ fn _wa_opens_unsafe(trimmed: text) -> bool:
     (trimmed.starts_with("unsafe:") or trimmed.starts_with("unsafe(") or
         trimmed.starts_with("danger:") or trimmed.starts_with("danger("))
 
+# `clean` is a comment- and string-blanked `@unsafe(...)` attribute line.
+fn _wa_attr_grants_type_erasure(clean: text) -> bool:
+    val after_key = clean.split("capabilities")
+    if after_key.len() != 2:
+        return false
+    val after_open = after_key[1].split("[")
+    if after_open.len() < 2:
+        return false
+    var caps: [text] = []
+    for raw_cap in after_open[1].split("]")[0].split(","):
+        if raw_cap.trim() != "":
+            caps = caps.push(raw_cap.trim())
+    unknown_unsafe_capability_names(caps).len() == 0 and
+        unsafe_capability_set_contains(caps, UnsafeCapability.TypeErasure)
+
 # Walk left from a type-position hit to the annotation it belongs to.
 # Returns the index of the owning `:` (>= 0), -2 for a `->` return arrow, or
 # -1 when the hit is not inside a type annotation (an expression).
@@ -200,6 +221,8 @@ pub fn scan_written_any(source: text) -> [WrittenAnySite]:
     var in_header = false
     var header_depth = 0
     var unsafe_indent = -1
+    var pending_grant = false
+    var header_granted = false
     var idx = 0
     while idx < lines.len():
         val raw = lines[idx]
@@ -224,6 +247,7 @@ pub fn scan_written_any(source: text) -> [WrittenAnySite]:
                 type_indent = -1
             val fname = _wa_fn_name(trimmed)
             if fname != "":
+                header_granted = pending_grant
                 fn_owner = fname
                 fn_indent = indent
                 in_header = true
@@ -238,6 +262,11 @@ pub fn scan_written_any(source: text) -> [WrittenAnySite]:
                     if unsafe_indent < 0 and trimmed.ends_with(":"):
                         unsafe_indent = indent
                     continue
+            if trimmed.starts_with("@"):
+                if trimmed.starts_with("@unsafe(") and _wa_attr_grants_type_erasure(_wa_clean(raw)):
+                    pending_grant = true
+            else:
+                pending_grant = false
         val interesting = raw.contains("Any") or raw.contains("any")
         if not is_header_line and not interesting:
             continue
@@ -250,6 +279,8 @@ pub fn scan_written_any(source: text) -> [WrittenAnySite]:
         if not interesting:
             continue
         if unsafe_indent >= 0 and indent > unsafe_indent:
+            continue
+        if is_header_line and header_granted:
             continue
         val n = clean.byte_len()
         var i = 0

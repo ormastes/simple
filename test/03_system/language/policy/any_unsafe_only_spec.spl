@@ -16,14 +16,28 @@ test/01_unit/compiler/30.types/written_any_compile_mode_spec.spl.
 | Any inside unsafe(type_erasure) -> accepted | passing |
 | concrete / generic types -> no diagnostic | passing |
 | Any inside plain `unsafe:` (no type_erasure) diagnosed | passing |
+| `@unsafe(capabilities: [type_erasure])` covers the function's own signature | passing |
+| plain / other-capability / unknown-capability `@unsafe` -> still diagnosed | passing |
+| body, default value and the next function get no grant from the attribute | passing |
+| class, impl and trait methods; warn and forbid mode agree | passing |
+| lint scan (written_any_scan) agrees on the signature | passing |
+| an importer of the function honours the same grant, and only that | passing |
+
+The signature grant is option (b) in section 2 of
+doc/05_design/compiler/type_system/no_written_any_typed_wrappers_plan.md.
 """
 # @tag: system, language, policy, diag
 
 use std.spec.*
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_callable_from_function}
+use compiler.hir.hir_lowering._Items.module_callable_types.*
+use compiler.hir.hir_types.*
 use compiler.hir.hir_lowering.items.*
+use compiler.semantics.lint.written_any_scan.{scan_written_any}
 
 struct AnyDiag:
     errors: text
@@ -82,3 +96,116 @@ describe "Any inside plain unsafe without type_erasure":
     it "is still diagnosed":
         val d = lower_diags(any_in_plain_unsafe, true)
         expect(d.errors).to_contain("E-ANY-COMPILE-001")
+
+val erasure_attr = "@unsafe(reason: \"erased boundary\", capabilities: [type_erasure])\n"
+val granted_sig = erasure_attr + "fn f(x: any, ys: [Any]) -> Any:\n    x\n"
+val granted_untyped_return = erasure_attr + "fn f(x: any):\n    return x\n"
+val plain_attr_sig = "@unsafe(reason: \"no capability\")\nfn f(x: any) -> i64:\n    1\n"
+val other_cap_sig = "@unsafe(reason: \"other capability\", capabilities: [ffi])\nfn f(x: any) -> i64:\n    1\n"
+val unknown_cap_sig = "@unsafe(reason: \"unknown name\", capabilities: [type_erasure, no_such_capability])\nfn f(x: any) -> i64:\n    1\n"
+val granted_body_any = erasure_attr + "fn f(x: any) -> i64:\n    val y: any = x\n    1\n"
+val granted_then_plain = erasure_attr + "fn f(x: any) -> i64:\n    1\n\nfn g(z: any) -> i64:\n    2\n"
+val granted_class_method = "class Box:\n    n: i64\n\n    " + erasure_attr + "    fn put(v: any) -> any:\n        v\n\n    fn peek(w: any) -> i64:\n        1\n"
+val granted_impl_method = "struct Cell:\n    n: i64\n\nimpl Cell:\n    " + erasure_attr + "    fn put(v: any) -> any:\n        v\n\n    " + erasure_attr + "    static fn make(v: any) -> i64:\n        1\n"
+val granted_trait_method = "trait Sink:\n    " + erasure_attr + "    fn put(v: any) -> any\n"
+
+val granted_mixed_untyped = erasure_attr + "fn f(a, x: any):\n    return x\n"
+
+val granted_body_cast = erasure_attr + "fn f(x: any):\n    return x as any\n"
+val plain_impl_method = "struct Cell:\n    n: i64\n\nimpl Cell:\n    fn put(v: any) -> any:\n        v\n"
+
+# What a module importing the method `put` of the first impl reports.
+fn importer_method_any_diag_total(source: text, deny_any: bool) -> i64:
+    val ast = parse_full_frontend(source, "provider.spl", "provider.spl", Logger(level: 0))
+    val callable = module_surface_callable_from_function(ast.impls[0].methods["put"])
+    var importer = hirlowering_for_module("importer.spl", ModuleSurfacesByName.empty())
+    importer.forbid_written_any = deny_any
+    val _method_type = importer.declared_imported_owner_callable_type(callable, "provider", SymbolId(id: 5), [])
+    var total = 0
+    var idx = 0
+    while idx < importer.lowering_error_count():
+        total = total + any_diag_count(importer.lowering_error_message_at(idx, "importer.spl"))
+        idx = idx + 1
+    total
+
+# What a module importing `f` reports while it lowers f's surface signature.
+fn importer_any_diag_total(source: text, deny_any: bool) -> i64:
+    val ast = parse_full_frontend(source, "provider.spl", "provider.spl", Logger(level: 0))
+    val callable = module_surface_callable_from_function(ast.functions["f"])
+    var importer = hirlowering_for_module("importer.spl", ModuleSurfacesByName.empty())
+    importer.forbid_written_any = deny_any
+    val _callable_type = importer.declared_imported_surface_callable_type(callable, "provider", None)
+    val _param_types = importer.declared_imported_param_types_v1(callable, "provider", None)
+    var total = 0
+    var idx = 0
+    while idx < importer.lowering_error_count():
+        total = total + any_diag_count(importer.lowering_error_message_at(idx, "importer.spl"))
+        idx = idx + 1
+    total
+
+fn any_diag_count(report: text) -> i64:
+    report.split("-ANY-COMPILE-001]").len() - 1
+
+fn any_diag_total(source: text, deny_any: bool) -> i64:
+    val d = lower_diags(source, deny_any)
+    any_diag_count(d.errors) + any_diag_count(d.warnings)
+
+describe "declaration-level @unsafe(capabilities: [type_erasure])":
+    it "covers the function's own parameter and return types in both modes":
+        for deny in [false, true]:
+            val d = lower_diags(granted_sig, deny)
+            expect(d.errors).to_equal("")
+            expect(d.warnings).to_equal("")
+            expect(any_diag_total(granted_untyped_return, deny)).to_equal(0)
+
+    it "covers the return scans that re-lower a parameter annotation":
+        for deny in [false, true]:
+            expect(any_diag_total(granted_mixed_untyped, deny)).to_equal(0)
+            expect(any_diag_total(granted_body_cast, deny) > 0).to_equal(true)
+
+    it "lets an importer lower the granted signature silently, and only that":
+        for deny in [false, true]:
+            expect(importer_any_diag_total(granted_sig, deny)).to_equal(0)
+            expect(importer_any_diag_total(any_param, deny) > 0).to_equal(true)
+            expect(importer_any_diag_total(plain_attr_sig, deny) > 0).to_equal(true)
+            expect(importer_any_diag_total(other_cap_sig, deny) > 0).to_equal(true)
+            expect(importer_any_diag_total(unknown_cap_sig, deny) > 0).to_equal(true)
+            expect(importer_method_any_diag_total(granted_impl_method, deny)).to_equal(0)
+            expect(importer_method_any_diag_total(plain_impl_method, deny) > 0).to_equal(true)
+
+    it "does not cover a plain, other-capability or unknown-capability @unsafe":
+        expect(lower_diags(plain_attr_sig, false).warnings).to_contain("W-ANY-COMPILE-001")
+        expect(lower_diags(plain_attr_sig, true).errors).to_contain("E-ANY-COMPILE-001")
+        expect(lower_diags(other_cap_sig, false).warnings).to_contain("W-ANY-COMPILE-001")
+        expect(lower_diags(other_cap_sig, true).errors).to_contain("E-ANY-COMPILE-001")
+        expect(lower_diags(unknown_cap_sig, false).warnings).to_contain("W-ANY-COMPILE-001")
+        val unknown = lower_diags(unknown_cap_sig, true)
+        expect(unknown.errors).to_contain("E-ANY-COMPILE-001")
+        expect(unknown.errors).to_contain("unknown unsafe capability")
+
+    it "still diagnoses any in the body of a granted function":
+        expect(any_diag_count(lower_diags(granted_body_any, false).warnings)).to_equal(1)
+        expect(any_diag_count(lower_diags(granted_body_any, true).errors)).to_equal(1)
+
+    it "still diagnoses the next function without the attribute":
+        expect(any_diag_count(lower_diags(granted_then_plain, false).warnings)).to_equal(1)
+        expect(any_diag_count(lower_diags(granted_then_plain, true).errors)).to_equal(1)
+
+    it "covers a granted class method and not its ungranted sibling":
+        expect(any_diag_count(lower_diags(granted_class_method, false).warnings)).to_equal(1)
+        expect(any_diag_count(lower_diags(granted_class_method, true).errors)).to_equal(1)
+
+    it "covers granted impl and trait methods in both modes":
+        for deny in [false, true]:
+            expect(any_diag_total(granted_impl_method, deny)).to_equal(0)
+            expect(any_diag_total(granted_trait_method, deny)).to_equal(0)
+
+    it "agrees with the lint scan on the signature and on the body":
+        expect(scan_written_any(granted_sig).len()).to_equal(0)
+        expect(scan_written_any(granted_trait_method).len()).to_equal(0)
+        expect(scan_written_any(plain_attr_sig).len()).to_equal(1)
+        expect(scan_written_any(other_cap_sig).len()).to_equal(1)
+        expect(scan_written_any(unknown_cap_sig).len()).to_equal(1)
+        expect(scan_written_any(granted_body_any).len()).to_equal(1)
+        expect(scan_written_any(granted_then_plain).len()).to_equal(1)
+        expect(scan_written_any(granted_class_method).len()).to_equal(1)
