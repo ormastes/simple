@@ -4,7 +4,7 @@
 - **Base / HEAD**: `52dcf608d55a0efa372dcaac53ea5cdb54831391` (`origin/release/1.0.0`)
 - **Host**: `windows_x86_64`
 - **Binaries**:
-  - Windows `SEED` (`C:/dev/simple/src/compiler_rust/target/bootstrap/simple.exe`): sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273` (`21128192` bytes)
+  - Windows `SEED` (`src/compiler_rust/target/bootstrap/simple.exe`): sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273` (`21128192` bytes)
   - Pure-Simple Stage-3b observer backup (`simple.exe.w5b1-observer.bak`): sha256 `3d6ae5e40f8c335fc1da88bef8ed2955ba5f2dc9e278e28b2be73081eb6dc9a3` (`124420608` bytes; run via scratch `.exe` copy, removed in `finally:`)
 
 ## 1. Windows `SEED` Results (`SIMPLE_LIB=<wt>/src`)
