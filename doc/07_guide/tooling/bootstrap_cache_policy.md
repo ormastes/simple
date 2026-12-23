@@ -182,6 +182,28 @@ focused verification passes. That clean rebuild is deferred during the repair
 loop. This update's focused validation is separate from the ongoing native
 Windows/Linux bootstraps; no running cache is cleaned by the contract fixtures.
 
+## Repeating a build whose link failed
+
+The per-file worker pool keeps the objects of a build whose link failed. The next
+start takes them when the sources, the compiler, the runtime and the environment
+are the same (`file_worker_inc_reuse_digest_v1`); each object is hashed first.
+`SIMPLE_NATIVE_CPU=native`, or a CPU without `SIMPLE_NATIVE_BUILD_TARGET`, turns
+this off. The linked output is kept under a second identity
+(`native_build_link_identity_v1`: link settings, linker programs, runtime C
+sources, archives, scripts and provider objects, by content), so a repaired
+runtime source links again without a compile.
+
+Every `SIMPLE_*` name that is in no list of `native_build_environment_identity.spl`
+refuses the reuse when its value changes. A setting that differs at every start and
+cannot change the output (a trace path, a memory limit) therefore belongs in
+`NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1`, or no build reuses anything. A new name
+without that prefix must be listed; `native_build_link_identity_spec.spl` fails otherwise.
+
+Two builds on one output need no lock: objects are named by content and never
+overwritten, each build has its own `pending.<pid>.<record>` file, and a commit that
+sees another one records no output. Old objects are deleted at the end of a compile
+when no other build of that output runs (`build.<pid>`).
+
 ## Bug-linked source workarounds
 
 For per-file MIR/object continuation and early manual linking, follow
