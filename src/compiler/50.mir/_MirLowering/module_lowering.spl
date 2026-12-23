@@ -1220,11 +1220,17 @@ impl MirLowering:
         var owner = mir_layout_canonical_module_name(self.symbols.symbol_defining_module_scalar_raw(symbol.id))
         var key = "{owner}::{info_name}"
         var owner_count = 0
+        # An enum has no composite layout; a namesake struct is another type.
+        if self.symbols.symbol_is_enum_declaration_scalar_raw(symbol.id):
+            return
         # Imported type symbols can retain the consumer filename in older HIR
         # transports. Resolve that lossy spelling only against layouts actually
         # prescanned in this lowering session, and retain ambiguity explicitly.
-        if owner == "" or owner == self.current_module_id or
-           not self.composite_layout_digests.has(key):
+        # A named foreign owner is exact: never look for its type elsewhere.
+        # Nor for a type this module declares itself.
+        if owner == self.current_module_id and self.composite_layout_digests.has(key):
+            return
+        if owner == "" or owner == self.current_module_id:
             val suffix = "::{info_name}"
             for candidate in self.composite_layout_digests.keys():
                 if candidate.ends_with(suffix) and
@@ -1235,7 +1241,12 @@ impl MirLowering:
                         owner = candidate[0:candidate.len() - suffix.len()]
         if owner_count == 0 and self.composite_layout_digests.has(key):
             owner_count = self.composite_layout_owner_counts[key]
-        if owner == "" or owner == self.current_module_id or owner_count == 0:
+        if owner == "" or owner == self.current_module_id:
+            return
+        # A foreign struct or class without a registered layout is recorded with
+        # owner count 0: the native module witness then refuses to reuse the
+        # module, because a change of that layout could not be seen.
+        if owner_count == 0 and not self.symbols.symbol_is_type_declaration_scalar_raw(symbol.id):
             return
         for raw_trace in self.external_layout_traces:
             val trace: MirExternalLayoutTraceV1 = raw_trace
@@ -1244,7 +1255,7 @@ impl MirLowering:
         self.external_layout_traces.push(MirExternalLayoutTraceV1(
             consumer_module_id: self.current_module_id,
             owner_module_id: owner, type_id: info_name,
-            layout_digest: self.composite_layout_digests[key],
+            layout_digest: if owner_count == 0: "" else: self.composite_layout_digests[key],
             owner_count: owner_count))
 
     me attach_external_layout_traces():
