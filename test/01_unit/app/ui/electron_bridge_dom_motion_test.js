@@ -551,6 +551,8 @@ test('effect table: quantised values, reduced and off modes', () => {
   assert.deepStrictEqual(open100.values, { opacity: 1, scale: 0.971, translateY: 4 });
   assert.strictEqual(motion.effectAt('liquid', 'window-open', 0, 'standard').values.opacity, 1, 'a window does not fade in');
   assert.strictEqual(motion.effectAt('glass', 'dialog-in', 0, 'standard').values.opacity, 1, 'a dialog does not fade in');
+  assert.strictEqual(motion.effectAt('liquid', 'popup-in', 0, 'standard').values.opacity, 1, 'a liquid menu does not fade in');
+  assert.strictEqual(motion.effectAt('glass', 'popup-in', 0, 'standard').values.opacity, 0, 'a glass menu fades in for 90 ms');
   assert.strictEqual(motion.effectAt('liquid', 'window-open', 135, 'standard').values.opacity, 1);
   assert.strictEqual(motion.effectAt('liquid', 'dialog-in', 135, 'standard').values.opacity, 1);
   assert.strictEqual(motion.effectAt('liquid', 'toast-in', 135, 'standard').values.opacity, 1);
