@@ -157,7 +157,7 @@ use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_read_v1}
 use compiler.driver.driver_hir_unit_import_reuse_v1.{HIR_UNIT_FALLBACK_IMPORT_REUSE_ENV_V1,
     hir_unit_fallback_import_reuse_enabled_v1, hir_unit_fallback_import_reuse_reason_v1,
     hir_unit_fallback_import_reuse_bucket_v1, hir_unit_fallback_import_reuse_summary_v1}
-use compiler.driver.driver_entry_closure_core.{driver_installed_library_used_v1}
+use compiler.driver.driver_entry_closure_core.{driver_installed_library_used_v1, driver_module_owner_filename_v1}
 use compiler.driver.driver_hir_cache.{hir_shard_begin, hir_shard_finish, hir_shard_complete, hir_shard_guard_block, hir_shard_inventory, hir_shard_claim_failure_reason_v1,
     hir_shard_row_terminal_due_v1, hir_shard_current_owner_claimed_v1, hir_shard_owner_terminal_due_v1}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_add_from_module, hir_module_logical_name_from_path}
@@ -828,7 +828,7 @@ impl CompilerDriver:
         # Reset module-local scratch inside the scope that owns this source's
         # parser and HIR work. Retained HIR, diagnostics, symbol containers
         # and phase-wide memos are promoted before that scope ends below.
-        lowering.begin_module(source.path)
+        lowering.begin_module(driver_module_owner_filename_v1(source.module_name, source.path))
         val reverse_token = reverse_reference_module_begin_v1()
         if reverse_token < 0:
             val _ended = driver_end_transient_parse_scope()
@@ -1069,7 +1069,7 @@ impl CompilerDriver:
             return driver_hir_failed_shard_receipt_v1(-1)
         val parser_generation = parser_initialization_generation_v1()
         val flat_rows_before = bootstrap_hir_module_count()
-        actual_lowering.begin_module(source.path)
+        actual_lowering.begin_module(driver_module_owner_filename_v1(source.module_name, source.path))
         var module: HirModule = nil
         var cached = false
         var stored = false
@@ -1530,6 +1530,7 @@ impl CompilerDriver:
             self.ctx.add_error("HIR frozen inventory publication failed: {inventory_why}")
             return false
         var unit_import_interface_loads = 0
+        var unit_tldr_decl_required_paths: Dict<text, [text]> = {}
         var unit_fallback_interface_reuses = 0
         # Rows kept on the in-process route, by refusal bucket
         # (hir_unit_fallback_import_reuse_bucket_v1).
@@ -1671,13 +1672,14 @@ impl CompilerDriver:
                 # Only TLDR summary-bound import rows (the unit's real imports), not
                 # every frozen row; wait (bounded) for an in-flight provider.
                 if self.unit_tldr_summary_paths_v1.contains_key(source.path) and not phase_hir_modules.contains_key(source.module_name):
+                    val surf_needs_hir = _unit_tldr_decl_counts_need_hir_v1(
+                        surfaces.surfaces[surface_index].impls.len(),
+                        surfaces.surfaces[surface_index].composite_values.len(),
+                        surfaces.surfaces[surface_index].constant_values.len(),
+                        surfaces.surfaces[surface_index].enum_values.len(),
+                        surfaces.surfaces[surface_index].trait_values.len())
                     var served_by_fpt2 = false
-                    if ir_shm_fpt2_active and
-                            surfaces.surfaces[surface_index].impls.len() == 0 and
-                            surfaces.surfaces[surface_index].composite_values.len() == 0 and
-                            surfaces.surfaces[surface_index].constant_values.len() == 0 and
-                            surfaces.surfaces[surface_index].enum_values.len() == 0 and
-                            surfaces.surfaces[surface_index].trait_values.len() == 0 and
+                    if ir_shm_fpt2_active and not surf_needs_hir and
                             hir_fpt2_provider_can_skip_interface_hir_v1(source.module_name):
                         val req_noms = if self.unit_tldr_required_nominals_v1.contains_key(source.path):
                             self.unit_tldr_required_nominals_v1[source.path]
@@ -1688,6 +1690,9 @@ impl CompilerDriver:
                             fpt2_interface_loads = fpt2_interface_loads + 1
                             served_by_fpt2 = true
                     if not served_by_fpt2:
+                        val provider_needs_hir = self.unit_tldr_required_nominals_v1.contains_key(source.path) or surf_needs_hir
+                        if provider_needs_hir and not self.unit_tldr_required_nominals_v1.contains_key(source.path):
+                            unit_tldr_decl_required_paths[source.path] = []
                         val iface_hir: HirModule? = hir_unit_import_interface_load_v1(
                             hir_shard_queue_dir_v1(), source.path, self.ctx.options.library_mode, unit_import_iface_deadline_ms - current_time_ms())
                         if iface_hir.?:
@@ -1697,9 +1702,10 @@ impl CompilerDriver:
                             phase_hir_modules[source.module_name] = iface_module
                             unit_import_interface_loads = unit_import_interface_loads + 1
                         else:
-                            # Only a provider the final gate requires; any
-                            # other miss stays summary-only as before.
-                            hir_unit_entry_vanished = self.unit_tldr_required_nominals_v1.contains_key(source.path) and
+                            # Any provider the final gate requires (nominals or
+                            # impl/trait/const/enum declarations); other misses
+                            # stay summary-only as before.
+                            hir_unit_entry_vanished = provider_needs_hir and
                                 hir_unit_import_entry_vanished_v1()
                 if not hir_unit_entry_vanished:
                     hir_loop_pos = hir_loop_pos + 1
@@ -2225,8 +2231,11 @@ impl CompilerDriver:
             log_compiler_message_v1(hir_unit_fallback_import_reuse_summary_v1(unit_fallback_interface_reuses, unit_fallback_refused), self.ctx.options.diagnostics_to_stderr)
             if fpt2_interface_loads > 0:
                 log_compiler_message_v1("[ir-shm] fpt2_interface_loads={fpt2_interface_loads} inline_body_loads={hir_fpt2_provider_inline_loads_v1()}", self.ctx.options.diagnostics_to_stderr)
-            val remaining_required = driver_hir_pipeline_fpt2_satisfied_filter_v1(
+            var remaining_required = driver_hir_pipeline_fpt2_satisfied_filter_v1(
                 self.unit_tldr_required_nominals_v1, fpt2_satisfied_paths)
+            for decl_path in unit_tldr_decl_required_paths.keys():
+                if not remaining_required.contains_key(decl_path) and not fpt2_satisfied_paths.contains_key(decl_path):
+                    remaining_required[decl_path] = []
             val provider_metadata_error = unit_tldr_required_hir_error_v1(
                 remaining_required, phase_hir_modules)
             if provider_metadata_error != "": self.ctx.add_error(provider_metadata_error)
@@ -2735,7 +2744,7 @@ impl CompilerDriver:
             # retained registry across a constructor call.
             lowering.begin_module(src_path ?? "")
             if src_path != nil:
-                lowering.module_filename = src_path
+                lowering.module_filename = driver_module_owner_filename_v1(name, src_path)
             # This loop-owned lowerer is the trait registry owner. Do not copy
             # the closure-sized dictionary through a second local each module.
 
@@ -3455,9 +3464,7 @@ impl CompilerDriver:
             val name = src2.module_name
             val module = ctx.modules[name]
             val src_path2 = source_path_map2[name]
-            compatibility_lowering.begin_module(src_path2 ?? "")
-            if src_path2 != nil:
-                compatibility_lowering.module_filename = src_path2
+            compatibility_lowering.begin_module(driver_module_owner_filename_v1(name, src_path2 ?? ""))
             val hir_module: HirModule = compatibility_lowering.lower_module(module)
             driver_collect_hir_errors(ctx, name, compatibility_lowering.errors)
             if not ctx.hir_modules.contains_key(name):
@@ -3471,6 +3478,14 @@ pub fn driver_hir_source_body_custody_reset_v1():
         owner.lowering.invalidate_impl_index()
     _driver_source_body_lowerers_v1 = {}
     _driver_source_body_custody_v1 = {}
+
+# One definition of whether a TLDR summary-bound provider needs its interface
+# HIR for MIR (impl, composite, const, enum, or trait declarations), shared by
+# the fpt2 skip guard, the vanished-entry fallback, and the final gate.
+# bug=unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23
+fn _unit_tldr_decl_counts_need_hir_v1(impl_count: i64, composite_count: i64,
+        const_count: i64, enum_count: i64, trait_count: i64) -> bool:
+    impl_count > 0 or composite_count > 0 or const_count > 0 or enum_count > 0 or trait_count > 0
 
 pub fn driver_hir_pipeline_fpt2_satisfied_filter_v1(
     required_by_path: Dict<text, [text]>,

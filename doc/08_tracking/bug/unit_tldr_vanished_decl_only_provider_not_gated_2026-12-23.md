@@ -1,6 +1,24 @@
 # A vanished provider with only consts, enums, traits or impls is not gated (2026-12-23)
 
-Bug id: `unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23` (shard: `db/unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23.sdn`). Status: open.
+**Status:** VERIFICATION PENDING (P2)
+
+Bug id: `unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23` (shard: `db/unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23.sdn`). Status: VERIFICATION PENDING.
+
+## Fix (2026-12-23, `lane-a23`)
+
+- Added private `_unit_tldr_decl_counts_need_hir_v1` in
+  `src/compiler/80.driver/driver_hir_pipeline_lowering.spl` matching the
+  planner's 5 fields (`impls`, `composite_values`, `constant_values`,
+  `enum_values`, `trait_values`).
+- Reused it for the fpt2 skip guard, the `hir_unit_entry_vanished` fallback,
+  and the final `unit_tldr_required_hir_error_v1` gate via
+  `unit_tldr_decl_required_paths`, keeping `unit_tldr_required_nominals_v1`
+  class/struct/unit-only so `module_tldr_lexical_sections_spec.spl` stays green.
+- Verified:
+  - `test/01_unit/compiler/driver/unit_tldr_decl_only_provider_gate_spec.spl`: 2/2 PASS
+  - `test/01_unit/compiler/driver/module_tldr_lexical_sections_spec.spl`: 11/11 PASS
+- Awaiting a rebuilt Stage 2 per-file unit build exercising a vanished or damaged
+  decl-only provider before closing.
 
 **From reading the source. Not reproduced; no failing build is known.**
 

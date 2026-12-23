@@ -1,7 +1,8 @@
 # JWT Decode — split a JWT token and decode its JSON payload.
 #
-# Provides: split_token, json_audience_has, json_check_text_members, json_decode, json_parse_claims, json_parse_object,
-# json_parse_unique_object, json_value_plain_text.
+# Provides: split_token, json_check_no_crit, json_audience_has, json_check_text_members, json_decode, json_parse_claims, json_parse_object,
+# json_parse_unique_object, json_value_plain_text, jwt_require_header_alg.
+use std.common.base_encoding.base64.{base64url_decode_strict}
 use std.common.json.parser.{json_parse_limits_default}
 use std.common.json.tokenizer.{json_tokenize}
 use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_field, json_value_has, json_value_items, json_value_serialize, json_value_text_or, json_value_type}
@@ -39,6 +40,13 @@ pub fn json_check_text_members(value: JsonValue, names: [text]) -> Result<(), te
                 return Err("{name} is not a string")
             if json_value_text_or(member, "").contains("\0"):
                 return Err("{name} has a NUL character")
+    Ok(())
+
+# Refuses a token header with a `crit` member of any value: the reader must know
+# every extension that it names (RFC 7515, section 4.1.11), and we know none.
+pub fn json_check_no_crit(header_json: text) -> Result<(), text>:
+    if json_value_has(json_parse_unique_object(header_json)?, "crit"):
+        return Err("JWT header has crit, and no critical extension is known")
     Ok(())
 
 # The members of a JSON object as (name, value) text pairs; empty when
@@ -102,3 +110,22 @@ fn _is_audience(value: JsonValue) -> bool:
 # Alias for json_parse_object — used by auth_middleware.
 fn json_decode(json: text) -> [(text, text)]:
     json_parse_object(json)
+
+# Refuse a JWT header whose JSON is invalid, has duplicate or \u-escaped names,
+# lacks a string `alg`, or names any algorithm other than `expected_alg`
+# (including "none"), or has `crit`.
+pub fn jwt_require_header_alg(header_b64: text, expected_alg: text) -> Result<(), text>:
+    val header_json = base64url_decode_strict(header_b64).unwrap_or("")
+    val header = json_parse_unique_object(header_json)
+    if header.is_err():
+        return Err("invalid JWT header: " + header.unwrap_err())
+    val obj = header.unwrap()
+    if not json_value_has(obj, "alg"):
+        return Err("invalid JWT header: missing alg")
+    val alg_val = json_value_field(obj, "alg")
+    if json_value_type(alg_val) != "string":
+        return Err("invalid JWT header: alg is not a string")
+    val alg = json_value_text_or(alg_val, "")
+    if alg != expected_alg:
+        return Err("JWT alg mismatch: expected {expected_alg}, got {alg}")
+    json_check_no_crit(header_json)
