@@ -44,7 +44,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.blocks.value.BlockValue
 use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirMutRefArgWriteback, MirMutRefArgPrepared, MirMethodCallOperands}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_scalar_trait_owner_key_v1, mir_trait_dispatch_identity}
-use compiler.mir.mir_lowering_stmts.{list_element_needs_type_v1, mir_expr_kind_is_place, mir_mut_ref_primitive_inner_v1}
+use compiler.mir.mir_lowering_stmts.{list_element_needs_type_v1, mir_let_type_unsettled, mir_expr_kind_is_place, mir_mut_ref_primitive_inner_v1}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.mir_instruction_support.{GpuBarrierScope, GpuMemoryScope}
 use std.io_runtime.{env_get_opt}
@@ -8382,6 +8382,10 @@ impl MirLowering:
                                     if self.symbols.symbol_name_scalar_raw(nv_sym.id) == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
                                 case _: ()
                         case _: ()
+                    if val slot = slot_element:
+                        # `-5` and `n + 1` carry no type, and are integers all the same.
+                        if slot.kind == HirTypeKind.Any and mir_let_type_unsettled(current_hir) and self.builtin_numeric_expr_kind(elem) == 1:
+                            current_hir = HirType(kind: HirTypeKind.Int(64, true), span: elem.span)
                     if list_element_needs_type_v1(current_hir): shaped_element = true
                     match current_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
@@ -8435,14 +8439,20 @@ impl MirLowering:
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
-            elif slot.kind == HirTypeKind.Any and elements.len() > 0 and not complete_element_hir and not shaped_element:
+            elif slot.kind == HirTypeKind.Any and elements.len() > 0:
                 # `[true, 1, "x"]` in a `list`: elements of any kind, not of the first one's.
                 # Elements of one kind keep it: a tuple or option is read by its type.
                 # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
-                elem_type = MirType.i64()
-                inferred_element_hir = slot
-                observed_element_hir = true
-                complete_element_hir = true
+                if not complete_element_hir and not shaped_element:
+                    elem_type = MirType.i64()
+                    inferred_element_hir = slot
+                    observed_element_hir = true
+                    complete_element_hir = true
+                else:
+                    # A later store may be of another kind: the slot is a tagged word.
+                    match inferred_element_hir.kind:
+                        case HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Float(_) | HirTypeKind.Array(_, _): elem_type = MirType.i64()
+                        case _: ()
             elif elements.len() > 0 and self.has_narrow_integer_elements(slot):
                 # `var a: [i32] = [1]` is an `[i32]`: a later `a = a + [wide]` wraps.
                 # An empty literal carries only the parser's placeholder type.

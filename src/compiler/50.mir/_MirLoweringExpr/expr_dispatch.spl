@@ -3662,24 +3662,42 @@ impl MirLowering:
         another kind (state 3 of `inferred_array_elem_state`, 4 when it starts empty)."""
         if mir_let_type_is_untyped_list_v1(declared):
             match init.kind:
-                case HirExprKind.ArrayLit(elements, _): self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                case HirExprKind.ArrayLit(elements, _): 
+                    self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                    self.note_boxed_float_elements_v1(local.id)
                 case _: ()
+
+    me note_boxed_float_elements_v1(local_id: i64):
+        """`[1.5, 2.5]` in a `list` holds tagged words, not packed floats."""
+        if val known = self.find_local_hir_type(local_id):
+            match known.kind:
+                case HirTypeKind.Array(element, _):
+                    match element.kind:
+                        case HirTypeKind.Float(_): self.runtime_elem_value_type[local_id] = MirType.f64()
+                        case _: ()
+                case _: ()
+
+    fn declared_list_target_v1(target: HirExpr) -> LocalId?:
+        """The local of a variable that was declared `list` with a literal."""
+        var symbol_id = -1
+        match target.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
+            case _: ()
+        if val local = self.find_local(symbol_id):
+            if self.inferred_array_elem_state.contains(local.id):
+                val state = self.inferred_array_elem_state[local.id]
+                if state >= 3 or (state == 2 and self.local_is_untyped_list_v1(local.id)):
+                    return Some(local)
+        None
 
     me declared_list_assigned_v1(target: HirExpr, value: HirExpr) -> HirExpr:
         """`d = ["a", true]` for a declared list `d`: the literal fills a list again."""
-        match value.kind:
-            case HirExprKind.ArrayLit(elements, None):
-                var symbol_id = -1
-                match target.kind:
-                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
-                    case _: ()
-                if val local = self.find_local(symbol_id):
-                    if self.inferred_array_elem_state.contains(local.id):
-                        val state = self.inferred_array_elem_state[local.id]
-                        if state >= 3 or (state == 2 and self.local_is_untyped_list_v1(local.id)):
-                            self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
-                            return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(HirType(kind: HirTypeKind.Any, span: value.span))), has_type_: value.has_type_, type_: value.type_, span: value.span)
-            case _: ()
+        if val local = self.declared_list_target_v1(target):
+            self.runtime_elem_value_type.remove(local.id)
+            match value.kind:
+                case HirExprKind.ArrayLit(elements, None):
+                    return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(HirType(kind: HirTypeKind.Any, span: value.span))), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: ()
         value
 
     me store_in_declared_list_v1(container: LocalId, stored: HirType, known: bool):
