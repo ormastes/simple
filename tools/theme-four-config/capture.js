@@ -164,15 +164,24 @@ if (mode === "scene") {
   const seekCss = t => `${raf2} { const A = document.getAnimations(); A.forEach(a => { a.pause(); a.currentTime = a.effect.getComputedTiming().endTime / 2; }); ${raf2} A.forEach(a => { a.currentTime = Math.min(${t}, a.effect.getComputedTiming().endTime - 0.01); }); }`;
   const restart = sel => `{ const el = document.querySelector(${JSON.stringify(sel)}); el.style.animation = "none"; void el.offsetWidth; el.style.animation = ""; }`;
   const only = opt("--only", "");
+  const DIALOG = `<div class="widget-dialog-overlay" id="scene_dlg_overlay" style="position:fixed;inset:0;z-index:60"><div class="widget-dialog" id="scene_dlg" role="dialog" aria-label="Publish"><div class="dialog-title">Publish release notes?</div><div class="dialog-content"><div class="widget-text">Four themes will be regenerated.</div><div class="layout-hbox" style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="widget-button text">Cancel</button><button type="button" class="widget-button primary">Publish</button></div></div></div></div>`;
+  const addDialog = still => `document.querySelector("#wm-desktop").insertAdjacentHTML("beforeend", ${JSON.stringify(DIALOG)});` + (still ? ` document.querySelector("#scene_dlg").style.animation = "none"; ${raf2} { const d = document.querySelector("#scene_dlg"); d.style.animation = ""; d.classList.add("closing"); }` : "");
+  const still = sel => `{ const el = document.querySelector(${JSON.stringify(sel)}); el.style.animation = "none"; ${raf2} el.style.animation = ""; el.classList.add("closing"); }`;
   const EFFECTS = [
     { name: "window_open", clip: [396, 202, 768, 608], end: [450, 160], trigger: `document.querySelector("#win_editor").classList.add("opening");` },
     { name: "tab_pill", clip: [596, 264, 264, 50], end: [610, 160], runtime: true, trigger: `window.dispatchEvent(new Event("simple-render")); ${raf2} { const items = document.querySelectorAll("#scene_seg .segment-item"); items[0].classList.remove("segment-active"); items[2].classList.add("segment-active"); } window.dispatchEvent(new Event("simple-render"));` },
-    { name: "toggle", clip: [856, 264, 130, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
+    { name: "toggle", clip: [836, 264, 150, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
     { name: "button_press", clip: [972, 260, 96, 58], end: [200, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-pressed", "true");` },
     { name: "menu", clip: [136, 586, 232, 166], end: [200, 90], trigger: restart("#scene_menu") },
     { name: "toast", clip: [1112, 724, 312, 96], end: [450, 160], trigger: restart("#scene_toast") },
     { name: "focus_ring", clip: [1046, 260, 104, 58], end: [120, 90], trigger: `document.querySelector("#scene_apply").setAttribute("data-ui-focus-visible", "true");` },
     { name: "window_focus", clip: [56, 70, 668, 200], end: [220, 160], trigger: `document.querySelector("#win_editor").classList.remove("focused"); document.querySelector("#win_files").classList.add("focused");` },
+    { name: "button_hover", clip: [972, 260, 96, 58], end: [120, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-hover", "true");` },
+    { name: "row_hover", clip: [436, 300, 150, 190], end: [120, 90], trigger: `document.querySelector("#editor_outline li:nth-child(4)").setAttribute("data-ui-hover", "true");` },
+    { name: "dialog_open", clip: [440, 290, 560, 320], end: [450, 160], trigger: addDialog(false) },
+    { name: "dialog_close", clip: [440, 290, 560, 320], end: [160, 90], trigger: addDialog(true) },
+    { name: "window_close", clip: [396, 202, 768, 608], end: [160, 90], trigger: `document.querySelector("#win_editor").classList.add("closing");` },
+    { name: "toast_close", clip: [1112, 724, 312, 96], end: [160, 90], trigger: still("#scene_toast") },
   ].filter(e => !only || only.split(",").includes(e.name));
   const jobs = [], strips = [];
   for (const theme of themes) {

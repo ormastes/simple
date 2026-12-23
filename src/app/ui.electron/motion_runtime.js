@@ -92,10 +92,10 @@
         linear: [0, 0, 1, 1],
         'color-ease': [0.3, 0, 0.2, 1],
         'liquid-ease': [0.22, 1, 0.36, 1],
-        'liquid-exit': [0.5, 0, 0.9, 0.4],
+        'liquid-exit': [0.3, 0, 0.8, 0.9],
         'liquid-move': [0.5, 0, 0.2, 1],
         'glass-ease': [0.2, 0.8, 0.2, 1],
-        'glass-exit': [0.6, 0, 0.9, 0.3],
+        'glass-exit': [0.35, 0, 0.75, 0.9],
         'glass-move': [0.45, 0, 0.15, 1]
     };
 
@@ -192,7 +192,7 @@
     }
 
     const PILL = {
-        liquid: { lead: { curve: 'spring-morph', duration: 450 }, trail: { curve: 'spring-settle', duration: 610 } },
+        liquid: { lead: { curve: 'liquid-ease', duration: 220 }, trail: { curve: 'spring-morph', duration: 450 } },
         glass: { lead: { curve: 'glass-move', duration: 160 }, trail: { curve: 'glass-move', duration: 160 } }
     };
 
@@ -238,19 +238,19 @@
     // captures that need the expected value at a timestamp.
     const EFFECTS = {
         liquid: {
-            'window-open': [['opacity', 0, 1, 'spring-morph', 450], ['scale', 0.92, 1, 'spring-morph', 450], ['translateY', 12, 0, 'spring-morph', 450]],
+            'window-open': [['opacity', 0, 1, 'spring-morph', 135], ['scale', 0.92, 1, 'spring-morph', 450], ['translateY', 12, 0, 'spring-morph', 450]],
             'window-close': [['opacity', 1, 0, 'liquid-exit', 160], ['scale', 1, 0.96, 'liquid-exit', 160]],
             'window-minimize': [['opacity', 1, 0, 'liquid-move', 360], ['scale', 1, 0.18, 'liquid-move', 360], ['translate', 0, 1, 'liquid-move', 360]],
             'window-restore': [['opacity', 0, 1, 'spring-settle', 610], ['scale', 0.18, 1, 'spring-settle', 610], ['translate', 1, 0, 'spring-settle', 610]],
             'snap-settle': [['scale', 1.012, 1, 'spring-pop', 400]],
-            'press': [['scale', 1, 0.96, 'spring-press', 200]],
+            'press': [['scale', 1, 0.96, 'liquid-ease', 80]],
             'release': [['scale', 0.96, 1, 'spring-pop', 400]],
             'pulse-ring': [['ringSpread', 0, 10, 'color-ease', 450], ['ringAlpha', 0.40, 0, 'color-ease', 450]],
-            'focus-ring': [['ringSpread', 7, 4, 'spring-press', 200], ['ringAlpha', 0, 1, 'spring-press', 200]],
+            'focus-ring': [['ringSpread', 4, 4, 'linear', 1], ['ringAlpha', 1, 1, 'linear', 1]],
             'check-in': [['opacity', 0, 1, 'spring-pop', 400], ['scale', 0.6, 1, 'spring-pop', 400]],
-            'toast-in': [['opacity', 0, 1, 'spring-morph', 450], ['translateY', 16, 0, 'spring-morph', 450], ['scale', 0.96, 1, 'spring-morph', 450]],
+            'toast-in': [['opacity', 0, 1, 'spring-morph', 135], ['translateY', 16, 0, 'spring-morph', 450], ['scale', 0.96, 1, 'spring-morph', 450]],
             'toast-out': [['opacity', 1, 0, 'liquid-exit', 160], ['translateY', 0, 8, 'liquid-exit', 160]],
-            'dialog-in': [['opacity', 0, 1, 'spring-morph', 450], ['scale', 0.94, 1, 'spring-morph', 450], ['translateY', 8, 0, 'spring-morph', 450]],
+            'dialog-in': [['opacity', 0, 1, 'spring-morph', 135], ['scale', 0.94, 1, 'spring-morph', 450], ['translateY', 8, 0, 'spring-morph', 450]],
             'dialog-out': [['opacity', 1, 0, 'liquid-exit', 160], ['scale', 1, 0.97, 'liquid-exit', 160]],
             'scrim-in': [['opacity', 0, 1, 'color-ease', 220]],
             'sheet-in': [['translateYPercent', 100, 0, 'spring-morph', 450]],
@@ -269,7 +269,7 @@
             'progress': [['widthPercent', 0, 1, 'liquid-ease', 220]]
         },
         glass: {
-            'window-open': [['opacity', 0, 1, 'glass-ease', 160], ['scale', 0.98, 1, 'glass-ease', 160], ['translateY', 6, 0, 'glass-ease', 160]],
+            'window-open': [['opacity', 0, 1, 'glass-ease', 96], ['scale', 0.98, 1, 'glass-ease', 160], ['translateY', 6, 0, 'glass-ease', 160]],
             'window-close': [['opacity', 1, 0, 'glass-exit', 90]],
             'window-minimize': [['opacity', 1, 0, 'glass-move', 240], ['scale', 1, 0.2, 'glass-move', 240], ['translate', 0, 1, 'glass-move', 240]],
             'window-restore': [['opacity', 0, 1, 'glass-move', 240], ['scale', 0.2, 1, 'glass-move', 240], ['translate', 1, 0, 'glass-move', 240]],
@@ -278,7 +278,7 @@
             'check-in': [['opacity', 0, 1, 'color-ease', 90]],
             'toast-in': [['opacity', 0, 1, 'glass-ease', 160], ['translateY', 8, 0, 'glass-ease', 160]],
             'toast-out': [['opacity', 1, 0, 'glass-exit', 90]],
-            'dialog-in': [['opacity', 0, 1, 'glass-ease', 160], ['scale', 0.98, 1, 'glass-ease', 160]],
+            'dialog-in': [['opacity', 0, 1, 'glass-ease', 96], ['scale', 0.98, 1, 'glass-ease', 160]],
             'dialog-out': [['opacity', 1, 0, 'glass-exit', 90]],
             'scrim-in': [['opacity', 0, 1, 'color-ease', 160]],
             'sheet-in': [['translateYPercent', 100, 0, 'glass-ease', 240]],

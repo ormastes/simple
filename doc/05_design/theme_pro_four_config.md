@@ -1676,3 +1676,34 @@ the shadow of a hovered active dock item, and duration and curve of the change, 
   differs from the recorded one.
 
 The four generated snapshots do not have these fields yet; they are written once, from the frozen package CSS.
+
+### 17.22 Beauty review of 2026-12-23: what changed and why
+
+17.21 is built. Three of its rows changed against the design, each because a measured row failed:
+`--ui-button-outline-border` and `--ui-button-quiet-hover` have own values instead of aliases (edge on the bare
+shell was 2.4 to 2.8:1, text-button hover below 45 of 765), and pressed uses `--ui-button-quiet-pressed`, because
+in glass light the common pressed tint equals the hover tint. A pressed outline button takes the label colour on
+its edge; a pressed text-only button shows the outline edge.
+
+| Topic | Rule now | Check |
+|---|---|---|
+| Switch | "off" is never the stronger picture: thumb against track is at most 1.25 times that of "on"; light off tracks are light with a 3:1 edge and an edged thumb | `theme_beauty_check.js` |
+| Disabled | no box around a disabled toggle and its label; field and button keep an edge of 1.4 to 3:1 | same |
+| Pressed | every control names `:hover:active`; pressed differs from hover by at least 30 of 765 with the real pointer over the theme's own wallpaper (`--ui-chrome-pressed`, `--ui-selected-pressed`, `--ui-row-pressed`, `--ui-tab-pressed`) | same |
+| Selected tab | workspace tabs and bar tabs show their selected fill (a later rule of equal weight had reset it) | same, pressed rows |
+| Focus ring | complete in its first frame (`--ui-focus-transition` leaves box-shadow out) | same |
+| Press | liquid answers in 80 ms (was a 200 ms spring); the spring stays on release | same |
+| Exits | `--motion-exit` is 46 % opaque after 60 % of its time (was 77 % liquid, 84 % glass) | same |
+| Openings | window, dialog and liquid toast: opacity has its own keyframe (30 % liquid, 60 % glass), the transform runs the whole time | same |
+| Open card | a card on the wallpaper outside any shell has `--ui-card-open-rim` and `--ui-card-open-well`; they differ in glass dark only (edge 2.5:1 against the gallery wallpaper) | same |
+| Liquid material | button highlight without the 1 px top line; no accent line on context menu and toast; calmer `--ui-caustic` | pictures |
+| Toast | status bar and timer inset from the corner; the timer is neutral | pictures |
+| Tab pill | liquid: leading edge 220 ms ease-out, trailing edge the 450 ms spring; glass unchanged | `electron_bridge_dom_motion_test.js` |
+
+`motion_runtime.js` holds the same curves and durations as the CSS (driven mode); its test pins them.
+
+Not changed, by decision: the dark thumb of the liquid dark "on" switch (a variant picture exists), the glass light
+shell, pill fields beside the 14 px textarea, the side of the switch label.
+
+New CSS forms for the renderers: a keyframe at a percentage that names only some properties; two state
+pseudo-classes on one compound (`:hover:active`), also before `::before`; `justify-self: start`.

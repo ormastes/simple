@@ -170,7 +170,7 @@ async function main() {
     win.webContents.focus();
     win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" }); win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });
     const kb = await js(`(async () => { const out = {}; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)));
-      for (const [id, mark] of [["k_sw", ".switch-track"], ["k_cb", ".check-box"], ["k_ra", ".radio-mark"], ["k_tab", ""]]) { const e = document.getElementById(id); e.focus({ focusVisible: true }); await raf2();
+      for (const [id, mark] of [["k_sw", ".switch-track"], ["k_cb", ".check-box"], ["k_ra", ".radio-mark"], ["k_tab", ""]]) { const e = document.getElementById(id); e.focus({ focusVisible: true }); await raf2(); /* The first focus after focus emulation is switched on can come a few frames late: wait for the state, not for a fixed time. */ for (let i = 0; i < 60 && !e.matches(":focus"); i++) { e.focus({ focusVisible: true }); await raf2(); }
         const row = getComputedStyle(e), m = getComputedStyle(mark ? e.querySelector(mark) : e);
         out[id] = { focusVisible: e.matches(":focus-visible"), rowOutline: row.outlineStyle + " " + row.outlineColor, ring: m.boxShadow }; e.blur(); }
       return out; })()`);
