@@ -55,6 +55,8 @@ use os.compositor.hosted_backend_win32.{HostedWin32Backend}
 use os.compositor.hosted_backend.{HostedCompositorBackend}
 use os.compositor.hosted_backend_gui_renderer.{HostedGuiRendererBackend}
 use nogc_sync_mut.ui.gui_renderer.{GuiRenderer}
+use std.sffi.dynamic.{DynLib}
+use std.nogc_sync_mut.gpu.native_session_owner_v1.{native_session_owner_new_v1, native_session_owner_register_v1}
 
 # Returns the first non-comment, non-blank line strictly after the line
 # matching `needle` (i.e. the function's first real body statement), so a
@@ -63,21 +65,29 @@ fn first_body_statement(path: text, needle: text) -> text:
     val cmd = "grep -A8 -- '" + needle + "' " + path + " | grep -vE '^[[:space:]]*#|^[[:space:]]*$' | sed -n '2p'"
     shell_output(cmd).trim()
 
-# A no-SFFI GuiRenderer stand-in: win != 0 makes is_open() true without any
-# real dylib/window, so create()'s honest-path (pixel allocation) can be
-# exercised deterministically in a headless CI sandbox.
+# A headless GuiRenderer stand-in. is_open() needs a live library and a live
+# session, so libc stands in for the window provider (as in the gui_renderer
+# session_lease spec). No window exists and every provider address stays 0.
+fn load_libc() -> DynLib?:
+    for name in ["libc.so.6", "libc.so.7", "libSystem.B.dylib"]:
+        val attempt = unsafe(capabilities: [ffi]):
+            DynLib.load_checked(name)
+        match attempt:
+            case Ok(lib): return Some(lib)
+            case Err(_): ()
+    None
+
 fn fake_open_renderer() -> GuiRenderer:
-    GuiRenderer(
-        engine: "test-seam", library: nil, session_owner: nil,
-        session_ticket: 0u64, el: 0, win: 1, width: 0, height: 0,
-        fp_poll: 0, fp_type: 0,
-        fp_key_scancode: 0, fp_key_keycode: 0, fp_key_pressed: 0,
-        fp_mouse_button: 0, fp_mouse_pressed: 0,
-        fp_mouse_x: 0, fp_mouse_y: 0, fp_wheel_x: 0, fp_wheel_y: 0,
-        fp_staging: 0, fp_stage_clear: 0, fp_stage_fill_rect: 0, fp_present: 0,
-        fp_event_free: 0, fp_window_free: 0,
-        fp_loop_window_count: 0, fp_loop_free: 0
-    )
+    val libc = load_libc()
+    expect(libc.is_some()).to_equal(true)
+    val owner = native_session_owner_new_v1()
+    var g = GuiRenderer.empty()
+    g.engine = "test-seam"
+    g.library = libc
+    g.session_owner = Some(owner)
+    g.session_ticket = native_session_owner_register_v1(owner, 1)
+    g.win = 1
+    g
 
 
 describe "0a/0b — native-symbol self-reports reflect the real host":

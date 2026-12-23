@@ -680,9 +680,11 @@ static int64_t rt_unix_wait_status_to_code(int status) {
 
 /* SPL_RUNTIME_OWNER_TWIN: runtime_process.c's body also records the reaped
  * child's rusage for rt_process_last_child_peak_rss_kib; it must win wherever
- * both are linked. */
+ * both are linked.
+ * A larger pid wraps as pid_t: 4294967295 becomes -1, and kill(-1) signals
+ * every process of the user. The three functions below refuse it. */
 SPL_RUNTIME_OWNER_TWIN int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
-    if (pid <= 0) return -1;
+    if (pid <= 0 || pid > INT32_MAX) return -1;
 
     int status = 0;
     if (timeout_ms <= 0) {
@@ -719,7 +721,7 @@ SPL_RUNTIME_OWNER_TWIN int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) 
 }
 
 SPL_RUNTIME_NATIVE_TWIN bool rt_process_is_running(int64_t pid) {
-    if (pid <= 0) return false;
+    if (pid <= 0 || pid > INT32_MAX) return false;
 
     /* Try waitpid(WNOHANG) first: this correctly handles direct children.
      * - Returns 0: child still running.
@@ -786,7 +788,7 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_process_start_identity(int64_t pid) {
 }
 
 SPL_RUNTIME_NATIVE_TWIN bool rt_process_kill(int64_t pid) {
-    if (pid <= 0) return false;
+    if (pid <= 0 || pid > INT32_MAX) return false;
 
     /* Send SIGTERM first */
     if (kill((pid_t)pid, SIGTERM) != 0) {
