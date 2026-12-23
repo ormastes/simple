@@ -973,14 +973,17 @@ fn _e2d_glass_blur_slots(rect: [u32], w: i64, h: i64, m: i64, d: i64, passes: i3
     val strip: i64 = 16
     val col_stride = (h + 2 * m) * 8
     var cols_buf: [i64] = [0; strip * (h + 2 * m)]
+    var done_buf: [i64] = [0; strip * (h + 2 * m)]
     var line: i64 = 0
     var tmp: i64 = 0
     var cols: i64 = 0
+    var done: i64 = 0
     unsafe(capabilities: [ffi]):
         line = rt_array_data_ptr(line_buf)
         tmp = rt_array_data_ptr(tmp_buf)
         cols = rt_array_data_ptr(cols_buf)
-    val ready = line > 0 and tmp > 0 and cols > 0
+        done = rt_array_data_ptr(done_buf)
+    val ready = line > 0 and tmp > 0 and cols > 0 and done > 0
     val row_bytes = w * 8
     var pass_index = 0
     # cpu-lane-loop-ok: colour lanes, then alpha when needed; bound 2
@@ -1035,25 +1038,32 @@ fn _e2d_glass_blur_slots(rect: [u32], w: i64, h: i64, m: i64, d: i64, passes: i3
                     row = row + 1
                 var col: i64 = 0
                 while col < sw:
-                    _e2d_slot_line(cols + col * col_stride, tmp, h, m, d, shift)
-                    val base = px + (x0 + col) * 8
-                    row = 0
-                    while row < h:
-                        val v = rt_ptr_read_i64(tmp, row * 8) >> shift
+                    _e2d_slot_line(cols + col * col_stride, done + col * col_stride, h, m, d, shift)
+                    col = col + 1
+                # Back row by row: 16 neighbouring pixels share their cache
+                # lines, where one column alone touched one line per pixel.
+                row = 0
+                while row < h:
+                    val base = px + row * row_bytes + x0 * 8
+                    val from = done + row * 8
+                    var k: i64 = 0
+                    while k < sw:
+                        val v = rt_ptr_read_i64(from, k * col_stride) >> shift
                         val rgb = ((v >> 24) & 0xFF0000) | ((v >> 12) & 0xFF00) | (v & 0xFF)
                         var c: i64 = 0xFF000000 | rgb
                         if not solid:
-                            val prior = rt_ptr_read_i64(base, row * row_bytes) >> shift
+                            val prior = rt_ptr_read_i64(base, k * 8) >> shift
                             c = if alpha_pass: (prior & 0xFFFFFF) | ((v & 0xFF) << 24) else: (prior & 0xFF000000) | rgb
-                        rt_ptr_write_i64(base, row * row_bytes, c << shift)
-                        row = row + 1
-                    col = col + 1
+                        rt_ptr_write_i64(base, k * 8, c << shift)
+                        k = k + 1
+                    row = row + 1
                 x0 = x0 + strip
         pass_index = pass_index + 1
     unsafe(capabilities: [ffi]):
         heap_release_sole_array(line_buf)
         heap_release_sole_array(tmp_buf)
         heap_release_sole_array(cols_buf)
+        heap_release_sole_array(done_buf)
     ready
 
 fn _e2d_unpremul_all(mut px: [u32]):
