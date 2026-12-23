@@ -5,6 +5,10 @@
 use std::process::Command;
 
 fn run_on_the_jit(spec: &std::path::Path) -> (Option<i32>, String) {
+    run_on_the_jit_strict(spec, "1")
+}
+
+fn run_on_the_jit_strict(spec: &std::path::Path, strict: &str) -> (Option<i32>, String) {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
@@ -12,7 +16,7 @@ fn run_on_the_jit(spec: &std::path::Path) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_simple"))
         .current_dir(repo_root)
         .env("SIMPLE_JIT_SPEC_ENTRY", "1")
-        .env("SIMPLE_JIT_STRICT_ALL", "1")
+        .env("SIMPLE_JIT_STRICT_ALL", strict)
         .env("SIMPLE_EXECUTION_MODE", "jit")
         .arg("run")
         .arg(spec)
@@ -97,4 +101,48 @@ fn an_example_outside_every_group_is_counted() {
         "{text}"
     );
     assert_eq!(code, Some(1), "{text}");
+}
+
+/// Hooks are not lowered for this route (the block runs once, in place, and a
+/// failed expectation in it is cleared by the next example), so a spec with a
+/// hook must not get a verdict from it: under the strict switch the test
+/// command sets it stops, otherwise the interpreter runs it.
+#[test]
+fn a_spec_with_a_hook_does_not_get_a_jit_verdict() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let fixture = repo_root.join("test/fixtures/repro/boot_seed/jit_spec_entry_before_each_failure_passes.spl");
+    let (code, text) = run_on_the_jit(&fixture);
+    assert!(!text.contains("executed on cranelift-jit"), "{text}");
+    assert!(text.contains("before_each hook"), "{text}");
+    assert_ne!(code, Some(0), "{text}");
+
+    let (code, text) = run_on_the_jit_strict(&fixture, "0");
+    assert!(!text.contains("executed on cranelift-jit"), "{text}");
+    assert!(text.contains("passed=0 failed=1"), "{text}");
+    assert_eq!(code, Some(1), "{text}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("hook_in_helper_spec.spl");
+    std::fs::write(
+        &spec,
+        r#"use std.spec.{describe, it, expect, after_each}
+
+fn helper_group():
+    describe "nested in a helper":
+        after_each:
+            expect(1).to_equal(2)
+        it "passes itself":
+            expect(1).to_equal(1)
+
+describe "outer":
+    helper_group()
+"#,
+    )
+    .unwrap();
+    let (code, text) = run_on_the_jit(&spec);
+    assert!(!text.contains("executed on cranelift-jit"), "{text}");
+    assert_ne!(code, Some(0), "{text}");
 }
