@@ -1,14 +1,14 @@
-# JSON texts in 132 test files lose a closing brace
+# JSON texts in 134 test files lose a closing brace
 
 **Status:** OPEN (P3), found 2026-12-23.
 
-`}}` in a text literal is one brace (`string_literal_double_brace_collapse_2026-06-16.md`). 341 lines in the files below write a request, an
+`}}` in a text literal is one brace (`string_literal_double_brace_collapse_2026-06-16.md`). 343 lines in the files below write a request, an
 answer or a fixture that way, so the text has fewer closing braces than its source shows. Some are parts of a longer text, so each place needs
 a look before it is changed. The product side is `json_producers_lose_a_closing_brace_2026-12-23`.
 
 ## Does a spec pass only because its text is malformed?
 
-Each line was repaired in a scratch tree (`...}" + "}"`) and each of the 126 specs was run with the repaired text (Rust seed 21c05364c248, interpreter). A spec that
+Each line was repaired in a scratch tree (`...}" + "}"`) and each of the 128 specs was run with the repaired text (Rust seed 21c05364c248, interpreter). A spec that
 was red was run with the old text too. **None was found**: every one is green with the repaired text, or has the same number of failures with
 both texts. `examples/10_tooling/obsidian-search/test/integration/mcp_protocol_spec.spl` cannot be compared: with the old text a case ran into its
 10 s limit. The other red specs fail in the same cases with the same messages with both texts.
@@ -18,6 +18,9 @@ A spec that is green with both texts does not see whether its text is complete.
 
 - On purpose: `lexer_brace_nested_json_literal_spec.spl`, `lexer_brace_json_concat_prevention_spec.spl`, `string_brace_escape_collapse_spec.spl`.
 - `test/01_unit/lib/common/json_logic_spec.spl:17` writes three braces to get two.
+- `test/03_system/check/electron_vulkan_web_parity_windows_contract_spec.spl`: 17 proof texts from `:689` to `:890` are one
+  brace short, and the command two lines below each of them adds it (`printf '}' >> .../electron-proof.json`). With a repaired text the file has one
+  brace too many and 16 green cases fail (`electron-proof-json-malformed`). Do not change one without the other. Only `:532` stays short.
 
 ## Not repaired in the scratch tree, so not run
 
@@ -27,6 +30,8 @@ A spec that is green with both texts does not see whether its text is complete.
 
 ## Files (lines)
 
+- `test/03_system/check/electron_vulkan_web_parity_windows_contract_spec.spl` (1, `:532`)
+- `test/01_unit/app/cli/query_diagnostics_spec.spl` (1, `:142`)
 - `examples/10_tooling/mcpgdb/test/unit/cleanup_spec.spl` (8)
 - `examples/10_tooling/obsidian-search/test/integration/mcp_protocol_spec.spl` (3)
 - `test/01_unit/app/dap/target_session_gpu_svmg_attach_spec.spl` (2)
