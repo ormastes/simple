@@ -2815,6 +2815,28 @@ fn _engine2d_draw_ir_image_damage(
         handled: true, valid: true, x: clip.x, y: clip.y,
         width: clip.width, height: clip.height)
 
+# True when a stretched picture's own clip shows at most a quarter of it, or when
+# the whole is past what a backend scales. Otherwise the backend scales the whole
+# picture: a GPU does that on the device, and a crop would be made here and sent.
+# `emulated`: the backend builds the whole scaled picture in memory, so a crop is
+# always the smaller job.
+fn _engine2d_draw_ir_stretch_is_mostly_hidden(
+    command: DrawIrCommand, image_width: i32, image_height: i32, emulated: bool
+) -> bool:
+    if not command.clip_rect.present or command.width <= 0 or command.height <= 0:
+        return false
+    if command.width == image_width and command.height == image_height:
+        return false
+    if emulated:
+        return true
+    val whole = command.width.to_i64() * command.height.to_i64()
+    if whole > 2147483647:
+        return true
+    val shown = draw_ir_rect_intersection(
+        draw_ir_rect_bounds(command.x, command.y, command.width, command.height),
+        command.clip_rect)
+    shown.width.to_i64() * shown.height.to_i64() * 4 <= whole
+
 fn _engine2d_draw_ir_plain_fill(command: DrawIrCommand) -> bool:
     if command.? == None:
         return false
@@ -3862,8 +3884,16 @@ class _Engine2dDrawIrLoopState:
         """Paint one host-pixel image command. `image` is a parameter because
         binding the list entry to a local copies the whole window image."""
         val alpha_blend_req = blend_images or _engine2d_draw_ir_style_value(command.computed_style, "blend-mode") == "alpha"
+        # A stretched picture may be far larger than the part its own clip
+        # shows (a shadow's edge is one pixel, repeated). Then only that part is
+        # scaled, also when the whole frame is painted.
+        val shown = if not active_clip.present and _engine2d_draw_ir_stretch_is_mostly_hidden(
+                command, image.width, image.height, self.engine.backend_name() == "baremetal"):
+            draw_ir_rect_translate(command.clip_rect, offset_x, offset_y)
+        else:
+            active_clip
         val clipped = _engine2d_draw_ir_image_damage(
-            x, y, command, active_clip, offset_x, offset_y)
+            x, y, command, shown, offset_x, offset_y)
         if clipped.valid:
             val destination_x = clipped.x - x
             val destination_y = clipped.y - y
