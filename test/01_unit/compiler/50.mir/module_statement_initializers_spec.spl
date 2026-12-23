@@ -47,6 +47,29 @@ fn initializer_calls(source: text, is_entry: bool) -> text:
                         case _: ()
     out.join(" ")
 
+# The variables which the initializer of the source stores to, in order.
+fn initializer_stores(source: text) -> text:
+    val parsed = parse_full_frontend(source, "steps.spl", "steps", Logger(level: 0))
+    var hir = HirLowering.with_filename("steps.spl")
+    val module = hir.lower_parser_module_unstub(parsed, false)
+    var lowering = MirLowering.new(module.symbols)
+    val mir = lowering.lower_module(module, [module])
+    for error in lowering.errors:
+        if error.fatal: return "error: " + error.message
+    var out: [text] = []
+    for function_ in mir.functions.values():
+        val function: MirFunction = function_
+        if function.name.starts_with("__module_init_"):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.StoreGlobal(symbol, _):
+                            if val target = module.symbols.get_symbol_raw(symbol.id):
+                                # Not the run-once mark of the initializer itself.
+                                if not target.name.ends_with("$state"): out.push(target.name)
+                        case _: ()
+    out.join(" ")
+
 describe "module initializer in native code":
     it "runs the statements of an imported module without main":
         expect(initializer_calls(STEPS + BODY, false)).to_equal("one two three print five four")
@@ -56,3 +79,13 @@ describe "module initializer in native code":
 
     it "leaves the statements of a script to its main":
         expect(initializer_calls(STEPS + BODY, true)).to_equal("two")
+
+    it "stores the assignments of an imported module at their place":
+        val body = "fn one() -> i64: 1\nvar total = one()\ntotal += 2\nval seen = total * 10\ntotal = seen\n"
+        expect(initializer_stores(body)).to_equal("total total seen total")
+        expect(initializer_stores(body + "fn main():\n    total = 0\n")).to_equal("total total seen total")
+
+    it "refuses to assign a val of an imported module":
+        expect(initializer_stores("fn one() -> i64: 1\nval fixed = one()\nfixed = 2\n")).to_equal("error: cannot assign to immutable module global")
+        # A folded constant has no storage to assign to.
+        expect(initializer_stores("val fixed = 1\nfixed = 2\n")).to_equal("error: assignment target has no local binding")
