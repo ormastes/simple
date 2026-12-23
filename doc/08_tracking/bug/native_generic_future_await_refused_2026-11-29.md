@@ -2,7 +2,7 @@
 
 - **ID:** native_generic_future_await_refused_2026-11-29
 - **Priority:** P2 (blocks turning on the awaiting lane in a natively built compiler)
-- **Status:** fix-implemented-verification-pending (seed AOT directive-decorator skip + MIR reachability scoping implemented; awaiting deployed Rust seed rebuild); production seams gated (native keeps the direct call; the `=1`
+- **Status:** verification_pending (2026-12-23: exit criterion 3 holds for the parse and check-mode seams; the FileReader.read_src seam has no result, see the row); (seed AOT directive-decorator skip + MIR reachability scoping implemented; awaiting deployed Rust seed rebuild); production seams gated (native keeps the direct call; the `=1`
   override is refused on native without the verification override). Native
   verification **pending**: this Windows host has no native link lane.
 - **Owner area:** seed compilability analysis
