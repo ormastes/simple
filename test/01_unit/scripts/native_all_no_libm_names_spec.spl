@@ -1,0 +1,40 @@
+# @covers src/compiler_rust/native_all/src/lib.rs
+"""
+# The runtime archive does not replace functions of the C library
+
+Reproducer for selfhosted_float_pow_answers_one_2026-12-23. The archive
+`libsimple_native_all.a` exported `pow`, `sqrt`, `floor`, `ceil` and `abs` for
+integers. The linker used them in place of the ones in libm, so `2.0 ** 3.0`
+was 1.0 in the self-hosted compiler.
+"""
+use std.spec.{describe, it, expect}
+use std.io.{process_run}
+
+# C names of libm and libc that a Rust `extern "C"` function must not take.
+val C_NAMES: [text] = [
+    "abs", "labs", "pow", "powf", "sqrt", "sqrtf", "cbrt", "hypot", "fma", "floor", "floorf", "ceil", "ceilf",
+    "round", "trunc", "fmod", "fabs", "fmin", "fmax", "exp", "exp2", "log", "log2", "log10",
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+    "malloc", "free", "realloc", "calloc", "memcpy", "memset", "strlen", "read", "write", "open", "close", "exit", "abort"
+]
+
+fn exported_c_names() -> [text]:
+    val (out, _, code) = process_run("git", ["grep", "-hoE", "extern \"C\" fn [a-z0-9_]+\\(", "--", "src/compiler_rust/native_all/src", "src/compiler_rust/runtime/src"])
+    if code != 0: return []
+    var names: [text] = []
+    for line in out.trim().split("\n"):
+        names.push(line.replace("extern \"C\" fn ", "").replace("(", ""))
+    names
+
+describe "C names in the Rust runtime":
+    it "sees the exported functions":
+        val names = exported_c_names()
+        expect(names.contains("rt_math_pow")).to_equal(true)
+        expect(names.contains("spl_pow")).to_equal(true)
+
+    it "exports no name of libm or libc":
+        var taken: [text] = []
+        for name in exported_c_names():
+            if C_NAMES.contains(name) and not taken.contains(name):
+                taken.push(name)
+        expect(taken).to_equal([])
