@@ -45,13 +45,8 @@ built from `eefba6a212f834f738da33261ca7a7b9d0d8344f`. It is older than the sour
 
 ## Other rows
 
-- `t32_directory_alias_snapshot_provider_missing_2026_10_12`: the POSIX half is settled (first two runs above). The
-  native half is open: a Stage 2 or later must compile the new fixture
-  `test/fixtures/repro/vpclean_ci/directory_alias_import.spl`. This run was still queued when this file was written.
-
-- `nativeall_process_capture_tuple_provider_missing_2026_11_06`: the compiled spec half can be run on Linux. This run was
-  still queued when this file was written, so the row is unchanged except for the exact Windows condition.
-
+- `t32_directory_alias_snapshot_provider_missing_2026_10_12`: closed, see "Second batch".
+- `nativeall_process_capture_tuple_provider_missing_2026_11_06`: held, see "Second batch".
 - `compiler_lib_order_flakes_condvar_snapshot_discriminants_2026-12-13`: both platform runs have passed. No machine is
   missing. Two spec files for the close evidence are missing.
 - `bootstrap_portability_prefix_owner_drift_2026_10_12`: the old condition said that this host has the FreeBSD 14.4
@@ -77,7 +72,7 @@ shards and in `doc/07_guide/infra/tracking/platform_verification_checklist_1.0.0
 | `windows_production_dynamic_backend_provider_incomplete_2026-10-05` | Windows x86_64, Stage 4 (MSVC) |
 | `cross_target_link_no_runtime_2026_10_26` | Windows x86_64, Stage 4 (MSVC) |
 | `os_crypto_native_failures_2026_10_31` | Windows x86_64, Stage 4 (MSVC) |
-| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | Windows x86_64, Stage 4 (MSVC); macOS arm64, Stage 4 |
+| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | Windows x86_64, no Simple build needed; macOS arm64, Stage 4 |
 | `phase2_candidate_native_smokes_access_violation_2026_11_02` | Windows x86_64, Stage 2 (mingw) |
 | `win32_process_observation_v4_unimplemented_hir_warmup_pool_refused_stage2_timeout_2026-12-16` | Windows x86_64, Stage 2 (mingw) |
 | `stage2_matrix_compiler_cli_build_exceeds_campaign_serial_nm_codegen_2026-12-14` | Windows x86_64, Stage 2 (mingw) |
@@ -99,6 +94,31 @@ shards and in `doc/07_guide/infra/tracking/platform_verification_checklist_1.0.0
 | `stage2_matrix_hir_worker_crash_and_internal_timeout_24gb_macos_2026-12-16` | macOS arm64 24 GB, Stage 2 |
 | `native_backend_spec_compile_killed_wall_timeout_macos_2026-10-30` | macOS arm64, Stage 4 |
 | `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` | macOS arm64, Stage 4 |
-| `bootstrap_portability_prefix_owner_drift_2026_10_12` | FreeBSD 14.4 guest, no Stage 2 |
+| `bootstrap_portability_prefix_owner_drift_2026_10_12` | FreeBSD 14.4 guest, Stage 2 and 3 |
 | `smf_aarch64_elf_relocations_dropped_2026-11-13` | FreeBSD 14.4 guest, no Stage 2 |
 | `stage3_scv_inventory_noncanonical_2026_09_20` | FreeBSD 14.4 guest, Stage 2 |
+
+## Second batch
+
+Tree `628a7d1b2e2`, same Stage 2 as above.
+
+| Run | Result |
+|---|---|
+| Stage 2 `native-build` of `test/fixtures/repro/vpclean_ci/directory_alias_import.spl` | exit 0, 378 s; the source snapshot contains `src/app/t32_cli/access_error.spl` |
+| the built program | `alias import ok`, exit 0 |
+| Stage 2 `native-build` of `test/fixtures/repro/vpclean_ci/dead_function_strip.spl` | exit 0, 33 s; prints `live 3`; `nm` does not list the unreachable function |
+| seed `compile` and `run` of `test/fixtures/repro/vpclean_ci/smf_sum.spl` | `sum=45`, both exit 0 |
+| `sh test/01_unit/scripts/bootstrap_current_owner_contract_test.shs` | PASS |
+| Stage 2 `run` of `native_build_worker_exit_receipt_spec.spl` | stopped at 900 s before the HIR phase, peak 5.2 GB: no result |
+| Stage 2 `native-build` of `process_capture_owned_result_spec.spl` | stopped at 1200 s while it compiled modules: no result |
+
+- Closed: `t32_directory_alias_snapshot_provider_missing_2026_10_12`. The children that the report says were
+  missing are in the snapshot of a native build, and a program that imports one of them runs. Reproducer:
+  `compiler_inventory_directory_alias_spec.spl` 1/1. Prevention:
+  `alias_inventory_reason_and_plain_checkout_spec.spl` 5/5. The Windows smoke passed on 2026-12-18. No Stage 3
+  bootstrap was run; the native build admits its source snapshot in the same way.
+- Unchanged: `windows_p4_scv_admission_compiler_import_rss_2026_11_30` stays open on the Windows measurement, and
+  `nativeall_process_capture_tuple_provider_missing_2026_11_06` stays held.
+- Five platform rows now name fixtures that exist and full commands. For
+  `bootstrap_portability_prefix_owner_drift_2026_10_12` the FreeBSD command is `--full`, because `--smoke` only
+  boots the guest.
