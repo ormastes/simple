@@ -152,6 +152,9 @@ pub(super) struct FunctionContext {
     /// (excluding function parameters and compiler-synthesized temporaries).
     /// Used to reject mutating array methods like `.push()` in HIR (TODO #1002).
     pub immutable_val_locals: std::collections::HashSet<usize>,
+    /// The `val` slots whose declaration has a value: a later assignment is an
+    /// error. `val x: T` without a value may be assigned.
+    pub initialized_val_locals: std::collections::HashSet<usize>,
 }
 
 impl FunctionContext {
@@ -190,6 +193,7 @@ impl FunctionContext {
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             immutable_val_locals: std::collections::HashSet::new(),
+            initialized_val_locals: std::collections::HashSet::new(),
         }
     }
 
@@ -229,6 +233,7 @@ impl FunctionContext {
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             immutable_val_locals: std::collections::HashSet::new(),
+            initialized_val_locals: std::collections::HashSet::new(),
         }
     }
 

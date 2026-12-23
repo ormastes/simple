@@ -6,19 +6,19 @@ use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
 impl<'a> MirLowerer<'a> {
-    /// Renderer for a flat primitive optional (`T?` lowered to
-    /// `HirType::Pointer { inner: T }`, a raw payload or the nil sentinel).
-    /// Returns None for every other type, including heap optionals.
-    fn flat_opt_to_string_fn(&self, ty: TypeId) -> Option<&'static str> {
-        let Some(HirType::Pointer { inner, .. }) = self.type_registry?.get(ty) else {
-            return None;
-        };
-        match *inner {
-            TypeId::BOOL => Some("rt_opt_bool_to_string"),
-            TypeId::I64 | TypeId::U64 | TypeId::I32 | TypeId::U32 | TypeId::I16 | TypeId::U16 | TypeId::U8 => {
-                Some("rt_opt_i64_to_string")
+    /// Runtime function that renders an optional scalar, for `print` and for
+    /// a text alike. The slot of a `T?` holds a tagged value or nil
+    /// (`slot_holds_tagged_value`). `None` for every other type, including
+    /// heap optionals.
+    fn optional_scalar_renderer(&self, arg: &HirExpr) -> Option<&'static str> {
+        if self.is_f64_optional(arg) {
+            return Some("rt_opt_f64_value_to_string");
+        }
+        match self.type_registry?.get(arg.ty) {
+            // An `i8?` is left to the generic renderer, which shows it bare.
+            Some(HirType::Pointer { inner, .. }) if *inner != TypeId::I8 && Self::is_raw_scalar_type(*inner) => {
+                Some("rt_opt_value_to_string")
             }
-            TypeId::F32 | TypeId::F64 => Some("rt_opt_f64_to_string"),
             _ => None,
         }
     }
@@ -31,7 +31,7 @@ impl<'a> MirLowerer<'a> {
     /// once, and re-lowering the same `HirExpr` a second time would
     /// double-evaluate any side effects the argument expression has (e.g. a
     /// function call passed as one of `min`'s two arguments).
-    fn lower_select_from_regs(
+    pub(super) fn lower_select_from_regs(
         &mut self,
         cond_reg: VReg,
         then_reg: VReg,
@@ -710,25 +710,13 @@ impl<'a> MirLowerer<'a> {
 
             // Flat primitive optional (`i64?`/`f64?`/`bool?`, HirType::Pointer) or
             // `Option<f64>`/`Option<f32>`: render as `Option::Some(v)` / `Option::None`.
-            if self.is_f64_optional(arg) {
+            if let Some(renderer) = self.optional_scalar_renderer(arg) {
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::Call {
                         dest: Some(dest),
-                        target: CallTarget::from_name("rt_opt_f64_value_to_string"),
-                        args: vec![arg_reg],
-                    });
-                    dest
-                });
-            }
-            if self.flat_opt_to_string_fn(arg.ty).is_some() {
-                return self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: CallTarget::from_name("rt_opt_value_to_string"),
+                        target: CallTarget::from_name(renderer),
                         args: vec![arg_reg],
                     });
                     dest
@@ -893,80 +881,18 @@ impl<'a> MirLowerer<'a> {
                     boxed_arg_regs.push(stringified);
                     continue;
                 }
-                // P1 fix (2026-07-22): flat-optional (i64?/bool?/f64?/...) print
-                // args. `T?` lowers to `HirType::Pointer { inner: T }` and is
-                // represented at runtime as a RAW payload -- the bare inner
-                // value, or the nil sentinel (rt_core_nil() == 3) -- never a
-                // tagged RuntimeValue (no BoxInt/BoxFloat/(v<<3)|TAG_INT
-                // wrapping is ever applied to it; see the obstacle report for
-                // the full site-enumeration this was scoped down from). Generic
-                // print (rt_println_value) assumes every argument is already a
-                // validly-tagged RuntimeValue and misreads these raw low bits
-                // as tag bits (payload 1 -> "nil", 2 -> "0.0", 4 ->
-                // "<value:0x4>", ...). Route through a raw-to-string bypass the
-                // same way the I64/U64 case above does. NOTE: a genuine payload
-                // equal to the nil sentinel (3) is indistinguishable from real
-                // nil at this representation -- documented limitation, not
-                // fixed here (full tagging was scoped out as a 7-site,
-                // hot-path, bootstrap-only-engine change). See
-                // doc/08_tracking/bug/interp_index_of_digit_leading_literal_2026-07-22.md.
-                // Exception: `parse_int`/`parse_i32`/`parse_i64` are typed as the
-                // flat `i64?` (hir/lower/expr/mod.rs) but `rt_string_parse_int`
-                // returns a TAGGED int or NIL, so the raw renderer printed
-                // `Option::Some(984)` for `"123".parse_int()`. Render that
-                // producer with the tagged renderer, as interpolation already
-                // does. doc/08_tracking/bug/jit_primitive_method_parity_gaps_2026-11-13.md
-                let tagged_flat_opt = matches!(
-                    &arg.kind,
-                    crate::hir::HirExprKind::MethodCall { method, .. }
-                        if matches!(method.as_str(), "parse_int" | "parse_i32" | "parse_i64")
-                );
-                if tagged_flat_opt && self.flat_opt_to_string_fn(arg.ty).is_some() {
+                // An optional scalar is a tagged value or nil in its slot. The
+                // renderer is the one a text uses, so `print a` and
+                // `print "{a}"` show the same. A renderer of raw words showed
+                // the tagged 3 as 24 and a tagged false as true
+                // (seed_jit_prints_optional_scalar_wrong_2026-12-23).
+                if let Some(renderer) = self.optional_scalar_renderer(arg) {
                     let stringified = self.with_func(|func, current_block| {
                         let stringified = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
                         block.instructions.push(MirInst::Call {
                             dest: Some(stringified),
-                            target: CallTarget::from_name("rt_opt_value_to_string"),
-                            args: vec![arg_reg],
-                        });
-                        stringified
-                    })?;
-                    fresh_print_strings.push(stringified);
-                    boxed_arg_regs.push(stringified);
-                    continue;
-                }
-                if let Some(registry) = self.type_registry {
-                    if let Some(HirType::Pointer { .. }) = registry.get(arg.ty) {
-                        if let Some(fn_name) = self.flat_opt_to_string_fn(arg.ty) {
-                            let stringified = self.with_func(|func, current_block| {
-                                let stringified = func.new_vreg();
-                                let block = func.block_mut(current_block).unwrap();
-                                block.instructions.push(MirInst::Call {
-                                    dest: Some(stringified),
-                                    target: CallTarget::from_name(fn_name),
-                                    args: vec![arg_reg],
-                                });
-                                stringified
-                            })?;
-                            fresh_print_strings.push(stringified);
-                            boxed_arg_regs.push(stringified);
-                            continue;
-                        }
-                        // Other inner types (heap types: text?, struct?, ...)
-                        // fall through unchanged -- those already carry a real
-                        // heap-boxed RuntimeEnum, not a raw payload, and
-                        // rt_println_value already handles them correctly
-                        // (confirmed: text? print was clean in every probe).
-                    }
-                }
-                if self.is_f64_optional(arg) {
-                    let stringified = self.with_func(|func, current_block| {
-                        let stringified = func.new_vreg();
-                        let block = func.block_mut(current_block).unwrap();
-                        block.instructions.push(MirInst::Call {
-                            dest: Some(stringified),
-                            target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                            target: CallTarget::from_name(renderer),
                             args: vec![arg_reg],
                         });
                         stringified

@@ -1,0 +1,36 @@
+# Purpose: the heavy LSP query child answers a codeAction inside the server's
+# own time limit, and a child over its limit is an error, not an empty list.
+# Bug: lsp_heavy_query_child_exceeds_timeout_2026_11_07
+# @tag: unit, lsp
+use std.spec.*
+use std.spec.step
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{write_file, file_delete}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use app.lsp.nogc_sync_mut.lsp_query_command.{LspQueryCommandV1, lsp_heavy_query_command_v1, lsp_run_query_command_v1}
+
+fn fixture() -> text:
+    val path = get_temp_dir().replace("\\", "/") + "/lsp_heavy_child_{getpid()}.spl"
+    write_file(path, "fn main() -> i64:\n    pass\n    0\n")
+    path
+
+describe "LSP heavy query child":
+    it "returns the bare-pass quickfix within the server's limit":
+        step("Run the command that the codeAction handler runs, with its own 60 s limit")
+        val path = fixture()
+        val command = lsp_heavy_query_command_v1(["code-actions", path, "2", "--format", "json"])
+        expect(command.timeout_ms).to_equal(60000)
+        val (out, code) = lsp_run_query_command_v1(simple_binary(), command)
+        file_delete(path)
+        expect(code).to_equal(0)
+        expect(out).to_contain("pass_do_nothing")
+
+    it "reports a child that is over its limit with a nonzero code":
+        step("The same command with a 1 ms limit")
+        val path = fixture()
+        val heavy = lsp_heavy_query_command_v1(["code-actions", path, "2", "--format", "json"])
+        val (out, code) = lsp_run_query_command_v1(simple_binary(), LspQueryCommandV1(args: heavy.args, timeout_ms: 1))
+        file_delete(path)
+        expect(code == 0).to_equal(false)
+        expect(out.contains("pass_do_nothing")).to_equal(false)

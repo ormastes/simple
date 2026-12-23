@@ -1,0 +1,60 @@
+# @cover src/compiler_rust/compiler/src/codegen/instr/core.rs
+# @req REQ-SSPEC-UNIT
+"""
+# `u8 << n` and `u16 << n` have a 64-bit result in the seed JIT
+
+HIR types these shifts as i64, and the interpreter and the self-hosted compiler
+give `(d[0] << 8) | d[1]` = 258 for the bytes 1, 2. The JIT wrapped the shift at
+the width of its left operand, so byte assembly lost every byte but the last.
+Shifts of i8, i16, i32 and u32 wrap at their own width in every lane.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+fn shl_run(mode: text, body: text) -> text:
+    """Stdout of `body` as the main function, run by this same binary."""
+    val res = shell(
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_STRICT=1 SIMPLE_EXECUTION_MODE=" + mode + " '" + (self_exe_path() ?? "") + "' run $d/case.spl 2>$d/err; rc=$?; [ $rc = 0 ] || cat $d/err; rm -rf $d; exit $rc")
+    if res.exit_code == 0: res.stdout.trim() else: "exit " + res.exit_code.to_text() + ": " + res.stdout + res.stderr
+
+fn shl_expect(body: text, wanted: text):
+    expect(shl_run("interpreter", body)).to_equal(wanted)
+    expect(shl_run("jit", body)).to_equal(wanted)
+
+describe "seed_jit_u8_u16_shl_promotes: u8 and u16 left shifts keep 64 bits":
+    it "assembles a word from the bytes of a [u8]":
+        step("Shift the elements of [1, 2, 3, 200] into place and or them together")
+        shl_expect(
+            "fn word(d: [u8]) -> i64:\n    (d[0] << 24) | (d[1] << 16) | (d[2] << 8) | d[3]\n" +
+            "fn main():\n    val d: [u8] = [1, 2, 3, 200]\n    print \"\{(d[0] << 8) | d[1]\} \{word(d)\}\"", "258 16909256")
+
+    it "keeps the high bits of a local, a field, a cast and a variable count":
+        step("Shift values whose result needs more than 8 or 16 bits")
+        shl_expect(
+            "struct H:\n    b: u8\n    w: u16\n" +
+            "fn main():\n    val b: u8 = 255\n    val w: u16 = 65535\n    val n = 9\n    val h = H(b: 129, w: 40000)\n" +
+            "    print \"\{b << 1\} \{b << 40\} \{w << 16\} \{b << n\} \{w << n\}\"\n" +
+            "    print \"\{h.b << 1\} \{h.w << 1\} \{(257 as u8) << 9\} \{(b & 15) << 5\}\"",
+            "510 280375465082880 4294901760 130560 33553920\n258 80000 512 480")
+
+    it "uses the wide result in a following operation and narrows it in a typed slot":
+        step("Add, divide, compare, and store the shifted value")
+        shl_expect(
+            "fn main():\n    val b: u8 = 129\n    val t: u8 = b << 1\n" +
+            "    print \"\{(b << 8) + 1\} \{(b << 1) / 2\} \{(b << 1) > 255\} \{t\}\"", "33025 129 true 2")
+
+    it "still wraps i8, i16, i32 and u32 at their width":
+        step("Shift one value of each type past its range")
+        shl_expect(
+            "fn main():\n    val i: i8 = 100\n    val s: i16 = 30000\n    val j: i32 = 2000000000\n    val u: u32 = 4000000000\n" +
+            "    print \"\{i << 1\} \{s << 1\} \{j << 1\} \{u << 1\}\"", "-56 -5536 -294967296 3705032704")
+
+    it "inverts the wide result of a shift and the narrow operand at its own width":
+        step("Apply bitwise not to a shifted value, to the value itself, and shift the inverted value")
+        shl_expect(
+            "fn main():\n    val b: u8 = 129\n    val w: u16 = 40000\n" +
+            "    print \"\{~(b << 8)\} \{~b\} \{~(w << 16)\} \{~w\} \{(~b) << 8\} \{~(b << 8) & 65535\}\"",
+            "-33025 126 -2621440001 25535 32256 32511")

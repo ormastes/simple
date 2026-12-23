@@ -416,6 +416,36 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
+    /// A `nil` argument is the tagged word 3 in a `ConstInt`, which gives its
+    /// register the type i64: a call that goes to the interpreter
+    /// (`compile_interp_call`) then tagged it again as the integer 3. The cast
+    /// copies the word and gives the register the type `any`.
+    fn mark_nil_args_tagged(
+        &mut self,
+        params: &[TypeId],
+        args: &[HirExpr],
+        arg_regs: &mut [VReg],
+    ) -> MirLowerResult<()> {
+        for (i, (arg, reg)) in args.iter().zip(arg_regs.iter_mut()).enumerate() {
+            let raw_slot = params.get(i).is_some_and(|ty| Self::is_raw_scalar_type(*ty));
+            if raw_slot || !matches!(arg.kind, HirExprKind::Nil) {
+                continue;
+            }
+            let source = *reg;
+            *reg = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                    dest,
+                    source,
+                    from_ty: TypeId::ANY,
+                    to_ty: TypeId::ANY,
+                });
+                dest
+            })?;
+        }
+        Ok(())
+    }
+
     fn coerce_args_for_param_slots_impl(
         &mut self,
         params: &[TypeId],
@@ -426,6 +456,7 @@ impl<'a> MirLowerer<'a> {
         coerce_options_for_any: bool,
     ) -> MirLowerResult<Vec<(&'static str, Vec<VReg>)>> {
         let mut release_tokens = Vec::new();
+        self.mark_nil_args_tagged(params, args, arg_regs)?;
         if params.is_empty() {
             return Ok(release_tokens);
         }
@@ -497,6 +528,10 @@ impl<'a> MirLowerer<'a> {
                 let (value, tokens) = self.tagged_option_for_any(*arg_reg, track)?;
                 *arg_reg = value;
                 release_tokens.extend(tokens);
+                continue;
+            }
+            if let Some(boxed) = self.box_int_for_optional_float(param_ty, arg_expr.ty, *arg_reg)? {
+                *arg_reg = boxed;
                 continue;
             }
             // `Any?` params are tagged-value slots too -- see
