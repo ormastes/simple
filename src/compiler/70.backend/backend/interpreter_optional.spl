@@ -114,6 +114,37 @@ fn interp_present_inner(v: Value) -> Value:
             Value.Nil
         case _: v
 
+fn interp_is_option(v: Value) -> bool:
+    match v:
+        case Value.Option(_): true
+        case _: false
+
+fn interp_type_keeps_option(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Optional(_) | HirTypeKind.Any: true
+        case _: false
+
+fn interp_is_array_accessor(e: HirExpr, ctx: EvalContext) -> bool:
+    """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`
+    or `a.last()` on an array."""
+    match e.kind:
+        case HirExprKind.MethodCall(_, method, args, _):
+            args.len() == 0 and (method == "pop" or method == "first" or method == "last") and ctx.env.take_array_accessor()
+        case _: false
+
+fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
+    if interp_absent(v):
+        val method = match e.kind:
+            case HirExprKind.MethodCall(_, name, _, _): name
+            case _: "access"
+        return Err(BackendError.runtime_error("{method} on empty array", Some(e.span)))
+    Ok(interp_present_inner(v))
+
+fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+    """The element for a direct array accessor call in a place of type T
+    (decision 21); any other value as it is."""
+    if interp_is_option(v) and interp_is_array_accessor(e, ctx): interp_open_element(e, v) else: Ok(v)
+
 fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:
         case HirTypeKind.Named(sym, _): resolve_sym_name(sym, ctx)
@@ -262,6 +293,9 @@ impl InterpreterBackendImpl:
                     if absent:
                         return Ok(Value.Nil)
                     return Ok(interp_present_inner(bv))
+            case HirExprKind.MethodCall(_, _, _, _):
+                if init.implicit_option_binding:
+                    return interp_open_accessor(init, self.eval_expr(init, ctx)?, ctx)
             case _: ()
         self.eval_expr(init, ctx)
 
@@ -499,7 +533,10 @@ impl InterpreterBackendImpl:
         Ok(Value.Enum(type_identity, variant, no_payload))
 
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val v = self.eval_expr(inner, ctx)?
+        val written = self.eval_expr(inner, ctx)?
+        val v = match target.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_open_accessor(inner, written, ctx)?
+            case _: written
         match target.kind:
             case HirTypeKind.Float(bits):
                 match v:
