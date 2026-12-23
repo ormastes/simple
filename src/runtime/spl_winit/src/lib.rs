@@ -55,6 +55,10 @@ const EVENT_IME_PREEDIT: i64 = 12;
 const EVENT_MOUSE_BUTTON: i64 = 20;
 const EVENT_MOUSE_MOVED: i64 = 21;
 const EVENT_MOUSE_WHEEL: i64 = 22;
+const EVENT_INPUT_OVERFLOW: i64 = 23;
+const MAX_PENDING_EVENTS: usize = 1024;
+const MAX_LEASED_EVENTS: usize = 4096;
+const MAX_EVENT_TEXT_BYTES: usize = 4096;
 
 // ---- Native surface kind constants -----------------------------------------
 const SURFACE_KIND_XLIB: i64 = 1;
@@ -67,6 +71,12 @@ const MOD_SHIFT: i64 = 1;
 const MOD_CTRL: i64 = 2;
 const MOD_ALT: i64 = 4;
 const MOD_META: i64 = 8;
+
+fn keyboard_modifiers_allow_text(modifiers: i64) -> bool {
+    // Meta and unambiguous Ctrl chords are shortcuts. Alt can select a
+    // printable layout level, including Ctrl+Alt representations of AltGr.
+    (modifiers & MOD_META) == 0 && ((modifiers & MOD_CTRL) == 0 || (modifiers & MOD_ALT) != 0)
+}
 
 fn modifiers_bitmask(state: ModifiersState) -> i64 {
     let mut mask: i64 = 0;
@@ -134,6 +144,9 @@ enum StoredEvent {
     Close {
         window_id: i64,
     },
+    InputOverflow {
+        window_id: i64,
+    },
     Focused {
         window_id: i64,
         focused: bool,
@@ -193,6 +206,7 @@ impl StoredEvent {
             StoredEvent::Resized { .. } => EVENT_WINDOW_RESIZED,
             StoredEvent::Moved { .. } => EVENT_WINDOW_MOVED,
             StoredEvent::Close { .. } => EVENT_WINDOW_CLOSE_REQUESTED,
+            StoredEvent::InputOverflow { .. } => EVENT_INPUT_OVERFLOW,
             StoredEvent::Focused { focused: true, .. } => EVENT_WINDOW_FOCUSED,
             StoredEvent::Focused { focused: false, .. } => EVENT_WINDOW_UNFOCUSED,
             StoredEvent::ScaleFactor { .. } => EVENT_WINDOW_SCALE_FACTOR_CHANGED,
@@ -210,6 +224,7 @@ impl StoredEvent {
             StoredEvent::Resized { window_id, .. }
             | StoredEvent::Moved { window_id, .. }
             | StoredEvent::Close { window_id }
+            | StoredEvent::InputOverflow { window_id }
             | StoredEvent::Focused { window_id, .. }
             | StoredEvent::ScaleFactor { window_id, .. }
             | StoredEvent::RedrawRequested { window_id }
@@ -272,6 +287,7 @@ fn commit_staged_rect(
     staging: &[u32],
     staging_w: u32,
     staging_h: u32,
+    argb: bool,
     sx0: usize,
     sy0: usize,
     sx1: usize,
@@ -287,8 +303,8 @@ fn commit_staged_rect(
         return;
     }
     if committed.len() != want || *committed_w != staging_w || *committed_h != staging_h {
-        committed.clear();
-        committed.extend_from_slice(staging);
+        committed.resize(want, 0);
+        copy_staged_row(committed, staging, argb);
         *committed_w = staging_w;
         *committed_h = staging_h;
         return;
@@ -302,16 +318,22 @@ fn commit_staged_rect(
         return;
     }
     if x0 == 0 && y0 == 0 && x1 == stride && y1 == staging_h as usize {
-        committed.copy_from_slice(staging);
+        copy_staged_row(committed, staging, argb);
         return;
     }
     for row in y0..y1 {
         let off = row * stride;
-        committed[off + x0..off + x1].copy_from_slice(&staging[off + x0..off + x1]);
+        copy_staged_row(
+            &mut committed[off + x0..off + x1],
+            &staging[off + x0..off + x1],
+            argb,
+        );
     }
 }
 
 struct WindowSlot {
+    #[cfg(target_os = "linux")]
+    clipboard: Option<clipboard::Read>,
     window: Arc<Window>,
     /// Lazily initialized only when a CPU softbuffer present path is invoked,
     /// so DirectX HWND swapchain windows allocate zero redundant softbuffers.
@@ -342,7 +364,7 @@ impl WindowSlot {
         });
     }
 
-    fn record_committed_rect(&mut self, sx0: usize, sy0: usize, sx1: usize, sy1: usize) {
+    fn record_committed_rect(&mut self, argb: bool, sx0: usize, sy0: usize, sx1: usize, sy1: usize) {
         commit_staged_rect(
             &mut self.committed,
             &mut self.committed_w,
@@ -350,6 +372,7 @@ impl WindowSlot {
             &self.staging,
             self.staging_w,
             self.staging_h,
+            argb,
             sx0,
             sy0,
             sx1,
@@ -444,20 +467,25 @@ struct CreateReq {
 }
 
 #[derive(Default)]
+struct WindowInputState {
+    last_cursor: (f64, f64),
+    pressed_buttons: HashSet<i64>,
+    hover_continues: bool,
+}
+
+#[derive(Default)]
 struct Inner {
     windows: HashMap<i64, WindowSlot>,
     id_map: HashMap<WindowId, i64>,
-    pending_events: VecDeque<i64>,
+    pending_events: VecDeque<StoredEvent>,
+    window_input: HashMap<i64, WindowInputState>,
+    overflow_pending: HashSet<i64>,
+    close_pending: HashSet<i64>,
     stored_events: HashMap<i64, StoredEvent>,
     next_event_id: i64,
     create_requests: Vec<CreateReq>,
     create_results: HashMap<i64, i64>,
     activated: bool,
-    /// Last CursorMoved position. winit's MouseInput/MouseWheel records carry
-    /// no pointer coordinates, so button/wheel stored events are stamped with
-    /// this instead of (0, 0) -- otherwise every click hit-tests at the
-    /// top-left corner of the window.
-    last_cursor: (f64, f64),
 }
 
 struct PumpState {
@@ -517,12 +545,95 @@ fn unpack_i32_pair(packed: i64) -> (i64, i64) {
 
 impl Inner {
     fn store_event(&mut self, ev: StoredEvent) {
-        let id = next_native_id();
-        if id == 0 {
+        self.push_event(ev, false);
+    }
+
+    // Only change adjacent absolute observations. The queue owns these values
+    // until a reader polls them, so replacement cannot mutate a leased event.
+    fn push_event(&mut self, ev: StoredEvent, merge_hover: bool) {
+        let window_id = ev.window_id();
+        // Keep at most one close and one refusal notice per live window, even
+        // when the ordinary lane is full. Accepted entries stay in order.
+        if matches!(&ev, StoredEvent::Close { .. }) {
+            if self.close_pending.insert(window_id) {
+                self.pending_events.push_back(ev);
+            }
             return;
         }
-        self.stored_events.insert(id, ev);
-        self.pending_events.push_back(id);
+        if self.overflow_pending.contains(&window_id) || self.close_pending.contains(&window_id) {
+            return;
+        }
+        if let Some(tail) = self.pending_events.back_mut() {
+            let interchangeable = match (&*tail, &ev) {
+                (StoredEvent::Resized { .. }, StoredEvent::Resized { .. })
+                | (StoredEvent::Moved { .. }, StoredEvent::Moved { .. }) => true,
+                (StoredEvent::MouseMoved { .. }, StoredEvent::MouseMoved { .. }) => merge_hover,
+                _ => false,
+            };
+            if interchangeable && tail.window_id() == ev.window_id() {
+                *tail = ev;
+                return;
+            }
+        }
+        let oversized = matches!(&ev,
+            StoredEvent::Text { text, .. } | StoredEvent::ImePreedit { text, .. }
+                if text.len() > MAX_EVENT_TEXT_BYTES);
+        if self.pending_events.len() >= MAX_PENDING_EVENTS || oversized {
+            self.overflow_pending.insert(window_id);
+            self.pending_events.push_back(StoredEvent::InputOverflow { window_id });
+            return;
+        }
+        self.pending_events.push_back(ev);
+    }
+
+    fn lease_next_event(&mut self, window: Option<i64>) -> i64 {
+        if self.stored_events.len() >= MAX_LEASED_EVENTS {
+            return -1;
+        }
+        let event = match window {
+            Some(id) => self.pending_events.iter().position(|event| event.window_id() == id)
+                .and_then(|position| self.pending_events.remove(position)),
+            None => self.pending_events.pop_front(),
+        };
+        self.publish_event(event)
+    }
+
+    fn publish_event(&mut self, event: Option<StoredEvent>) -> i64 {
+        let Some(event) = event else { return 0 };
+        let id = next_native_id();
+        if id == 0 {
+            return -1;
+        }
+        match &event {
+            StoredEvent::InputOverflow { window_id } => { self.overflow_pending.remove(window_id); }
+            StoredEvent::Close { window_id } => { self.close_pending.remove(window_id); }
+            _ => {}
+        }
+        self.stored_events.insert(id, event);
+        id
+    }
+
+    fn pointer_moved(&mut self, window_id: i64, x: f64, y: f64) {
+        let pointer = self.window_input.entry(window_id).or_default();
+        pointer.last_cursor = (x, y);
+        let hover = pointer.pressed_buttons.is_empty();
+        let merge_hover = hover && pointer.hover_continues;
+        pointer.hover_continues = hover;
+        let modifiers = self.windows.get(&window_id).map_or(0, |slot| slot.modifiers);
+        self.push_event(StoredEvent::MouseMoved { window_id, x, y, modifiers }, merge_hover);
+    }
+
+    fn pointer_button(&mut self, window_id: i64, button: i64, pressed: bool) -> StoredEvent {
+        let pointer = self.window_input.entry(window_id).or_default();
+        pointer.hover_continues = false;
+        if pressed {
+            pointer.pressed_buttons.insert(button);
+        } else {
+            pointer.pressed_buttons.remove(&button);
+        }
+        let (x, y) = pointer.last_cursor;
+        let modifiers = self.windows.get(&window_id).map_or(0, |slot| slot.modifiers);
+        StoredEvent::MouseButton { window_id, button, pressed, x, y, modifiers }
     }
 
     /// Create any queued windows using the active event loop, then activate.
@@ -604,6 +715,8 @@ impl Inner {
             self.windows.insert(
                 wid,
                 WindowSlot {
+                    #[cfg(target_os = "linux")]
+                    clipboard: None,
                     window: window.clone(),
                     softbuf_context: None,
                     surface: None,
@@ -651,15 +764,15 @@ impl Inner {
                 y: pos.y as i64,
             }),
             WindowEvent::Focused(focused) => {
+                let input = self.window_input.entry(wid).or_default();
+                input.hover_continues = false;
                 if !focused {
                     if let Some(slot) = self.windows.get_mut(&wid) {
                         slot.modifiers = 0;
                     }
+                    input.pressed_buttons.clear();
                 }
-                Some(StoredEvent::Focused {
-                    window_id: wid,
-                    focused,
-                })
+                Some(StoredEvent::Focused { window_id: wid, focused })
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 Some(StoredEvent::ScaleFactor {
@@ -668,6 +781,8 @@ impl Inner {
                 })
             }
             WindowEvent::ModifiersChanged(modifiers) => {
+                let input = self.window_input.entry(wid).or_default();
+                input.hover_continues = false;
                 if let Some(slot) = self.windows.get_mut(&wid) {
                     slot.modifiers = modifiers_bitmask(modifiers.state());
                 }
@@ -689,7 +804,7 @@ impl Inner {
                         modifiers: mods,
                     });
                 }
-                if origin_pressed {
+                if origin_pressed && keyboard_modifiers_allow_text(mods) {
                     if let Some(text) = event.text {
                         if !text.is_empty() {
                             self.store_event(StoredEvent::Text {
@@ -715,33 +830,29 @@ impl Inner {
                     cursor_end,
                 })
             }
+            WindowEvent::Ime(Ime::Disabled) => Some(StoredEvent::ImePreedit {
+                window_id: wid,
+                text: String::new(),
+                cursor_start: -1,
+                cursor_end: -1,
+            }),
             WindowEvent::Ime(Ime::Commit(text)) if !text.is_empty() => Some(StoredEvent::Text {
                 window_id: wid,
                 text,
                 origin_keycode: 0,
                 origin_pressed: false,
             }),
+            WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => {
+                self.window_input.entry(wid).or_default().hover_continues = false;
+                None
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                self.last_cursor = (position.x, position.y);
-                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
-                Some(StoredEvent::MouseMoved {
-                    window_id: wid,
-                    x: position.x,
-                    y: position.y,
-                    modifiers: mods,
-                })
+                self.pointer_moved(wid, position.x, position.y);
+                None
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
-                Some(StoredEvent::MouseButton {
-                    window_id: wid,
-                    button: mouse_button_to_simple(button),
-                    pressed: state == ElementState::Pressed,
-                    x: self.last_cursor.0,
-                    y: self.last_cursor.1,
-                    modifiers: mods,
-                })
-            }
+            WindowEvent::MouseInput { state, button, .. } => Some(self.pointer_button(
+                wid, mouse_button_to_simple(button), state == ElementState::Pressed,
+            )),
             WindowEvent::MouseWheel { delta, .. } => {
                 let unit = wheel_delta_unit(&delta);
                 let (x, y) = raw_wheel_delta(delta);
@@ -1021,8 +1132,15 @@ mod sided_modifier_tests {
 /// One event loop per provider thread. Its opaque handle is never reused.
 #[no_mangle]
 pub extern "C" fn rt_winit_event_loop_new() -> i64 {
-    let already = PUMP.with(|cell| cell.borrow().as_ref().map(|ps| ps.loop_id));
-    if let Some(loop_id) = already {
+    let existing = PUMP.with(|cell| {
+        let mut pump = cell.borrow_mut();
+        let state = pump.as_mut()?;
+        if state.loop_id == 0 {
+            state.loop_id = next_native_id();
+        }
+        Some(state.loop_id)
+    });
+    if let Some(loop_id) = existing {
         return loop_id;
     }
     let loop_id = next_native_id();
@@ -1091,7 +1209,7 @@ pub extern "C" fn rt_winit_event_loop_poll_events(el: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            ps.inner.pending_events.pop_front().unwrap_or(0)
+            ps.inner.lease_next_event(None)
         } else {
             -1
         }
@@ -1112,12 +1230,7 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
         if !ps.inner.windows.contains_key(&win) {
             return (false, false);
         }
-        let has_ev = ps.inner.pending_events.iter().any(|event_id| {
-            ps.inner
-                .stored_events
-                .get(event_id)
-                .is_some_and(|event| event.window_id() == win)
-        });
+        let has_ev = ps.inner.pending_events.iter().any(|event| event.window_id() == win);
         (true, has_ev)
     });
     if !known {
@@ -1129,11 +1242,7 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ps) = borrow.as_mut() else { return -1; };
-        let index = ps.inner.pending_events.iter().position(|event_id| {
-            ps.inner.stored_events.get(event_id)
-                .is_some_and(|event| event.window_id() == win)
-        });
-        index.and_then(|position| ps.inner.pending_events.remove(position)).unwrap_or(0)
+        ps.inner.lease_next_event(Some(win))
     })
 }
 
@@ -1145,7 +1254,7 @@ pub extern "C" fn rt_winit_event_loop_wait_events(el: i64, timeout_ms: i64) -> i
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            ps.inner.pending_events.pop_front().unwrap_or(0)
+            ps.inner.lease_next_event(None)
         } else {
             -1
         }
@@ -1157,22 +1266,32 @@ pub extern "C" fn rt_winit_event_loop_window_count(el: i64) -> i64 {
     PUMP.with(|cell| {
         let borrow = cell.borrow();
         match borrow.as_ref() {
-            Some(ps) if ps.loop_id == el => ps.inner.windows.len() as i64,
+            Some(ps) if el > 0 && ps.loop_id == el => ps.inner.windows.len() as i64,
             _ => -1,
         }
     })
+}
+
+/// The caller must keep one mapping open for the process once it starts Winit.
+#[no_mangle]
+pub extern "C" fn rt_winit_event_loop_retains_pump() -> i64 {
+    1
 }
 
 #[no_mangle]
 pub extern "C" fn rt_winit_event_loop_free(el: i64) -> bool {
     PUMP.with(|cell| {
         let mut state = cell.borrow_mut();
-        if el <= 0 || state.as_ref().is_none_or(|ps|
-            ps.loop_id != el || !ps.inner.windows.is_empty() ||
-            !ps.inner.create_requests.is_empty()) {
+        let Some(pump) = state.as_mut() else { return false; };
+        if el <= 0 || pump.loop_id != el || !pump.inner.windows.is_empty()
+            || !pump.inner.create_requests.is_empty() {
             return false;
         }
-        *state = None;
+        // Winit permits one physical loop per process. Drop the retired
+        // window/event state and invalidate its ABI handle, not the idle loop.
+        pump.loop_id = 0;
+        pump.inner = Inner::default();
+        LAST_STAGING_WIN.with(|last| last.set(0));
         true
     })
 }
@@ -1530,6 +1649,26 @@ pub extern "C" fn rt_winit_window_stage_fill_rect(
 /// nearest-neighbour upscaling to the current window size, and present.
 #[no_mangle]
 pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i64 {
+    present_staged(win, w, h, false)
+}
+
+/// Present packed ARGB; softbuffer owns opaque XRGB and ignores source alpha.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_present_argb_staged(win: i64, w: i64, h: i64) -> i64 {
+    present_staged(win, w, h, true)
+}
+
+fn copy_staged_row(dst: &mut [u32], src: &[u32], argb: bool) {
+    if argb {
+        for (dst, src) in dst.iter_mut().zip(src) {
+            *dst = *src & 0x00FF_FFFF;
+        }
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+fn present_staged(win: i64, w: i64, h: i64, argb: bool) -> i64 {
     let ok = PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ps) = borrow.as_mut() else {
@@ -1580,15 +1719,18 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         let sy0 = (sy0_u as usize).min(src_h);
         let sx1 = (sx1_u as usize).min(src_w);
         let sy1 = (sy1_u as usize).min(src_h);
-        let presented = if slot.staging.len() == dst_w * dst_h {
+        let presented = if src_w == dst_w && src_h == dst_h && slot.staging.len() == dst_w * dst_h {
             if sx0 == 0 && sy0 == 0 && sx1 == dst_w && sy1 == dst_h {
-                buffer.copy_from_slice(&slot.staging);
+                copy_staged_row(&mut buffer, &slot.staging, argb);
                 buffer.present().is_ok()
             } else {
                 for row in sy0..sy1 {
                     let off = row * dst_w;
-                    buffer[off + sx0..off + sx1]
-                        .copy_from_slice(&slot.staging[off + sx0..off + sx1]);
+                    copy_staged_row(
+                        &mut buffer[off + sx0..off + sx1],
+                        &slot.staging[off + sx0..off + sx1],
+                        argb,
+                    );
                 }
                 let dmg = softbuffer::Rect {
                     x: sx0 as u32,
@@ -1605,7 +1747,7 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
             let dy1 = ((sy1 * dst_h + src_h - 1) / src_h).min(dst_h);
             if dx1 <= dx0 || dy1 <= dy0 {
                 drop(buffer);
-                slot.record_committed_rect(sx0, sy0, sx1, sy1);
+                slot.record_committed_rect(argb, sx0, sy0, sx1, sy1);
                 return true;
             }
             let x_step = ((src_w as u64) << 32) / (dst_w as u64);
@@ -1621,7 +1763,8 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
                 for dst_px in dst_slice.iter_mut() {
                     let sx = ((x_fp >> 32) as usize).min(src_w - 1);
                     x_fp += x_step;
-                    *dst_px = unsafe { *src_row.get_unchecked(sx) };
+                    let pixel = unsafe { *src_row.get_unchecked(sx) };
+                    *dst_px = if argb { pixel & 0x00FF_FFFF } else { pixel };
                 }
             }
             if dx0 == 0 && dy0 == 0 && dx1 == dst_w && dy1 == dst_h {
@@ -1639,7 +1782,7 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
             buffer.present().is_ok()
         };
         if presented {
-            slot.record_committed_rect(sx0, sy0, sx1, sy1);
+            slot.record_committed_rect(argb, sx0, sy0, sx1, sy1);
         }
         presented
     });
@@ -1673,13 +1816,11 @@ pub extern "C" fn rt_winit_window_free(win: i64) -> bool {
         if let Some(ps) = borrow.as_mut() {
             if let Some(slot) = ps.inner.windows.remove(&win) {
                 ps.inner.id_map.remove(&slot.window.id());
-                let stale: HashSet<i64> = ps.inner.stored_events.iter()
-                    .filter_map(|(id, event)| (event.window_id() == win).then_some(*id))
-                    .collect();
-                ps.inner.pending_events.retain(|id| !stale.contains(id));
-                for id in stale {
-                    ps.inner.stored_events.remove(&id);
-                }
+                ps.inner.window_input.remove(&win);
+                ps.inner.overflow_pending.remove(&win);
+                ps.inner.close_pending.remove(&win);
+                ps.inner.pending_events.retain(|event| event.window_id() != win);
+                ps.inner.stored_events.retain(|_, event| event.window_id() != win);
                 return true;
             }
         }
@@ -3107,6 +3248,118 @@ mod sffi_contract_tests {
     use super::*;
 
     #[test]
+    fn hover_flood_keeps_latest_position_and_stops_at_ordered_edges() {
+        let mut inner = Inner::default();
+        for x in 0..10_000 {
+            inner.pointer_moved(1, f64::from(x), 3.0);
+        }
+        assert_eq!(inner.pending_events.len(), 1);
+        assert!(matches!(inner.pending_events.front(), Some(StoredEvent::MouseMoved { x: 9999.0, .. })));
+        let press = inner.pointer_button(1, 0, true);
+        inner.store_event(press);
+        inner.pointer_moved(1, 10.0, 4.0);
+        inner.pointer_moved(1, 11.0, 5.0);
+        let release = inner.pointer_button(1, 0, false);
+        inner.store_event(release);
+        inner.pointer_moved(1, 12.0, 6.0);
+        inner.pointer_moved(1, 13.0, 7.0);
+        assert_eq!(inner.pending_events.len(), 6);
+        assert!(matches!(inner.pending_events.get(1), Some(StoredEvent::MouseButton { pressed: true, x: 9999.0, .. })));
+        assert!(matches!(inner.pending_events.get(2), Some(StoredEvent::MouseMoved { x: 10.0, .. })));
+        assert!(matches!(inner.pending_events.get(3), Some(StoredEvent::MouseMoved { x: 11.0, .. })));
+        assert!(matches!(inner.pending_events.get(4), Some(StoredEvent::MouseButton { pressed: false, x: 11.0, .. })));
+        assert!(matches!(inner.pending_events.get(5), Some(StoredEvent::MouseMoved { x: 13.0, .. })));
+    }
+
+    #[test]
+    fn windows_keep_pointer_positions_and_queue_order_separate() {
+        let mut inner = Inner::default();
+        inner.pointer_moved(1, 11.0, 12.0);
+        inner.pointer_moved(2, 21.0, 22.0);
+        inner.pointer_moved(1, 13.0, 14.0);
+        assert_eq!(inner.pending_events.len(), 3);
+        let click = inner.pointer_button(2, 0, true);
+        assert!(matches!(click, StoredEvent::MouseButton { window_id: 2, x: 21.0, y: 22.0, .. }));
+    }
+
+    #[test]
+    fn leased_event_remains_unchanged_when_a_new_observation_arrives() {
+        let mut inner = Inner::default();
+        inner.pointer_moved(1, 1.0, 2.0);
+        assert!(inner.stored_events.is_empty());
+        let event = inner.pending_events.pop_front();
+        let lease = inner.publish_event(event);
+        assert!(lease > 0);
+        inner.pointer_moved(1, 3.0, 4.0);
+        inner.pointer_moved(1, 5.0, 6.0);
+        assert!(matches!(inner.stored_events.get(&lease), Some(StoredEvent::MouseMoved { x: 1.0, y: 2.0, .. })));
+        assert!(matches!(inner.pending_events.front(), Some(StoredEvent::MouseMoved { x: 5.0, y: 6.0, .. })));
+        assert_eq!(inner.pending_events.len(), 1);
+    }
+
+    #[test]
+    fn pressure_delivers_accepted_edges_before_one_refusal_and_close() {
+        let mut inner = Inner::default();
+        for keycode in 0..MAX_PENDING_EVENTS {
+            inner.store_event(StoredEvent::Keyboard {
+                window_id: 1, scancode: 0, keycode: keycode as i64, pressed: true, modifiers: 0,
+            });
+        }
+        for _ in 0..10_000 {
+            inner.store_event(StoredEvent::Text {
+                window_id: 1, text: "refused".into(), origin_keycode: 0, origin_pressed: false,
+            });
+            inner.store_event(StoredEvent::Close { window_id: 1 });
+        }
+        assert_eq!(inner.pending_events.len(), MAX_PENDING_EVENTS + 2);
+        for keycode in 0..MAX_PENDING_EVENTS {
+            let id = inner.lease_next_event(Some(1));
+            assert!(matches!(inner.stored_events.remove(&id),
+                             Some(StoredEvent::Keyboard { keycode: k, .. }) if k == keycode as i64));
+        }
+        let overflow = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&overflow), Some(StoredEvent::InputOverflow { window_id: 1 })));
+        let close = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&close), Some(StoredEvent::Close { window_id: 1 })));
+        assert_eq!(inner.lease_next_event(Some(1)), 0);
+    }
+
+    #[test]
+    fn queued_text_is_bounded_and_resumes_after_an_owner_reads_its_notice() {
+        let mut inner = Inner::default();
+        for length in [MAX_EVENT_TEXT_BYTES, MAX_EVENT_TEXT_BYTES + 1, 1] {
+            inner.store_event(StoredEvent::Text {
+                window_id: 1, text: "a".repeat(length), origin_keycode: 0, origin_pressed: false,
+            });
+        }
+        inner.pointer_moved(2, 1.0, 2.0);
+        assert_eq!(inner.pending_events.len(), 3);
+        let first = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&first),
+                         Some(StoredEvent::Text { text, .. }) if text.len() == MAX_EVENT_TEXT_BYTES));
+        let overflow = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&overflow), Some(StoredEvent::InputOverflow { .. })));
+        inner.pointer_moved(1, 3.0, 4.0);
+        assert_eq!(inner.pending_events.len(), 2);
+    }
+
+    #[test]
+    fn lease_pressure_does_not_remove_a_pending_event() {
+        let mut inner = Inner::default();
+        for _ in 0..MAX_LEASED_EVENTS {
+            inner.store_event(StoredEvent::Moved { window_id: 1, x: 0, y: 0 });
+            assert!(inner.lease_next_event(None) > 0);
+        }
+        inner.store_event(StoredEvent::Close { window_id: 1 });
+        assert_eq!(inner.lease_next_event(None), -1);
+        assert_eq!(inner.pending_events.len(), 1);
+        let first = *inner.stored_events.keys().next().unwrap();
+        inner.stored_events.remove(&first);
+        let close = inner.lease_next_event(None);
+        assert!(matches!(inner.stored_events.get(&close), Some(StoredEvent::Close { window_id: 1 })));
+    }
+
+    #[test]
     fn invalid_window_reads_use_disjoint_sentinels() {
         assert_eq!(rt_winit_window_inner_width(i64::MAX), -1);
         assert_eq!(rt_winit_window_inner_height(i64::MAX), -1);
@@ -3176,6 +3429,22 @@ mod sffi_contract_tests {
     }
 
     #[test]
+    fn oversized_preedit_uses_the_same_refusal_lane_as_text() {
+        let mut inner = Inner::default();
+        inner.store_event(StoredEvent::ImePreedit {
+            window_id: 1,
+            text: "a".repeat(MAX_EVENT_TEXT_BYTES + 1),
+            cursor_start: 0,
+            cursor_end: 0,
+        });
+        let id = inner.lease_next_event(Some(1));
+        assert!(matches!(
+            inner.stored_events.remove(&id),
+            Some(StoredEvent::InputOverflow { window_id: 1 })
+        ));
+    }
+
+    #[test]
     fn ime_preedit_and_resize_focus_clearing_work_in_inner() {
         let mut inner = Inner::default();
         let id = next_native_id();
@@ -3186,7 +3455,7 @@ mod sffi_contract_tests {
             cursor_end: 6,
         });
         assert!(id > 0);
-        let ev_id = inner.pending_events.pop_front().expect("ime event queued");
+        let ev_id = inner.lease_next_event(Some(1));
         let ev = inner.stored_events.get(&ev_id).expect("stored event present");
         assert_eq!(ev.type_code(), EVENT_IME_PREEDIT);
         match ev {
@@ -3213,6 +3482,17 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_window_surface_kind(i64::MAX), 0);
         assert_eq!(rt_winit_window_surface_display(i64::MAX), 0);
         assert_eq!(rt_winit_window_surface_window(i64::MAX), 0);
+    }
+
+    #[test]
+    fn argb_staging_discards_alpha_and_keeps_rgb() {
+        let source = [0xFF12_3456, 0x8011_2233, 0x0044_5566];
+        let mut destination = [0; 3];
+        copy_staged_row(&mut destination, &source, true);
+        assert_eq!(destination, [0x0012_3456, 0x0011_2233, 0x0044_5566]);
+        copy_staged_row(&mut destination, &source, false);
+        assert_eq!(destination, source);
+        assert_eq!(rt_winit_window_present_argb_staged(i64::MAX, 1, 1), 0);
     }
 
     #[test]
@@ -3282,13 +3562,35 @@ mod sffi_contract_tests {
     }
 
     #[test]
+    fn packed_argb_redraw_retains_only_presented_rgb() {
+        let mut frame = Vec::new();
+        let (mut w, mut h) = (0, 0);
+        let staging = [0xff123456, 0x80112233];
+        commit_staged_rect(&mut frame, &mut w, &mut h, &staging, 2, 1, true, 0, 0, 2, 1);
+        assert_eq!(frame, [0x123456, 0x112233]);
+        let changed = [0xff000000, 0x40abcdef];
+        commit_staged_rect(&mut frame, &mut w, &mut h, &changed, 2, 1, true, 1, 0, 2, 1);
+        assert_eq!(frame, [0x123456, 0xabcdef]);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_do_not_commit_printable_text() {
+        for modifiers in [MOD_CTRL, MOD_CTRL | MOD_SHIFT, MOD_META, MOD_META | MOD_ALT] {
+            assert!(!keyboard_modifiers_allow_text(modifiers));
+        }
+        for modifiers in [0, MOD_SHIFT, MOD_ALT, MOD_CTRL | MOD_ALT] {
+            assert!(keyboard_modifiers_allow_text(modifiers));
+        }
+    }
+
+    #[test]
     fn committed_frame_retention_and_redraw_blit_preserve_last_commit() {
         let mut committed = Vec::new();
         let mut cw = 0u32;
         let mut ch = 0u32;
         let mut staging = vec![0xFF112233u32, 0xFF445566, 0xFF778899, 0xFFAABBCC];
 
-        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, 0, 0, 2, 2);
+        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, false, 0, 0, 2, 2);
         assert_eq!((cw, ch), (2, 2));
         assert_eq!(committed, staging);
 
@@ -3300,7 +3602,7 @@ mod sffi_contract_tests {
 
         // Committing a partial dirty rect updates only that subrect.
         staging[3] = 0xFFDEADBE;
-        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, 1, 1, 2, 2);
+        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, false, 1, 1, 2, 2);
         assert_eq!(committed, vec![0xFF112233, 0xFF445566, 0xFF778899, 0xFFDEADBE]);
 
         // 1:1 redraw blit
@@ -3322,3 +3624,6 @@ mod sffi_contract_tests {
         assert!(!blit_committed_frame(&mut out_1x, 0, 2, &committed, 2, 2));
     }
 }
+
+#[cfg(target_os = "linux")]
+mod clipboard;

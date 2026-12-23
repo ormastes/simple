@@ -2635,7 +2635,7 @@ fn plain_method_self_container_fields(body: &Block) -> Option<Vec<String>> {
                 Expr::Tuple(items) | Expr::Array(items) => items.iter().all(|i| self.read(i)),
                 Expr::FString { parts, .. } => parts.iter().all(|p| match p {
                     FStringPart::Literal(_) => true,
-                    FStringPart::Expr(x) | FStringPart::ExprWithFormat(x, _) => self.read(x),
+                    FStringPart::Expr(x) => self.read(x),
                     #[allow(unreachable_patterns)]
                     _ => false,
                 }),

@@ -4,7 +4,7 @@
 #   bin/simple native-build --source src/lib --entry-closure --entry <this> -o /tmp/pd
 #   podman unshare /tmp/pd
 # Prints "privdrop: ok" and exits 0, or says what is wrong.
-use std.nogc_sync_mut.io.privdrop_v1.{PosixUidV1, PosixGidV1, PrivCredentialV1, privdrop_self_v1}
+use std.nogc_sync_mut.io.privdrop_v1.{PosixUidV1, PosixGidV1, PrivCredentialV1, PrivSpawnRequestV1, PrivSpawnSessionV1, privdrop_self_v1, privdrop_spawn_v1, privdrop_wait_v1}
 
 @unsafe(reason: "effective user id, read independently of the module under test; contract: never fails", capabilities: [ffi])
 extern fn geteuid() -> u32
@@ -20,6 +20,17 @@ fn main() -> i64:
     if uid_now() != 0:
         print "privdrop: start this as uid 0"
         return 4
+    val script = "test $(id -u) = 1234 && test $(id -g) = 1235 && test $MARK = seen && exit 7"
+    match privdrop_spawn_v1(PrivSpawnRequestV1(path: "/bin/sh", args: ["-c", script], env: ["PATH=/usr/bin:/bin", "MARK=seen"], credential: target(), session: PrivSpawnSessionV1.Inherit, procs_join: None)):
+        case Err(error):
+            print "privdrop: spawn refused at {error.step} errno {error.errno}"
+            return 5
+        case Ok(pid):
+            val status = privdrop_wait_v1(pid) ?? -1
+            # Raw wait status: exit code 7 in the second byte.
+            if status != 7 * 256:
+                print "privdrop: the child saw other ids or arguments, status {status}"
+                return 6
     match privdrop_self_v1(target()):
         case Err(error):
             print "privdrop: refused at {error.step} errno {error.errno}"

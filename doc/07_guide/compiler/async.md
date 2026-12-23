@@ -43,7 +43,7 @@ val sum = items.reduce(\acc, x: acc + x, 0)
 **Limitation:** Captured variables are read-only. Mutations inside lambdas do not propagate back to the outer scope.
 
 ```text
-# Wrong - sum stays 0
+# Wrong - refused: an assignment is not an expression
 var sum = 0
 items.each(\x: sum = sum + x)
 

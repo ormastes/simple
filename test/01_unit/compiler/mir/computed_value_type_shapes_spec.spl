@@ -1,0 +1,136 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A computed value keeps its type when a branch, a field or a call sits in between
+
+Prevention for three defects found on 2026-12-22, each of which lost the type of
+an intermediate result and fell back to `i64`:
+
+- `selfhosted_llvm_float_truncated_across_blocks_2026-12-22`
+- `selfhosted_u64_shift_right_sign_fills_2026-12-22`
+- `selfhosted_signed_narrow_int_no_wrap_2026-12-22`
+
+The reproducer specs cover the reported expressions. This one covers other
+places a value can come from: `match` arms, nested branches, struct fields,
+method results and loops. Every program runs on the HIR interpreter and as LLVM
+IR built with clang, at both optimisation levels.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn sv_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "sv.spl", "sv", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("sv.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn sv_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/computed_value_type_shapes"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\n#include <stdlib.h>\nvoid* rt_alloc(long long n) \{ return calloc(1, n); \}\n_Bool rt_is_none(long long v) \{ return v == 0; \}\n" +
+        "extern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn sv_both(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    sv_interpret(program + line + "\"\n") + " | " + sv_native(program, name, answers.len(), level)
+
+fn sv_all(name: text, functions: text, answers: [text]) -> text:
+    sv_both(name, functions, answers, OptLevel.NoOpt) + " | " + sv_both(name + "_speed", functions, answers, OptLevel.Speed)
+
+fn sv_four(expected: text) -> text:
+    [expected, expected, expected, expected].join(" | ")
+
+describe "type of a computed value":
+    it "keeps a float that waits for a match, nested branches or a comparison":
+        val functions = "fn arms(x: f64, k: i64) -> f64:\n    x * 1.25 + (match k:\n        case 0: 0.5\n        case 1: 1.5\n        case _: 2.5)\n\n" +
+            "fn nested(x: f64, a: bool, b: bool) -> f64:\n    x / 8.0 + (if a: (if b: 1.0 else: 3.0) else: 5.0)\n\n" +
+            "fn compare(x: f64, c: bool) -> i64:\n    if x * 0.5 < (if c: 1.2 else: 1.3): 1 else: 0\n\n"
+        val answers = ["(arms(3.0, 0) * 1000.0) as i64", "(arms(3.0, 1) * 1000.0) as i64", "(nested(3.0, true, false) * 1000.0) as i64", "(nested(3.0, false, true) * 1000.0) as i64", "compare(2.5, true)", "compare(2.5, false)"]
+        expect(sv_all("sv_float", functions, answers)).to_equal(sv_four("4250 5250 3375 5375 0 1"))
+
+    it "keeps a float computed from a struct field or by a method":
+        val functions = "struct Reading:\n    level: f64\n    gain: f32\n\nclass Meter:\n    scale: f64\n\n    fn scaled(x: f64) -> f64:\n        self.scale * x\n\n" +
+            "fn field(r: Reading, c: bool) -> f64:\n    (r.level * 0.5) + (if c: 0.125 else: 0.25)\n\n" +
+            "fn field32(r: Reading, c: bool) -> f32:\n    -r.gain + (if c: 1.0f32 else: 2.0f32)\n\n" +
+            "fn method(m: Meter, x: f64, c: bool) -> f64:\n    m.scaled(x) + (if c: 1.0 else: 2.0)\n\n"
+        val answers = ["(field(Reading(level: 4.5, gain: 0.75f32), true) * 1000.0) as i64", "(field32(Reading(level: 4.5, gain: 0.75f32), true) * 1000.0f32) as i64", "(method(Meter(scale: 1.5), 2.5, true) * 1000.0) as i64"]
+        expect(sv_all("sv_float_member", functions, answers)).to_equal(sv_four("2375 250 4750"))
+
+    it "shifts a u64 from a field, a method, a branch and a loop without sign fill":
+        val functions = "struct Wide:\n    bits: u64\n\nclass Mixer:\n    seed: u64\n\n    fn mixed(x: u64) -> u64:\n        self.seed ^ x\n\n" +
+            "fn field(w: Wide) -> i64:\n    (w.bits >> 63u64) as i64\n\n" +
+            "fn sum(w: Wide, x: u64) -> i64:\n    ((w.bits + x) >> 60u64) as i64\n\n" +
+            "fn method(m: Mixer, x: u64) -> i64:\n    (m.mixed(x) >> 60u64) as i64\n\n" +
+            "fn branch(a: u64, c: bool) -> i64:\n    val w: u64 = if c: a else: 1u64\n    (w >> 60u64) as i64\n\n" +
+            "fn loop_count(a: u64) -> i64:\n    var w: u64 = a\n    var n = 0\n    while w != 0u64 and n < 99:\n        w = w >> 1u64\n        n = n + 1\n    n\n\n"
+        val answers = ["field(Wide(bits: 9223372036854775808u64))", "sum(Wide(bits: 9223372036854775808u64), 1u64)", "method(Mixer(seed: 15u64), 18446744073709551600u64)", "branch(18446744073709551615u64, true)", "loop_count(18446744073709551615u64)"]
+        expect(sv_all("sv_u64", functions, answers)).to_equal(sv_four("1 8 15 15 64"))
+
+    it "wraps a narrow integer computed from fields and in a branch":
+        val functions = "struct Narrow:\n    a: i32\n    b: i8\n\n" +
+            "fn field(p: Narrow) -> i64:\n    ((p.a + p.a) / 2i32) as i64\n\n" +
+            "fn field8(p: Narrow) -> i64:\n    val r = p.b + p.b\n    if r < 0i8: 1 else: 0\n\n" +
+            "fn branch(x: i32, y: i32, c: bool) -> i64:\n    val r = if c: x + y else: x - y\n    (r / 2i32) as i64\n\n"
+        val answers = ["field(Narrow(a: 2147483647i32, b: 100i8))", "field8(Narrow(a: 2147483647i32, b: 100i8))", "branch(2147483647i32, 1i32, true)", "branch(-2147483648i32, 1i32, false)"]
+        expect(sv_all("sv_narrow", functions, answers)).to_equal(sv_four("-1 1 -1073741824 1073741823"))
