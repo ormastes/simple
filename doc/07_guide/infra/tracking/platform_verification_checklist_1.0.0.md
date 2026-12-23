@@ -26,10 +26,9 @@ Build once: `sh scripts/bootstrap/bootstrap.shs --full --msvc`. The first row is
 | `test_single_spec_dir_mcdc_manifest_contract_panic_2026-11-07` | SIMPLE_MCDC_TEST_RUNNER=<Stage 4 simple.exe> SIMPLE_MCDC_TEST_RUNNER_SHA256=<its sha256> bin/release/x86_64-pc-windows-msvc/simple.exe test test/02_integration/app/test_runner/interpreter_mcdc_manifest_acceptance.spl | 4/4, and no panic: invalid MC/DC manifest contract. This replaces the timeout receipt of 2026-12-19 |
 | `windows_core_http_client_unavailable_2026_10_27` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build --entry test/fixtures/devhub/native_minio_binary_put/main.spl -o minio_put.exe, then verify_loopback.py in the same directory; then test/03_system/app/devhub/feature/minio_binary_put_spec.spl | text, binary and SigV4 transfers are byte-exact and the script reports failures=[] |
 | `windows_mcp_native_build_blocked_at_hir_entry_2026-09-01` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/mcp/main.spl -o simple_mcp.exe, without SIMPLE_NATIVE_BUILD_RUST | exit 0 and a linked simple_mcp.exe; record the hir time of main_dispatch.spl (42 s at 4 threads, 284 to 348 s at 32 when filed) |
-| `windows_production_dynamic_backend_provider_incomplete_2026-10-05` | sh scripts/bootstrap/bootstrap.shs --full --msvc, then build one program through the LLVM DLL and one through the Cranelift DLL | both backend DLLs link without undefined rt_ symbols, load, and the two programs run |
+| `windows_production_dynamic_backend_provider_incomplete_2026-10-05` | sh scripts/release/native-platform-rc.shs --platform windows-x86_64-msvc --compiler bin/release/x86_64-pc-windows-msvc/simple.exe --out build/rc-win --backends llvm,cranelift --skip-bin --verify. Then bin/release/x86_64-pc-windows-msvc/simple.exe native-build test/fixtures/repro/rel100_c21f_b/hello.spl --backend llvm --backend-plugin build/rc-win/lib/libbackend_llvm-x86_64-pc-windows-msvc-v1.dll -o hello.exe, and run hello.exe. Then bin/release/x86_64-pc-windows-msvc/simple.exe native-build test/fixtures/repro/rel100_c21f_b/hello.spl --backend cranelift --runtime-bundle core-c-bootstrap --backend-plugin build/rc-win/lib/libbackend_cranelift-x86_64-pc-windows-msvc-v1.dll -o hello.exe, and run hello.exe | build/rc-win/lib/STATUS has backend_llvm=ok and backend_cranelift=ok, and hello.exe prints hello native both times |
 | `cross_target_link_no_runtime_2026_10_26` | sh scripts/check/check-cross-target-link.shs --bin bin/release/x86_64-pc-windows-msvc/simple.exe --target i686-w64-mingw32 | PASS, and the result is a PE32 Intel 80386 executable |
 | `os_crypto_native_failures_2026_10_31` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build --entry test/fixtures/devhub/native_os_crypto_kat/main.spl -o os_crypto_kat.exe, then run it | no undefined rt_tls13_aes256_gcm symbol, 20/20 vectors, KAT FAILURES 0, exit 0 |
-| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | bin/release/x86_64-pc-windows-msvc/simple.exe native-build a program that uses one compatibility alias, run it, then llvm-nm on the .exe | the program runs, and unreachable alias targets are not in the .exe |
 
 ## 2. Windows x86_64: Stage 2, mingw
 
@@ -67,6 +66,7 @@ These rows do not share a build.
 
 | Bug | Command or check | Expected result |
 |---|---|---|
+| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | with the Rust seed of Phase 1 (MSVC), not Stage 4: (a) in Git Bash, with clang-cl, lld-link and llvm-lib on PATH: SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_DUMP_STUBS=stubs.txt LINK=-map:$(cygpath -am alias.map) src/compiler_rust/target/bootstrap/simple.exe native-build --source src/lib --source test/fixtures --entry-closure --entry test/fixtures/repro/vpclean_ci/compat_alias_main.spl -o alias.exe, then ./alias.exe, then grep compat_alias alias.map. (b) sh scripts/check/check-windows-coff-compat-alias-gc.shs (needs kernel32.lib of the Windows SDK) | both must pass. (a) stubs.txt lists the two aliases compat_alias_lib__compat_alias_live_target and compat_alias_lib__compat_alias_dead_target, alias.exe prints alias 42, and alias.map lists the live target but no compat_alias_dead_target. (b) PASS. The map replaces llvm-nm, because lld-link writes no symbols into the .exe. A cross link on Linux predicts that (a) keeps the dead target; if it does, this is a fail receipt |
 | `nativeall_process_capture_tuple_provider_missing_2026_11_06` | SIMPLE_MEM_HARDEN=1; build test/fixtures/compiler/process_capture_owned_block/main.spl against the Windows native-all archive with a Stage 2 or later, and run it | exit 0 and the line: process capture owned block OK |
 | `bug_claim_cross_namespace_lock_recovery_2026_11_29` | run sh scripts/check/bug-claim.shs claim and heartbeat on one test row from Git Bash and from WSL ubuntu-p2 at the same time, on a scratch copy of the tracker | neither side removes the live lock of the other. A close also needs two specs for this case, which do not exist |
 | `host_env_wsl_inherits_windows_host_config_2026-12-17` | in a WSL2 distro with LLVM 23 and more than 32 GiB: sh scripts/bootstrap/phase2.shs --backend=llvm | the log skips DESKTOP-VMF96U6.sdn (platform windows), and Stage 2 and its compiler tests pass |
@@ -100,27 +100,26 @@ Needs the Stage 4 compiler of the run in section 6.
 |---|---|---|
 | `native_backend_spec_compile_killed_wall_timeout_macos_2026-10-30` | <Stage 4 simple> test test/02_integration/app/test_runner_native_backend_spec.spl --mode=interpreter | 2/2 inside the test deadline, no unbound extern malloc |
 | `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` | with MoltenVK 1.4.1: <Stage 4 simple> native-build --entry test/01_unit/lib/gpu/engine2d/vulkan_font_empty_batch_native_probe_spec.spl, then run it | the empty batch is refused by the guard, the program exits 0, no native fault |
-| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | <Stage 4 simple> native-build a program that uses one compatibility alias, run it, then nm on the binary | the program runs, and unreachable alias targets are not in the binary |
+| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | <Stage 4 simple> native-build --source src/lib --entry-closure --entry test/fixtures/repro/vpclean_ci/dead_function_strip.spl -o dead_strip, then ./dead_strip, then nm dead_strip | the output is live 3, and nm does not list vpclean_unreachable_helper. The alias case itself passed on macOS on 2026-12-17 (macho_subsections_dead_strip_darwin_test.shs); this run shows that Stage 4 passes -dead_strip to the linker |
 
 ## 9. FreeBSD 14.4: no Stage 2 needed
 
-The first row downloads the FreeBSD image and proves that the guest starts.
+Use any arm64 FreeBSD guest; the seed must be built in it.
 
 | Bug | Command or check | Expected result |
 |---|---|---|
-| `bootstrap_portability_prefix_owner_drift_2026_10_12` | sh scripts/check/check-freebsd-bootstrap-qemu.shs --smoke (any Linux host with QEMU; it downloads the FreeBSD 14.4 image) | exit 0 after SSH and uname in the guest. A close also needs acceptance rows and two specs, which do not exist |
-| `smf_aarch64_elf_relocations_dropped_2026-11-13` | in a FreeBSD 14.4 arm64 guest with a seed: simple compile smf_sum.spl --emit-smf -o smf_sum.smf (an add function in a for loop), then simple run smf_sum.smf | it prints sum=45, exit 0 |
+| `smf_aarch64_elf_relocations_dropped_2026-11-13` | in a FreeBSD 14.4 arm64 guest with a seed built there: simple compile test/fixtures/repro/vpclean_ci/smf_sum.spl -o smf_sum.smf, then simple run smf_sum.smf | both exit 0, output: sum=45 (Linux aarch64 passes with the seed) |
 
-## 10. FreeBSD 14.4: Stage 2
+## 10. FreeBSD 14.4: Stage 2 and Stage 3
 
-Needs an admitted Stage 2 in the guest.
+The script of the first row starts the guest, downloads the image and builds Stage 2, 3 and 4. The second row needs the same guest with one more variable, so it has its own three commands.
 
 | Bug | Command or check | Expected result |
 |---|---|---|
-| `stage3_scv_inventory_noncanonical_2026_09_20` | in a FreeBSD amd64 guest with 32 GB: SIMPLE_SCV_INVENTORY_COLD_INIT=1 and a Stage 3 start from an admitted Stage 2 | no inventory-noncanonical when the inventory is read back; record the peak memory (26 GiB when filed) |
+| `bootstrap_portability_prefix_owner_drift_2026_10_12` | QEMU_ARCH=amd64 sh scripts/check/check-freebsd-bootstrap-qemu.shs --full (any Linux host with QEMU; it downloads the FreeBSD 14.4 image) | exit 0. This run uses the parts that the gate only compares as text: the LLVM 23 packages and environment, --jobs=full, and the Stage 3 binary path. The --smoke mode only boots the guest. The reported fault itself, a gate that rejects current sources, is shown by sh scripts/check/check-bootstrap-portability.shs, which passes on Linux aarch64 since 2026-12-23. A close also needs acceptance rows and two specs, which do not exist |
+| `stage3_scv_inventory_noncanonical_2026_09_20` | in the checkout in a FreeBSD amd64 guest with 32 GB: (1) sh scripts/bootstrap/bootstrap-from-scratch.sh --backend=llvm --mode=dynload --full-bootstrap --stop-after-stage2 --no-mcp --jobs=full (2) sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs --target=//bootstrap:stage3 --reason=verify-landed-compiler-fix --parent-compiler=build/bootstrap/stage2/x86_64-unknown-freebsd/simple --out=$PWD/build/bootstrap/stage3-receipt.env (3) SIMPLE_SCV_INVENTORY_COLD_INIT=1 sh scripts/bootstrap/bootstrap-from-scratch.sh --bootstrap-receipt=$PWD/build/bootstrap/stage3-receipt.env --resume-stage3-from-admitted=build/bootstrap --mode=dynload --no-mcp --jobs=1 | step 3 does not print inventory-noncanonical; record the peak memory (26 GiB when filed) |
 
 ## Not in this list
 
 - `mem_infra_parity_specs_cranelift_arm_demotes_to_interpreter_2026-08-09` is open: guard pages for Windows are not written.
 - `windows_p4_scv_admission_compiler_import_rss_2026_11_30` is open: the compiler import still needs too much memory.
-- `compiler_lib_order_flakes_condvar_snapshot_discriminants_2026-12-13` needs no machine: both platform runs passed, but the two spec files for a close do not exist.
