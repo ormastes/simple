@@ -2270,5 +2270,7 @@ with `recover_optional_tuple_payload`; its word is not the tuple. The reverse tr
 optional value (`i64?`, `P?`) can carry the MIR type `(bool, payload)`, so MIR
 `Tuple` alone does not prove a tuple; ask the declared type first
 (`tuple_eq_arity_v1`). Structs and
-tuples inside containers, and `==` on a bare `T`, still compare addresses
+tuples in arrays compare per element (`element_equality_v1.spl`) when both sides are
+proven to hold that type; an `any` is a tagged word, so without proof the runtime compares.
+Optional elements, dictionaries, tuple keys and a bare `T` still compare addresses
 (`native_container_struct_tuple_equality_by_address_2026-12-23`).
