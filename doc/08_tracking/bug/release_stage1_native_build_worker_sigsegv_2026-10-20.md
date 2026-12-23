@@ -2,7 +2,7 @@
 
 Canonical ID: `release_stage1_native_build_worker_sigsegv_2026_10_20`
 
-Status: OPEN. A workaround is active in `.github/workflows/release.yml`
+Status: OPEN. No cause or fix is recorded for the Linux signal 11 (2026-12-24, vpclean-l2; see blk_vpl2_release_yml_stage1_runner). A workaround is active in `.github/workflows/release.yml`
 (build-bootstrap "Create distribution package", the test-runner block marked
 `@workaround bug=release_stage1_native_build_worker_sigsegv_2026_10_20`).
 Registered in `doc/08_tracking/bug/bug_db.sdn` (bugs_active + bugs); this dated record is
