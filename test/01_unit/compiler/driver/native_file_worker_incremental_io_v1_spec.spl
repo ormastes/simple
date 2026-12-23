@@ -9,14 +9,15 @@
 # @tag:cache
 
 use std.spec
-use std.io_runtime.{dir_create_all, file_write, file_read}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_exists, file_delete}
 use app.io.time_ops.{time_now_unix_micros}
 use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
     file_worker_inc_manifest_encode_v2}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
     file_worker_inc_prepare_v1, file_worker_inc_iface_digest_v1,
-    file_worker_inc_source_digest_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1}
+    file_worker_inc_source_digest_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1,
+    file_worker_inc_prepare_unified_v1, FileWorkerIncSnapshotV1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_record_source_v1,
     native_file_worker_deps_publish_v1}
 use compiler.driver.driver_build.native_file_worker_reuse_v1.{file_worker_reuse_load_v1, file_worker_reuse_lookup_index_v1}
@@ -119,3 +120,94 @@ describe "native file-worker incremental prepare" :
         expect(file_worker_inc_commit_v1(root + "/cache", "producer", output, true)).to_equal(false)
         expect(file_read(root + "/cache/manifest")).to_equal(committed)
         expect(file_read(root + "/cache/obj/" + sha256_text(module_name) + ".o")).to_equal("object-bytes")
+
+# One module compiled and recorded, link NOT done: only `pending` exists.
+fn unlinked_build(root: text, source: text) -> Dict<text, text>:
+    val queue = root + "/mir"
+    val module_name = "pkg.compiled"
+    val _q = dir_create_all(queue)
+    val _s = dir_create_all(root + "/snapshot")
+    val _w = file_write(source, "pub fn stable() -> i64: 1\n")
+    val _o = file_write(root + "/compiled.o", "object-bytes")
+    val _i = file_write(queue + "/inventory", "inventory\n{module_name}\n")
+    val _side = file_write(queue + "/" + sha256_text(module_name) + ".object", "{root}/compiled.o\n1\n0\n\n")
+    val _rec = native_file_worker_record_source_v1(queue, module_name, source)
+    val _deps = native_file_worker_deps_publish_v1(queue, source, [])
+    var selected: Dict<text, text> = {}
+    selected[source] = file_worker_inc_source_digest_v1(source)
+    val _fin = file_worker_inc_finish_v1(root + "/cache", "producer", queue, queue,
+        root + "/linked", 0, "", selected, "selected-root", "inventory-root")
+    selected
+
+describe "a build whose link failed" :
+    it "gives its compiled objects to the next start":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build(root, source)
+        expect(file_exists(root + "/cache/pending")).to_equal(true)
+        expect(file_exists(root + "/cache/manifest")).to_equal(false)
+        val (reuse_path, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        expect(reused).to_equal(1)
+        expect(file_read(reuse_path)).to_contain(source)
+        # No linked output was recorded: a cache hit must not be reported.
+        val unified = file_worker_inc_prepare_unified_v1(root + "/cache", "producer", [source], selected,
+            "selected-root", "inventory-root", "", root + "/linked", FileWorkerIncSnapshotV1())
+        expect(unified.reused_paths.len()).to_equal(1)
+        expect(unified.cached_output_valid).to_equal(false)
+
+    it "gives them also when an older record of other sources is committed":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        expect(write_previous_manifest(root, root + "/old/module.spl", "producer", "old-root", "old-inventory"))
+            .to_equal(true)
+        val selected = unlinked_build(root, source)
+        val (_path, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        expect(reused).to_equal(1)
+
+    it "gives nothing to another compiler, scope or inventory and keeps the committed record":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        expect(write_previous_manifest(root, root + "/old/module.spl", "producer", "old-root", "old-inventory"))
+            .to_equal(true)
+        val committed = file_read(root + "/cache/manifest")
+        val selected = unlinked_build(root, source)
+        for ids in [["other", "selected-root", "inventory-root"], ["producer", "other", "inventory-root"],
+                ["producer", "selected-root", "other"]]:
+            val (path, reused) = file_worker_inc_prepare_v1(root + "/cache", ids[0],
+                [source], selected, ids[1], ids[2], "")
+            expect(path).to_equal("")
+            expect(reused).to_equal(0)
+        expect(file_read(root + "/cache/manifest")).to_equal(committed)
+
+    it "gives no object whose bytes changed or are gone":
+        for change in ["other bytes", ""]:
+            val root = io_cache_fixture_root()
+            val source = root + "/snapshot/compiled.spl"
+            val selected = unlinked_build(root, source)
+            val object_path = root + "/cache/obj/" + sha256_text("pkg.compiled") + ".o"
+            expect(file_exists(object_path)).to_equal(true)
+            val changed = if change == "": file_delete(object_path) else: file_write(object_path, change)
+            expect(changed).to_equal(true)
+            val (path, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+                [source], selected, "selected-root", "inventory-root", "")
+            expect(path).to_equal("")
+            expect(reused).to_equal(0)
+
+    it "gives nothing from a cut record or for a changed source":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build(root, source)
+        val whole = file_read(root + "/cache/pending")
+        expect(file_write(root + "/cache/pending", whole.substring(0, whole.len() - 90))).to_equal(true)
+        val (cut_path, _n) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        expect(cut_path).to_equal("")
+        expect(file_write(root + "/cache/pending", whole)).to_equal(true)
+        expect(file_write(source, "pub fn stable() -> i64: 2\n")).to_equal(true)
+        var changed: Dict<text, text> = {}
+        changed[source] = file_worker_inc_source_digest_v1(source)
+        val (path, _m) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], changed, "selected-root", "inventory-root", "")
+        expect(path).to_equal("")

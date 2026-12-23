@@ -100,6 +100,15 @@ fn _reuse_rows_v1(rows: [FileWorkerIncRowV1]) -> [FileWorkerReuseRowV1]:
             functions: r.functions, statics: r.statics, capsule: r.capsule))
     out
 
+# The record at `path` when its header names exactly this compiler, scope and
+# inventory; "" for a missing, too large or other record.
+fn _record_of_v1(path: text, producer: text, scope_digest: text, inventory_digest: text) -> text:
+    if not file_exists(path) or file_size_raw(path) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
+        return ""
+    val content = file_read(path)
+    val header = file_worker_inc_manifest_v2_header_digests_v1(content, producer)
+    if header.0 == scope_digest and header.1 == inventory_digest: content else: ""
+
 # Before the pool. Returns the reuse-file path ("" = nothing reusable),
 # the number of reused modules, and read/hash telemetry counters.
 pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selected_scope_paths: [text],
@@ -107,25 +116,27 @@ pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selec
         selected_inventory_digest: text, tldr_root: text,
         snapshot: FileWorkerIncSnapshotV1) -> FileWorkerIncPrepareResultV1:
     var counters = FileWorkerIncReadCountersV1()
-    if dir == "" or selected_scope_digest == "" or selected_inventory_digest == "" or
-            not file_exists(_manifest_path_v1(dir)):
+    if dir == "" or selected_scope_digest == "" or selected_inventory_digest == "":
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
-    if file_size_raw(_manifest_path_v1(dir)) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
-        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
-    counters.manifest_reads = counters.manifest_reads + 1
-    val previous_text = file_read(_manifest_path_v1(dir))
-    val prev_hdr = file_worker_inc_manifest_v2_header_digests_v1(
-        previous_text, producer)
-    val previous_scope_digest = prev_hdr.0
-    val previous_inventory_digest = prev_hdr.1
-    if previous_scope_digest == "" or previous_inventory_digest == "" or
-            previous_scope_digest != selected_scope_digest or
-            previous_inventory_digest != selected_inventory_digest:
+    var previous_text = _record_of_v1(_manifest_path_v1(dir), producer, selected_scope_digest, selected_inventory_digest)
+    if previous_text != "": counters.manifest_reads = counters.manifest_reads + 1
+    # A build that compiled every module and failed at the link leaves its
+    # complete record as `pending`. It serves this start when it is of the same
+    # compiler, scope and inventory; its objects are hashed below like any other.
+    val unlinked = previous_text == ""
+    if unlinked:
+        previous_text = _record_of_v1("{dir}/pending", producer, selected_scope_digest, selected_inventory_digest)
+    if previous_text == "":
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
     val prev_parsed = file_worker_inc_manifest_parse_v1(previous_text, producer)
     val prev = prev_parsed.0
     if prev.len() == 0:
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    if unlinked:
+        # From here on it is the committed record: the finish step reads its
+        # rows, and deletes `pending` before it writes a new one.
+        if not _publish_v1(_manifest_path_v1(dir), previous_text) or not file_delete("{dir}/pending"):
+            return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
     var previous_by_path: Dict<text, FileWorkerIncRowV1> = {}
     for r in prev:
         if previous_by_path.contains_key(r.path):

@@ -49,7 +49,8 @@ use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
     compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
-    compiler_source_authority_selected_scope_v1}
+    compiler_source_authority_selected_scope_v1, compiler_source_authority_reuse_digest_v1}
+use compiler.driver.driver_mem_snapshot.{mem_snapshot_start_refusal_v1}
 use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_source_authority_v1}
 use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
     native_build_capsule_hir_warmup_selected_v1, native_build_shard_admission_v1,
@@ -3086,6 +3087,10 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
             (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
             (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != "":
         return ""      # a shard child (or an externally driven link); never recurse
+    val snapshot_refusal = mem_snapshot_start_refusal_v1()
+    if snapshot_refusal != "":
+        _shard_aggregate_fail_reason_v1 = snapshot_refusal
+        return "fail"
     val clean_requested = (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1" or args.contains("--clean")
     val unified_file_worker_route = allow_mir and
         native_file_worker_unified_route_admitted_v1(
@@ -3932,14 +3937,17 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val frontend_env = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     val frontend = if frontend_env != "": frontend_env else: native_build_frontend_cache_dir_arg(args)
     val frontend_tldr_root = if frontend != "": frontend + "/tldr" else: ""
+    # Not the inventory digest itself: that covers a counter which every start raises.
+    val reuse_inventory_digest = if inc_dir == "": "" else:
+        compiler_source_authority_reuse_digest_v1(source_root, authority, selected_inventory_digest)
     val inc_snapshot = FileWorkerIncSnapshotV1(
-        generation_digest: selected_inventory_digest,
+        generation_digest: reuse_inventory_digest,
         snapshot_root: snapshot_root,
         source_digests: selected_source_digests,
         source_texts: {})
     val unified_prep = file_worker_inc_prepare_unified_v1(inc_dir, inc_producer,
         selected_scope_paths, selected_source_digests,
-        selected_scope_digest, selected_inventory_digest, frontend_tldr_root,
+        selected_scope_digest, reuse_inventory_digest, frontend_tldr_root,
         inc_output, inc_snapshot)
     val reuse_path = unified_prep.prepare.reuse_path
     val reused = unified_prep.reused_paths.len()
@@ -4108,7 +4116,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                 file_pool_trace_v1("inc_finish.begin")
             val fin = file_worker_inc_finish_with_snapshot_v1(inc_dir, inc_producer, mir_queue, hir_queue,
                 inc_output, reused, frontend_tldr_root, selected_source_digests,
-                selected_scope_digest, selected_inventory_digest, inc_snapshot).finish
+                selected_scope_digest, reuse_inventory_digest, inc_snapshot).finish
             print file_worker_inc_receipt_line_v1(fin.reused, fin.rebuilt, fin.relink)
             for unit_receipt in fin.unit_receipts:
                 print file_worker_inc_unit_receipt_line_v1(unit_receipt)
