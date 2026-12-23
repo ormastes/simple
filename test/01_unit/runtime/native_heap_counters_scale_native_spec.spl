@@ -1,0 +1,25 @@
+# @req bug draw_ir_producer_allocation_counter_selfhost_gap_2026-07-31
+# @cover src/lib/nogc_sync_mut/sffi/host.spl
+# Builds the fixture with a self-hosted compiler and runs the binary.
+# Set SIMPLE_NATIVE_COMPILER to that compiler; without it the spec fails.
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+describe "collection counters follow the work in a native binary":
+    it "reports real allocations and array capacity":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_heap_counters_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (_version, version_err, version_code) = process_run_timeout("env", ["SIMPLE_RUST_SEED_WARNING=1", compiler, "--version"], 20000)
+        expect(version_code).to_equal(0)
+        expect(version_err.contains("bootstrap seed")).to_equal(false)
+        # The test runner exports itself as SIMPLE_BINARY; a build refuses another producer.
+        val (_out, _err, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "native-build", "--backend", "llvm",
+            "--threads", "2", "--entry-closure", "--entry", "test/fixtures/native_heap_counters/counter_scale.spl",
+            "-o", directory + "/probe"], 140000)
+        expect(build_code).to_equal(0)
+        val (native_out, _native_err, native_code) = process_run_timeout("./" + directory + "/probe", [], 20000)
+        expect(dir_remove_all(directory)).to_equal(true)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("idle allocs=0 bytes=0\narrays=true\nbytes=true\nused 100 10000\n")
