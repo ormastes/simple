@@ -1258,6 +1258,7 @@ impl CompilerDriver:
             # Coordinator/worker parity (debug): files this walk adds beyond its
             # seeds, excluding those reached only through synthetic ABI edges.
             var closure_parity_exempt = _driver_text_bucket_set_new(64)
+            var closure_parity_exempt_edges: Dict<text, [text]> = {}
             var closure_walk_added: [text] = []
             # Spellings bound through an alias row, keyed to the importer
             # directory whose (possibly sibling) binding registered them.
@@ -1285,6 +1286,7 @@ impl CompilerDriver:
                     log_phase(
                         "phase1:load_sources:closure:progress index={closure_idx} physical={closure_scan_sources.len()} logical={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 val closure_src = closure_scan_sources[closure_idx]
+                val closure_src_physical_key = _driver_physical_source_key(closure_src.path)
                 if trace_closure_file:
                     log_build_progress("source_closure", "files", closure_idx,
                         closure_scan_sources.len(), closure_src.path,
@@ -1423,14 +1425,38 @@ impl CompilerDriver:
                         log_phase(closure_unit_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         driver_entry_scan_cache_release()
                         return (self.ctx, false)
-                    val closure_edge_exempt = driver_closure_synthetic_spec_v1(closure_mp_input) or
-                        driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)
+                    val closure_is_synthetic = driver_closure_synthetic_spec_v1(closure_mp_input)
+                    val closure_src_exempt = driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)
+                    val closure_edge_exempt = closure_is_synthetic or closure_src_exempt
                     # Dedup by physical file, never by spelling: a spelling
                     # already loaded from ANOTHER file still contributes this one.
                     var closure_name_collision = false
                     if closure_loaded_mods.contains_key(closure_mp):
                         val loaded_owner = closure_loaded_paths.get(closure_mp) ?? ""
                         if loaded_owner == "" or _driver_physical_source_key(loaded_owner) == _driver_physical_source_key(closure_file):
+                            val loaded_phys_key = _driver_physical_source_key(closure_file)
+                            if closure_src_exempt and not closure_is_synthetic:
+                                if loaded_phys_key != closure_src_physical_key and closure_parity_exempt.contains_key(loaded_phys_key) and closure_parity_exempt[loaded_phys_key]:
+                                    var prev_children: [text] = if closure_parity_exempt_edges.contains_key(closure_src_physical_key): closure_parity_exempt_edges[closure_src_physical_key] else: []
+                                    prev_children.push(loaded_phys_key)
+                                    closure_parity_exempt_edges[closure_src_physical_key] = prev_children
+                            elif not closure_edge_exempt and closure_parity_exempt.contains_key(loaded_phys_key) and closure_parity_exempt[loaded_phys_key]:
+                                # An authored import reaches an already-loaded file
+                                # that was first discovered via an exempt edge:
+                                # clear its exemption and propagate transitively
+                                # across non-synthetic exempt edges.
+                                var unexempt_q: [text] = [loaded_phys_key]
+                                var unexempt_i = 0
+                                while unexempt_i < unexempt_q.len():
+                                    val uk = unexempt_q[unexempt_i]
+                                    unexempt_i = unexempt_i + 1
+                                    if closure_parity_exempt.contains_key(uk) and closure_parity_exempt[uk]:
+                                        closure_parity_exempt[uk] = false
+                                        if closure_parity_exempt_edges.contains_key(uk):
+                                            val uk_children: [text] = closure_parity_exempt_edges[uk]
+                                            for uc in uk_children:
+                                                if closure_parity_exempt.contains_key(uc) and closure_parity_exempt[uc]:
+                                                    unexempt_q.push(uc)
                             log_phase(
                                 "phase1:load_sources:closure:already-loaded module={closure_mp} used_in={closure_src.path}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                             continue
@@ -1475,11 +1501,31 @@ impl CompilerDriver:
                             closure_scan_sources.append(cs)
                             if closure_edge_exempt:
                                 closure_parity_exempt[closure_physical_key] = true
+                                if closure_src_exempt and not closure_is_synthetic and closure_physical_key != closure_src_physical_key:
+                                    var prev_children: [text] = if closure_parity_exempt_edges.contains_key(closure_src_physical_key): closure_parity_exempt_edges[closure_src_physical_key] else: []
+                                    prev_children.push(closure_physical_key)
+                                    closure_parity_exempt_edges[closure_src_physical_key] = prev_children
                             else:
                                 closure_walk_added.push(cs.path)
-                        elif not closure_edge_exempt and closure_parity_exempt.contains_key(closure_physical_key):
+                        elif closure_src_exempt and not closure_is_synthetic:
+                            if closure_physical_key != closure_src_physical_key and closure_parity_exempt.contains_key(closure_physical_key) and closure_parity_exempt[closure_physical_key]:
+                                var prev_children: [text] = if closure_parity_exempt_edges.contains_key(closure_src_physical_key): closure_parity_exempt_edges[closure_src_physical_key] else: []
+                                prev_children.push(closure_physical_key)
+                                closure_parity_exempt_edges[closure_src_physical_key] = prev_children
+                        elif not closure_edge_exempt and closure_parity_exempt.contains_key(closure_physical_key) and closure_parity_exempt[closure_physical_key]:
                             # An authored import also reaches it: the coordinator counts it.
-                            closure_parity_exempt[closure_physical_key] = false
+                            var unexempt_q: [text] = [closure_physical_key]
+                            var unexempt_i = 0
+                            while unexempt_i < unexempt_q.len():
+                                val uk = unexempt_q[unexempt_i]
+                                unexempt_i = unexempt_i + 1
+                                if closure_parity_exempt.contains_key(uk) and closure_parity_exempt[uk]:
+                                    closure_parity_exempt[uk] = false
+                                    if closure_parity_exempt_edges.contains_key(uk):
+                                        val uk_children: [text] = closure_parity_exempt_edges[uk]
+                                        for uc in uk_children:
+                                            if closure_parity_exempt.contains_key(uc) and closure_parity_exempt[uc]:
+                                                unexempt_q.push(uc)
                     if not closure_has_exact and not closure_name_collision:
                         # The path-derived module name differs from the import
                         # path (e.g. an entry-directory-relative import). Alias

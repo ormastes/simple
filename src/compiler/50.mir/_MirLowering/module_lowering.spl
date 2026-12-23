@@ -923,6 +923,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         runtime_array_locals: {},
         runtime_dict_locals: {},
         collection_literal_operands: {},
+        fresh_tuple_keys: [],
         collection_literal_ordinals: {},
         runtime_elem_value_type: {},
         inferred_array_elem_state: {},
@@ -3173,6 +3174,7 @@ impl MirLowering:
             self.runtime_value_extern_abis = {}
             self.adapted_file_write_bytes_externs = {}
             self.collection_literal_operands = {}
+            self.fresh_tuple_keys = []
             self.collection_literal_ordinals = {}
             self.module_fn_declared_returns = {}
             self.module_fn_params = {}
@@ -3415,6 +3417,7 @@ impl MirLowering:
             eprint("[enum-reg] lower-module-start module={module.name} functions={module.functions.len()} enums={module.enums.len()}")
         self.external_layout_traces = []
         self.collection_literal_operands = {}
+        self.fresh_tuple_keys = []
         self.collection_literal_ordinals = {}
         # Refresh before any expression can reach lower_expr_impl. This is a
         # per-module lowering session, not a process-lifetime trace cache.
@@ -4345,7 +4348,39 @@ impl MirLowering:
             # Key by direct .id access: symbol_id_value's match-destructure
             # of SymbolId returns nil in the interpreter, silently keying
             # the whole map by nil.
-            self.bitfield_map[sym_id.id] = self.hir_bitfield_fields(bitfield_def)
+            val bf_fields = self.hir_bitfield_fields(bitfield_def)
+            self.bitfield_map[sym_id.id] = bf_fields
+            if val bf_sym_info = module.symbols.get_symbol(Some(sym_id)):
+                var bf_backing = "other"
+                match bitfield_def.backing_type.kind:
+                    case HirTypeKind.Int(bits, signed):
+                        bf_backing = if signed: "i{bits}" else: "u{bits}"
+                    case HirTypeKind.Float(fbits):
+                        bf_backing = "f{fbits}"
+                    case HirTypeKind.Bool:
+                        bf_backing = "bool"
+                    case HirTypeKind.Char:
+                        bf_backing = "char"
+                    case HirTypeKind.Str:
+                        bf_backing = "text"
+                    case HirTypeKind.Unit:
+                        bf_backing = "()"
+                    case HirTypeKind.Nil:
+                        bf_backing = "nil"
+                    case HirTypeKind.Named(nsym, _):
+                        if val ninfo = module.symbols.get_symbol(Some(nsym)):
+                            bf_backing = "named:{ninfo.name}"
+                        else:
+                            bf_backing = "named#{nsym.id}"
+                    case HirTypeKind.Infer(infer_id, infer_level):
+                        bf_backing = "infer:{infer_id}:{infer_level}"
+                    case _:
+                        bf_backing = "other"
+                var bf_rows: [text] = ["bitfield={bitfield_def.name};backing={bf_backing}"]
+                for raw_bf_f in bf_fields:
+                    val bf_f: HirBitfieldField = raw_bf_f
+                    bf_rows.push("field={bf_f.name};offset={bf_f.bit_offset};width={bf_f.bit_width};reserved={bf_f.is_reserved}")
+                self.register_composite_layout_digest_v1(bf_sym_info, sha256_text(bf_rows.join("\n")))
             bi = bi + 1
 
         # Lower type definitions so headers/export wrappers can consume real MIR types.
@@ -4809,6 +4844,13 @@ impl MirLowering:
         match const_.value.kind:
             case DictLit(_, _, _): value_type = MirType.i64()
             case _: ()
+        # The size of the literal is only the first size of the array: any
+        # function of the module may shorten it, through a `val` name as well,
+        # so a read must not take that size for a proof. HIR does not keep the
+        # n of a declared `[T; n]`, so such an array loses the proof too.
+        match value_type.kind:
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
+            case _: pass_do_nothing
         # A Unit-valued initializer (a top-level `main()` statement,
         # lowered as `_expr_N`) runs for its side effects only: the call
         # was just emitted above. Unit has no storage -- LLVM would emit
