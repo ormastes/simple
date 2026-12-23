@@ -133,8 +133,8 @@ reproducible across candidates and is what blocks Stage-2 admission now.
 
 ## Closed 2026-12-23 (vpclean L7, linux aarch64)
 
-The admitted Stage 2 (source `eefba6a212f`) built a fixture with
-`SIMPLE_STAGE3_STREAMING_SURFACES=1`. It released the source in phase 3, and the
-capsule receipt still holds the sha256 of the source file. Nothing reports
+The admitted Stage 2 (source `eefba6a212f`) built the two-source fixture of this report with
+`SIMPLE_STAGE3_STREAMING_SURFACES=1`. It released the sources in phase 3, and each
+capsule receipt still holds the sha256 of its own source file. Nothing reports
 `native-capsule-source-mutated`. A full bootstrap was not run. Evidence:
 `doc/08_tracking/evidence/vpclean_l7_2026-12-23.md`.

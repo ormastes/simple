@@ -8,7 +8,7 @@ Distinct canonical tracker identity at pinned release `dcf9d3a9d97fbc75281a1d667
 
 The existing shared report [lsp_refactor_tooling_audit_2026_11_07.md](lsp_refactor_tooling_audit_2026_11_07.md) explicitly references this identity at line(s) 16. This note links the separate record to that report; it is not an alias, a new reproducer, or a fresh verification receipt.
 
-Fixed by PR #7874 (`a30cacfca6d`, 2026-11-08), which measured 75 to 86 s before and 32 s after.
+Fixed by PR #7874 (2026-11-08; on release inside the squashed history commit `7a26d97c111`), which measured 75 to 86 s before and 32 s after.
 
 Closed 2026-12-23: the child returns the quickfix in 41 to 43 s on the seed (limit
 60 s, host at load 47 to 49), and a live `simple lsp` session answers codeAction with one
