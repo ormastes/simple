@@ -40,3 +40,9 @@ host of lane l3 in `~/.cache/vpclean-20261223/l1/`: `s2_check.log` (run 1) and `
 
 Candidates: memory exhaustion, the Dict struct-key weakness of seed-built compilers (keys compared by address, so a
 lookup can miss), or something else. A stack and the peak RSS of one run would decide the first one.
+
+## 2026-12-24: one run on a later Stage 2, no crash
+
+Stage 2 `e5941fe64de1`, built from `52511d7e419`, lowered all 441 modules and ended with exit 2. Peak RSS 5.4 GB, main stack
+136 kB. The run was under gdb. One run does not show that the fault is gone, and the cause of the two crashes is still unknown.
+Details: `doc/08_tracking/evidence/vpclean_l1_s2c_2026-12-24.md`.
