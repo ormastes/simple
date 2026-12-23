@@ -1728,6 +1728,27 @@ Frame intervals of the desktop scene, three runs each, before and after (softwar
 bound): idle, window drag and dialog opening have a median of 17.6 to 17.8 ms and a 95th percentile of 18.1 to 18.8 ms in all
 four configs on both sides; the dialog opening misses 0 to 1 display interval before and after.
 
+After the second scoring (both scorers at 94.5 or more for each config) the small faults that pixels confirmed were fixed:
+
+| Topic | Before | Now |
+|---|---|---|
+| Inactive window, document name | full text colour, stronger than the muted title (glass) | the title's muted colour |
+| Secondary text on the liquid shell | the text colour itself | `--ui-dim-on-shell` `#dde4f1` / `#1c2740`: the strongest step the clear shell carries at 4.5:1 over white, black and wallpaper |
+| Tool row under a title bar | 3 to 4 px to the first control, 9 to 10 px below it | 6 px body padding: 9 to 10 px above and below |
+| Outline and text button, glass light | neutral hover and press | accent tint `rgba(68,80,208,0.21)` / `0.36` |
+| Pressed plain button, dark configs | the common dark pressed fill, read as a text field | `--ui-button-pressed-background`, between rest and hover, with the selection edge; bar items and toggles keep the common fill |
+| Liquid menu | opacity 0 to 1 in 200 ms: its text over the page's lines at 33 ms | no opacity, scale only; glass keeps its 90 ms fade |
+| Liquid dark | well 0.46, floating surfaces `rgba(10,15,30,0.82)` | well 0.40, floating surfaces `rgba(20,27,48,0.84)` |
+
+Tabs and view switch are two controls, on purpose. `.widget-tabs` names sections of a page and is underlined in glass;
+`.widget-segmented-control` switches the view of one content and is a tray in both families. In liquid both are trays,
+because a pill is that family's selection mark everywhere.
+
+Struck after a check: "the tray sits lower than Share and Publish" (tray and both buttons measure the same top and bottom
+in all four configs); "a file name is cut at the pane edge without ellipsis" (the cell is as wide as its text, the name runs
+under the window in front); "no focus mark on the selected tab" (the picture page had set a class the themes do not use; a
+row of `theme_beauty_check.js` now holds the ring).
+
 New CSS forms for the renderers in round 5: `transform: scaleX()` with `transform-origin: 0% 50%` in a keyframe; a
 `linear-gradient` with four colour stops at 45deg and 135deg as a drawn stroke (select arrow, close glyph); `align-self:
 center` on a child of a bar. The keyframe with a property subset is now used by the liquid toast only.
