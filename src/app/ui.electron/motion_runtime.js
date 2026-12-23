@@ -192,7 +192,7 @@
     }
 
     const PILL = {
-        liquid: { lead: { curve: 'liquid-ease', duration: 220 }, trail: { curve: 'spring-morph', duration: 450 } },
+        liquid: { lead: { curve: 'liquid-ease', duration: 150 }, trail: { curve: 'spring-press', duration: 200 } },
         glass: { lead: { curve: 'glass-move', duration: 160 }, trail: { curve: 'glass-move', duration: 160 } }
     };
 
@@ -213,11 +213,12 @@
         };
     }
 
-    // Toast lifetime bar (L18): width 100% -> 0% over state.lifetime ms, linear.
+    // Toast lifetime bar (L18): scaleX 1 -> 0 from its left end over state.lifetime ms, linear.
+    // A scale, not a width: the bar keeps the same inset at both ends of the toast, and a transform is cheap to animate.
     function toastTimer(state, t) {
         const life = state.lifetime || 5000;
         const p = Number.isFinite(t) ? Math.min(1, Math.max(0, t / life)) : 1;
-        return { style: { width: `${quant.alpha(100 * (1 - p))}%` }, done: p >= 1 };
+        return { style: { transform: `scaleX(${quant.alpha(1 - p)})` }, done: p >= 1 };
     }
 
     // Scroll edge fade (10.5): a function of scroll position, not of time.
@@ -238,7 +239,7 @@
     // captures that need the expected value at a timestamp.
     const EFFECTS = {
         liquid: {
-            'window-open': [['opacity', 0, 1, 'spring-morph', 135], ['scale', 0.92, 1, 'spring-morph', 450], ['translateY', 12, 0, 'spring-morph', 450]],
+            'window-open': [['opacity', 1, 1, 'linear', 1], ['scale', 0.92, 1, 'spring-morph', 450], ['translateY', 12, 0, 'spring-morph', 450]],
             'window-close': [['opacity', 1, 0, 'liquid-exit', 160], ['scale', 1, 0.96, 'liquid-exit', 160]],
             'window-minimize': [['opacity', 1, 0, 'liquid-move', 360], ['scale', 1, 0.18, 'liquid-move', 360], ['translate', 0, 1, 'liquid-move', 360]],
             'window-restore': [['opacity', 0, 1, 'spring-settle', 610], ['scale', 0.18, 1, 'spring-settle', 610], ['translate', 1, 0, 'spring-settle', 610]],
@@ -250,7 +251,7 @@
             'check-in': [['opacity', 0, 1, 'spring-pop', 400], ['scale', 0.6, 1, 'spring-pop', 400]],
             'toast-in': [['opacity', 0, 1, 'spring-morph', 135], ['translateY', 16, 0, 'spring-morph', 450], ['scale', 0.96, 1, 'spring-morph', 450]],
             'toast-out': [['opacity', 1, 0, 'liquid-exit', 160], ['translateY', 0, 8, 'liquid-exit', 160]],
-            'dialog-in': [['opacity', 0, 1, 'spring-morph', 135], ['scale', 0.94, 1, 'spring-morph', 450], ['translateY', 8, 0, 'spring-morph', 450]],
+            'dialog-in': [['opacity', 1, 1, 'linear', 1], ['scale', 0.94, 1, 'spring-morph', 450], ['translateY', 8, 0, 'spring-morph', 450]],
             'dialog-out': [['opacity', 1, 0, 'liquid-exit', 160], ['scale', 1, 0.97, 'liquid-exit', 160]],
             'scrim-in': [['opacity', 0, 1, 'color-ease', 220]],
             'sheet-in': [['translateYPercent', 100, 0, 'spring-morph', 450]],
@@ -269,7 +270,7 @@
             'progress': [['widthPercent', 0, 1, 'liquid-ease', 220]]
         },
         glass: {
-            'window-open': [['opacity', 0, 1, 'glass-ease', 96], ['scale', 0.98, 1, 'glass-ease', 160], ['translateY', 6, 0, 'glass-ease', 160]],
+            'window-open': [['opacity', 1, 1, 'linear', 1], ['scale', 0.98, 1, 'glass-ease', 160], ['translateY', 6, 0, 'glass-ease', 160]],
             'window-close': [['opacity', 1, 0, 'glass-exit', 90]],
             'window-minimize': [['opacity', 1, 0, 'glass-move', 240], ['scale', 1, 0.2, 'glass-move', 240], ['translate', 0, 1, 'glass-move', 240]],
             'window-restore': [['opacity', 0, 1, 'glass-move', 240], ['scale', 0.2, 1, 'glass-move', 240], ['translate', 1, 0, 'glass-move', 240]],
@@ -278,7 +279,7 @@
             'check-in': [['opacity', 0, 1, 'color-ease', 90]],
             'toast-in': [['opacity', 0, 1, 'glass-ease', 160], ['translateY', 8, 0, 'glass-ease', 160]],
             'toast-out': [['opacity', 1, 0, 'glass-exit', 90]],
-            'dialog-in': [['opacity', 0, 1, 'glass-ease', 96], ['scale', 0.98, 1, 'glass-ease', 160]],
+            'dialog-in': [['opacity', 1, 1, 'linear', 1], ['scale', 0.98, 1, 'glass-ease', 160]],
             'dialog-out': [['opacity', 1, 0, 'glass-exit', 90]],
             'scrim-in': [['opacity', 0, 1, 'color-ease', 160]],
             'sheet-in': [['translateYPercent', 100, 0, 'glass-ease', 240]],

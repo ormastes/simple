@@ -47,16 +47,20 @@ q("--ui-chip-error", "rgba(255,185,185,0.16)", "rgba(156,15,26,0.16)", "rgba(255
 q("--app-bg", "#0f1629", "#edf3fb", "#16181d", "#e8eaf0");
 q("--app-surface", "rgba(12,18,36,0.70)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
 q("--glass-surface", "rgba(12,18,36,0.70)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
-q("--app-content-well", "rgba(4,8,18,0.60)", "rgba(255,255,255,0.70)", "rgba(8,9,12,0.42)", "rgba(255,255,255,0.50)");
+q("--app-content-well", "rgba(4,8,18,0.46)", "rgba(255,255,255,0.70)", "rgba(8,9,12,0.42)", "rgba(255,255,255,0.50)");
 q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(8,9,12,0.21)", "rgba(255,255,255,0.25)");
-q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(34,37,46,0.92)", "rgba(252,252,253,0.86)");
+q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(41,45,56,0.94)", "rgba(252,252,253,0.86)");
 q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.16)", "rgba(255,255,255,0.85)");
 // Hover of an unselected tab, segment or pill: a calm tonal step, clearly seen on the tray and unlike the accent fill of the selected one.
-q("--ui-tab-hover", "rgba(132,144,168,0.22)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.08)", "rgba(17,19,24,0.11)");
+q("--ui-tab-hover", "rgba(132,144,168,0.22)", "rgba(8,88,200,0.10)", "rgba(255,255,255,0.08)", "rgba(68,80,208,0.14)");
 // A pressed tab, segment or pill: a second calm tonal step in the same direction as hover.
 // Focus of a field: one accent ring (the border plus one pixel outside). It reaches 3:1 against every surface in all four.
 q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)");
-q("--ui-tab-pressed", "rgba(0,0,0,0.30)", "rgba(10,20,40,0.24)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.26)");
+// Dark configs: a weaker tint than hover and never darker than rest, with an edge; light configs: a darker step, tinted like the hover.
+q("--ui-tab-pressed", "rgba(132,144,168,0.11)", "rgba(8,88,200,0.22)", "rgba(255,255,255,0.045)", "rgba(68,80,208,0.31)");
+q("--ui-tab-pressed-border", "var(--ui-border-control)", "transparent", "var(--ui-border-control)", "transparent");
+// A pressed plain button: in the dark configs an accent edge, so that the dark fill is not read as a text field.
+q("--ui-control-pressed-border", "var(--ui-selection-border)", "var(--app-border-strong)", "var(--ui-selection-border)", "var(--app-border-strong)");
 // A press happens while the pointer is over the control, so these fills are bound to :hover:active as well and win over hover.
 // Pressed fill of title bar buttons and dock items, of a selected item, and of a row.
 q("--ui-chrome-pressed", "rgba(3,7,15,0.50)", "rgba(10,20,40,0.13)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.18)");
@@ -148,7 +152,7 @@ all("--ui-line-height", "1.5");
 all("--ui-focus-outline", "2px solid transparent");
 all("--ui-focus-outline-offset", "2px");
 all("--ui-focus-border", "var(--ui-rim-strong)");
-q("--ui-focus-shadow", "0 0 0 1px rgba(98,198,255,0.22), var(--ui-shadow-3)", "0 0 0 1px rgba(10,106,230,0.18), var(--ui-shadow-3)", "var(--ui-shadow-3)", "var(--ui-shadow-3)");
+q("--ui-focus-shadow", "0 0 0 1px rgba(98,198,255,0.22), var(--ui-shadow-3)", "0 0 0 1px rgba(10,106,230,0.18), var(--ui-shadow-3)", "var(--ui-shadow-3)", "0 0 0 1px rgba(17,19,24,0.30), 0 18px 40px rgba(17,19,24,0.24)");
 all("--ui-surface-text", "var(--ui-fg)");
 all("--ui-surface-background", "var(--app-surface)");
 all("--ui-surface-border", "var(--ui-rim)");
@@ -313,17 +317,24 @@ all("--ui-reduced-motion-transition", "opacity 80ms linear");
 all("--simple-tab-pill-background", "var(--ui-accent-dim)");
 
 // ---- composite paint tokens used by the family widget files (widget CSS defines no tokens) ----
-q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.60), rgba(4,8,18,0.60))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(8,9,12,0.42), rgba(8,9,12,0.42))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
+q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.46), rgba(4,8,18,0.46))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(8,9,12,0.42), rgba(8,9,12,0.42))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
 // A card on the wallpaper (outside any shell): in glass dark its edge reaches 2:1 against the wallpaper and its fill is a little lighter.
 q("--ui-card-open-rim", "var(--ui-rim)", "var(--ui-rim)", "rgba(255,255,255,0.28)", "var(--ui-rim)");
 q("--ui-card-open-well", "var(--ui-well-layer)", "var(--ui-well-layer)", "linear-gradient(rgba(8,9,12,0.14), rgba(8,9,12,0.14))", "var(--ui-well-layer)");
 q("--ui-error-layer", "linear-gradient(rgba(255,185,185,0.08), rgba(255,185,185,0.08))", "linear-gradient(rgba(156,15,26,0.08), rgba(156,15,26,0.08))", "linear-gradient(rgba(255,138,138,0.08), rgba(255,138,138,0.08))", "linear-gradient(rgba(161,22,29,0.08), rgba(161,22,29,0.08))");
-const chev = c => `linear-gradient(45deg, rgba(0,0,0,0) 50%, ${c} 50%), linear-gradient(135deg, ${c} 50%, rgba(0,0,0,0) 50%)`;
+// A stroked chevron like the other icons: two short strokes, each a band across a 5 px box.
+const chev = c => `linear-gradient(45deg, rgba(0,0,0,0) 40%, ${c} 40%, ${c} 60%, rgba(0,0,0,0) 60%), linear-gradient(135deg, rgba(0,0,0,0) 40%, ${c} 40%, ${c} 60%, rgba(0,0,0,0) 60%)`;
 q("--ui-dropdown-chevron", chev("#f3f7ff"), chev("#0a1428"), chev("#eeeef1"), chev("#111318"));
 const handle = (c, z) => `linear-gradient(45deg, ${z} 36%, ${c} 42%, ${c} 58%, ${z} 64%)`;
 q("--ui-search-handle", handle("#f3f7ff", "rgba(243,247,255,0)"), handle("#0a1428", "rgba(10,20,40,0)"), handle("#eeeef1", "rgba(238,238,241,0)"), handle("#111318", "rgba(17,19,24,0)"));
 const box = c => `linear-gradient(${c}, ${c}), linear-gradient(${c}, ${c}), linear-gradient(${c}, ${c}), linear-gradient(${c}, ${c})`;
 q("--ui-maximize-glyph", box("#f3f7ff"), box("#0a1428"), box("#eeeef1"), box("#111318"));
+// Minimise is one line, close two crossing strokes; drawn, so they centre like the box and do not depend on font metrics.
+const line1 = c => `linear-gradient(${c}, ${c})`;
+const cross = c => `linear-gradient(45deg, rgba(0,0,0,0) 45%, ${c} 45%, ${c} 55%, rgba(0,0,0,0) 55%), linear-gradient(135deg, rgba(0,0,0,0) 45%, ${c} 45%, ${c} 55%, rgba(0,0,0,0) 55%)`;
+q("--ui-minimize-glyph", line1("#f3f7ff"), line1("#0a1428"), line1("#eeeef1"), line1("#111318"));
+q("--ui-close-glyph", cross("#f3f7ff"), cross("#0a1428"), cross("#eeeef1"), cross("#111318"));
+q("--ui-close-glyph-on-error", cross("#1f0306"), cross("#ffffff"), cross("#ffffff"), cross("#ffffff"));
 const bar = c => `linear-gradient(${c}, ${c})`;
 q("--ui-toast-bar-info", bar("#7fd1ff"), bar("#0046a8"), bar("#aab5ff"), bar("#323cae"));
 q("--ui-toast-bar-success", bar("#4be3a4"), bar("#005a3a"), bar("#4fd6a0"), bar("#0a6040"));
@@ -358,7 +369,7 @@ fam("--ui-internal-window-radius", "26px", "12px");
 fam("--ui-internal-window-title-padding", "10px 16px", "8px 12px");
 all("--ui-internal-window-title-background", "transparent");
 all("--ui-internal-window-title-text", "var(--ui-fg)");
-fam("--ui-internal-window-content-padding", "8px 16px 14px 16px", "6px 12px 10px 12px");
+fam("--ui-internal-window-content-padding", "8px 16px 14px 16px", "10px 12px 10px 12px");
 
 // ---- switch (changed from the brief after rendering: see brief section 17) ----
 q("--ui-switch-track-off", "rgba(10,15,30,0.45)", "rgba(10,28,60,0.13)", "var(--ui-control-background)", "rgba(17,19,24,0.15)");

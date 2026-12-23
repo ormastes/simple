@@ -35,7 +35,7 @@ colors:
     ui_accent: '#62c6ff'
     ui_accent_cta: '#62c6ff'
     app_surface: 'rgba(12,18,36,0.70)'
-    app_content_well: 'rgba(4,8,18,0.60)'
+    app_content_well: 'rgba(4,8,18,0.46)'
     app_surface_elevated: 'rgba(10,15,30,0.82)'
     ui_error: '#ffb9b9'
     ui_success: '#4be3a4'
@@ -98,7 +98,7 @@ This file is the raw reference of the `liquid_dark` and `liquid_light` packages.
 | Layer | Token | liquid_dark | liquid_light |
 |---|---|---|---|
 | Shell (windows, bars, dock) | `--app-surface` | `rgba(12,18,36,0.70)` | `rgba(244,249,255,0.58)` |
-| Well (content, lists, tables) | `--app-content-well` | `rgba(4,8,18,0.60)` | `rgba(255,255,255,0.70)` |
+| Well (content, lists, tables) | `--app-content-well` | `rgba(4,8,18,0.46)` | `rgba(255,255,255,0.70)` |
 | Secondary well (trays, headers) | `--app-content-well-secondary` | `rgba(4,8,18,0.52)` | `rgba(255,255,255,0.50)` |
 | Elevated (dialogs, menus, toasts) | `--app-surface-elevated` | `rgba(10,15,30,0.82)` | `rgba(248,251,255,0.78)` |
 

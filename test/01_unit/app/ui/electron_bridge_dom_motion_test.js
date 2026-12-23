@@ -447,8 +447,10 @@ test('liquid pill stretches (leading edge first); glass pill slides rigidly with
   assert(parseInt(liquid(100).style.width, 10) > 60, 'moving right: right edge leads, so the pill is wider mid-flight');
   const back = motion.tabPillSlide({ fromL: 200, fromR: 260, toL: 0, toR: 60, family: 'liquid' }, 100);
   assert(parseInt(back.style.width, 10) > 60 && parseInt(back.style.left, 10) < 200, 'moving left: left edge leads');
-  assert.strictEqual(liquid(220).done, false, 'trailing edge runs for 450 ms');
-  assert.strictEqual(liquid(450).done, true);
+  assert.strictEqual(liquid(160).done, false, 'trailing edge runs for 200 ms');
+  assert.strictEqual(liquid(200).done, true);
+  // The trailing edge is past four fifths of its way after 67 ms and nearly there at 100 ms, so the pill's edge does not stand in the old label.
+  assert(parseInt(liquid(67).style.left, 10) >= 160 && parseInt(liquid(100).style.left, 10) >= 190, `trailing edge at 67 and 100 ms: ${liquid(67).style.left}, ${liquid(100).style.left}`);
   for (let t = 0; t <= 200; t += 5) {
     const f = glass(t);
     assert.strictEqual(f.style.width, '60px', `glass width at ${t}`);
@@ -462,15 +464,17 @@ test('retargeting a running effect keeps position and velocity', () => {
     const h = harness();
     const pill = h.target();
     h.runtime.start('tab-pill-slide', pill, { fromL: 0, fromR: 60, toL: 300, toR: 360, family });
-    h.frame(family === 'glass' ? 60 : 120);
+    h.frame(60);
     const before = h.runtime.current('tab-pill-slide', pill);
     assert(before.vR > 100, `${family}: right edge is moving (${before.vR} px/s)`);
     // Retarget back towards the start while it is still moving right.
     const next = { fromL: before.l, fromR: before.r, toL: 100, toR: 160, vL: before.vL, vR: before.vR, family };
     h.runtime.start('tab-pill-slide', pill, next);
     const at0 = motion.tabPillSlide(next, 0).carry;
-    const at1 = motion.tabPillSlide(next, 1).carry;
-    const speed = (at1.r - at0.r) * 1000;
+    // Measured over a tenth of a millisecond: the liquid trailing edge is a stiff spring (response 150 ms) that takes
+    // about 350 px/s off in one millisecond when its target is 200 px behind it. The speed at the hand-over is what is tested.
+    const at1 = motion.tabPillSlide(next, 0.1).carry;
+    const speed = (at1.r - at0.r) * 10000;
     assert(Math.abs(speed - before.vR) < Math.abs(before.vR) * 0.12 + 5, `${family}: velocity carried (${speed} vs ${before.vR})`);
     assert(at1.r > at0.r, `${family}: it keeps moving right for a moment even though the new target is to the left`);
     // And it still arrives.
@@ -544,7 +548,9 @@ test('effect table: quantised values, reduced and off modes', () => {
   // spring-morph at 100/450 = 0.6342: scale to 0.001, translate to whole px. Opacity has its own, shorter track
   // (30 % of the time in liquid, 60 % in glass), so the surface is opaque while it still moves.
   // At 100 of its 135 ms the opacity track is past 1 by the spring's overshoot; a page clamps opacity to 1.
-  assert.deepStrictEqual(open100.values, { opacity: 1.01, scale: 0.971, translateY: 4 });
+  assert.deepStrictEqual(open100.values, { opacity: 1, scale: 0.971, translateY: 4 });
+  assert.strictEqual(motion.effectAt('liquid', 'window-open', 0, 'standard').values.opacity, 1, 'a window does not fade in');
+  assert.strictEqual(motion.effectAt('glass', 'dialog-in', 0, 'standard').values.opacity, 1, 'a dialog does not fade in');
   assert.strictEqual(motion.effectAt('liquid', 'window-open', 135, 'standard').values.opacity, 1);
   assert.strictEqual(motion.effectAt('liquid', 'dialog-in', 135, 'standard').values.opacity, 1);
   assert.strictEqual(motion.effectAt('liquid', 'toast-in', 135, 'standard').values.opacity, 1);
@@ -556,11 +562,12 @@ test('effect table: quantised values, reduced and off modes', () => {
   assert.deepStrictEqual(motion.effectAt('glass', 'focus-ring', 1, 'standard').values, { ringAlpha: 1 });
   assert.strictEqual(open100.done, false);
   assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 450, 'standard'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 450 });
-  assert.deepStrictEqual(motion.effectAt('glass', 'window-open', 0, 'standard').values, { opacity: 0, scale: 0.98, translateY: 6 });
+  assert.deepStrictEqual(motion.effectAt('glass', 'window-open', 0, 'standard').values, { opacity: 1, scale: 0.98, translateY: 6 });
   assert.strictEqual(motion.effectAt('glass', 'window-close', 0, 'standard').values.scale, undefined, 'glass close has no transform track');
-  // Reduced: geometry is final at t = 0, opacity is an 80 ms linear fade.
-  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 0, 'reduced').values, { opacity: 0, scale: 1, translateY: 0 });
-  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 40, 'reduced').values, { opacity: 0.5, scale: 1, translateY: 0 });
+  // Reduced: geometry is final at t = 0. A window does not fade in any more, so its opacity is 1 throughout; a toast still fades.
+  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 0, 'reduced').values, { opacity: 1, scale: 1, translateY: 0 });
+  assert.strictEqual(motion.effectAt('glass', 'toast-in', 40, 'reduced').values.opacity, 0.5);
+  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 40, 'reduced').values, { opacity: 1, scale: 1, translateY: 0 });
   assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 80, 'reduced'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 80 });
   assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 0, 'off'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 0 });
   // The tooltip waits 400 ms.
@@ -585,9 +592,9 @@ test('scroll fade, scrollbar thumb and toast timer are functions of their inputs
   assert.strictEqual(motion.scrollThumbAt(1020, false), 0);
   assert(motion.scrollThumbAt(900, false) > 0 && motion.scrollThumbAt(900, false) < 0.6);
   assert.strictEqual(motion.scrollThumbAt(5000, true), 0.6, 'reduced motion keeps the thumb visible');
-  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 0), { style: { width: '100%' }, done: false });
-  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 2500), { style: { width: '50%' }, done: false });
-  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 5000), { style: { width: '0%' }, done: true });
+  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 0), { style: { transform: 'scaleX(1)' }, done: false });
+  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 2500), { style: { transform: 'scaleX(0.5)' }, done: false });
+  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 5000), { style: { transform: 'scaleX(0)' }, done: true });
 });
 
 test('motion driver and fx are root attributes a render may set', () => {
