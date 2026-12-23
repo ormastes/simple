@@ -1,7 +1,7 @@
 # `native-build` skips a missing default source root, then fails on it
 
 - **Date:** 2026-12-23
-- **Status:** OPEN
+- **Status:** VERIFICATION PENDING
 - **Severity:** P2
 - **Component:** `src/app/io/_CliCompile/native_build_snapshot_roots.spl`, `src/app/io/_CliCompile/native_build_closure.spl`
 - **Found in:** CI of ormastes/simple-browser, run 51134314474, and PR 23 there
@@ -71,6 +71,12 @@ read from the workflows on 2026-12-23; check it again before that step.
 2. Updated the `source-inventory-root-empty` diagnostic in
    `src/app/compiler_entrypoint/source_authority.spl` to note that symlinked
    directories below a root are not followed.
-3. Added unit spec `test/01_unit/app/io/_CliCompile/native_build_missing_default_roots_spec.spl`.
-   Status remains `open` pending rebuilt Stage 2 verification on a checkout
-   lacking `src/plugins`.
+3. Added unit spec `test/01_unit/app/io/_CliCompile/native_build_missing_default_roots_spec.spl`
+   (extended to cover non-`src/` entry `.ci-probe/hello.spl`, symlinked root
+   directories, and real roots holding only symlinked subdirectories via
+   `compiler_source_authority_uncovered_root_v1`).
+   Verified on `linux_aarch64` (`native_build_missing_default_roots_spec.spl` 5/5,
+   `closure_default_root_identity_spec.spl` 3/3,
+   `native_build_positional_snapshot_spec.spl` 9/9). Status is
+   `VERIFICATION PENDING` until rebuilt Stage 2 `simple native-build` is
+   verified on a checkout lacking `src/plugins`.
