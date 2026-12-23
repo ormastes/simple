@@ -4,7 +4,7 @@ use compiler.hir.hir_definitions.{HirFunction}
 use compiler.semantics.param_effects.imported_effect_receipts.{verified_imported_effect_contracts_v1}
 use compiler.semantics.param_effects.ownership_source_authority.{ownership_direct_effect_errors_v1, ownership_hir_input_work_v1}
 use compiler.hir.ownership_types.{hir_type_is_short_candidate, hir_type_ownership_is_known}
-use compiler.borrow.borrow_check.hir_ownership_facts.{HirOwnershipFactsV1}
+use compiler.borrow.borrow_check.hir_ownership_facts.{HirOwnershipDeclarationsV1, HirOwnershipFactsV1}
 use compiler.borrow.borrow_check.hir_ownership_cfg.{hir_ownership_block_v1}
 
 pub fn check_hir_ownership_module_v1(module: HirModule, work_limit: i64 = 1000000) -> [text]:
@@ -66,16 +66,20 @@ pub(package) fn check_hir_ownership_with_live_providers_v1(module: HirModule,
         effects[contract.consumer_symbol] = contract.effects
         names[contract.consumer_symbol] = contract.names
     if module.functions.len() == 0: return []
+    # HirOwnershipDeclarationsV1.of_module reads each declaration once.
+    metadata_work = (metadata_work + module.constants.len() + module.structs.len()
+        + module.classes.len() + module.functions.len())
     # Divide the module quota across functions and between capture/solve.
     # No function receives an unlimited allowance when the module is large.
     val quota = (available_work - metadata_work - available_work / 4) / module.functions.len() / 3
     if quota <= 0:
         return ["NOGC-HIR-001: ownership function budget exhausted; analysis incomplete"]
+    val declarations = HirOwnershipDeclarationsV1.of_module(module)
     var errors: [text] = []
     for raw_function in module.functions.values():
         val function: HirFunction = raw_function
         if function.is_extern: continue
-        val facts = HirOwnershipFactsV1.create(quota, effects, names, module)
+        val facts = HirOwnershipFactsV1.create(quota, effects, names, module, declarations)
         for param in function.params:
             facts.locals[param.symbol.id] = true
             if hir_type_ownership_is_known(param.type_):

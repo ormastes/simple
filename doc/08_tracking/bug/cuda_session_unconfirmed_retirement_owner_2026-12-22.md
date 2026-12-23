@@ -1,6 +1,6 @@
 # CUDA caller can lose the owner after unconfirmed context teardown
 
-Status: fix-implemented-verification-pending (P2)
+Status: open (P2), 2026-12-24: callers still drop the session after an unconfirmed teardown, see `doc/08_tracking/evidence/vpclean_l3g_2026-12-24.md`
 Date: 2026-12-22
 Owner: `src/lib/gc_async_mut/gpu/engine2d/cuda_session.spl`
 

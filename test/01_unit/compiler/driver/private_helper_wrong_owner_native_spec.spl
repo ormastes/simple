@@ -1,0 +1,50 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/bug/db/seed_native_private_helper_of_other_module_called_2026-12-24.sdn
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/imports.rs
+"""
+# A private helper of another module must never answer a call
+
+`use owner.*` imports the exported private helper `_sffi_env_get`, and
+`use other.{other_value}` imports one public function of a module with a private
+helper of the same name. The Rust seed's native build calls other's helper: exit
+0 and a wrong value. Wanted: owner's helper runs, or the build names the call and
+refuses it.
+
+`SIMPLE_BINARY` is the compiler under test; `simple test` sets it to itself. The
+spec sets `SIMPLE_NATIVE_BUILD_RUST=1` unless the caller has set it: without it a
+seed interprets the self-hosted driver for over 15 minutes. A self-hosted
+compiler does not read the variable.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set_process, file_exists, file_read, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+val FIXTURE = "test/fixtures/repro/vpclean_l3/private_wrong_owner"
+
+describe "two modules with a private helper of the same name":
+    it "a call runs the helper of the module that exports it, or the build refuses the call":
+        val producer = env_get("SIMPLE_BINARY") ?? ""
+        expect(producer).to_not_equal("")
+        expect(file_exists(producer)).to_equal(true)
+        if (env_get("SIMPLE_NATIVE_BUILD_RUST") ?? "") == "":
+            expect(env_set_process("SIMPLE_NATIVE_BUILD_RUST", "1")).to_equal(true)
+
+        step("Copy the program out of test/: importers there are exempt from the private import rule")
+        val root = "build/tmp/private_wrong_owner_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        for name in ["main.spl", "owner.spl", "other.spl"]:
+            expect(file_write(root + "/" + name, file_read(FIXTURE + "/" + name))).to_equal(true)
+
+        step("Build it natively")
+        val (out, err, code) = process_run_timeout(producer, ["native-build", "--source", root,
+            "--entry-closure", "--entry", root + "/main.spl", "--cache-dir", root + "/cache",
+            "-o", root + "/probe"], 900000)
+        if code == 0:
+            step("Run it: never the other module's value")
+            val (run_out, _run_err, run_code) = process_run_timeout(root + "/probe", [], 30000)
+            expect(run_out.replace("\r\n", "\n").trim()).to_equal("stored=true value=forty-one other=none")
+            expect(run_code).to_equal(0)
+        else:
+            expect(out + err).to_contain("ambiguous private call `_sffi_env_get`")
