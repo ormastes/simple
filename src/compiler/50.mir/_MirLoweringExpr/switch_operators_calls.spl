@@ -1384,18 +1384,16 @@ impl MirLowering:
             # The handle stores the payload as an i64 word (ensure_option_handle
             # bitcasts floats and widens narrow scalars on the way in).
             val payload_mir_type = self.lower_type(payload_type)
+            # A `u64` payload is a box, an `f32` payload is widened, and a bool
+            # word straight from `d.get(k)` is tagged: enum_payload_value reads each.
+            self.builder = b
+            payload_local = self.enum_payload_value(payload_local, payload_mir_type)
+            b = self.builder
             match payload_type.kind:
-                case HirTypeKind.Float(_):
-                    payload_local = b.emit_bitcast(mir_operand_copy(payload_local), payload_mir_type)
-                case HirTypeKind.Bool:
-                    # A word straight from `d.get(k)` is tagged (true 11, false 19);
-                    # a cast to bool reads neither one as stored.
-                    self.builder = b
-                    payload_local = self.enum_payload_value(payload_local, payload_mir_type)
-                    b = self.builder
-                case _:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Char:
                     if payload_mir_type.kind != MirTypeKind.I64:
                         payload_local = b.emit_cast(mir_operand_copy(payload_local), payload_mir_type)
+                case _: ()
         self.builder = b
         if unwrapped != None:
             self.remember_local_hir_type(payload_local.id, payload_type, 0, 0)
@@ -9071,6 +9069,9 @@ impl MirLowering:
                         # The copy of a tagged word is a tagged word.
                         if self.is_runtime_value_local(live_local.id):
                             self.mark_runtime_value_local(frozen.id)
+                        # The copy of an Option handle is an Option handle: `p ?? 9` opens it.
+                        if self.option_value_locals.contains(live_local.id):
+                            self.option_value_locals[frozen.id] = true
                         snap[fsid] = frozen
                     fi = fi + 1
                 snap
@@ -11869,6 +11870,8 @@ impl MirLowering:
                             loaded_local = capture_builder.emit_cast(mir_operand_copy(loaded_local), MirType.bool())
                             lw.builder = capture_builder
                         lw.bind_local(capture_sid, loaded_local)
+                        if self.option_value_locals.contains(source_local.id):
+                            lw.option_value_locals[loaded_local.id] = true
                         if val capture_hir = self.find_local_hir_type(source_local.id):
                             lw.remember_local_hir_type(loaded_local.id, capture_hir, 0, 0)
                         if self.is_runtime_value_local(source_local.id) and not (boxes_f64 and self.lookup_local_type(source_local).kind == MirTypeKind.F64):
