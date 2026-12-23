@@ -1,0 +1,50 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover src/compiler_rust/compiler/src/interpreter/block_exec.rs
+# @req REQ-SSPEC-UNIT
+"""
+# `val x = a.pop()` (also `first`, `last`) on an empty array
+
+Absent is no value of the element type. A binding that a later line tests
+(`??`, `.?`, `is_some`, `is_none`, `unwrap`, `if val`, `match Some`/`None`,
+`== nil`) is `T?`. Any other binding is a `T`, and an empty array stops the
+program there. The JIT gave 3, a denormal or the word of nil instead.
+The programs of the fixture directory are the oracle for every lane.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+val FIXTURES = "test/fixtures/compiler/seed_group2/empty_accessor"
+
+fn output(mode: text, name: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/{name}.spl"])
+    if code != 0: return "exit {code}: {err}"
+    out.trim()
+
+fn stop_text(mode: text, name: text) -> text:
+    """The error of a program that must stop, or what it printed."""
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/stop_{name}.spl"])
+    for message in ["pop on empty array", "first on empty array", "last on empty array"]:
+        if code != 0 and err.contains(message) and out.trim() == "": return message
+    "exit {code}: {out.trim()} {err}"
+
+describe "an empty array and pop, first or last":
+    it "is absent where the binding or the place is optional":
+        val expected = "i64 3 8\ni64 none 9 true\nu8 3\nu8 none 9\nf64 0.1 1.1\nf64 none 9.5\ntext q\ntext none\nmatch 0\nif val 0\nmatch none\nclosure 4\nclosure 9\nannotated some 4\nannotated none 9\nreturn 9 9 4 4\nargument none some\nfield 9\ncall 9 false true true true\nexpect 3"
+        expect(output("interpreter", "tested")).to_equal(expected)
+        expect(output("jit", "tested")).to_equal(expected)
+
+    it "stops the program where nothing tests the binding":
+        for mode in ["interpreter", "jit"]:
+            expect(stop_text(mode, "pop_i64")).to_equal("pop on empty array")
+            expect(stop_text(mode, "pop_u8")).to_equal("pop on empty array")
+            expect(stop_text(mode, "first_f64")).to_equal("first on empty array")
+            expect(stop_text(mode, "last_text")).to_equal("last on empty array")
+
+    it "stops for a field, a passed on, a captured and an annotated binding":
+        for mode in ["interpreter", "jit"]:
+            expect(stop_text(mode, "pop_field")).to_equal("pop on empty array")
+            expect(stop_text(mode, "pop_argument")).to_equal("pop on empty array")
+            expect(stop_text(mode, "last_closure")).to_equal("last on empty array")
+            expect(stop_text(mode, "first_annotated")).to_equal("first on empty array")
+            expect(stop_text(mode, "pop_annotated")).to_equal("pop on empty array")

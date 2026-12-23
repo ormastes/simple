@@ -1,0 +1,93 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_convert.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+# u64 >= 2^63 prints and converts to float as unsigned in HIR interpreter
+
+Reproducer and prevention for
+`selfhosted_interp_u64_above_i63_prints_and_floats_signed_2026-12-23`:
+for a `u64` >= 2^63 (including a plain `u64` parameter), the self-hosted HIR
+interpreter rendered `"{a}"`, `a.to_text()`, `a.to_string()` with a leading
+minus sign (length 20 for a 19-digit value) and evaluated `(a as f64) > 9.0e18`,
+`a.to_f64() > 9.0e18`, `a.to_float() > 9.0e18`, `f64(a) > 9.0e18` as `false`.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn u64pf_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "u64pf.spl", "u64pf", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("u64pf.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "HIR interpreter u64 print and float conversion":
+    it "prints a plain u64 parameter >= 2^63 without a minus sign":
+        val src_clean =
+            "fn check_one(a: u64) -> text:\n" +
+            "    val s_single = \"\{a\}\"\n" +
+            "    val s_multi = \"[\{a\}]\"\n" +
+            "    val s_text = a.to_text()\n" +
+            "    val s_str = a.to_string()\n" +
+            "    s_single + \"|\" + s_single.len().to_text() + \"|\" + s_multi + \"|\" + s_text + \"|\" + s_str\n" +
+            "fn main() -> text:\n" +
+            "    val x: u64 = 9223372036854775808\n" +
+            "    val y: u64 = 18446744073709551615\n" +
+            "    check_one(x) + \";\" + check_one(y)\n"
+        val exp_x = "9223372036854775808|19|[9223372036854775808]|9223372036854775808|9223372036854775808"
+        val exp_y = "18446744073709551615|20|[18446744073709551615]|18446744073709551615|18446744073709551615"
+        expect(u64pf_interpret(src_clean)).to_equal(exp_x + ";" + exp_y)
+
+    it "converts a plain u64 parameter >= 2^63 to float as positive":
+        val src =
+            "fn check_f(a: u64) -> text:\n" +
+            "    val c1 = (a as f64) > 9.0e18\n" +
+            "    val c2 = a.to_f64() > 9.0e18\n" +
+            "    val c3 = a.to_float() > 9.0e18\n" +
+            "    val c4 = f64(a) > 9.0e18\n" +
+            "    \"\{c1\}|\{c2\}|\{c3\}|\{c4\}\"\n" +
+            "fn main() -> text:\n" +
+            "    val x: u64 = 9223372036854775808\n" +
+            "    val y: u64 = 16000000000000000000\n" +
+            "    check_f(x) + \";\" + check_f(y)\n"
+        expect(u64pf_interpret(src)).to_equal("true|true|true|true;true|true|true|true")
+
+    it "keeps multi-interpolation formatting and arithmetic expression u64 unsigned":
+        val src =
+            "fn check_pair(a: u64, b: u8) -> text:\n" +
+            "    \"\{a\}:\{a + b\}\"\n" +
+            "fn main() -> text:\n" +
+            "    val x: u64 = 9223372036854775808\n" +
+            "    val d: u8 = 7\n" +
+            "    check_pair(x, d)\n"
+        expect(u64pf_interpret(src)).to_equal("9223372036854775808:9223372036854775815")
+
+    it "keeps negative i64 signed for printing and float conversion":
+        val src =
+            "fn check_neg(a: i64) -> text:\n" +
+            "    val s1 = \"\{a\}\"\n" +
+            "    val s2 = a.to_text()\n" +
+            "    val s3 = a.to_string()\n" +
+            "    val c1 = (a as f64) < 0.0\n" +
+            "    val c2 = a.to_f64() < 0.0\n" +
+            "    val c3 = f64(a) < 0.0\n" +
+            "    \"\{s1\}|\{s2\}|\{s3\}|\{c1\}|\{c2\}|\{c3\}\"\n" +
+            "fn main() -> text:\n" +
+            "    check_neg(0 - 42)\n"
+        expect(u64pf_interpret(src)).to_equal("-42|-42|-42|true|true|true")

@@ -6133,6 +6133,10 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// The `rt_*_set` writers are not here: a call to one without a `dest` is
+    /// the assignment `a[i] = v`, and codegen stops the program when it wrote
+    /// nothing. `a.set(i, v)` answers false instead, read or not, so it keeps
+    /// its `dest`.
     fn is_collection_write_result_discardable(target: &CallTarget) -> bool {
         matches!(
             target.name(),
@@ -6145,12 +6149,8 @@ impl<'a> MirLowerer<'a> {
                 | "rt_typed_words_u64_push_known_data_at"
                 | "rt_typed_words_u32_store_known_data_at"
                 | "rt_typed_words_u64_store_known_data_at"
-                | "rt_typed_words_u32_set"
-                | "rt_typed_words_u64_set"
                 | "rt_typed_words_i64_push"
-                | "rt_typed_words_i64_set"
                 | "rt_typed_f64_push"
-                | "rt_typed_f64_set"
         )
     }
 }

@@ -1,0 +1,104 @@
+# Regression: bug let_bound_exists_present_text_native_segv_2026-12-23.
+# `val held = x.?` over a `text?` binds the payload-or-nil word together with
+# a copy of its presence bool. Interpolating `held` ignored the bool and gave
+# the word to the plain renderer, which read a present text as a tuple
+# (SIGSEGV at address 0 in a Stage 2 native build). The lowered MIR must
+# branch on the bool and pass the word to the concat as text.
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+# Raw ('...') pieces keep `{held}` as text for the compiled fixture.
+val lb_source = "fn pt(have: bool) -> text?:\n    if have: \"abc\" else: nil\nfn pi(have: bool) -> i64?:\n    if have: 5 else: nil\nfn held_text(have: bool) -> text:\n    val a = pt(have)\n    val held = a.?\n" + '    "L {held}"' + "\nfn held_twice(have: bool) -> text:\n    val a = pt(have)\n    val held = a.?\n    val again = held\n" + '    "M {again}"' + "\nfn held_int(have: bool) -> text:\n    val a = pi(have)\n    val held = a.?\n" + '    "I {held}"' + "\nfn binder_text(have: bool) -> text:\n    if val s = pt(have):\n" + '        return "S {s}"' + "\n    \"none\"\nfn plain_text(s: text) -> text:\n" + '    "P {s}"' + "\nfn optional_text(a: text?) -> text:\n" + '    "O {a}"' + "\n"
+
+fn lb_callee_is(callee: MirOperand, name: text) -> bool:
+    match callee.kind:
+        case MirOperandKind.Const(MirConstValue.Str(actual), _):
+            return actual == name or actual.ends_with("." + name)
+        case _: return false
+
+fn lb_call_count(function: MirFunction, name: text) -> i64:
+    var count = 0
+    for block in function.blocks:
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Call(_, callee, _):
+                    if lb_callee_is(callee, name): count = count + 1
+                case _: ()
+    count
+
+fn lb_block_count(function: MirFunction, label: text) -> i64:
+    var count = 0
+    for block in function.blocks:
+        if val block_label = block.label:
+            if block_label == label: count = count + 1
+    count
+
+fn lb_lowered(name: text) -> MirFunction:
+    val parsed = parse_full_frontend(lb_source, "letboundexists.spl", "letboundexists", Logger(level: 0))
+    var hir = HirLowering.new()
+    val module = hir.lower_module(parsed)
+    expect(hir.errors.len()).to_equal(0)
+    var lowering = MirLowering.new(module.symbols)
+    val mir = lowering.lower_module(module, [module])
+    expect(lowering.errors.len()).to_equal(0)
+    for function in mir.functions.values():
+        if function.name == name or function.name.ends_with("." + name): return function
+    fail("missing lowered function {name}")
+
+fn run_pt(have: bool) -> text?:
+    if have: "abc" else: nil
+
+fn run_held(have: bool) -> text:
+    val a = run_pt(have)
+    val held = a.?
+    "L {held}"
+
+describe "let_bound_exists_present_text_native_segv: `val held = x.?` over text in a string":
+    it "branches on the presence bool and never renders the word as a tagged pair":
+        val function = lb_lowered("held_text")
+        expect(lb_block_count(function, "interp_opt_some")).to_equal(1)
+        expect(lb_block_count(function, "interp_opt_none")).to_equal(1)
+        # Before the fix the word was rendered as a (tag, payload) pair:
+        # one rt_raw_bool_to_string and two rt_interp_cstr.
+        expect(lb_call_count(function, "rt_raw_bool_to_string")).to_equal(0)
+        expect(lb_call_count(function, "rt_interp_cstr")).to_equal(0)
+        expect(lb_call_count(function, "rt_raw_i64_to_string")).to_equal(0)
+
+    it "does the same for a copy of the binding":
+        val function = lb_lowered("held_twice")
+        expect(lb_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(lb_call_count(function, "rt_raw_i64_to_string")).to_equal(0)
+
+    it "keeps the integer form as it was":
+        val function = lb_lowered("held_int")
+        expect(lb_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(lb_call_count(function, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "adds no presence branch to a text `if val` binder":
+        val function = lb_lowered("binder_text")
+        expect(lb_block_count(function, "interp_opt_none")).to_equal(0)
+
+    it "adds no presence branch to a plain text":
+        val function = lb_lowered("plain_text")
+        expect(lb_block_count(function, "interp_opt_none")).to_equal(0)
+        expect(function.blocks.len()).to_equal(1)
+
+    it "still renders a boxed text? parameter through the boxed path":
+        val function = lb_lowered("optional_text")
+        expect(lb_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(lb_call_count(function, "rt_unwrap_or_self")).to_equal(1)
+
+    it "matches the interpreter oracle":
+        expect(run_held(true)).to_equal("L abc")
+        expect(run_held(false)).to_equal("L nil")

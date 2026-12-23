@@ -1,0 +1,159 @@
+# @cover src/lib/common/ui/wm_gesture.spl 95%
+# @tag: unit, ui, wm
+#
+# Window gesture geometry
+#
+# Dragging, edge/corner resizing and edge snapping are computed in Simple from
+# raw pointer events. Hosts paint what these steps return. The desktop in these
+# examples is 1200x800 with a 68px taskbar reserve, so windows live in 1200x732.
+use std.spec
+use common.ui.window_scene.{SharedWmRect, shared_wm_clamp_rect_origin}
+use common.ui.wm_gesture.{WmGestureState, WmGestureStep, wm_gesture_idle, wm_gesture_begin, wm_gesture_step, wm_gesture_drag_rect, wm_gesture_resize_rect, wm_gesture_readout, wm_snap_zone_at, wm_snap_zone_rect, wm_snap_zone_label, wm_snap_zone_hint}
+
+fn _rect(x: i32, y: i32, w: i32, h: i32) -> SharedWmRect:
+    SharedWmRect(x: x, y: y, width: w, height: h)
+
+fn _show(r: SharedWmRect) -> text:
+    "{r.x},{r.y} {r.width}x{r.height}"
+
+fn _resize(direction: text, dx: i32, dy: i32) -> text:
+    _show(wm_gesture_resize_rect(_rect(100, 100, 400, 300), direction, dx, dy, 1200, 800))
+
+fn _drag_state() -> WmGestureState:
+    wm_gesture_begin("drag", "win1", "", "", 300, 110, _rect(100, 100, 400, 300))
+
+describe "window drag geometry":
+    it "moves the window by the pointer delta":
+        expect(_show(wm_gesture_drag_rect(_rect(100, 100, 400, 300), 36, 26, 1200, 800))).to_equal("136,126 400x300")
+
+    it "keeps the window inside the desktop above the taskbar":
+        expect(_show(wm_gesture_drag_rect(_rect(100, 100, 400, 300), -500, -500, 1200, 800))).to_equal("0,0 400x300")
+        expect(_show(wm_gesture_drag_rect(_rect(100, 100, 400, 300), 5000, 5000, 1200, 800))).to_equal("800,432 400x300")
+
+    it "pins a window larger than the desktop to the origin":
+        expect(_show(wm_gesture_drag_rect(_rect(0, 0, 1500, 900), 40, 40, 1200, 800))).to_equal("0,0 1500x900")
+
+    it "shares the placement rule of shared_wm_drag_window":
+        expect(_show(shared_wm_clamp_rect_origin(_rect(-5, 900, 100, 50), _rect(0, 28, 600, 400)))).to_equal("0,378 100x50")
+
+describe "window resize geometry":
+    it "moves only the grabbed edge":
+        expect(_resize("e", 50, 70)).to_equal("100,100 450x300")
+        expect(_resize("s", 50, 70)).to_equal("100,100 400x370")
+        expect(_resize("w", 50, 70)).to_equal("150,100 350x300")
+        expect(_resize("n", 50, 70)).to_equal("100,170 400x230")
+
+    it "moves both edges of a grabbed corner":
+        expect(_resize("se", 50, 70)).to_equal("100,100 450x370")
+        expect(_resize("nw", -50, -70)).to_equal("50,30 450x370")
+        expect(_resize("ne", 50, -70)).to_equal("100,30 450x370")
+        expect(_resize("sw", -50, 70)).to_equal("50,100 450x370")
+
+    it "stops at the minimum size with the opposite edge fixed":
+        expect(_resize("se", -900, -900)).to_equal("100,100 200x120")
+        expect(_resize("nw", 900, 900)).to_equal("300,280 200x120")
+
+    it "stops at the desktop border and above the taskbar":
+        expect(_resize("se", 5000, 5000)).to_equal("100,100 1100x632")
+        expect(_resize("nw", -5000, -5000)).to_equal("0,0 500x400")
+
+    it "does not pull in an edge that already lies outside the desktop":
+        expect(_show(wm_gesture_resize_rect(_rect(900, 100, 400, 300), "e", 10, 0, 1200, 800))).to_equal("900,100 400x300")
+        expect(_show(wm_gesture_resize_rect(_rect(-50, -20, 400, 300), "nw", -10, -10, 1200, 800))).to_equal("-50,-20 400x300")
+
+    it "reads out the size as width x height":
+        expect(wm_gesture_readout(_rect(1, 2, 450, 370))).to_equal("450 x 370")
+
+describe "snap zones":
+    it "detects the top edge first, then the sides":
+        expect(wm_snap_zone_at(600, 34, 1200)).to_equal("full")
+        expect(wm_snap_zone_at(5, 5, 1200)).to_equal("full")
+        expect(wm_snap_zone_at(34, 35, 1200)).to_equal("left")
+        expect(wm_snap_zone_at(1166, 400, 1200)).to_equal("right")
+        expect(wm_snap_zone_at(1165, 400, 1200)).to_equal("")
+        expect(wm_snap_zone_at(35, 35, 1200)).to_equal("")
+
+    it "lays out halves and fill with a 10px gap above the taskbar":
+        expect(_show(wm_snap_zone_rect("left", 1200, 800))).to_equal("10,10 585x712")
+        expect(_show(wm_snap_zone_rect("right", 1200, 800))).to_equal("605,10 585x712")
+        expect(_show(wm_snap_zone_rect("full", 1200, 800))).to_equal("10,10 1180x712")
+        expect(_show(wm_snap_zone_rect("other", 1200, 800))).to_equal("0,0 0x0")
+
+    it "keeps a usable size on a small desktop":
+        expect(_show(wm_snap_zone_rect("left", 400, 200))).to_equal("10,10 300x240")
+        expect(_show(wm_snap_zone_rect("full", 400, 200))).to_equal("10,10 420x240")
+        expect(_show(wm_snap_zone_rect("right", 200, 200))).to_equal("10,10 300x240")
+
+    it "names each zone for the preview":
+        expect(wm_snap_zone_label("left")).to_equal("Snap left")
+        expect(wm_snap_zone_label("right")).to_equal("Snap right")
+        expect(wm_snap_zone_label("full")).to_equal("Fill workspace")
+        expect(wm_snap_zone_label("")).to_equal("")
+        expect(wm_snap_zone_hint("left")).to_equal("Release or press Left")
+        expect(wm_snap_zone_hint("right")).to_equal("Release or press Right")
+        expect(wm_snap_zone_hint("full")).to_equal("Release or press Up")
+        expect(wm_snap_zone_hint("")).to_equal("")
+
+describe "gesture steps":
+    it "tracks the origin, not the previous step":
+        val first = wm_gesture_step(_drag_state(), 320, 120, 1200, 800, false)
+        val second = wm_gesture_step(first.state, 340, 130, 1200, 800, false)
+        expect(first.phase).to_equal("move")
+        expect(_show(second.rect)).to_equal("140,120 400x300")
+        expect(second.state.active).to_equal(true)
+
+    it "previews a snap zone while dragging and lands in it on release":
+        val over = wm_gesture_step(_drag_state(), 4, 300, 1200, 800, false)
+        expect(over.snap_zone).to_equal("left")
+        expect(_show(over.snap_rect)).to_equal("10,10 585x712")
+        expect(over.rect.width).to_equal(400)
+        val dropped = wm_gesture_step(over.state, 4, 300, 1200, 800, true)
+        expect(dropped.phase).to_equal("end")
+        expect(_show(dropped.rect)).to_equal("10,10 585x712")
+        expect(dropped.state.active).to_equal(false)
+
+    it "never snaps while resizing":
+        val state = wm_gesture_begin("resize", "win1", "", "w", 100, 200, _rect(100, 100, 400, 300))
+        val step = wm_gesture_step(state, 2, 200, 1200, 800, true)
+        expect(step.snap_zone).to_equal("")
+        expect(_show(step.rect)).to_equal("2,100 498x300")
+
+    it "does not snap when a titlebar near the top is only clicked":
+        val state = wm_gesture_begin("drag", "win1", "", "", 300, 20, _rect(100, 10, 400, 300))
+        val step = wm_gesture_step(state, 300, 20, 1200, 800, true)
+        expect(step.phase).to_equal("end")
+        expect(step.changed).to_equal(false)
+        expect(step.snap_zone).to_equal("")
+
+    it "cancels when no gesture is active":
+        val step = wm_gesture_step(wm_gesture_idle(), 10, 10, 1200, 800, false)
+        expect(step.phase).to_equal("cancel")
+        expect(step.changed).to_equal(false)
+
+    it "repaints when a drag past the edge returns to where it started":
+        val state = wm_gesture_begin("drag", "win1", "", "", 300, 110, _rect(0, 100, 400, 300))
+        val out = wm_gesture_step(state, 340, 110, 1200, 800, false)
+        expect(_show(out.rect)).to_equal("40,100 400x300")
+        val back = wm_gesture_step(out.state, 200, 110, 1200, 800, true)
+        expect(_show(back.rect)).to_equal("0,100 400x300")
+        expect(back.changed).to_equal(true)
+
+    it "repaints when a snapped window is snapped to the same zone again":
+        val state = wm_gesture_begin("drag", "win1", "", "", 300, 60, _rect(10, 10, 585, 712))
+        val out = wm_gesture_step(state, 400, 90, 1200, 800, false)
+        val back = wm_gesture_step(out.state, 4, 300, 1200, 800, true)
+        expect(_show(back.rect)).to_equal("10,10 585x712")
+        expect(back.changed).to_equal(true)
+
+    it "repaints when a resize goes out and comes back":
+        val state = wm_gesture_begin("resize", "win1", "", "e", 500, 200, _rect(100, 100, 400, 300))
+        val out = wm_gesture_step(state, 560, 200, 1200, 800, false)
+        expect(_show(out.rect)).to_equal("100,100 460x300")
+        val back = wm_gesture_step(out.state, 500, 200, 1200, 800, true)
+        expect(_show(back.rect)).to_equal("100,100 400x300")
+        expect(back.changed).to_equal(true)
+
+    it "remembers the last pointer position of a held gesture":
+        val step = wm_gesture_step(_drag_state(), 340, 130, 1200, 800, false)
+        expect(step.state.last_x).to_equal(340)
+        expect(step.state.last_y).to_equal(130)

@@ -1,0 +1,51 @@
+use std.fs_driver.nvfs_posix_driver.{NvfsPosixDriver}
+use std.fs_driver.types.{Path, OpenFlags}
+
+fn chk(name: text, ok: bool) -> i64:
+    print "{if ok: "ok" else: "BAD"} {name}"
+    if ok: 0 else: 1
+
+fn case1() -> i64:
+    var bad = 0
+    val drv = NvfsPosixDriver.new("repro-nvfs")
+    val open_res = drv.open_path(Path(raw: "/repro_a.txt"), OpenFlags.read_write().with_create())
+    bad = bad + chk("1", open_res.is_ok())
+    val h = open_res.unwrap()
+    bad = bad + chk("2", drv.write_handle(h, "abcdef").is_ok())
+    bad = bad + chk("3", drv.ftruncate_handle(h, 4).is_ok())
+    val st_res = drv.stat_path(Path(raw: "/repro_a.txt"))
+    bad = bad + chk("4", st_res.is_ok())
+    bad = bad + chk("5", (st_res.unwrap().size) == 4)
+    bad = bad + chk("6", drv.close_handle(h).is_ok())
+    bad = bad + chk("7", drv.rename_path("/repro_a.txt", "/repro_b.txt").is_ok())
+    val dh_res = drv.opendir_path(Path(raw: "/"))
+    bad = bad + chk("8", dh_res.is_ok())
+    val dh = dh_res.unwrap()
+    val ents_res = drv.readdir_handle(dh)
+    bad = bad + chk("9", ents_res.is_ok())
+    bad = bad + chk("10", ents_res.unwrap().len() >= 1)
+    bad = bad + chk("11", drv.close_dir_handle(dh).is_ok())
+    val h2 = drv.open_path(Path(raw: "/repro_b.txt"), OpenFlags.read_only()).unwrap()
+    val body = drv.read_handle(h2, 16)
+    bad = bad + chk("12", body.is_ok())
+    bad = bad + chk("13", (body.unwrap()) == "abcd")
+    bad = bad + chk("14", drv.close_handle(h2).is_ok())
+    bad = bad + chk("15", drv.unlink_path("/repro_b.txt").is_ok())
+    bad
+
+fn case2() -> i64:
+    var bad = 0
+    val drv = NvfsPosixDriver.new("repro-lease-err")
+    bad = bad + chk("16", drv.stat_path(Path(raw: "")).is_err())
+    bad = bad + chk("17", drv.mkdir_path("/../escape", 0o755u32).is_err())
+    bad = bad + chk("18", drv.unlink_path(".").is_err())
+    val root_res = drv.root()
+    bad = bad + chk("19", root_res.is_ok())
+    bad = bad + chk("20", (root_res.unwrap().id) == 1)
+    bad
+
+fn main() -> i64:
+    val a = case1()
+    val b = case2()
+    print "NVFS bad={a + b}"
+    a + b

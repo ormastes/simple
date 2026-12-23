@@ -1536,10 +1536,18 @@ impl HirLowering:
                         self.reject_explicit_private_import_v1(local_name, imp.span)
                         item_idx = item_idx + 1
             else:
-                # Do not change unresolved module-only/glob behavior. Named
-                # imports name a required source item and therefore diagnose
-                # an absent target module at this boundary.
-                if imp.items.len() > 0:
+                # Named imports require a target module surface. With module
+                # surfaces loaded, a bare dotted import (`use path.mod.item`)
+                # that resolved neither to a module nor to a parent module is
+                # diagnosed the same way. Strip leading dots first so `mod x`
+                # declarations (lowered to `.x` with empty items) and
+                # single-segment relative imports stay untouched, and keep
+                # empty-surface single-module embedders quiet for itemless
+                # imports.
+                var module_without_leading_dots = imp.module
+                while module_without_leading_dots.starts_with("."):
+                    module_without_leading_dots = module_without_leading_dots.substring(1)
+                if imp.items.len() > 0 or (self.module_surfaces.ordered_names.len() > 0 and module_without_leading_dots.contains(".")):
                     self.error("missing module surface for {imp.module}", imp.span)
             import_idx = import_idx + 1
 
@@ -1551,7 +1559,7 @@ impl HirLowering:
         if not authority.found or authority.source_modifier != "pri": return
         if authority.source_path == "" or self.module_filename == "":
             self.error("explicit pri import has unavailable selected declaration authority: " + name, span)
-        elif module_surface_canonical_path(self.module_filename) != authority.source_path:
+        elif self.owner_canonical_source_path_v1() != authority.source_path:
             self.error("cannot import explicitly private declaration `" + name + "` from another file", span)
 
     me reject_explicit_private_import_v1(local_name: text, span: Span):
@@ -1562,7 +1570,7 @@ impl HirLowering:
             if symbol.declaration_source_path_v1 == "" or self.module_filename == "":
                 self.error("explicit pri import has unavailable source authority: " + local_name, span)
                 return
-            if module_surface_canonical_path(self.module_filename) != symbol.declaration_source_path_v1:
+            if self.owner_canonical_source_path_v1() != symbol.declaration_source_path_v1:
                 self.error("cannot import explicitly private declaration `" + local_name + "` from another file", span)
 
     me private_fn_import_denied(imported: ModuleSurface, module_label: text, name: text, importer_path: text, span: Span, is_reexport: bool = false, from_glob: bool = false) -> bool:

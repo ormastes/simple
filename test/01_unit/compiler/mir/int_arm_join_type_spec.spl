@@ -1,0 +1,190 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# The value of an if or match has the joined type of its arms
+
+Reproducer and prevention for
+`native_if_match_value_takes_first_arm_type_2026-12-23`: native code took the
+type of the FIRST arm, so `val s = if c: b else: a` with `b: u8` and
+`a: u64 = 2^63 + 1000` gave 116 for `s / 2`.
+
+Decision 22 with amendment 1: the same type stays; a u64 beside a narrower
+unsigned type stays u64; two other different integer types give i64.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn aj_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "aj.spl", "aj", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("aj.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn aj_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/int_arm_join_type"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn aj_both(name: text, functions: text, answers: [text]) -> text:
+    aj_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn aj_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    aj_interpret(program + line + "\"\n") + " | " + aj_native(program, name, answers.len(), level)
+
+
+fn aj_interpreted(functions: text, answers: [text]) -> text:
+    """Interpreter only: for programs that need the runtime to link."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    aj_interpret(program + "    0 - 1\n\n" + line + "\"\n")
+
+fn aj_twice(expected: text) -> text:
+    expected + " | " + expected
+
+fn aj_flag(call: text) -> text:
+    "(if " + call + ": 1 else: 0)"
+
+# 2^63 + 1000
+val AJ_HIGH = "9223372036854776808u64"
+
+val AJ_FNS = "fn first_narrow(a: u64, b: u8, c: bool) -> i64:\n    val s = if c: b else: a\n    (s / 2) as i64\n\n" +
+    "fn declared(a: u64, b: u8, c: bool) -> i64:\n    val s: u64 = if c: b else: a\n    (s / 2) as i64\n\n" +
+    "fn above(a: u64, b: u8, c: bool) -> bool:\n    val s = if c: b else: a\n    s > 300\n\n" +
+    "fn direct(a: u64, b: u8, c: bool) -> i64:\n    ((if c: b else: a) / 2) as i64\n\n" +
+    "fn two_narrow(b: u8, w: u16, c: bool) -> i64:\n    val s = if c: b else: w\n    ((s + s) * 2) as i64\n\n" +
+    "fn signed_second(a: u64, n: i64, c: bool) -> bool:\n    val s = if c: a else: n\n    s < 0\n\n" +
+    "fn signed_small(a: u64, n: i8, c: bool) -> bool:\n    val s = if c: a else: n\n    s < 0\n\n" +
+    "fn three(a: u64, b: u8, n: i64, k: i64) -> bool:\n    val s = if k == 0: a elif k == 1: b else: n\n    s < 0\n\n" +
+    "fn by_match(a: u64, n: i64, k: i64) -> bool:\n    val s = match k:\n        0: a\n        _: n\n    s < 0\n\n" +
+    "fn same(b: u8, d: u8, c: bool) -> i64:\n    val s = if c: b else: d\n    (s + s) as i64\n\n" +
+    "fn never_first(a: u64, b: u8, k: i64) -> i64:\n    val s = match k:\n        0: return 55\n        1: b\n        _: a\n    (s / 2) as i64\n\n" +
+    "fn nested(a: u64, b: u8, k: i64, c: bool) -> i64:\n    val s = match k:\n        0: if c: b else: a\n        _: b\n    (s / 2) as i64\n\n" +
+    "fn half(x: u64) -> i64:\n    (x / 2) as i64\n\n" +
+    "fn as_arg(a: u64, b: u8, k: i64) -> i64:\n    half(match k:\n        0: b\n        _: a)\n\n" +
+    "fn lit(a: u64, c: bool) -> bool:\n    val s = if c: 1 else: a\n    s > 300\n\n" +
+    "fn lit_narrow(b: u8, c: bool) -> i64:\n    val s = if c: 100 else: b\n    (s + s) as i64\n\n"
+
+val AJ_NEG = "fn minus(b: u8, c: bool) -> i64:\n    val s = if c: b else: -1\n    s as i64\n\n" +
+    "fn minus32(w: u32, c: bool) -> i64:\n    val s = if c: w else: -1\n    s as i64\n\n" +
+    "fn declared3(b: u8, a: i64, k: i64) -> i64:\n    val s: i64 = if k == 0: b elif k == 1: a else: -1\n    s\n\n" +
+    "fn minus_match(b: u8, k: i64) -> i64:\n    val s = match k:\n        0: b\n        _: -1\n    s as i64\n\n"
+
+describe "the value of an if or match with arms of different integer types":
+    it "is a u64 for a u64 arm and a narrower unsigned arm, in either order":
+        expect(aj_both("aj_unsigned", AJ_FNS, ["first_narrow(" + AJ_HIGH + ", 7u8, false)", "first_narrow(" + AJ_HIGH + ", 7u8, true)", "declared(" + AJ_HIGH + ", 7u8, false)", aj_flag("above(" + AJ_HIGH + ", 7u8, false)"), "direct(" + AJ_HIGH + ", 7u8, false)"])).to_equal(aj_twice("4611686018427388404 3 4611686018427388404 1 4611686018427388404"))
+
+    it "is an i64 for two other integer types":
+        expect(aj_both("aj_signed", AJ_FNS, ["two_narrow(7u8, 65535u16, false)", "two_narrow(7u8, 65535u16, true)", aj_flag("signed_second(5u64, 0 - 1, false)"), aj_flag("signed_second(5u64, 0 - 1, true)"), aj_flag("signed_small(5u64, 0 - 1, false)")])).to_equal(aj_twice("262140 28 1 0 1"))
+
+    it "holds for a three-way if and a match":
+        expect(aj_both("aj_more", AJ_FNS, [aj_flag("three(5u64, 7u8, 0 - 1, 2)"), aj_flag("three(5u64, 7u8, 0 - 1, 1)"), aj_flag("three(5u64, 7u8, 0 - 1, 0)"), aj_flag("by_match(5u64, 0 - 1, 1)"), aj_flag("by_match(5u64, 0 - 1, 0)")])).to_equal(aj_twice("1 0 0 1 0"))
+
+    it "skips a match arm that never yields, joins a nested if, and holds for an argument":
+        expect(aj_both("aj_shapes", AJ_FNS, ["never_first(" + AJ_HIGH + ", 7u8, 2)", "never_first(" + AJ_HIGH + ", 7u8, 0)", "nested(" + AJ_HIGH + ", 7u8, 0, false)", "nested(" + AJ_HIGH + ", 7u8, 1, false)", "as_arg(" + AJ_HIGH + ", 7u8, 1)", "as_arg(" + AJ_HIGH + ", 7u8, 0)"])).to_equal(aj_twice("4611686018427388404 55 4611686018427388404 3 4611686018427388404 3"))
+
+    it "leaves arms of one type as they were, and a literal beside u64 arms is a u64":
+        expect(aj_both("aj_same", AJ_FNS, ["same(200u8, 200u8, true)", aj_flag("lit(" + AJ_HIGH + ", false)"), aj_flag("lit(" + AJ_HIGH + ", true)"), "lit_narrow(200u8, false)", "lit_narrow(200u8, true)"])).to_equal(aj_twice("144 1 0 400 200"))
+
+    if host_os() != "linux":
+        skip("joins a match on text or on a tuple, and element reads, native", "the link line uses Linux linker flags")
+    else:
+        it "joins a match on text or on a tuple, and element reads, native":
+            # Text, tuples and arrays need the runtime: the fixture is
+            # compiled, linked and run. (The interpreter reads a u64 from
+            # such a match signed; that is another row.)
+            expect(native_program_output(file_read("test/fixtures/compiler/int_arm_join/match_text.spl"), "int_arm_join_match_text")).to_equal("text 4611686018427388404 3\ntuple 4611686018427388404\nfour -5 4000000000 -70000\nelems 4611686018427388404\n")
+
+    it "takes a negated literal arm as a signed value":
+        expect(aj_both("aj_neg", AJ_NEG, ["minus(7u8, false)", "minus(7u8, true)", "minus32(7u32, false)", "declared3(7u8, 70000, 1)", "declared3(7u8, 70000, 2)", "minus_match(7u8, 1)"])).to_equal(aj_twice("-1 7 -1 70000 -1 -1"))
+
+    it "keeps the type of signed arms beside a negated literal":
+        # Beside arms of one signed type the literal takes that type: no
+        # join to i64, and the value fits an i32 slot.
+        val signed = "fn keep32(n: i32, c: bool) -> i64:\n    val t: i32 = if c: n else: -1\n    t as i64\n\n" +
+            "fn keep_match(n: i32, k: i64) -> i64:\n    val s = match k:\n        0: n\n        _: -1\n    val t: i32 = s\n    t as i64\n\n"
+        expect(aj_both("aj_keep", signed, ["keep32(5i32, true)", "keep32(5i32, false)", "keep_match(5i32, 0)", "keep_match(5i32, 1)"])).to_equal(aj_twice("5 -1 5 -1"))
+
+    it "takes a literal arm beside a narrow arm for an i64 slot, return or argument, and where the value is unused":
+        # Review 89: all of these are right code; a refusal here was wrong.
+        val wide = "fn g64(x: i64) -> i64:\n    x\n\nfn g8(b: u8) -> u8:\n    b\n\n" +
+            "fn decl64(b: u8, c: bool) -> i64:\n    val s: i64 = if c: b else: 300\n    s\n\n" +
+            "fn ret64(b: u8, c: bool) -> i64:\n    if c: b else: 300\n\n" +
+            "fn arg64(b: u8, c: bool) -> i64:\n    g64(if c: b else: 300)\n\n" +
+            "fn stmt_if(b: u8, c: bool) -> i64:\n    if c:\n        g8(b)\n    else:\n        300\n    9\n\n" +
+            "fn stmt_match(b: u8, k: i64) -> i64:\n    match k:\n        1: g8(b)\n        _: 300\n    9\n\n" +
+            "fn fits(b: u8, c: bool) -> i64:\n    val s = if c: b else: 200\n    s as i64\n\n"
+        expect(aj_both("aj_wide", wide, ["decl64(7u8, false)", "ret64(7u8, false)", "arg64(7u8, false)", "stmt_if(7u8, false)", "stmt_match(7u8, 2)", "fits(7u8, false)"])).to_equal(aj_twice("300 300 300 9 9 200"))
+
+    it "refuses -1 for a declared u8 slot":
+        expect(aj_interpreted("fn low(b: u8, c: bool) -> i64:\n    val s: u8 = if c: b else: -1\n    s as i64\n\n", ["low(7u8, false)"])).to_contain("E1003")

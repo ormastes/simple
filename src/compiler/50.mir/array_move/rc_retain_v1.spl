@@ -229,7 +229,7 @@ fn rc_retain_v1(func: MirFunction, level: i64 = 1) -> MirFunction:
 #   - stage 3: a fresh value (rt_string_new: a pushed text is a copy) whose
 #     only use stores it into a CLEAN array slot is shared at birth and the
 #     slot ADOPTS that count (no retain at the store); skipped in a function
-#     that pops / removes (the Option box would keep the root forever).
+#     that pops (the Option box would keep the root forever).
 #   - stage 2+: a user-call result in an erased i64 / u64 word (generic `T`)
 #     is a holder too, so a discarded or word-bound result drops the callee's
 #     Ret count at overwrite / exit (rt_* names excluded).
@@ -1754,21 +1754,22 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
     # Birth / adoption chains.
     var share_after: Dict<text, i64> = {}
     var adopt_at: Dict<text, i64> = {}
-    var store_adopt: Dict<text, i64> = {}
+    var store_adopt: Dict<text, bool> = {}
     var free_adopt_at: Dict<text, i64> = {}
     # rt_is_some / rt_unwrap_or_self reads of an adopted `text?` birth: they
     # only borrow it (the unwrap result is adopted), so they do not retain.
     var opt_borrow: Dict<text, bool> = {}
-    # A popped / removed element is boxed by rt_enum_new (an Option), which
-    # retains it permanently: rooting the stored copy then only costs an
-    # rc-table entry. Store adoption is skipped in such functions.
+    # A popped element is boxed by rt_enum_new (an Option), which retains it
+    # permanently: rooting the stored copy then only costs an rc-table entry.
+    # Store adoption is skipped in such functions. rt_array_remove returns the
+    # element directly without boxing, so store adoption stays enabled for it.
     var has_pop = false
     for block in func.blocks:
         for inst in block.instructions:
             match inst.kind:
                 case Call(_, func_op, _):
                     val pn = rcr_callee_name(func_op)
-                    if pn == "rt_array_pop" or pn == "rt_array_remove":
+                    if pn == "rt_array_pop":
                         has_pop = true
                 case _: ()
     bi = 0
@@ -1809,7 +1810,7 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     # slot adopts the birth count instead of retaining.
                     val sp = use_pos[cur]
                     if not has_pop and sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur, clean):
-                        store_adopt["{sp.block}:{sp.index}"] = cur
+                        store_adopt["{sp.block}:{sp.index}:{cur}"] = true
                         share_after["{bi}:{ii}"] = start
             elif level >= 3 and start >= 0 and user and array_freed.contains(start) and rcs_local_is_array_type(local_type.get(start)) and not rcs_birth_callee_name(inst).starts_with("rt_"):
                 # Stage 3: a user call's array result that an explicit
@@ -1920,7 +1921,6 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                         locals.push(MirLocal(id: LocalId(id: displaced), name: Some("rc_displaced_{displaced}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
                         insts.push(rcs_array_get_inst(displaced, rcs_copy_operand(args[0]), rcs_copy_operand(args[1]), inst.span))
                 case _: ()
-            val skip_retain = store_adopt.get("{bi}:{ii}") ?? -1
             val opt_borrowed = opt_borrow.contains("{bi}:{ii}")
             # Stage 3: rt_array_data_ptr only reads the header when its
             # result is used for comparison only (text_byte_buffer's check).
@@ -1936,7 +1936,7 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
             if not ptr_borrow:
                 escaping = rcs_escaping_values(inst, level)
             for v in escaping:
-                if v != skip_retain and not opt_borrowed and may_rc.contains(v) and (text_local.contains(v) or word_local.contains(v)):
+                if not store_adopt.contains("{bi}:{ii}:{v}") and not opt_borrowed and may_rc.contains(v) and (text_local.contains(v) or word_local.contains(v)):
                     insts.push(rcr_retain_inst(v, inst.span))
             val key = "{bi}:{ii}"
             val d = rcs_inst_shape(inst).def_id

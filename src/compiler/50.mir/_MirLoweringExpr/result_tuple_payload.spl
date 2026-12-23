@@ -2,8 +2,11 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 # Result tuple payloads use the ordinary raw heap tuple, not rt_tuple_new's
 # multi-argument enum container. Keep unsupported element representations loud.
 use compiler.hir.hir_types.{HirType, HirTypeKind, HirSymbol, SymbolKind}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_definitions.{HirCallArg, HirExpr, HirExprKind}
+use compiler.common.diagnostics.span.{Span}
 use compiler.mir.mir_data.*
+use compiler.mir.mir_json.{serialize_mir_type}
+use compiler.mir.mir_lowering_stmts.{mir_stmts_unambiguous_array_elem_hir}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.asm_and_targets.*
 use compiler.mir._MirLowering.module_lowering.*
@@ -25,6 +28,22 @@ use compiler.mir._MirLoweringExpr.switch_operators_calls.*
 # N*8 and projects field*8 (load_uniform_i64 preserves Float load types).
 # Str has distinct declared fat-pointer and literal Opaque representations;
 # it and other unadmitted extras retain their pre-existing match route.
+fn narrow_integer_slot_type_v1(slot: MirType, span: Span) -> HirType?:
+    """An integer slot that is not I64 names its type; an I64 slot can hold any word."""
+    match slot.kind:
+        case MirTypeKind.I8: Some(HirType(kind: HirTypeKind.Int(8, true), span: span))
+        case MirTypeKind.I16: Some(HirType(kind: HirTypeKind.Int(16, true), span: span))
+        case MirTypeKind.I32: Some(HirType(kind: HirTypeKind.Int(32, true), span: span))
+        case MirTypeKind.U16: Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+        case MirTypeKind.U32: Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+        case MirTypeKind.U64: Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+        case _: None
+
+fn is_tuple_literal_v1(source: HirExpr) -> bool:
+    match source.kind:
+        case HirExprKind.TupleLit(_): true
+        case _: false
+
 fn native_result_tuple_integer_type(bits: i64, signed: bool) -> MirType?:
     # Each tuple slot occupies one native word. Preserve the scalar's MIR
     # signedness/width so projection truncation and subsequent arithmetic use
@@ -464,5 +483,119 @@ impl MirLowering:
         builder.emit_copy(result, address)
         self.builder = builder
         result
+
+    me tuple_bound_call_result_v1(result: LocalId, callee: SymbolId, args: [HirCallArg], params: [HirType], source_locals: Dict<i64, i64>) -> LocalId:
+        """`id((s, 1))` of `fn id<T>(x: T) -> T`: the erased body returns the
+        tuple word it got, so the result has the member types of the argument.
+        Unchanged unless every argument in a `T` or `[T]` slot has one tuple type.
+        An optional is left alone."""
+        var binder = ""
+        if val return_hir = self.resolved_call_hir_return_type(callee):
+            match return_hir.kind:
+                case HirTypeKind.TypeParam(name, _): binder = name
+                case _: ()
+        if binder == "": return result
+        var bound: MirType? = None
+        var index = 0
+        while index < params.len():
+            var slot: HirType = params[index]
+            var is_element = false
+            match slot.kind:
+                case HirTypeKind.Array(member, _) | HirTypeKind.Slice(member):
+                    slot = member
+                    is_element = true
+                case _: ()
+            match slot.kind:
+                case HirTypeKind.TypeParam(name, _):
+                    if name == binder:
+                        if index >= args.len() or not source_locals.contains(index): return result
+                        val is_literal = not is_element and is_tuple_literal_v1(args[index].value)
+                        val found = self.tuple_type_of_local_v1(LocalId(id: source_locals[index]), is_element, is_literal)
+                        if found == None: return result
+                        val tuple_type: MirType = found.unwrap()
+                        if val prior = bound:
+                            if serialize_mir_type(prior) != serialize_mir_type(tuple_type): return result
+                        bound = Some(tuple_type)
+                case _: ()
+            index = index + 1
+        if val tuple_type = bound:
+            # Only the erased word: a specialised clone may already return a tuple.
+            if val result_type = self.local_mir_type_of(result):
+                if result_type.kind != MirTypeKind.I64: return result
+            return self.recover_result_tuple_payload(result, tuple_type)
+        result
+
+    fn tuple_type_of_local_v1(local: LocalId, is_element: bool, is_literal: bool) -> MirType?:
+        """The tuple type of a local, or of the elements of the array in it."""
+        if val local_type = self.local_mir_type_of(local):
+            var candidate: MirType = local_type
+            if is_element:
+                match local_type.kind:
+                    case MirTypeKind.Array(member, _) | MirTypeKind.Slice(member): candidate = member
+                    case _: return None
+            match candidate.kind:
+                case MirTypeKind.Tuple(slots):
+                    # An optional looks the same here, but its word can have another form
+                    # than its type says (`d["k"]` of a `Dict<text, i64?>`).
+                    if not is_literal and slots.len() == 2 and slots[0].kind == MirTypeKind.Bool and not self.holds_tuples_v1(local, is_element): return None
+                    return Some(candidate)
+                case _: ()
+        None
+
+    fn holds_tuples_v1(local: LocalId, is_element: bool) -> bool:
+        """The declared type, or that of the elements, is a tuple, not an optional."""
+        if val declared = self.find_local_hir_type(local.id):
+            match declared.kind:
+                case HirTypeKind.Tuple(_): return not is_element
+                case HirTypeKind.Array(member, _) | HirTypeKind.Slice(member):
+                    match member.kind:
+                        case HirTypeKind.Tuple(_): return is_element
+                        case _: ()
+                case _: ()
+        false
+
+    me tuple_literal_hir_type_v1(source: HirExpr, lowered: MirType) -> HirType?:
+        """The type of a tuple literal, or of an array of them, lowered to
+        `lowered`. None unless every member proves its own."""
+        match source.kind:
+            case HirExprKind.TupleLit(members):
+                match lowered.kind:
+                    case MirTypeKind.Tuple(slots):
+                        if slots.len() != members.len(): return None
+                        var types: [HirType] = []
+                        for i in 0..members.len():
+                            val member: HirExpr = members[i]
+                            val slot: MirType = slots[i]
+                            var found = self.tuple_literal_hir_type_v1(member, slot)
+                            if found == None: found = mir_stmts_unambiguous_array_elem_hir(slot, self.symbols, member.span)
+                            if found == None: found = self.enum_match_expr_type(member)
+                            if found == None: found = self.array_literal_type_v1(member)
+                            if found == None: found = narrow_integer_slot_type_v1(slot, member.span)
+                            if found == None and slot.kind == MirTypeKind.I64 and self.builtin_numeric_expr_kind(member) == 1:
+                                found = Some(HirType(kind: HirTypeKind.Int(64, true), span: member.span))
+                            if found == None: return None
+                            val proven: HirType = found.unwrap()
+                            match proven.kind:
+                                case HirTypeKind.Error | HirTypeKind.Infer(_, _): return None
+                                case _: ()
+                            types.push(proven)
+                        return Some(HirType(kind: HirTypeKind.Tuple(types), span: source.span))
+                    case _: ()
+            case HirExprKind.ArrayLit(elements, _):
+                match lowered.kind:
+                    case MirTypeKind.Array(slot, _):
+                        var agreed: HirType? = None
+                        for element in elements:
+                            val found = self.tuple_literal_hir_type_v1(element, slot)
+                            if found == None: return None
+                            val current: HirType = found.unwrap()
+                            if val prior = agreed:
+                                if not hir_types_equal(prior, current): return None
+                            agreed = Some(current)
+                        if val member_type = agreed:
+                            return Some(HirType(kind: HirTypeKind.Array(member_type, None), span: source.span))
+                    case _: ()
+            case _: ()
+        None
 
 export wrapper_native_tuple_payload_type

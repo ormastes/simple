@@ -345,7 +345,7 @@ impl Lowerer {
         // decision 2026-11-24); positional, unspread calls only.
         let bare_key = args_hir
             .iter()
-            .any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64))
+            .any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64) || self.is_slot_yielding_array_accessor(a))
             .then(|| format!("{}.{}", class_name.rsplit('.').next().unwrap_or(class_name), method))
             .filter(|key| self.static_method_names.contains(key))
             .filter(|_| args.iter().all(|a| a.name.is_none() && !matches!(a.value, ast::Expr::Spread(_))));
@@ -358,6 +358,7 @@ impl Lowerer {
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{bare_key}`", i + 1))?;
+                    self.reject_accessor_argument(*pty, arg, i, &bare_key)?;
                 }
             }
         }
@@ -389,7 +390,7 @@ impl Lowerer {
             args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?.0;
         }
 
-        if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+        if ctx.reads_optional_locals()
             && !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
             && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
         {

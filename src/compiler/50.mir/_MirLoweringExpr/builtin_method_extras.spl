@@ -710,6 +710,11 @@ impl MirLowering:
         # needle is boxed to the same tagged word the elements are stored as.
         if method == "index_of":
             val needle_raw = self.lower_expr(args[0].value)
+            if val element = elem_hir:
+                if self.element_needs_typed_eq_v1(element) and self.value_has_element_type_v1(args[0].value, needle_raw, element):
+                    val found_at = self.lower_first_element_match_v1(arr, needle_raw, element, false)
+                    self.remember_local_hir_type(found_at.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
+                    return Some(found_at)
             val needle_boxed = self.box_runtime_value(needle_raw)
             var b_index = self.builder
             val index_local = b_index.emit_call_value(
@@ -1073,6 +1078,9 @@ impl MirLowering:
                 next_acc = self.lower_inline_lambda_with_locals(params, body, [acc, elem_raw])
             case _:
                 next_acc = self.emit_typed_function_value_call(callback.unwrap(), [mir_operand_copy(acc), mir_operand_copy(elem_raw)], callback_type, combiner.span, None, [], 2)
+        # `a + n` with an element `n` of a `list`: the accumulator holds the plain word.
+        if not acc_is_text and not self.local_is_list_element_word_v1(acc):
+            next_acc = self.decode_erased_word_v1(next_acc, self.local_mir_type_of(acc) ?? MirType.i64())
         var next_class = 0
         if self.local_is_str(next_acc):
             next_class = 5
@@ -1470,6 +1478,8 @@ impl MirLowering:
                         return
             case _: return
         if elem_kind != 1 and elem_kind != 3:
+            if val nested_type = self.array_literal_type_v1(init):
+                self.remember_local_hir_type(local.id, nested_type, 0, 0)
             return
         if elem_kind == 1:
             val int_elem = HirType(kind: HirTypeKind.Int(64, true), span: init.span)
@@ -2264,15 +2274,15 @@ impl MirLowering:
             loop_ty = self.lower_type(int_hir_ty)
         var start_local: LocalId = 0
         if val start_expr = start:
-            start_local = self.lower_expr(start_expr)
+            start_local = self.decode_erased_word_v1(self.lower_expr(start_expr), loop_ty)
         else:
             var b_zero = self.builder
             val zero_temp = b_zero.new_temp(loop_ty)
             b_zero.emit_const(zero_temp, self.numeric_int_const_for(0, loop_ty), loop_ty)
             start_local = zero_temp
             self.builder = b_zero
-        val raw_end_local = self.lower_expr(end)
-        val raw_step_local = self.lower_expr(step)
+        val raw_end_local = self.decode_erased_word_v1(self.lower_expr(end), loop_ty)
+        val raw_step_local = self.decode_erased_word_v1(self.lower_expr(step), MirType.i64())
         start_local = self.widen_unsigned_word_operand(start_local, loop_ty)
         val end_local = self.widen_unsigned_word_operand(raw_end_local, loop_ty)
         val step_local = self.widen_unsigned_word_operand(raw_step_local, MirType.i64())

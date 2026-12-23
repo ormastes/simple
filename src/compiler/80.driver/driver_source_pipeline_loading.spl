@@ -35,6 +35,7 @@ use std.common.crypto.sha256.{sha256_text}
 use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_stage4_streaming}
 use compiler.driver.driver_entry_closure_core.{_driver_collect_requested_entry_source}
 use compiler.driver.driver_source_loading.{
+    driver_overlay_select_rows_v1,
     driver_set_spec_prelude_entry,
     _driver_module_name_from_path,
     _driver_collect_sources,
@@ -191,6 +192,32 @@ fn _driver_source_has_rt_annotation(content: text) -> bool:
         if line.starts_with("@rt(") or line == "@rt":
             return true
     false
+
+pub fn driver_single_entry_needs_closure_v1(mode: CompileMode, cli_mode_text: text) -> bool:
+    """Return true when a lone `.spl` entry must walk its transitive import closure.
+
+    When `cli_mode_text` is non-empty it takes precedence over `mode` (because
+    `driver_core_compile_options_default()` initializes `mode: CompileMode.Jit`
+    with `cli_mode_text: ""`).
+    """
+    if cli_mode_text != "":
+        return (cli_mode_text == "interpret" or
+            cli_mode_text == "check" or
+            cli_mode_text == "jit")
+    (mode == CompileMode.Interpret or
+        mode == CompileMode.Check or
+        mode == CompileMode.Jit)
+
+pub fn driver_single_entry_uses_spec_prelude_v1(mode: CompileMode, cli_mode_text: text) -> bool:
+    """Return true when a lone `.spl` entry may receive the implicit spec prelude.
+
+    Only `interpret` and `check` routes inject `use std.spec.*`; JIT routes keep
+    the prelude empty so `*_spec.spl` files compiled as JIT `main()` are never
+    polluted.
+    """
+    if cli_mode_text != "":
+        return cli_mode_text == "interpret" or cli_mode_text == "check"
+    mode == CompileMode.Interpret or mode == CompileMode.Check
 
 impl CompilerDriver:
     # Positive manifests are authenticated policy inputs, not implicit compile
@@ -483,16 +510,25 @@ impl CompilerDriver:
         # the transitive imports, not the bulk trees.
         # `check <file.spl>` needs the same walk: without it every named import was
         # reported as a missing module surface.
-        val is_interpret_mode = (self.ctx.options.mode == CompileMode.Interpret or
-            self.ctx.options.cli_mode_text == "interpret" or
-            self.ctx.options.mode == CompileMode.Check)
+        # Single-file `jit_file` / `SIMPLE_JIT_STRICT=1` (`CompileMode.Jit` or
+        # `cli_mode_text == "jit"`) also needs the same walk: otherwise it loaded
+        # only the lone entry source and failed phase 3 with missing module surface
+        # for every braced import (llvm_plugin_specs_windows_surface_missing_and_timeout_2026-12-24).
+        val is_interpret_mode = driver_single_entry_needs_closure_v1(
+            self.ctx.options.mode, self.ctx.options.cli_mode_text)
         val interpret_single_entry =
             if is_interpret_mode and driver_inputs.len() == 1 and
                     driver_inputs[0].ends_with(".spl"):
                 driver_inputs[0]
             else:
                 ""
-        driver_set_spec_prelude_entry(interpret_single_entry)
+        val spec_prelude_entry = if (interpret_single_entry != "" and
+                driver_single_entry_uses_spec_prelude_v1(
+                    self.ctx.options.mode, self.ctx.options.cli_mode_text)):
+            interpret_single_entry
+        else:
+            ""
+        driver_set_spec_prelude_entry(spec_prelude_entry)
         val interpret_entry_closure = interpret_single_entry != ""
         val native_entry_env = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
         val native_entry_input = if native_entry_env != "": native_entry_env else: interpret_single_entry
@@ -1106,7 +1142,14 @@ impl CompilerDriver:
                 var open_execution = self.ctx.demand_compile_execution!
                 demand_compile_source_open_v1(&mut open_execution)
                 self.ctx.demand_compile_execution = Some(open_execution)
-            for s in loaded:
+            var named_rows: [SourceFile] = []
+            match driver_overlay_select_rows_v1(loaded, closure_source_roots):
+                case Ok(overlay): named_rows = overlay.rows
+                case Err(reason):
+                    self.ctx.add_error(reason)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+            for s in named_rows:
                 if full_inventory_mode and s.path != input_path:
                     self.ctx.add_error(
                         "frozen full inventory source alias changed path: {input_path}")
@@ -1407,6 +1450,12 @@ impl CompilerDriver:
                         log_phase(
                             "phase1:load_sources:closure:excluded module={closure_mp} used_in={closure_src.path} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         continue
+                    match driver_overlay_select_rows_v1(closure_loaded, closure_source_roots):
+                        case Ok(overlay): closure_loaded = overlay.rows
+                        case Err(reason):
+                            self.ctx.add_error(reason)
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
                     var closure_has_exact = false
                     for cs in closure_loaded:
                         if cs.module_name == closure_mp:

@@ -19,6 +19,12 @@ use std.common.math.ieee754_bits.{math_f64_round_to_f32_bits}
 
 extern fn rt_env_get(key: text) -> text?
 
+fn asm_tied_input_needs_extension(input_type: text, output_type: text) -> bool:
+    """True when the output of an `inout` operand is a wider integer than its input."""
+    if input_type == "i1":
+        return is_integer_type(output_type)
+    is_integer_type(input_type) and is_integer_type(output_type) and natural_alignment(output_type) > natural_alignment(input_type)
+
 fn llvm_inline_asm_rewrite_template(
     asm_template: text, outputs: [MirAsmOperand], inputs: [MirAsmOperand]
 ) -> text:
@@ -94,6 +100,11 @@ fn llvm_sign_extend_bits_to_i64(value: i64, width: i64) -> i64:
         return if (low & 2147483648) != 0: low - 4294967296 else: low
     value
 
+# Every struct and tuple field occupies one 64-bit slot on every target, so the
+# slot index is the field index and a wide field fits on a 32-bit target.
+# Design: doc/04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md
+val AGGREGATE_SLOT_TYPE: text = "i64"
+
 # ============================================================================
 # MIR to LLVM IR Translation
 # ============================================================================
@@ -112,7 +123,13 @@ impl MirToLlvm:
         val allocated = self.alloca_elem_type_for_value(base_value)
         if allocated != "":
             return allocated
-        self.valid_llvm_type(self.get_operand_type(base))
+        val fallback = self.valid_llvm_type(self.get_operand_type(base))
+        # A base with no recorded element type is a block of 64-bit slots or
+        # words (a tuple, also one whose MIR type was erased). On a 64-bit
+        # target `ptr` already has that stride; on a 32-bit target it does not.
+        if fallback == "ptr" and self.native_int() != "i64":
+            return AGGREGATE_SLOT_TYPE
+        fallback
 
     me llvm_gep_impl(dest: LocalId, base: MirOperand, indices: [MirOperand]):
         val dest_id = self.local_id_value(dest)
@@ -139,6 +156,7 @@ impl MirToLlvm:
         # Multiple indices may select a different aggregate leaf instead.
         if indices.len() == 1:
             self.remember_gep_element_type(dest_name, base_ty)
+            self.remember_gep_element_unsigned(dest_name, self.gep_element_unsigned_for_value(base_val))
 
     me llvm_emit_aggregate_impl(dest: LocalId, kind: AggregateKind, operands: [MirOperand]):
         """Real aggregate emission. Named so the trait cannot shadow it."""
@@ -179,10 +197,10 @@ impl MirToLlvm:
                     self.builder.emit("  call i8 @rt_array_push(ptr {dest_name}, i64 {elem_value})")
                 return
             case Struct(struct_symbol):
-                # Struct value = pointer to N i64 words. Reserve N words, store
+                # Struct value = pointer to N 64-bit slots. Reserve N words, store
                 # each field, and yield the POINTER (do NOT load by value). The
                 # per-field GEP form is byte-identical to translate_get_field
-                # (element type native_int, single index) so construct offsets
+                # (element type AGGREGATE_SLOT_TYPE, single index) so construct offsets
                 # exactly match field-read offsets.
                 #
                 # HEAP-allocated via rt_alloc (mirrors the Array case above),
@@ -203,7 +221,7 @@ impl MirToLlvm:
                 self.remember_function_return_type("rt_alloc", "ptr")
                 self.remember_function_param_types("rt_alloc", ["i64"])
                 self.unknown_func_decls["rt_alloc"] = true
-                val word_bytes = natural_alignment(nit)
+                val word_bytes = natural_alignment(AGGREGATE_SLOT_TYPE)
                 val alloc_bytes = if n > 0: n * word_bytes else: word_bytes
                 # A struct whose declared field types prove some words scalar is
                 # allocated with a pointer map, so the transient promote/adopt
@@ -217,20 +235,21 @@ impl MirToLlvm:
                     self.builder.emit("  {agg} = call ptr @rt_alloc_ptrmap(i64 {alloc_bytes}, i64 {struct_ptrmap})")
                 else:
                     self.builder.emit("  {agg} = call ptr @rt_alloc(i64 {alloc_bytes})")
+                val block = self.aggregate_block_ptr(agg)
                 for i in 0..n:
                     val raw = self.translate_operand_at(operands, i)
                     # Cycle-151: verbatim word store (no value_types re-tag).
-                    val v = self.store_field_bits_verbatim(raw, self.fresh_operand_type(operands[i]), nit, self.get_operand_unsigned_at(operands, i))
+                    val v = self.store_field_bits_verbatim(raw, self.fresh_operand_type(operands[i]), AGGREGATE_SLOT_TYPE, self.get_operand_unsigned_at(operands, i))
                     val fp = self.builder.fresh_local()
-                    self.builder.emit("  {fp} = getelementptr inbounds {nit}, ptr {agg}, i32 {i}")
-                    self.builder.emit_store(nit, v, fp)
+                    self.builder.emit("  {fp} = getelementptr inbounds {AGGREGATE_SLOT_TYPE}, ptr {block}, i32 {i}")
+                    self.builder.emit_store(AGGREGATE_SLOT_TYPE, v, fp)
                 self.mark_ptr_local(dest_id)
                 self.local_types[dest_id] = "ptr"
                 self.value_types[dest_name] = "ptr"
-                self.builder.emit("  {dest_name} = getelementptr i8, ptr {agg}, {nit} 0  ; struct ptr")
+                self.builder.emit("  {dest_name} = getelementptr i8, ptr {block}, {nit} 0  ; struct ptr")
                 return
             case Tuple:
-                # Tuple value = pointer to N i64 words, IDENTICAL physical
+                # Tuple value = pointer to N 64-bit slots, IDENTICAL physical
                 # layout to Struct above (mirrored 1:1 -- deliberately
                 # duplicated rather than falling through to the generic
                 # aggregate path below). Falling through here resolves
@@ -260,19 +279,20 @@ impl MirToLlvm:
                 self.remember_function_return_type("rt_alloc", "ptr")
                 self.remember_function_param_types("rt_alloc", ["i64"])
                 self.unknown_func_decls["rt_alloc"] = true
-                val tup_word_bytes = natural_alignment(tup_nit)
+                val tup_word_bytes = natural_alignment(AGGREGATE_SLOT_TYPE)
                 val tup_alloc_bytes = if tup_n > 0: tup_n * tup_word_bytes else: tup_word_bytes
                 self.builder.emit("  {tup_agg} = call ptr @rt_alloc(i64 {tup_alloc_bytes})")
+                val tup_block = self.aggregate_block_ptr(tup_agg)
                 for i in 0..tup_n:
                     val tup_raw = self.translate_operand_at(operands, i)
-                    val tup_v = self.store_field_bits_verbatim(tup_raw, self.fresh_operand_type(operands[i]), tup_nit, self.get_operand_unsigned_at(operands, i))
+                    val tup_v = self.store_field_bits_verbatim(tup_raw, self.fresh_operand_type(operands[i]), AGGREGATE_SLOT_TYPE, self.get_operand_unsigned_at(operands, i))
                     val tup_fp = self.builder.fresh_local()
-                    self.builder.emit("  {tup_fp} = getelementptr inbounds {tup_nit}, ptr {tup_agg}, i32 {i}")
-                    self.builder.emit_store(tup_nit, tup_v, tup_fp)
+                    self.builder.emit("  {tup_fp} = getelementptr inbounds {AGGREGATE_SLOT_TYPE}, ptr {tup_block}, i32 {i}")
+                    self.builder.emit_store(AGGREGATE_SLOT_TYPE, tup_v, tup_fp)
                 self.mark_ptr_local(dest_id)
                 self.local_types[dest_id] = "ptr"
                 self.value_types[dest_name] = "ptr"
-                self.builder.emit("  {dest_name} = getelementptr i8, ptr {tup_agg}, {tup_nit} 0  ; tuple ptr")
+                self.builder.emit("  {dest_name} = getelementptr i8, ptr {tup_block}, {tup_nit} 0  ; tuple ptr")
                 return
             case _:
                 if mir_trace_enabled():
@@ -591,51 +611,51 @@ impl MirToLlvm:
         # emitting call to its own `val` first so the bump is observed.
         val base_as_ptr = self.value_as_type(raw_base_val, self.get_operand_type(base), "ptr")
         val base_val = self.untag_aggregate_base_ptr(base_as_ptr)
-        val nit = self.native_int()
+        val slot = AGGREGATE_SLOT_TYPE
         val field_ptr = self.builder.fresh_local()
-        self.builder.emit("  {field_ptr} = getelementptr inbounds {nit}, ptr {base_val}, i32 {field}")
-        # Aggregates store every field as one native-int word (see
+        self.builder.emit("  {field_ptr} = getelementptr inbounds {slot}, ptr {base_val}, i32 {field}")
+        # Aggregates store every field in one 64-bit slot (see
         # lower_struct_construct's docstring), so the physical load is always
-        # native_int. But a field's declared MIR type can be pointer-flavored
+        # i64. But a field's declared MIR type can be pointer-flavored
         # (Array/Slice/Dict -- nested-field-access support, see
         # struct_field_types_by_name in 20.hir/hir_lowering/types.spl), in
         # which case `dest` was pre-registered (self.ptr_locals / local_types,
         # from the MIR local declaration) as "ptr" even though the value
-        # physically loaded here is native_int. Loading straight into
+        # physically loaded here is i64. Loading straight into
         # `dest_name` in that case leaves a value textually reused as "ptr" at
         # later use sites (value_as_type trusts the registered type and skips
-        # its own cast) while its REAL LLVM definition is native_int -- an
+        # its own cast) while its REAL LLVM definition is i64 -- an
         # `llc` type mismatch ("defined with type 'i64' but expected 'ptr'"),
         # observed indexing a struct's array-typed field on the native
-        # --entry path. Load into a fresh native-int temp and inttoptr it
+        # --entry path. Load into a fresh slot temp and inttoptr it
         # into `dest_name` so the value's real definition matches its
         # registered type. Struct-typed nested fields are unaffected (their
-        # declared type stays native_int here today, so get_local_type
-        # returns native_int and this branch does not fire).
+        # declared type stays i64 here today, so get_local_type
+        # returns i64 and this branch does not fire).
         val dest_ty = self.valid_llvm_type(self.get_local_type(dest_id))
         if dest_ty == "ptr":
             val raw_field_val = self.builder.fresh_local()
-            self.builder.emit_load(raw_field_val, nit, field_ptr)
-            self.builder.emit("  {dest_name} = inttoptr {nit} {raw_field_val} to ptr")
+            self.builder.emit_load(raw_field_val, slot, field_ptr)
+            self.builder.emit("  {dest_name} = inttoptr {slot} {raw_field_val} to ptr")
         elif is_float_type(dest_ty):
             # float-field fix (native_float_struct_field_fptosi_corruption):
             # the field's real declared type is float (e.g. f64), but the
-            # physical storage word is still one native-int word (see the
+            # physical storage word is still one 64-bit slot (see the
             # doc comment above / translate_aggregate's Struct case). Loading
             # straight into `dest_name` typed as `double` while the word's
             # LLVM-defined type is `i64` is an `llc` type mismatch; loading
             # it as an integer VALUE (sitofp) would also be wrong -- it
             # would treat the word's raw bits as a numeric integer instead of
             # reinterpreting them as the float bits they already are (see
-            # store_field_bits). Load the native-int word, then `bitcast` it
+            # store_field_bits). Load the slot word, then `bitcast` it
             # to the field's real float type -- the exact mirror of
             # store_field_bits on write.
-            self.load_field_bits(dest_name, field_ptr, dest_ty, nit)
-        elif dest_ty != nit and (is_integer_type(dest_ty) or dest_ty == "i1"):
+            self.load_field_bits(dest_name, field_ptr, dest_ty, slot)
+        elif dest_ty != slot and (is_integer_type(dest_ty) or dest_ty == "i1"):
             # narrow-field readback fix
             # (native_llvm_narrow_field_load_type_mismatch): aggregates store
-            # every field in one native-int word, so the physical load is
-            # native_int. But a field whose declared type is NARROWER than the
+            # every field in one 64-bit slot, so the physical load is
+            # i64. But a field whose declared type is NARROWER than the
             # native int (i32/i16/i8/bool) keeps that declared LLVM type in
             # local_types -- so a later widening consumer emits
             # `sext/zext <declared> dest to i64`, which llc rejects if dest's
@@ -644,10 +664,10 @@ impl MirToLlvm:
             # down to the declared width so the definition matches the
             # registered type and any later sign/zero-extension is well typed.
             val raw_field_val = self.builder.fresh_local()
-            self.builder.emit_load(raw_field_val, nit, field_ptr)
-            self.builder.emit("  {dest_name} = trunc {nit} {raw_field_val} to {dest_ty}")
+            self.builder.emit_load(raw_field_val, slot, field_ptr)
+            self.builder.emit("  {dest_name} = trunc {slot} {raw_field_val} to {dest_ty}")
         else:
-            self.builder.emit_load(dest_name, nit, field_ptr)
+            self.builder.emit_load(dest_name, slot, field_ptr)
 
     me llvm_set_field_impl(base: MirOperand, field: i64, value: MirOperand):
         val raw_base_val = self.translate_operand(base)
@@ -655,15 +675,24 @@ impl MirToLlvm:
         val set_base_as_ptr = self.value_as_type(raw_base_val, self.get_operand_type(base), "ptr")
         val base_val = self.untag_aggregate_base_ptr(set_base_as_ptr)
         val raw_value_val = self.translate_operand(value)
-        val nit = self.native_int()
+        val slot = AGGREGATE_SLOT_TYPE
         # Cycle-154: verbatim store (no value_types re-tag; same defect
         # class as the Struct arm -- a bool/small word written through a
         # ptr-marked value_types entry gets reinterpreted and corrupts the
         # field or its neighbor).
-        val value_val = self.store_field_bits_verbatim(raw_value_val, self.fresh_operand_type(value), nit, self.get_operand_unsigned(value))
+        val value_val = self.store_field_bits_verbatim(raw_value_val, self.fresh_operand_type(value), slot, self.get_operand_unsigned(value))
         val field_ptr = self.builder.fresh_local()
-        self.builder.emit("  {field_ptr} = getelementptr inbounds {nit}, ptr {base_val}, i32 {field}")
-        self.builder.emit_store(nit, value_val, field_ptr)
+        self.builder.emit("  {field_ptr} = getelementptr inbounds {slot}, ptr {base_val}, i32 {field}")
+        self.builder.emit_store(slot, value_val, field_ptr)
+
+    me aggregate_block_ptr(allocated: text) -> text:
+        """Address of a new aggregate block. The ARM32 and x86_32 runtimes
+        return a tagged pointer from rt_alloc; field reads untag, raw tuple
+        indexing does not, so the block is stored and passed on untagged.
+        64-bit targets use the result as it is."""
+        if self.native_int() == "i64":
+            return allocated
+        self.untag_aggregate_base_ptr(allocated)
 
     me untag_aggregate_base_ptr(base_ptr: text) -> text:
         """Normalize raw and runtime-tagged aggregate pointers for field GEP."""
@@ -684,7 +713,7 @@ impl MirToLlvm:
 
     # === Helpers: bit-preserving float<->native-int-word reinterpret ===
     #
-    # Struct/tuple aggregates store every field as one native-int word
+    # Struct/tuple aggregates store every field in one 64-bit slot
     # (translate_aggregate's Struct/Tuple cases, translate_get_field,
     # translate_set_field). A float-typed field's VALUE must round-trip
     # through that word's BITS unchanged: `value_as_type`'s normal
@@ -905,6 +934,11 @@ impl MirToLlvm:
         var arg_vals: [text] = []
         var arg_i = 0
         for arg in args:
+            if arg_i < sig.params.len():
+                val check_param_ty = sig.params[arg_i]
+                if check_param_ty.? and self.valid_llvm_type(self.llvm_type_text(check_param_ty)) == "void":
+                    arg_i = arg_i + 1
+                    continue
             var arg_ty = self.valid_llvm_type(self.get_operand_type(arg))
             var arg_val = self.translate_operand(arg)
             if arg_i < sig.params.len():
@@ -1115,16 +1149,27 @@ impl MirToLlvm:
 
         for input in inputs:
             var constraint = self.build_input_constraint(input)
+            # The operand keeps its own type: a `u32` in EAX is an i32.
+            val operand_type = self.valid_llvm_type(self.get_operand_type(input.operand))
+            var argument_type = operand_type
             if input.kind == AsmConstraintKind.InOut:
                 var output_index = 0
                 for output in outputs:
                     if output.constraint_index == input.constraint_index:
                         constraint = output_index.to_string()
+                        # `inout(reg) a => o` with a wider `o` shares one register.
+                        # LLVM leaves the bits above `a` undefined, so extend `a`.
+                        val output_type = self.valid_llvm_type(self.get_operand_type(output.operand))
+                        if asm_tied_input_needs_extension(operand_type, output_type):
+                            argument_type = output_type
+                        elif operand_type != output_type and (is_float_type(operand_type) or is_float_type(output_type)):
+                            # A conversion would change the bits that the assembly reads.
+                            self.codegen_error("inline assembly: inout operand {input.constraint_index} has the types {operand_type} and {output_type}; a float operand needs one type for both sides")
                     output_index = output_index + 1
             constraint_parts.push(constraint)
-            val operand_value = self.translate_operand(input.operand)
+            val operand_value = self.value_as_type_signed(self.translate_operand(input.operand), operand_type, argument_type, self.get_operand_unsigned(input.operand))
             arg_values.push(operand_value)
-            arg_types.push(self.native_int())
+            arg_types.push(argument_type)
 
         val no_memory = options.contains("nomem")
         val preserves_flags = options.contains("preserves_flags")
@@ -1175,14 +1220,14 @@ impl MirToLlvm:
             # Single output: capture result directly
             val out_op = outputs[0]
             val out_val = self.translate_operand(out_op.operand)
-            val out_ty = self.native_int()
+            val out_ty = self.valid_llvm_type(self.get_operand_type(out_op.operand))
             val asm_call = "  {out_val} = call {out_ty} asm{asm_flags} \"{llvm_asm_template}\", \"{constraints}\"({arg_list}){memory_attr}"
             self.builder.emit(asm_call)
         else:
             # Multiple outputs: use struct return type
             var out_types: [text] = []
             for out in outputs:
-                out_types.push(self.native_int())
+                out_types.push(self.valid_llvm_type(self.get_operand_type(out.operand)))
             val struct_ty = "{{ " + out_types.join(", ") + " }}"
             val first_out_val = self.translate_operand(outputs[0].operand)
             val tmp_name = "{first_out_val}.asm_ret"
@@ -1192,7 +1237,6 @@ impl MirToLlvm:
             var out_idx = 0
             for out in outputs:
                 val out_val = self.translate_operand(out.operand)
-                val out_ty = self.native_int()
                 self.builder.emit("  {out_val} = extractvalue {struct_ty} {tmp_name}, {out_idx}")
                 out_idx = out_idx + 1
 

@@ -38,3 +38,25 @@ The host was loaded, so read the times as sizes, not as measurements. Seed sha25
 
 The example imports `winit_wait_input_into` from `std.io.window_winit`. That module does not export it; it is defined in
 `src/lib/nogc_sync_mut/io/window_winit.spl:544`. The seed prints a `use-warning`. Not tested what this does in a window.
+
+## Profiling & partial fix (2026-12-23, lane-a33)
+
+Interpreter breakdown of `BrowserSession.open_html` on the 8,783-byte `browser_common_elements_showcase.html` (120 elements, tip seed `471f3e48...`):
+
+- `resource_plan`: 32–46 ms
+- `strip+parse`: 169–511 ms
+- `runtime_create`: 2,540–3,803 ms
+- `_bind_dom_node`: 824–2,756 ms (top-down `be_dom_get_text_content` + `be_dom_serialize_children` is 300 ms vs 11 ms bottom-up on the 139 KB DOM in JIT)
+- `BROWSER_DOM_BOOTSTRAP_STATIC_JS` eval: 12,687 ms
+- `__simple_link_tree()` eval: 9,578 ms
+- `page_canvas_metrics_js()` gen + eval: 8,054–8,700 ms + 491–1,043 ms
+- `advance_stylesheet_loading` (incl. script eval): 10,125–14,153 ms
+- Total: 43,487–48,870 ms before -> **29,682 ms** after
+
+Partial fixes landed (bug remains `open`):
+
+1. `src/lib/gc_async_mut/gpu/browser_engine/script/page_canvas_replay.spl`: `page_canvas_metrics_js()` reads each unique resolved font once and maps ASCII `32..126` in a single `sfnt_glyf_cmap_ids_into` call (7,704 ms -> 209 ms, 37x faster, byte-for-byte identical).
+2. `src/lib/gc_async_mut/web/browser_session.spl`: hoisted `getElementsByTagName`/`getElementsByClassName` out of `__simple_dom_install` and skipped redundant `__simple_sync_kids` during `__simple_link_tree`.
+3. `src/lib/gc_async_mut/web/browser_session_url.spl`: `find_text` uses `substring().index_of()` instead of byte-by-byte `.slice(idx, idx + 1)` (140 KB tag scan: 33 ms -> 0 ms in JIT).
+
+Remaining work for 139 KB showcase on the interpreter: `static_js` bootstrap cost, `__simple_link_tree` per-element JS work across 1,579 elements, script `querySelectorAll`, and bottom-up `textContent`/`innerHTML` in `_bind_dom_node`. Also observed `BrowserSession._drain_runtime_async_requests` failing JIT lowering (`struct 'ANY' field 'id'`) on the tip seed.

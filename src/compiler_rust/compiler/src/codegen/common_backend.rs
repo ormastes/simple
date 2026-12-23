@@ -170,8 +170,8 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         if base == "rt_typed_words_u32_set" {
                             names.insert("rt_typed_words_byte_write_trap".to_string());
                         }
-                        // The JIT's inlined `a[i]` read reports an out-of-range
-                        // index through this cold-branch symbol.
+                        // The JIT's inlined `a[i]` read and the assignment
+                        // `a[i] = v` report an out-of-range index through this cold-branch symbol.
                         if matches!(
                             base,
                             "rt_array_get"
@@ -180,8 +180,19 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                                 | "rt_typed_words_u32_at"
                                 | "rt_typed_words_i64_at"
                                 | "rt_typed_words_u64_at"
+                                | "rt_array_set_text"
+                                | "rt_index_set"
+                                | "rt_typed_bytes_u8_set"
+                                | "rt_typed_f64_set"
+                                | "rt_typed_words_u32_set"
+                                | "rt_typed_words_i64_set"
+                                | "rt_typed_words_u64_set"
                         ) {
                             names.insert("rt_trap_index_oob".to_string());
+                        }
+                        if base == "rt_index_set" {
+                            // Untags the index for that report.
+                            names.insert("rt_value_unbox_int".to_string());
                         }
                         // Every inlined `[u32]`/`[u64]` typed-word writer traps
                         // on a packed `[f64]` array through this cold-branch

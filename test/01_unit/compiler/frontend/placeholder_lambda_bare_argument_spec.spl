@@ -1,0 +1,103 @@
+# @cover src/compiler/10.frontend/desugar/placeholder_lambda.spl
+# Row: placeholder_lambda_as_fn_param_callback_unevaluated_2026-07-20
+"""
+# A bare `_` or `_N` argument belongs to the call around it
+
+`conv(xs, "v={dbl(_1)}")` makes one callback: the argument of `conv`. That may
+not depend on where `conv` and `dbl` are declared, although an imported
+function's parameter types are not known at this point. Only an expression with
+a placeholder, `dbl(_1 + 1)`, makes a callback of its own.
+"""
+use std.spec.*
+use compiler.core.ast.{ast_reset}
+use compiler.core.ast_expr.{
+    EXPR_CALL, EXPR_IDENT, EXPR_LAMBDA, EXPR_INTERPOLATED_STRING,
+    expr_count, expr_owner_tag, expr_owner_str, expr_owner_args, expr_owner_left, expr_owner_len
+}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+
+val OB = "{"
+val CB = "}"
+
+fn arg_tag_for_call(callee_name: text, arg_idx: i64) -> i64:
+    var i = 0
+    while i < expr_count():
+        if expr_owner_tag(i) == EXPR_CALL:
+            val left = expr_owner_left(i)
+            if left >= 0 and left < expr_owner_len() and expr_owner_tag(left) == EXPR_IDENT and expr_owner_str(left) == callee_name:
+                val args = expr_owner_args(i)
+                if arg_idx < args.len():
+                    val a = args[arg_idx]
+                    if a >= 0 and a < expr_owner_len():
+                        return expr_owner_tag(a)
+        i = i + 1
+    -1
+
+fn parse_driver(src: text):
+    ast_reset()
+    val _m = parse_and_build_module_scoped(src, "bare_ph.spl", false)
+
+fn parse_legacy(src: text):
+    ast_reset()
+    expect(core_frontend_parse_reset(src, "bare_ph.spl")).to_equal(true)
+
+val LOCAL_OUTER = "fn conv(xs: [i64], f: fn(i64) -> text) -> text: f(xs[0])\n"
+val LOCAL_INNER = "fn dbl(n: i64) -> i64: n * 2\n"
+
+# Which arguments are callbacks: "<outer> <inner>".
+fn shape(outer: text, outer_idx: i64, inner: text) -> text:
+    val o = if arg_tag_for_call(outer, outer_idx) == EXPR_LAMBDA: "callback" else: "value"
+    val i = if arg_tag_for_call(inner, 0) == EXPR_LAMBDA: "callback" else: "value"
+    "{o} {i}"
+
+fn both_paths(source: text, outer: text, outer_idx: i64, inner: text) -> text:
+    parse_driver(source)
+    val driver = shape(outer, outer_idx, inner)
+    parse_legacy(source)
+    val core = shape(outer, outer_idx, inner)
+    if driver == core: driver else: "driver: {driver}, core: {core}"
+
+fn templated(decls: text, inner_arg: text) -> text:
+    both_paths(decls + "fn main():\n    val a = conv([1, 2], \"v=" + OB + "dbl({inner_arg})" + CB + "\")\n", "conv", 1, "dbl")
+
+describe "a bare placeholder in a call inside a template":
+    it "goes to the outer call when both functions are imported":
+        expect(templated("", "_1")).to_equal("callback value")
+        expect(templated("", "_")).to_equal("callback value")
+
+    it "goes to the outer call when one of them is local":
+        expect(templated(LOCAL_OUTER, "_1")).to_equal("callback value")
+        expect(templated(LOCAL_INNER, "_1")).to_equal("callback value")
+
+    it "goes to the outer call when both are local":
+        expect(templated(LOCAL_OUTER + LOCAL_INNER, "_1")).to_equal("callback value")
+
+    it "goes to the outer call from two argument positions":
+        expect(templated("", "_2, _1")).to_equal("callback value")
+        expect(templated("", "_1, 3")).to_equal("callback value")
+
+describe "a bare placeholder outside a template":
+    it "goes to the outer call":
+        expect(both_paths("fn main():\n    val a = apply(dbl(_1), 5)\n", "apply", 0, "dbl")).to_equal("callback value")
+        expect(both_paths("fn main():\n    val a = zip(2, sub(_2, _1))\n", "zip", 1, "sub")).to_equal("callback value")
+
+    it "gives each argument its own callback":
+        val source = "fn main():\n    val a = both(dbl(_1), dbl(_1))\n"
+        expect(both_paths(source, "both", 0, "dbl")).to_equal("callback value")
+        expect(both_paths(source, "both", 1, "dbl")).to_equal("callback value")
+
+    it "is a callback itself for a parameter that takes a function":
+        val apply_ = "fn apply(f: fn(i64) -> i64, n: i64) -> i64: f(n)\n"
+        expect(both_paths(apply_ + "fn main():\n    val a = apply(_1, 4)\n", "main", 0, "apply")).to_equal("value callback")
+        expect(both_paths(apply_ + "fn main():\n    val a = show(apply(_1, 4))\n", "show", 0, "apply")).to_equal("value callback")
+        expect(both_paths("fn main():\n    val a = show(apply(_1, 4))\n" + apply_, "show", 0, "apply")).to_equal("value callback")
+
+describe "an expression with a placeholder":
+    it "makes a callback of the inner call's argument":
+        expect(templated("", "_1 + 1")).to_equal("value callback")
+        expect(both_paths("fn main():\n    val a = apply(dbl(_1 + 1), 5)\n", "apply", 0, "dbl")).to_equal("value callback")
+
+    it "stays with an enclosing map":
+        val source = "fn main():\n    val a = [1, 2].map(\"v=" + OB + "dbl(_1 + 1)" + CB + "\")\n"
+        expect(both_paths(source, "main", 0, "dbl")).to_equal("value value")

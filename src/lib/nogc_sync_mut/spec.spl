@@ -1620,17 +1620,28 @@ fn _stable_expect_helper(value, negated: bool, implicit_error: bool) -> i64:
         _expect_provisional_len = -1
     1
 
-pub fn expect(value: bool) -> i64:
-    if not value:
-        fail_assertion("Expected true, got false")
-    _stable_expect_helper(value, false, not value)
+# One definition for every compiler. Two `expect` overloads (bool / untyped)
+# were resolved by argument type on the seed, while the self-hosted compiler
+# kept only the untyped one, so a bare `expect(true)` was recorded as vacuous
+# (duplicate_top_level_function_lane_divergence_2026-12-22). A literal match is
+# the bool test that holds on the seed, the self-hosted interpreter and native
+# code alike: `value == true` is a type error on the seed for a non-bool.
+fn _expect_subject_is_bool(value) -> bool:
+    match value:
+        case true: true
+        case false: true
+        case _: false
 
 pub fn expect(value) -> i64:
+    if _expect_subject_is_bool(value):
+        if not value:
+            fail_assertion("Expected true, got false")
+        return _stable_expect_helper(value, false, not value)
     # A non-bool subject with no matcher asserts NOTHING: truthiness on a
     # text/number/list/object is trivially true, and a tail method that exists
     # on the subject's own type (`expect(s).len()`) reads like a matcher while
     # being none. Record the failure up front; the first real matcher pops it
-    # via _begin_matcher(), exactly like the bool overload does.
+    # via _begin_matcher(), exactly like a false bool subject does.
     fail_assertion("vacuous expect: expect(...) was never consumed by a matcher — chain .to_equal(...)/.to_contain(...) or use assert_true(...)")
     _stable_expect_helper(value, false, true)
 
@@ -1825,7 +1836,9 @@ pub class ExpectHelper:
 
     fn _check_equal(expected, expect_match: bool):
         _expect_begin_matcher(self.implicit_error)
-        val matches = self.value == expected
+        # `None == nil` is false, but `to_equal(nil)` accepts None on the seed.
+        val matches = self.value == expected or unsafe(capabilities: [type_erasure]):
+            _expect_is_nil(self.value) and _expect_is_nil(expected)
         if expect_match:
             if not matches:
                 fail_assertion("Expected {expected}, got {self.value}")

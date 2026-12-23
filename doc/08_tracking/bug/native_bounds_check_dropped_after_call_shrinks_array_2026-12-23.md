@@ -36,5 +36,5 @@ Cost, measured on the lowered IR. Loops with a loop variable as index are the sa
 A per-function fact "does not shorten its argument" would give the first back, the n of `[T; n]` a part of the second
 (`hir_drops_declared_array_length_2026-12-23`, with times).
 
-Specs: `test/01_unit/compiler/mir/array_element_native_reads_spec.spl` (native programs),
+Specs: `test/01_unit/compiler/mir/array_shrunk_native_reads_spec.spl` (native programs),
 `test/01_unit/compiler/mir_opt/bounds_check_elim_spec.spl`.

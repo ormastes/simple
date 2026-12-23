@@ -141,6 +141,54 @@ describe "an array where an array of another element type is declared":
 
     it "stays silent for a fill literal":
         expect(ae_kinds("    val a: [u8] = [0; 4]\n    val z: [u8] = [0u8; 4]\n    a.len() + z.len()")).to_equal("")
+        # A float fill for a float array, and an integer fill for it.
+        expect(ae_kinds("    val a: [f32] = [0.0; 4]\n    val z: [f64] = [-1.5; 2]\n    val k: [f32] = [0; 4]\n    a.len() + z.len() + k.len()")).to_equal("")
+        val r = ae_receipt("    val a: [f32] = [0.0; 4]\n    a.len()")
+        expect(ae_count(r.warnings)).to_equal(0)
+        # A float fill is not an integer: the mismatch stays.
+        expect(ae_refused("    val a: [u8] = [0.5; 4]\n    a.len()")).to_equal(1)
+
+    it "stays silent for plain literals returned where a number array is declared":
+        # HIR lowering types such a literal by the declared return type, as it
+        # does for `val a: [u8] = [200, 7]`: no array of another type exists.
+        val fns = "    bs.len()\n\nfn l1() -> [u8]:\n    return [200, 7]\n\nfn l2() -> [u8]:\n    [200, 7]\n\n" +
+            "fn l3(n: text) -> [u8]:\n    match n:\n        \"a\": [200, 7]\n        \"b\": [1, 2, 3]\n        _: []\n\n" +
+            "fn l4(c: bool) -> [u8]:\n    if c: return [0xEF, 0xBB]\n    [0xFE, 0xFF]"
+        expect(ae_kinds(fns)).to_equal("")
+        val silent = ae_receipt(fns)
+        expect(ae_count(silent.warnings)).to_equal(0)
+        expect(silent.errors.len()).to_equal(0)
+        # An arm that is not a literal keeps the warning.
+        val mixed = ae_receipt("    bs.len()\n\nfn m1(n: text, ws: [i64]) -> [u8]:\n    match n:\n        \"a\": ws\n        _: [1, 2]")
+        expect(ae_count(mixed.warnings)).to_equal(1)
+        # A float literal is not an integer: the mismatch stays.
+        expect(ae_refused("    bs.len()\n\nfn m2() -> [u8]:\n    [0.5, 1.5]")).to_equal(1)
+
+    it "reports integer literals returned as a float array, except in a direct return":
+        # Native code converts the integers of a `return [200, 7]` only; in a
+        # branch, a match or a fill it stores the raw integer bits (review 74 A).
+        val direct = ae_receipt("    bs.len()\n\nfn d1() -> [f64]:\n    return [200, 7]\n\nfn d2(c: bool) -> [f32]:\n    if c: return [1, 2]\n    return [-3]")
+        expect(ae_count(direct.warnings)).to_equal(0)
+        expect(direct.errors.len()).to_equal(0)
+        val branched = ae_receipt("    bs.len()\n\nfn a1(c: bool) -> [f64]:\n    return if c: [200, 7] else: [9]\n\n" +
+            "fn a2(n: i64) -> [f32]:\n    return match n:\n        0: [200, 7]\n        _: [9]\n\n" +
+            "fn a3(s: text) -> [f64]:\n    return match s:\n        \"a\": [200, 7]\n        _: [9]\n\n" +
+            "fn a4(s: text) -> [f64]:\n    match s:\n        \"a\": [200, 7]\n        _: [9]\n\n" +
+            "fn a5() -> [f64]:\n    return [200; 3]\n\n" +
+            "fn a6() -> [f64]:\n    return [1 + 1, 6]\n\n" +
+            "fn a7(c: bool) -> [f32]:\n    return [(if c: 3 else: 4), 6]")
+        expect(ae_count(branched.warnings)).to_equal(7)
+
+    it "reports a computed element returned where a narrow array is declared":
+        # HIR's range check sees bare literals: `200 * 2` is 400 in the
+        # interpreter and 144 in native code (review 74 B).
+        val b1 = "    bs.len()\n\nfn b1() -> [u8]:\n    return [200 * 2, 1]"
+        val b2 = "    bs.len()\n\nfn b2() -> [i32]:\n    return [70000 * 70000, 1]"
+        val b3 = "    bs.len()\n\nfn b3() -> [u8]:\n    [200 * 2, 1]"
+        # As a tail an explicit check refuses it with the generic mismatch; a
+        # default build is silent there, as it was before the rule.
+        expect(ae_kinds(b1) + ae_kinds(b2) + ae_kinds(b3)).to_equal("return;return;ERR")
+        expect("{ae_count(ae_receipt(b1).warnings)} {ae_count(ae_receipt(b2).warnings)} {ae_count(ae_receipt(b3).warnings)}").to_equal("1 1 0")
 
     it "stays silent for a generic slot, whatever the order of the arguments":
         # What `T` stands for comes from the first argument, so only one
