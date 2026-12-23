@@ -20,6 +20,7 @@ use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.mir.mir.*
 use compiler.mir.mir_aop_injection.{weave_mir_field_markers_v1}
 use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir_opt.mod.{OptLevel, optimize_module_for_backend}
 
 val VAULT = "pub class Safe:\n    key: i64\n    next: Safe?\n\npub fn mk() -> Safe:\n    Safe(key: 7, next: None)\n\npub fn pair() -> (Safe, i64):\n    (mk(), 1)\n\npub fn all() -> [Safe]:\n    [mk()]\n\npub fn try_mk() -> Result<Safe, text>:\n    Ok(mk())\n"
 
@@ -134,3 +135,17 @@ describe "field advice":
         val both = USE + "fn f(s: Safe):\n    s.key += 3\n"
         expect(guards(woven(both, rules).0, "seen")).to_equal(1)
         expect(guards(woven(both, on_get("Safe.key")).0, "deny")).to_equal(1)
+
+    it "keeps the guard in every copy the optimiser makes":
+        val built = woven(USE + "fn key_of(s: Safe) -> i64:\n    s.key\n\nfn f(s: Safe) -> i64:\n    key_of(s) + key_of(s)\n", on_get("Safe.key"))
+        expect(built.1.join("; ")).to_equal("")
+        val optimised = optimize_module_for_backend(built.0, OptLevel.Speed, "llvm")
+        var reads = 0
+        for func in optimised.functions.values():
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.GetField(_, _, _): reads = reads + 1
+                        case _: ()
+        expect(reads).to_be_greater_than(0)
+        expect(guards(optimised, "deny")).to_equal(reads)
