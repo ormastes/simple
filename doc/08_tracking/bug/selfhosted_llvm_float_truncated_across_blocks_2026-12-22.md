@@ -38,3 +38,10 @@ Integers survive that, because `i64` arithmetic truncated into the slot gives th
 slot the type of the slot. Constants keep their own type: the lowering seeds float slots with integer 0.
 
 Test: `test/01_unit/compiler/backend/llvm_float_slot_across_blocks_spec.spl`, 2/8 before and 8/8 after.
+
+## To close
+
+Build and run the fixture with a self-hosted compiler that contains the fix.
+
+Met on 2026-12-23: a Stage 2 built from `92c632e24ed` (sha256 `c977f89e6f12…`, not admitted), which contains the
+fix `2db85905710`, prints every value right. Receipt `rcpt_bcc1_float_native_20261223`, details in `doc/08_tracking/evidence/bugclose_c1_2026-12-23.md`.
