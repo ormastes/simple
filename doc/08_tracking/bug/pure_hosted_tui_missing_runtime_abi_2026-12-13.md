@@ -1,6 +1,6 @@
 # Pure hosted TUI links require missing runtime functions
 
-**Status:** VERIFICATION_PENDING (P2; 2026-12-24, vpclean-l2). The missing functions are in; the full archive smoke has not been run with a current compiler; see blk_vpl2_pure_tui_full_smoke.
+**Status:** VERIFICATION_PENDING (P2; 2026-12-24, vpclean-l2). The missing functions are in the full pure archive; the smoke stopped before its TUI steps on another fault, native_build_clean_fails_when_cache_scope_absent_2026-12-24; see blk_vpl2_pure_tui_full_smoke.
 
 The canonical standalone and app TUI entry closures both compiled to native objects with the retained pure Stage 2 producer at `5fc67046a9b4`. The release hosted LLVM linker selected the pure archive by SHA-256 and then reported missing runtime functions.
 

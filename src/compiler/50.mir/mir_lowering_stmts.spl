@@ -371,7 +371,7 @@ fn mir_stmts_hir_types_agree(a: HirType, b: HirType, symbols: SymbolTable) -> bo
         case _:
             false
 
-fn mir_stmts_unambiguous_array_elem_hir(elem: MirType, symbols: SymbolTable, span: Span) -> HirType?:
+pub fn mir_stmts_unambiguous_array_elem_hir(elem: MirType, symbols: SymbolTable, span: Span) -> HirType?:
     match elem.kind:
         case MirTypeKind.Struct(sym):
             if enum_payload_nominal_kind(sym, symbols) != 0:
@@ -1411,6 +1411,17 @@ impl MirLowering:
             return copied
         None
 
+    me note_element_alias_v1(symbol_id: i64, init: HirExpr, init_local: LocalId, struct_sym: text?, copied: bool, span: Span):
+        """Remember a binding that shares a record with the array or dictionary it was read from."""
+        if copied or struct_sym == None:
+            return
+        val record: text = struct_sym ?? ""
+        if self.class_type_names.contains(record):
+            return
+        match init.kind:
+            case HirExprKind.Index(_, _): self.element_alias_lines[symbol_id] = init.span.line
+            case _: ()
+
     fn struct_symbol_for_layout_key(layout_key: text) -> SymbolId?:
         """Resolve a module-qualified record layout key (`mod::Name`) back to
         its HIR struct symbol. Since c269515e62b the for-in element owner is
@@ -2422,6 +2433,7 @@ impl MirLowering:
                             None
                         else:
                             self.maybe_copy_struct_value(init_local, struct_sym, alias_reads_existing_record)
+                        self.note_element_alias_v1(symbol_value_id, let_init, init_local, struct_sym, struct_copy.is_some(), span)
                         if val copy_local = struct_copy:
                             self.bind_local(symbol_value_id, copy_local)
                         elif struct_is_place_iso:
@@ -3037,6 +3049,8 @@ impl MirLowering:
         self.ensure_imported_global_initialized(symbol_id)
         """Emit the write-back for an assignment to a local variable target
         (shared by the `Var` and `NamedVar` lvalue cases)."""
+        if op.is_none() and self.element_alias_lines.contains(symbol_id):
+            self.element_alias_lines[symbol_id] = -1
         if symbol_id < 0:
             self.error_fatal("assignment target has no resolved symbol", Some(span))
         elif self.global_symbol_ids.contains(symbol_id) and self.find_global_static(symbol_id).?:
@@ -3121,7 +3135,9 @@ impl MirLowering:
                 if not local_was_runtime_value and self.local_is_unbound_type_param_word(result):
                     if val compound_slot_type = self.local_mir_type_of(local):
                         if self.mir_type_is_scalar_numeric(Some(compound_slot_type)) or self.mir_type_is_bool_or_char_v1(compound_slot_type):
-                            result = self.decode_runtime_value(result, compound_slot_type)
+                            # `declared` stays false: the runtime operator has
+                            # refused nil, a bool and a list; a float sum stops here.
+                            result = self.decode_erased_word_v1(result, compound_slot_type)
                 var b = self.builder
                 b.emit_copy(local, result)
                 self.builder = b
@@ -3216,10 +3232,14 @@ impl MirLowering:
                 # here, `t = t + b.v` in a loop) is decoded before the store.
                 # The tagged sum was stored as it was and boxed again in the
                 # next round: 375 for 5 + 6 + 7.
+                # `declared` stays false: a local declared as an integer, or
+                # inferred as one from its literal, was decoded with the full
+                # check above. What gets here has only a carrier type, and an
+                # i64 carrier may hold a handle.
                 if assign_keep_declared_any == None and not local_was_runtime_value and self.local_is_unbound_type_param_word(assigned_value):
                     if val scalar_slot_type = self.local_mir_type_of(local):
                         if self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type):
-                            assigned_value = self.decode_runtime_value(assigned_value, scalar_slot_type)
+                            assigned_value = self.decode_erased_word_v1(assigned_value, scalar_slot_type)
                 # If `local` already uses the tagged-text contract (e.g. an i64
                 # slice/renderer var), normalize any untagged text RHS so the
                 # slot never loses its tagged invariant or `local_is_str` across
@@ -3525,6 +3545,7 @@ impl MirLowering:
                 # lowered `receiver` and the SAME `field_index` the store uses:
                 # the place is resolved exactly once, so a receiver expression
                 # with side effects still runs exactly once.
+                self.warn_element_alias_write_v1(target)
                 # A `T?` record receiver stores into the record, not its Option box.
                 val receiver: LocalId = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
                 var rhs_value = value_local
@@ -3587,6 +3608,9 @@ impl MirLowering:
                                 case _:
                                     if not op.?:
                                         assigned_field_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), assigned_field_value, declared_field_type)
+                                    elif hir_type_is_plain_scalar(declared_field_type):
+                                        # `s.f += d[0]` holds the plain word of the field.
+                                        assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -4482,7 +4506,7 @@ impl MirLowering:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
                 # plain scalar is declared hands over its payload.
-                arg_local = self.option_scalar_payload_of(arg_local)
+                arg_local = self.decode_erased_word_v1(self.option_scalar_payload_of(arg_local), self.lower_type(declared_param_type), true)
             case HirTypeKind.Named(_, _):
                 # Same for a nil-checked `T?` record into a declared `T` (skip traits).
                 if self.native_trait_owner_for_type(declared_param_type) == "":
@@ -6754,7 +6778,9 @@ impl MirLowering:
             if else_reaches_merge:
                 if else_result.?:
                     val else_local_fb = LocalId(id: 0)
-                    val else_local = else_result ?? else_local_fb
+                    self.builder = b5
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_local_fb, merged_arm_locals, effective_expected)
+                    b5 = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b5.emit_copy(result, else_local)
                         self.propagate_branch_collection_marks(else_local, result)
@@ -6994,7 +7020,9 @@ impl MirLowering:
                     merged_chain_decoded_text_opt = self.snapshot_decoded_text_option_locals()
                 if arm_result.?:
                     val arm_fallback = LocalId(id: 0)
-                    val arm_local = arm_result ?? arm_fallback
+                    self.builder = b_then
+                    val arm_local = self.adapt_join_arm_v1(arm_result ?? arm_fallback, merged_arm_locals, effective_expected)
+                    b_then = self.builder
                     if chain_has_else and not result_slot_unit and not self.merge_result_is_payloadless(arm_local):
                         b_then.emit_copy(result, arm_local)
                         self.propagate_branch_collection_marks(arm_local, result)
@@ -7024,7 +7052,9 @@ impl MirLowering:
                     self.intersect_pre_branch_representation_marks(pre_chain_local_limit, merged_chain_tagged, merged_chain_rv, merged_chain_decoded_text_opt)
                 if else_result.?:
                     val else_fallback = LocalId(id: 0)
-                    val else_local = else_result ?? else_fallback
+                    self.builder = b_else
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_fallback, merged_arm_locals, effective_expected)
+                    b_else = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b_else.emit_copy(result, else_local)
                         self.propagate_branch_collection_marks(else_local, result)
@@ -7402,7 +7432,7 @@ impl MirLowering:
         # Lower start value (default to typed 0)
         var start_local: LocalId = 0
         if val start_expr = start:
-            start_local = self.lower_expr(start_expr)
+            start_local = self.decode_erased_word_v1(self.lower_expr(start_expr), loop_ty)
         else:
             var b = self.builder
             val temp = b.new_temp(loop_ty)
@@ -7414,7 +7444,7 @@ impl MirLowering:
         # break/return in the body controls exit from the counted loop.
         var end_local: LocalId = 0
         if val end_expr = end:
-            end_local = self.lower_expr(end_expr)
+            end_local = self.decode_erased_word_v1(self.lower_expr(end_expr), loop_ty)
 
         # Word-carrier loops preserve high-bit narrow bounds from arithmetic.
         # Narrow loop carriers and absent/unknown bounds retain their policy.
@@ -7425,7 +7455,7 @@ impl MirLowering:
         # Lower step value (default to typed 1)
         var step_local: LocalId = 0
         if val step_expr = step:
-            step_local = self.lower_expr(step_expr)
+            step_local = self.decode_erased_word_v1(self.lower_expr(step_expr), loop_ty)
         else:
             var b = self.builder
             val temp = b.new_temp(loop_ty)
@@ -7588,6 +7618,18 @@ impl MirLowering:
         if not iter.has_type_:
             return None
         iter.type_
+
+    me text_chars_array_v1(collection_local: LocalId) -> LocalId:
+        """The runtime array of the characters of a text, one text each."""
+        val tagged_text = self.ensure_tagged_str(collection_local)
+        val chars_func = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_chars"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b_chars = self.builder
+        val chars_local = b_chars.emit_call_value(chars_func, [mir_operand_copy(tagged_text)], MirType.i64())
+        self.builder = b_chars
+        chars_local
 
     me lower_for_iterator(var_: SymbolId, iter: HirExpr, body: HirBlock, source_span: Span) -> LocalId:
         """Lower `for x in collection` for non-range iterables.
@@ -7787,24 +7829,7 @@ impl MirLowering:
         # counted array loop used by `text.chars()`. Do not index bytes here:
         # one loop element is one UTF-8 codepoint-sized text value.
         if self.local_is_str(collection_local) or (collection_is_erased_word and collection_hir_is_text):
-            val tagged_text = self.ensure_tagged_str(collection_local)
-            val chars_func = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_string_chars"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            var b_chars = self.builder
-            val chars_call = b_chars.emit_call(chars_func, [mir_operand_copy(tagged_text)], MirType.i64())
-            self.builder = b_chars
-            if val chars_local = chars_call:
-                return self.lower_for_array_indexed(
-                    var_,
-                    chars_local,
-                    MirType(kind: MirTypeKind.Opaque("str")),
-                    body,
-                    source_span,
-                    None,
-                    None
-                )
+            return self.lower_for_array_indexed(var_, self.text_chars_array_v1(collection_local), self.bootstrap_text_type(), body, source_span, None, None)
 
         if mir_for_elem_trace_on():
             eprint("[dict-elem] for-in coll_mir_type={mir_type_probe_text(self.local_mir_type_of(collection_local))} element_type={mir_type_probe_text(element_type)}\n")

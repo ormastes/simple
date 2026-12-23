@@ -177,6 +177,23 @@ impl MirLowering:
             return false
         self.builtin_array_elem_hir_type(receiver, arr) != None
 
+    me builtin_iterable_is_text(iterable: HirExpr, local: LocalId) -> bool:
+        """A text local, or an erased word whose DECLARED type is text; the
+        texts lower_for_iterator admits."""
+        if self.local_is_str(local):
+            return true
+        var erased_word = false
+        if val local_mir = self.local_mir_type_of(local):
+            match local_mir.kind:
+                case MirTypeKind.I64: erased_word = true
+                case _: ()
+        if erased_word:
+            if val declared = self.for_collection_declared_type(local, iterable):
+                match declared.kind:
+                    case HirTypeKind.Str: return true
+                    case _: ()
+        false
+
     me builtin_array_elem_mir_type(receiver: HirExpr, arr: LocalId) -> MirType?:
         """Element MIR type used to DECODE a tagged element. The declared HIR
         element type wins (an array born from `[]` carries the erased
@@ -729,7 +746,8 @@ impl MirLowering:
         if elem_mir == None:
             return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() on an array whose element type is not statically known; annotate the array type (e.g. `val xs: [i64] = ...`)", Some(receiver.span)))
         val elem_type = elem_mir ?? MirType.i64()
-        if self.builtin_elem_mir_is_packed(elem_type):
+        val packed_u8_hof = elem_type.kind == MirTypeKind.U8 and (method == "min" or method == "max" or method == "find" or method == "reduce")
+        if self.builtin_elem_mir_is_packed(elem_type) and not packed_u8_hof:
             return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a packed [u8]/[u64] array (its slots are raw, not tagged); index it in a while loop", Some(receiver.span)))
 
         # enumerate(): [(index, element)] tuples, the form the seed yields for
@@ -805,10 +823,21 @@ impl MirLowering:
         b_len.emit_call(builtin_extra_rt_operand("rt_panic", [], MirType.unit()), [mir_operand_copy(empty_message)], MirType.unit())
         b_len.terminate_abort("array.{method}() of an empty array")
         b_len.switch_to_block(first_block)
-        val first_tagged = b_len.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(zero)], MirType.i64())
         self.builder = b_len
 
-        val first_raw = self.decode_runtime_value(first_tagged, elem_type)
+        val first_raw = if elem_type.kind == MirTypeKind.U8:
+            var b_first = self.builder
+            val raw_first = b_first.emit_call_value(
+                builtin_extra_rt_operand("rt_bytes_u8_at", [MirType.i64(), MirType.i64()], MirType.i64()),
+                [mir_operand_copy(arr), mir_operand_copy(zero)], MirType.i64())
+            val cast_first = b_first.emit_cast(mir_operand_copy(raw_first), elem_type)
+            self.builder = b_first
+            cast_first
+        else:
+            var b_first = self.builder
+            val first_tagged = b_first.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(zero)], MirType.i64())
+            self.builder = b_first
+            self.decode_runtime_value(first_tagged, elem_type)
         var b_init = self.builder
         val best = b_init.new_local(None, elem_type, LocalKind.Var)
         b_init.emit_copy(best, first_raw)
@@ -824,10 +853,21 @@ impl MirLowering:
         val in_range = b_init.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
         b_init.terminate_if(mir_operand_copy(in_range), body_block, exit_block)
         b_init.switch_to_block(body_block)
-        val elem_tagged = b_init.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
         self.builder = b_init
 
-        val elem_raw = self.decode_runtime_value(elem_tagged, elem_type)
+        val elem_raw = if elem_type.kind == MirTypeKind.U8:
+            var b_elem = self.builder
+            val raw_elem = b_elem.emit_call_value(
+                builtin_extra_rt_operand("rt_bytes_u8_at", [MirType.i64(), MirType.i64()], MirType.i64()),
+                [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
+            val cast_elem = b_elem.emit_cast(mir_operand_copy(raw_elem), elem_type)
+            self.builder = b_elem
+            cast_elem
+        else:
+            var b_elem = self.builder
+            val elem_tagged = b_elem.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
+            self.builder = b_elem
+            self.decode_runtime_value(elem_tagged, elem_type)
         var b_body = self.builder
         val better = b_body.emit_binop(pick_op, mir_operand_copy(elem_raw), mir_operand_copy(best), MirType.bool())
         b_body.terminate_if(mir_operand_copy(better), pick_block, inc_block)
@@ -881,10 +921,21 @@ impl MirLowering:
         val in_range = b_init.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
         b_init.terminate_if(mir_operand_copy(in_range), body_block, exit_block)
         b_init.switch_to_block(body_block)
-        val elem_tagged = b_init.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
         self.builder = b_init
 
-        val elem_raw = self.decode_runtime_value(elem_tagged, elem_type)
+        val elem_raw = if elem_type.kind == MirTypeKind.U8:
+            var b_elem = self.builder
+            val raw_elem = b_elem.emit_call_value(
+                builtin_extra_rt_operand("rt_bytes_u8_at", [MirType.i64(), MirType.i64()], MirType.i64()),
+                [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
+            val cast_elem = b_elem.emit_cast(mir_operand_copy(raw_elem), elem_type)
+            self.builder = b_elem
+            cast_elem
+        else:
+            var b_elem = self.builder
+            val elem_tagged = b_elem.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
+            self.builder = b_elem
+            self.decode_runtime_value(elem_tagged, elem_type)
         self.remember_local_hir_type(elem_raw.id, elem_hir, 0, 0)
         val pred_local = self.lower_inline_lambda_with_locals(params, body, [elem_raw])
 
@@ -1063,7 +1114,16 @@ impl MirLowering:
             elif self.builtin_array_standalone_pure_owner_v1(bundle) and self.array_receiver_is_f64_v1(arr):
                 val backend = self.get_target_backend()
                 use_typed_read = backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib"
-        val elem_raw = if use_typed_read:
+        val elem_raw = if elem_type.kind == MirTypeKind.U8:
+            # Checked byte getter normalizes packed and word-stored [u8] slots.
+            var element_builder = self.builder
+            val raw_u8 = element_builder.emit_call_value(
+                builtin_extra_rt_operand("rt_bytes_u8_at", [MirType.i64(), MirType.i64()], MirType.i64()),
+                [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
+            val cast_u8 = element_builder.emit_cast(mir_operand_copy(raw_u8), elem_type)
+            self.builder = element_builder
+            cast_u8
+        elif use_typed_read:
             # Both admitted providers read packed values without boxing and
             # decode existing tagged floats from an ordinary array.
             self.emit_typed_f64_at_v1(arr, counter)
@@ -1078,6 +1138,9 @@ impl MirLowering:
                 next_acc = self.lower_inline_lambda_with_locals(params, body, [acc, elem_raw])
             case _:
                 next_acc = self.emit_typed_function_value_call(callback.unwrap(), [mir_operand_copy(acc), mir_operand_copy(elem_raw)], callback_type, combiner.span, None, [], 2)
+        # `a + n` with an element `n` of a `list`: the accumulator holds the plain word.
+        if not acc_is_text and not self.local_is_list_element_word_v1(acc):
+            next_acc = self.decode_erased_word_v1(next_acc, self.local_mir_type_of(acc) ?? MirType.i64())
         var next_class = 0
         if self.local_is_str(next_acc):
             next_class = 5
@@ -2045,7 +2108,7 @@ impl MirLowering:
         """`[f(x) for x in xs if c]` -> counted loop + push into a fresh array.
 
         Lowered: a LIST comprehension with exactly one `for` clause (first)
-        over a runtime array or an integer range, followed by any number of
+        over a runtime array, a text or an integer range, followed by any number of
         `if` filters (seed: `[y*y for y in [1,-2,3] if y > 0] == [1, 9]`).
         Dict/set/generator comprehensions, nested `for` clauses and other
         iterables fail CLOSED with an error naming the construct."""
@@ -2115,6 +2178,10 @@ impl MirLowering:
                 bound_local = self.lower_expr(end_expr)
         else:
             collection_local = self.lower_expr(iter_expr)
+            if self.builtin_iterable_is_text(iter_expr, collection_local):
+                # The characters, as in a `for` loop over a text.
+                val chars_local = self.text_chars_array_v1(collection_local)
+                collection_local = self.builtin_mark_array_result(chars_local, Some(self.bootstrap_text_type()), None, chars_local)
             if not self.builtin_array_receiver_proven(iter_expr, collection_local):
                 return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an iterable that is not a typed array or an integer range", Some(span))
             var known_elem = self.builtin_array_elem_mir_type(iter_expr, collection_local)
@@ -2271,15 +2338,15 @@ impl MirLowering:
             loop_ty = self.lower_type(int_hir_ty)
         var start_local: LocalId = 0
         if val start_expr = start:
-            start_local = self.lower_expr(start_expr)
+            start_local = self.decode_erased_word_v1(self.lower_expr(start_expr), loop_ty)
         else:
             var b_zero = self.builder
             val zero_temp = b_zero.new_temp(loop_ty)
             b_zero.emit_const(zero_temp, self.numeric_int_const_for(0, loop_ty), loop_ty)
             start_local = zero_temp
             self.builder = b_zero
-        val raw_end_local = self.lower_expr(end)
-        val raw_step_local = self.lower_expr(step)
+        val raw_end_local = self.decode_erased_word_v1(self.lower_expr(end), loop_ty)
+        val raw_step_local = self.decode_erased_word_v1(self.lower_expr(step), MirType.i64())
         start_local = self.widen_unsigned_word_operand(start_local, loop_ty)
         val end_local = self.widen_unsigned_word_operand(raw_end_local, loop_ty)
         val step_local = self.widen_unsigned_word_operand(raw_step_local, MirType.i64())

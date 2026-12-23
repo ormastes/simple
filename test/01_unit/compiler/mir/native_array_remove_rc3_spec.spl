@@ -1,0 +1,186 @@
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native RC stage 3 releases elements stored into arrays with `remove(i)`
+
+Reproducer for `native_array_remove_leaks_element_rc3_2026-12-23`.
+Under `SIMPLE_NATIVE_TEXT_RC=3`, `has_pop` previously skipped `store_adopt`
+for both `rt_array_pop` and `rt_array_remove`. Because `rt_array_remove`
+returns the element directly instead of boxing it with `rt_enum_new`, every
+single-use `rt_string_new` pushed into a `[text]` (from a user call, a string
+literal, or an array literal) missed `rt_rc_share_fresh_value` and leaked.
+`store_adopt` also keyed only by instruction position (`"{bi}:{ii}"`), so
+multi-element array literals overwrote earlier entries and still emitted a
+redundant `rt_rc_retain_value` for them.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{env_get, host_os, file_write, dir_create_all, dir_remove_all, cwd_process, process_run_timeout, getpid, time_now_unix_micros}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn rc3_callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn rc3_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn rc3_lower_module(source: text) -> (MirModule, text):
+    val ast = parse_full_frontend(source, "rm_rc3.spl", "rm_rc3", Logger(level: 0))
+    if parser_has_errors():
+        return (MirModule(name: "err", functions: {}, globals: {}, structs: {}, enums: {}, types: {}, constants: {}), "parse: " + parser_get_errors().join("; "))
+    var hl = HirLowering.with_filename("rm_rc3.spl")
+    val hir = hl.lower_module(ast)
+    for error in hir_lowering_errs(hl):
+        return (MirModule(name: "err", functions: {}, globals: {}, structs: {}, enums: {}, types: {}, constants: {}), "hir: " + error)
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = true
+    var mir = ml.lower_module(hir)
+    for error in ml.errors.filter(\e: mir_error_is_fatal(e)):
+        return (mir, "mir: " + error.message)
+    if (env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3":
+        for key in mir.functions.keys():
+            mir.functions[key] = rc_text_release_v1(mir.functions[key], 3, {}, false)
+    (mir, "")
+
+fn hir_lowering_errs(hl: HirLowering) -> [text]:
+    var out: [text] = []
+    for e in hl.errors:
+        out.push(e.message)
+    out
+
+fn rc3_string_new_stats(mir: MirModule, fn_name: text) -> (i64, i64, i64):
+    """Returns (rt_string_new count, shared count, retained-before-store count)."""
+    var new_ids: Dict<i64, bool> = {}
+    var shared = 0
+    var retained = 0
+    for (_, f) in mir.functions:
+        if f.name == fn_name:
+            for b in f.blocks:
+                for inst in b.instructions:
+                    match inst.kind:
+                        case Call(dest, func_op, args):
+                            val name = rc3_callee_name(func_op)
+                            if name == "rt_string_new":
+                                if val d = dest:
+                                    new_ids[d.id] = true
+                            elif name == "rt_rc_share_fresh_value" and args.len() == 1:
+                                if new_ids.contains(rc3_local_id(args[0])):
+                                    shared = shared + 1
+                            elif name == "rt_rc_retain_value" and args.len() == 1:
+                                if new_ids.contains(rc3_local_id(args[0])):
+                                    retained = retained + 1
+                        case _: ()
+    (new_ids.len(), shared, retained)
+
+fn rc3_run_native(source: text, name: text) -> (i64, i64, text):
+    """Returns (exit_code, live_count, error_text)."""
+    val (mir, err) = rc3_lower_module(source)
+    if err != "":
+        return (-1, -1, err)
+    var llvm = MirToLlvm.create("rm_rc3", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return (-1, -1, "llvm: " + llvm.codegen_errors[0])
+    val root = cwd_process()
+    val dir = root + "/build/test/native_array_remove_rc3_{getpid()}_{time_now_unix_micros()}_{name}"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val shim = "#include <stdio.h>\n#include <stdlib.h>\nlong long __simple_main(void);\nlong long rt_heap_registry_count(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ long long r = __simple_main(); printf(\"%lld %lld\\n\", r, rt_heap_registry_count()); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(dir + "/shim.c", shim)).to_equal(true)
+    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+        "-ffunction-sections", "-fdata-sections", base + ".ll", dir + "/shim.c"]
+    for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
+        args.push(root + "/src/runtime/" + unit + ".c")
+    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, args, 150000)
+    if crc != 0:
+        val _ = dir_remove_all(dir)
+        return (-1, -1, "clang: " + cerr)
+    val (out, rerr, rc) = process_run_timeout("env", ["MALLOC_PERTURB_=170", base + ".exe"], 60000)
+    val _ = dir_remove_all(dir)
+    if rc != 0:
+        return (rc, -1, out + rerr)
+    val parts = out.trim().split(" ")
+    if parts.len() != 2:
+        return (-1, -1, "bad output: " + out)
+    (parts[0].to_i64() ?? -1, parts[1].to_i64() ?? -1, "")
+
+val SRC_C_RM = "fn fresh(i: i64) -> text:\n    \"hello_\" + i.to_text()\nfn main() -> i64:\n    var xs: [text] = []\n    var i = 0\n    while i < 1000:\n        xs.push(fresh(i))\n        xs.remove(0)\n        i = i + 1\n    0\n"
+val SRC_D_RM = "fn main() -> i64:\n    var xs: [text] = []\n    var i = 0\n    while i < 1000:\n        xs.push(\"literal_payload_0123456789\")\n        xs.remove(0)\n        i = i + 1\n    0\n"
+val SRC_E_RM = "fn main() -> i64:\n    var i = 0\n    while i < 1000:\n        var xs: [text] = [\"literal_payload_0123456789\", \"second_payload_0123456789\"]\n        xs.remove(0)\n        i = i + 1\n    0\n"
+val SRC_KEEP_AFTER_FREE = "fn fresh(i: i64) -> text:\n    \"item_payload_\" + i.to_text()\nfn main() -> i64:\n    var i = 0\n    var bad = 0\n    while i < 1000:\n        var xs: [text] = [\"literal_keep_\" + i.to_text(), \"second_payload_0123456789\"]\n        val keep = xs.remove(0)\n        xs = []\n        val junk = fresh(i)\n        if keep != \"literal_keep_\" + i.to_text():\n            bad = bad + 1\n        if junk != \"item_payload_\" + i.to_text():\n            bad = bad + 1\n        i = i + 1\n    bad\n"
+val SRC_POP_FN = "fn fresh(i: i64) -> text:\n    \"pop_item_\" + i.to_text()\nfn main() -> i64:\n    var xs: [text] = []\n    var i = 0\n    while i < 10:\n        xs.push(fresh(i))\n        val p = xs.pop() ?? \"\"\n        i = i + 1\n    0\n"
+
+describe "native text RC stage 3 store_adopt with remove":
+    it "shares and adopts single-use rt_string_new pushed into a clean array with remove":
+        step("Lower c_rm with RC stage 3 and inspect rt_string_new share/retain counts")
+        val (mir, err) = rc3_lower_module(SRC_C_RM)
+        expect(err).to_equal("")
+        val (news, shared, retained) = rc3_string_new_stats(mir, "main")
+        expect(news).to_equal(1)
+        expect(shared).to_equal(1)
+        expect(retained).to_equal(0)
+
+    it "shares and adopts every element in a multi-element array literal with remove":
+        step("Lower e_rm with RC stage 3 and verify both literal elements skip redundant retain")
+        val (mir, err) = rc3_lower_module(SRC_E_RM)
+        expect(err).to_equal("")
+        val (news, shared, retained) = rc3_string_new_stats(mir, "main")
+        expect(news).to_equal(2)
+        expect(shared).to_equal(2)
+        expect(retained).to_equal(0)
+
+    it "keeps store_adopt disabled in functions that call pop":
+        step("Lower pop function with RC stage 3 and confirm rt_string_new is not shared")
+        val (mir, err) = rc3_lower_module(SRC_POP_FN)
+        expect(err).to_equal("")
+        val (news, shared, retained) = rc3_string_new_stats(mir, "main")
+        expect(news).to_equal(1)
+        expect(shared).to_equal(0)
+        expect(retained).to_equal(1)
+
+    if host_os() != "linux":
+        skip("runs C-runtime heap leak and UAF probes under MALLOC_PERTURB_", "the link line uses Linux linker flags")
+    else:
+        it "keeps live heap count bounded for remove with user calls, literals, array literals, and post-free reads":
+            step("Run c_rm, d_rm, e_rm, and keep_after_free under MALLOC_PERTURB_=170")
+            val (c_rc, c_live, c_err) = rc3_run_native(SRC_C_RM, "c_rm")
+            expect(c_err).to_equal("")
+            expect(c_rc).to_equal(0)
+            expect(c_live).to_be_less_than(50)
+            val (d_rc, d_live, d_err) = rc3_run_native(SRC_D_RM, "d_rm")
+            expect(d_err).to_equal("")
+            expect(d_rc).to_equal(0)
+            expect(d_live).to_be_less_than(50)
+            val (e_rc, e_live, e_err) = rc3_run_native(SRC_E_RM, "e_rm")
+            expect(e_err).to_equal("")
+            expect(e_rc).to_equal(0)
+            expect(e_live).to_be_less_than(50)
+            val (k_rc, k_live, k_err) = rc3_run_native(SRC_KEEP_AFTER_FREE, "keep_after_free")
+            expect(k_err).to_equal("")
+            expect(k_rc).to_equal(0)
+            expect(k_live).to_be_less_than(50)
