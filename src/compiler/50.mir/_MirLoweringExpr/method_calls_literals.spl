@@ -3184,6 +3184,8 @@ impl MirLowering:
         val result = b_slice.emit_call_value(callee, operands, MirType.i64())
         self.builder = b_slice
         self.mark_runtime_value_local(result.id)
+        if self.local_is_unbound_type_param_word(receiver_local):
+            self.remember_local_hir_type(result.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
         result
 
     me emit_runtime_array_slice_bounds(receiver_local: LocalId, start_local: LocalId, end_local: LocalId) -> LocalId:
@@ -4758,7 +4760,8 @@ impl MirLowering:
                 # without an id-map entry. Sending their handles to the string
                 # accessor silently returns zero. Consult both type and map,
                 # as indexing and the dict-length path already do.
-                if len_symbol == "rt_len" and not self.local_is_runtime_array(receiver_local):
+                # An erased word (a row of a `list`) says at run time what it is.
+                if len_symbol == "rt_len" and not self.local_is_unbound_type_param_word(receiver_local) and not self.local_is_runtime_array(receiver_local):
                     len_symbol = "rt_string_char_count"
                 val func_operand = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str(len_symbol),
@@ -9403,6 +9406,8 @@ impl MirLowering:
         # recover each slot's declared enum owner.
         var hir_elements: [HirType] = []
         var hir_elements_complete = true
+        var hir_elements_inferred = false
+        var hir_elements_have_word = false
         for elem in elements:
             # A presence-bit int word is stored as the Option handle its bit
             # describes; a tuple slot has no bit to read.
@@ -9414,7 +9419,20 @@ impl MirLowering:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error: hir_elements_complete = false
                         case _: hir_elements = hir_elements.push(elem_hir)
                 else:
-                    hir_elements_complete = false
+                    # `(d[0], 1)`: beside a tagged word the slot types are
+                    # needed, or `t.0` reads the word as a plain integer.
+                    val plain_type = self.local_mir_type_of(local) ?? MirType.unit()
+                    hir_elements_inferred = true
+                    if self.mir_type_is_str(plain_type):
+                        hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Str, span: elem.span))
+                    else:
+                        match plain_type.kind:
+                            case MirTypeKind.I64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(64, true), span: elem.span))
+                            case MirTypeKind.F64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Float(64), span: elem.span))
+                            case MirTypeKind.Bool: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Bool, span: elem.span))
+                            case _: hir_elements_complete = false
+                if self.local_is_unbound_type_param_word(local):
+                    hir_elements_have_word = true
             var elem_ty = MirType.i64()
             if val local_ty = self.local_mir_type_of(local):
                 elem_ty = local_ty
@@ -9437,7 +9455,7 @@ impl MirLowering:
 
         val tuple_type = MirType(kind: MirTypeKind.Tuple(types))
         val tuple_local = self.builder.emit_aggregate(AggregateKind.Tuple, operands, tuple_type)
-        if hir_elements_complete and elements.len() > 0:
+        if hir_elements_complete and elements.len() > 0 and (hir_elements_have_word or not hir_elements_inferred):
             self.remember_local_hir_type(tuple_local.id, HirType(kind: HirTypeKind.Tuple(hir_elements), span: elements[0].span), 0, 0)
         tuple_local
 

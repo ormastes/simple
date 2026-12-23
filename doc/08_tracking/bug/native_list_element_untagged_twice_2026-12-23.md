@@ -22,3 +22,33 @@ Text and f64 elements are right.
 
 The index read decodes the element to an integer. The type of the expression stays `Any`, so the cast, the interpolation and the
 comparison take the integer for a tagged word and untag it again if its low three bits are zero. `d.get(0)` and `d.last()` are right.
+
+## After the first repair (#19904)
+
+The element stays a tagged word typed `Any`, with the runtime-value mark, until one consumer decodes it. On release 60129293dd4
+these consumers still took the word for a plain integer. All were silent: `-`, `*`, unary minus and compound assignment (eight times
+too large), `match` on a number, fields, dict values, index and range bounds, joins of `if`, `elif` and `match`, `d[i][j]`,
+f64 places, tuple members, `Some(d[0])`, method arguments, `.len()` of a row, `<` on texts. `E.C(d[0])` was refused.
+
+Repaired in MIR lowering:
+
+- `local_is_unbound_type_param_word` accepts `Any` with the runtime-value mark. The operators of a bare `T` then serve it. An
+  `Any` without the mark is not a tagged word for lowering and takes the path it had.
+- `decode_erased_word_v1` is the one decode in a typed place. A float or a text in an integer place stops the program with
+  "list element is not an integer".
+- `adapt_join_arm_v1` gives the arms of a join one form.
+- Joins, `match` keys and `Some(x)` ask `local_is_list_element_word_v1`, not the wider test: a `T` bound from an enum payload is a
+  plain word (`native_generic_enum_payload_returned_undecoded_2026-12-23`), and decoding it made right programs wrong.
+- `rt_len` answers for a dict and the ordered `rt_any_*` compare two texts by content (C runtime and `core_any_ops.spl`). The Rust
+  twins `rt_any_lt` and others still compare the words: open.
+- Division and modulo by zero stop the program before the helper is called; `rt_any_div` and `rt_any_mod` themselves still answer 0.
+
+The seed interpreter is the reference. `simple run` in the seed's JIT gives other wrong values for the same table, for example 320000
+for `d[0] ** 2` in `int_shift`; that is not repaired here.
+
+Outside `SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap` lowering refuses `d[0] + 1`:
+"tagged Any addition requires the admitted core-c-bootstrap runtime owner". `native-build` sets the variable.
+
+Open, with their own rows: `native_option_of_any_payload_2026-12-23`, `native_nil_element_prints_empty_2026-12-23`,
+`native_field_of_untyped_object_reads_slot_zero_2026-12-23`. Crypto functions of `src/lib` that still declare `list` parameters
+(tls12_prf, rsa_pkcs1, ml_dsa and others) read right with this lowering; a declared `[u8]` is still cheaper.

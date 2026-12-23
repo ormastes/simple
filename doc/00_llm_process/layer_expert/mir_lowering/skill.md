@@ -2228,6 +2228,13 @@ emitted entry is `__simple_main`.
   `list` or `[T]` that holds one at run time (`rt_index_get`). An element of `[T]` keeps its tagged word, it is not decoded.
 - A `[char]` slot holds a text handle while the type `char` is a 32-bit code point
   (`native_char_value_is_text_handle_2026-12-23`): decode the element as text.
+- An element of a `list` is a tagged word: HIR type `Any` plus `is_runtime_value_local`. `local_is_unbound_type_param_word` is true for
+  it, so the operators of a bare `T` serve it. A place with a declared scalar calls `decode_erased_word_v1(local, target)`; a `match`
+  key calls `decode_match_word_v1`; arms of a join call `adapt_join_arm_v1`. Never mark a decoded integer as a runtime value while
+  its type is `Any`: the next consumer decodes it again (`native_list_element_untagged_twice_2026-12-23`,
+  `native_option_of_any_payload_2026-12-23`).
+- New use of an element: add a function to `test/fixtures/compiler/array_element_reads/list_table.spl` and its line to
+  `list_table.txt`. Take the line from the seed with `SIMPLE_EXECUTION_MODE=interpreter`; `simple run` uses the JIT, which is wrong.
 - To see ownership in a native harness set `free_returned_structs = true` on the lowering and `SIMPLE_NATIVE_TEXT_RC=3`;
   without the first nothing is ever released.
 - Test with a multiple of eight and with a number that is not one: `rt_array_set` untags only words whose low three bits are

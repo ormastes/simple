@@ -6375,7 +6375,9 @@ int64_t rt_len(int64_t value) {
      * byte length is rt_string_len / byte_len(). */
     if (s) return spl_core_string_cp_len(s);
     RtCoreArray* a = rt_core_as_array(value);
-    return a ? a->len : 0;
+    if (a) return a->len;
+    RtCoreDict* d = rt_core_as_dict(value);
+    return d ? d->len : 0;
 }
 
 /* Defined further below in this file; declared here so rt_to_string's float

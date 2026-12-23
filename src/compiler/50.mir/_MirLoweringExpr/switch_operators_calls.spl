@@ -1474,6 +1474,58 @@ impl MirLowering:
                     return self.decode_declared_enum_payload_slot(extracted, declared)
         local
 
+    me decode_erased_word_v1(local: LocalId, target: MirType) -> LocalId:
+        """The scalar in the tagged word of a bare `T` or of a `list` element;
+        any other local is returned unchanged. A `list` element says at run
+        time what it is: an integer goes into a float place as a float, and a
+        float or a text in an integer place stops the program."""
+        if val word_hir = self.find_local_hir_type(local.id):
+            if self.local_needs_erased_decode(local.id, word_hir):
+                val from_list = word_hir.kind == HirTypeKind.Any
+                if from_list and self.mir_type_is_integer(target):
+                    self.emit_integer_element_check_v1(local)
+                if from_list and (target.kind == MirTypeKind.F64 or target.kind == MirTypeKind.F32):
+                    val wide = self.emit_runtime_any_float_decode(local, "rt_any_cast_int", false, false, true, "f64")
+                    if target.kind == MirTypeKind.F64:
+                        return wide
+                    return self.builder.emit_cast(mir_operand_copy(wide), target)
+                return self.decode_runtime_value(local, target)
+        local
+
+    me decode_match_word_v1(scrutinee: LocalId, key_type: MirType) -> LocalId:
+        """The `list` element in the scrutinee as the plain scalar the keys are. Unlike
+        a typed place this one accepts any element: a text matches no number.
+        A bare `T` is compared as before: one from an enum payload is plain."""
+        if self.local_is_list_element_word_v1(scrutinee):
+            return self.decode_runtime_value(scrutinee, key_type)
+        scrutinee
+
+    me adapt_join_arm_v1(arm: LocalId, earlier: [LocalId], expected: HirType?) -> LocalId:
+        """An arm of an untyped `if` / `match` value takes the form of the arms
+        before it: beside a `list` element (a tagged word) a plain scalar is
+        boxed; beside a plain scalar the element is decoded. A bare `T` is
+        left alone: bound from an enum payload it may hold the plain word.
+        Bug: native_list_element_untagged_twice_2026-12-23"""
+        if earlier.len() == 0 or mir_expected_join_type_v1(expected) != None:
+            return arm
+        val first = earlier[0]
+        val arm_word = self.local_is_list_element_word_v1(arm)
+        if arm_word == self.local_is_list_element_word_v1(first):
+            return arm
+        val plain = if arm_word: first else: arm
+        if self.local_is_unbound_type_param_word(plain) or self.is_runtime_value_local(plain.id) or self.nil_locals.contains(plain.id) or self.option_none_locals.contains(plain.id):
+            return arm
+        val plain_type = self.local_mir_type_of(plain) ?? MirType.unit()
+        if not self.mir_type_is_scalar_numeric(Some(plain_type)) and not self.mir_type_is_bool_or_char_v1(plain_type):
+            return arm
+        if arm_word:
+            return self.decode_erased_word_v1(arm, plain_type)
+        val boxed = self.box_runtime_value(arm)
+        self.mark_runtime_value_local(boxed.id)
+        if val word_hir = self.find_local_hir_type(first.id):
+            self.remember_local_hir_type(boxed.id, word_hir, 0, 0)
+        boxed
+
     me option_payload_for_int_sink(local: LocalId, sink_type: HirType) -> LocalId:
         """Payload-typed USE of an Optional local in a declared INTEGER sink
         (`-> i64` tail/return, `val y: i64 = ...`).
@@ -1495,6 +1547,10 @@ impl MirLowering:
         Tracked in
         doc/08_tracking/bug/native_option_int_sink_miss_and_payload_three_2026-11-07.md
         doc/08_tracking/bug/native_list_any_get_i64_sink_returns_option_handle_2026-11-07.md"""
+        if hir_type_is_plain_scalar(sink_type):
+            val decoded_word = self.decode_erased_word_v1(local, self.lower_type(sink_type))
+            if decoded_word.id != local.id:
+                return decoded_word
         val scalar_payload = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
         if scalar_payload.id != local.id:
             return scalar_payload
@@ -2442,6 +2498,7 @@ impl MirLowering:
         lowers into its own block, stores its result into a shared temp,
         and jumps to a merge block. Mirrors lower_if's
         temp-then-merge pattern."""
+        val switched_scrut = self.decode_match_word_v1(scrut_local, MirType.i64())
         val result_slot_type = self.match_result_mir_type(expected_type)
         var b = self.builder
         val result = b.new_temp(result_slot_type)
@@ -2471,7 +2528,7 @@ impl MirLowering:
             i = i + 1
 
         # Seal the current block with the Switch terminator.
-        b.terminate_switch(mir_operand_copy(scrut_local), sw_cases, default_block)
+        b.terminate_switch(mir_operand_copy(switched_scrut), sw_cases, default_block)
         self.builder = b
 
         # Lower each arm body into its block.
@@ -2499,7 +2556,9 @@ impl MirLowering:
                 # the arm-result copy — every value-position match printed 0.
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
-                    val arm_result_local = arm_result ?? arm_result_fb
+                    self.builder = b_arm2
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type)
+                    b_arm2 = self.builder
                     b_arm2.emit_copy(result, arm_result_local)
                     oj_arm_locals = oj_arm_locals.push(arm_result_local)
                     result_defined = true
@@ -2546,7 +2605,9 @@ impl MirLowering:
         if not b_d2.current_block_has_explicit_terminator():
             if def_result.? and not result_slot_unit and not self.merge_result_is_payloadless(def_result ?? LocalId(id: 0)):
                 val def_result_fb = LocalId(id: 0)
-                val def_result_local = def_result ?? def_result_fb
+                self.builder = b_d2
+                val def_result_local = self.adapt_join_arm_v1(def_result ?? def_result_fb, oj_arm_locals, expected_type)
+                b_d2 = self.builder
                 b_d2.emit_copy(result, def_result_local)
                 oj_arm_locals = oj_arm_locals.push(def_result_local)
                 result_defined = true
@@ -2592,7 +2653,7 @@ impl MirLowering:
     me emit_if_chain_dispatch(scrut_local: LocalId, int_cases: [(i64, HirBlock)], default_body: HirBlock, default_binding: SymbolId?, expected_type: HirType?) -> LocalId:
         """Emit a nested If chain for sparse / small int matches.
         Cheaper than a jump table when arms < 4 or key span > 1024."""
-        val compared_scrut = self.widen_unsigned_word_operand(scrut_local, MirType.i64())
+        val compared_scrut = self.widen_unsigned_word_operand(self.decode_match_word_v1(scrut_local, MirType.i64()), MirType.i64())
         val result_slot_type = self.match_result_mir_type(expected_type)
         var b = self.builder
         val result = b.new_temp(result_slot_type)
@@ -2649,7 +2710,9 @@ impl MirLowering:
                 # the arm-result copy — every value-position match printed 0.
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
-                    val arm_result_local = arm_result ?? arm_result_fb
+                    self.builder = b_arm2
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type)
+                    b_arm2 = self.builder
                     b_arm2.emit_copy(result, arm_result_local)
                     oj_arm_locals = oj_arm_locals.push(arm_result_local)
                     result_defined = true
@@ -2699,7 +2762,9 @@ impl MirLowering:
         if not b_def.current_block_has_explicit_terminator():
             if def_result.? and not result_slot_unit and not self.merge_result_is_payloadless(def_result ?? LocalId(id: 0)):
                 val def_result_fb2 = LocalId(id: 0)
-                val def_result_local = def_result ?? def_result_fb2
+                self.builder = b_def
+                val def_result_local = self.adapt_join_arm_v1(def_result ?? def_result_fb2, oj_arm_locals, expected_type)
+                b_def = self.builder
                 b_def.emit_copy(result, def_result_local)
                 oj_arm_locals = oj_arm_locals.push(def_result_local)
                 result_defined = true
@@ -4985,7 +5050,10 @@ impl MirLowering:
                     var ki = 0
                     while ki < key_locals.len():
                         val key_local = key_locals[ki]
-                        val cmp_local = b_t.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(key_local), MirType.bool())
+                        self.builder = b_t
+                        val compared_scrut = self.decode_match_word_v1(scrut_local, self.local_mir_type_of(key_local) ?? MirType.i64())
+                        b_t = self.builder
+                        val cmp_local = b_t.emit_binop(MirBinOp.Eq, mir_operand_copy(compared_scrut), mir_operand_copy(key_local), MirType.bool())
                         if ki == key_locals.len() - 1:
                             b_t.terminate_if(mir_operand_copy(cmp_local), arm_block, next_block)
                         else:
@@ -5012,7 +5080,9 @@ impl MirLowering:
             if not b_arm.current_block_has_explicit_terminator():
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
-                    val arm_result_local = arm_result ?? arm_result_fb
+                    self.builder = b_arm
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, oj_arm_locals, expected_type)
+                    b_arm = self.builder
                     b_arm.emit_copy(result, arm_result_local)
                     oj_arm_locals = oj_arm_locals.push(arm_result_local)
                     result_defined = true
@@ -6563,7 +6633,7 @@ impl MirLowering:
                 # the arm-result copy — every value-position match printed 0.
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
-                    val arm_result_local = arm_result ?? arm_result_fb
+                    val arm_result_local = self.adapt_join_arm_v1(arm_result ?? arm_result_fb, merged_arm_locals, expected_type)
                     self.builder.emit_copy(result, arm_result_local)
                     self.preserve_native_trait_match_result(result, arm_result_local, expected_type, result_defined)
                     merged_arm_locals.push(arm_result_local)
@@ -6634,7 +6704,7 @@ impl MirLowering:
             if not self.builder.current_block_has_explicit_terminator():
                 if gd_result.? and not result_slot_unit and not self.merge_result_is_payloadless(gd_result ?? LocalId(id: 0)):
                     val gd_fb = LocalId(id: 0)
-                    val gd_local = gd_result ?? gd_fb
+                    val gd_local = self.adapt_join_arm_v1(gd_result ?? gd_fb, merged_arm_locals, expected_type)
                     self.builder.emit_copy(result, gd_local)
                     self.preserve_native_trait_match_result(result, gd_local, expected_type, result_defined)
                     merged_arm_locals.push(gd_local)
@@ -6908,7 +6978,7 @@ impl MirLowering:
             if not self.builder.current_block_has_explicit_terminator():
                 if dres.? and not result_slot_unit and not self.merge_result_is_payloadless(dres ?? LocalId(id: 0)):
                     val drl_fb = LocalId(id: 0)
-                    val drl = dres ?? drl_fb
+                    val drl = self.adapt_join_arm_v1(dres ?? drl_fb, merged_arm_locals, expected_type)
                     self.builder.emit_copy(result, drl)
                     self.preserve_native_trait_match_result(result, drl, expected_type, result_defined)
                     merged_arm_locals.push(drl)
@@ -6980,6 +7050,9 @@ impl MirLowering:
                     self.retype_join_slot_v1(result, hit_mir_type, result_slot_unit)
                 return result
         if expected_type == None:
+            # Not for a bare `T`: one bound from an enum payload may be a plain word.
+            if merged_arm_locals.len() > 0 and self.local_is_list_element_word_v1(merged_arm_locals[0]):
+                self.remember_join_of_type_param_words_v1(result, merged_arm_locals)
             joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
         if val found_expected = expected_type:
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
@@ -7694,6 +7767,16 @@ impl MirLowering:
                 return self.builder.emit_const_int(0)
             payload_local = maybe_payload_local.unwrap()
             if enum_name == "Option" and variant == "Some":
+                # The payload of a scalar option is the plain word.
+                var some_type = MirType.i64()
+                if val expected_option = expected_enum_hir:
+                    match expected_option.kind:
+                        case HirTypeKind.Optional(some_inner):
+                            if hir_type_is_plain_scalar(some_inner):
+                                some_type = self.lower_type(some_inner)
+                        case _: ()
+                if self.local_is_list_element_word_v1(payload_local):
+                    payload_local = self.decode_erased_word_v1(payload_local, some_type)
                 option_payload_type = self.explicit_some_payload_hir_type(payload_local, args[0].value)
             val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_name), variant)
             if expected_u64 and self.enum_bare_of(enum_name) == "Option" and variant == "Some":
@@ -12638,7 +12721,7 @@ impl MirLowering:
                         # Tagged `T`/Any word into a declared scalar slot:
                         # decode (the x8 class of PR #5661).
                         if self.local_needs_erased_decode(arg_local.id, argument_hir):
-                            arg_local = self.decode_runtime_value(arg_local, self.lower_type(declared_param_type))
+                            arg_local = self.decode_erased_word_v1(arg_local, self.lower_type(declared_param_type))
                 else:
                     # A nil-checked `T?` text/collection/tuple into a declared
                     # plain `T` parameter hands over the unwrapped payload

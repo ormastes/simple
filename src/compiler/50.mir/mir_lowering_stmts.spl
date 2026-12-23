@@ -3514,7 +3514,8 @@ impl MirLowering:
                                     if not self.is_class_erased_container_owner_v1(owner_name):
                                         assigned_field_value = self.tag_param_field_value_v1(assigned_field_value)
                                 case _:
-                                    ()
+                                    if hir_type_is_plain_scalar(declared_field_type):
+                                        assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -4308,7 +4309,7 @@ impl MirLowering:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
                 # plain scalar is declared hands over its payload.
-                arg_local = self.option_scalar_payload_of(arg_local)
+                arg_local = self.decode_erased_word_v1(self.option_scalar_payload_of(arg_local), self.lower_type(declared_param_type))
             case HirTypeKind.Named(_, _):
                 # Same for a nil-checked `T?` record into a declared `T` (skip traits).
                 if self.native_trait_owner_for_type(declared_param_type) == "":
@@ -6568,7 +6569,9 @@ impl MirLowering:
             if else_reaches_merge:
                 if else_result.?:
                     val else_local_fb = LocalId(id: 0)
-                    val else_local = else_result ?? else_local_fb
+                    self.builder = b5
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_local_fb, merged_arm_locals, effective_expected)
+                    b5 = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b5.emit_copy(result, else_local)
                         self.propagate_branch_collection_marks(else_local, result)
@@ -6794,7 +6797,9 @@ impl MirLowering:
                     merged_chain_decoded_text_opt = self.snapshot_decoded_text_option_locals()
                 if arm_result.?:
                     val arm_fallback = LocalId(id: 0)
-                    val arm_local = arm_result ?? arm_fallback
+                    self.builder = b_then
+                    val arm_local = self.adapt_join_arm_v1(arm_result ?? arm_fallback, merged_arm_locals, effective_expected)
+                    b_then = self.builder
                     if chain_has_else and not result_slot_unit and not self.merge_result_is_payloadless(arm_local):
                         b_then.emit_copy(result, arm_local)
                         self.propagate_branch_collection_marks(arm_local, result)
@@ -6824,7 +6829,9 @@ impl MirLowering:
                     self.intersect_pre_branch_representation_marks(pre_chain_local_limit, merged_chain_tagged, merged_chain_rv, merged_chain_decoded_text_opt)
                 if else_result.?:
                     val else_fallback = LocalId(id: 0)
-                    val else_local = else_result ?? else_fallback
+                    self.builder = b_else
+                    val else_local = self.adapt_join_arm_v1(else_result ?? else_fallback, merged_arm_locals, effective_expected)
+                    b_else = self.builder
                     if not result_slot_unit and not self.merge_result_is_payloadless(else_local):
                         b_else.emit_copy(result, else_local)
                         self.propagate_branch_collection_marks(else_local, result)
@@ -7195,7 +7202,7 @@ impl MirLowering:
         # Lower start value (default to typed 0)
         var start_local: LocalId = 0
         if val start_expr = start:
-            start_local = self.lower_expr(start_expr)
+            start_local = self.decode_erased_word_v1(self.lower_expr(start_expr), loop_ty)
         else:
             var b = self.builder
             val temp = b.new_temp(loop_ty)
@@ -7207,7 +7214,7 @@ impl MirLowering:
         # break/return in the body controls exit from the counted loop.
         var end_local: LocalId = 0
         if val end_expr = end:
-            end_local = self.lower_expr(end_expr)
+            end_local = self.decode_erased_word_v1(self.lower_expr(end_expr), loop_ty)
 
         # Word-carrier loops preserve high-bit narrow bounds from arithmetic.
         # Narrow loop carriers and absent/unknown bounds retain their policy.
@@ -7218,7 +7225,7 @@ impl MirLowering:
         # Lower step value (default to typed 1)
         var step_local: LocalId = 0
         if val step_expr = step:
-            step_local = self.lower_expr(step_expr)
+            step_local = self.decode_erased_word_v1(self.lower_expr(step_expr), loop_ty)
         else:
             var b = self.builder
             val temp = b.new_temp(loop_ty)

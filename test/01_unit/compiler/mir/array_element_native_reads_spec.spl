@@ -10,14 +10,18 @@ the untagging gives eight times the value; a read that untags a raw byte
 gives an eighth of it. Both were silent.
 
 The fixtures are lowered with this tree's compiler, linked with this tree's C
-runtime and run. The expected text is what the interpreter prints. The link
+runtime and run. The expected text is what the interpreter prints. For the elements of a
+`list` (`native_list_element_untagged_twice_2026-12-23`) it is in
+`<fixture>.txt`; `list_table` holds one function for every use of an element. The link
 line uses Linux linker flags, so other hosts skip the cases.
 """
 
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.spec.{skip}
-use std.io_runtime.{host_os, file_read, file_write, dir_create_all, cwd_process, process_run_timeout}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable, host_arch, host_os, file_read, file_write, dir_create_all, cwd_process, process_run_timeout}
 use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.core.parser.{parser_has_errors, parser_get_errors}
 use compiler.hir.hir_lowering.types.{HirLowering}
@@ -39,6 +43,15 @@ val AE_BYTES = "first 200 200 200\nlast 7 7\nget 200 100 8 5\nunwrap 200 7\nif v
 val AE_CHARS = "remove eq true false false true\nremove text a [c, a, b]\nremove stored [a, c]\nremove typed a true\nremove dropped 0\nfirst true a\nlast true c\nget true b z\nif val c true false\npop true [a, b]\ninsert [d, a, b]\nmap [a, b, c]\nmap eq [false, true, false]\nfilter [a, c]\nany true\n"
 
 fn ae_native_ir(source: text) -> text:
+    """LLVM text of `source`, lowered for the runtime bundle that native-build
+    links: without it lowering refuses `d[0] + 1` on a `list`."""
+    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
+    val ir = ae_lower(source)
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
+    ir
+
+fn ae_lower(source: text) -> text:
     val ast = parse_full_frontend(source, "ae.spl", "ae", Logger(level: 0))
     if parser_has_errors():
         return "parse: " + parser_get_errors().join("; ")
@@ -46,7 +59,8 @@ fn ae_native_ir(source: text) -> text:
     val hir = hir_lowering.lower_module(ast)
     for error in hir_lowering.errors:
         return "hir: " + error.message
-    var mir_lowering = MirLowering.new(hir.symbols)
+    # A named target, as in the driver: an unknown one gets no division trap.
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
     # The driver registers defaults and declared types in this pass.
     mir_lowering.prescan_module_struct_names({"ae": hir}, "ae")
     val mir = mir_lowering.lower_module(hir)
@@ -72,7 +86,7 @@ fn ae_run(source: text, name: text) -> text:
     expect(file_write(dir + "/shim.c", shim)).to_equal(true)
     var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
         "-ffunction-sections", "-fdata-sections", base + ".ll", dir + "/shim.c"]
-    for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
+    for unit in ["runtime_native", "runtime_any_ops", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
         args.push(root + "/src/runtime/" + unit + ".c")
     args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
     val clang = find_clang_portable()
@@ -96,6 +110,22 @@ describe "Elements read from an array, native":
         it "reads characters like the interpreter does":
             step("Run the [char] fixture: compare, print and store the element")
             expect(ae_run(file_read(AE_DIR + "chars.spl"), "chars")).to_equal(AE_CHARS)
+        for name in ["generic_payloads", "list_table", "list_elements", "list_numbers", "list_objects", "list_joins", "list_more"]:
+            it "runs like the interpreter: {name}":
+                step("Run the {name} fixture and compare with the interpreter's text")
+                expect(ae_run(file_read(AE_DIR + name + ".spl"), name)).to_equal(file_read(AE_DIR + name + ".txt"))
+        it "stops when a float element is returned as an integer":
+            step("Three lines print, the return of 4.5 as i64 stops with its message")
+            val stopped = ae_run(file_read(AE_DIR + "list_float_beside_int.spl"), "list_float_beside_int")
+            expect(stopped).to_start_with("exit ")
+            expect(stopped).to_contain("after: 6\n6.5\n4\n")
+            expect(stopped).to_contain("list element is not an integer")
+        it "stops when an element is divided by an element that is zero":
+            step("The first line prints, the second division stops")
+            val divided = ae_run(file_read(AE_DIR + "list_div_zero.spl"), "list_div_zero")
+            expect(divided).to_start_with("exit ")
+            expect(divided).to_contain("after: 2\n")
+            expect(divided).to_contain("division by zero")
         it "keeps the element types that are not bytes right":
             step("Run the fixture of nine element types")
             expect(ae_run(file_read(AE_DIR + "other_types.spl"), "other_types")).to_equal(AE_OTHER)
