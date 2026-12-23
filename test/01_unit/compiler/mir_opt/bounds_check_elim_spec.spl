@@ -404,6 +404,25 @@ fn bce_count_runtime_calls_in_func(func: MirFunction, target: text) -> i64:
                 case _: pass_do_nothing
     total
 
+fn bce_build_sized_array_func(call_name: text) -> MirFunction:
+    """`val a = [7]; val b = a; <call_name>(b, 0); b[0]` up to its bounds check."""
+    val i64_ty = MirType.i64()
+    val one_ty = MirType(kind: MirTypeKind.Array(i64_ty, 1))
+    val sig = MirSignature(params: [], return_type: i64_ty, is_variadic: false, params_known: true)
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 503), "bce_sized_" + call_name, sig, Span.empty())
+    val literal = b.new_local(Some("a"), one_ty, LocalKind.Temp)
+    val shared = b.new_local(Some("b"), one_ty, LocalKind.Var)
+    b.emit_copy(shared, literal)
+    if call_name != "":
+        val call_fn = bce_rt_callee(call_name, [one_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+        b.emit_call_value(call_fn, [mir_operand_copy(shared), mir_operand_const_int(0)], i64_ty)
+    val len_l = b.emit_call_value(bce_rt_callee("rt_array_len", [one_ty], i64_ty, MirCallOrigin.Runtime), [mir_operand_copy(literal)], i64_ty)
+    val no_dest: LocalId? = None
+    b.emit(MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_const_int(0), mir_operand_copy(len_l)]), span: None))
+    b.terminate_return(Some(mir_operand_copy(len_l)))
+    b.end_function()
+
 fn bce_build_checked_byte_func(mode: text) -> MirFunction:
     val i64_ty = MirType.i64()
     val i8_ty = MirType(kind: MirTypeKind.I8)
@@ -608,6 +627,12 @@ describe "BoundsCheckElimination TODO 759 checked-byte contract":
         val opt_ver = pass_ver.run_on_function(loop_ver)
         expect(bce_count_checks_in_func(opt_ver)).to_equal(1)
         expect(bce_count_runtime_calls_in_func(opt_ver, "rt_bytes_u8_set")).to_equal(2)
+
+    it "takes the size of a literal for a proof only while no call can make the array shorter":
+        step("One check of index 0 on an array of one element, before it a runtime call on a copy")
+        for (name, left) in [("", 0), ("rt_array_push", 0), ("rt_array_get", 0), ("rt_array_remove", 1), ("rt_array_pop", 1)]:
+            var pass_sized = create_bounds_check_elim_pass()
+            expect(bce_count_checks_in_func(pass_sized.run_on_function(bce_build_sized_array_func(name)))).to_equal(left)
 
     it "prevents unchecked byte rewrite when array is address-taken":
         step("Verify Ref on array local suppresses rt_typed_bytes_u8_unchecked in both block and loop paths")
