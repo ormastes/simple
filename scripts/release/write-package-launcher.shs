@@ -1,0 +1,149 @@
+#!/bin/sh
+# Write the POSIX launcher `bin/simple` of a release package.
+#
+#   sh scripts/release/write-package-launcher.shs <out> <program> [--asset-root <rel>] [--sdk]
+#   sh scripts/release/write-package-launcher.shs --selftest
+#
+# <program> is the compiler beside the launcher. <rel> is the asset root seen
+# from the launcher's directory (default: ..). --sdk also exports SIMPLE_LIB and
+# routes `simple spm` to bin/spm. The launcher follows links to itself, so
+# `ln -s <package>/bin/simple ~/bin/simple` works; plain `readlink` is used
+# because older macOS cannot canonicalize with it.
+#
+# The launcher overwrites a SIMPLE_ASSET_ROOT that is already set, on purpose:
+# a compiler works only with the library of its own package. SIMPLE_LIB (--sdk)
+# stays as the user set it.
+set -eu
+
+write_launcher() {
+  _wl_out=$1; _wl_program=$2; shift 2
+  _wl_assets=..; _wl_sdk=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --asset-root) _wl_assets=${2:?--asset-root needs a value}; shift 2 ;;
+      --sdk) _wl_sdk=1; shift ;;
+      *) echo "unknown argument: $1" >&2; return 2 ;;
+    esac
+  done
+  {
+    cat <<'EOF'
+#!/bin/sh
+# Without a slash the package directory is unknown (`bash simple` found
+# through PATH); "." would then start a ./simple-runtime of somebody else.
+case "$0" in
+  */*) self=$0 ;;
+  *) echo "error: cannot find the Simple package from the name '$0'; run simple directly or give its path" >&2; exit 127 ;;
+esac
+hops=0
+while [ -L "$self" ]; do
+  hops=$((hops + 1))
+  if [ "$hops" -gt 40 ]; then
+    echo "error: too many symbolic links while resolving '$0'" >&2
+    exit 127
+  fi
+  link=$(readlink "$self") || exit 127
+  case "$link" in
+    /*) self=$link ;;
+    *) self=$(dirname -- "$self")/$link ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P) || exit 127
+# Always the library of this package, also when the variable is already set.
+EOF
+    printf 'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/%s"\n' "$_wl_assets"
+    if [ "$_wl_sdk" -eq 1 ]; then
+      cat <<'EOF'
+export SIMPLE_LIB="${SIMPLE_LIB:-$SCRIPT_DIR/../src/lib}"
+if [ "${1:-}" = spm ] && [ -x "$SCRIPT_DIR/spm" ]; then shift; exec "$SCRIPT_DIR/spm" "$@"; fi
+EOF
+    fi
+    printf 'exec "$SCRIPT_DIR/%s" "$@"\n' "$_wl_program"
+  } > "$_wl_out"
+  chmod +x "$_wl_out"
+}
+
+run_selftest() {
+  . "$(dirname -- "$0")/../lib/host.shs"
+  _st=$(mktemp -d "${TMPDIR:-/tmp}/simple-launcher.XXXXXX")
+  trap 'rm -rf "$_st"' EXIT HUP INT TERM
+  _st=$(CDPATH= cd -- "$_st" && pwd -P)
+  _n=0
+  mkdir -p "$_st/my pkg/bin" "$_st/links/deep" "$_st/elsewhere"
+  _bin="$_st/my pkg/bin"
+  printf '%s\n' '#!/bin/sh' 'echo "$(CDPATH= cd -- "$SIMPLE_ASSET_ROOT" && pwd -P)|${SIMPLE_LIB:-}|$#|$*"' 'exit 7' > "$_bin/simple-runtime"
+  printf '%s\n' '#!/bin/sh' 'echo "spm|$*"' > "$_bin/spm"
+  chmod +x "$_bin/simple-runtime" "$_bin/spm"
+  write_launcher "$_bin/simple" simple-runtime
+  host_symlink "$_bin/simple" "$_st/links/simple"
+  host_symlink ../simple "$_st/links/deep/simple"
+  host_symlink "../my pkg/bin/simple" "$_st/links/relative"
+  host_symlink "$_st/my pkg" "$_st/pkg"
+  expect() {
+    _want=$1; shift
+    _rc=0
+    _got=$(cd "$_st/elsewhere" && env -u SIMPLE_LIB -u SIMPLE_ASSET_ROOT "$@") || _rc=$?
+    [ "$_got" = "$_want" ] && [ "$_rc" -eq "$_want_rc" ] || {
+      echo "SELFTEST FAIL: $* gave rc=$_rc '$_got', wanted rc=$_want_rc '$_want'" >&2; exit 1
+    }
+    _n=$((_n + 1))
+  }
+  _want_rc=7
+  _ok="$_st/my pkg||2|run a b"
+  expect "$_ok" "$_bin/simple" run "a b"
+  expect "$_ok" "../my pkg/bin/simple" run "a b"
+  expect "$_ok" "$_st/links/simple" run "a b"
+  expect "$_ok" "$_st/links/deep/simple" run "a b"
+  expect "$_ok" "$_st/links/relative" run "a b"
+  expect "$_ok" "$_st/pkg/bin/simple" run "a b"
+  expect "$_ok" env PATH="$_st/links:$PATH" simple run "a b"
+  expect "$_ok" env PATH="../my pkg/bin:$PATH" simple run "a b"
+  expect "$_ok" env SIMPLE_ASSET_ROOT=/other "$_bin/simple" run "a b"
+  expect "$_ok" sh "$_bin/simple" run "a b"
+
+  # A shell that is given the bare name passes no path (bash also searches PATH
+  # for it): refuse, and never start the program of the current directory.
+  printf '%s\n' '#!/bin/sh' 'echo planted' > "$_st/elsewhere/simple-runtime"
+  chmod +x "$_st/elsewhere/simple-runtime"
+  _want_rc=127
+  _refusal="error: cannot find the Simple package from the name 'simple'; run simple directly or give its path"
+  if command -v bash >/dev/null 2>&1; then
+    expect "$_refusal" env PATH="$_bin:$PATH" bash -c 'exec bash simple run 2>&1'
+  fi
+  cp "$_bin/simple" "$_st/elsewhere/simple"
+  expect "$_refusal" sh -c 'exec sh simple run 2>&1'
+  rm "$_st/elsewhere/simple" "$_st/elsewhere/simple-runtime"
+
+  # A circular symlink must fail cleanly instead of looping forever.
+  # Pass the loop path as $0 via `sh -c` so the launcher's own guard runs
+  # (direct execve would hit the kernel's ELOOP before reaching the script).
+  host_symlink "$_st/links/loop_b" "$_st/links/loop_a"
+  host_symlink "$_st/links/loop_a" "$_st/links/loop_b"
+  _want_rc=127
+  _loop_err="error: too many symbolic links while resolving '$_st/links/loop_a'"
+  _got_loop=""
+  _rc_loop=0
+  _got_loop=$(cd "$_st/elsewhere" && sh -c "$(cat "$_bin/simple")" "$_st/links/loop_a" --version 2>&1) || _rc_loop=$?
+  [ "$_got_loop" = "$_loop_err" ] && [ "$_rc_loop" -eq 127 ] || {
+    echo "SELFTEST FAIL: loop_a gave rc=$_rc_loop '$_got_loop', wanted rc=127 '$_loop_err'" >&2; exit 1
+  }
+  _n=$((_n + 1))
+  _want_rc=7
+
+  write_launcher "$_bin/simple" simple-runtime --sdk
+  expect "$_st/my pkg|$_bin/../src/lib|1|spmx" "$_st/links/simple" spmx
+  expect "$_st/my pkg|/own|1|run" env SIMPLE_LIB=/own "$_st/links/simple" run
+  _want_rc=0
+  expect "spm|doctor" "$_st/links/simple" spm doctor
+
+  _want_rc=7
+  mkdir -p "$_st/my pkg/share/simple"
+  write_launcher "$_bin/simple" simple-runtime --asset-root ../share/simple
+  expect "$_st/my pkg/share/simple||1|run" "$_st/links/simple" run
+  echo "PASS — write-package-launcher selftest ($_n launches checked)"
+}
+
+case "${1:-}" in
+  --selftest) run_selftest ;;
+  ''|-*) echo "usage: $0 <out> <program> [--asset-root <rel>] [--sdk] | --selftest" >&2; exit 2 ;;
+  *) [ "$#" -ge 2 ] || { echo "usage: $0 <out> <program> [...]" >&2; exit 2; }; write_launcher "$@" ;;
+esac

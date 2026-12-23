@@ -3,10 +3,13 @@
 #include <string.h>
 
 #include <openssl/bio.h>
-#include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/core_names.h> /* not in 1.1.1 */
+#endif
 
 const char *rt_byte_char(int64_t value);
 const char *rt_wire_to_hex(const char *wire, int64_t wire_len);

@@ -1,6 +1,6 @@
 # Deployed Simple checker crashes on StarFive implementation files
 
-Status: PARTIALLY FIXED / host source fixed; redeployed x86_64 and physical JH7110 evidence pending
+Status: VERIFICATION PENDING — the source fix is in; waits for `simple check` on `ramfs.spl` with a new x86_64 Linux full CLI. The JH7110 board is not needed for this report (2026-12-23)
 
 - Date: 2026-08-15
 - Command: `bin/simple check src/lib/nogc_async_mut/fs_driver/ramfs.spl ...`

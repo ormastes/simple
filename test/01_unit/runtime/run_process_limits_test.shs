@@ -1,0 +1,23 @@
+#!/bin/sh
+# Output limit of rt_process_run and pid limit of the process calls
+# (runtime_process_limits_test.c), with the limit set to 64 KiB.
+# Last stdout line: PASS / FAIL / ERROR - nothing was checked. Exit 0 / 1 / 2.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd) || exit 2
+command -v "${CC:-clang}" >/dev/null 2>&1 || . "$root/scripts/setup/llvm-toolchain-env.shs" >/dev/null 2>&1
+cc=${CC:-clang}
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR - nothing was checked (no compiler: $cc)"; exit 2; }
+out=$(mktemp -d "${TMPDIR:-/tmp}/rt-process-limits.XXXXXX") || exit 2
+trap 'rm -rf "$out"' EXIT
+rt="$root/src/runtime"
+if ! "$cc" -std=gnu11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -DSIMPLE_CORE_C_STANDALONE -DRT_PROCESS_RUN_OUTPUT_LIMIT=65536 -Dkill=recorded_kill -I"$rt" \
+    "$root/test/01_unit/runtime/runtime_process_limits_test.c" \
+    "$rt/runtime_native.c" "$rt/runtime_process.c" "$rt/runtime_process_tree.c" "$rt/runtime_fork.c" \
+    "$rt/runtime_legacy_core.c" "$rt/runtime_memtrack.c" "$rt/runtime_simd_utf8.c" "$rt/runtime_db.c" \
+    -lm -lpthread -ldl -o "$out/test" >"$out/build.txt" 2>&1; then
+    grep -E "error|undefined" "$out/build.txt" | head -20
+    echo "ERROR - nothing was checked (build failed)"; exit 2
+fi
+if ( ulimit -v 2097152; exec timeout 60 "$out/test" ); then echo "PASS - 5 process limits checked"; exit 0; fi
+echo "FAIL - a process limit is missing"; exit 1

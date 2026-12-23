@@ -40,6 +40,7 @@ match auth_result:
 use std.http_server.types.{HttpRequestData}
 use std.web_framework.session.{SessionStore}
 use std.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 use std.common.base_encoding.base64.{base64url_decode_strict, base64url_encode_bytes}
 use std.common.jwt.decode.{split_token, json_decode}
@@ -132,8 +133,9 @@ fn session_auth_middleware(request: HttpRequestData,
 fn jwt_auth_middleware(request: HttpRequestData, secret: text) -> Result<text, text>:
     """Authenticate a request using JWT Bearer token.
 
-    Extracts the token from the Authorization header, verifies
-    the HMAC-SHA256 signature, and returns the subject claim.
+    The same checks as `jwt_auth_middleware_v2` with HS256 and no required
+    claims: header, signature, exp and nbf. A token without exp is accepted;
+    use v2 with "exp" in required_claims to refuse it.
 
     Args:
         request: HTTP request
@@ -142,44 +144,10 @@ fn jwt_auth_middleware(request: HttpRequestData, secret: text) -> Result<text, t
     Returns:
         Ok(user_id) from the JWT subject claim, Err(reason) otherwise
     """
-    val token = extract_bearer_token(request)
-    if token == nil:
-        return Err("No Bearer token found")
-
-    val jwt = token ?? ""
-    val parts = jwt.split(".")
-    if parts.len() != 3:
-        return Err("Invalid JWT format")
-
-    val header = parts[0]
-    val payload = parts[1]
-    val signature = parts[2]
-
-    # Reject malformed base64url BEFORE anything else. The lenient decoder
-    # silently dropped out-of-alphabet bytes, so a malformed segment was
-    # indistinguishable from a well-formed one here.
-    # -> doc/08_tracking/bug/base64url_decode_accepts_invalid_alphabet_2026-08-18.md
-    val header_res = base64url_decode_strict(header)
-    if not header_res.is_ok():
-        return Err("Invalid JWT: header segment is not valid base64url")
-    val payload_res = base64url_decode_strict(payload)
-    if not payload_res.is_ok():
-        return Err("Invalid JWT: payload segment is not valid base64url")
-
-    # Verify signature
-    val signing_input = "{header}.{payload}"
-    val expected_sig = compute_jwt_signature(signing_input, secret)
-    if signature != expected_sig:
-        return Err("Invalid JWT signature")
-
-    val decoded_payload = payload_res.unwrap()
-
-    # Extract "sub" field (simple JSON parsing)
-    val user_id = extract_json_field(decoded_payload, "sub")
-    if user_id.len() == 0:
-        return Err("JWT has no subject claim")
-
-    Ok(user_id)
+    val config = JwtAuthConfig(secret: secret, algorithm: "HS256", required_claims: [], issuer: None, audience: None)
+    match jwt_auth_middleware_v2(request, config):
+        Ok(found): Ok(found.user_id)
+        Err(reason): Err(reason)
 
 # ============================================================================
 # JWT-Based Authentication (Configurable, v2)
@@ -189,9 +157,11 @@ fn jwt_auth_middleware_v2(request: HttpRequestData,
                          config: JwtAuthConfig) -> Result<JwtAuthResult, text>:
     """Authenticate a request using JWT with full configuration.
 
-    Extracts the Bearer token, verifies the HMAC signature, validates
-    required claims (exp, iss, aud), and returns a JwtAuthResult
-    containing the user_id and all decoded claims.
+    Extracts the Bearer token, checks that the header says HS256, verifies
+    the HMAC signature, checks exp and nbf when present, the required claims,
+    iss and aud, and returns a JwtAuthResult containing the user_id and all
+    decoded claims. A token without exp is accepted unless required_claims
+    names "exp".
 
     Args:
         request: HTTP request
@@ -219,6 +189,8 @@ fn verify_and_decode_jwt(raw_token: text,
     Returns:
         Ok(JwtAuthResult) on success, Err(reason) on failure
     """
+    if config.secret == "":
+        return Err("JWT secret is not configured")
     val parts = raw_token.split(".")
     if parts.len() != 3:
         return Err("Invalid JWT format: expected 3 dot-separated parts")
@@ -235,11 +207,13 @@ fn verify_and_decode_jwt(raw_token: text,
     if not payload_res.is_ok():
         return Err("Invalid JWT: payload segment is not valid base64url")
 
-    # --- 1. Verify signature ---
+    # --- 1. Verify algorithm and signature ---
+    if get_claim(json_decode(header_res.unwrap()), "alg") != "HS256":
+        return Err("JWT algorithm is not HS256")
     val signing_input = "{header_b64}.{payload_b64}"
     if config.algorithm == "HS256":
         val expected_sig = compute_jwt_signature(signing_input, config.secret)
-        if signature_b64 != expected_sig:
+        if not constant_time_compare(signature_b64, expected_sig):
             return Err("JWT signature verification failed")
     else:
         return Err("Unsupported algorithm: " + config.algorithm + " (only HS256 supported)")
@@ -247,6 +221,8 @@ fn verify_and_decode_jwt(raw_token: text,
     # --- 2. Decode payload ---
     val payload_json = payload_res.unwrap()
     val claims = json_decode(payload_json)
+    if claims.len() == 0:
+        return Err("JWT claims are not a JSON object with unique names")
 
     # --- 3. Validate required claims ---
     var i = 0
@@ -257,15 +233,10 @@ fn verify_and_decode_jwt(raw_token: text,
             return Err("Missing required claim: " + claim_key)
         i = i + 1
 
-    # --- 4. Validate exp (expiration) ---
-    if has_claim(claims, "exp"):
-        val exp_str = get_claim(claims, "exp")
-        val exp_val = parse_i64_simple(exp_str)
-        val now = match current_timestamp():
-            Ok(value): value
-            Err(error): return Err(error)
-        if now > exp_val:
-            return Err("JWT has expired")
+    # --- 4. Validate exp and nbf ---
+    match check_time_claims(claims):
+        Ok(_): pass_do_nothing
+        Err(reason): return Err(reason)
 
     # --- 5. Validate iss (issuer) ---
     val expected_issuer = config.issuer ?? ""
@@ -287,6 +258,33 @@ fn verify_and_decode_jwt(raw_token: text,
         return Err("JWT has no subject (sub) claim")
 
     Ok(JwtAuthResult(user_id: user_id, claims: claims))
+
+fn check_time_claims(claims: [(text, text)]) -> Result<(), text>:
+    """Refuse a token on or after its exp and before its nbf (RFC 7519 4.1.4
+    and 4.1.5), without leeway. A value that is no whole number of seconds is
+    refused, because it cannot be compared."""
+    for claim in claims:
+        if claim.0 == "exp" or claim.0 == "nbf":
+            if not is_whole_seconds(claim.1):
+                return Err("JWT claim {claim.0} is not a number of seconds")
+            val limit = parse_i64_simple(claim.1)
+            val now = match current_timestamp():
+                Ok(value): value
+                Err(error): return Err(error)
+            if claim.0 == "exp" and now >= limit:
+                return Err("JWT has expired")
+            if claim.0 == "nbf" and now < limit:
+                return Err("JWT is not valid yet")
+    Ok(())
+
+fn is_whole_seconds(value: text) -> bool:
+    """True for 1 to 15 decimal digits, which always fit an i64."""
+    if value.len() < 1 or value.len() > 15:
+        return false
+    for i in 0..value.len():
+        if char_digit(value[i:i + 1]) < 0:
+            return false
+    true
 
 # ============================================================================
 # Token Extraction
@@ -377,52 +375,14 @@ fn parse_cookies(cookie_header: text) -> Dict<text, text>:
 # ============================================================================
 
 fn compute_jwt_signature(signing_input: text, secret: text) -> text:
-    """Compute HMAC-SHA256 JWT signature and return base64url-encoded."""
+    """Compute HMAC-SHA256 JWT signature and return base64url-encoded.
+
+    An empty secret signs nothing: the result is empty, and the verifiers
+    refuse an empty secret before they compare."""
+    if secret == "":
+        return ""
     val hash_bytes = hmac_sha256_bytes(text_to_bytes(secret), text_to_bytes(signing_input))
     base64url_encode_bytes(hash_bytes)
-
-fn extract_json_field(json: text, field: text) -> text:
-    """Extract a simple string value from JSON by field name.
-
-    Very basic JSON parsing for extracting known fields.
-    Looks for `"field":"value"` or `"field": "value"`.
-
-    Args:
-        json: JSON string
-        field: Field name to extract
-
-    Returns:
-        Field value or empty string
-    """
-    val search = "\"" + field + "\""
-    val pos = json.index_of(search)
-    if pos < 0:
-        return ""
-
-    # Find the colon after the key
-    var i = pos + search.byte_len()
-    while i < json.len():
-        val c = json[i:i + 1]
-        if c == ":":
-            i = i + 1
-            # Skip whitespace
-            while i < json.len() and json[i:i + 1] == " ":
-                i = i + 1
-            # Check for quoted value
-            if i < json.len() and json[i:i + 1] == "\"":
-                i = i + 1
-                val start = i
-                while i < json.len() and json[i:i + 1] != "\"":
-                    i = i + 1
-                return json[start:i]
-            # Unquoted value (number, bool, etc.)
-            val start = i
-            while i < json.len() and json[i:i + 1] != "," and json[i:i + 1] != "}":
-                i = i + 1
-            return json[start:i].trim()
-        i = i + 1
-
-    ""
 
 # ============================================================================
 # Utility Helpers

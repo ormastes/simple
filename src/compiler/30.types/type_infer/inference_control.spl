@@ -669,6 +669,7 @@ impl HmInferContext:
                     val expected: HirType = type_
                     # Use Check mode for ALL initializers (not just lambdas)
                     # This enables type propagation for lambdas, arrays, etc.
+                    self.array_cross_site = "declaration"
                     match self.check_expr(init, expected):
                         case Ok(_): Ok(expected)
                         case Err(e): Err(e)
@@ -698,10 +699,40 @@ impl HmInferContext:
                         self.exit_level()
                         Err(e)
 
-            case Assign(target, _, value):
+            case Assign(target, assign_op, value):
                 # Synthesize target type, then check value against it
                 match self.synthesize_expr(target):
                     case Ok(target_ty):
+                        # `x /= u` is `x = x / u`: the same E-TYPE-MIXED-SIGN rule.
+                        val assign_sign_code = match assign_op:
+                            case Some(HirAssignOp.Div): 1
+                            case Some(HirAssignOp.Mod): 2
+                            case Some(HirAssignOp.Add): 3
+                            case Some(HirAssignOp.Sub): 4
+                            case Some(HirAssignOp.Mul): 5
+                            case Some(HirAssignOp.BitAnd): 6
+                            case Some(HirAssignOp.BitOr): 7
+                            case Some(HirAssignOp.BitXor): 8
+                            case _: 0
+                        val assign_target_is_int = match self.resolve(target_ty).kind:
+                            case HirTypeKind.Int(_, _): true
+                            case _: false
+                        if assign_sign_code != 0 and assign_target_is_int and self.mixed_sign_literal_sign(value) != 1:
+                            match self.synthesize_expr(value):
+                                case Ok(value_ty):
+                                    val assign_sign = self.mixed_sign_diagnostic(assign_sign_code, target, value, target_ty, value_ty)
+                                    if assign_sign.?:
+                                        self.report_mixed_sign(assign_sign.unwrap(), self.compare_anchor(stmt.span, target, value))
+                                        # The sign diagnostic stands for the generic
+                                        # mismatch of the two widths, not for the
+                                        # option check below: `i += o` with `o: i64?`
+                                        # is still E-OPTION-UNGUARDED-ASSIGN.
+                                        if self.is_unguarded_option_assign_shape(value):
+                                            match self.check_unguarded_option_assign_with_type(value, value_ty, target_ty):
+                                                case Err(e): return Err(e)
+                                                case Ok(_): pass
+                                        return Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
+                                case Err(e): return Err(e)
                         match self.check_arrow_update(target, target_ty, value):
                             case Err(e): return Err(e)
                             case Ok(_): pass
@@ -712,12 +743,15 @@ impl HmInferContext:
                                     match self.check_unguarded_option_assign_with_type(value, value_ty, target_ty):
                                         case Err(e): return Err(e)
                                         case Ok(_): pass
+                                    if self.report_array_elem_crossing("assignment", value.span, value_ty, target_ty):
+                                        return Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
                                     match self._subsume_inferred(value, value_ty, target_ty):
                                         case Ok(_):
                                             Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
                                         case Err(e): Err(e)
                                 case Err(e): Err(e)
                         else:
+                            self.array_cross_site = "assignment"
                             match self.check_expr(value, target_ty):
                                 case Ok(_):
                                     Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
@@ -1268,6 +1302,7 @@ impl HmInferContext:
                             fn_.span))
                     else:
                         if fn_.body.has:
+                            self.array_cross_site = "return"
                             match self.check_expr(fn_.body.value, declared_return):
                                 case Err(e): self.error(e)
                                 case _: pass
@@ -1721,7 +1756,7 @@ impl HmInferContext:
                     if val Some(declared) = sym.type_:
                         self.bind_mono(local_key, declared)
                     else:
-                        val poly_const = self.generalize_all(self.fresh_var(sym.span))
+                        val poly_const = self.fresh_generalized_var_scheme_v1(sym.span)
                         self.bind_poly(local_key, poly_const)
             if sym.kind == SymbolKind.Function and not module.functions.has(sym.id):
                 var bound = false
@@ -1735,5 +1770,5 @@ impl HmInferContext:
                                 case _: pass
                         case _: pass
                 if not bound:
-                    val poly_fn = self.generalize_all(self.fresh_var(sym.span))
+                    val poly_fn = self.fresh_generalized_var_scheme_v1(sym.span)
                     self.bind_poly(local_key, poly_fn)

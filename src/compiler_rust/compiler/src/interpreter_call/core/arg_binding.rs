@@ -247,6 +247,125 @@ pub(crate) fn reject_typed_literal_args_for_slice(params: &[Parameter], args: &[
     reject_typed_literal_args_with_self(params, args, false)
 }
 
+/// `f(a.pop())` (also `first`, `last`) into a parameter of the plain type `T`:
+/// refused, also for a full array (decision 21, amendment 1). The text is the
+/// one of the self-hosted MIR and of the JIT. Runs before the arguments are
+/// evaluated. ponytail: the receiver must be a name, a field of one or an array
+/// literal; the array of `f().pop()` is not known here without calling `f`.
+pub(crate) fn reject_accessor_args(
+    callee: &str,
+    params: &[Parameter],
+    args: &[Argument],
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> Result<(), CompileError> {
+    if !args.iter().any(|arg| accessor_call(&arg.value).is_some()) || args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+        return Ok(());
+    }
+    let mut positional = params
+        .iter()
+        .filter(|p| p.name != METHOD_SELF && !args.iter().any(|a| a.name.as_deref() == Some(p.name.as_str())));
+    for (index, arg) in args.iter().enumerate() {
+        let param = match &arg.name {
+            Some(name) => params.iter().find(|p| &p.name == name),
+            None => positional.next(),
+        };
+        let Some(param) = param else { break };
+        if param.variadic {
+            break;
+        }
+        if let Some(ty) = &param.ty {
+            reject_accessor_arg(callee, index, ty, &arg.value, env, classes, enums)?;
+        }
+    }
+    Ok(())
+}
+
+/// The payload slots of an enum variant follow the same rule.
+pub(crate) fn reject_accessor_payload(
+    enum_def: &EnumDef,
+    variant_name: &str,
+    args: &[Argument],
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> Result<(), CompileError> {
+    if !args.iter().any(|arg| accessor_call(&arg.value).is_some()) {
+        return Ok(());
+    }
+    let fields = enum_def.variants.iter().find(|v| v.name == variant_name).and_then(|v| v.fields.as_ref());
+    for (index, (arg, field)) in args.iter().zip(fields.into_iter().flatten()).enumerate() {
+        let callee = format!("{}.{variant_name}", enum_def.name);
+        reject_accessor_arg(&callee, index, &field.ty, &arg.value, env, classes, enums)?;
+    }
+    Ok(())
+}
+
+/// The receiver and the name of a call `a.pop()`, `a.first()` or `a.last()`.
+fn accessor_call(expr: &Expr) -> Option<(&Expr, &str)> {
+    match expr {
+        Expr::MethodCall { receiver, method, args, .. }
+            if args.is_empty() && matches!(method.as_str(), "pop" | "first" | "last") =>
+        {
+            Some((receiver.as_ref(), method.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn reject_accessor_arg(
+    callee: &str,
+    index: usize,
+    declared: &Type,
+    arg: &Expr,
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> Result<(), CompileError> {
+    let Some((receiver, method)) = accessor_call(arg) else { return Ok(()) };
+    let declared = match declared {
+        Type::Capability { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    // A plain type: a number, bool, text, or a declared class or enum. An
+    // optional, `any` and a type parameter take the value as it is.
+    let Type::Simple(name) = declared else { return Ok(()) };
+    let plain = matches!(
+        name.as_str(),
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool" | "text"
+    ) || classes.contains_key(name)
+        || enums.contains_key(name);
+    if !plain || !names_an_array(receiver, env) {
+        return Ok(());
+    }
+    Err(CompileError::semantic(format!(
+        "call '{callee}': argument type mismatch at {index}: optional '{name}?' value from `.{method}()` into non-optional \
+         parameter (declared '{name}'); unwrap it first (`if val`, or `.unwrap()` under a length guard)"
+    )))
+}
+
+fn names_an_array(expr: &Expr, env: &Env) -> bool {
+    fn read(expr: &Expr, env: &Env) -> Option<Value> {
+        match expr {
+            Expr::Identifier(name) => env.get(name).cloned().or_else(|| {
+                crate::interpreter::MODULE_GLOBALS.with(|cell| cell.borrow().get(name.as_str()).cloned())
+            }),
+            Expr::FieldAccess { receiver, field } => match read(receiver, env)? {
+                Value::Object { fields, .. } => fields.get(field).cloned(),
+                Value::ClassInstance(instance) => instance.field(field),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    matches!(expr, Expr::Array(_))
+        || matches!(
+            read(expr, env),
+            Some(Value::Array(_) | Value::FrozenArray(_) | Value::ByteArray(_) | Value::FrozenByteArray(_))
+        )
+}
+
 // Value-type (struct) arguments are passed by copy. Until 2026-08-21 every
 // bind built a `HashSet` of ALL value-type class names by iterating and
 // cloning every entry of `classes` (thousands in the self-hosted compiler) on

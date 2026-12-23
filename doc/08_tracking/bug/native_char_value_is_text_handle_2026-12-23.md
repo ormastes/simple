@@ -19,3 +19,13 @@ which cuts the handle. The lexer switch of the row above decides which of the tw
 
 Repaired on 2026-12-23 for the methods that take an element out of an array: `remove`, `first`, `last`, `get`, `pop` read the slot as
 text (`array_element_native_reads_spec`, `chars.spl`). `first` and `get` killed the process before.
+
+## What it waits for
+
+There is no interim repair. The row waits for the lexer switch (`char_literal_lexer_switch_staged_2026-11-03`) and for the character
+box of decision 2: then a literal is a code point, and `char` has one representation. Until then the table above holds for native code.
+
+No known site depends on it. A search on 2026-12-23 for `char` as parameter, result, field, element and cast in `src/compiler` and
+`src/lib` found: the HIR codec (`CharLit` is only made with the switch on), `RuntimeValue.as_char` (no caller), code points cast with
+`as char` in `encoding/unicode_scalar.spl`, `external_text.spl` and `sosix/text_boundary.spl` (they are numbers, never literals), and
+one `[char]` comparison in `editor/services/diagnostics.spl`, whose native result was measured right.

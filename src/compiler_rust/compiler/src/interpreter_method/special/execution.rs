@@ -265,6 +265,7 @@ pub fn exec_function_with_self_return(
     );
 
     // Bind arguments (skip self parameter)
+    crate::interpreter::interpreter_call::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
     let self_mode = simple_parser::ast::SelfMode::SkipSelf;
     let bound = bind_args(
         &func.params,
