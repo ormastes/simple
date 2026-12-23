@@ -122,3 +122,12 @@ for a design decision; the record counts them by file.
 - `a174_aggregate_receiver_provenance_2026_10_16`: a program with the real `SdnDatabase` is right natively (rc.78,
   core-C bundle, 1504 s). The two specs that the row names contain their own `SdnDatabase` and never reach the repaired
   line. Missing: a native spec that uses the real class.
+
+## Later on 2026-12-23
+
+- `a174_aggregate_receiver_provenance_2026_10_16`: closed. `database_core_native_spec` (seed runner, compiler rc.78) 1/1,
+  `sdn_unstorable_cell_spec` (seed) 15/15.
+- `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11`: held. `interpreter_vulkan_buffer_self_hosted_spec` 1/1.
+  `interpreter_vulkan_abi_spec` stops on rc.78 at the unbound extern `rt_ptr_read_u8`;
+  `vulkan_pure_interpreter_init_prevention_spec` was killed at the 4 GB limit.
+- `2026-10-30_summary_store_byte_paging_spec_timeout_after_value_q_fix`: held. The native build did not finish in 2700 s.

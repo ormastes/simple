@@ -628,6 +628,17 @@ class HirLowering:
     impl_method_name_index: {text: [text]}
     impl_trait_name_index: {text: text}
     impl_index_build_count: i64
+    # Impls written in another module than their type (note_foreign_method_return),
+    # `{generation} {method}` -> flat rows of impl module, impl position, type
+    # module, trait module and trait position (-1 unless a trait default), with the
+    # type's declared name in the parallel list. A pure function
+    # of the frozen registry with the lifetime of the impl_index_* maps.
+    foreign_impl_rows: {text: [i64]}
+    foreign_impl_names: {text: [text]}
+    foreign_impl_generation: i64
+    # Per lowered module: which surfaces its imports reach.
+    import_reach: [bool]
+    import_reach_owner: text
     impl_rows_visited: i64
     # NAMEIDX (2026-08-22): name -> position per frozen surface, per
     # declaration kind (`{generation} {physical_index} {C|E|T|A|F|K} {name}`).
@@ -801,6 +812,7 @@ class HirLowering:
     impl_index_promoted_positions_len_v1: i64 = -1
     impl_index_promoted_methods_len_v1: i64 = -1
     impl_index_promoted_traits_len_v1: i64 = -1
+    foreign_impl_promoted_len: i64 = -1
     name_index_promoted_build_v1: i64 = -1
     name_index_promoted_built_len_v1: i64 = -1
     name_index_promoted_positions_len_v1: i64 = -1
@@ -912,6 +924,9 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
     val empty_registered_import_memo: {text: bool} = {}
     val empty_dep_tail_memo: {text: bool} = {}
     val empty_impl_index_built: {text: bool} = {}
+    val empty_foreign_impl_rows: {text: [i64]} = {}
+    val empty_foreign_impl_names: {text: [text]} = {}
+    val empty_import_reach: [bool] = []
     val empty_impl_index_positions: {text: [i64]} = {}
     val empty_impl_method_name_index: {text: [text]} = {}
     val empty_impl_trait_name_index: {text: text} = {}
@@ -1079,6 +1094,11 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         dep_tail_memo_hash_mask: 0,
         dep_tail_skip_count: 0,
         impl_index_built: empty_impl_index_built,
+        foreign_impl_rows: empty_foreign_impl_rows,
+        foreign_impl_names: empty_foreign_impl_names,
+        foreign_impl_generation: -1,
+        import_reach: empty_import_reach,
+        import_reach_owner: "",
         impl_index_positions: empty_impl_index_positions,
         impl_method_name_index: empty_impl_method_name_index,
         impl_trait_name_index: empty_impl_trait_name_index,
@@ -1349,6 +1369,12 @@ impl HirLowering:
         self.impl_method_name_index = fresh_method_names
         self.impl_trait_name_index = fresh_trait_names
         self.impl_index_build_count = 0
+        val fresh_foreign_rows: {text: [i64]} = {}
+        val fresh_foreign_names: {text: [text]} = {}
+        self.foreign_impl_rows = fresh_foreign_rows
+        self.foreign_impl_names = fresh_foreign_names
+        self.foreign_impl_generation = -1
+        self.foreign_impl_promoted_len = -1
         self.impl_index_promoted_build_v1 = -1
 
     me ambient_bootstrap_enabled() -> bool:
@@ -1565,7 +1591,8 @@ impl HirLowering:
             self.impl_index_built.len() != self.impl_index_promoted_built_len_v1 or
             self.impl_index_positions.len() != self.impl_index_promoted_positions_len_v1 or
             self.impl_method_name_index.len() != self.impl_index_promoted_methods_len_v1 or
-            self.impl_trait_name_index.len() != self.impl_index_promoted_traits_len_v1
+            self.impl_trait_name_index.len() != self.impl_index_promoted_traits_len_v1 or
+            self.foreign_impl_rows.len() != self.foreign_impl_promoted_len
         )
         val name_idx_dirty = (
             self.name_index_build_count != self.name_index_promoted_build_v1 or
@@ -1619,6 +1646,8 @@ impl HirLowering:
             roots.push(HirPhaseMemoRoot.IndexLists(self.impl_index_positions))
             roots.push(HirPhaseMemoRoot.TextLists(self.impl_method_name_index))
             roots.push(HirPhaseMemoRoot.TextMap(self.impl_trait_name_index))
+            roots.push(HirPhaseMemoRoot.IndexLists(self.foreign_impl_rows))
+            roots.push(HirPhaseMemoRoot.TextLists(self.foreign_impl_names))
         if name_idx_dirty:
             roots.push(HirPhaseMemoRoot.FlagMap(self.name_index_built))
             roots.push(HirPhaseMemoRoot.IndexMap(self.name_index_positions))
@@ -1671,6 +1700,7 @@ impl HirLowering:
                 self.impl_index_promoted_positions_len_v1 = self.impl_index_positions.len()
                 self.impl_index_promoted_methods_len_v1 = self.impl_method_name_index.len()
                 self.impl_index_promoted_traits_len_v1 = self.impl_trait_name_index.len()
+                self.foreign_impl_promoted_len = self.foreign_impl_rows.len()
             if name_idx_dirty:
                 self.name_index_promoted_build_v1 = self.name_index_build_count
                 self.name_index_promoted_built_len_v1 = self.name_index_built.len()

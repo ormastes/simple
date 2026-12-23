@@ -1,0 +1,40 @@
+#!/bin/sh
+# Runs an x86-64 kernel build script with a stand-in compiler that reports a
+# boot source which did not compile, yet succeeds, as native-build does.
+# Usage: simpleos_kernel_boot_source_failure_test.shs <desktop|components> <broken|loader|clean>
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/boot-source.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+case "$2" in
+    broken) line='  ERROR: failed to compile /x/boot/rt_extras.c (exit=Some(1))' ;;
+    loader) line='  ERROR: failed to compile /x/boot/up2_dci_uefi_loader.c (exit=Some(1))' ;;
+    clean) line='' ;;
+    *) exit 2 ;;
+esac
+cat >"$work/simple" <<EOF
+#!/bin/sh
+echo '$line'
+while [ \$# -gt 0 ]; do [ "\$1" = -o ] && echo kernel >"\$2"; shift; done
+EOF
+chmod +x "$work/simple"
+
+case "$1" in
+    desktop) set -- build-simpleos-x86-64-desktop-engine2d-kernel.shs "$2" ;;
+    components) set -- build-simpleos-x86-64-components-kernel.shs "$2" mcp ;;
+    *) exit 2 ;;
+esac
+script=$1; kind=$2; shift 2
+rc=0
+SIMPLE_BIN=$work/simple OUT_DIR=$work/out DESKTOP_ENGINE2D_KERNEL_ELF=$work/out/kernel.elf \
+    sh "$root/scripts/os/$script" "$@" >"$work/log" 2>&1 || rc=$?
+cat "$work/log"
+[ "$rc" -ne 0 ] || { echo "FAIL: the stand-in kernel was accepted"; exit 1; }
+
+# The stand-in kernel is no ELF, so a build that gets past the check stops there.
+if [ "$kind" = broken ]; then
+    grep -q 'did not compile: /x/boot/rt_extras.c' "$work/log" && [ ! -e "$work/out/kernel.elf" ]
+else
+    grep -q 'readelf could not parse' "$work/log"
+fi

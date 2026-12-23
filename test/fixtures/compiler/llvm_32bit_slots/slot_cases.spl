@@ -1,0 +1,199 @@
+# Value cases for LLVM aggregate slots, run on 32-bit QEMU and on a 64-bit host
+# by run.shs in this directory.
+#
+# Every check goes through slot_check(id, got, want) in slot_harness.c. Inputs
+# come from slot_in() so the compiler cannot fold a case away, and wide values
+# have a non-zero upper half.
+
+extern fn slot_in(value: i64) -> i64
+extern fn slot_check(id: i64, got: i64, want: i64)
+extern fn slot_f64(bits: i64) -> f64
+extern fn slot_f64_bits(value: f64) -> i64
+extern fn slot_last_alloc() -> i64
+
+struct Leaf:
+    v: i64
+
+impl Leaf:
+    me raise(by: i64):
+        self.v = self.v + by
+
+struct Wide3:
+    a: i64
+    b: u64
+    c: i64
+
+struct Mixed:
+    n8: u8
+    w: i64
+    n32: u32
+    d: f64
+    p: Leaf
+    u: u64
+    flag: bool
+    n16: i16
+    neg: i32
+    last: i64
+
+struct FloatEnds:
+    first: f64
+    mid: u8
+    last: f64
+
+val HI_A: i64 = 0x1122334455667788
+val HI_B: i64 = 0x0FEDCBA987654321
+val HI_C: i64 = -0x0123456789ABCDEF
+
+fn make_mixed(w: i64, last: i64) -> Mixed:
+    Mixed(
+        n8: slot_in(200) as u8,
+        w: w,
+        n32: slot_in(0xDEADBEEF) as u32,
+        d: slot_f64(0x400A000000000000),
+        p: Leaf(v: slot_in(HI_C)),
+        u: slot_in(HI_B) as u64,
+        flag: slot_in(1) == 1,
+        n16: slot_in(-1234) as i16,
+        neg: slot_in(-7) as i32,
+        last: last
+    )
+
+fn struct_cases():
+    var s = Wide3(a: slot_in(HI_A), b: slot_in(HI_B) as u64, c: slot_in(HI_C))
+    slot_check(100, slot_last_alloc(), 24)
+    slot_check(101, s.a, HI_A)
+    slot_check(102, s.b as i64, HI_B)
+    slot_check(103, s.c, HI_C)
+    s.b = slot_in(HI_C) as u64
+    slot_check(104, s.a, HI_A)
+    slot_check(105, s.b as i64, HI_C)
+    slot_check(106, s.c, HI_C)
+    s.a = slot_in(5)
+    slot_check(107, s.a, 5)
+    slot_check(108, s.b as i64, HI_C)
+
+fn mixed_cases():
+    var m = make_mixed(slot_in(HI_A), slot_in(HI_B))
+    slot_check(200, m.n8 as i64, 200)
+    slot_check(201, m.w, HI_A)
+    slot_check(202, m.n32 as i64, 0xDEADBEEF)
+    slot_check(203, slot_f64_bits(m.d), 0x400A000000000000)
+    slot_check(204, m.p.v, HI_C)
+    slot_check(205, m.u as i64, HI_B)
+    slot_check(206, if m.flag: 1 else: 0, 1)
+    slot_check(207, m.n16 as i64, -1234)
+    slot_check(208, m.neg as i64, -7)
+    slot_check(209, m.last, HI_B)
+    m.n8 = slot_in(3) as u8
+    m.d = slot_f64(-0x3FFC000000000000)
+    m.flag = slot_in(1) == 2
+    m.p = Leaf(v: slot_in(HI_B))
+    m.neg = slot_in(-9) as i32
+    slot_check(210, m.n8 as i64, 3)
+    slot_check(211, m.w, HI_A)
+    slot_check(212, slot_f64_bits(m.d), -0x3FFC000000000000)
+    slot_check(213, m.p.v, HI_B)
+    slot_check(214, m.u as i64, HI_B)
+    slot_check(215, if m.flag: 1 else: 0, 0)
+    slot_check(216, m.n16 as i64, -1234)
+    slot_check(217, m.neg as i64, -9)
+    slot_check(218, m.last, HI_B)
+
+fn float_cases():
+    var f = FloatEnds(first: slot_f64(0x3FF8000000000000), mid: slot_in(255) as u8, last: slot_f64(-0x4004000000000000))
+    slot_check(300, slot_f64_bits(f.first), 0x3FF8000000000000)
+    slot_check(301, f.mid as i64, 255)
+    slot_check(302, slot_f64_bits(f.last), -0x4004000000000000)
+    f.first = f.last
+    slot_check(303, slot_f64_bits(f.first), -0x4004000000000000)
+    slot_check(304, f.mid as i64, 255)
+
+fn make_pair(a: i64, b: i64) -> (i64, i64):
+    (a, b)
+
+fn make_triple(a: u8, b: i64, c: u32) -> (u8, i64, u32):
+    (a, b, c)
+
+fn bump(x: mut i64):
+    x = x + 1
+
+fn tuple_cases():
+    var t = make_pair(slot_in(HI_A), slot_in(HI_C))
+    slot_check(400, slot_last_alloc(), 16)
+    slot_check(401, t.0, HI_A)
+    slot_check(402, t.1, HI_C)
+    # Non-literal index.
+    var i = slot_in(0)
+    slot_check(403, t[i], HI_A)
+    i = i + 1
+    slot_check(404, t[i], HI_C)
+    # Write-back through a `mut` primitive parameter.
+    bump(t.1)
+    slot_check(405, t.0, HI_A)
+    slot_check(406, t.1, HI_C + 1)
+    bump(t.0)
+    slot_check(407, t.0, HI_A + 1)
+    slot_check(408, t.1, HI_C + 1)
+    val (n8, w, n32) = make_triple(slot_in(250) as u8, slot_in(HI_B), slot_in(0xFFFFFFFE) as u32)
+    slot_check(409, n8 as i64, 250)
+    slot_check(410, w, HI_B)
+    slot_check(411, n32 as i64, 0xFFFFFFFE)
+    var nested = (slot_in(7), Leaf(v: slot_in(HI_A)), slot_f64(0x4004000000000000))
+    slot_check(412, nested.0, 7)
+    slot_check(413, nested.1.v, HI_A)
+    slot_check(414, slot_f64_bits(nested.2), 0x4004000000000000)
+    nested.1.raise(slot_in(2))
+    slot_check(415, nested.0, 7)
+    slot_check(416, nested.1.v, HI_A + 2)
+    slot_check(417, slot_f64_bits(nested.2), 0x4004000000000000)
+
+struct Tail:
+    t: u32
+
+struct Trio:
+    k: i64
+    s: Tail
+
+fn rebuild(p: Trio, extra: i64) -> Trio:
+    Trio(k: p.k + extra, s: p.s)
+
+fn add_then_branch(a: i64, b: i64, c: i64) -> i64:
+    val t = a + b
+    if c > 5:
+        return 1
+    t
+
+fn subtract_plus_branch(a: i64, b: i64, c: i64) -> i64:
+    (a - b) + (if c > 5: slot_in(1) else: slot_in(2))
+
+fn product_across_loop(a: i64, n: i64) -> i64:
+    var total = a * 3
+    var i = 0
+    while i < n:
+        total = (total ^ i) + (if i > 1: a else: 0)
+        i = i + 1
+    total
+
+fn unsigned_across_branch(a: u64, b: u64, c: i64) -> u64:
+    (a >> b) + (if c > 5: a else: b)
+
+# A value computed in one block and used in another gets a stack slot. Its
+# temporary has no declared type.
+fn temporary_cases():
+    val p = Trio(k: slot_in(HI_A), s: Tail(t: 5))
+    val q = rebuild(p, slot_in(1))
+    slot_check(500, q.k, HI_A + 1)
+    slot_check(501, q.s.t as i64, 5)
+    slot_check(502, add_then_branch(slot_in(HI_A), slot_in(1), slot_in(1)), HI_A + 1)
+    slot_check(503, subtract_plus_branch(slot_in(HI_A), slot_in(1), slot_in(1)), HI_A + 1)
+    slot_check(504, subtract_plus_branch(slot_in(HI_A), slot_in(1), slot_in(9)), HI_A)
+    slot_check(505, product_across_loop(slot_in(0x0123456700000001), slot_in(3)), 0x048D159C00000001)
+    slot_check(506, unsigned_across_branch(slot_in(HI_C) as u64, slot_in(4) as u64, slot_in(1)) as i64, HI_B + 4)
+
+@export(C)
+fn slot_cases_run():
+    struct_cases()
+    mixed_cases()
+    float_cases()
+    tuple_cases()
+    temporary_cases()

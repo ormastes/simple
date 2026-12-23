@@ -1,6 +1,6 @@
 # The in-process LLVM route of `compile` defines `main` twice
 
-Status: open, P2. Found 2026-12-23 (linux_aarch64). Every program fails, but only with `--layout-optimize`.
+Status: VERIFICATION PENDING, P2. Found 2026-12-23 (linux_aarch64). Fixed in `src/compiler/70.backend/backend/native/layout_solver.spl` (`layout_optimize_module`); pending rebuilt Stage 2 verification. The severity rests on one program; if every program with a `main` fails, it is P1.
 
 ## Reproducer
 
@@ -37,13 +37,7 @@ bb0:
 
 Only the numbers of temporaries and string constants differ in these lines. The source has one `main`.
 
-## Cause (2026-12-23)
+## Not known
 
-`layout_optimize_module` (`src/compiler/70.backend/backend/native/layout_solver.spl`) copied `module.functions` and wrote
-each function back under `f.symbol`. A compiler built by the Rust seed keys a `SymbolId` by address
-(`dict_struct_key_identity_keyed_copied_key_misses_2026-09-13`), so each function got a second entry. Not only `main` is
-doubled. A program with only `main` fails with `--layout-optimize` and passes with `--coverage`, on the same in-process route.
-
-The pass now starts from an empty map. Native check of the shape: `test/fixtures/repro/bugclose_c1/layout_rebuild_key.spl`,
-built by the seed, prints `into empty 1` and `into copy 2`. An interpreted spec compares by value and cannot show the fault.
-Open until a Stage 2 built from the change passes the reproducer.
+Which step adds the second definition, whether a program without a struct fails too, and whether the route fails without
+`--layout-optimize`. Plain `--backend=llvm` does not reach this route (`stage2_compile_llvm_fails_with_empty_error_2026-12-23`).
