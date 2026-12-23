@@ -363,6 +363,45 @@ fn cli_layout_optimize_route_error(backend: text, target: text, emit: text, outp
         return "{prefix} cannot be combined with --lto or --march"
     ""
 
+fn cli_backend_is_llvm_v1(backend: text) -> bool:
+    backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib"
+
+# The one route decision for a native executable: compile in this process, or
+# hand the source to compile_native_source. Plain `--backend=llvm` used to do the
+# latter, which starts a second `simple compile` of the same command. A
+# self-hosted compiler can never answer that: the child is the same program, or
+# an absent `bin/simple`. `needs_driver` is any option only the driver carries.
+fn cli_native_compiles_in_process_v1(backend: text, needs_driver: bool) -> bool:
+    needs_driver or cli_backend_is_llvm_v1(backend)
+
+# Options that the in-process LLVM route does not carry are refused, so that a
+# host executable is never handed over in place of what was asked ("" = carried).
+# --xray validates and carries --target itself (cli_xray_route_error).
+fn cli_llvm_route_error_v1(backend: text, lto_explicit: bool, march_explicit: bool, target: text, emit: text, coverage_output: text, xray_enabled: bool) -> text:
+    if not cli_backend_is_llvm_v1(backend):
+        return ""
+    val prefix = "Error: compile --backend={backend} does not support"
+    if lto_explicit:
+        return "{prefix} --lto; use native-build --lto=thin, or remove the option"
+    if march_explicit:
+        return "{prefix} --march; use native-build --cpu=<name>, or remove the option"
+    if target != "" and not xray_enabled:
+        if target.starts_with("baremetal-") or target.contains("simpleos") or _cli_is_wasm_target(target):
+            return "{prefix} --target={target}; remove --backend={backend}, this target selects its own compiler"
+        return "{prefix} --target={target}; use native-build --backend=llvm --target={target}"
+    if emit != "elf" and emit != "native":
+        val instead = if emit == "object": "use native-build --backend=llvm --emit-object" else: "it builds an executable; remove the option"
+        return "{prefix} --emit={emit}; {instead}"
+    if coverage_output != "":
+        return "{prefix} --coverage-output; remove the option"
+    ""
+
+# "" = a known --format value, or none given.
+fn cli_output_format_error_v1(output_format: text) -> text:
+    if output_format == "" or output_format == "native" or output_format == "smf" or output_format == "self-contained" or output_format == "sc" or output_format == "both":
+        return ""
+    "Error: Unknown format: {output_format}\nValid formats: native, smf, self-contained (sc), both"
+
 fn cli_xray_route_error(backend: text, target: text, emit: text, output_format: text, emit_c: bool, driver_mode: text) -> text:
     val prefix = "XRAY-E-UNSUPPORTED-TARGET: --xray"
     if emit_c or driver_mode != "":
@@ -487,8 +526,9 @@ pub fn cli_compile(args: [text]) -> i64:
     var release: bool = false
     var use_lto: bool = false
     var march_target: text = ""
-    var pgo_generate: bool = false
-    var pgo_use_path: text = ""
+    var lto_explicit: bool = false
+    var march_explicit: bool = false
+    var coverage_output: text = ""
     var release_optimized: bool = false
     var emit_c: bool = false
     var low_memory: bool = false
@@ -553,10 +593,8 @@ pub fn cli_compile(args: [text]) -> i64:
             print "                        'line-tables' -- per-instruction locations pending)"
             print "  --profile=<name>      Compile profile: dev, test, prod"
             print "  --list-optimizations  Print implemented optimization groups and levels"
-            print "  --lto                 Enable ThinLTO (+2-3% speed)"
-            print "  --march=<target>      CPU target: native, x86-64-v2, x86-64-v3, x86-64-v4"
-            print "  --pgo-generate        Build instrumented binary for PGO"
-            print "  --pgo-use=<path>      Use PGO profile for optimization (+5-20% speed)"
+            print "  --lto                 Enable ThinLTO (+2-3% speed; not with --backend=llvm)"
+            print "  --march=<target>      CPU target: native, x86-64-v2, x86-64-v3, x86-64-v4 (not with --backend=llvm)"
             print "  -o <output>           Output file path"
             print "  --low-memory          Aggressive memory eviction (for large codebases)"
             print "  --entry-closure       Compile only modules reachable from the entry file (default)"
@@ -751,12 +789,13 @@ pub fn cli_compile(args: [text]) -> i64:
             env_set("SIMPLE_DEBUG_INFO_LEVEL", di_val)
         elif arg == "--lto":
             use_lto = true
+            lto_explicit = true
         elif arg.starts_with("--march="):
             march_target = arg.substring(8)
-        elif arg == "--pgo-generate":
-            pgo_generate = true
-        elif arg.starts_with("--pgo-use="):
-            pgo_use_path = arg.substring(10)
+            march_explicit = true
+        elif arg == "--pgo-generate" or arg.starts_with("--pgo-use="):
+            _cli_eprint("Error: {arg} is not supported by compile: no route builds or reads a profile")
+            return 1
         elif arg == "--coverage":
             coverage_enabled = true
         elif arg == "--xray":
@@ -802,8 +841,7 @@ pub fn cli_compile(args: [text]) -> i64:
                 return 1
             mcdc_global_bytes = parsed_global ?? 0
         elif arg.starts_with("--coverage-output="):
-            # Pass-through (handled by compiler)
-            pass
+            coverage_output = arg.substring(18)
         elif arg == "--emit-c":
             emit_c = true
             backend = "c"
@@ -973,7 +1011,17 @@ pub fn cli_compile(args: [text]) -> i64:
             mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, "", false, closure_mode, source_dirs)
 
     # LLVM and native compilation — route through Pure Simple driver or native pipeline
-    if backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib" or emit == "native":
+    if cli_backend_is_llvm_v1(backend) or emit == "native":
+        val route_error = cli_llvm_route_error_v1(backend, lto_explicit, march_explicit, target, emit, coverage_output, xray_enabled)
+        if route_error != "":
+            _cli_eprint(route_error)
+            return 1
+        val native_format_error = cli_output_format_error_v1(output_format)
+        if native_format_error != "":
+            _cli_eprint(native_format_error)
+            return 1
+        if release_optimized and cli_backend_is_llvm_v1(backend):
+            _cli_eprint("note: compile --backend={backend} applies only -O3 of --release-optimized, not ThinLTO or x86-64-v3")
         if not optimization_requested:
             if not debug_explicit:
                 opt_level = cli_native_default_opt_level()
@@ -984,8 +1032,8 @@ pub fn cli_compile(args: [text]) -> i64:
         if out == "":
             out = source_file.replace(".spl", "")
         # Use Pure Simple compiler driver for all LLVM backends
-        if (backend == "llvm-lib" or backend == "llvmlib" or coverage_enabled or xray_enabled or mcdc_mode_text != "" or
-            mcdc_owner_bytes > 0 or mcdc_global_bytes > 0 or layout_optimize):
+        if cli_native_compiles_in_process_v1(backend, coverage_enabled or xray_enabled or mcdc_mode_text != "" or
+                mcdc_owner_bytes > 0 or mcdc_global_bytes > 0 or layout_optimize):
             if xray_enabled and backend == "native":
                 return cli_compile_xray_native(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
             val pure_native_target = if xray_enabled: cli_xray_native_target(target) else: ""
@@ -1005,11 +1053,10 @@ pub fn cli_compile(args: [text]) -> i64:
             return 1
         return compile_simpleos(source_file, target, emit, output_file, verbose)
 
-    if output_format != "":
-        if output_format != "native" and output_format != "smf" and output_format != "self-contained" and output_format != "sc" and output_format != "both":
-            _cli_eprint("Error: Unknown format: {output_format}")
-            _cli_eprint("Valid formats: native, smf, self-contained (sc), both")
-            return 1
+    val format_error = cli_output_format_error_v1(output_format)
+    if format_error != "":
+        _cli_eprint(format_error)
+        return 1
 
     # WASM targets: emit WAT via the pure-Simple WASM backend (no LLVM needed).
     if _cli_is_wasm_target(target) or backend == "wasm":

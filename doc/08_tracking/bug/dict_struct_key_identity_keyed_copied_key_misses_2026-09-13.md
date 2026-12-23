@@ -211,3 +211,23 @@ struct-keyed dict with `E-MIR-STRUCT-DICT-KEY`. The open fault is in the C
 runtime: `runtime_native.c` keys a struct by address, so its selfcheck still
 reports `G1 miss` and `G2 len=2`. A native route that supports struct keys
 needs the marker from todo 1221 first.
+
+## 2026-12-23, later: correction
+
+"No language route tested misses silently" is wrong. Programs built by the seed miss, with the JIT and with `compile --native`.
+
+| Key used for the lookup (seed, `compile --native`, Cranelift) | Result |
+|---|---|
+| the same local, a loop key from `keys()`, `keys()[i]` used directly | found |
+| a `val` copy, `val k = keys()[i]`, a parameter, a copied struct field, a new equal struct | not found |
+| an equal tuple of integers | found |
+| an equal tuple that holds a struct | not found |
+
+A Stage 2 is built by the seed, so its own code has the fault. Its Dict calls go to the Rust runtime. That runtime can hash a
+registered struct by value (`value_struct_layout.rs`), but only the JIT registers layouts. Known results on Stage 2
+`12300caf1aed`: `compile --layout-optimize` doubled every function, and `@no_gc(strict)` programs are refused
+(`test/fixtures/repro/bugclose_c1/strict_two_functions.spl`; the site is from reading).
+
+Code that this Stage 2 generates is right: a struct with exactly one 64-bit integer field is keyed by value (Cranelift and
+`run`). `compile` refuses other struct keys. The sites in the compiler are listed in
+`doc/08_tracking/evidence/bugclose_c1c_2026-12-23.md`.
