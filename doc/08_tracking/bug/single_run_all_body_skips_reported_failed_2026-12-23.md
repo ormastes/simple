@@ -1,6 +1,6 @@
 # A spec file whose examples all call `skip()` in the body fails when it is run alone
 
-**Status:** Fixed in source (P3); the close waits for the review of the classification
+**Status:** Closed (P3), 2026-12-23. Repaired by 295bd9d6f3c (PR #19843)
 **Date:** 2026-12-23
 
 `simple test <file>` ended with "Results: 1 total, 0 passed, 1 failed" and exit code 1. The file verdict in the same

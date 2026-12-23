@@ -1,0 +1,1016 @@
+# One connection slot of the FTP server.
+#
+# The pump calls ftp_conn_session() once per slot and reuses the slot for any
+# later connection, control or data; on_open starts from nothing. All state is
+# allocated once and changed in place, names as bytes in fixed buffers
+# (doc/05_design/runtime/memory_analysis/event_scope_reclaim.md section 5).
+
+use std.common.account.{account_find}
+use std.common.ftp.command.{ftp_command_parse}
+use std.common.ftp.data_addr.{
+    FtpDataAddr, ftp_addr_split, ftp_data_addr_admitted, ftp_epsv_render, ftp_eprt_parse, ftp_port_parse, ftp_port_render
+}
+use std.common.ftp.listing.{FtpListEntry, ftp_entry_kind_name, ftp_mlsd_line_render, ftp_time_render}
+use std.common.ftp.path.{ftp_entry_name_admitted, ftp_path_quote, ftp_path_resolve}
+use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_decimal_text}
+use std.common.net.addr.{ip_addr_parse, ip_addr_to_bytes}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.ftp.data_channel.{
+    FtpChannel, fifo_set, fifo_text, fifo_wipe, FTP_JOB_RETR, FTP_JOB_STOR, FTP_JOB_LIST, FTP_JOB_NLST, FTP_JOB_MLSD,
+    FTP_JOB_NONE, FTP_DATA_OK, FTP_DATA_BROKEN, FTP_DATA_LOCAL, FTP_DATA_FULL, FTP_DATA_TOO_BIG,
+    FTP_DATA_WAIT_MS, FTP_PATH_BYTES
+}
+use std.nogc_async_mut.ftp.server_files.{ftp_name_reserved, ftp_path_leaf}
+use std.nogc_async_mut.ftp.server_shared.{FtpServerShared, FtpLogin, FtpVerdict, ftp_server}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSocket, SvcChildEvent, SvcChildPhase, SvcSession, SvcDeadline}
+use std.nogc_async_mut.remote_fs.remote_fs.{remote_path_normalize}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+
+# What the control connection waits for before it takes the next command.
+val WAIT_NONE: i64 = 0
+val WAIT_LOGIN: i64 = 1
+val WAIT_LISTEN: i64 = 2
+val WAIT_TRANSFER: i64 = 3
+val WAIT_PUBLISH: i64 = 4
+val WAIT_LAST_LOOK: i64 = 5
+val WAIT_CHECK: i64 = 6
+
+# Commands sent ahead of their turn; more closes the connection.
+val INPUT_BYTES: i64 = 8192
+# Commands run in one event, so a burst cannot hold up other clients.
+val COMMANDS_PER_EVENT: i64 = 16
+val NAME_BYTES: i64 = 255
+val PASSWORD_BYTES: i64 = 1024
+val PORT_TRIES: i64 = 16
+# A login that has not come to a password check by then may try again later;
+# below the deadline for the whole login.
+val LOGIN_WAIT_MS: i64 = 20000
+val CONNECT_TIMEOUT_MS: i64 = 1000
+# Stream mode ends an upload by closing its connection, and so does the system
+# of a client that was killed; but that closes the control connection too. An
+# upload replaces a file only when the control connection is still there after
+# this time. The timer is the session's own; other connections go on.
+val PUBLISH_WAIT_MS: i64 = 100
+
+fn _reply(code: i64, words: text) -> SvcAction:
+    SvcAction.Send(text_to_bytes("{code} {words}\r\n"))
+
+fn _denied(error: FsError) -> SvcAction:
+    match error:
+        case FsError.NotFound: _reply(550, "No such file or directory")
+        case FsError.AlreadyExists: _reply(550, "Already exists")
+        case FsError.Busy: _reply(550, "Directory not empty")
+        case FsError.NoSpace: _reply(452, "No space left")
+        case FsError.InvalidArg: _reply(553, "Name not allowed")
+        case FsError.IoError(code): _reply(451, "Local error")
+        case _: _reply(550, "Permission denied")
+
+fn _is_kind(entry: FtpListEntry, kind: text) -> bool:
+    ftp_entry_kind_name(entry.kind) == kind
+
+class FtpConn:
+    server: i64                                             # number of the FtpServerShared, which a session must not hold
+    slot: i64
+    channel: FtpChannel                                     # transfer state while the slot is a control connection
+    owner: FtpChannel                                       # the channel in use: another slot's for a data connection
+    socket: SvcSocket
+    kind: i64                                               # 0 = control, else the channel key
+    conn_id: i64
+    peer_addr: ByteFifo
+    local_addr: ByteFifo
+    input: ByteFifo
+    overlong: bool
+    scanned: i64                                            # input bytes known to hold no line end
+    abort_line: i64                                         # during a transfer: start of the last waiting line
+    abort_at: i64                                           # and how far the search for ABOR got
+    budget: i64
+    wait: i64
+    user: ByteFifo
+    password: ByteFifo
+    authed: bool
+    held: bool                                              # counted in shared.waiting
+    failures: i64                                           # logins refused after a check
+    login_until: i64
+    job: i64                                                # of the password check that runs, else 0
+    cwd: ByteFifo
+    rename_from: ByteFifo
+    restart: i64
+    in_place: bool                                          # the upload changes the file itself
+    binary: bool
+    extended_only: bool
+    extended_reply: bool                                    # the open passive command was EPSV
+    port_tries: i64
+    passive_until: i64
+    leaving: bool
+    draining: bool
+
+    static fn new(shared: FtpServerShared, slot: i64) -> FtpConn:
+        val channel = shared.add_slot(slot)
+        FtpConn(server: shared.id, slot: slot, channel: channel, owner: channel, socket: SvcSocket(fd: -1), kind: 0, conn_id: 0, peer_addr: ByteFifo.with_capacity(128),
+            local_addr: ByteFifo.with_capacity(128), input: ByteFifo.with_capacity(INPUT_BYTES), overlong: false,
+            scanned: 0, abort_line: 0, abort_at: 0,
+            budget: 0, wait: WAIT_NONE, user: ByteFifo.with_capacity(NAME_BYTES),
+            password: ByteFifo.with_capacity(PASSWORD_BYTES), authed: false, held: false, failures: 0, login_until: 0, job: 0,
+            cwd: ByteFifo.with_capacity(FTP_PATH_BYTES), rename_from: ByteFifo.with_capacity(FTP_PATH_BYTES),
+            restart: 0, in_place: false, binary: false, extended_only: false, extended_reply: false, port_tries: 0, passive_until: 0,
+            leaving: false, draining: false)
+
+    fn shared() -> FtpServerShared:
+        ftp_server(self.server)
+
+    # Forgets the previous connection of the slot, passwords included.
+    me reset():
+        self.job = 0
+        self.release_place()
+        fifo_wipe(self.input)
+        fifo_wipe(self.password)
+        self.peer_addr.clear()
+        self.local_addr.clear()
+        self.user.clear()
+        self.cwd.clear()
+        self.rename_from.clear()
+        self.kind = 0
+        self.conn_id = 0
+        self.overlong = false
+        self.scanned = 0
+        self.budget = 0
+        self.wait = WAIT_NONE
+        self.authed = false
+        self.failures = 0
+        self.restart = 0
+        self.in_place = false
+        self.binary = false
+        self.extended_only = false
+        self.extended_reply = false
+        self.port_tries = 0
+        self.passive_until = 0
+        self.leaving = false
+        self.draining = false
+        self.owner = self.channel
+
+    # ---- pump events ----
+
+    me on_open(peer: SvcPeer, now_ms: i64) -> [SvcAction]:
+        self.reset()
+        self.kind = peer.kind
+        self.conn_id = peer.conn_id
+        self.socket = peer.socket
+        if self.kind != 0:
+            val owner = self.shared().channel_of(self.kind)
+            if owner < 0:
+                return [SvcAction.Close("transfer is over")]
+            self.owner = self.shared().channels[owner]
+            return self.owner.opened(peer.conn_id, peer.peer_addr, now_ms)
+        self.channel.reset()
+        self.channel.close_home()
+        fifo_set(self.channel.control_peer, peer.peer_addr)
+        fifo_set(self.peer_addr, peer.peer_addr)
+        fifo_set(self.local_addr, peer.local_addr)
+        fifo_set(self.cwd, "/")
+        [_reply(220, "FTP server ready")]
+
+    me on_bytes(data: [u8], now_ms: i64) -> [SvcAction]:
+        if self.kind != 0:
+            if self.owner.key != self.kind:
+                return [SvcAction.Close("transfer is over")]
+            return self.owner.received(data, now_ms)
+        self.budget = COMMANDS_PER_EVENT
+        var out: [SvcAction] = []
+        var at = 0
+        while at < data.len() and not self.leaving:
+            var n = self.input.free_space()
+            if n == 0:
+                self.leaving = true
+                out.push(_reply(421, "Too many commands waiting"))
+                out.push(SvcAction.Close("command queue full"))
+                return out
+            if n > data.len() - at:
+                n = data.len() - at
+            self.input.append_range(data, at, n)
+            at = at + n
+            for action in self.process(now_ms):
+                out.push(action)
+            if self.transferring() and self.abort_waiting():
+                for action in self.abort(now_ms):
+                    out.push(action)
+        out
+
+    me on_sent(bytes: i64, queued: i64, now_ms: i64) -> [SvcAction]:
+        if self.kind == 0:
+            return []
+        if self.owner.key != self.kind:
+            return [SvcAction.Close("transfer is over")]
+        self.owner.flushed_to(queued, now_ms)
+
+    me on_deadline(why: SvcDeadline, now_ms: i64) -> [SvcAction]:
+        match why:
+            case SvcDeadline.Own: self.due(now_ms)
+            case SvcDeadline.Wake: if self.kind != 0: self.due(now_ms) else: []
+            case SvcDeadline.InputEnd: []
+            case SvcDeadline.Drain:
+                if self.kind != 0:
+                    return []
+                # A transfer or an answer that is due comes first, see process.
+                self.draining = true
+                self.budget = COMMANDS_PER_EVENT
+                self.process(now_ms)
+            case _:
+                if self.kind != 0:
+                    return []
+                self.leaving = true
+                [_reply(421, "Timeout, closing the connection")]
+
+    me due(now_ms: i64) -> [SvcAction]:
+        if self.kind != 0:
+            if self.owner.key != self.kind:
+                return [SvcAction.Close("transfer is over")]
+            return self.owner.woken(now_ms)
+        self.budget = COMMANDS_PER_EVENT
+        var out: [SvcAction] = []
+        if self.wait == WAIT_LOGIN:
+            out = self.try_login(now_ms)
+        elif self.wait == WAIT_PUBLISH:
+            # Deadlines run before the sockets are read. One more round, so
+            # that an ABOR or a close that is already here counts.
+            self.wait = WAIT_LAST_LOOK
+            return [SvcAction.SetDeadline(now_ms)]
+        elif self.wait == WAIT_LAST_LOOK:
+            out = self.end_job()
+        elif self.passive_until > 0 and now_ms >= self.passive_until:
+            out = if self.wait == WAIT_TRANSFER: self.finish_job(now_ms) else: self.drop_channel()
+        elif self.passive_until > 0:
+            # process() used the only deadline to go on with a burst.
+            out.push(SvcAction.SetDeadline(self.passive_until))
+        for action in self.process(now_ms):
+            out.push(action)
+        out
+
+    me on_child(event: SvcChildEvent, now_ms: i64) -> [SvcAction]:
+        if self.kind != 0 or event.kind != self.channel.key:
+            return match event.phase:
+                case SvcChildPhase.Listening: [SvcAction.CloseListener(event.listener_id)]
+                case _: []
+        self.budget = COMMANDS_PER_EVENT
+        var out = match event.phase:
+            case SvcChildPhase.Listening: self.listening(event, now_ms)
+            case SvcChildPhase.Opened: self.data_connected(event.conn_id)
+            case SvcChildPhase.Failed: self.data_failed(now_ms)
+            case SvcChildPhase.Refused: self.data_refused(event, now_ms)
+            case SvcChildPhase.Closed: self.data_closed(event.conn_id, now_ms)
+        for action in self.process(now_ms):
+            out.push(action)
+        out
+
+    me on_close(reason: text, now_ms: i64):
+        if self.kind != 0:
+            if self.owner.key == self.kind and self.owner.connected and self.owner.conn_id == self.conn_id:
+                self.owner.closed(reason)
+        else:
+            # A transfer that has not finished is dropped, an upload removed.
+            if self.transferring():
+                self.audit_incomplete("control connection closed")
+            self.channel.reset()
+            self.channel.close_home()
+        self.reset()
+
+    # ---- command lines ----
+
+    # Position of the next line end, or -1. Bytes are looked at once, however
+    # slowly the line arrives.
+    me line_end() -> i64:
+        while self.scanned < self.input.len():
+            if self.input.at(self.scanned) == 10u8:
+                val end = self.scanned
+                self.scanned = 0
+                return end
+            self.scanned = self.scanned + 1
+        -1
+
+    # Runs waiting commands until one has to wait. An over-long line is
+    # answered once and skipped up to its end.
+    me process(now_ms: i64) -> [SvcAction]:
+        var out: [SvcAction] = []
+        if self.draining and self.wait == WAIT_NONE and not self.leaving:
+            self.leaving = true
+            return [_reply(421, "The server is stopping"), SvcAction.Close("drain")]
+        while self.wait == WAIT_NONE and not self.leaving:
+            val end = self.line_end()
+            if end < 0 or end > FTP_MAX_LINE_BYTES + 1:
+                if end >= 0 or self.input.len() > FTP_MAX_LINE_BYTES + 1:
+                    if not self.overlong:
+                        out.push(_reply(500, "Command line too long"))
+                    self.overlong = end < 0
+                    if end < 0: self.input.clear() else: self.input.discard(end + 1)
+                    self.scanned = 0
+                    continue
+                return out
+            if self.budget <= 0:
+                out.push(SvcAction.SetDeadline(now_ms + 1))
+                return out
+            self.budget = self.budget - 1
+            val line = self.input.take(end + 1)
+            if self.overlong:
+                self.overlong = false
+                continue
+            for action in self.run_line(line, now_ms):
+                out.push(action)
+        out
+
+    me run_line(line: [u8], now_ms: i64) -> [SvcAction]:
+        match ftp_command_parse(line):
+            case Err(why): [_reply(500, "Bad command: " + why)]
+            case Ok(command):
+                val verb = command.0
+                val argument = command.1
+                val actions = if self.authed: self.run(verb, argument, now_ms) else: self.run_before_login(verb, argument, now_ms)
+                if verb != "RNFR":
+                    self.rename_from.clear()
+                actions
+
+    # Commands that do not depend on a login; no actions: not one of them.
+    me run_common(verb: text, argument: text) -> [SvcAction]:
+        match verb:
+            case "QUIT":
+                self.leaving = true
+                [_reply(221, "Goodbye"), SvcAction.Close("quit")]
+            case "NOOP": [_reply(200, "OK")]
+            case "SYST": [_reply(215, "UNIX Type: L8")]
+            case "HELP": [_reply(214, "See RFC 959, 2389, 2428 and 3659")]
+            case "FEAT": [SvcAction.Send(text_to_bytes(self.features()))]
+            case "OPTS": [if argument.upper() == "UTF8 ON" or argument.upper() == "UTF8": _reply(200, "UTF8 is on") else: _reply(501, "Option not supported")]
+            case "AUTH": [_reply(502, "TLS is not available")]
+            case "PBSZ": [_reply(502, "TLS is not available")]
+            case "PROT": [_reply(502, "TLS is not available")]
+            case _: []
+
+    fn features() -> text:
+        val active = if self.shared().options.active_mode: " EPRT\r\n" else: ""
+        "211-Features:\r\n{active} EPSV\r\n MDTM\r\n MLST type*;size*;modify*;UNIX.mode*;\r\n REST STREAM\r\n SIZE\r\n TVFS\r\n UTF8\r\n211 End\r\n"
+
+    # Lane L9: with TLS configured, USER and PASS are refused here with 534
+    # until AUTH TLS (run_common) has finished.
+    me run_before_login(verb: text, argument: text, now_ms: i64) -> [SvcAction]:
+        if verb == "USER":
+            if argument == "" or not fifo_set(self.user, argument):
+                self.user.clear()
+                return [_reply(501, "Bad user name")]
+            return [_reply(331, "Password required")]
+        if verb == "PASS":
+            if self.user.len() == 0:
+                return [_reply(503, "Send USER first")]
+            fifo_set(self.password, argument)
+            self.login_until = now_ms + LOGIN_WAIT_MS
+            return self.try_login(now_ms)
+        val common = self.run_common(verb, argument)
+        if common.len() > 0: common else: [_reply(530, "Please log in")]
+
+    # ---- login ----
+
+    me try_login(now_ms: i64) -> [SvcAction]:
+        self.take_login(self.shared().login(fifo_text(self.peer_addr), fifo_text(self.user),
+            self.password.peek(PASSWORD_BYTES), self.held, now_ms), now_ms)
+
+    # The answer to a password check. Commands that came before it waited.
+    me on_password(job: i64, verdict: FtpVerdict, now_ms: i64) -> [SvcAction]:
+        if job != self.job or job == 0:
+            return []
+        self.job = 0
+        self.budget = COMMANDS_PER_EVENT
+        var out = self.take_login(self.shared().answered(job, verdict, now_ms), now_ms)
+        for action in self.process(now_ms):
+            out.push(action)
+        out
+
+    me take_login(result: FtpLogin, now_ms: i64) -> [SvcAction]:
+        val name = fifo_text(self.user)
+        self.wait = WAIT_NONE
+        match result:
+            case FtpLogin.Checking:
+                # The password stays for a busy checker, see answered.
+                self.release_place()
+                self.job = self.shared().jobs
+                self.wait = WAIT_CHECK
+                []
+            case FtpLogin.Wait(until_ms):
+                if until_ms > self.login_until:
+                    return self.take_login(FtpLogin.Busy, now_ms)
+                if not self.held:
+                    self.held = true
+                    val shared = self.shared()
+                    shared.waiting = shared.waiting + 1
+                self.wait = WAIT_LOGIN
+                [SvcAction.LoginDelay(until_ms - now_ms), SvcAction.SetDeadline(until_ms)]
+            case FtpLogin.Busy:
+                self.end_login()
+                self.shared().turned_away(fifo_text(self.peer_addr), name, "denied", "too many logins", now_ms)
+                self.leaving = true
+                [_reply(421, "Too many logins, try again later"), SvcAction.Close("login queue full")]
+            case FtpLogin.Unchecked:
+                self.end_login()
+                self.shared().turned_away(fifo_text(self.peer_addr), name, "error", "password not checked", now_ms)
+                self.leaving = true
+                [_reply(421, "Service not available, try again later"), SvcAction.Close("password not checked")]
+            case FtpLogin.Broken:
+                self.end_login()
+                self.audit("auth", "", "error", "login throttle not saved")
+                self.leaving = true
+                [_reply(421, "Service not available"), SvcAction.Close("throttle not saved")]
+            case FtpLogin.Refused:
+                self.end_login()
+                self.refuse_login("auth", "", "denied", "attempt {self.failures + 1}")
+            case FtpLogin.NoRole:
+                self.end_login()
+                self.refuse_login("login", self.home_of(name), "denied", "role ftp missing")
+            case FtpLogin.Accepted:
+                self.end_login()
+                self.enter(name)
+
+    # The one entry of a login that was checked and refused is stored before
+    # the client hears of it. SvcAction.AuthFailed is not used: the pump would
+    # write its entry after the reply, and a second one for the same login.
+    me refuse_login(action: text, target: text, outcome: text, reason: text) -> [SvcAction]:
+        self.failures = self.failures + 1
+        if not self.audit(action, target, outcome, reason):
+            return self.unrecorded_login()
+        if self.failures < self.shared().failures_max:
+            return [_reply(530, "Login incorrect")]
+        self.leaving = true
+        [_reply(530, "Login incorrect"), SvcAction.Close("max_auth_attempts")]
+
+    me unrecorded_login() -> [SvcAction]:
+        self.leaving = true
+        [_reply(421, "Service not available"), SvcAction.Close("audit failed")]
+
+    me end_login():
+        fifo_wipe(self.password)
+        self.release_place()
+
+    me release_place():
+        if self.held:
+            self.held = false
+            val shared = self.shared()
+            shared.waiting = shared.waiting - 1
+
+    fn home_of(name: text) -> text:
+        match account_find(self.shared().accounts, name):
+            case Some(record): record.home
+            case None: ""
+
+    me enter(name: text) -> [SvcAction]:
+        val home = self.home_of(name)
+        val open_home = self.channel.files.open_home
+        if open_home(home).is_err():
+            return self.refuse_login("login", home, "error", "home is not available")
+        # The entry of the pump for Authenticated is written after the reply
+        # left, too late to refuse the login.
+        if not self.audit("login", home, "ok", ""):
+            self.channel.close_home()
+            return self.unrecorded_login()
+        self.authed = true
+        [SvcAction.Authenticated(name), _reply(230, "Logged in")]
+
+    # False: not stored, so the operation must not happen.
+    fn audit(action: text, target: text, outcome: text, reason: text) -> bool:
+        val store = self.shared().audit
+        store(SvcAuditEvent(service: "ftpd", peer_addr: fifo_text(self.peer_addr), principal: fifo_text(self.user),
+            action: action, target: target, outcome: outcome, reason: reason)).is_ok()
+
+    # ---- commands after login ----
+
+    me run(verb: text, argument: text, now_ms: i64) -> [SvcAction]:
+        val common = self.run_common(verb, argument)
+        if common.len() > 0:
+            return common
+        match verb:
+            case "USER": [_reply(503, "Already logged in")]
+            case "PASS": [_reply(503, "Already logged in")]
+            case "PWD": [_reply(257, ftp_path_quote(fifo_text(self.cwd)) + " is the current directory")]
+            case "XPWD": [_reply(257, ftp_path_quote(fifo_text(self.cwd)) + " is the current directory")]
+            case "CWD": self.change_dir(argument)
+            case "CDUP": self.change_dir("..")
+            case "TYPE": self.set_type(argument.upper())
+            case "MODE": [if argument.upper() == "S": _reply(200, "Stream mode") else: _reply(504, "Only stream mode")]
+            case "STRU": [if argument.upper() == "F": _reply(200, "File structure") else: _reply(504, "Only file structure")]
+            case "ALLO": [_reply(202, "Not needed")]
+            case "STAT": [if argument == "": _reply(211, "Logged in, no transfer running") else: _reply(504, "Use LIST")]
+            case "REST": self.set_restart(argument)
+            case "PASV": self.passive(false, now_ms)
+            case "EPSV": self.extended_passive(argument.upper(), now_ms)
+            case "PORT": self.active(argument, false)
+            case "EPRT": self.active(argument, true)
+            case "SIZE": self.show_fact(argument, true)
+            case "MDTM": self.show_fact(argument, false)
+            case "MLST": self.show_entry(argument)
+            case "RETR": self.retrieve(argument)
+            case "STOR": self.store(argument, false)
+            case "APPE": self.store(argument, true)
+            case "LIST": self.list(argument, FTP_JOB_LIST)
+            case "NLST": self.list(argument, FTP_JOB_NLST)
+            case "MLSD": self.list(argument, FTP_JOB_MLSD)
+            case "ABOR": [_reply(226, "No transfer running")]
+            case "DELE": self.delete(argument, false)
+            case "RMD": self.delete(argument, true)
+            case "XRMD": self.delete(argument, true)
+            case "MKD": self.make_dir(argument)
+            case "XMKD": self.make_dir(argument)
+            case "RNFR": self.rename_source(argument)
+            case "RNTO": self.rename_target(argument)
+            case _: [_reply(502, "Command not implemented")]
+
+    # Absolute path below the home. The file layer confines on its own; this
+    # refuses what can be seen from the text alone.
+    fn resolve(argument: text) -> Result<text, FsError>:
+        if argument == "":
+            return Err(FsError.InvalidArg)
+        val joined = if argument.starts_with("/"): argument else: fifo_text(self.cwd) + "/" + argument
+        val path = remote_path_normalize("/", joined)?
+        if path.byte_len() > FTP_PATH_BYTES:
+            return Err(FsError.InvalidArg)
+        for part in path.split("/"):
+            if part != "" and not ftp_entry_name_admitted(part):
+                return Err(FsError.InvalidArg)
+            if ftp_name_reserved(part):
+                return Err(FsError.NotFound)
+        Ok(path)
+
+    # Reply to a refused path; an attempt to leave the home is audited.
+    fn refuse(error: FsError, action: text, argument: text) -> [SvcAction]:
+        match error:
+            case FsError.PathTraversal: self.audit(action, argument, "denied", "outside home")
+            case _: false
+        [_denied(error)]
+
+    fn entry(path: text) -> Result<FtpListEntry, FsError>:
+        val stat = self.channel.files.stat
+        stat(path)
+
+    # `..` at the top stays there.
+    me change_dir(argument: text) -> [SvcAction]:
+        val target = ftp_path_resolve(fifo_text(self.cwd), argument)
+        val checked = self.resolve(if argument == "": "" else: target)
+        match checked:
+            case Err(error): self.refuse(error, "open", argument)
+            case Ok(path):
+                match self.entry(path):
+                    case Err(error): self.refuse(error, "open", argument)
+                    case Ok(found):
+                        if not _is_kind(found, "dir"):
+                            return [_reply(550, "Not a directory")]
+                        fifo_set(self.cwd, path)
+                        [_reply(250, "Directory changed")]
+
+    me set_type(name: text) -> [SvcAction]:
+        if name == "A" or name == "A N":
+            self.binary = false
+            return [_reply(200, "Type is ASCII, for listings only")]
+        if name == "I" or name == "L 8":
+            self.binary = true
+            return [_reply(200, "Type is binary")]
+        [_reply(504, "Type not supported")]
+
+    me set_restart(argument: text) -> [SvcAction]:
+        val offset = ftp_decimal_text(argument, 9223372036854775807)
+        if offset < 0:
+            return [_reply(501, "Bad offset")]
+        self.restart = offset
+        [_reply(350, "Restarting at {offset}")]
+
+    fn show_fact(argument: text, size: bool) -> [SvcAction]:
+        if size and not self.binary:
+            return [_reply(550, "SIZE needs TYPE I")]
+        match self.resolve(argument):
+            case Err(error): self.refuse(error, "read", argument)
+            case Ok(path):
+                match self.entry(path):
+                    case Err(error): self.refuse(error, "read", argument)
+                    case Ok(found):
+                        if not _is_kind(found, "file"):
+                            return [_reply(550, "Not a file")]
+                        [_reply(213, if size: "{found.size}" else: ftp_time_render(found.mtime_us))]
+
+    fn show_entry(argument: text) -> [SvcAction]:
+        match self.resolve(if argument == "": "." else: argument):
+            case Err(error): self.refuse(error, "read", argument)
+            case Ok(path):
+                match self.entry(path):
+                    case Err(error): self.refuse(error, "read", argument)
+                    case Ok(found):
+                        val named = FtpListEntry(name: path, kind: found.kind, size: found.size, mtime_us: found.mtime_us, mode: found.mode)
+                        [SvcAction.Send(text_to_bytes("250-Listing\r\n " + ftp_mlsd_line_render(named) + "\r\n250 End\r\n"))]
+
+    # ---- changes: audited before they happen, and again when they fail ----
+
+    fn changed(result: Result<(), FsError>, action: text, target: text, done: SvcAction) -> [SvcAction]:
+        match result:
+            case Ok(_):
+                self.audit(action, target, "ok", "")
+                [done]
+            case Err(error):
+                self.audit(action, target, "error", "failed")
+                [_denied(error)]
+
+    fn unaudited() -> [SvcAction]:
+        [_reply(451, "Refused: the audit log is not available")]
+
+    fn delete(argument: text, is_dir: bool) -> [SvcAction]:
+        match self.resolve(argument):
+            case Err(error): self.refuse(error, "delete", argument)
+            case Ok(path):
+                if path == "/":
+                    return [_reply(550, "Permission denied")]
+                if not self.audit("delete", path, "begin", ""):
+                    return self.unaudited()
+                val remove = self.channel.files.remove
+                self.changed(remove(path, is_dir), "delete", path, _reply(250, "Deleted"))
+
+    fn make_dir(argument: text) -> [SvcAction]:
+        match self.resolve(argument):
+            case Err(error): self.refuse(error, "write", argument)
+            case Ok(path):
+                if not self.audit("write", path, "begin", "mkdir"):
+                    return self.unaudited()
+                val mkdir = self.channel.files.mkdir
+                self.changed(mkdir(path), "write", path, _reply(257, ftp_path_quote(path) + " created"))
+
+    me rename_source(argument: text) -> [SvcAction]:
+        self.rename_from.clear()
+        match self.resolve(argument):
+            case Err(error): self.refuse(error, "rename", argument)
+            case Ok(path):
+                val found = self.entry(path)
+                if path == "/" or found.is_err():
+                    return [_reply(550, "No such file or directory")]
+                fifo_set(self.rename_from, path)
+                [_reply(350, "Send RNTO")]
+
+    fn rename_target(argument: text) -> [SvcAction]:
+        if self.rename_from.len() == 0:
+            return [_reply(503, "Send RNFR first")]
+        val source = fifo_text(self.rename_from)
+        match self.resolve(argument):
+            case Err(error): self.refuse(error, "rename", argument)
+            case Ok(path):
+                val both = source + " -> " + path
+                if not self.audit("rename", source, "begin", "to " + path):
+                    return self.unaudited()
+                val rename = self.channel.files.rename
+                self.changed(rename(source, path), "rename", both, _reply(250, "Renamed"))
+
+    # ---- data connections ----
+
+    me passive(extended: bool, now_ms: i64) -> [SvcAction]:
+        if self.extended_only and not extended:
+            return [_reply(501, "Only EPSV after EPSV ALL")]
+        var out = self.drop_channel()
+        self.channel.renew(self.slot)
+        self.port_tries = 0
+        self.extended_reply = extended
+        for action in self.listen_next():
+            out.push(action)
+        out
+
+    me extended_passive(argument: text, now_ms: i64) -> [SvcAction]:
+        if argument == "ALL":
+            self.extended_only = true
+            return [_reply(200, "Only EPSV from now on")]
+        if argument != "":
+            val family = if self.local_host().contains(":"): "2" else: "1"
+            if argument != family:
+                return [_reply(522, "Use ({family})")]
+        self.passive(true, now_ms)
+
+    fn local_host() -> text:
+        _host_of(fifo_text(self.local_addr))
+
+    # Listens on the address the client already reached.
+    me listen_next() -> [SvcAction]:
+        val host = self.local_host()
+        val port = self.shared().pick_port()
+        if host == "" or port == 0 or self.port_tries >= PORT_TRIES or (host.contains(":") and not self.extended_reply):
+            self.wait = WAIT_NONE
+            self.channel.reset()
+            return [_reply(425, "Cannot open a passive port")]
+        self.port_tries = self.port_tries + 1
+        self.channel.port = port
+        self.wait = WAIT_LISTEN
+        val addr = if host.contains(":"): "[{host}]:{port}" else: "{host}:{port}"
+        [SvcAction.Listen(addr, self.channel.key)]
+
+    me listening(event: SvcChildEvent, now_ms: i64) -> [SvcAction]:
+        self.wait = WAIT_NONE
+        val port = match ftp_addr_split(event.local_addr):
+            case Ok(addr): addr.port
+            case Err(_): self.channel.port
+        self.channel.listener_id = event.listener_id
+        self.channel.port = port
+        self.passive_until = now_ms + FTP_DATA_WAIT_MS
+        val armed = SvcAction.SetDeadline(self.passive_until)
+        if self.extended_reply:
+            return [_reply(229, "Entering Extended Passive Mode " + ftp_epsv_render(port)), armed]
+        match ftp_port_render(FtpDataAddr(host: self.local_host(), port: port)):
+            case Ok(numbers): [_reply(227, "Entering Passive Mode ({numbers})"), armed]
+            case Err(_): self.drop_with(_reply(425, "Cannot open a passive port"))
+
+    me active(argument: text, extended: bool) -> [SvcAction]:
+        if not self.shared().options.active_mode:
+            return [_reply(502, "Active mode is off, use passive mode")]
+        if self.extended_only:
+            return [_reply(501, "Only EPSV after EPSV ALL")]
+        val parsed = if extended: ftp_eprt_parse(argument) else: ftp_port_parse(argument)
+        match parsed:
+            case Err(_): [_reply(501, "Bad address")]
+            case Ok(addr):
+                val wanted = if addr.host.contains(":"): "[{addr.host}]:{addr.port}" else: "{addr.host}:{addr.port}"
+                if not ftp_data_addr_admitted(fifo_text(self.peer_addr), wanted):
+                    self.audit("open", wanted, "denied", "data address")
+                    return [_reply(501, "Only your own address and ports from 1024")]
+                val out = self.drop_with(_reply(200, "OK"))
+                self.channel.renew(self.slot)
+                self.channel.active = true
+                self.channel.port = addr.port
+                out
+
+    me data_connected(conn_id: i64) -> [SvcAction]:
+        val listener_id = self.channel.listener_id
+        if listener_id < 0 or not self.channel.connected or conn_id != self.channel.conn_id:
+            return []
+        self.channel.listener_id = -1
+        self.passive_until = 0
+        [SvcAction.CloseListener(listener_id), SvcAction.SetDeadline(0)]
+
+    # The pump refused a connection because of a limit. A stranger's changes
+    # nothing: the passive port stays open for the client until its deadline.
+    me data_refused(event: SvcChildEvent, now_ms: i64) -> [SvcAction]:
+        if self.channel.connected or (not self.channel.active and not ftp_data_addr_admitted(fifo_text(self.peer_addr), event.peer_addr)):
+            return []
+        self.data_failed(now_ms)
+
+    # A port could not be opened or the client not reached.
+    me data_failed(now_ms: i64) -> [SvcAction]:
+        if self.wait == WAIT_LISTEN:
+            return self.listen_next()
+        if self.wait == WAIT_TRANSFER: self.finish_job(now_ms) else: self.drop_channel()
+
+    me data_closed(conn_id: i64, now_ms: i64) -> [SvcAction]:
+        if not self.channel.connected or conn_id != self.channel.conn_id:
+            return []
+        if self.wait == WAIT_TRANSFER: self.finish_job(now_ms) else: self.drop_channel()
+
+    # Ends the use of the channel; a data connection still open is woken and
+    # closes itself, as its key is no longer valid.
+    me drop_channel() -> [SvcAction]:
+        var out: [SvcAction] = []
+        if self.channel.listener_id >= 0:
+            out.push(SvcAction.CloseListener(self.channel.listener_id))
+        if self.passive_until > 0:
+            out.push(SvcAction.SetDeadline(0))
+        self.passive_until = 0
+        if self.channel.connected:
+            out.push(SvcAction.Wake(self.channel.conn_id))
+        self.channel.reset()
+        out
+
+    me drop_with(reply: SvcAction) -> [SvcAction]:
+        var out = self.drop_channel()
+        out.push(reply)
+        out
+
+    # ---- transfers ----
+
+    # Reply that refuses a transfer now, or none.
+    fn transfer_refusal() -> [SvcAction]:
+        if self.channel.key == 0:
+            return [_reply(425, "Use PASV or EPSV first")]
+        []
+
+    me begin(job: i64, path: text, already: i64) -> [SvcAction]:
+        self.channel.begin_job(job, path, already)
+        self.wait = WAIT_TRANSFER
+        self.abort_line = 0
+        self.abort_at = 0
+        if self.channel.connected:
+            return [_reply(150, "Opening data connection"), SvcAction.Wake(self.channel.conn_id)]
+        if not self.channel.active:
+            return [_reply(150, "Opening data connection")]
+        val host = _host_of(fifo_text(self.peer_addr))
+        val port = self.channel.port
+        val addr = if host.contains(":"): "[{host}]:{port}" else: "{host}:{port}"
+        [_reply(150, "Opening data connection"), SvcAction.Connect(addr, self.channel.key, CONNECT_TIMEOUT_MS)]
+
+    me retrieve(argument: text) -> [SvcAction]:
+        val offset = self.restart
+        self.restart = 0
+        val refusal = self.transfer_refusal()
+        if refusal.len() > 0:
+            return refusal
+        if not self.binary:
+            return self.drop_with(_reply(504, "File transfer needs TYPE I"))
+        match self.resolve(argument):
+            case Err(error): self.refuse_transfer(error, "read", argument)
+            case Ok(path):
+                if not self.audit("read", path, "begin", "offset {offset}"):
+                    return self.drop_with(_reply(451, "Refused: the audit log is not available"))
+                val open_read = self.channel.files.open_read
+                match open_read(path, offset):
+                    case Ok(_): self.begin(FTP_JOB_RETR, path, 0)
+                    case Err(FsError.InvalidArg):
+                        self.audit("read", path, "error", "offset {offset} is past the end")
+                        self.drop_with(_reply(554, "Offset is past the end of the file"))
+                    case Err(error): self.refuse_transfer(error, "read", argument)
+
+    me refuse_transfer(error: FsError, action: text, argument: text) -> [SvcAction]:
+        self.audit(action, argument, "error", "not opened")
+        var out = self.drop_channel()
+        for reply in self.refuse(error, action, argument):
+            out.push(reply)
+        out
+
+    # A new upload appears under its name only when it is complete. Appending
+    # (APPE, or REST at the end of the file) changes the file in place, so an
+    # interrupted one keeps what arrived and can be resumed again.
+    me store(argument: text, append: bool) -> [SvcAction]:
+        val offset = self.restart
+        self.restart = 0
+        val refusal = self.transfer_refusal()
+        if refusal.len() > 0:
+            return refusal
+        if not self.binary:
+            return self.drop_with(_reply(504, "File transfer needs TYPE I"))
+        match self.resolve(argument):
+            case Err(error): self.refuse_transfer(error, "write", argument)
+            case Ok(path):
+                val size = match self.entry(path):
+                    case Ok(found): if _is_kind(found, "dir"): -1 elif _is_kind(found, "file"): found.size else: 0
+                    case Err(_): 0
+                if size < 0:
+                    return self.drop_with(_reply(550, "Is a directory"))
+                if offset > 0 and offset != size:
+                    return self.drop_with(_reply(554, "Uploads restart only at the end of the file ({size})"))
+                if not self.audit("write", path, "begin", if append or offset > 0: "append at {size}" else: ""):
+                    return self.drop_with(_reply(451, "Refused: the audit log is not available"))
+                match self.open_upload(path, append, offset):
+                    case Ok(at): self.begin(FTP_JOB_STOR, path, at)
+                    case Err(error): self.refuse_transfer(error, "write", argument)
+
+    me open_upload(path: text, append: bool, offset: i64) -> Result<i64, FsError>:
+        val open_write = self.channel.files.open_write
+        self.in_place = true
+        if offset > 0:
+            val at = open_write(path, true)?
+            return if at == offset: Ok(at) else: Err(FsError.Busy)
+        if append:
+            match open_write(path, true):
+                case Ok(at): return Ok(at)
+                case Err(FsError.NotFound): pass_do_nothing
+                case Err(error): return Err(error)
+        self.in_place = false
+        open_write(path, false)
+
+    me list(argument: text, job: i64) -> [SvcAction]:
+        self.restart = 0
+        val refusal = self.transfer_refusal()
+        if refusal.len() > 0:
+            return refusal
+        val name = _without_options(argument)
+        match self.resolve(if name == "": "." else: name):
+            case Err(error): self.refuse_transfer(error, "read", name)
+            case Ok(path):
+                val list_open = self.channel.files.list_open
+                match list_open(path):
+                    case Err(error): self.refuse_transfer(error, "read", name)
+                    # Only NLST shows the directory, the way the client named it.
+                    case Ok(_): self.begin(job, if job == FTP_JOB_NLST and name != "/": _without_slash(name) else: "", 0)
+
+    # From the 150 to the reply that ends the transfer.
+    fn transferring() -> bool:
+        self.wait == WAIT_TRANSFER or self.wait == WAIT_PUBLISH or self.wait == WAIT_LAST_LOOK
+
+    # True when an ABOR arrived among the commands that wait for the transfer.
+    me abort_waiting() -> bool:
+        while self.abort_at < self.input.len():
+            val at = self.abort_at
+            self.abort_at = at + 1
+            if self.input.at(at) == 10u8:
+                var start = self.abort_line
+                self.abort_line = at + 1
+                while start < at and (self.input.at(start) as i64) >= 0xF0:
+                    start = start + 1
+                if at - start <= 5 and at - start >= 4 and self.upper_at(start) == 65 and self.upper_at(start + 1) == 66 and
+                    self.upper_at(start + 2) == 79 and self.upper_at(start + 3) == 82:
+                    return true
+        false
+
+    fn upper_at(i: i64) -> i64:
+        val c = self.input.at(i) as i64
+        if c >= 97 and c <= 122: c - 32 else: c
+
+    # The ABOR line itself is answered in its turn, after the 426.
+    me abort(now_ms: i64) -> [SvcAction]:
+        self.channel.cancel = true
+        # The data connection of a complete upload is gone already.
+        val received = self.wait != WAIT_TRANSFER
+        if self.channel.connected and not received:
+            return [SvcAction.Wake(self.channel.conn_id)]
+        self.channel.done = false
+        var out = self.end_job()
+        for action in self.process(now_ms):
+            out.push(action)
+        out
+
+    # The data connection is gone, or never came.
+    me finish_job(now_ms: i64) -> [SvcAction]:
+        if self.channel.job == FTP_JOB_STOR and self.channel.done and not self.in_place:
+            self.wait = WAIT_PUBLISH
+            val replaces = self.entry(fifo_text(self.channel.path)).is_ok()
+            return [SvcAction.SetDeadline(if replaces: now_ms + PUBLISH_WAIT_MS else: now_ms)]
+        self.end_job()
+
+    fn audit_incomplete(why: text):
+        val job = self.channel.job
+        if job == FTP_JOB_STOR or job == FTP_JOB_RETR:
+            self.audit(if job == FTP_JOB_STOR: "write" else: "read", fifo_text(self.channel.path), "error",
+                "{why}, {self.channel.bytes} bytes")
+
+    me end_job() -> [SvcAction]:
+        self.wait = WAIT_NONE
+        val channel = self.channel
+        # Asked at the last moment: after a busy spell of the server the end of
+        # the control connection may have arrived but not been read yet.
+        val peer_left = self.shared().peer_left
+        if channel.job == FTP_JOB_STOR and channel.done and (self.socket.fd < 0 or peer_left(self.socket.fd)):
+            channel.done = false
+            channel.error = FTP_DATA_BROKEN
+        val path = fifo_text(channel.path)
+        val job = channel.job
+        val action = if job == FTP_JOB_STOR: "write" else: "read"
+        val amount = "{channel.bytes} bytes"
+        val file_job = job == FTP_JOB_STOR or job == FTP_JOB_RETR
+        if not channel.done:
+            val reply = if not channel.connected: _reply(if channel.cancel: 426 else: 425, "No data connection")
+                elif channel.cancel: _reply(426, "Transfer aborted")
+                elif channel.error == FTP_DATA_FULL: _reply(452, "No space left")
+                elif channel.error == FTP_DATA_TOO_BIG: _reply(552, "Larger than this server accepts")
+                elif channel.error == FTP_DATA_LOCAL: _reply(451, "Local error")
+                else: _reply(426, "Data connection broke")
+            self.audit_incomplete("incomplete")
+            return self.drop_with(reply)
+        if file_job and not self.audit(action, path, "ok", amount):
+            return self.drop_with(_reply(451, "Refused: the audit log is not available"))
+        if job == FTP_JOB_STOR:
+            val finish_write = channel.files.finish_write
+            match finish_write(path):
+                case Ok(_): pass_do_nothing
+                case Err(error):
+                    self.audit(action, path, "error", "not published")
+                    return self.drop_with(_denied(error))
+        self.drop_with(_reply(226, "Transfer complete"))
+
+# Host of `host:port`, "" when malformed. A dual-stack listener reports an
+# IPv4 client as ::ffff:a.b.c.d; it speaks PASV and PORT, so give it a.b.c.d.
+fn _host_of(addr: text) -> text:
+    val host = match ftp_addr_split(addr):
+        case Ok(parts): parts.host
+        case Err(_): ""
+    val bytes = match ip_addr_parse(host):
+        case Ok(parsed): ip_addr_to_bytes(parsed)
+        case Err(_): return ""
+    if bytes.len() != 16 or bytes[10] != 0xFFu8 or bytes[11] != 0xFFu8:
+        return host
+    for i in 0..10:
+        if bytes[i] != 0u8:
+            return host
+    "{bytes[12]}.{bytes[13]}.{bytes[14]}.{bytes[15]}"
+
+# "-la dir" to "dir": listings have one format.
+fn _without_options(argument: text) -> text:
+    var rest = argument
+    while rest.starts_with("-"):
+        var i = 0
+        while i < rest.byte_len() and rest.byte_at(i) != 32:
+            i = i + 1
+        rest = if i + 1 < rest.byte_len(): rest.slice(i + 1, rest.byte_len()) else: ""
+    rest
+
+fn _without_slash(path: text) -> text:
+    if path.ends_with("/"): path.slice(0, path.byte_len() - 1) else: path
+
+# @allow(primitive_api) reason: the slot index is what the service pump hands to every session factory.
+pub fn ftp_conn_session(shared: FtpServerShared, slot: i64) -> SvcSession:
+    """The session of one pump slot; called once per slot."""
+    ftp_session_of(FtpConn.new(shared, slot))
+
+fn ftp_session_of(conn: FtpConn) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: conn.on_open(peer, now),
+        on_bytes: \data, now: conn.on_bytes(data, now),
+        on_sent: \bytes, queued, now: conn.on_sent(bytes, queued, now),
+        on_deadline: \why, now: conn.on_deadline(why, now),
+        on_child: \event, now: conn.on_child(event, now),
+        on_close: \reason, now: conn.on_close(reason, now),
+        # Lines have their own bound (process), answered with 500.
+        pending_frame_bytes: \: 0
+    )
+
+export ftp_conn_session
