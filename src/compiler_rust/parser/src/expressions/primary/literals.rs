@@ -120,8 +120,10 @@ impl<'a> Parser<'a> {
                 let mut result_parts = Vec::new();
                 let mut bad_holes: Vec<String> = Vec::new();
                 let mut python_format_holes: Vec<String> = Vec::new();
+                let inherited_ho_arg_depth = self.ho_arg_depth;
                 let parse_complete_expr = |source: &str| {
                     let mut parser = Parser::new_expression(source);
+                    parser.ho_arg_depth = inherited_ho_arg_depth;
                     match parser.parse_expression() {
                         Ok(expr) if parser.is_at_end() || matches!(parser.current.kind, TokenKind::Eof) => Some(expr),
                         _ => None,
