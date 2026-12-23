@@ -21,6 +21,7 @@
 use app.io.mod (file_exists, file_read, file_delete, file_size, dir_create, dir_exists)
 use std.nogc_sync_mut.io.file_ops.{file_append, file_fsync, file_lock, file_unlock, file_write_text_at}
 use std.convert.{try_parse_int}
+use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.driver.scv.core.{scv_meta_dir, scv_metadata_path_safe}
 use compiler.driver.scv.store.{scv_write_text}
 
@@ -44,7 +45,12 @@ fn scv_identity_lock_path(root: text) -> text:
 # is finished first; -1 when that fails, because nothing may be written on top.
 fn scv_identity_lock_acquire(root: text) -> i64:
     val handle = scv_identity_lock_only(root)
-    if handle >= 0 and scv_identity_finish_pending(root).error != "":
+    if handle < 0:
+        return handle
+    val pending = scv_identity_finish_pending(root)
+    if pending.error != "":
+        # The writers only return "" for this, so the reason is told here.
+        eprint("scv identity: nothing is written, an earlier correction is not finished: {pending.error}")
         scv_identity_lock_release(handle)
         return -1
     handle
@@ -102,8 +108,17 @@ fn scv_identity_commit_change(root: text, change: ScvIdentityChange) -> ScvIdent
 fn _scv_identity_write_log_at(path: text, offset: i64, content: text) -> bool:
     file_write_text_at(path, offset, content) == content.byte_len() and file_fsync(path)
 
+# It stays for a person to look at: it may be all that is known of a change that
+# was half written. doc/05_design/app/tools/scv.md, "Unfinished identity correction".
+fn _scv_identity_pending_unreadable(path: text) -> text:
+    "{path} is damaged or from another version. To recover, copy the directory it is in, move the file away, and check whether its command (line 2) has to be run again"
+
 # Finish the change in the pending file, if there is one. Safe to repeat.
 fn scv_identity_finish_pending(root: text) -> ScvIdentityFinished:
+    scv_identity_finish_pending_with(root, \path: file_delete(path))
+
+# `remove` deletes the pending file; a spec passes one that fails.
+fn scv_identity_finish_pending_with(root: text, remove: fn(text) -> bool) -> ScvIdentityFinished:
     val path = scv_identity_pending_path(root)
     if not file_exists(path):
         return ScvIdentityFinished(error: "", key: "", message: "")
@@ -114,7 +129,7 @@ fn scv_identity_finish_pending(root: text) -> ScvIdentityFinished:
     val corrections_at = if total > 5: _scv_identity_offset(lines[4]) else: -1
     # header (6), edges, correction, rows, "end", ""
     if edge_count < 0 or edges_at < 0 or corrections_at < 0 or total < 9 + edge_count or lines[0] != SCV_IDENTITY_PENDING_FORMAT or lines[total - 2] != "end":
-        return ScvIdentityFinished(error: "{path} cannot be read", key: "", message: "")
+        return ScvIdentityFinished(error: _scv_identity_pending_unreadable(path), key: "", message: "")
     val correction_at = 6 + edge_count
     var rows = ""
     for row in lines[correction_at + 1:total - 2]:
@@ -129,8 +144,8 @@ fn scv_identity_finish_pending(root: text) -> ScvIdentityFinished:
         failed = scv_identity_edges_path(root)
     elif not _scv_identity_write_log_at(scv_identity_corrections_path(root), corrections_at, lines[correction_at] + "\n"):
         failed = scv_identity_corrections_path(root)
-    elif not file_delete(path):
-        failed = path
+    elif not remove(path):
+        return ScvIdentityFinished(error: "{path} cannot be deleted", key: "", message: "")
     if failed != "":
         return ScvIdentityFinished(error: "{failed} cannot be written", key: "", message: "")
     ScvIdentityFinished(error: "", key: lines[1], message: lines[2])
@@ -354,6 +369,8 @@ fn scv_identity_split_rows(root: text, file_id: text, path_a: text, path_b: text
 fn scv_identity_refusal(root: text, path: text) -> text:
     if not scv_metadata_path_safe(path):
         return "the path is empty or has a | or line break in it: {path}"
+    if file_exists(scv_identity_pending_path(root)):
+        return "an earlier correction is not finished: {scv_identity_pending_path(root)} is still there; run the command again or see its error message"
     "{scv_identity_seq_path(root)} is not usable or the store cannot be written"
 
 # Allocate a new repo-unique FileEntityId for a new logical file at `path`.
@@ -447,7 +464,7 @@ export SCV_IDENTITY_MATCHER_VERSION
 export scv_identity_rows_path, scv_identity_edges_path, scv_identity_lock_path
 export scv_identity_lock_acquire, scv_identity_lock_only, scv_identity_lock_release
 export ScvIdentityChange, ScvIdentityFinished, ScvIdentityPlan
-export scv_identity_commit_change, scv_identity_finish_pending, scv_identity_pending_path, scv_identity_corrections_path
+export scv_identity_commit_change, scv_identity_finish_pending, scv_identity_finish_pending_with, scv_identity_pending_path, scv_identity_corrections_path
 export scv_identity_split_rows, scv_identity_split_rows_unlocked, scv_identity_refusal
 export scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_state, scv_identity_current_path
 export scv_identity_record_move, scv_identity_record_copy, scv_identity_record_delete, scv_identity_history

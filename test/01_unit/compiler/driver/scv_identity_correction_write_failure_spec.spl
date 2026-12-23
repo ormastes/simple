@@ -12,7 +12,7 @@ use std.io_runtime.{file_read, file_write, file_delete, dir_create_all, dir_remo
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use compiler.driver.scv.store.{scv_init_repo}
 use compiler.driver.scv.core.{scv_meta_dir}
-use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_state}
+use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_state, scv_identity_refusal, scv_identity_finish_pending_with}
 use compiler.driver.scv.identity_corrections.{scv_identity_correct_link, scv_identity_correct_unlink, scv_identity_correct_split, scv_identity_correct_merge}
 
 fn _repo() -> text:
@@ -84,9 +84,42 @@ describe "scv identity correction with a failing write":
             expect(_run(op, root)).to_start_with("FAIL")
             dir_remove_all(root)
 
+    it "is not PASS when the pending record cannot be deleted":
+        for op in ["link", "unlink", "split", "merge"]:
+            val clean = _repo()
+            val expected = _run(op, clean)
+            val root = _repo()
+            val log = "{scv_meta_dir(root)}/identity_corrections.sdn"
+            dir_create_all(log)
+            expect(_run(op, root)).to_start_with("FAIL")
+            dir_remove_all(log)
+            # Everything is written, only the delete fails.
+            val finished = scv_identity_finish_pending_with(root, \path: false)
+            expect(finished.error).to_contain("identity_pending cannot be deleted")
+            expect(finished.message).to_equal("")
+            expect(_rows(root)).to_equal(_rows(clean))
+            # The retry writes the same bytes again and gives the one result.
+            expect(_run(op, root)).to_equal(expected)
+            for name in ["file_identity.sdn", "identity_edges.sdn", "identity_corrections.sdn"]:
+                expect(file_read("{scv_meta_dir(root)}/{name}") ?? "").to_equal(file_read("{scv_meta_dir(clean)}/{name}") ?? "-")
+            dir_remove_all(root)
+            dir_remove_all(clean)
+
     it "refuses a pending record that is cut off":
         val root = _repo()
         file_write("{scv_meta_dir(root)}/identity_pending", "scv-identity-pending-1\nlink|file_1|z.txt\nPASS\n10\n0\n1\n")
-        expect(_run("link", root)).to_start_with("FAIL")
+        val pending = "{scv_meta_dir(root)}/identity_pending"
+        val before = file_read(pending) ?? ""
+        # The message names the file and says what to do.
+        val answer = _run("link", root)
+        expect(answer).to_start_with("FAIL")
+        expect(answer).to_contain(pending)
+        expect(answer).to_contain("move the file away")
         expect(scv_identity_state(root, "file_1")).to_equal("live")
+        # No other writer goes on, and nothing removes the file by itself.
+        expect(scv_identity_allocate(root, "new.txt", "c2")).to_equal("")
+        expect(scv_identity_refusal(root, "new.txt")).to_contain(pending)
+        expect(file_read(pending) ?? "").to_equal(before)
+        expect(file_delete(pending)).to_equal(true)
+        expect(_run("link", root)).to_start_with("PASS")
         dir_remove_all(root)

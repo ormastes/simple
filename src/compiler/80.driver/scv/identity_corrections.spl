@@ -16,6 +16,8 @@
 #   - a correction is stored whole in .scv/meta/identity_pending before it
 #     changes anything. When a later write fails, or after a crash, the next
 #     identity command finishes it; the same command again prints its result.
+#     This covers a process that dies. Directories are not synced after a rename
+#     or a delete, so it is not shown for a loss of power.
 #
 # The per-file rows file (file_identity.sdn) is rewritten-whole by the
 # existing I-01 design; "never rewritten" binds the edge log and the
@@ -62,6 +64,13 @@ fn scv_correction_field(row: text, index: i64) -> text:
         parts[index]
     else:
         ""
+
+# The number of the logged correction `op` with these arguments, "" when none.
+fn _scv_correction_recorded(root: text, op: text, arg1: text, arg2: text) -> text:
+    for row in scv_correction_rows(root):
+        if scv_correction_field(row, 1) == op and scv_correction_field(row, 2) == arg1 and scv_correction_field(row, 3) == arg2:
+            return scv_correction_field(row, 0)
+    ""
 
 fn scv_correction_edge(from_id: text, to_id: text, relation: text, commit: text, op: text, seq: i64) -> text:
     "{from_id}|{to_id}|{relation}|{commit}|1000|correction:{op}:{seq}|{SCV_IDENTITY_MATCHER_VERSION}|accepted"
@@ -178,6 +187,10 @@ fn _scv_identity_correct_split_unlocked(root: text, file_id: text, path_a: text,
     val state = scv_identity_state(root, file_id)
     if state == "":
         return "ERROR — nothing was checked (unknown file id: {file_id})\n"
+    # A split cut short may have been finished by another writer before the retry.
+    val done = if state == "split": _scv_correction_recorded(root, "split", file_id, "{path_a},{path_b}") else: ""
+    if done != "":
+        return "PASS — identity split already recorded: seq={done} {file_id} -> {path_a} + {path_b}\n"
     if state != "live":
         return "FAIL — identity split refused: {file_id} is terminal (state={state})\n"
     if path_a == path_b:
@@ -223,6 +236,9 @@ fn _scv_identity_correct_merge_unlocked(root: text, id_keep: text, id_lose: text
     val lose_state = scv_identity_state(root, id_lose)
     if lose_state == "":
         return "ERROR — nothing was checked (unknown file id: {id_lose})\n"
+    val done = if lose_state == "merged": _scv_correction_recorded(root, "merge", id_keep, id_lose) else: ""
+    if done != "":
+        return "PASS — identity merge already recorded: seq={done} {id_lose} merged into {id_keep}\n"
     if lose_state != "live":
         return "FAIL — identity merge refused: {id_lose} is terminal (state={lose_state})\n"
     val commit = scv_read_workspace_commit(root)
