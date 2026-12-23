@@ -1,6 +1,6 @@
 # Self-hosted LLVM backend: a float used in a later block loses its value
 
-**Status:** VERIFICATION PENDING (P1): fixed in source, not yet run on a self-hosted compiler built from it
+**Status:** CLOSED (P1, 2026-12-23): fixed, checked on a Stage 2 built from the fix. See `doc/08_tracking/evidence/bugclose_c1_2026-12-23.md`
 **Date:** 2026-12-22
 
 ```simple
@@ -38,7 +38,3 @@ Integers survive that, because `i64` arithmetic truncated into the slot gives th
 slot the type of the slot. Constants keep their own type: the lowering seeds float slots with integer 0.
 
 Test: `test/01_unit/compiler/backend/llvm_float_slot_across_blocks_spec.spl`, 2/8 before and 8/8 after.
-
-## To close
-
-Build and run the fixture with a self-hosted compiler that contains the fix.
