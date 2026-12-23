@@ -1,0 +1,67 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+"""
+The call shapes that W_RECEIVER_COPY_WRITE used to miss, lowered from source.
+Each one writes through a copy of the immutable receiver of a plain `fn`
+method, so the write never reaches the caller and the compiler must warn once.
+The same call from a `me` method, or on a local variable, must stay silent.
+doc/08_tracking/bug/receiver_copy_write_warning_gaps_2026-12-15.md
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+
+# "<receiver-copy warnings>/<errors>"
+fn receiver_diagnostics(errors: [LoweringError]) -> text:
+    var warnings = 0
+    var hard = 0
+    for e in errors:
+        if e.kind == LoweringErrorKind.Recovered:
+            if e.message.starts_with("W_RECEIVER_COPY_WRITE"):
+                warnings = warnings + 1
+        else:
+            hard = hard + 1
+    warnings.to_text() + "/" + hard.to_text()
+
+fn lower_holder_method(method: text, name: text) -> text:
+    val src = "struct Box:\n" +
+        "    n: i64\n" +
+        "\n" +
+        "me take(b: Box, v: i64) -> i64:\n" +
+        "    b.n = b.n + v\n" +
+        "    b.n\n" +
+        "\n" +
+        "fn bump(mut w: Box, v: i64) -> i64:\n" +
+        "    w.n = w.n + v\n" +
+        "    w.n\n" +
+        "\n" +
+        "struct Holder:\n" +
+        "    inner: Box\n" +
+        "\n" +
+        "me take_holder(h: Holder, v: i64) -> i64:\n" +
+        "    h.inner.n = h.inner.n + v\n" +
+        "    h.inner.n\n" +
+        "\n" +
+        "impl Holder:\n" + method
+    val path = "testdata/" + name + ".spl"
+    val parsed = parse_full_frontend(src, path, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val _hir = hir_lowering.lower_module(parsed)
+    receiver_diagnostics(hir_lowering.errors)
+
+describe "W_RECEIVER_COPY_WRITE on the call shapes it used to miss":
+    it "warns when self.field is given to a mut parameter":
+        expect(lower_holder_method("    fn m(v: i64) -> i64:\n        bump(self.inner, v)\n", "rcw_mut_param")).to_equal("1/0")
+
+    it "warns on the method-call form of a free me function":
+        expect(lower_holder_method("    fn m(v: i64) -> i64:\n        self.inner.take(v)\n", "rcw_method_form")).to_equal("1/0")
+
+    it "warns when bare self is given to a free me function":
+        expect(lower_holder_method("    fn m(v: i64) -> i64:\n        take_holder(self, v)\n", "rcw_bare_self")).to_equal("1/0")
+
+    it "stays silent in a me method and on a local variable":
+        expect(lower_holder_method("    me m(v: i64) -> i64:\n        bump(self.inner, v)\n", "rcw_me_method")).to_equal("0/0")
+        expect(lower_holder_method("    fn m(v: i64) -> i64:\n        var b = Box(n: 1)\n        bump(b, v)\n", "rcw_local")).to_equal("0/0")
