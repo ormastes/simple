@@ -8328,6 +8328,10 @@ impl MirLowering:
             case IntLit(cv, _): static_size = cv
             case _: static_size = 0
 
+        if val value_mir = self.local_mir_type_of(value_local):
+            match value_mir.kind:
+                case MirTypeKind.U8: elem_type = value_mir
+                case _: ()
         var is_f64_elem = false
         match elem_type.kind:
             case MirTypeKind.F64: is_f64_elem = true
@@ -8415,6 +8419,39 @@ impl MirLowering:
             self.remember_local_hir_type(arr_local.id,
                 HirType(kind: HirTypeKind.Array(elem_hir, None), span: value.span), 0, 0)
             return arr_local
+
+        var fills_zero_byte = false
+        match elem_type.kind:
+            case MirTypeKind.U8:
+                match value.kind:
+                    case IntLit(fill, _): fills_zero_byte = fill == 0
+                    case Cast(inner, _):
+                        match inner.kind:
+                            case IntLit(fill, _): fills_zero_byte = fill == 0
+                            case _: ()
+                    case _: ()
+            case _: ()
+        if fills_zero_byte and self.packed_f64_lane_target_v1():
+            # `[0u8; count]` is packed storage, one byte per element, like a
+            # pushed or literal `[u8]`. A negative count is an empty array
+            # (count & (count >> 63) is the count itself when negative).
+            # ponytail: other fills keep a word per element; the simple-core
+            # runtime has no bulk byte fill to call for them.
+            var b_u8 = self.builder
+            val sign_bits = b_u8.emit_const_int(63)
+            val sign = b_u8.emit_binop(MirBinOp.Shr, mir_operand_copy(count_i64), mir_operand_copy(sign_bits), MirType.i64())
+            val below_zero = b_u8.emit_binop(MirBinOp.BitAnd, mir_operand_copy(count_i64), mir_operand_copy(sign), MirType.i64())
+            val length = b_u8.emit_binop(MirBinOp.Sub, mir_operand_copy(count_i64), mir_operand_copy(below_zero), MirType.i64())
+            val bytes_call = b_u8.emit_call(MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_byte_array_new_len"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(length)], array_type)
+            val bytes_local = bytes_call ?? b_u8.new_temp(array_type)
+            self.builder = b_u8
+            self.runtime_array_locals[bytes_local.id] = true
+            self.runtime_elem_value_type[bytes_local.id] = elem_type
+            self.mark_runtime_value_local(bytes_local.id)
+            return bytes_local
 
         val value_i64 = self.box_runtime_value(value_local)
 
