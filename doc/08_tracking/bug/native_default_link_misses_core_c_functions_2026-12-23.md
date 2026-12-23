@@ -1,7 +1,7 @@
 # A default native build has no `rt_time_now`, `rt_uuid_v4` and about 180 other runtime functions
 
-**Status:** OPEN (P2). The default link has the 105 functions that were missing without a reason. Open: two groups that
-the new check found (section Open).
+**Status:** OPEN (P2). Every function that `src/` declares is in both links or stays out for a written reason. Open: the
+Rust seed's own list, and the links on Windows, macOS and FreeBSD were not run (section Open).
 **Date:** 2026-12-23
 
 `native-build` without `--runtime-bundle` links the C files of the ordinary list in `runtime_compiler.spl`. The bundle
@@ -115,14 +115,35 @@ the three sysroot lists (`scripts/os/simpleos-sysroot-{aarch64,riscv64}.shs`, `s
 `runtime_legacy_core.c` and neither `runtime.c` nor `runtime_core_host_services.c`, so it is their only definition. No
 baremetal list takes `runtime.c`; the kernels have their own stubs of the five names.
 
+### The two groups that the check found
+
+| Functions | Before | Now |
+|---|---|---|
+| 25 `rt_driver_*` | only core-C | `platform/async_driver.c` and the five system files are in the default list; each file is empty on another system |
+| `rt_privcred_*`, `rt_privspawn_*` (18) | included by `runtime.c` | `runtime_privdrop_v1.c`, unchanged, compiled on its own in both links |
+| `rt_base64url_encode`, `rt_set_macro_trace`, `rt_is_macro_trace_enabled` | `runtime.c` | `runtime_core_host_services.c` |
+| `rt_wire_to_hex`, `rt_hex_to_wire` | `runtime.c` | `runtime_wire_hex.c`, in both links |
+| `rt_rsa_decrypt` | `runtime.c` | stays there; it is a stub, see `rsa_decrypt_stub_returns_empty_text_2026-12-23.md` |
+
+The bodies were moved unchanged. 77 functions are in one link only now: the 75 Cranelift traps, one of
+`runtime_legacy_core.c`, and `rt_rsa_decrypt`.
+
+- A default Linux build compiles the vendored liburing now, as the core-C build did.
+- The hosted web server links `runtime_tls_hosted.c`, which has its own `rt_rsa_decrypt` and hex functions, behind the
+  runtime objects. The first definition wins there, so the copies of the runtime won, the RSA stub too. They are weak
+  now. Link maps of the runtime objects with that object: all of these names come from `runtime_tls_hosted.o`, with the
+  default list, with the core-C list, and with the core-C objects as an archive. COFF has no such weak definition, so
+  this is not solved for Windows. The whole web server was not built.
+- `default_runtime_functions_native_spec.spl` builds a program for the driver and one for the moved functions, the second
+  with both links. Before, with rc.78: the driver program and the core-C build stop at the link. Now all print the same
+  values as the build that worked before.
+
 ## Open
 
-The check found two groups that the first count had missed. Neither was decided. Their 49 lines (25 + 24) in
-`link_profile_externs_baseline.txt` have no other reason than "open, not decided".
-
-- The default link lacks the 25 `rt_driver_*` functions of `platform/async_driver.c`.
-- The core-C link lacks 24 functions of `runtime.c`: `rt_privcred_*`, `rt_privspawn_*`, `rt_rsa_decrypt`,
-  `rt_hex_to_wire`, `rt_wire_to_hex`, `rt_base64url_encode`, `rt_set_macro_trace`, `rt_is_macro_trace_enabled`.
+- The list of the Rust seed (`native_project/tools.rs`) has neither `runtime_privdrop_v1.c` nor `runtime_wire_hex.c`. It
+  never had these functions from C; the Rust runtime has the privilege functions, but nothing there has the two hex
+  functions.
+- Not linked on Windows, macOS and FreeBSD. The changed files compile for Windows with the llvm-mingw headers.
 
 The TLS functions of `runtime_https_openssl_core.c` need OpenSSL and are not in the check.
 `runtime.c` and `runtime_native.c` still define about 70 functions twice; this change adds none.

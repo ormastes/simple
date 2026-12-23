@@ -32,7 +32,8 @@ host_gpu_require_symbols "$TMP_DIR/provider.o" \
     echo "FAIL: selected crypto provider changed during ABI check" >&2; exit 1;
 }
 
-# runtime.c remains the legacy lane owner. No third provider may silently
+# runtime.c remains the legacy lane owner, runtime_wire_hex.c has the two hex
+# functions. No third provider may silently
 # create first-definition-wins behavior in the hosted supplement.
 for symbol in rt_byte_char rt_rsa_decrypt rt_wire_to_hex rt_hex_to_wire rt_random_i64; do
     owners=$(rg -l "^[A-Za-z_][A-Za-z0-9_ *]*${symbol}\\(" "$ROOT_DIR/src/runtime"/*.c | sort)
@@ -43,11 +44,30 @@ for symbol in rt_byte_char rt_rsa_decrypt rt_wire_to_hex rt_hex_to_wire rt_rando
         expected=$(printf '%s\n' "$ROOT_DIR/src/runtime/runtime.c" "$PROVIDER" \
             "$ROOT_DIR/src/runtime/runtime_core_exports.c" | sort)
     fi
+    case $symbol in rt_wire_to_hex|rt_hex_to_wire)
+        expected=$(printf '%s\n' "$ROOT_DIR/src/runtime/runtime_wire_hex.c" "$PROVIDER" | sort) ;;
+    esac
     [ "$owners" = "$expected" ] || {
         echo "FAIL: $symbol has an unexpected runtime source owner" >&2
         printf '%s\n' "$owners" >&2
         exit 1
     }
 done
+
+# The runtime objects come before the provider on the link line and the first
+# strong definition wins. The copies of the runtime must be weak there (ELF).
+if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = FreeBSD ]; then
+    for pair in runtime:rt_rsa_decrypt runtime:rt_rsa_decrypt_with_len \
+            runtime_wire_hex:rt_wire_to_hex runtime_wire_hex:rt_hex_to_wire; do
+        source=${pair%%:*}; symbol=${pair#*:}
+        [ -f "$TMP_DIR/$source.o" ] ||
+            "$HOST_CC" -c -w -I"$ROOT_DIR/src/runtime" -I"$ROOT_DIR/src/runtime/platform" \
+                "$ROOT_DIR/src/runtime/$source.c" -o "$TMP_DIR/$source.o"
+        "$HOST_NM" "$TMP_DIR/$source.o" | grep -q " W $symbol\$" || {
+            echo "FAIL: $symbol in $source.c is not weak; it would replace the one of the hosted TLS provider" >&2
+            exit 1
+        }
+    done
+fi
 
 echo "PASS: hosted web TLS ABI provider and host-gpu closure ownership"
