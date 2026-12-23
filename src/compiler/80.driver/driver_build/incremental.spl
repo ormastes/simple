@@ -2763,6 +2763,8 @@ pub fn build_cache_persist(cache: BuildCache, publish_receipt: bool = true) -> b
     persisted
 
 var _g_build_cache_tombstones: Dict<text, bool> = {}
+# cache path -> snapshot root of the tree this process builds
+var _g_build_cache_scv_roots: Dict<text, text> = {}
 var _g_build_cache_invalidated: Dict<text, bool> = {}
 
 fn _build_cache_mark_tombstone_v1(cache_path: text, source: text):
@@ -2817,6 +2819,14 @@ fn build_cache_persist_unscoped_v1(cache: BuildCache, publish_receipt: bool) -> 
                 merged_entries[disk_src] = on_disk.entries[disk_src]
                 if on_disk.fingerprints.contains_key(disk_src):
                     merged_fps[disk_src] = on_disk.fingerprints[disk_src]
+        # An entry of an older source tree was loaded, never made, by this
+        # process. Gone from disk means another worker moved it: leave it out.
+        if _g_build_cache_scv_roots.contains_key(cache.cache_path):
+            for mem_src in cache.entries.keys():
+                val tree_root = native_scv_snapshot_root_v1(mem_src)
+                if tree_root != "" and tree_root != _g_build_cache_scv_roots[cache.cache_path] and not on_disk.entries.contains_key(mem_src):
+                    merged_entries.remove(mem_src)
+                    merged_fps.remove(mem_src)
     val next_version = base_version + 1
     var lines: [text] = [
         "version: {next_version}",
@@ -2954,7 +2964,10 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
     # across staged native-codegen batches.
     var needs_rebind = false
     for source in sources:
-        if native_scv_snapshot_root_v1(source) != "" and not cache.entries.contains_key(source):
+        val source_root = native_scv_snapshot_root_v1(source)
+        if source_root != "":
+            _g_build_cache_scv_roots[cache.cache_path] = source_root
+        if source_root != "" and not cache.entries.contains_key(source):
             needs_rebind = true
             break
     if not needs_rebind:

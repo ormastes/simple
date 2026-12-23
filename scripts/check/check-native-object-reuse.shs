@@ -6,23 +6,24 @@
 # again and nothing said so (native_object_key_holds_scv_snapshot_path_2026-12-24).
 # A seventh fault let only the first edit reuse objects: the manifest kept the
 # entries of the older trees, and two entries for one file mean none.
-# This builds three modules on each route, edits one of them twice, and counts
-# the object files each build after an edit wrote.
+# This builds three modules on each route, edits one of them twice, takes the
+# last edit back, and counts the object files each build wrote: one. Then it
+# builds the same sources with --debug, which must reuse nothing.
 #
 # Usage: sh scripts/check/check-native-object-reuse.shs [--selftest]
 #   SIMPLE_NATIVE_BUILD  the command, default "bin/simple native-build". The seed
-#                        with the driver from source needs about 6 GB and 35 min:
+#                        with the driver from source needs about 6 GB and 60 min:
 #                        "<seed> run --mode=interpreter src/app/cli/native_build_main.spl native-build"
 # Exit: 0 PASS, 1 FAIL, 2 ERROR (a build failed; nothing proven)
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 
-# $1 label, $2 expected output; prints the number of objects the build wrote
+# $1 label, $2 expected output, $3 more flags; prints the number of objects the build wrote
 build() {
     : > "$out/stamp"; sleep 1; rm -f "$out/main"
     # shellcheck disable=SC2086
     $cmd --mode one-binary --entry-closure --source "$src" --entry "$src/main.spl" \
-        --backend llvm --threads 2 -o "$out/main" > "$out/$1.log" 2>&1 || return 2
+        --backend llvm $3 --threads 2 -o "$out/main" > "$out/$1.log" 2>&1 || return 2
     [ "$("$out/main")" = "$2" ] || return 2
     find build/native_cache -name 'aot-*.o' -newer "$out/stamp" | wc -l | tr -d ' '
 }
@@ -39,44 +40,48 @@ measure() {
         n=$(($$ * 10 + route * 3)); export SIMPLE_DIRECT_FAST_PATH=$route
         printf 'pub fn fa(x: i64) -> i64:\n    x + %s\n' "$n" > "$src/a.spl"
         printf 'pub fn fb(x: i64) -> i64:\n    x + %s\n' "$n" > "$src/b.spl"
-        first=$(build "$route-first" "$((n + 2)) $((n + 3))") ||
+        first=$(build "$route-first" "$((n + 2)) $((n + 3))" "") ||
             { tail -5 "$out/$route-first.log" >&2; echo "ERROR — nothing was checked (route $route: first build failed)"; return 2; }
         [ "$first" -ge 2 ] || { echo "ERROR — nothing was checked (route $route: the first build wrote $first objects)"; return 2; }
-        for edit in 1 2; do
-            m=$((n + edit))
+        echo "route $route: the first build wrote $first object(s)"
+        for step in edit:1 edit-again:2 undo:1 flags:1; do
+            m=$((n + ${step#*:})); flags=""; want=1
+            [ "$step" != flags:1 ] || { flags=--debug; want=$first; }
             printf 'pub fn fb(x: i64) -> i64:\n    x * %s\n' "$m" > "$src/b.spl"
-            wrote=$(build "$route-edit$edit" "$((n + 2)) $((m * 3))") ||
-                { tail -5 "$out/$route-edit$edit.log" >&2; echo "ERROR — nothing was checked (route $route: build after edit $edit failed)"; return 2; }
-            echo "route $route: the first build wrote $first object(s), edit $edit of one module $wrote"
-            [ "$wrote" -eq 1 ] || bad="$bad route $route edit $edit wrote $wrote"
+            wrote=$(build "$route-${step%:*}" "$((n + 2)) $((m * 3))" "$flags") ||
+                { tail -5 "$out/$route-${step%:*}.log" >&2; echo "ERROR — nothing was checked (route $route: build ${step%:*} failed)"; return 2; }
+            echo "route $route: ${step%:*} wrote $wrote, expected $want"
+            # A cache that kept both versions needs no new object for the undo.
+            [ "$wrote" -eq "$want" ] || [ "$step$wrote" = undo:10 ] || bad="$bad route $route ${step%:*} wrote $wrote"
         done
         checked=$((checked + 1))
     done
-    [ -z "$bad" ] || { echo "FAIL — $checked route(s) checked, one edited module must give one new object:$bad"; return 1; }
-    echo "PASS — $checked route(s) checked, one edited module gives one new object"
+    [ -z "$bad" ] || { echo "FAIL — $checked route(s) checked, wrong number of new objects:$bad"; return 1; }
+    echo "PASS — $checked route(s) checked, one edited module gives one new object, other flags give all"
 }
 
 # A compiler of ten lines: right, keyed by the whole tree, reusing only at the
-# first edit, or broken.
+# first edit, deaf to flags, or broken.
 selftest() {
     tmp=$(mktemp -d) || exit 2
     trap 'rm -rf "$tmp"' EXIT
     cat > "$tmp/cc" <<'EOF'
 #!/bin/sh
 kind=$1; shift
-while [ $# -gt 0 ]; do case $1 in --source) s=$2 ;; -o) o=$2 ;; esac; shift; done
+flag=; while [ $# -gt 0 ]; do case $1 in --source) s=$2 ;; -o) o=$2 ;; --debug) flag=d ;; esac; shift; done
+[ "$kind" = deaf ] && flag=
 [ "$kind" = broken ] && exit 1
-echo >> builds; [ "$kind" = once ] && [ "$(wc -l < builds)" -gt 2 ] && kind=tree
+echo >> builds; [ "$kind" = once ] && [ "$(wc -l < builds)" -eq 3 ] && kind=tree
 tree=; [ "$kind" = tree ] && tree=$(cat "$s"/*.spl | cksum | tr ' ' -)
 for f in "$s"/*.spl; do
-    obj=build/native_cache/aot-$(cksum < "$f" | tr ' ' -)$tree.o
+    obj=build/native_cache/aot-$(cksum < "$f" | tr ' ' -)$tree$flag.o
     [ -f "$obj" ] || : > "$obj"
 done
 a=$(sed -n 's/.*x + //p' "$s/a.spl"); b=$(sed -n 's/.*x //p' "$s/b.spl" | sed 's/\*/\\*/')
 printf '#!/bin/sh\necho "%s $((3 %s))"\n' "$((a + 2))" "$(echo "$b" | sed 's/\\//')" > "$o"; chmod +x "$o"
 EOF
     cases=0
-    for row in right:0 tree:1 once:1 broken:2; do
+    for row in right:0 tree:1 once:1 deaf:1 broken:2; do
         mkdir -p "$tmp/${row%:*}"
         (cd "$tmp/${row%:*}" && cmd="sh $tmp/cc ${row%:*}" && measure) > "$tmp/out" 2>&1; rc=$?
         [ "$rc" -eq "${row#*:}" ] || { cat "$tmp/out"; echo "FAIL — selftest: ${row%:*} gave exit $rc"; exit 1; }
