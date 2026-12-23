@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN (reopened 2026-12-23, vpclean-l1). 10 of the 12 remaining specs still fail. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+**Status:** OPEN (reopened 2026-12-23, vpclean-l1). Modules that five specs import are still absent. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
 
 **Previous status:** OPEN
 **Found:** 2026-08-04

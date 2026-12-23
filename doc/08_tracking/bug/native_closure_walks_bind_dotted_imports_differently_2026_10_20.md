@@ -1,6 +1,6 @@
 # Native closure walks bind imports differently (coordinator vs snapshot-root workers; spelling dedupe)
 
-- Status: VERIFICATION_PENDING (held 2026-12-23, vpclean-l1). Both walks select the same 1980 files for the bootstrap entry, but the parity check still reports a mismatch because it leaves 5 of them out on one side. Missing: that repair and a Stage 2 built from it. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+- Status: VERIFICATION_PENDING (held 2026-12-23, vpclean-l1). Both walks select the same 1980 files for the bootstrap entry, but the parity check reports a mismatch. Blocked on `closure_parity_check_exempts_authored_imports_2026-12-23`. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
 - Previous status: fix-implemented-verification-pending (fixed by 7b595fe78d4, 2026-10-20; see bug_db description line 970)
 - Date: 2026-10-20
 - Platform: aarch64-unknown-linux-gnu
