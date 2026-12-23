@@ -1,0 +1,72 @@
+# Regression spec for ui_web_protocol_version_unchanged_for_window_gesture_2026-12-23:
+# Server advertises "window_gesture" in its hello -> capabilities reply, and
+# wm.js detects an older server that omits it instead of silently sending
+# unanswered window_gesture frames.
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn extract_js_case_block(src: text, marker: text, end_marker: text) -> text:
+    val start = src.index_of(marker) ?? -1
+    if start < 0: return ""
+    val rest = src.substring(start)
+    val end = rest.index_of(end_marker) ?? -1
+    if end < 0: return ""
+    rest.substring(0, end + end_marker.len())
+
+describe "ui.web window_gesture capability negotiation":
+    it "server advertises window_gesture in hello capabilities reply":
+        val routes = file_read("src/app/ui.web/ui_routes.spl")
+        expect(routes).to_contain("val caps_payload = \"{\\\"granted\\\": [\\\"window_gesture\\\"]}\"")
+        expect(routes).to_contain("make_wire_frame(\"capabilities\"")
+
+    it "keeps PROTOCOL_VERSION at 1 in wm.js and ui_session.spl":
+        val wm = file_read("src/app/ui.web/wm.js")
+        val session = file_read("src/app/ui.web/ui_session.spl")
+        expect(wm).to_contain("const PROTOCOL_VERSION = 1;")
+        expect(session).to_contain("pub val UI_WS_PROTOCOL_VERSION: i32 = 1")
+
+    it "wm.js checks granted capabilities and suppresses window_gesture on older servers":
+        val (check_out, check_err, check_code) = process_run("node", ["--check", "src/app/ui.web/wm.js"])
+        expect(check_code).to_equal(0)
+
+        val wm = file_read("src/app/ui.web/wm.js")
+        val cap_block = extract_js_case_block(wm, "case 'capabilities': {", "break;\n      }")
+        expect(cap_block).to_contain("this.windowGestureSupported")
+        val send_block = extract_js_case_block(wm, "_sendWindowGesture(kind, e, extra = {}) {", "    });\n  }")
+        expect(send_block).to_contain("this.windowGestureSupported === false")
+
+        val driver = r"""const fs = require('fs');
+const src = fs.readFileSync('src/app/ui.web/wm.js', 'utf8');
+const capStart = src.indexOf("case 'capabilities': {");
+const capEndMarker = "break;\n      }";
+const capEnd = src.indexOf(capEndMarker, capStart) + capEndMarker.length;
+const capBody = src.slice(capStart, capEnd);
+const sendStart = src.indexOf('_sendWindowGesture(kind, e, extra = {}) {');
+const sendEndMarker = '    });\n  }';
+const sendEnd = src.indexOf(sendEndMarker, sendStart) + sendEndMarker.length;
+const sendFn = src.slice(sendStart, sendEnd);
+const errors = [];
+const fakeConsole = { error: (m) => errors.push(m) };
+const fakeWin = { innerWidth: 800, innerHeight: 600 };
+const PROTOCOL_VERSION = 1;
+const Harness = eval('((console, window) => (class Harness { constructor() { this.sent = []; this.sessionId = null; this._pendingResume = null; this._gesture = { id: 7 }; this.windowGestureSupported = null; this._windowGestureWarned = false; this.desktop = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }) }; } _send(f) { this.sent.push(f); } _startAckTimer() {} dispatchCap(frame) { switch (frame.t) { ' + capBody + ' } } ' + sendFn + ' }))')(fakeConsole, fakeWin);
+const h = new Harness();
+h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
+const beforeCap = h.sent.length;
+h.dispatchCap({ t: 'capabilities', payload: { granted: [] } });
+const supAfterEmpty = h.windowGestureSupported;
+const sentBeforeDrop = h.sent.length;
+h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
+h._sendWindowGesture('pointer_move', { clientX: 15, clientY: 25, buttons: 1 });
+const droppedCount = h.sent.length - sentBeforeDrop;
+const errCountAfterDrop = errors.length;
+h.dispatchCap({ t: 'capabilities', payload: { granted: ['window_gesture'] } });
+const supAfterGrant = h.windowGestureSupported;
+const sentBeforeAllow = h.sent.length;
+h._sendWindowGesture('drag_begin', { clientX: 10, clientY: 20, buttons: 1 });
+const allowedCount = h.sent.length - sentBeforeAllow;
+console.log(JSON.stringify({ beforeCap, supAfterEmpty, droppedCount, errCountAfterDrop, supAfterGrant, allowedCount }));"""
+        val (out, err, code) = process_run("node", ["-e", driver])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal(r"""{"beforeCap":1,"supAfterEmpty":false,"droppedCount":0,"errCountAfterDrop":2,"supAfterGrant":true,"allowedCount":1}""")
