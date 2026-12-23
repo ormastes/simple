@@ -8,8 +8,10 @@ this lane; that is what `reviewed` with this file as reference means.
 Binaries:
 
 - **old seed**: `bin/local/simple` of 2026-12-05, sha256 `7822808ad2d7...`.
-- **new seed**: built by lane vp-l1, which records 77e27fb6bfb as its source, sha256 `0e6f67906e5c...`.
-  Whether that tree had uncommitted changes was not checked. 77e27fb6bfb contains the fixes
+- **new seed**: sha256 `0e6f67906e5c...`, built by lane vp-l1 from 77e27fb6bfb. The source is cited as
+  bb43da844e1, which is on release/1.0.0: its `src/compiler_rust` and `src/runtime` trees are
+  identical to those of 77e27fb6bfb (compared by tree id). That the tree was clean was worked out
+  afterwards; it was not recorded when the seed was built. The source contains the fixes
   3980b941a28 (dict literal), 8b7ddcf10d4 (placeholder) and 9d53fd32459 (mkdirat).
 - **S2A**, **S2B**: Stage 2 from eefba6a212f and 92c632e24ed.
 
@@ -20,10 +22,14 @@ source on a seed. The C runtime changes were compiled with clang 23 and run in a
 
 | Row | Spec | With the fix | Without it |
 |---|---|---|---|
-| scv_identity_correction_not_atomic_2026-12-22 | test/01_unit/compiler/driver/scv_identity_correction_recovery_spec.spl | 5/5, both seeds | 0/5 |
-| same | test/01_unit/compiler/driver/scv_identity_correction_write_failure_spec.spl | 5/5, both seeds | 0/5 |
+| scv_identity_correction_not_atomic_2026-12-22 | test/01_unit/compiler/driver/scv_identity_correction_recovery_spec.spl | 6/6, new seed | 0/5 (without the sixth) |
+| same | test/01_unit/compiler/driver/scv_identity_correction_write_failure_spec.spl | 6/6, new seed | 0/5 (without the delete example) |
 | seed_interpolation_reads_int_dict_literal_as_format_2026-12-22 | test/01_unit/compiler/parser/fstring_brace_reader_spec.spl | 3/3, new seed | 0/3, old seed |
 | same | test/01_unit/bugs/f64_contains_and_format_spec_spec.spl | 14/14, new seed | 5/14, old seed |
+
+In the receipts of the seed row, `source_sha` 1294737be32 is the commit of this lane that the specs
+ran at. It is not the source of the seed. The reproducer is 0/3 on `bin/local/simple` until that
+seed is replaced.
 
 The two seed specs pass with `SIMPLE_EXECUTION_MODE` set to `interpret` and to `jit`. They fail
 on the seed that is in `bin/local` today.
@@ -33,10 +39,14 @@ on the seed that is in `bin/local` today.
 link, unlink, split and merge first write `.scv/meta/identity_pending`: the command, its result
 line, and the text and offset of every write that follows. The file is deleted after the last
 write. The next writer finds it and repeats the writes, so a retry prints the result of the first
-try. A pending file that is cut off or cannot be replayed stops all identity writes with a
-message. Each example runs the four commands; writes to the pending file, the rows, the edges and
-the corrections log are each made to fail. A crash is imitated by stopping after a step, not by
-killing a process. An older compiler does not know the pending file and ignores it.
+try. A pending file that is cut off or cannot be replayed stops all identity writes; the
+message names the file and the way out (`doc/05_design/app/tools/scv.md`, "Unfinished identity
+correction"). A split or merge that another writer finished before the retry answers `already
+recorded`; an unlink in that case answers that no id is at the path, and a link is logged twice. Each example runs the four commands; writes to the pending file, the rows, the edges and
+the corrections log and the delete of the pending file are each made to fail; the delete fails
+through a function that the spec passes in, the others through a directory in the way. A crash is imitated by stopping after a step, not by
+killing a process. The directory is not synced after the rename or the delete, so a loss of power is
+not covered. An older compiler does not know the pending file and ignores it.
 
 ## Fixed in source, row still open
 
@@ -44,14 +54,23 @@ killing a process. An older compiler does not know the pending file and ignores 
 |---|---|---|---|
 | credentials_from_clock_or_source_text_2026-12-23 | test/01_unit/app/debug_broker/broker_tokens_random_spec.spl | 2/2 | 0/2 |
 | process_run_reads_child_output_without_limit_2026-12-23 | test/01_unit/runtime/process_limits_runtime_spec.spl | 1/1 | its harness fails |
-| file_handle_no_follow_writable_open_missing_2026-12-22 | test/01_unit/lib/fs_driver/file_block_device_open_race_spec.spl | 2/2 | 1/2 |
+| file_handle_no_follow_writable_open_missing_2026-12-22 | test/01_unit/lib/fs_driver/file_block_device_open_race_spec.spl | 3/3 | 1/2 (without the third) |
 | cli_depgraph_routed_to_missing_app_2026-12-22 | test/01_unit/app/cli/pure_simple_tool_dispatch_reachability_spec.spl | 4/4 | not run |
 
 ### Tokens
 
 Stored formats do not change: the tokens live as long as one process or one transfer. The default
-`secret_key` of the web framework is now empty. An application that relied on the old default
-fixed text cannot sign until it sets a key.
+`secret_key` of the web framework is now empty, but nothing in the tree reads that field. CSRF and
+password reset already refused an empty key. The JWT middleware did not: it accepted a token signed
+with an empty key. It now refuses, and signs nothing. `auth_token_strict_base64url_spec` is 12/12
+with that fix and 11/12 without it. `jwt_sign_hs256` and `jwt_verify_hs256` in `std.common.jwt`
+still take an empty key.
+
+### Block-device open
+
+The one-call open is used on Linux aarch64, x86_64 and riscv64. The riscv64 flags are those of
+`asm-generic/fcntl.h`, which its `asm/fcntl.h` includes; they were not run on riscv64. Any other
+Linux architecture keeps the check followed by the open, and is not protected against the race.
 
 ### Privilege-dropping spawn
 
@@ -65,7 +84,9 @@ The Rust edit in `driver/src/main.rs` was not compiled.
 
 The test program of the C runtime runs with a 64 KiB limit and with `kill` replaced by a recorder.
 Unfixed, it ends with `panic: out of memory` on endless output, and it records `kill(-1)` for pid
-4294967295. The real limit is 256 MiB on one stream, on POSIX only; the Windows path stays unlimited. A program that needs more from one child
+4294967295. The real limit is 256 MiB on one stream, on POSIX only; the Windows path stays unlimited.
+The child is not killed at the limit: one that ignores SIGPIPE, or stops writing without ending,
+keeps the caller waiting. The buffer no longer doubles past the limit (it reached 512 MiB). A program that needs more from one child
 now gets an error. The C compile
 gate passes (495 files) and the out-of-memory test still passes.
 The pid checks in `platform/unix_common.h` were compiled but not run.
