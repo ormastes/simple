@@ -253,6 +253,74 @@ impl GuiWindowEvent:
     static fn none() -> GuiWindowEvent:
         GuiWindowEvent(native_id: 0, kind: GUI_EVT_NONE, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
 
+# Held input. GUI_EVT_INPUT_OVERFLOW means the provider dropped input, so a
+# release may never arrive. poll_event notes what is down and, after an
+# overflow, hands back one release per held button and key before it polls
+# the provider again. A button release is placed off-window at (-1, -1): it
+# ends a press or drag without landing on a widget.
+val GUI_HELD_BUTTONS_MAX: i64 = 8
+val GUI_HELD_KEYS_MAX: i64 = 32
+
+struct GuiHeldKey:
+    scancode: i64
+    keycode: i64
+
+class GuiHeldInput:
+    owed: bool
+    buttons: [i64]
+    keys: [GuiHeldKey]
+
+impl GuiHeldInput:
+    static fn empty() -> GuiHeldInput:
+        GuiHeldInput(owed: false, buttons: [], keys: [])
+
+    me note(ev: GuiWindowEvent):
+        if ev.kind == GUI_EVT_MOUSE_BUTTON:
+            var held = false
+            for btn in self.buttons:
+                if btn == ev.btn:
+                    held = true
+            if ev.pressed:
+                if not held and self.buttons.len() < GUI_HELD_BUTTONS_MAX:
+                    self.buttons.push(ev.btn)
+            elif held:
+                var kept: [i64] = []
+                for btn in self.buttons:
+                    if btn != ev.btn:
+                        kept.push(btn)
+                self.buttons = kept
+        elif ev.kind == GUI_EVT_KEYBOARD:
+            var held = false
+            for key in self.keys:
+                if key.scancode == ev.scancode and key.keycode == ev.keycode:
+                    held = true
+            if ev.pressed:
+                if not held and self.keys.len() < GUI_HELD_KEYS_MAX:
+                    self.keys.push(GuiHeldKey(scancode: ev.scancode, keycode: ev.keycode))
+            elif held:
+                var kept: [GuiHeldKey] = []
+                for key in self.keys:
+                    if key.scancode != ev.scancode or key.keycode != ev.keycode:
+                        kept.push(key)
+                self.keys = kept
+        elif ev.kind == GUI_EVT_INPUT_OVERFLOW:
+            self.owed = true
+
+    # The next owed release, or GUI_EVT_NONE once nothing is held.
+    me release() -> GuiWindowEvent:
+        val buttons = self.buttons.len()
+        if buttons > 0:
+            val btn = self.buttons[buttons - 1]
+            self.buttons = self.buttons[0:buttons - 1]
+            return GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: btn, pressed: false, x: -1.0, y: -1.0)
+        val keys = self.keys.len()
+        if keys > 0:
+            val key = self.keys[keys - 1]
+            self.keys = self.keys[0:keys - 1]
+            return GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: key.scancode, keycode: key.keycode, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        self.owed = false
+        GuiWindowEvent.none()
+
 class GuiRenderer:
     engine: text
     library: DynLib?
@@ -320,6 +388,8 @@ class GuiRenderer:
     dx_fp_resize_sc: i64 = 0
     dx_fp_present_dirty: i64 = 0
     dx_fp_destroy_sc: i64 = 0
+    # One record per window; every holder of this renderer shares it.
+    held_input: GuiHeldInput
 
 struct _GuiCallLease:
     library: DynLib
@@ -435,7 +505,8 @@ impl GuiRenderer:
             fp_loop_window_count: 0, fp_loop_free: 0,
             dx_library: None, dx_dev: 0, dx_sc: 0,
             dx_fp_create_sc: 0, dx_fp_resize_sc: 0,
-            dx_fp_present_dirty: 0, dx_fp_destroy_sc: 0
+            dx_fp_present_dirty: 0, dx_fp_destroy_sc: 0,
+            held_input: GuiHeldInput.empty()
         )
 
     # Open a real window. Returns nil (with one clear log line) on failure.
@@ -669,7 +740,8 @@ impl GuiRenderer:
             dx_fp_create_sc: 0,
             dx_fp_resize_sc: 0,
             dx_fp_present_dirty: 0,
-            dx_fp_destroy_sc: 0
+            dx_fp_destroy_sc: 0,
+            held_input: GuiHeldInput.empty()
         )
 
     # Provenance label for honest evidence trails.
@@ -1030,6 +1102,11 @@ impl GuiRenderer:
         val lease = _gui_begin_call(self)
         if lease == nil:
             return GuiWindowEvent.none()
+        if self.held_input.owed:
+            val release = self.held_input.release()
+            if release.kind != GUI_EVT_NONE:
+                _gui_end_call(lease.?)
+                return release
         val ev = spl_wffi_call_i64(self.fp_poll, [self.win, 1], 2)
         if ev <= 0:
             _gui_end_call(lease.?)
@@ -1172,6 +1249,8 @@ impl GuiRenderer:
         if dbg_events_on():
             dbg_event_hop("native-{ev}", "gui_event_decode", "kind={out.kind} keycode={out.keycode} button={out.btn} pressed={out.pressed} x={out.x} y={out.y}")
         val event_freed = _gui_free_bool(self.fp_event_free, ev)
+        if event_freed:
+            self.held_input.note(out)
         _gui_end_call(lease.?)
         if not event_freed:
             return GuiWindowEvent.none()
