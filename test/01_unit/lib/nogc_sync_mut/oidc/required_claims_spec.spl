@@ -1,5 +1,6 @@
 # @cover src/lib/common/jwt/decode.spl
 # @cover src/lib/common/jwt/claims.spl
+# @cover src/lib/common/jwt/sign.spl
 # @cover src/lib/common/jwt/jwks.spl
 # @cover src/lib/common/jwt/utilities.spl
 # @cover src/lib/common/jwt/verify_policy_v1.spl
@@ -21,7 +22,7 @@ use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
 use std.common.crypto.types.{crypto_text_to_bytes}
 use std.common.jwt.jwks.{parse_jwks_json}
-use std.common.jwt.sign.{jwt_sign_eddsa}
+use std.common.jwt.sign.{jwt_sign_eddsa, jwt_verify_signature_eddsa, jwt_verify_signature_hs256}
 use std.common.jwt.utilities.{is_token_expired}
 use std.common.jwt.verify.{verify_jwt_with_jwks}
 use std.nogc_sync_mut.oidc.discovery.{OidcConfig, oidc_configuration_url}
@@ -165,6 +166,12 @@ describe "IdTokenValidator":
         # A trusted audience is no replacement for the client itself.
         expect(trusting(["b"], claims("aud", "\"b\"") + ",\"azp\":\"me\"")).to_start_with("audience mismatch")
 
+    it "ignores an empty entry of the trusted audiences":
+        val empty = claims("aud", "[\"me\",\"\"]") + ",\"azp\":\"me\""
+        for trusted in [[""], ["b", ""]]:
+            expect(trusting(trusted, empty)).to_equal("audience  is not trusted")
+        expect(trusting(["", "b"], claims("aud", "[\"me\",\"b\"]") + ",\"azp\":\"me\"")).to_equal("accepted alice")
+
     it "refuses claims built by hand that have no expiry":
         val validator = IdTokenValidator.new("idp", "me")
         for expiry in [0, -1, 1000]:
@@ -206,6 +213,20 @@ describe "verify_jwt_with_jwks":
         match verify_jwt_with_jwks(input + "." + base64url_encode_bytes(sig), obj(keys), ["EdDSA"]):
             Ok(_): expect("accepted").to_equal("refused")
             Err(reason): expect(reason).to_equal("malformed JWT header: kid is not a string")
+
+# These functions look at the signature and the header only; the caller has to check the claims.
+describe "jwt_verify_signature_*":
+    it "accepts the signature of an expired token, which the validators refuse":
+        val old = claims("exp", "1000")
+        val signed = jwt_sign_eddsa(obj(old), seed(3), "k1").unwrap()
+        expect(jwt_verify_signature_eddsa(signed, ed25519_pubkey(seed(3))).unwrap()).to_equal(obj(old))
+        expect(jwt_verify_signature_eddsa(signed, ed25519_pubkey(seed(4))).is_err()).to_equal(true)
+        expect(lenient(old)).to_start_with("ID token expired")
+        expect(strict(old)).to_start_with("ID token expired")
+        val input = base64url_encode(obj("\"alg\":\"HS256\"")) + "." + base64url_encode(obj(old))
+        val shared = input + "." + compute_jwt_signature(input, "s3cret")
+        expect(jwt_verify_signature_hs256(shared, crypto_text_to_bytes("s3cret")).unwrap()).to_equal(obj(old))
+        expect(middleware(old)).to_equal("JWT has expired")
 
 fn expired(members: text) -> bool:
     is_token_expired("e30." + base64url_encode(obj(members)) + ".sig")
