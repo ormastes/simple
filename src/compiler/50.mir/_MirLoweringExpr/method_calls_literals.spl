@@ -1176,6 +1176,11 @@ impl MirLowering:
                                     owner_key = class_key
                             if self.struct_field_order.has(owner_key):
                                 layout_key = owner_key
+                        elif record_owner.kind == SymbolKind.Enum and record_owner.name != "Option" and record_owner.name != "Result":
+                            val enum_payload = self.option_payload_or_self(local)
+                            if enum_payload.id != local.id:
+                                self.remember_local_hir_type(enum_payload.id, inner, 0, 0)
+                            return enum_payload
                 case _: ()
             if layout_key == "":
                 return local
@@ -1233,17 +1238,29 @@ impl MirLowering:
         if val declared = self.find_local_hir_type(array_local.id):
             match declared.kind:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                    match element.kind:
-                        case HirTypeKind.Optional(_) | HirTypeKind.Any:
-                            return local
-                        case HirTypeKind.Named(_, _):
-                            return self.option_record_argument_payload_v1(value, local, element)
-                        case _:
-                            if hir_type_is_plain_scalar(element):
-                                return self.option_payload_for_int_sink(local, element)
-                            return self.option_non_scalar_payload_argument_v1(value, local, element)
+                    return self.option_payload_for_slot_v1(value, local, element)
                 case _: ()
         local
+
+    me option_payload_for_slot_v1(value: HirExpr, local: LocalId, slot: HirType) -> LocalId:
+        """`T?` stored into a slot declared as a plain `T` (array element, dict
+        value, record field): the payload, never the Option box. An absent
+        scalar stops, as in `val x: i64 = xs.get(9)`."""
+        match slot.kind:
+            case HirTypeKind.Optional(_) | HirTypeKind.Any: local
+            case HirTypeKind.Named(_, _): self.option_record_argument_payload_v1(value, local, slot)
+            case _:
+                if not hir_type_is_plain_scalar(slot):
+                    return self.option_non_scalar_payload_argument_v1(value, local, slot)
+                # `d.get(k)` of a dict without a declared type is the decoded word,
+                # marked as a runtime value: a container took it as tagged already.
+                if self.presence_scalar_word_bit(local) >= 0 and self.find_local_hir_type(local.id).is_none():
+                    val word = self.builder.new_temp(MirType.i64())
+                    self.builder.emit_copy(word, local)
+                    self.remember_local_hir_type(word.id, slot, 0, 0)
+                    self.static_scalar_locals[word.id] = true
+                    return word
+                self.option_payload_for_int_sink(local, slot)
 
     me option_dict_key_payload_v1(dict_expr: HirExpr, key_expr: HirExpr, local: LocalId) -> LocalId:
         """Key of type `K?` supplied to a dictionary whose declared key type is
@@ -2273,11 +2290,27 @@ impl MirLowering:
         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
         actual_recv
 
+    me emit_insert_index_check_v1(receiver_local: LocalId, index: LocalId) -> LocalId:
+        """Stop unless `index` is the length (append) or names an element.
+        Returns the length before the insert."""
+        var b = self.builder
+        val old_len = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(receiver_local)], MirType.i64())
+        val inside = b.new_block(Some("array_insert_bounds"))
+        val checked = b.new_block(Some("array_insert_append"))
+        val at_end = b.emit_binop(MirBinOp.Eq, mir_operand_copy(index), mir_operand_copy(old_len), MirType.bool())
+        b.terminate_if(mir_operand_copy(at_end), checked, inside)
+        b.switch_to_block(inside)
+        val no_dest: LocalId? = None
+        b.emit(MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(index), mir_operand_copy(old_len)]), span: b.current_span))
+        b.terminate_goto(checked)
+        b.switch_to_block(checked)
+        self.builder = b
+        old_len
+
     me lower_unresolved_array_insert_v1(receiver_local: LocalId, args: [HirCallArg], wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
         if not self.runtime_array_locals.contains(receiver_local.id):
             return self.reject_runtime_array_slice("array insert requires a proven runtime array handle", None)
-        # Evaluate arguments once, including for an out-of-range no-op. The
-        # reference insert saturates negative indices to zero and returns self.
+        # Evaluate arguments once. An index outside 0..=len stops the program.
         val raw_index = self.lower_expr(args[0].value)
         if not self.array_slice_bound_is_integer(args[0].value, raw_index):
             return self.reject_runtime_array_slice("array insert index must be an integer", Some(args[0].value.span))
@@ -2298,28 +2331,16 @@ impl MirLowering:
         var b = self.builder
         val zero = b.emit_const_int(0)
         val one = b.emit_const_int(1)
-        val index = b.new_local(None, MirType.i64(), LocalKind.Var)
-        val widened_index = b.emit_cast(mir_operand_copy(raw_index), MirType.i64())
-        b.emit_copy(index, widened_index)
-        val old_len = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(receiver_local)], MirType.i64())
-        val clamp = b.new_block(Some("array_insert_clamp"))
-        val bounds = b.new_block(Some("array_insert_bounds"))
-        val append = b.new_block(Some("array_insert_append"))
+        val index = b.emit_cast(mir_operand_copy(raw_index), MirType.i64())
+        self.builder = b
+        val old_len = self.emit_insert_index_check_v1(receiver_local, index)
+        b = self.builder
         val condition = b.new_block(Some("array_insert_shift_cond"))
         val shift = b.new_block(Some("array_insert_shift"))
         val store = b.new_block(Some("array_insert_store"))
         val done = b.new_block(Some("array_insert_done"))
         val cursor = b.new_local(None, MirType.i64(), LocalKind.Var)
         b.emit_copy(cursor, old_len)
-        val negative = b.emit_binop(MirBinOp.Lt, mir_operand_copy(index), mir_operand_copy(zero), MirType.bool())
-        b.terminate_if(mir_operand_copy(negative), clamp, bounds)
-        b.switch_to_block(clamp)
-        b.emit_copy(index, zero)
-        b.terminate_goto(bounds)
-        b.switch_to_block(bounds)
-        val in_bounds = b.emit_binop(MirBinOp.Le, mir_operand_copy(index), mir_operand_copy(old_len), MirType.bool())
-        b.terminate_if(mir_operand_copy(in_bounds), append, done)
-        b.switch_to_block(append)
         # Append must succeed before any existing slot can be overwritten.
         val pushed = b.emit_call_value(self.rt_array_push_operand(), [mir_operand_copy(receiver_local), value_operand], MirType(kind: MirTypeKind.I8))
         val push_zero = b.emit_cast(mir_operand_copy(zero), MirType(kind: MirTypeKind.I8))
@@ -3952,6 +3973,10 @@ impl MirLowering:
                         predicate_has_custom_owner = self.struct_method_key_present_v1(self.struct_owner_method_key(predicate_owner ?? "", method))
         if mir_mc_trace_state == 1:
             eprint("[mir-method-call] predicate-owner method={method}\n")
+
+        # Before the text and array builtins below, which accept any handle.
+        if resolution_is_unresolved and static_receiver_name == "" and not predicate_has_custom_owner and self.result_receiver_lacks_method_v1(receiver, method):
+            return self.reject_unresolved_method_call_v1(receiver, method, "result-receiver", "Result has no such method; unwrap or match it first")
 
         # Primitive text methods can arrive with an explicit stdlib-method
         # resolution when the receiver retains its declared `text` type.
@@ -7103,7 +7128,8 @@ impl MirLowering:
                             return popped
                     # `arr.remove(i)`: rt_array_remove shifts the tail down
                     # through the stable handle and returns the removed
-                    # element's tagged word (nil when out of range).
+                    # element's tagged word. It answers nil when out of range,
+                    # so the check has to stop the program before the call.
                     if method == "remove" and args.len() == 1:
                         val remove_index_local = self.lower_expr(args[0].value)
                         # Check bounds before rt_array_remove so out-of-range
@@ -7153,9 +7179,10 @@ impl MirLowering:
                             self.mark_runtime_value_local(removed_local.id)
                             return removed_local
                     # `arr.insert(i, v)`: rt_array_insert grows the stable
-                    # handle in place (index == len appends; out of range is
-                    # a no-op) and returns an I8 status; the expression value
-                    # is the receiver, like clear/sort above.
+                    # handle in place (index == len appends) and returns an I8
+                    # status; it ignores an index out of range, so the check
+                    # stops the program first. The expression value is the
+                    # receiver, like clear/sort above.
                     if method == "insert" and args.len() == 2:
                         val insert_index_local = self.lower_expr(args[0].value)
                         # Element slot is the tagged runtime ABI: box exactly
@@ -7164,6 +7191,7 @@ impl MirLowering:
                         self.note_container_elem_type(unresolved_receiver_local, insert_value_raw)
                         val insert_value_tagged = self.box_runtime_value(insert_value_raw)
                         val insert_value_op = self.aggregate_literal_operand(args[1].value, insert_value_raw, insert_value_tagged)
+                        self.emit_insert_index_check_v1(unresolved_receiver_local, insert_index_local)
                         val insert_op = MirOperand(kind: MirOperandKind.Const(
                             MirConstValue.Str("rt_array_insert"),
                             MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -7425,6 +7453,13 @@ impl MirLowering:
                         eprint("[conv-lower] polymorphic accessor arm hit method={method}\n")
                     val poly_symbol = "rt_contains"
                     val poly_arg_local = self.lower_expr(args[0].value)
+                    if val element = self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local):
+                        if self.element_needs_typed_eq_v1(element) and self.value_has_element_type_v1(args[0].value, poly_arg_local, element):
+                            val found_at = self.lower_first_element_match_v1(unresolved_receiver_local, poly_arg_local, element, false)
+                            var b_found = self.builder
+                            val is_found = b_found.emit_binop(MirBinOp.Ge, mir_operand_copy(found_at), mir_operand_const_int(0), MirType.bool())
+                            self.builder = b_found
+                            return is_found
                     if val selected_arr = self.lower_collection_array_literal_membership(receiver, args[0].value, unresolved_receiver_local, poly_arg_local):
                         return selected_arr
                     val poly_arg_boxed = self.box_runtime_value(poly_arg_local)
@@ -8071,6 +8106,8 @@ impl MirLowering:
                 local = self.lower_declared_enum_payload_expression(expected, elem)
             else:
                 local = self.lower_expr(elem)
+                if val slot = slot_element:
+                    local = self.option_payload_for_slot_v1(elem, local, slot)
             if self.errors.len() != errors_before:
                 return self.builder.emit_const_int(0)
             if val expected = element_context:
@@ -9445,6 +9482,7 @@ impl MirLowering:
                         case HirExprKind.FloatLit(_, suffix):
                             if suffix.is_none(): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Float(64), span: elem.span)) else: hir_elements_complete = false
                         case HirExprKind.BoolLit(_): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Bool, span: elem.span))
+                        case HirExprKind.StringLit(_, _): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Str, span: elem.span))
                         case _: hir_elements_complete = false
             var elem_ty = MirType.i64()
             if val local_ty = self.local_mir_type_of(local):

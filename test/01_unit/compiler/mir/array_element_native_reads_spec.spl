@@ -27,6 +27,7 @@ use compiler.hir.hir_definitions.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
@@ -37,6 +38,8 @@ val AE_OTHER = "u64 160 160 160 [160, 160]\nu64 insert [160, 160, 160] pop 160\n
 val AE_REMOVE = "remove u8 200 200 7 [100, 8]\nremove i64 200 201 100 [3]\nremove i32 -200 true\nremove text ab true 2 [cd]\nremove f64 1.5 3.0 [2.5]\nremove bool false [true]\nremove struct x 40 1 y\nremove class 49 48 0\nremove optional 56 1\nremove array [8, 9] 8 [[10]]\nremove argument 41 arithmetic 82\nremove dropped []\n"
 val AE_BYTES = "first 200 200 200\nlast 7 7\nget 200 100 8 5\nunwrap 200 7\nif val 8 8\ncompare true true true\nargument 201 arithmetic 401\nstore [200, 7]\npop 7 8 100 left [200]\ninsert front [16, 200, 100, 8, 7]\ninsert middle [200, 100, 9, 8, 7]\ninsert end [1, 200, 100, 8, 7, 24]\ninsert field [200, 32, 100, 8, 7] 7\nmap [200, 100, 8, 7] [201, 101, 9, 8]\nfilter [200, 100] [200]\nany true false all true false\nloop [200, 100, 8, 7] 200 7\nlist 200 200 7 5\ngeneric 200 100 40 a\ngeneric insert [200, 16, 100, 8, 7] [200, 16, 100] [a, c, b]\ngeneric filter [200, 100, 8, 7] [1.5, 2.5]\ngeneric option 200 100 200 100\n"
 val AE_CHARS = "remove eq true false false true\nremove text a [c, a, b]\nremove stored [a, c]\nremove typed a true\nremove dropped 0\nfirst true a\nlast true c\nget true b z\nif val c true false\npop true [a, b]\ninsert [d, a, b]\nmap [a, b, c]\nmap eq [false, true, false]\nfilter [a, c]\nany true\n"
+
+val AE_STOPS = [("remove_out_of_range", "in range 5 7\n"), ("remove_negative", "in range b\n"), ("remove_empty_bytes", "in range 7 0\n"), ("insert_past_end", "in range [9, 5, 6] [5, 6, 9] [9]\n"), ("insert_negative", "in range [a, x, b]\n"), ("shrunk_literal_remove", "in range 7\n"), ("shrunk_literal_index", "in range 7\n")]
 
 fn ae_native_ir(source: text) -> text:
     val ast = parse_full_frontend(source, "ae.spl", "ae", Logger(level: 0))
@@ -52,8 +55,12 @@ fn ae_native_ir(source: text) -> text:
     val mir = mir_lowering.lower_module(hir)
     for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
         return "mir: " + error.message
+    # The build removes proven bounds checks before it emits code.
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
     var llvm = MirToLlvm.create("ae", CodegenTarget.Host, None)
-    val ir = llvm.translate_module(mir)
+    val ir = llvm.translate_module(checked)
     if llvm.codegen_errors.len() > 0:
         return "llvm: " + llvm.codegen_errors[0]
     ir
@@ -96,6 +103,10 @@ describe "Elements read from an array, native":
         it "reads characters like the interpreter does":
             step("Run the [char] fixture: compare, print and store the element")
             expect(ae_run(file_read(AE_DIR + "chars.spl"), "chars")).to_equal(AE_CHARS)
+        for (name, before) in AE_STOPS:
+            it "stops at an index that names no element: {name}":
+                step("The line before prints, then the bounds check stops the program")
+                expect(ae_run(file_read(AE_DIR + name + ".spl"), name)).to_equal("exit 97 after: " + before)
         it "keeps the element types that are not bytes right":
             step("Run the fixture of nine element types")
             expect(ae_run(file_read(AE_DIR + "other_types.spl"), "other_types")).to_equal(AE_OTHER)
