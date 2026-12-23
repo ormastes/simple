@@ -33,6 +33,8 @@ use compiler.mir.mir_instructions.{MirModule, MirFunction, mir_operand_const_int
 use compiler.mir.array_move.mir_array_move.{array_move_sites_for, array_move_sites_empty, am_block_has_place_let}
 use compiler.mir.array_move.text_accum_release_v1.{text_accum_release_v1, text_loop_char_release_v1, text_local_release_v1}
 use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.mir_aop_injection.{mir_field_access_marker_v1}
+use compiler.hir.generated.hir_visit.{hir_expr_kind_name}
 use compiler.hir.hir_types.*
 use compiler.hir.ownership_types.{hir_type_is_short_candidate}
 use compiler.mir.mir_types.{MirLocal, LayoutPhase}
@@ -2908,7 +2910,43 @@ impl MirLowering:
 # Field Resolution
 # ============================================================================
 
-    me resolve_field_index(base: HirExpr, base_local: LocalId, field_name: text, resolved: SymbolId?) -> i64:
+    # Marks the access and resolves its slot: every read and write of a field
+    # comes through here, with the receiver's class that also picks the offset.
+    me resolve_field_index(base: HirExpr, base_local: LocalId, field_name: text, resolved: SymbolId?, access: text = "read") -> i64:
+        self.note_field_access_v1(access, base, base_local, field_name)
+        self.field_slot_of_v1(base, base_local, field_name, resolved)
+
+    me note_field_access_v1(access: text, base: HirExpr, base_local: LocalId, field_name: text):
+        if not self.mark_field_access:
+            return
+        var owner = ""
+        if val layout = self.resolve_base_struct_name(base, base_local):
+            val parts = layout.replace("::", ".").split(".")
+            owner = parts[parts.len() - 1]
+        elif val declared = self.receiver_declared_type(base):
+            # A captured value of an inlined lambda has only its symbol's type.
+            val value_type = match declared.kind:
+                case HirTypeKind.Optional(inner): inner
+                case _: declared
+            match value_type.kind:
+                case HirTypeKind.Named(symbol, _): owner = self.symbols.symbol_name_scalar_raw(symbol.id)
+                case _: ()
+        var b = self.builder
+        val _marker = b.emit_call(MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(mir_field_access_marker_v1(access, owner, field_name, "{self.receiver_text_v1(base)} (line {base.span.line})")),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))),
+            call_origin: MirCallOrigin.Runtime), [], MirType.unit())
+        self.builder = b
+
+    # The receiver as an error names it.
+    fn receiver_text_v1(base: HirExpr) -> text:
+        match base.kind:
+            case HirExprKind.Var(symbol): self.symbols.symbol_name_scalar_raw(symbol.id)
+            case HirExprKind.NamedVar(_, name): name
+            case HirExprKind.Field(inner, field, _): "{self.receiver_text_v1(inner)}.{field}"
+            case _: "a value of kind " + hir_expr_kind_name(base)
+
+    me field_slot_of_v1(base: HirExpr, base_local: LocalId, field_name: text, resolved: SymbolId?) -> i64:
         """Resolve field index within a struct/class type.
 
         Uses lowered value provenance before the base expression's type.
