@@ -394,6 +394,15 @@ test('tab-pill slide is registered and pure, in whole px on left and width', () 
   }
 });
 
+test('the tab pill starts at once: its leading edge covers half the way in 33 ms and all is at rest after 450 ms', () => {
+  for (const family of ['liquid', 'glass']) {
+    const state = { fromL: 0, fromR: 60, toL: 300, toR: 360, family };
+    const right = t => { const r = motion.tabPillSlide(state, t); return parseInt(r.style.left, 10) + parseInt(r.style.width, 10); };
+    assert(right(33) >= 60 + 150, `${family}: leading edge at 33 ms is ${right(33)}`);
+    assert.strictEqual(motion.tabPillSlide(state, 450).done, true, family);
+  }
+});
+
 test('curve table reproduces the brief values at the capture timestamps', () => {
   const rows = [
     ['spring-press', 200, { 33: 0.4251, 67: 0.8171, 100: 0.9598, 150: 1.0004 }],
@@ -401,10 +410,10 @@ test('curve table reproduces the brief values at the capture timestamps', () => 
     ['spring-morph', 450, { 33: 0.1368, 67: 0.3957, 100: 0.6342, 150: 0.8761, 200: 0.9859, 300: 1.0178 }],
     ['spring-settle', 610, { 33: 0.0873, 67: 0.2628, 100: 0.4467, 150: 0.6802, 200: 0.8349, 300: 0.9718, 450: 1.0029 }],
     ['liquid-ease', 220, { 33: 0.5540, 67: 0.8373, 100: 0.9449, 150: 0.9929 }],
-    ['liquid-exit', 160, { 33: 0.0236, 67: 0.1032, 100: 0.2508, 150: 0.7502 }],
+    ['liquid-exit', 160, { 33: 0.0995, 67: 0.3170, 100: 0.5749, 150: 0.9533 }],
     ['color-ease', 120, { 33: 0.4119, 67: 0.8522, 100: 0.9837 }],
     ['glass-ease', 160, { 33: 0.6942, 67: 0.9132, 100: 0.9758, 150: 0.9996 }],
-    ['glass-exit', 90, { 33: 0.0485, 67: 0.3012 }],
+    ['glass-exit', 90, { 33: 0.2455, 67: 0.7459 }],
     ['glass-move', 160, { 33: 0.1206, 67: 0.6647, 100: 0.9041, 150: 0.9981 }],
     ['glass-move', 240, { 33: 0.0431, 67: 0.2841, 100: 0.6606, 150: 0.9041, 200: 0.9851 }],
   ];
@@ -531,8 +540,17 @@ test('runtime reads motion, driver, fx and family from the root attributes', () 
 
 test('effect table: quantised values, reduced and off modes', () => {
   const open100 = motion.effectAt('liquid', 'window-open', 100, 'standard');
-  // spring-morph at 100/450 = 0.6342: opacity to 0.01, scale to 0.001, translate to whole px.
-  assert.deepStrictEqual(open100.values, { opacity: 0.63, scale: 0.971, translateY: 4 });
+  // spring-morph at 100/450 = 0.6342: scale to 0.001, translate to whole px. Opacity has its own, shorter track
+  // (30 % of the time in liquid, 60 % in glass), so the surface is opaque while it still moves.
+  assert.deepStrictEqual(open100.values, { opacity: 0.98, scale: 0.971, translateY: 4 });
+  assert.strictEqual(motion.effectAt('liquid', 'window-open', 135, 'standard').values.opacity, 1);
+  assert.strictEqual(motion.effectAt('liquid', 'dialog-in', 135, 'standard').values.opacity, 1);
+  assert.strictEqual(motion.effectAt('liquid', 'toast-in', 135, 'standard').values.opacity, 1);
+  assert.strictEqual(motion.effectAt('glass', 'window-open', 96, 'standard').values.opacity, 1);
+  assert(motion.effectAt('glass', 'window-open', 96, 'standard').values.scale < 1);
+  // A press answers within 80 ms, and the focus ring has no fade-in.
+  assert.strictEqual(motion.effectAt('liquid', 'press', 80, 'standard').done, true);
+  assert.deepStrictEqual(motion.effectAt('liquid', 'focus-ring', 1, 'standard').values, { ringSpread: 4, ringAlpha: 1 });
   assert.strictEqual(open100.done, false);
   assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 450, 'standard'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 450 });
   assert.deepStrictEqual(motion.effectAt('glass', 'window-open', 0, 'standard').values, { opacity: 0, scale: 0.98, translateY: 6 });
