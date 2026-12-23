@@ -1,0 +1,271 @@
+# `ftp`: one FTP operation per run, on the std FTP client.
+
+use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
+use std.common.ftp.listing.{FtpListEntry, ftp_entry_kind_name, ftp_time_render}
+use std.common.ftp.path.{ftp_local_name}
+use std.common.ftp.wire_text.{ftp_decimal_text, ftp_display_text}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_files.{ftp_download_file, ftp_upload_file}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending, signal_handler_install}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.nogc_sync_mut.rt_prims.{env_get}
+
+val EXIT_FAILED: i64 = 1
+val EXIT_USAGE: i64 = 2
+val PASSWORD_ENV: text = "SIMPLE_FTP_PASSWORD"
+val STOP_SIGNALS: [i64] = [1, 2, 15]          # hang-up, interrupt, terminate
+
+struct FtpCommand:
+    name: text
+    host: text
+    paths: [text]
+    user: text
+    password_file: text
+    timeout_ms: i64
+    force: bool
+    append: bool
+
+val USAGE: text = """usage: ftp <command> <host[:port]> [arguments] [options]
+
+  ls <remote-dir>              list a directory
+  stat <remote>                show kind, size and time
+  get <remote> [local]         download; an existing file needs --force
+  put <local> <remote>         upload; --append adds to the remote file
+  mkdir <remote>               create a directory
+  rm <remote>                  delete a file
+  rmdir <remote>               delete an empty directory
+  mv <remote> <new-remote>     rename
+
+options:
+  --user <name>                default: anonymous
+  --password-file <path>       first line is the password; else the password is
+                               taken from the environment (SIMPLE_FTP_PASSWORD)
+  --timeout <seconds>          longest wait without progress (default 30). A
+                               transfer slower than 1 KiB per second over that
+                               time fails too, and so does a directory listing
+                               that takes ten times as long
+  --force, --append
+
+A download is collected in a directory named .ftp-part-* next to the local file
+and renamed when it is complete. Only a killed ftp (signal 9) leaves one behind;
+it can be deleted.
+
+An upload that replaces a file is stored as ft*.tmp in the same folder and
+renamed when the server has all of it; the old file stays until then. If the
+server refuses that, rm the old file first. A lost connection can leave the
+.tmp file behind.
+
+The connection is not encrypted: password and files can be read on the way."""
+
+fn say_error(message: text):
+    stderr_write("ftp: {message}\n")
+    stderr_flush()
+
+fn error_name(error: FsError) -> text:
+    match error:
+        case FsError.Unsupported: "not supported by the server"
+        case FsError.Transient(code): if code == 110: "timed out" else: "temporary failure"
+        case FsError.Corrupt: "protocol error or incomplete transfer"
+        case FsError.NoSpace: "no space left"
+        case FsError.Permission: "permission denied"
+        case FsError.NotFound: "not found"
+        case FsError.AlreadyExists: "already exists"
+        case FsError.Busy: "busy"
+        case FsError.IoError(_): "connection or server error"
+        case FsError.InvalidArg: "invalid argument"
+        case FsError.TooLarge: "too large"
+        case FsError.Interrupted: "interrupted"
+        case _: "failed"
+
+fn failed(what: text, error: FsError, client: FtpClient) -> i64:
+    val detail = client.last_error()
+    val tail = if detail == "": "" else: " ({detail})"
+    say_error("{what}: {error_name(error)}{tail}")
+    EXIT_FAILED
+
+fn paths_wanted(name: text, count: i64) -> bool:
+    match name:
+        case "ls": count == 1
+        case "stat": count == 1
+        case "get": count == 1 or count == 2
+        case "put": count == 2
+        case "mkdir": count == 1
+        case "rm": count == 1
+        case "rmdir": count == 1
+        case "mv": count == 2
+        case _: false
+
+pub fn parse_command(args: [text]) -> Result<FtpCommand, text>:
+    var plain: [text] = []
+    var command = FtpCommand(
+        name: "", host: "", paths: [], user: "anonymous", password_file: "", timeout_ms: 30000, force: false, append: false
+    )
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--force":
+            command.force = true
+        elif arg == "--append":
+            command.append = true
+        elif arg == "--user" or arg == "--password-file" or arg == "--timeout":
+            i = i + 1
+            if i >= args.len():
+                return Err("{arg} needs a value")
+            if arg == "--user":
+                command.user = args[i]
+            elif arg == "--password-file":
+                command.password_file = args[i]
+            else:
+                val seconds = ftp_decimal_text(args[i], 86400)
+                if seconds < 1:
+                    return Err("--timeout needs 1 to 86400 seconds")
+                command.timeout_ms = seconds * 1000
+        elif arg == "--":
+            i = i + 1
+            while i < args.len():
+                plain.push(args[i])
+                i = i + 1
+        elif arg.starts_with("--"):
+            return Err("unknown option {arg}")
+        else:
+            plain.push(arg)
+        i = i + 1
+    if plain.len() < 2:
+        return Err("a command and a host are needed")
+    command.name = plain[0]
+    command.host = plain[1]
+    command.paths = plain[2:plain.len()]
+    if not paths_wanted(command.name, command.paths.len()):
+        return Err("unknown command or wrong number of paths: {command.name}")
+    Ok(command)
+
+fn password_for(command: FtpCommand) -> Result<text, text>:
+    if command.password_file != "":
+        val line = file_read(command.password_file).split("\n")[0].replace("\r", "")
+        if line == "":
+            return Err("password file is missing or empty")
+        return Ok(line)
+    val given = env_get(PASSWORD_ENV)
+    if given != "":
+        return Ok(given)
+    if command.user == "anonymous":
+        return Ok("anonymous@")
+    Err("no password: use --password-file or {PASSWORD_ENV}")
+
+fn show_entry(entry: FtpListEntry):
+    val size = if entry.size < 0: "-" else: "{entry.size}"
+    val time = if entry.mtime_us < 0: "-" else: ftp_time_render(entry.mtime_us)
+    print "{ftp_entry_kind_name(entry.kind)}\t{size}\t{time}\t{ftp_display_text(entry.name)}"
+
+fn local_target(remote: text, paths: [text]) -> Result<text, text>:
+    val given = if paths.len() == 2: paths[1] else: "."
+    if not is_dir(given):
+        return Ok(given)
+    match ftp_local_name(remote):
+        case Ok(name): Ok("{given}/{name}")
+        case Err(why): Err(why)
+
+fn list_command(client: FtpClient, path: text) -> i64:
+    match client.list(path):
+        case Err(error): failed("ls", error, client)
+        case Ok(listing):
+            for entry in listing.entries:
+                show_entry(entry)
+            if listing.skipped > 0:
+                say_error("ls: {listing.skipped} unreadable or unsafe lines left out")
+                return EXIT_FAILED
+            0
+
+fn stat_command(client: FtpClient, path: text) -> i64:
+    match client.stat(path):
+        case Err(error): failed("stat", error, client)
+        case Ok(entry):
+            show_entry(entry)
+            0
+
+var stop_seen: bool = false
+
+fn on_stop_signal():
+    stop_seen = true
+
+fn stop_requested() -> bool:
+    signal_dispatch_pending()
+    stop_seen
+
+# From here on a stop signal ends the transfer instead of the process, so the
+# unfinished local or remote file is removed.
+fn catch_stop_signals(client: FtpClient):
+    client.cancelled = \: stop_requested()
+    for number in STOP_SIGNALS:
+        signal_handler_install(number, on_stop_signal)
+
+fn get_command(client: FtpClient, command: FtpCommand) -> i64:
+    match local_target(command.paths[0], command.paths):
+        case Err(why):
+            say_error("get: {why}")
+            EXIT_USAGE
+        case Ok(target):
+            catch_stop_signals(client)
+            match ftp_download_file(client, command.paths[0], target, command.force):
+                case Err(error): failed("get", error, client)
+                case Ok(bytes):
+                    print "{bytes} bytes"
+                    0
+
+fn put_command(client: FtpClient, command: FtpCommand) -> i64:
+    catch_stop_signals(client)
+    match ftp_upload_file(client, command.paths[0], command.paths[1], command.append):
+        case Err(error): failed("put", error, client)
+        case Ok(bytes):
+            print "{bytes} bytes"
+            0
+
+fn change_command(client: FtpClient, command: FtpCommand) -> i64:
+    val path = command.paths[0]
+    val result = match command.name:
+        case "mkdir": client.make_directory(path)
+        case "rm": client.delete_file(path)
+        case "rmdir": client.remove_directory(path)
+        case _: client.rename_path(path, command.paths[1])
+    match result:
+        case Ok(_): 0
+        case Err(error): failed(command.name, error, client)
+
+fn run_command(command: FtpCommand, password: text) -> i64:
+    match FtpClient.connect(command.host, command.timeout_ms):
+        case Err(error):
+            say_error("connect {command.host}: {error_name(error)}")
+            EXIT_FAILED
+        case Ok(opened):
+            var client = opened
+            val code = match client.login(command.user, password):
+                case Err(error): failed("login", error, client)
+                case Ok(_):
+                    match command.name:
+                        case "ls": list_command(client, command.paths[0])
+                        case "stat": stat_command(client, command.paths[0])
+                        case "get": get_command(client, command)
+                        case "put": put_command(client, command)
+                        case _: change_command(client, command)
+            client.quit()
+            code
+
+fn main() -> i64:
+    val args = get_cli_args()
+    if args.len() > 0 and (args[0] == "--help" or args[0] == "help"):
+        print USAGE
+        return 0
+    match parse_command(args):
+        case Err(why):
+            say_error(why)
+            say_error(USAGE)
+            EXIT_USAGE
+        case Ok(command):
+            match password_for(command):
+                case Err(why):
+                    say_error(why)
+                    EXIT_USAGE
+                case Ok(password): run_command(command, password)

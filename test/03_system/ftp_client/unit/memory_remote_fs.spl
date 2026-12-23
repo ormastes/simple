@@ -1,0 +1,122 @@
+# In-memory RemoteFs: checks the conformance suite itself, and that the suite
+# notices a broken implementation (`fault`).
+
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.fs_driver.types.{DirEntry, FileStat, Inode}
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, RemoteListing, remote_stat}
+
+class MemoryRemoteFs:
+    paths: [text]
+    dirs: [bool]
+    contents: [[u8]]
+    pending_path: text
+    pending: [u8]
+    fault: text
+
+    static fn new(fault: text) -> MemoryRemoteFs:
+        MemoryRemoteFs(paths: ["/"], dirs: [true], contents: [[]], pending_path: "", pending: [], fault: fault)
+
+    fn at(path: text) -> i64:
+        var i = 0
+        while i < self.paths.len():
+            if self.paths[i] == path:
+                return i
+            i = i + 1
+        -1
+
+    me put(path: text, is_dir: bool, data: [u8]):
+        val i = self.at(path)
+        if i >= 0:
+            self.contents[i] = data
+        else:
+            self.paths.push(path)
+            self.dirs.push(is_dir)
+            self.contents.push(data)
+
+    fn is_connected() -> bool: true
+
+    me list(path: text) -> Result<RemoteListing, FsError>:
+        val prefix = "{path}/"
+        var out: [DirEntry] = []
+        var i = 0
+        while i < self.paths.len():
+            val name = self.paths[i].replace(prefix, "")
+            if self.paths[i].starts_with(prefix) and not name.contains("/"):
+                out.push(DirEntry(name: name, inode: Inode(id: 0), is_dir: self.dirs[i], size: self.contents[i].len()))
+            i = i + 1
+        Ok(RemoteListing(entries: out, skipped: 0))
+
+    me stat(path: text) -> Result<FileStat, FsError>:
+        val i = self.at(path)
+        if i < 0:
+            return Err(FsError.NotFound)
+        Ok(remote_stat(self.dirs[i], self.contents[i].len(), -1, -1))
+
+    me read_range(path: text, offset: i64, max_bytes: i64) -> Result<[u8], FsError>:
+        val i = self.at(path)
+        if i < 0:
+            return Err(FsError.NotFound)
+        val data = self.contents[i]
+        val size = if self.fault == "short read" and data.len() > 1: data.len() - 1 else: data.len()
+        if offset >= size:
+            return Ok([])
+        val end = if offset + max_bytes < size: offset + max_bytes else: size
+        Ok(data[offset:end])
+
+    me write_begin(path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
+        if offset != 0 or not truncate:
+            return Err(FsError.Unsupported)
+        self.pending_path = path
+        self.pending = []
+        Ok(1)
+
+    me write_chunk(transfer: i64, data: [u8]) -> Result<(), FsError>:
+        for b in data:
+            self.pending.push(b)
+        Ok(())
+
+    me write_end(transfer: i64, commit: bool) -> Result<(), FsError>:
+        if commit or self.fault == "keeps dropped":
+            self.put(self.pending_path, false, self.pending)
+        elif self.fault == "loses old" and self.at(self.pending_path) >= 0:
+            return self.remove(self.pending_path, false)
+        Ok(())
+
+    me mkdir(path: text) -> Result<(), FsError>:
+        self.put(path, true, [])
+        Ok(())
+
+    me remove(path: text, is_dir: bool) -> Result<(), FsError>:
+        val i = self.at(path)
+        if i < 0:
+            return Err(FsError.NotFound)
+        val last = self.paths.len() - 1
+        self.paths[i] = self.paths[last]
+        self.dirs[i] = self.dirs[last]
+        self.contents[i] = self.contents[last]
+        self.paths = self.paths[0:last]
+        self.dirs = self.dirs[0:last]
+        self.contents = self.contents[0:last]
+        Ok(())
+
+    me rename(from: text, to: text) -> Result<(), FsError>:
+        val i = self.at(from)
+        if i < 0:
+            return Err(FsError.NotFound)
+        self.paths[i] = to
+        Ok(())
+
+    me close():
+        self.pending = []
+
+    me remote() -> RemoteFs:
+        val fs = self
+        RemoteFs(
+            scheme: "memory", is_connected: \: fs.is_connected(), list: \path: fs.list(path), stat: \path: fs.stat(path),
+            read_range: \path, offset, max_bytes: fs.read_range(path, offset, max_bytes),
+            write_begin: \path, offset, truncate: fs.write_begin(path, offset, truncate),
+            write_chunk: \transfer, data: fs.write_chunk(transfer, data),
+            write_end: \transfer, commit: fs.write_end(transfer, commit),
+            mkdir: \path: fs.mkdir(path), remove: \path, is_dir: fs.remove(path, is_dir),
+            rename: \from, to: fs.rename(from, to), close: \: fs.close()
+        )
