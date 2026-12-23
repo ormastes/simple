@@ -209,6 +209,8 @@ val WEB_DRAW_IR_ROUTE_CACHE_MAX: i32 = 16
 class _WebPaintedFrame:
     still_key: text
     composition: DrawIrComposition
+    # The name the engine gave itself when it painted.
+    engine_backend: text
     # The painting's result without its pixels.
     render: Engine2dDrawIrAdvResult
 
@@ -581,7 +583,7 @@ fn _web_render_with_readback(
 
 fn _web_remember_painted_frame(
     slot: _WebFastEngineSlot, still_key: text, composition: DrawIrComposition,
-    render: Engine2dDrawIrAdvResult
+    engine_backend: text, render: Engine2dDrawIrAdvResult
 ):
     """Keep what `slot` shows, if it is a complete CPU frame that may repeat."""
     # Only these two hand every caller its own copy of the surface.
@@ -598,13 +600,15 @@ fn _web_remember_painted_frame(
         device_identity: 0, pixel_count: 0, checksum: 0)
     slot.painted = [_WebPaintedFrame(
         still_key: still_key, composition: composition,
+        engine_backend: engine_backend,
         render: _web_render_with_readback(render, nothing))]
 
 fn _web_repeated_frame(
     composition: DrawIrComposition, width: i32, height: i32,
     backend_name: text, still_key: text
-) -> [Engine2dDrawIrAdvResult]:
-    """The parked engine's picture, if it is exactly this frame; else empty."""
+) -> [_WebPaintedFrame]:
+    """The parked engine's painting with its pixels, if it is exactly this
+    frame; else empty."""
     if still_key == "" or simple_web_layout_last_render_degraded():
         return []
     val canonical = backend_canonical_name(backend_name)
@@ -632,7 +636,10 @@ fn _web_repeated_frame(
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(readback.pixels)
         return []
-    [_web_render_with_readback(painted.render, readback)]
+    [_WebPaintedFrame(
+        still_key: still_key, composition: composition,
+        engine_backend: painted.engine_backend,
+        render: _web_render_with_readback(painted.render, readback))]
 
 pub fn web_draw_ir_engine_cache_create_count() -> i32:
     _web_fast_engine_creates
@@ -880,7 +887,7 @@ fn _simple_web_layout_render_draw_ir_composition_with_backend(
     _web_paint_last_repeated = repeated.len() == 1
     if _web_paint_last_repeated:
         _web_paint_repeats = _web_paint_repeats + 1
-        return (repeated[0], backend_canonical_name(backend_name))
+        return (repeated[0].render, repeated[0].engine_backend)
     var slot = _web_fast_engine_acquire(width, height, backend_name)
     # Set on every frame: the engine is retained across entries.
     slot.engine.set_vulkan_font_frame_evidence(not _web_font_frame_evidence_dropped)
@@ -894,7 +901,7 @@ fn _simple_web_layout_render_draw_ir_composition_with_backend(
     val render = engine2d_draw_ir_adv_composition_with_images(
         slot.engine, composition, true, images
     )
-    _web_remember_painted_frame(slot, still_key, composition, render)
+    _web_remember_painted_frame(slot, still_key, composition, engine_backend, render)
     _web_fast_engine_release(slot, width, height, backend_name)
     (render, engine_backend)
 
