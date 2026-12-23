@@ -1,0 +1,54 @@
+# Which function an advice declaration calls, decided from HIR.
+#
+# A per-file worker lowers one module to MIR but holds the HIR of every module
+# that declares advice, so the link name and the error type of an advice
+# function come from HIR. MIR of the advice's own module may not be here.
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir._MirLowering.provider_metadata.{mir_provider_function_name}
+use compiler.mir.mir_aop_injection.{aop_result_error_type_v1}
+
+# `advices` name their function by link name. `error_types` has the entry of
+# each advice that returns a Result, by link name.
+pub struct AopAdviceTargetsV1:
+    advices: [HirAopAdvice]
+    error_types: Dict<text, text>
+    errors: [text]
+
+fn _aop_named_function_v1(module: HirModule, name: text) -> HirFunction?:
+    for func in module.functions.values():
+        if func.name == name and not func.is_method:
+            return Some(func)
+    None
+
+# reason: `module_name` is a key of the driver's HIR table
+@allow(primitive_api)
+pub fn aop_advice_targets_v1(hir_modules: Dict<text, HirModule>, module_name: text) -> AopAdviceTargetsV1:
+    val module: HirModule = hir_modules[module_name]
+    var advices: [HirAopAdvice] = []
+    var error_types: Dict<text, text> = {}
+    var errors: [text] = []
+    for advice in module.aop_advices:
+        var owner = module
+        var found = _aop_named_function_v1(module, advice.advice_function)
+        if found.is_none():
+            # An imported advice function: its symbol names the module.
+            val symbol = module.symbols.lookup_or_invalid(advice.advice_function)
+            if symbol.is_valid():
+                if val row = module.symbols.get_symbol_raw(symbol.id):
+                    val declared = row.defining_module ?? ""
+                    for name in hir_modules.keys():
+                        if found.is_none() and declared != "" and (name == declared or hir_modules[name].name == declared):
+                            owner = hir_modules[name]
+                            val parts = row.name.split(".")
+                            found = _aop_named_function_v1(owner, parts[parts.len() - 1])
+        if val func = found:
+            val link_name = mir_provider_function_name(owner.name, owner.symbols, func)
+            advices.push(HirAopAdvice(..advice, advice_function: link_name))
+            val error_type = aop_result_error_type_v1(func.return_type)
+            if error_type != "":
+                error_types[link_name] = error_type
+        else:
+            errors.push("[AOP] E-AOP-ADVICE-UNKNOWN: rule '{advice.predicate_text}' of module '{module.name}' uses '{advice.advice_function}', which is no function of that module or its imports")
+    AopAdviceTargetsV1(advices: advices, error_types: error_types, errors: errors)

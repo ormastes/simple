@@ -5,10 +5,11 @@
 
 use compiler.mir.mir_instructions.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
-use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature}
-use compiler.hir.hir_types.{SymbolId, HirAttrAccessV1, hir_attr_access_kind_name_v1}
-use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, JoinPointKind, AdviceForm, WeavingConfig, WeavingDiagnostic, weavingconfig_all_rules, AopTargetContext, aop_pointcut_matches_target, aop_is_semantic_artifact_attr}
-use compiler.frontend.join_point_attr_registry.{join_point_attr_names_of}
+use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature, MirLocal, LocalKind}
+use compiler.hir.hir_types.{SymbolId, HirModule, HirType, HirTypeKind, HirAttrAccessV1, hir_attr_access_kind_name_v1}
+use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm, WeavingConfig, WeavingDiagnostic, weavingconfig_all_rules, AopTargetContext, aop_pointcut_matches_target, aop_is_semantic_artifact_attr}
+use compiler.frontend.core.aop_predicate_parser.{extract_selectors}
+use compiler.common.diagnostics.span.{Span}
 
 # ============================================================================
 # AOP Weave Accounting (W2-B)
@@ -147,6 +148,66 @@ fn inject_advice_at_instruction(func: MirFunction, block_id: i64, instruction_in
             ))
     MirFunction(..func, blocks: new_blocks)
 
+fn _advice_runtime_i64_call(name: text, dest: LocalId, arg: LocalId) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))),
+        call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(Some(dest), callee, [MirOperand(kind: MirOperandKind.Copy(arg))]), span: None)
+
+fn _advice_temp(id: i64, type_: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: None, type_: type_, kind: LocalKind.Temp, is_ghost: false)
+
+# Call `advice_fn_name` before instruction `index` of block `block_id`. When it
+# returns Err the rest of the function does not run: the function returns that
+# Err, or the program stops when it has no such error to return.
+fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn_name: text, on_error: AdviceDenial) -> MirFunction:
+    var next_block = 0
+    for block in func.blocks:
+        if block.id.id >= next_block: next_block = block.id.id + 1
+    var next_local = 0
+    for slot in func.locals:
+        if slot.id.id >= next_local: next_local = slot.id.id + 1
+    val result = LocalId(id: next_local)
+    val tag = LocalId(id: next_local + 1)
+    val err_tag = LocalId(id: next_local + 2)
+    val denied = LocalId(id: next_local + 3)
+    val deny_id = BlockId(id: next_block)
+    val rest_id = BlockId(id: next_block + 1)
+    val advice = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(advice_fn_name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))),
+        call_origin: MirCallOrigin.Source)
+    var new_blocks: [MirBlock] = []
+    for block in func.blocks:
+        if block.id.id != block_id:
+            new_blocks.push(block)
+        else:
+            var head: [MirInst] = []
+            var rest: [MirInst] = []
+            var idx = 0
+            for inst in block.instructions:
+                if idx < index: head.push(inst) else: rest.push(inst)
+                idx = idx + 1
+            head.push(MirInst(kind: MirInstKind.Call(Some(result), advice, []), span: None))
+            head.push(_advice_runtime_i64_call("rt_enum_discriminant", tag, result))
+            head.push(MirInst(kind: MirInstKind.Const(err_tag, MirConstValue.Int(1), MirType.i64()), span: None))
+            head.push(MirInst(kind: MirInstKind.BinOp(denied, MirBinOp.Eq, MirOperand(kind: MirOperandKind.Copy(tag)),
+                MirOperand(kind: MirOperandKind.Copy(err_tag))), span: None))
+            new_blocks.push(MirBlock(id: block.id, label: block.label, instructions: head,
+                terminator: MirTerminator.If(MirOperand(kind: MirOperandKind.Copy(denied)), deny_id, rest_id)))
+            new_blocks.push(MirBlock(id: rest_id, label: Some("aop_allowed_{rest_id.id}"), instructions: rest, terminator: block.terminator))
+    val denial = if on_error == AdviceDenial.ReturnErr:
+        MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(result))))
+    else:
+        MirTerminator.Abort("advice {advice_fn_name} denied {func.name}")
+    new_blocks.push(MirBlock(id: deny_id, label: Some("aop_denied_{deny_id.id}"), instructions: [], terminator: denial))
+    var slots: [MirLocal] = []
+    for slot in func.locals: slots.push(slot)
+    slots.push(_advice_temp(result.id, MirType.i64()))
+    slots.push(_advice_temp(tag.id, MirType.i64()))
+    slots.push(_advice_temp(err_tag.id, MirType.i64()))
+    slots.push(_advice_temp(denied.id, MirType.bool()))
+    MirFunction(..func, blocks: new_blocks, locals: slots)
+
 # ============================================================================
 # Around Advice Injection
 # ============================================================================
@@ -232,10 +293,15 @@ pub struct StaticAspectPlacementV1:
     block_id: i64
     instruction_index: i64
     before: bool
+    on_error: AdviceDenial = AdviceDenial.Ignored
 
 impl Placement for StaticAspectPlacementV1:
     fn apply(func: MirFunction) -> Result<MirFunction, text>:
         val validated = _validate_static_placement_v1(func, self)?
+        if self.before and self.on_error != AdviceDenial.Ignored:
+            val at_entry = self.kind == AspectPlacementKindV1.Before
+            return Ok(inject_denying_advice(func, if at_entry: func.entry_block.id else: self.block_id,
+                if at_entry: 0 else: self.instruction_index, self.advice_function, self.on_error))
         match self.kind:
             case AspectPlacementKindV1.Before:
                 Ok(inject_before_advice(func, self.advice_function))
@@ -286,7 +352,8 @@ pub fn aspect_static_placement_v1(call: AdviceCallInfo) -> Result<StaticAspectPl
         case _:
             return Err("AOP-E-PLACEMENT: unsupported join point")
     Ok(StaticAspectPlacementV1(kind: kind, advice_function: call.advice_function,
-        block_id: call.block_id, instruction_index: call.instruction_index, before: before))
+        block_id: call.block_id, instruction_index: call.instruction_index, before: before,
+        on_error: call.on_error))
 
 fn _validate_static_placement_v1(func: MirFunction, placement: StaticAspectPlacementV1) -> Result<bool, text>:
     if placement.advice_function == "": return Err("AOP-E-PLACEMENT: empty advice")
@@ -378,7 +445,12 @@ fn make_advice_call_inst(advice_fn_name: text) -> MirInst:
 # Field-Access Attribute Site Weaving (MirModule.attr_sites -> get/set/attr)
 # ============================================================================
 
-fn _mir_find_attr_inst_slot(func: MirFunction, want_write: bool) -> (i64, i64):
+# The instruction of `site`: the field access lowered from the same source
+# span (or the first access that carries no span at all), else the function
+# entry. The entry runs on every path, so advice whose instruction was moved or
+# folded still runs before the access and is never left out.
+fn _mir_find_attr_inst_slot(func: MirFunction, want_write: bool, site_span: Span) -> (i64, i64):
+    var unspanned = (-1, -1)
     for block in func.blocks:
         var idx = 0
         for inst in block.instructions:
@@ -387,21 +459,42 @@ fn _mir_find_attr_inst_slot(func: MirFunction, want_write: bool) -> (i64, i64):
                 case MirInstKind.GetField(_, _, _): not want_write
                 case _: false
             if matches_kind:
-                return (block.id.id, idx)
+                if val span = inst.span:
+                    if span.start == site_span.start and span.end == site_span.end:
+                        return (block.id.id, idx)
+                elif unspanned.0 < 0:
+                    unspanned = (block.id.id, idx)
             idx = idx + 1
-    if func.blocks.len() > 0 and func.blocks[0].instructions.len() > 0:
-        return (func.blocks[0].id.id, 0)
+    if unspanned.0 >= 0:
+        return unspanned
+    for block in func.blocks:
+        if block.id.id == func.entry_block.id and block.instructions.len() > 0:
+            return (block.id.id, 0)
     (-1, -1)
 
-fn mir_collect_attr_site_calls_v1(func: MirFunction, module_name: text, attr_sites: [HirAttrAccessV1], config: WeavingConfig) -> [AdviceCallInfo]:
+# A site names its function by the short name; the site id also carries the
+# symbol id, which separates same-named methods and is the same in MIR.
+fn _mir_attr_site_of_function(site: HirAttrAccessV1, func: MirFunction) -> bool:
+    site.site_id.contains(":{site.function}@{func.symbol.id}#")
+
+fn mir_collect_attr_site_calls_v1(func: MirFunction, module_name: text, attr_sites: [HirAttrAccessV1], config: WeavingConfig,
+        fn_attrs: [text] = []) -> [AdviceCallInfo]:
     if not config.enabled or attr_sites.len() == 0:
         return []
-    val all_rules = weavingconfig_all_rules(config)
-    val fn_attrs = join_point_attr_names_of(module_name, func.name)
+    var field_rules: [WeavingRule] = []
+    for rule in weavingconfig_all_rules(config):
+        val selectors = extract_selectors(rule.predicate_text)
+        if selectors.contains("get") or selectors.contains("set"):
+            field_rules.push(rule)
+        # Advice that reads the field itself must not call itself.
+        if func.name == rule.advice_function or func.name.ends_with(".{rule.advice_function}"):
+            return []
+    if field_rules.len() == 0:
+        return []
     val is_sem = aop_is_semantic_artifact_attr(fn_attrs)
     var calls: [AdviceCallInfo] = []
     for site in attr_sites:
-        if site.function != func.name:
+        if not _mir_attr_site_of_function(site, func):
             continue
         val kind_name = hir_attr_access_kind_name_v1(site.kind)
         if kind_name != "read" and kind_name != "write" and kind_name != "read_modify_write":
@@ -414,13 +507,11 @@ fn mir_collect_attr_site_calls_v1(func: MirFunction, module_name: text, attr_sit
             field_target: "{site.class_name}.{site.attr}",
             is_semantic_artifact: is_sem
         )
-        for rule in all_rules:
-            val is_field_rule = rule.predicate_text.contains("get") or rule.predicate_text.contains("set")
-            if not is_field_rule:
-                continue
+        for rule in field_rules:
             if aop_pointcut_matches_target(rule.predicate_text, target):
-                val want_write = kind_name == "write" or (kind_name == "read_modify_write" and rule.predicate_text.contains("set"))
-                val slot = _mir_find_attr_inst_slot(func, want_write)
+                val want_write = kind_name == "write" or (kind_name == "read_modify_write" and
+                    extract_selectors(rule.predicate_text).contains("set"))
+                val slot = _mir_find_attr_inst_slot(func, want_write, site.span)
                 if slot.0 >= 0:
                     val jp_kind = if want_write: JoinPointKind.FieldSet else: JoinPointKind.FieldGet
                     calls.push(AdviceCallInfo(
@@ -432,13 +523,69 @@ fn mir_collect_attr_site_calls_v1(func: MirFunction, module_name: text, attr_sit
                     ))
     calls
 
-fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig) -> (MirModule, [WeavingDiagnostic]):
+# "" for a type that is no Result, "text" for Result<_, text>, else "other".
+# reason: the three answers are table values beside attribute names
+@allow(primitive_api)
+pub fn aop_result_error_type_v1(return_type: HirType) -> text:
+    match return_type.kind:
+        case HirTypeKind.Result(_, error):
+            match error.kind:
+                case HirTypeKind.Str: "text"
+                case _: "other"
+        case _: ""
+
+# What weaving needs from HIR about one function.
+pub struct AopFunctionFactsV1:
+    attributes: [text]
+    error_type: text
+
+# Facts of the functions of `module` that have attributes or return a Result, by
+# symbol id. MIR functions keep the HIR symbol id.
+pub fn aop_function_facts_v1(module: HirModule) -> Dict<i64, AopFunctionFactsV1>:
+    var facts: Dict<i64, AopFunctionFactsV1> = {}
+    for func in module.functions.values():
+        val error_type = aop_result_error_type_v1(func.return_type)
+        val names = func.func_attr.names
+        if names != "" or error_type != "":
+            facts[func.symbol.id] = AopFunctionFactsV1(
+                attributes: if names == "": [] else: names.split(","), error_type: error_type)
+    facts
+
+# reason: modules are named by text in every driver table
+@allow(primitive_api)
+pub fn aop_facts_of_v1(facts: Dict<text, Dict<i64, AopFunctionFactsV1>>, module: text, symbol: SymbolId) -> AopFunctionFactsV1:
+    if facts.contains_key(module):
+        val rows: Dict<i64, AopFunctionFactsV1> = facts[module]
+        if rows.contains_key(symbol.id):
+            return rows[symbol.id]
+    AopFunctionFactsV1(attributes: [], error_type: "")
+
+# The collected calls with what an Err of each advice does to `func`.
+# `advice_errors` has the error type of every advice that returns a Result.
+# reason: module and link names are text in every driver table
+@allow(primitive_api)
+pub fn aop_denials_v1(calls: [AdviceCallInfo], func: MirFunction, module: text, advice_errors: Dict<text, text>,
+        facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> [AdviceCallInfo]:
+    val own_error = aop_facts_of_v1(facts, module, func.symbol).error_type
+    var resolved: [AdviceCallInfo] = []
+    for call in calls:
+        val advice_error = advice_errors.get(call.advice_function) ?? ""
+        val on_error = if advice_error == "": AdviceDenial.Ignored
+            elif advice_error == "text" and own_error == "text": AdviceDenial.ReturnErr
+            else: AdviceDenial.Stop
+        resolved.push(AdviceCallInfo(..call, on_error: on_error))
+    resolved
+
+fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig, module: text = "",
+        advice_errors: Dict<text, text> = {},
+        facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {}) -> (MirModule, [WeavingDiagnostic]):
     if not config.enabled or mir_mod.attr_sites.len() == 0:
         return (mir_mod, [])
     var woven_functions: Dict<SymbolId, MirFunction> = {}
     var diags: [WeavingDiagnostic] = []
     for func in mir_mod.functions.values():
-        val calls = mir_collect_attr_site_calls_v1(func, mir_mod.name, mir_mod.attr_sites, config)
+        val calls = aop_denials_v1(mir_collect_attr_site_calls_v1(func, mir_mod.name, mir_mod.attr_sites, config,
+            aop_facts_of_v1(facts, module, func.symbol).attributes), func, module, advice_errors, facts)
         if calls.len() == 0:
             woven_functions[func.symbol] = func
         else:
