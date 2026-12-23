@@ -520,6 +520,38 @@ fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
     # enum-ctor match arm (`Opaque("enum")`) with a concrete `Result` / `Enum`
     # / aggregate / pointer arm must keep the richer concrete arm type (never
     # regressing to bare `I64` or void regardless of arm order).
+    # Decision 22 with amendment 1: joining two integer arms keeps the same
+    # type, keeps u64 beside a narrower unsigned type (u8/u16/u32), and yields
+    # i64 for any other pair of different integer types.
+    val first_int_code = match first.kind:
+        case I8: 1
+        case I16: 2
+        case I32: 3
+        case I64: 4
+        case U8: -1
+        case U16: -2
+        case U32: -3
+        case U64: -4
+        case _: 0
+    if first_int_code != 0:
+        val second_int_code = match second.kind:
+            case I8: 1
+            case I16: 2
+            case I32: 3
+            case I64: 4
+            case U8: -1
+            case U16: -2
+            case U32: -3
+            case U64: -4
+            case _: 0
+        if second_int_code != 0:
+            if first_int_code == second_int_code:
+                return first
+            if first_int_code == -4 and second_int_code < 0:
+                return first
+            if second_int_code == -4 and first_int_code < 0:
+                return second
+            return MirType.i64()
     match first.kind:
         case I64:
             match second.kind:
@@ -6761,7 +6793,13 @@ impl MirLowering:
         if if_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known and if_has_else:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = effective_expected:
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
         if effective_expected == None and else_ != None:
@@ -7012,7 +7050,13 @@ impl MirLowering:
         if chain_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known and chain_has_else:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = effective_expected:
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
         if effective_expected == None:
