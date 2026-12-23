@@ -30,7 +30,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 | 1576 | ARM64 guest link and boot | done in QEMU | Default internal linker and LLD links, QEMU boot and Simple ARP receipts captured (see below). |
 | 1577 | SPipe with MC/DC | measured; decided, not landed | FAT32 driver coverage is complete natively (see below). The owner decided on 2026-12-23 that one spec only reports incomplete MC/DC and one combined release check requires it in full. The implementation is on branch `work/rel100-mcdc-report-only` and is not landed. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
-| 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
+| 1579 | Native Windows | window, input and pixels pass on a hosted runner; GPU rendering blocked | See [Windows hosted result](#windows-hosted-result-todo-1579). Still open: a Simple application, and hardware rendering on a Windows machine with a GPU. |
 | 1580 | FAT32 power-loss recovery | done in QEMU | All 141 power-cut states recover (see below). |
 | 1581 | Performance (now tracked in simple-os) | 1–3 days | Record boot, rendering and I/O results against release criteria. |
 | 1582 | Defensive security (now tracked in simple-os) | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
@@ -209,6 +209,20 @@ Vulkan check exits 1 and prints nothing; the reason is only in
 These are not hardware evidence for this TODO, and now say so in their output:
 `check-gui-vulkan-window.shs`, `check-gpu-runnable.shs` and
 `check-simpleos-arm64-wm-vulkan-pixel-evidence.shs`.
+
+## Windows hosted result (TODO 1579)
+
+[Run 51220915988](https://github.com/ormastes/simple/actions/runs/51220915988)
+passed on 2026-12-23 at `6ad9e482530`, class `windows-hosted-runner`, image
+`win25-vs2026 20261213.340.1`:
+`PASS: windows-hosted-runner window, posted input and GDI pixels`. A visible
+320x240 window received posted key, character, wheel and click messages. All
+76,800 pixels read back from the screen matched, before and after the click. The
+run's artifact holds the logs and images.
+
+This covers the C runtime's `hosted_win32.c` only: no Simple application, GPU,
+DirectX or swapchain. The owner has not confirmed that this class closes the
+window and input part of the TODO (OD-4).
 
 ## Parallel execution
 
