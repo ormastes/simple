@@ -28,6 +28,10 @@ type UniqueStructOwners = std::sync::Arc<HashMap<String, String>>;
 type StructModuleOwners = std::sync::Arc<HashMap<PathBuf, String>>;
 type DuplicateGlobalStructDefs = std::sync::Arc<HashMap<String, Vec<Vec<(String, Type)>>>>;
 type AmbiguousFieldNames = std::sync::Arc<HashSet<String>>;
+/// An enum registered by an import: name, type, file.
+pub(super) type LoadedEnum = (String, super::super::types::HirType, std::path::PathBuf);
+/// Field names by variant, for variants whose fields are all named.
+pub(super) type EnumPayloadFieldNames = HashMap<String, Vec<String>>;
 type GlobalEnumDefs = std::sync::Arc<HashMap<String, Vec<(String, Option<Vec<Type>>)>>>;
 pub(crate) type QualifiedImportFunctions = std::sync::Arc<HashMap<String, String>>;
 
@@ -210,7 +214,7 @@ pub struct Lowerer {
     /// Active `load_imported_types` import keys, outermost first.
     pub(super) import_key_stack: Vec<(PathBuf, String)>,
     /// Per import key: every enum registered while that import was loading.
-    pub(super) enum_loads: HashMap<(PathBuf, String), Vec<(String, super::super::types::HirType, PathBuf)>>,
+    pub(super) enum_loads: HashMap<(PathBuf, String), Vec<LoadedEnum>>,
     /// Memory safety warning collector
     pub(super) memory_warnings: MemoryWarningCollector,
     /// Lifetime inference context for tracking reference lifetimes
@@ -590,6 +594,9 @@ pub struct Lowerer {
     /// Optional and generic structure: only payload bindings may acquire the
     /// inner trait identity; the Option carrier itself must never acquire it.
     pub(super) struct_field_declared_types: HashMap<TypeId, Option<(String, HashMap<String, Type>)>>,
+    /// Payload field names by enum name: `HirType::Enum` keeps the payload
+    /// types only. One entry for each declaration of that name.
+    pub(super) enum_payload_field_names: HashMap<String, Vec<EnumPayloadFieldNames>>,
     /// Local bindings authored as untyped empty array literals (`var xs = []`).
     ///
     /// These start as `[Any]` placeholders in HIR so later builtin `append`
@@ -800,6 +807,7 @@ impl Lowerer {
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
+            enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
             global_enum_defs: None,
             user_option_shaped_cache: None,
@@ -953,6 +961,7 @@ impl Lowerer {
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
+            enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
             global_enum_defs: None,
             user_option_shaped_cache: None,
@@ -1129,6 +1138,7 @@ impl Lowerer {
             struct_decl_files: HashMap::new(),
             struct_field_defaults: HashMap::new(),
             struct_field_declared_types: HashMap::new(),
+            enum_payload_field_names: HashMap::new(),
             ambiguous_field_names: None,
             global_enum_defs: None,
             user_option_shaped_cache: None,
@@ -1379,6 +1389,43 @@ impl Lowerer {
             }
             self.globals.insert(enum_name, type_id);
         }
+    }
+
+    /// Call it wherever an enum declaration is registered.
+    pub(super) fn record_enum_payload_field_names(&mut self, e: &simple_parser::ast::EnumDef) {
+        let names: EnumPayloadFieldNames = e
+            .variants
+            .iter()
+            .filter_map(|v| {
+                let names: Option<Vec<String>> = v.fields.as_ref()?.iter().map(|f| f.name.clone()).collect();
+                Some((v.name.clone(), names?))
+            })
+            .collect();
+        let declarations = self.enum_payload_field_names.entry(e.name.clone()).or_default();
+        if !declarations.contains(&names) {
+            declarations.push(names);
+        }
+    }
+
+    /// The field names, in declaration order, that named arguments of
+    /// `enum_name.variant(..)` bind to. Modules can declare enums of one name:
+    /// then the one declaration that has all the written names counts, and
+    /// without exactly one the arguments keep their written order.
+    pub(super) fn enum_payload_names_for(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        args: &[simple_parser::ast::Argument],
+    ) -> Option<Vec<String>> {
+        let declarations = self.enum_payload_field_names.get(enum_name)?;
+        if let [only] = declarations.as_slice() {
+            return only.get(variant).cloned();
+        }
+        let mut fitting = declarations.iter().filter_map(|names| names.get(variant)).filter(|names| {
+            names.len() == args.len() && args.iter().filter_map(|arg| arg.name.as_ref()).all(|name| names.contains(name))
+        });
+        let first = fitting.next()?;
+        fitting.all(|names| names == first).then(|| first.clone())
     }
 
     pub(super) fn resolve_global_enum_variants(

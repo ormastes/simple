@@ -198,6 +198,84 @@ fn hir_value_is_concrete(expr: &HirExpr) -> bool {
     weak_expr(expr) == Some(false)
 }
 
+/// Convert the value of an int arm to the float type `target` of the join.
+fn widen_arm(arm: &mut HirExpr, target: TypeId) {
+    let value = std::mem::replace(
+        arm,
+        HirExpr {
+            kind: HirExprKind::Nil,
+            ty: TypeId::NIL,
+        },
+    );
+    *arm = HirExpr {
+        kind: HirExprKind::Cast {
+            expr: Box::new(value),
+            target,
+        },
+        ty: target,
+    };
+}
+
+/// Some path through `expr` ends in a written `nil` / `None`. `panic(..)` has
+/// the type NIL too, but it is a call and gives no value.
+fn hir_has_nil_path(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Nil => true,
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            let (mut types, mut nil) = (Vec::new(), false);
+            hir_tail_arms(stmts, &mut types, &mut nil);
+            nil
+        }
+        HirExprKind::LetIn { body, .. } => hir_has_nil_path(body),
+        HirExprKind::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => hir_has_nil_path(then_branch) || hir_has_nil_path(else_branch),
+        _ => false,
+    }
+}
+
+/// The types of the values that the tail of `stmts` can give, through tail
+/// `if` statements, and whether one of its paths gives nil.
+fn hir_tail_arms(stmts: &[HirStmt], types: &mut Vec<TypeId>, nil: &mut bool) {
+    match stmts.last() {
+        Some(HirStmt::Expr(tail)) => {
+            if hir_has_nil_path(tail) {
+                *nil = true;
+            }
+            if !hir_arm_is_bottom(tail) {
+                types.push(tail.ty);
+            }
+        }
+        Some(HirStmt::If {
+            then_block,
+            else_block: Some(else_block),
+            ..
+        }) => {
+            hir_tail_arms(then_block, types, nil);
+            hir_tail_arms(else_block, types, nil);
+        }
+        _ => {}
+    }
+}
+
+/// `expr` gives a value of its type `expr.ty` (not nil, not only a `return`).
+fn hir_gives_typed_value(expr: &HirExpr) -> bool {
+    if hir_arm_is_bottom(expr) {
+        return false;
+    }
+    match &expr.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            let (mut types, mut nil) = (Vec::new(), false);
+            hir_tail_arms(stmts, &mut types, &mut nil);
+            !types.is_empty()
+        }
+        HirExprKind::LetIn { body, .. } => hir_gives_typed_value(body),
+        _ => true,
+    }
+}
+
 /// Value type of a lowered tail `if`/`else` statement: the first arm whose
 /// tail value is neither bottom (NIL) nor an empty `[]` literal (its default
 /// element type is not evidence, see `lower_if`); an empty literal is used
@@ -610,6 +688,50 @@ impl Lowerer {
             HirType::Dict { .. } => Some(5),
             HirType::Function { .. } => Some(JOIN_FN),
             _ => None,
+        }
+    }
+
+    /// The payload of `T?` / `Option<T>` when it is a plain bool, int or float.
+    fn optional_scalar_payload(&self, ty: TypeId) -> Option<TypeId> {
+        self.module
+            .types
+            .optional_inner(ty)
+            .or_else(|| self.optional_enum_payload_inner(ty))
+            .filter(|&inner| self.is_join_scalar(inner))
+    }
+
+    fn is_join_scalar(&self, ty: TypeId) -> bool {
+        matches!(self.join_class(ty), Some(0 | JOIN_INT | JOIN_FLOAT))
+    }
+
+    /// The type of a join that has a plain scalar beside a nil or beside an
+    /// optional scalar: the optional. With the scalar's own type the nil word
+    /// (3) was read as the integer 3, and the integer 3 as nil.
+    /// `None`: the join is not of this kind, or the payloads do not agree.
+    fn optional_scalar_join(&mut self, types: &[TypeId], nil: bool) -> Option<TypeId> {
+        if !types.iter().any(|&ty| self.is_join_scalar(ty)) {
+            return None;
+        }
+        let optional = types
+            .iter()
+            .copied()
+            .find(|&ty| self.optional_scalar_payload(ty).is_some());
+        let payload = match optional {
+            Some(ty) => self.optional_scalar_payload(ty)?,
+            None if nil => *types.first()?,
+            None => return None,
+        };
+        let class = self.join_class(payload);
+        let agree = types.iter().all(|&ty| {
+            let arm = self.optional_scalar_payload(ty).unwrap_or(ty);
+            self.is_join_scalar(arm) && self.join_class(arm) == class
+        });
+        if !agree {
+            return None;
+        }
+        match optional {
+            Some(ty) if self.module.types.optional_inner(ty).is_some() => Some(ty),
+            _ => Some(self.module.types.register_optional(payload)),
         }
     }
 
@@ -1181,6 +1303,27 @@ impl Lowerer {
         Ok(())
     }
 
+    /// `if c: 3 else: nil` is an optional. In a slot declared as the plain
+    /// number or bool its nil would be read as 0 or false.
+    pub(in crate::hir::lower) fn reject_nil_join_for_scalar_slot(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        if !self.is_join_scalar(expected)
+            || self.optional_scalar_payload(value.ty).is_none()
+            || !hir_has_nil_path(value)
+        {
+            return Ok(());
+        }
+        let name = self.join_type_name(expected);
+        self.locate_in_function(Err(LowerError::Unsupported(format!(
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{name}` but one arm of its value is `nil`; \
+             declare `{name}?` or give that arm a `{name}`"
+        ))))
+    }
+
     /// Typed join of two value-position `if`/`match` arms. The first concrete
     /// arm's type used to win and the sibling was read through it as garbage
     /// (`1` vs `"a"`, `{}` vs `5`, `[f64]` vs `[i64]`).
@@ -1222,6 +1365,42 @@ impl Lowerer {
                  is `nil`, which is not callable (nil is allowed only inside `unsafe`)"
             )));
         }
+        let then_arm_ty = then_arm.ty;
+        let nil = hir_has_nil_path(then_arm) || hir_has_nil_path(else_arm);
+        // An int beside an optional float widens as beside a plain float.
+        for (int_arm, sibling) in [(&mut *then_arm, else_arm.ty), (&mut *else_arm, then_arm_ty)] {
+            if let Some(target) = self.optional_scalar_payload(sibling) {
+                if self.join_class(target) == Some(JOIN_FLOAT)
+                    && self.join_class(int_arm.ty) == Some(JOIN_INT)
+                    && hir_gives_typed_value(int_arm)
+                {
+                    widen_arm(int_arm, target);
+                }
+            }
+        }
+        let types: Vec<TypeId> = [&*then_arm, &*else_arm]
+            .into_iter()
+            .filter(|arm| hir_gives_typed_value(arm))
+            .map(|arm| arm.ty)
+            .collect();
+        if let Some(joined) = self.optional_scalar_join(&types, nil) {
+            *ty = joined;
+            return Ok(());
+        }
+        let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
+        let optional_beside_other_scalar = types.len() == 2
+            && types.iter().any(|&ty| self.is_join_scalar(ty))
+            && types.iter().any(|&ty| self.optional_scalar_payload(ty).is_some());
+        if optional_beside_other_scalar && ctx.unsafe_depth == 0 && !script_fn {
+            return Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: value arms disagree: {} is `{}` but {} is `{}`; \
+                 give every arm one type (convert explicitly)",
+                labels.0,
+                self.join_type_name(then_arm.ty),
+                labels.1,
+                self.join_type_name(else_arm.ty)
+            )));
+        }
         if hir_arm_yields_no_value(then_arm) || hir_arm_yields_no_value(else_arm) {
             return Ok(());
         }
@@ -1235,20 +1414,7 @@ impl Lowerer {
         };
         if (a == JOIN_INT && b == JOIN_FLOAT) || (a == JOIN_FLOAT && b == JOIN_INT) {
             let (int_arm, target) = if a == JOIN_INT { (then_arm, else_arm.ty) } else { (else_arm, then_arm.ty) };
-            let value = std::mem::replace(
-                int_arm,
-                HirExpr {
-                    kind: HirExprKind::Nil,
-                    ty: TypeId::NIL,
-                },
-            );
-            *int_arm = HirExpr {
-                kind: HirExprKind::Cast {
-                    expr: Box::new(value),
-                    target,
-                },
-                ty: target,
-            };
+            widen_arm(int_arm, target);
             *ty = target;
             return Ok(());
         }
@@ -1288,7 +1454,6 @@ impl Lowerer {
         if !disagree && a == b && then_hollow.is_some_and(|d| d > 1) && else_hollow.is_none() {
             *ty = else_arm.ty;
         }
-        let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
         if !disagree || ((ctx.unsafe_depth > 0 || script_fn) && !fn_mismatch) {
             return Ok(());
         }
@@ -4770,7 +4935,9 @@ impl Lowerer {
                 simple_parser::ast::Node::If(_) | simple_parser::ast::Node::Match(_) if index == last_index => {
                     let lowered = self.lower_node(stmt, ctx)?;
                     if let Some(ty) = hir_tail_if_value_type(&lowered) {
-                        result_ty = ty;
+                        let (mut types, mut nil) = (Vec::new(), false);
+                        hir_tail_arms(&lowered, &mut types, &mut nil);
+                        result_ty = self.optional_scalar_join(&types, nil).unwrap_or(ty);
                     }
                     block_stmts.extend(lowered);
                 }
@@ -5289,7 +5456,12 @@ impl Lowerer {
         };
 
         // Restore the concrete owner for arrays and for structs/enums with a
-        // same-owner, nonnullable fallback. Retaining the optional wrapper
+        // same-owner, nonnullable fallback. The owner is compared by
+        // declaration, not by id: one declaration can hold two ids in a large
+        // import closure, and comparing ids left `opt ?? T.empty()` optional.
+        // Bug: doc/08_tracking/bug/db/
+        // seed_coalesce_static_default_stays_optional_2026-12-23.sdn
+        // Retaining the optional wrapper
         // loses array element inference, struct callable-field dispatch, and
         // non-optional parameter compatibility. Struct/enum nil/optional
         // fallbacks retain their wrapper. Scalar slots keep the tagged/raw
@@ -5300,7 +5472,7 @@ impl Lowerer {
                 inner,
                 ..
             }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. }))
-                || (default_hir.ty == *inner
+                || (self.module.types.same_declared_type(default_hir.ty, *inner)
                     && (matches!(self.module.types.get(*inner), Some(HirType::Struct { .. }))
                         || matches!(self.module.types.get(*inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result"))) =>
             {
@@ -5309,7 +5481,7 @@ impl Lowerer {
             Some(HirType::Enum { name, .. }) if name == "Option" => {
                 match self.optional_enum_payload_inner(result_ty) {
                     Some(inner)
-                        if default_hir.ty == inner
+                        if self.module.types.same_declared_type(default_hir.ty, inner)
                             && (matches!(self.module.types.get(inner), Some(HirType::Struct { .. }))
                                 || matches!(self.module.types.get(inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result")) =>
                     {

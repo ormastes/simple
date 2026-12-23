@@ -119,6 +119,16 @@ int64_t rt_metal_is_available(void) {
     return 0;
 }
 
+static bool spl_macro_trace_enabled = false;
+
+void rt_set_macro_trace(bool enabled) {
+    spl_macro_trace_enabled = enabled;
+}
+
+bool rt_is_macro_trace_enabled(void) {
+    return spl_macro_trace_enabled;
+}
+
 static bool core_host_debug_mode = false;
 
 void rt_set_debug_mode(bool enabled) {
@@ -1702,3 +1712,38 @@ void rt_port_io_wait(void) {}
  * frozen bootstrap producers) resolves spl_rdma_* without duplicating a
  * separate platform/rdma_verbs object. */
 #include "platform/rdma_verbs_impl.h"
+
+/* ---- Base64url (RFC 4648 section 5) ---- */
+
+static const char b64url_enc_table[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/* Returns NULL for malformed arguments, size overflow, or allocation failure. */
+const char* rt_base64url_encode(const char* input, int64_t len) {
+    if (len < 0 || (!input && len != 0)) return NULL;
+    if (len == 0) return SPL_STRDUP("", "str");
+    size_t in_len = (size_t)len;
+    if (in_len > SIZE_MAX - 2) return NULL;
+    size_t groups = (in_len + 2) / 3;
+    if (groups > (SIZE_MAX - 1) / 4) return NULL;
+    size_t out_len = groups * 4;
+    char* out = (char*)SPL_MALLOC(out_len + 1, "str");
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < in_len; ) {
+        uint32_t a = (unsigned char)input[i++];
+        uint32_t b = (i < in_len) ? (unsigned char)input[i++] : 0;
+        uint32_t c = (i < in_len) ? (unsigned char)input[i++] : 0;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+        out[j++] = b64url_enc_table[(triple >> 18) & 0x3F];
+        out[j++] = b64url_enc_table[(triple >> 12) & 0x3F];
+        out[j++] = b64url_enc_table[(triple >>  6) & 0x3F];
+        out[j++] = b64url_enc_table[(triple      ) & 0x3F];
+    }
+    /* Strip padding: no '=' in base64url (RFC 4648 section 5) */
+    size_t rem = in_len % 3;
+    if (rem == 1) j -= 2;
+    else if (rem == 2) j -= 1;
+    out[j] = '\0';
+    return out;
+}

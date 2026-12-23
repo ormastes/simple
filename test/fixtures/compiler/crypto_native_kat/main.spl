@@ -1,0 +1,78 @@
+# Known answers of the pure Simple SHA-1, SHA-256 and JWT code, run as a native
+# program. The expected values are from Python's hashlib and hmac.
+# Many message bytes are multiples of eight: a byte that is untagged once too
+# often loses exactly those (native_u8_array_insert_stores_an_eighth_2026-12-23).
+
+use std.common.crypto.sha1.{sha1_hex, sha1_init, sha1_tuple_update, sha1_tuple_final, sha1_digest_to_hex, sha1_x4_message}
+use std.common.crypto.sha256_simd.{sha256_x4_message, sha256_digest_to_hex}
+use std.common.jwt.sign.{jwt_sign_hs256, jwt_sign_hs256_bytes, jwt_verify_hs256, sign_hs256}
+
+val LONG = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+
+fn check(name: text, got: text, want: text) -> i64:
+    if got == want:
+        print "PASS {name}"
+        return 0
+    print "FAIL {name}: {got}"
+    1
+
+fn part(source: [u8], from: i64, to: i64) -> [u8]:
+    var out: [u8] = []
+    var i = from
+    while i < to:
+        out.push(source[i])
+        i = i + 1
+    out
+
+fn octets(source: [u8]) -> [i64]:
+    var out: [i64] = []
+    for b in source:
+        out.push(b.to_i64())
+    out
+
+fn incremental(source: [u8], cuts: [i64]) -> text:
+    var state = sha1_init()
+    var at = 0
+    for cut in cuts:
+        state = sha1_tuple_update(state, octets(part(source, at, cut)))
+        at = cut
+    state = sha1_tuple_update(state, octets(part(source, at, source.len())))
+    sha1_digest_to_hex(sha1_tuple_final(state))
+
+fn verdict(token: text, key: [u8]) -> text:
+    match jwt_verify_hs256(token, key):
+        case Ok(payload): "ok " + payload
+        case Err(reason): reason
+
+fn main():
+    var bad = 0
+    val long_bytes = LONG.bytes()
+    bad = bad + check("sha1 one call", sha1_hex(LONG), "a49b2446a02c645bf419f995b67091253a04a259")
+    bad = bad + check("sha1 abc in two parts", incremental("abc".bytes(), [2]), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    bad = bad + check("sha1 split inside a block", incremental(long_bytes, [40]), "a49b2446a02c645bf419f995b67091253a04a259")
+    bad = bad + check("sha1 split in both blocks", incremental(long_bytes, [3, 64, 104]), "a49b2446a02c645bf419f995b67091253a04a259")
+    val short = octets("hhhhhhhh".bytes())
+    val abc = octets("abc".bytes())
+    val one1 = sha1_x4_message(abc, short, [], abc)
+    bad = bad + check("sha1 x4 one block, lane 0", sha1_digest_to_hex(one1.0), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    bad = bad + check("sha1 x4 one block, lane 1", sha1_digest_to_hex(one1.1), "48ecb192ac0de681d8c54d6641eadef5f18cd322")
+    bad = bad + check("sha1 x4 one block, lane 2", sha1_digest_to_hex(one1.2), "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    val two1 = sha1_x4_message(octets(long_bytes), short, abc, [])
+    bad = bad + check("sha1 x4 two blocks", sha1_digest_to_hex(two1.0), "a49b2446a02c645bf419f995b67091253a04a259")
+    val one2 = sha256_x4_message(abc, short, [], abc)
+    bad = bad + check("sha256 x4 one block, lane 0", sha256_digest_to_hex(one2.0), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    bad = bad + check("sha256 x4 one block, lane 1", sha256_digest_to_hex(one2.1), "1c6cba22062f73086c323485b19fd859e0136b0889cb3bbaef061f0f85111edf")
+    bad = bad + check("sha256 x4 one block, lane 2", sha256_digest_to_hex(one2.2), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    val two2 = sha256_x4_message(octets(long_bytes), short, abc, [])
+    bad = bad + check("sha256 x4 two blocks", sha256_digest_to_hex(two2.0), "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+    val key = "secret-key-of-40-bytes-with-h-p-x-chars!".bytes()
+    val long_key = "secret-key-of-40-bytes-with-h-p-x-chars!secret-key-of-40-bytes-with-h-p-x-chars!0123456789".bytes()
+    val payload = "\{\"sub\":\"1\"\}"
+    val token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.wY8iGAZCDjLGr_CU9zmTa__v1jSzgg05iQ9aucDBB8o"
+    bad = bad + check("jwt hs256", jwt_sign_hs256(payload, key), token)
+    bad = bad + check("jwt hs256, key longer than a block", jwt_sign_hs256(payload, long_key), "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.fAWEH5N09HBukTTpBeGvyQx5XQ9fVEXmZ6jPTmljSig")
+    bad = bad + check("jwt hs256 from a byte list", jwt_sign_hs256_bytes("\{\"typ\":\"JWT\",\"alg\":\"HS256\"\}", payload, octets(key)), token)
+    bad = bad + check("jwt hs256 verify", verdict(token, key), "ok " + payload)
+    bad = bad + check("jwt hs256 wrong key", verdict(token, long_key), "signature verification failed")
+    bad = bad + check("hs256 hex", sign_hs256("The quick brown fox jumps over the lazy dog", "key"), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+    print "KAT FAILURES {bad}"

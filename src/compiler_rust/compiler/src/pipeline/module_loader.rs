@@ -2502,11 +2502,9 @@ pub fn reject_captured_local_writes(module: &Module, path: &Path) -> Result<(), 
         eprintln!("{}: {}", crate::display_path::display_path(path), m.message());
     }
     match simple_parser::capture_write_check::find_captured_local_writes(module).into_iter().next() {
-        Some(write) => Err(CompileError::semantic(format!(
-            "in {}: {}",
-            crate::display_path::display_path(path),
-            write.message()
-        ))),
+        Some(write) => Err(CompileError::semantic(
+            write.located_message(&crate::display_path::display_path(path).to_string()),
+        )),
         None => Ok(()),
     }
 }

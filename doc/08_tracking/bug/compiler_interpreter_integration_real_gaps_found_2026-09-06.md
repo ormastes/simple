@@ -1,7 +1,7 @@
 # Five real compiler/interpreter contract gaps found while modernizing the integration scaffold
 
 Date: 2026-09-06
-Status: wait-verify (2026-12-08: gaps 1-5 fixed in `interpreter_module/module_loader.rs` 65/65 + pure-Simple `core_interp_div_zero_span_and_circular_val_spec.spl` 8/8 + `division_by_zero_span_diagnostic_spec.spl` 2/2 PASS on ARM64 Linux; deployed `bin/simple` + JIT `run` parity verification pending)
+Status: open (reopened 2026-12-23: gaps 4 and 5 still pass silently in the default JIT `run` and on Stage 2; see the last section)
 Severity: P3 (each is a real but narrow correctness/diagnostics gap, not a crash)
 Location: found via
 `test/02_integration/compiler/compiler_interpreter_integration_spec.spl`,
@@ -216,3 +216,18 @@ Disposition stands: LIVE (partial closure only).
   - `underscore_private_fn_import_visibility_spec.spl`: 1/2 FAIL (child `simple run` defaults to JIT).
   - `circular_value_import_detection_spec.spl`: 2/3 FAIL (child `simple run` defaults to JIT).
 - Kept `verification_pending` honestly pending JIT `run` visibility/circular-val parity and deployed pure-Simple Stage-2/3/4 `bin/simple` verification (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).
+
+## 2026-12-23 vpclean L7: reopened (`linux_aarch64`)
+
+Gaps 4 and 5 fail in the default run mode, on the seed and on the admitted
+Stage 2 (source `eefba6a212f834f738da33261ca7a7b9d0d8344f`):
+
+| Fixture | `run` (seed and Stage 2) | `SIMPLE_EXECUTION_MODE=interpret` (seed) |
+|---|---|---|
+| `use sec_mod.{_secret_add}` | exit 0, prints `3` | exit 1, "is not visible" |
+| two modules that use each other's top-level `val` | exit 0, prints `1` | exit 1 |
+
+`underscore_private_fn_import_visibility_spec.spl` is 1/2 and
+`circular_value_import_detection_spec.spl` is 2/3. Gap 3 passes (2/2). The `_`
+rule cannot be enforced before an owner decides on it: 656 imports in 392 files
+break it. Evidence: `doc/08_tracking/evidence/vpclean_l7_2026-12-23.md`.

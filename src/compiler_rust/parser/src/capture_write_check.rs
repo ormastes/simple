@@ -12,9 +12,10 @@
 //! `DoBlock`. Function and lambda frames (`fn` declarations, `\x:`, `fn():`)
 //! are capture BOUNDARIES. Colon-blocks (`describe "x":`, `it "y":`,
 //! `after_each:`, marked `MoveMode::ColonBlock`) and bare `DoBlock`s are
-//! scopes but NOT boundaries: the ruling covers nested fns and lambdas, and
-//! the runtime gives some colon-blocks explicit write-back (`after_each`
-//! hooks; test/01_unit/std/feature_validation/after_each_capture_writeback_spec.spl).
+//! scopes but NOT boundaries yet: a write from one to an enclosing local is a
+//! warning (decision 15, 2026-12-23) until every site has moved to a field of a
+//! class object, and then an error like the others. `context obj:` is a
+//! statement of its own, not a colon-block, and may write.
 //! A local declared inside a colon-block is still a local, so a nested `fn`
 //! in an `it` block writing an `it`-block `var` is reported.
 //! `if`/`for`/`while`/`match` bodies share
@@ -30,25 +31,42 @@ use std::collections::HashSet;
 
 use crate::ast::{Argument, Block, Expr, FunctionDef, MatchArm, Module, MoveMode, Node, Pattern};
 
+/// `CaptureWrite::in_fn` of a second assignment to a module-level `val`.
+const MODULE_VAL: &str = "<module val>";
+
 /// One rejected write: the captured name and the nested body's name
-/// (`"<closure>"` for lambdas and colon-blocks).
+/// (`"<closure>"` for lambdas and colon-blocks, `MODULE_VAL` for a write to a
+/// module-level `val`, which is no capture but never legal either).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureWrite {
     pub name: String,
     pub in_fn: String,
     pub line: usize,
+    pub column: usize,
 }
 
 impl CaptureWrite {
+    /// `message` with the file; a write to a module `val` has the
+    /// `file:line:column` form of every other const assignment error.
+    pub fn located_message(&self, path: &str) -> String {
+        if self.in_fn == MODULE_VAL {
+            return format!("{path}:{}:{}: {}", self.line, self.column, self.message());
+        }
+        format!("in {path}: {}", self.message())
+    }
+
     /// The diagnostic text shared by every engine that reports this error.
     pub fn message(&self) -> String {
+        if self.in_fn == MODULE_VAL {
+            return format!("cannot assign to const '{}'", self.name);
+        }
         let site = if self.in_fn == "<closure>" {
             "a closure".to_string()
         } else {
             format!("nested fn `{}`", self.in_fn)
         };
         format!(
-            "cannot assign to captured variable `{}` inside {} (line {}): closures capture enclosing locals by value and are read-only; return the new value or use a module-level `var`",
+            "cannot assign to captured variable `{}` inside {} (line {}): closures capture enclosing locals by value and are read-only; return the new value or write to a field of a class object instead",
             self.name, site, self.line
         )
     }
@@ -57,24 +75,33 @@ impl CaptureWrite {
 /// Receiver-mutating builtin methods whose effect a by-value capture drops.
 const MUTATING_METHODS: &[&str] = &["push", "insert", "remove", "pop", "clear", "set", "sort", "extend", "append"];
 
-/// One dropped mutation: `name.method(...)` on a captured local.
+/// One dropped mutation: `name.method(...)` on a captured local, or, with
+/// `method` `=`, an assignment in a colon-block to an enclosing local.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureMutation {
     pub name: String,
     pub method: String,
     pub in_fn: String,
+    /// Line of the assignment; 0 for a method call.
+    pub line: usize,
 }
 
 impl CaptureMutation {
     /// Warning text shared with the pure-Simple twin.
     pub fn message(&self) -> String {
+        if self.method == "=" {
+            return format!(
+                "warning[W-CAPTURED-WRITE]: cannot assign to captured variable `{}` inside a colon block (line {}): closures capture enclosing locals by value and are read-only; return the new value or write to a field of a class object instead",
+                self.name, self.line
+            );
+        }
         let site = if self.in_fn == "<closure>" {
             "a closure".to_string()
         } else {
             format!("nested fn `{}`", self.in_fn)
         };
         format!(
-            "warning[W-CAPTURE-MUTATION]: `{}.{}(...)` mutates captured variable `{}` inside {}: closures capture enclosing locals by value, so the mutation is dropped; return the new value or use a module-level `var`",
+            "warning[W-CAPTURE-MUTATION]: `{}.{}(...)` mutates captured variable `{}` inside {}: closures capture enclosing locals by value, so the mutation is dropped; return the new value or write to a field of a class object instead",
             self.name, self.method, self.name, site
         )
     }
@@ -84,6 +111,7 @@ struct Frame {
     names: HashSet<String>,
     boundary: bool,
     module: bool,
+    colon_block: bool,
 }
 
 struct Checker {
@@ -92,15 +120,39 @@ struct Checker {
     pending_fn: Option<String>,
     found: Vec<CaptureWrite>,
     mutations: Vec<CaptureMutation>,
+    module_vals: HashSet<String>,
+}
+
+/// Module-level `val` names with a value. A name that is also declared some
+/// other way at module level is left out.
+fn module_val_names(module: &Module) -> HashSet<String> {
+    let mut vals = HashSet::new();
+    let mut others = HashSet::new();
+    for item in &module.items {
+        let Node::Let(l) = item else { continue };
+        let mut names = Vec::new();
+        pattern_names(&l.pattern, &mut names);
+        let is_val = l.value.is_some() && !l.mutability.is_mutable() && !matches!(l.pattern, Pattern::MutIdentifier(_));
+        if is_val {
+            vals.extend(names);
+        } else {
+            others.extend(names);
+        }
+    }
+    vals.retain(|name| !others.contains(name));
+    vals
 }
 
 /// Returns every assignment in `module` that writes a captured enclosing
-/// local from a nested `fn` or lambda, in source order.
+/// local from a nested `fn` or lambda, or a module-level `val` that has a
+/// value, in source order. Checked on the parsed tree: later passes turn
+/// module initializers into assignments of the same shape.
 pub fn find_captured_local_writes(module: &Module) -> Vec<CaptureWrite> {
     run(module).found
 }
 
-/// Returns every receiver-mutating method call (`push`, `insert`, `remove`,
+/// Returns every assignment in a colon-block to an enclosing local (staged as
+/// warning W-CAPTURED-WRITE) and every receiver-mutating method call (`push`, `insert`, `remove`,
 /// `pop`, `clear`, `set`, `sort`, `extend`, `append`) on a captured enclosing
 /// local from a nested `fn` or lambda. The mutation lands on the by-value
 /// snapshot and is dropped. Staged as warning W-CAPTURE-MUTATION (census
@@ -116,11 +168,13 @@ fn run(module: &Module) -> Checker {
             names: HashSet::new(),
             boundary: false,
             module: true,
+            colon_block: false,
         }],
         fn_names: Vec::new(),
         pending_fn: None,
         found: Vec::new(),
         mutations: Vec::new(),
+        module_vals: module_val_names(module),
     };
     for item in &module.items {
         checker.node(item);
@@ -168,11 +222,30 @@ impl Checker {
         None
     }
 
+    /// `name` means a module-level `val` here: no enclosing body binds it.
+    fn is_module_val(&self, name: &str) -> bool {
+        self.module_vals.contains(name)
+            && !self.frames.iter().any(|frame| !frame.module && frame.names.contains(name))
+    }
+
+    /// `name` is a local of a body around the innermost colon-block.
+    fn is_outside_colon_block(&self, name: &str) -> bool {
+        let mut crossed = false;
+        for frame in self.frames.iter().rev() {
+            if frame.names.contains(name) {
+                return crossed && !frame.module;
+            }
+            crossed |= frame.colon_block;
+        }
+        false
+    }
+
     fn with_frame(&mut self, boundary: bool, fn_name: Option<String>, f: impl FnOnce(&mut Self)) {
         self.frames.push(Frame {
             names: HashSet::new(),
             boundary,
             module: false,
+            colon_block: false,
         });
         let pushed_name = fn_name.is_some();
         if let Some(n) = fn_name {
@@ -251,15 +324,32 @@ impl Checker {
                 self.expr(&a.value);
                 if let Expr::Identifier(name) = &a.target {
                     match self.is_captured_local(name) {
+                        _ if self.is_module_val(name) => self.found.push(CaptureWrite {
+                            name: name.clone(),
+                            in_fn: MODULE_VAL.to_string(),
+                            line: a.span.line,
+                            column: a.span.column,
+                        }),
                         Some(true) => {
                             let in_fn = self.fn_names.last().cloned().unwrap_or_else(|| "<closure>".to_string());
                             self.found.push(CaptureWrite {
                                 name: name.clone(),
                                 in_fn,
                                 line: a.span.line,
+                                column: a.span.column,
                             });
                         }
-                        Some(false) => {}
+                        // Staged: a warning until every such site has moved.
+                        Some(false) => {
+                            if self.is_outside_colon_block(name) {
+                                self.mutations.push(CaptureMutation {
+                                    name: name.clone(),
+                                    method: "=".to_string(),
+                                    in_fn: "<closure>".to_string(),
+                                    line: a.span.line,
+                                });
+                            }
+                        }
                         // First assignment declares a local (implicit declaration).
                         None => self.declare(name),
                     }
@@ -324,7 +414,12 @@ impl Checker {
                 body,
                 move_mode: MoveMode::ColonBlock,
                 ..
-            } => self.with_frame(false, None, |c| c.expr(body)),
+            } => self.with_frame(false, None, |c| {
+                if let Some(frame) = c.frames.last_mut() {
+                    frame.colon_block = true;
+                }
+                c.expr(body)
+            }),
             Expr::Lambda { params, body, .. } => {
                 let name = self.pending_fn.take().unwrap_or_else(|| "<closure>".to_string());
                 self.with_frame(true, Some(name), |c| {
@@ -348,6 +443,7 @@ impl Checker {
                             name: name.clone(),
                             method: method.clone(),
                             in_fn,
+                            line: 0,
                         });
                     }
                 }
@@ -440,10 +536,24 @@ mod tests {
     }
 
     #[test]
-    fn colon_block_write_to_enclosing_local_is_not_a_capture() {
-        // Colon-blocks are out of the ruling's scope (nested fn / lambda).
+    fn colon_block_write_to_enclosing_local_only_warns() {
         let src = "describe \"g\":\n    var count = 0\n    after_each:\n        count = count + 1\n    it \"x\":\n        count = count + 1\n";
         assert!(writes(src).is_empty());
+        let module = Parser::new(src).parse().expect("parse");
+        let warned = find_captured_local_mutations(&module);
+        assert_eq!(warned.iter().map(|m| m.line).collect::<Vec<_>>(), vec![4, 6]);
+        assert_eq!(
+            warned[0].message(),
+            "warning[W-CAPTURED-WRITE]: cannot assign to captured variable `count` inside a colon block (line 4): closures capture enclosing locals by value and are read-only; return the new value or write to a field of a class object instead"
+        );
+    }
+
+    #[test]
+    fn context_object_block_may_write_an_enclosing_local() {
+        let src = "fn main():\n    var res = 0\n    context calc:\n        res = double(21)\n";
+        let module = Parser::new(src).parse().expect("parse");
+        assert!(find_captured_local_writes(&module).is_empty());
+        assert!(find_captured_local_mutations(&module).is_empty());
     }
 
     #[test]
@@ -454,7 +564,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(
             found[0].message(),
-            "cannot assign to captured variable `total` inside a closure (line 4): closures capture enclosing locals by value and are read-only; return the new value or use a module-level `var`"
+            "cannot assign to captured variable `total` inside a closure (line 4): closures capture enclosing locals by value and are read-only; return the new value or write to a field of a class object instead"
         );
     }
 
@@ -467,6 +577,32 @@ mod tests {
     #[test]
     fn module_global_write_from_colon_block_is_allowed() {
         let src = "var hits = 0\ndescribe \"g\":\n    it \"x\":\n        hits = hits + 1\n";
+        assert!(writes(src).is_empty());
+        let module = Parser::new(src).parse().expect("parse");
+        assert!(find_captured_local_mutations(&module).is_empty());
+    }
+
+    #[test]
+    fn second_assignment_to_a_module_val_is_rejected() {
+        let src = "val a = 1\na = 2\nfn f():\n    a += 1\n    b = 3\nval b = 1\n";
+        let module = Parser::new(src).parse().expect("parse");
+        let found = find_captured_local_writes(&module);
+        assert_eq!(
+            found
+                .iter()
+                .map(|w| (w.line, w.column, w.message()))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, 3, "cannot assign to const 'a'".to_string()),
+                (4, 7, "cannot assign to const 'a'".to_string()),
+                (5, 7, "cannot assign to const 'b'".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn module_var_deferred_val_and_shadowing_local_stay_assignable() {
+        let src = "val a = 1\nvar n = 1\nval late: i64\nn = 2\nlate = 3\nfn f(a: i64):\n    a = 4\nfn g():\n    var a = 1\n    a = 5\n";
         assert!(writes(src).is_empty());
     }
 

@@ -107,6 +107,31 @@ fn record_owned_global(module_path: Option<&Path>, name: &str, value: &Value) {
     });
 }
 
+/// The live globals of a module that the loader put into the entry unit
+/// (`FLATTENED_OWNERS`): that unit runs its initializers. Building the
+/// export table of the module must not run them again. Their side effects
+/// happened twice and the importer got objects of its own
+/// (seed_interpreter_imported_val_evaluated_twice_2026-12-23).
+struct InitializedGlobals(Option<Arc<HashMap<String, Value>>>);
+
+impl InitializedGlobals {
+    fn of(module_path: Option<&Path>) -> Self {
+        Self(
+            module_owner(module_path)
+                .filter(|owner| crate::interpreter::is_flattened_owner(owner))
+                .and_then(|owner| MODULE_GLOBALS_BY_OWNER.with(|cell| cell.borrow().get(&owner).cloned())),
+        )
+    }
+
+    /// A lambda is made again: it captures the names of its own module.
+    fn get(&self, name: &str, init: Option<&Expr>) -> Option<Value> {
+        if matches!(init, Some(Expr::Lambda { .. })) {
+            return None;
+        }
+        self.0.as_ref()?.get(name).cloned()
+    }
+}
+
 fn imported_binding(source_owner: &Arc<str>, source_name: &str) -> (Arc<str>, String) {
     crate::interpreter::owner_bindings(source_owner)
         .and_then(|bindings| bindings.get(source_name).map(std::borrow::Cow::into_owned))
@@ -708,7 +733,9 @@ pub(super) fn process_imports_and_assignments(
     // A lazy first-use load runs top-level code like the eager (flattened)
     // lane: initializer errors propagate and top-level statements execute.
     // Otherwise this per-module path keeps its historical lenient behaviour.
-    let strict = crate::interpreter::interpreter_module::lazy_init_strict();
+    // The entry unit runs the top level of the modules that are in it.
+    let in_entry_unit = module_owner(module_path).is_some_and(|owner| crate::interpreter::is_flattened_owner(&owner));
+    let strict = crate::interpreter::interpreter_module::lazy_init_strict() && !in_entry_unit;
     // Errors raised while evaluating a top-level item are positioned at that
     // item (as the eager module loop does, interpreter_eval.rs); the caller's
     // statement span is restored afterwards, on error returns too.
@@ -718,6 +745,7 @@ pub(super) fn process_imports_and_assignments(
             crate::interpreter::set_current_node_span(self.0.take());
         }
     }
+    let initialized = InitializedGlobals::of(module_path);
     let _restore_span = strict.then(|| RestoreSpan(crate::interpreter::get_current_node_span()));
     for item in items.iter() {
         if strict {
@@ -742,6 +770,13 @@ pub(super) fn process_imports_and_assignments(
             Node::Let(stmt) => {
                 if let Some(message) = crate::impl_duplicate_check::let_integer_literal_range_mismatch(stmt) {
                     return Err(CompileError::semantic(message));
+                }
+                if let Some(name) = get_pattern_name(&stmt.pattern) {
+                    if let Some(value) = initialized.get(&name, stmt.value.as_ref()) {
+                        env.insert(name.clone(), value.clone());
+                        exports.insert(name, value);
+                        continue;
+                    }
                 }
                 // Evaluate module-level let statements (for global variables)
                 if let Some(init) = &stmt.value {
@@ -836,6 +871,11 @@ pub(super) fn process_imports_and_assignments(
             Node::Const(stmt) => {
                 crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
                     .map_err(CompileError::semantic)?;
+                if let Some(value) = initialized.get(&stmt.name, Some(&stmt.value)) {
+                    env.insert(stmt.name.clone(), value.clone());
+                    exports.insert(stmt.name.clone(), value);
+                    continue;
+                }
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
@@ -852,6 +892,11 @@ pub(super) fn process_imports_and_assignments(
             Node::Static(stmt) => {
                 crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
                     .map_err(CompileError::semantic)?;
+                if let Some(value) = initialized.get(&stmt.name, Some(&stmt.value)) {
+                    env.insert(stmt.name.clone(), value.clone());
+                    exports.insert(stmt.name.clone(), value);
+                    continue;
+                }
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
@@ -873,6 +918,11 @@ pub(super) fn process_imports_and_assignments(
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
                 if let Expr::Identifier(name) = &stmt.target {
+                    if let Some(value) = initialized.get(name, Some(&stmt.value)) {
+                        env.insert(name.clone(), value.clone());
+                        exports.insert(name.clone(), value);
+                        continue;
+                    }
                     if stmt.op == simple_parser::ast::AssignOp::Assign {
                         if let Some(slot_ty) = crate::interpreter::global_declared_slot_type(env, name) {
                             crate::impl_duplicate_check::check_declared_integer_literal(Some(&slot_ty), &stmt.value)
