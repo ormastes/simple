@@ -10,14 +10,17 @@ All seven modules of the report compile with `S2A` and the managed mold projecti
 `native_tool_projection_build_spec` 2/2. `native_tool_linker_names_prevention_spec` 2/2, and 1/2 when mold is taken out of the sealed
 list.
 
-## core_c_archive_failure_diagnostics_2026_10_12: closed
+## core_c_archive_failure_diagnostics_2026_10_12: held
 
-- The bootstrap that made `S2A` went through the core-C archive step: its `stage2-native-build.log` has `Linked:`, `1826 compiled,
-  0 cached, 0 failed` and no core-C error.
-- `core_c_archive_failure_message_spec` 2/2 with `NS`: a C compiler that ends with status 7 is named with file, command and status;
-  a missing one gives the error of the start. A missing `llvm-ar` is named too (run by hand).
-- `core_c_archive_commands_reported_prevention_spec` 1/1; 0/1 on a copy of `tools.rs` that runs the archiver directly.
-- Not known: the cause of the October CI failure. Its log is gone; this row is about the message.
+- `core_c_archive_failure_message_spec` with `NS`: a C compiler that ends with status 7 is named with file, command and status; a missing
+  one gives the error of the start. 2/2. A third case, a PATH with only a versioned `llvm-ar`, is new and not yet run.
+- `core_c_archive_commands_reported_prevention_spec` 2/2; 1/2 on a copy of `tools.rs` that runs the archiver directly, and 1/2 on a
+  copy that drops the error of the archiver lookup.
+- A PATH with only a versioned `llvm-ar` is still refused. Only the message is better.
+- Read, not run by this lane: the Stage 2 log of another session (`S2A`, aarch64, LLVM) has `Linked:`, `1826 compiled, 0 cached,
+  0 failed` and no core-C error. It shows one archive step that succeeded. It does not show x86_64, Cranelift, or how a failure looks.
+- The cause of the CI failure of October was never recorded. No CI recovery is claimed.
+- Missing: a Stage 2 bootstrap on linux x86_64 with Cranelift, the case of the report.
 
 ## Repeats with S2A
 
@@ -30,22 +33,22 @@ list.
 
 ## native_build_threads1_specs_vs_fail_closed_pool_2026-12-22: held
 
-`field_index_erased_receiver_spec` 1/1 inside its 120 s bound. `native_build_hir_sharding_spec` 1/2: the two binaries are identical,
-the count of HIR shards is not one per module (`[hir-cache] disabled reason=no-compiler-scope`). That run did not set
-`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. The blockers name the commands that are left. Two specs need Windows.
+`field_index_erased_receiver_spec` 1/1 inside its 120 s bound. `native_build_hir_sharding_spec` was run on `S2A`
+without `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. That run is not used: nothing shows that its second build was sharded.
+The blockers name the commands that are left. Two specs need Windows.
 
 ## Hold conditions
 
-Seven held rows had a condition in words. Each now has the command and the line or file that decides it.
+Held rows had a condition in words. Each now has the command and the line or file that decides it.
 
-## Four rows held
+## Three rows held, one open
 
 | Row | What passes now | What is missing |
 |---|---|---|
 | native_build_hir_sigsegv_under_20g_cgroup_cuda_port_closure_2026-11-22 | specs 3/3, 2/2 on the seed | the build under 20 GB |
 | llvm_plugin_pipeline_optional_raw_cast_2026-11-09 | `llvm_plugin_optional_raw_cast_spec` 1/1 (0/1 unfixed), prevention 2/2 (1/2 unfixed), 9/9 and 2/2 with `SIMPLE_JIT_STRICT=1` | the plugin object from a self-hosted compiler; its rule is `E-OPT-CAST-001`, not the variable |
 | native_build_default_worker_budget_26gib_refuses_pool_at_49gb_free_2026-11-09 | specs 4/4, 4/4 | the live build in a 49 GB scope |
-| native_optional_fn_payload_binding_arity_mir_2026_10_20 | `b05_b3.spl` prints PASS three times on `S2A` | a build without the 7 workarounds |
+| native_optional_fn_payload_binding_arity_mir_2026_10_20 (open) | `b05_b3.spl` prints PASS three times on `S2A` | the 7 workarounds are still in `parallel.spl` |
 
 ## New row: selfhosted_run_for_in_text_yields_empty_elements_2026-12-23
 
