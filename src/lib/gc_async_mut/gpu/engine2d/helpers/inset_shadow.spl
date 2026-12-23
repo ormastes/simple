@@ -76,6 +76,36 @@ fn _inset_fit_radii(radii: [i32], w: i32, h: i32) -> [i32]:
         i = i + 1
     [(tl * num / den) as i32, (tr * num / den) as i32, (br * num / den) as i32, (bl * num / den) as i32]
 
+# The inner radii rx, ry (TL, TR, BR, BL) of a w x h padding box, scaled down
+# together until they fit it, as Chromium does: beside a thick border a corner
+# can be higher or wider than the padding box. A corner without one of its two
+# radii is square. The result is the four rx, then the four ry.
+fn _inset_fit_inner(rx: [i32], ry: [i32], w: i32, h: i32) -> [i32]:
+    var x: [i64] = []
+    var y: [i64] = []
+    var i = 0
+    while i < 4:
+        val round = rx[i] > 0 and ry[i] > 0
+        x.push(if round: rx[i] as i64 else: 0)
+        y.push(if round: ry[i] as i64 else: 0)
+        i = i + 1
+    var num: i64 = 1
+    var den: i64 = 1
+    val sums: [i64] = [x[0] + x[1], x[3] + x[2], y[0] + y[3], y[1] + y[2]]
+    val sides: [i64] = [w as i64, w as i64, h as i64, h as i64]
+    i = 0
+    while i < 4:
+        if sums[i] > sides[i] and sides[i] * den < num * sums[i]:
+            num = sides[i]
+            den = sums[i]
+        i = i + 1
+    var out: [i32] = []
+    for v in x:
+        out.push((v * num / den) as i32)
+    for v in y:
+        out.push((v * num / den) as i32)
+    out
+
 # Weights of a quarter-circle conic after 0, 1, 2 .. halvings, as Skia gets
 # them: each from the one before in f32, not the nearest f32 of the cosine.
 val _INSET_CONIC_W: [f64] = [0.7071067690849304, 0.9238795638084412, 0.9807853102684021, 0.9951847195625305, 0.9987954497337341, 0.9996988177299500]
@@ -267,8 +297,11 @@ pub fn engine2d_inset_shadow(
     val blur = _inset_max(blur_px, 0)
     val fit = _inset_fit_radii(radii, _inset_max(box_w, 0), _inset_max(box_h, 0))
     # The padding edge is the border edge moved in by the border widths.
-    val prx: [i32] = [_inset_max(fit[0] - border[3], 0), _inset_max(fit[1] - border[1], 0), _inset_max(fit[2] - border[1], 0), _inset_max(fit[3] - border[3], 0)]
-    val pry: [i32] = [_inset_max(fit[0] - border[0], 0), _inset_max(fit[1] - border[0], 0), _inset_max(fit[2] - border[2], 0), _inset_max(fit[3] - border[2], 0)]
+    val inner_x: [i32] = [_inset_max(fit[0] - border[3], 0), _inset_max(fit[1] - border[1], 0), _inset_max(fit[2] - border[1], 0), _inset_max(fit[3] - border[3], 0)]
+    val inner_y: [i32] = [_inset_max(fit[0] - border[0], 0), _inset_max(fit[1] - border[0], 0), _inset_max(fit[2] - border[2], 0), _inset_max(fit[3] - border[2], 0)]
+    val inner = _inset_fit_inner(inner_x, inner_y, w, h)
+    val prx: [i32] = [inner[0], inner[1], inner[2], inner[3]]
+    val pry: [i32] = [inner[4], inner[5], inner[6], inner[7]]
     # Chromium casts from a finite rect: the padding box grown by the blur (and
     # a negative spread), united with itself moved by the offset.
     val grow = blur + (if spread < 0: 0 - spread else: 0)
@@ -423,17 +456,19 @@ pub fn engine2d_inset_shadow(
             else:
                 f1 = _inset_min(f1, clip_at[i])
         i = i + 5
+    # A corner's plane reaches past a box smaller than the blur, the radius or
+    # the offset; only its part inside the box moves the bands.
     i = 0
     while i < cut_at.len() as i32:
-        val top = cut_at[i + 1]
-        val bottom = top + cut_at[i + 3]
+        val top = _inset_max(cut_at[i + 1], 0)
+        val bottom = _inset_min(cut_at[i + 1] + cut_at[i + 3], h)
         if bottom > y0 and top < y1:
             if top + bottom <= h:
                 y0 = bottom
             else:
                 y1 = top
-        val left = cut_at[i]
-        val right = left + cut_at[i + 2]
+        val left = _inset_max(cut_at[i], 0)
+        val right = _inset_min(cut_at[i] + cut_at[i + 2], w)
         if right > f0 and left < f1:
             if left + right <= w:
                 f0 = right
