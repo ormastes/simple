@@ -12,6 +12,7 @@
 # The key says everything needed to draw it again, so an evicted picture is
 # redrawn and never lost.
 
+use std.common.types.{Count}
 use std.common.web.data_url.{BrowserDataUrl, browser_data_url_decode}
 use std.skia.feature.codec.svg_render.{SvgImage, SvgIntrinsicSize, decode_svg_to_argb_sized, svg_intrinsic_size}
 
@@ -52,21 +53,26 @@ var _svg_warned: [text] = []
 var _svg_warnings: i64 = 0
 var _svg_lowering: bool = false
 
+# reason: the painter's on/off switch, saved and restored around each render;
+# std.common.types.Enabled is a heap class, so every call would leave an object.
+# @allow(primitive_api)
 pub fn svg_data_image_lowering_set(on: bool):
     """Allow the painter to emit raster keys. Only a caller that hands the
     keys' pixels to the engine may switch this on: to any other executor the
     image command is unresolved, which voids its whole frame."""
     _svg_lowering = on
 
+# reason: reads the switch above, once per element with a picture.
+# @allow(primitive_api)
 pub fn svg_data_image_lowering() -> bool:
     _svg_lowering
 
 pub fn svg_data_image_last_error() -> text:
     _svg_last_error
 
-pub fn svg_data_image_warning_count() -> i64:
+pub fn svg_data_image_warning_count() -> Count:
     """Warnings printed since start."""
-    _svg_warnings
+    Count(value: _svg_warnings)
 
 # One line per refused document, not one per size or frame. After
 # SVG_DATA_IMAGE_WARNINGS documents it stays silent, so a page cannot flood
@@ -84,18 +90,20 @@ fn _svg_refused(uri: text, reason: text):
     _svg_warnings += 1
     eprint("[svg-image] picture not drawn: {reason} (data URL of {uri.byte_len()} bytes)")
 
-pub fn svg_data_image_draw_count() -> i64:
+pub fn svg_data_image_draw_count() -> Count:
     """Pictures drawn since start (cache misses)."""
-    _svg_draw_count
+    Count(value: _svg_draw_count)
 
-pub fn svg_data_image_cache_len() -> i64:
-    _svg_cache.len()
+pub fn svg_data_image_cache_len() -> Count:
+    Count(value: _svg_cache.len())
 
 pub fn svg_data_image_cache_clear():
     _svg_cache = []
     _svg_sizes = []
     _svg_last_error = ""
 
+# reason: a yes/no test of a URL, used only as a condition.
+# @allow(primitive_api)
 pub fn svg_data_image_is_uri(uri: text) -> bool:
     if uri.byte_len() < 19:
         return false
@@ -104,9 +112,11 @@ pub fn svg_data_image_is_uri(uri: text) -> bool:
         return false
     head.ends_with(",") or head.ends_with(";")
 
-pub fn svg_data_image_key(uri: text, width: i32, height: i32) -> text:
+fn _svg_raster_key(uri: text, width: i32, height: i32) -> text:
     "{SVG_DATA_IMAGE_KEY_PREFIX}{width}x{height}:{uri}"
 
+# reason: a yes/no test per image command of a frame, used only as a condition.
+# @allow(primitive_api)
 pub fn svg_data_image_is_key(key: text) -> bool:
     key.starts_with(SVG_DATA_IMAGE_KEY_PREFIX)
 
@@ -160,6 +170,9 @@ fn _svg_milli_px(milli: i64) -> i32:
     val px = (milli + 500) / 1000
     if px < 1: 1 else: px as i32
 
+# reason: the layout's own signed i32 px (0 = auto, a negative area draws
+# nothing); std.common.types has no pixel type.
+# @allow(primitive_api)
 pub fn svg_data_image_tile(size: SvgDataImageSize, css_w: i32, css_h: i32, area_w: i32, area_h: i32) -> [i32]:
     """[width, height] in px of one background tile (CSS Backgrounds 3,
     default sizing): `css_w`/`css_h` are the declared size, 0 = auto. [] when
@@ -207,8 +220,11 @@ fn _svg_draw(key: text, uri: text, width: i32, height: i32) -> SvgDataImage:
             image.error = reason
     image
 
+# In pixels: the entries of the [u32] array, plus the key's UTF-8 bytes at 4 per pixel.
 fn _svg_cost(image: SvgDataImage) -> i64:
-    image.pixels.len() + image.key.byte_len() / 4
+    val pixel_count: i64 = image.pixels.len()
+    val key_bytes: i64 = image.key.byte_len()
+    pixel_count + key_bytes / 4
 
 fn _svg_cache_store(image: SvgDataImage):
     var total: i64 = _svg_cost(image)
@@ -225,10 +241,13 @@ fn _svg_cache_store(image: SvgDataImage):
         _svg_cache = _svg_cache.slice(drop, _svg_cache.len())
     _svg_cache.push(image)
 
+# reason: signed i32 px extents as in SvgDataImage; bad ones are refused with a
+# reason, not converted. std.common.types has no pixel type.
+# @allow(primitive_api)
 pub fn svg_data_image_resolve(uri: text, width: i32, height: i32) -> SvgDataImage:
     """The picture at exactly `width` x `height` device px. A refused picture
     is cached too, so a bad document costs one parse, not one per frame."""
-    val key = svg_data_image_key(uri, width, height)
+    val key = _svg_raster_key(uri, width, height)
     for known in _svg_cache:  # cpu-lane-loop-ok: bounded by SVG_DATA_IMAGE_CACHE_ENTRIES
         if known.key == key:
             return known
