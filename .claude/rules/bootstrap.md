@@ -223,6 +223,10 @@ target-VM, and diagnostic-sweep commands remain direct specialized lanes.
 - The bootstrap wrapper itself runs the shared compiler sanity before using
   Stage 2 and before accepting Stage 3: exact bootstrap version, unsupported
   `run` rejection, and strict native build/execute of `p2_add.spl`.
+- **Required before a new Stage 2 is shared or used for `run`:**
+  `sh scripts/check/check-stage2-interp-scope-reuse.shs --stage2 <stage2>` must end
+  with `PASS` (exit 0). The bootstrap scripts do not run it yet. A seed older than
+  `b5432743bec` built Stage 2 compilers whose `run` gave wrong numbers with exit code 0.
 - Multiplatform bootstrap CI exercises both LLVM and Cranelift through that
   wrapper and uploads only the resulting pure-Simple Stage 2/Stage 3 binaries,
   never the Rust seed as a platform artifact.
