@@ -26,3 +26,15 @@ The checked program is not reached: the crash comes while Stage 2 lowers the
 The cause. No stack was taken and no core was kept. The host was loaded, so the
 times say nothing about speed. Lane l6 saw exit 139 in the same phase once, with
 `interpreter_run_abi_owner_and_coverage_prevention_spec`; it may be another fault.
+
+## Trees, memory and related rows
+
+Run 1 started at 12:57:44 at `0bff2b40c59`, run 2 at 22:08:59 at `ca27f916dca`. No peak RSS was recorded.
+
+| row | how it ended | same fault? |
+|---|---|---|
+| `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` | over 10 GB; rc 1, or killed by a monitor (rc 143) | not shown |
+| `stage2_interp_copyout_spec_segv_over_8g_2026-12-13` (closed) | rc 139 after all modules were lowered; a nil dereference in the critical-alloc pass, fixed | another place: this row crashes while modules are lowered |
+
+Candidates: memory exhaustion, the Dict struct-key weakness of seed-built compilers (keys compared by address, so a
+lookup can miss), or something else. A stack and the peak RSS of one run would decide the first one.
