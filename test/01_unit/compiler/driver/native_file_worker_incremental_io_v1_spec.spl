@@ -17,11 +17,18 @@ use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIn
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
     file_worker_inc_prepare_v1, file_worker_inc_iface_digest_v1,
     file_worker_inc_source_digest_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1,
+    file_worker_inc_finish_with_snapshot_v1, file_worker_inc_fast_restore_with_digest_v1,
+    file_worker_inc_reuse_digest_v1, FileWorkerIncUnifiedPrepareV1,
     file_worker_inc_prepare_unified_v1, FileWorkerIncSnapshotV1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_record_source_v1,
     native_file_worker_deps_publish_v1}
 use compiler.driver.driver_build.native_file_worker_reuse_v1.{file_worker_reuse_load_v1, file_worker_reuse_lookup_index_v1}
 use std.common.crypto.sha256.{sha256_text}
+
+use std.nogc_sync_mut.io_runtime.{env_set, dir_list_or_empty}
+use compiler.driver.driver_build.incremental.{native_build_cache_scope_key, native_build_frontend_identity,
+    native_build_object_producer_identity}
+use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_producer_v1, unit_resume_environment_from_env_v1}
 
 fn io_cache_fixture_root() -> text:
     val root = "build/test_tmp/file_worker_prepare_{time_now_unix_micros()}"
@@ -102,7 +109,8 @@ describe "native file-worker incremental prepare" :
         val finished = file_worker_inc_finish_v1(root + "/cache", "producer", queue, queue,
             output, 0, "", selected, "selected-root", "inventory-root")
         expect(finished.rebuilt).to_equal(1)
-        expect(file_worker_inc_commit_v1(root + "/cache", "producer", output, true)).to_equal(true)
+        expect(file_worker_inc_commit_v1(root + "/cache", "producer", output, true,
+            "inventory-root", "link-1")).to_equal(true)
         val (reuse_path, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
             [source], selected, "selected-root", "inventory-root", "")
         expect(reused).to_equal(1)
@@ -117,18 +125,29 @@ describe "native file-worker incremental prepare" :
             output, 0, "", selected, "selected-root", "inventory-root")
         expect(changed.relink).to_equal(true)
         expect(changed.rebuilt).to_equal(0)
-        expect(file_worker_inc_commit_v1(root + "/cache", "producer", output, true)).to_equal(false)
+        expect(file_worker_inc_commit_v1(root + "/cache", "producer", output, true,
+            "inventory-root", "link-1")).to_equal(false)
         expect(file_read(root + "/cache/manifest")).to_equal(committed)
         expect(file_read(root + "/cache/obj/" + sha256_text(module_name) + ".o")).to_equal("object-bytes")
 
-# One module compiled and recorded, link NOT done: only `pending` exists.
+fn pending_files(root: text) -> [text]:
+    var out: [text] = []
+    for name in dir_list_or_empty(root + "/cache") ?? []:
+        if name.starts_with("pending"):
+            out.push("{root}/cache/{name}")
+    out
+
+# One module compiled and recorded, link NOT done: only its pending record exists.
 fn unlinked_build(root: text, source: text) -> Dict<text, text>:
+    unlinked_build_of(root, source, "pub fn stable() -> i64: 1\n", "object-bytes", "inventory-root")
+
+fn unlinked_build_of(root: text, source: text, body: text, object_bytes: text, inventory: text) -> Dict<text, text>:
     val queue = root + "/mir"
     val module_name = "pkg.compiled"
     val _q = dir_create_all(queue)
     val _s = dir_create_all(root + "/snapshot")
-    val _w = file_write(source, "pub fn stable() -> i64: 1\n")
-    val _o = file_write(root + "/compiled.o", "object-bytes")
+    val _w = file_write(source, body)
+    val _o = file_write(root + "/compiled.o", object_bytes)
     val _i = file_write(queue + "/inventory", "inventory\n{module_name}\n")
     val _side = file_write(queue + "/" + sha256_text(module_name) + ".object", "{root}/compiled.o\n1\n0\n\n")
     val _rec = native_file_worker_record_source_v1(queue, module_name, source)
@@ -136,15 +155,166 @@ fn unlinked_build(root: text, source: text) -> Dict<text, text>:
     var selected: Dict<text, text> = {}
     selected[source] = file_worker_inc_source_digest_v1(source)
     val _fin = file_worker_inc_finish_v1(root + "/cache", "producer", queue, queue,
-        root + "/linked", 0, "", selected, "selected-root", "inventory-root")
+        root + "/linked", 0, "", selected, "selected-root", inventory)
     selected
+
+fn start_of(root: text, source: text, selected: Dict<text, text>, inventory: text,
+        link: text) -> FileWorkerIncUnifiedPrepareV1:
+    file_worker_inc_prepare_unified_v1(root + "/cache", "producer", [source], selected, "selected-root",
+        inventory, "", root + "/linked", FileWorkerIncSnapshotV1(link_identity: link))
+
+fn commit_of(root: text, inventory: text, link: text) -> bool:
+    file_worker_inc_commit_v1(root + "/cache", "producer", root + "/linked", true, inventory, link)
+
+# The binary that the start with these sources would put in place, "" = it links.
+fn restored_binary(root: text, start: FileWorkerIncUnifiedPrepareV1) -> text:
+    val _gone = file_delete(root + "/linked")
+    if start.cached_output_valid and
+            file_worker_inc_fast_restore_with_digest_v1(root + "/cache", root + "/linked", start.cached_output_digest):
+        return file_read(root + "/linked")
+    ""
+
+describe "the linked output of a record":
+    it "comes back for the same link and is linked again for another runtime or linker":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build(root, source)
+        expect(file_write(root + "/linked", "binary with runtime 1")).to_equal(true)
+        expect(commit_of(root, "inventory-root", "runtime-1")).to_equal(true)
+        val other = start_of(root, source, selected, "inventory-root", "runtime-2")
+        expect(other.cached_output_valid).to_equal(false)
+        expect(other.cached_output_digest).to_equal("")
+        # Only the link is repeated: the objects do not depend on it.
+        expect(other.reused_paths.len()).to_equal(1)
+        expect(restored_binary(root, start_of(root, source, selected, "inventory-root", "runtime-1")))
+            .to_equal("binary with runtime 1")
+
+    it "is not placed by the finish step for another link either":
+        for link in ["runtime-1", "runtime-2"]:
+            val root = io_cache_fixture_root()
+            val source = root + "/snapshot/compiled.spl"
+            val selected = unlinked_build(root, source)
+            expect(file_write(root + "/linked", "binary with runtime 1")).to_equal(true)
+            expect(commit_of(root, "inventory-root", "runtime-1")).to_equal(true)
+            val fin = file_worker_inc_finish_with_snapshot_v1(root + "/cache", "producer", root + "/mir", root + "/mir",
+                root + "/linked", 0, "", selected, "selected-root", "inventory-root",
+                FileWorkerIncSnapshotV1(link_identity: link)).finish
+            expect(fin.relink).to_equal(link == "runtime-2")
+
+describe "two builds on one output":
+    it "never gives the binary of one to the sources of the other":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val _one = unlinked_build(root, source)
+        expect(file_write(root + "/linked", "binary of build 1")).to_equal(true)
+        # Build 2 finishes its compile while build 1 links; build 1 commits.
+        val two = unlinked_build_of(root, source, "pub fn stable() -> i64: 2\n", "object-2", "inventory-2")
+        expect(pending_files(root).len()).to_equal(2)
+        expect(commit_of(root, "inventory-root", "link")).to_equal(true)
+        val start_two = start_of(root, source, two, "inventory-2", "link")
+        expect(start_two.cached_output_valid).to_equal(false)
+        expect(restored_binary(root, start_two)).to_equal("")
+        # Build 2 lost its claim, so its commit records nothing.
+        expect(file_write(root + "/linked", "binary of build 2")).to_equal(true)
+        expect(commit_of(root, "inventory-2", "link")).to_equal(false)
+
+    it "records no output for a build whose output another build may have written":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val one = unlinked_build(root, source)
+        val _two = unlinked_build_of(root, source, "pub fn stable() -> i64: 2\n", "object-2", "inventory-2")
+        # Build 2 wrote the output after build 1 did, before build 1 commits.
+        expect(file_write(root + "/linked", "binary of build 2")).to_equal(true)
+        expect(commit_of(root, "inventory-root", "link")).to_equal(true)
+        expect(file_write(source, "pub fn stable() -> i64: 1\n")).to_equal(true)
+        expect(start_of(root, source, one, "inventory-root", "link").cached_output_valid).to_equal(false)
+
+    it "refuses the commit of a build when a restore wrote the output meanwhile":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val one = unlinked_build(root, source)
+        expect(file_write(root + "/linked", "binary of build 1")).to_equal(true)
+        expect(commit_of(root, "inventory-root", "link")).to_equal(true)
+        val hit = start_of(root, source, one, "inventory-root", "link")
+        expect(hit.cached_output_valid).to_equal(true)
+        val _two = unlinked_build_of(root, source, "pub fn stable() -> i64: 2\n", "object-2", "inventory-2")
+        expect(file_write(root + "/linked", "binary of build 2")).to_equal(true)
+        expect(restored_binary(root, hit)).to_equal("binary of build 1")
+        expect(commit_of(root, "inventory-2", "link")).to_equal(false)
+        expect(pending_files(root)).to_equal([])
+
+    it "keeps nothing of a build that ended without a commit from the next one":
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        expect(file_write(root + "/cache/pending", "record of an earlier compiler")).to_equal(true)
+        # No process has this number (above every pid limit).
+        expect(file_write(root + "/cache/pending.99999999.0123456789abcdef", "killed")).to_equal(true)
+        val selected = unlinked_build(root, source)
+        expect(pending_files(root).len()).to_equal(1)
+        expect(file_write(root + "/linked", "binary")).to_equal(true)
+        expect(commit_of(root, "inventory-root", "link")).to_equal(true)
+        expect(restored_binary(root, start_of(root, source, selected, "inventory-root", "link"))).to_equal("binary")
+
+# The digest a start asks for, from the same three functions the driver uses.
+fn reuse_digest_now() -> text:
+    val producer = unit_resume_producer_v1(
+        native_build_cache_scope_key(nil, nil, [], 0, native_build_frontend_identity()),
+        ["--entry", "a.spl", "-o", "out"], native_build_object_producer_identity(false),
+        unit_resume_environment_from_env_v1().0)
+    file_worker_inc_reuse_digest_v1("rows", producer)
+
+describe "the reuse digest":
+    it "is stable, and differs or is empty in another environment":
+        val pairs = [["SIMPLE_NATIVE_CPU", "x86-64-v4"], ["SIMPLE_NATIVE_RUNTIME_BUNDLE", "other"],
+                ["SIMPLE_RUNTIME_PATH", "/opt/other"], ["SIMPLE_SAFETY_PROFILE", "flight"],
+                ["SIMPLE_NATIVE_BUILD_TARGET", "aarch64-unknown-linux-gnu"], ["SIMPLE_BOOTSTRAP", "other"],
+                ["SIMPLE_NATIVE_BUILD_DEBUG_INFO", "1"], ["SIMPLE_NATIVE_BUILD_LTO", "thin"], ["SIMPLE_COVERAGE", "1"]]
+        for pair in pairs:
+            expect(env_set(pair[0], "")).to_equal(true)
+        val before = reuse_digest_now()
+        expect(before.len()).to_equal(64)
+        expect(reuse_digest_now()).to_equal(before)
+        for pair in pairs:
+            expect(env_set(pair[0], pair[1])).to_equal(true)
+            val after = reuse_digest_now()
+            expect(env_set(pair[0], "")).to_equal(true)
+            print "{pair[0]}: other digest={after != before} empty={after == \"\"}"
+            expect(after).to_not_equal(before)
+        expect(reuse_digest_now()).to_equal(before)
+
+    it "tells the objects of two processors with one target apart":
+        expect(env_set("SIMPLE_NATIVE_BUILD_TARGET", "x86_64-unknown-linux-gnu")).to_equal(true)
+        expect(env_set("SIMPLE_NATIVE_CPU", "x86-64-v2")).to_equal(true)
+        val two = reuse_digest_now()
+        expect(env_set("SIMPLE_NATIVE_CPU", "x86-64-v4")).to_equal(true)
+        val four = reuse_digest_now()
+        expect(env_set("SIMPLE_NATIVE_CPU", "")).to_equal(true)
+        expect(env_set("SIMPLE_NATIVE_BUILD_TARGET", "")).to_equal(true)
+        expect(two.len()).to_equal(64)
+        expect(four.len()).to_equal(64)
+        expect(two).to_not_equal(four)
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build_of(root, source, "pub fn stable() -> i64: 1\n", "v2 object", two)
+        expect(start_of(root, source, selected, four, "link").reused_paths.len()).to_equal(0)
+        expect(start_of(root, source, selected, two, "link").reused_paths.len()).to_equal(1)
+
+    it "is empty when an identity is unknown, and then nothing is reused or recorded":
+        expect(file_worker_inc_reuse_digest_v1("rows", "")).to_equal("")
+        expect(file_worker_inc_reuse_digest_v1("", "producer")).to_equal("")
+        val root = io_cache_fixture_root()
+        val source = root + "/snapshot/compiled.spl"
+        val selected = unlinked_build_of(root, source, "pub fn stable() -> i64: 1\n", "object", "")
+        expect(pending_files(root)).to_equal([])
+        expect(commit_of(root, "", "link")).to_equal(false)
+        expect(start_of(root, source, selected, "", "link").reused_paths.len()).to_equal(0)
 
 describe "a build whose link failed" :
     it "gives its compiled objects to the next start":
         val root = io_cache_fixture_root()
         val source = root + "/snapshot/compiled.spl"
         val selected = unlinked_build(root, source)
-        expect(file_exists(root + "/cache/pending")).to_equal(true)
+        expect(pending_files(root).len()).to_equal(1)
         expect(file_exists(root + "/cache/manifest")).to_equal(false)
         val (reuse_path, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
             [source], selected, "selected-root", "inventory-root", "")
@@ -199,12 +369,13 @@ describe "a build whose link failed" :
         val root = io_cache_fixture_root()
         val source = root + "/snapshot/compiled.spl"
         val selected = unlinked_build(root, source)
-        val whole = file_read(root + "/cache/pending")
-        expect(file_write(root + "/cache/pending", whole.substring(0, whole.len() - 90))).to_equal(true)
+        val pending = pending_files(root)[0]
+        val whole = file_read(pending)
+        expect(file_write(pending, whole.substring(0, whole.len() - 90))).to_equal(true)
         val (cut_path, _n) = file_worker_inc_prepare_v1(root + "/cache", "producer",
             [source], selected, "selected-root", "inventory-root", "")
         expect(cut_path).to_equal("")
-        expect(file_write(root + "/cache/pending", whole)).to_equal(true)
+        expect(file_write(pending, whole)).to_equal(true)
         expect(file_write(source, "pub fn stable() -> i64: 2\n")).to_equal(true)
         var changed: Dict<text, text> = {}
         changed[source] = file_worker_inc_source_digest_v1(source)

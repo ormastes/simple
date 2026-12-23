@@ -6,7 +6,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.source_change.contracts_v1.{SourceChangeLimitsV1}
 use std.common.source_change.reconcile_v1.{source_reconcile_v1}
 use std.io_runtime.{file_exists, file_read, file_delete,
-    dir_create_all, getpid, file_size_raw}
+    dir_create_all, dir_list_or_empty, getpid, file_size_raw, process_is_running}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{file_copy, file_hash_sha256_or_empty}
 use compiler.driver.cache.incremental_rebuild_plan_v1.{incremental_link_decision_v1}
@@ -52,6 +52,8 @@ pub struct FileWorkerIncSnapshotV1:
     snapshot_root: text = ""
     source_digests: Dict<text, text> = {}
     source_texts: Dict<text, text> = {}
+    # What a link reads besides the objects (native_build_link_identity_v1).
+    link_identity: text = ""
 
 @allow(primitive_api)  # reason: structured prepare result carrying reuse_path, reused count, and read counters
 pub struct FileWorkerIncPrepareResultV1:
@@ -67,6 +69,14 @@ pub fn file_worker_inc_producer_v1(scope: text, args: [text]) -> text:
     if scope == "":
         return ""
     sha256_text(scope + "\n" + args.join("\n"))
+
+# The identity a record is bound to: the source rows and everything outside them
+# that can change an object (unit_resume_producer_v1). "" (no reuse) when one
+# of them is unknown.
+pub fn file_worker_inc_reuse_digest_v1(rows_digest: text, object_producer: text) -> text:
+    if rows_digest == "" or object_producer == "":
+        return ""
+    sha256_text("file-worker-reuse-v1\n{rows_digest}\n{object_producer}")
 
 # One directory per (producer, output): another compiler, lane or option set
 # never sees this cache.
@@ -101,13 +111,44 @@ fn _reuse_rows_v1(rows: [FileWorkerIncRowV1]) -> [FileWorkerReuseRowV1]:
     out
 
 # The record at `path` when its header names exactly this compiler, scope and
-# inventory; "" for a missing, too large or other record.
-fn _record_of_v1(path: text, producer: text, scope_digest: text, inventory_digest: text) -> text:
+# inventory, "" for a missing, too large or other record; and whether a file
+# was read for that answer.
+fn _record_of_v1(path: text, producer: text, scope_digest: text, inventory_digest: text) -> (text, bool):
     if not file_exists(path) or file_size_raw(path) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
-        return ""
+        return ("", false)
     val content = file_read(path)
     val header = file_worker_inc_manifest_v2_header_digests_v1(content, producer)
-    if header.0 == scope_digest and header.1 == inventory_digest: content else: ""
+    (if header.0 == scope_digest and header.1 == inventory_digest: content else: "", true)
+
+# Two builds may work on one output at the same time, without a lock. Each has
+# a file of its own, `pending.<pid>.<inventory>`, from BEFORE it writes the
+# output until its commit is complete. So a commit that hashed the output and
+# then sees no other such file, and still sees its own, hashed its own binary:
+# - another writer of that time still has its file, or
+# - it committed, and then deleted ours before its own.
+# (Processes of other pid namespaces on one cache are taken for ended ones.)
+fn _pending_path_v1(dir: text, inventory_digest: text) -> text:
+    "{dir}/pending.{getpid()}.{sha256_text(inventory_digest).substring(0, 16)}"
+
+fn _other_pending_v1(dir: text, own: text) -> [text]:
+    var out: [text] = []
+    for name in dir_list_or_empty(dir) ?? []:
+        # `pending` alone is the shared name of earlier compilers.
+        if name == "pending" or (name.starts_with("pending.") and name.split(".").len() == 3):
+            if "{dir}/{name}" != own:
+                out.push("{dir}/{name}")
+    out
+
+fn _pending_owner_runs_v1(path: text) -> bool:
+    val parts = path.substring(path.rfind("/") + 1).split(".")
+    if parts.len() == 3: process_is_running(parts[1].to_int() ?? 0) else: false
+
+# The recorded output digest covers what the link read besides the objects:
+# with another linker, runtime or link setting the record has no output.
+fn _bound_output_digest_v1(link_identity: text, output_digest: text) -> text:
+    if link_identity == "" or output_digest == "":
+        return output_digest
+    sha256_text("linked-output-v1\n{link_identity}\n{output_digest}")
 
 # Before the pool. Returns the reuse-file path ("" = nothing reusable),
 # the number of reused modules, and read/hash telemetry counters.
@@ -118,25 +159,34 @@ pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selec
     var counters = FileWorkerIncReadCountersV1()
     if dir == "" or selected_scope_digest == "" or selected_inventory_digest == "":
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
-    var previous_text = _record_of_v1(_manifest_path_v1(dir), producer, selected_scope_digest, selected_inventory_digest)
-    if previous_text != "": counters.manifest_reads = counters.manifest_reads + 1
+    val committed = _record_of_v1(_manifest_path_v1(dir), producer, selected_scope_digest, selected_inventory_digest)
+    var previous_text = committed.0
+    if committed.1: counters.manifest_reads = counters.manifest_reads + 1
     # A build that compiled every module and failed at the link leaves its
-    # complete record as `pending`. It serves this start when it is of the same
+    # complete record as pending. It serves this start when it is of the same
     # compiler, scope and inventory; its objects are hashed below like any other.
-    val unlinked = previous_text == ""
-    if unlinked:
-        previous_text = _record_of_v1("{dir}/pending", producer, selected_scope_digest, selected_inventory_digest)
+    var unlinked = ""
+    if previous_text == "":
+        for path in _other_pending_v1(dir, ""):
+            val record = _record_of_v1(path, producer, selected_scope_digest, selected_inventory_digest)
+            if record.1: counters.manifest_reads = counters.manifest_reads + 1
+            if record.0 != "":
+                previous_text = record.0
+                unlinked = path
+                break
     if previous_text == "":
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
     val prev_parsed = file_worker_inc_manifest_parse_v1(previous_text, producer)
     val prev = prev_parsed.0
     if prev.len() == 0:
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
-    if unlinked:
+    if unlinked != "":
         # From here on it is the committed record: the finish step reads its
-        # rows, and deletes `pending` before it writes a new one.
-        if not _publish_v1(_manifest_path_v1(dir), previous_text) or not file_delete("{dir}/pending"):
+        # rows. A build that still runs keeps its own file.
+        if not _publish_v1(_manifest_path_v1(dir), previous_text):
             return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+        if not _pending_owner_runs_v1(unlinked):
+            val _taken = file_delete(unlinked)
     var previous_by_path: Dict<text, FileWorkerIncRowV1> = {}
     for r in prev:
         if previous_by_path.contains_key(r.path):
@@ -293,11 +343,15 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
         snapshot: FileWorkerIncSnapshotV1) -> FileWorkerIncFinishWithCountersV1:
     var counters = FileWorkerIncReadCountersV1()
     val fallback = FileWorkerIncFinishV1(rebuilt: 0, reused: reused, relink: true)
-    if dir == "" or not dir_create_all("{dir}/obj"):
+    if dir == "" or selected_inventory_digest == "" or not dir_create_all("{dir}/obj"):
         return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
-    val pending_path = "{dir}/pending"
+    val pending_path = _pending_path_v1(dir, selected_inventory_digest)
     if file_exists(pending_path) and not file_delete(pending_path):
         return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    # Records of ended builds: what they wrote is older than this link.
+    for path in _other_pending_v1(dir, pending_path):
+        if not _pending_owner_runs_v1(path):
+            val _ended = file_delete(path)
     var prev: [FileWorkerIncRowV1] = []
     var prev_by_path: Dict<text, FileWorkerIncRowV1> = {}
     var prev_output = ""
@@ -388,7 +442,7 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
             macro_candidate: macro_candidate))
     val cached_output = "{dir}/output"
     val output_present = prev_output != "" and file_exists(cached_output) and
-        file_hash_sha256_or_empty(cached_output) == prev_output
+        _bound_output_digest_v1(snapshot.link_identity, file_hash_sha256_or_empty(cached_output)) == prev_output
     val decision = incremental_link_decision_v1(file_worker_inc_link_objects_v1(prev, rows), output_present)
     val rebuilt = rows.len() - reused
     if rows.len() == 0:
@@ -422,15 +476,18 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
                 reused_paths = verified_reuse
     val unit_receipts = file_worker_inc_unit_reuse_receipts_v1(producer, rows, reused_paths)
     val _pointcuts_saved = aspect_tldr_persist_pointcuts_v1(dir, tldr_root, row_paths)
-    if decision.place_cached and output != "" and file_copy(cached_output, output):
+    if decision.place_cached and output != "":
         val encoded_cached = file_worker_inc_manifest_encode_v2(rows, prev_output, producer,
             selected_scope_digest, selected_inventory_digest)
         if encoded_cached == "" or not _publish_v1(pending_path, encoded_cached):
             return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
-        val _reuse_receipt_saved = file_worker_inc_write_reuse_receipt_v1(dir, producer, unit_receipts)
-        return FileWorkerIncFinishWithCountersV1(
-            finish: FileWorkerIncFinishV1(rebuilt: rebuilt, reused: reused, relink: false, unit_receipts: unit_receipts),
-            counters: counters)
+        # The copy is checked, not only its source: another build can commit in between.
+        if file_copy(cached_output, output) and
+                _bound_output_digest_v1(snapshot.link_identity, file_hash_sha256_or_empty(output)) == prev_output:
+            val _reuse_receipt_saved = file_worker_inc_write_reuse_receipt_v1(dir, producer, unit_receipts)
+            return FileWorkerIncFinishWithCountersV1(
+                finish: FileWorkerIncFinishV1(rebuilt: rebuilt, reused: reused, relink: false, unit_receipts: unit_receipts),
+                counters: counters)
     val encoded_pending = file_worker_inc_manifest_encode_v2(rows, "", producer,
         selected_scope_digest, selected_inventory_digest)
     if encoded_pending == "" or not _publish_v1(pending_path, encoded_pending):
@@ -452,28 +509,39 @@ pub fn file_worker_inc_finish_v1(dir: text, producer: text, mir_queue: text, hir
         reused, tldr_root, selected_source_digests, selected_scope_digest,
         selected_inventory_digest, FileWorkerIncSnapshotV1()).finish
 
-# After a successful link: cache the output and promote the pending manifest.
-pub fn file_worker_inc_commit_v1(dir: text, producer: text, output: text, relinked: bool) -> bool:
-    val pending = "{dir}/pending"
-    if dir == "" or not file_exists(pending):
+# After a successful link: cache the output and promote this build's own
+# record, the one of `inventory_digest`. The output is recorded only when no
+# other build could have written it (_pending_path_v1); the objects always.
+# reason: boolean verdict of one commit, as before
+@allow(primitive_api)
+pub fn file_worker_inc_commit_v1(dir: text, producer: text, output: text, relinked: bool,
+        inventory_digest: text, link_identity: text) -> bool:
+    if dir == "" or inventory_digest == "":
         return false
+    val pending = _pending_path_v1(dir, inventory_digest)
+    if not file_exists(pending): return false
     if file_size_raw(pending) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2: return false
     val pending_text = file_read(pending)
     val pending_parsed = file_worker_inc_manifest_parse_v1(pending_text, producer)
     val rows = pending_parsed.0
-    val digest = pending_parsed.1
     val pending_scope_digest = file_worker_inc_manifest_selected_scope_digest_v2(pending_text, producer)
     val pending_inventory_digest = file_worker_inc_manifest_inventory_digest_v2(pending_text, producer)
-    if pending_scope_digest == "" or pending_inventory_digest == "" or rows.len() == 0: return false
-    var out_digest = digest
+    if pending_scope_digest == "" or pending_inventory_digest != inventory_digest or rows.len() == 0: return false
+    var out_digest = pending_parsed.1
     if relinked:
         if output == "" or not file_exists(output) or not file_copy(output, "{dir}/output"):
             return false
-        out_digest = file_hash_sha256_or_empty("{dir}/output")
+        out_digest = _bound_output_digest_v1(link_identity, file_hash_sha256_or_empty("{dir}/output"))
+    # This order: the others first, then our own file (see _pending_path_v1).
+    val others = _other_pending_v1(dir, pending)
+    if not file_exists(pending): return false
+    if relinked and others.len() > 0: out_digest = ""
     val committed = file_worker_inc_manifest_encode_v2(rows, out_digest, producer,
         pending_scope_digest, pending_inventory_digest)
     if committed == "" or not _publish_v1(_manifest_path_v1(dir), committed):
         return false
+    for path in others:
+        val _retired = file_delete(path)
     file_delete(pending)
 
 # reason: unified prepare result carries dirty/reused path lists, dirty byte size, and cached-output validity
@@ -501,7 +569,15 @@ pub fn file_worker_inc_fast_restore_with_digest_v1(dir: text, output: text, out_
     val slash = output.replace("\\", "/").last_index_of("/")
     if slash > 0:
         val _mk = dir_create_all(output.replace("\\", "/").substring(0, slash))
-    file_copy(cached_out, output)
+    # This writes the output too: a running build must not take it for its own.
+    val claim = _pending_path_v1(dir, "restore")
+    if not _publish_v1(claim, "restore\n"):
+        return false
+    val restored = file_copy(cached_out, output) and file_hash_sha256_or_empty(output) == out_digest
+    for path in _other_pending_v1(dir, claim):
+        val _retired = file_delete(path)
+    val _released = file_delete(claim)
+    restored
 
 # reason: boolean restore verdict matches file_worker_inc_commit_v1 status contract
 @allow(primitive_api)
@@ -514,8 +590,8 @@ pub fn file_worker_inc_fast_restore_output_v1(dir: text, producer: text, output:
     if file_size_raw(manifest_p) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
         return false
     val parsed_manifest = file_worker_inc_manifest_parse_v1(file_read(manifest_p), producer)
-    val out_digest = parsed_manifest.1
-    file_worker_inc_fast_restore_with_digest_v1(dir, output, out_digest)
+    # A record bound to a link identity never equals a plain digest: refused.
+    file_worker_inc_fast_restore_with_digest_v1(dir, output, parsed_manifest.1)
 
 pub fn file_worker_inc_prepare_unified_v1(
         dir: text,
@@ -566,10 +642,17 @@ pub fn file_worker_inc_prepare_unified_v1(
     if (scope_matched and dirty_paths.len() == 0 and
             reused_paths.len() == selected_scope_paths.len() and
             out_digest != "" and file_exists("{dir}/output")):
-        if output != "" and file_exists(output) and file_hash_sha256_or_empty(output) == out_digest:
+        # The caller gets the plain digest of the bytes that the record is for.
+        val placed = if output != "" and file_exists(output): file_hash_sha256_or_empty(output) else: ""
+        if placed != "" and _bound_output_digest_v1(snapshot.link_identity, placed) == out_digest:
             cached_valid = true
-        elif file_hash_sha256_or_empty("{dir}/output") == out_digest:
-            cached_valid = true
+            out_digest = placed
+        else:
+            val cached = file_hash_sha256_or_empty("{dir}/output")
+            if cached != "" and _bound_output_digest_v1(snapshot.link_identity, cached) == out_digest:
+                cached_valid = true
+                out_digest = cached
+    if not cached_valid: out_digest = ""
     FileWorkerIncUnifiedPrepareV1(
         prepare: prep,
         reused_paths: reused_paths,
@@ -585,6 +668,6 @@ export file_worker_inc_producer_v1, file_worker_inc_dir_v1, file_worker_inc_ifac
 export file_worker_inc_prepare_v1, file_worker_inc_prepare_with_snapshot_v1, file_worker_inc_prepare_unified_v1
 export file_worker_inc_fast_restore_output_v1, file_worker_inc_fast_restore_with_digest_v1
 export file_worker_inc_finish_v1, file_worker_inc_finish_with_snapshot_v1
-export file_worker_inc_commit_v1
+export file_worker_inc_commit_v1, file_worker_inc_reuse_digest_v1
 export file_worker_inc_reuse_receipt_path_v1, file_worker_inc_write_reuse_receipt_v1
 export file_worker_inc_read_reuse_receipt_v1, file_worker_inc_record_cache_hit_receipts_v1

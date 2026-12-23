@@ -285,6 +285,104 @@ val NATIVE_BUILD_MODULE_EXCLUDED_FIELDS_V1: [text] = [
     "SIMPLE_PARSE_SHARD_QUEUE",
 ]
 
+# Settings the link step reads that the module environment above leaves out:
+# they can change the linked binary, never an object. A recorded linked output
+# is bound to them (native_build_link_identity_v1). Every environment name the
+# linker sources read must be here, in the module environment, or in
+# NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1 (native_build_link_environment_spec).
+val NATIVE_BUILD_LINK_FIELDS_V1: [text] = [
+    "CCC_OVERRIDE_OPTIONS",
+    "CL",
+    "CLANG",
+    "HOME",
+    "LIB",
+    "LINK",
+    "LLD_REPRODUCE",
+    "LLVM_SYS_231_PREFIX",
+    "LOCALAPPDATA",
+    "PATH",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SIMPLE_BAREMETAL_CRT0_OBJ",
+    "SIMPLE_BAREMETAL_NO_RUNTIME",
+    "SIMPLE_BAREMETAL_RUNTIME_DIR",
+    "SIMPLE_BAREMETAL_RUNTIME_OBJ",
+    "SIMPLE_CORE_RUNTIME_PATH",
+    "SIMPLE_CRT0_PATH",
+    "SIMPLE_LIB",
+    "SIMPLE_LIBC_PATH",
+    "SIMPLE_LINKER",
+    "SIMPLE_LINKER_SCRIPT",
+    "SIMPLE_LINK_OBJECTS",
+    "SIMPLE_LINK_REPLAY_MANIFEST_OUT",
+    "SIMPLE_LINK_STRATEGY",
+    "SIMPLE_MANAGED_PHASE4_SOURCE_ROOT",
+    "SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH",
+    "SIMPLE_NATIVE_BUILD_LINKER_SCRIPT",
+    "SIMPLE_NATIVE_BUILD_MODE",
+    "SIMPLE_NATIVE_LINK_REPRODUCE_PATH",
+    "SIMPLE_RT_ARCHIVE",
+    "SIMPLE_RUNTIME_C_PROFILE",
+    "SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR",
+    "SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES",
+    "SIMPLE_RUNTIME_OWNER_POLICY",
+    "SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES",
+    "SIMPLE_RUNTIME_SHARED",
+    "SIMPLE_SIMPLE_CORE_PATH",
+    "SIMPLE_STAGE3_MINIMAL_STATIC_PRIMITIVES",
+    "SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE",
+    "SIMPLE_STAGE4_PURE_POLICY_SHA256",
+    "SIMPLE_STAGE4_SYMBOL_CLOSURE_PATH",
+    "USERPROFILE",
+    "VSINSTALLDIR",
+    "_CL_",
+    "_LINK_",
+]
+
+# Read by the linker sources, without effect on the bytes of the output:
+# traces and kept side files, cache and scratch locations, process counts, and
+# the coordinator's own per-run hand-over to its workers (SIMPLE_BIN names the
+# compiler, whose content is in the producer identity).
+val NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1: [text] = [
+    "SIMPLE_BIN",
+    "SIMPLE_CC_VERIFY_EVERY",
+    "SIMPLE_COMPILER_TRACE",
+    "SIMPLE_DARWIN_SNAPSHOT_MIN_AGE_S",
+    "SIMPLE_ELF_LINK_TRACE",
+    "SIMPLE_HIR_CACHE_DIR",
+    "SIMPLE_HIR_SHARD",
+    "SIMPLE_HIR_SHARD_QUEUE",
+    "SIMPLE_KEEP_BUILD_INTERMEDIATES",
+    "SIMPLE_KEEP_LLVM_IR",
+    "SIMPLE_KEEP_MIR",
+    "SIMPLE_LINK_JOBS",
+    "SIMPLE_MIR_SHARD",
+    "SIMPLE_MIR_SHARD_COUNT",
+    "SIMPLE_MIR_SHARD_LINK",
+    "SIMPLE_MIR_SHARD_OWNER",
+    "SIMPLE_MIR_SHARD_QUEUE",
+    "SIMPLE_NATIVE_BUILD_CACHE_DIR",
+    "SIMPLE_NATIVE_BUILD_WORKER",
+    "SIMPLE_NATIVE_GROUP_RESULT",
+    "SIMPLE_NATIVE_POST_MIR_REUSE_V2",
+    "SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF",
+    "SIMPLE_PARSE_SHARD",
+    "SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE",
+    "SIMPLE_PHASE3_COMPATIBILITY_CACHE_ROOT",
+    "SIMPLE_RT_OBJ_CACHE_DIR",
+    "SIMPLE_RT_OBJ_CACHE_KEEP",
+    "SIMPLE_RT_OBJ_CACHE_MIN_AGE_S",
+    "SIMPLE_RUNTIME_OWNER_RECEIPT_DIR",
+    "SIMPLE_TEMP_DIR",
+    "SIMPLE_TOOL_PROBE_CACHE_DIR",
+    "SIMPLE_TOOL_PROBE_NOCACHE",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+]
+
 # Semantic compiler/target/lowering switches read outside
 # `NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1`. Using an explicit module
 # allowlist instead of folding every `SIMPLE_*` name prevents unrelated or
@@ -400,6 +498,25 @@ fn _native_build_module_tool_identity_row_v1(
     if digest == "":
         return "tool|{tool_name}|unreadable|{resolved.len()}:{resolved}"
     "tool|{tool_name}|present|{resolved.len()}:{resolved}|{digest}"
+
+# The link settings of this environment with the linkers PATH resolves to, one
+# framed digest. File contents behind the values are the caller's part.
+fn native_build_link_environment_digest_v1(snapshot: [(text, text)]) -> text:
+    val is_windows = host_os() == "windows"
+    var path_env: text? = None
+    var pathext_env: text? = None
+    var rows: [text] = []
+    for pair in snapshot:
+        val key = if is_windows: pair.0.upper() else: pair.0
+        if key == "PATH": path_env = Some(pair.1)
+        if key == "PATHEXT": pathext_env = Some(pair.1)
+        # Every reader takes an empty value for none.
+        if pair.1 != "" and NATIVE_BUILD_LINK_FIELDS_V1.contains(key):
+            rows.push("{key.len()}:{key}|{pair.1.len()}:{pair.1}")
+    rows = rows.sorted()
+    for tool in ["mold", "ld.lld", "ld64.lld", "lld-link", "ld"]:
+        rows.push(_native_build_module_tool_identity_row_v1(tool, [tool], path_env, pathext_env))
+    sha256_text("simple-native-link-environment-v1\n" + native_build_environment_frame_v1(rows))
 
 # Project a validated complete environment snapshot onto the module-semantic
 # allowlist so unrelated/cosmetic `SIMPLE_*` variables, cache locations, and
@@ -553,6 +670,8 @@ export NATIVE_BUILD_ENVIRONMENT_SCHEMA_V1
 export NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1
 export NATIVE_BUILD_NONSEMANTIC_ENVIRONMENT_FIELDS_V1
 export native_build_environment_field_known_v1
+export NATIVE_BUILD_LINK_FIELDS_V1, NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1
+export native_build_link_environment_digest_v1, native_build_module_environment_field_allowed_v1
 export native_build_environment_fingerprint_rows_v1
 export native_build_environment_snapshot_fingerprint_v1
 export native_build_environment_fingerprint_v1
