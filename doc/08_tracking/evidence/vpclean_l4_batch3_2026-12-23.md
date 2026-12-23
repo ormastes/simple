@@ -1,0 +1,43 @@
+# vpclean L4, batch 3 (2026-12-23, linux aarch64)
+
+Compilers: `S2A` = Stage 2 `12300caf1aed` (source `eefba6a212f`, admitted), `NS` = Rust seed `71780ce10407` built from the same
+source, `SEED` = Rust seed `7822808ad2d7`. Two other Stage 2 binaries, `c977f89e6f12` and the one from `20251b0064eb`, were built with
+a stale seed. Receipts that rested on `c977f89e6f12` are marked `stale` and the runs were repeated with `S2A`.
+
+## stage2_matrix_cg_modules_managed_tool_projection_invalid_2026_10_20: closed
+
+All seven modules of the report compile with `S2A` and the managed mold projection, rc 0.
+`native_tool_projection_build_spec` 2/2. `native_tool_linker_names_prevention_spec` 2/2, and 1/2 when mold is taken out of the sealed
+list.
+
+## core_c_archive_failure_diagnostics_2026_10_12: closed
+
+- The bootstrap that made `S2A` went through the core-C archive step: its `stage2-native-build.log` has `Linked:`, `1826 compiled,
+  0 cached, 0 failed` and no core-C error.
+- `core_c_archive_failure_message_spec` 2/2 with `NS`: a C compiler that ends with status 7 is named with file, command and status;
+  a missing one gives the error of the start. A missing `llvm-ar` is named too (run by hand).
+- `core_c_archive_commands_reported_prevention_spec` 1/1; 0/1 on a copy of `tools.rs` that runs the archiver directly.
+- Not known: the cause of the October CI failure. Its log is gone; this row is about the message.
+
+## Repeats with S2A
+
+| Row | Result with S2A | State |
+|---|---|---|
+| bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04 | an i64 passed for a bool is still accepted in four forms; Cranelift prints 1, LLVM 0 | open |
+| unresolved_type_declared_nowhere_family_2026-08-01 | unit form: Cranelift prints 7, LLVM refuses; list form: 42 on both | open |
+| kernel_launch_grammar_no_stream_slot_2026-08-25 | both forms are refused: unsupported expression kind | open |
+| interp_uint_mixed_int_arith_diverges_from_jit_2026-11-06 | compiled code ends with 4, `run` with 260; S2A is older than the fix `510d502ab41` | open |
+
+## native_build_threads1_specs_vs_fail_closed_pool_2026-12-22: held
+
+`field_index_erased_receiver_spec` 1/1 inside its 120 s bound. `native_build_hir_sharding_spec` 1/2: the two binaries are identical,
+the count of HIR shards is not one per module (`[hir-cache] disabled reason=no-compiler-scope`). That run did not set
+`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. The blockers name the commands that are left. Two specs need Windows.
+
+## Hold conditions
+
+Seven held rows had a condition in words. Each now has the command and the line or file that decides it.
+
+## New row: selfhosted_run_for_in_text_yields_empty_elements_2026-12-23
+
+`for ch in text` in `run` of the self-hosted compiler gives empty texts. See its `.md`.

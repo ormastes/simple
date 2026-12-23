@@ -1,0 +1,23 @@
+# @covers src/plugins/backend_llvm_lib/llvm_lib_translate_expr.spl
+"""
+# The pipeline call of the LLVM plugin passes the strict cast rule
+
+Reproducer for the llvm_plugin_pipeline_optional_raw_cast row. The plugin cast
+an optional destination with `as i64` outside `unsafe`, and the strict JIT of
+the Rust seed refused the file. This spec takes that cast from the source, puts
+it in a small program and runs the program with the strict JIT.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+
+val EXTRACT = "awk '/dest_opt as i64/\{if (before ~ /unsafe\\(/) print before; print\} \{before=$0\}' src/plugins/backend_llvm_lib/llvm_lib_translate_expr.spl | sed 's/^        //'"
+
+describe "optional destination of a pipeline call":
+    it "compiles with the strict JIT":
+        val script = "set -eu; mkdir -p build/test; d=$(mktemp -d build/test/raw_cast.XXXXXX); trap 'rm -rf \"$d\"' EXIT; " +
+            "\{ printf 'fn raw(n: i64) -> i64:\\n    val dest_opt: i64? = Some(n)\\n'; {EXTRACT}; " +
+            "printf '    raw_dest_opt\\nfn main():\\n    print raw(3) != 0\\n'; \} > $d/main.spl; cat $d/main.spl >&2; " +
+            "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 \"$1\" run $d/main.spl"
+        val (out, err, code) = process_run_timeout("sh", ["-c", script, "sh", env_get("SIMPLE_BINARY") ?? "bin/simple"], 120000)
+        expect(err).to_contain("dest_opt as i64")
+        expect("exit={code} {out}").to_contain("exit=0 true")
