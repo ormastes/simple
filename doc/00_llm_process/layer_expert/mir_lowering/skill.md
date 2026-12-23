@@ -2238,3 +2238,10 @@ emitted entry is `__simple_main`.
 
 - Add it to `promote_transient_owner` (`_MirLowering/transient_owner.spl`), also when it is a per-function table. `transient_owner_promotes_every_field_spec` checks the list.
 - A table keyed by `LocalId` must also be emptied in `reset_function_local_tracking`.
+
+## Index rules (2026-12-23)
+
+- `xs[-1]` is the last element, for a read and for a write. `remove(i)` and `insert(i, v)` do not count from the end: a negative
+  index stops. `insert` at the length appends (`emit_insert_index_check_v1`).
+- One text in every lane: "array index out of bounds: index is I but length is N". The C runtime functions ignore a bad index, so
+  lowering has to emit the check before the call.
