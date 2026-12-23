@@ -935,8 +935,7 @@ jobs:
           if [[ "$PLATFORM" == windows-* ]]; then
             printf '%s\r\n' '@echo off' 'set "SIMPLE_ASSET_ROOT=%~dp0.."' '"%~dp0simple.exe" %*' > "${PKG_DIR}/bin/simple.bat"
           else
-            printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(dirname -- "$0")' 'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' 'exec "$SCRIPT_DIR/simple-runtime" "$@"' > "${PKG_DIR}/bin/simple"
-            chmod +x "${PKG_DIR}/bin/simple"
+            sh scripts/release/write-package-launcher.shs "${PKG_DIR}/bin/simple" simple-runtime
           fi
           echo "✓ Copied binary: $(basename $BINARY_TO_PACKAGE) → bin/${BIN_NAME}"
           # Bootstrap phase of the packaged compiler (seed-built = 1). A later
@@ -1078,11 +1077,17 @@ jobs:
           echo "✓ Copying Simple source code"
           cp -r lib "${PKG_DIR}/" 2>/dev/null || true
           cp -r src "${PKG_DIR}/" 2>/dev/null || true
+          # Included by src/runtime/counterpart_abi_runtime.c.
+          mkdir -p "${PKG_DIR}/tools/counterpart/sdk"
+          cp -r tools/counterpart/sdk/c "${PKG_DIR}/tools/counterpart/sdk/c"
           cp -r examples "${PKG_DIR}/" 2>/dev/null || true
           cp README.md "${PKG_DIR}/" 2>/dev/null || true
           cp LICENSE "${PKG_DIR}/" 2>/dev/null || true
           cp THIRD_PARTY_NOTICES.md "${PKG_DIR}/" 2>/dev/null || true
           cp -r assets "${PKG_DIR}/"
+          # Excuses the library's own private imports outside a checkout.
+          mkdir -p "${PKG_DIR}/scripts/check"
+          cp scripts/check/private_import_baseline.txt "${PKG_DIR}/scripts/check/"
 
           # Prune development-only dependency caches and downloaded test runtimes
           # so release artifacts do not redistribute unrelated third-party payloads.
@@ -1121,6 +1126,14 @@ jobs:
             simple-bootstrap-*.spk
             simple-bootstrap-*.spk.sha256
           retention-days: 90
+
+      - name: Use the package as the install guide says
+        if: matrix.platform == 'linux-x86_64'
+        # Not blocking yet. Remove continue-on-error once one real x86_64
+        # package has passed (row package_launcher_fails_through_symlink_2026-12-23).
+        continue-on-error: true
+        timeout-minutes: 25
+        run: sh scripts/release/test-installed-package.shs --package "$(ls simple-bootstrap-*.spk | head -1)"
 
       - name: Smoke packaged simple and test runner
         if: matrix.platform == 'linux-x86_64' || matrix.platform == 'windows-x86_64'
@@ -1252,7 +1265,8 @@ jobs:
           if [ -x bin/release/simple ]; then
             # Use FPM to build .deb
             mkdir -p staging-deb/usr/local/bin
-            mkdir -p staging-deb/usr/local/lib/simple/lib
+            mkdir -p staging-deb/usr/local/lib/simple
+            mkdir -p staging-deb/usr/local/share/simple/src/lib staging-deb/usr/local/share/simple/src/compiler
             mkdir -p staging-deb/usr/local/share/doc/simple-lang
             mkdir -p staging-deb/usr/local/share/simple/assets
 
@@ -1260,7 +1274,12 @@ jobs:
             chmod 755 staging-deb/usr/local/lib/simple/simple
             printf '%s\n' '#!/bin/sh' 'export SIMPLE_ASSET_ROOT=/usr/local/share/simple' 'exec /usr/local/lib/simple/simple "$@"' > staging-deb/usr/local/bin/simple
             chmod 755 staging-deb/usr/local/bin/simple
-            cp -r src/lib/. staging-deb/usr/local/lib/simple/lib/ || true
+            # The resolver looks for src/lib below SIMPLE_ASSET_ROOT, and
+            # parts of src/lib (std.spec) import compiler.common.
+            cp -r src/lib/. staging-deb/usr/local/share/simple/src/lib/
+            cp -r src/compiler/00.common staging-deb/usr/local/share/simple/src/compiler/
+            mkdir -p staging-deb/usr/local/share/simple/scripts/check
+            cp scripts/check/private_import_baseline.txt staging-deb/usr/local/share/simple/scripts/check/
             cp README.md staging-deb/usr/local/share/doc/simple-lang/ || true
             cp LICENSE staging-deb/usr/local/share/doc/simple-lang/ || true
             cp THIRD_PARTY_NOTICES.md staging-deb/usr/local/share/doc/simple-lang/ || true
@@ -1425,12 +1444,16 @@ jobs:
             mkdir -p "$PKG_ROOT"
 
             cp -r src "$PKG_ROOT/"
+            mkdir -p "$PKG_ROOT/tools/counterpart/sdk"
+            cp -r tools/counterpart/sdk/c "$PKG_ROOT/tools/counterpart/sdk/c"
             cp -r doc "$PKG_ROOT/"
             cp -r examples "$PKG_ROOT/"
             cp CHANGELOG.md README.md LICENSE THIRD_PARTY_NOTICES.md VERSION "$PKG_ROOT/"
             cp -r config "$PKG_ROOT/" 2>/dev/null || true
             cp -r resources "$PKG_ROOT/" 2>/dev/null || true
             cp -r assets "$PKG_ROOT/"
+            mkdir -p "$PKG_ROOT/scripts/check"
+            cp scripts/check/private_import_baseline.txt "$PKG_ROOT/scripts/check/"
             mkdir -p "$PKG_ROOT/bin"
             FULL_ARCHIVE=$(find bootstrap-artifact -maxdepth 1 -name 'simple-bootstrap-*-linux-x86_64.spk' -print -quit)
             test -n "$FULL_ARCHIVE"

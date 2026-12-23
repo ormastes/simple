@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include <openssl/bio.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
@@ -106,6 +107,44 @@ static int encrypt_with_nul_shape(EVP_PKEY *key, const unsigned char *plaintext,
     return 4;
 }
 
+/* Bad padding under the right key. With implicit rejection the answer is a
+ * random plaintext, so that the caller cannot tell it from a good one. Its
+ * length is random too and may be 0, so ask for several. */
+static int check_bad_padding(EVP_PKEY *key, const char *pem) {
+#if defined(OSSL_ASYM_CIPHER_PARAM_IMPLICIT_REJECTION)
+    int with_content = 0;
+    for (int i = 0; i < 16; ++i) {
+        unsigned char block[256];
+        unsigned char ciphertext[256];
+        size_t ciphertext_len = sizeof(ciphertext);
+        int64_t out_len = -1;
+        const char *out;
+        EVP_PKEY_CTX *context = EVP_PKEY_CTX_new(key, NULL);
+        memset(block, 0x5a + i, sizeof(block));
+        block[0] = 0x00;
+        block[1] = 0x03; /* 0x02 would be right */
+        if (!context || EVP_PKEY_encrypt_init(context) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_padding(context, RSA_NO_PADDING) <= 0 ||
+            EVP_PKEY_encrypt(context, ciphertext, &ciphertext_len,
+                             block, sizeof(block)) <= 0) {
+            EVP_PKEY_CTX_free(context);
+            return 1;
+        }
+        EVP_PKEY_CTX_free(context);
+        out = rt_rsa_decrypt_with_len((const char *)ciphertext, (int64_t)ciphertext_len,
+                                      pem, (int64_t)strlen(pem), &out_len);
+        if (!out || out_len < 0) { free((void *)out); return 2; }
+        if (out_len > 0) with_content++;
+        free((void *)out);
+    }
+    if (with_content == 0) return 3;
+#else
+    (void)key;
+    (void)pem;
+#endif
+    return 0;
+}
+
 int main(void) {
     const char wire[] = {0x00, 0x7f, (char)0x80, (char)0xff};
     const char *byte = rt_byte_char(0x141);
@@ -155,7 +194,9 @@ int main(void) {
         decrypted = NULL;
 
         decrypted = (char *)rt_rsa_decrypt((const char *)legacy_ciphertext, wrong_pem);
-        if (!decrypted || decrypted[0] != '\0') { rc = 14; goto rsa_done; }
+        /* A wrong key or a ciphertext of no use: empty, or a random plaintext
+         * with implicit rejection; never the real one. */
+        if (!decrypted || strcmp(decrypted, (const char *)plaintext) == 0) { rc = 14; goto rsa_done; }
         free(decrypted);
         decrypted = NULL;
 
@@ -181,7 +222,9 @@ int main(void) {
         decrypted = (char *)rt_rsa_decrypt_with_len(
             (const char *)binary_ciphertext, (int64_t)binary_ciphertext_len,
             wrong_pem, (int64_t)strlen(wrong_pem), &decrypted_len);
-        if (!decrypted || decrypted[0] != '\0' || decrypted_len != 0) {
+        if (!decrypted || decrypted_len < 0 ||
+            (decrypted_len == (int64_t)(sizeof(plaintext) - 1) &&
+             memcmp(decrypted, plaintext, sizeof(plaintext) - 1) == 0)) {
             rc = 17;
             goto rsa_done;
         }
@@ -192,7 +235,9 @@ int main(void) {
         decrypted = (char *)rt_rsa_decrypt_with_len(
             "not-an-rsa-ciphertext", 21, right_pem,
             (int64_t)strlen(right_pem), &decrypted_len);
-        if (!decrypted || decrypted[0] != '\0' || decrypted_len != 0) {
+        if (!decrypted || decrypted_len < 0 ||
+            (decrypted_len == (int64_t)(sizeof(plaintext) - 1) &&
+             memcmp(decrypted, plaintext, sizeof(plaintext) - 1) == 0)) {
             rc = 18;
             goto rsa_done;
         }
@@ -211,13 +256,14 @@ int main(void) {
         decrypted = NULL;
 
         decrypted = (char *)rt_rsa_decrypt("not-an-rsa-ciphertext", right_pem);
-        if (!decrypted || decrypted[0] != '\0') { rc = 20; goto rsa_done; }
+        if (!decrypted || strcmp(decrypted, (const char *)plaintext) == 0) { rc = 20; goto rsa_done; }
         free(decrypted);
         decrypted = NULL;
 
         decrypted = (char *)rt_rsa_decrypt((const char *)legacy_ciphertext,
                                            "not a PEM private key");
         if (!decrypted || decrypted[0] != '\0') { rc = 21; goto rsa_done; }
+        if (check_bad_padding(right_key, right_pem) != 0) { rc = 22; goto rsa_done; }
         rc = 0;
 
 rsa_done:

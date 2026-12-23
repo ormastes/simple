@@ -58,13 +58,15 @@ fixtures of `test/fixtures/remote_jit` had the old path too. Runs with the seed 
 
 - `physics_asteroids`, `driver_framework_module_level_sugar` and `hardware_spawn_lower` were listed as "not found". Their
   modules are in the tree under another path.
-- `driver_framework_module_level_sugar_spec`: "class `DriverManifestAttr` has no field named `dclass`", and the lint does
-  not warn about a module `@driver(...)` without operations.
-- `hardware_spawn_lower_spec`: two returns of the same type without names are reported as a duplicate label with an empty
-  name; the spec expects the error for anonymous returns. `validate_hardware_attr` asks for duplicates first, and two empty
-  names are equal.
-
-- `lean_ir_spec`: the red case calls `emit_typed_theorem`, which does not exist in the plugin.
+- `driver_framework_module_level_sugar_spec`: one case used field names that `DriverManifestAttr` does not have (`dclass`,
+  `ops`); the spec was wrong and is corrected, now 7 / 1. The red case wants a warning about a module `@driver(...)`
+  without operations, but gives the lint an empty module without that attribute. The document for it is
+  `doc/03_plan/os/driver/driver_framework_module_level_sugar.md`.
+- `hardware_spawn_lower_spec`: a defect in the compiler, repaired, now 51 / 0. See
+  `vhdl_unnamed_returns_reported_as_duplicate_2026-12-23.md`.
+- `lean_ir_spec`: the red case calls `emit_typed_theorem` of the Lean builder, which exists nowhere and which no document
+  names. `doc/05_design/simple_formal_verification_2_0.md` (section "Lean and solver design") asks for the thing behind
+  it: a `LeanTheoremIR` that is validated before it is printed. The validation exists (`diagnostic()`); printing does not.
 - The 32 TRACE32 specs load now. Without a board: 00 has 1 passed and 4 failed; 01 has 5 failed; 02 has 1 passed and 4
   failed; 10 to 30 stop at the first connection and run no case; 40 and 50 fail (6); the backends pass 18 and fail 14; the
   modes pass 1 and fail 10. Of the passes, 17 check nothing. 30 cases are red because the helper calls `rt_tcp_connect`,

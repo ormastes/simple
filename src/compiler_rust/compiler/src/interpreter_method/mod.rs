@@ -1692,7 +1692,8 @@ pub(crate) fn evaluate_method_call(
                                 .iter()
                                 .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
                                 .collect();
-                            Some(Box::new(Value::Tuple(vals?)))
+                            let vals = super::interpreter_call::bind_enum_payload(&enum_def, method, args, vals?)?;
+                            Some(Box::new(Value::Tuple(vals)))
                         };
                         // WRITE side of the enum-payload provenance diagnostic
                         // (default off, SIMPLE_DEBUG_ENUM_PAYLOAD=1).

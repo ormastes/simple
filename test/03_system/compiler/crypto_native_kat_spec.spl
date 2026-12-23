@@ -1,0 +1,91 @@
+# @cover src/lib/common/crypto/sha1.spl
+# @cover src/lib/common/crypto/sha256_simd.spl
+# @cover src/lib/common/jwt/sign.spl
+# @cover test/fixtures/compiler/crypto_native_kat/main.spl
+# @req REQ-SSPEC-LIB
+"""
+# Known answers of SHA-1, SHA-256 and JWT signing in a native program
+
+`xs.push(ys.get(i))` on lists without an element type stored an option, or a
+tagged word, in the byte list that is hashed. The interpreter gave the right
+digest and every interpreted spec was green, while a native program got a wrong
+SHA-1 and a wrong HS256 signature without a message.
+
+The fixture prints one PASS or FAIL line for each published or independently
+computed value, incremental SHA-1 with a split inside a block among them. This
+spec builds it with `native-build` and runs the program. The compiler is
+`SIMPLE_TEST_BINARY`, or the binary that runs the spec. The Rust bootstrap seed
+is not a native builder (it runs the whole compiler in one process and passes
+6 GB). With it, or with a compiler whose build fails, the spec FAILS and says so:
+a digest that was not computed natively is not a pass, and it is not skipped.
+
+    SIMPLE_TEST_BINARY=<pure-Simple simple> simple test test/03_system/compiler/crypto_native_kat_spec.spl
+"""
+
+use std.spec.{describe, it, expect, fail, step}
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get_opt, env_get_or, env_remove_process, env_set, host_os, process_run}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+
+val KAT_DIR = "test/fixtures/compiler/crypto_native_kat"
+
+fn restore_env(name: text, prior: text?):
+    match prior:
+        case Some(value):
+            val _set = env_set(name, value)
+        case None:
+            val _removed = env_remove_process(name)
+
+describe "Crypto known answers in a native program":
+    it "hashes and signs to the known values":
+        step("Build the fixture with its library modules")
+        val compiler = env_get_or("SIMPLE_TEST_BINARY", self_exe_path() ?? "")
+        expect(compiler.len()).to_be_greater_than(0)
+        # The seed prints `Simple Language v...`, the self-hosted CLI `Simple v...`;
+        # the seed's banner can be switched off, this line cannot.
+        val (version_out, _, _) = process_run(compiler, ["--version"])
+        if version_out.contains("Simple Language v"):
+            fail("no native builder: {compiler} is the bootstrap seed; name a pure-Simple compiler in SIMPLE_TEST_BINARY")
+            return
+        val work = cwd() + "/build/test"
+        expect(dir_create_all(work)).to_equal(true)
+        val output = secure_temp_dir(work, "crypto-kat-").unwrap()
+        val binary = output + (if host_os() == "windows": "/kat.exe" else: "/kat")
+        val cache_created = dir_create_all(output + "/cache")
+        var build_code: i64 = -1
+        var build_log = ""
+        var lines = ""
+        if cache_created:
+            # The build driver refuses a compiler that SIMPLE_BINARY does not
+            # name; one thread needs the explicit single-process build.
+            val prior_binary = env_get_opt("SIMPLE_BINARY")
+            val prior_whole = env_get_opt("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM")
+            val _set = env_set("SIMPLE_BINARY", compiler) and env_set("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", "1")
+            val (build_out, build_err, built) = process_run(compiler, ["native-build",
+                "--entry", KAT_DIR + "/main.spl", "--entry-closure", "--backend", "llvm", "--threads", "1",
+                "--cache-dir", output + "/cache", "-o", binary])
+            restore_env("SIMPLE_BINARY", prior_binary)
+            restore_env("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", prior_whole)
+            build_code = built
+            build_log = build_out + build_err
+            if built == 0:
+                step("Run the program and read its lines")
+                val (out, _, _) = process_run(binary, [])
+                lines = out
+        val removed = dir_remove_all(output)
+        if build_code != 0:
+            print build_log
+        expect(build_code).to_equal(0)
+        expect(lines.split("\n").filter(\line: line.starts_with("FAIL"))).to_equal([])
+        expect(lines).to_contain("PASS sha1 split inside a block")
+        expect(lines).to_contain("PASS sha256 x4 two blocks")
+        expect(lines).to_contain("PASS jwt hs256\n")
+        # One line per padding length: 55 is the last that fits one block.
+        for count in [55, 56, 63, 64, 119]:
+            expect(lines).to_contain("PASS sha1 {count} bytes\n")
+            expect(lines).to_contain("PASS sha256 {count} bytes\n")
+        expect(lines).to_contain("PASS rfc 4231 case 3\n")
+        expect(lines).to_contain("PASS rfc 7515 a.1\n")
+        expect(lines).to_contain("PASS jwt hs256 changed payload\n")
+        expect(lines).to_contain("KAT FAILURES 0")
+        expect(removed).to_equal(true)

@@ -1,7 +1,9 @@
 # A released compiler cannot use the stdlib in a user's own Git project
 
-Status: OPEN for `native-build`; `run` has a source fix, not yet verified on a
-rebuilt compiler. Found 2026-12-23.
+Status: OPEN for `native-build`; `run` has a source fix. The Stage 2 of
+92c632e24ed runs a `std` program from another directory and from a Git project
+with `SIMPLE_ASSET_ROOT` set to the rc.82 linux-aarch64 package; rc.82 itself
+fails in both. No published package has the fix. Found 2026-12-23.
 
 Project: a Git repository holding only `src/p.spl` (prints a line) and
 `src/s.spl` (`use std.common.string_core.{*}`), both committed. Measured with
