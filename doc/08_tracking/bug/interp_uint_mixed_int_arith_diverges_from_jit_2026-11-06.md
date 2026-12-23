@@ -186,7 +186,7 @@ draft, verification pending, and must not land over these findings.
 - `test/01_unit/bugs/u8_times_wider_int_widens_spec.spl`: `2/2` PASS (`RC=0`)
 - `test/01_unit/compiler/interpreter/u32_wrap_arith_spec.spl`: `15/15` PASS (`RC=0`)
 - `test/01_unit/compiler/mir/same_width_unsigned_binop_spec.spl`: `8/8` PASS (`RC=0`)
-- `test/01_unit/compiler/backend/narrow_unsigned_consumer_widening_spec.spl`: `11/12` (`RC=1`; `preserves high-bit indices in the bounds-check intrinsic` expects `@__simple_intrinsic_bounds_check` while `aggregate_intrinsics.spl` emits `@simple.bounds.guard`)
+- `test/01_unit/compiler/backend/narrow_unsigned_consumer_widening_spec.spl`: `11/12` (`RC=1`; `preserves high-bit indices in the bounds-check intrinsic` expects `@__simple_intrinsic_bounds_check` while `aggregate_intrinsics.spl` emits `@simple.bounds.guard`). Repaired 2026-12-23: the test names the guard that is emitted, 12 of 12
 - Remaining gate: native LLVM/Cranelift 56-check differential verification and mixed-literal promotion residuals.
 
 ## 2026-12-22: `u8` and `u16` `<<` also diverge, with matching operand types

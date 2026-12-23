@@ -1,0 +1,79 @@
+#![allow(primitive_api)] # an admission predicate on a name
+# FTP path quoting (RFC 959 appendix II) and admission of names a peer chose.
+# The jail check itself is remote_path_normalize in
+# std.nogc_async_mut.remote_fs.remote_fs.
+
+use std.common.text_bytes.{text_to_bytes}
+use std.common.ftp.wire_text.{ftp_find_byte, ftp_text_slice, ftp_wire_text}
+
+pub fn ftp_path_quote(path: text) -> text:
+    """Path as a 257 reply shows it: quoted, with quotes doubled."""
+    val doubled = path.replace("\"", "\"\"")
+    "\"{doubled}\""
+
+pub fn ftp_path_unquote(reply_text: text) -> text:
+    """Path of a 257 reply text; "" when there is no closed quoted path."""
+    val bytes = text_to_bytes(reply_text)
+    var i = ftp_find_byte(bytes, 34, 0) + 1
+    if i == 0:
+        return ""
+    var out: [u8] = []
+    while i < bytes.len():
+        if (bytes[i] as i64) == 34:
+            if i + 1 >= bytes.len() or (bytes[i + 1] as i64) != 34:
+                return ftp_wire_text(out)
+            i = i + 1
+        out.push(bytes[i])
+        i = i + 1
+    ""
+
+pub fn ftp_path_normalize(path: text) -> text:
+    """Resolve empty, `.` and `..` components lexically. An absolute path never
+    climbs above `/`; a relative one keeps its leading `..`."""
+    val absolute = path.starts_with("/")
+    var parts: [text] = []
+    for part in path.split("/"):
+        if part == "" or part == ".":
+            continue
+        val count = parts.len()
+        if part != "..":
+            parts.push(part)
+        elif count > 0 and parts[count - 1] != "..":
+            parts = parts[0:count - 1]
+        elif not absolute:
+            parts.push(part)
+    val joined = parts.join("/")
+    if absolute: "/{joined}" elif joined == "": "." else: joined
+
+pub fn ftp_path_resolve(directory: text, path: text) -> text:
+    """`path` as seen from `directory`, normalized."""
+    if path.starts_with("/"): ftp_path_normalize(path) else: ftp_path_normalize("{directory}/{path}")
+
+pub fn ftp_entry_name_admitted(name: text) -> bool:
+    """True when a listed name can only mean an entry of the listed directory:
+    one component, not `.` or `..`, no slash, no control byte."""
+    if name == "" or name == "." or name == "..":
+        return false
+    var i = 0
+    while i < name.byte_len():
+        val c = name.byte_at(i) as i64
+        if c < 32 or c == 47 or c == 127:
+            return false
+        i = i + 1
+    true
+
+pub fn ftp_local_name(remote_path: text) -> Result<text, text>:
+    """File name for storing `remote_path` in a local directory.
+
+    The path is server text as soon as it comes from a listing, so only its
+    last component is used, and only when no host reads a separator, a drive
+    or an alternate stream into it.
+    """
+    val bytes = text_to_bytes(remote_path)
+    var start = bytes.len()
+    while start > 0 and (bytes[start - 1] as i64) != 47:
+        start = start - 1
+    val name = ftp_text_slice(bytes, start, bytes.len())
+    if not ftp_entry_name_admitted(name) or name.contains("\\") or name.contains(":"):
+        return Err("remote name cannot be used as a local file name")
+    Ok(name)

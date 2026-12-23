@@ -1,0 +1,687 @@
+"""
+## Purpose and audience
+Purpose: Prove the pump limits, deadlines, backpressure and drain without sockets.
+Audience: authors of SimpleOS services built on std.nogc_async_mut.net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_CLOSE_GRACE_MS, PUMP_SLOT_SPAN}
+use std.nogc_async_mut.net_service.pump_types.{
+    SvcAction, SvcPeer, SvcSocket, SvcChildEvent, SvcChildPhase, SvcSession, SvcDeadline, PumpOp
+}
+
+# Every session writes what happened to it here.
+var _log: [text] = []
+# Why each on_deadline was called.
+var _reasons: [text] = []
+var _sockets: [SvcSocket] = []
+var _answer_input_end = false
+
+# First byte of the input selects the behaviour under test.
+class FakeSession:
+    id: i64
+    frame: i64
+
+    me on_open(peer: SvcPeer, now_ms: i64) -> [SvcAction]:
+        self.id = peer.conn_id / PUMP_SLOT_SPAN
+        self.frame = 0
+        _log.push("open {self.id} kind={peer.kind}")
+        if peer.socket.fd >= 0:
+            _log.push("fd {self.id} {peer.socket.fd}")
+            _sockets.push(peer.socket)
+        if peer.parent_id > 0:
+            _log.push("parent {self.id} {peer.parent_id / PUMP_SLOT_SPAN}")
+        if peer.kind == 9:
+            return [SvcAction.IdleTimeout(300)]
+        []
+
+    me on_bytes(data: [u8], now_ms: i64) -> [SvcAction]:
+        _log.push("bytes {self.id} {data.len()}")
+        val code = data[0].to_i64()
+        if code == 65: return [SvcAction.Authenticated("alice")]
+        if code == 66: return [SvcAction.AuthFailed("alice")]
+        if code == 67: return [SvcAction.Send(data), SvcAction.Close("bye")]
+        if code == 68: return [SvcAction.SetDeadline(now_ms + 50)]
+        if code == 70:
+            self.frame = self.frame + data.len()
+            return []
+        if code == 76: return [SvcAction.Listen("127.0.0.1:0", 7)]
+        if code == 78: return [SvcAction.Connect("10.0.0.9:20", 7, 60000), SvcAction.Connect("10.0.0.9:20", 7, 200), SvcAction.Connect("10.0.0.9:20", 7, 0)]
+        if code == 80: return [SvcAction.PauseRead(true), SvcAction.SetDeadline(now_ms + 10)]
+        if code == 82: return [SvcAction.ReceiveSize(1000000)]
+        if code == 84: return [SvcAction.LoginDelay(data[1].to_i64() * 1000)]
+        if code == 73: return [SvcAction.IdleTimeout(data[1].to_i64() * 1000)]
+        if code == 87:
+            # Wakes the connection whose serial and slot follow, twice.
+            val target = data[1].to_i64() * PUMP_SLOT_SPAN + data[2].to_i64()
+            return [SvcAction.Wake(target), SvcAction.Wake(target)]
+        [SvcAction.Send(data)]
+
+    me on_sent(bytes: i64, queued: i64, now_ms: i64) -> [SvcAction]:
+        _log.push("sent {self.id} {bytes} {queued}")
+        []
+
+    me on_deadline(why: SvcDeadline, now_ms: i64) -> [SvcAction]:
+        val name = match why:
+            case SvcDeadline.Login: "login"
+            case SvcDeadline.Idle: "idle"
+            case SvcDeadline.Own: "own"
+            case SvcDeadline.Wake: "wake"
+            case SvcDeadline.Drain: "drain"
+            case SvcDeadline.InputEnd: "input-end"
+        _reasons.push("{self.id} {name}")
+        if name == "input-end" and _answer_input_end:
+            return [SvcAction.Send([69u8])]
+        _log.push("deadline {self.id} {now_ms}")
+        [SvcAction.PauseRead(false)]
+
+    me on_child(event: SvcChildEvent, now_ms: i64) -> [SvcAction]:
+        val phase = match event.phase:
+            case SvcChildPhase.Listening: "listening"
+            case SvcChildPhase.Opened: "opened"
+            case SvcChildPhase.Closed: "closed"
+            case SvcChildPhase.Failed: "failed"
+            case SvcChildPhase.Refused: "refused"
+        _log.push("child {self.id} {phase} {event.kind} {event.error}")
+        if event.peer_addr != "":
+            _log.push("child-peer {event.peer_addr}")
+        []
+
+    me on_close(reason: text, now_ms: i64):
+        _log.push("close {self.id} {reason}")
+
+    fn pending_frame_bytes() -> i64:
+        self.frame
+
+var _sessions_made: i64 = 0
+
+fn new_fake(slot: i64) -> SvcSession:
+    _sessions_made = _sessions_made + 1
+    val session = FakeSession(id: 0, frame: 0)
+    SvcSession(
+        on_open: \peer, now: session.on_open(peer, now),
+        on_bytes: \data, now: session.on_bytes(data, now),
+        on_sent: \bytes, queued, now: session.on_sent(bytes, queued, now),
+        on_deadline: \why, now: session.on_deadline(why, now),
+        on_child: \event, now: session.on_child(event, now),
+        on_close: \reason, now: session.on_close(reason, now),
+        pending_frame_bytes: \: session.pending_frame_bytes()
+    )
+
+fn small_limits() -> SvcLimits:
+    var limits = svc_limits_default()
+    limits.max_connections = 4
+    limits.max_connections_per_peer = 2
+    limits.preauth_deadline_ms = 1000
+    limits.idle_timeout_ms = 5000
+    limits.max_frame_bytes = 8
+    limits.max_auth_attempts = 2
+    limits.max_send_queue_bytes = 100
+    limits
+
+# In a core that has not reused a slot, connection n has serial n and slot n - 1.
+fn id(n: i64) -> i64:
+    n * PUMP_SLOT_SPAN + n - 1
+
+fn new_core() -> PumpCore:
+    _log = []
+    _sessions_made = 0
+    PumpCore.new("fake", small_limits(), new_fake)
+
+fn bytes_of(code: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(code.to_u8())
+        i = i + 1
+    out
+
+fn count_ops(ops: [PumpOp], name: text) -> i64:
+    var n = 0
+    for op in ops:
+        val found = match op:
+            case PumpOp.Recv(_, _): "recv"
+            case PumpOp.Write(_, _): "write"
+            case PumpOp.Drop(_): "drop"
+            case PumpOp.OpenListener(_, _, _): "listen"
+            case PumpOp.DropListener(_, _): "drop_listener"
+            case PumpOp.DropListenersOf(_): "drop_listeners"
+            case PumpOp.Dial(_, _, _, _): "dial"
+            case PumpOp.Audit(_): "audit"
+        if found == name:
+            n = n + 1
+    n
+
+fn audit_reasons(ops: [PumpOp]) -> [text]:
+    var out: [text] = []
+    for op in ops:
+        match op:
+            case PumpOp.Audit(event): out.push("{event.action}/{event.outcome}/{event.reason}")
+            case _: pass_do_nothing
+    out
+
+describe "PumpCore connection limits":
+    it "refuses the third connection of one peer when the cap is 2":
+        var core = new_core()
+        expect(core.accepted(1, 0, 0, "10.0.0.1:1001", "10.0.0.9:22", 0)).to_equal(id(1))
+        expect(core.accepted(1, 0, 0, "10.0.0.1:1002", "10.0.0.9:22", 0)).to_equal(id(2))
+        core.take_ops()
+        expect(core.accepted(1, 0, 0, "10.0.0.1:1003", "10.0.0.9:22", 0)).to_equal(0)
+        expect(audit_reasons(core.take_ops())).to_equal(["open/denied/max_connections_per_peer"])
+        expect(_log.contains("open 3 kind=0")).to_equal(false)
+        expect(core.accepted(1, 0, 0, "10.0.0.2:1003", "10.0.0.9:22", 0)).to_equal(id(3))
+
+    it "refuses connection N+1 at max_connections and accepts again after a close":
+        var core = new_core()
+        var i = 1
+        while i <= 4:
+            core.accepted(1, 0, 0, "10.0.0.{i}:1", "10.0.0.9:22", 0)
+            i = i + 1
+        core.take_ops()
+        expect(core.accepted(1, 0, 0, "10.0.0.7:1", "10.0.0.9:22", 0)).to_equal(0)
+        expect(audit_reasons(core.take_ops())).to_equal(["open/denied/max_connections"])
+        core.finish(id(2), "test", 0)
+        expect(core.accepted(1, 0, 0, "10.0.0.7:1", "10.0.0.9:22", 0)).to_equal(5 * PUMP_SLOT_SPAN + 1)
+
+    it "bounds the audit entries a connection flood can cause and reports the rest":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.accepted(1, 0, 0, "10.0.0.1:2", "l", 0)
+        core.take_ops()
+        var i = 0
+        while i < 50:
+            core.accepted(1, 0, 0, "10.0.0.1:3", "l", 100)
+            i = i + 1
+        expect(count_ops(core.take_ops(), "audit")).to_equal(20)
+        core.accepted(1, 0, 0, "10.0.0.1:3", "l", 1100)
+        expect(audit_reasons(core.take_ops())).to_equal(["open/denied/max_connections_per_peer suppressed:30"])
+
+describe "PumpCore deadlines":
+    it "fires on_deadline at preauth_deadline_ms and closes":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.take_ops()
+        expect(core.next_deadline()).to_equal(1000)
+        core.tick(999)
+        expect(_log.contains("deadline 1 999")).to_equal(false)
+        core.tick(1000)
+        expect(_log.contains("deadline 1 1000")).to_equal(true)
+        expect(_log.contains("close 1 preauth_deadline")).to_equal(true)
+        expect(count_ops(core.take_ops(), "drop")).to_equal(1)
+
+    it "replaces the preauth deadline by the idle timeout after Authenticated":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(65, 1), 900)
+        core.tick(5899)
+        expect(core.active).to_equal(1)
+        core.tick(5900)
+        expect(_log.contains("close 1 idle_timeout")).to_equal(true)
+
+    it "bytes sent before authentication do not extend the preauth deadline":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(120, 1), 999)
+        core.sent(id(1), 1, 999)
+        core.tick(1000)
+        expect(_log.contains("close 1 preauth_deadline")).to_equal(true)
+
+    it "runs a session deadline once without closing":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(68, 1), 100)
+        expect(core.next_deadline()).to_equal(150)
+        core.tick(150)
+        core.tick(151)
+        expect(_log).to_equal(["open 1 kind=0", "bytes 1 1", "deadline 1 150"])
+        expect(core.active).to_equal(1)
+
+describe "PumpCore data flow":
+    it "closes a connection whose incomplete frame passes max_frame_bytes":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(70, 8), 1)
+        expect(core.active).to_equal(1)
+        core.take_ops()
+        core.received(id(1), bytes_of(70, 1), 2)
+        expect(_log.contains("close 1 max_frame_bytes")).to_equal(true)
+        expect(audit_reasons(core.take_ops())).to_equal(["close/denied/max_frame_bytes"])
+
+    it "keeps one write in flight, resends a short count and stops reading a slow peer":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.take_ops()
+        core.received(id(1), bytes_of(120, 60), 1)
+        val first = core.take_ops()
+        expect(count_ops(first, "write")).to_equal(1)
+        expect(count_ops(first, "recv")).to_equal(0)
+        core.sent(id(1), 20, 2)
+        expect(_log.contains("sent 1 20 40")).to_equal(true)
+        val second = core.take_ops()
+        expect(count_ops(second, "write")).to_equal(1)
+        expect(count_ops(second, "recv")).to_equal(1)
+        for op in second:
+            match op:
+                case PumpOp.Write(_, size): expect(size).to_equal(40)
+                case _: pass_do_nothing
+
+    it "closes instead of queueing more than max_send_queue_bytes":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(120, 101), 1)
+        expect(_log.contains("close 1 send_queue_full")).to_equal(true)
+        expect(core.active).to_equal(0)
+
+    it "flushes queued bytes before a requested close":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(67, 5), 1)
+        expect(core.active).to_equal(1)
+        core.sent(id(1), 5, 2)
+        expect(_log.contains("close 1 bye")).to_equal(true)
+
+    it "gives a closing peer that stops reading only the close grace":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(67, 5), 1)
+        core.tick(PUMP_CLOSE_GRACE_MS)
+        expect(core.active).to_equal(1)
+        core.tick(PUMP_CLOSE_GRACE_MS + 1)
+        expect(core.active).to_equal(0)
+
+    it "holds input that was already requested when reading is paused":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.take_ops()
+        core.received(id(1), bytes_of(80, 1), 1)
+        expect(count_ops(core.take_ops(), "recv")).to_equal(0)
+        core.received(id(1), bytes_of(120, 3), 2)
+        expect(_log.contains("bytes 1 3")).to_equal(false)
+        core.tick(11)
+        expect(_log.contains("bytes 1 3")).to_equal(true)
+
+    it "closes after max_auth_attempts failures and audits each":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.take_ops()
+        core.received(id(1), bytes_of(66, 1), 1)
+        core.received(id(1), bytes_of(66, 1), 2)
+        expect(audit_reasons(core.take_ops())).to_equal(["auth/denied/attempt 1", "auth/denied/attempt 2"])
+        expect(_log.contains("close 1 max_auth_attempts")).to_equal(true)
+
+describe "PumpCore children and drain":
+    it "announces child connections and closes them with their parent":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(76, 1), 1)
+        expect(count_ops(core.take_ops(), "listen")).to_equal(1)
+        core.child_event(id(1), SvcChildPhase.Listening, 7, 2, -1, "127.0.0.1:9", "", "", 1)
+        expect(core.accepted(2, id(1), 7, "10.0.0.1:2", "l", 2)).to_equal(id(2))
+        expect(_log.contains("child 1 opened 7 ")).to_equal(true)
+        core.finish(id(1), "gone", 3)
+        expect(_log.contains("close 2 parent_closed")).to_equal(true)
+        expect(core.active).to_equal(0)
+        expect(count_ops(core.take_ops(), "drop_listeners")).to_equal(2)
+
+    it "caps the timeout of an outgoing connect, which blocks every client":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), bytes_of(78, 1), 1)
+        var timeouts: [i64] = []
+        for op in core.take_ops():
+            match op:
+                case PumpOp.Dial(_, _, _, timeout_ms): timeouts.push(timeout_ms)
+                case _: pass_do_nothing
+        expect(timeouts).to_equal([1000, 200, 1000])
+
+    it "tells the parent when a child ends":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.accepted(2, id(1), 7, "10.0.0.1:2", "l", 0)
+        core.peer_eof(id(2), 1)
+        expect(_log.contains("child 1 closed 7 peer_closed")).to_equal(true)
+        expect(core.active).to_equal(1)
+
+    it "stops accepting during a drain but lets open connections finish":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.take_ops()
+        core.begin_drain()
+        expect(count_ops(core.take_ops(), "drop_listeners")).to_equal(1)
+        expect(core.accepted(1, 0, 0, "10.0.0.2:1", "l", 1)).to_equal(0)
+        core.received(id(1), bytes_of(120, 4), 2)
+        expect(_log.contains("bytes 1 4")).to_equal(true)
+        core.finish_all("drain_timeout", 3)
+        expect(_log.contains("close 1 drain_timeout")).to_equal(true)
+
+describe "PumpCore slots":
+    it "creates one session per slot and starts each connection with on_open":
+        var core = new_core()
+        val first = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.finish(first, "test", 1)
+        val second = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 2)
+        expect(_sessions_made).to_equal(1)
+        expect(second % PUMP_SLOT_SPAN).to_equal(first % PUMP_SLOT_SPAN)
+        expect(second == first).to_equal(false)
+        expect(_log).to_equal(["open 1 kind=0", "close 1 test", "open 2 kind=0"])
+
+    it "drops events that name an ended connection, also when its slot is in use again":
+        var core = new_core()
+        val first = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.finish(first, "test", 1)
+        val second = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 2)
+        core.take_ops()
+        core.received(first, bytes_of(120, 3), 3)
+        core.sent(first, 3, 3)
+        core.peer_eof(first, 3)
+        core.child_event(first, SvcChildPhase.Failed, 7, -1, -1, "", "", "late", 3)
+        core.finish(first, "late", 3)
+        expect(_log).to_equal(["open 1 kind=0", "close 1 test", "open 2 kind=0"])
+        expect(core.take_ops().len()).to_equal(0)
+        expect(core.find(second) >= 0).to_equal(true)
+
+    it "gives the next client of a slot none of the last one's login, failures, pause, deadline or queue":
+        var core = new_core()
+        val first = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(first, bytes_of(65, 1), 1)
+        core.received(first, bytes_of(66, 1), 2)
+        core.received(first, bytes_of(80, 1), 3)
+        core.received(first, bytes_of(120, 3), 4)
+        val slot = core.find(first)
+        expect(core.conns[slot].established).to_equal(true)
+        expect(core.conns[slot].held.len()).to_equal(3)
+        core.finish(first, "peer_reset", 5)
+        val second = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 6)
+        expect(core.find(second)).to_equal(slot)
+        val conn = core.conns[slot]
+        expect(conn.established).to_equal(false)
+        expect(conn.principal.len()).to_equal(0)
+        expect(conn.auth_failures).to_equal(0)
+        expect(conn.paused).to_equal(false)
+        expect(conn.deadline_ms).to_equal(0)
+        expect(conn.held.len()).to_equal(0)
+        expect(conn.out.len()).to_equal(0)
+        expect(conn.peer_addr()).to_equal("10.0.0.2:1")
+        # Not logged in: the preauth deadline of the new connection applies.
+        expect(core.next_deadline()).to_equal(1006)
+
+    it "leaves no byte of an ended connection in its queues":
+        var core = new_core()
+        val first = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(first, bytes_of(120, 60), 1)
+        val slot = core.find(first)
+        core.finish(first, "peer_reset", 2)
+        var nonzero = 0
+        for byte in core.conns[slot].out.buf:
+            if byte != 0u8:
+                nonzero = nonzero + 1
+        expect(nonzero).to_equal(0)
+
+    it "does not call a control connection idle while its child is open":
+        var core = new_core()
+        val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(parent, bytes_of(65, 1), 0)
+        val child = core.accepted(2, parent, 7, "10.0.0.1:2", "l", 100)
+        core.received(child, bytes_of(120, 1), 4000)
+        core.sent(child, 1, 4000)
+        core.tick(6000)
+        expect(core.find(parent) >= 0).to_equal(true)
+        # The child is bounded by its own idle timeout.
+        expect(core.next_deadline()).to_equal(9000)
+        core.finish(child, "done", 7000)
+        # The old time may still be asked for; the tick at it finds nothing
+        # due and takes the true earliest.
+        expect(core.next_deadline() <= 12000).to_equal(true)
+        core.tick(9000)
+        expect(core.find(parent) >= 0).to_equal(true)
+        expect(core.next_deadline()).to_equal(12000)
+        core.tick(12000)
+        expect(_log.contains("close 1 idle_timeout")).to_equal(true)
+
+    it "asks for the receive size the session chose, small until then":
+        var core = new_core()
+        val first = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        var sizes: [i64] = []
+        for op in core.take_ops():
+            match op:
+                case PumpOp.Recv(_, size): sizes.push(size)
+                case _: pass_do_nothing
+        core.received(first, bytes_of(82, 1), 1)
+        for op in core.take_ops():
+            match op:
+                case PumpOp.Recv(_, size): sizes.push(size)
+                case _: pass_do_nothing
+        expect(sizes).to_equal([4096, 65536])
+
+    it "wakes the own child or parent once, and nobody else":
+        var core = new_core()
+        val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        val child = core.accepted(2, parent, 7, "10.0.0.1:2", "l", 0)
+        val stranger = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0)
+        core.received(parent, [87u8, 2u8, 1u8], 10)
+        core.received(parent, [87u8, 3u8, 2u8], 10)
+        core.received(child, [87u8, 1u8, 0u8], 10)
+        core.received(stranger, [87u8, 1u8, 0u8], 10)
+        # An ended connection: the serial that had slot 1 before does not exist.
+        core.received(parent, [87u8, 9u8, 1u8], 10)
+        expect(core.next_deadline()).to_equal(1)
+        core.tick(11)
+        core.tick(12)
+        var deadlines: [text] = []
+        for line in _log:
+            if line.starts_with("deadline"):
+                deadlines.push(line)
+        expect(deadlines).to_equal(["deadline 1 11", "deadline 2 11"])
+        expect(core.find(stranger) >= 0).to_equal(true)
+
+    it "tells the owner of a listener that a stranger was refused, not that its transfer failed":
+        var core = new_core()
+        val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        val child = core.accepted(2, parent, 7, "10.0.0.1:2", "l", 0)
+        _log.clear()
+        # The third connection of the host is over max_connections_per_peer.
+        expect(core.accepted(2, parent, 7, "10.0.0.1:3", "l", 1)).to_equal(0)
+        expect(_log).to_equal(["child 1 refused 7 max_connections_per_peer", "child-peer 10.0.0.1:3"])
+        expect(core.find(child) >= 0).to_equal(true)
+
+    it "gives a child its parent's id and the parent the child's address":
+        var core = new_core()
+        val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        _log.clear()
+        core.accepted(2, parent, 7, "10.0.0.7:2", "l", 0)
+        expect(_log).to_equal(["open 2 kind=7", "parent 2 1", "child 1 opened 7 ", "child-peer 10.0.0.7:2"])
+
+    it "closes a connection at its own idle timeout when it set one":
+        var core = new_core()
+        val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(parent, [65u8], 0)
+        val child = core.accepted(2, parent, 9, "10.0.0.1:2", "l", 0)
+        expect(core.next_deadline()).to_equal(300)
+        core.tick(299)
+        expect(core.find(child) >= 0).to_equal(true)
+        core.tick(300)
+        expect(core.find(child)).to_equal(-1)
+        # The parent's idle period started again when the child ended.
+        expect(core.find(parent) >= 0).to_equal(true)
+        # The next connection in that slot has the service's timeout again.
+        val next = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 10000)
+        core.received(next, [65u8], 10000)
+        expect(next % PUMP_SLOT_SPAN).to_equal(child % PUMP_SLOT_SPAN)
+        expect(core._due_ms(next % PUMP_SLOT_SPAN)).to_equal(15000)
+
+    it "says why on_deadline is called":
+        var core = new_core()
+        val silent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        val idle = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0)
+        core.received(idle, [65u8], 0)
+        val own = core.accepted(1, 0, 0, "10.0.0.3:1", "l", 0)
+        core.received(own, [65u8], 0)
+        val child = core.accepted(2, own, 7, "10.0.0.3:2", "l", 0)
+        _reasons.clear()
+        core.received(own, [68u8], 0)
+        core.received(own, [87u8, 4u8, 3u8], 0)
+        core.tick(60)
+        expect(_reasons).to_equal(["3 own", "4 wake"])
+        _reasons.clear()
+        core.tick(1000)
+        expect(_reasons).to_equal(["1 login"])
+        _reasons.clear()
+        core.announce_drain(1001)
+        expect(_reasons).to_equal(["2 drain", "3 drain", "4 drain"])
+        _reasons.clear()
+        core.tick(5000)
+        expect(_reasons[0]).to_equal("2 idle")
+
+    it "does not count a declared login delay into the login time, within a bound":
+        var core = new_core()
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        # The service makes the client wait 4 s for the throttle.
+        core.received(conn, [84u8, 4u8], 100)
+        expect(core.next_deadline()).to_equal(5000)
+        core.tick(4999)
+        expect(core.find(conn) >= 0).to_equal(true)
+        # No more than max_auth_attempts times one minute in all.
+        core.received(conn, [84u8, 200u8], 200)
+        core.received(conn, [84u8, 200u8], 300)
+        core.received(conn, [84u8, 200u8], 400)
+        core.tick(5000)
+        expect(core.find(conn) >= 0).to_equal(true)
+        expect(core.next_deadline()).to_equal(1000 + 2 * 60000)
+
+    it "calls on_close exactly once for every way a connection ends":
+        val ways = ["peer_eof", "reset", "close_action", "login_time", "idle_time", "auth_attempts",
+            "frame", "send_queue", "parent", "drain_timeout", "refused_after_open"]
+        for way in ways:
+            var core = new_core()
+            val parent = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+            val conn = core.accepted(2, parent, 7, "10.0.0.2:1", "l", 0)
+            _log.clear()
+            if way == "peer_eof": core.peer_eof(conn, 1)
+            if way == "reset": core.finish(conn, "peer_reset", 1)
+            if way == "close_action":
+                core.received(conn, [67u8], 1)
+                core.sent(conn, 1, 2)
+            if way == "login_time": core.tick(1000)
+            if way == "idle_time":
+                core.received(conn, [65u8], 1)
+                core.tick(5001)
+            if way == "auth_attempts":
+                core.received(conn, [66u8], 1)
+                core.received(conn, [66u8], 2)
+            if way == "frame":
+                core.received(conn, [70u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8], 1)
+            if way == "send_queue":
+                var big: [u8] = []
+                while big.len() < 101:
+                    big.push(1u8)
+                core.received(conn, big, 1)
+            if way == "parent": core.finish(parent, "peer_reset", 1)
+            if way == "drain_timeout": core.finish_all("drain_timeout", 1)
+            if way == "refused_after_open": core.finish(conn, "x", 1)
+            # Whatever is left closes at the grace period or the drain.
+            core.tick(1 + PUMP_CLOSE_GRACE_MS)
+            core.tick(20000)
+            core.finish_all("end", 30000)
+            core.finish(conn, "again", 30001)
+            var closes = 0
+            for line in _log:
+                if line.starts_with("close 2 "):
+                    closes = closes + 1
+            expect("{way} {closes}").to_equal("{way} 1")
+            expect(core.find(conn)).to_equal(-1)
+
+    it "hands the socket's descriptor to on_open, so that a session needs no reference to the pump":
+        var core = new_core()
+        core.accept_fd = 9
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.accept_fd = -1
+        core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0)
+        expect(_log).to_equal(["open 1 kind=0", "fd 1 9", "open 2 kind=0"])
+
+    it "a socket kept by a session reads -1 after the close, not the next client's descriptor":
+        var core = new_core()
+        _sockets.clear()
+        core.accept_fd = 9
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        expect(_sockets[0].fd).to_equal(9)
+        core.finish(conn, "test", 1)
+        expect(_sockets[0].fd).to_equal(-1)
+
+    it "tells a session that its client has finished sending, and still sends its answer":
+        var core = new_core()
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        _reasons.clear()
+        _log.clear()
+        _answer_input_end = true
+        core.peer_eof(conn, 5)
+        _answer_input_end = false
+        expect(_reasons).to_equal(["1 input-end"])
+        # The answer of the session is on its way; the close follows it.
+        var sends = 0
+        for op in core.take_ops():
+            match op:
+                case PumpOp.Write(id, size): sends = sends + size
+                case _: sends = sends + 0
+        expect(sends).to_equal(1)
+        expect(core.find(conn) >= 0).to_equal(true)
+        core.sent(conn, 1, 6)
+        expect(core.find(conn)).to_equal(-1)
+        expect(_log[_log.len() - 1]).to_equal("close 1 peer_closed")
+
+describe "PumpCore due time":
+    it "a busy connection with the shortest limit beside 1,000 idle ones causes no look at all per message":
+        var limits = small_limits()
+        limits.max_connections = 1100
+        limits.max_connections_per_peer = 1100
+        limits.idle_timeout_ms = 600000
+        _log = []
+        var core = PumpCore.new("fake", limits, new_fake)
+        var n = 0
+        while n < 1000:
+            val idle = core.accepted(1, 0, 0, "10.0.{n / 250}.{n % 250}:1", "l", 0)
+            core.received(idle, [65u8], 0)                # logged in: idle for 600 s
+            n = n + 1
+        val busy = core.accepted(1, 0, 0, "10.9.9.9:1", "l", 0)
+        core.received(busy, [65u8], 0)
+        core.received(busy, [73u8, 2u8], 0)               # its own idle timeout: 2 s
+        core.clear_touched()
+        core.tick(1)
+        val before = core.full_looks()
+        var now = 1
+        var echoes = 0
+        while echoes < 500:
+            now = now + 10
+            core.received(busy, [120u8], now)
+            core.sent(busy, 1, now)
+            core.clear_touched()
+            core.tick(now)
+            echoes = echoes + 1
+        # 5 s of traffic: one look each time the old floor of the busy
+        # connection (2 s) was reached; not one per message.
+        expect(core.full_looks() - before).to_equal(2)
+        expect(core.find(busy) >= 0).to_equal(true)
+        # It stops: its own limit still closes it at the right tick.
+        core.tick(now + 1999)
+        expect(core.find(busy) >= 0).to_equal(true)
+        core.tick(now + 2000)
+        core.peer_eof(busy, now + 2001)
+        expect(core.find(busy)).to_equal(-1)
+
+    it "keeps a deadline that moves earlier to the tick":
+        var core = new_core()
+        val conn = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(conn, [65u8], 0)
+        core.clear_touched()
+        core.tick(1)
+        expect(core.next_deadline()).to_equal(5000)
+        core.received(conn, bytes_of(68, 1), 100)         # SetDeadline(now + 50)
+        core.clear_touched()
+        expect(core.next_deadline()).to_equal(150)
+        _log.clear()
+        core.tick(149)
+        expect(_log.len()).to_equal(0)
+        core.tick(150)
+        expect(_log.contains("deadline 1 150")).to_equal(true)

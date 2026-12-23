@@ -1,237 +1,690 @@
 #![allow(primitive_api)] # throttle API works on the pump clock in milliseconds and on failure counts; no unit type exists for either
 # Authentication throttle shared by every service (plan section D5).
 #
-# Failures are counted per peer host and per account. Each failure doubles the
-# wait before the next attempt, starting at one second; `max_failures` inside
-# `window_ms` locks the key for `lock_ms`. The answer never depends on whether
-# the account exists, so it does not reveal account names.
+# Per ADDRESS (the peer host) it is strict: each failure doubles the wait
+# before the next attempt, starting at one second, and `max_failures` inside
+# `window_ms` lock the address for `lock_ms` (`delay_ms` answers -1).
 #
-# Memory: entries are rows that are reused, with the key kept as bytes in the
-# row's own buffer. Nothing is allocated per attempt once THROTTLE_MAX_ENTRIES
-# rows exist, so a peer that sprays names cannot make the service grow.
+# Per account NAME it only delays, by at most THROTTLE_NAME_DELAY_MAX_MS, and
+# the attempt is then really checked: a stranger who guesses at a name cannot
+# lock its owner out. The last 8 addresses from which a name logged in
+# successfully are not delayed by the name at all. The answer never depends
+# on whether the account exists.
 #
-# Restart: `save` writes the live rows and `load` reads them back, so a
-# restart (also one an attacker provoked) does not hand out fresh attempts.
-# Times are values of the pump clock, which continues from the wall clock.
+# Nothing is stored in the clear. Every key (address or name, of any length:
+# users type passwords into the name field) is kept as 16 bytes of
+# HMAC-SHA-256 under `secret`. The service owns the secret: it makes 32 random
+# bytes once, stores them with mode 0600 beside the state file and passes
+# them in. When the secret is missing or unreadable while a state file
+# exists, the service writes an audit entry and starts with an empty table
+# (no refusal); `load` with another secret or an unknown format takes nothing,
+# answers -1. For one window all addresses that it does not know then share
+# one check per first delay, and the damaged file is kept as "<path>.damaged".
+#
+# Memory: two byte tables of fixed size, made once and changed in place. No
+# object per row, so a server's event scope has nothing to walk here and
+# nothing is allocated per attempt except the two hashes.
+#
+# Full table, in this order: a row that has expired; the name row without
+# known addresses that failed longest ago; for a new address also the
+# unlocked address row that failed longest ago; for a new address or a
+# successful login the row with known addresses used longest ago. A lock is
+# not pushed out, a name never pushes out an address, and a failed name
+# never a row with known addresses (it is then not stored). Locks and rows with known addresses take at most three
+# quarters of the table each (the one that ends first, or was used longest
+# ago, makes room), so neither can crowd the other out.
+#
+# Restart: `save` writes the table and `load` reads it back, so a restart
+# (also one an attacker provoked) hands out no fresh attempts. The file is
+# replaced by a rename and has mode 0600. Times are values of the pump clock,
+# which continues from the wall clock.
 
-use std.io_runtime.{file_read, file_write, file_rename, file_exists}
+use std.io_runtime.{file_read_bytes_at, file_size, file_write_bytes, file_rename, file_exists, file_delete}
+use std.nogc_sync_mut.io.file_ops.{package_chmod, file_create_exclusive}
+use std.common.crypto.hmac.{hmac_sha256_bytes}
 use std.nogc_async_mut.net_service.limits.{svc_peer_host}
 
 val THROTTLE_FIRST_DELAY_MS: i64 = 1000
-# Bounds the memory a peer can use by trying many account names.
+val THROTTLE_NAME_DELAY_MAX_MS: i64 = 4000
 val THROTTLE_MAX_ENTRIES: i64 = 4096
-val THROTTLE_HEX: text = "0123456789abcdef"
+val THROTTLE_KNOWN_ADDRESSES: i64 = 8
 
-class ThrottleEntry:
-    used: bool
-    key: [u8]
-    failures: i64
-    first_ms: i64
-    last_ms: i64
-    locked_until_ms: i64
-
-    fn has_key(key: [u8]) -> bool:
-        if not self.used or self.key.len() != key.len():
-            return false
-        var i = 0
-        while i < key.len():
-            if self.key[i] != key[i]:
-                return false
-            i = i + 1
-        true
-
-    me start(key: [u8], now_ms: i64):
-        self.used = true
-        self.key.clear()
-        for byte in key:
-            self.key.push(byte)
-        self.failures = 0
-        self.first_ms = now_ms
-        self.last_ms = now_ms
-        self.locked_until_ms = 0
+# One row: key hash 16, kind 1, known count 1, 6 unused, then four numbers of
+# 8 bytes (failures, first failure, last use, locked until) and 8 address
+# marks of 8 bytes, the newest first.
+val ROW_BYTES: i64 = 120
+val AT_KIND: i64 = 16
+val AT_KNOWN: i64 = 17
+# Name rows: the first 6 bytes of the key of the address that holds the
+# granted check (zero = nobody); see grant and release.
+val AT_HOLDER: i64 = 18
+val HOLDER_BYTES: i64 = 6
+val AT_FAILURES: i64 = 24
+val AT_FIRST: i64 = 32
+val AT_LAST: i64 = 40
+val AT_LOCKED: i64 = 48
+val AT_MARKS: i64 = 56
+val KIND_FREE: i64 = 0
+val KIND_ADDRESS: i64 = 1
+val KIND_NAME: i64 = 2
+# File: this line, 8 bytes that only the right secret produces, the table.
+val HEADER: text = "svc-throttle 3\n"
+val HEADER_BYTES: i64 = 23
+val CELL_LEFT: i64 = 65535
 
 pub class AuthThrottle:
     max_failures: i64
     window_ms: i64
     lock_ms: i64
-    entries: [ThrottleEntry]
+    capacity: i64
+    secret: [u8]
+    # The state file as it is written: the header, then the rows.
+    rows: [u8]
+    # Open addressing over the key hashes: 2 bytes per cell, row + 1, 0 = never
+    # used, CELL_LEFT = a row that left.
+    index: [u8]
+    cells: i64
+    used: i64
+    left_cells: i64
+    next_free: i64
+    # After a state file that could not be used: until then the addresses
+    # without a row share one check per first delay (never silently an empty
+    # table, and nobody is shut out); the next one is free at strict_next_ms.
+    strict_until_ms: i64
+    strict_next_ms: i64
+    # The state file this instance loaded: it is that file's one writer.
+    owned_path: text
 
+    # Without a secret: for a service that never saves the table. The hashes
+    # are then the same on every host, so a saved file could be searched for
+    # known names; a service with a state file uses with_secret.
     static fn new(max_failures: i64, window_ms: i64, lock_ms: i64) -> AuthThrottle:
-        AuthThrottle(max_failures: max_failures, window_ms: window_ms, lock_ms: lock_ms, entries: [])
+        AuthThrottle.with_rows(max_failures, window_ms, lock_ms, [], THROTTLE_MAX_ENTRIES)
 
-    # Rows in use.
+    static fn with_secret(max_failures: i64, window_ms: i64, lock_ms: i64, secret: [u8]) -> AuthThrottle:
+        AuthThrottle.with_rows(max_failures, window_ms, lock_ms, secret, THROTTLE_MAX_ENTRIES)
+
+    # `capacity` rows, at most 16000 (tests use small tables).
+    static fn with_rows(max_failures: i64, window_ms: i64, lock_ms: i64, secret: [u8], capacity: i64) -> AuthThrottle:
+        val cells = capacity * 4
+        val rows = _zeros(HEADER_BYTES + capacity * ROW_BYTES)
+        val index = _zeros(cells * 2)
+        var made = AuthThrottle(max_failures: max_failures, window_ms: window_ms, lock_ms: lock_ms, capacity: capacity,
+            secret: secret, rows: rows, index: index, cells: cells, used: 0, left_cells: 0, next_free: 0, strict_until_ms: 0, strict_next_ms: 0, owned_path: "")
+        val head = HEADER.bytes()
+        val mark = made._key(3, "state file")
+        var k = 0
+        while k < HEADER_BYTES:
+            made.rows[k] = if k < head.len(): head[k] else: mark[k - head.len()]
+            k = k + 1
+        made
+
     fn count() -> i64:
-        var n = 0
-        var i = 0
-        while i < self.entries.len():
-            if self.entries[i].used:
-                n = n + 1
-            i = i + 1
-        n
+        self.used
+
+    fn header_bytes() -> i64:
+        HEADER_BYTES
+
+    fn row_bytes() -> i64:
+        ROW_BYTES
+
+    # ---- numbers in the table ----
+
+    fn _get(row: i64, at: i64) -> i64:
+        val base = (HEADER_BYTES + row * ROW_BYTES) + at
+        var value = 0
+        var k = 7
+        while k >= 0:
+            value = value * 256 + self.rows[base + k].to_i64()
+            k = k - 1
+        value
+
+    me _put(row: i64, at: i64, value: i64):
+        val base = (HEADER_BYTES + row * ROW_BYTES) + at
+        var rest = value
+        var k = 0
+        while k < 8:
+            self.rows[base + k] = (rest % 256).to_u8()
+            rest = rest / 256
+            k = k + 1
+
+    fn _kind(row: i64) -> i64:
+        self.rows[(HEADER_BYTES + row * ROW_BYTES) + AT_KIND].to_i64()
+
+    fn _known(row: i64) -> i64:
+        self.rows[(HEADER_BYTES + row * ROW_BYTES) + AT_KNOWN].to_i64()
+
+    fn _cell(c: i64) -> i64:
+        self.index[c * 2].to_i64() + self.index[c * 2 + 1].to_i64() * 256
+
+    me _set_cell(c: i64, value: i64):
+        self.index[c * 2] = (value % 256).to_u8()
+        self.index[c * 2 + 1] = (value / 256).to_u8()
+
+    # ---- keys ----
+
+    # 16 bytes that stand for (kind, name); nothing else of the name is kept.
+    fn _key(kind: i64, name: text) -> [u8]:
+        var message: [u8] = [kind.to_u8()]
+        for byte in name.bytes():
+            message.push(byte)
+        hmac_sha256_bytes(self.secret, message)
+
+    # Index cells a lookup of this address looks at (cost tests).
+    fn lookup_steps(peer_addr: text) -> i64:
+        val key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+        var c = self._first_cell(key)
+        var steps = 1
+        while self._cell(c) != 0 and steps < self.cells:
+            c = (c + 1) % self.cells
+            steps = steps + 1
+        steps
+
+    fn _first_cell(key: [u8]) -> i64:
+        (key[0].to_i64() + key[1].to_i64() * 256 + key[2].to_i64() * 65536) % self.cells
+
+    fn _row_cell(row: i64) -> i64:
+        val base = (HEADER_BYTES + row * ROW_BYTES)
+        (self.rows[base].to_i64() + self.rows[base + 1].to_i64() * 256 + self.rows[base + 2].to_i64() * 65536) % self.cells
 
     fn _find(key: [u8]) -> i64:
-        var i = 0
-        while i < self.entries.len():
-            if self.entries[i].has_key(key):
-                return i
-            i = i + 1
+        var c = self._first_cell(key)
+        var seen = 0
+        while seen < self.cells:
+            val cell = self._cell(c)
+            if cell == 0:
+                return -1
+            if cell != CELL_LEFT:
+                val base = (HEADER_BYTES + (cell - 1) * ROW_BYTES)
+                var k = 0
+                while k < 16 and self.rows[base + k] == key[k]:
+                    k = k + 1
+                if k == 16:
+                    return cell - 1
+            c = (c + 1) % self.cells
+            seen = seen + 1
         -1
 
-    # 0 = may try now, -1 = locked, otherwise milliseconds to wait.
-    fn delay_ms(peer_addr: text, account: text, now_ms: i64) -> i64:
-        val by_peer = self._key_delay_ms(("peer:" + svc_peer_host(peer_addr)).bytes(), now_ms)
-        val by_account = self._key_delay_ms(("account:" + account).bytes(), now_ms)
-        if by_peer < 0 or by_account < 0:
-            return -1
-        if by_peer > by_account: by_peer else: by_account
+    me _index_add(row: i64):
+        var c = self._row_cell(row)
+        while self._cell(c) != 0 and self._cell(c) != CELL_LEFT:
+            c = (c + 1) % self.cells
+        if self._cell(c) == CELL_LEFT:
+            self.left_cells = self.left_cells - 1
+        self._set_cell(c, row + 1)
 
-    fn _key_delay_ms(key: [u8], now_ms: i64) -> i64:
-        val i = self._find(key)
-        if i < 0:
-            return 0
-        if now_ms < self.entries[i].locked_until_ms:
-            return -1
-        if self._expired(i, now_ms):
-            return 0
+    me _index_remove(row: i64):
+        var c = self._row_cell(row)
+        var seen = 0
+        while seen < self.cells and self._cell(c) != row + 1:
+            if self._cell(c) == 0:
+                return
+            c = (c + 1) % self.cells
+            seen = seen + 1
+        if seen == self.cells:
+            return
+        self._set_cell(c, CELL_LEFT)
+        self.left_cells = self.left_cells + 1
+        if self.left_cells * 4 > self.cells:
+            self._index_rebuild()
+
+    me _index_rebuild():
+        var i = 0
+        while i < self.index.len():
+            self.index[i] = 0u8
+            i = i + 1
+        self.left_cells = 0
+        var row = 0
+        while row < self.capacity:
+            if self._kind(row) != KIND_FREE:
+                self._index_add(row)
+            row = row + 1
+
+    me _release(row: i64):
+        self._index_remove(row)
+        val base = (HEADER_BYTES + row * ROW_BYTES)
+        var k = 0
+        while k < ROW_BYTES:
+            self.rows[base + k] = 0u8
+            k = k + 1
+        self.used = self.used - 1
+        if row < self.next_free:
+            self.next_free = row
+
+    # ---- state of a row ----
+
+    fn _locked(row: i64, now_ms: i64) -> bool:
+        now_ms < self._get(row, AT_LOCKED)
+
+    # Its failures no longer count.
+    fn _failures_over(row: i64, now_ms: i64) -> bool:
+        val locked = self._get(row, AT_LOCKED)
+        if locked > 0 and self._kind(row) == KIND_ADDRESS:
+            return now_ms >= locked
+        self._get(row, AT_FAILURES) == 0 or now_ms - self._get(row, AT_FIRST) >= self.window_ms
+
+    fn _doubled_wait(row: i64, bound: i64) -> i64:
+        val failures = self._get(row, AT_FAILURES)
         var wait = THROTTLE_FIRST_DELAY_MS
         var n = 1
-        while n < self.entries[i].failures and wait < self.lock_ms:
+        while n < failures and wait < bound:
             wait = wait * 2
             n = n + 1
-        val left = self.entries[i].last_ms + wait - now_ms
-        if left > 0: left else: 0
+        if wait > bound: bound else: wait
 
-    fn _expired(i: i64, now_ms: i64) -> bool:
-        if self.entries[i].locked_until_ms > 0:
-            return now_ms >= self.entries[i].locked_until_ms
-        now_ms - self.entries[i].first_ms >= self.window_ms
+    fn _knows(row: i64, address_key: [u8]) -> bool:
+        val base = (HEADER_BYTES + row * ROW_BYTES) + AT_MARKS
+        var m = 0
+        while m < self._known(row):
+            var k = 0
+            while k < 8 and self.rows[base + m * 8 + k] == address_key[k]:
+                k = k + 1
+            if k == 8:
+                return true
+            m = m + 1
+        false
 
-    # A success clears the account only: a peer that owns one valid account
-    # must not be able to reset its own counter between guesses.
+    fn known_rows() -> i64:
+        var n = 0
+        var row = 0
+        while row < self.capacity:
+            if self._kind(row) == KIND_NAME and self._known(row) > 0:
+                n = n + 1
+            row = row + 1
+        n
+
+    fn locked_rows() -> i64:
+        var n = 0
+        var row = 0
+        while row < self.capacity:
+            if self._kind(row) == KIND_ADDRESS and self._get(row, AT_LOCKED) > 0:
+                n = n + 1
+            row = row + 1
+        n
+
+    # ---- the two questions of a service ----
+
+    # Milliseconds the next attempt of `account` from `peer_addr` must wait:
+    # 0 = now, -1 = refuse (the address is locked). A wait caused by the name
+    # alone is at most THROTTLE_NAME_DELAY_MAX_MS and ends in a real check.
+    # Changes nothing: rows that have expired make room when a result is recorded.
+    fn delay_ms(peer_addr: text, account: text, now_ms: i64) -> i64:
+        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+        val a = self._find(address_key)
+        var by_address = if a < 0 and now_ms < self.strict_until_ms: self.strict_next_ms - now_ms else: 0
+        if a >= 0:
+            if self._locked(a, now_ms):
+                return -1
+            if not self._failures_over(a, now_ms):
+                by_address = self._get(a, AT_LAST) + self._doubled_wait(a, self.lock_ms) - now_ms
+        var by_name = 0
+        val n = self._find(self._key(KIND_NAME, account))
+        if n >= 0 and not self._failures_over(n, now_ms) and not self._knows(n, address_key):
+            by_name = self._name_free_at(n) - now_ms
+        val wait = if by_address > by_name: by_address else: by_name
+        if wait > 0: wait else: 0
+
+    # When the name of row `n` may be checked next for an address it does not
+    # know: one delay after its last failure, and after the check reserved by
+    # the last grant (kept in the field that holds the lock of an address).
+    fn _name_free_at(n: i64) -> i64:
+        val after_failure = self._get(n, AT_LAST) + self._doubled_wait(n, THROTTLE_NAME_DELAY_MAX_MS)
+        val reserved = self._get(n, AT_LOCKED)
+        if reserved > after_failure: reserved else: after_failure
+
+    # Asked at the moment before the real check. 0: check now; the next check
+    # of this name for an unknown address is reserved one delay later, so
+    # that connections waiting in parallel get one check per delay, not one
+    # each. Above 0: wait that long and ask again. -1: the address is locked.
+    # The reservation is a time: a client that disappears holds nothing.
+    # A service asks delay_ms first, makes the client wait, then asks here.
+    me grant(peer_addr: text, account: text, now_ms: i64) -> i64:
+        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+        val a = self._find(address_key)
+        if a >= 0:
+            if self._locked(a, now_ms):
+                return -1
+            if not self._failures_over(a, now_ms):
+                val by_address = self._get(a, AT_LAST) + self._doubled_wait(a, self.lock_ms) - now_ms
+                if by_address > 0:
+                    return by_address
+        val shared = a < 0 and now_ms < self.strict_until_ms
+        if shared and now_ms < self.strict_next_ms:
+            return self.strict_next_ms - now_ms
+        val n = self._find(self._key(KIND_NAME, account))
+        val free = n < 0 or self._failures_over(n, now_ms) or self._knows(n, address_key)
+        if not free and now_ms < self._name_free_at(n):
+            return self._name_free_at(n) - now_ms
+        if shared:
+            self.strict_next_ms = now_ms + THROTTLE_FIRST_DELAY_MS
+        if free:
+            return 0
+        self._put(n, AT_LOCKED, now_ms + self._doubled_wait(n, THROTTLE_NAME_DELAY_MAX_MS))
+        self._set_holder(n, address_key)
+        0
+
+    me _set_holder(n: i64, address_key: [u8]):
+        val base = HEADER_BYTES + n * ROW_BYTES + AT_HOLDER
+        var k = 0
+        while k < HOLDER_BYTES:
+            self.rows[base + k] = address_key[k]
+            k = k + 1
+
+    me _clear_holder(n: i64):
+        val base = HEADER_BYTES + n * ROW_BYTES + AT_HOLDER
+        var k = 0
+        while k < HOLDER_BYTES:
+            self.rows[base + k] = 0u8
+            k = k + 1
+
+    fn _holds(n: i64, address_key: [u8]) -> bool:
+        val base = HEADER_BYTES + n * ROW_BYTES + AT_HOLDER
+        var k = 0
+        var any = false
+        while k < HOLDER_BYTES:
+            if self.rows[base + k] != address_key[k]:
+                return false
+            if address_key[k] != 0u8:
+                any = true
+            k = k + 1
+        any
+
+    # Gives a granted attempt back when NO check was started for it (the
+    # checker was busy or not there). Only the address that holds the grant
+    # frees it, once: a stranger, a second release, and a known address
+    # (which was granted without a reservation) change nothing. In the strict
+    # window the shared check of that second is given back as well.
+    #
+    # After a check has STARTED there is no release, also when the client
+    # hangs up: the check finishes and its result counts. Wrong:
+    # record(.., false, ..) as usual. Right: record nothing. A service that
+    # cancels a started check calls record_cancelled. Otherwise one address
+    # could keep a name reserved by granting and hanging up.
+    # Release only after a 0 from grant for this same attempt: otherwise it
+    # frees the running check of another connection of the same address.
+    me release(peer_addr: text, account: text, now_ms: i64):
+        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+        if now_ms < self.strict_until_ms and self._find(address_key) < 0:
+            self.strict_next_ms = now_ms
+        val n = self._find(self._key(KIND_NAME, account))
+        if n >= 0 and self._holds(n, address_key):
+            self._put(n, AT_LOCKED, 0)
+            self._clear_holder(n)
+
+    # A started check that the service cancelled: one failure for the
+    # address, none for the name.
+    me record_cancelled(peer_addr: text, now_ms: i64):
+        self._address_failed(self._key(KIND_ADDRESS, svc_peer_host(peer_addr)), now_ms)
+
+    # The result of a checked attempt. A success clears the name's failures
+    # and remembers the address for the name; the address's own count stays
+    # (an address that owns one valid account must not reset itself).
     me record(peer_addr: text, account: text, success: bool, now_ms: i64):
+        val address_key = self._key(KIND_ADDRESS, svc_peer_host(peer_addr))
+        val name_key = self._key(KIND_NAME, account)
         if success:
-            val i = self._find(("account:" + account).bytes())
-            if i >= 0:
-                self.entries[i].used = false
+            self._remember(name_key, address_key, now_ms)
             return
-        self._fail(("peer:" + svc_peer_host(peer_addr)).bytes(), now_ms)
-        self._fail(("account:" + account).bytes(), now_ms)
+        self._address_failed(address_key, now_ms)
+        self._failed(name_key, KIND_NAME, now_ms)
 
-    me _fail(key: [u8], now_ms: i64):
-        var i = self._find(key)
-        if i >= 0 and self._expired(i, now_ms):
-            self.entries[i].used = false
-            i = -1
-        if i < 0:
-            i = self._row(now_ms)
-            self.entries[i].start(key, now_ms)
-        var entry = self.entries[i]
-        entry.failures = entry.failures + 1
-        entry.last_ms = now_ms
-        if entry.failures >= self.max_failures and entry.locked_until_ms == 0:
-            entry.locked_until_ms = now_ms + self.lock_ms
+    me _address_failed(address_key: [u8], now_ms: i64):
+        val a = self._failed(address_key, KIND_ADDRESS, now_ms)
+        if a >= 0 and self._get(a, AT_FAILURES) >= self.max_failures and self._get(a, AT_LOCKED) == 0:
+            self._put(a, AT_LOCKED, now_ms + self.lock_ms)
+            if self.locked_rows() > self.capacity * 3 / 4:
+                self._release(self._first_lock_to_end())
 
-    # A row to (re)use: a free one, a new one below the bound, an expired
-    # one, else the unlocked row that failed longest ago (any row when all
-    # are locked).
-    me _row(now_ms: i64) -> i64:
-        var victim = -1
-        var i = 0
-        while i < self.entries.len():
-            if not self.entries[i].used or self._expired(i, now_ms):
-                return i
-            if victim < 0:
-                victim = i
-            else:
-                val a_open = self.entries[i].locked_until_ms == 0
-                val b_open = self.entries[victim].locked_until_ms == 0
-                if (a_open and not b_open) or (a_open == b_open and self.entries[i].last_ms < self.entries[victim].last_ms):
-                    victim = i
-            i = i + 1
-        if self.entries.len() < THROTTLE_MAX_ENTRIES:
-            self.entries.push(ThrottleEntry(used: false, key: [], failures: 0, first_ms: 0, last_ms: 0, locked_until_ms: 0))
-            return self.entries.len() - 1
-        victim
+    me _failed(key: [u8], kind: i64, now_ms: i64) -> i64:
+        var row = self._find(key)
+        if row >= 0 and self._failures_over(row, now_ms):
+            self._put(row, AT_FAILURES, 0)
+            self._put(row, AT_LOCKED, 0)
+        if row < 0:
+            row = self._new_row(key, kind, now_ms, kind == KIND_ADDRESS, kind == KIND_ADDRESS)
+            if row < 0:
+                return -1
+        val failures = self._get(row, AT_FAILURES)
+        if failures == 0:
+            self._put(row, AT_FIRST, now_ms)
+        if failures < 1000000:
+            self._put(row, AT_FAILURES, failures + 1)
+        self._put(row, AT_LAST, now_ms)
+        row
+
+    me _remember(name_key: [u8], address_key: [u8], now_ms: i64):
+        var row = self._find(name_key)
+        if row < 0:
+            row = self._new_row(name_key, KIND_NAME, now_ms, false, true)
+            if row < 0:
+                return
+        self._put(row, AT_FAILURES, 0)
+        self._put(row, AT_LAST, now_ms)
+        if self._knows(row, address_key):
+            return
+        val base = (HEADER_BYTES + row * ROW_BYTES) + AT_MARKS
+        val was = self._known(row)
+        # The newest mark first; the ninth falls out.
+        var k = THROTTLE_KNOWN_ADDRESSES * 8 - 1
+        while k >= 8:
+            self.rows[base + k] = self.rows[base + k - 8]
+            k = k - 1
+        k = 0
+        while k < 8:
+            self.rows[base + k] = address_key[k]
+            k = k + 1
+        if was < THROTTLE_KNOWN_ADDRESSES:
+            self.rows[(HEADER_BYTES + row * ROW_BYTES) + AT_KNOWN] = (was + 1).to_u8()
+        if was == 0 and self.known_rows() > self.capacity * 3 / 4:
+            self._release(self._oldest_known(row))
+
+    fn _first_lock_to_end() -> i64:
+        var found = -1
+        var row = 0
+        while row < self.capacity:
+            if self._kind(row) == KIND_ADDRESS and self._get(row, AT_LOCKED) > 0:
+                if found < 0 or self._get(row, AT_LOCKED) < self._get(found, AT_LOCKED):
+                    found = row
+            row = row + 1
+        found
+
+    # Rank in which rows make room: 0 expired, 1 name without known
+    # addresses, 2 unlocked address, 3 name with known addresses, 4 lock.
+    fn _rank(row: i64, now_ms: i64) -> i64:
+        if self._kind(row) == KIND_NAME:
+            if self._known(row) > 0:
+                return 3
+            return if self._failures_over(row, now_ms): 0 else: 1
+        if self._failures_over(row, now_ms):
+            return 0
+        if self._get(row, AT_LOCKED) > 0: 4 else: 2
+
+    # The row with known addresses used longest ago, not `except`.
+    fn _oldest_known(except: i64) -> i64:
+        var found = -1
+        var row = 0
+        while row < self.capacity:
+            if row != except and self._kind(row) == KIND_NAME and self._known(row) > 0:
+                if found < 0 or self._get(row, AT_LAST) < self._get(found, AT_LAST):
+                    found = row
+            row = row + 1
+        found
+
+    # A row for a new key, in the index; -1 when no row may make room. A name
+    # never pushes out an address (an attacker's own names would free its
+    # address), and a failed name never a row with known addresses.
+    me _new_row(key: [u8], kind: i64, now_ms: i64, over_addresses: bool, over_known: bool) -> i64:
+        var row = -1
+        if self.used < self.capacity:
+            row = self.next_free
+            while self._kind(row) != KIND_FREE:
+                row = row + 1
+            self.next_free = row + 1
+        else:
+            var best_rank = 4
+            var scan = 0
+            while scan < self.capacity:
+                var rank = self._rank(scan, now_ms)
+                if (rank == 2 and not over_addresses) or (rank == 3 and not over_known):
+                    rank = 4
+                if rank < best_rank or (rank == best_rank and rank < 4 and self._get(scan, AT_LAST) < self._get(row, AT_LAST)):
+                    best_rank = rank
+                    row = scan
+                    if rank == 0:
+                        scan = self.capacity
+                scan = scan + 1
+            if row < 0:
+                return -1
+            self._release(row)
+            if self.next_free == row:
+                self.next_free = row + 1
+        val base = (HEADER_BYTES + row * ROW_BYTES)
+        var k = 0
+        while k < 16:
+            self.rows[base + k] = key[k]
+            k = k + 1
+        self.rows[base + AT_KIND] = kind.to_u8()
+        self.used = self.used + 1
+        self._index_add(row)
+        row
 
     # ---- restart ----
 
-    # One line per live row: failures, first, last, locked-until, key in hex.
-    fn export_text(now_ms: i64) -> text:
-        var out = ""
-        var i = 0
-        while i < self.entries.len():
-            if self.entries[i].used and not self._expired(i, now_ms):
-                val entry = self.entries[i]
-                var hex = ""
-                for byte in entry.key:
-                    val b = byte.to_i64()
-                    hex = hex + THROTTLE_HEX.slice(b / 16, b / 16 + 1) + THROTTLE_HEX.slice(b % 16, b % 16 + 1)
-                out = out + "{entry.failures} {entry.first_ms} {entry.last_ms} {entry.locked_until_ms} {hex}\n"
-            i = i + 1
-        out
+    # A copy of the state file's content. The 8 bytes after the first line
+    # come from the secret: a file of another secret is refused.
+    fn export_bytes(now_ms: i64) -> [u8]:
+        self.rows[0:self.rows.len()]
 
-    # Adds the rows of `source` and returns how many it took. A line that
-    # does not parse is skipped and makes the result -1: the rows that do
-    # parse are still taken (a lock must not be lost because another line is
-    # damaged), and the caller audits that the saved state was damaged.
-    me import_text(source: text, now_ms: i64) -> i64:
+    # Replaces the table. Number of rows taken; -1 when the data is not a
+    # table of this secret (nothing taken), or when it was cut or a row was
+    # unsound (the sound rows are taken: a damaged file never means "no
+    # locks" for the rows that can be read). Expired rows are dropped. The
+    # caller treats -1 as an error of the service (audit entry; plan 4.2).
+    me import_bytes(data: [u8], now_ms: i64) -> i64:
+        var row = 0
+        while row < self.capacity:
+            if self._kind(row) != KIND_FREE:
+                self._release(row)
+            row = row + 1
+        self.next_free = 0
+        self.strict_until_ms = now_ms + self.window_ms
+        self.strict_next_ms = now_ms
+        if data.len() < HEADER_BYTES:
+            return -1
+        var k = 0
+        while k < HEADER_BYTES:
+            if data[k] != self.rows[k]:
+                return -1
+            k = k + 1
+        # A file that was cut: the whole rows it still has are taken, and the
+        # answer is -1. Bytes past the table are damage as well.
+        var whole = HEADER_BYTES + (data.len() - HEADER_BYTES) / ROW_BYTES * ROW_BYTES
+        if whole > self.rows.len():
+            whole = self.rows.len()
+        self.rows.write_span(data, 0, 0, whole)
+        var damaged = data.len() != self.rows.len()
         var taken = 0
-        var damaged = false
-        for line in source.split("\n"):
-            if line == "":
-                continue
-            val parts = line.split(" ")
-            if parts.len() != 5 or parts[4].byte_len() % 2 != 0:
-                damaged = true
-                continue
-            val failures = parts[0].to_int() ?? -1
-            val first_ms = parts[1].to_int() ?? -1
-            val last_ms = parts[2].to_int() ?? -1
-            val locked = parts[3].to_int() ?? -1
-            var key: [u8] = []
-            var ok = failures > 0 and first_ms >= 0 and last_ms >= 0 and locked >= 0
-            var k = 0
-            while ok and k < parts[4].byte_len():
-                val hi = _hex_value(parts[4].byte_at(k))
-                val lo = _hex_value(parts[4].byte_at(k + 1))
-                if hi < 0 or lo < 0:
-                    ok = false
+        row = 0
+        while row < self.capacity:
+            val kind = self._kind(row)
+            if kind != KIND_FREE:
+                var sound = (kind == KIND_ADDRESS or kind == KIND_NAME) and self._known(row) <= THROTTLE_KNOWN_ADDRESSES
+                val failures = self._get(row, AT_FAILURES)
+                if failures < 0 or failures > 1000000 or self._get(row, AT_LOCKED) < 0:
+                    sound = false
+                if self._get(row, AT_LAST) < 0 or self._get(row, AT_FIRST) < 0:
+                    sound = false
+                if sound:
+                    # A clock that went back (a restart without the time of
+                    # day) must not drop a lock: times in the future are cut
+                    # to what this clock could have written.
+                    val bound = now_ms + (if kind == KIND_NAME: THROTTLE_NAME_DELAY_MAX_MS else: self.lock_ms)
+                    if self._get(row, AT_LOCKED) > bound:
+                        self._put(row, AT_LOCKED, bound)
+                    if self._get(row, AT_LAST) > now_ms:
+                        self._put(row, AT_LAST, now_ms)
+                    if self._get(row, AT_FIRST) > now_ms:
+                        self._put(row, AT_FIRST, now_ms)
+                if kind == KIND_ADDRESS and self._known(row) != 0:
+                    sound = false
+                val drop = sound and self._rank(row, now_ms) == 0
+                if sound and not drop and self._find_row_key(row) >= 0:
+                    sound = false
+                if sound and not drop:
+                    self._index_add(row)
+                    self.used = self.used + 1
+                    taken = taken + 1
                 else:
-                    key.push((hi * 16 + lo).to_u8())
-                k = k + 2
-            if not ok or key.len() == 0:
-                damaged = true
-                continue
-            if self._find(key) >= 0:
-                continue
-            val i = self._row(now_ms)
-            self.entries[i].start(key, first_ms)
-            self.entries[i].failures = failures
-            self.entries[i].last_ms = last_ms
-            self.entries[i].locked_until_ms = locked
-            if self._expired(i, now_ms):
-                self.entries[i].used = false
-            else:
-                taken = taken + 1
-        if damaged: -1 else: taken
+                    if not sound:
+                        damaged = true
+                    val base = (HEADER_BYTES + row * ROW_BYTES)
+                    var z = 0
+                    while z < ROW_BYTES:
+                        self.rows[base + z] = 0u8
+                        z = z + 1
+            row = row + 1
+        if damaged:
+            return -1
+        self.strict_until_ms = 0
+        taken
 
-    # Writes the live rows beside `path` and renames over it.
+    # A row already in the index with the key of `row`, or -1.
+    fn _find_row_key(row: i64) -> i64:
+        val base = HEADER_BYTES + row * ROW_BYTES
+        self._find(self.rows[base:base + 16])
+
+    # False: the file could not be written or put in place; the caller names
+    # `path` in its error and refuses logins (plan 4.2).
+    @must_use
     fn save(path: text, now_ms: i64) -> bool:
+        # One instance per state directory is the rule (a service loads its
+        # throttle after its listen succeeded, so a second instance has failed
+        # at the port before it comes here). The temp file is created
+        # exclusively: an instance that has not loaded this file is not its
+        # owner and is refused by a temp file it finds; the owner removes
+        # what an earlier save of its own left behind.
         val temp = path + ".tmp"
-        if not file_write(temp, self.export_text(now_ms)):
+        if not file_create_exclusive(temp, ""):
+            if self.owned_path != path:
+                return false
+            file_delete(temp)
+            if not file_create_exclusive(temp, ""):
+                return false
+        # Owner only, before the first byte of the table is in it. A
+        # filesystem without modes (FAT) answers an error here; the
+        # directory of the service must then be private itself.
+        package_chmod(temp, 384)
+        if not file_write_bytes(temp, self.rows) or not file_rename(temp, path):
+            file_delete(temp)
             return false
-        file_rename(temp, path)
+        true
 
-    # Reads what `save` wrote. A missing file is an empty throttle (first
-    # start); -1 means the file was damaged, see import_text.
+    # 0 without a file; else as import_bytes. A service loads its table only
+    # after its listen has succeeded (one instance per state directory).
+    # A damaged file is moved to "<path>.damaged" for the operator, over an
+    # older one; -2 when that failed: the next save then overwrites it. The
+    # strict window is not saved: after a crash between load and the next save
+    # the service starts without a file and without that window.
     me load(path: text, now_ms: i64) -> i64:
+        # This instance is the owner of the file from now on; what a save
+        # that did not finish left behind goes.
+        self.owned_path = path
+        file_delete(path + ".tmp")
         if not file_exists(path):
             return 0
-        self.import_text(file_read(path), now_ms)
+        val data = file_read_bytes_at(path, 0, file_size(path))
+        if data.is_none():
+            self.strict_until_ms = now_ms + self.window_ms
+            self.strict_next_ms = now_ms
+        val taken = if data.is_none(): -1 else: self.import_bytes(data.unwrap(), now_ms)
+        if taken < 0 and not file_rename(path, path + ".damaged"):
+            return -2
+        taken
 
-fn _hex_value(code: i64) -> i64:
-    if code >= 48 and code <= 57: return code - 48
-    if code >= 97 and code <= 102: return code - 87
-    return -1
+fn _zeros(count: i64) -> [u8]:
+    var out: [u8] = []
+    while out.len() < count:
+        out.push(0u8)
+    out
 
-export AuthThrottle, ThrottleEntry, THROTTLE_MAX_ENTRIES
+export AuthThrottle, THROTTLE_MAX_ENTRIES, THROTTLE_NAME_DELAY_MAX_MS

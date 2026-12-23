@@ -1,7 +1,6 @@
 # `skip(name, reason)` called inside an `it` body is dropped and the example reports as passed
 
-Status: open, confirmed on a real run. Not fixed in lane L5 (runner code is out
-of scope there).
+**Status:** OPEN (P2). `skip()` called in the body is repaired; the form `return "skip: <reason>"` is not (last section).
 
 ## Symptom
 
@@ -170,3 +169,13 @@ the 73 files above still rely on their `SKIPPED:` stopgap lines until then.
 Option 1 is done in `src/lib/nogc_sync_mut/spec.spl`: `skip()` called while an example runs records it, and `_execute_it` returns "skip" and counts `test_skipped` (skip wins over a later pass or fail). Pinned by `test/01_unit/lib/nogc_sync_mut/spec_skip_in_body_spec.spl`, which drives `_execute_it` directly: on the old code 2 of 3 examples fail ("expected pass to equal skip"), on the new code 3 of 3 pass.
 
 The seed's native `it` (bdd.rs, section above) never goes through `_execute_it`, so this test drives it directly.
+
+## 2026-12-23: the same with `return "skip: <reason>"`
+
+`test/fixtures/test_runner_single/all_skipped_spec.spl` returns such a text and prints a check mark: passed=1, skipped=0
+(Rust seed 21c05364c248, linux aarch64, interpreter). The spec that guards this form,
+`single_structured_evidence_precedence_spec.spl`, is red for that reason. Both seeds 471f3e4839dc and
+21c05364c248 do this. The seed drops the value that an example returns, and the self-hosted `it` takes `block: fn()`, so
+no runner can see the text. 38 spec files with 106 such cases use the form, besides the fixture of the runner. The cases
+will be changed to `skip(name, reason)` plus `return`, and a check will refuse the old form.
+`skip()` called in the body is counted correctly by this seed.

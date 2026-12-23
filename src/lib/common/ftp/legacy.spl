@@ -1,0 +1,359 @@
+#![allow(primitive_api)] # moved from ftp_utils unchanged: existing callers depend on these signatures
+@allow(unnamed_duplicate_typed_args) # reason: positional API -- arg order is conventional
+# Text and tuple helpers behind the two `ftp_utils` facades.
+#
+# Connection tuple: (host, port, username, mode, current_dir), mode is "ascii"
+# or "binary". New code uses the typed codecs of this directory instead.
+
+use std.common.text_bytes.{text_to_bytes}
+use std.common.text_advanced.{split_whitespace}
+use std.common.ftp.codes.{is_success_response, is_error_response}
+use std.common.ftp.command.{cmd_type_ascii, cmd_type_binary, cmd_rnfr, cmd_rnto, cmd_stor, cmd_retr, cmd_dele}
+use std.common.ftp.data_addr.{ftp_pasv_parse}
+use std.common.ftp.path.{ftp_path_normalize, ftp_path_resolve, ftp_path_unquote}
+use std.common.ftp.wire_text.{ftp_decimal, ftp_decimal_text}
+
+# Response Parsing
+pub fn parse_response_code(response: text) -> i64:
+    # Extract first 3 digits from response
+    val code = ftp_decimal(text_to_bytes(response), 0, 3, 999)
+    if code < 0: 0 else: code
+
+pub fn parse_response_message(response: text) -> text:
+    # Extract message after response code
+    if response.length() < 4:
+        return ""
+    return response.substring(4, response.byte_len()).trim()
+
+pub fn parse_response(response: text) -> (i64, text):
+    # Parse response into (code, message) tuple
+    val code = parse_response_code(response)
+    val message = parse_response_message(response)
+    return (code, message)
+
+pub fn is_multiline_response(response: text) -> bool:
+    # Check if response is multiline (has dash after code)
+    if response.length() < 4:
+        return false
+    return response.substring(3, 4) == "-"
+
+# PASV Response Parsing
+pub fn parse_pasv_response(response: text) -> (text, i64):
+    # Extract IP and port from PASV response; ("", 0) when it is malformed.
+    # Format: "227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)"
+    if not response.contains("("):
+        return ("", 0)
+    match ftp_pasv_parse(response):
+        case Ok(addr): (addr.host, addr.port)
+        case Err(_): ("", 0)
+
+pub fn extract_pasv_ip(response: text) -> text:
+    val result = parse_pasv_response(response)
+    return result[0]
+
+pub fn extract_pasv_port(response: text) -> i64:
+    val result = parse_pasv_response(response)
+    return result[1]
+
+# Path Operations
+pub fn is_relative_path(path: text) -> bool:
+    not path.starts_with("/")
+
+pub fn join_paths(base: text, relative: text) -> text:
+    ftp_path_normalize("{base}/{relative}")
+
+pub fn get_parent_directory(path: text) -> text:
+    # Get parent directory of a path
+    val normalized = ftp_path_normalize(path)
+    if normalized == "/":
+        return "/"
+
+    val last_slash = normalized.last_index_of("/")
+    if last_slash < 0:
+        return "/"
+
+    if last_slash == 0:
+        return "/"
+
+    return normalized.substring(0, last_slash)
+
+pub fn get_filename(path: text) -> text:
+    # Extract filename from path
+    val normalized = ftp_path_normalize(path)
+    val last_slash = normalized.last_index_of("/")
+    if last_slash < 0:
+        return normalized
+
+    return normalized.substring(last_slash + 1, normalized.byte_len())
+
+pub fn get_directory(path: text) -> text:
+    # Extract directory from path
+    return get_parent_directory(path)
+
+# File Listing Parsing
+pub fn parse_unix_listing_line(line: text) -> (text, i64, text, text):
+    # Parse Unix-style listing line
+    # Format: "drwxr-xr-x 2 user group 4096 Jan 1 12:00 filename"
+    # Returns: (permissions, size, date, name)
+    # Free function, not a text method -- see debug.spl's comment on the same
+    # `str.split_whitespace` undefined-symbol class (2026-09-07).
+    val parts = split_whitespace(line)
+    if parts.length() < 9:
+        return ("", 0, "", "")
+
+    val permissions = parts[0]
+    val month = parts[5]
+    val day = parts[6]
+    val time = parts[7]
+    val date = "{month} {day} {time}"
+
+    # Filename may contain spaces, so join remaining parts
+    var name_parts: [text] = [parts[8]]
+    var i = 9
+    while i < parts.length():
+        name_parts.push(parts[i])
+        i = i + 1
+    val name = name_parts.join(" ")
+
+    val size = ftp_decimal_text(parts[4], 9223372036854775807)
+    return (permissions, if size < 0: 0 else: size, date, name)
+
+pub fn parse_listing_permissions(line: text) -> text:
+    val result = parse_unix_listing_line(line)
+    return result[0]
+
+pub fn parse_listing_size(line: text) -> i64:
+    val result = parse_unix_listing_line(line)
+    return result[1]
+
+pub fn parse_listing_date(line: text) -> text:
+    val result = parse_unix_listing_line(line)
+    return result[2]
+
+pub fn parse_listing_name(line: text) -> text:
+    val result = parse_unix_listing_line(line)
+    return result[3]
+
+pub fn is_directory_listing(line: text) -> bool:
+    # Check if listing line represents a directory
+    val permissions = parse_listing_permissions(line)
+    if permissions.length() == 0:
+        return false
+    return permissions.starts_with("d")
+
+pub fn is_file_listing(line: text) -> bool:
+    # Check if listing line represents a file
+    val permissions = parse_listing_permissions(line)
+    if permissions.length() == 0:
+        return false
+    return permissions.starts_with("-")
+
+pub fn is_link_listing(line: text) -> bool:
+    # Check if listing line represents a symbolic link
+    val permissions = parse_listing_permissions(line)
+    if permissions.length() == 0:
+        return false
+    return permissions.starts_with("l")
+
+# Connection Management
+pub fn create_connection(host: text, port: i64, username: text) -> (text, i64, text, text, text):
+    # Create new connection tuple
+    # Returns: (host, port, username, mode, current_dir)
+    return (host, port, username, "binary", "/")
+
+pub fn get_connection_host(conn: (text, i64, text, text, text)) -> text:
+    return conn[0]
+
+pub fn get_connection_port(conn: (text, i64, text, text, text)) -> i64:
+    return conn[1]
+
+pub fn get_connection_username(conn: (text, i64, text, text, text)) -> text:
+    return conn[2]
+
+pub fn get_connection_mode(conn: (text, i64, text, text, text)) -> text:
+    return conn[3]
+
+pub fn get_connection_current_dir(conn: (text, i64, text, text, text)) -> text:
+    return conn[4]
+
+pub fn set_connection_mode(conn: (text, i64, text, text, text), mode: text) -> (text, i64, text, text, text):
+    # Update connection mode
+    val host = get_connection_host(conn)
+    val port = get_connection_port(conn)
+    val username = get_connection_username(conn)
+    val current_dir = get_connection_current_dir(conn)
+    return (host, port, username, mode, current_dir)
+
+pub fn set_connection_current_dir(conn: (text, i64, text, text, text), directory: text) -> (text, i64, text, text, text):
+    # Update current directory
+    val host = get_connection_host(conn)
+    val port = get_connection_port(conn)
+    val username = get_connection_username(conn)
+    val mode = get_connection_mode(conn)
+    return (host, port, username, mode, directory)
+
+pub fn is_ascii_mode(conn: (text, i64, text, text, text)) -> bool:
+    val mode = get_connection_mode(conn)
+    return mode == "ascii"
+
+pub fn is_binary_mode(conn: (text, i64, text, text, text)) -> bool:
+    val mode = get_connection_mode(conn)
+    return mode == "binary"
+
+# Transfer Mode Helpers
+pub fn transfer_mode_to_command(mode: text) -> text:
+    # Convert mode string to TYPE command
+    if mode == "ascii":
+        return cmd_type_ascii()
+    if mode == "binary":
+        return cmd_type_binary()
+    return cmd_type_binary()
+
+pub fn get_transfer_mode_ascii() -> text:
+    return "ascii"
+
+pub fn get_transfer_mode_binary() -> text:
+    return "binary"
+
+# Path Resolution
+pub fn resolve_path(conn: (text, i64, text, text, text), path: text) -> text:
+    # Resolve path relative to current directory
+    ftp_path_resolve(get_connection_current_dir(conn), path)
+
+# Response Validation
+pub fn validate_response_code(response: text, expected_code: i64) -> bool:
+    val code = parse_response_code(response)
+    return code == expected_code
+
+pub fn validate_response_range(response: text, min_code: i64, max_code: i64) -> bool:
+    val code = parse_response_code(response)
+    return code >= min_code and code <= max_code
+
+pub fn validate_success_response(response: text) -> bool:
+    val code = parse_response_code(response)
+    return is_success_response(code)
+
+pub fn validate_error_response(response: text) -> bool:
+    val code = parse_response_code(response)
+    return is_error_response(code)
+
+# Command Builders
+pub fn build_rename_command(old_name: text, new_name: text) -> text:
+    # Build RNFR + RNTO command sequence
+    val cmd1 = cmd_rnfr(old_name)
+    val cmd2 = cmd_rnto(new_name)
+    return "{cmd1}{cmd2}"
+
+pub fn build_upload_command(local_path: text, remote_path: text) -> text:
+    # Build STOR command for upload
+    val filename = get_filename(remote_path)
+    return cmd_stor(filename)
+
+pub fn build_download_command(remote_path: text) -> text:
+    # Build RETR command for download
+    val filename = get_filename(remote_path)
+    return cmd_retr(filename)
+
+pub fn build_delete_command(remote_path: text) -> text:
+    # Build DELE command for delete
+    val filename = get_filename(remote_path)
+    return cmd_dele(filename)
+
+# Directory Navigation
+pub fn change_directory_absolute(conn: (text, i64, text, text, text), directory: text) -> (text, i64, text, text, text):
+    # Change to absolute directory
+    val normalized = ftp_path_normalize(directory)
+    return set_connection_current_dir(conn, normalized)
+
+pub fn change_directory_relative(conn: (text, i64, text, text, text), directory: text) -> (text, i64, text, text, text):
+    # Change to relative directory
+    val current_dir = get_connection_current_dir(conn)
+    val new_dir = join_paths(current_dir, directory)
+    return set_connection_current_dir(conn, new_dir)
+
+pub fn change_directory_parent(conn: (text, i64, text, text, text)) -> (text, i64, text, text, text):
+    # Change to parent directory
+    val current_dir = get_connection_current_dir(conn)
+    val parent_dir = get_parent_directory(current_dir)
+    return set_connection_current_dir(conn, parent_dir)
+
+pub fn change_directory_root(conn: (text, i64, text, text, text)) -> (text, i64, text, text, text):
+    # Change to root directory
+    return set_connection_current_dir(conn, "/")
+
+# Utility Functions
+pub fn format_response(code: i64, message: text) -> text:
+    # Format response code and message
+    return "{code} {message}"
+
+pub fn is_valid_response(response: text) -> bool:
+    # Check if response has valid format
+    if response.length() < 3:
+        return false
+    val code = parse_response_code(response)
+    return code > 0
+
+pub fn extract_pwd_path(response: text) -> text:
+    # Extract path from PWD response
+    # Format: 257 "/path/to/dir" is current directory
+    ftp_path_unquote(response)
+
+pub fn extract_mkd_path(response: text) -> text:
+    # Extract path from MKD response
+    # Format: "257 "/path/to/dir" created"
+    return extract_pwd_path(response)
+
+# File Type Detection
+pub fn is_text_file(filename: text) -> bool:
+    # Check if filename represents a text file
+    val lower = filename.lower()
+    val result = lower.ends_with(".txt") or lower.ends_with(".log") or lower.ends_with(".md") or lower.ends_with(".html") or lower.ends_with(".xml") or lower.ends_with(".json")
+    return result
+
+pub fn is_binary_file(filename: text) -> bool:
+    # Check if filename represents a binary file
+    return not is_text_file(filename)
+
+pub fn recommend_transfer_mode(filename: text) -> text:
+    # Recommend transfer mode based on filename
+    if is_text_file(filename):
+        return get_transfer_mode_ascii()
+    return get_transfer_mode_binary()
+
+# Connection String Helpers
+pub fn format_connection_string(host: text, port: i64, username: text) -> text:
+    # Format connection string for display
+    return "ftp://{username}@{host}:{port}"
+
+pub fn parse_connection_string(conn_str: text) -> (text, i64, text):
+    # Parse connection string into components
+    # Format: "ftp://username@host:port"
+    var working = conn_str
+
+    # Remove protocol
+    if working.starts_with("ftp://"):
+        working = working.substring(6, working.byte_len())
+
+    # Extract username. `index_of` returns a raw i64 (-1 = absent), NOT an
+    # Option: `if at_idx.?:` took the branch on -1 (treated the miss as
+    # present), so "ftp://host" parsed to username "" instead of "anonymous".
+    # divergence_byte_char_find_option_sweep_2026-08-01.
+    val at_idx = working.index_of("@")
+    var username = "anonymous"
+    if at_idx >= 0:
+        username = working.substring(0, at_idx)
+        working = working.substring(at_idx + 1, working.byte_len())
+
+    # Extract host and port (same raw-i64 / -1 = absent contract as above).
+    val colon_idx = working.index_of(":")
+    var host = working
+    var port = 21
+
+    if colon_idx >= 0:
+        host = working.substring(0, colon_idx)
+        val port_str = working.substring(colon_idx + 1, working.byte_len())
+        val port_val = ftp_decimal_text(port_str, 65535)
+        if port_val > 0:
+            port = port_val
+
+    return (host, port, username)

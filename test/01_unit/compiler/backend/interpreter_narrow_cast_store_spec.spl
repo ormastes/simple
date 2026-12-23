@@ -26,6 +26,66 @@ use compiler.backend.interpreter.{InterpreterBackendImpl}
 
 val NS_ID = "fn id(x: i64) -> i64:\n    x\n\nfn fd(x: f64) -> f64:\n    x\n\n"
 
+val NS_CONTAINERS = "enum E:\n" +
+    "    A(u8)\n" +
+    "    B(n: i64, x: i8)\n" +
+    "    L([u8])\n" +
+    "struct S:\n" +
+    "    xs: [u8]\n" +
+    "    t: (u8, i64)\n" +
+    "fn ins(n: i64) -> i64:\n" +
+    "    var xs: [u8] = [1]\n" +
+    "    xs.insert(0, n)\n" +
+    "    xs[0] as i64\n" +
+    "fn ext(n: i64) -> i64:\n" +
+    "    var xs: [u8] = [1]\n" +
+    "    xs.extend([n])\n" +
+    "    xs[1] as i64\n" +
+    "fn fins(n: i64) -> i64:\n" +
+    "    var s = S(xs: [1], t: (1, 1))\n" +
+    "    s.xs.insert(0, n)\n" +
+    "    s.xs[0] as i64\n" +
+    "fn fpsh(n: i64) -> i64:\n" +
+    "    var s = S(xs: [1], t: (1, 1))\n" +
+    "    s.xs.push(n)\n" +
+    "    s.xs[1] as i64\n" +
+    "fn mp(n: i64) -> i64:\n" +
+    "    val ys: [u8] = [n].map(\\v: v + 0)\n" +
+    "    ys[0] as i64\n" +
+    "fn comp(n: i64) -> i64:\n" +
+    "    val ys: [u8] = [v + 0 for v in [n]]\n" +
+    "    ys[0] as i64\n" +
+    "fn tl(n: i64) -> i64:\n" +
+    "    val t: (u8, i64) = (n, 1)\n" +
+    "    t.0 as i64\n" +
+    "fn tf(n: i64) -> i64:\n" +
+    "    val s = S(xs: [1], t: (n, n))\n" +
+    "    (s.t.0 as i64) + s.t.1\n" +
+    "fn pair(n: i64) -> (u8, u8):\n" +
+    "    (n, n)\n" +
+    "fn pairr(n: i64) -> (i8, i64):\n" +
+    "    return (n, n)\n" +
+    "fn ds(n: i64) -> i64:\n" +
+    "    val (a, b) = pair(n)\n" +
+    "    a as i64 + b as i64\n" +
+    "fn tr(n: i64) -> i64:\n" +
+    "    pairr(n).0 as i64\n" +
+    "fn ea(n: i64) -> i64:\n" +
+    "    match E.A(n):\n" +
+    "        case E.A(v): v as i64\n" +
+    "        case _: 0\n" +
+    "fn eb(n: i64) -> i64:\n" +
+    "    match E.B(n: n, x: n):\n" +
+    "        case E.B(m, v): (v as i64) + m\n" +
+    "        case _: 0\n" +
+    "fn el(n: i64) -> i64:\n" +
+    "    match E.L([n]):\n" +
+    "        case E.L(v): v[0] as i64\n" +
+    "        case _: 0\n" +
+    "fn nest(n: i64) -> i64:\n" +
+    "    val xs: [[u8]] = [[n]]\n" +
+    "    xs[0][0] as i64\n"
+
 fn ns_run(functions: text, answers: [text]) -> text:
     """The answers printed by one interpreted program, or its first error."""
     var line = "fn main() -> text:\n    \""
@@ -246,6 +306,26 @@ describe "narrow casts and stores on the HIR interpreter":
             "    a = n\n" +
             "    val b: u64 = n as u64\n" +
             "    a + (b as i64)\n", ["wide(id(5000000000))", "(id(0 - 1) as u64) as i64", "id(0 - 1) as i64"])).to_equal("10000000000 -1 -1")
+
+    it "narrows an element added by insert, extend, push or map":
+        expect(ns_run(NS_CONTAINERS, ["ins(id(300))", "ext(id(300))", "fins(id(300))", "fpsh(id(300))", "mp(id(300))", "comp(id(300))", "nest(id(300))"])).to_equal("44 44 44 44 44 44 44")
+
+    it "narrows a tuple slot and a tuple result":
+        expect(ns_run(NS_CONTAINERS, ["tl(id(300))", "tf(id(300))", "ds(id(300))", "tr(id(200))"])).to_equal("44 344 88 -56")
+
+    it "narrows an enum payload":
+        expect(ns_run(NS_CONTAINERS, ["ea(id(300))", "eb(id(200))", "el(id(300))"])).to_equal("44 144 44")
+        expect(ns_run("enum G<T>:\n    V(T, u8)\n    W\nfn eg(n: i64) -> i64:\n    val g: G<text> = G.V(\"a\", n)\n    match g:\n        case G.V(_, v): v as i64\n        case G.W: 0\n", ["eg(id(300))"])).to_equal("44")
+
+    it "refuses a literal that does not fit while lowering, also when it is never used":
+        val bodies = ["    var xs: [u8] = [1]\n    xs.insert(0, 256)", "    var xs: [u8] = [1]\n    xs.push(256)", "    var xs: [i8] = [1]\n    xs.append(128)", "    var xs: [u8] = [1]\n    xs.extend([1, 256])", "    val t: (u8, i64) = (256, 1)", "    var t: (i64, u8) = (1, 1)\n    t = (1, 256)", "    val e = E.A(256)", "    val e = E.B(n: 1, x: 200)"]
+        for body in bodies:
+            expect(ns_run("enum E:\n    A(u8)\n    B(n: i64, x: i8)\nfn f() -> i64:\n    if id(1) == 1:\n        return 1\n" + body + "\n    1\n", ["f()"])).to_start_with("hir: E1003: literal ")
+        expect(ns_run("fn f() -> (u8, i64):\n    (256, 1)\n", ["f().1"])).to_start_with("hir: E1003: literal 256")
+        expect(ns_run("fn f(k: i64, a: u8 = 256) -> i64:\n    k\n", ["f(1, 2)"])).to_start_with("hir: E1003: literal 256")
+
+    it "accepts the largest literals and wide elements":
+        expect(ns_run("fn f() -> i64:\n    var xs: [u8] = [1]\n    xs.insert(0, 255)\n    xs.push(255)\n    var ws = [1]\n    ws.push(256)\n    ws.insert(0, 70000)\n    ws.extend([300])\n    val t: (u8, i64) = (255, 256)\n    ws[0] + ws[2] + ws[3] + (xs[0] as i64) + (xs[2] as i64) + (t.0 as i64) + t.1\n", ["f()"])).to_equal("71577")
 
     it "still refuses a literal that does not fit":
         val slots = ["    val x: u8 = 256\n    x as i64", "    var x: i8 = 1\n    x = 200\n    x as i64", "    var xs: [u8] = [1]\n    xs[0] = 256\n    xs[0] as i64", "    val xs: [u8] = [256]\n    xs[0] as i64"]

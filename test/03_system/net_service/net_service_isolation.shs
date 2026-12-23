@@ -1,0 +1,127 @@
+#!/bin/sh
+# Nothing passes from one client to the next, and memory stays flat
+# (L1 steps 3 and 5), peer: OpenBSD nc and iodriver_defects_main.
+#
+#   net_service_isolation.shs <pump_echo binary> <iodriver_defects binary> [rounds]
+#
+# Two clients, "a" and "b", take turns on the same connection slots. Each
+# round is three connections; the default 3334 rounds make 10002.
+#   1. one client asks for 512 KB of its own letter and is killed while the
+#      server is sending (a reset in the middle of a send);
+#   2. the same client logs in under its own name and leaves a secret in an
+#      unfinished line;
+#   3. the other client must be line 1 of a fresh, anonymous session: its
+#      reply is exactly "1: <its text>" and "user=".
+# Every 100th round the other client also reads its whole 512 KB block, which
+# must hold its own letter only. Then: a careless session that keeps its last
+# user name, 64 MiB transfers repeated, and one million one-byte reads.
+# Every 20th round both clients are connected at the same time. Run it once
+# with MALLOC_PERTURB_=165 in the environment as well: freed memory is then
+# overwritten, so a part that was not kept shows as wrong data.
+# Prints one ok/FAIL line per item; exit 0 only when every item passed.
+set -u
+echo_bin=$1; io_bin=$2; rounds=${3:-3334}
+work=$(mktemp -d) || exit 2
+server=""; checked=0; failed=0; run=0
+cleanup() { [ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$work"; }
+trap cleanup EXIT
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+start() { # start <mode> <limits lines...>
+    mode=$1; shift
+    run=$((run + 1)); dir="$work/$run"; mkdir "$dir"
+    { echo 'listen: ["127.0.0.1:0"]'; echo "audit:"; echo "  path: \"$dir/audit.log\""
+      echo "limits:"; for l in "$@"; do echo "  $l"; done; } >"$dir/c.sdn"
+    "$echo_bin" "$dir/c.sdn" "$dir/stop" $mode >"$dir/log" 2>&1 &
+    server=$!; n=0
+    until grep -q '^listening' "$dir/log"; do
+        n=$((n + 1)); [ $n -gt 100 ] && { echo "ERROR — no server"; cat "$dir/log"; exit 2; }; sleep 0.1
+    done
+    port=$(sed -n 's/^listening .*://p' "$dir/log")
+}
+stop() { touch "$dir/stop"; wait $server; server_rc=$?; server=""; }
+rss() { awk '/VmRSS/{print $2}' "/proc/$server/status"; }
+within() { [ $(($2 * 10)) -le $(($1 * 11)) ]; }   # within <before> <after>: at most +10 %
+
+# 1. Alternating clients with resets in the middle of sends.
+start "" "max_connections_per_peer: 200" "preauth_deadline_ms: 30000"
+round() { # round <me> <other> <n>; echoes what went wrong
+    me=$1; other=$2; n=$3
+    { printf 'MARK %s\nBIGMARK\n' "$me"; sleep 0.05; } | timeout -s KILL 0.03 nc 127.0.0.1 "$port" 2>/dev/null | head -c 1000 >/dev/null
+    printf 'MARK %s\nLOGIN user-%s\nsecret-of-%s-%s' "$me" "$me" "$me" "$n" | nc -N -w 5 127.0.0.1 "$port" >/dev/null 2>&1
+    got=$(printf 'MARK %s\nfrom-%s-%s\nWHO\n' "$other" "$other" "$n" | nc -N -w 5 127.0.0.1 "$port")
+    [ "$got" = "1: from-$other-$n
+user=" ] || echo "round $n ($other after $me) got: $(printf %s "$got" | head -c 120)"
+    if [ $((n % 20)) -eq 0 ]; then
+        # Two live clients at the same time: "me" stays logged in while
+        # "other" opens a session, and each sees its own name only.
+        { printf 'MARK %s\nLOGIN user-%s\n' "$me" "$me"; sleep 0.3; printf 'WHO\n'; } | nc -N -w 5 127.0.0.1 "$port" >"$work/held" 2>&1 &
+        held=$!
+        sleep 0.1
+        beside=$(printf 'MARK %s\nWHO\n' "$other" | nc -N -w 5 127.0.0.1 "$port")
+        wait $held
+        [ "$beside" = "user=" ] || echo "round $n: $other beside the live session of $me got: $beside"
+        grep -q "^user=user-$me\$" "$work/held" || echo "round $n: the live session of $me lost its name: $(tr '\n' ' ' <"$work/held" | head -c 80)"
+    fi
+    if [ $((n % 100)) -eq 0 ]; then
+        foreign=$(printf 'MARK %s\nBIGMARK\n' "$other" | nc -N -w 5 127.0.0.1 "$port" | tr -d "$other" | wc -c)
+        [ "$foreign" -eq 0 ] || echo "round $n: $foreign byte(s) in the block of $other are not its own"
+    fi
+}
+n=0; bad=0; before=0; sample=100; [ "$rounds" -lt 300 ] && sample=$((rounds / 3))
+while [ $n -lt "$rounds" ]; do
+    n=$((n + 1))
+    if [ $((n % 2)) -eq 1 ]; then out=$(round a b $n); else out=$(round b a $n); fi
+    [ -z "$out" ] || { bad=$((bad + 1)); [ $bad -le 5 ] && echo "     $out"; }
+    [ $n -eq $sample ] && before=$(rss)
+done
+after=$(rss)
+item $bad "no byte, line count or login crosses between two clients" "$bad of $rounds rounds wrong, $((rounds * 3)) connections"
+within "$before" "$after"; item $? "RSS after $((rounds * 3)) connections within 10 %" "after $((sample * 3)): ${before} kB, at the end: ${after} kB"
+cuts=$(grep -c '^cut ' "$dir/log")
+[ "$cuts" -ge $((rounds * 8 / 10)) ]; item $? "the reset really came in the middle of a send" "$cuts of $rounds first connections closed with bytes unsent"
+grep -q 'memory: no reclaim' "$dir/log"; [ $? -ne 0 ]; item $? "the runtime reclaims" "$(grep -c 'memory:' "$dir/log") warning(s)"
+stop
+n=$(grep -c 'principal=user-' "$dir/audit.log"); m=$(grep 'principal=user-' "$dir/audit.log" | grep -vc 'action=auth')
+[ "$n" -ge 1 ] && [ "$m" -eq 0 ]; item $? "a name appears in the audit only at its own login" "$n login entries, $m others"
+
+# 2. A careless session keeps its user name; the pump still has a stranger.
+start careless "preauth_deadline_ms: 2000" "idle_timeout_ms: 60000"
+printf 'LOGIN alice\n' | nc -N -w 5 127.0.0.1 "$port" >/dev/null
+got=$(printf 'WHO\n' | nc -N -w 5 127.0.0.1 "$port")
+[ "$got" = "user=alice" ]; item $? "the careless session really keeps the name (the fault under test)" "$got"
+t0=$(date +%s%3N); got=$(nc -d 127.0.0.1 "$port"); t1=$(( $(date +%s%3N) - t0 ))
+[ "$got" = TIMEOUT ] && [ $t1 -ge 1800 ] && [ $t1 -le 3000 ]
+item $? "the next client is not logged in for the pump: closed at preauth_deadline_ms" "${t1} ms of 2000, got $got"
+stop
+n=$(grep 'preauth_deadline' "$dir/audit.log" | grep -c 'principal=alice')
+[ "$n" -eq 0 ] && grep -q 'preauth_deadline' "$dir/audit.log"; item $? "the pump's audit entry for the next client carries no name" "$n entries name alice"
+
+# 3. Transfers repeated: flat memory, identical bytes.
+# The million round trips take minutes and the client never logs in.
+start "" "idle_timeout_ms: 60000" "preauth_deadline_ms: 900000"
+head -c 67108864 /dev/urandom >"$work/rand"; head -c 4194304 /dev/urandom >"$work/r4"
+mirror() { t=$(date +%s%3N); { echo MIRROR; cat "$work/rand"; } | nc -N 127.0.0.1 "$port" | tail -c +4 >"$work/back"; ms=$(( $(date +%s%3N) - t )); }
+mirror; first=$(rss); same=0; i=0
+while [ $i -lt 4 ]; do i=$((i + 1)); mirror; cmp -s "$work/rand" "$work/back" || same=1; done
+last=$(rss)
+item $same "64 MiB of random bytes come back identical, 5 times" "last: ${ms} ms, $((64000 / ms)) MiB/s each way"
+within "$first" "$last"; item $? "RSS flat over repeated 64 MiB uploads and downloads" "after 1: ${first} kB, after 5: ${last} kB"
+i=0; t=$(date +%s%3N)
+while [ $i -lt 5 ]; do i=$((i + 1)); { echo SINK; cat "$work/r4"; } | nc -N 127.0.0.1 "$port" >/dev/null; done
+ms=$(( ($(date +%s%3N) - t) / 5 )); sunk=$(rss)
+within "$last" "$sunk"; item $? "4 MiB before login, 5 times, RSS flat" "${ms} ms each, $((4000 / (ms + 1))) MiB/s, ${sunk} kB"
+i=0; while [ $i -lt 3 ]; do i=$((i + 1)); t=$(date +%s%3N); got=$(echo STREAM | nc 127.0.0.1 "$port" | wc -c); ms=$(( $(date +%s%3N) - t )); done
+down=$(rss)
+[ "$got" -eq 67108864 ] && within "$sunk" "$down"; item $? "64 MiB download, 3 times, RSS flat" "${ms} ms, $((64000 / ms)) MiB/s, ${down} kB"
+
+# 4. One million reads of one byte, not logged in.
+"$io_bin" pingpong "127.0.0.1:$port" 2000 MIRRORSMALL >/dev/null; base=$(rss)
+out=$("$io_bin" pingpong "127.0.0.1:$port" 1000000 MIRRORSMALL); rc=$?; drip=$(rss)
+reads=$(grep 'reads=' "$dir/log" | tail -1 | sed 's/.*reads=//')
+[ $rc -eq 0 ] && [ "${reads:-0}" -ge 1000000 ] && within "$base" "$drip"
+item $? "one million one-byte reads before login, RSS flat" "$out, server reads=${reads:-?}, ${base} kB -> ${drip} kB"
+stop
+[ "$server_rc" -eq 0 ]; item $? "server drained cleanly" "rc=$server_rc"
+
+[ $failed -eq 0 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

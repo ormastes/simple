@@ -1,0 +1,188 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/50.mir/_MirLowering/script_main_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A script and its functions share one copy of a module variable
+
+Reproducer and prevention for
+`native_script_module_var_two_copies_2026-12-23`. A file without `fn main` gets
+a synthetic one that replays the top-level `val` and `var` bindings. Native code
+kept the replay in locals of that `main`, beside the module's own storage, and
+the module initializer had already run every initializer once.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. The native run calls the module initializer first, as the
+startup code does, and links a C stand-in for the closure runtime functions.
+"""
+
+use std.spec.{describe, it, skip_it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+val RUNTIME_C = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n" +
+    "typedef struct \{ int64_t magic, fn, cap[16]; \} C;\n" +
+    "static C pool[64]; static int used;\n" +
+    "int64_t rt_closure_new(int64_t fn, int64_t n) \{ if (used == 64 || n > 16) abort(); pool[used].fn = fn; return (int64_t)&pool[used++]; \}\n" +
+    "int64_t rt_closure_func_ptr(int64_t c) \{ return c >= (int64_t)pool && c < (int64_t)(pool + 64) ? ((C*)c)->fn : 0; \}\n" +
+    "int64_t rt_closure_set_capture(int64_t c, int64_t i, int64_t v) \{ ((C*)c)->cap[i] = v; return 1; \}\n" +
+    "int64_t rt_closure_get_capture(int64_t c, int64_t i) \{ if (!rt_closure_func_ptr(c)) abort(); return ((C*)c)->cap[i]; \}\n" +
+    "void* rt_alloc(int64_t n) \{ return calloc(1, n); \}\n" +
+    "void rt_panic(const char* p, int64_t n) \{ fwrite(p, 1, n, stderr); exit(9); \}\n"
+
+fn script_hir(source: text, name: text) -> HirModule:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    expect(parser_get_errors().join("; ")).to_equal("")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.diagnostic_messages.join("; ")).to_equal("")
+    hir
+
+# The value of the script's last top-level expression.
+fn interpreted(source: text, name: text) -> text:
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(script_hir(source, name)):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+# What `answer()` returns after the native program's `main` has ended.
+fn native_run(source: text, name: text, is_entry: bool = true) -> text:
+    val hir = script_hir(source, name)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val lowered = mir_lowering.lower_module(hir, [], is_entry)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    val plan = lowered.initializer_plan_v1
+    val init = if val present = plan: present.emitted_init_symbol else: ""
+    val mir = optimize_module(lowered, OptLevel.NoOpt)
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/script_module_var"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val declare_init = if init == "": "" else: "extern void " + init + "(void);\n"
+    val call_init = if init == "": "" else: init + "(); "
+    val declare_main = if ir.contains("@__simple_main("): "extern int64_t __simple_main(void);\n" else: "static int64_t __simple_main(void) \{ return 0; \}\n"
+    val entry = declare_init + declare_main +
+        "extern int64_t answer(void) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ " + call_init + "__simple_main(); printf(\"%lld\", (long long)answer()); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", RUNTIME_C + entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, _) = process_run_timeout(base + ".exe", [], 60000)
+    out + err
+
+fn both(source: text, name: text) -> text:
+    interpreted(source + "answer()\n", name) + " | " + native_run(source, name)
+
+# The storage names of the module, or its first error.
+fn storage(source: text, name: text) -> text:
+    val hir = script_hir(source, name)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var names: [text] = []
+    for static_ in lowered.statics.values():
+        names.push(static_.name)
+    names.sort().join(" ")
+
+describe "module variable of a script":
+    it "is the same for top-level code and for functions":
+        val source = "var counter = 0\nfn bump():\n    counter = counter + 5\npub fn answer() -> i64:\n    counter\n" +
+            "counter = counter + 1\nbump()\ncounter = counter * 10\n"
+        expect(both(source, "smv_shared")).to_equal("60 | 60")
+
+    it "runs each initializer once":
+        val source = "var ticks = 0\nfn tick() -> i64:\n    ticks = ticks + 1\n    7\npub fn answer() -> i64:\n    ticks * 100 + first\n" +
+            "val first = tick()\nticks = ticks + 10\n"
+        expect(both(source, "smv_once")).to_equal("1107 | 1107")
+
+    it "runs an initializer after the statements before it":
+        val source = "var d = 0\npub fn answer() -> i64:\n    q\nd = 2\nval q: i64 = 10 / d\n"
+        expect(both(source, "smv_order")).to_equal("5 | 5")
+
+    it "leaves a script of declarations to the startup initializer":
+        step("without a top-level statement there is no synthetic main")
+        val source = "var ticks = 0\nfn tick() -> i64:\n    ticks = ticks + 1\n    7\npub fn answer() -> i64:\n    ticks * 100 + first\n" +
+            "val first = tick()\n"
+        expect(native_run(source, "smv_declarations")).to_equal("107")
+
+    it "types an initializer that computes with an earlier binding":
+        val source = "var base = 0\npub fn answer() -> i64:\n    first\nbase = 4\nval first = base * 10\n"
+        expect(both(source, "smv_derived")).to_equal("40 | 40")
+
+    it "keeps one object of a class":
+        val source = "class Box:\n    n: i64\nval fixed = Box(n: 1)\nvar moving = Box(n: 2)\n" +
+            "fn bump():\n    fixed.n = fixed.n + 10\n    moving.n = moving.n + 20\npub fn answer() -> i64:\n    fixed.n * 1000 + moving.n\n" +
+            "fixed.n = fixed.n + 100\nbump()\nmoving.n = moving.n + 200\n"
+        expect(both(source, "smv_object")).to_equal("111222 | 111222")
+
+    it "gives a function the object of a later assignment":
+        val source = "class Box:\n    n: i64\nvar held = Box(n: 1)\npub fn answer() -> i64:\n    held.n\nheld = Box(n: 7)\nheld.n = held.n + 1\n"
+        expect(both(source, "smv_rebind")).to_equal("8 | 8")
+
+    it "keeps a binding that only top-level code uses":
+        val source = "var out = 0\npub fn answer() -> i64:\n    out\nval step = 3\nvar i = 0\nwhile i < 4:\n    out = out + step\n    i = i + 1\n"
+        expect(both(source, "smv_local")).to_equal("12 | 12")
+
+    it "keeps a top-level closure":
+        val source = "var out = 0\npub fn answer() -> i64:\n    out\nval n = 5\nval add = \\x: x + n\nout = add(2)\n"
+        expect(both(source, "smv_lambda")).to_equal("7 | 7")
+
+    it "is the same in a closure":
+        val source = "var counter = 0\nfn run(body: fn()):\n    body()\npub fn answer() -> i64:\n    counter\n" +
+            "run(\\: \n    counter = counter + 3\n)\nrun:\n    counter = counter + 4\n"
+        expect(both(source, "smv_closure")).to_equal("7 | 7")
+
+    it "keeps a constant that no code writes":
+        val source = "val step = 5\nval neg = -2\nvar sum = 0\npub fn answer() -> i64:\n    sum * 10 + step\nsum = step + neg\n"
+        expect(both(source, "smv_const")).to_equal("35 | 35")
+
+    it "leaves a file with its own main alone":
+        val source = "var counter = 1\nfn bump():\n    counter = counter + 5\npub fn answer() -> i64:\n    counter\nfn main() -> i64:\n    val counter = 40\n    bump()\n    counter\n"
+        expect(interpreted(source, "smv_main") + " | " + native_run(source, "smv_main")).to_equal("40 | 6")
+
+describe "storage of a script's bindings":
+    it "gives one slot to each binding that a function names":
+        step("an array, a dictionary and a text need the program's own runtime to run")
+        val source = "var xs: [i64] = []\nvar table: Dict<text, i64> = {}\nvar name = \"a\"\n" +
+            "fn add(n: i64):\n    xs.push(n)\n    table[\"k\"] = n\n    name = name + \"b\"\n" +
+            "xs.push(4)\nval first: i64 = xs[0]\nval ten = xs.len() * 10\nadd(first + ten)\n"
+        expect(storage(source, "smv_heap")).to_equal("smv_heap__name smv_heap__table smv_heap__xs")
+
+    it "refuses to assign a val again":
+        val source = "val a = 1\nfn seen() -> i64:\n    a\na = 2\n"
+        expect(storage(source, "smv_val")).to_equal("mir: cannot assign to immutable module global")
+
+describe "imported module with top-level statements":
+    it "initializes its variables before the program starts":
+        val source = "fn seven() -> i64:\n    7\nvar state = seven()\npub fn answer() -> i64:\n    state\nseven()\n"
+        expect(native_run(source, "smv_imported", is_entry: false)).to_equal("7")
+
+    # Pending: the top-level statements of an imported module without `main` are
+    # not run yet (module_assembly.spl). Make this an `it` with that repair.
+    skip_it "sees the changes that its own top-level statements make":
+        val source = "var state = 1\npub fn answer() -> i64:\n    state\nstate = state + 1\n"
+        expect(native_run(source, "smv_imported_change", is_entry: false)).to_equal("2")

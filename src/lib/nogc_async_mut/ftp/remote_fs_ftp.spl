@@ -1,0 +1,128 @@
+#![allow(primitive_api)] # the method shapes of RemoteFs
+# RemoteFs over the FTP client.
+
+use std.common.ftp.listing.{FtpEntryKind}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_upload.{FtpUpload}
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, RemoteListing, remote_path_normalize, remote_stat}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.fs_driver.types.{DirEntry, FileStat, Inode}
+
+fn _is_dir(kind: FtpEntryKind) -> bool:
+    match kind:
+        case FtpEntryKind.Dir: true
+        case FtpEntryKind.Current: true
+        case FtpEntryKind.Parent: true
+        case _: false
+
+pub class FtpRemoteFs:
+    """A logged-in FtpClient as a file system. Sequential read_range calls
+    share one download; the server's REST STREAM is needed to start inside a
+    file and to overwrite the middle of one."""
+    client: FtpClient
+    _read_path: text                           # "" when no download is open
+    _read_at: i64
+    _uploads: [FtpUpload]                      # the open one, or none
+    _last_id: i64
+
+    static fn new(client: FtpClient) -> FtpRemoteFs:
+        FtpRemoteFs(
+            client: client, _read_path: "", _read_at: 0, _uploads: [], _last_id: 0
+        )
+
+    fn is_connected() -> bool:
+        self.client.is_connected()
+
+    fn last_error() -> text:
+        self.client.last_error()
+
+    # Paths are absolute; the client gives up an open download by itself.
+    me _enter(path: text) -> Result<text, FsError>:
+        self._read_path = ""
+        remote_path_normalize("/", path)
+
+    me list(path: text) -> Result<RemoteListing, FsError>:
+        val full = self._enter(path)?
+        val listing = self.client.list(full)?
+        var out: [DirEntry] = []
+        for entry in listing.entries:
+            val size = if entry.size > 0: entry.size else: 0
+            out.push(DirEntry(name: entry.name, inode: Inode(id: 0), is_dir: _is_dir(entry.kind), size: size))
+        Ok(RemoteListing(entries: out, skipped: listing.skipped))
+
+    me stat(path: text) -> Result<FileStat, FsError>:
+        val full = self._enter(path)?
+        val entry = self.client.stat(full)?
+        Ok(remote_stat(_is_dir(entry.kind), entry.size, entry.mtime_us, entry.mode))
+
+    me read_range(path: text, offset: i64, max_bytes: i64) -> Result<[u8], FsError>:
+        val full = remote_path_normalize("/", path)?
+        if offset < 0 or max_bytes <= 0:
+            return Err(FsError.InvalidArg)
+        if full != self._read_path or offset != self._read_at:
+            self._read_path = ""
+            self.client.retrieve_open(full, offset)?
+            self._read_path = full
+            self._read_at = offset
+        match self.client.retrieve_read(max_bytes):
+            case Err(error):
+                self._read_path = ""
+                Err(error)
+            case Ok(part):
+                self._read_at = self._read_at + part.len()
+                if part.len() == 0:
+                    self._read_path = ""
+                Ok(part)
+
+    me write_begin(path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
+        val full = self._enter(path)?
+        if self._uploads.len() > 0:
+            return Err(FsError.Busy)
+        match FtpUpload.open(self.client, full, offset, truncate):
+            case Err(error): Err(error)
+            case Ok(upload):
+                self._uploads = [upload]
+                self._last_id = self._last_id + 1
+                Ok(self._last_id)
+
+    me write_chunk(transfer: i64, data: [u8]) -> Result<(), FsError>:
+        if self._uploads.len() == 0 or transfer != self._last_id:
+            return Err(FsError.StaleHandle)
+        self._uploads[0].write(data)
+
+    me write_end(transfer: i64, commit: bool) -> Result<(), FsError>:
+        if self._uploads.len() == 0 or transfer != self._last_id:
+            return Err(FsError.StaleHandle)
+        val upload = self._uploads[0]
+        self._uploads = []
+        if commit: upload.finish() else: upload.abandon()
+
+    me mkdir(path: text) -> Result<(), FsError>:
+        val full = self._enter(path)?
+        self.client.make_directory(full)
+
+    me remove(path: text, is_dir: bool) -> Result<(), FsError>:
+        val full = self._enter(path)?
+        if is_dir: self.client.remove_directory(full) else: self.client.delete_file(full)
+
+    me rename(from: text, to: text) -> Result<(), FsError>:
+        val source = self._enter(from)?
+        val target = self._enter(to)?
+        self.client.rename_path(source, target)
+
+    me close():
+        self._read_path = ""
+        self._uploads = []
+        self.client.quit()
+
+    me remote() -> RemoteFs:
+        val fs = self
+        RemoteFs(
+            scheme: "ftp", is_connected: \: fs.is_connected(), list: \path: fs.list(path), stat: \path: fs.stat(path),
+            read_range: \path, offset, max_bytes: fs.read_range(path, offset, max_bytes),
+            write_begin: \path, offset, truncate: fs.write_begin(path, offset, truncate),
+            write_chunk: \transfer, data: fs.write_chunk(transfer, data),
+            write_end: \transfer, commit: fs.write_end(transfer, commit),
+            mkdir: \path: fs.mkdir(path), remove: \path, is_dir: fs.remove(path, is_dir),
+            rename: \from, to: fs.rename(from, to), close: \: fs.close()
+        )

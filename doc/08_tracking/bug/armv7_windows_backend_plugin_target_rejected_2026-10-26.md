@@ -1,7 +1,7 @@
 # armv7-w64-mingw32: backend plugin load rejected (2026-10-26)
 
 **Date:** 2026-10-26
-**Status:** verification_pending (2026-12-14 wave8-lane5 HELD: rc-74 da3618d33f admission passes but llc lacks thumbv7-w64-windows-gnu target; versioned_backend_plugin_selection_spec.spl 12/15 PASS, 3 FAIL)
+**Status:** FIXED (2026-12-23, Wave 5A Lane 5A-2, `dff7a290964297e951e5981a53177bb9a0c3ef4c`)
 **Evidence:** `C:/dev/hircfg-probe/logs/`, `C:/dev/hircfg-probe/summary.txt`
 **Compiler:** `build/s2hw/stage2.exe`, run as `native-build --source src --entry src/hello.spl --target <triple> --cache-dir C:/dev/hircfg-probe/cache --emit-object`
 **Severity:** P2
@@ -66,3 +66,10 @@ gates and final review.
 - Fixed `src/compiler/70.backend/backend/llvm_target.spl` (`llvm_arm_windows_thumb_features`) and `src/compiler/70.backend/backend_plugin/portable_object_callback_v1.spl` (`portable_object_llvm_config_v1`) to include `+thumb-mode` for Windows ARMv7, and added SPipe prevention assertions in `test/01_unit/compiler/backend/llvm_target_object_format_spec.spl` (`25/25 PASS`) and `test/01_unit/compiler/backend_plugin/portable_object_provider_wiring_spec.spl`.
 - Live toolchain proof: `clang --target=armv7-w64-windows-gnu` compiled all 37 `core-c` runtime `.c` units (`rc=0`), `llc -mtriple=armv7-w64-windows-gnu -mcpu=cortex-a7 -mattr=+neon,+vfp4,+thumb-mode` emitted an ARMv7 Thumb COFF object (`rc=0`), and `lld` linked a `PE32 executable (console) ARMv7 Thumb` (`rc=0`).
 - Live `check-cross-target-link.shs --bin "$SIMPLE_BIN" --target armv7-w64-mingw32` passed the toolchain probe and failed `native-build` (`rc=1`: Rust Cranelift seed lacks hosted armv7 and `--backend llvm`). Remains `open` under `blk_w3_armv7_rebuilt_llvm_compiler`. Evidence: `doc/08_tracking/evidence/goal_win_w3a_cross_plugins_2026-12-19.md`.
+
+## 2026-12-23 — Wave 5A Lane 5A-2 Closure (`dff7a290964297e951e5981a53177bb9a0c3ef4c`)
+
+- Fixed `scripts/check/check-cross-target-link.shs` to run `"$bin" native-build` from inside `(cd "$work" && SIMPLE_PROJECT_ROOT="${SIMPLE_PROJECT_ROOT:-$repo_root}" ...)` with a temporary git repo initialized in `$work` so SCV admission treats `$work` as a standalone git root.
+- Verified `sh scripts/check/check-cross-target-link.shs --selftest` (`PASS — 10 selftest fixture(s) checked, 0 failures`, `rc=0`) and live `sh scripts/check/check-cross-target-link.shs --bin "$P3A" --target armv7-w64-mingw32` (`PASS — 1 cross target(s) linked an executable`, `rc=0`).
+- Verified `SEED` (`f9e2a738...`, `--mode=interpreter`, `stage=seed`): `llvm_target_object_format_spec.spl` `25/25 PASS`, `armv7_windows_llc_and_release_bitcode_spec.spl` `6/6 PASS`, `versioned_backend_plugin_selection_spec.spl` `15/15 PASS` (slim-core `P3A` lacks `simple_test_runner.exe`).
+- Closed (`fixed`, `closed`, `2026-12-23`). Evidence: `doc/08_tracking/evidence/wave5a_lane2_2026-12-23.md`.
