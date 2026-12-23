@@ -1,6 +1,6 @@
 # A method defined twice on one type is accepted, and the later one runs
 
-**Status:** VERIFICATION PENDING (P2)
+**Status:** CLOSED (2026-12-23): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 **Date:** 2026-12-22
 
 Two methods of one type with the same name and the same parameter types were both accepted. The program is `test/fixtures/repro/rel100_value_gaps/duplicate_method.spl`.

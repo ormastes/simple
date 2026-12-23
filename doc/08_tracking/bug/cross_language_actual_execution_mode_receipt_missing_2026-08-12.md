@@ -1,6 +1,6 @@
 # Cross-language source/SMF actual execution mode receipt missing
 
-Status: wait-verify (2026-12-08: contract tests PASS 14/14 + 3/3 + shell PASS on ARM64 Linux; live Stage 3/4 self-hosted runtime receipt verification pending)
+**Status:** verification_pending (2026-12-23): the source receipts and the contract test pass; the SMF receipt waits for `selfhosted_run_refuses_smf_it_compiled_2026-12-23`. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 execution remains required before the rows are release-admitted.
 
