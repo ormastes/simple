@@ -76,7 +76,7 @@ x86-64 bare-exec, still open after the third change:
 - mmap, DMA buffers and the partly filled pages of the segment mapper give a
   program pages without clearing them, so it can read what the last owner of a
   page left there (after a munmap, for example).
-- SECURITY: several x86-64 example kernels give programs the kernel's own
+- Fixed 2026-12-23: 14 x86-64 example kernels gave programs the kernel's own
   memory. See `simpleos_x86_64_entries_understate_kernel_end_2026-12-23.md`.
 - `x86_64_fs_exec_ring3.spl` installs no exec token, so a program's exit is
   refused with -1 there and never returns to the kernel.
