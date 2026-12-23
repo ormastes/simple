@@ -1,12 +1,14 @@
 """
 # Names of hardware return ports
 
-An entity with several returns needs a name for each. Two missing
-names used to be reported as a duplicate label with an empty name.
+Each return of an entity is a port. Unnamed returns of different types
+become `out0`, `out1`, ...; unnamed returns of one type need names, as in
+the language reference ("Anonymous tuple returns").
 """
 
 use std.spec.{describe, it, expect}
 use plugins.backend_vhdl.vhdl.vhdl_hardware_metadata.{HardwareAttr, validate_hardware_attr}
+use compiler.backend.vhdl.vhdl_hardware_spawn_lower.{SpawnLowerInput, lower_hardware_spawn}
 
 describe "validate_hardware_attr":
     it "asks for names when two returns of one type have none":
@@ -19,13 +21,19 @@ describe "validate_hardware_attr":
             HardwareAttr.hardware("anon").with_three_labels("sum", "u8", "", "u1", "", "u1"))
         expect(v.first_error()).to_equal("anonymous returns require labels")
 
-    it "asks for names when the unnamed returns have different types":
+    it "accepts unnamed returns of different types, as the language does":
         val two = validate_hardware_attr(HardwareAttr.hardware("anon").with_labels("", "u1", "", "u8"))
-        expect(two.first_error()).to_equal("anonymous returns require labels")
+        expect(two.first_error()).to_equal("")
+        expect(two.is_valid).to_equal(true)
         val three = validate_hardware_attr(
             HardwareAttr.hardware("anon").with_three_labels("", "u1", "", "u8", "", "u16"))
-        expect(three.first_error()).to_equal("anonymous returns require labels")
-        expect(three.has_duplicates).to_equal(false)
+        expect(three.is_valid).to_equal(true)
+
+    it "asks for names when any two of three unnamed returns have one type":
+        for types in [("u8", "u8", "u1"), ("u8", "u1", "u8"), ("u1", "u8", "u8")]:
+            val v = validate_hardware_attr(
+                HardwareAttr.hardware("anon").with_three_labels("", types.0, "", types.1, "", types.2))
+            expect(v.first_error()).to_equal("anonymous returns require labels")
 
     it "asks for the one missing name":
         val v = validate_hardware_attr(
@@ -40,3 +48,23 @@ describe "validate_hardware_attr":
     it "accepts names that differ":
         val v = validate_hardware_attr(HardwareAttr.hardware("adder").with_labels("sum", "u1", "cout", "u1"))
         expect(v.is_valid).to_equal(true)
+
+describe "ports of unnamed returns":
+    it "are called out0, out1 and out2, as in the VHDL of a compiled entity":
+        val attr = HardwareAttr.hardware("bounds").with_three_labels("", "u8", "", "u1", "", "u16")
+        val lowered = lower_hardware_spawn(
+            SpawnLowerInput.single_call("m", "top", attr, "top", "bounds", "sig_a", "sig_b"))
+        expect(lowered.d0).to_equal("")
+        expect(lowered.success).to_equal(true)
+        expect(lowered.signal_decls.len()).to_equal(3)
+        expect(lowered.vhdl_signals()).to_contain("signal bounds_inst0_out0 ")
+        expect(lowered.vhdl_signals()).to_contain("signal bounds_inst0_out1 ")
+        expect(lowered.vhdl_signals()).to_contain("signal bounds_inst0_out2 ")
+        expect(lowered.vhdl_instances()).to_contain("out0 => bounds_inst0_out0")
+
+    it "are not renamed when they have names":
+        val attr = HardwareAttr.hardware("adder").with_labels("sum", "u8", "cout", "u1")
+        val lowered = lower_hardware_spawn(
+            SpawnLowerInput.single_call("m", "top", attr, "top", "adder", "sig_a", "sig_b"))
+        expect(lowered.vhdl_instances()).to_contain("sum => adder_inst0_sum")
+        expect(lowered.vhdl_signals().contains("out0")).to_equal(false)

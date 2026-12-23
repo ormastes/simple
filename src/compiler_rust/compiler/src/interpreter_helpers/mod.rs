@@ -26,7 +26,7 @@ pub(crate) use objects::{create_range_object, create_range_object_opt, create_ra
 
 pub(crate) use lambda_body::eval_lambda_body;
 
-pub(crate) use args::{eval_arg, eval_arg_int, eval_arg_usize};
+pub(crate) use args::{counted_from_end, eval_arg, eval_arg_int, eval_arg_usize, index_out_of_bounds, write_index};
 
 pub(crate) use collections::{
     eval_array_all, eval_array_any, eval_array_filter, eval_array_find, eval_array_map, eval_array_reduce,

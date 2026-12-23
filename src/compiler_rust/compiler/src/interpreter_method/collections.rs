@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 use super::super::{
-    eval_arg, eval_arg_usize, eval_array_all, eval_array_any, eval_array_filter, eval_array_find, eval_array_map,
+    eval_arg, eval_arg_int, eval_arg_usize, eval_array_all, eval_array_any, eval_array_filter, eval_array_find, eval_array_map,
     eval_array_reduce, eval_dict_filter, eval_dict_for_each, eval_dict_map_values, evaluate_expr, exec_function,
     instantiate_class, Enums, ImplMethods,
 };
 use crate::error::{codes, CompileError, ErrorContext};
-use crate::interpreter::interpreter_helpers::normalize_index;
+use crate::interpreter::interpreter_helpers::{index_out_of_bounds, normalize_index};
 use crate::value::{Env, Value};
 use simple_parser::ast::{Argument, ClassDef, Expr, FunctionDef};
 use std::collections::HashMap;
@@ -646,12 +646,13 @@ pub fn handle_array_methods(
             }
         }
         "insert" => {
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             let item = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let mut new_arr = arr.to_vec();
-            if idx <= new_arr.len() {
-                new_arr.insert(idx, item);
+            if idx > new_arr.len() {
+                return Err(index_out_of_bounds(idx as i64, new_arr.len()));
             }
+            new_arr.insert(idx, item);
             Value::array(new_arr)
         }
         // Returns the REMOVED ELEMENT, not the mutated array. The mutation is
@@ -663,16 +664,12 @@ pub fn handle_array_methods(
         // `expect removed == 2`.
         // doc/08_tracking/bug/array_remove_returns_mutated_array_not_removed_element_2026-07-20.md
         "remove" => {
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             let mut new_arr = arr.to_vec();
-            // Out of range is a no-op yielding Nil, mirroring `pop` on an empty
-            // array. Never a panic: `remove` on an out-of-range index would
-            // abort the whole interpreter.
-            if idx < new_arr.len() {
-                new_arr.remove(idx)
-            } else {
-                Value::Nil
+            if idx >= new_arr.len() {
+                return Err(index_out_of_bounds(idx as i64, new_arr.len()));
             }
+            new_arr.remove(idx)
         }
         "rev" | "reverse" => {
             let mut new_arr = arr.to_vec();
@@ -1228,7 +1225,7 @@ pub fn handle_array_methods(
         }
         "fetch" => {
             // Get element at index with default value if out of bounds
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             let default = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
             arr.get(idx).cloned().unwrap_or(default)
         }
@@ -1316,7 +1313,7 @@ pub fn handle_tuple_methods(
         "len" | "length" => Value::Int(tup.len() as i64),
         "is_empty" => Value::Bool(tup.is_empty()),
         "get" => {
-            let idx = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+            let idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize;
             tup.get(idx).cloned().unwrap_or(Value::Nil)
         }
         "first" => tup.first().cloned().unwrap_or(Value::Nil),
