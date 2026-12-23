@@ -36,7 +36,7 @@ use os.kernel.loader.process_image.{build_user_process_image}
 use os.kernel.loader.loader_api.{loader_dynopen_bytes, loader_dynsym, loader_dynclose}
 use os.kernel.hal.arch_context.{Architecture}
 use os.kernel.memory.vmm.{vmm_new_process_space, vmm_teardown_user_space, vmm_verify_user_write, vmm_copyin_string_vector, vmm_copyin_packed_string_vector, vmm_copyin_bytes_from_space, vmm_copy_string_vector_result_ok, vmm_copy_string_vector_result_errno, vmm_copy_string_vector_result_values}
-use os.kernel.boot.mmio.{mmio_read16, mmio_read32, mmio_write16, mmio_write32}
+use os.kernel.boot.mmio.{mmio_read8, mmio_read16, mmio_read32, mmio_write16, mmio_write32, mmio_test_mode_enabled}
 use os.kernel.ipc.capability.{register_task_vmspace, task_vmspace_of}
 use os.kernel.pipe_compat.{posix_pipe}
 use os.kernel.fd_io.{posix_close, posix_dup, posix_dup2, posix_lseek}
@@ -753,6 +753,12 @@ fn _handle_getpid(scheduler: Scheduler) -> SyscallResult:
 # Copy-from-user helpers (used by spawn/exec/dlopen only)
 # ============================================================================
 
+fn _user_byte(addr: u64) -> u8:
+    """One byte of the caller's memory; of the simulated memory in a hosted spec."""
+    if mmio_test_mode_enabled():
+        return mmio_read8(addr)
+    rt_copy_user_byte(addr)
+
 fn _copy_user_bytes(ptr_addr: u64, len: u64) -> Result<[u8], text>:
     if ptr_addr == 0:
         return Err("null path pointer")
@@ -765,7 +771,7 @@ fn _copy_user_bytes(ptr_addr: u64, len: u64) -> Result<[u8], text>:
     var bytes: [u8] = []
     var i: u64 = 0
     while i < len:
-        bytes.push(rt_copy_user_byte(ptr_addr + i))
+        bytes.push(_user_byte(ptr_addr + i))
         i = i + 1
     Ok(bytes)
 
@@ -798,7 +804,7 @@ fn _copy_user_u64(ptr_addr: u64) -> Result<u64, text>:
             return Err("u64 pointer overflow")
         if not _is_user_read_range(current, 1):
             return Err("bad user pointer")
-        val b = rt_copy_user_byte(current)
+        val b = _user_byte(current)
         value = value | (b.to_u64() << (i * 8))
         i = i + 1
     Ok(value)
@@ -814,7 +820,7 @@ fn _copy_user_cstr(ptr_addr: u64, max_len: u64) -> Result<text, text>:
             return Err("string pointer overflow")
         if not _is_user_read_range(current, 1):
             return Err("bad string pointer")
-        val b = rt_copy_user_byte(current)
+        val b = _user_byte(current)
         if b == 0u8:
             val s: text = match kernel_text_checked(bytes):
                 case Ok(v): v

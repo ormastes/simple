@@ -7,9 +7,9 @@
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
-use std.common.jwt.claims.{get_claim}
+use std.common.jwt.claims.{get_claim, numeric_date_seconds}
 use std.common.json.value.{json_value_field, json_value_type}
-use std.common.jwt.decode.{json_parse_object, json_parse_unique_object, split_token}
+use std.common.jwt.decode.{json_check_no_crit, json_parse_claims, json_parse_object, json_parse_unique_object, split_token}
 use std.common.jwt.encode.{base64url_decode, base64url_decode_to_bytes, base64url_encode, base64url_encode_bytes}
 use std.common.jwt.jwks.{jwk_entry_v1, jwk_okp_ed25519_pubkey}
 
@@ -63,6 +63,7 @@ pub fn verify_dpop_proof(
     val header_pairs = json_parse_object(header_json)
     if get_claim(header_pairs, "typ") != "dpop+jwt" or get_claim(header_pairs, "alg") != "EdDSA":
         return Err("invalid DPoP header typ/alg")
+    json_check_no_crit(header_json)?
 
     val jwk = json_value_field(json_parse_unique_object(header_json)?, "jwk")
     if json_value_type(jwk) != "object":
@@ -76,7 +77,9 @@ pub fn verify_dpop_proof(
     if not pure_ed25519_verify(pub_bytes, signing_input, sig_bytes):
         return Err("DPoP signature invalid")
 
-    val claims = json_parse_object(payload_json)
+    val claims = match json_parse_claims(payload_json):
+        Ok(found): found
+        Err(reason): return Err("DPoP " + reason)
     if get_claim(claims, "htm") != expected_htm or get_claim(claims, "htu") != expected_htu:
         return Err("DPoP htm/htu binding mismatch")
     val jti = get_claim(claims, "jti")
@@ -87,14 +90,9 @@ pub fn verify_dpop_proof(
         if get_claim(claims, "ath") != expected_ath:
             return Err("DPoP ath access token binding mismatch")
     val iat_raw = get_claim(claims, "iat")
-    var iat_val: i64 = 0
-    var i = 0
-    while i < iat_raw.length():
-        val c = iat_raw.char_at(i).byte_at(0) as i64
-        if c < 48 or c > 57:
-            return Err("DPoP malformed iat")
-        iat_val = iat_val * 10 + (c - 48)
-        i = i + 1
+    val iat_val = match numeric_date_seconds(iat_raw, false):
+        Ok(seconds): seconds
+        Err(_): return Err("DPoP malformed iat")
     if now_sec - iat_val > max_age_sec or iat_val - now_sec > 60:
         return Err("DPoP proof stale or future-dated")
     Ok(thumb)

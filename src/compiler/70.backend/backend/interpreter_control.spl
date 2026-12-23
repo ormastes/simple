@@ -19,7 +19,7 @@ use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
-use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
@@ -275,15 +275,137 @@ fn interp_type_is_optional(t: HirType) -> bool:
         case HirTypeKind.Optional(_): true
         case _: false
 
+# Same `Type::method` key extraction as interpreter_calls.interp_method_key
+# (kept local so this private fix does not expand the module's import header).
+fn _interp_opt_method_key(qualified: text) -> text:
+    val sep = qualified.index_of("::")
+    if sep < 0: return ""
+    val owner = qualified.substring(0, sep)
+    val dot = owner.last_index_of(".")
+    val type_name = if dot >= 0: owner.substring(dot + 1, owner.byte_len()) else: owner
+    "{type_name}{qualified.substring(sep, qualified.byte_len())}"
+
+fn interp_fn_name_return_is_optional(name: text, ctx: EvalContext) -> bool:
+    if name == "": return false
+    val own_opt: HirFunction? = ctx.fn_by_name.get(name)
+    if own_opt.is_some():
+        return interp_type_is_optional(own_opt.unwrap().return_type)
+    if ctx.has_fn_owner:
+        val owner_opt: HirModule? = ctx.fn_owner.get(name)
+        if owner_opt.is_some():
+            for pf_ in owner_opt.unwrap().functions.values():
+                val pf: HirFunction = pf_
+                if pf.name == name:
+                    return interp_type_is_optional(pf.return_type)
+    val dot = name.last_index_of(".")
+    if dot >= 0:
+        val short_name = name.substring(dot + 1, name.byte_len())
+        if short_name != name:
+            return interp_fn_name_return_is_optional(short_name, ctx)
+    false
+
+fn interp_method_key_return_is_optional(mkey: text, ctx: EvalContext) -> bool:
+    if mkey == "": return false
+    val own_opt: HirFunction? = ctx.method_by_key.get(mkey)
+    if own_opt.is_some():
+        return interp_type_is_optional(own_opt.unwrap().return_type)
+    if ctx.has_provider_method_index:
+        val prov_opt: HirFunction? = ctx.provider_method_by_key.get(mkey)
+        if prov_opt.is_some():
+            return interp_type_is_optional(prov_opt.unwrap().return_type)
+    false
+
+fn interp_symbol_fn_return_is_optional(sym_id: i64, ctx: EvalContext) -> bool:
+    if sym_id < 0: return false
+    if ctx.has_fn_by_id:
+        val hit_opt: HirFunction? = ctx.fn_by_id.get(sym_id)
+        if hit_opt.is_some():
+            return interp_type_is_optional(hit_opt.unwrap().return_type)
+    val mod_hit: HirFunction? = ctx.module.functions.get(SymbolId(id: sym_id))
+    if mod_hit.is_some():
+        return interp_type_is_optional(mod_hit.unwrap().return_type)
+    if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
+        if val t = sym.type_:
+            match t.kind:
+                case HirTypeKind.Function(_, ret, _):
+                    return interp_type_is_optional(ret)
+                case _: ()
+        val mkey = _interp_opt_method_key(sym.name)
+        if mkey != "" and interp_method_key_return_is_optional(mkey, ctx):
+            return true
+        if interp_fn_name_return_is_optional(sym.name, ctx):
+            return true
+    false
+
+fn interp_expr_type_name(e: HirExpr, ctx: EvalContext) -> text:
+    if e.has_type_:
+        match e.type_.kind:
+            case HirTypeKind.Named(sym, _): return resolve_sym_name(sym, ctx)
+            case _: return ""
+    var sym_id: i64 = -1
+    match e.kind:
+        case HirExprKind.Var(s): sym_id = s.id
+        case HirExprKind.NamedVar(s, _): sym_id = s.id
+        case _: return ""
+    if sym_id < 0: return ""
+    if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
+        if val t = sym.type_:
+            match t.kind:
+                case HirTypeKind.Named(tsym, _): return resolve_sym_name(tsym, ctx)
+                case _: ()
+    ""
+
 # Lowering leaves `has_type_` false on local receivers (measured 2026-08-24,
-# expression_core.spl `keys`/`values` arm), so fall back to the declared type
-# on the receiver's symbol, the same route that arm uses.
+# expression_core.spl `keys`/`values` arm) and on call / method-call nodes
+# (selfhosted_interp_is_none_on_unnamed_result_refused_2026-12-23), so fall back
+# to the declared type on the receiver's symbol or the callee's return type.
 fn interp_receiver_statically_optional(e: HirExpr, ctx: EvalContext) -> bool:
     if e.has_type_: return interp_type_is_optional(e.type_)
     var sym_id: i64 = -1
     match e.kind:
         case HirExprKind.Var(s): sym_id = s.id
         case HirExprKind.NamedVar(s, _): sym_id = s.id
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.Var(cs):
+                    return interp_symbol_fn_return_is_optional(cs.id, ctx)
+                case HirExprKind.NamedVar(cs, cname):
+                    if interp_symbol_fn_return_is_optional(cs.id, ctx):
+                        return true
+                    return interp_fn_name_return_is_optional(cname, ctx)
+                case _: return false
+        case HirExprKind.MethodCall(inner_recv, mname, _, res):
+            val mid_id: i64 = match res:
+                case MethodResolution.InstanceMethod(_, mid): mid.id
+                case MethodResolution.TraitMethod(_, mid): mid.id
+                case MethodResolution.FreeFunction(fid): fid.id
+                case MethodResolution.StaticMethod(_, mid): mid.id
+                case _: -1
+            if mid_id >= 0:
+                if interp_symbol_fn_return_is_optional(mid_id, ctx):
+                    return true
+            val recv_type_name = interp_expr_type_name(inner_recv, ctx)
+            if recv_type_name != "":
+                if interp_method_key_return_is_optional("{recv_type_name}::{mname}", ctx):
+                    return true
+            return false
+        case HirExprKind.StaticCall(ty, mname, _, res):
+            val mid_id: i64 = match res:
+                case MethodResolution.InstanceMethod(_, mid): mid.id
+                case MethodResolution.TraitMethod(_, mid): mid.id
+                case MethodResolution.FreeFunction(fid): fid.id
+                case MethodResolution.StaticMethod(_, mid): mid.id
+                case _: -1
+            if mid_id >= 0:
+                if interp_symbol_fn_return_is_optional(mid_id, ctx):
+                    return true
+            val type_name = match ty.kind:
+                case HirTypeKind.Named(tsym, _): resolve_sym_name(tsym, ctx)
+                case _: ""
+            if type_name != "":
+                if interp_method_key_return_is_optional("{type_name}::{mname}", ctx):
+                    return true
+            return false
         case _: return false
     if sym_id < 0: return false
     if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
@@ -814,7 +936,7 @@ impl InterpreterBackendImpl:
                     if target_name == "" or target_name == idx_name or (end_var_name != "" and target_name == end_var_name):
                         return Ok(false)
                     val target_binding: ResolvedBinding = ctx.env.resolve_binding(target_name)
-                    if target_binding.value.is_none():
+                    if target_binding.value.is_none() or target_binding.scope_index < 0 or idx_binding.scope_index < 0:
                         return Ok(false)
                     val target_val = target_binding.value.unwrap()
 
@@ -996,7 +1118,7 @@ impl InterpreterBackendImpl:
         val arr_owned = ctx.env.owns_array(arr_name, ctx.env.resolve_binding_peek(arr_name).scope_index)
         val s_binding: ResolvedBinding = ctx.env.resolve_binding(s_name)
         val arr_binding: ResolvedBinding = ctx.env.resolve_binding(arr_name)
-        if s_binding.value.is_none() or arr_binding.value.is_none():
+        if s_binding.value.is_none() or arr_binding.value.is_none() or s_binding.scope_index < 0 or arr_binding.scope_index < 0 or idx_binding.scope_index < 0:
             return Ok(false)
         var cur_s: i64 = 0
         match s_binding.value.unwrap():
@@ -1634,10 +1756,10 @@ impl InterpreterBackendImpl:
                         return Ok(cleared)
                     case "pop":
                         if elements.len() == 0:
-                            return Err(BackendError.runtime_error("pop on empty array", Some(span)))
+                            return Ok(backend_value_option_v1(None))
                         val popped = elements[elements.len() - 1]
                         self.write_back(receiver, backend_value_array_v1(elements.slice(0, elements.len() - 1)), ctx, span)?
-                        return Ok(popped)
+                        return Ok(backend_value_option_v1(Some(popped)))
                     case "reverse":
                         var rev: [Value] = []
                         var ri = elements.len() - 1
@@ -1893,10 +2015,10 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_array_v1(rev2))
                     case "first":
                         if a.len() == 0:
-                            return Ok(if elements.len() == 0: Value.Nil else: elements[0])
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[0])))
                     case "last":
                         if a.len() == 0:
-                            return Ok(if elements.len() == 0: Value.Nil else: elements[elements.len() - 1])
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[elements.len() - 1])))
                     case "count_of":
                         if a.len() == 1:
                             var cnt_i = 0
@@ -2056,8 +2178,14 @@ impl InterpreterBackendImpl:
             case Value.Int(n):
                 # Integers are i64 in the interpreter: same-width casts are identity.
                 match method_name:
-                    case "to_text": return Ok(backend_value_string_v1(n.to_text()))
-                    case "to_string": return Ok(backend_value_string_v1(n.to_text()))
+                    case "to_text":
+                        if interp_hir_expr_unsigned_ctx(receiver, ctx):
+                            return Ok(backend_value_string_v1(interp_u64_to_text(n)))
+                        return Ok(backend_value_string_v1(n.to_text()))
+                    case "to_string":
+                        if interp_hir_expr_unsigned_ctx(receiver, ctx):
+                            return Ok(backend_value_string_v1(interp_u64_to_text(n)))
+                        return Ok(backend_value_string_v1(n.to_text()))
                     case "chr" | "to_char":
                         if a.len() == 0:
                             return Ok(backend_value_string_v1(char_from_code_inline(n)))
@@ -2072,7 +2200,7 @@ impl InterpreterBackendImpl:
                     case "to_u16": return Ok(backend_value_int_v1(n & 65535))
                     case "to_i8": return Ok(backend_value_int_v1(((n & 255) ^ 128) - 128))
                     case "to_u8": return Ok(backend_value_int_v1(n & 255))
-                    case "to_f64" | "to_float": return Ok(backend_value_float_v1(n as f64))
+                    case "to_f64" | "to_float": return Ok(backend_value_float_v1(interp_int_to_f64(n, interp_hir_expr_unsigned_ctx(receiver, ctx))))
                     case "to_bool": return Ok(backend_value_bool_v1(n != 0))
                     case "abs": return Ok(backend_value_int_v1(if n < 0: 0 - n else: n))
                     case _: ()
@@ -2121,6 +2249,13 @@ impl InterpreterBackendImpl:
                     if val x = inner:
                         return Ok(x)
                     return Ok(a[0])
+                if a.len() == 1 and method_name == "expect":
+                    if val x = inner:
+                        return Ok(x)
+                    val expect_msg = match a[0]:
+                        case Value.String(ms): ms
+                        case _: "expect of None"
+                    return Err(BackendError.runtime_error(expect_msg, Some(span)))
             case Value.Result(ok, err):
                 if a.len() == 0:
                     match method_name:

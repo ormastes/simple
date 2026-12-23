@@ -1,0 +1,154 @@
+# Window gesture geometry: drag, edge/corner resize and snap zones.
+#
+# Pure state machine. The host reports raw pointer events in desktop
+# coordinates; each step returns the geometry, snap preview and readout text to
+# paint. Hosts (wm.js through ui_routes.spl) only forward events and apply the
+# result; no host computes window geometry.
+
+use common.ui.window_scene.{SharedWmRect, shared_wm_clamp_rect_origin}
+
+val WM_GESTURE_MIN_WIDTH: i32 = 200
+val WM_GESTURE_MIN_HEIGHT: i32 = 120
+val WM_SNAP_EDGE_THRESHOLD: i32 = 34
+val WM_SNAP_GAP: i32 = 10
+val WM_SNAP_TASKBAR_RESERVE: i32 = 68
+
+struct WmGestureState:
+    active: bool
+    kind: text            # "drag" | "resize"
+    surface_id: text
+    source: text          # wire `source` of the window, echoed into the commit
+    direction: text       # resize handle: any of n/s/e/w, or a corner such as "nw"
+    start_x: i32
+    start_y: i32
+    last_x: i32           # last pointer position seen while the button was held
+    last_y: i32
+    origin: SharedWmRect
+    moved: bool           # the pointer left its start position at least once
+
+struct WmGestureStep:
+    phase: text           # "begin" | "move" | "end" | "cancel"
+    rect: SharedWmRect    # geometry to paint now
+    changed: bool         # paint and commit rect: the pointer has moved. Not "differs from the
+                          # origin", because the host may have painted another rect since.
+    snap_zone: text       # "" | "left" | "right" | "full"
+    snap_rect: SharedWmRect
+    state: WmGestureState # state for the next step
+
+fn _wm_gesture_max(a: i32, b: i32) -> i32:
+    if a > b: a else: b
+
+fn _wm_gesture_min(a: i32, b: i32) -> i32:
+    if a < b: a else: b
+
+fn _wm_gesture_rect(x: i32, y: i32, width: i32, height: i32) -> SharedWmRect:
+    SharedWmRect(x: x, y: y, width: width, height: height)
+
+# Area a window may occupy: the desktop above the taskbar.
+fn _wm_gesture_work_area(desktop_w: i32, desktop_h: i32) -> SharedWmRect:
+    _wm_gesture_rect(0, 0, desktop_w, _wm_gesture_max(0, desktop_h - WM_SNAP_TASKBAR_RESERVE))
+
+pub fn wm_gesture_idle() -> WmGestureState:
+    WmGestureState(active: false, kind: "", surface_id: "", source: "", direction: "", start_x: 0, start_y: 0, last_x: 0, last_y: 0, origin: _wm_gesture_rect(0, 0, 0, 0), moved: false)
+
+@allow(primitive_api)  # raw host pointer position in desktop pixels, same unit as SharedWmRect
+pub fn wm_gesture_begin(kind: text, surface_id: text, source: text, direction: text, x: i32, y: i32, origin: SharedWmRect) -> WmGestureState:
+    WmGestureState(active: true, kind: kind, surface_id: surface_id, source: source, direction: direction, start_x: x, start_y: y, last_x: x, last_y: y, origin: origin, moved: false)
+
+@allow(primitive_api)  # pointer delta and desktop size in desktop pixels, same unit as SharedWmRect
+pub fn wm_gesture_drag_rect(origin: SharedWmRect, dx: i32, dy: i32, desktop_w: i32, desktop_h: i32) -> SharedWmRect:
+    """Origin moved by the pointer delta, kept inside the work area."""
+    shared_wm_clamp_rect_origin(
+        _wm_gesture_rect(origin.x + dx, origin.y + dy, origin.width, origin.height),
+        _wm_gesture_work_area(desktop_w, desktop_h)
+    )
+
+@allow(primitive_api)  # pointer delta and desktop size in desktop pixels, same unit as SharedWmRect
+pub fn wm_gesture_resize_rect(origin: SharedWmRect, direction: text, dx: i32, dy: i32, desktop_w: i32, desktop_h: i32) -> SharedWmRect:
+    """Only the grabbed edges move. An edge stops at the border of the work
+    area (or where it already was, if outside) and at the minimum window size."""
+    val area = _wm_gesture_work_area(desktop_w, desktop_h)
+    var left = origin.x
+    var top = origin.y
+    var right = origin.x + origin.width
+    var bottom = origin.y + origin.height
+    if direction.contains("e"):
+        right = _wm_gesture_max(_wm_gesture_min(right + dx, _wm_gesture_max(right, area.width)), left + WM_GESTURE_MIN_WIDTH)
+    if direction.contains("s"):
+        bottom = _wm_gesture_max(_wm_gesture_min(bottom + dy, _wm_gesture_max(bottom, area.height)), top + WM_GESTURE_MIN_HEIGHT)
+    if direction.contains("w"):
+        left = _wm_gesture_min(_wm_gesture_max(left + dx, _wm_gesture_min(left, 0)), right - WM_GESTURE_MIN_WIDTH)
+    if direction.contains("n"):
+        top = _wm_gesture_min(_wm_gesture_max(top + dy, _wm_gesture_min(top, 0)), bottom - WM_GESTURE_MIN_HEIGHT)
+    _wm_gesture_rect(left, top, right - left, bottom - top)
+
+@allow(primitive_api)  # raw pointer position and desktop size in desktop pixels
+pub fn wm_snap_zone_at(x: i32, y: i32, desktop_w: i32) -> text:
+    """Snap zone under the pointer, or "" when it is away from every edge."""
+    if y <= WM_SNAP_EDGE_THRESHOLD:
+        return "full"
+    if x <= WM_SNAP_EDGE_THRESHOLD:
+        return "left"
+    if x >= desktop_w - WM_SNAP_EDGE_THRESHOLD:
+        return "right"
+    ""
+
+@allow(primitive_api)  # desktop size in desktop pixels, same unit as SharedWmRect
+pub fn wm_snap_zone_rect(zone: text, desktop_w: i32, desktop_h: i32) -> SharedWmRect:
+    """Window rect for a snap zone; an unknown zone has zero size."""
+    val height = _wm_gesture_max(240, desktop_h - WM_SNAP_TASKBAR_RESERVE - WM_SNAP_GAP * 2)
+    val half = _wm_gesture_max(300, (desktop_w - WM_SNAP_GAP * 3 + 1) / 2)
+    if zone == "left":
+        return _wm_gesture_rect(WM_SNAP_GAP, WM_SNAP_GAP, half, height)
+    if zone == "right":
+        return _wm_gesture_rect(_wm_gesture_max(WM_SNAP_GAP, desktop_w - half - WM_SNAP_GAP), WM_SNAP_GAP, half, height)
+    if zone == "full":
+        return _wm_gesture_rect(WM_SNAP_GAP, WM_SNAP_GAP, _wm_gesture_max(420, desktop_w - WM_SNAP_GAP * 2), height)
+    _wm_gesture_rect(0, 0, 0, 0)
+
+pub fn wm_snap_zone_label(zone: text) -> text:
+    if zone == "left":
+        return "Snap left"
+    if zone == "right":
+        return "Snap right"
+    if zone == "full":
+        return "Fill workspace"
+    ""
+
+pub fn wm_snap_zone_hint(zone: text) -> text:
+    if zone == "left":
+        return "Release or press Left"
+    if zone == "right":
+        return "Release or press Right"
+    if zone == "full":
+        return "Release or press Up"
+    ""
+
+pub fn wm_gesture_readout(rect: SharedWmRect) -> text:
+    "{rect.width} x {rect.height}"
+
+@allow(primitive_api)  # raw pointer position and desktop size in desktop pixels; released is the button state
+pub fn wm_gesture_step(state: WmGestureState, x: i32, y: i32, desktop_w: i32, desktop_h: i32, released: bool) -> WmGestureStep:
+    """One pointer move (or release) of the active gesture. A release over a
+    snap zone ends in that zone's rect. A press and release without movement
+    changes nothing, so clicking a titlebar near the top edge never snaps."""
+    val none = _wm_gesture_rect(0, 0, 0, 0)
+    if not state.active:
+        return WmGestureStep(phase: "cancel", rect: none, changed: false, snap_zone: "", snap_rect: none, state: wm_gesture_idle())
+    val dx = x - state.start_x
+    val dy = y - state.start_y
+    val moved = state.moved or dx != 0 or dy != 0
+    var rect = state.origin
+    var zone = ""
+    var snap_rect = none
+    if moved:
+        if state.kind == "resize":
+            rect = wm_gesture_resize_rect(state.origin, state.direction, dx, dy, desktop_w, desktop_h)
+        else:
+            rect = wm_gesture_drag_rect(state.origin, dx, dy, desktop_w, desktop_h)
+            zone = wm_snap_zone_at(x, y, desktop_w)
+            snap_rect = wm_snap_zone_rect(zone, desktop_w, desktop_h)
+            if released and zone != "":
+                rect = snap_rect
+    val next = if released: wm_gesture_idle() else: WmGestureState(active: true, kind: state.kind, surface_id: state.surface_id, source: state.source, direction: state.direction, start_x: state.start_x, start_y: state.start_y, last_x: x, last_y: y, origin: state.origin, moved: moved)
+    WmGestureStep(phase: if released: "end" else: "move", rect: rect, changed: moved, snap_zone: zone, snap_rect: snap_rect, state: next)

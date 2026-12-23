@@ -92,6 +92,28 @@ fn narrow_int_pow_wraps_to_declared_width_on_both_lanes() {
     assert_eq!(jit.trim(), NARROW_WRAP_EXPECTED, "JIT must narrow ** like the interpreter");
 }
 
+/// The JIT used one `imul` for each step of the exponent and read a u64
+/// exponent of 2^63 or more as negative.
+#[test]
+fn large_exponents_agree_on_both_lanes() {
+    let src = r#"
+fn p(b: i64, e: i64) -> i64:
+    b ** e
+fn q(b: u64, e: u64) -> u64:
+    b ** e
+fn main() -> i64:
+    print "{p(2, 4294967296)} {p(3, 4294967297)} {p(-1, 9223372036854775807)}"
+    val one: u64 = 1
+    val three: u64 = 3
+    val top: u64 = one << 63
+    print "{q(one, top) == one} {q(three, top + one) == three}"
+    0
+"#;
+    let expected = "0 7473929035676909571 -1\ntrue true";
+    assert_eq!(run_interpreter(src).trim(), expected);
+    assert_eq!(run_jit(src).trim(), expected);
+}
+
 #[test]
 fn semantics_and_interpreter_reject_negative_integer_exponents() {
     for exp in [-1, -3, i64::MIN] {
