@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** OPEN (mitigated 2026-12-22: `up` under 8 ms, hover at the line; `down` 35-45 -> 8.2-11.2 ms, still over, see "Remaining")
+- **Status:** OPEN (mitigated 2026-12-22: `down` about 51 -> 11 ms, over the 8 ms target; see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
@@ -106,6 +106,10 @@ absolute times drift with host load, the new/base ratio for `down` is 0.21-0.25)
 | host loop `move` (first hover after a click) | 11.3-14.4 ms | 7.0-9.5 ms |
 | `update_state(down)` / `(up)` | 8.0-9.6 / 5.1-6.3 ms | 2.1-2.5 / 1.3-1.5 ms |
 
+The landed commits, 3 alternating runs on a slower host: `down` 50.7-51.8 ->
+10.9-11.5 ms, `up` 15.0-15.4 -> 7.4-7.8 ms, first hover after a click
+16.1-16.6 -> 9.1-9.5 ms. `down` misses the 8 ms target.
+
 - `down` was mostly not layout. `host_taskbar_runtime_focus` rebuilt and
   diffed the window tree on every click to set `visible` on an already visible
   window (`_set_surface_visible` now returns early; the rebuild also dropped
@@ -120,12 +124,23 @@ absolute times drift with host load, the new/base ratio for `down` is 0.21-0.25)
 - `apply_host_wm_runtime_command` no longer activates the surface twice, so a
   body click records one `surface_focus` access event instead of two.
 
+Side effects, kept on purpose:
+
+- A click on an already visible window no longer calls `update_surface_tree`,
+  so it records no lifecycle events and no changelog entry. No surface changed;
+  the click is still recorded as `surface_focus` and `mouse_down`.
+- `widget_dispatch_pointer_up` clears `ui_scrollbar_dragging` for every caller,
+  not only through `handle_pointer`. A release ends every kind of press.
+- When `host_taskbar_runtime_focus` returns an error, the surface is not
+  activated first. A refused focus changes nothing.
+
 Regression check: `test/01_unit/lib/nogc_sync_mut/ui/session_pointer_press_reuse_spec.spl`
+(with the layout revision dropped from the cache key, 5 of its 7 cases fail)
 and the covered-titlebar case in `window_scene_content_hit_migration_spec.spl`.
 
 ## Remaining
 
-- `down` is still over the 8 ms target (best run 8.2 ms). Largest pieces left:
+- `down` is still over the 8 ms target. Largest pieces left:
   the per-event scene rebuild below, `update_state` (~2 ms) and the focus
   command (~0.8 ms).
 - `_host_wm_scene_from_session` (~1.9 ms) and `UISession.dispatch_to_surface`
@@ -168,3 +183,9 @@ Still open: `tls_serve_loop.spl` starts one handler thread per connection with t
 same `server`, which owns the one `UISession`. The spec shares the session in one
 thread; it does not show whether the threads really share the object, or whether
 their other session writes are safe if they do.
+
+Also open, not fixed: `ui_pressed` and `ui_captured_id` live in the process-wide
+widget store. When two connections press content of the same surface at the same
+time, the second press clears the first one's capture, so the first release no
+longer matches its press. This was so before the 2026-12-22 changes. The fix is
+the same as for the press origin: keep the capture per connection.
