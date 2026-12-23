@@ -39,10 +39,19 @@ Expected: rc 0, and the program prints `a`.
    | `SIMPLE_BINARY` set to a script that prints a message and exits 7 | the script | that message |
    | `SIMPLE_BINARY` set to the Rust seed | the seed | `native backend 'llvm' is not available in this build` |
 
-   Still open. `driver_api_native_single.spl` has a function of the same name that compiles in process; whether the
-   CLI can use it was not tried.
-2. **The reason was lost.** A child that cannot start leaves no output, and the exit code was not reported. Fixed in
-   source: the error now names the child and its exit code. Spec: `test/01_unit/compiler/driver/compile_delegation_guard_spec.spl`.
-   Not yet run on a Stage 2 built from the fix.
+   Still open. The dispatcher (`src/app/io/_CliCompile/compile_opt_and_driver.spl`) has a route that compiles in process. The same
+   Stage 2 takes it with two other forms, and both fail:
+
+   | Form | Result |
+   |---|---|
+   | `--backend=llvm --layout-optimize` | rc 1, llc: `invalid redefinition of function '__simple_main'`; the module defines `main` twice |
+   | `--backend=llvm-lib` | rc 1, `PLUG-E-NOTFOUND`: not in the installed backend composition |
+
+   So on this Stage 2 `compile` with LLVM fails in every form tried. `native-build --backend llvm` and `compile --backend=cranelift` work.
+   The second `main` is `selfhosted_inprocess_llvm_compile_defines_main_twice_2026-12-23`. It must be fixed before plain `llvm` can use this route.
+2. **The reason was lost.** A child that cannot start, or is killed, may leave no output, or only an unrelated warning, and
+   the exit code was not reported. In the source every failure of a delegated compile now names the child and its exit code,
+   with its output if there is any. Spec: `test/01_unit/compiler/driver/compile_delegation_guard_spec.spl`.
+   Not yet run on a Stage 2 built from the change.
 
 Lane R1 saw the same empty error for its own programs with both Stage 2 files and `ld.lld` first on PATH.

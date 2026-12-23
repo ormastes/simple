@@ -27,12 +27,23 @@ temporary name, so a failed link does not touch the old program. The missing hit
 
 S2A on `test/fixtures/repro/vpclean_l3/stage2_struct_push.spl`: the table in the bug doc. A script in place of the
 child compiler received `compile <file> --backend=llvm --native --opt-level=3 --release -o <out>`.
-`compile_delegation_guard_spec` on the seed: 8/8; the new example fails on the source without the fix.
+`compile_delegation_guard_spec` on the seed: 9/9.
 
-## Empty error of `native-build --emit-object` without a linker
+The in-process route on S2A, same program: `--backend=llvm --layout-optimize` rc 1 (llc: `invalid redefinition of
+function '__simple_main'`, row `selfhosted_inprocess_llvm_compile_defines_main_twice_2026-12-23`),
+`--backend=llvm-lib` rc 1 (`PLUG-E-NOTFOUND`).
 
-A `--emit-object` build with only `ld.lld-23` on PATH failed with `emit-object relocatable link failed (ld.lld): ` and
-no reason. This is a different defect from the one above. The error now names the linker, its exit code and
-`SIMPLE_RELOCATABLE_LD`. `native_relocatable_link_spec` on the seed: both new examples pass. One older example,
-`rejects unsupported COFF partial-link architectures`, fails with and without this change: it expects ARM64 COFF to be
-refused, and the source now supports it. The new text was not run on a Stage 2.
+Two scripts call `compile --native --backend=llvm` with a compiler they are given, and gain when the route works:
+`scripts/check/check-xray-static-off-identity.shs` and `test/05_perf/port_algorithms/run_port_algorithm_benchmarks.shs`.
+
+## Tool failures that lost the exit code
+
+A `--emit-object` build with only `ld.lld-23` on PATH failed with `emit-object relocatable link failed (ld.lld): ` and no
+reason. This is not the defect above. `--emit-object`, `--emit-archive` and the shared-library build now name the program,
+its exit code and its output. Exit code -1 means that the program could not start or was killed; the seed does not tell
+these apart. On the seed `native_packaging_tool_failure_spec` (2/2) starts a missing linker and a missing archiver through
+the functions that `--emit-object` and `--emit-archive` use. The shared-library build has no spec for this. None of the new
+texts was run on a Stage 2. Similar places in `70.backend`: `backend_tool_failures_drop_exit_code_2026-12-23`.
+
+`native_relocatable_link_spec` is 14/14. Its refusal example used ARM64 COFF, which the source supports on purpose
+(`windows_arm64_mingw_cross_config_gaps_2026-11-17`, item 4). It now uses RISC-V, and a new example checks the ARM64 arguments.

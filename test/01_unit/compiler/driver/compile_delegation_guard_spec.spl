@@ -26,11 +26,25 @@ use compiler.driver.driver_public_shared.{
     compile_delegation_guard_message,
     is_same_binary_path
 }
+use compiler.driver.driver_api_types.{child_failure_text}
 use compiler.driver.driver_public_compile_backends.{aot_native_file_with_backend}
 use std.io_runtime.{env_get_nullable, env_set, file_read}
 
 fn check(condition: bool):
     expect condition == true
+
+# The single error of an LLVM compile whose child compiler is `child`.
+fn delegated_llvm_error(child: text) -> text:
+    val saved_binary = env_get_nullable("SIMPLE_BINARY") ?? ""
+    val saved_marker = env_get_nullable("SIMPLE_COMPILE_DELEGATED") ?? ""
+    env_set("SIMPLE_BINARY", child)
+    env_set("SIMPLE_COMPILE_DELEGATED", "")
+    val result = aot_native_file_with_backend("main.spl", "lane-c1-out", "llvm", false, 0)
+    env_set("SIMPLE_BINARY", saved_binary)
+    env_set("SIMPLE_COMPILE_DELEGATED", saved_marker)
+    val errors = result.get_errors()
+    expect(errors.len()).to_equal(1)
+    errors[0]
 
 describe "compile delegation guard (fork-bomb regression)":
     # @manual scenario evidence
@@ -100,14 +114,16 @@ describe "compile delegation guard (fork-bomb regression)":
     it "names the child compiler and its exit code when it cannot start":
         # @req REQ-SSPEC-COMPILER
         step("Delegate an LLVM compile to a compiler that does not exist")
-        val saved_binary = env_get_nullable("SIMPLE_BINARY") ?? ""
-        val saved_marker = env_get_nullable("SIMPLE_COMPILE_DELEGATED") ?? ""
-        env_set("SIMPLE_BINARY", "lane-c1-no-such-simple")
-        env_set("SIMPLE_COMPILE_DELEGATED", "")
-        val result = aot_native_file_with_backend("main.spl", "lane-c1-out", "llvm", false, 0)
-        env_set("SIMPLE_BINARY", saved_binary)
-        env_set("SIMPLE_COMPILE_DELEGATED", saved_marker)
-        val errors = result.get_errors()
-        expect(errors.len()).to_equal(1)
-        expect(errors[0]).to_contain("'lane-c1-no-such-simple' failed with exit code")
-        expect(errors[0]).to_contain("produced no diagnostic")
+        val message = delegated_llvm_error("lane-c1-no-such-simple")
+        expect(message).to_contain("'lane-c1-no-such-simple' failed with exit code -1")
+        expect(message).to_contain("it could not start, or was killed")
+
+    it "names the child compiler and its exit code when it printed something":
+        # @req REQ-SSPEC-COMPILER
+        step("Delegate to a program that prints a message and fails")
+        val message = delegated_llvm_error("ls")
+        expect(message).to_contain("'ls' failed with exit code")
+        expect(message).to_contain("ls: ")
+        step("A killed child that left only a warning")
+        expect(child_failure_text("simple", -1, "warning: something minor\n")).to_equal(
+            "'simple' failed with exit code -1:\nwarning: something minor")
