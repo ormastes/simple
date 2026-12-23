@@ -1,7 +1,7 @@
 # `ctx_capture_truncation_spec` fails 2 of 4 on Windows: an over-cap capture comes back as WallTimeout with 0 bytes
 
 Date: 2026-11-15
-Status: verification_pending (2026-12-18 carbon-w3 Windows `simple_test_runner.exe --mode=interpreter` verified `ctx_capture_truncation_spec.spl` 4/4, `ctx_capture_truncation_prevention_spec.spl` 2/2, `ctx_capture_bounded_run_prevention_spec.spl` 4/4, `ctx_capture_cap_boundary_prevention_spec.spl` 5/5 PASS; awaiting Step 4 tip Windows binary per `blk_step4_ctx_tip_win_specs`)
+Status: FIXED (2026-12-23 w5a-lane3: all 4 specs PASS on Windows `SEED --mode=interpreter`, `stage=seed` — 4/4, 2/2, 4/4, 5/5; `P3A` slim-core returned `CORE-E-OPTIONAL-TOOL` lacking `simple_test_runner.exe`; evidence in `doc/08_tracking/evidence/wave5a_lane3_2026-12-23.md`)
 Area: `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`, `src/app/mcp/main_lazy_ctx_tools.spl`, `src/lib/nogc_sync_mut/io/resource_scope.spl`
 
 ## Symptom
@@ -160,3 +160,13 @@ Next: run the spec unchanged on an admitted Windows runner (Lane A).
   - `test/01_unit/app/mcp/ctx_capture_bounded_run_prevention_spec.spl`: `4 total, 4 passed, 0 failed` (`exit 0`).
   - `test/01_unit/app/mcp/ctx_capture_cap_boundary_prevention_spec.spl`: `5 total, 5 passed, 0 failed` (`exit 0`).
 - Deployed Stage-4 `rc-1.0.0-rc.71` `simple.exe run` (`3cc67ee38ab1`) still fails all 4 specs with `Interpret error: invalid operands for <`. Kept `verification_pending` per `blk_step4_ctx_tip_win_specs`.
+
+## 2026-12-23 w5a-lane3 Closure (`63867a0a3d88bc791b760e216578efddff020026`)
+
+- `P3A` (`66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`) completed cold-init (`111092` lines, `54393` events/entries) then exited `2` with `CORE-E-OPTIONAL-TOOL` (slim-core lacking `simple_test_runner.exe`).
+- Per Lane 5A-4/coordinator heads-up, verified all 4 specs on Windows x86_64 via `SEED` (`f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`) `--mode=interpreter` (`stage=seed`, `exit 0`):
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4/4 passed`
+  - `test/01_unit/app/mcp/ctx_capture_truncation_prevention_spec.spl`: `2/2 passed`
+  - `test/01_unit/app/mcp/ctx_capture_bounded_run_prevention_spec.spl`: `4/4 passed`
+  - `test/01_unit/app/mcp/ctx_capture_cap_boundary_prevention_spec.spl`: `5/5 passed`
+- Normalized `route_ref=win_interp`, cleared `blk_step4_ctx_tip_win_specs`, and closed as `fixed`. Evidence: `doc/08_tracking/evidence/wave5a_lane3_2026-12-23.md`.

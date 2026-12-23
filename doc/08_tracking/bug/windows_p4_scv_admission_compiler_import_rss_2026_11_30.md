@@ -1,6 +1,6 @@
 # P4 source admission and compiler imports block ABI regression execution
 
-Status: fix-implemented-verification-pending (PR #17787 memo fix landed in `ae6b78f3`, Stage 4 native re-measure pending).
+Status: verification_pending (PR #17787 memo fix landed in `ae6b78f3`, Stage 4 native re-measure pending for `5C-4b`).
 
 ## Reproduction and immutable evidence
 
@@ -33,3 +33,9 @@ This bug records both phase costs with a clear boundary. It does not mark the AB
 
 - Re-verified `test/01_unit/lib/scv/compile_source_inventory_decode_once_spec.spl` on Windows x86_64 (`cargo-w1/debug/simple.exe run`): `4 examples, 0 failures` (exit 0).
 - Held at `fix-implemented-verification-pending` under `blk_w4_p4_rebuilt_scv_remeasure`: deployed Stage-4 binary (`rc.71`) still predates `ae6b78f3`, so rebuilt P4 cold SCV / closure RSS re-measure remains pending.
+
+## 2026-12-23 w5a-lane3 Update (`63867a0a3d88bc791b760e216578efddff020026`)
+
+- `P3A` (`66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`) exited `2` with `CORE-E-OPTIONAL-TOOL` (slim-core).
+- `SEED` (`f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`) `--mode=interpreter` (`stage=seed`) passed `compile_source_inventory_decode_once_spec.spl` (`4/4`) and `inventory_cold_init_zero_dict_copy_spec.spl` (`3/3`). No full compiler-closure import attempted.
+- Normalized `w4_p4_cold_scv_remeasure` `route_ref=primary`; kept `verification_pending` for `5C-4b`. Evidence: `doc/08_tracking/evidence/wave5a_lane3_2026-12-23.md`.
