@@ -108,3 +108,15 @@ Both check that a file with nothing executed and nothing skipped still fails.
 `rt_process_exists` is repaired (6916e02fecf). `process_exists_native_spec.spl` with SIMPLE_NATIVE_COMPILER set to rc.78:
 1/1; with the change of `src/runtime` taken back 0/1, because the build ends at the link. The other 181 functions wait
 for a design decision; the record counts them by file.
+
+## Rows that stay open, with the missing step
+
+- `stage2_nvfs_posix_driver_dbfs_namespace_and_lambda_slot_mir_2026-12-17`: the native build with rc.78 (LLVM, core-C
+  bundle, 2026 s) links and runs, 20 of 20 checks. Missing: the Stage 4 matrix that the blocker names.
+- `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11`: rc.78 finds and starts a software Vulkan device.
+  Missing: a buffer written and read back in the self-hosted interpreter.
+- `seed_array_option_local_memory_growth_2026-12-11`: a returned wide or list Option still grows under the seed JIT, and
+  all three kinds of Option in a seed native build. Numbers in the row.
+- `a174_aggregate_receiver_provenance_2026_10_16`: a program with the real `SdnDatabase` is right natively (rc.78,
+  core-C bundle, 1504 s). The two specs that the row names contain their own `SdnDatabase` and never reach the repaired
+  line. Missing: a native spec that uses the real class.
