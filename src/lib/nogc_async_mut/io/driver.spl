@@ -28,10 +28,14 @@ driver.close()
 
 use std.io.net_backend.{NetBackendCapabilities, net_backend_capabilities}
 use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_async_mut.io.wait_rows.{WaitRows}
 
 val ERR_UNSUPPORTED: i64 = -38
 
+# A row whose operation ended in the running poll; it is compacted at the end.
+val _OP_DONE: i64 = 0
 val _OP_ACCEPT: i64 = 1
+val _ACCEPT_RETRY_MS: i64 = 100
 val _OP_RECV: i64 = 2
 val _OP_SEND: i64 = 3
 val _OP_SENDFILE: i64 = 4
@@ -47,6 +51,7 @@ val _OP_UDP_SEND: i64 = 13
 val _OP_UDP_BIND: i64 = 14
 val _OP_SEND_BYTES: i64 = 15
 val _OP_UDP_SEND_BYTES: i64 = 16
+val _OP_RECV_RAW: i64 = 17
 
 # One timer wait may use only the remaining caller budget and the next
 # deadline. The helper is private; source-context tests supply exact clocks.
@@ -144,16 +149,7 @@ pub fn probe_tcp_peer(fd: i64) -> TcpPeerProbe:
     tcp_peer_probe_from_code(code)
 
 class IoDriver:
-    _p_id: [i64]
-    _p_type: [i64]
-    _p_fd: [i64]
-    _p_fd2: [i64]
-    _p_data: [text]
-    _p_size: [i64]
-    _p_offset: [i64]
-    _p_length: [i64]
-    _p_path: [text]
-    _p_time: [i64]
+    _rows: WaitRows
     _c_id: [i64]
     _c_result: [i64]
     _c_flags: [i64]
@@ -172,14 +168,14 @@ class IoDriver:
     _utf8_fds: [i64]
     _utf8_decoders: [ExternalTextDecoder]
     _ev_fd: i64
-    _ev_registered: [i64]
-    _ev_registered_modes: [i64]
+    # Listeners whose accept failed (no free descriptor): not polled until
+    # _accept_resume_ms, or the level-triggered readiness would spin.
+    _accept_paused: [i64]
+    _accept_resume_ms: i64
 
     static fn new() -> IoDriver:
         IoDriver(
-            _p_id: [], _p_type: [], _p_fd: [], _p_fd2: [],
-            _p_data: [], _p_size: [], _p_offset: [], _p_length: [],
-            _p_path: [], _p_time: [],
+            _rows: WaitRows.new(),
             _c_id: [], _c_result: [], _c_flags: [], _c_data: [], _c_fd: [], _c_recv_byte_data: [],
             _next_id: 1, _next_fh: 10000,
             _fh_ids: [], _fh_paths: [], _fh_data: [],
@@ -190,8 +186,7 @@ class IoDriver:
             _utf8_fds: [],
             _utf8_decoders: [],
             _ev_fd: -2,
-            _ev_registered: [],
-            _ev_registered_modes: []
+            _accept_paused: [], _accept_resume_ms: 0
         )
 
     static fn with_depth(depth: i64) -> IoDriver:
@@ -204,16 +199,7 @@ class IoDriver:
 
     me _push_op(op_type: i64, fd: i64, fd2: i64, data: text, size: i64, offset: i64, length: i64, path: text, time_ms: i64) -> i64:
         val id = self._alloc_id()
-        self._p_id.push(id)
-        self._p_type.push(op_type)
-        self._p_fd.push(fd)
-        self._p_fd2.push(fd2)
-        self._p_data.push(data)
-        self._p_size.push(size)
-        self._p_offset.push(offset)
-        self._p_length.push(length)
-        self._p_path.push(path)
-        self._p_time.push(time_ms)
+        self._rows.add(id, op_type, fd, fd2, data, size, offset, length, path, time_ms, self._waits_for_fd(op_type))
         id
 
     me _complete(id: i64, result: i64, flags: i64, data: text):
@@ -314,7 +300,7 @@ class IoDriver:
         result
 
     fn _op_interest_mode(self, op_type: i64) -> i64:
-        if op_type == _OP_ACCEPT or op_type == _OP_RECV or op_type == _OP_UDP_RECV:
+        if op_type == _OP_ACCEPT or op_type == _OP_RECV or op_type == _OP_RECV_RAW or op_type == _OP_UDP_RECV:
             return 0
         if op_type == _OP_SEND or op_type == _OP_SEND_BYTES or op_type == _OP_SENDFILE or op_type == _OP_UDP_SEND or op_type == _OP_UDP_SEND_BYTES:
             return 1
@@ -329,13 +315,24 @@ class IoDriver:
             return current
         2
 
+    # True for the operations that a poll tries only when their descriptor
+    # is ready; every other one is tried at each poll.
+    fn _waits_for_fd(self, op_type: i64) -> bool:
+        op_type == _OP_ACCEPT or op_type == _OP_RECV or op_type == _OP_RECV_RAW or op_type == _OP_SEND or op_type == _OP_SEND_BYTES or op_type == _OP_UDP_RECV
+
     fn _pending_interest_for_fd(self, fd: i64, excluding_op_id: i64) -> i64:
         var mode: i64 = -1
-        var i = 0
-        while i < self._p_id.len() and i < self._p_type.len() and i < self._p_fd.len():
-            if self._p_fd[i] == fd and self._p_id[i] != excluding_op_id:
-                mode = self._merge_interest_modes(mode, self._op_interest_mode(self._p_type[i]))
-            i = i + 1
+        var row = self._rows.first_of_fd(fd)
+        while row >= 0:
+            if self._rows.id_of(row) != excluding_op_id:
+                mode = self._merge_interest_modes(mode, self._op_interest_mode(self._rows.type_of(row)))
+            row = self._rows.next_of(row)
+        # Sends that do not wait (sendfile, UDP) are in the always chain.
+        row = self._rows.first_always()
+        while row >= 0:
+            if self._rows.fd_of(row) == fd and self._rows.id_of(row) != excluding_op_id:
+                mode = self._merge_interest_modes(mode, self._op_interest_mode(self._rows.type_of(row)))
+            row = self._rows.next_of(row)
         mode
 
     me _ev_register_mode(fd: i64, mode: i64):
@@ -345,30 +342,22 @@ class IoDriver:
             self._ev_fd = rt_event_loop_create()
         if self._ev_fd < 0:
             return
-        var i = 0
-        while i < self._ev_registered.len():
-            if self._ev_registered[i] == fd:
-                var next_mode = mode
-                if i < self._ev_registered_modes.len():
-                    next_mode = self._merge_interest_modes(self._ev_registered_modes[i], mode)
-                if i < self._ev_registered_modes.len() and self._ev_registered_modes[i] == next_mode:
-                    return
-                rt_event_loop_deregister(self._ev_fd, fd)
-                if not rt_event_loop_register(self._ev_fd, fd, next_mode, fd, false):
-                    self._ev_registered = self._i64_list_without_value(self._ev_registered, fd)
-                    if i < self._ev_registered_modes.len():
-                        self._ev_registered_modes = self._i64_list_without_index(self._ev_registered_modes, i)
-                    return
-                if i < self._ev_registered_modes.len():
-                    self._ev_registered_modes[i] = next_mode
+        val current = self._rows.registered_mode(fd)
+        if current >= 0:
+            val next_mode = self._merge_interest_modes(current, mode)
+            if current == next_mode:
                 return
-            i = i + 1
+            rt_event_loop_deregister(self._ev_fd, fd)
+            if rt_event_loop_register(self._ev_fd, fd, next_mode, fd, false):
+                self._rows.set_registered_mode(fd, next_mode)
+            else:
+                self._rows.set_registered_mode(fd, -1)
+            return
         if not rt_event_loop_register(self._ev_fd, fd, mode, fd, false):
             rt_event_loop_deregister(self._ev_fd, fd)
             if not rt_event_loop_register(self._ev_fd, fd, mode, fd, false):
                 return
-        self._ev_registered.push(fd)
-        self._ev_registered_modes.push(mode)
+        self._rows.set_registered_mode(fd, mode)
 
     me _ev_register_read(fd: i64):
         self._ev_register_mode(fd, 0)
@@ -379,23 +368,33 @@ class IoDriver:
     me _ev_deregister(fd: i64):
         if self._ev_fd < 0:
             return
-        var found = false
-        var next_registered: [i64] = []
-        var next_modes: [i64] = []
-        var i = 0
-        while i < self._ev_registered.len():
-            if self._ev_registered[i] == fd:
-                found = true
-            else:
-                next_registered.push(self._ev_registered[i])
-                if i < self._ev_registered_modes.len():
-                    next_modes.push(self._ev_registered_modes[i])
-            i = i + 1
-        if not found:
-            return
-        rt_event_loop_deregister(self._ev_fd, fd)
-        self._ev_registered = next_registered
-        self._ev_registered_modes = next_modes
+        if self._rows.registered_mode(fd) >= 0:
+            rt_event_loop_deregister(self._ev_fd, fd)
+            self._rows.set_registered_mode(fd, -1)
+
+    # Descriptors registered with the event loop (tests).
+    fn registered_fds() -> [i64]:
+        self._rows.registered_fds()
+
+    me _pause_accept(fd: i64):
+        self._ev_deregister(fd)
+        self._accept_paused.push(fd)
+        self._accept_resume_ms = self._now_ms() + _ACCEPT_RETRY_MS
+
+    # Polls the paused listeners again when their pause is over. Returns the
+    # milliseconds left of the pause, 0 when none is paused.
+    me _resume_accepts() -> i64:
+        if self._accept_paused.len() == 0:
+            return 0
+        val left = self._accept_resume_ms - self._now_ms()
+        if left > 0:
+            return left
+        while self._accept_paused.len() > 0:
+            val fd = self._accept_paused.pop()
+            val mode = self._pending_interest_for_fd(fd, 0)
+            if mode >= 0:
+                self._ev_register_mode(fd, mode)
+        0
 
     me _ev_complete_fd_interest(fd: i64, completed_op_id: i64):
         val next_mode = self._pending_interest_for_fd(fd, completed_op_id)
@@ -406,8 +405,7 @@ class IoDriver:
             return
         if not rt_event_loop_register(self._ev_fd, fd, next_mode, fd, false):
             return
-        self._ev_registered.push(fd)
-        self._ev_registered_modes.push(next_mode)
+        self._rows.set_registered_mode(fd, next_mode)
 
     me _ready_contains(ready_fds: [i64], fd: i64) -> bool:
         var i = 0
@@ -433,45 +431,15 @@ class IoDriver:
         val mode = self._ready_mode_for(ready_fds, ready_modes, fd)
         mode == 1 or mode == 2
 
-    me _copy_pending(dst: i64, src: i64):
-        if dst == src:
-            return
-        self._p_id[dst] = self._p_id[src]
-        self._p_type[dst] = self._p_type[src]
-        self._p_fd[dst] = self._p_fd[src]
-        self._p_fd2[dst] = self._p_fd2[src]
-        self._p_data[dst] = self._p_data[src]
-        self._p_size[dst] = self._p_size[src]
-        self._p_offset[dst] = self._p_offset[src]
-        self._p_length[dst] = self._p_length[src]
-        self._p_path[dst] = self._p_path[src]
-        self._p_time[dst] = self._p_time[src]
-
-    me _finish_compact_pending(write_idx: i64, total: i64):
-        if write_idx == total:
-            return
-        if write_idx == 0:
-            self._p_id = []
-            self._p_type = []
-            self._p_fd = []
-            self._p_fd2 = []
-            self._p_data = []
-            self._p_size = []
-            self._p_offset = []
-            self._p_length = []
-            self._p_path = []
-            self._p_time = []
-            return
-        self._p_id = self._p_id[0:write_idx]
-        self._p_type = self._p_type[0:write_idx]
-        self._p_fd = self._p_fd[0:write_idx]
-        self._p_fd2 = self._p_fd2[0:write_idx]
-        self._p_data = self._p_data[0:write_idx]
-        self._p_size = self._p_size[0:write_idx]
-        self._p_offset = self._p_offset[0:write_idx]
-        self._p_length = self._p_length[0:write_idx]
-        self._p_path = self._p_path[0:write_idx]
-        self._p_time = self._p_time[0:write_idx]
+    # The rows of a chain from `row` on, as numbers: a chain changes while
+    # its rows are tried.
+    fn _chain_rows(self, first: i64) -> [i64]:
+        var out: [i64] = []
+        var row = first
+        while row >= 0:
+            out.push(row)
+            row = self._rows.next_of(row)
+        out
 
     me _store_recv_bytes(op_id: i64, data: [u8]):
         var i = 0
@@ -507,16 +475,16 @@ class IoDriver:
                         value
 
     me _drop_recv_decoder(fd: i64):
-        var fds: [i64] = []
-        var decoders: [ExternalTextDecoder] = []
         var i = 0
         while i < self._utf8_fds.len():
-            if self._utf8_fds[i] != fd:
-                fds.push(self._utf8_fds[i])
-                decoders.push(self._utf8_decoders[i])
+            if self._utf8_fds[i] == fd:
+                val last = self._utf8_fds.len() - 1
+                self._utf8_fds[i] = self._utf8_fds[last]
+                self._utf8_decoders[i] = self._utf8_decoders[last]
+                self._utf8_fds.pop()
+                self._utf8_decoders.pop()
+                return
             i = i + 1
-        self._utf8_fds = fds
-        self._utf8_decoders = decoders
 
     me _load_recv_bytes(op_id: i64) -> [u8]:
         var i = 0
@@ -536,6 +504,38 @@ class IoDriver:
         self._bytes_pending_ids.push(op_id)
         self._bytes_pending_data.push(data)
 
+    # Every ended byte send must come through here: a kept row is scanned by
+    # each later send.
+    me _drop_send_bytes(op_id: i64):
+        var i = 0
+        while i < self._bytes_pending_ids.len():
+            if self._bytes_pending_ids[i] == op_id:
+                val last = self._bytes_pending_ids.len() - 1
+                self._bytes_pending_ids[i] = self._bytes_pending_ids[last]
+                self._bytes_pending_data[i] = self._bytes_pending_data[last]
+                self._bytes_pending_ids.pop()
+                self._bytes_pending_data.pop()
+                return
+            i = i + 1
+
+    # Writes the stored block of a byte send, or the span of it that
+    # submit_send_span named.
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _write_send_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    me _write_send_bytes(fd: i64, op_id: i64, offset: i64, length: i64) -> i64:
+        var i = 0
+        while i < self._bytes_pending_ids.len() and i < self._bytes_pending_data.len():
+            if self._bytes_pending_ids[i] == op_id:
+                var sent: i64 = 0
+                if offset == 0 and length == self._bytes_pending_data[i].len():
+                    unsafe(capabilities: [ffi]):
+                        sent = rt_io_tcp_write_bytes(fd, self._bytes_pending_data[i])
+                else:
+                    unsafe(capabilities: [ffi]):
+                        sent = rt_io_tcp_write_bytes(fd, self._bytes_pending_data[i][offset:offset + length])
+                return sent
+            i = i + 1
+        0
+
     me _load_send_bytes(op_id: i64) -> [u8]:
         var i = 0
         while i < self._bytes_pending_ids.len() and i < self._bytes_pending_data.len():
@@ -554,14 +554,21 @@ class IoDriver:
         var target = addr
         if port > 0:
             target = "{addr}:{port}"
-        return self._push_op(_OP_CONNECT, 0, 1000, target, 0, 0, 0, "", 0)
+        return self._push_op(_OP_CONNECT, -1, 1000, target, 0, 0, 0, "", 0)
 
     me submit_connect_timeout(addr: text, timeout_ms: i64) -> i64:
-        return self._push_op(_OP_CONNECT, 0, timeout_ms, addr, 0, 0, 0, "", 0)
+        return self._push_op(_OP_CONNECT, -1, timeout_ms, addr, 0, 0, 0, "", 0)
 
     me submit_recv(fd: i64, buf_size: i64) -> i64:
         self._ev_register_read(fd)
         return self._push_op(_OP_RECV, fd, 0, "", buf_size, 0, 0, "", 0)
+
+    # A receive for byte streams: the completion has poll_recv_bytes only,
+    # poll_data stays "". `submit_recv` also decodes UTF-8, which costs time
+    # and memory per byte and must not be used for untrusted bulk input.
+    me submit_recv_raw(fd: i64, buf_size: i64) -> i64:
+        self._ev_register_read(fd)
+        return self._push_op(_OP_RECV_RAW, fd, 0, "", buf_size, 0, 0, "", 0)
 
     me submit_send(fd: i64, data: text) -> i64:
         self._ev_register_write(fd)
@@ -570,6 +577,17 @@ class IoDriver:
     me submit_send_bytes(fd: i64, data: [u8]) -> i64:
         self._ev_register_write(fd)
         val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, 0, data.len(), "", 0)
+        self._store_send_bytes(id, data)
+        return id
+
+    # Sends data[offset .. offset + length] without taking a copy at submit:
+    # the caller keeps `data` unchanged in that range until the completion.
+    # The piece handed to the socket is cut when the send happens.
+    me submit_send_span(fd: i64, data: [u8], offset: i64, length: i64) -> i64:
+        if offset < 0 or length < 0 or offset > data.len() or length > data.len() - offset:
+            return self._push_op(_OP_SEND_BYTES, -1, 0, "", 0, 0, 0, "", 0)
+        self._ev_register_write(fd)
+        val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, offset, length, "", 0)
         self._store_send_bytes(id, data)
         return id
 
@@ -611,26 +629,67 @@ class IoDriver:
 
     me submit_timeout(timeout_ms: i64) -> i64:
         val target = self._now_ms() + timeout_ms
-        return self._push_op(_OP_TIMEOUT, 0, 0, "", 0, 0, 0, "", target)
+        return self._push_op(_OP_TIMEOUT, -1, 0, "", 0, 0, 0, "", target)
 
     # ---- Cancellation ----
 
     me cancel_fd(fd: i64):
         self._ev_deregister(fd)
-        val total = self._p_id.len()
-        var write_idx = 0
-        var i = 0
-        while i < total:
-            if self._p_fd[i] != fd:
-                self._copy_pending(write_idx, i)
-                write_idx = write_idx + 1
-            i = i + 1
-        self._finish_compact_pending(write_idx, total)
+        # The caller closes the descriptor; its number may be reused.
+        self._drop_recv_decoder(fd)
+        for row in self._chain_rows(self._rows.first_of_fd(fd)):
+            self._drop_send_bytes(self._rows.id_of(row))
+            self._rows.remove(row)
+        for row in self._chain_rows(self._rows.first_always()):
+            if self._rows.fd_of(row) == fd:
+                self._drop_send_bytes(self._rows.id_of(row))
+                self._rows.remove(row)
 
     # ---- Batch Control ----
 
     me flush() -> i64:
-        self._p_id.len()
+        self._rows.count()
+
+    # Blocks until a registered descriptor is ready or `timeout_ms` passed
+    # (-1: no limit), and returns at once when an operation needs no
+    # readiness. Completes nothing and allocates nothing: the following
+    # poll_count(max, 0) sees the same readiness. A caller that frees memory
+    # per event waits here, outside the event.
+    me wait_ready(timeout_ms: i64):
+        var wait = timeout_ms
+        var now_ms: i64 = -1
+        # Only timers and operations that need no readiness are in this chain.
+        var i = self._rows.first_always()
+        while i >= 0:
+            if self._rows.type_of(i) != _OP_TIMEOUT:
+                return
+            if now_ms < 0:
+                now_ms = self._now_ms()
+            val left = self._rows.time_of(i) - now_ms
+            if left <= 0:
+                return
+            if wait < 0 or left < wait:
+                wait = left
+            i = self._rows.next_of(i)
+        val accept_pause_ms = self._resume_accepts()
+        if accept_pause_ms > 0 and (wait < 0 or wait > accept_pause_ms):
+            wait = accept_pause_ms
+        if self._ev_fd >= 0:
+            rt_event_loop_poll(self._ev_fd, 64, wait)
+        elif wait > 0:
+            sleep_ms(wait)
+
+    # Drops what the last poll_count returned (received blocks included)
+    # instead of keeping it until the next poll.
+    me release_completions():
+        self._c_id.clear()
+        self._c_result.clear()
+        self._c_flags.clear()
+        self._c_data.clear()
+        self._c_fd.clear()
+        self._c_recv_byte_data.clear()
+        self._recv_byte_ids.clear()
+        self._recv_byte_data.clear()
 
     me poll(max: i64, timeout_ms: i64) -> [IoCompletion]:
         val count = self.poll_count(max, timeout_ms)
@@ -648,16 +707,16 @@ class IoDriver:
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in poll_count", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     me poll_count(max: i64, timeout_ms: i64) -> i64:
-        self._c_id = []
-        self._c_result = []
-        self._c_flags = []
-        self._c_data = []
-        self._c_fd = []
-        self._c_recv_byte_data = []
-        self._recv_byte_ids = []
-        self._recv_byte_data = []
+        self._c_id.clear()
+        self._c_result.clear()
+        self._c_flags.clear()
+        self._c_data.clear()
+        self._c_fd.clear()
+        self._c_recv_byte_data.clear()
+        self._recv_byte_ids.clear()
+        self._recv_byte_data.clear()
 
-        val total = self._p_id.len()
+        val total = self._rows.count()
         if total == 0 or max <= 0:
             return 0
         val poll_started_ms = self._now_ms()
@@ -668,32 +727,32 @@ class IoDriver:
         var has_timer = false
         var min_timer_ms: i64 = 0
         var min_timer_deadline_ms: i64 = 0
-        var timer_only = true
+        val timer_only = self._rows.fd_rows() == 0
         var now_ms: i64 = -1
-        var scan = 0
-        while scan < total:
-            val sot = self._p_type[scan]
-            if sot != _OP_TIMEOUT:
-                timer_only = false
-            if sot == _OP_TIMEOUT:
+        var scan = self._rows.first_always()
+        while scan >= 0:
+            if self._rows.type_of(scan) == _OP_TIMEOUT:
                 if now_ms < 0:
                     now_ms = self._now_ms()
-                val rem = self._p_time[scan] - now_ms
+                val rem = self._rows.time_of(scan) - now_ms
                 if rem <= 0:
                     has_immediate = true
                 elif not has_timer or rem < min_timer_ms:
                     has_timer = true
                     min_timer_ms = rem
-                    min_timer_deadline_ms = self._p_time[scan]
-            elif sot != _OP_ACCEPT and sot != _OP_RECV and sot != _OP_SEND and sot != _OP_SEND_BYTES and sot != _OP_UDP_RECV:
+                    min_timer_deadline_ms = self._rows.time_of(scan)
+            else:
                 has_immediate = true
-            scan = scan + 1
+            scan = self._rows.next_of(scan)
 
         var ev_timeout = timeout_ms
         if has_immediate:
             ev_timeout = 0
         elif has_timer:
             ev_timeout = io_timer_wait_budget_ms_v1(poll_started_ms, self._now_ms(), min_timer_deadline_ms, timeout_ms)
+        val accept_pause_ms = self._resume_accepts()
+        if accept_pause_ms > 0 and (ev_timeout < 0 or ev_timeout > accept_pause_ms):
+            ev_timeout = accept_pause_ms
 
         var ready_fds: [i64] = []
         var ready_modes: [i64] = []
@@ -712,240 +771,250 @@ class IoDriver:
             # the existing host-time owner rather than busy-polling timers.
             sleep_ms(ev_timeout)
 
-        var write_idx = 0
-        var i = 0
-
-        while i < total:
-            if self._c_id.len() >= max:
-                self._copy_pending(write_idx, i)
-                write_idx = write_idx + 1
-                i = i + 1
-                continue
-
-            val ot = self._p_type[i]
-            val fd = self._p_fd[i]
-            val oid = self._p_id[i]
-
-            if fd < 0 and (ot == _OP_ACCEPT or ot == _OP_RECV or ot == _OP_SEND or ot == _OP_SEND_BYTES or ot == _OP_SENDFILE or ot == _OP_CLOSE or ot == _OP_UDP_RECV or ot == _OP_UDP_SEND or ot == _OP_UDP_SEND_BYTES):
-                self._complete_fd(oid, -1, 0, "", fd)
-                i = i + 1
-                continue
-
-            if ot == _OP_ACCEPT:
-                val accept_ready = (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd)
-                if accept_ready:
-                    val a_ms = if has_ev or self._c_id.len() > 0: 1 elif timeout_ms > 0: timeout_ms else: 1
-                    val res = unsafe(capabilities: [ffi]):
-                        rt_io_tcp_accept_timeout(fd, a_ms)
-                    if res >= 0:
-                        self._ev_complete_fd_interest(fd, oid)
-                        self._complete_fd(oid, res, 0, "", fd)
-                        i = i + 1
-                        continue
-
-            elif ot == _OP_SEND:
-                val send_ready = (not has_ev) or self._is_write_ready(ready_fds, ready_modes, fd)
-                if send_ready:
-                    val res = unsafe(capabilities: [ffi]):
-                        rt_io_tcp_write_text(fd, self._p_data[i])
-                    if res > 0 or has_ev:
-                        self._ev_complete_fd_interest(fd, oid)
-                        self._complete_fd(oid, res, 0, "", fd)
-                        i = i + 1
-                        continue
-
-            elif ot == _OP_SEND_BYTES:
-                val send_ready = (not has_ev) or self._is_write_ready(ready_fds, ready_modes, fd)
-                if send_ready:
-                    val bdata = self._load_send_bytes(oid)
-                    var bres: i64 = 0
-                    if bdata.len() > 0:
-                        unsafe(capabilities: [ffi]):
-                            bres = rt_io_tcp_write_bytes(fd, bdata)
-                    if bres > 0 or has_ev:
-                        self._store_send_bytes(oid, [])
-                        self._ev_complete_fd_interest(fd, oid)
-                        self._complete_fd(oid, bres, 0, "", fd)
-                        i = i + 1
-                        continue
-
-            elif ot == _OP_CONNECT:
-                val timeout = if self._p_fd2[i] > 0: self._p_fd2[i] else: 1
-                val addr = self._p_data[i]
-                val connect_fd = unsafe(capabilities: [ffi]):
-                    rt_io_tcp_connect_timeout(addr, timeout)
-                self._complete_fd(oid, connect_fd, 0, "", connect_fd)
-                i = i + 1
-                continue
-
-            elif ot == _OP_RECV:
-                val recv_ready = (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd)
-                if recv_ready:
-                    val bytes = unsafe(capabilities: [ffi]):
-                        rt_io_tcp_read(fd, self._p_size[i])
-                    if bytes == nil:
-                        self._ev_complete_fd_interest(fd, oid)
-                        self._complete_fd(oid, -1, 0, "", fd)
-                        i = i + 1
-                        continue
-                    if bytes!.len() > 0:
-                        val txt = self._recv_text(fd, bytes!)
-                        self._store_recv_bytes(oid, bytes!)
-                        self._ev_complete_fd_interest(fd, oid)
-                        self._complete_fd_bytes(oid, bytes!.len(), 0, txt, fd, bytes!)
-                        i = i + 1
-                        continue
-                    if has_ev:
-                        self._ev_complete_fd_interest(fd, oid)
-                        self._complete_fd(oid, 0, 0, "", fd)
-                        i = i + 1
-                        continue
-
-            elif ot == _OP_OPEN:
-                val path = self._p_path[i]
-                val flags = self._p_fd[i]
-                val create_flag = (flags & 64) != 0
-                val trunc_flag = (flags & 512) != 0
-                val exists = file_exists(path)
-                if exists or create_flag:
-                    if trunc_flag or not exists:
-                        val _ok = file_write(path, "")
-                    val fh = self._next_fh
-                    self._next_fh = fh + 1
-                    self._fh_ids.push(fh)
-                    self._fh_paths.push(path)
-                    self._fh_data.push("")
-                    self._complete(oid, fh, 0, "")
-                else:
-                    self._complete(oid, -2, 0, "")
-                i = i + 1
-                continue
-
-            elif ot == _OP_READ:
-                val fpath = self._find_file_path(fd)
-                if fpath == "":
-                    self._complete_fd(oid, -9, 0, "", fd)
-                else:
-                    val rsize = self._p_size[i]
-                    val roff = self._p_offset[i]
-                    match file_read_text_at(fpath, roff, rsize):
-                        case Ok(chunk):
-                            self._complete_fd(oid, chunk.len(), 0, chunk, fd)
-                        case Err(_):
-                            self._complete_fd(oid, -5, 0, "", fd)
-                i = i + 1
-                continue
-
-            elif ot == _OP_WRITE:
-                val fpath = self._find_file_path(fd)
-                if fpath == "":
-                    self._complete_fd(oid, -9, 0, "", fd)
-                else:
-                    val wdata = self._p_data[i]
-                    val woff = self._p_offset[i]
-                    val written = file_write_text_at(fpath, woff, wdata)
-                    if written < 0:
-                        self._complete_fd(oid, -5, 0, "", fd)
-                    else:
-                        self._complete_fd(oid, written, 0, "", fd)
-                i = i + 1
-                continue
-
-            elif ot == _OP_SENDFILE:
-                val fhandle = self._p_fd2[i]
-                val fpath = self._find_file_path(fhandle)
-                val off = self._p_offset[i]
-                val req_len = self._p_length[i]
-                var chunk = ""
-                if fpath != "":
-                    match file_read_text_at(fpath, off, req_len):
-                        case Ok(c): chunk = c
-                        case Err(_): chunk = ""
-                else:
-                    val content = self._find_file(fhandle)
-                    var end_pos = off + req_len
-                    if end_pos > content.len():
-                        end_pos = content.len()
-                    if off < end_pos:
-                        chunk = content.slice(off, end_pos)
-                val res = unsafe(capabilities: [ffi]):
-                    rt_io_tcp_write_text(fd, chunk)
-                self._complete_fd(oid, res, 0, "", fd)
-                i = i + 1
-                continue
-
-            elif ot == _OP_CLOSE:
-                if self._has_file_handle(fd):
-                    self._remove_file(fd)
-                else:
-                    self._ev_deregister(fd)
-                    self._drop_recv_decoder(fd)
-                    unsafe(capabilities: [ffi]):
-                        rt_io_tcp_close(fd)
-                self._complete(oid, 0, 0, "")
-                i = i + 1
-                continue
-
-            elif ot == _OP_TIMEOUT:
-                # A preceding native/fallback wait or I/O call may have moved
-                # time past the deadline; never reuse the pre-wait sample.
-                now_ms = self._now_ms()
-                if now_ms >= self._p_time[i]:
-                    self._complete(oid, 0, 0, "")
-                    i = i + 1
-                    continue
-
-            elif ot == _OP_FSYNC:
-                val fpath = self._find_file_path(fd)
-                if fpath != "":
-                    val _synced = file_fsync(fpath)
-                self._complete(oid, 0, 0, "")
-                i = i + 1
-                continue
-
-            elif ot == _OP_UDP_SEND:
-                val udp_bytes = text_to_bytes(self._p_data[i])
-                val udp_sent = unsafe(capabilities: [ffi]):
-                    rt_io_udp_send_to(fd, udp_bytes, self._p_path[i])
-                self._complete_fd(oid, udp_sent, 0, "", fd)
-                i = i + 1
-                continue
-
-            elif ot == _OP_UDP_SEND_BYTES:
-                val udp_bytes = self._load_send_bytes(oid)
-                val udp_sent = unsafe(capabilities: [ffi]):
-                    rt_io_udp_send_to(fd, udp_bytes, self._p_path[i])
-                self._store_send_bytes(oid, [])
-                self._complete_fd(oid, udp_sent, 0, "", fd)
-                i = i + 1
-                continue
-
-            elif ot == _OP_UDP_RECV:
-                if (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd):
-                    val udp_result = unsafe(capabilities: [ffi]):
-                        rt_io_udp_recv_from(fd, self._p_size[i])
-                    if udp_result != nil:
-                        val udp_data = udp_result.0
-                        val udp_addr = udp_result.1
-                        # Store raw bytes for binary-safe access via poll_recv_bytes
-                        self._store_recv_bytes(oid, udp_data)
-                        # Store addr in _c_data (text); callers use poll_recv_bytes
-                        # for the payload and poll_data for the peer address.
-                        self._complete_fd_bytes(oid, udp_data.len(), 0, udp_addr, fd, udp_data)
-                        i = i + 1
-                        continue
-
-            else:
-                self._complete(oid, ERR_UNSUPPORTED, 0, "")
-                i = i + 1
-                continue
-
-            self._copy_pending(write_idx, i)
-            write_idx = write_idx + 1
-            i = i + 1
-
-        self._finish_compact_pending(write_idx, total)
+        # The always chain first (timers, files, connects, in the order of
+        # submission), then the rows of the ready descriptors: a poll does
+        # not look at the connections that have nothing to do.
+        var candidates = self._chain_rows(self._rows.first_always())
+        if has_ev:
+            var r = 0
+            while r < ready_fds.len():
+                for row in self._chain_rows(self._rows.first_of_fd(ready_fds[r])):
+                    candidates.push(row)
+                r = r + 1
+        else:
+            # No event loop: every waiting operation is tried.
+            var row = 0
+            while row < self._rows.row_limit():
+                if self._rows.is_live(row) and self._waits_for_fd(self._rows.type_of(row)) and self._rows.fd_of(row) >= 0:
+                    candidates.push(row)
+                row = row + 1
+        var c = 0
+        while c < candidates.len() and self._c_id.len() < max:
+            val row = candidates[c]
+            # An earlier row of this poll may have cancelled this one.
+            if self._rows.is_live(row):
+                if self._try_row(row, has_ev, ready_fds, ready_modes, timeout_ms):
+                    self._rows.remove(row)
+            c = c + 1
         self._c_id.len()
+
+    # Tries the operation in row `i` once. True: it completed (its completion
+    # is stored) and the caller removes the row.
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _try_row", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    me _try_row(i: i64, has_ev: bool, ready_fds: [i64], ready_modes: [i64], timeout_ms: i64) -> bool:
+        var now_ms: i64 = -1
+        val ot = self._rows.type_of(i)
+        val fd = self._rows.fd_of(i)
+        val oid = self._rows.id_of(i)
+        # Without the mark, a row that ended earlier in this poll would
+        # still count as pending and keep its descriptor registered.
+        self._rows.set_type(i, _OP_DONE)
+
+        if fd < 0 and (ot == _OP_ACCEPT or ot == _OP_RECV or ot == _OP_RECV_RAW or ot == _OP_SEND or ot == _OP_SEND_BYTES or ot == _OP_SENDFILE or ot == _OP_CLOSE or ot == _OP_UDP_RECV or ot == _OP_UDP_SEND or ot == _OP_UDP_SEND_BYTES):
+            self._drop_send_bytes(oid)
+            self._complete_fd(oid, -1, 0, "", fd)
+            return true
+
+        if ot == _OP_ACCEPT:
+            val accept_ready = (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd)
+            if accept_ready:
+                val a_ms = if has_ev or self._c_id.len() > 0: 1 elif timeout_ms > 0: timeout_ms else: 1
+                val res = unsafe(capabilities: [ffi]):
+                    rt_io_tcp_accept_timeout(fd, a_ms)
+                if res >= 0:
+                    # A reused number must not inherit a partial scalar.
+                    self._drop_recv_decoder(res)
+                    self._ev_complete_fd_interest(fd, oid)
+                    self._complete_fd(oid, res, 0, "", fd)
+                    return true
+                if has_ev:
+                    self._pause_accept(fd)
+
+        elif ot == _OP_SEND:
+            val send_ready = (not has_ev) or self._is_write_ready(ready_fds, ready_modes, fd)
+            if send_ready:
+                val res = unsafe(capabilities: [ffi]):
+                    rt_io_tcp_write_text(fd, self._rows.data_of(i))
+                if res > 0 or has_ev:
+                    self._ev_complete_fd_interest(fd, oid)
+                    self._complete_fd(oid, res, 0, "", fd)
+                    return true
+
+        elif ot == _OP_SEND_BYTES:
+            val send_ready = (not has_ev) or self._is_write_ready(ready_fds, ready_modes, fd)
+            if send_ready:
+                var bres: i64 = 0
+                if self._rows.length_of(i) > 0:
+                    bres = self._write_send_bytes(fd, oid, self._rows.offset_of(i), self._rows.length_of(i))
+                if bres > 0 or has_ev:
+                    self._drop_send_bytes(oid)
+                    self._ev_complete_fd_interest(fd, oid)
+                    self._complete_fd(oid, bres, 0, "", fd)
+                    return true
+
+        elif ot == _OP_CONNECT:
+            val timeout = if self._rows.fd2_of(i) > 0: self._rows.fd2_of(i) else: 1
+            val addr = self._rows.data_of(i)
+            val connect_fd = unsafe(capabilities: [ffi]):
+                rt_io_tcp_connect_timeout(addr, timeout)
+            self._drop_recv_decoder(connect_fd)
+            self._complete_fd(oid, connect_fd, 0, "", connect_fd)
+            return true
+
+        elif ot == _OP_RECV or ot == _OP_RECV_RAW:
+            val recv_ready = (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd)
+            if recv_ready:
+                val bytes = unsafe(capabilities: [ffi]):
+                    rt_io_tcp_read(fd, self._rows.size_of(i))
+                if bytes == nil:
+                    self._ev_complete_fd_interest(fd, oid)
+                    self._complete_fd(oid, -1, 0, "", fd)
+                    return true
+                if ot == _OP_RECV_RAW and bytes!.len() > 0:
+                    self._ev_complete_fd_interest(fd, oid)
+                    self._complete_fd_bytes(oid, bytes!.len(), 0, "", fd, bytes!)
+                    return true
+                if bytes!.len() > 0:
+                    val txt = self._recv_text(fd, bytes!)
+                    self._store_recv_bytes(oid, bytes!)
+                    self._ev_complete_fd_interest(fd, oid)
+                    self._complete_fd_bytes(oid, bytes!.len(), 0, txt, fd, bytes!)
+                    return true
+                if has_ev:
+                    self._ev_complete_fd_interest(fd, oid)
+                    self._complete_fd(oid, 0, 0, "", fd)
+                    return true
+
+        elif ot == _OP_OPEN:
+            val path = self._rows.path_of(i)
+            val flags = self._rows.fd_of(i)
+            val create_flag = (flags & 64) != 0
+            val trunc_flag = (flags & 512) != 0
+            val exists = file_exists(path)
+            if exists or create_flag:
+                if trunc_flag or not exists:
+                    val _ok = file_write(path, "")
+                val fh = self._next_fh
+                self._next_fh = fh + 1
+                self._fh_ids.push(fh)
+                self._fh_paths.push(path)
+                self._fh_data.push("")
+                self._complete(oid, fh, 0, "")
+            else:
+                self._complete(oid, -2, 0, "")
+            return true
+
+        elif ot == _OP_READ:
+            val fpath = self._find_file_path(fd)
+            if fpath == "":
+                self._complete_fd(oid, -9, 0, "", fd)
+            else:
+                val rsize = self._rows.size_of(i)
+                val roff = self._rows.offset_of(i)
+                match file_read_text_at(fpath, roff, rsize):
+                    case Ok(chunk):
+                        self._complete_fd(oid, chunk.len(), 0, chunk, fd)
+                    case Err(_):
+                        self._complete_fd(oid, -5, 0, "", fd)
+            return true
+
+        elif ot == _OP_WRITE:
+            val fpath = self._find_file_path(fd)
+            if fpath == "":
+                self._complete_fd(oid, -9, 0, "", fd)
+            else:
+                val wdata = self._rows.data_of(i)
+                val woff = self._rows.offset_of(i)
+                val written = file_write_text_at(fpath, woff, wdata)
+                if written < 0:
+                    self._complete_fd(oid, -5, 0, "", fd)
+                else:
+                    self._complete_fd(oid, written, 0, "", fd)
+            return true
+
+        elif ot == _OP_SENDFILE:
+            val fhandle = self._rows.fd2_of(i)
+            val fpath = self._find_file_path(fhandle)
+            val off = self._rows.offset_of(i)
+            val req_len = self._rows.length_of(i)
+            var chunk = ""
+            if fpath != "":
+                match file_read_text_at(fpath, off, req_len):
+                    case Ok(c): chunk = c
+                    case Err(_): chunk = ""
+            else:
+                val content = self._find_file(fhandle)
+                var end_pos = off + req_len
+                if end_pos > content.len():
+                    end_pos = content.len()
+                if off < end_pos:
+                    chunk = content.slice(off, end_pos)
+            val res = unsafe(capabilities: [ffi]):
+                rt_io_tcp_write_text(fd, chunk)
+            self._complete_fd(oid, res, 0, "", fd)
+            return true
+
+        elif ot == _OP_CLOSE:
+            if self._has_file_handle(fd):
+                self._remove_file(fd)
+            else:
+                self._ev_deregister(fd)
+                self._drop_recv_decoder(fd)
+                unsafe(capabilities: [ffi]):
+                    rt_io_tcp_close(fd)
+            self._complete(oid, 0, 0, "")
+            return true
+
+        elif ot == _OP_TIMEOUT:
+            # A preceding native/fallback wait or I/O call may have moved
+            # time past the deadline; never reuse the pre-wait sample.
+            now_ms = self._now_ms()
+            if now_ms >= self._rows.time_of(i):
+                self._complete(oid, 0, 0, "")
+                return true
+
+        elif ot == _OP_FSYNC:
+            val fpath = self._find_file_path(fd)
+            if fpath != "":
+                val _synced = file_fsync(fpath)
+            self._complete(oid, 0, 0, "")
+            return true
+
+        elif ot == _OP_UDP_SEND:
+            val udp_bytes = text_to_bytes(self._rows.data_of(i))
+            val udp_sent = unsafe(capabilities: [ffi]):
+                rt_io_udp_send_to(fd, udp_bytes, self._rows.path_of(i))
+            self._complete_fd(oid, udp_sent, 0, "", fd)
+            return true
+
+        elif ot == _OP_UDP_SEND_BYTES:
+            val udp_bytes = self._load_send_bytes(oid)
+            val udp_sent = unsafe(capabilities: [ffi]):
+                rt_io_udp_send_to(fd, udp_bytes, self._rows.path_of(i))
+            self._drop_send_bytes(oid)
+            self._complete_fd(oid, udp_sent, 0, "", fd)
+            return true
+
+        elif ot == _OP_UDP_RECV:
+            if (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd):
+                val udp_result = unsafe(capabilities: [ffi]):
+                    rt_io_udp_recv_from(fd, self._rows.size_of(i))
+                if udp_result != nil:
+                    val udp_data = udp_result.0
+                    val udp_addr = udp_result.1
+                    # Store raw bytes for binary-safe access via poll_recv_bytes
+                    self._store_recv_bytes(oid, udp_data)
+                    # Store addr in _c_data (text); callers use poll_recv_bytes
+                    # for the payload and poll_data for the peer address.
+                    self._complete_fd_bytes(oid, udp_data.len(), 0, udp_addr, fd, udp_data)
+                    return true
+
+        else:
+            self._complete(oid, ERR_UNSUPPORTED, 0, "")
+            return true
+
+        self._rows.set_type(i, ot)
+        false
 
     fn poll_id(index: i64) -> i64:
         if index < self._c_id.len():
@@ -978,34 +1047,31 @@ class IoDriver:
         0
 
     # Return raw received bytes for a completion at `index`.
-    # Only populated for _OP_RECV completions; returns [] for all other ops.
+    # Only populated for receive completions; returns [] for all other ops.
     # Use this instead of poll_data when binary-safe access is needed (e.g. H2 frames).
     me poll_recv_bytes(index: i64) -> [u8]:
         if index >= self._c_id.len():
             return []
         if index < self._c_recv_byte_data.len():
-            val direct = self._c_recv_byte_data[index]
-            if direct.len() > 0:
-                return direct
+            # Binding the element to a local would copy it byte by byte.
+            if self._c_recv_byte_data[index].len() > 0:
+                return self._c_recv_byte_data[index]
         val oid = self._c_id[index]
         self._load_recv_bytes(oid)
 
     # ---- Cancel ----
 
     me cancel(op_id: i64) -> bool:
-        val total = self._p_id.len()
-        var found = false
-        var write_idx = 0
-        var i = 0
-        while i < total:
-            if self._p_id[i] == op_id:
-                found = true
-            else:
-                self._copy_pending(write_idx, i)
-                write_idx = write_idx + 1
-            i = i + 1
-        self._finish_compact_pending(write_idx, total)
-        found
+        val row = self._rows.row_of_id(op_id)
+        if row < 0:
+            return false
+        self._drop_send_bytes(op_id)
+        # Without this the descriptor stays readable or writable in the
+        # event loop and every later poll returns at once.
+        if self._op_interest_mode(self._rows.type_of(row)) >= 0:
+            self._ev_complete_fd_interest(self._rows.fd_of(row), op_id)
+        self._rows.remove(row)
+        true
 
     # ---- Query ----
 
@@ -1030,16 +1096,7 @@ class IoDriver:
     # ---- Lifecycle ----
 
     me close():
-        self._p_id = []
-        self._p_type = []
-        self._p_fd = []
-        self._p_fd2 = []
-        self._p_data = []
-        self._p_size = []
-        self._p_offset = []
-        self._p_length = []
-        self._p_path = []
-        self._p_time = []
+        self._rows.clear()
         self._c_id = []
         self._c_result = []
         self._c_flags = []
@@ -1058,5 +1115,3 @@ class IoDriver:
         if self._ev_fd >= 0:
             rt_event_loop_close(self._ev_fd)
             self._ev_fd = -2
-        self._ev_registered = []
-        self._ev_registered_modes = []

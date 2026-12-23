@@ -3020,6 +3020,11 @@ impl MirLowering:
                 val result = self.lower_compound_combine(local, assign_op, value_local, MirType.i64(), self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 if result.id == local.id:
                     return
+                var result = result
+                if not local_was_runtime_value and self.local_is_unbound_type_param_word(result):
+                    if val compound_slot_type = self.local_mir_type_of(local):
+                        if self.mir_type_is_scalar_numeric(Some(compound_slot_type)) or self.mir_type_is_bool_or_char_v1(compound_slot_type):
+                            result = self.decode_runtime_value(result, compound_slot_type)
                 var b = self.builder
                 b.emit_copy(local, result)
                 self.builder = b
@@ -3035,7 +3040,8 @@ impl MirLowering:
                     self.option_value_locals = marker_map_without(self.option_value_locals, local.id)
                     return
                 # A run-time combine of a bare `T` leaves a tagged `T` in the
-                # slot: it keeps its type and its mark.
+                # slot: it keeps its type and its mark. A slot that was a
+                # plain scalar was decoded above and keeps its own type.
                 if self.local_is_unbound_type_param_word(result):
                     if val combined_hir = self.find_local_hir_type(result.id):
                         self.remember_local_hir_type(local.id, combined_hir, 0, 0)
@@ -3108,6 +3114,15 @@ impl MirLowering:
                                     ()
                     case None:
                         ()
+                # A slot with a scalar type keeps that type: a bare `T` word
+                # (the field of a generic struct whose instance is not known
+                # here, `t = t + b.v` in a loop) is decoded before the store.
+                # The tagged sum was stored as it was and boxed again in the
+                # next round: 375 for 5 + 6 + 7.
+                if assign_keep_declared_any == None and not local_was_runtime_value and self.local_is_unbound_type_param_word(assigned_value):
+                    if val scalar_slot_type = self.local_mir_type_of(local):
+                        if self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type):
+                            assigned_value = self.decode_runtime_value(assigned_value, scalar_slot_type)
                 # If `local` already uses the tagged-text contract (e.g. an i64
                 # slice/renderer var), normalize any untagged text RHS so the
                 # slot never loses its tagged invariant or `local_is_str` across
@@ -3437,9 +3452,20 @@ impl MirLowering:
                     # Read-modify-write through the same (receiver, field_index)
                     # place the emit_set_field below writes to.
                     val current_type = self.compound_field_mir_type(base, receiver, field_index, value_local)
+                    val place_tagged = self.field_holds_tagged_param_word_v1(base, receiver, field_index)
                     var b_load = self.builder
-                    val current_local = b_load.emit_get_field(mir_operand_copy(receiver), field_index, current_type)
+                    var current_local = b_load.emit_get_field(mir_operand_copy(receiver), field_index, if place_tagged: MirType.i64() else: current_type)
                     self.builder = b_load
+                    if place_tagged:
+                        # The field holds the tagged word of a bare `T`: with a
+                        # `T` on the right the operator is chosen at run time,
+                        # otherwise the word is decoded to the instance's type.
+                        self.mark_runtime_value_local(current_local.id)
+                        if self.local_is_unbound_type_param_word(value_local):
+                            if val value_hir = self.find_local_hir_type(value_local.id):
+                                self.remember_local_hir_type(current_local.id, value_hir, 0, 0)
+                        else:
+                            current_local = self.decode_runtime_value(current_local, current_type)
                     rhs_value = self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 var assigned_field_value = rhs_value
                 val field_owner = self.resolve_base_struct_name(base, receiver)
@@ -3456,6 +3482,8 @@ impl MirLowering:
                                     assigned_field_value = self.ensure_option_handle(assigned_field_value, declared_field_type)
                                 case HirTypeKind.TypeParam(_, _):
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
+                                    if not self.is_class_erased_container_owner_v1(owner_name):
+                                        assigned_field_value = self.tag_param_field_value_v1(assigned_field_value)
                                 case _:
                                     ()
                 # Bug iso_transfer_sites_missing_move_return_assign_field
@@ -4710,6 +4738,13 @@ impl MirLowering:
         val call_pack = self.lower_receiver_and_args_with_writebacks_v1(receiver, args, param_types, SymbolId(id: -1))
         call_pack.operands
 
+    fn mir_type_is_bool_or_char_v1(slot: MirType) -> bool:
+        """A bool or char slot: a tagged false is not zero, so a `T` word
+        stored into one must be decoded as into a numeric slot."""
+        match slot.kind:
+            case MirTypeKind.Bool | MirTypeKind.Char: true
+            case _: false
+
     me lower_compound_combine(current: LocalId, op: HirAssignOp, rhs: LocalId, type_: MirType, rhs_nonzero_const: bool) -> LocalId:
         """Read-modify-write core of `place <op>= rhs`.
 
@@ -5552,6 +5587,20 @@ impl MirLowering:
         if self.static_scalar_locals.contains(source.id):
             self.static_scalar_locals[dest.id] = true
 
+    fn arms_are_callable_words_v1(arm_locals: [LocalId]) -> bool:
+        """True when every merged arm is a function pointer or an untyped
+        tagged word (a capturing closure's handle): the merged word is then
+        a runtime word, never an integer to box."""
+        for arm_local in arm_locals:
+            var callable = self.is_runtime_value_local(arm_local.id) and self.find_local_hir_type(arm_local.id) == None
+            if val arm_mir = self.local_mir_type_of(arm_local):
+                match arm_mir.kind:
+                    case MirTypeKind.FuncPtr(_): callable = true
+                    case _: ()
+            if not callable:
+                return false
+        true
+
     me remember_merged_arm_identity(dest: LocalId, arm_locals: [LocalId], allow_untyped_ctor_join: bool = true):
         """Give an untyped value-position if/elif merge slot its arms' type.
 
@@ -5611,6 +5660,8 @@ impl MirLowering:
                 else:
                     all_typed = false
             arm_i = arm_i + 1
+        if self.arms_are_callable_words_v1(arm_locals):
+            self.mark_runtime_value_local(dest.id)
         val shared_struct = mir_merged_arm_struct_name(arm_recorded_structs, arm_hir_structs)
         if shared_struct != "" and not self.struct_value_syms.contains(dest.id):
             self.struct_value_syms[dest.id] = shared_struct

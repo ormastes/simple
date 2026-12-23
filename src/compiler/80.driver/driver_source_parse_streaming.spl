@@ -143,6 +143,9 @@ use compiler.driver.driver_source_parse_support.{
 use compiler.driver.driver_unit_order_index_v1.{unit_admitted_graph_v1, unit_order_index_enabled_v1,
     UNIT_ORDER_INDEX_ENV_V1, UNIT_ORDER_SKIP_FRESH_ENV_V1, unit_order_skip_fresh_enabled_v1,
     unit_order_fresh_flags_v1, unit_order_skip_fresh_order_v1}
+use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_dir_from_env_v1,
+    unit_order_resume_adopt_v1, unit_order_resume_note_picks_v1}
+use compiler.driver.driver_build.smf_staged_parts_v1.{smf_effective_output_is_both_v1}
 
 var _worker_readiness_edges_reported_v1: bool = false
 
@@ -246,16 +249,36 @@ impl CompilerDriver:
                 self.ctx.add_error(edge_result.unwrap_err())
                 return false
             admitted_graph = edge_result.unwrap()
+            # Cross-job resume: rows a previous job finished are adopted into
+            # both ledgers before the pick, so no unit runs a frontend for them.
+            val unit_resume_dir = unit_resume_dir_from_env_v1()
+            val unit_order = worker_admitted_order_v1(admitted_graph.edges)
+            val unit_resumed = unit_order_resume_adopt_v1(unit_resume_dir,
+                driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? "",
+                driver_parse_env_get_v1("SIMPLE_MIR_SHARD_QUEUE") ?? "", self.ctx.native_sources_fingerprint,
+                source_paths, self.ctx.source_contents_owner, self.ctx.source_resolution_roots_owner,
+                self.ctx.options.library_mode, unit_order,
+                smf_effective_output_is_both_v1(self.ctx.options.output_format),
+                driver_parse_env_get_v1("SIMPLE_HIR_SHARD_OWNER") ?? "", self.ctx.source_identities_owner)
+            if unit_resumed.is_err():
+                self.ctx.add_error(unit_resumed.unwrap_err())
+                return false
+            if unit_resumed.unwrap() > 0:
+                print "[file-worker] unit resume adopted={unit_resumed.unwrap()}"
             val unit_batch = native_file_worker_batch_v1(driver_parse_env_get_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT") ?? "")
             val pick_result = worker_unit_pick_with_cycle_peers_v1(driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? "",
                 driver_parse_env_get_v1("SIMPLE_HIR_SHARD_OWNER") ?? "", source_paths,
-                unit_order_skip_fresh_order_v1(worker_admitted_order_v1(admitted_graph.edges), unit_fresh),
+                unit_order_skip_fresh_order_v1(unit_order, unit_fresh),
                 unit_batch, admitted_graph.edges)
             if pick_result.is_err():
                 self.ctx.add_error("file-worker unit pick failed: {pick_result.unwrap_err()}")
                 return false
             val picked = pick_result.unwrap()
             print "[file-worker] unit picked={picked.len()}"
+            val _unit_resume_noted = unit_order_resume_note_picks_v1(unit_resume_dir,
+                driver_parse_env_get_v1("SIMPLE_HIR_SHARD_QUEUE") ?? "", self.ctx.native_sources_fingerprint,
+                source_paths, self.ctx.source_contents_owner, self.ctx.source_resolution_roots_owner,
+                self.ctx.options.library_mode, picked, self.ctx.source_identities_owner)
             # Import-cycle peers ride past the batch; the HIR claim limit
             # (hir_shard_begin) must admit every pick or it seals as an orphan.
             if picked.len() > unit_batch and not driver_parse_env_set_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "{picked.len()}"):
