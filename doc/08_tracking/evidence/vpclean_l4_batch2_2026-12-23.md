@@ -1,20 +1,20 @@
 # Needs-verification cleanup, lane l4, batch 2 (23 Dec 2026)
 
 Host: thor, linux aarch64. Binaries as in `vpclean_l4_2026-12-23.md`: seed 7822808ad2d7, Stage 2 A 12300caf1aed (S2A),
-Stage 2 B c977f89e6f12 (S2B), seed of eefba6a212f 71780ce10407. `run` on S2B is not used: its interpreter can reuse the
-variables of a finished call and print wrong values with exit 0.
+Stage 2 B c977f89e6f12 (S2B), seed of eefba6a212f 71780ce10407. S2B was built by a stale seed (fc692e0cd66f, 11 December, without
+b5432743bec), which compiles an untyped `clear()` on a Dict to nothing. No result of S2B is evidence by itself.
 
-## Results of batch 1 that rest on S2B `run`
+## Results of batch 1 that rest on S2B
 
 | Row | What rests on it | Rest of the evidence |
 |---|---|---|
-| selfhosted_duplicate_method_last_wins | 1 of the 4 examples of the routes spec | Cranelift compile, imported module, LLVM native-build |
-| interp_uint_mixed_int_arith | one of three S2B columns | Cranelift compile, LLVM native-build |
+| selfhosted_duplicate_method_last_wins | the routes spec (its fix is newer than S2A) | none on a good self-hosted compiler; repeat on the next shared Stage 2 |
+| interp_uint_mixed_int_arith | the S2B results | seed; repeat on S2A |
 | selfhosted_run_refuses_smf_it_compiled | "S2B gives the same" | receipt from S2A |
 | cross_language_actual_execution_mode_receipt | "S2B gives the same" | receipts from S2A |
 
-bool_typed_parameter and unresolved_type use S2B `compile` and `native-build` only. The other rows do not use S2B, or use
-its `compile` (kernel_launch_grammar).
+bool_typed_parameter, unresolved_type_declared_nowhere and kernel_launch_grammar use S2B `compile` or `native-build`.
+Those programs are to be repeated on S2A in the next batch. The other rows do not use S2B.
 
 ## native_spl_lane_runtime_c_legacy_value_representation_divergence: held
 
@@ -46,3 +46,12 @@ Both are product faults: row `native_spl_lane_gets_smf_instead_of_c_2026-12-23`.
 | test_invocation_fixed_setup | S2A stops on `rt_file_stat` | next shared Stage 2 |
 | stage2_native_build_codegen_worker_sigabrt | S2A refuses `native-build --backend cranelift` | that backend qualified on aarch64 |
 | mir_builder_take_window | not run | full CLI build of the Stage 2 tests |
+
+## cranelift_codegen_does_not_finish_8_modules_2026-12-23: duplicate, held
+
+Same fault as `stage2_cranelift_codegen_copies_function_per_call_2026-12-22`; its fix is `1c0564916ab`, newer than S2A.
+
+| Program, `compile --backend=cranelift` | S2A (without the fix) | S2B (with the fix; comparison only) |
+|---|---|---|
+| `cranelift_codegen_memory.spl`, 6 GB limit | rc 143 | rc 0, peak 1424 MB, prints `lex ok` |
+| a program with `driver_build/parallel.spl` | 1200 s limit reached | rc 0, peak 1444 MB |
