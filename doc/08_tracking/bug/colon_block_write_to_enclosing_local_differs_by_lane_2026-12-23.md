@@ -1,12 +1,12 @@
 # A write from a colon block to an enclosing local differs by lane
 
 Status: open. Decided on 2026-12-23: such a write is refused like any closure
-write, first as a warning. The state goes into a class object or a module
-variable.
+write, first as a warning. The state goes into a class object. Pure-Simple warns
+since the change of the same day (`W-CAPTURED-WRITE`); the seed does not yet.
 
 A colon block becomes a lambda argument, and a lambda captures by value.
-`capture_write_check.spl` and its seed twin treat the block as a scope and
-report nothing, so the write is lost without a message, or kept.
+`capture_write_check.spl` and its seed twin treated the block as a scope and
+reported nothing, so the write was lost without a message, or kept.
 
 ```simple
 fn block(name: text, body: fn()):

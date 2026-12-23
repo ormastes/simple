@@ -433,6 +433,14 @@ in MIR to "fix" a dropped write. Escape: `SIMPLE_CAPTURE_WRITE_CHECK=warning|off
   `self.match_guards_expected` with a comment.** Guide:
   `doc/07_guide/compiler/robustness/match-guard-invariant.md`.
 
+**2026-12-23:** the flat check knows no types, so it sees only `n = v`. Writes
+through a captured value (`xs[0] = v`, `p.x = v`, `xs.push(v)`, a `me` call) are
+refused in HIR lowering (`flag_captured_value_write`, `statements.spl`), which
+stops at a class object. `Expr.colon_block` marks the lambda of a trailing block:
+a write out of it only warns until the sites are migrated. A script's top-level
+`var` looks like a local of the synthetic `main`; `script_binding_scope_id` keeps
+it a module variable. Spec: `20.hir/closure_captured_write_spec.spl`.
+
 ## 2026-10-19 — JIT array copies are never freed; `array_move.rs` moves instead
 
 - On the seed JIT lane every `rt_array_copy` lives forever: `Drop` is a no-op, nothing

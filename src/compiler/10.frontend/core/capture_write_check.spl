@@ -44,13 +44,21 @@ fn cw_is_global(name: text) -> bool:
     false
 
 fn cw_message(name: text, in_fn: text, line: i64) -> text:
-    val site = if in_fn == "<closure>": "a closure" else: "nested fn `" + in_fn + "`"
+    val site = if in_fn == "<closure>": "a closure" elif in_fn == "<colon block>": "a colon block" else: "nested fn `" + in_fn + "`"
     val at = if line > 0: " (line " + line.to_text() + ")" else: ""
-    "cannot assign to captured variable `" + name + "` inside " + site + at + ": closures capture enclosing locals by value and are read-only; return the new value or use a module-level `var`"
+    "cannot assign to captured variable `" + name + "` inside " + site + at + ": closures capture enclosing locals by value and are read-only; return the new value or write to a field of a class object instead"
 
 fn cw_push_frame(boundary: bool, fn_name: text) -> ():
     cw_frame_boundary.push(boundary)
     cw_frame_fn.push(fn_name)
+
+fn cw_reset_frames(name: text) -> ():
+    cw_names = []
+    cw_name_frame = []
+    cw_frame_boundary = []
+    cw_frame_fn = []
+    cw_pending_fn = ""
+    cw_push_frame(false, name)
 
 fn cw_pop_frame() -> ():
     val top = cw_frame_boundary.len() - 1
@@ -79,17 +87,19 @@ fn cw_declare(name: text) -> ():
     cw_names.push(name)
     cw_name_frame.push(cw_frame_boundary.len() - 1)
 
-# 0 = unbound, 1 = local to the current fn/lambda, 2 = captured enclosing local
+# 0 = unbound, 1 = local to the current fn/lambda, 2 = captured enclosing local,
+# 3 = local outside a colon block, with no other closure between
 fn cw_lookup(name: text) -> i64:
     val top = cw_frame_boundary.len() - 1
     var i = cw_names.len() - 1
     while i >= 0:
         if cw_names[i] == name:
             var g = cw_name_frame[i] + 1
+            val in_block = g <= top
             while g <= top:
                 if cw_frame_boundary[g]: return 2
                 g = g + 1
-            return 1
+            return if in_block: 3 else: 1
         i = i - 1
     0
 
@@ -105,9 +115,13 @@ fn cw_note_assign(target_eid: i64, span_id: i64) -> ():
     val t: CoreExpr = expr_get(target_eid)
     if t.tag != EXPR_IDENT: return
     val kind = cw_lookup(t.s_val)
-    if kind == 2:
-        val sid = if span_id > 0: span_id else: t.span_id
-        val line = if sid > 0: span_line(sid) else: 0
+    val sid = if span_id > 0: span_id else: t.span_id
+    val line = if sid > 0: span_line(sid) else: 0
+    if kind == 3:
+        # W-CAPTURED-WRITE (staged): the block runs as a closure, so the write
+        # is lost here too. It becomes an error when its sites are migrated.
+        cw_warnings.push("warning[W-CAPTURED-WRITE]: " + cw_message(t.s_val, "<colon block>", line))
+    elif kind == 2:
         cw_error_line = line
         cw_error_col = if sid > 0: span_col(sid) else: 0
         cw_error = cw_message(t.s_val, cw_current_fn(), line)
@@ -122,7 +136,7 @@ fn cw_is_mutating_method(m: text) -> bool:
 
 fn cw_mutation_message(name: text, method: text, in_fn: text) -> text:
     val site = if in_fn == "<closure>": "a closure" else: "nested fn `" + in_fn + "`"
-    "warning[W-CAPTURE-MUTATION]: `" + name + "." + method + "(...)` mutates captured variable `" + name + "` inside " + site + ": closures capture enclosing locals by value, so the mutation is dropped; return the new value or use a module-level `var`"
+    "warning[W-CAPTURE-MUTATION]: `" + name + "." + method + "(...)` mutates captured variable `" + name + "` inside " + site + ": closures capture enclosing locals by value, so the mutation is dropped; return the new value or write to a field of a class object instead"
 
 fn cw_note_method_call(e: CoreExpr) -> ():
     if e.left < 0 or not cw_is_mutating_method(e.s_val): return
@@ -214,7 +228,7 @@ fn cw_walk_expr(eid: i64) -> ():
         cw_note_assign(e.left, e.span_id)
         return
     if tag == EXPR_LAMBDA and e.i_val == 1:
-        # Colon-block (`describe`/`it`/hook): a scope, not a closure.
+        # Colon-block (`describe`/`it`/hook): a write out of it only warns.
         cw_pending_fn = ""
         cw_push_frame(false, "")
         for beid in e.stmts:
@@ -282,14 +296,15 @@ fn capture_write_check_module() -> text:
     while did < total and cw_error == "":
         val d: CoreDecl = decl_get(did)
         if d.tag == DECL_VAL or d.tag == DECL_VAR or d.tag == DECL_LAZY_VAL:
+            # A top-level statement (`describe "x":` in a spec) is stored as
+            # such a declaration, so closures in it are checked here.
+            cw_reset_frames("<module>")
+            cw_pending_fn = if d.tag == DECL_VAL and not d.name.starts_with("_expr_"): d.name else: ""
+            for init_eid in d.body_stmts:
+                cw_walk_expr(init_eid)
             cw_globals.push(d.name)
         elif d.tag == DECL_FN and not d.name.starts_with("__lambda_"):
-            cw_names = []
-            cw_name_frame = []
-            cw_frame_boundary = []
-            cw_frame_fn = []
-            cw_pending_fn = ""
-            cw_push_frame(false, d.name)
+            cw_reset_frames(d.name)
             for pname in d.param_names:
                 cw_declare(pname)
             cw_walk_stmts(d.body_stmts)
