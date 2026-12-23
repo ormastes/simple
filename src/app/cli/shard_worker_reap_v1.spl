@@ -1,14 +1,15 @@
 # Shard worker reap policy shared by the parse-shard fan-out and the ledger
 # shard pools (src/app/cli/native_build_main.spl spawn_parse_shards and
 # run_ledger_shards).
-use app.io.process_ops.{process_wait, process_poll_exit_v1, process_kill, process_is_running}
+use app.io.process_ops.{process_wait, process_poll_exit_v1, process_kill, process_is_running, process_run_timeout}
 use app.io.env_ops.{host_os}
 use app.cli.parse_shard_queue.{parse_shard_exit_label}
 use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
-use app.cli.shard_mem_clamp.{shard_pool_enforced_kill_threshold_kib_v1, shard_pool_subtree_rss_breach_kib_v1}
+use app.cli.shard_mem_clamp.{shard_pool_enforced_kill_threshold_kib_v1, shard_pool_subtree_rss_breach_kib_v1,
+    shard_cgroup_v2_path_from_proc, shard_mem_available_kb_from_field}
 use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKER_TIMEOUT_CODE_V1}
 
 # Responsive base poll quantum (ms) when completions are active; idle rounds
@@ -266,6 +267,123 @@ pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
             work = work.push(child)
     total
 
+# ===== confirming an over-cap subtree sum ====================================
+#
+# The subtree sum is not one snapshot. A process that forks (every llc/clang
+# spawn) while the walk is between it and its children is counted whole, and
+# then the child's half of the same pages is added: measured 1.5x for a single
+# fork of a 1.5 GB process. On 2026-12-23 the sum read 27765521 KiB in a scope
+# whose lifetime memory.peak was 25017232 KiB. Walking again repeats the race;
+# the cgroup counts every page once, so it decides.
+# doc/08_tracking/bug/file_worker_rss_guard_killed_on_overcounted_tree_sum_2026-12-23.md
+
+# KiB the cgroup cannot simply drop: memory.current minus inactive_file.
+# -1 when either file is unreadable or malformed.
+# reason: pure KiB decoder of two cgroup v2 files
+@allow(primitive_api)
+pub fn shard_cgroup_used_kib_from_v1(memory_current: text, memory_stat: text) -> i64:
+    val current = shard_mem_available_kb_from_field(memory_current.trim())
+    val inactive_file = proc_status_kib(memory_stat, "inactive_file ")
+    if current <= 0 or inactive_file < 0 or inactive_file > current:
+        return -1
+    (current - inactive_file) / 1024
+
+# Live value for this process's own cgroup (v2), or -1 when it is unreadable
+# or does not contain every live process of `pids`: only a cgroup holding the
+# whole tree is an upper bound on what the tree uses.
+# reason: worker pids and KiB scalar shared by the pool and unit monitors
+@allow(primitive_api)
+pub fn shard_cgroup_used_kib_v1(pids: [i64]) -> i64:
+    val own = shard_cgroup_v2_path_from_proc(file_read_nullable("/proc/self/cgroup") ?? "")
+    if own == "":
+        return -1
+    val dir = if own == "/": "" else: own
+    for pid in pids:
+        val table = file_read_nullable("/proc/{pid}/cgroup") ?? ""
+        if table != "":
+            val path = shard_cgroup_v2_path_from_proc(table)
+            if path != own and not path.starts_with(dir + "/"):
+                return -1
+    shard_cgroup_used_kib_from_v1(
+        file_read_nullable("/sys/fs/cgroup{dir}/memory.current") ?? "",
+        file_read_nullable("/sys/fs/cgroup{dir}/memory.stat") ?? "")
+
+# Kill verdict for a sum already over the threshold: an unknown cgroup figure
+# (<= 0) keeps the kill, a known one must be over the same threshold.
+# reason: pure KiB predicate beside shard_pool_subtree_rss_breach_kib_v1
+@allow(primitive_api)
+pub fn shard_pool_breach_confirmed_v1(enforced_cap_kib: i64, tree_sum_kib: i64, cgroup_used_kib: i64) -> bool:
+    if not shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib, tree_sum_kib):
+        return false
+    cgroup_used_kib <= 0 or shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib, cgroup_used_kib)
+
+# ===== killing a worker with its whole subtree ===============================
+
+# Start time (clock ticks) of a live process from its /proc/<pid>/stat, "" when
+# it is gone or a zombie (memory released, nothing left to run). With the pid it
+# names one process, so a reused pid never matches.
+pub fn shard_proc_start_from_stat_v1(stat: text) -> text:
+    val close = stat.rfind(")")
+    if close < 0:
+        return ""
+    # After "(comm) ": state is field 3, starttime field 22.
+    val fields = stat.substring(close + 1).trim().split(" ")
+    if fields.len() < 20 or fields[0] == "Z" or fields[0] == "X":
+        return ""
+    fields[19]
+
+fn shard_proc_start_v1(pid: i64) -> text:
+    shard_proc_start_from_stat_v1(file_read_nullable("/proc/{pid}/stat") ?? "")
+
+# How long the subtree may take to disappear; exiting frees many GiB.
+const SHARD_TREE_KILL_WAIT_MS_V1: i64 = 30000
+
+# Kill `pid` (a child of this process) and every descendant. True only when
+# `pid` was killed and no descendant seen here is still alive, so the caller
+# may seal or release their ledger rows. The descendants are listed before the
+# root dies (their parent link is lost with it) and signalled only while their
+# start time still matches.
+# Not seen: a child the root forks between that listing and its own death.
+# Off Linux there is no children list: exactly process_kill(pid).
+# reason: process PID and kill verdict matching process_kill
+@allow(primitive_api)
+pub fn shard_worker_kill_tree_v1(pid: i64) -> bool:
+    var pids: [i64] = []
+    var starts: [text] = []
+    for child in shard_proc_children_v1(pid):
+        pids = pids.push(child)
+        starts = starts.push(shard_proc_start_v1(child))
+    var at: i64 = 0
+    while at < pids.len():
+        for child in shard_proc_children_v1(pids[at]):
+            pids = pids.push(child)
+            starts = starts.push(shard_proc_start_v1(child))
+        at = at + 1
+    val killed = process_kill(pid)
+    val deadline = time_now_monotonic_ms() + SHARD_TREE_KILL_WAIT_MS_V1
+    while true:
+        var live = ""
+        at = 0
+        while at < pids.len():
+            if starts[at] != "" and shard_proc_start_v1(pids[at]) == starts[at]:
+                # Children it forked since the listing.
+                for child in shard_proc_children_v1(pids[at]):
+                    if not pids.contains(child):
+                        pids = pids.push(child)
+                        starts = starts.push(shard_proc_start_v1(child))
+                live = live + " {pids[at]}"
+            at = at + 1
+        if live == "":
+            return killed
+        if time_now_monotonic_ms() >= deadline:
+            eprint("[shard-reap] worker {pid}: descendants still alive after SIGKILL:{live}")
+            return false
+        # process_kill cannot be used here: the seed's reaches only children
+        # this process spawned.
+        val _sent = process_run_timeout("sh", ["-c", "kill -KILL{live} 2>/dev/null; true"], 5000)
+        thread_sleep(50)
+    false
+
 # Wait for ONE shard child under `timeout_ms` (<= 0 = no deadline: the user's
 # explicit `--timeout 0`). A child that outlives the budget is killed and its
 # stop confirmed through shard_worker_confirm_kill_v1 (probe first, then the
@@ -288,8 +406,9 @@ pub fn shard_child_wait_bounded_v1(label: text, pid: i64, timeout_ms: i64) -> i6
 # When `enforced_cap_kib <= 0` (or outside Linux), keeps the exact single
 # blocking `process_wait(pid, timeout_ms)` via `shard_child_wait_bounded_v1`.
 # When `enforced_cap_kib > 0` on Linux, polls with `process_poll_exit_v1`,
-# samples `pid`'s subtree RSS every ~1000 ms, and kills + confirms kill +
-# returns `SHARD_CHILD_RSS_CAP_CODE_V1` (-3) if breached.
+# samples `pid`'s subtree RSS every ~1000 ms, and on a breach confirmed by
+# shard_pool_breach_confirmed_v1 kills the subtree and returns
+# `SHARD_CHILD_RSS_CAP_CODE_V1` (-3).
 # reason: process PID, ms budget and KiB cap boundary matching shard_child_wait_bounded_v1
 @allow(primitive_api)
 pub fn shard_child_wait_bounded_rss_v1(label: text, pid: i64, timeout_ms: i64, enforced_cap_kib: i64) -> i64:
@@ -313,9 +432,10 @@ pub fn shard_child_wait_bounded_rss_v1(label: text, pid: i64, timeout_ms: i64, e
         if last_probe_ms < 0 or now_ms - last_probe_ms >= SHARD_CHILD_RSS_PROBE_MS_V1:
             last_probe_ms = now_ms
             val subtree_kib = shard_proc_subtree_rss_kib_v1(pid)
-            if shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib, subtree_kib):
+            if shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib, subtree_kib) and
+                    shard_pool_breach_confirmed_v1(enforced_cap_kib, subtree_kib, shard_cgroup_used_kib_v1([pid])):
                 val threshold_kib = shard_pool_enforced_kill_threshold_kib_v1(enforced_cap_kib)
-                val killed = process_kill(pid)
+                val killed = shard_worker_kill_tree_v1(pid)
                 val stopped = shard_worker_confirm_kill_v1(pid, killed)
                 eprint("[{label}] pid={pid} status=RSS-CAP subtree_rss_kib={subtree_kib} threshold_kib={threshold_kib} cap_kib={enforced_cap_kib}; kill={killed} stopped={stopped}")
                 return SHARD_CHILD_RSS_CAP_CODE_V1

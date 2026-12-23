@@ -1,6 +1,6 @@
 # `skip()` hides an earlier failed `expect` in the same example
 
-**Status:** open. Repaired in the Simple runner (`src/lib/nogc_sync_mut/spec.spl`), still wrong in the Rust seed.
+**Status:** VERIFICATION PENDING. Repaired in both the Simple runner (`src/lib/nogc_sync_mut/spec.spl`) and Rust seed source (`src/compiler_rust/compiler/src/interpreter_call/bdd.rs`); pending rebuilt Rust seed binary verification.
 
 An example with a failed `expect` is a failed example, also when it calls `skip()` afterwards:
 
