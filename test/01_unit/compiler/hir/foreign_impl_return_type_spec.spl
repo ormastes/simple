@@ -110,6 +110,53 @@ describe "a method that another module adds to a type":
         val types = "use nu_methods.*\n\n" + TYPES + "\npub fn own() -> i64:\n    val t = Box2(n: 1)\n    val r = t.rec()\n    (r.big >> 60u64) as i64\n"
         expect(run_together([source("main", "use nu_types.\{own\}\n\nfn main() -> i64: own()\n"), source("nu_types", types), source("nu_methods", METHODS)])).to_equal("int:15")
 
+describe "a method that returns Self":
+    # `Hold` has a field of the same name and another sign, and no `n`.
+    val self_types = "class Box2:\n    n: i64\n    big: i64\n"
+    val self_methods = "use nu_types.\{Box2\}\n\nimpl Box2:\n    fn next() -> Self: Box2(n: self.n + 1, big: -1)\n"
+    val hold = "use nu_types.\{Box2\}\nuse nu_methods.*\n\nclass Hold:\n    tab: Box2\n    big: u64\n\nimpl Hold:\n    fn go() -> i64:\n        val r = self.tab.next()\n        RESULT\n\nfn main() -> i64: Hold(tab: Box2(n: 1, big: 3), big: 0u64).go()\n"
+
+    it "has the receiver's type in a method of another class":
+        for (result, want) in [("if r.big < 0: 1 else: 2", "int:1"), ("r.big >> 60", "int:-1"), ("r.n", "int:2"), ("self.tab.next().next().n", "int:3")]:
+            expect(run_together([source("main", hold.replace("RESULT", result)), source("nu_types", self_types), source("nu_methods", self_methods)])).to_equal(want)
+
+    it "has the receiver's type when it is a trait's default method":
+        val methods = "use nu_types.\{Box2\}\n\ntrait Next:\n    fn make() -> Self\n    fn next() -> Self: self.make()\n\nimpl Next for Box2:\n    fn make() -> Self: Box2(n: self.n + 1, big: -1)\n"
+        expect(run_together([source("main", hold.replace("RESULT", "if r.big < 0: r.n else: 0")), source("nu_types", self_types), source("nu_methods", methods)])).to_equal("int:2")
+
+describe "a receiver without a name":
+    val shapes = ["Maker(n: 1).rec()", "(Maker(n: 1)).rec()", "make().rec()", "m.next().rec()", "Maker(n: 1).next().rec()", "Maker.of(1).rec()"]
+    val maker_type = "struct Rec:\n    big: u64\n\nstruct Low:\n    big: i64\n\nclass Maker:\n    n: i64\n"
+    val maker_impl = "impl Maker:\n    fn rec() -> Rec: Rec(big: 18446744073709551615u64)\n    fn low() -> Low: Low(big: -16)\n    fn next() -> Maker: Maker(n: self.n + 1)\n    static fn of(n: i64) -> Maker: Maker(n: n)\n"
+    val body = "fn make() -> Maker: Maker(n: 1)\n\nfn main() -> i64:\n    val m = Maker(n: 1)\n    val r = SHAPE\n    ((r.big >> 60u64) as i64) * 100 + ((SHAPE.big >> 60u64) as i64)\n"
+
+    it "gives the method's result its type, with class and impl in one module":
+        for shape in shapes:
+            expect(run_together([source("main", maker_type + "\n" + maker_impl + "\n" + body.replace("SHAPE", shape))])).to_equal("int:1515")
+
+    it "gives the method's result its type, with the impl in another module":
+        for shape in shapes:
+            val main_text = "use mk_types.\{Maker, Rec\}\nuse mk_methods.*\n\n" + body.replace("SHAPE", shape)
+            expect(run_together([source("main", main_text), source("mk_types", maker_type), source("mk_methods", "use mk_types.\{Maker, Rec, Low\}\n\n" + maker_impl)])).to_equal("int:1515")
+
+    it "keeps a signed result signed":
+        val main_text = maker_type + "\n" + maker_impl + "\nfn main() -> i64: Maker(n: 1).low().big >> 2\n"
+        expect(run_together([source("main", main_text)])).to_equal("int:-4")
+
+    it "keeps the lowering of a long chain linear":
+        # Typing the receiver twice per link takes 2 to the power of 30 steps here and never ends.
+        val links = [("\"abc\"", ".trim()", "r.byte_len()", "int:3"), ("m", ".next()", "r.n", "int:31")]
+        for (start, link, result, want) in links:
+            var chain = start
+            for _i in 0..30:
+                chain = chain + link
+            val text_ = "fn main() -> i64:\n    val m = Maker(n: 1)\n    val r = " + chain + "\n    " + result + "\n"
+            expect(run_together([source("main", maker_type + "\n" + maker_impl + "\n" + text_)])).to_equal(want)
+            val main_text = "use mk_types.\{Maker, Rec\}\nuse mk_methods.*\n\n" + text_
+            # `trim` is also a method that the other module adds to a type.
+            val methods = "use mk_types.\{Maker, Rec, Low\}\n\n" + maker_impl + "    fn trim() -> Maker: self\n"
+            expect(run_together([source("main", main_text), source("mk_types", maker_type), source("mk_methods", methods)])).to_equal(want)
+
 describe "how the caller reaches the other module":
     it "may be an import by the type's module, also in a cycle":
         val types = "use nu_methods.*\n\n" + TYPES

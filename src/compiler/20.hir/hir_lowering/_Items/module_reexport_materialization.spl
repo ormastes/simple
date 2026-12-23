@@ -2,7 +2,7 @@
 use compiler.hir.hir_lowering.hir_phase_profile.{hir_ambig_dep_trace, hir_ambig_dep_trace_enabled, hir_phase_profile_now, hir_phase_profile_add, hir_phase_profile_count_qtype, hir_phase_profile_count_explicit_scan, HIR_PROF_RIS_SIGTYPE, HIR_PROF_RIS_CALLABLE_DEPS, HIR_PROF_RIS_DECLARED_DEP, HIR_PROF_RIS_EXPLICIT_DEP, HIR_PROF_RIS_PAYLOAD, HIR_PROF_RIS_METHODS}
 use compiler.hir.hir_lowering._Items.module_lowering.*
 use compiler.hir.hir_lowering._Expressions.expression_support.{_hir_expr_symbol_or_invalid}
-use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled, hir_method_return_if_settled}
 use compiler.hir.hir_lowering._Items.module_lowering.{HirReexportSource, HirReexportWalkState}
 # HIR Lowering - Item Lowering
 #
@@ -1486,7 +1486,7 @@ impl HirLowering:
         # `-> has_VisibilityWarning`). Pinned by
         # test/01_unit/compiler/hir/census_r3_unresolved_name_resolver_spec.spl.
         val dependency_name = hir_dependency_type_name(dependency)
-        if hir_dependency_is_builtin_type(dependency_name): return
+        if dependency_name == "Self" or hir_dependency_is_builtin_type(dependency_name): return
         if hir_dependency_is_qualified_path(dependency_name): return
         if self.qtype_raw_counted(imported_mod.module_name, dependency_name) >= 0:
             return
@@ -2012,36 +2012,39 @@ impl HirLowering:
             self.import_reach = reach
         self.import_reach[target_index]
 
-    fn foreign_receiver_owner_raw(receiver: HirExpr) -> i64:
-        """Symbol id of the class, struct or enum whose method a call on
-        `receiver` runs; -1 when that is not known, or the type is generic."""
-        val symbol = _hir_expr_symbol_or_invalid(receiver.kind)
+    fn constructed_receiver_owner_raw(receiver_kind: HirExprKind) -> i64:
+        """Symbol id of the class or struct of a receiver whose type is not
+        recorded yet: a type name, a local bound to a constructor call, or a
+        constructor call itself. -1 for anything else. Does not descend."""
+        val symbol = _hir_expr_symbol_or_invalid(receiver_kind)
         if symbol.is_valid():
             if self.symbols.symbol_is_type_declaration_scalar_raw(symbol.id):
                 return symbol.id
-            val declared: i64 = self.symbols.binding_declared_record_owner_scalar_raw(symbol.id)
-            if declared >= 0:
-                return declared
-            # `val t = Table(..)` has no type yet; its constructor is recorded.
             if self.local_struct_types.has(symbol.id):
                 return self.symbols.lookup_or_invalid(self.local_struct_types[symbol.id]).id
-        val type_: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, receiver.span)
-        match type_.kind:
-            case HirTypeKind.Named(owner, args):
-                val applied: [HirType] = args
-                if applied.len() == 0: owner.id else: -1
-            case _: -1
-
-    fn foreign_method_return_type(call_kind: HirExprKind) -> HirType?:
-        """What note_foreign_method_return recorded for the method that this call names."""
-        match call_kind:
-            case HirExprKind.MethodCall(receiver, method, _, _):
-                val owner_raw = self.foreign_receiver_owner_raw(receiver)
-                if owner_raw >= 0:
-                    val key = "#foreign#" + self.symbols.method_symbol_name_raw(owner_raw, method)
-                    if self.class_method_return_types_by_name.has(key):
-                        return Some(self.class_method_return_types_by_name[key])
+            return -1
+        match receiver_kind:
+            case HirExprKind.Call(callee, _, type_args):
+                val called = _hir_expr_symbol_or_invalid(callee.kind)
+                if called.is_valid() and type_args.len() == 0 and self.symbols.record_owner_identity_scalar_raw(called.id) != "":
+                    if self.owner_type_param_names_raw(called.id).len() == 0:
+                        return called.id
             case _: ()
+        -1
+
+    fn plain_method_return_type(owner_raw: i64, method: text) -> HirType?:
+        """Declared return type of `method` on a type without type arguments:
+        a method of the type's own module, else what
+        note_foreign_method_return recorded."""
+        if owner_raw < 0:
+            return None
+        if val own = self.symbols.lookup_method_in_type_raw(owner_raw, method):
+            return hir_method_return_if_settled(self.symbols, own.id)
+        if self.foreign_impl_rows.len() == 0:
+            return None
+        val key = "#foreign#" + self.symbols.method_symbol_name_raw(owner_raw, method)
+        if self.class_method_return_types_by_name.has(key):
+            return Some(self.class_method_return_types_by_name[key])
         None
 
     me note_foreign_method_return(receiver: HirExpr, method_name: text, call_span: Span):
@@ -2057,7 +2060,14 @@ impl HirLowering:
         val row_key = self.module_surfaces.generation.to_text() + " " + method_name
         if not self.foreign_impl_rows.contains_key(row_key):
             return
-        val owner_raw = self.foreign_receiver_owner_raw(receiver)
+        var owner_raw = self.constructed_receiver_owner_raw(receiver.kind)
+        if owner_raw < 0:
+            val type_: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, receiver.span)
+            match type_.kind:
+                case HirTypeKind.Named(owner, args):
+                    val applied: [HirType] = args
+                    if applied.len() == 0: owner_raw = owner.id
+                case _: ()
         if owner_raw < 0 or self.symbols.lookup_method_in_type_raw(owner_raw, method_name).?:
             return
         val identity = self.symbols.method_symbol_name_raw(owner_raw, method_name)
@@ -2116,6 +2126,9 @@ impl HirLowering:
     me record_foreign_method_return(type_key: text, provider: ModuleSurface, method: ModuleSurfaceCallable, owner_raw: i64, call_span: Span):
         if not method.has_return_type or method.type_params.len() > 0:
             return
+        # `Self` is the receiver's type, not that of the method being lowered.
+        val caller_self_type = self.current_method_self_type
+        self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(SymbolId(id: owner_raw), []), span: call_span))
         # The names in the return type belong to the impl's module.
         var signature: ModuleSurfaceCallable = method
         signature.params = []
@@ -2127,6 +2140,7 @@ impl HirLowering:
                     if hir_const_type_settled(result):
                         self.class_method_return_types_by_name[type_key] = result
                 case _: ()
+        self.current_method_self_type = caller_self_type
 
     me register_imported_trait_impl_methods(
         imported_mod: ModuleSurface,

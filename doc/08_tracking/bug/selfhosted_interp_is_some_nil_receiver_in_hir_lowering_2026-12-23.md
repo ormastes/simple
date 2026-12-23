@@ -14,7 +14,7 @@ error. Programs: `test/fixtures/repro/vpclean_l6/impl_other_module/`.
 | `ss/main.spl` | same module | `shift 15` (the seed: 15) |
 
 The coordinator ran these. The `half`, `wrap` and `less` lines are wrong in both layouts and do not prove this fault.
-Native Cranelift code gives `shift 15` in both layouts on S2A and S2B (R1); LLVM is not measured.
+Native Cranelift code gives `shift 15` in both layouts on S2A and S2B (R1); LLVM code (`native-build --backend llvm`) does as well.
 
 ## Fix
 

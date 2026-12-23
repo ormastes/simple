@@ -281,4 +281,10 @@ is recorded; the call finds the method as before. The impl counts if the calling
 The seed counts every loaded impl, but a HIR shard worker has only empty placeholders outside the import closure. No type for
 generic types, traits or methods, or if two reachable modules add the same method.
 Spec: `test/01_unit/compiler/hir/foreign_impl_return_type_spec.spl`.
-Open: a constructor call as receiver, `selfhosted_constructor_receiver_method_result_untyped_2026-12-23`.
+A returned `Self` is lowered as the receiver's type.
+
+The result type of any plain method comes from one place, `plain_method_return_type`, called by
+`instantiated_method_call_return_kind`, which types the receiver expression once. Do not type the receiver a second time in
+`binding_kind_type`: each link of a chain would double the time. Open: `xs = [Maker(..)]` without a declared type
+(`selfhosted_array_literal_of_instances_untyped_2026-12-23`), `t?.rec()`
+(`selfhosted_optional_chain_method_result_untyped_2026-12-23`).
