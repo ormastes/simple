@@ -547,6 +547,7 @@ fn try_exec_ufcs_method(
     }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
+        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, args, env, classes, enums)?;
         crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, args)
             .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
     }
@@ -1193,65 +1194,9 @@ pub(crate) fn evaluate_method_call(
         // on `0xCAFEBABEDEADBEEFu64`). Fall back to the signed helper for the
         // legacy int API after preserving the common unsigned cases.
         Value::UInt { value, width } => {
-            match method {
-                "abs" => {
-                    return Ok(Value::UInt {
-                        value: *value,
-                        width: *width,
-                    })
-                }
-                "sign" | "signum" => {
-                    return Ok(Value::UInt {
-                        value: if *value == 0 { 0 } else { 1 },
-                        width: *width,
-                    })
-                }
-                "is_positive" => return Ok(Value::Bool(*value > 0)),
-                "is_negative" => return Ok(Value::Bool(false)),
-                "is_zero" => return Ok(Value::Bool(*value == 0)),
-                "is_even" => return Ok(Value::Bool(*value % 2 == 0)),
-                "is_odd" => return Ok(Value::Bool(*value % 2 != 0)),
-                "to_float" | "to_f64" => return Ok(Value::Float(*value as f64)),
-                "to_f32" => return Ok(Value::Float32(*value as f32)),
-                "to_u8" => {
-                    return Ok(Value::UInt {
-                        value: (*value as u8) as u64,
-                        width: 8,
-                    })
-                }
-                "to_u16" => {
-                    return Ok(Value::UInt {
-                        value: (*value as u16) as u64,
-                        width: 16,
-                    })
-                }
-                "to_u32" => {
-                    return Ok(Value::UInt {
-                        value: (*value as u32) as u64,
-                        width: 32,
-                    })
-                }
-                "to_u64" => {
-                    return Ok(Value::UInt {
-                        value: *value,
-                        width: 64,
-                    })
-                }
-                "to_i8" => return Ok(Value::Int(*value as u8 as i8 as i64)),
-                "to_i16" => return Ok(Value::Int(*value as u16 as i16 as i64)),
-                "to_i32" => return Ok(Value::Int(*value as u32 as i32 as i64)),
-                "to_i64" => return Ok(Value::Int(*value as i64)),
-                "to_string" | "to_text" => return Ok(Value::text(value.to_string())),
-                "bit_count" | "count_ones" => return Ok(Value::Int(value.count_ones() as i64)),
-                "leading_zeros" => return Ok(Value::Int(value.leading_zeros() as i64)),
-                "trailing_zeros" => return Ok(Value::Int(value.trailing_zeros() as i64)),
-                "to_hex" => return Ok(Value::text(format!("{:x}", value))),
-                "to_bin" => return Ok(Value::text(format!("{:b}", value))),
-                "to_oct" => return Ok(Value::text(format!("{:o}", value))),
-                _ => {}
-            }
-            if let Some(result) = primitives::handle_int_methods(
-                *value as i64,
+            if let Some(result) = primitives::handle_uint_methods(
+                *value,
+                *width,
                 method,
                 args,
                 env,
@@ -1660,6 +1605,7 @@ pub(crate) fn evaluate_method_call(
                 let variant_opt = enum_def.variants.iter().find(|v| v.name == method);
                 if let Some(variant) = variant_opt {
                     super::interpreter_call::validate_enum_variant_arity(&enum_def, method, args.len())?;
+                    super::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, classes, enums)?;
                     // Construct enum variant with payload
                     let has_fields = variant.fields.as_ref().is_some_and(|f| !f.is_empty());
                     if !has_fields && args.is_empty() {

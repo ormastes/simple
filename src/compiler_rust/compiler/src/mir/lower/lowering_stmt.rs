@@ -2060,6 +2060,15 @@ impl<'a> MirLowerer<'a> {
                     receiver, method, args, ..
                 } = &expr.kind
                 {
+                    if method == "insert" && args.len() == 2 {
+                        let receiver_ty = self.recover_receiver_type(receiver);
+                        if self.receiver_is_array(receiver, receiver_ty) {
+                            let array = self.lower_array_insert(receiver, args, receiver_ty)?;
+                            self.release_stmt_temp_structs_from(stmt_temp_base)?;
+                            self.last_expr_value = Some(array);
+                            return Ok(());
+                        }
+                    }
                     if (method == "push" || method == "append") && args.len() == 1 {
                         if self.is_dead_append_array_local(receiver) {
                             let arg_reg = self.lower_expr(&args[0])?;
