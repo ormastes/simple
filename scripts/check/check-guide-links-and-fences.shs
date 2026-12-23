@@ -136,9 +136,26 @@ snapshot_exists() {
     if [ "$_se_rev" = "WORKTREE" ]; then
         [ -f "$REPO_DIR/$_se_path" ] && [ ! -L "$REPO_DIR/$_se_path" ]
     elif [ "$_se_rev" = "INDEX" ]; then
-        git -C "$REPO_DIR" cat-file -e ":$_se_path" 2>/dev/null
+        git -C "$REPO_DIR" -c core.quotePath=false ls-files --stage -- "$_se_path" 2>/dev/null | \
+            awk -v want="$_se_path" '
+                {
+                    tab = index($0, "\t")
+                    if (tab > 0 && substr($0, tab + 1) == want) {
+                        mode = $1
+                        if (mode != "120000" && mode != "160000") ok = 1
+                    }
+                }
+                END { exit !ok }
+            '
     else
-        git -C "$REPO_DIR" cat-file -e "$_se_rev:$_se_path" 2>/dev/null
+        git -C "$REPO_DIR" -c core.quotePath=false ls-tree "$_se_rev" -- "$_se_path" 2>/dev/null | \
+            awk -v want="$_se_path" '
+                {
+                    tab = index($0, "\t")
+                    if (tab > 0 && substr($0, tab + 1) == want && $2 == "blob" && $1 != "120000") ok = 1
+                }
+                END { exit !ok }
+            '
     fi
 }
 
@@ -150,10 +167,17 @@ snapshot_dir_exists() {
     if [ "$_sde_rev" = "WORKTREE" ]; then
         [ -d "$REPO_DIR/$_sde_dir" ] && [ ! -L "$REPO_DIR/$_sde_dir" ]
     elif [ "$_sde_rev" = "INDEX" ]; then
-        _sde_hit=$(git -C "$REPO_DIR" ls-files -- "$_sde_dir/" 2>/dev/null | awk 'NR==1{print; exit}')
+        _sde_hit=$(git -C "$REPO_DIR" -c core.quotePath=false ls-files -- "$_sde_dir/" 2>/dev/null | awk 'NR==1{print; exit}')
         [ -n "$_sde_hit" ]
     else
-        git -C "$REPO_DIR" cat-file -e "$_sde_rev:$_sde_dir" 2>/dev/null
+        git -C "$REPO_DIR" -c core.quotePath=false ls-tree "$_sde_rev" -- "$_sde_dir" 2>/dev/null | \
+            awk -v want="$_sde_dir" '
+                {
+                    tab = index($0, "\t")
+                    if (tab > 0 && substr($0, tab + 1) == want && $2 == "tree") ok = 1
+                }
+                END { exit !ok }
+            '
     fi
 }
 
@@ -888,7 +912,7 @@ run_check() {
                     ;;
                 *)
                     git -C "$REPO_DIR" -c core.quotePath=false grep -l -F -- "$_base" "$_cand_rev" -- 'doc/07_guide/' 2>/dev/null | \
-                        sed "s|^$_cand_rev:||" > "$_ref_hits" || true
+                        awk -v pfx="${_cand_rev}:" 'index($0, pfx) == 1 { print substr($0, length(pfx) + 1) }' > "$_ref_hits" || true
                     ;;
             esac
             while IFS= read -r _rpath; do
