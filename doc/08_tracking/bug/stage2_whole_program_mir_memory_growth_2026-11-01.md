@@ -1,6 +1,6 @@
 # Stage2 whole-program memory growth (38 GB -> 66.6 GB), 2026-11-01
 
-- Status: OPEN (diagnosed by static/log analysis only; launch-only workaround proposed)
+- Status: verification_pending (2026-12-23; fix landed in PR #5791, see below)
 - Severity: P1 (blocks Phase 3 stage3 build on the frozen stage2)
 - Frozen compiler: `C:/dev/p3new/stage2.exe` (built from `ef0681fc0e1`), unchanged across runs
 - Source range: `640144fa932` (run 12, peak 38.31 GB) .. `3273833de3d` (runs 15/16, killed at 64.34 / 66.58 GB)
