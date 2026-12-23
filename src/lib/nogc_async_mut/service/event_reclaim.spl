@@ -69,7 +69,7 @@
 # it, event_begin fails here and the event leaks (counted in `unscoped`).
 # Run at most one event loop per process; worker threads get no reclaim.
 
-use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote, transient_array_scope_state_v1, transient_array_scope_identity_v1}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote, transient_array_scope_state_v1, transient_array_scope_identity_v1, transient_promote_share_begin, transient_promote_share_end}
 use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes, heap_registry_count}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 use std.sffi.system_env_core.{env_get_nilable}
@@ -233,6 +233,30 @@ pub fn event_begin(meter: EventReclaim) -> bool:
 # freed. Stops the process when the root or the scope is not what rule 1 and
 # rule 4 require.
 pub fn event_end<T>(meter: EventReclaim, began: bool, root: T) -> bool:
+    if not event_end_start(meter, began, root):
+        return false
+    event_end_keep(meter, root)
+    event_end_finish(meter)
+
+# The end of an event in three steps, for a loop that knows which parts of
+# its root changed (a pump with many idle connections): the walk of event_end
+# costs time in proportion to everything the root reaches.
+#
+#   if event_end_start(meter, began, root):
+#       event_end_keep(meter, part)      # once per part that may hold new memory
+#       event_end_finish(meter)
+#
+# Rules, beyond those of event_end:
+#   - a part is a CLASS OBJECT or an ARRAY. For a number, a text, a closure
+#     or a by-value struct the runtime answers success without keeping
+#     anything; put such a value into a class object and keep that.
+#   - every part that holds memory allocated in this event must be kept; what
+#     no kept part reaches is freed.
+#   - nothing may be allocated between start and finish: such memory is
+#     never freed.
+# `root` is only used when `began` is false (the first event proves it).
+# False: there is no scope to end; do not call keep or finish.
+pub fn event_end_start<T>(meter: EventReclaim, began: bool, root: T) -> bool:
     meter.events = meter.events + 1
     if not began:
         _prove_root(meter, root)
@@ -246,15 +270,33 @@ pub fn event_end<T>(meter: EventReclaim, began: bool, root: T) -> bool:
     if not transient_scope_pause():
         meter.poisoned = true
         return false
-    if not transient_promote(root):
-        # The scope stays paused for good: nothing of this event is freed.
+    # A shared part of the kept graphs is walked once. No window: only slower.
+    transient_promote_share_begin()
+    true
+
+pub fn event_end_keep<T>(meter: EventReclaim, part: T):
+    if not transient_promote(part):
         meter.poisoned = true
+
+# Frees what was not kept. After a failed keep the scope stays paused for
+# good: nothing of this event is freed, and the meter is poisoned.
+pub fn event_end_finish(meter: EventReclaim) -> bool:
+    transient_promote_share_end()
+    if meter.poisoned:
         return false
     if not transient_scope_end():
         meter.poisoned = true
         return false
     meter.scope_id = 0
     true
+
+# True when the open scope of this meter holds more than `high_water_bytes`
+# of container buffers: time to end it and open the next.
+pub fn event_over_high_water(meter: EventReclaim, high_water_bytes: i64) -> bool:
+    if meter.scope_id == 0:
+        return false
+    _require_own_scope(meter, true)
+    heap_aux_live_bytes() - meter.scope_base_bytes > high_water_bytes
 
 # For a loop that handles several events in one scope (cheaper: event_end
 # costs time proportional to everything the root reaches). Call it between
@@ -277,3 +319,4 @@ pub fn event_checkpoint<T>(meter: EventReclaim, began: bool, root: T, high_water
     event_begin(meter)
 
 export EventReclaim, event_begin, event_end, event_checkpoint
+export event_end_start, event_end_keep, event_end_finish, event_over_high_water

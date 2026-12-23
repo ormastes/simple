@@ -86,3 +86,15 @@ no compiler/bootstrap admission or complete parent-bug fix is claimed.
 
 - Re-verified `sh scripts/check/check-stage-binaries-runnable.shs --selftest`: `PASS — selftest only, 14 fixture(s) checked, no scan requested` (`exit 0`).
 - Kept `verification_pending` per `blk_w4_stage_pe_binaries` (`bootstrap/**/simple.exe` absent until Stage 4) and distinct `_spec.spl` `close_evidence`.
+
+## 2026-12-23 — Wave 5A Lane 5A-4 Verification
+
+- Source `63867a0a3d88bc791b760e216578efddff020026` (`windows_x86_64`, `SEED` sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`, `P3A` sha256 `66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`):
+  - `sh scripts/check/check-stage-binaries-runnable.shs --selftest`: PASS (`14/14`, `rc=0`)
+  - `P3A test`: exited `rc=2` (`CORE-E-OPTIONAL-TOOL`: slim-core binary lacks `simple_test_runner.exe`)
+  - `SEED test test/01_unit/scripts/stage_binary_platform_format_prevention_spec.spl --mode=interpreter`: `4/4` PASS (`rc=0`)
+  - `SEED test test/01_unit/scripts/windows_stage_runnable_pe_repro_spec.spl --mode=interpreter`: `1/1` PASS (`rc=0`) with short `TMP=C:\dev\wt\w5a-tmp` (default `AppData\Local\Temp` path triggered 9/14 fixture error)
+- CI artifact lookup: no GNU PE (`windows-x86_64`) artifact in CI `50996921294` (MSVC release only), `50833650081` (manifest only), or ladder `51147682727` (`exit_status: 124`).
+- Temporary index-only `check-stage-binaries-runnable.shs --verbose` against local `P3A` MSVC PE (`bootstrap/stage3/x86_64-pc-windows-msvc/simple.exe`, immediately removed via `git rm --cached -f -r -- bootstrap/` and `rm -rf bootstrap/`): `FAIL` (`rc=1`) — `--version rc=0 (ok)`, `compile rc=124 (180s timeout)`, `native-build rc=2 (fail)`.
+- Normalized `route_ref` to `win_selftest`/`win_interp` (PR #19470); `primary` retains `host_os=windows, object_format=coff`.
+- Kept `verification_pending` for Wave `5C-3d` (`blk_w4_stage_pe_binaries`). Evidence: `doc/08_tracking/evidence/wave5a_lane4_2026-12-23.md`.
