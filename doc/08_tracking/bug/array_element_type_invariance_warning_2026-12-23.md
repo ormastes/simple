@@ -1,6 +1,6 @@
 # An array of one element type is accepted where another is declared (decision 20)
 
-**Status:** open. The warning exists (2026-12-23, rel100-array-elem-c21f); the error does not yet.
+**Status:** VERIFICATION PENDING. The warning exists (2026-12-23, rel100-array-elem-c21f) and `array_element_invariance_spec.spl` passes 17/17 on bootstrap seed interpreter (`source_sha=267ba128d6ac`, `environment_id=linux_aarch64`); the census on a rebuilt Stage-2/Phase-3 compiler and error promotion remain pending.
 
 ## Rule
 
