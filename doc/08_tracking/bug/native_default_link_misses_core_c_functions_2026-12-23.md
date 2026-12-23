@@ -84,9 +84,41 @@ no constructors. The key of the object cache contains the source list.
 Compiled for Windows with the llvm-mingw headers: every file of the list compiles, without a new clash. Not compiled:
 macOS, FreeBSD and Linux x86_64, because their headers are not on this host. The core-C link takes the same files there.
 
+### The shared library of a project build
+
+`aot_shared_library` in `driver_api_project_build.spl` compiled `runtime.c` alone, a third list. It takes the objects of the
+default link now (`compile_runtime_objects`). The library was already broken before the five functions moved: `runtime.c`
+needs `g_memtrack_enabled` of `runtime_memtrack.c`, so no program could load it. `shared_library_runtime_spec.spl` links
+such a library and calls it from a C program; with the old list it stops at that symbol.
+
+The first half of `aot_shared_library` was not run: it needs the C backend, which is a plugin
+(`PLUG-E-NOTFOUND: non-host backend 'c'`). The function of the same name in `driver_public_shared.spl`, which the public
+driver interface exports, calls `simple compile --native --shared`; rc.78 answers `Unknown option: --shared`.
+
+### Older builders
+
+rc.77 is the first version that reads the list from `src/runtime/runtime_c_sources.sdn`. rc.75 and rc.76 have a built-in
+list without `runtime_core_host_services.c`; a default link by them misses the five functions. No lane does that:
+
+- GitHub has no release before rc.78, so no workflow can download an older builder.
+- `config/bootstrap/windows-msvc.sdn` still names rc.75 and rc.71 (both releases are gone), and that lane sets
+  `core-c-bootstrap`. So do `bootstrap-from-scratch.sh`, `build-phase3-phase4.shs`, `build-next-phase-ci.shs`,
+  `release.yml` (Windows), `platform-wide-rc.yml` (hello test) and `macos-arm64-p4-ci.yml`.
+- The FreeBSD and riscv64 lanes build Stage 2 with the Rust seed of the same checkout. The seed never compiles `runtime.c`.
+
+So there is no weak copy for them.
+
+### SimpleOS
+
+`runtime_legacy_core.c` defines `rt_set_debug_mode` and `rt_is_debug_mode_enabled` again under `__simpleos__`. That stays:
+the three sysroot lists (`scripts/os/simpleos-sysroot-{aarch64,riscv64}.shs`, `src/os/port/llvm/sysroot.shs`) take
+`runtime_legacy_core.c` and neither `runtime.c` nor `runtime_core_host_services.c`, so it is their only definition. No
+baremetal list takes `runtime.c`; the kernels have their own stubs of the five names.
+
 ## Open
 
-The check found two groups that the first count had missed. Neither was decided.
+The check found two groups that the first count had missed. Neither was decided. Their 49 lines (25 + 24) in
+`link_profile_externs_baseline.txt` have no other reason than "open, not decided".
 
 - The default link lacks the 25 `rt_driver_*` functions of `platform/async_driver.c`.
 - The core-C link lacks 24 functions of `runtime.c`: `rt_privcred_*`, `rt_privspawn_*`, `rt_rsa_decrypt`,
