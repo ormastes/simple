@@ -1135,6 +1135,8 @@ class SimpleWindowManager {
         this._windowGestureWarned = false;
         if (!this.windowGestureSupported) {
           console.error('[WM] server does not advertise window_gesture capability — window drag, resize, and snap disabled');
+          // A gesture held across the reconnect can no longer be finished.
+          this._cancelGhost();
         }
         // Send open_session or resume_session.
         if (this._pendingResume) {
@@ -1309,17 +1311,23 @@ class SimpleWindowManager {
     };
   }
 
+  // False when Simple will not answer: the frame was dropped, or the host has
+  // no reply path. The user is told once per action, not per move or preview.
   _sendWindowGesture(kind, e, extra = {}) {
+    const answered = this._hostAnswers && this.windowGestureSupported !== false;
+    if (!answered && (kind === 'drag_begin' || kind === 'resize_begin' || kind === 'snap_apply')) {
+      this._showSystemHud('Window controls', 'not supported by this host', 2600);
+    }
     if (this.windowGestureSupported === false) {
       if (!this._windowGestureWarned) {
         this._windowGestureWarned = true;
         console.error('[WM] ignoring window_gesture — server does not advertise window_gesture capability');
       }
-      return;
+      return false;
     }
-    if (!this.desktop) return;
-    if (!this._hostAnswers && kind !== 'pointer_up') this._showSystemHud('Window controls', 'not supported by this host', 2600);
+    if (!this.desktop) return false;
     this._send(this._windowGestureFrame(kind, e, extra));
+    return answered;
   }
 
   _sendLaunch(appId, sourceEl = null) {
@@ -13673,10 +13681,10 @@ class SimpleWindowManager {
     const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(windowId);
     const source = isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {};
     this._sendWindowCmd('focus', { window_id_hint: windowId, ...source });
-    this._sendWindowGesture('snap_apply', null, {
+    const answered = this._sendWindowGesture('snap_apply', null, {
       window_id_hint: windowId, ...source, zone, ...this._paintedRect(this._windowElementById(windowId))
     });
-    this._showSystemHud('Snap layout', zone, 1500);
+    if (answered) this._showSystemHud('Snap layout', zone, 1500);
     this._snapLayoutFeedbackTimer = setTimeout(() => {
       this._toggleSnapLayoutPalette(null, null, false);
       this._snapLayoutFeedbackTimer = 0;
@@ -14212,13 +14220,13 @@ class SimpleWindowManager {
 
   _onTitlebarMousedown(e, winEl) {
     if (e.target.closest('.wm-traffic-lights')) return;
-    this._beginWindowGesture('drag_begin', e, winEl, '');
+    if (!this._beginWindowGesture('drag_begin', e, winEl, '')) return;
     this._setDragFeedback(winEl, this._gesture.ghostEl, true);
   }
 
   _onResizeMousedown(e, winEl, direction) {
     const edge = String(direction || '');
-    this._beginWindowGesture('resize_begin', e, winEl, edge);
+    if (!this._beginWindowGesture('resize_begin', e, winEl, edge)) return;
     winEl.dataset.resizeActive = 'true';
     winEl.dataset.resizeDirection = edge;
     const ghost = this._gesture.ghostEl;
@@ -14230,7 +14238,7 @@ class SimpleWindowManager {
   }
 
   // Bring to front (server decides z-order) and hand the gesture to Simple with
-  // the window's painted rect.
+  // the window's painted rect. False when no gesture is held afterwards.
   _beginWindowGesture(kind, e, winEl, direction) {
     const surfaceId = winEl.dataset.surfaceId ?? '';
     const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(surfaceId);
@@ -14242,7 +14250,10 @@ class SimpleWindowManager {
     this._sendWindowGesture(kind, e, {
       window_id_hint: surfaceId, ...source, direction, ...this._paintedRect(winEl)
     });
+    // A dropped begin must leave nothing held: no later frame would end it.
+    if (this.windowGestureSupported === false) this._cancelGhost();
     e.preventDefault();
+    return !!this._gesture;
   }
 
   _paintedRect(winEl) {
