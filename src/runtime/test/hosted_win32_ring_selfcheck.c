@@ -30,6 +30,7 @@ int main(void) {
     int64_t raw = rt_win32_window_raw_hwnd(win_id);
     CHECK(raw != 0);
     HWND hwnd = (HWND)(uintptr_t)raw;
+    printf("window: hwnd=0x%llx\n", (unsigned long long)raw);
 
     /* Drain any initial window-creation messages first. */
     (void)rt_win32_message_pump(win_id);
@@ -58,6 +59,8 @@ int main(void) {
     CHECK(first_wp == 0x104); /* oldest 4 dropped (0x100..0x103) */
     CHECK(last_wp == 0x100 + 259);
     CHECK(last_lp == 0x2000 + 259);
+    printf("delivered: WM_CHAR x%d wparam=0x%llx..0x%llx\n", count,
+           (unsigned long long)first_wp, (unsigned long long)last_wp);
 
     /* Empty drain resets last_popped wparam/lparam to 0. */
     CHECK(rt_win32_event_poll(win_id) == 0);
@@ -72,9 +75,11 @@ int main(void) {
     CHECK(rt_win32_event_poll(win_id) == WM_KEYDOWN);
     CHECK(rt_win32_event_wparam(win_id) == 0x41);
     CHECK(rt_win32_event_lparam(win_id) == 0x001E0001);
+    printf("delivered: WM_KEYDOWN wparam=0x41 lparam=0x1e0001\n");
     CHECK(rt_win32_event_poll(win_id) == WM_MOUSEWHEEL);
     CHECK(rt_win32_event_wparam(win_id) == (int64_t)MAKEWPARAM(0, 120));
     CHECK(rt_win32_event_lparam(win_id) == (int64_t)MAKELPARAM(10, 20));
+    printf("delivered: WM_MOUSEWHEEL delta=120 x=10 y=20\n");
     /* TranslateMessage on WM_KEYDOWN(0x41) may enqueue a WM_CHAR('a'/'A'). */
     int64_t trailing = rt_win32_event_poll(win_id);
     if (trailing != 0) {

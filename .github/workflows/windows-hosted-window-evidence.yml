@@ -1,0 +1,147 @@
+# TODO 1579, evidence class `windows-hosted-runner`
+# (doc/04_architecture/os/simpleos/simpleos_rel100_remaining_qualification.md section 4).
+# Proves, for the C runtime backend src/runtime/hosted_win32.c only: a real
+# Win32 window is shown, posted input is received, and GDI-presented pixels read
+# back from the screen match the expected image.
+# Does NOT prove: a GPU, DirectX, a swapchain, a human at the keyboard, or any
+# Simple application. scripts/check/check-windows-native-mdi-evidence.ps1 is not
+# run here: it needs a non-seed Windows simple.exe, which this lane cannot build.
+name: Windows hosted window evidence
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]  # PR runs only when the ci:full label is added
+    paths:
+      - '.github/workflows/windows-hosted-window-evidence.yml'
+      - 'src/runtime/hosted_win32.c'
+      - 'src/runtime/test/hosted_win32_*_selfcheck.c'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  OUT: build/windows-hosted-window
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  window-evidence:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+          sparse-checkout: |
+            src/runtime
+            scripts/setup
+
+      # Same pin as scripts/setup/bootstrap-prereqs.shs, read from that script.
+      - name: Install llvm-mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          eval "$(grep -E '^LLVM_MINGW_PIN_(VERSION|SHA256)=' scripts/setup/bootstrap-prereqs.shs)"
+          name="llvm-mingw-${LLVM_MINGW_PIN_VERSION}-ucrt-x86_64"
+          root="$(cygpath -u "$RUNNER_TEMP")/toolchain"
+          mkdir -p "$root"
+          gh release download "$LLVM_MINGW_PIN_VERSION" --repo mstorsjo/llvm-mingw -p "$name.zip" -D "$root"
+          echo "${LLVM_MINGW_PIN_SHA256}  $root/$name.zip" | sha256sum -c -
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$root/$name.zip")" -C "$(cygpath -w "$root")"
+          test -x "$root/$name/bin/clang.exe"
+          echo "MINGW_CLANG=$root/$name/bin/x86_64-w64-mingw32-clang.exe" >> "$GITHUB_ENV"
+
+      - name: Build self-checks
+        id: build
+        run: |
+          mkdir -p "$OUT"
+          rc=0
+          (
+            "$MINGW_CLANG" --version &&
+            for t in present ring; do
+              "$MINGW_CLANG" -std=c11 -Wall -O1 src/runtime/hosted_win32.c \
+                "src/runtime/test/hosted_win32_${t}_selfcheck.c" -o "$OUT/$t.exe" \
+                -luser32 -lgdi32 -ldwmapi || exit 1
+            done
+          ) > "$OUT/0-build.log" 2>&1 || rc=$?
+          cat "$OUT/0-build.log"
+          [ "$rc" -eq 0 ] && [ -f "$OUT/present.exe" ] && [ -f "$OUT/ring.exe" ]
+
+      # Each check needs exit 0 AND its verdict as the last log line.
+      - name: Desktop session probe
+        id: probe
+        timeout-minutes: 3
+        run: |
+          rc=0
+          "$OUT/present.exe" --probe "$OUT/probe.bmp" > "$OUT/1-probe.log" 2>&1 || rc=$?
+          cat "$OUT/1-probe.log"
+          [ "$rc" -eq 0 ] && [ "$(tail -n 1 "$OUT/1-probe.log" | tr -d '\r')" = "desktop_session_probe: PASS" ]
+
+      - name: Posted input self-check
+        id: input
+        timeout-minutes: 3
+        run: |
+          rc=0
+          "$OUT/ring.exe" > "$OUT/2-input.log" 2>&1 || rc=$?
+          cat "$OUT/2-input.log"
+          [ "$rc" -eq 0 ] && [ "$(tail -n 1 "$OUT/2-input.log" | tr -d '\r')" = "hosted_win32_ring_selfcheck: PASS" ]
+
+      - name: Window and presented-pixel check
+        id: present
+        timeout-minutes: 3
+        run: |
+          rc=0
+          "$OUT/present.exe" "$OUT/frame1.bmp" "$OUT/frame2.bmp" > "$OUT/3-present.log" 2>&1 || rc=$?
+          cat "$OUT/3-present.log"
+          [ "$rc" -eq 0 ] && [ "$(tail -n 1 "$OUT/3-present.log" | tr -d '\r')" = "hosted_win32_present_selfcheck: PASS" ]
+
+      - name: Lane verdict
+        if: always()
+        env:
+          PROBE: ${{ steps.probe.outcome }}
+          INPUT: ${{ steps.input.outcome }}
+          PRESENT: ${{ steps.present.outcome }}
+        run: |
+          mkdir -p "$OUT"
+          rc=1
+          if [ "$PROBE" = success ] && [ "$INPUT" = success ] && [ "$PRESENT" = success ] &&
+             (cd "$OUT" && sha256sum frame1.bmp frame2.bmp) > "$OUT/images.sha256"; then
+            rc=0
+            verdict="PASS: windows-hosted-runner window, posted input and GDI pixels"
+          elif [ "$PROBE" = success ]; then
+            verdict="FAIL: input=$INPUT present=$PRESENT"
+          elif [ -f "$OUT/1-probe.log" ] &&
+               [ "$(tail -n 1 "$OUT/1-probe.log" | tr -d '\r')" = "BLOCKED: no interactive desktop" ]; then
+            verdict="BLOCKED: no interactive desktop"
+          else
+            verdict="ERROR: nothing was checked (probe=$PROBE)"
+          fi
+          {
+            if [ "$rc" -eq 0 ]; then echo "evidence_class=windows-hosted-runner"; else echo "evidence_class=none"; fi
+            echo "scope=C runtime hosted_win32.c, GDI; no GPU, DirectX, swapchain or Simple application"
+            echo "commit=$HEAD_SHA"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "runner_image=${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            cat "$OUT"/2-input.log "$OUT"/3-present.log 2>/dev/null | tr -d '\r' | grep -E '^(window|delivered|frame [12]):' || true
+            cat "$OUT/images.sha256" 2>/dev/null || true
+            echo "$verdict"
+          } | tee "$OUT/evidence.txt"
+          exit "$rc"
+
+      - name: Retain evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-hosted-window-${{ env.HEAD_SHA }}-${{ github.run_attempt }}
+          path: |
+            build/windows-hosted-window/*.log
+            build/windows-hosted-window/*.bmp
+            build/windows-hosted-window/*.txt
+            build/windows-hosted-window/*.sha256
+          if-no-files-found: error

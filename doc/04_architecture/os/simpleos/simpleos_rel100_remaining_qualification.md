@@ -289,6 +289,13 @@ reports `BLOCKED: no interactive desktop` and the TODO waits for a machine.
 | 3. Run the window check in the lane. | `PASS` line with window and pixel evidence. |
 | 4. Owner decides whether the class closes the TODO (OD-4). | TODO updated with the class named. |
 
+**Lane (steps 2 and 3, not yet run on Windows).**
+`.github/workflows/windows-hosted-window-evidence.yml` runs a desktop probe,
+`hosted_win32_ring_selfcheck.c` and `hosted_win32_present_selfcheck.c`. It is C
+runtime evidence. The Simple MDI check
+(`check-windows-native-mdi-evidence.ps1`) is not in the lane: it needs a
+non-seed Windows `simple.exe`, which the lane cannot build.
+
 ## 5. TODO 1581 — boot, rendering and I/O performance
 
 **Numeric criteria exist, in two sets that disagree.**
