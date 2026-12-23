@@ -385,34 +385,67 @@ descend from the event base (a rewound or rewritten line is refused), builds
 of the live tip, on that merge: conflict tree, conflict markers in every file
 the merge changes, **all** SDN seals, todo ids and the todo seal count, bug
 record truncation, tree size against the new base, the stale-snapshot rewind
-scan, traceability, guide links, and every `range` and `ref` row of the live
-tip's local tier (`run-gate-tier.shs` in a private worktree that holds only
-the live tip's `scripts/check`, `scripts/lib` and `config/check`). Gates run
-in parallel; a round took about 30 s in rehearsal. Before round 1 the runner
+scan, traceability, guide links, and the live tip's `run-gate-tier.shs` on
+every `range` and `ref` row of its local tier plus eleven `tree` rows
+(below). Gates run in parallel; measured 2026-12-24 against the
+real remote in a shallow, blob-less clone with the job's sparse cone, a round
+took 70 s and 40 s (11-13 s to build the merge and its checkout, then the
+tier of 34 rows: 57 s and 29 s, bounded by `local-runtime-link-completeness`
+and `local-bootstrap-unified-scripts-contract` at 25-30 s each; this host,
+not a CI runner). The selftest takes 42 s. Before round 1 the runner
 must reproduce the tree of GitHub's own merge. The tip is read again after each round; a
 fourth tip after 3 rounds refuses with the old message. Any fetch, merge-tree
 or gate error, a conflict, or "nothing was checked" refuses.
 
 ```
 PASS — release base unchanged: candidate <m> was validated on base <sha>
-PASS — release base revalidated: merge of head <h> onto live base <sha> (tree <t>) passed <n> gate(s) in round <r>; the job checked base <b>
+PASS — release base revalidated: merge of head <h> onto live base <sha> (tree <t>) passed <n> gate(s) in round <r>; the job checked base <b>[; not judged, already red on that base: <ids>]
 FAIL — <reason>
 Release base changed during validation. Sync the PR and validate the new merge tree.
 ```
 
+**Tree rows on the new merge (2026-12-24).** Eleven `tree` rows can break
+only in the combination of the PR with what landed after the event base, so
+they run again on a checkout of the new merge. They are named by manifest id
+in `TREE_IDS` in the script: `local-render-single-owner`,
+`local-shs-host-constructs`, `local-module-file-dir-ambiguity`,
+`local-torch-dyn-facade-lexical-owner`, `local-silent-default-baseline`,
+`local-host-shs-standalone-copy`, `local-cli-help-surface-codegen`,
+`local-bootstrap-unified-scripts-contract`, `local-stage2-build-input-app-dirs`,
+`local-runtime-link-completeness`, `local-no-global-git-config-write`. The
+checkout is a private worktree of the merge in the job's own sparse cone
+(all eleven pass in that cone; none needs a file outside it), with the live
+tip's `scripts/check`, `scripts/lib` and `config/check` put over it and the
+merge's own scripts handed to the script-scanning checkers as data
+(`TRUSTED_GATE_CANDIDATE_DATA_ROOT`), as the trusted launcher does with base =
+live tip. The live manifest is read strictly: a row of a tier or mode the
+script does not know, or a listed id that is not exactly one `local` `tree`
+row, refuses, so a new mode on the release line refuses moved-base PRs until
+the script learns it.
+
+**A listed row that is already red on the new base is not blamed on the PR.**
+When such a row fails on the merge, it alone is run again on a checkout of the
+live tip. If it plainly FAILs there too (no "nothing was checked" anywhere in
+its log), the verdict
+names it and does not count it: `...; not judged, already red on that base:
+<ids>`. A row that passes on the base, or answers "nothing was checked" there,
+refuses. The cost is stated, not hidden: a break the PR adds to a row that is
+red on the base is not seen until the base is green again. This applies to
+the eleven rows only; any other failed gate or row refuses.
+
 **What this does not re-run.** Selftests, fixture replays and checks of the
-event itself do not read the base side. The `tree` rows of the local tier DO:
-they read a checkout of the merge, and after a revalidation they were judged
-on merge(event base, head) only. A defect that exists only in the combination
-of the PR with what landed after the event base, and that none of the gates
-above sees, passes; no required check re-judges those rows on the landed tree
-(`release-seals.yml` audits seals only). Closing this needs a second checkout
-of the new merge and the whole trusted tier (about two minutes a round): an
-owner decision. A PR that shrinks a baseline under `scripts/check` is judged
-against the live tip's copy and refused on a moved base. `--selftest` (47
-checks over scratch repositories, including two reseals of one record meeting
-and the workflow step itself) runs in the required job next to
-`release_seal_race_test.shs`.
+event itself do not read the base side. The other 89 `tree` rows of the local
+tier stay judged on merge(event base, head) only: a defect one of them would
+find only in the combination with the base move passes, and no required check
+re-judges them on the landed tree (`release-seals.yml` audits seals only).
+Adding a row is one id in `TREE_IDS`. A PR that shrinks a baseline under
+`scripts/check` or `config/check` is judged against the live tip's copy and
+refused on a moved base; so is a merge that changes
+`config/check/bootstrap_protected_scripts*` against the live tip (the
+launcher's permission check is not reproduced). `--selftest` (58 checks over
+scratch repositories, including two reseals of one record meeting, a
+combination-only break, an unknown row shape, a missing id and the workflow
+step itself) runs in the required job next to `release_seal_race_test.shs`.
 
 ## Pre-push guards
 
