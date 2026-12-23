@@ -4,7 +4,7 @@
 - **Found:** 2026-12-15, Fable ruling on `immutable_receiver_field_passed_to_me_param_no_diagnostic_2026-12-15`
 - **Component:** `src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl`
   `flag_immutable_receiver_field_to_free_me`
-- **Status:** VERIFICATION_PENDING (P3) — Seed specs pass; awaiting post-fix Stage-2 replay of `repro_spec` and `hir_interp_named_enum_positional_match_spec.spl` (Dec-18 Stage-2 hits pre-existing `diagnostic.spl:146` `E-TYPE-BOOL-TEXT`)
+- **Status:** CLOSED (2026-12-23): the specs pass on a Stage 2 that contains the fix, and `check` warns on all four shapes. Evidence: `doc/08_tracking/evidence/vpclean_l3_2026-12-23.md`
 
 The warning covers only a field chain of a plain `fn` method's struct receiver passed as
 argument 0 of a free `me` function called by name. Not covered:
