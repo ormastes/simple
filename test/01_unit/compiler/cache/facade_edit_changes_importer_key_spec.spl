@@ -1,0 +1,83 @@
+"""
+The import digest of a module does not follow an `export use` facade to the
+module behind it, so only the MIR identity makes the key of the importer change
+when an edit behind the facade changes the importer's code. The folder of the
+frozen tree hid this: it changed every key on every edit.
+Bug: native_object_key_holds_scv_snapshot_path_2026-12-24.
+"""
+
+use std.spec.*
+use compiler.backend.backend.backend_types.{compileoptions_default_options}
+use compiler.backend.llvm_codegen_adapter.{llvm_translate_module_direct_ir}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.native_capsule_mir_identity.{compute_native_capsule_mir_identity_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+
+val IMPL = "pub val LIMIT: i64 = 7\n\npub class Box:\n    low: i64\n    high: i64\n\npub enum Shade:\n    Dark\n    Light\n\npub fn make(a: i64, step: i64 = 3) -> Box:\n    Box(low: a, high: a + step)\n\npub fn wide(a: i64) -> i64:\n    a\n"
+val FACADE = "export use lib.impl.\{LIMIT, Box, Shade, make, wide\}\n"
+val APP = "use lib.facade.\{LIMIT, Box, Shade, make, wide\}\n\nfn use_all(x: i64) -> i64:\n    val b = make(x)\n    val s = if x > 1: Shade.Light else: Shade.Dark\n    val t = match s:\n        case Shade.Dark: 1\n        case Shade.Light: 2\n    b.high + t + LIMIT + wide(x)\n"
+
+# (errors, MIR identity, LLVM IR) of the importer.
+fn importer_of(impl_source: text) -> (text, text, text):
+    val logger = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for row in [("lib.impl", impl_source), ("lib.facade", FACADE), ("app.consumer", APP)]:
+        val path = row.0.replace(".", "/") + ".spl"
+        modules[row.0] = parse_full_frontend(row.1, path, row.0, logger)
+        sources.push(SourceFile(path: path, content: row.1, module_name: row.0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var errors = ""
+    var providers = []
+    var hirs: Dict<text, HirModule> = {}
+    for name in ["lib.impl", "lib.facade"]:
+        var lowering = hirlowering_for_module(name.replace(".", "/") + ".spl", surfaces)
+        hirs[name] = lowering.lower_module(modules[name])
+        providers = providers + [hirs[name]]
+        for e in lowering.errors: errors = errors + name + ": " + e.message + "\n"
+    var app = hirlowering_for_module("app/consumer.spl", surfaces)
+    val hir = app.lower_module(modules["app.consumer"])
+    for e in app.errors: errors = errors + "hir: " + e.message + "\n"
+    val options = driver_core_compile_options_default()
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(options))
+    hirs["app.consumer"] = hir
+    for name in ["lib.impl", "lib.facade", "app.consumer"]: lowering.prescan_module_struct_names(hirs, name)
+    val mir = lowering.lower_module(hir, providers, true)
+    for e in lowering.errors: errors = errors + "mir: " + e.message + "\n"
+    val ir = llvm_translate_module_direct_ir(compileoptions_default_options(), mir)
+    for line in ir.split("\n"):
+        if line.contains("CODEGEN-ERROR"): errors = errors + line + "\n"
+    (errors, compute_native_capsule_mir_identity_v1(mir), ir)
+
+describe "an edit behind an export use facade":
+    it "changes the importer's key whenever it changes the importer's code":
+        val before = importer_of(IMPL)
+        expect(before.0).to_equal("")
+        expect(before.2).to_contain("use_all")
+        # The same source again: neither the key nor the code depends on the run.
+        val again = importer_of(IMPL)
+        expect(again.1).to_equal(before.1)
+        expect(again.2).to_equal(before.2)
+        var changed: [text] = []
+        for edit in [("field", "    low: i64\n", "    first: i64 = 0\n    low: i64\n"), ("enum", "    Dark\n    Light\n", "    Light\n    Dark\n"),
+                ("default", "step: i64 = 3", "step: i64 = 4"), ("constant", "= 7", "= 8"),
+                ("type", "wide(a: i64) -> i64:\n    a", "wide(a: i64) -> i32:\n    a as i32"), ("body", "a + step", "a - step")]:
+            val source = IMPL.replace(edit.1, edit.2)
+            expect(source == IMPL).to_equal(false)
+            val after = importer_of(source)
+            expect(after.0).to_equal("")
+            if after.2 != before.2:
+                changed.push(edit.0)
+                expect(after.1 == before.1).to_equal(false)
+        print "importer code changed by: {changed.join(\" \")}"
+        # Without these the check above would hold for want of a case.
+        for name in ["field", "enum", "type"]: expect(changed.contains(name)).to_equal(true)
+        expect(changed.contains("body")).to_equal(false)

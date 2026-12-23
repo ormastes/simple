@@ -749,10 +749,37 @@ fn native_build_post_mir_environment_pair_v2(authority: NativePostMirReuseAuthor
         case Err(reason): Err("post-mir-v2-environment-snapshot-unavailable:" + reason)
         case Ok(snapshot): native_build_post_mir_environment_pair_from_snapshot_v2(snapshot, authority)
 
+# The six names of the frozen source tree. Any edit in the tree changes them,
+# so a module key with one of them compiles every module again. A module key
+# holds its own source, MIR and import interfaces instead.
+val NATIVE_BUILD_OBJECT_SNAPSHOT_FIELDS_V1: [text] = ["SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID",
+    "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST", "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
+    "SIMPLE_SCV_INVENTORY_GENERATION"]
+
+# False in bootstrap mode: the LLVM emitter then takes the types of a callee
+# from a table of all functions of the program (bootstrap_globals.spl), and no
+# module key holds that table.
+fn native_build_object_key_without_snapshot_v1(snapshot: [(text, text)]) -> bool:
+    not snapshot.any(\pair: pair.0 == "SIMPLE_BOOTSTRAP" and pair.1 == "1")
+
+# Environment part of ONE module's object key; "" = take the module
+# environment above, snapshot names included. Link, resume and whole-program
+# keys never use this.
+fn native_build_object_environment_digest_from_snapshot_v1(snapshot: [(text, text)]) -> text:
+    if not native_build_object_key_without_snapshot_v1(snapshot): return ""
+    val projected = native_build_module_environment_snapshot_fingerprint_v1(
+        snapshot.filter(\pair: not NATIVE_BUILD_OBJECT_SNAPSHOT_FIELDS_V1.contains(pair.0)))
+    if projected.valid: projected.digest else: ""
+
+fn native_build_object_environment_digest_v1() -> text:
+    match env_list_checked():
+        case Err(_): ""
+        case Ok(snapshot): native_build_object_environment_digest_from_snapshot_v1(snapshot)
+
 # Ordinary per-module witness only: transport/global identities retain the
 # full snapshot. A previously authenticated source owner is required to project
-# exactly the two rotating source-inventory envelope fields; all other
-# semantic fields (including snapshot and immutable tree identity) remain.
+# the names of the frozen tree; in bootstrap mode only the two rotating
+# source-inventory fields go and the tree and commit stay.
 fn native_build_ordinary_scv_environment_pair_from_snapshot_v1(snapshot: [(text, text)],
         authority: NativePostMirReuseAuthorityV2?) -> Result<(text, text), text>:
     val transport = native_build_module_environment_snapshot_fingerprint_v1(snapshot)
@@ -775,6 +802,7 @@ fn native_build_ordinary_scv_environment_pair_from_snapshot_v1(snapshot: [(text,
         "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST": admitted.source_inventory_digest,
         "SIMPLE_SCV_INVENTORY_GENERATION": admitted.generation,
     }
+    val tree_free = native_build_object_key_without_snapshot_v1(snapshot)
     var observed: {text: bool} = {}
     var semantic_rows: [(text, text)] = []
     for row in snapshot:
@@ -783,7 +811,8 @@ fn native_build_ordinary_scv_environment_pair_from_snapshot_v1(snapshot: [(text,
             if row.1 == "" or row.1 != exact[name]:
                 return Err("ordinary-scv-module-acquisition-environment-mismatch")
             observed[name] = true
-        if name != "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST" and name != "SIMPLE_SCV_INVENTORY_GENERATION":
+        if name != "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST" and name != "SIMPLE_SCV_INVENTORY_GENERATION" and
+                not (tree_free and NATIVE_BUILD_OBJECT_SNAPSHOT_FIELDS_V1.contains(name)):
             semantic_rows.push(row)
     for name in exact.keys():
         if not observed.contains_key(name):
@@ -791,7 +820,7 @@ fn native_build_ordinary_scv_environment_pair_from_snapshot_v1(snapshot: [(text,
     val projected = native_build_module_environment_snapshot_fingerprint_v1(semantic_rows)
     if not projected.valid: return Err(projected.reason)
     val semantic = sha256_text("simple-native-module-scv-generation-independent-v1\n" +
-        admitted.semantic_route_digest + "\n" + sha256_text(admitted.commit) + "\n" + projected.digest)
+        admitted.semantic_route_digest + "\n" + (if tree_free: "" else: sha256_text(admitted.commit)) + "\n" + projected.digest)
     Ok((transport.digest, semantic))
 
 fn native_build_ordinary_scv_environment_pair_v1(authority: NativePostMirReuseAuthorityV2?) -> Result<(text, text), text>:
@@ -834,3 +863,5 @@ export native_build_post_mir_environment_pair_v2
 
 export native_build_ordinary_scv_environment_pair_from_snapshot_v1
 export native_build_ordinary_scv_environment_pair_v1
+
+export native_build_object_environment_digest_from_snapshot_v1, native_build_object_environment_digest_v1
