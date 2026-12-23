@@ -163,12 +163,22 @@ snapshot() {
 # ormastes/simple-* blob URL matching <bug_id>.sdn) emit kind=superseded;
 # all other transitions (including status=fixed) require close_evidence specs.
 # When POLICY_OUT is set, also write "<bug_id>\t<reason>" lines for v2
-# tracking-policy violations detectable without a Simple binary:
+# tracking-policy violations detectable without a Simple binary (mirroring
+# tracking_policy_v2.spl; skipped for non-fix dispositions duplicate, obsolete,
+# invalid, wontfix, superseded):
 #   - bug_classification.component_id outside the 18-family canonical taxonomy
 #     or with invalid child segments (mirrors tracking_taxonomy.spl)
+#   - bug_classification.applicability empty or unknown (needs_triage)
+#   - bug_classification.confidence != reviewed (refused_unreviewed_scope)
+#   - reviewed common with empty root_owner_ref or review_ref
+#   - bug_classification present with zero bug_acceptance criteria
 #   - bug_acceptance.route_ref naming a group with no bug_scope_selectors row
 #   - bug_scope_selectors having conflicting distinct values for one
 #     (bug_id, group_id, dimension) tuple
+#   - bug_acceptance_receipts having result=fail (refused_contradictory_fail)
+#   - bug_acceptance_receipts having result=pass with missing source_sha or
+#     evidence_ref, or (for non-artifact_review policy) executed_count <= 0 or
+#     missing environment_id
 collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
     OLD_SDN="$1" POLICY_OUT="${3:-}" "$AWK_BIN" '
     function trim_q(s) {
@@ -215,6 +225,10 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
             if (parts[i] == "" || parts[i] !~ /^[a-z0-9_]+$/) return 0
         }
         return 1
+    }
+    function is_non_fix_disposition(d) {
+        return (d == "duplicate" || d == "obsolete" || d == "invalid" ||
+                d == "wontfix" || d == "superseded")
     }
     function valid_superseded_ref(id, ref,    rest, sha, tail, p) {
         if (ref !~ /^https:\/\/github\.com\/ormastes\/simple-[A-Za-z0-9._-]+\/blob\/[0-9a-f]+\/doc\/08_tracking\/bug\/db\/[^\/]+\.sdn$/) return 0
@@ -271,16 +285,36 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
     sec == "bug_classification" && /^[ \t]+[^ \t#]/ {
         nf = split_csv($0, cf)
         id = cf[1]
+        cls_seen[id] = 1
+        if (nf >= 2) cls_app[id] = tolower(cf[2])
         if (nf >= 3) cls_comp[id] = cf[3]
+        if (nf >= 5) cls_conf[id] = tolower(cf[5])
+        if (nf >= 6) cls_owner[id] = cf[6]
+        if (nf >= 7) cls_rev[id] = cf[7]
         next
     }
     sec == "bug_acceptance" && /^[ \t]+[^ \t#]/ {
         nf = split_csv($0, af)
         id = af[1]
+        ac_total[id]++
+        if (nf >= 2 && nf >= 5) ac_pol[id, af[2]] = tolower(af[5])
         if (nf >= 4 && af[4] != "") {
             ac_n[id]++
             ac_route[id, ac_n[id]] = af[4]
         }
+        next
+    }
+    sec == "bug_acceptance_receipts" && /^[ \t]+[^ \t#]/ {
+        nf = split_csv($0, rf)
+        id = rf[1]
+        rc_n[id]++
+        rc_crit[id, rc_n[id]] = (nf >= 2 ? rf[2] : "")
+        rc_id[id, rc_n[id]] = (nf >= 3 ? rf[3] : "")
+        rc_res[id, rc_n[id]] = (nf >= 4 ? tolower(rf[4]) : "")
+        rc_cnt[id, rc_n[id]] = (nf >= 5 ? rf[5] : "")
+        rc_env[id, rc_n[id]] = (nf >= 6 ? rf[6] : "")
+        rc_sha[id, rc_n[id]] = (nf >= 10 ? rf[10] : "")
+        rc_ev[id, rc_n[id]] = (nf >= 12 ? rf[12] : "")
         next
     }
     sec == "bug_scope_selectors" && /^[ \t]+[^ \t#]/ {
@@ -317,8 +351,22 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
             } else {
                 printf "%s\tspec\t%s\n", id, (id in ev ? ev[id] : "")
                 if (polf != "") {
+                    non_fix = ((id in eff_disp) && is_non_fix_disposition(eff_disp[id]))
                     if ((id in cls_comp) && !valid_component_id(cls_comp[id])) {
                         printf "%s\tnon-canonical component_id: %s\n", id, cls_comp[id] >> polf
+                    }
+                    if (!non_fix && (id in cls_seen)) {
+                        if (!(id in cls_app) || cls_app[id] == "" || cls_app[id] == "unknown") {
+                            printf "%s\tneeds_triage: applicability is unknown\n", id >> polf
+                        }
+                        if (!(id in cls_conf) || cls_conf[id] != "reviewed") {
+                            printf "%s\trefused_unreviewed_scope: confidence is %s (reviewed required)\n", id, ((id in cls_conf) && cls_conf[id] != "" ? cls_conf[id] : "missing") >> polf
+                        } else if (cls_app[id] == "common" && (!(id in cls_owner) || cls_owner[id] == "" || !(id in cls_rev) || cls_rev[id] == "")) {
+                            printf "%s\trefused_unreviewed_scope: reviewed common requires non-empty root_owner_ref and review_ref\n", id >> polf
+                        }
+                        if (!(id in ac_total) || ac_total[id] == 0) {
+                            printf "%s\trefused_missing_evidence: no bug_acceptance criteria recorded\n", id >> polf
+                        }
                     }
                     if (id in ac_n) {
                         for (j = 1; j <= ac_n[id]; j++) {
@@ -330,6 +378,28 @@ collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
                     }
                     if (id in sel_conflict) {
                         printf "%s\tbug_scope_selectors conflict: %s\n", id, sel_conflict[id] >> polf
+                    }
+                    if (!non_fix && (id in rc_n)) {
+                        for (j = 1; j <= rc_n[id]; j++) {
+                            rr = rc_res[id, j]
+                            rid = rc_id[id, j]
+                            if (rr == "fail") {
+                                printf "%s\trefused_contradictory_fail: receipt %s has result=fail\n", id, rid >> polf
+                            } else if (rr == "pass") {
+                                if (rc_sha[id, j] == "" || rc_ev[id, j] == "") {
+                                    printf "%s\tinvalid_receipt: receipt %s missing source_sha or evidence_ref\n", id, rid >> polf
+                                }
+                                cpol = ((id, rc_crit[id, j]) in ac_pol ? ac_pol[id, rc_crit[id, j]] : "")
+                                if (cpol != "artifact_review") {
+                                    if (rc_cnt[id, j] !~ /^[0-9]+$/ || rc_cnt[id, j] + 0 <= 0) {
+                                        printf "%s\tinvalid_receipt: receipt %s requires executed_count > 0\n", id, rid >> polf
+                                    }
+                                    if (rc_env[id, j] == "") {
+                                        printf "%s\tinvalid_receipt: receipt %s missing environment_id\n", id, rid >> polf
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -634,11 +704,44 @@ selftest() (
     _commit_tracked pol-conflict-sel; _expect "conflicting selector values on one dimension fail" 1
     _shard_pol b1 closed "infrastructure.ci" "primary" "    b1, primary, os, linux"
     _commit_tracked pol-good-all; _expect "valid classification, route_ref, and selector pass" 0
+    _shard_pol_ext() { # <id> <applicability> <confidence> <owner> <review> <with_ac> <receipt_line>
+        { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+          _row "$1" closed; echo
+          echo "bug_investigation_logs |bug_id, line_num, content|"
+          printf '    %s, 1, "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"\n' "$1"; echo
+          echo "bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|"
+          printf '    %s, %s, infrastructure.ci, implementation, %s, %s, %s, 2026-12-24, t\n' "$1" "$2" "$3" "$4" "$5"
+          if [ "$6" = "1" ]; then
+              echo
+              echo "bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|"
+              printf '    %s, crit_1, t/a_spec.spl, , one_eligible, doc.md\n' "$1"
+          fi
+          if [ -n "$7" ]; then
+              echo
+              echo "bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|"
+              printf '%s\n' "$7"
+          fi; } > "$SHARDS/$1.sdn"
+    }
+    _shard b1 open ""; _commit_tracked shard-reopen-pol2; _head_sha || return 2
+    _shard_pol_ext b1 unknown reviewed f.spl doc.md 1 ""
+    _commit_tracked pol-unknown-app; _expect "applicability=unknown fails" 1
+    _shard_pol_ext b1 common candidate f.spl doc.md 1 ""
+    _commit_tracked pol-cand-conf; _expect "confidence=candidate fails" 1
+    _shard_pol_ext b1 common reviewed f.spl "" 1 ""
+    _commit_tracked pol-common-norev; _expect "reviewed common without review_ref fails" 1
+    _shard_pol_ext b1 common reviewed f.spl doc.md 0 ""
+    _commit_tracked pol-no-ac; _expect "classification without bug_acceptance fails" 1
+    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, fail, 1, linux, interpreter, none, stage2, abc123, , doc.md, 2026-12-24"
+    _commit_tracked pol-fail-rcpt; _expect "receipt result=fail fails" 1
+    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, pass, 1, linux, interpreter, none, stage2, , , doc.md, 2026-12-24"
+    _commit_tracked pol-pass-nosha; _expect "receipt pass without source_sha fails" 1
+    _shard_pol_ext b1 common reviewed f.spl doc.md 1 "    b1, crit_1, r1, pass, 1, linux, interpreter, none, stage2, abc123, , doc.md, 2026-12-24"
+    _commit_tracked pol-pass-good; _expect "valid reviewed classification, criterion, and pass receipt pass" 0
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (31 fixtures)"; return 0
+    echo "selftest ok (38 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 31 fixtures.
+# Cache only a successful implicit run of the hermetic 38 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -692,7 +795,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (31 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (38 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"
