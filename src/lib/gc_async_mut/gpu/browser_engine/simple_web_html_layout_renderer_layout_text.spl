@@ -14,6 +14,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.svg_data_image.{
+    svg_data_image_is_uri, svg_data_image_lowering, svg_data_image_size}
 
 class IntrinsicWidthResult:
     width: i32
@@ -522,9 +524,37 @@ pub fn is_google_logo_img(node: HNode) -> bool:
 # valid resource is supplied for it. First valid resource per uri, the same
 # rule the painters use.
 fn img_resource_natural_size(node: HNode) -> [i32]:
-    if node.tag != "img" or _layout_images.len() == 0:
+    if node.tag != "img":
         return []
     val uri = attr_value(node.attrs_raw, "src").trim()
+    val supplied = _img_supplied_natural_size(uri)
+    if supplied.len() == 2:
+        return supplied
+    img_svg_natural_size(uri)
+
+# [w, h] of a `data:image/svg+xml` picture the renderer draws itself, else [].
+# With only a ratio (viewBox, no width/height) the pair is that ratio, not a
+# size; `img_svg_ratio_only` tells the two apart.
+fn img_svg_natural_size(uri: text) -> [i32]:
+    if not svg_data_image_lowering() or not svg_data_image_is_uri(uri):
+        return []
+    val size = svg_data_image_size(uri)
+    if size.ratio_w_milli <= 0 or size.ratio_h_milli <= 0:
+        return []
+    if size.width_milli > 0 and size.height_milli > 0:
+        val w = (size.width_milli + 500) / 1000
+        val h = (size.height_milli + 500) / 1000
+        return [if w < 1: 1 else: w as i32, if h < 1: 1 else: h as i32]
+    [size.ratio_w_milli as i32, size.ratio_h_milli as i32]
+
+fn img_svg_ratio_only(node: HNode) -> bool:
+    val uri = attr_value(node.attrs_raw, "src").trim()
+    if _img_supplied_natural_size(uri).len() == 2 or img_svg_natural_size(uri).len() != 2:
+        return false
+    val size = svg_data_image_size(uri)
+    size.width_milli <= 0 or size.height_milli <= 0
+
+fn _img_supplied_natural_size(uri: text) -> [i32]:
     var k = 0
     # cpu-lane-loop-ok: first valid resource per uri; bound is the supplied resource count
     while k < _layout_images.len():
@@ -615,6 +645,9 @@ fn replaced_auto_box_w(node: HNode, st: Style, available_w: i32) -> i32:
                 return available_w
             return inset_x
     if node.tag == "img":
+        if img_given_content_h(node, st) <= 0 and img_svg_ratio_only(node):
+            # Ratio only: the available width, as for an inline `<svg>`.
+            return if available_w > inset_x: available_w else: inset_x
         val img_w = img_resource_auto_outer_w(node, st)
         if img_w > 0:
             return img_w

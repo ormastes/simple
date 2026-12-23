@@ -29,6 +29,10 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_sel
 }
 use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay, browser_text_input_overlay_empty}
 use std.common.render_scene.executor.{effect_engine_override}
+use std.gc_async_mut.gpu.browser_engine.svg_data_image.{
+    svg_data_image_is_key, svg_data_image_lowering, svg_data_image_lowering_set,
+    svg_data_image_resolve_key
+}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     simple_web_layout_clear_render_degraded,
     simple_web_layout_render_budget_floor_ms,
@@ -676,6 +680,29 @@ fn _simple_web_layout_execute_draw_ir_composition(
         vector_font_device_executed: render.font_device_executed,
         vector_font_promotion_ready: render.font_promotion_ready)
 
+# The caller's images plus the SVG pictures the composition names by raster
+# key (svg_data_image.spl). Every lowering in this file is switched on by
+# `svg_data_image_lowering_set`, so every paint must pass through here.
+fn _web_with_svg_images(
+    composition: DrawIrComposition, supplied: [SimpleOsHostGpuImageResource]
+) -> [SimpleOsHostGpuImageResource]:
+    var images = supplied
+    for batch in composition.batches:
+        for command in batch.commands:  # cpu-lane-loop-ok: one prefix test per command; pictures are few and cached
+            if svg_data_image_is_key(command.image_uri):
+                var known = false
+                for image in images:
+                    if image.image_uri == command.image_uri:
+                        known = true
+                if not known:
+                    val picture = svg_data_image_resolve_key(command.image_uri)
+                    if picture.error == "":
+                        images.push(SimpleOsHostGpuImageResource(
+                            image_uri: picture.key, width: picture.width,
+                            height: picture.height, pixels: picture.pixels,
+                            pixel_checksum: 0))
+    images
+
 fn _simple_web_layout_render_draw_ir_composition_with_backend(
     composition: DrawIrComposition, width: i32, height: i32,
     backend_name: text, image_resources: [SimpleOsHostGpuImageResource]
@@ -686,7 +713,7 @@ fn _simple_web_layout_render_draw_ir_composition_with_backend(
     val engine_backend = slot.engine.backend_name()
     slot.engine.clear(0u32)
     var images: [Engine2dResolvedDrawIrImage] = []
-    for image in image_resources:
+    for image in _web_with_svg_images(composition, image_resources):
         images.push(engine2d_resolved_draw_ir_image(
             image.image_uri, image.width, image.height, image.pixels
         ))
@@ -903,6 +930,8 @@ fn _simple_web_layout_draw_ir_cached(
     # Draw IR may stop at the viewport (see draw_ir_viewport_cull_set).
     val prev_cull = draw_ir_viewport_cull()
     draw_ir_viewport_cull_set(true)
+    val prev_svg = svg_data_image_lowering()
+    svg_data_image_lowering_set(true)
     val computed = if retry_degraded:
         _simple_web_layout_draw_ir_with_degraded_retry(
             html, width, height, animation_time_ms, animation_instances,
@@ -914,6 +943,7 @@ fn _simple_web_layout_draw_ir_cached(
             image_resources
         )
     draw_ir_viewport_cull_set(prev_cull)
+    svg_data_image_lowering_set(prev_svg)
     # Never cache an exhausted render: its composition is a truncated document
     # that would then be republished as a complete one on every later frame.
     if eligible and not computed.render_degraded and not simple_web_layout_last_render_degraded():
@@ -1255,8 +1285,9 @@ fn _web_draw_ir_images_key(images: [SimpleOsHostGpuImageResource]) -> text:
 
 fn _web_draw_ir_choose_route(
     composition: DrawIrComposition, width: i32, height: i32,
-    backend_name: text, images: [SimpleOsHostGpuImageResource]
+    backend_name: text, supplied_images: [SimpleOsHostGpuImageResource]
 ) -> [u32]:
+    val images = _web_with_svg_images(composition, supplied_images)
     val images_key = _web_draw_ir_images_key(images)
     val document_identity = _web_draw_ir_document_identity(composition)
     val entry_device_token = _web_fast_engine_cached_device_token(
@@ -1606,9 +1637,11 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_scroll_with_images(
             html, width, height, backend_name, images
         )
     selection_css_rules_set_from_html(html)
+    svg_data_image_lowering_set(true)
     val layout_result = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images(
         html, width, height, animation_time_ms, scroll_y, _active_text_input_overlay, images
     )
+    svg_data_image_lowering_set(false)
     selection_css_rules_clear()
     _simple_web_layout_execute_pixels_from_result(layout_result, width, height, backend_name)
 
@@ -1829,9 +1862,11 @@ pub fn simple_web_layout_render_html_presentable_engine2d_at_time_with_animation
 ) -> SimpleWebLayoutEngine2DPresentableFrame:
     if width <= 0 or height <= 0:
         return SimpleWebLayoutEngine2DPresentableFrame(pixels: [], skipped_command_count: 0, occluded_command_count: 0, skip_reason: "empty-viewport")
+    svg_data_image_lowering_set(true)
     val layout_result = simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images_with_element_scroll(
         html, width, height, animation_time_ms, animation_instances, images, element_id, scroll_top
     )
+    svg_data_image_lowering_set(false)
     val execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
         width, height, backend_canonical_name(backend_name), images
@@ -1956,6 +1991,7 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
             html, 0, 0, backend_name, animation_time_ms, images, false)
     layout_device_scale_set(device_scale)
     selection_css_rules_set_from_html(html)
+    svg_data_image_lowering_set(true)
     val layout_result = if scroll_y != 0:
         simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images(
             html, css_width, css_height, animation_time_ms, scroll_y,
@@ -1963,6 +1999,7 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
     else:
         _simple_web_layout_draw_ir_cached(
             html, css_width, css_height, animation_time_ms, [], images, true)
+    svg_data_image_lowering_set(false)
     selection_css_rules_clear()
     layout_device_scale_set(1)
     val composition = if device_scale == 1:
