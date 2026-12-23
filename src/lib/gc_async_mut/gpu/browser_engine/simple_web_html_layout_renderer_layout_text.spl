@@ -11,9 +11,11 @@ use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, 
 use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_css_weight}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, spaced_extra_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{display_is_flex, display_is_grid, display_is_atomic_inline}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{apply_text_transform_for_paint}
 
 class IntrinsicWidthResult:
     width: i32
@@ -289,6 +291,47 @@ fn grid_item_is_replaced(node: HNode) -> bool:
         tag == "progress" or tag == "select" or tag == "textarea" or
         tag == "video" or tag == "svg"
     )
+
+# Whether flex item `item` has nothing that could give it a width: no text, no
+# replaced, sized or framed descendant. Hidden and out-of-flow children do not
+# count. Says false when in doubt (tables, generated boxes, themed widgets).
+fn flex_item_has_no_content(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, item: i32) -> bool:
+    val node = nodes[item]
+    if node.tag.starts_with("#") or node.tag.starts_with("::") or node.has_widget_class or node.has_icon_image_class:
+        return false
+    if grid_item_is_replaced(node) or styles[item].display.contains("table"):
+        return false
+    var pending: [i32] = [item]
+    var at = 0
+    while at < pending.len() as i32:  # cpu-lane-loop-ok: descendants of one flex item, up to its first content
+        var k = child_index.first_child[pending[at]]
+        at = at + 1
+        while k >= 0:  # cpu-lane-loop-ok: children of one of those nodes
+            val kst = styles[k]
+            if nodes[k].tag == "#text":
+                if nodes[k].text_trimmed != "" or kst.white_space_pre:
+                    return false
+            elif kst.display != "none" and not kst.position_absolute and not kst.position_fixed:
+                val inset = kst.pad_l + kst.pad_r + kst.border_l + kst.border_r
+                if inset != 0 or kst.margin_l != 0 or kst.margin_r != 0 or kst.pad_l_pct != 0 or kst.pad_r_pct != 0:
+                    return false
+                if kst.width_px != 0 or kst.min_width_px != 0 or kst.flex_basis_px != 0 or kst.display.contains("table"):
+                    return false
+                if nodes[k].tag.starts_with("::") or nodes[k].has_widget_class or nodes[k].has_icon_image_class or grid_item_is_replaced(nodes[k]):
+                    return false
+                pending.push(k)
+            k = child_index.next_sibling[k]
+    true
+
+# Whether a flex or grid item with an automatic size is stretched. Form
+# controls have their own intrinsic size but stretch like any box; an image,
+# a video or an `<input type=image>` keeps its natural size (Chromium 148).
+fn item_auto_size_stretches(node: HNode) -> bool:
+    if node.tag == "button" or node.tag == "select" or node.tag == "textarea":
+        return true
+    if node.tag == "input":
+        return attr_value(node.attrs_raw, "type").trim().lower() != "image"
+    not grid_item_is_replaced(node)
 
 fn replaced_default_box_w(tag: text) -> i32:
     """UA default BORDER-BOX width for a replaced element that has no intrinsic
@@ -968,9 +1011,9 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
                     # width and is charged exactly two cells, and a combining
                     # mark is charged none.
                     width = width + (text_cell_width(txt) as i32) * ink_w
-        elif (
+        elif not styles[c].position_absolute and not styles[c].position_fixed and (
             styles[c].display == "inline" or
-            styles[c].display == "inline-block"
+            display_is_atomic_inline(styles[c].display)
         ):
             val child = intrinsic_text_width(nodes, styles, child_index, c, out_widths)
             out_widths = child.widths
@@ -1092,7 +1135,7 @@ fn _table_shrink_to_fit_cell_width(nodes: [HNode], styles: [Style], child_index:
     var cw = if cst.width_px > 0:
         css_outer_width(nodes[cell], cst, cst.width_px)
     else:
-        flex_item_max_content_width(nodes, styles, child_index, cell)
+        flex_item_max_content_width(nodes, styles, child_index, cell) + table_cell_spaced_run_excess_px(nodes, styles, child_index, cell)
     if cst.max_width_px > 0 or cst.min_width_px > 0:
         cw = constrained_outer_width(nodes[cell], cst, cw)
     if collapse and cw > 1:
@@ -1226,6 +1269,80 @@ pub fn summary_marker_inline_milli_k1(font_size: i32) -> i64:
     val device_64 = (summary_marker_symbol_64(font_size) + font_size * 4 * 64 / 10) as i64
     (device_64 * 1000 + 63) / 64
 
+# Max-content content width of grid container `i`: the sum of its columns plus
+# gaps, or -1 for a single column and for authored placement (areas, lines),
+# which the caller's one-column measure keeps.
+# ponytail: `fr` columns take the largest per-fr item; `minmax()` bounds and
+# percent columns count as `auto`. Upgrade: share `resolve_grid_columns`.
+fn grid_max_content_width(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+    val st = styles[i]
+    if st.grid_template_areas.trim() != "":
+        return -1
+    val columns_raw = st.grid_template_columns.trim()
+    if columns_raw.contains("("):
+        return -1
+    var tokens: [text] = []
+    for token in columns_raw.split(" "):  # cpu-lane-loop-ok: the tracks of one grid container
+        if token != "" and token != "none":
+            tokens = tokens.push(token)
+    val explicit_n = tokens.len() as i32
+    if explicit_n == 0 and not st.grid_auto_flow_column:
+        return -1
+    var widths: [i32] = []
+    var item = 0
+    var c = child_index.first_child[i]
+    while c >= 0:  # cpu-lane-loop-ok: one pass over one grid container's items
+        val cst = styles[c]
+        val blank = nodes[c].tag == "#text" and nodes[c].text_trimmed.len() == 0
+        if not blank and cst.display != "none" and not cst.position_absolute and not cst.position_fixed:
+            if cst.grid_column.trim() != "" or cst.grid_row.trim() != "" or cst.grid_area.trim() != "":
+                return -1
+            var item_w = 0
+            if nodes[c].tag == "#text":
+                item_w = if cst.resolved_font_width_milli > 0: ((cst.resolved_font_width_milli + 999) / 1000) as i32 else: cst.resolved_font_width
+            else:
+                item_w = if cst.width_px > 0: css_outer_width(nodes[c], cst, cst.width_px) else: flex_item_max_content_width(nodes, styles, child_index, c)
+                val control_w = text_control_auto_outer_w(nodes[c], cst)
+                if control_w > item_w:
+                    item_w = control_w
+                val replaced_w = inline_replaced_predicted_width(nodes[c], cst)
+                if replaced_w > item_w:
+                    item_w = replaced_w
+                item_w = constrained_outer_width(nodes[c], cst, item_w)
+                item_w = item_w + (if cst.margin_l > 0 and not cst.margin_l_pct: cst.margin_l else: 0) + (if cst.margin_r > 0 and not cst.margin_r_pct: cst.margin_r else: 0)
+            val column = if st.grid_auto_flow_column: item else: item % explicit_n
+            if column < widths.len():
+                if item_w > widths[column]:
+                    widths[column] = item_w
+            else:
+                widths = widths.push(item_w)
+            item = item + 1
+        c = child_index.next_sibling[c]
+    while widths.len() < explicit_n:  # cpu-lane-loop-ok: empty explicit tracks of one grid container
+        widths = widths.push(0)
+    var fr_unit: i64 = 0
+    var t = 0
+    while t < explicit_n:  # cpu-lane-loop-ok: the tracks of one grid container
+        val fr = grid_track_fr_micro(tokens[t])
+        if fr > 0:
+            val per_fr = (widths[t] as i64) * 1000000000 / fr
+            if per_fr > fr_unit:
+                fr_unit = per_fr
+        t = t + 1
+    var total = 0
+    t = 0
+    while t < widths.len():  # cpu-lane-loop-ok: the tracks of one grid container
+        var track_w = widths[t]
+        if t < explicit_n:
+            val fr = grid_track_fr_micro(tokens[t])
+            if fr > 0:
+                track_w = ((fr_unit * fr + 500000000) / 1000000000) as i32
+            elif tokens[t].ends_with("px"):
+                track_w = parse_int(tokens[t])
+        total = total + track_w + (if t > 0: st.column_gap_px else: 0)
+        t = t + 1
+    total
+
 fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
     if nodes[i].tag == "textarea" or nodes[i].tag == "input":
         if styles[i].width_px > 0:
@@ -1241,12 +1358,19 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
             val spaced_ceil = layout_unit_ceil_milli(spaced_exact)
             val spaced_px = ((spaced_ceil + 500) / 1000) as i32
             return spaced_px + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
+    if display_is_grid(styles[i].display):
+        val grid_w = grid_max_content_width(nodes, styles, child_index, i)
+        if grid_w >= 0:
+            return grid_w + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
     val is_summary_marker = nodes[i].is_details_summary and styles[i].display == "list-item"
     var inline_run = if is_summary_marker: summary_marker_inline_width(styles[i].font_size) else: 0
     var widest = 0
     # A row flex container lays its items side by side: its max-content is
     # their sum (outer widths plus column gaps), not the widest one.
     val row_flex = (styles[i].display == "flex" or styles[i].display == "inline-flex") and styles[i].flex_direction != "column" and styles[i].flex_direction != "column-reverse"
+    # A column flex or a one-column grid stacks its items: an inline child is an
+    # item of its own there, not a piece of a shared line.
+    val stacked_items = display_is_grid(styles[i].display) or (display_is_flex(styles[i].display) and not row_flex)
     var row_items = 0
     # A collapsible space ended the previous inline piece: it is part of the
     # line when another piece follows (`ab <span>cd</span> ef` is three pieces
@@ -1283,13 +1407,19 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                 # width is ceiled. Inline pieces of one line are not: ceiling
                 # "ab ", "cd" and " ef" one by one grew a shrink-to-fit table
                 # or button by 2 px (combo matrix tt-td-code-w 65 -> 67).
-                val resolved = if row_flex and cst.resolved_font_width_milli > 0: (((cst.resolved_font_width_milli + 999) / 1000) as i32) else: cst.resolved_font_width
+                val item_start = inline_run
+                val resolved = if (row_flex or stacked_items) and cst.resolved_font_width_milli > 0: (((cst.resolved_font_width_milli + 999) / 1000) as i32) else: cst.resolved_font_width
                 if resolved > 0:
                     inline_run = inline_run + resolved
                 else:
                     val glyph_w = style_char_w(cst)
                     val ink_w = if glyph_w > 1: glyph_w - 1 else: glyph_w
                     inline_run = inline_run + (text_cell_width(txt) as i32) * ink_w
+                if stacked_items:
+                    if inline_run - item_start > widest:
+                        widest = inline_run - item_start
+                    inline_run = 0
+                    gap_pending = false
             elif not row_flex and nodes[c].text_data.byte_len() > 0 and not cst.white_space_pre and inline_run > 0:
                 # A whitespace-only text node between two inline boxes
                 # (`<a>Edit</a> <a>Del</a>`) is one collapsible space.
@@ -1300,7 +1430,9 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                 widest = inline_run
             inline_run = 0
             gap_pending = false
-        elif cst.display != "none" and cst.display != "marker":
+        elif cst.display != "none" and cst.display != "marker" and not cst.position_absolute and not cst.position_fixed:
+            # An absolutely positioned child (a `::before` line, a badge) is
+            # out of flow: it adds neither its width nor a gap.
             var child_w = if cst.width_px > 0:
                 css_outer_width(nodes[c], cst, cst.width_px)
             else:
@@ -1319,7 +1451,7 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                 child_w = constrained_outer_width(nodes[c], cst, child_w)
             # Atomic inline boxes carry their horizontal margins on the line
             # (the run loop's `inline_takes_margin`): a checkbox's 3 + 4 px.
-            val atomic_margins = child_w > 0 and (cst.display == "inline-block" or ctag == "input" or ctag == "select" or ctag == "textarea")
+            val atomic_margins = child_w > 0 and (display_is_atomic_inline(cst.display) or ctag == "input" or ctag == "select" or ctag == "textarea")
             if atomic_margins:
                 if cst.margin_l > 0 and not cst.margin_l_pct:
                     child_w = child_w + cst.margin_l
@@ -1334,7 +1466,7 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                     child_w = child_w + cst.margin_r
                 inline_run = inline_run + child_w
                 row_items = row_items + 1
-            elif cst.display == "inline" or cst.display == "inline-block":
+            elif not stacked_items and (cst.display == "inline" or display_is_atomic_inline(cst.display)):
                 if child_w > 0:
                     # A space may also sit INSIDE the neighbour: `<span>ab
                     # </span>cd` ends with one, `ab<span> cd</span>` starts
@@ -1372,6 +1504,59 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
         widest = widest + form_control_button_label_correction_px(nodes, styles, child_index, i)
     widest + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
 
+# The one `#text` run that is a table cell's whole max-content width: the
+# cell's only child, or the only child of its only child when that is a
+# plain block (`<td><p>Alpha</p></td>`: no horizontal margin, padding,
+# border, width, min-width or max-width of its own). -1 otherwise.
+# reason: node indexes into the layout tables.
+# @allow(primitive_api)
+pub fn table_cell_sole_text_run(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> i32:
+    val only = child_index.first_child[cell]
+    if only < 0 or child_index.next_sibling[only] >= 0:
+        return -1
+    if nodes[only].tag == "#text":
+        return only
+    val bst = styles[only]
+    if bst.display != "block" or bst.width_px != 0 or bst.width_zero or bst.min_width_px != 0 or bst.max_width_px != 0 or bst.float_mode != 0 or bst.position_absolute or bst.position_fixed:
+        return -1
+    if bst.margin_l != 0 or bst.margin_r != 0 or bst.margin_l_milli != 0 or bst.margin_r_milli != 0 or bst.margin_l_pct or bst.margin_r_pct or bst.margin_l_auto or bst.margin_r_auto:
+        return -1
+    if bst.pad_l != 0 or bst.pad_r != 0 or bst.pad_l_milli != 0 or bst.pad_r_milli != 0 or bst.border_l != 0 or bst.border_r != 0:
+        return -1
+    val inner = child_index.first_child[only]
+    if inner < 0 or child_index.next_sibling[inner] >= 0 or nodes[inner].tag != "#text":
+        return -1
+    inner
+
+# Exact width (milli-px) of the text run `run_node`, spacing included; -1 when
+# it was not measured.
+# reason: a node index in, milli-px out; layout scalars.
+# @allow(primitive_api)
+pub fn text_run_exact_milli(nodes: [HNode], styles: [Style], run_node: i32) -> i64:
+    val st = styles[run_node]
+    if nodes[run_node].text_trimmed.len() == 0 or st.resolved_font_width <= 0:
+        return -1
+    if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0:
+        return spaced_run_exact_milli(nodes[run_node].text_trimmed, st)[0]
+    st.resolved_font_width_milli
+
+# Whole px a table cell's max-content width is off when its one text run has
+# letter- or word-spacing: the run's whole-px advances round the face's width
+# and the spacing apart, so their sum can miss the rounded exact width by 1.
+# reason: node indexes into the layout tables, a px difference out.
+# @allow(primitive_api)
+pub fn table_cell_spaced_run_excess_px(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> i32:
+    val run_node = table_cell_sole_text_run(nodes, styles, child_index, cell)
+    if run_node < 0:
+        return 0
+    val st = styles[run_node]
+    if st.letter_spacing_milli == 0 and st.word_spacing_milli == 0:
+        return 0
+    val exact = text_run_exact_milli(nodes, styles, run_node)
+    if exact <= 0:
+        return 0
+    (((exact + 500) / 1000) as i32) - st.resolved_font_width
+
 # Exact [run width, collapsed space advance] in milli-px of a letter- or
 # word-spaced text run, [-1, -1] when unknown. A spaced run keeps no exact
 # width of its own (its advances carry the spacing in whole px), so it is the
@@ -1385,8 +1570,6 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
 pub fn spaced_run_exact_milli(txt: text, cst: Style) -> [i64]:
     if cst.resolved_font_identity == "" or cst.direction_rtl:
         return [-1, -1]
-    if cst.text_transform != "" and cst.text_transform != "none":
-        return [-1, -1]
     val family = browser_font_family_for_css_weight(cst.font_family, cst.bold, cst.font_weight, cst.font_style_italic)
     val font_milli = font_milli_of(cst.font_size, cst.font_size_milli)
     val sp = resolve_font_metrics_with_language_milli(family, " ", font_milli, "")
@@ -1395,10 +1578,12 @@ pub fn spaced_run_exact_milli(txt: text, cst: Style) -> [i64]:
     val space = sp.width_milli + spaced_extra_milli([32], cst.letter_spacing_milli, cst.word_spacing_milli)
     if txt.len() == 0:
         return [0, space]
-    val m = resolve_font_metrics_with_language_milli(family, txt, font_milli, "")
+    # Measured as painted: `text-transform` changes the glyphs.
+    val shown = apply_text_transform_for_paint(txt, cst.text_transform)
+    val m = resolve_font_metrics_with_language_milli(family, shown, font_milli, "")
     if not m.valid or m.width_milli < 0:
         return [-1, -1]
-    val run_w = m.width_milli + spaced_extra_milli(text_codepoints(txt), cst.letter_spacing_milli, cst.word_spacing_milli)
+    val run_w = m.width_milli + spaced_extra_milli(text_codepoints(shown), cst.letter_spacing_milli, cst.word_spacing_milli)
     [if run_w < 0: 0 else: run_w, space]
 
 # Walk of `inline_line_exact_milli` over the children of `i`. State and result
@@ -1444,9 +1629,9 @@ fn _inline_line_exact_walk(nodes: [HNode], styles: [Style], child_index: HtmlChi
                 if text_ends_with_collapsible_space(nodes[c].text_data):
                     pending = if cst.resolved_trail_space_milli > 0: cst.resolved_trail_space_milli else: run[1]
                     has_pending = 1
-        elif cst.display == "none":
+        elif cst.display == "none" or cst.position_absolute or cst.position_fixed:
             pass
-        elif cst.display == "inline" and not grid_item_is_replaced(nodes[c]) and nodes[c].tag != "br" and not cst.position_absolute and not cst.position_fixed and cst.float_mode == 0 and cst.pad_l == 0 and cst.pad_r == 0 and cst.border_l == 0 and cst.border_r == 0 and cst.margin_l == 0 and cst.margin_r == 0:
+        elif cst.display == "inline" and not grid_item_is_replaced(nodes[c]) and nodes[c].tag != "br" and cst.float_mode == 0 and cst.pad_l == 0 and cst.pad_r == 0 and cst.border_l == 0 and cst.border_r == 0 and cst.margin_l == 0 and cst.margin_r == 0:
             val sub = _inline_line_exact_walk(nodes, styles, child_index, c, [sum, pending, pieces, has_pending])
             if sub[2] < 0:
                 return sub
@@ -1526,6 +1711,8 @@ fn _lay_flex_wrap_auto_base_width_inner(nodes: [HNode], styles: [Style], child_i
     if cst.flex_basis_px > 0 or cst.flex_basis_zero or cst.width_px != 0:
         return caller_base_w
     val max_content = flex_item_max_content_width(nodes, styles, child_index, item)
+    if max_content <= 0 and flex_item_has_no_content(nodes, styles, child_index, item):
+        return empty_item_outer_w(nodes[item], cst)
     if max_content <= 0 or max_content >= iw:
         return caller_base_w
     max_content
@@ -2265,6 +2452,16 @@ fn css_outer_width(node: HNode, st: Style, css_width: i32) -> i32:
     if st.border_box:
         return if css_width > 0 and css_width < frame: frame else: css_width
     css_width + frame
+
+# Outer width of an auto-width item without content: its padding and border,
+# inside its min- and max-width; 0 is possible.
+# reason: a px width is a layout-array scalar.
+# @allow(primitive_api)
+fn empty_item_outer_w(node: HNode, st: Style) -> i32:
+    val frame = st.pad_l + st.pad_r + st.border_l + st.border_r
+    if frame == 0 and st.min_width_px <= 0:
+        return 0
+    constrained_outer_width(node, st, frame)
 
 fn constrained_outer_width(node: HNode, st: Style, candidate_width: i32) -> i32:
     # CSS 2.1 10.4: max-width first, then min-width, so min wins a conflict.
