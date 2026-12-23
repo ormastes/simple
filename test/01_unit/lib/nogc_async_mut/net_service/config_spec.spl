@@ -1,0 +1,51 @@
+"""
+## Purpose and audience
+Purpose: Prove that service configuration rejects what it does not understand.
+Audience: authors of SimpleOS services built on std.nogc_async_mut.net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.nogc_async_mut.net_service.policy.{SvcConfig, svc_config_parse, svc_config_load}
+
+val GOOD: text = "listen: [\"127.0.0.1:2121\"]\nstate_dir: \"/var/lib/ftpd\"\ntls:\n  cert: \"/c.pem\"\n  key: \"/k.pem\"\n  required: true\nlimits:\n  max_connections: 9\nauth:\n  accounts: \"/etc/simple/accounts.sdn\"\naudit:\n  path: \"/var/log/a.log\"\npassive_ports: \"5000-5010\"\n"
+
+fn error_of(source: text) -> text:
+    match svc_config_parse(source, ["passive_ports"]):
+        case Ok(_): "accepted"
+        case Err(message): message
+
+describe "svc_config_parse":
+    it "reads every section and keeps defaults for absent limits":
+        match svc_config_parse(GOOD, ["passive_ports"]):
+            case Ok(config):
+                expect(config.listen).to_equal(["127.0.0.1:2121"])
+                expect(config.tls_required).to_equal(true)
+                expect(config.allow_cleartext).to_equal(false)
+                expect(config.limits.max_connections).to_equal(9)
+                expect(config.limits.max_connections_per_peer).to_equal(16)
+                expect(config.account_store_path).to_equal("/etc/simple/accounts.sdn")
+                expect(config.audit_path).to_equal("/var/log/a.log")
+                expect(config.extra["passive_ports"]).to_equal("5000-5010")
+            case Err(message):
+                expect(message).to_equal("")
+
+    it "names an unknown key at any level":
+        expect(error_of("listen: [\"a:1\"]\nlisten_on: \"x\"\n")).to_equal("unknown key listen_on")
+        expect(error_of("listen: [\"a:1\"]\nlimits:\n  max_conections: 3\n")).to_equal("unknown key limits.max_conections")
+        expect(error_of("listen: [\"a:1\"]\ntls:\n  certt: \"x\"\n")).to_equal("unknown key tls.certt")
+
+    it "names a key with a wrong type or value":
+        expect(error_of("listen: \"a:1\"\n")).to_equal("key listen must be a list of strings")
+        expect(error_of("listen: [\"a:1\"]\nlimits:\n  max_connections: \"9\"\n")).to_equal("key limits.max_connections must be an integer")
+        expect(error_of("listen: [\"a:1\"]\nlimits:\n  max_connections: 0\n")).to_equal("key limits.max_connections must be positive")
+
+    it "refuses a missing listener and half a key pair":
+        expect(error_of("state_dir: \"/x\"\n")).to_equal("missing key listen")
+        expect(error_of("listen: [\"a:1\"]\ntls:\n  cert: \"/c\"\n")).to_equal("keys tls.cert and tls.key must be set together")
+
+    it "reports a missing file":
+        match svc_config_load("/nonexistent/ftpd.sdn", []):
+            case Ok(_): expect("loaded").to_equal("refused")
+            case Err(message): expect(message).to_equal("config file not found: /nonexistent/ftpd.sdn")

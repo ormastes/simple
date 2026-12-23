@@ -1,0 +1,173 @@
+#![allow(primitive_api)] # user names, passwords, cookies and peer addresses as the HTTP layer hands them over, and wall-clock seconds
+"""
+# Portal login sessions
+
+A session is a signed cookie `issued.id.signature`. The signature covers a
+random value made at start, so a restart ends all sessions; the user name and the
+password are read at start, so a new password does the same. The time limit is
+checked on every request. Logout puts the id on a list that lives in memory
+until the session would have ended anyway.
+
+`now` is a parameter everywhere, in Unix seconds, so that specs need no clock.
+"""
+
+use std.crypto.hmac.{hmac_sha256}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.binary_inspect.{bytes_to_hex}
+use std.common.net.addr.{ip_addr_parse, ip_addr_to_bytes}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+
+pub val PORTAL_SESSION_MAX_SECONDS: i64 = 43200
+# How long the browser keeps the cookie. Longer than a session, because an ended
+# one still shows that this browser was logged in, see attempt_allowed.
+pub val PORTAL_COOKIE_SECONDS: i64 = 2592000
+pub val PORTAL_SECRET_MIN_BYTES: i64 = 32
+
+# TODO(portal-login-throttle): use the shared login policy of net_service once it
+# has landed, and delete the throttle here.
+val LOGIN_FAILURES_MAX: i64 = 5
+val LOGIN_FAILURE_SECONDS: i64 = 60
+# With more failing addresses than this at a time no new one may try.
+val LOGIN_NAMES_MAX: i64 = 1024
+
+class LoginFailures:
+    count: i64
+    since: i64
+
+pub class PortalLogins:
+    user: text
+    password: text
+    secret: text
+    # Empty when there was no random source: then no session begins and none is valid.
+    start: text
+    ended: Dict<text, i64>
+    addresses: LoginThrottle
+    browsers: LoginThrottle
+
+impl PortalLogins:
+    static fn new(user: text, password: text, secret: text) -> PortalLogins:
+        PortalLogins(user: user, password: password, secret: secret, start: random_hex(32) ?? "", ended: {},
+            addresses: LoginThrottle(failures: {}, next_old: 0), browsers: LoginThrottle(failures: {}, next_old: 0))
+
+    fn _signature(issued: text, id: text) -> text:
+        hmac_sha256(self.secret, "session|{self.start}|{issued}|{id}")
+
+    fn _signed(cookie: text) -> bool:
+        if self.secret.byte_len() < PORTAL_SECRET_MIN_BYTES or self.start == "":
+            return false
+        val parts = cookie.split(".")
+        parts.len() == 3 and constant_time_compare(parts[2], self._signature(parts[0], parts[1]))
+
+    fn password_matches(user: text, password: text) -> bool:
+        """Both values are always compared, as hashes of one length, so the time
+        says nothing about which one is wrong."""
+        val user_ok = constant_time_compare(hmac_sha256(self.secret, user), hmac_sha256(self.secret, self.user))
+        val password_ok = constant_time_compare(hmac_sha256(self.secret, password), hmac_sha256(self.secret, self.password))
+        user_ok and password_ok and self.user != ""
+
+    fn begin(now: i64) -> Result<text, text>:
+        """The cookie value of a new session."""
+        if self.start == "":
+            return Err("no secure random source")
+        match random_hex(32):
+            case Some(id): Ok("{now}.{id}.{self._signature(now.to_string(), id)}")
+            case None: Err("no secure random source")
+
+    fn valid(cookie: text, now: i64) -> bool:
+        if not self._signed(cookie):
+            return false
+        val parts = cookie.split(".")
+        match parts[0].to_int():
+            case Some(issued):
+                now >= issued and now - issued < PORTAL_SESSION_MAX_SECONDS and not self.ended.contains_key(parts[1])
+            case None: false
+
+    me end(cookie: text, now: i64):
+        """Logout. Only a valid cookie is remembered, so strangers cannot fill
+        the list."""
+        if not self.valid(cookie, now):
+            return
+        var kept: Dict<text, i64> = {}
+        for id in self.ended.keys():
+            if now - self.ended[id] < PORTAL_SESSION_MAX_SECONDS:
+                kept[id] = self.ended[id]
+        kept[cookie.split(".")[1]] = now
+        self.ended = kept
+
+    me attempt_allowed(peer: text, cookie: text, now: i64) -> bool:
+        """`cookie` is what the browser sent. One that this server signed has
+        tries of its own, also after the session ended: behind a proxy all users
+        share one address, and a stranger must not lock out those who were here
+        before."""
+        if self._has_own_tries(cookie, now):
+            return self.browsers.allowed(cookie.split(".")[1], now)
+        self.addresses.allowed(_peer_key(peer), now)
+
+    me failed(peer: text, cookie: text, now: i64):
+        if self._has_own_tries(cookie, now):
+            self.browsers.failed(cookie.split(".")[1], now)
+        else:
+            self.addresses.failed(_peer_key(peer), now)
+
+    # Only a login creates such a cookie, so strangers cannot fill that table.
+    # If it is full all the same, the cookie counts for nothing.
+    me _has_own_tries(cookie: text, now: i64) -> bool:
+        self._signed(cookie) and self.browsers.has_place(cookie.split(".")[1], now)
+
+# Failed logins of the last minute, by address or by session id.
+class LoginThrottle:
+    failures: Dict<text, LoginFailures>
+    # Nothing is old before this time.
+    next_old: i64
+
+impl LoginThrottle:
+    me has_place(name: text, now: i64) -> bool:
+        self._forget_old(now)
+        self.failures.contains_key(name) or self.failures.len() < LOGIN_NAMES_MAX
+
+    me allowed(name: text, now: i64) -> bool:
+        if not self.has_place(name, now):
+            return false
+        not self.failures.contains_key(name) or self.failures[name].count < LOGIN_FAILURES_MAX
+
+    me failed(name: text, now: i64):
+        self._forget_old(now)
+        if self.failures.contains_key(name):
+            val seen = self.failures[name]
+            self.failures[name] = LoginFailures(count: seen.count + 1, since: seen.since)
+        else:
+            self.failures[name] = LoginFailures(count: 1, since: now)
+
+    me _forget_old(now: i64):
+        if now < self.next_old:
+            return
+        self.next_old = now + LOGIN_FAILURE_SECONDS
+        var kept: Dict<text, LoginFailures> = {}
+        for name in self.failures.keys():
+            val seen = self.failures[name]
+            if now - seen.since < LOGIN_FAILURE_SECONDS:
+                kept[name] = seen
+                if seen.since + LOGIN_FAILURE_SECONDS < self.next_old:
+                    self.next_old = seen.since + LOGIN_FAILURE_SECONDS
+        self.failures = kept
+
+# What counts as one client: an IPv4 address, or the 64-bit network of an IPv6
+# address, because one host may use all addresses of it. The port is new for
+# every connection.
+fn _peer_key(peer: text) -> text:
+    val parts = peer.split(":")
+    # A port follows "]:" or the only colon. An IPv6 address alone has none.
+    val with_port = parts.len() == 2 or peer.contains("]:")
+    val host = if with_port: parts[0:parts.len() - 1].join(":") else: peer
+    val address = host.replace("[", "").replace("]", "").split("%")[0]
+    if address == "":
+        return peer
+    match ip_addr_parse(address):
+        case Ok(ip):
+            val bytes = ip_addr_to_bytes(ip)
+            if bytes.len() != 16:
+                return address
+            if bytes[0:12] == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8]:
+                return "{bytes[12]}.{bytes[13]}.{bytes[14]}.{bytes[15]}"
+            bytes_to_hex(bytes[0:8])
+        case Err(_): address

@@ -1,0 +1,88 @@
+#![allow(primitive_api)] # cmd_port moved from ftp_utils unchanged
+# FTP command lines: strict parsing for a server, injection-free rendering for
+# a client (RFC 959 section 4.1).
+
+use std.common.text_bytes.{text_to_bytes, bytes_to_text, utf8_bytes_valid}
+use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_text_line_safe}
+
+fn _is_letter(c: i64) -> bool:
+    (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+pub fn ftp_command_parse(line: [u8]) -> Result<(text, text), text>:
+    """Split one command line into (upper-case VERB, argument).
+
+    The terminator is optional. Telnet command bytes before the verb are
+    skipped, because clients send an interrupt before ABOR. The argument keeps
+    its spaces: a file name may start or end with one.
+    """
+    var end = line.len()
+    if end > 0 and (line[end - 1] as i64) == 10:
+        end = end - 1
+        if end > 0 and (line[end - 1] as i64) == 13:
+            end = end - 1
+    if end > FTP_MAX_LINE_BYTES:
+        return Err("command line is longer than {FTP_MAX_LINE_BYTES} bytes")
+    var start = 0
+    while start < end and (line[start] as i64) >= 0xF0:
+        start = start + 1
+    var i = start
+    while i < end:
+        val c = line[i] as i64
+        if c == 0 or c == 10 or c == 13:
+            return Err("command line holds a control byte")
+        i = i + 1
+    var split = start
+    while split < end and _is_letter(line[split] as i64):
+        split = split + 1
+    if split == start:
+        return Err("command has no verb")
+    if split < end and (line[split] as i64) != 32:
+        return Err("command verb is malformed")
+    val verb = bytes_to_text(line[start:split]).upper()
+    if split + 1 >= end:
+        return Ok((verb, ""))
+    val argument = line[split + 1:end]
+    if not utf8_bytes_valid(argument):
+        return Err("command argument is not UTF-8")
+    Ok((verb, bytes_to_text(argument)))
+
+pub fn ftp_command_render(verb: text, argument: text) -> Result<[u8], text>:
+    """Wire bytes of one command; refuses text that would start another one."""
+    if not ftp_text_line_safe(verb) or not ftp_text_line_safe(argument):
+        return Err("command text holds a line break or NUL")
+    val line = if argument == "": verb else: "{verb} {argument}"
+    if line.byte_len() > FTP_MAX_LINE_BYTES:
+        return Err("command line is longer than {FTP_MAX_LINE_BYTES} bytes")
+    Ok(text_to_bytes("{line}\r\n"))
+
+# Text form behind the cmd_* builders: "" when the argument is refused.
+fn _command_text(verb: text, argument: text) -> text:
+    match ftp_command_render(verb, argument):
+        case Ok(bytes): bytes_to_text(bytes)
+        case Err(_): ""
+
+pub fn cmd_user(username: text) -> text: _command_text("USER", username)
+pub fn cmd_pass(password: text) -> text: _command_text("PASS", password)
+pub fn cmd_cwd(directory: text) -> text: _command_text("CWD", directory)
+pub fn cmd_pwd() -> text: "PWD\r\n"
+pub fn cmd_list(path: text) -> text: _command_text("LIST", path)
+pub fn cmd_retr(filename: text) -> text: _command_text("RETR", filename)
+pub fn cmd_stor(filename: text) -> text: _command_text("STOR", filename)
+pub fn cmd_dele(filename: text) -> text: _command_text("DELE", filename)
+pub fn cmd_mkd(directory: text) -> text: _command_text("MKD", directory)
+pub fn cmd_rmd(directory: text) -> text: _command_text("RMD", directory)
+pub fn cmd_rnfr(old_name: text) -> text: _command_text("RNFR", old_name)
+pub fn cmd_rnto(new_name: text) -> text: _command_text("RNTO", new_name)
+pub fn cmd_type_ascii() -> text: "TYPE A\r\n"
+pub fn cmd_type_binary() -> text: "TYPE I\r\n"
+pub fn cmd_mode_stream() -> text: "MODE S\r\n"
+pub fn cmd_pasv() -> text: "PASV\r\n"
+pub fn cmd_quit() -> text: "QUIT\r\n"
+pub fn cmd_noop() -> text: "NOOP\r\n"
+pub fn cmd_syst() -> text: "SYST\r\n"
+pub fn cmd_help() -> text: "HELP\r\n"
+pub fn cmd_stat(path: text) -> text: _command_text("STAT", path)
+
+pub fn cmd_port(ip: text, port: i64) -> text:
+    val host = ip.replace(".", ",")
+    _command_text("PORT", "{host},{port / 256},{port % 256}")

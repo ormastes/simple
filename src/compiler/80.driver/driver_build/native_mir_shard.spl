@@ -31,7 +31,8 @@ use std.nogc_sync_mut.io.disk_bound.{disk_bound_mark_dir_used, disk_bound_keyed_
 use compiler.driver.driver_build.native_cache_lease.{NativeCacheLease, native_cache_sweep_with_lease}
 use compiler.driver.driver_build.native_file_worker_v1.{
     native_file_worker_error_reason_publish_v1,
-    native_file_worker_in_flight_claims_v1}
+    native_file_worker_in_flight_claims_v1,
+    native_file_worker_record_source_v1}
 use compiler.driver.driver_build.build_outcome.{
     build_outcome_abnormal_exit_label_v1,
     build_outcome_diagnostics_dir_v1,
@@ -515,7 +516,9 @@ pub fn native_mir_shard_smf_part_read_v1(queue: text, module_name: text) -> Resu
 
 # --jobs and -j are native-build aliases of --threads: their only reader is
 # native_build_requested_shard_threads (process count, not object bytes).
-fn native_mir_shard_run_key_args_v1(args: [text]) -> [text]:
+# reason: ledger paths, digests and queue keys, the same text rows the ledger modules exchange
+@allow(primitive_api)
+pub fn native_mir_shard_run_key_args_v1(args: [text]) -> [text]:
     var kept: [text] = []
     var skip_next = false
     for arg in args:
@@ -583,12 +586,19 @@ fn native_mir_shard_resume_row_reason_v1(prior: text, name: text, identity: text
     val terminal = file_read("{base}.terminal").split("\n")
     if terminal.len() != 6 or terminal[0] != "PASS" or terminal[2] != name or terminal[3] != identity:
         return "not-pass"
-    val sidecar = file_read("{base}.object").split("\n")
+    native_mir_shard_sidecar_reason_v1(file_read("{base}.object").split("\n"), terminal[4])
+
+# The object half of the check above, shared with the content-keyed unit
+# completion records (unit_resume_record_v1.spl): `sidecar` is a split
+# `.object` record and `cache_flag` its row's terminal cache field.
+# reason: ledger paths, digests and queue keys, the same text rows the ledger modules exchange
+@allow(primitive_api)
+pub fn native_mir_shard_sidecar_reason_v1(sidecar: [text], cache_flag: text) -> text:
     if sidecar.len() != 5 or sidecar[4] != "": return "sidecar-malformed"
     val object_path = sidecar[0]
     if object_path == "":
-        return if terminal[4] == "UNCACHED": "" else: "objectless-cache-mismatch"
-    if terminal[4] != "CACHE_STORED" or sidecar[3] == "": return "object-unbound"
+        return if cache_flag == "UNCACHED": "" else: "objectless-cache-mismatch"
+    if cache_flag != "CACHE_STORED" or sidecar[3] == "": return "object-unbound"
     if not file_exists(object_path): return "object-missing"
     val size = file_size_raw(object_path)
     val digest = file_hash_sha256_or_empty(object_path)
@@ -596,6 +606,30 @@ fn native_mir_shard_resume_row_reason_v1(prior: text, name: text, identity: text
     val expected = "native-capsule-result-v1\n{sidecar[3]}\n{object_path}\n{size}\n{digest}\n"
     if file_read(object_path + ".capsule-receipt") != expected: return "receipt-mismatch"
     ""
+
+# Publish one verified link row into `queue` under owner "resume" (as
+# native_mir_shard_resume_adopt_v1 does for a prior ledger's rows): claim,
+# source-path record, SMF part (copied from `smf_part_path`, "" = none),
+# sidecar, PASS terminal last. 1 = adopted, 0 = the row is already claimed
+# (its owner publishes it), -1 = the ledger refused a record.
+# reason: ledger paths, digests and queue keys, the same text rows the ledger modules exchange
+@allow(primitive_api)
+pub fn native_mir_shard_adopt_row_v1(queue: text, name: text, identity: text, source_path: text,
+        sidecar: text, smf_part_path: text) -> i64:
+    val claimed = hir_shard_recovery_claim(queue, "resume", name, identity)
+    if claimed == 0: return 0
+    if claimed != 1: return -1
+    if native_file_worker_record_source_v1(queue, name, source_path).is_err(): return -1
+    if smf_part_path != "":
+        val part = file_read_bytes_result(smf_part_path)
+        if part.is_err() or not file_atomic_write_bytes(
+                "{native_mir_shard_record_base_v1(queue, name)}.smfpart", part.unwrap()):
+            return -1
+    if not file_atomic_write("{native_mir_shard_record_base_v1(queue, name)}.object", sidecar) or
+            not hir_shard_recovery_terminal(queue, "resume", name, "PASS", not sidecar.starts_with("\n")):
+        return -1
+    _native_mir_shard_keep_scope_live_v1(sidecar.split("\n")[0])
+    1
 
 # Seed `queue` (fresh, before any worker) from the prior ledger: publish its
 # inventory, then claim + record every adoptable row under owner "resume"

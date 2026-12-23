@@ -1,0 +1,31 @@
+"""Prevention for simpleos_32bit_multi_argument_call_width_mismatch_2026-12-23.
+
+Scans every extern declaration of the 32-bit kernel sources against the boot
+runtime, so a function added later cannot repeat the width mismatch.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io.{file_write, process_run}
+
+val SCAN = "test/01_unit/os/kernel/boot/baremetal_32bit_extern_width_scan_test.shs"
+
+describe "SimpleOS 32-bit extern declarations":
+    it "take each parameter at the width the boot runtime reads":
+        for arch in ["x86_32", "arm32"]:
+            val (out, err, exit_code) = process_run("sh", [SCAN, arch])
+            print out.trim()
+            expect("{exit_code}{err.trim()}").to_equal("0")
+            expect(out).to_contain("PASS {arch}: ")
+
+    it "reports a two-parameter function that the runtime reads as 64-bit values":
+        val (made, _e, _c) = process_run("mktemp", ["-d"])
+        val root = made.trim()
+        val kernel = root + "/src/os/kernel/arch/arm32"
+        val boot = root + "/examples/09_embedded/simple_os/arch/arm32/boot"
+        process_run("mkdir", ["-p", kernel, boot])
+        file_write(kernel + "/a.spl", "extern fn rt_probe(a: u32, b: u32)\n")
+        file_write(boot + "/baremetal_stubs.c", "RuntimeValue\nrt_probe(RuntimeValue a,\n         RuntimeValue b)\n\{\n\}\n")
+        val (out, _err, exit_code) = process_run("sh", [SCAN, "arm32", root])
+        process_run("rm", ["-r", root])
+        expect(exit_code).to_equal(1)
+        expect(out).to_contain("declared slots 11, C definition 22")

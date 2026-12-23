@@ -1,0 +1,31 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# The peer address decides who is slowed down after wrong passwords and how many
+# connections one client may hold. The C runtime read every address as IPv4, so
+# each IPv6 client was "0.0.0.0". It must write what the Rust runtime writes:
+# "1.2.3.4:80" and "[::1]:80".
+
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+describe "peer address of the C runtime":
+    it "names IPv4, IPv6 and mapped IPv4 clients of real connections":
+        val res = shell("""set -eu
+WORK="build/.tcp_peer_address_$$"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK"
+ARCH=$(uname -m)
+TARGET_FLAGS=""
+case "$ARCH" in
+    arm64|aarch64) TARGET_FLAGS="-mno-outline-atomics" ;;
+esac
+FLAGS="-c -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fPIC -std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 $TARGET_FLAGS -Isrc/runtime -Isrc/runtime/platform"
+SRCS="runtime_native.c runtime_file_view.c runtime_disk_headroom.c runtime_memory_headroom.c runtime_backend_plugin.c runtime_contracts.c runtime_coverage_core.c runtime_framebuffer.c runtime_directx_core.c runtime_legacy_core.c runtime_fork.c runtime_memtrack.c runtime_process.c runtime_process_tree.c runtime_process_owned.c runtime_socket_nonblock.c runtime_core_io_exports.c runtime_core_host_services.c runtime_package_chmod.c runtime_memory.c runtime_font.c runtime_thread.c runtime_simd_utf8.c runtime_simd_dispatch.c hosted_cocoa.c hosted_win32.c"
+for s in $SRCS; do
+    "${CC:-clang}" $FLAGS "src/runtime/$s" -o "$WORK/${s%.c}.o"
+done
+ar rcsD "$WORK/libsimple_runtime.a" "$WORK/"*.o
+"${CC:-clang}" -Wall -Wextra -Werror test/01_unit/runtime/tcp_peer_address_test.c "$WORK/libsimple_runtime.a" -lpthread -ldl -lm -o "$WORK/peer"
+"$WORK/peer"
+""")
+        expect(res.stdout).to_equal("127.0.0.1 -> 127.0.0.1:P\n::1 -> [::1]:P\n127.0.0.1 -> [::ffff:127.0.0.1]:P\n")
+        expect(res.exit_code).to_equal(0)
