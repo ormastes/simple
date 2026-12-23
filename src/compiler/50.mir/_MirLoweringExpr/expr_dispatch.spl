@@ -4217,6 +4217,11 @@ impl MirLowering:
             if val erased_value_hir = dict_value_hir_type:
                 # A value of type `Any` keeps its tag too, in every function.
                 val any_value = erased_value_hir.kind == HirTypeKind.Any and _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64)
+                if as_option and any_value:
+                    # A miss is the nil word, which no tagged value equals.
+                    self.mark_runtime_value_local(get_local.id)
+                    self.remember_local_hir_type(get_local.id, HirType(kind: HirTypeKind.Optional(erased_value_hir), span: base.span), 0, 0)
+                    return get_local
                 if not as_option and (any_value or (not self.current_fn_is_method and self.hir_type_is_bare_type_param(erased_value_hir))):
                     self.mark_runtime_value_local(get_local.id)
                     self.remember_local_hir_type(get_local.id, erased_value_hir, 0, 0)
@@ -11314,6 +11319,9 @@ impl MirLowering:
                                 case _: ()
                         case _: ()
                 var nc_inner_opt = self.option_inner_hir_type_for_local(left, left_local)
+                val coalesce_of_any = self.option_payload_is_any_v1(nc_inner_opt)
+                if coalesce_of_any:
+                    result_type = MirType.i64()
                 # A struct-valued `d[k]` read binds the bare `V`, not `V?`, so
                 # no Option inner type is found and the some-branch decoded
                 # the record handle with rt_value_as_int_wide (garbage
@@ -11502,7 +11510,9 @@ impl MirLowering:
                             left_value = left_local
                 elif nc_presence_bit < 0:
                     left_value = self.option_payload_or_self(left_local)
-                    if self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
+                    if coalesce_of_any:
+                        self.mark_runtime_value_local(left_value.id)
+                    elif self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                         left_value = self.decode_runtime_value(left_local, result_type)
                     elif self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
@@ -11609,7 +11619,10 @@ impl MirLowering:
                                 right_value = right_local
                     else:
                         val right_runtime = self.is_runtime_value_local(right_local.id)
-                        if right_runtime:
+                        if coalesce_of_any:
+                            if coalesce_optional_fallback == None:
+                                right_value = self.box_runtime_value(right_local)
+                        elif right_runtime:
                             right_value = self.decode_runtime_value(right_local, result_type)
                     b_right = self.builder
                     b_right.emit_copy(result_local, right_value)
@@ -11675,6 +11688,8 @@ impl MirLowering:
                         self.remember_local_hir_type(result_local.id, default_owner, 0, 0)
                 if result_struct_name != "":
                     self.struct_value_syms[result_local.id] = result_struct_name
+                if coalesce_of_any and (right_terminated or coalesce_optional_fallback == None):
+                    self.mark_any_word_v1(result_local)
 
                 var b_merge = self.builder
                 b_merge.switch_to_block(merge_block)
@@ -11760,6 +11775,8 @@ impl MirLowering:
                 var exists_inner_is_erased_tp = false
                 if val exists_inner_type = self.option_inner_hir_type_for_local(base, base_local):
                     if not self.current_fn_is_method and not self.native_trait_concrete_option_locals.contains(base_local.id) and self.hir_type_is_bare_type_param(exists_inner_type):
+                        exists_inner_is_erased_tp = true
+                    if exists_inner_type.kind == HirTypeKind.Any:
                         exists_inner_is_erased_tp = true
                     match exists_inner_type.kind:
                         case HirTypeKind.Tuple(_):
@@ -12080,7 +12097,8 @@ impl MirLowering:
                 var uw_inner_type = self.option_inner_hir_type_for_local(base, uw_base_local)
                 if uw_inner_type == None:
                     uw_inner_type = self.unwrap_concrete_fallback_hir_type_v1(base, uw_base_local)
-                val is_erased_type_param_bang = (not self.current_fn_is_method and
+                val bang_of_any = self.option_payload_is_any_v1(uw_inner_type)
+                val is_erased_type_param_bang = bang_of_any or (not self.current_fn_is_method and
                     not self.native_trait_concrete_option_locals.contains(uw_base_local.id) and
                     uw_inner_type != None and
                     self.hir_type_is_bare_type_param(uw_inner_type ?? HirType(kind: HirTypeKind.Error, span: base.span)))
@@ -12163,6 +12181,8 @@ impl MirLowering:
 
                 if is_erased_type_param_bang or self.is_runtime_value_local(some_val_uw.id):
                     self.mark_runtime_value_local(result_local_uw.id)
+                if bang_of_any:
+                    self.mark_any_word_v1(result_local_uw)
 
                 if val payload_type_uw = uw_inner_type:
                     match payload_type_uw.kind:

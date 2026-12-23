@@ -1673,7 +1673,8 @@ impl MirLowering:
             var inner_type_uw = self.option_inner_hir_type_for_local(receiver, receiver_local)
             if inner_type_uw == None:
                 inner_type_uw = self.unwrap_concrete_fallback_hir_type_v1(receiver, receiver_local)
-            val is_erased_type_param_unwrap = (not self.current_fn_is_method and
+            val unwraps_any = self.option_payload_is_any_v1(inner_type_uw)
+            val is_erased_type_param_unwrap = unwraps_any or (not self.current_fn_is_method and
                 not self.native_trait_concrete_option_locals.contains(receiver_local.id) and
                 inner_type_uw != None and
                 self.hir_type_is_bare_type_param(inner_type_uw ?? HirType(kind: HirTypeKind.Error, span: receiver.span)))
@@ -1772,6 +1773,8 @@ impl MirLowering:
             # runtime value would make its readers decode it again.
             if uw_presence_bit < 0 and (is_erased_type_param_unwrap or self.is_runtime_value_local(some_val_uw.id) or self.option_unwrap_payload_is_erased_tagged_v1(receiver, receiver_local, inner_type_uw)):
                 self.mark_runtime_value_local(result_local_uw.id)
+            if unwraps_any:
+                self.mark_any_word_v1(result_local_uw)
             # An array-valued Option (`d.get(k)` over `[T]` values) unwraps to
             # that same runtime array handle.
             if self.runtime_array_locals.contains(receiver_local.id):
@@ -1941,8 +1944,11 @@ impl MirLowering:
             match uo_result_type.kind:
                 case MirTypeKind.Bool: uo_is_bool = true
                 case _: ()
+            val unwraps_any_uo = self.option_payload_is_any_v1(inner_type_uo)
             var some_val_uo = self.option_payload_or_self(receiver_local)
-            if uo_is_text:
+            if unwraps_any_uo:
+                self.mark_runtime_value_local(some_val_uo.id)
+            elif uo_is_text:
                 some_val_uo = self.option_text_value(some_val_uo, uo_result_type)
             elif self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
                 some_val_uo = self.decode_runtime_value(some_val_uo, uo_result_type)
@@ -1979,7 +1985,9 @@ impl MirLowering:
                             self.error_fatal("optional tuple fallback does not match declared tuple owner", Some(args[0].value.span))
                             tuple_fallback_valid_uo = false
                     case _: ()
-            if uo_is_text:
+            if unwraps_any_uo:
+                default_val_uo = self.box_runtime_value(default_local_uo)
+            elif uo_is_text:
                 default_val_uo = self.option_text_value(default_local_uo, uo_result_type)
             elif self.is_runtime_value_local(default_local_uo.id):
                 default_val_uo = self.decode_runtime_value(default_local_uo, uo_result_type)
@@ -1990,6 +1998,8 @@ impl MirLowering:
 
             if self.is_runtime_value_local(some_val_uo.id) or self.is_runtime_value_local(default_val_uo.id):
                 self.mark_runtime_value_local(result_local_uo.id)
+            if unwraps_any_uo:
+                self.mark_any_word_v1(result_local_uo)
             if tuple_fallback_valid_uo:
                 if val tuple_payload_uo = inner_type_uo:
                     match tuple_payload_uo.kind:
@@ -2057,7 +2067,9 @@ impl MirLowering:
                         match map_inner_type.kind:
                             case MirTypeKind.Bool: map_inner_is_bool = true
                             case _: ()
-                        if self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                        if self.option_payload_is_any_v1(map_inner_hir):
+                            self.mark_any_word_v1(some_val_map)
+                        elif self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
                             some_val_map = self.decode_runtime_value(some_val_map, map_inner_type)
                         elif map_inner_is_bool:
                             # `Option<bool>` receiver: see option_bool_value's
@@ -7133,6 +7145,9 @@ impl MirLowering:
                         self.builder = b_remove
                         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, unresolved_receiver_local)
                         if val removed_local = remove_result:
+                            if self.option_payload_is_any_v1(self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local)):
+                                self.mark_any_word_v1(removed_local)
+                                return removed_local
                             # The word is tagged for every storage. Decode it
                             # here: a tagged word that leaves as the element
                             # read as eight times the integer, and as a raw
@@ -9342,7 +9357,7 @@ impl MirLowering:
         val elem_tagged = self.emit_array_slot_word_v1(arr, idx_local, Some(elem_hir_type))
         # An element of `[T]` keeps its tagged word, as `d[i]` does: its type
         # is not known in the one erased body, and the caller decodes it.
-        val elem_is_type_param = self.hir_type_is_bare_type_param(elem_hir_type)
+        val elem_is_type_param = self.hir_type_is_bare_type_param(elem_hir_type) or elem_hir_type.kind == HirTypeKind.Any
         val elem_decoded = if elem_is_type_param: elem_tagged else: self.decode_runtime_value(elem_tagged, elem_type)
         if elem_is_type_param:
             self.mark_runtime_value_local(elem_decoded.id)
@@ -9467,6 +9482,14 @@ impl MirLowering:
                                     case MirTypeKind.I64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(64, true), span: elem.span))
                                     case MirTypeKind.F64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Float(64), span: elem.span))
                                     case MirTypeKind.Bool: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Bool, span: elem.span))
+                                    case MirTypeKind.F32: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Float(32), span: elem.span))
+                                    case MirTypeKind.I8: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(8, true), span: elem.span))
+                                    case MirTypeKind.I16: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(16, true), span: elem.span))
+                                    case MirTypeKind.I32: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(32, true), span: elem.span))
+                                    case MirTypeKind.U8: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(8, false), span: elem.span))
+                                    case MirTypeKind.U16: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(16, false), span: elem.span))
+                                    case MirTypeKind.U32: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(32, false), span: elem.span))
+                                    case MirTypeKind.U64: hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(64, false), span: elem.span))
                                     case _: hir_elements_complete = false
                 if self.local_is_unbound_type_param_word(local):
                     hir_elements_have_word = true

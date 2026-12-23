@@ -45,6 +45,9 @@ val AE_CHARS = "remove eq true false false true\nremove text a [c, a, b]\nremove
 
 val AE_STOPS = [("remove_out_of_range", "in range 5 7\n"), ("remove_negative", "in range b\n"), ("remove_empty_bytes", "in range 7 0\n"), ("insert_past_end", "in range [9, 5, 6] [5, 6, 9] [9]\n"), ("insert_negative", "in range [a, x, b]\n"), ("shrunk_literal_remove", "in range 7\n"), ("shrunk_literal_index", "in range 7\n")]
 
+# numeric_box_kind and core_values_float_bits_v1 of core_values.spl, over the C runtime's boxes.
+val AE_BOX_QUERIES = "#include <string.h>\nlong long rt_string_eq(long long, long long);\nsigned char rt_value_is_float(long long);\ndouble rt_value_as_float(long long);\nlong long numeric_box_kind(long long v) \{ if ((v & 7) != 1 || rt_string_eq(v, v)) return 0; return rt_value_is_float(v) ? 0x464C5431 : 0x494E5431; \}\nlong long core_values_float_bits_v1(long long v, long long fallback) \{ double d; long long bits; if (!rt_value_is_float(v)) return fallback; d = rt_value_as_float(v); memcpy(&bits, &d, 8); return bits; \}\n"
+
 fn ae_native_ir(source: text) -> text:
     """LLVM text of `source`, lowered for the runtime bundle that native-build
     links: without it lowering refuses `d[0] + 1` on a `list`."""
@@ -88,7 +91,7 @@ fn ae_run(source: text, name: text) -> text:
     val dir = root + "/build/test/array_element_reads"
     expect(dir_create_all(dir)).to_equal(true)
     val base = dir + "/" + name
-    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ return (int)__simple_main(); \}\n"
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ return (int)__simple_main(); \}\n" + AE_BOX_QUERIES
     expect(file_write(base + ".ll", ir)).to_equal(true)
     expect(file_write(dir + "/shim.c", shim)).to_equal(true)
     var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
@@ -117,7 +120,7 @@ describe "Elements read from an array, native":
         it "reads characters like the interpreter does":
             step("Run the [char] fixture: compare, print and store the element")
             expect(ae_run(file_read(AE_DIR + "chars.spl"), "chars")).to_equal(AE_CHARS)
-        for name in ["generic_payloads", "list_table", "list_elements", "list_numbers", "list_objects", "list_joins", "list_more", "list_closures", "list_copies"]:
+        for name in ["generic_payloads", "list_table", "list_elements", "list_numbers", "list_objects", "list_joins", "list_more", "list_closures", "list_copies", "list_options"]:
             it "runs like the interpreter: {name}":
                 step("Run the {name} fixture and compare with the interpreter's text")
                 expect(ae_run(file_read(AE_DIR + name + ".spl"), name)).to_equal(file_read(AE_DIR + name + ".txt"))
@@ -133,6 +136,10 @@ describe "Elements read from an array, native":
             expect(divided).to_start_with("exit ")
             expect(divided).to_contain("after: 2\n")
             expect(divided).to_contain("division by zero")
+        it "orders wide integers and floats in the pure-Simple runtime":
+            step("Run rt_any_* of core_any_ops.spl on boxes that carry the tag of a text")
+            val owner = file_read("src/runtime/simple_core/core_any_ops.spl").replace("rt_any_", "p_any_")
+            expect(ae_run(owner + file_read(AE_DIR + "any_ops_wide_main.spl"), "any_ops_wide")).to_equal("wide 1 1 0 0 1\nfloat 1 0 1 0 0\nsums 1.0 3.75 true\n")
         for (name, before) in AE_STOPS:
             it "stops at an index that names no element: {name}":
                 step("The line before prints, then the bounds check stops the program")

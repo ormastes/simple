@@ -1060,6 +1060,12 @@ impl MirLowering:
             self.option_value_locals[local.id] = true
             self.mark_runtime_value_local(local.id)
             return local
+        if self.local_is_list_element_word_v1(local):
+            match option_type.kind:
+                case HirTypeKind.Optional(slot_inner):
+                    if hir_type_is_plain_scalar(slot_inner):
+                        return self.optional_slot_value_v1(local, option_type)
+                case _: ()
         val disc = if self.nil_locals.has(local.id): 1 else: 0
         # Representation rule (native_scalar_nil_compare_payload_bits_2026-10-10):
         # an Optional value is ALWAYS the enum-id-1 handle or the bare nil
@@ -1076,9 +1082,25 @@ impl MirLowering:
             return self.normalize_option_handle(local, option_type)
         self.emit_option_handle_with_disc(local, option_type, disc)
 
+    fn option_payload_is_any_v1(inner: HirType?) -> bool:
+        """The payload of an `Option` of `Any` is the tagged word of the value,
+        whoever built the option: `first`, `last`, `get`, `pop` of a `list`, `get`
+        of a dict of `list` elements, `Some(d[0])`. Every reader of such an option
+        hands the word on unchanged, marked by `mark_any_word_v1`; the place that
+        takes the value decodes it.
+        Bug: native_option_of_any_payload_2026-12-23"""
+        if val payload_type = inner:
+            return payload_type.kind == HirTypeKind.Any
+        false
+
+    me mark_any_word_v1(local: LocalId):
+        self.mark_runtime_value_local(local.id)
+        self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
+
     fn local_is_erased_type_param_option_v1(local: LocalId) -> bool:
-        """True when `local` holds an Option handle whose payload is an erased
-        `TypeParam` (tagged RuntimeValue word), e.g. from `Channel.recv<T>()`."""
+        """True when `local` holds an Option handle whose payload is a tagged
+        RuntimeValue word: an erased `TypeParam`, e.g. from `Channel.recv<T>()`,
+        or the `Any` of a `list` element."""
         if not self.option_value_locals.has(local.id):
             return false
         if self.native_trait_concrete_option_locals.contains(local.id):
@@ -1088,7 +1110,7 @@ impl MirLowering:
                 if found != None and found != 0:
                     match found.kind:
                         case HirTypeKind.Optional(inner):
-                            return self.hir_type_is_bare_type_param(inner)
+                            return inner.kind == HirTypeKind.Any or self.hir_type_is_bare_type_param(inner)
                         case _: ()
             case None: ()
         false
@@ -1156,7 +1178,15 @@ impl MirLowering:
             b_abort.switch_to_block(merge_block)
             self.builder = b_abort
             return local
-        var decoded = if is_bool: self.enum_payload_value(tagged_res.unwrap(), decode_type) else: self.decode_runtime_value(tagged_res.unwrap(), decode_type)
+        var source_inner: HirType? = None
+        if val source_type = self.find_local_hir_type(local.id):
+            match source_type.kind:
+                case HirTypeKind.Optional(inner): source_inner = Some(inner)
+                case _: ()
+        val from_any = self.option_payload_is_any_v1(source_inner)
+        if from_any:
+            self.mark_any_word_v1(tagged_res.unwrap())
+        var decoded = if from_any: self.decode_erased_word_v1(tagged_res.unwrap(), decode_type) elif is_bool: self.enum_payload_value(tagged_res.unwrap(), decode_type) else: self.decode_runtime_value(tagged_res.unwrap(), decode_type)
         var d = self.builder
         if is_float:
             decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
@@ -1527,48 +1557,28 @@ impl MirLowering:
         boxed
 
     me option_payload_for_int_sink(local: LocalId, sink_type: HirType) -> LocalId:
-        """Payload-typed USE of an Optional local in a declared INTEGER sink
-        (`-> i64` tail/return, `val y: i64 = ...`).
-
-        Extends option_scalar_payload_of to an `Optional(Any)` local: a
-        `list` (= `Array(Any)`) `get`/`at` result (lower_array_first_or_last)
-        is a real Option handle whose payload was already decoded to a raw
-        i64 word (lower_type(Any) = i64). option_scalar_payload_of skips it
-        because Any is not a plain scalar, so the HANDLE pointer reached the
-        integer slot (`w.get(0)` with w = [4] read back 200634408607585).
-        Only integer sinks are covered: the decoded payload is an integer
-        word, and a float/bool sink would reinterpret it.
-        Limit: the "payload already decoded" premise holds only for the
-        array get/at/first/last producer. Other Optional(Any) producers
-        (`any?` params, tagged raw-probe dict reads) carry a TAGGED payload;
-        for those this returns the tagged word instead of the handle --
-        still wrong, no longer a pointer. A None reaching the sink traps
-        (rt_unwrap_or_trap) instead of reading as its payload word 3.
-        Tracked in
+        """Payload-typed USE of an Optional local in a declared SCALAR sink
+        (`-> i64` tail/return, `val y: i64 = ...`). The payload of an option of
+        `Any` is a tagged word and is decoded for the sink, as a `list` element
+        is. A None reaching the sink traps (rt_unwrap_or_trap) instead of
+        reading as its payload word 3.
         doc/08_tracking/bug/native_option_int_sink_miss_and_payload_three_2026-11-07.md
         doc/08_tracking/bug/native_list_any_get_i64_sink_returns_option_handle_2026-11-07.md"""
-        if hir_type_is_plain_scalar(sink_type):
-            val decoded_word = self.decode_erased_word_v1(local, self.lower_type(sink_type))
-            if decoded_word.id != local.id:
-                return decoded_word
+        if not hir_type_is_plain_scalar(sink_type):
+            return self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
+        val sink_mir_type = self.lower_type(sink_type)
+        val decoded_word = self.decode_erased_word_v1(local, sink_mir_type)
+        if decoded_word.id != local.id:
+            return decoded_word
         val scalar_payload = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
         if scalar_payload.id != local.id:
             return scalar_payload
-        match sink_type.kind:
-            case HirTypeKind.Int(_, _): ()
-            case _: return local
-        var inner_is_any = false
-        match self.find_local_hir_type(local.id):
-            case Some(found):
-                if found != None and found != 0:
-                    match found.kind:
-                        case HirTypeKind.Optional(optional_inner):
-                            match optional_inner.kind:
-                                case HirTypeKind.Any: inner_is_any = true
-                                case _: ()
-                        case _: ()
-            case None: ()
-        if not inner_is_any:
+        var inner: HirType? = None
+        if val found = self.find_local_hir_type(local.id):
+            match found.kind:
+                case HirTypeKind.Optional(optional_inner): inner = Some(optional_inner)
+                case _: ()
+        if not self.option_payload_is_any_v1(inner):
             return local
         var b = self.builder
         val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
@@ -1576,19 +1586,16 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val unwrapped = b.emit_call(unwrap_fn, [mir_operand_copy(local)], MirType.i64())
-        var payload_local = unwrapped ?? local
-        if unwrapped != None:
-            val sink_mir_type = self.lower_type(sink_type)
-            if sink_mir_type.kind != MirTypeKind.I64:
-                payload_local = b.emit_cast(mir_operand_copy(payload_local), sink_mir_type)
         self.builder = b
-        if unwrapped != None:
-            # Raw integer word: register the sink's scalar type so the
-            # following local_needs_erased_decode check does not decode it
-            # a second time.
-            self.remember_local_hir_type(payload_local.id, sink_type, 0, 0)
-            self.static_scalar_locals[payload_local.id] = true
-        payload_local
+        if val word = unwrapped:
+            self.mark_any_word_v1(word)
+            val payload = self.decode_erased_word_v1(word, sink_mir_type)
+            # A plain word: the following local_needs_erased_decode check
+            # does not decode it a second time.
+            self.remember_local_hir_type(payload.id, sink_type, 0, 0)
+            self.static_scalar_locals[payload.id] = true
+            return payload
+        local
 
     me local_is_declared_scalar_optional(local: LocalId) -> bool:
         match self.find_local_hir_type(local.id):
@@ -1766,7 +1773,7 @@ impl MirLowering:
 
         b.switch_to_block(present_block)
         self.builder = b
-        var decoded = self.decode_runtime_value(local, inner_mir)
+        var decoded = if self.local_is_list_element_word_v1(local): self.decode_erased_word_v1(local, inner_mir) else: self.decode_runtime_value(local, inner_mir)
         var b2 = self.builder
         var payload_word = decoded
         match inner_mir.kind:
@@ -7790,18 +7797,25 @@ impl MirLowering:
             if maybe_payload_local == None:
                 return self.builder.emit_const_int(0)
             payload_local = maybe_payload_local.unwrap()
+            # The payload of a scalar option or result is the plain word; of any
+            # other one it is the word as it is.
+            var scalar_slot: HirType? = None
+            if val expected_owner = expected_enum_hir:
+                match expected_owner.kind:
+                    case HirTypeKind.Optional(some_inner):
+                        if variant == "Some": scalar_slot = Some(some_inner)
+                    case HirTypeKind.Result(ok_inner, err_inner):
+                        if variant == "Ok": scalar_slot = Some(ok_inner)
+                        elif variant == "Err": scalar_slot = Some(err_inner)
+                    case _: ()
+            if val slot_type = scalar_slot:
+                if hir_type_is_plain_scalar(slot_type) and self.local_is_list_element_word_v1(payload_local):
+                    payload_local = self.decode_erased_word_v1(payload_local, self.lower_type(slot_type))
             if enum_name == "Option" and variant == "Some":
-                # The payload of a scalar option is the plain word.
-                var some_type = MirType.i64()
-                if val expected_option = expected_enum_hir:
-                    match expected_option.kind:
-                        case HirTypeKind.Optional(some_inner):
-                            if hir_type_is_plain_scalar(some_inner):
-                                some_type = self.lower_type(some_inner)
-                        case _: ()
-                if self.local_is_list_element_word_v1(payload_local):
-                    payload_local = self.decode_erased_word_v1(payload_local, some_type)
                 option_payload_type = self.explicit_some_payload_hir_type(payload_local, args[0].value)
+                if self.option_payload_is_any_v1(option_payload_type) and not self.local_is_list_element_word_v1(payload_local):
+                    # Decoded above: the option holds the plain word of its declared type.
+                    option_payload_type = scalar_slot
             val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_name), variant)
             if expected_u64 and self.enum_bare_of(enum_name) == "Option" and variant == "Some":
                 option_payload_type = Some(HirType(kind: HirTypeKind.Int(64, false), span: args[0].span))
@@ -7871,7 +7885,7 @@ impl MirLowering:
                         witness_type = self.some_witness_inner_hir_type(args[0].value)
                     if val inner_type = witness_type:
                         match inner_type.kind:
-                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Any:
                                 self.remember_local_hir_type(tagged.id, HirType(
                                     kind: HirTypeKind.Optional(inner_type), span: args[0].span
                                 ), 2, 0)
