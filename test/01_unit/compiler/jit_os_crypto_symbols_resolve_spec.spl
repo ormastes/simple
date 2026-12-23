@@ -1,0 +1,46 @@
+# doc/08_tracking/bug/os_crypto_jit_unresolved_symbol_rootcause_2026-07-30.md
+#
+# A program outside `src/` that calls os.crypto runs on the JIT. The bug left
+# the called function itself as an "unresolved external symbol" and dropped the
+# program to the interpreter, which gives the same answers. So each probe has
+# to print the marker of the JIT runtime (run_backend_probe checks it).
+use std.spec.*
+use std.io_runtime.{env_get, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_backend_probe}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val configured = env_get(name) ?? ""
+        if configured != "": return configured
+    "bin/simple"
+
+fn jit_output(source: text) -> text:
+    val root = "build/test_fixtures/jit-os-crypto-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(root)).to_equal(true)
+    val (out, err, code) = run_backend_probe(simple_binary(), root + "/probe.spl", source, "jit")
+    val _ = dir_remove_all(root)
+    expect(code).to_equal(0)
+    expect((out + err).contains("[jit-fallback]")).to_equal(false)
+    expect((out + err).contains("unresolved external symbol")).to_equal(false)
+    out.trim()
+
+describe "os.crypto on the JIT":
+    # The two symbols of the report, hotp_sha1_bytes and base_2b, are private
+    # today: a program outside `src/` cannot call them on any lane.
+    it "resolves sha256":
+        # FIPS 180-4, "abc": ba 78 16 bf ...
+        expect(jit_output("""use os.crypto.sha256.{sha256}
+
+fn main():
+    val digest = sha256([97u8, 98u8, 99u8])
+    print("{digest.len()} {digest[0]} {digest[1]} {digest[2]} {digest[3]}")
+""")).to_equal("32 186 120 22 191")
+
+    it "resolves blake3":
+        # Official vector of the empty input: af 13 49 b9 ...
+        expect(jit_output("""use os.crypto.blake3.{blake3}
+
+fn main():
+    val digest = blake3([])
+    print("{digest.len()} {digest[0]} {digest[1]} {digest[2]} {digest[3]}")
+""")).to_equal("32 175 19 73 185")
