@@ -7646,6 +7646,25 @@ impl MirLowering:
                     return self.lower_native_trait_as(operand_local, cast_operand, cast_target, base.span, true)
         self.lower_expr(base)
 
+    me optional_element_read_handle_v1(read: HirExpr, word: LocalId) -> LocalId:
+        """`word` as an option handle when `read` is `xs[i]` or `d[k]` with a
+        declared optional element. The slot holds an option (`Some(3)` in a
+        literal) or the bare tagged value (after `xs.push(3)`), and `??` took
+        the option for the value."""
+        if not self.is_runtime_value_local(word.id) or self.option_value_locals.contains(word.id):
+            return word
+        match read.kind:
+            case HirExprKind.Index(_, _):
+                if val element = self.declared_container_read_type(read):
+                    match element.kind:
+                        case HirTypeKind.Optional(_):
+                            val handle = self.normalize_flat_rv_optional_handle(word, element)
+                            self.option_value_locals[handle.id] = true
+                            return handle
+                        case _: ()
+            case _: ()
+        word
+
     me lower_optional_probe_operand(operand: HirExpr) -> LocalId:
         """Lower the left operand of `??`, whose nil-ness is about to be
         TESTED. A `d[k]` read hands back the UNDECODED rt_dict_get word
@@ -11032,7 +11051,7 @@ impl MirLowering:
                 # ("PHI nodes not grouped at top of basic block!"). Mirror the
                 # ExistsCheck (`.?`) fix just below, which sidesteps this the
                 # same way `lower_if` (mir_lowering_stmts.spl) does.
-                val left_local = self.lower_optional_probe_operand(left)
+                var left_local = self.lower_optional_probe_operand(left)
                 # A STATICALLY non-optional primitive scalar on the left has
                 # no nil state: `v ?? d` is `v`. Branching on rt_is_some(v)
                 # here read the payload bits against the raw nil sentinel,
@@ -11042,6 +11061,7 @@ impl MirLowering:
                 # interpreter, which only evaluates the right side on nil.
                 if self.nil_compare_operand_is_plain_scalar(left, left_local):
                     return left_local
+                left_local = self.optional_element_read_handle_v1(left, left_local)
                 var result_type = MirType.i64()
                 var coalesce_missing_type = true
                 # Flat/cache HIR keeps a placeholder in type_ when absent.

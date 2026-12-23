@@ -4,7 +4,9 @@
 LIVE (triaged 2026-11-11, lanes interp12/int11) — 408fb57b109 landed the initial mitigation (misses down 6.5x, wall still far above target); superseded by e73a0bec647 (scope-chain CowEnv replaces per-call env clone; ancestry re-verified by int11). Wall-clock on the original repro CONFIRMED FAILING 2026-11-11 (lane interp12): `check-lint-cost-budget.shs` on `driver_types.spl` exceeded even a 240 s probe budget (gate budget is 60 s) under fresh seed 46fe8f6b6def. Fix is structural `src/compiler_rust` work that requires a seed rebuild — BLOCKED on interpreter lanes (no cargo/rustc); owner seed-fix lane. See "Addendum 2026-11-11" for the grant command.
 
 
-Status: wait-verify
+Status: OPEN (reopened 2026-12-23, vpclean-l1). Calls from module top level still scan every global. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+Previous status: wait-verify
 Area: Rust seed interpreter (`src/compiler_rust/compiler/src/interpreter_call/**`, `interpreter_state.rs`)
 Blocks: stage1 `native-build` of `src/app/cli/bootstrap_main.spl` (phase2 parse 20-50 s/file, 7200 s worker timeout expires)
 
