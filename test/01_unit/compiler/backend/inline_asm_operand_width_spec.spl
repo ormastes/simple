@@ -1,0 +1,55 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl
+"""
+# An inline assembly operand has the type of its variable
+
+Each operand was written as the native integer, so the `u32` operands of
+`rdmsr` and `wrmsr` gave `i64 %l1` for an i32 value and LLVM refused the module
+("defined with type 'i32' but expected 'i64'"). The functions are those of
+`std.nogc_async_mut_noalloc.baremetal.x86_64`.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file_text}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn llvm(source: text, target: CodegenTarget) -> text:
+    val ast = parse_and_build_module(source, "inline_asm_operand_width.spl")
+    var hir = HirLowering.new()
+    val module = hir.lower_module(ast)
+    var mir = MirLowering.new(hir.symbols)
+    MirToLlvm.create("inline.asm.width", target, nil).translate_module(mir.lower_module(module))
+
+# The LLVM lines that hold inline assembly or read one of its results.
+fn asm_lines(source: text, target: CodegenTarget) -> text:
+    var found: [text] = []
+    for line in llvm(source, target).split("\n"):
+        if line.contains(" asm ") or line.contains("extractvalue"):
+            found.push(line)
+    found.join("\n")
+
+val BAREMETAL = "src/lib/nogc_async_mut_noalloc/baremetal/x86_64/"
+
+describe "An inline assembly operand":
+    it "is an i32 for the u32 operands of rdmsr, wrmsr and rdtsc":
+        val lines = asm_lines(read_file_text(BAREMETAL + "msr.spl"), CodegenTarget.X86_64)
+        val pair = "{" + " i32, i32 " + "}"
+        expect(lines).to_contain("call " + pair + " asm sideeffect \"rdmsr\"")
+        expect(lines).to_contain("call " + pair + " asm sideeffect \"rdtsc\"")
+        expect(lines).to_contain("extractvalue " + pair)
+        expect(lines).to_contain("asm sideeffect \"wrmsr\"")
+        expect(lines.contains("(i64 ")).to_equal(false)
+        expect(lines.contains(", i64 ")).to_equal(false)
+
+    it "is an i64 address beside an i32 value for a 32 bit register access":
+        val lines = asm_lines(read_file_text(BAREMETAL + "volatile_mmio.spl"), CodegenTarget.X86_64)
+        expect(lines).to_contain("= call i32 asm sideeffect \"movl (")
+        expect(lines).to_contain("= call i64 asm sideeffect \"movq (")
+        expect(lines).to_contain("(i64 %")
+        expect(lines).to_contain(", i32 %")
+
+    it "stays an i64 for an i64 variable":
+        val source = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"nop\", in(reg) input, out(reg) output)\n"
+        expect(asm_lines(source, CodegenTarget.AArch64)).to_contain("= call i64 asm sideeffect \"nop\", \"=r,r\"(i64 %")

@@ -1,0 +1,27 @@
+# An inline assembly operand was written as the native integer, whatever its type
+
+**Status:** verification_pending 2026-12-24 (P2), found by review 84 on 2026-12-24, repaired the same day.
+
+The LLVM backend of the self-hosted compiler gave each `asm` operand and result the type of the native integer. For a `u32` variable that is
+`i64 %l1` for a value of type i32, and llc refuses the module: "'%l1' defined with type 'i32' but expected 'i64'". The build stops; no wrong
+code comes out. The LLVM lane of the Rust seed uses the type of the value.
+
+`msr_read`, `msr_write` and `rdtsc` in `src/lib/nogc_async_mut_noalloc/baremetal/x86_64/msr.spl`, and `mmio_load32` and `mmio_store32` in
+`volatile_mmio.spl` there, have such operands. They also need the named registers of `text_literal_prints_the_name_in_braces_2026-12-23`.
+
+## Priority
+
+P2, because no lane builds these files today: in this tree only the host spec `csr_intrinsics_spec` imports `msr.spl`, with a scripted shim,
+only the package's own `mod.spl` and `__init__.spl` name `volatile_mmio.spl`, and simple-os `main` imports nothing from the package. A lane that starts to use them makes this P1.
+
+## Repair and runs
+
+`llvm_inline_asm_impl` takes the type of the operand and of the result variable. Seed 21c05364c248, interpreter:
+`inline_asm_operand_width_spec` 1 of 3 before, 3 of 3 now. The LLVM text of the whole of `msr.spl`, `volatile_mmio.spl` and `barrier.spl` passes
+llc 23 for x86_64-unknown-none; `rdmsr` is `call { i32, i32 } asm sideeffect "rdmsr", "={eax},={edx},{ecx}"(i32 %l1)`.
+
+On AArch64 a `u32` in a general register is printed as the x register, and its upper half is not defined, as with the seed and with clang.
+
+Open: a self-hosted compiler with the repair, on aarch64, must build and run the fixture, which prints 12:
+`<simple> native-build --backend llvm --entry test/fixtures/repro/rel100_c21f_b/inline_asm_u32_operand.spl -o out && ./out`. rc.78 refuses it with the
+llc error above; the repaired text of the fixture passes llc 23.
