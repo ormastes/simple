@@ -3,7 +3,9 @@
  *   present_selfcheck --probe <out.bmp>
  *       Raw Win32 only (no rt_win32_*): shows a two-colour window and reads it
  *       back from the SCREEN. Last line: "desktop_session_probe: PASS" (exit 0)
- *       or "BLOCKED: no interactive desktop" (exit 3).
+ *       or "BLOCKED: no interactive desktop" (exit 3: window station not
+ *       visible, window not created, or screen not capturable) or "FAIL: ..."
+ *       (exit 1: captured, but wrong pixels, e.g. an occluded window).
  *   present_selfcheck <frame1.bmp> <frame2.bmp>
  *       Presents a frame through rt_win32_dib_present and compares every client
  *       pixel captured from the screen; then posts a click and draws a marker
@@ -43,6 +45,8 @@ extern int64_t rt_win32_event_lparam(int64_t hwnd_id);
 enum { W = 320, H = 240, CLICK_X = 200, CLICK_Y = 150, MARK = 24, WAIT_MS = 10000 };
 
 static uint32_t g_shot[W * H];
+static bool g_captured;       /* last capture_client() succeeded */
+static DWORD g_capture_error; /* GetLastError() where it failed */
 static int g_marker_x = -1, g_marker_y = -1;
 
 /* Expected 0xRRGGBB, computed independently of the runtime's DIB. */
@@ -85,10 +89,14 @@ static bool capture_client(HWND hwnd)
     POINT origin = { 0, 0 };
     BITMAPINFO bmi;
     void *bits = NULL;
-    bool ok = false;
 
+    g_captured = false;
+    g_capture_error = 0;
     memset(g_shot, 0, sizeof(g_shot));
-    if (!ClientToScreen(hwnd, &origin)) return false;
+    if (!ClientToScreen(hwnd, &origin)) {
+        g_capture_error = GetLastError();
+        return false;
+    }
     memset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
     bmi.bmiHeader.biWidth = W;
@@ -98,20 +106,26 @@ static bool capture_client(HWND hwnd)
     bmi.bmiHeader.biCompression = BI_RGB;
 
     HDC screen = GetDC(NULL);
-    if (!screen) return false;
+    if (!screen) {
+        g_capture_error = GetLastError();
+        return false;
+    }
     HDC mem = CreateCompatibleDC(screen);
     HBITMAP bmp = mem ? CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
-    if (bmp) {
+    if (!bmp) {
+        g_capture_error = GetLastError();
+    } else {
         HGDIOBJ old = SelectObject(mem, bmp);
-        ok = BitBlt(mem, 0, 0, W, H, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT) != 0;
+        g_captured = BitBlt(mem, 0, 0, W, H, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT) != 0;
+        if (!g_captured) g_capture_error = GetLastError();
         GdiFlush();
-        if (ok) memcpy(g_shot, bits, sizeof(g_shot));
+        if (g_captured) memcpy(g_shot, bits, sizeof(g_shot));
         SelectObject(mem, old);
         DeleteObject(bmp);
     }
     if (mem) DeleteDC(mem);
     ReleaseDC(NULL, screen);
-    return ok;
+    return g_captured;
 }
 
 static int mismatches(uint32_t (*expected)(int, int))
@@ -127,19 +141,18 @@ static int mismatches(uint32_t (*expected)(int, int))
 static bool wait_for_pixels(HWND hwnd, uint32_t (*expected)(int, int), const char *what)
 {
     ULONGLONG end = GetTickCount64() + WAIT_MS;
-    bool captured;
     int bad;
     for (;;) {
         MSG msg;
         while (PeekMessageW(&msg, hwnd, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        captured = capture_client(hwnd);
+        capture_client(hwnd);
         bad = mismatches(expected);
-        if ((captured && bad == 0) || GetTickCount64() >= end) break;
+        if ((g_captured && bad == 0) || GetTickCount64() >= end) break;
         Sleep(100);
     }
-    printf("%s: captured=%d pixels=%d mismatched=%d sample=%06x expected=%06x\n", what, captured,
-           W * H, bad, (unsigned)(g_shot[60 * W + 60] & 0xFFFFFF), (unsigned)expected(60, 60));
-    return captured && bad == 0;
+    printf("%s: captured=%d error=%lu pixels=%d mismatched=%d sample=%06x expected=%06x\n", what,
+           g_captured, g_capture_error, W * H, bad, (unsigned)(g_shot[60 * W + 60] & 0xFFFFFF), (unsigned)expected(60, 60));
+    return g_captured && bad == 0;
 }
 
 static bool save_bmp(const char *path)
@@ -163,9 +176,9 @@ static bool save_bmp(const char *path)
     return fclose(f) == 0 && ok;
 }
 
-static int blocked(const char *reason)
+static int blocked(const char *reason, DWORD error)
 {
-    printf("probe reason: %s (GetLastError=%lu)\n", reason, GetLastError());
+    printf("probe reason: %s (GetLastError=%lu)\n", reason, error);
     puts("BLOCKED: no interactive desktop");
     return 3;
 }
@@ -182,16 +195,20 @@ static int probe(const char *bmp_path)
     GetUserObjectInformationA(ws, UOI_FLAGS, &flags, sizeof(flags), NULL);
     printf("session=%lu window_station=%s visible=%d screen=%dx%d\n", session, station,
            (flags.dwFlags & WSF_VISIBLE) != 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    if (!(flags.dwFlags & WSF_VISIBLE)) return blocked("window station is not visible", 0);
 
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = probe_proc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"SimpleDesktopProbe";
-    if (!RegisterClassW(&wc)) return blocked("RegisterClass failed");
+    if (!RegisterClassW(&wc)) {
+        printf("FAIL: RegisterClass (GetLastError=%lu)\n", GetLastError());
+        return 1;
+    }
     HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"SimpleDesktopProbe",
                                 WS_POPUP, 120, 120, W, H, NULL, NULL, wc.hInstance, NULL);
-    if (!hwnd) return blocked("CreateWindowEx failed");
+    if (!hwnd) return blocked("CreateWindowEx failed", GetLastError());
     /* Park the cursor so later checks get no stray WM_MOUSEMOVE. */
     SetCursorPos(GetSystemMetrics(SM_CXSCREEN) - 1, GetSystemMetrics(SM_CYSCREEN) / 2);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -202,7 +219,11 @@ static int probe(const char *bmp_path)
         printf("FAIL: cannot write %s\n", bmp_path);
         return 1;
     }
-    if (!ok) return blocked("shown window could not be read back from the screen");
+    if (!g_captured) return blocked("screen capture failed", g_capture_error);
+    if (!ok) {
+        puts("FAIL: desktop probe captured the screen but not the window's pixels");
+        return 1;
+    }
     DestroyWindow(hwnd);
     puts("desktop_session_probe: PASS");
     return 0;
