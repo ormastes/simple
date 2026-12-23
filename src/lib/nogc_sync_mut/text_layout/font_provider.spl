@@ -555,6 +555,7 @@ fn _browser_font_family_at_weight(family: text, bold: bool, weight: i32) -> text
     val bundled = browser_resolve_font_family(family).bundled
     if bundled != "":
         val physical = selected_font_asset_physical_path(bundled)
+        _browser_note_bundled_font_file(physical)
         val spec = selected_font_asset_face_spec(physical, weight as i64)
         return if spec == physical: family else: "__simple_font_face__|" + spec + "|" + family
     if not bold:
@@ -737,7 +738,42 @@ fn _browser_bundled_physical_path(resolved: BrowserResolvedFamily) -> text:
         return ""
     # Undecorated family means normal weight, which is not every file's default:
     # Nunito[wght]'s is 200.
-    selected_font_asset_face_spec(selected_font_asset_physical_path(resolved.bundled), 400)
+    val physical = selected_font_asset_physical_path(resolved.bundled)
+    _browser_note_bundled_font_file(physical)
+    selected_font_asset_face_spec(physical, 400)
+
+# Bundled font files looked for so far, the families (directories) already
+# reported, and the lines printed. Bounded by the bundled families per asset
+# root.
+var _browser_font_files_checked: Dict<text, bool> = {}
+var _browser_font_dirs_reported: Dict<text, bool> = {}
+var _browser_font_warnings: [text] = []
+
+# A family named by the page but without its file is drawn with a substitute
+# face, which moves every line of text. Say so once per family; what is drawn
+# does not change.
+fn _browser_note_bundled_font_file(physical: text):
+    if _browser_font_files_checked.contains_key(physical):
+        return
+    _browser_font_files_checked[physical] = true
+    if file_exists(physical):
+        return
+    val parts = physical.replace("\\", "/").split("/")
+    var family_dir = ""
+    var k: i64 = 0
+    while k + 1 < parts.len():  # cpu-lane-loop-ok: the directories of ONE font path
+        family_dir = family_dir + parts[k] + "/"
+        k = k + 1
+    if _browser_font_dirs_reported.contains_key(family_dir):
+        return
+    _browser_font_dirs_reported[family_dir] = true
+    val line = "warning: bundled font file not found, text uses a substitute face: " + physical + " (asset root: SIMPLE_ASSET_ROOT)"
+    _browser_font_warnings.push(line)
+    eprintln(line)
+
+# The missing-font lines printed so far, oldest first.
+fn browser_missing_font_warnings() -> [text]:
+    _browser_font_warnings
 
 fn browser_font_face_family_value(family: text, source_url: text) -> text:
     val source = browser_font_face_local_source_path(source_url)
