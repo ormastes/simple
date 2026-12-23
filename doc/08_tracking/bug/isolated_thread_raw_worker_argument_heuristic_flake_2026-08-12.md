@@ -364,6 +364,7 @@ see `isolated_thread_inputs_freed_by_spawner_scope_2026-12-22`.
 `isolated_thread_done_flag_data_race_2026-12-22`,
 `isolated_thread_leaf_clone_registry_deadlock_2026-12-22` (fixed).
 
-**Remaining:** the Stage 2/3 rebuild that must turn
-`thread_spawn_with_args_native.spl` green (last receipt: fail), and the board
-run. Status stays `verification_pending`.
+**Remaining:** the Stage 3 native run and the board run. Status stays
+`verification_pending`. The Stage 2 run passed on 2026-12-23: an admitted Stage 2 builds
+`thread_spawn_with_args_native.spl` (exit 0) and `thread_join_value_probe.spl`
+(`args_sum=42`), see `doc/08_tracking/evidence/bugclose_c1_2026-12-23.md`.
