@@ -23,14 +23,14 @@ The spec covers:
   `FixedSet`
 - noalloc async base behavior through `NoallocScheduler` and `TimerFuture`
 - semihost shortened-print readiness for QEMU RISC-V and QEMU ARM with explicit
-  blocked reasons when the host or repo is not ready for a real end-to-end run
+  skip reasons when the host is not ready for a real end-to-end run
 - ARM Cortex-M vector table, NVIC structure, and semihost constants
 - ARM-specific semihost call opcodes (BKPT/SVC) and ADP stopped reason codes
 - semihost transport strategy constants and configuration
 
 This spec is intentionally host-aware for the semihost shortened-print lane.
-It reports `skip:` or `blocked:` when custom QEMU support, fixture ELFs, or the
-Pure Simple baremetal compiler path are still missing.
+It skips when QEMU or the custom QEMU build is missing. A missing fixture ELF or
+baremetal compiler path, or wrong output, is a failure.
 
 ## Syntax
 
@@ -44,13 +44,14 @@ val arm_status = qemu_arm_semihost_short_print_status()
 ## Examples
 
 ```simple
-expect(status_is_acceptable(status)).to_equal(true)
-expect(status_is_acceptable(arm_status)).to_equal(true)
+expect(status).to_equal("ok")
+expect(arm_status).to_equal("ok")
 expect(future.poll_timer()).to_equal(0)
 expect(future.poll_timer()).to_equal(1)
 ```
 """
 
+use std.spec.{skip}
 use std.io_runtime.{shell, file_exists, file_read}
 use std.nogc_async_mut_noalloc.baremetal.allocator.BumpAllocator
 use std.nogc_async_mut_noalloc.collections.fixed_array.{FixedArray, fixed_array_8}
@@ -93,9 +94,6 @@ use std.nogc_async_mut_noalloc.baremetal.semihost_config.{
 fn command_available(cmd: text) -> bool:
     val result = shell("command -v {cmd} >/dev/null 2>&1")
     result.exit_code == 0
-
-fn status_is_acceptable(status: text) -> bool:
-    status == "ok" or status.starts_with("blocked:") or status.starts_with("skip:")
 
 fn custom_qemu_riscv32_path() -> text:
     val path = "resources/qemu/bin/qemu-system-riscv32-simple"
@@ -182,25 +180,25 @@ fn qemu_arm_semihost_short_print_status() -> text:
 
     val custom_qemu = custom_qemu_arm_path()
     if custom_qemu == "":
-        return "blocked: custom qemu-system-arm-simple missing"
+        return "skip: custom qemu-system-arm-simple missing"
 
     if not baremetal_builder_has_real_compile_path():
-        return "blocked: simple baremetal arm compiler backend not implemented"
+        return "error: simple baremetal arm compiler backend not implemented"
 
     val fixture = interned_semihost_arm_fixture_path()
     if fixture == "":
-        return "blocked: missing interned arm elf fixture"
+        return "error: missing interned arm elf fixture"
 
     val run = shell("timeout 10 '{custom_qemu}' -M lm3s6965evb -kernel '{fixture}' -nographic -semihosting-config enable=on,target=native 2>&1")
     val output = (run.stdout + run.stderr).trim()
     if run.exit_code == 0 and output != "":
         return "ok"
     if output == "":
-        return "blocked: custom qemu produced no semihost output"
-    "blocked: {output}"
+        return "error: custom qemu produced no semihost output"
+    "error: {output}"
 
 fn qemu_riscv32_semihost_short_print_status() -> text:
-    "blocked: custom qemu-system-riscv32-simple missing"
+    "skip: custom qemu-system-riscv32-simple missing"
 
 describe "Remote baremetal library readiness":
 
@@ -303,11 +301,12 @@ describe "Remote baremetal library readiness":
             expect(SYS_WRITE_HANDLE_P2).to_equal(0x102)
 
         it "keeps interpreter stubs callable while qemu support is host aware":
-            val riscv_status = qemu_riscv32_semihost_short_print_status()
-            val arm_status = qemu_arm_semihost_short_print_status()
-            expect(status_is_acceptable(riscv_status)).to_equal(true)
-            expect(status_is_acceptable(arm_status)).to_equal(true)
             expect(TARGET_SEMIHOST).to_equal(2)
+            val riscv_status = qemu_riscv32_semihost_short_print_status()
+            if riscv_status.starts_with("skip:"):
+                skip("keeps interpreter stubs callable while qemu support is host aware", riscv_status)
+                return
+            expect(riscv_status).to_equal("ok")
 
     context "ARM semihost":
         it "keeps standard semihosting opcodes stable":
@@ -344,7 +343,10 @@ describe "Remote baremetal library readiness":
 
         it "keeps ARM QEMU semihost status host aware":
             val arm_status = qemu_arm_semihost_short_print_status()
-            expect(status_is_acceptable(arm_status)).to_equal(true)
+            if arm_status.starts_with("skip:"):
+                skip("keeps ARM QEMU semihost status host aware", arm_status)
+                return
+            expect(arm_status).to_equal("ok")
 
     context "ARM Cortex-M vector table":
         it "validates vector table structure and alignment":

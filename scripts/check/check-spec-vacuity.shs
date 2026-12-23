@@ -1,6 +1,7 @@
 #!/bin/sh
 # check-spec-vacuity.shs
 #
+# F3 RETURNED_SKIP (hard zero, no baseline, see below), and a
 # BASELINE-RATCHETED gate for two of the four vacuous-spec families this repo
 # keeps rediscovering by hand (see the censuses this gate is built from):
 #   doc/08_tracking/bug/vacuous_spec_census_2026-07-30.md
@@ -23,6 +24,15 @@
 #                      the real body commented out. Trivially true by
 #                      construction (905 files, the single largest known
 #                      cluster). Exact-string match, zero ambiguity.
+#
+#   F3 RETURNED_SKIP -- an example that ends with `return "skip: <reason>"`.
+#                      No runner sees the returned text, so the example counts
+#                      as PASSED. Write `skip(name, reason)` and `return`.
+#                      A helper function may still return such a text; the
+#                      example that calls it must then call skip(). Scans the
+#                      given roots, by default test and examples. The only
+#                      exception is the runner's own fixture. Bug:
+#                      doc/08_tracking/bug/spec_skip_reported_as_pass_2026-11-19.md
 #
 # FAMILIES DELIBERATELY NOT IMPLEMENTED HERE
 #   Family "needle matches only a COMMENT" (general form) and families 3/4
@@ -163,6 +173,25 @@ END {
 }
 AWKEOF
 
+# returned_skip <list-file> -> prints path:line of every example that returns a skip text
+RETURNED_SKIP_FIXTURE="test/fixtures/test_runner_single/all_skipped_spec.spl"
+returned_skip() {
+  tr '\n' '\0' < "$1" | xargs -0 grep -l 'return[[:space:]]*"skip:' /dev/null > "$WORK/skip.cand"
+  [ $? -le 123 ] || return 2
+  while IFS= read -r spec; do
+    [ "$spec" = "$RETURNED_SKIP_FIXTURE" ] && continue
+    awk '
+      BEGIN { example = -1 }
+      /^[ \t]*(#|$)/ { next }
+      {
+        match($0, /^ */); indent = RLENGTH
+        if (example >= 0 && indent <= example) example = -1
+        if ($0 ~ /^ *(it|slow_it|limited_it)[ (]/) example = indent
+        if (example >= 0 && $0 ~ /(^|:)[ \t]*return[ \t]*"skip:/) print FILENAME ":" FNR
+      }' "$spec" || return 2
+  done < "$WORK/skip.cand"
+}
+
 # scan <list-file> <out-file> -> echoes n specs scanned
 scan() {
   _list="$1"; _out="$2"
@@ -229,6 +258,33 @@ describe "false-positive control: matcher chained on continuation":
             .to_contain(3)
 EOF
 
+  cat > "$st/vac_returned_skip_spec.spl" <<'EOF'
+describe "positive control: returned skip text":
+    it "needs a tool":
+        if tool == "":
+            return "skip: no tool"
+    slow_it "needs a device":
+        if device == "": return "skip: no device"
+EOF
+
+  cat > "$st/fp_returned_skip_spec.spl" <<'EOF'
+fn probe() -> text:
+    return "skip: no tool"
+
+describe "false-positive control: helper, comment, skip()":
+    it "skips":
+        # never write: return "skip: no tool"
+        skip("skips", probe())
+        return
+
+fn after() -> text:
+    return "skip: no tool"
+EOF
+  echo "$st/vac_returned_skip_spec.spl" > "$st/vac_skip.list"
+  echo "$st/fp_returned_skip_spec.spl" > "$st/fp_skip.list"
+  returned_skip "$st/vac_skip.list" > "$st/vac_skip.hits" || return 2
+  returned_skip "$st/fp_skip.list" > "$st/fp_skip.hits" || return 2
+
   echo "$st/vac_expect_spec.spl" > "$st/vac_expect.list"
   echo "$st/vac_pending_spec.spl" > "$st/vac_pending.list"
   echo "$st/sound_spec.spl" > "$st/sound.list"
@@ -247,8 +303,10 @@ EOF
   [ -s "$st/sound.hits" ] && { echo "selftest: FAILED -- sound spec was flagged (false positive): $(cat "$st/sound.hits")"; ok=0; }
   [ -s "$st/fp_bool.hits" ] && { echo "selftest: FAILED -- bare boolean expect was flagged (false positive)"; ok=0; }
   [ -s "$st/fp_chain.hits" ] && { echo "selftest: FAILED -- next-line-chained matcher was flagged (false positive)"; ok=0; }
+  [ "$(wc -l < "$st/vac_skip.hits" | tr -d ' ')" = "2" ] || { echo "selftest: FAILED -- a returned skip text was NOT flagged (F3 is vacuous)"; ok=0; }
+  [ -s "$st/fp_skip.hits" ] && { echo "selftest: FAILED -- a helper, comment or skip() was flagged as F3 (false positive)"; ok=0; }
   [ "$ok" = "1" ] || return 1
-  echo "selftest: OK -- 2 positive controls flagged (F1, F2), sound spec silent, 2 false-positive-shape controls silent"
+  echo "selftest: OK -- 3 positive controls flagged (F1, F2, F3), sound spec silent, 3 false-positive-shape controls silent"
   return 0
 }
 
@@ -260,7 +318,7 @@ fi
 generate=0
 case "${1:-}" in
   --selftest-only)
-    echo "PASS -- selftest only, 5 controls checked"
+    echo "PASS -- selftest only, 7 controls checked"
     exit 0
     ;;
   --generate-baseline) generate=1; shift ;;
@@ -268,6 +326,12 @@ esac
 
 # Retain root boundaries so deleted specs under a selected directory still
 # count as stale, while unrelated siblings survive a scoped baseline refresh.
+# F3 also covers examples/ by default; F1 and F2 have no baseline there.
+if [ "$#" -gt 0 ]; then find "$@" -name '*_spec.spl' -type f > "$WORK/skip.raw" || exit 2
+else find test examples -name '*_spec.spl' -type f > "$WORK/skip.raw" || exit 2; fi
+sed -e "s|^$REPO/||" -e 's|^\./||' "$WORK/skip.raw" > "$WORK/skip.list" || exit 2
+returned_skip "$WORK/skip.list" > "$WORK/skip.hits" || exit 2
+SKIP_N=$(wc -l < "$WORK/skip.hits" | tr -d ' ')
 [ "$#" -gt 0 ] || set -- test
 : > "$WORK/roots"
 : > "$WORK/specs.raw"
@@ -326,10 +390,15 @@ if [ "$STALE_N" -gt 0 ]; then
   sed 's/^/  /' "$WORK/stale.txt"
 fi
 
-if [ "$NEW_N" -gt 0 ] || [ "$STALE_N" -gt 0 ]; then
-  echo "FAIL -- $N spec(s) checked, $NEW_N new vacuous finding(s), $STALE_N stale baseline entry(ies)"
+if [ "$SKIP_N" -gt 0 ]; then
+  echo "--- F3 examples that return a skip text (counted as passed; use skip(name, reason) and return) ---"
+  sed 's/^/  /' "$WORK/skip.hits"
+fi
+
+if [ "$NEW_N" -gt 0 ] || [ "$STALE_N" -gt 0 ] || [ "$SKIP_N" -gt 0 ]; then
+  echo "FAIL -- $N spec(s) checked, $NEW_N new vacuous finding(s), $STALE_N stale baseline entry(ies), $SKIP_N returned skip text(s)"
   exit 1
 fi
 
-echo "PASS -- $N spec(s) checked, 0 new vacuous finding(s)"
+echo "PASS -- $N spec(s) checked, 0 new vacuous finding(s), 0 returned skip texts"
 exit 0
