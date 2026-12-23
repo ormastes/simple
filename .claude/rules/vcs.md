@@ -386,7 +386,7 @@ of the live tip, on that merge: conflict tree, conflict markers in every file
 the merge changes, **all** SDN seals, todo ids and the todo seal count, bug
 record truncation, tree size against the new base, the stale-snapshot rewind
 scan, traceability, guide links, and the live tip's `run-gate-tier.shs` on
-every `range` and `ref` row of its local tier plus thirteen `tree` rows
+every `range` and `ref` row of its local tier plus fourteen `tree` rows
 (below). Gates run in parallel; measured 2026-12-24 in a
 shallow, blob-less clone with the job's sparse cone, a round took 40-85 s
 (about 10 s to build the merge and its checkout, then the tier: 30-70 s,
@@ -405,7 +405,7 @@ FAIL — <reason>
 Release base changed during validation. Sync the PR and validate the new merge tree.
 ```
 
-**Tree rows on the new merge (2026-12-24).** Thirteen `tree` rows can break
+**Tree rows on the new merge (2026-12-24).** Fourteen `tree` rows can break
 only in the combination of the PR with what landed after the event base, so
 they run again on a checkout of the new merge. They are named by manifest id
 in `TREE_IDS` in the script: `local-render-single-owner`,
@@ -415,9 +415,9 @@ in `TREE_IDS` in the script: `local-render-single-owner`,
 `local-bootstrap-unified-scripts-contract`, `local-stage2-build-input-app-dirs`,
 `local-runtime-link-completeness`, `local-no-global-git-config-write`,
 `push-stage2-parent-runtime-inheritance`,
-`push-stage2-parent-runtime-launcher`. The
+`push-stage2-parent-runtime-launcher`, `push-private-import-baseline`. The
 checkout is a private worktree of the merge in the job's own sparse cone
-(all thirteen pass in that cone; none needs a file outside it), with the live
+(all fourteen pass in that cone; none needs a file outside it), with the live
 tip's `scripts/check`, `scripts/lib` and `config/check` put over it (every
 file is written as its raw blob and compared with its blob id) and the
 merge's own scripts handed to the script-scanning checkers as data
@@ -428,21 +428,21 @@ the local tier, refuses, so a new mode on the release line refuses moved-base PR
 the script learns it.
 
 **A listed row that is already red on the new base is not blamed on the PR.**
-When such a row fails on the merge, it alone is run again on a checkout of the
-live tip. If it plainly FAILs there too (exit 1, a `FAIL` verdict as its last
+When such a row plainly FAILs on the merge, it alone is run again on a
+checkout of the live tip. If it plainly FAILs there too (exit 1, a `FAIL` verdict as its last
 line, no "nothing was checked" anywhere in its log), the verdict
 names it and does not count it: `...; not judged, already red on that base:
-<ids>`. A row that passes on the base, exits with any other status (2, 126, 127, a
-signal, a timeout) or answers "nothing was checked" there, refuses. A gate
+<ids>`. A row that passes on the base, or that on either side exits with any other
+status (2, 126, 127, a signal, a timeout) or answers "nothing was checked",
+refuses. `push-private-import-baseline` runs without the empty attribute
+source, because its own controls set attributes. A gate
 that exits 0 without a verdict line refuses as well. The cost is stated, not hidden: a break the PR adds to a row that is
 red on the base is not seen until the base is green again. This applies to
-the thirteen rows only; any other failed gate or row refuses.
+the fourteen rows only; any other failed gate or row refuses.
 
 **What this does not re-run.** Selftests, fixture replays and checks of the
-event itself do not read the base side. The other 90 `tree` rows the local
-tier runs (89 `local` rows and the blocking `push` row
-`push-private-import-baseline`, which gives no verdict in the private
-checkout and whose baseline the launcher takes from the candidate) stay judged on merge(event base, head)
+event itself do not read the base side. The other 89 `tree` rows the local
+tier runs stay judged on merge(event base, head)
 only, and so do the job's direct steps that read the merged checkout (core-lib
 purity, `select-language-reference-examples --check-all`, and the other
 steps outside the tier). A defect one of them would find only in the
@@ -452,7 +452,7 @@ Adding a row is one id in `TREE_IDS`. A PR that shrinks a baseline under
 `scripts/check` or `config/check` is judged against the live tip's copy and
 refused on a moved base; so is a merge that changes
 `config/check/bootstrap_protected_scripts*` against the live tip (the
-launcher's permission check is not reproduced). `--selftest` (68 checks over
+launcher's permission check is not reproduced). `--selftest` (70 checks over
 scratch repositories, including two reseals of one record meeting, a
 combination-only break, a gate or row program rewritten by the PR, an unknown
 row shape, a missing id and the workflow step itself) runs in the required

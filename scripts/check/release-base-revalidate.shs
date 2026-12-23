@@ -69,15 +69,14 @@
 #   - Selftests, fixture replays and checks of the event itself (history root,
 #     release-promotion admission, protected-bootstrap permission of the author
 #     head): they do not read the base side of the merge.
-#   - The other `tree` rows the local tier runs (90 on 2026-12-24: 89 local
-#     rows and the blocking push row push-private-import-baseline, which
-#     exits 2 without a verdict in the private checkout and whose baseline
-#     the launcher takes from the candidate),
+#   - The other `tree` rows the local tier runs (the 89 other local rows
+#     on 2026-12-24),
 #     and the direct job steps that read the merged checkout (core-lib
 #     purity, select-language-reference-examples --check-all ...). They read
 #     a checkout of the merge and after a revalidation they have been judged
 #     on merge(event base, head) only; a defect one of them would find only
-#     in the combination with the base move passes. The thirteen in TREE_IDS
+#     in the combination with the base move passes. The fourteen in TREE_IDS (push-private-import-baseline runs without
+#     the empty attribute source: its own controls set attributes)
 #     are the ones known to break that way; adding a row is one id there.
 #     After landing, release-seals.yml audits the seals of every published
 #     commit; no required check re-judges the `tree` rows on the landed tree.
@@ -125,7 +124,7 @@ REMOTE=origin
 # explicit list. Each must be exactly one `tree` row the local tier runs
 # (`local`, or blocking `push`) in the live tip's manifest, or the round is
 # refused.
-TREE_IDS="local-render-single-owner local-shs-host-constructs local-module-file-dir-ambiguity local-torch-dyn-facade-lexical-owner local-silent-default-baseline local-host-shs-standalone-copy local-cli-help-surface-codegen local-bootstrap-unified-scripts-contract local-stage2-build-input-app-dirs local-runtime-link-completeness local-no-global-git-config-write push-stage2-parent-runtime-inheritance push-stage2-parent-runtime-launcher"
+TREE_IDS="local-render-single-owner local-shs-host-constructs local-module-file-dir-ambiguity local-torch-dyn-facade-lexical-owner local-silent-default-baseline local-host-shs-standalone-copy local-cli-help-surface-codegen local-bootstrap-unified-scripts-contract local-stage2-build-input-app-dirs local-runtime-link-completeness local-no-global-git-config-write push-stage2-parent-runtime-inheritance push-stage2-parent-runtime-launcher push-private-import-baseline"
 RV_WT2=""
 RED_ROWS=""
 WORK=""
@@ -303,6 +302,8 @@ select_rows() {
                     printf "manifest row %s is %s/%s/%s, not a tree row of the local tier\n", id, f[2], f[3], f[4] > "/dev/stderr"
                     bad = 1
                 }
+                # This row checks its own bytes with attributes of its own.
+                if (id == "push-private-import-baseline") sub(/, "sh /, ", \"env -u GIT_ATTR_SOURCE sh ")
                 print
                 next
             }
@@ -327,6 +328,20 @@ tier_rows() {
         --base "$RV_LIVE" --manifest-file "$2" --results "$3" --jobs 8 --budget 240 )
 }
 
+# row_plain_fail <worktree> <id> <label>: run the row's command there; true
+# only for exit 1 with a FAIL verdict as the last line. Sets ROW_SAYS.
+row_plain_fail() {
+    rp_cmd=$(sed -n "s/^[[:space:]]*$2, [a-z]*, [a-z]*, tree, \"\([^\"]*\)\", .*/\1/p" "$WORK/base.manifest")
+    [ -n "$rp_cmd" ] || refuse "cannot read the command of row $2"
+    rp_rc=0
+    ( cd "$1" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$1.data" PRIVATE_IMPORT_BASE="$RV_LIVE" timeout 240 sh -c "$rp_cmd" ) \
+        > "$WORK/$3.$2.log" 2>&1 </dev/null || rp_rc=$?
+    rp_last=$(sed -n '/[^[:space:]]/h; ${g;p;}' "$WORK/$3.$2.log")
+    ROW_SAYS="exit $rp_rc, $rp_last"
+    [ "$rp_rc" -eq 1 ] && ! grep -q 'nothing was checked' "$WORK/$3.$2.log" &&
+        printf '%s\n' "$rp_last" | grep -Eq '^([A-Za-z0-9_.-]+: )?FAIL( |$)'
+}
+
 # excuse_red_rows: the tier answered FAIL. A failed row is not blamed on the
 # PR only when it is one of TREE_IDS and plainly FAILs on the live base alone
 # too (same programs, same cone); "nothing was checked", a timeout or any
@@ -348,19 +363,16 @@ excuse_red_rows() {
         refuse "row(s) $er_failed failed on the merge and live base $RV_LIVE could not be checked out to judge them alone"
     er_blamed=""
     for er_id in $er_failed; do
-        er_cmd=$(sed -n "s/^[[:space:]]*$er_id, [a-z]*, [a-z]*, tree, \"\([^\"]*\)\", .*/\1/p" "$WORK/base.manifest")
-        [ -n "$er_cmd" ] || refuse "cannot read the command of row $er_id"
-        er_rc=0
-        ( cd "$RV_WT2" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$RV_WT2.data" timeout 240 sh -c "$er_cmd" ) \
-            > "$WORK/base.$er_id.log" 2>&1 </dev/null || er_rc=$?
-        # Excused only by exit 1 with a FAIL verdict as the last line; exit
-        # 2, 126, 127, a signal, a timeout or "nothing was checked" is not a
-        # verdict about the base.
-        if [ "$er_rc" -eq 1 ] && ! grep -q 'nothing was checked' "$WORK/base.$er_id.log" &&
-                sed -n '/[^[:space:]]/h; ${g;p;}' "$WORK/base.$er_id.log" | grep -Eq '^([A-Za-z0-9_.-]+: )?FAIL( |$)'; then
+        # Excused only when the row plainly FAILs on the merge AND on the
+        # base alone: exit 1 with a FAIL verdict as the last line. Exit 2,
+        # 126, 127, a signal, a timeout or "nothing was checked" on either
+        # side is not a verdict.
+        row_plain_fail "$RV_WT" "$er_id" merge ||
+            refuse "tree row $er_id did not plainly FAIL on the merge with live base $RV_LIVE: $ROW_SAYS"
+        if row_plain_fail "$RV_WT2" "$er_id" base; then
             RED_ROWS="$RED_ROWS $er_id"
         else
-            say "  row $er_id on live base $RV_LIVE alone: exit $er_rc, $(sed -n '/[^[:space:]]/h; ${g;p;}' "$WORK/base.$er_id.log")"
+            say "  row $er_id on live base $RV_LIVE alone: $ROW_SAYS"
             er_blamed="$er_blamed $er_id"
         fi
     done
@@ -658,15 +670,20 @@ id=${1:?}
 v=pass
 [ ! -e "combo/$id.pr" ] || [ ! -e "combo/$id.base" ] || v=fail
 [ ! -e "combo/$id.error" ] || v=error
+[ ! -e "combo/$id.baseerr" ] || [ -e "combo/$id.pr" ] || v=error
 [ ! -e "combo/$id.odd" ] || v=odd
+[ ! -e "combo/$id.m127" ] || v=m127
 f=doc/08_tracking/bug/rec.md
-t=$(mktemp -d) && git checkout-index --prefix="$t/" "$f" && git cat-file blob ":$f" | cmp -s - "$t/$f" || v=filtered
-rm -rf "$t"
-echo "tier-tree-row.shs $id src=$([ -e src/b.txt ] && echo yes || echo no) data=$([ -f "${TRUSTED_GATE_CANDIDATE_DATA_ROOT:-/nonexistent}/scripts/check/tier-tree-row.shs" ] && echo yes || echo no) $v" >> "${RBR_GATE_LOG:?}"
+if [ -n "${GIT_ATTR_SOURCE:-}" ]; then
+    t=$(mktemp -d) && git checkout-index --prefix="$t/" "$f" && git cat-file blob ":$f" | cmp -s - "$t/$f" || v=filtered
+    rm -rf "$t"
+fi
+echo "tier-tree-row.shs $id src=$([ -e src/b.txt ] && echo yes || echo no) data=$([ -f "${TRUSTED_GATE_CANDIDATE_DATA_ROOT:-/nonexistent}/scripts/check/tier-tree-row.shs" ] && echo yes || echo no) attr=${GIT_ATTR_SOURCE:+set} $v" >> "${RBR_GATE_LOG:?}"
 case "$v" in
     fail) echo "FAIL — $id: the PR side and the base side meet"; exit 1 ;;
     error) echo "ERROR — nothing was checked ($id)"; exit 2 ;;
     odd) echo "FAIL — $id: killed"; exit 143 ;;
+    m127) echo "FAIL — $id: not found"; exit 127 ;;
     filtered) echo "FAIL — $id: a file this row checked out is not its blob"; exit 1 ;;
 esac
 echo "PASS — 1 tree row $id"
@@ -804,10 +821,11 @@ selftest() {
     st_run "$d" "$d/work"; rc=$?
     st_expect "moved, unrelated change" "$d" "$rc" 0 "onto live base $live (tree " "passed 11 gate(s) in round 1; the job checked base $ST_BASE"
     ST_COUNT=$((ST_COUNT + 1))
-    if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 25 ] && ! grep -Fq "$ST_CAND" "$d/gates" &&
+    if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ] && ! grep -Fq "$ST_CAND" "$d/gates" &&
             [ "$(grep -c "$live" "$d/gates")" = 10 ] &&
             [ "$(for st_n in $ST_TIER; do grep -c "^$st_n " "$d/gates"; done | tr -d '\n')" = 11 ] &&
-            [ "$(for st_n in $TREE_IDS; do grep -c "^tier-tree-row.shs $st_n src=yes data=yes pass$" "$d/gates"; done | tr -d '\n')" = 1111111111111 ] &&
+            [ "$(for st_n in $TREE_IDS; do grep -c "^tier-tree-row.shs $st_n src=yes data=yes attr=.* pass$" "$d/gates"; done | tr -d '\n')" = 11111111111111 ] &&
+            [ "$(grep -c ' attr=set ' "$d/gates")" = 13 ] && grep -q '^tier-tree-row.shs push-private-import-baseline .* attr= pass$' "$d/gates" &&
             ! grep -q '^tier-tree-row.shs other ' "$d/gates" &&
             [ "$(for st_n in $ST_GATES; do grep -c "^$st_n " "$d/gates"; done | tr -d '\n')" = 1111111111 ]; then
         echo "  [selftest ok] every gate ran once on the merge with the live base"
@@ -958,7 +976,7 @@ selftest() {
         "FAIL — $st_id: the PR side and the base side meet" \
         "tree row(s) $st_id failed on the merge with live base" "did not plainly FAIL on that base alone"
     ST_COUNT=$((ST_COUNT + 1))
-    if [ "$(grep -c "^tier-tree-row.shs $st_id .* fail$" "$d/gates")" = 1 ] &&
+    if [ "$(grep -c "^tier-tree-row.shs $st_id .* fail$" "$d/gates")" = 2 ] &&
             [ "$(grep -c "^tier-tree-row.shs $st_id .* pass$" "$d/gates")" = 1 ]; then
         echo "  [selftest ok] that row failed on the merge and passed on the live base alone"
     else
@@ -971,16 +989,26 @@ selftest() {
         "passed 11 gate(s) in round 1" "; not judged, already red on that base: $st_id"
     st_fixture "$d" && st_move "$d" error "mkdir -p combo && echo x > combo/$st_id.error" || return 1
     st_run "$d" "$d/work"; rc=$?
-    st_expect "a listed row that checks nothing on the live base is not excused" "$d" "$rc" 1 \
-        "tree row(s) $st_id failed on the merge with live base" "did not plainly FAIL on that base alone"
+    st_expect "a listed row that checks nothing is not excused" "$d" "$rc" 1 \
+        "tree row $st_id did not plainly FAIL on the merge with live base" "exit 2, ERROR — nothing was checked"
+    st_fixture "$d" && st_pr_add "$d" "mkdir -p combo && echo x > combo/$st_id.pr" &&
+        st_move "$d" base-error "mkdir -p combo && echo x > combo/$st_id.base && echo x > combo/$st_id.baseerr" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a listed row that checks nothing on the live base alone is not excused" "$d" "$rc" 1 \
+        "alone: exit 2, ERROR — nothing was checked" "did not plainly FAIL on that base alone"
     st_fixture "$d" && st_move "$d" red-range "mkdir -p combo trip && echo x > combo/$st_id.pr && echo x > combo/$st_id.base && echo x > trip/tier-range-row.shs" || return 1
     st_run "$d" "$d/work"; rc=$?
     st_expect "a red listed row does not excuse another failed row" "$d" "$rc" 1 "live base $(git -C "$d/peer" rev-parse HEAD): row local-fixture-range"
 
+    st_fixture "$d" && st_pr_add "$d" "mkdir -p combo && echo x > combo/$st_id.m127" &&
+        st_move "$d" red "mkdir -p combo && echo x > combo/$st_id.pr && echo x > combo/$st_id.base" || return 1
+    st_run "$d" "$d/work"; rc=$?
+    st_expect "a row red on the base is not excused when it does not plainly FAIL on the merge" "$d" "$rc" 1 \
+        "tree row $st_id did not plainly FAIL on the merge with live base" "exit 127, FAIL — $st_id: not found"
     st_fixture "$d" && st_move "$d" odd-exit "mkdir -p combo && echo x > combo/$st_id.pr && echo x > combo/$st_id.base && echo x > combo/$st_id.odd" || return 1
     st_run "$d" "$d/work"; rc=$?
     st_expect "a listed row that dies on the live base with FAIL text is not excused" "$d" "$rc" 1 \
-        "alone: exit 143, FAIL — $st_id: killed" "did not plainly FAIL on that base alone"
+        "exit 143, FAIL — $st_id: killed" "did not plainly FAIL on the merge with live base"
 
     # 14b. the programs are the live tip's, written as raw blobs: a gate the
     #      PR rewrote, a row program the PR rewrote (inside and outside
@@ -1009,7 +1037,7 @@ selftest() {
     st_run "$d" "$d/work"; rc=$?
     st_expect "checkout attributes of the PR do not reach the private checkout" "$d" "$rc" 0 "passed 11 gate(s) in round 1"
     ST_COUNT=$((ST_COUNT + 1))
-    if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 25 ]; then
+    if [ "$(wc -l < "$d/gates" | tr -d ' ')" = 26 ]; then
         echo "  [selftest ok] every gate program ran as written on the live tip"
     else
         echo "  [selftest FAIL] gate calls under PR attributes:"; sed 's/^/      /' "$d/gates"; ST_FAIL=$((ST_FAIL + 1))
@@ -1043,7 +1071,7 @@ selftest() {
     st_run "$d" "$d/work"; rc=$?
     st_expect "sparse clone, unrelated move" "$d" "$rc" 0 "passed 11 gate(s) in round 1"
     ST_COUNT=$((ST_COUNT + 1))
-    if [ "$(grep -c '^tier-tree-row.shs [a-z0-9-]* src=no data=yes pass$' "$d/gates")" = 13 ]; then
+    if [ "$(grep -c '^tier-tree-row.shs [a-z0-9-]* src=no data=yes attr=[a-z]* pass$' "$d/gates")" = 14 ]; then
         echo "  [selftest ok] the private checkout kept the clone's sparse cone"
     else
         echo "  [selftest FAIL] tree rows in a sparse clone:"; sed 's/^/      /' "$d/gates"; ST_FAIL=$((ST_FAIL + 1))
