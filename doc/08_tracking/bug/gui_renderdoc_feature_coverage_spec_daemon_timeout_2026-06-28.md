@@ -6,7 +6,7 @@
 - **inferred**: left OPEN, not stale — the referenced spec files all still exist.
 
 Date: 2026-06-28
-Status: open-long-profile
+Status: open — the timeout no longer occurs; the status spec runs to the end with 10 of 32 examples failing (2026-12-23, see `doc/08_tracking/evidence/vpclean_l9_2026-12-23.md`)
 Owner: rendering verification lane
 
 ## Summary

@@ -3,7 +3,7 @@
 - **Filed:** 2026-07-22 (Lane EE — JTAG hart-into-core integration)
 - **Component:** `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`
 - **Severity:** enhancement / cross-lane request (does NOT block the tb gate)
-- **Status:** fix-implemented-verification-pending — Gap 1 (`clk_en_i`, `halt_i`,
+- **Status:** verification_pending — the ports exist in the core, but nothing connects or simulates those of gaps 1 and 2 (2026-12-23, see the end) — Gap 1 (`clk_en_i`, `halt_i`,
   `halted_o`), Gap 2 (`dbg_imem_*` R/W SBA ports), and Gap 3 (`dbg_reg_*`/`dbg_pc`)
   all implemented in `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`;
   awaiting GHDL / OpenOCD+GDB / KV260 hardware verification.
@@ -107,3 +107,10 @@ blocked on physical hardware.
   - `sh scripts/check/check-riscv-hardware-gates.shs --selftest` -> `PASS` (6/6), `check-riscv-budget-evidence.shs --self-test` -> `PASS`, `check-riscv-product-level-evidence.shs --self-test` -> `PASS`.
   - Live `SIMPLE_BIN=/dev/shm/q2bin/simple sh scripts/check/check-riscv-hardware-gates.shs` -> `FAIL — 21 gate(s) checked, 21 failed` (`rc.76` `simple-bootstrap` has no `run` command; `ghdl` absent).
 - **Closure Gate:** Live RV32 simulation/execution gates and `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair remain incomplete; kept `verification_pending`.
+
+## 2026-12-23 (vpclean-l9)
+
+- Read at `97e8af07649`: the ports of gaps 1 and 2 and their logic are in `rv32_exec_core.vhd`. The text contract spec passes 4/4 on the seed.
+- `src/lib/hardware/debug/hart_core_glue.vhd` does not connect them. It still gates the core clock, and its system bus master still goes to `sba_test_mem`. No testbench names `halt_i`, `clk_en_i` or `dbg_imem_*` of this core.
+- So `src/lib/hardware/debug/run_native_gdb_hart.shs` tests the old workaround, not these ports. (The path `scripts/fpga/run_native_gdb_hart.shs` above does not exist.)
+- Needed: a GHDL run of a testbench that drives the ports. GHDL is not installed on this host.
