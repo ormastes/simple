@@ -49,7 +49,7 @@ use compiler.core.ast.{expr_dict_lit}
 use compiler.core.ast.{macro_fact_use_push}
 # D1 arrow lambda: a parenthesised element list is a PARAMETER list only when
 # every element is a bare identifier, which needs the arena tag directly.
-use compiler.core.ast_expr.{EXPR_IDENT}
+use compiler.core.ast_expr.{EXPR_IDENT, EXPR_ASSIGN, EXPR_COMPOUND_ASSIGN}
 use compiler.core.ast.{expr_binary}
 use compiler.core.ast.{expr_suffixed_int,expr_suffixed_float, expr_suffixed_bool, expr_suffixed_string}
 use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
@@ -66,7 +66,7 @@ use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_sn
 use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get}
 use compiler.core.parser.{parser_tok_save, parser_tok_restore}
 use compiler.core.types.{flat_span_new}
-use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_warn, parser_skip_newlines}
+use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_error_at, parser_warn, parser_skip_newlines}
 use compiler.core.parser.{parser_guarded_int_text}
 use compiler.frontend.core._ParserPrimary.unsigned_integer_literals.{parser_unsigned_integer_suffix, parse_unsigned_int_literal_text}
 use compiler.core.parser.{parser_has_errors}
@@ -185,6 +185,18 @@ fn parser_path_literal_has_interpolation(value: text) -> bool:
 # see parser_stmts.spl parse_statement's TOK_KW_FN case).
 use compiler.frontend.core.representation_declarations_v1.{representation_declaration_begin_v1, representation_declaration_header_v1, representation_declaration_end_v1}
 
+# The body of a lambda written on one line. parse_expr accepts an assignment,
+# which nothing after the parser can lower inside a lambda.
+fn _parse_lambda_expr_body() -> i64:
+    val line = par_line_get()
+    val col = par_col_get()
+    val body = parse_expr()
+    if body >= 0 and body < expr_owner_len():
+        val tag = expr_owner_tag(body)
+        if tag == EXPR_ASSIGN or tag == EXPR_COMPOUND_ASSIGN:
+            parser_error_at(line, col, "an assignment is not an expression; put it on its own indented line below the lambda's ':'")
+    body
+
 pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
     val representation_owner = representation_declaration_begin_v1("nested_callable")
     parser_lexical_scope_enter()
@@ -266,7 +278,7 @@ pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
         fn_lam_stmts.push(expr_block(fn_blk, -1, 0))
         lex_disable_forced_indentation()
     else:
-        val fn_body_e = parse_expr()
+        val fn_body_e = _parse_lambda_expr_body()
         fn_lam_stmts.push(fn_body_e)
         lex_disable_forced_indentation()
     parser_lexical_scope_leave()
@@ -869,7 +881,7 @@ pub fn parse_primary_expr() -> i64:
                 parser_advance()
                 parser_lexical_scope_enter()
                 var zero_body: [i64] = []
-                zero_body.push(parse_expr())
+                zero_body.push(_parse_lambda_expr_body())
                 parser_lexical_scope_leave()
                 return expr_lambda([], zero_body, 0)
             return expr_unit(0)
@@ -901,7 +913,7 @@ pub fn parse_primary_expr() -> i64:
                     for parameter in tup_elems:
                         parser_lexical_bind_value(expr_get_str(parameter))
                     var multi_body: [i64] = []
-                    multi_body.push(parse_expr())
+                    multi_body.push(_parse_lambda_expr_body())
                     parser_lexical_scope_leave()
                     return expr_lambda(tup_elems, multi_body, 0)
             return expr_tuple(tup_elems, 0)
@@ -929,7 +941,7 @@ pub fn parse_primary_expr() -> i64:
                 parser_lexical_scope_enter()
                 parser_lexical_bind_value(expr_get_str(inner))
                 var one_body: [i64] = []
-                one_body.push(parse_expr())
+                one_body.push(_parse_lambda_expr_body())
                 parser_lexical_scope_leave()
                 return expr_lambda(one_params, one_body, 0)
         return inner
@@ -1133,7 +1145,7 @@ pub fn parse_primary_expr() -> i64:
         parser_expect(121)
         parser_lexical_scope_enter()
         var pipe_stmts: [i64] = []
-        pipe_stmts.push(parse_expr())
+        pipe_stmts.push(_parse_lambda_expr_body())
         parser_lexical_scope_leave()
         return expr_lambda(pipe_params, pipe_stmts, 0)
 
@@ -1235,7 +1247,7 @@ pub fn parse_primary_expr() -> i64:
             lex_disable_forced_indentation()
         else:
             # Expression body (single expression becomes sole body expr)
-            val body_e = parse_expr()
+            val body_e = _parse_lambda_expr_body()
             lam_stmts.push(body_e)
             lex_disable_forced_indentation()
         parser_lexical_scope_leave()
