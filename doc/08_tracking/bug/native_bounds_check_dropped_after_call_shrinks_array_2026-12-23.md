@@ -26,9 +26,10 @@ Repair:
 
 Cost, measured on the lowered IR. Seven loop programs are the same line for line (tables read in single and nested loops, writes, a call
 that gets the element, a push into another array, a `while` over `.len()`, texts), and so is a loop over a `val` table of the module. One
-check more: a program that passes the array to a function, also if that function only reads it, and a loop over a `var` array of the
-module. HIR does not keep the n of a declared `var t: [T; n]`, so these buffers have the check again too. A per-function fact "does not
-shorten its argument" and the n in HIR would give both back.
+check more: a program that passes the array to a function, also if that function only reads it, and a read or write at a constant index
+(`table[1]`) of a `var` array of the module. A loop variable as index over such an array is the same line for line: it had the check
+before. A per-function fact "does not shorten its argument" would give the first back, the n of `var t: [T; n]` the second
+(`hir_drops_declared_array_length_2026-12-23`, with times).
 
 Not covered: a `val` table of the module that is passed to a function which shortens it.
 
