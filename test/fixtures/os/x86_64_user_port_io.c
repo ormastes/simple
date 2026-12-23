@@ -1,0 +1,105 @@
+/* A ring-3 program has no I/O port and no interrupt flag, whatever RFLAGS its
+ * launcher asked for. Real ring-3 code through the real entry and SYSCALL
+ * paths, with every one of the 65536 ports tried.
+ *
+ * A refused instruction faults; crt0's handler then resumes two bytes on with
+ * RAX = 3, so each probe is one byte plus a nop and looks at RAX.
+ *
+ * Built twice, like x86_64_bare_exec_file_permission.c: with -DUSER_PROGRAM as
+ * the flat user image, then as the kernel that embeds it. */
+#define USER_BASE  0x8000000000ull           /* PML4[1]: nothing of the kernel */
+#define USER_STACK (USER_BASE + 0x10000)
+
+#ifdef USER_PROGRAM
+typedef unsigned long u64;
+#define UNTOUCHED 0x5500ul
+#define REFUSED 3ul
+static u64 sys(u64 n, u64 a)
+{
+    u64 r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a) : "rcx", "r11", "memory");
+    return r;
+}
+#define PROBE(insn, port) ({ u64 r_; \
+    __asm__ volatile(insn "\n nop" : "=a"(r_) : "a"(UNTOUCHED), "d"((u64)(port)) : "memory", "cc"); r_; })
+#define LOAD(p) ({ u64 r_; \
+    __asm__ volatile("movb (%%rdx),%%al" : "=a"(r_) : "a"(UNTOUCHED), "d"((u64)(p)) : "memory"); r_; })
+/* The exit status is the line that failed. */
+#define IS(expr, want) do { if ((expr) != (want)) sys(0, __LINE__); } while (0)
+
+static void privileged(void)
+{
+    u64 flags;
+    __asm__ volatile("pushfq\n popq %0" : "=r"(flags));
+    IS(flags & 0x47300, 0);                        /* AC, NT, IOPL, IF, TF */
+    IS(PROBE("cli", 0), REFUSED);
+    IS(PROBE("sti", 0), REFUSED);
+    IS(PROBE("hlt", 0), REFUSED);
+    IS(PROBE("outb %%al,%%dx", 0x3f8), REFUSED);   /* COM1 */
+    IS(PROBE("outb %%al,%%dx", 0x80), REFUSED);
+    IS(PROBE("inl %%dx,%%eax", 0xcf8), REFUSED);   /* PCI configuration */
+    /* POPF drops the two IOPL bits and IF silently. */
+    __asm__ volatile("pushq $0x3202\n popfq\n pushfq\n popq %0" : "=r"(flags) : : "cc");
+    IS(flags & 0x3200, 0);
+    IS(PROBE("cli", 0), REFUSED);
+}
+
+__attribute__((section(".text.start"), noreturn)) void start(void)
+{
+    u64 open = 0;
+    IS(PROBE("nop", 0), UNTOUCHED);                /* the probe itself is quiet */
+    for (u64 port = 0; port < 0x10000; port++)
+        if (PROBE("inb %%dx,%%al", port) != REFUSED) open++;
+    if (open) sys(0, 100000 + open);
+    IS(LOAD(0x100000), REFUSED);                   /* the kernel image */
+    privileged();
+    sys(60, '.');                                  /* and after a SYSRET */
+    privileged();
+    sys(0, 0);
+    for (;;) ;
+}
+#else
+#include "../../../examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c"
+
+extern int64_t rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs,
+    uint64_t ss, uint64_t rflags, uint64_t cr3);
+extern const unsigned char user_begin[], user_end[];
+__asm__(".pushsection .rodata.user,\"a\"\nuser_begin: .incbin \"" USER_IMAGE "\"\nuser_end:\n.popsection\n");
+
+#define PAGE __attribute__((aligned(4096)))
+typedef uint64_t table[512];
+static PAGE table pml4, pdpt, pd, pt;
+static PAGE uint8_t code[4096], stack[4096];
+#define PA(p) ((uint64_t)(uintptr_t)(p))
+
+static int64_t run(uint64_t rflags)
+{
+    uint64_t root;
+    __asm__ __volatile__("mov %%cr3,%0" : "=r"(root));
+    memcpy(code, user_begin, (uint64_t)(user_end - user_begin));
+    memcpy(pml4, (void *)(uintptr_t)(root & 0x000ffffffffff000ull), 4096);
+    pml4[1] = PA(pdpt) | 7;
+    pdpt[0] = PA(pd) | 7;
+    pd[0] = PA(pt) | 7;
+    pt[0] = PA(code) | 5;
+    pt[0x10] = PA(stack) | 7;
+    if (rt_x86_exec_token_install(1, 1, PA(pml4)) != 1) return 9001;
+    rt_x86_enter_user_first(USER_BASE, USER_STACK + 0xff0, 0x2B, 0x23, rflags, PA(pml4));
+    int64_t rc = -1;
+    if (rt_x86_exec_token_take_result_v2(1, 1, PA(pml4), &rc) != 1) return 9002;
+    return rc;
+}
+
+void spl_start(void)
+{
+    rt_x86_install_syscall_entry_raw();
+    /* Twice: the kernel must be intact after 65536 faults. */
+    int64_t rc = rt_read_msr(0xC0000084u) == 0x47700u ? run(LAUNCH_RFLAGS) : 9003;
+    if (!rc) rc = run(LAUNCH_RFLAGS);
+    serial_puts(rc ? "USER_PORT_IO_FAIL status=" : "USER_PORT_IO_OK rc=");
+    serial_put_dec(rc);
+    serial_puts("\r\n");
+    __asm__ __volatile__("outw %0,%1" : : "a"((uint16_t)0x2000), "Nd"((uint16_t)0x604)); /* ACPI off */
+    for (;;) __asm__ __volatile__("cli; hlt");
+}
+#endif
