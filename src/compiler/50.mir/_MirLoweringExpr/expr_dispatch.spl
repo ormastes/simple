@@ -33,6 +33,7 @@ use compiler.mir._MirLoweringExpr.text_index_ranges.*
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free, enum_payload_nominal_kind}
 use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
 use compiler.mir._MirLoweringExpr.element_equality_v1.*
+use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.*
 # MIR Lowering - Expression Lowering
 #
 # Expression lowering from HIR to MIR:
@@ -3001,7 +3002,8 @@ impl MirLowering:
                             case _: ()
                 if struct_name != "" and self.dict_key_struct_is_word_v1(struct_name):
                     return struct_name
-                return ""
+                val bound_mir: MirType? = if val lowered = local: self.local_mir_type_of(lowered) else: None
+                return if self.tuple_dict_key_fields_v1(actual, bound_mir).len() > 0: TUPLE_KEY_NAME_V1 else: ""
             case _: ()
         if not self.hir_type_mentions_params_v1(declared, params):
             return ""
@@ -3107,7 +3109,9 @@ impl MirLowering:
                     match element.kind:
                         case MirTypeKind.Struct(element_sym): struct_name = self.mir_struct_symbol_name(element_sym)
                         case _: ()
+                    if self.tuple_dict_key_fields_v1(None, Some(element)).len() > 0: return TUPLE_KEY_NAME_V1
                 case MirTypeKind.Dict(key, _):
+                    if self.tuple_dict_key_fields_v1(None, Some(key)).len() > 0: return TUPLE_KEY_NAME_V1
                     match key.kind:
                         case MirTypeKind.Struct(key_sym): struct_name = self.mir_struct_symbol_name(key_sym)
                         case _: ()
@@ -3133,6 +3137,8 @@ impl MirLowering:
                             val arg_name = self.mir_struct_symbol_name(arg_owner)
                             if struct_arg == "" and arg_name != "" and self.dict_key_struct_is_word_v1(arg_name):
                                 struct_arg = arg_name
+                        case HirTypeKind.Tuple(items):
+                            if struct_arg == "" and items.len() > 0: struct_arg = TUPLE_KEY_NAME_V1
                         case _: ()
                     self.refuse_struct_instantiated_dict_generic_v1(type_arg, site)
                 if struct_arg != "":
@@ -3193,7 +3199,9 @@ impl MirLowering:
         var name = self.dict_key_optional_struct_name_v1(key_local)
         if name == "":
             name = self.dict_key_struct_name_v1(key_local)
-        if name == "" or not self.dict_key_struct_is_word_v1(name):
+        if name == "" and self.tuple_dict_key_fields_v1(self.find_local_hir_type(key_local.id), self.local_mir_type_of(key_local)).len() > 0:
+            name = TUPLE_KEY_NAME_V1
+        if name == "" or (name != TUPLE_KEY_NAME_V1 and not self.dict_key_struct_is_word_v1(name)):
             return
         if val declared = self.receiver_declared_type(receiver):
             var dict_type = declared
@@ -3235,12 +3243,14 @@ impl MirLowering:
                 case _: ()
         None
 
-    me box_struct_or_runtime_value_key_v1(local: LocalId) -> LocalId:
+    me box_struct_or_runtime_value_key_v1(local: LocalId, tuple_literal: bool = false) -> LocalId:
         """Key boxing for the sites that box a dict key with plain
         box_runtime_value (`.set`, dict literals): structs take the
         value-keyed word, everything else is unchanged."""
         if val struct_key = self.canonical_struct_dict_key_v1(local):
             return struct_key
+        if val tuple_key = self.tuple_dict_key_word_v1(local, tuple_literal):
+            return tuple_key
         self.box_runtime_value(local)
 
     me rebuild_struct_dict_key_v1(word: LocalId, key_type: MirType) -> LocalId:
@@ -3257,10 +3267,11 @@ impl MirLowering:
                 self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct dict key has no struct MIR type at a key read; cannot rebuild it (module: {self.current_module_id})", None)
                 return word
 
-    me rebuild_struct_dict_key_array_v1(keys: LocalId, key_type: MirType) -> LocalId:
+    me rebuild_struct_dict_key_array_v1(keys: LocalId, key_type: MirType, declared_key: HirType? = None, tuple_fields: [MirType] = []) -> LocalId:
         """Replace every key word of a fresh rt_dict_keys array, in place, by
-        the struct rebuilt from it. The array may escape as `[S]`, so the
-        array itself is converted, not only a loop variable."""
+        the struct (or, with `tuple_fields`, the tuple) rebuilt from it. The
+        array may escape as `[S]`, so the array itself is converted, not only a
+        loop variable."""
         var b = self.builder
         val len_local = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(keys)], MirType.i64())
         val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
@@ -3277,7 +3288,7 @@ impl MirLowering:
         b.switch_to_block(body_block)
         val word = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(keys), mir_operand_copy(counter)], MirType.i64())
         self.builder = b
-        val rebuilt = self.rebuild_struct_dict_key_v1(word, key_type)
+        val rebuilt = if tuple_fields.len() > 0: self.rebuild_tuple_dict_key_v1(word, declared_key, tuple_fields) else: self.rebuild_struct_dict_key_v1(word, key_type)
         var b_set = self.builder
         val set_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_set"),
@@ -3291,7 +3302,7 @@ impl MirLowering:
         self.builder = b_set
         keys
 
-    me box_dict_key_v1(local: LocalId) -> LocalId:
+    me box_dict_key_v1(local: LocalId, tuple_literal: bool = false) -> LocalId:
         """A genuine dict KEY (`d[k]`, `.get`, rt_dict_contains): structs take
         the value-keyed word, everything else the identity-preserving box.
         Only key sites may call this -- box_runtime_dictionary_key_v1 is also
@@ -3300,6 +3311,8 @@ impl MirLowering:
         `gen_opt<T>(v: T)` and turned a single-field one into its field word)."""
         if val struct_key = self.canonical_struct_dict_key_v1(local):
             return struct_key
+        if val tuple_key = self.tuple_dict_key_word_v1(local, tuple_literal):
+            return tuple_key
         self.box_runtime_dictionary_key_v1(local)
 
     me box_runtime_dictionary_key_v1(local: LocalId) -> LocalId:
@@ -7423,7 +7436,10 @@ impl MirLowering:
             # `d.get(k)` method lowering (method_calls_literals.spl) so the two
             # readers of rt_dict_get can never drift apart again.
             val dict_key = self.lower_dict_key(index, Some(base))
-            return self.lower_dict_runtime_read(base, base_local, dict_key, false, nil_probe)
+            val made_key = self.take_tuple_key_v1(dict_key)
+            val read = self.lower_dict_runtime_read(base, base_local, dict_key, false, nil_probe)
+            self.release_tuple_key_v1(made_key)
+            return read
         var index_local = self.lower_expr(index)
         index_local = self.option_payload_for_int_sink(
             index_local, HirType(kind: HirTypeKind.Int(64, true), span: index.span))
@@ -12325,6 +12341,12 @@ impl MirLowering:
                             # MIR (Bool, payload) envelope or a decoded tuple.
                             # Only the authored present edge may recover it.
                             result_type = MirType.i64()
+                        case HirTypeKind.Int(64, false):
+                            # The word is the opened u64 (or nil): as an i64 the
+                            # binder of `if val v = xs.last()` printed negative.
+                            # A `T` payload stays a tagged word.
+                            if not self.static_optional_payload_is_type_param(base):
+                                result_type = MirType(kind: MirTypeKind.U64)
                         case HirTypeKind.Named(exists_struct_symbol, _):
                             val exists_nominal_kind = enum_payload_nominal_kind(exists_struct_symbol, self.symbols)
                             if exists_nominal_kind >= 1 and exists_nominal_kind <= 3:

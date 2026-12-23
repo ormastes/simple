@@ -1472,9 +1472,9 @@ impl MirLowering:
         Materializes a private per-binding copy with a synthesized counted
         loop (rt_array_len -> rt_array_new(len) -> per-index rt_array_get +
         rt_array_push), the EXACT same shape as lower_array_map/
-        lower_array_filter in method_calls_literals.spl. A `[u8]` source on a
+        lower_array_filter in method_calls_literals.spl. A `[u8]` or `[u64]` source on a
         hosted target is one `rt_array_copy` call instead, which keeps the
-        packed bytes packed; every hosted runtime defines it. Freestanding
+        packed elements packed; every hosted runtime defines it. Freestanding
         and wasm runtimes do not all define it and keep the loop. Ordinary
         slot arrays preserve
         each tagged element unchanged. Authoritatively typed u8 arrays use
@@ -1498,6 +1498,7 @@ impl MirLowering:
         # inserting it into the generic tagged-word copy. Other element types
         # keep the bit-preserving raw-word path below.
         var copy_is_u8_array = false
+        var copy_is_u64_array = false
         var source_type_observed = false
         var source_element_type_known = false
         if val source_hir_type = self.find_local_hir_type(init_local.id):
@@ -1506,6 +1507,7 @@ impl MirLowering:
                 case HirTypeKind.Array(element_hir_type, _):
                     source_element_type_known = true
                     copy_is_u8_array = element_hir_type.kind == HirTypeKind.Int(8, false)
+                    copy_is_u64_array = element_hir_type.kind == HirTypeKind.Int(64, false)
                 case _: ()
         if val source_mir_type = self.local_mir_type_of(init_local):
             source_type_observed = true
@@ -1514,6 +1516,7 @@ impl MirLowering:
                     case MirTypeKind.Array(element_mir_type, _):
                         source_element_type_known = true
                         copy_is_u8_array = element_mir_type.kind == MirTypeKind.U8
+                        copy_is_u64_array = element_mir_type.kind == MirTypeKind.U64
                     case _: ()
         # Only use the destination as the final fallback when source metadata
         # is absent. In particular, an Any destination must not erase a known
@@ -1522,22 +1525,24 @@ impl MirLowering:
             match effective_type.kind:
                 case MirTypeKind.Array(element_mir_type, _):
                     copy_is_u8_array = element_mir_type.kind == MirTypeKind.U8
+                    copy_is_u64_array = element_mir_type.kind == MirTypeKind.U64
                 case _: ()
 
-        # `rt_array_copy` keeps packed bytes packed; the loop below stores a word
-        # per element. Freestanding and wasm runtimes keep the loop.
-        val copies_bytes = copy_is_u8_array and self.packed_f64_lane_target_v1()
-        if copies_bytes:
+        # `rt_array_copy` keeps packed bytes and packed u64 words packed; the
+        # loop below puts a raw u64 into a slot array, and a read gave an eighth
+        # of it. Freestanding and wasm runtimes pack no u64 and keep the loop.
+        val copies_packed = (copy_is_u8_array or copy_is_u64_array) and self.packed_f64_lane_target_v1()
+        if copies_packed:
             var b_copy = self.builder
             val copy_call = b_copy.emit_call(MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_array_copy"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [effective_type], return_type: effective_type, is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(init_local)], effective_type)
-            val bytes_copy = copy_call ?? b_copy.new_temp(effective_type)
+            val packed_copy = copy_call ?? b_copy.new_temp(effective_type)
             self.builder = b_copy
-            self.runtime_array_locals[bytes_copy.id] = true
-            self.mark_runtime_value_local(bytes_copy.id)
-            return Some(self.finish_array_copy_v1(init_local, bytes_copy))
+            self.runtime_array_locals[packed_copy.id] = true
+            self.mark_runtime_value_local(packed_copy.id)
+            return Some(self.finish_array_copy_v1(init_local, packed_copy))
 
         val loop_ty = MirType.i64()
 
@@ -2238,9 +2243,14 @@ impl MirLowering:
                                             case _: ()
                                 case _: ()
                         if let_type != None and (annotated_narrow_int or annotated_float or annotated_unsigned_word) and not exists_raw_scalar_word:
+                            # `if val v = o` with `o: i32?`: the binder's `!= nil` reads
+                            # the presence bit of the word, so the cast keeps it.
+                            val cast_presence_bit = self.presence_word_bit(init_local.id)
                             var cast_builder = self.builder
                             init_local = cast_builder.emit_cast(mir_operand_copy(init_local), mir_type)
                             self.builder = cast_builder
+                            if cast_presence_bit >= 0:
+                                self.presence_word_locals[init_local.id] = cast_presence_bit
                         val init_local_id = mir_stmt_local_id_value(init_local)
                         if init_local_id < 0:
                             self.error_fatal("let initializer produced no local", Some(span))
@@ -3657,6 +3667,7 @@ impl MirLowering:
                     # read and the write, so a side-effecting key expression
                     # runs exactly once (same rule as the array arm below).
                     val dict_key = self.lower_dict_key(index, Some(base))
+                    val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
                     if not op.?:
                         if val dict_type = self.receiver_declared_or_result_type(base, receiver):
@@ -3706,9 +3717,11 @@ impl MirLowering:
                         MirConstValue.Str("rt_dict_set"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
                     ), call_origin: MirCallOrigin.Runtime)
+                    val count_before = self.tuple_key_count_v1(receiver, made_key)
                     var b_dset = self.builder
                     b_dset.emit_call(dict_set_op, [mir_operand_copy(receiver), mir_operand_copy(dict_key), mir_operand_copy(boxed_value)], MirType.i64())
                     self.builder = b_dset
+                    self.release_unused_tuple_key_v1(receiver, count_before, made_key)
                     return
                 var index_local: LocalId = self.lower_expr(index)
                 index_local = self.option_payload_for_int_sink(
@@ -7956,7 +7969,7 @@ impl MirLowering:
                 entry_key_field,
                 self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
             ]
-            val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields)
+            val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir)
             return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, None, None, collection_sym_id)
 
         # Non-array iterable: no supported lowering (#143). Fail loudly.
