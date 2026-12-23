@@ -20,7 +20,7 @@ use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{display_is_flex, display_is_grid, display_is_atomic_inline}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style, text_indent_round_px, html_resolved_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index, attr_present}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, box_device_dx_total, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_scrollbar_px, text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, box_device_dx_total, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, cell_content_exact_record, cell_content_exact_at, box_device_top_add_milli, input_fractional_width_text_field, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, summary_marker_inline_milli_k1, textarea_value_device_lines_record}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, authored_min_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
@@ -116,6 +116,10 @@ var g_float_max_y1: i32 = -2147483648
 # right before layout_with_style; layout_with_style_flow reads and clears it at
 # entry, so it can only reach the box it was set for.
 var g_origin_frac_milli: i32 = 0
+# The scroll container whose next layout leaves room for its vertical
+# scrollbar (-1: none). Set only by `layout_with_style_scoped`; the layout
+# reads it before it lays out any child.
+var g_scrollbar_gutter_node: i32 = -1
 var g_inline_enter_after_space: bool = false
 var g_inline_enter_at_line_start: bool = true
 var g_inline_enter_err_milli: i64 = 0
@@ -1655,6 +1659,45 @@ fn layout_with_style(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
         return lay_finish_result(placed.height, placed.trailing_margin_b, placed.leading_margin_t, placed.end_frac_milli, placed.end_frac_valid, placed.end_device_extra_h)
     placed
 
+# Whether the laid-out content of scroll container `i` ends below its padding
+# box, so that `overflow:auto` shows a scrollbar. In-flow content counts with
+# its bottom margin and the container's bottom padding; an absolute box only
+# when `i` or a box inside it is its containing block.
+fn scroll_content_overflows(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, st: Style) -> bool:
+    val inner_bottom = lay_by_at(i) + lay_bh_at(i) - st.border_b
+    var pending: [i32] = []
+    var holds_abs: [bool] = []
+    val own_holds_abs = style_establishes_abs_containing_block(st)
+    var c = child_index.first_child[i]
+    while c >= 0:  # cpu-lane-loop-ok: direct children of one scroll container
+        val cst = styles[c]
+        if not cst.position_absolute and not cst.position_fixed and cst.display != "none" and lay_bh_at(c) > 0:
+            val margin_b = if cst.margin_b > 0: cst.margin_b else: 0
+            if lay_by_at(c) + lay_bh_at(c) + margin_b + st.pad_b > inner_bottom:
+                return true
+        pending.push(c)
+        holds_abs.push(own_holds_abs)
+        c = child_index.next_sibling[c]
+    var at = 0
+    while at < pending.len() as i32:  # cpu-lane-loop-ok: visible overflow of the scroll container's subtree; bound is its node count
+        val n = pending[at]
+        val inside_cb = holds_abs[at]
+        at = at + 1
+        val nst = styles[n]
+        if nst.display == "none" or nst.position_fixed or (nst.position_absolute and not inside_cb):
+            continue
+        if lay_bh_at(n) > 0 and lay_by_at(n) + lay_bh_at(n) > inner_bottom:
+            return true
+        if nst.overflow_hidden or nst.overflow_auto_y or nst.overflow_scroll_y:
+            continue
+        val holds = inside_cb or style_establishes_abs_containing_block(nst)
+        var k = child_index.first_child[n]
+        while k >= 0:  # cpu-lane-loop-ok: children of one node of that subtree
+            pending.push(k)
+            holds_abs.push(holds)
+            k = child_index.next_sibling[k]
+    false
+
 # layout_with_style once `st` is final: a box that establishes a block
 # formatting context scopes the float context to its subtree.
 fn layout_with_style_scoped(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, x: i32, y: i32, w: i32, viewport_w: i32, viewport_h: i32, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32], st: Style) -> LayoutResult:
@@ -1665,7 +1708,23 @@ fn layout_with_style_scoped(nodes: [HNode], styles: [Style], child_index: HtmlCh
     g_float_base = outer_count
     val outer_max = g_float_max_y1
     g_float_max_y1 = -2147483648
-    val scoped = layout_with_style_flow(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, st)
+    g_scrollbar_gutter_node = -1
+    val scrollbar_px = if st.overflow_auto_y or st.overflow_scroll_y: style_scrollbar_px(st) else: 0
+    if scrollbar_px > 0 and st.overflow_scroll_y:
+        g_scrollbar_gutter_node = i
+    val scroll_origin = g_origin_frac_milli
+    var scoped = layout_with_style_flow(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, st)
+    # An `auto` scrollbar takes width only when the content is higher than the
+    # box (Chromium 148: a 40 px child in `height:60px;overflow:auto` keeps
+    # all 460 px, a 90 px one gets 445). Only `height` or `max-height` can
+    # make a box lower than its content; `min-height` cannot.
+    if scrollbar_px > 0 and not st.overflow_scroll_y and (st.height_px > 0 or st.max_height_px > 0) and scroll_content_overflows(nodes, styles, child_index, i, st):
+        float_ctx_truncate(outer_count)
+        g_float_max_y1 = -2147483648
+        g_origin_frac_milli = scroll_origin
+        g_scrollbar_gutter_node = i
+        scoped = layout_with_style_flow(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, st)
+    g_scrollbar_gutter_node = -1
     float_ctx_truncate(outer_count)
     g_float_base = outer_base
     g_float_max_y1 = outer_max
@@ -4854,6 +4913,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         return relative_layout_result(child_index, i, st, [], [], [], [], [], [], [], hidden_h)
     val ix = x + st.border_l + st.pad_l
     var iw = node_w - st.pad_l - st.pad_r - border_x
+    if g_scrollbar_gutter_node == i:
+        iw = iw - style_scrollbar_px(st)
     if iw < 1:
         iw = 1
     # border-spacing does not apply in the collapsing border model (CSS 2.1
@@ -4861,7 +4922,6 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     # the style value directly would space out every collapsed table.
     val table_spacing_x = if st.border_collapse == "collapse": 0 else: st.border_spacing_x_px
     val table_spacing_y = if st.border_collapse == "collapse": 0 else: st.border_spacing_y_px
-    val scrollbar_gutter = 15
     val content_height_limit = definite_content_height_limit(node, st)
     val rel_cb_h = if st.height_px > 0: content_height_limit else: 0
     # border-collapse geometry (uniform-border slice, honest limits): the
@@ -9130,8 +9190,6 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         cy_frac = 0
                         top_frac_restore = 0
             var child_inner_w = iw
-            if st.overflow_auto_y and not st.scrollbar_width_none and content_height_limit > 0:
-                child_inner_w = child_inner_w - scrollbar_gutter
             if child_inner_w < 1:
                 child_inner_w = 1
             val cml = resolve_horizontal_margin(cst.margin_l, cst.margin_l_pct, child_inner_w)
