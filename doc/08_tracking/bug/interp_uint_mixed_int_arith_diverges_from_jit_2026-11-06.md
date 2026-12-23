@@ -186,7 +186,7 @@ draft, verification pending, and must not land over these findings.
 - `test/01_unit/bugs/u8_times_wider_int_widens_spec.spl`: `2/2` PASS (`RC=0`)
 - `test/01_unit/compiler/interpreter/u32_wrap_arith_spec.spl`: `15/15` PASS (`RC=0`)
 - `test/01_unit/compiler/mir/same_width_unsigned_binop_spec.spl`: `8/8` PASS (`RC=0`)
-- `test/01_unit/compiler/backend/narrow_unsigned_consumer_widening_spec.spl`: `11/12` (`RC=1`; `preserves high-bit indices in the bounds-check intrinsic` expects `@__simple_intrinsic_bounds_check` while `aggregate_intrinsics.spl` emits `@simple.bounds.guard`)
+- `test/01_unit/compiler/backend/narrow_unsigned_consumer_widening_spec.spl`: `11/12` (`RC=1`; `preserves high-bit indices in the bounds-check intrinsic` expects `@__simple_intrinsic_bounds_check` while `aggregate_intrinsics.spl` emits `@simple.bounds.guard`). Repaired 2026-12-23: the test names the guard that is emitted, 12 of 12
 - Remaining gate: native LLVM/Cranelift 56-check differential verification and mixed-literal promotion residuals.
 
 ## 2026-12-22: `u8` and `u16` `<<` also diverge, with matching operand types
@@ -194,3 +194,18 @@ draft, verification pending, and must not land over these findings.
 Measured on seed sha256 `4656de10f253…`: `200u8 << 1u8` is 400 interpreted and 144 in the JIT; the `u16` case is 120000 and 54464. The count's type makes no difference. `i8`, `i16`, `i32` and `u32` wrap at the left operand's width in both lanes.
 
 The self-hosted compiler now follows the seed for those four and leaves `u8` and `u16` `<<` wide (`narrow_int_result_code`, see `selfhosted_signed_narrow_int_no_wrap_2026-12-22`). This question stays open here.
+
+## 2026-12-23: a literal on the left, and rc.78 native
+
+`fn f(b: u8) -> i64:` with `val a = <expr>` and then `a * 10`, called with 30u8.
+The rule stays: a literal that fits takes the type of the other operand, on
+either side, so the result is u8 and 300 wraps to 44.
+
+| lane | `0 + b` | `b + 0` |
+|---|---|---|
+| seed interpreter | 44 | 44 |
+| seed compiled (JIT) | **300** | 44 |
+| 1.0.0-rc.78 native, aarch64 | **300** | **300** |
+
+The interpreter is right. Open: the seed's compiled lane with the literal on the
+left, and rc.78 native on both sides.

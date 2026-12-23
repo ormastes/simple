@@ -65,8 +65,8 @@ The first version of the fixture did not pass rc.78: `MirFunction` was built wit
 0 errors for the fixture. It did not run the fixture: the 589 modules it needs do not fit in 4 GB, and the run was
 killed in the HIR phase. So the values above are proven with the seed only.
 
-14 other specs of the Cranelift adapter had the same omission and are corrected. 314 of the 419
-`MirFunction` constructors in `test/` still have it; the seed, which runs these specs, does not check it.
+14 other specs of the Cranelift adapter had the same omission and are corrected. 314 of the 419 `MirFunction`
+constructors in `test/` still have it; see specs_build_mirfunction_without_required_fields_2026-12-23.
 
 The rule "does this target link the hosted runtime" is written twice, and a new target has to be added to both:
 `int_pow_stop_symbol` in `_MirToLlvm/core_codegen.spl` (the OS name starts with a hosted OS) and
@@ -74,3 +74,51 @@ The rule "does this target link the hosted runtime" is written twice, and a new 
 host; bare metal is not hosted). They are not shared, because one gets an OS name and the other a triple.
 
 Missing: a native run from a self-hosted compiler that contains the change.
+
+## rc.78 cannot build a spec file natively
+
+A `*_spec.spl` with `std.spec` stops in `native-build`: "cannot materialize lambda for its declared function slot" for
+every block given to `describe` and `it`, and "unresolved method call: to_equal". So a native claim needs a plain
+program. A spec can build and run one with the compiler in `SIMPLE_NATIVE_COMPILER`.
+
+## gzip_untyped_reader_byte_array_text_dispatch_2026_10_21: closed
+
+The interpreter was always right, so the defect needs a native check. `erased_byte_reader_native_spec.spl` passes 1/1
+with rc.78 (LLVM): bytes 139 and 255, nil -1, text 139, integer 139. `erased_element_to_int_dispatch_spec.spl` checks
+the lowering and passes 13/13 on the seed.
+
+## phase2_runner_empty_limit_classification_2026_10_28: closed
+
+`result_tuple_match_native_spec.spl` passes 1/1 with rc.78 (LLVM). It has the two original shapes, `case Ok((run,
+path))` with assigning and with returning arms. `check-native-scoped-result.shs` passes nine cases with a fixture
+built by rc.78. `result_tuple_record_text_spec.spl` checks the lowering and passes 1/1 on the seed. No Windows
+run was made; the record says why the failure of 2026-11-07 there is not part of the condition.
+
+## single_run_all_body_skips_reported_failed_2026-12-23: closed
+
+The review of 295bd9d6f3c before its landing (PR #19843) confirmed the class `common` and the repair.
+
+Rust seed 21c05364c248, linux aarch64, commit 414491e07c832f7f85576e2d8c55f4ce42b80a4e:
+
+- `body_skipped_single_run_spec.spl`: 3/3, on the code before the fix 1/3
+- `body_skipped_daemon_result_spec.spl`: 3/3, on the code before the fix 2/3
+
+Both check that a file with nothing executed and nothing skipped still fails.
+
+## native_default_link_misses_core_c_functions_2026-12-23: open
+
+`rt_process_exists` is repaired (6916e02fecf). `process_exists_native_spec.spl` with SIMPLE_NATIVE_COMPILER set to rc.78:
+1/1; with the change of `src/runtime` taken back 0/1, because the build ends at the link. The other 181 functions wait
+for a design decision; the record counts them by file.
+
+## Rows that stay open, with the missing step
+
+- `stage2_nvfs_posix_driver_dbfs_namespace_and_lambda_slot_mir_2026-12-17`: the native build with rc.78 (LLVM, core-C
+  bundle, 2026 s) links and runs, 20 of 20 checks. Missing: the Stage 4 matrix that the blocker names.
+- `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11`: rc.78 finds and starts a software Vulkan device.
+  Missing: a buffer written and read back in the self-hosted interpreter.
+- `seed_array_option_local_memory_growth_2026-12-11`: a returned wide or list Option still grows under the seed JIT, and
+  all three kinds of Option in a seed native build. Numbers in the row.
+- `a174_aggregate_receiver_provenance_2026_10_16`: a program with the real `SdnDatabase` is right natively (rc.78,
+  core-C bundle, 1504 s). The two specs that the row names contain their own `SdnDatabase` and never reach the repaired
+  line. Missing: a native spec that uses the real class.

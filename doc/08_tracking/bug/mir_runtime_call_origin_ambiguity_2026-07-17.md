@@ -1,6 +1,6 @@
 ---
 id: mir_runtime_call_origin_ambiguity_2026-07-17
-status: FIX-IMPLEMENTED-VERIFICATION-PENDING (P2) — 2026-12-08: `MirInterpreter._dispatch_call_operand` fixed so `MirCallOrigin.Runtime` checks built-in interpreter hooks before `function_table`; `mir_call_origin_spec.spl` 15/15 PASS; native LLVM/Cranelift AOT verification of `native_runtime_generic_call_origin_collision_repro.spl` pending
+status: OPEN (P2), reopened 2026-12-23: the collision fixture built by the seed Cranelift AOT dies with SIGSEGV (rc 139); Stage 2 Cranelift and LLVM builds print 2 and 99. See `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`.
 severity: blocking
 discovered: 2026-07-17
 discovered_by: high-level review of runtime/local collision fix

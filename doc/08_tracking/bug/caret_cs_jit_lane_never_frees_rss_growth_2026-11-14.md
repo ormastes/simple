@@ -942,3 +942,19 @@ Honest boundaries (remain open):
 - Review numbers, release vs. this change: 210 accumulator cases leak 275 -> 190 texts; a fuzzer over 12,000 runs leaks 8,137 -> 3,452 objects, with 0 use-after-free or double-release errors. All of it is MIR-model evidence on the Rust seed; there was **no native run**.
 - Specs: `rc_stage3_accum_and_borrow_spec.spl` 14/14 (5 fail without the change); accumulator cases added to `rc_stage3_struct_field_release_spec.spl`.
 - Status stays **`open`**: accumulator cases still leak, and native execution plus a `cs_main` RSS re-measurement need a rebuilt Stage-2 compiler.
+
+### 2026-12-23 (rel100 lane B): growth of small loops, rc.78 native
+
+Measured with rc.78 (sha256 737153014fed, linux aarch64, LLVM). The loop makes one local value per iteration and drops
+it. Peak RSS in KiB at 200,000 and 2,000,000 iterations:
+
+| Local value | default | `SIMPLE_NATIVE_TEXT_RC=3` |
+|---|---|---|
+| `[i64]` with three elements | about 23,600 and 221,000 | 1,068 and 1,228 |
+| `i64?` above 2^60, returned by a function | about 14,500 and 127,000 | 23,524 and 179,920 |
+| `f64?`, returned by a function | about 14,700 and 127,000 | 23,600 and 181,320 |
+| `[i64]?`, returned by a function | about 37,600 and 347,000 | 54,320 and 446,164 |
+
+Level 3 frees the plain array. It does not free an Option that a function returns, and with it these loops need more
+memory than without it. Options were not in the list of classes above. The seed has its own row for Options:
+`seed_array_option_local_memory_growth_2026-12-11`.

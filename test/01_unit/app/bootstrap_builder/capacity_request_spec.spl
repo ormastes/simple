@@ -2,7 +2,8 @@ use std.spec.{describe, it, expect, fail}
 use std.common.build_manager.capacity_request.{BuilderCapacityRequestV1,
     builder_capacity_request_encode_v1, builder_capacity_request_decode_v1,
     BuilderLinuxParentReceiptV1, builder_linux_parent_receipt_encode_v1,
-    builder_linux_parent_receipt_decode_v1, BuilderLinuxDelegatedCapacityRequestV2,
+    builder_linux_parent_receipt_decode_v1, builder_linux_parent_receipt_encode_at_v2,
+    builder_linux_parent_receipt_decode_at_v2, BuilderLinuxDelegatedCapacityRequestV2,
     BuilderLinuxDelegatedParentReceiptV2, builder_linux_delegated_capacity_request_encode_v2,
     builder_linux_delegated_capacity_request_decode_v2, builder_linux_delegated_parent_receipt_encode_v2,
     builder_linux_delegated_parent_receipt_decode_v2, builder_linux_delegated_parent_release_matches_v2,
@@ -214,3 +215,34 @@ describe "Delegated Linux capacity transport":
         expect(task_runner_decode_v1(run, journal).is_ok()).to_equal(false)
         expect(task_runner_decode_bound_with_wal_v2(run, journal,
             task_journal_wal_header_v1(manifest), digest).is_ok()).to_equal(false)
+
+    it "binds a stream receipt to its admitted delegation without changing the legacy wire format":
+        val root = "/sys/fs/cgroup/user.slice/build.scope"
+        val path = root + "/simple-parent-" + CAPACITY_IDENTITY_V1
+        val receipt = BuilderLinuxParentReceiptV1(CAPACITY_IDENTITY_V1, "linux-local", path, 24, 16619)
+        val encoded = builder_linux_parent_receipt_encode_at_v2(receipt, root)
+        expect(encoded).to_equal("SIMPLE-LINUX-PARENT-1\n" + CAPACITY_IDENTITY_V1 + "\nlinux-local\n" + path + "\n24\n16619\n")
+        match builder_linux_parent_receipt_decode_at_v2(encoded, CAPACITY_IDENTITY_V1, "linux-local", root):
+            Ok(value):
+                expect(value.path).to_equal(path)
+                expect(value.device).to_equal(24)
+                expect(value.inode).to_equal(16619)
+            Err(reason): fail(reason)
+        expect(builder_linux_parent_receipt_encode_v1(receipt)).to_equal("")
+        expect(builder_linux_parent_receipt_decode_v1(encoded, CAPACITY_IDENTITY_V1, "linux-local").is_err()).to_equal(true)
+        expect(builder_linux_parent_receipt_decode_at_v2(encoded, CAPACITY_IDENTITY_V1, "linux-local", root + "-other").is_err()).to_equal(true)
+        expect(builder_linux_parent_receipt_decode_at_v2(encoded, CAPACITY_IDENTITY_V1, "other-host", root).is_err()).to_equal(true)
+        expect(builder_linux_parent_receipt_decode_at_v2(encoded + "extra\n", CAPACITY_IDENTITY_V1, "linux-local", root).is_err()).to_equal(true)
+
+    it "rejects path aliases, a foreign child and missing inode evidence":
+        for root in ["", "relative", "/cg/", "/cg//worker", "/cg/./worker", "/cg/..", "/cg/../worker", "/cg\\worker"]:
+            val receipt = BuilderLinuxParentReceiptV1(CAPACITY_IDENTITY_V1, "linux-local",
+                root + "/simple-parent-" + CAPACITY_IDENTITY_V1, 24, 16619)
+            expect(builder_linux_parent_receipt_encode_at_v2(receipt, root)).to_equal("")
+        val root = "/sys/fs/cgroup/build.scope"
+        var parent = BuilderLinuxParentReceiptV1(CAPACITY_IDENTITY_V1, "linux-local",
+            root + "/simple-parent-foreign", 24, 16619)
+        expect(builder_linux_parent_receipt_encode_at_v2(parent, root)).to_equal("")
+        parent.path = root + "/simple-parent-" + CAPACITY_IDENTITY_V1
+        parent.inode = 0
+        expect(builder_linux_parent_receipt_encode_at_v2(parent, root)).to_equal("")
