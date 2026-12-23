@@ -1,6 +1,6 @@
 # The seed reads `"{1: 10}"` as a format width, the self-hosted compiler as text
 
-**Status:** OPEN (P3), fixed in the seed source on 2026-12-23; close from a seed built at the landed commit
+**Status:** verification pending (P3), fixed in the seed source on 2026-12-23 (3980b941a28); a debug seed built on 2026-12-23 prints `[{1: 10}]` on the interpreter, the JIT and from `compile --native`; `native-build` and the llvm backend not run
 **Date:** 2026-12-22
 
 `print "[{1: 10}]"` prints `[1         ]` (the value 1 in width 10) on every seed lane. rc.78 prints `[{1: 10}]`

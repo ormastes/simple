@@ -1,0 +1,32 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+"""
+Native prevention for rc3_struct_field_release_use_after_free_2026-12-22:
+with SIMPLE_NATIVE_TEXT_RC=3 a text?, Result or enum field read out of a freed
+struct, and a text? stored into a global, must keep their value. The program
+compares each value after other text has reused the freed blocks.
+MALLOC_PERTURB_ (glibc) overwrites freed memory, so an early free shows as a
+wrong value or a crash. rc_stage3_struct_field_release_spec checks the same rule
+on a model of the reference counts; this one runs the built program.
+Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native text RC stage 3 struct fields":
+    it "keeps values read out of a freed struct or stored into a global":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_rc_level3_struct_field_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3",
+            "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1", compiler,
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "-o", output,
+            "test/fixtures/native_rc_level3_struct_field/main.spl"
+        ], 1200000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("env", ["MALLOC_PERTURB_=165", "MallocScribble=1", "./" + output], 60000)
+        expect(native_out).to_equal("note=0 early=0 result=0 kind=0 global=0 total=202590\n")
+        expect(native_code).to_equal(0)

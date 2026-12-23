@@ -1,7 +1,7 @@
 # RC=3: freeing a struct drops the only count of an optional / enum field still in use
 
 - **Severity:** P1 (use after free).
-- Status: verification_pending
+- Status: closed (2026-12-23)
 - **Affected:** native AOT with `SIMPLE_NATIVE_TEXT_RC=3` only, which is opt-in. The default and levels 0-1 never release.
 - **Introduced on release/1.0.0 by:** `2b8911c1b6d` (PR #19464) for `val m = make(..)`. It registers a fresh struct result for `emit_guarded_literal_struct_free_rc3_v1`, which releases every RC-counted field.
 - **Found by:** review of `work/rel100-caret-rc3-leaks2-20261222`.
@@ -33,4 +33,4 @@ An accumulator text in such a field only leaked, because it was not a counted ro
 
 - `test/01_unit/compiler/50.mir/rc_stage3_struct_field_release_spec.spl` runs the lowered MIR of 58 shapes on a reference-count model: let-bound, early return, payload binding, argument temporary, lent, receiver, array element, nested, global. All pass. Without the fix 14 use a dead object (7 for defect A, 7 for the global stores).
 - Native, linked with AddressSanitizer (IR from this tree's compiler sources run on the seed; optional, enum, `Result`, accumulator and global-store shapes, 3,000 rounds): before, a returned `Result` is garbage and the program panics; after, no report and the same total as RC=0.
-- Not checked: a compiler built by Stage 2 with this fix.
+- Stage 2 with this fix: `native_rc_level3_struct_field_spec.spl` passes; without it 2985 of 3000 global stores are wrong. See `doc/08_tracking/evidence/bugclose_c1_2026-12-23.md`.
