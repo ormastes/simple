@@ -71,4 +71,7 @@ Related: `build_phase3_phase4_p4_commands_bind_no_k1_composition_2026-11-30.md`.
 
 Fix: `driver_overlay_select_rows_v1` gives the name M to the one overlay that the ordered `--source` roots select; the coordinator walk and the worker loader both call it. `driver_module_owner_filename_v1` makes M the owner HIR stamps.
 Specs: `composition_overlay_selection_spec.spl`, `composition_overlay_entry_closure_aliases_spec.spl`.
+
+Since the owner of a selected overlay is M, everything keyed by the FILE asks `module_source_path_v1()`: function attributes for AOP `attr(...)`, SCV snapshot and test-importer rules, the auto-public type rule, `pri` imports. A handler of a local aspect may carry the file or the module name. If the replaced file is compiled too (a relative `use .sel` beside it), the collision message names both files and their source roots.
+Spec: `composition_overlay_selected_identity_spec.spl` (attributes, equal cache keys of coordinator and worker, one counter behind both spellings, message).
 Open: the same check on a self-hosted binary built from this fix.
