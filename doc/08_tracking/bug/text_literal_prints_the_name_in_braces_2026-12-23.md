@@ -1,6 +1,6 @@
 # A register name in inline assembly reached LLVM as the text `{name}`
 
-**Status:** FIXED 2026-12-23 (P2), found the same day.
+**Status:** VERIFICATION PENDING (P2), found 2026-12-23. All sites are repaired in the sources; a Stage 2 built with the repair has not run yet.
 
 `{{` in a text literal is one brace and starts no interpolation, so `"{{name}}"` prints `{name}`, not `{eax}`. The seed and rc.78 (native) print
 the same. A search over `src`, `scripts`, `examples`, `tools` and `test` found these places where the value is meant:
@@ -30,3 +30,12 @@ no register of any target, so the build stops and no wrong code comes out: P2. I
 Rust seed 21c05364c248, interpreter. `text_brace_names_spec`: 1 of 7 before, 7 of 7 now. `generated_rust_braces_spec`: 0 of 14 before, 14 of
 14 now; rustfmt parses all 12 sources where it is installed (syntax only, no types). The LLVM text of the repaired compiler for the function above goes through
 llc 23 and gives `mov x9, x0; add x0, x9, #1`. No self-hosted compiler was built with the repair.
+
+## Repairs of the lanes C33, C35 and C37
+
+C33 repaired the 13 files of `ffi_gen.specs` (`specs_brace_newline_spec.spl`), C35 the three backend sites
+(`backend_brace_interpolation_spec.spl`). Follow-up sites found during Lane C35 scan — **repaired** in Lane C37 (verified by `test/01_unit/compiler/backend/asm_template_placeholders_spec.spl`, `4/4 PASS`):
+- `src/compiler/70.backend/backend/arm_asm.spl:89`: `line.replace(r"{" + "{i}" + r"}", regs[i])`
+- `src/compiler/70.backend/backend/riscv32_asm.spl:102`: `line.replace(r"{" + "{i}" + r"}", regs[i])`
+- `src/compiler/70.backend/backend/riscv_asm.spl:123`: `line.replace(r"{" + "{i}" + r"}", regs[i])`
+- `src/compiler/70.backend/backend/x86_asm.spl:102-136`: unified `operand_regs` in declaration order with `line.replace(r"{" + "{i}" + r"}", operand_regs[i])` (eliminates input/output index-0 collision)

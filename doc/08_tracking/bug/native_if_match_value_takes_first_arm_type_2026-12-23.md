@@ -1,6 +1,6 @@
 # Native code takes the type of the first arm of an `if` or `match` expression
 
-**Status:** OPEN (P1)
+**Status:** VERIFICATION PENDING (P1)
 **Date:** 2026-12-23
 
 ## What goes wrong
