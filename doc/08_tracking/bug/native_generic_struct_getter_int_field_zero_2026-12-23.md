@@ -51,7 +51,8 @@ An `f64` stored in a bare `T` field is now a heap box, one allocation for each s
 
 - Generic classes: `native_generic_class_field_raw_word_in_generic_code_2026-12-23`.
 - The HIR interpreter types the result of a generic method as unknown: `(Box(v: a).get() >> 60u64)` for a `u64` of 2^63 or more gives -3, and 13 once the result is bound to a `u64` local.
-- A field read off a base whose instance is not known in a function without that type parameter keeps the tagged word; an integer use of it without a typed binding was not found wrong in the cases above but is not ruled out.
+- A field read off a base whose instance is not known (`for b in [Box(v: a), ..]`, `xs[i].v`) is a tagged `T` word. Review 26, D2: `t = t + b.v` in a loop gave 375 for 5 + 6 + 7 (46 before the struct change; f64 gave garbage), because the tagged sum was stored into the i64 slot and boxed again in the next round. A store into a slot with a scalar type now decodes the word (`lower_assign`, plain and compound). Still open in this family: `if xs[1].v == a + 1` is a compile error (`operator overload for struct T`), fail closed.
+- Prebuilt library archives: the object cache key holds the compiler image and source fingerprints (`driver_build/incremental.spl`), so objects of the old field form are not reused. An archive built by an older compiler (`libver/prebuilt.spl`) and linked with new code that shares a generic struct with it is not covered by that key and was not verified; such archives must be rebuilt with this compiler.
 
 ## Verification
 

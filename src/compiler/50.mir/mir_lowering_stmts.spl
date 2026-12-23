@@ -3020,6 +3020,11 @@ impl MirLowering:
                 val result = self.lower_compound_combine(local, assign_op, value_local, MirType.i64(), self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 if result.id == local.id:
                     return
+                var result = result
+                if not local_was_runtime_value and self.local_is_unbound_type_param_word(result):
+                    if val compound_slot_type = self.local_mir_type_of(local):
+                        if self.mir_type_is_scalar_numeric(Some(compound_slot_type)):
+                            result = self.decode_runtime_value(result, compound_slot_type)
                 var b = self.builder
                 b.emit_copy(local, result)
                 self.builder = b
@@ -3035,7 +3040,8 @@ impl MirLowering:
                     self.option_value_locals = marker_map_without(self.option_value_locals, local.id)
                     return
                 # A run-time combine of a bare `T` leaves a tagged `T` in the
-                # slot: it keeps its type and its mark.
+                # slot: it keeps its type and its mark. A slot that was a
+                # plain scalar was decoded above and keeps its own type.
                 if self.local_is_unbound_type_param_word(result):
                     if val combined_hir = self.find_local_hir_type(result.id):
                         self.remember_local_hir_type(local.id, combined_hir, 0, 0)
@@ -3108,6 +3114,15 @@ impl MirLowering:
                                     ()
                     case None:
                         ()
+                # A slot with a scalar type keeps that type: a bare `T` word
+                # (the field of a generic struct whose instance is not known
+                # here, `t = t + b.v` in a loop) is decoded before the store.
+                # The tagged sum was stored as it was and boxed again in the
+                # next round: 375 for 5 + 6 + 7.
+                if assign_keep_declared_any == None and not local_was_runtime_value and self.local_is_unbound_type_param_word(assigned_value):
+                    if val scalar_slot_type = self.local_mir_type_of(local):
+                        if self.mir_type_is_scalar_numeric(Some(scalar_slot_type)):
+                            assigned_value = self.decode_runtime_value(assigned_value, scalar_slot_type)
                 # If `local` already uses the tagged-text contract (e.g. an i64
                 # slice/renderer var), normalize any untagged text RHS so the
                 # slot never loses its tagged invariant or `local_is_str` across

@@ -66,7 +66,7 @@ fn gs_native(source: text, name: text, count: i64, level: OptLevel) -> text:
     val dir = cwd_process() + "/build/test/generic_body_operators"
     expect(dir_create_all(dir)).to_equal(true)
     val base = dir + "/" + name
-    val entry = "#include <stdio.h>\n#include <stdlib.h>\nvoid *rt_alloc(long long n) \{ return calloc(1, n); \}\nint rt_is_none(long long v) \{ return 0; \}\nlong long rt_native_eq(long long a, long long b) \{ return a == b; \}\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nlong long rt_any_cast_int(long long v) \{ return v >> 3; \}\nlong long rt_tagged_add(long long a, long long b) \{ return a + b; \}\nlong long rt_any_sub(long long a, long long b) \{ return a - b; \}\nlong long rt_any_mul(long long a, long long b) \{ return ((a >> 3) * (b >> 3)) * 8; \}\nlong long rt_any_div(long long a, long long b) \{ return ((a >> 3) / (b >> 3)) * 8; \}\nlong long rt_any_mod(long long a, long long b) \{ return ((a >> 3) % (b >> 3)) * 8; \}\nlong long rt_any_lt(long long a, long long b) \{ return a < b; \}\nlong long rt_any_gt(long long a, long long b) \{ return a > b; \}\nlong long rt_any_le(long long a, long long b) \{ return a <= b; \}\nlong long rt_any_ge(long long a, long long b) \{ return a >= b; \}\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+    val entry = "#include <stdio.h>\n#include <stdlib.h>\n#include <stdlib.h>\nvoid *rt_alloc(long long n) \{ return calloc(1, n); \}\nint rt_is_none(long long v) \{ return 0; \}\nlong long rt_native_eq(long long a, long long b) \{ return a == b; \}\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nlong long rt_any_cast_int(long long v) \{ return v >> 3; \}\nlong long rt_tagged_add(long long a, long long b) \{ return a + b; \}\nstruct gs_arr \{ long long n; long long d[64]; \};\nlong long rt_array_new(long long cap) \{ return (long long)calloc(1, sizeof(struct gs_arr)); \}\nlong long rt_array_push(long long a, long long v) \{ struct gs_arr *p = (struct gs_arr *)a; p->d[p->n++] = v; return a; \}\nlong long rt_array_get(long long a, long long i) \{ return ((struct gs_arr *)a)->d[i]; \}\nlong long rt_array_len(long long a) \{ return ((struct gs_arr *)a)->n; \}\nlong long rt_len(long long a) \{ return ((struct gs_arr *)a)->n; \}\nvoid __simple_intrinsic_bounds_check(long long i, long long n) \{ \}\nlong long rt_any_sub(long long a, long long b) \{ return a - b; \}\nlong long rt_any_mul(long long a, long long b) \{ return ((a >> 3) * (b >> 3)) * 8; \}\nlong long rt_any_div(long long a, long long b) \{ return ((a >> 3) / (b >> 3)) * 8; \}\nlong long rt_any_mod(long long a, long long b) \{ return ((a >> 3) % (b >> 3)) * 8; \}\nlong long rt_any_lt(long long a, long long b) \{ return a < b; \}\nlong long rt_any_gt(long long a, long long b) \{ return a > b; \}\nlong long rt_any_le(long long a, long long b) \{ return a <= b; \}\nlong long rt_any_ge(long long a, long long b) \{ return a >= b; \}\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
         "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
     expect(file_write(base + ".ll", ir)).to_equal(true)
     expect(file_write(base + ".c", entry)).to_equal(true)
@@ -134,6 +134,16 @@ describe "a bare T field of a generic struct":
     it "keeps two type parameters apart":
         val functions = GS_TYPES + "fn mix(a: i64, b: i64) -> i64:\n    val p = Pair(a: a, b: b)\n    p.left() * 1000 + p.right()\n\nfn swapped(a: i64, b: i64) -> i64:\n    val s = Pair(a: a, b: b).swap()\n    s.left() * 1000 + s.right()\n\n"
         expect(gs_both("gs_4", functions, ["mix(5, 7)", "swapped(5, 7)"])).to_equal(gs_twice("5007 7005"))
+
+    it "adds the fields of array elements in a loop":
+        # The element instance is not known, so the field is a `T` word; the
+        # sum goes back into an i64 slot each round (review 26, D2: 375).
+        val xs = "    val xs = [Box(v: a), Box(v: a + 1), Box(v: a + 2)]\n    var t = 0\n"
+        val functions = GS_TYPES + "fn each(a: i64) -> i64:\n" + xs + "    for b in xs:\n        t = t + b.v\n    t\n\n" +
+            "fn each_get(a: i64) -> i64:\n" + xs + "    for b in xs:\n        t = t + b.get()\n    t\n\n" +
+            "fn indexed(a: i64) -> i64:\n" + xs + "    var i = 0\n    while i < xs.len():\n        t = t + xs[i].v\n        i = i + 1\n    t\n\n" +
+            "fn compound(a: i64) -> i64:\n" + xs + "    for b in xs:\n        t += b.v\n    t\n\n"
+        expect(gs_both("gs_loop", functions, ["each(5)", "each_get(5)", "indexed(5)", "compound(5)"])).to_equal(gs_twice("18 18 18 18"))
 
     it "stores the tagged word and decodes a read of a known instance":
         val functions = GS_TYPES + "fn geti(a: i64) -> i64:\n    val bx = Box(v: a)\n    bx.v\n\n"
