@@ -23,6 +23,11 @@ fn hir_type_is_array_v1(type_: HirType) -> bool:
         case HirTypeKind.Array(_, _): true
         case _: false
 
+fn hir_type_is_optional_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Optional(_): true
+        case _: false
+
 fn hir_optional_inner_v1(type_: HirType) -> HirType:
     """`T` for `T?`, and `T` itself for any other `T`."""
     match type_.kind:
@@ -98,7 +103,11 @@ impl MirLowering:
         """The value searched in a `[element]`, ready for the element `==`.
         None keeps the runtime comparison."""
         if self.native_trait_value_type(element):
-            return self.trait_eq_operand_v1(expression, local, element)
+            if val type_ = self.trait_eq_side_type_v1(expression, local):
+                if self.trait_eq_side_owner_v1(type_, element) != "":
+                    self.remember_local_hir_type(local.id, type_, self.local_hir_type_isolation_state(local.id), self.local_hir_type_resource_state(local.id))
+                    return Some(local)
+            return None
         if self.value_has_element_type_v1(expression, local, element): Some(local) else: None
 
     me trait_value_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
@@ -109,22 +118,22 @@ impl MirLowering:
                     return Some(type_)
         None
 
-    me trait_eq_operand_v1(expression: HirExpr, local: LocalId, target: HirType) -> LocalId?:
-        """`local` as the trait value `target`: itself, or the trait object of
-        a class or struct value that implements the trait."""
-        val inner = hir_optional_inner_v1(target)
-        val owner = self.native_trait_owner_for_type(inner)
-        if val type_ = self.trait_value_type_v1(expression, local):
-            if self.native_trait_owner_for_type(hir_optional_inner_v1(type_)) != owner:
-                return None
-            return Some(local)
-        val source = self.native_trait_declared_source_type(local, expression)
-        if val type_ = source:
-            if self.native_trait_implemented_by_v1(owner, hir_optional_inner_v1(type_)):
-                return Some(self.coerce_native_trait_object(local, expression, target))
-        None
+    me trait_eq_side_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """Static type of one side of a comparison with a trait value: the trait
+        type, else the type that a conversion to a trait would start from."""
+        if val type_ = self.trait_value_type_v1(expression, local): return Some(type_)
+        self.native_trait_declared_source_type(local, expression)
 
-    me lower_trait_operands_eq_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId, negate: bool, span: Span) -> LocalId?:
+    me trait_eq_side_owner_v1(type_: HirType, other: HirType) -> text:
+        """The owner that `lower_native_trait_eq_v1` needs for a side of type
+        `type_`: its trait, or the class or struct that implements the trait of
+        `other`. Empty when the two cannot be compared through a trait."""
+        val inner = hir_optional_inner_v1(type_)
+        val owner = self.native_trait_owner_for_type(inner)
+        if owner != "": return owner
+        self.native_trait_concrete_owner_v1(self.native_trait_owner_for_type(hir_optional_inner_v1(other)), inner)
+
+    me lower_trait_operands_eq_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId, negate: bool) -> LocalId?:
         """`==` / `!=` when one side is a `Trait` or `Trait?` value. None leaves
         every other pair, and a test against nil, to the other forms."""
         for side in [left, right]:
@@ -133,24 +142,63 @@ impl MirLowering:
                 case _: ()
         if self.option_none_locals.contains(left_local.id) or self.option_none_locals.contains(right_local.id):
             return None
-        val left_type = self.trait_value_type_v1(left, left_local)
-        val right_type = self.trait_value_type_v1(right, right_local)
-        if left_type == None and right_type == None: return None
-        val any_optional = self.trait_eq_side_is_optional_v1(left, left_local) or self.trait_eq_side_is_optional_v1(right, right_local)
-        if val both_left = left_type:
-            if val both_right = right_type:
-                if not any_optional:
-                    val equal = self.lower_native_trait_eq_v1(left_local, self.native_trait_owner_for_type(both_left), right_local, self.native_trait_owner_for_type(both_right))
-                    return Some(self.negated_v1(equal, negate))
-        val inner = hir_optional_inner_v1(left_type ?? (right_type ?? left.type_))
-        val target = if any_optional: HirType(kind: HirTypeKind.Optional(inner), span: span) else: inner
-        if val a = self.trait_eq_operand_v1(left, left_local, target):
-            if val b = self.trait_eq_operand_v1(right, right_local, target):
-                if any_optional:
-                    return Some(self.lower_optional_eq_v1(self.ensure_option_handle(a, target), self.ensure_option_handle(b, target), inner, negate, span))
-                val owner = self.native_trait_owner_for_type(inner)
-                return Some(self.negated_v1(self.lower_native_trait_eq_v1(a, owner, b, owner), negate))
+        if self.trait_value_type_v1(left, left_local) == None and self.trait_value_type_v1(right, right_local) == None:
+            return None
+        if val left_type = self.trait_eq_side_type_v1(left, left_local):
+            if val right_type = self.trait_eq_side_type_v1(right, right_local):
+                val left_owner = self.trait_eq_side_owner_v1(left_type, right_type)
+                val right_owner = self.trait_eq_side_owner_v1(right_type, left_type)
+                if left_owner != "" and right_owner != "":
+                    return Some(self.negated_v1(self.lower_trait_sides_eq_v1(left_local, left_type, left_owner, right_local, right_type, right_owner), negate))
         None
+
+    me lower_trait_sides_eq_v1(left: LocalId, left_type: HirType, left_owner: text, right: LocalId, right_type: HirType, right_owner: text) -> LocalId:
+        """`==` of two sides, each a value or an optional value: both absent, or
+        both present and equal. Nothing is allocated."""
+        val left_optional = hir_type_is_optional_v1(left_type)
+        val right_optional = hir_type_is_optional_v1(right_type)
+        if not left_optional and not right_optional:
+            return self.lower_native_trait_eq_v1(left, left_owner, right, right_owner)
+        val left_none = self.trait_eq_side_absent_v1(left, left_optional)
+        val right_none = self.trait_eq_side_absent_v1(right, right_optional)
+        var b = self.builder
+        val result_slot = b.emit_entry_alloc(MirType.bool())
+        val same_presence = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(same_presence))
+        val any_none = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
+        val present = b.new_block(Some("trait_eq_present"))
+        val done = b.new_block(Some("trait_eq_sides_done"))
+        b.terminate_if(mir_operand_copy(any_none), done, present)
+        b.switch_to_block(present)
+        self.builder = b
+        val left_value = self.trait_eq_side_value_v1(left, left_optional)
+        val right_value = self.trait_eq_side_value_v1(right, right_optional)
+        val equal = self.lower_native_trait_eq_v1(left_value, left_owner, right_value, right_owner)
+        b = self.builder
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(equal))
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        val result = b.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        self.builder = b
+        result
+
+    me trait_eq_side_absent_v1(value: LocalId, optional: bool) -> LocalId:
+        val bit = self.presence_word_bit(value.id)
+        if optional and bit < 0:
+            return self.scalar_optional_is_none_v1(value)
+        var b = self.builder
+        var absent = LocalId(id: bit)
+        if optional:
+            absent = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(LocalId(id: bit)), MirType.bool())
+        else:
+            absent = b.new_temp(MirType.bool())
+            b.emit_const(absent, MirConstValue.Bool(false), MirType.bool())
+        self.builder = b
+        absent
+
+    me trait_eq_side_value_v1(value: LocalId, optional: bool) -> LocalId:
+        # A word with a presence bit is its own payload.
+        if optional and self.presence_word_bit(value.id) < 0: self.option_payload_or_self(value) else: value
 
     fn layout_of_this_module_v1(layout: text) -> bool:
         """Whether the type ids in the fields of `layout` belong to this module."""
@@ -175,16 +223,6 @@ impl MirLowering:
             case _:
                 val owner = self.native_trait_owner_for_type(type_)
                 self.lower_native_trait_eq_v1(left, owner, right, owner)
-
-    me trait_eq_side_is_optional_v1(expression: HirExpr, local: LocalId) -> bool:
-        var known = self.trait_value_type_v1(expression, local)
-        if known == None:
-            known = self.native_trait_declared_source_type(local, expression)
-        if val type_ = known:
-            match type_.kind:
-                case HirTypeKind.Optional(_): return true
-                case _: ()
-        false
 
     me negated_v1(value: LocalId, negate: bool) -> LocalId:
         if not negate: return value
@@ -249,7 +287,9 @@ impl MirLowering:
         val array_type = HirType(kind: HirTypeKind.Array(element, None), span: element.span)
         val int_type = HirType(kind: HirTypeKind.Int(64, true), span: element.span)
         val array_ref = self.bound_operand_v1(arr, array_type)
-        val other_ref = self.bound_operand_v1(other, if other_is_array: array_type else: element)
+        # In a list of trait values the searched value may be a plain class or struct.
+        val searched_type = if self.native_trait_value_type(element): self.find_local_hir_type(other.id) ?? element else: element
+        val other_ref = self.bound_operand_v1(other, if other_is_array: array_type else: searched_type)
         var b = self.builder
         val length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(arr)], MirType.i64())
         val found = b.new_local(None, MirType.i64(), LocalKind.Var)
