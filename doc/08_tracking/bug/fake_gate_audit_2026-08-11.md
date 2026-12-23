@@ -840,3 +840,71 @@ wave-5 files were left stale, matching the wave-1..4 precedent
 (`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
 worktree). Execution verification deferred for the same reason; the edits use
 only forms already exercised in the same files.
+
+## 2026-12-23 V2 constant-assertion sweep — wave 6 (lane as6-c, work/as6-c-20261223, Windows host)
+
+TODO 1265 wave 6 — `auto_coverage_*` arm-binding family. Worked the wave-5
+recorded queue. Corrected the wave-5 triage on one point: the arm-binding
+family exists in **four** directories, not two —
+`test/01_unit/{app,compiler/coverage,compiler_core,lib}/auto_coverage_{1..12}_spec.spl`
+(48 files; wave 1 fixed only `app/auto_coverage_5`). Also verified the wave-6
+secondary queue "9 remaining untagged compiler_core twins if any": **none
+remain** — wave 5 fixed them and all 18 fixed compiler_core files are
+scanner-clean (re-scoped this wave).
+
+### Fixed (10 specs, cap reached)
+
+`test/01_unit/app/auto_coverage_{1,2,3,4,6,7,8,9,10,11}_spec.spl` —
+verification-first splice, provenance = wave-1-fixed
+`test/01_unit/app/auto_coverage_5_spec.spl` (20/20 PASS on linux_aarch64_gb10
+hardware, 2026-12-18 note). Twin check before splicing: each sibling was
+proven byte-identical to the **pre-fix** `_5` blob (`c58eb84a72e~1`) modulo
+at most one dead scaffolding line (`var chosen = 0/1`) inside the very blocks
+the wave-1 transform replaces — 10/10 proofs passed. The wave-1 transform
+touches only tests 7/8/10/11/15, so the dead lines are subsumed by the splice.
+Result: all 10 spliced files are **byte-identical** to the hardware-verified
+fixed `_5` (md5 `51524b75dc80a928669ae3183019ac82`). 100 arm-style literal
+checks removed (`check(true)`/`check(false)` in match/if arms → arm-binding
+`var` + observed-value assertion, the Z2 idiom). No assertion weakened; each
+rewritten test still exercises the same construct with the same expected
+outcome.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 10 files, **0 flagged → 0 flagged**. Honest note: the arm-style literals in
+  `auto_coverage_*` were **never** V2_CONST_ASSERT-flagged (the recognizer
+  only fires on straight-line all-constant-expression blocks; assertions
+  nested in control-flow arms are treated as data-dependent). The wave metric
+  here is the manual literal census: **100 → 0** literal `check(true/false)`
+  on touched files (was already 0 scanner findings after wave 1 set the
+  precedent).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `git diff` on each touched file touches only tests 7/8/10/11/15; trailing
+  newline preserved.
+
+### Still triaged (remaining queue for wave 7+)
+
+- **`auto_coverage_*` family remainder (37 files):** `app/auto_coverage_12`
+  (deferred by cap), `compiler/coverage/auto_coverage_{1..12}` (byte-identical
+  to the pre-fix app template — same splice applies, same provenance),
+  `lib/auto_coverage_{1..12}` (near-twins with small inline-loop variations),
+  `compiler_core/auto_coverage_{1..12}` (**not** template twins — backend
+  compile-option specs with real imports; need per-example semantic review,
+  not splice).
+- **Arm-style literal residual across all four `branch_coverage`/`auto_coverage`
+  families (scanner blind spot, NEW measurement this wave):** 139 files / 4,097
+  literal `check(true/false)` remain in Conditional/Loop-section arms —
+  app 26 files/939, compiler/coverage 37/1,059, compiler_core 39/1,043,
+  lib 37/1,056. Waves 1-5 fixed only the V2-flagged straight-line sections;
+  the arm-style blocks were out of the scanner's reach. This is the
+  per-example semantic-review queue; a scanner extension to flag literal
+  assertions inside control-flow arms would make it mechanical. Note the
+  recognizer would need a guard for the already-fixed files: after the Z2
+  rewrite the arms contain only assignments, never literal checks.
+- 14 `@tag:in-development` compiler_core `branch_coverage_*` files stay
+  blocked (unchanged).
+- Generated manuals under `doc/06_spec/**/auto_coverage_*_spec.md` left stale,
+  matching the wave-1..5 precedent (`spipe-docgen` needs the self-hosted
+  binary, unavailable in this worktree). Execution verification deferred for
+  the same reason; every spliced file is byte-identical to a file that passed
+  20/20 on hardware.
