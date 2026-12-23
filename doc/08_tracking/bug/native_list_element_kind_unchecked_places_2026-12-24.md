@@ -23,8 +23,12 @@ Repaired on `work/rel100-list-kind-c21f` (fixture `list_match_kinds`, 18 element
 Still open: the struct in an integer place. `rt_alloc` gives a plain pointer that goes into the list without a tag, so its low three bits are 0
 like those of a small integer, and the word alone cannot tell them apart. A tag at the store is not enough: `array_value_abi_contract.md` says
 that struct and class pointers are stored unshifted, and a `[Pt]` passed as `list` shares its slots with the caller, so the typed readers would meet the tag.
-The possible ways are a tag in every array of records (seed, MIR, runtime and every field read change together), or a kind header on record blocks that
-the check can look up. Both change the ABI and need a decision.
+A kind header on record blocks is ruled out by the owner's decision of 2026-12-05, and a check against live addresses is slow and refuses right integers.
+
+Decision 33 (2026-12-24): the static way. In safe code a struct or class value never enters an element of type `Any`: `[Pt]` where `list` is expected, a
+record in a literal that is or becomes a `list`, and `push`, store, `insert` or concat of one are refused by type inference on every lane. Generic `[T]`
+and `unsafe` stay allowed. It narrows rule 3 of decision 20. Stages: a counted warning `W-ANY-RECORD-ELEMENT`, then the repair of the code, then the
+error. Until the error is active this row stays P1.
 
 Release 2f27e95dcbb decodes these places the same way (read; the struct in an i64 place not run there). The narrow integers and `**` are in
 `native_list_element_narrow_integer_and_power_2026-12-24`.
