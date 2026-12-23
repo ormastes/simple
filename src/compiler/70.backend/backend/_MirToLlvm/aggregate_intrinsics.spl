@@ -19,6 +19,12 @@ use std.common.math.ieee754_bits.{math_f64_round_to_f32_bits}
 
 extern fn rt_env_get(key: text) -> text?
 
+fn asm_tied_input_needs_extension(input_type: text, output_type: text) -> bool:
+    """True when the output of an `inout` operand is a wider integer than its input."""
+    if input_type == "i1":
+        return is_integer_type(output_type)
+    is_integer_type(input_type) and is_integer_type(output_type) and natural_alignment(output_type) > natural_alignment(input_type)
+
 fn llvm_inline_asm_rewrite_template(
     asm_template: text, outputs: [MirAsmOperand], inputs: [MirAsmOperand]
 ) -> text:
@@ -928,6 +934,11 @@ impl MirToLlvm:
         var arg_vals: [text] = []
         var arg_i = 0
         for arg in args:
+            if arg_i < sig.params.len():
+                val check_param_ty = sig.params[arg_i]
+                if check_param_ty.? and self.valid_llvm_type(self.llvm_type_text(check_param_ty)) == "void":
+                    arg_i = arg_i + 1
+                    continue
             var arg_ty = self.valid_llvm_type(self.get_operand_type(arg))
             var arg_val = self.translate_operand(arg)
             if arg_i < sig.params.len():
@@ -1138,16 +1149,27 @@ impl MirToLlvm:
 
         for input in inputs:
             var constraint = self.build_input_constraint(input)
+            # The operand keeps its own type: a `u32` in EAX is an i32.
+            val operand_type = self.valid_llvm_type(self.get_operand_type(input.operand))
+            var argument_type = operand_type
             if input.kind == AsmConstraintKind.InOut:
                 var output_index = 0
                 for output in outputs:
                     if output.constraint_index == input.constraint_index:
                         constraint = output_index.to_string()
+                        # `inout(reg) a => o` with a wider `o` shares one register.
+                        # LLVM leaves the bits above `a` undefined, so extend `a`.
+                        val output_type = self.valid_llvm_type(self.get_operand_type(output.operand))
+                        if asm_tied_input_needs_extension(operand_type, output_type):
+                            argument_type = output_type
+                        elif operand_type != output_type and (is_float_type(operand_type) or is_float_type(output_type)):
+                            # A conversion would change the bits that the assembly reads.
+                            self.codegen_error("inline assembly: inout operand {input.constraint_index} has the types {operand_type} and {output_type}; a float operand needs one type for both sides")
                     output_index = output_index + 1
             constraint_parts.push(constraint)
-            val operand_value = self.translate_operand(input.operand)
+            val operand_value = self.value_as_type_signed(self.translate_operand(input.operand), operand_type, argument_type, self.get_operand_unsigned(input.operand))
             arg_values.push(operand_value)
-            arg_types.push(self.native_int())
+            arg_types.push(argument_type)
 
         val no_memory = options.contains("nomem")
         val preserves_flags = options.contains("preserves_flags")
@@ -1198,14 +1220,14 @@ impl MirToLlvm:
             # Single output: capture result directly
             val out_op = outputs[0]
             val out_val = self.translate_operand(out_op.operand)
-            val out_ty = self.native_int()
+            val out_ty = self.valid_llvm_type(self.get_operand_type(out_op.operand))
             val asm_call = "  {out_val} = call {out_ty} asm{asm_flags} \"{llvm_asm_template}\", \"{constraints}\"({arg_list}){memory_attr}"
             self.builder.emit(asm_call)
         else:
             # Multiple outputs: use struct return type
             var out_types: [text] = []
             for out in outputs:
-                out_types.push(self.native_int())
+                out_types.push(self.valid_llvm_type(self.get_operand_type(out.operand)))
             val struct_ty = "{{ " + out_types.join(", ") + " }}"
             val first_out_val = self.translate_operand(outputs[0].operand)
             val tmp_name = "{first_out_val}.asm_ret"
@@ -1215,7 +1237,6 @@ impl MirToLlvm:
             var out_idx = 0
             for out in outputs:
                 val out_val = self.translate_operand(out.operand)
-                val out_ty = self.native_int()
                 self.builder.emit("  {out_val} = extractvalue {struct_ty} {tmp_name}, {out_idx}")
                 out_idx = out_idx + 1
 
@@ -1230,28 +1251,17 @@ impl MirToLlvm:
         self.builder.emit("  {dest_name} = call {ret_ty} {func_val}(i64 {value_val})  ; pipe forward")
 
     me llvm_compose_impl(dest: LocalId, f: MirOperand, g: MirOperand, forward: bool):
-        val dest_id = self.local_id_value(dest)
-        val dest_name = self.get_local(dest_id)
-        val f_val = self.translate_operand(f)
-        val g_val = self.translate_operand(g)
+        val _ = (dest, f, g)
         val dir = if forward: "forward" else: "backward"
-        self.mark_ptr_local(dest_id)
-        self.builder.emit("  {dest_name} = call ptr @__simple_runtime_compose(ptr {f_val}, ptr {g_val})  ; compose ({dir})")
+        self.codegen_error("function composition ({dir}) requires runtime function values (not yet implemented in LLVM backend)")
 
     me llvm_parallel_impl(dest: LocalId, funcs: [MirOperand]):
-        val dest_id = self.local_id_value(dest)
-        val dest_name = self.get_local(dest_id)
-        val count = funcs.len()
-        self.mark_ptr_local(dest_id)
-        self.builder.emit("  {dest_name} = call ptr @__simple_runtime_parallel(i64 {count})  ; parallel ({count} functions)")
+        val _ = (dest, funcs)
+        self.codegen_error("parallel execution requires async runtime (not yet implemented in LLVM backend)")
 
     me llvm_layer_connect_impl(dest: LocalId, l1: MirOperand, l2: MirOperand):
-        val dest_id = self.local_id_value(dest)
-        val dest_name = self.get_local(dest_id)
-        val l1_val = self.translate_operand(l1)
-        val l2_val = self.translate_operand(l2)
-        self.mark_ptr_local(dest_id)
-        self.builder.emit("  {dest_name} = call ptr @__simple_runtime_layer_connect(ptr {l1_val}, ptr {l2_val})  ; layer connect")
+        val _ = (dest, l1, l2)
+        self.codegen_error("layer connection requires ML runtime (not yet implemented in LLVM backend)")
 
     # === Overrides: borrow checking ===
 

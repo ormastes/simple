@@ -4159,7 +4159,7 @@ if [ -z "${resume_stage4_output}" ] && [ -z "${bootstrap_stage2_parent_runtime}"
       echo "Seed/runtime stale (recorded seed input fingerprint changed). Full bootstrap will rebuild Rust."
     else
       if [ "${SIMPLE_ALLOW_STALE_RUST_SEED:-0}" = "1" ]; then
-        echo "WARNING: Seed/runtime stale, not --full-bootstrap; reusing the stale Rust seed because SIMPLE_ALLOW_STALE_RUST_SEED=1. Runtime-side fixes under src/compiler_rust/runtime/** are NOT in this build." >&2
+        echo "WARNING: Seed/runtime stale, not --full-bootstrap; reusing the stale Rust seed because SIMPLE_ALLOW_STALE_RUST_SEED=1. Both runtime-side fixes under src/compiler_rust/runtime/** and compiler-side fixes under src/compiler_rust/compiler/** compiled into Stage 2 are NOT in this build (for example, pre-b5432743bec seeds miscompile Dict.clear() so Stage 2 run leaks recycled scopes). The new Stage 2 will still be refused if check-stage2-interp-scope-reuse fails." >&2
       else
         echo "error: Seed/runtime stale (recorded seed input fingerprint changed) and this is not --full-bootstrap. Refusing to reuse the stale Rust runtime archive: runtime-side edits would be silent no-ops (stage3_links_stale_rust_runtime_archive_runtime_fixes_are_noops_2026-08-17). Re-run with --full-bootstrap, or set SIMPLE_ALLOW_STALE_RUST_SEED=1 to override explicitly." >&2
         exit 1
@@ -5818,7 +5818,16 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         sh "${repo_root}/scripts/check/check-linked-tombstone-refs.shs" "${stage2_bin}" >&2 ||
           stage2_tombstone_status=$? ;;
     esac
+    stage2_scope_reuse_status=0
+    if [ "${stage2_tombstone_status}" -eq 0 ]; then
+      # Reject any Stage 2 whose `run` leaks variables of a finished call
+      # (built by a stale seed older than b5432743bec), even when
+      # SIMPLE_ALLOW_STALE_RUST_SEED=1 bypassed the seed fingerprint check.
+      sh "${repo_root}/scripts/check/check-stage2-interp-scope-reuse.shs" --stage2 "${stage2_bin}" >&2 ||
+        stage2_scope_reuse_status=$?
+    fi
     if [ "${stage2_tombstone_status}" -ne 0 ] ||
+      [ "${stage2_scope_reuse_status}" -ne 0 ] ||
       ! SIMPLE_RT_OBJ_CACHE_DIR="${stage2_cache_absolute}/rt-obj" \
       bootstrap_stage2_sanity_reserve_retry "${stage2_bin}" \
       "$(absolute_path "${stage2_sanity_evidence}")" \

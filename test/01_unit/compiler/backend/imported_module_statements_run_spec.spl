@@ -161,12 +161,26 @@ describe "statements of an imported module":
 
     it "are an error when their module cannot be matched with its use":
         # Without module surfaces `compiler.core` is only a name.
-        val entry = hir_of("app.entry", "use compiler.core.steps\nfn main(): 1\n")
         val steps = hir_of("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
         val none: Dict<text, HirModule> = {}
-        match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(entry, none, {"app.entry": entry, "compiler.frontend.core.steps": steps}):
-            case Ok(_): expect("ran").to_equal("an error")
-            case Err(error): expect(error.message).to_contain("compiler.frontend.core.steps")
+        for use_line in ["use compiler.core.steps", "use compiler.core.steps.\{one\}", "use compiler.core.steps.one"]:
+            val entry = hir_of("app.entry", use_line + "\nfn main(): 1\n")
+            match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(entry, none, {"app.entry": entry, "compiler.frontend.core.steps": steps}):
+                case Ok(_): expect(use_line + ": ran").to_equal(use_line + ": an error")
+                case Err(error):
+                    expect(error.message).to_contain("compiler.frontend.core.steps")
+                    expect(error.message).to_contain("compiler.core.steps")
+
+    it "do not blame an unrelated loaded module sharing only the last name segment":
+        val steps = hir_of("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
+        for use_line in ["use vendor.other.steps", "use vendor.other.steps.one"]:
+            val entry = hir_of("app.entry", use_line + "\nfn main(): 1\n")
+            var blamed = ""
+            for step_ in hir_module_initializations_in_order(entry, [steps]):
+                val step: ModuleInitialization = step_
+                if step.module.name == "compiler.frontend.core.steps":
+                    blamed = step.unmatched_import
+            expect("{use_line}: {blamed}").to_equal("{use_line}: ")
 
     it "are an error when the parser does not know their kind":
         # The seed runs a top-level `loop:`; see

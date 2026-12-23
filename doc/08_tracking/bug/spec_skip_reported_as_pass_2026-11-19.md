@@ -513,3 +513,33 @@ path found one more, `cuda_resident_session_spec.spl`: it returns now when the k
 
 Not converted, because the text is what the case checks: the routing case of `metal_vm_executor_conformance_spec.spl`,
 `metal_debug_session_spec.spl`.
+
+## `else:` printed-skip batch — dynload & daemon_sdk (2026-12-23)
+
+19 vacuous `else: print("SKIP: ...")` branches across 5 system specs now call `skip(name, reason)` from
+`std.nogc_sync_mut.spec` (matching `dynload_macos_system_spec.spl`):
+
+| spec | sites | linux_aarch64 interpreter (`passed / failed / skipped`) |
+|---|---|---|
+| `test/03_system/stdlib/dynload/dynload_freebsd_elf_system_spec.spl` | 1 | `1 / 0 / 1` (`skip in body`) |
+| `test/03_system/stdlib/dynload/dynload_windows_pe_system_spec.spl` | 1 | `9 / 0 / 1` (`skip in body`) |
+| `test/03_system/stdlib/dynload/dynload_linux_elf_system_spec.spl` | 10 | `10 / 0 / 0` |
+| `test/03_system/stdlib/dynload/dynload_simpleos_smf_system_spec.spl` | 4 | `4 / 0 / 0` |
+| `test/03_system/tools/daemon_sdk/daemon_sdk_lock_system_spec.spl` | 3 | `10 / 0 / 0` |
+
+The 2 module-load helper prints inside `_check_process_exists_works()` in `daemon_sdk_lock_system_spec.spl` remain as
+diagnostic prints before returning `false` into `_can_run`. All other printed-skip sites remain open.
+
+## `else:` printed-skip batch — DAP, lint & LSP tool specs (2026-12-24)
+
+80 vacuous `else: print "SKIP: Simple runtime not available"` branches across 16 system specs now call
+`skip(name, "Simple runtime not available")` from `std.nogc_sync_mut.spec`:
+
+- `test/03_system/tools/dap/` (4 files, 5 sites): `dap_breakpoint_system_spec.spl` (2), `dap_stack_trace_system_spec.spl` (1), `dap_stepping_system_spec.spl` (1), `dap_variables_system_spec.spl` (1)
+- `test/03_system/tools/lint/` (3 files, 3 sites): `app_lint_spec.spl` (1), `compiler_lint_spec.spl` (1), `lib_lint_spec.spl` (1)
+- `test/03_system/tools/lsp/` (9 files, 72 sites): `app_lsp_spec.spl`, `compiler_00_15_lsp_spec.spl`, `compiler_20_35_lsp_spec.spl`, `compiler_40_60_lsp_spec.spl`, `compiler_70_lsp_spec.spl`, `compiler_80_99_lsp_spec.spl`, `lib_async_lsp_spec.spl`, `lib_common_lsp_spec.spl`, `lib_nogc_sync_lsp_spec.spl` (8 each)
+
+Verified `_can_run = false` skip verdicts (`passed / failed / skipped`): `dap_breakpoint_system_spec.spl` `0 / 0 / 2`,
+`app_lint_spec.spl` `0 / 0 / 1`, `lib_nogc_sync_lsp_spec.spl` `0 / 0 / 8` (all `skip in body`). The module-level
+`_check_release_binary()` diagnostic prints before returning `false` into `_can_run` remain unchanged, and the rest of
+the printed-skip backlog stays open.

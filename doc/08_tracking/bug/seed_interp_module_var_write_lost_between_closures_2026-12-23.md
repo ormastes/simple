@@ -1,6 +1,6 @@
 # Seed interpreter: a module var write is lost between two closures
 
-Status: open.
+Status: CLOSED on 2026-12-24, checked with a seed built from 2d6841e1801 (evidence/rel100_c21f_seed6_rows_2026-12-24.md).
 
 ```simple
 var counter = 0
@@ -61,4 +61,4 @@ live-bound global sync (including `env.release_scope()`, `mark_nodes_locals`,
 and `ArmReturn`) around `Value::BlockClosure` in
 `src/compiler_rust/compiler/src/interpreter_call/mod.rs`. Regression tests live
 in `src/compiler_rust/compiler/tests/interpreter_block_closure_globals_test.rs`.
-Status remains `open` pending rebuilt seed binary deployment.
+The status was `open` until a seed with the repair was built.
