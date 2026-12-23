@@ -4,7 +4,6 @@
 # Stage3/Stage4 surface bounds.
 
 use compiler.hir.hir.*
-use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_types.{HirType, HirTypeKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.common.diagnostics.span.{Span}
@@ -12,7 +11,8 @@ use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_narrow_init}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_narrow_init}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter.{
@@ -580,13 +580,32 @@ impl InterpreterBackendImpl:
                 match self.eval_expr(dfield.default, ctx):
                     case Ok(dv): fields[dfield.name] = interp_narrow_init(dfield.default, dv, dfield.type_)
                     case Err(e): return Some(Err(e))
+        # `ctx` is the declaring module's here, for an imported type too.
+        val identity = interp_type_identity(type_name, "", ctx)
         if is_class:
             # Allocate in the shared store; return a handle-carrying Value.Object.
             # Copies of this Value copy the int handle, so all holders share the
             # one record -> reference semantics (Task #112).
-            val handle = ctx.env.store.alloc(type_name, fields, hir_symbol_owner_module(ctx.module.name))
-            return Some(Ok(Value.Object(ObjectValue(class_name: type_name, handle: handle))))
-        Some(Ok(Value.Struct(type_name, fields)))
+            val handle = ctx.env.store.alloc(identity, fields)
+            return Some(Ok(Value.Object(ObjectValue(class_name: identity, handle: handle))))
+        Some(Ok(Value.Struct(identity, fields)))
+
+    fn constructor_context(callee: HirExpr, type_name: text, ctx: EvalContext) -> EvalContext:
+        """Where `type_name(...)` is looked up: the module that declares the type
+        the callee names, when several modules declare one of that name
+        (an import alias beside a local type)."""
+        if not ctx.env.has_same_named_types or not ctx.env.same_named_types.has(type_name):
+            return ctx
+        val symbol_id = match callee.kind:
+            case HirExprKind.NamedVar(id, _): id.id
+            case HirExprKind.Var(id): id.id
+            case _: -1
+        if val declared = ctx.module.symbols.get_symbol_raw(symbol_id):
+            val owner = hir_symbol_owner_module(declared.defining_module ?? "")
+            if owner != "" and owner != hir_symbol_owner_module(ctx.module.name):
+                if val declaring = ctx.env.modules_by_name.get(owner):
+                    return self.module_context(declaring, ctx)
+        ctx
 
     fn struct_with_field(stype: text, sf: Dict<text, Value>, field: text, value: Value) -> Value:
         """Copy of a value-type struct with one field replaced (the original is untouched)."""
@@ -931,6 +950,11 @@ impl InterpreterBackendImpl:
     fn resolve_decl_fields_for_type(type_name: text, ctx: EvalContext) -> [HirField]:
         if type_name == "":
             return []
+        if ctx.env.has_same_named_types and type_name.contains("\u001f"):
+            val parts = type_name.split("\u001f")
+            if val declaring = ctx.env.modules_by_name.get(parts[1]):
+                return self.resolve_decl_fields_for_type(parts[0], self.module_context(declaring, ctx))
+            return []
         if ctx.has_struct_index:
             val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
             if s_opt.is_some():
@@ -981,6 +1005,7 @@ impl InterpreterBackendImpl:
                     if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
                         if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
                             owner_name = sinfo.name
+                    owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
                 case _: ()
         if owner_name == "" and rt_heap_ref_wellformed(fbase) and fbase.has_type_ and rt_heap_ref_wellformed(fbase.type_):
             match fbase.type_.kind:
@@ -989,6 +1014,7 @@ impl InterpreterBackendImpl:
                     if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
                         if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
                             owner_name = sinfo.name
+                    owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
                 case _: ()
         if owner_name == "":
             val bname = _interp_plain_var_name(fbase, ctx)

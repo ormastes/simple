@@ -26,7 +26,10 @@ use test.helpers.native_program_run.{native_program_output}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.core.parser.{parser_has_errors, parser_get_errors}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
@@ -52,6 +55,27 @@ fn fl_interpret(source: text) -> text:
     match backend.interpret_hir_module(hir):
         case Ok(BackendResult.Value(Value.String(s))): s
         case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn fl_interpret_two(main_text: text, shapes: text) -> text:
+    """`main` of two modules on the interpreter; the first module runs."""
+    val sources = [SourceFile(path: "main.spl", content: main_text, module_name: "main"), SourceFile(path: "shapes.spl", content: shapes, module_name: "shapes")]
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered["main"], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "no integer"
         case Err(e): "error: " + e.message
 
 fn fl_native(source: text, name: text, count: i64, level: OptLevel) -> text:
@@ -229,6 +253,12 @@ describe "a plain literal that enters an f32 slot is the f32 value":
         it "keeps the table of f32 sources against uses, native":
             val table = file_read("test/fixtures/compiler/f32_literal/source_by_use.spl")
             expect(native_program_output(table + "\nfn main() -> i64:\n    print table()\n    0\n", "f32_source_by_use")).to_equal(FL_TABLE_NATIVE)
+
+    it "rounds the f32 field and keeps the f64 field of two same-named structs":
+        # Two modules declare `struct P`; a type is found by the module that
+        # declares it. Interpreter only: no spec helper links two modules.
+        val dir = "test/fixtures/compiler/f32_literal/same_named/"
+        expect(fl_interpret_two(file_read(dir + "main.spl"), file_read(dir + "shapes.spl"))).to_equal("91111111111")
 
     it "and a dict of f64 stays exact":
         expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(d64())"])).to_equal("1")
