@@ -1504,6 +1504,13 @@ pub fn interp_wrap_narrow_result(result: Result<Value, BackendError>, code: i64)
         case Ok(Value.Int(v)): Ok(Value.Int(narrow_int_wrap(v, code)))
         case _: result
 
+# The result of f32 arithmetic: `Value.Float` stores an f64, so the result is
+# rounded to f32 as native code does (16777216.0 + 1.0 is 16777216.0).
+pub fn interp_round_f32_result(result: Result<Value, BackendError>) -> Result<Value, BackendError>:
+    match result:
+        case Ok(Value.Float(f)): Ok(Value.Float((f as f32) as f64))
+        case _: result
+
 # A value stored in a slot of type `slot`. 0..127 fits every narrow type.
 pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
     match value:
@@ -1512,6 +1519,10 @@ pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
                 return value
             val code = hir_narrow_int_code(slot)
             if code == 0: value else: backend_value_int_v1(narrow_int_wrap(v, code))
+        case Value.Float(f):
+            match slot.kind:
+                case HirTypeKind.Float(bits): (if bits == 32: Value.Float((f as f32) as f64) else: value)
+                case _: value
         case _: value
 
 # True when `init` builds an array whose elements were never stored in a narrow
@@ -1527,6 +1538,7 @@ fn interp_builds_wide_elements(init: HirExpr) -> bool:
 pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
     match value:
         case Value.Int(v): v < 0 or v >= 128
+        case Value.Float(_): true
         case Value.Array(_): interp_builds_wide_elements(init)
         case Value.Tuple(_): true
         case _: false
@@ -1535,7 +1547,7 @@ pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
 # builds. An optional slot is left alone: native code keeps the wide value there.
 pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
     match slot.kind:
-        case HirTypeKind.Int(_, _): interp_narrow_to_slot(value, slot)
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_narrow_to_slot(value, slot)
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
             if not interp_builds_wide_elements(init) or not interp_admits_narrow_int_slot(element):
                 return value
@@ -1557,6 +1569,31 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
                         narrowed.push(interp_narrow_init(interp_part_init(init, at), item, slots[at]))
                     Value.Tuple(narrowed)
                 case _: value
+        # f32 values only: a narrow integer in a dict or an optional keeps its
+        # wide value here, as before.
+        case HirTypeKind.Dict(_, dict_value):
+            match value:
+                case Value.Dict(entries):
+                    val wide: Dict<text, Value> = entries
+                    var rounded: Dict<text, Value> = {}
+                    for key in wide.keys():
+                        rounded[key] = interp_round_f32_slot(wide[key], dict_value)
+                    Value.Dict(rounded)
+                case _: value
+        case HirTypeKind.Optional(payload): interp_round_f32_slot(value, payload)
+        case _: value
+
+# `value` rounded when `slot` is f32; every other slot keeps it.
+fn interp_round_f32_slot(value: Value, slot: HirType) -> Value:
+    # `Some(0.1)` into an `f32?`: the payload is the value that enters.
+    match value:
+        case Value.Option(present):
+            if val payload = present:
+                return Value.Option(Some(interp_round_f32_slot(payload, slot)))
+            return value
+        case _: ()
+    match slot.kind:
+        case HirTypeKind.Float(bits): (if bits == 32: interp_narrow_to_slot(value, slot) else: value)
         case _: value
 
 # The expression that builds part `at` of `init`; `init` when it has none.
@@ -2196,6 +2233,9 @@ impl InterpreterBackendImpl:
             match param.type_.kind:
                 case HirTypeKind.Int(bits, _):
                     if bits < 64:
+                        bound = interp_narrow_to_slot(value, param.type_)
+                case HirTypeKind.Float(bits):
+                    if bits == 32:
                         bound = interp_narrow_to_slot(value, param.type_)
                 case _: ()
             ctx.env.define(param.name, bound)
@@ -3607,7 +3647,22 @@ impl InterpreterBackendImpl:
             case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, false, false)
             case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, false, false)
             case _: Err(BackendError.not_implemented("assignment operator not implemented"))
-        if target.has_type_: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_)) else: combined
+        if not target.has_type_:
+            # `a += 1.0` on a declared f32 variable: the target carries no
+            # type, the binding does.
+            match combined:
+                case Ok(Value.Float(_)):
+                    if val declared = self.resolve_assign_slot_type(target, ctx):
+                        match declared.kind:
+                            case HirTypeKind.Float(bits):
+                                if bits == 32:
+                                    return interp_round_f32_result(combined)
+                            case _: ()
+                case _: ()
+            return combined
+        match target.type_.kind:
+            case HirTypeKind.Float(bits): (if bits == 32: interp_round_f32_result(combined) else: combined)
+            case _: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_))
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:
