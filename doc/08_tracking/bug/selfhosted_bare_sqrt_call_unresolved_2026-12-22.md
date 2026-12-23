@@ -1,6 +1,6 @@
 # Self-hosted compiler: `sqrt(x)` is an unresolved name
 
-**Status:** VERIFICATION PENDING (P2): fixed in source by PR #19616, not yet run on a self-hosted compiler built from it
+**Status:** CLOSED (P2) 2026-12-23: verified on a Stage 2 that has the fix, see [the evidence](../evidence/bugclose_c2_2026-12-23.md)
 **Date:** 2026-12-22
 
 ```simple

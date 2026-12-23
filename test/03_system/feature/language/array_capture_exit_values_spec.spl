@@ -2,6 +2,17 @@
 # @req TODO-1139
 # Array capture values across early exits and nested closure calls.
 use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+# What the compiler says about `source`; a captured write must not compile.
+fn _diagnostics(source: text) -> text:
+    val ast = parse_full_frontend(source, "probe.spl", "probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename("probe.spl")
+    lowering.lower_module(ast)
+    lowering.diagnostic_messages.join("\n")
 
 fn save_length(items: [i64]) -> fn() -> i64:
     \: items.len()
@@ -68,9 +79,16 @@ describe "array capture by value (todo 1139)":
     it "reads the creation value when defer calls the closure at block exit":
         expect(capture_on_defer()).to_equal(7)
 
-    it "starts every mutating call from the captured array":
+    it "refuses a push on the captured array":
+        val source = "fn probe() -> i64:\n    var items = [7, 11]\n    val length_after_push = \\: items.push(5).len()\n    length_after_push()\n"
+        expect(_diagnostics(source)).to_contain("cannot assign to captured variable `items` inside a closure through `push` (line 3)")
+
+    it "starts every call from the captured array when the closure changes its own copy":
         var items = [7, 11]
-        val length_after_push = \: items.push(5).len()
+        val length_after_push = \:
+            var own = items
+            own.push(5)
+            own.len()
         expect(length_after_push()).to_equal(3)
         expect(length_after_push()).to_equal(3)
         expect(items.len()).to_equal(2)

@@ -1,6 +1,6 @@
 # Untyped gzip byte reader dispatch
 
-Status: CLOSED 2026-12-23 (native run on the admitted Stage 2 passes).
+**Status:** CLOSED (2026-12-23). A program built by rc.78 converts the byte and parses the text.
 
 Commit b402f7d6e99 typed the gzip reader argument and extracted an explicit
 `[u8]` match binding. This preserves production behavior but bypasses the
@@ -21,3 +21,10 @@ The shared native fixture and qualification limitations are documented in
 `gzip_optional_collection_payload_provenance_2026_10_21.md`. Exact byte values
 139 and 255, a nil reader, erased text parsing, and raw integer conversion are
 asserted. All behavioral checks remain UNRUN until an admitted producer exists.
+
+## 2026-12-23: checked in native code
+
+`test/02_integration/compiler/backend/erased_byte_reader_native_spec.spl` builds a small program with rc.78
+(pure-Simple Stage 2, linux aarch64, LLVM). Through a `data` parameter without a type, `data[i].to_i64()` gives 139
+and 255 for bytes, -1 for nil, 139 for the text "139" and 139 for the integer. The shared probe named above stopped
+on an optional collection check before it came to the reader, so this fixture contains only the reader.

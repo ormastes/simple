@@ -1,6 +1,6 @@
 # Host-bound authority to acquire a fresh platform-owned task boundary.
 # This transport sidecar does not change the compiler task/cache identity.
-use std.common.build_manager.contracts.{builder_digest_valid_v1, builder_identifier_valid_v1}
+use std.common.build_manager.contracts.{builder_digest_valid_v1, builder_identifier_valid_v1, builder_text_valid_v1}
 use std.common.build_manager.codec.{BuilderWireReaderV1, builder_wire_line_v1}
 
 struct BuilderCapacityRequestV1:
@@ -39,9 +39,20 @@ fn builder_capacity_request_decode_v1(payload: text,
 export BuilderCapacityRequestV1, builder_capacity_request_encode_v1, builder_capacity_request_decode_v1
 
 fn builder_linux_parent_receipt_encode_v1(value: BuilderLinuxParentReceiptV1) -> text:
+    builder_linux_parent_receipt_encode_at_v2(value, "/sys/fs/cgroup")
+
+# The expected directory comes from the admitted stream launch, never from
+# the receipt. Match the native owner's canonical Linux path components.
+fn builder_linux_parent_receipt_encode_at_v2(value: BuilderLinuxParentReceiptV1,
+        delegated_path: text) -> text:
+    if not delegated_path.starts_with("/") or delegated_path.ends_with("/") or
+            delegated_path.contains("//") or delegated_path.contains("\\") or
+            delegated_path.contains("/./") or delegated_path.ends_with("/.") or
+            delegated_path.contains("/../") or delegated_path.ends_with("/..") or
+            not builder_text_valid_v1(value.path): return ""
     if not builder_digest_valid_v1(value.identity_digest) or
             not builder_identifier_valid_v1(value.host_id) or
-            value.path != "/sys/fs/cgroup/simple-parent-" + value.identity_digest or
+            value.path != delegated_path + "/simple-parent-" + value.identity_digest or
             value.device < 0 or value.device > 99999999999999999 or
             value.inode < 1 or value.inode > 99999999999999999: return ""
     "SIMPLE-LINUX-PARENT-1\n" + builder_wire_line_v1(value.identity_digest) +
@@ -50,6 +61,10 @@ fn builder_linux_parent_receipt_encode_v1(value: BuilderLinuxParentReceiptV1) ->
 
 fn builder_linux_parent_receipt_decode_v1(payload: text,
         identity: text, host: text) -> Result<BuilderLinuxParentReceiptV1, text>:
+    builder_linux_parent_receipt_decode_at_v2(payload, identity, host, "/sys/fs/cgroup")
+
+fn builder_linux_parent_receipt_decode_at_v2(payload: text,
+        identity: text, host: text, delegated_path: text) -> Result<BuilderLinuxParentReceiptV1, text>:
     var reader = BuilderWireReaderV1.create(payload)
     if reader.scalar() != "SIMPLE-LINUX-PARENT-1": return Err("invalid Linux parent receipt header")
     val task_identity = reader.scalar()
@@ -59,11 +74,12 @@ fn builder_linux_parent_receipt_decode_v1(payload: text,
     val inode = reader.number(99999999999999999, false)
     val value = BuilderLinuxParentReceiptV1(task_identity, host_id, path, device, inode)
     if reader.reason != "": return Err(reader.reason)
-    if builder_linux_parent_receipt_encode_v1(value) != payload or
+    if builder_linux_parent_receipt_encode_at_v2(value, delegated_path) != payload or
             task_identity != identity or host_id != host:
         return Err("Linux parent receipt identity, host or resource differs")
     Ok(value)
 
+export builder_linux_parent_receipt_encode_at_v2, builder_linux_parent_receipt_decode_at_v2
 export BuilderLinuxParentReceiptV1, builder_linux_parent_receipt_encode_v1, builder_linux_parent_receipt_decode_v1
 
 struct BuilderCapacitySettlementV1:

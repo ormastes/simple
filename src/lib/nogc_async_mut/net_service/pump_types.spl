@@ -1,0 +1,134 @@
+#![allow(primitive_api)] # plan section 4.1 interface: connection ids, pump-clock milliseconds and byte counts in actions and peer records
+# Values and the session handlers shared by the service pump (plan section 4.1).
+#
+# A protocol is a sans-I/O state machine: it receives bytes and clock values
+# and answers with actions. It never sees a socket.
+
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent}
+
+pub enum SvcAction:
+    Send(data: [u8])
+    Close(reason: text)
+    Listen(addr: text, kind: i64)
+    Connect(addr: text, kind: i64, timeout_ms: i64)
+    CloseListener(listener_id: i64)
+    SetDeadline(at_ms: i64)
+    PauseRead(paused: bool)
+    ReceiveSize(bytes: i64)
+    Wake(conn_id: i64)
+    IdleTimeout(ms: i64)
+    LoginDelay(ms: i64)
+    Authenticated(principal: text)
+    AuthFailed(principal: text)
+
+# The socket of a connection slot, for a probe of the socket itself (has the
+# client left?) right before a service makes something final; never read,
+# write or close through it. A session keeps this object, not the number:
+# the pump sets `fd` to -1 when the connection ends, so a late probe never
+# meets the next client of the descriptor.
+pub class SvcSocket:
+    fd: i64
+
+pub struct SvcPeer:
+    conn_id: i64
+    # The connection that asked for this one (Listen/Connect); 0 = none.
+    parent_id: i64
+    listener_id: i64
+    kind: i64
+    peer_addr: text
+    local_addr: text
+    opened_ms: i64
+    socket: SvcSocket
+
+# Why `on_deadline` is called. After Login and Idle the pump closes the
+# connection (a goodbye may be sent); Drain is called once when the service
+# starts to drain; Own is the session's SetDeadline, Wake a relative's Wake.
+# InputEnd: the client has finished sending (a half close); what the session
+# sends now is still delivered, then the pump closes the connection.
+pub enum SvcDeadline:
+    Login
+    Idle
+    Own
+    Wake
+    Drain
+    InputEnd
+
+pub enum SvcChildPhase:
+    Listening
+    Opened
+    Closed
+    # A Listen or Connect did not work; there is no listener or connection.
+    Failed
+    # A limit refused one connection on a child listener. The listener and
+    # the other children are untouched: not the end of a transfer.
+    Refused
+
+# `error` carries the failure (Failed) or the close reason (Closed).
+# `local_addr` carries the bound address, so a passive port can be announced.
+pub struct SvcChildEvent:
+    phase: SvcChildPhase
+    kind: i64
+    listener_id: i64
+    conn_id: i64
+    local_addr: text
+    # Address of the other side (Opened, Closed, Refused); "" otherwise.
+    peer_addr: text
+    error: text
+
+# `now_ms` is the pump clock: it starts at the wall time of the pump and never
+# steps, so deadlines survive a clock change. Use it for SetDeadline only;
+# read the wall clock for expiry dates and audit entries.
+#
+# One session per connection SLOT, as function values over one session object:
+# the factory `fn(slot: i64) -> SvcSession` runs once per slot, creates the
+# object and returns lambdas that call its methods. `on_open` then starts every
+# connection that gets the slot and must reset the object in place (clear and
+# push; a field assigned a new array or text keeps the old one allocated).
+# What must not pass from one client to the next (login, attempts, deadlines,
+# pause, queues) is kept and cleared by the pump, not by the session. (A
+# generic pump over a session trait does not build natively, see
+# test/03_system/net_service/generic_dispatch_main.spl.)
+#
+# `ReceiveSize(bytes)` sets the size of the following receives, 1..65536; a
+# new connection starts with 4096. Ask for more on a data connection only:
+# on rc.78 every receive costs memory in proportion to the size asked for.
+#
+# A connection with an open child (a control connection during a transfer) is
+# not idle; the child's own idle timeout bounds it. `SetDeadline(now_ms)`
+# wakes the session itself at the next turn of the pump. `IdleTimeout(ms)`
+# tells the pump that the service makes the client wait that long before a
+# login answer (the throttle): the time is added to the connection's login
+# deadline, at most one minute per action and `max_auth_attempts` minutes in
+# all. `IdleTimeout(ms)`
+# replaces `idle_timeout_ms` for this connection until it ends (a data
+# connection sets the limit of a stalled transfer); 0 or less restores it. `Wake(conn_id)` makes
+# the pump call `on_deadline` of the own parent or of an own child at the next
+# turn, once however often it was asked; any other id, and the id of an ended
+# connection, is ignored. A wake does not change the target's own deadline.
+#
+# `pending_frame_bytes` returns the bytes of an incomplete frame the session
+# still holds. The pump closes the connection when this passes
+# SvcLimits.max_frame_bytes.
+pub struct SvcSession:
+    on_open: fn(SvcPeer, i64) -> [SvcAction]
+    on_bytes: fn([u8], i64) -> [SvcAction]
+    on_sent: fn(i64, i64, i64) -> [SvcAction]
+    on_deadline: fn(SvcDeadline, i64) -> [SvcAction]
+    on_child: fn(SvcChildEvent, i64) -> [SvcAction]
+    on_close: fn(text, i64) -> ()
+    pending_frame_bytes: fn() -> i64
+
+# What the pump core asks the I/O shell to do. Not part of the service API.
+# Parent id 0 means the service itself.
+pub enum PumpOp:
+    Recv(conn_id: i64, size: i64)
+    # The next `size` bytes of the connection's send queue.
+    Write(conn_id: i64, size: i64)
+    Drop(conn_id: i64)
+    OpenListener(parent_id: i64, addr: text, kind: i64)
+    DropListener(parent_id: i64, listener_id: i64)
+    DropListenersOf(parent_id: i64)
+    Dial(parent_id: i64, addr: text, kind: i64, timeout_ms: i64)
+    Audit(event: SvcAuditEvent)
+
+export SvcDeadline, SvcAction, SvcPeer, SvcSocket, SvcChildPhase, SvcChildEvent, SvcSession, PumpOp

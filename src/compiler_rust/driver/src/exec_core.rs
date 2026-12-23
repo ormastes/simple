@@ -2272,12 +2272,12 @@ fn expr_escapes_enclosing_fn(expr: &simple_parser::ast::Expr) -> bool {
         }
         E::FString { parts, .. } => parts.iter().any(|p| match p {
             FStringPart::Literal(_) => false,
-            FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_escapes_enclosing_fn(e),
+            FStringPart::Expr(e) => expr_escapes_enclosing_fn(e),
         }),
         E::I18nTemplate { parts, args, .. } => {
             parts.iter().any(|p| match p {
                 FStringPart::Literal(_) => false,
-                FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_escapes_enclosing_fn(e),
+                FStringPart::Expr(e) => expr_escapes_enclosing_fn(e),
             }) || args.iter().any(|(_, e)| expr_escapes_enclosing_fn(e))
         }
         E::DoBlock(stmts) | E::UnsafeBlock(stmts, _) => stmts.iter().any(stmt_escapes_enclosing_fn),

@@ -1,0 +1,35 @@
+#!/bin/sh
+# spl_panic must end the process with code 1 while the main thread is blocked
+# in a stdio read of stdin, keep text already printed, and still run exit
+# handlers when no thread blocks it (runtime_panic_exit_test.c). Both owners of
+# spl_panic are checked: runtime_legacy_core.c and runtime.c.
+# Last stdout line: PASS / FAIL / ERROR - nothing was checked. Exit 0 / 1 / 2.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd) || exit 2
+cc=${CC:-clang}
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR - nothing was checked (no compiler: $cc)"; exit 2; }
+out=$(mktemp -d "${TMPDIR:-/tmp}/rt-panic-exit.XXXXXX") || exit 2
+trap 'rm -rf "$out"' EXIT
+rt="$root/src/runtime"
+flags="-std=gnu11 -D_GNU_SOURCE -O1 -w -ffunction-sections -fdata-sections -I$rt -Wl,--gc-sections"
+native="$rt/runtime_native.c $rt/runtime_legacy_core.c $rt/runtime_memtrack.c $rt/runtime_simd_utf8.c $rt/runtime_db.c"
+bad=0
+for owner in legacy_core hosted; do
+    case $owner in legacy_core) sources=$native ;; *) sources="$rt/runtime.c $rt/runtime_memtrack.c" ;; esac
+    # shellcheck disable=SC2086
+    if ! "$cc" $flags "$rt/../../test/01_unit/runtime/runtime_panic_exit_test.c" $sources -lm -lpthread -ldl -o "$out/$owner" >"$out/log" 2>&1; then
+        grep -E 'error|undefined' "$out/log" | head -10
+        echo "ERROR - nothing was checked (build failed: $owner)"
+        exit 2
+    fi
+    # The writer end stays open and silent, so the read of stdin blocks.
+    sleep 8 | SIMPLE_LOG_DIR="$out" timeout 5 "$out/$owner" hang >"$out/hang.txt" 2>/dev/null &
+    wait $!; hang=$?
+    SIMPLE_LOG_DIR="$out" timeout 5 "$out/$owner" handler >"$out/handler.txt" 2>/dev/null </dev/null; handler=$?
+    grep -q buffered "$out/hang.txt" || hang="$hang, printed text lost"
+    grep -q 'handler ran' "$out/handler.txt" || handler="$handler, exit handler skipped"
+    echo "$owner: blocked reader exit $hang; no reader exit $handler"
+    [ "$hang" = 1 ] && [ "$handler" = 1 ] || bad=1
+done
+[ "$bad" -eq 0 ] || { echo "FAIL - a panic did not end the process correctly"; exit 1; }
+echo "PASS - 2 owners checked, a panic ends the process while stdin is being read"

@@ -3,7 +3,7 @@
 **Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 
 **Priority:** P2 · **Status:** fix-implemented-verification-pending ·
-**Ratchet:** `scripts/check/check-class-field-dict-bracket-read.shs`
+**Ratchet:** retired 2026-12-23; the check is `test/01_unit/compiler/50.mir/class_field_array_dict_index_read_native_spec.spl`
 
 ## Premise
 
@@ -78,3 +78,11 @@ Consequences:
 - `test/01_unit/compiler/50.mir/class_field_array_dict_index_read_spec.spl` (seed `<tip-seed>` interp): `PASS` (`7/7`, `rc=0`).
 - `test/fixtures/compiler/class_field_array_dict/main.spl` (seed `<tip-seed>` interp only; NOT native proof): `PASS` (`CLASS_FIELD_ARRAY_DICT_PASS|checks=21`, `rc=0`).
 - Added explicit `bug_acceptance`, non-vacuous `bug_scope_selectors` (`seed_interp`, `ratchet_shell`, `native_build`), fresh `bug_acceptance_receipts`, and active `bug_blockers` (`blk_s4_ratchet_358_gt_237`, `blk_s4_native_fixture_pending`).
+
+## 2026-12-23 — ratchet retired
+
+- `test/01_unit/compiler/50.mir/class_field_array_dict_index_read_native_spec.spl` builds the fixture with a self-hosted compiler and runs it:
+  1/1 with rc.78 (Stage 2, LLVM), 21 checks. Cranelift passed on 2026-12-22.
+- As planned under "Verification plan" 3, the ratchet script, its baseline and its two registrations
+  are deleted. Bracket reads of array values need no migration.
+- Open: one run of the same spec with a Stage 3 compiler (`SIMPLE_NATIVE_COMPILER`).

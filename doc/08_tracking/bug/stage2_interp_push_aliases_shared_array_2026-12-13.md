@@ -1,7 +1,7 @@
 # Stage 2 interpreter: `push` mutates an array shared with another binding
 
 **Filed:** 2026-12-13 (lane sub4-s2-rss, Fable review of `work/sub4-s2-rss-20261213`)
-**Status:** fixed (2026-12-14, branch work/sub4-s2-push-own-20261213; see bug db close_evidence row)
+**Status:** verification_pending (reopened 2026-12-19, synced with bug shard; `blk_c21fb_push` pending `interpreter_backend_walker_slice1_spec.spl` on Stage 2; prior fix 2026-12-14 on work/sub4-s2-push-own-20261213)
 **Area:** self-hosted backend interpreter (`src/compiler/70.backend/backend/interpreter_control.spl`, `push`/`append` arm)
 
 On Stage 2 the interpreter keeps a binding's array as a native `[Value]` handle,

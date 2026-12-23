@@ -110,7 +110,7 @@ use std.gc_async_mut.gpu.engine2d.vulkan_context_admission.{
     vulkan_context_admission_without_backend
 }
 use std.common.render_scene.executor.{effect_engine_override_code}
-use std.common.encoding.sfnt.{OtFont, OtTable}
+use std.common.encoding.sfnt.{OtFont, OtTable, font_face_spec_path, font_face_spec_index, sfnt_is_ttc, parse_ttc_offset_table}
 use std.common.encoding.sfnt_kern.{sfnt_blob_line_metric_units, sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.sfnt_glyf.{
     SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE,
@@ -122,6 +122,7 @@ use std.common.encoding.sfnt_glyf.{
     sfnt_rasterize_glyph_baseline_aligned
 }
 use std.common.encoding.utf8.{text_codepoints}
+use std.common.string_core.{text_is_ascii}
 
 # @allow(primitive_api): shared destructive-failure predicate for the vulkan and cuda_vulkan font arms
 pub fn engine2d_vulkan_font_evidence_destructive(evidence: VulkanFontCompositeEvidence) -> bool:
@@ -947,7 +948,7 @@ fn _e2d_abs_f64(v: f64) -> f64:
 
 pub fn engine2d_sfnt_resolve_path(font_path: text) -> text:
     if font_path != "":
-        if file_exists(font_path):
+        if file_exists(font_face_spec_path(font_path)):
             return font_path
         return ""
     val reg_path = selected_font_asset_local_path_for_identity("NOTOSANS")
@@ -961,6 +962,38 @@ pub fn engine2d_sfnt_resolve_path(font_path: text) -> text:
         return bungee_path
     ""
 
+# ponytail: resolved once per process, so a font installed later needs a restart;
+# drop the memo on a font-change event if one is added.
+var _e2d_hangul_face_checked: bool = false
+var _e2d_hangul_face: text = ""
+
+fn _e2d_hangul_face_path() -> text:
+    if _e2d_hangul_face_checked:
+        return _e2d_hangul_face
+    _e2d_hangul_face_checked = true
+    for face in [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#1",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc#0",
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+        "C:/Windows/Fonts/malgun.ttf"
+    ]:
+        if _e2d_sfnt_load_slot(face) >= 0:
+            _e2d_hangul_face = face
+            return face
+    ""
+
+pub fn engine2d_sfnt_resolve_text_path(primary: text, value: text) -> text:
+    if text_is_ascii(value):
+        return primary
+    for cp in text_codepoints(value):
+        if (cp >= 0x1100 and cp <= 0x11ff) or
+            (cp >= 0x3130 and cp <= 0x318f) or
+            (cp >= 0xa960 and cp <= 0xa97f) or
+            (cp >= 0xac00 and cp <= 0xd7ff):
+            val face = _e2d_hangul_face_path()
+            return if face == "": primary else: face
+    primary
+
 fn _e2d_sfnt_load_slot(path: text) -> i64:
     if path == "":
         return -1
@@ -970,14 +1003,17 @@ fn _e2d_sfnt_load_slot(path: text) -> i64:
             return ci
         ci = ci + 1
     var blob: [u8] = []
-    match file_read_bytes_result(path):
+    match file_read_bytes_result(font_face_spec_path(path)):
         Ok(b):
             blob = b
         Err(_):
             return -1
     if blob.len() < 12:
         return -1
-    val font_opt = sfnt_glyf_parse_offset_table(blob)
+    val font_opt = if sfnt_is_ttc(blob):
+        parse_ttc_offset_table(blob, font_face_spec_index(path))
+    else:
+        sfnt_glyf_parse_offset_table(blob)
     var parsed_font = OtFont(blob: [], tables: [])
     var has_font = false
     match font_opt:
@@ -5540,7 +5576,7 @@ class Engine2D with DrawIrRenderTarget:
             self._store_cuda_vulkan(cv)
         elif val Some(metal) = self._metal_primitive_target():
             var metal_typed: MetalBackend = metal
-            emu_draw_rounded_rect_outline(metal_typed, x, y, w, h, radius, color, thickness)
+            metal_typed.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
             self._store_metal(metal_typed)
         elif val Some(directx) = self._directx_primitive_target():
             var directx_typed: DirectXBackend = directx
@@ -6053,6 +6089,8 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, true)
+        if self.backend_name() == "metal" and layer.backend_name() == "metal":
+            return self._metal_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, true)
         if self.backend_name() == "directx" and layer.backend_name() == "directx":
             if val Some(ldx) = layer._directx_primitive_target():
                 var ldx_typed: DirectXBackend = ldx
@@ -6109,6 +6147,8 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, false)
+        if self.backend_name() == "metal" and layer.backend_name() == "metal":
+            return self._metal_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, false)
         if self.backend_name() == "directx" and layer.backend_name() == "directx":
             if val Some(ldx) = layer._directx_primitive_target():
                 var ldx_typed: DirectXBackend = ldx
@@ -6142,6 +6182,21 @@ class Engine2D with DrawIrRenderTarget:
                     lvk.d_framebuffer, dst_x, dst_y, width, height, opacity_milli)
                 self.vulkan_backend = Some(vk)
                 self.backend = vk
+                return restored
+        false
+
+    # Metal twin of the device layer composites: both surfaces share one device.
+    # False before submission leaves the framebuffer untouched.
+    me _metal_composite_layer(layer: Engine2D, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32, css_group: bool) -> bool:
+        if val Some(lmetal) = layer._metal_primitive_target():
+            if val Some(metal) = self._metal_primitive_target():
+                var lmetal_typed: MetalBackend = lmetal
+                var metal_typed: MetalBackend = metal
+                if lmetal_typed.w != width or lmetal_typed.h != height:
+                    return false
+                val restored = metal_typed.draw_layer_device(lmetal_typed, dst_x, dst_y, opacity_milli, css_group)
+                layer._store_metal(lmetal_typed)
+                self._store_metal(metal_typed)
                 return restored
         false
 
@@ -6248,7 +6303,7 @@ class Engine2D with DrawIrRenderTarget:
             self.backend = vulkan_typed
         elif val Some(metal) = self._metal_primitive_target():
             var metal_typed: MetalBackend = metal
-            emu_draw_image_scaled_blend(metal_typed, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            metal_typed.draw_image_scaled_blend(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             self._store_metal(metal_typed)
         elif val Some(directx) = self._directx_primitive_target():
             var directx_typed: DirectXBackend = directx
@@ -6340,7 +6395,12 @@ class Engine2D with DrawIrRenderTarget:
             self._store_cuda_vulkan(cv_typed)
         elif val Some(metal) = self._metal_primitive_target():
             var metal_typed: MetalBackend = metal
-            emu_draw_shadow_rect(metal_typed, x, y, w, h, offset_x, offset_y, blur_r, color)
+            if not metal_typed.draw_shadow_rect_device(x, y, w, h, offset_x, offset_y, blur_r, color):
+                if metal_typed.initialized:
+                    emu_draw_shadow_rect(metal_typed, x, y, w, h, offset_x, offset_y, blur_r, color)
+                else:
+                    # A lost device: a mirrored backend still paints its mirror.
+                    metal_typed.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
             self._store_metal(metal_typed)
         elif val Some(directx) = self._directx_primitive_target():
             var directx_typed: DirectXBackend = directx
