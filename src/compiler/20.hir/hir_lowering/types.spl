@@ -1232,7 +1232,19 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
         case _: ()
     match declared.kind:
         case HirTypeKind.Float(_): hir_float_element_literal_v1(value, declared)
-        case HirTypeKind.Optional(inner): hir_float_slot_literal_v1(value, inner)
+        case HirTypeKind.Optional(inner):
+            # `Some([3])` / `Some(3)`: the payload is the value that enters.
+            match value.kind:
+                case HirExprKind.Call(callee, call_args, type_args):
+                    val wraps = match callee.kind:
+                        case HirExprKind.NamedVar(_, callee_name): callee_name == "Some"
+                        case _: false
+                    if wraps and call_args.len() == 1:
+                        val payload: HirCallArg = call_args[0]
+                        val entered = HirCallArg(has_name: payload.has_name, name: payload.name, value: hir_float_slot_literal_v1(payload.value, inner), span: payload.span)
+                        return HirExpr(kind: HirExprKind.Call(callee, [entered], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: ()
+            hir_float_slot_literal_v1(value, inner)
         case HirTypeKind.Tuple(parts):
             match value.kind:
                 case HirExprKind.TupleLit(items):
@@ -1262,6 +1274,11 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
                     HirExpr(kind: HirExprKind.ArrayLit(converted, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case HirExprKind.ArrayRepeat(fill, count, fill_type):
                     HirExpr(kind: HirExprKind.ArrayRepeat(hir_float_element_literal_v1(fill, element), count, fill_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case HirExprKind.Binary(binary_op, left, right):
+                    # `[3] + [4]`: both sides enter the array slot.
+                    match binary_op:
+                        case HirBinOp.Add: HirExpr(kind: HirExprKind.Binary(binary_op, hir_float_slot_literal_v1(left, declared), hir_float_slot_literal_v1(right, declared)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        case _: value
                 case _: value
         case _: value
 
