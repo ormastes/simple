@@ -9,8 +9,8 @@ Source: bc8db009e4d4952045838448046d2ab192d73edf.
 | Check | Fixed | Fix (ce8d7997bc3) undone |
 |---|---|---|
 | `boot_codepoint_probe_spec.spl`, S2C | 2/2 | see below |
-| `boot_text_probe_spec.spl`, S2C | 4/4 | |
-| `text_codepoint_contract_spec.spl`, seed | 1/1 | |
+| `boot_text_probe_spec.spl`, S2C | 4/4 | arm64 and x86_32 do not link; x86_64 (built by the seed) prints four wrong characters (bugclose_q1_2026-12-23.md) |
+| `text_codepoint_contract_spec.spl`, seed | 1/1 | not run; it tests the shared function on the host, not its use in the boot files |
 | `codepoint`, riscv64 OpenSBI | right (dff49b966f4692cd) | does not link |
 | `codepoint`, riscv32 `-kernel` | right (0527efa0bdae526d) | does not link |
 | `codepoint`, arm32 `-kernel` | right (2e5ef59ea297b8f7) | not run |
