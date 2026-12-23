@@ -28,16 +28,19 @@ acknowledged commits survived `kill -9` in three of three rounds).
 ## 2. Missing protocol features
 
 - TLS: SSLRequest is answered with `N`. Statements and data are plaintext.
-- Extended query protocol (Parse/Bind/Execute/Sync): SQLSTATE 0A000 and close.
-  JDBC, pgx, asyncpg and server-side prepared statements need it.
-- `SET`, `SHOW`, `pg_catalog`, COPY and CancelRequest.
-- No per-user permissions.
-- No independent client was tried: psql, psycopg and pgbench are not installed
-  here. The test client was a raw-socket Python script.
+- `SET`, `SHOW` (except `SHOW server_stats`), `pg_catalog` and COPY.
+- CancelRequest is counted but not acted on: one loop runs each statement to its
+  end, so a request is not seen before then.
+- Per-user permissions are all or read-only; none per table.
+- psql, psycopg, JDBC and pgbench were not tried: they are not installed here.
+
+Done on 2026-12-23: the extended query protocol (prepared statements,
+parameters, text and binary), read-only users and `SHOW server_stats`. Checked
+with Node `pg` 8.23 (13 checks) and Go `lib/pq` 1.12 and `pgx` 5.13 (11 checks);
+those test programs are not in the repository.
 
 ## 3. Engine behaviour visible to clients (`pure_sql`)
 
-- A SELECT without rows returns no column names, so RowDescription has 0 fields.
 - An unknown function such as `version()` or `now()` returns NULL, not an error.
 - An unknown column returns NULL (seen on this branch).
 - A refused autocommit stays visible in memory. Two servers were started on one
@@ -59,7 +62,7 @@ completely for that reason: `database_owner` (1), `dispatch_gate` (2),
 `scalar_frontend_contract` (8), `scalar_parallel_admission_contract` (4),
 `scalar_runtime_abi` (1), `scalar_worker_config_contract` (2). Also
 `daemon_entry_contract` (6), which demands source text for that server,
-including a `0.0.0.0:5432` listener. In `secure_pgwire_server_spec`, 2 cases
-need `PgDatabaseOwner`, 2 have no oracle (independent client, counters) and 3
-state missing features (cancellation, per-user capabilities, TLS).
+including a `0.0.0.0:5432` listener. In `secure_pgwire_server_spec`, 5 of 11
+cases still fail: 2 need `PgDatabaseOwner`, 1 needs an independent client in
+the test environment and 2 state missing features (cancellation, TLS).
 An owner has to decide between implementing that design and removing the specs.

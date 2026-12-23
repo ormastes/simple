@@ -2,6 +2,7 @@
 
 use std.database.postgres_mimic.server.{PgResponse, PgResponseKind}
 use std.database.sql.types.{DbRow, DbValue}
+use std.common.binary_io.{f64_to_bits}
 
 const PGWIRE_DEFAULT_MAX_RESPONSE: i64 = 8 * 1024 * 1024
 
@@ -54,22 +55,34 @@ fn _pgwire_value_oid(value: DbValue) -> i64:
         DbValue.Null: 0
         _: 25
 
-fn pgwire_column_oid(rows: [DbRow], column: i64) -> i64:
+# `declared` is the type the table gives the column, 0 if unknown. It counts
+# unless a stored value is of another kind.
+fn pgwire_column_oid(rows: [DbRow], column: i64, declared: i64 = 0) -> i64:
     var oid = 0
     for row in rows:
         val current = _pgwire_value_oid(row.values[column])
         if current != 0:
             if oid != 0 and oid != current: return 25
             oid = current
-    if oid == 0: 25 else: oid
+    if oid != 0: oid elif declared != 0: declared else: 25
+
+fn pgwire_column_oids(columns: [text], rows: [DbRow], declared: [i64]) -> [i64]:
+    var out: [i64] = []
+    for i in 0..columns.len(): out.push(pgwire_column_oid(rows, i, if declared.len() == columns.len(): declared[i] else: 0))
+    out
 
 fn pgwire_row_description(columns: [text], rows: [DbRow]) -> [u8]:
+    pgwire_describe_columns(columns, pgwire_column_oids(columns, rows, []), [])
+
+# `binary` says per column whether its values follow in binary; [] = none do.
+fn pgwire_describe_columns(columns: [text], oids: [i64], binary: [bool]) -> [u8]:
     var payload = pgwire_be16(columns.len())
     var i = 0
     while i < columns.len():
         # Text format with unknown table/attribute, variable width.
         payload = payload + pgwire_cstring(columns[i]) + pgwire_be32(0) + pgwire_be16(0) +
-            pgwire_be32(pgwire_column_oid(rows, i)) + pgwire_be16(65535) + pgwire_be32(4294967295) + pgwire_be16(0)
+            pgwire_be32(oids[i]) + pgwire_be16(65535) + pgwire_be32(4294967295) +
+            pgwire_be16(if i < binary.len() and binary[i]: 1 else: 0)
         i = i + 1
     pgwire_message(84, payload)
 
@@ -99,13 +112,39 @@ class PgWireRowWriter:
         self.be32(encoded.len())
         for byte in encoded: self.bytes.push(byte.to_u8())
 
-    me data_row(values: [DbValue]):
+    me be64(value: i64):
+        self.be32((value >> 32) & 4294967295)
+        self.be32(value & 4294967295)
+
+    # One value in the binary format of its kind.
+    me binary_cell(value: DbValue):
+        match value:
+            DbValue.Null: self.be32(4294967295)
+            DbValue.Integer(number):
+                self.be32(8)
+                self.be64(number)
+            DbValue.Real(number):
+                self.be32(8)
+                self.be64(f64_to_bits(number) as i64)
+            DbValue.Bool(flag):
+                self.be32(1)
+                self.bytes.push(if flag: 1.to_u8() else: 0.to_u8())
+            DbValue.Blob(blob):
+                self.be32(blob.len())
+                self.append(blob)
+            DbValue.Text(shown): self.cell(shown)
+
+    me data_row(values: [DbValue], binary: [bool] = []):
         self.bytes.push(68.to_u8())
         val start = self.bytes.len()
         self.be32(0)
         self.bytes.push((values.len() / 256 % 256).to_u8())
         self.bytes.push((values.len() % 256).to_u8())
-        for value in values:
+        for column in 0..values.len():
+            val value = values[column]
+            if column < binary.len() and binary[column]:
+                self.binary_cell(value)
+                continue
             match value:
                 DbValue.Null: self.be32(4294967295)
                 DbValue.Bool(flag): self.cell(if flag: "t" else: "f")
@@ -159,6 +198,8 @@ fn pgwire_encode_results(responses: [PgResponse], max_response: i64 = PGWIRE_DEF
     Ok(out.bytes)
 
 export PGWIRE_DEFAULT_MAX_RESPONSE
+export PgWireRowWriter, pgwire_be16, pgwire_be32, pgwire_message, pgwire_command_complete, pgwire_row_description
+export pgwire_column_oids, pgwire_describe_columns
 export pgwire_authentication_ok, pgwire_authentication_sasl, pgwire_parameter_status
 export pgwire_error, pgwire_ready, pgwire_encode_results
 export pgwire_encode_startup, pgwire_encode_query
