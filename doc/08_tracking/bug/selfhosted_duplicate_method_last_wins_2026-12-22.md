@@ -1,6 +1,6 @@
 # A method defined twice on one type is accepted, and the later one runs
 
-**Status:** VERIFICATION PENDING (2026-12-23): the fix is on release (`534aad67288`, `3caf1846790`); the check on a self-hosted compiler is missing. The earlier closure is withdrawn, because its only evidence came from a compiler built by a stale seed.
+**Status:** CLOSED (2026-12-23): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4_s2c_2026-12-23.md`
 **Date:** 2026-12-22
 
 Two methods of one type with the same name and the same parameter types were both accepted. The program is `test/fixtures/repro/rel100_value_gaps/duplicate_method.spl`.

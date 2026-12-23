@@ -2337,15 +2337,40 @@ impl MirLowering:
                 case MirTypeKind.U64:
                     return self.reject_runtime_array_slice("array insert requires a signed-representable index", Some(args[0].value.span))
                 case _: ()
+        val insert_is_u64 = self.array_receiver_is_u64_v1(receiver_local)
         var raw_value = self.option_record_element_payload_v1(receiver_local, args[1].value, self.lower_expr(args[1].value))
         if val insert_float_literal = self.packed_f64_int_literal_v1(receiver_local, args[1].value.kind):
             raw_value = insert_float_literal
         self.note_container_elem_type(receiver_local, raw_value)
-        val tagged_value = self.box_runtime_value(raw_value)
-        val value_operand = self.aggregate_literal_operand(args[1].value, raw_value, tagged_value)
-        val set_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_set"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [],
-                return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+        var u64_raw_bits = raw_value
+        if insert_is_u64:
+            if self.is_runtime_value_local(u64_raw_bits.id):
+                u64_raw_bits = self.decode_runtime_value(u64_raw_bits, MirType(kind: MirTypeKind.U64))
+            var b_u64_cast = self.builder
+            u64_raw_bits = b_u64_cast.emit_cast(mir_operand_copy(u64_raw_bits), MirType.i64())
+            self.builder = b_u64_cast
+        val value_operand = if insert_is_u64:
+            mir_operand_copy(u64_raw_bits)
+        else:
+            val tagged_value = self.box_runtime_value(raw_value)
+            self.aggregate_literal_operand(args[1].value, raw_value, tagged_value)
+        val push_op = if insert_is_u64:
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_typed_words_u64_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64()],
+                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+        else:
+            self.rt_array_push_operand()
+        val set_op = if insert_is_u64:
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_typed_words_u64_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64(), MirType.i64()],
+                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+        else:
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [],
+                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+        val u64_at_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_typed_words_u64_at"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64()],
+                return_type: MirType.i64(), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
         val zero = b.emit_const_int(0)
         val one = b.emit_const_int(1)
@@ -2360,17 +2385,22 @@ impl MirLowering:
         val cursor = b.new_local(None, MirType.i64(), LocalKind.Var)
         b.emit_copy(cursor, old_len)
         # Append must succeed before any existing slot can be overwritten.
-        val pushed = b.emit_call_value(self.rt_array_push_operand(), [mir_operand_copy(receiver_local), value_operand], MirType(kind: MirTypeKind.I8))
+        val pushed = b.emit_call_value(push_op, [mir_operand_copy(receiver_local), value_operand], MirType(kind: MirTypeKind.I8))
         val push_zero = b.emit_cast(mir_operand_copy(zero), MirType(kind: MirTypeKind.I8))
         val push_ok = b.emit_binop(MirBinOp.Ne, mir_operand_copy(pushed), mir_operand_copy(push_zero), MirType.bool())
         val retain = b.new_block(Some("array_insert_retain_slot"))
         b.terminate_if(mir_operand_copy(push_ok), retain, done)
         b.switch_to_block(retain)
-        # The source may have moved into push. Read its stored tagged slot
+        # The source may have moved into push. Read its stored slot
         # once before shifting, rather than moving the source a second time.
-        self.builder = b
-        val inserted_slot = self.emit_array_slot_word_v1(receiver_local, old_len, None)
-        b = self.builder
+        # For [u64], keep raw 64-bit words end-to-end (rt_typed_words_u64_*).
+        val inserted_slot = if insert_is_u64:
+            b.emit_call_value(u64_at_op, [mir_operand_copy(receiver_local), mir_operand_copy(old_len)], MirType.i64())
+        else:
+            self.builder = b
+            val s = self.emit_array_slot_word_v1(receiver_local, old_len, None)
+            b = self.builder
+            s
         b.terminate_goto(condition)
         b.switch_to_block(condition)
         val more = b.emit_binop(MirBinOp.Gt, mir_operand_copy(cursor), mir_operand_copy(index), MirType.bool())
@@ -2379,9 +2409,15 @@ impl MirLowering:
         val previous = b.emit_binop(MirBinOp.Sub, mir_operand_copy(cursor), mir_operand_copy(one), MirType.i64())
         # rt_array_set untags into a byte slot, so a raw byte read back with
         # rt_array_get would be divided by eight: move tagged words only.
-        self.builder = b
-        val slot = self.emit_array_slot_word_v1(receiver_local, previous, None)
-        b = self.builder
+        # For [u64], move raw 64-bit words via rt_typed_words_u64_at/set so
+        # U64_PACKED never stores tagged words or allocates wide boxes.
+        val slot = if insert_is_u64:
+            b.emit_call_value(u64_at_op, [mir_operand_copy(receiver_local), mir_operand_copy(previous)], MirType.i64())
+        else:
+            self.builder = b
+            val s = self.emit_array_slot_word_v1(receiver_local, previous, None)
+            b = self.builder
+            s
         b.emit_call(set_op, [mir_operand_copy(receiver_local), mir_operand_copy(cursor), mir_operand_copy(slot)], MirType(kind: MirTypeKind.I8))
         b.emit_copy(cursor, previous)
         b.terminate_goto(condition)
@@ -8703,12 +8739,20 @@ impl MirLowering:
                 case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return "rt_index_get"
                 case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
                 case HirTypeKind.Int(8, false): return "rt_bytes_u8_at"
+                case HirTypeKind.Int(64, false):
+                    if self.packed_f64_lane_target_v1():
+                        return "rt_typed_words_u64_at"
+                    return "rt_array_get"
                 case _: return "rt_array_get"
         if val arr_mir = self.local_mir_type_of(arr):
             match arr_mir.kind:
                 case MirTypeKind.Array(mir_elem, _) | MirTypeKind.Slice(mir_elem):
                     match mir_elem.kind:
                         case MirTypeKind.U8: return "rt_bytes_u8_at"
+                        case MirTypeKind.U64:
+                            if self.packed_f64_lane_target_v1():
+                                return "rt_typed_words_u64_at"
+                            return "rt_array_get"
                         case MirTypeKind.I64: ()
                         case _: return "rt_array_get"
                 case _: ()
@@ -8724,6 +8768,15 @@ impl MirLowering:
             val word = b_get.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(index)], MirType.i64())
             self.builder = b_get
             return word
+        if getter_name == "rt_typed_words_u64_at":
+            val u64_getter = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_typed_words_u64_at"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_u64 = self.builder
+            val raw_u64 = b_u64.emit_call_value(u64_getter, [mir_operand_copy(arr), mir_operand_copy(index)], MirType.i64())
+            self.builder = b_u64
+            return self.box_u64_runtime_value(raw_u64)
         val byte_getter = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str(getter_name),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
