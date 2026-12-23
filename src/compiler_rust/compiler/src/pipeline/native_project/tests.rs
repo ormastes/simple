@@ -10811,6 +10811,91 @@ fn test_jitalias_module_alias_resolves_qualified_call() {
     assert_eq!(result.ty, crate::hir::TypeId::I64);
 }
 
+/// `use shapes as g` then `g.Thing(b: 2, a: 1)`: the use map binds a class of
+/// the aliased module under `g.Thing` like a free function, and the lowerer
+/// emitted a call to the class symbol (Cranelift: "resolved to data/type
+/// export"; LLVM: a binary that segfaults). The constructor must lower to the
+/// same StructInit as `use shapes.{Thing}`, for the aliased module's own class
+/// and not a same-named one elsewhere in the project.
+/// doc/08_tracking/bug/seed_native_module_alias_constructor_2026-12-22.md
+#[test]
+fn native_module_alias_constructor_lowers_to_struct_init() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    // `false`: no project struct tables (plain native-build); `true`: the
+    // tables an `--entry-closure` build hands the lowerer.
+    for with_struct_tables in [false, true] {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let entry = "use shapes as g\n\nfn build() -> i64:\n    val t = g.Thing(b: 2, a: 1)\n    t.a + g.run(41)\n";
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("shapes.spl", "class Thing:\n    a: i64\n    b: i64\n\npub fn run(value: i64) -> i64:\n    value + 1\n"),
+            ("decoy.spl", "class Thing:\n    z: text\n\npub fn run(value: i64) -> i64:\n    -1\n"),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        assert_eq!(use_map.get("g.Thing").map(String::as_str), Some("shapes__Thing"));
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        if with_struct_tables {
+            lowerer.set_global_struct_defs(Arc::new(imports.struct_defs.clone()));
+            lowerer.set_unique_global_struct_owners(Arc::new(imports.unique_struct_owners.clone()));
+            lowerer.set_struct_module_owners(Arc::new(imports.struct_module_owners.clone()));
+            lowerer.set_duplicate_global_struct_defs(Arc::new(imports.duplicate_struct_defs.clone()));
+        }
+        lowerer.set_qualified_import_functions(Arc::new(use_map.clone()));
+        let hir = lowerer.lower_module(&ast).expect("alias constructor must lower");
+        let mut mir = crate::mir::lower_to_mir(&hir).expect("lower alias constructor to MIR");
+        super::mangle::mangle_mir(
+            &mut mir,
+            "main",
+            false,
+            &imports.map,
+            &imports.ambiguous,
+            &use_map,
+            &std::collections::HashMap::new(),
+        );
+        let build = mir.functions.iter().find(|function| function.name == "main__build").unwrap();
+        let instructions: Vec<_> = build.blocks.iter().flat_map(|block| &block.instructions).collect();
+        let field_counts: Vec<_> = instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::mir::MirInst::StructInit { field_values, .. } => Some(field_values.len()),
+                _ => None,
+            })
+            .collect();
+        let targets: Vec<_> = instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                crate::mir::MirInst::Call { target, .. } => Some(target.name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            field_counts,
+            [2],
+            "g.Thing(..) must build shapes.Thing (2 fields) (struct tables: {with_struct_tables}); calls: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|target| target.contains("Thing")),
+            "constructor lowered to a call of the class symbol (struct tables: {with_struct_tables}): {targets:?}"
+        );
+        assert!(targets.contains(&"shapes__run"), "g.run lost its owner: {targets:?}");
+    }
+}
+
 #[test]
 fn text_opt_kept_when_source_parses() {
     let src = "fn f(s: text?) -> i64:\n    match s:\n        case Some(v): 1\n        case None: 0\n";

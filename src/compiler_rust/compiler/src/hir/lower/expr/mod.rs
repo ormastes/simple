@@ -1171,6 +1171,35 @@ impl Lowerer {
         candidates
     }
 
+    /// The struct or class that use-map symbol `target` (`<owner>__<member>`)
+    /// names through module import `recv`, or `None` when it names a function.
+    /// Owner-exact: the type is taken by its owner key, else by its bare name
+    /// only when the registered declaration comes from the file of that owner
+    /// module. A module import registers no type of the module, so the first
+    /// such use loads the one it names.
+    fn qualified_import_constructor_type(&mut self, recv: &str, target: &str, member: &str) -> Option<TypeId> {
+        if let Some(ty) = self.registered_import_struct(target, member) {
+            return Some(ty);
+        }
+        let module = self.module_import_paths.get(recv)?.clone();
+        self.load_imported_types(&module, &ast::ast::ImportTarget::Single(member.to_string())).ok()?;
+        self.registered_import_struct(target, member)
+    }
+
+    fn registered_import_struct(&self, target: &str, member: &str) -> Option<TypeId> {
+        let ty = self.module.types.lookup(target).or_else(|| {
+            let owner = target.strip_suffix(member)?.strip_suffix("__")?;
+            let file = self.struct_decl_files.get(member)?.as_ref()?;
+            let stem = file.file_stem()?.to_str()?;
+            let module = if stem == "__init__" { file.parent()?.file_name()?.to_str()? } else { stem };
+            if owner != module && !owner.ends_with(&format!("__{module}")) {
+                return None;
+            }
+            self.module.types.lookup(member)
+        })?;
+        matches!(self.module.types.get(ty), Some(HirType::Struct { .. } | HirType::Bitfield { .. })).then_some(ty)
+    }
+
     fn static_member_return_type(&self, type_name: &str, member: &str) -> Option<TypeId> {
         let qualified = format!("{}.{}", type_name, member);
         self.method_return_types
@@ -1902,6 +1931,14 @@ impl Lowerer {
                     .and_then(|functions| functions.get(&qualified))
                     .cloned();
                 if let Some(target) = resolved {
+                    // `alias.Type(...)`: the use map binds a class or struct of
+                    // the aliased module like a free function. Build it as
+                    // `use module.{Type}` would; a call of the type's symbol
+                    // has nothing to call.
+                    // seed_native_module_alias_constructor_2026-12-22
+                    if let Some(struct_ty) = self.qualified_import_constructor_type(recv_name, &target, method) {
+                        return self.lower_resolved_constructor(method, struct_ty, args, ctx);
+                    }
                     // The call binds the owner's mangled symbol, but the
                     // imported parameter row is keyed `Owner.method`. Carry it
                     // over to the symbol so MIR's argument coercion sees the

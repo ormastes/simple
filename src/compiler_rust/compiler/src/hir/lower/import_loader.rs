@@ -2353,6 +2353,15 @@ impl Lowerer {
         for item in items {
             match item {
                 Node::UseStmt(use_stmt) => {
+                    if let ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } = &use_stmt.target {
+                        let exposed = match &use_stmt.target {
+                            ImportTarget::Aliased { alias, .. } => alias,
+                            _ => name,
+                        };
+                        if let Some(module) = Self::resolve_import_target_module_path(&use_stmt.path, &use_stmt.target) {
+                            self.module_import_paths.insert(exposed.clone(), module);
+                        }
+                    }
                     let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
                 }
                 Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
