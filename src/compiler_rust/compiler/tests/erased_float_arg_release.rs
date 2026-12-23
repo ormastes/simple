@@ -225,15 +225,18 @@ fn jit_coerced_optionals_survive_escaping_calls_and_later_reads() {
     }
 }
 
-/// A lambda capture and a cast to anything but a native scalar keep the
+/// A deferred body, a lambda capture and a cast to anything but a native scalar keep the
 /// same word alive past the call: neither callee may have its argument's
 /// temporary released.
-const ALIASING_CALLEES: &str = "fn mk(x):\n    \\y: x == y\n\nfn keep_i(x) -> i64?:\n    x as i64?\n\nfn keep_f(x) -> f64?:\n    x as f64?\n\nfn keep_b(x) -> bool?:\n    x as bool?\n\nfn keep_t(x) -> text?:\n    x as text?\n\nfn use_mk_i(n: i64?):\n    mk(n)\n\nfn use_mk_f(n: f64?):\n    mk(n)\n\nfn use_mk_plain(n: f64):\n    mk(n)\n\nfn use_keep_i(n: i64?) -> i64?:\n    keep_i(n)\n\nfn use_keep_f(n: f64?) -> f64?:\n    keep_f(n)\n\nfn use_keep_plain(n: f64) -> f64?:\n    keep_f(n)\n\nfn use_keep_b(n: bool?) -> bool?:\n    keep_b(n)\n\nfn use_keep_t(n: text?) -> text?:\n    keep_t(n)\n";
+const ALIASING_CALLEES: &str = "var kept: [any] = []\n\nfn dfr(x) -> i64:\n    defer:\n        kept.push(x)\n    1\n\nfn use_dfr_i(n: i64?) -> i64:\n    dfr(n)\n\nfn use_dfr_f(n: f64?) -> i64:\n    dfr(n)\n\nfn use_dfr_plain(n: f64) -> i64:\n    dfr(n)\n\nfn mk(x):\n    \\y: x == y\n\nfn keep_i(x) -> i64?:\n    x as i64?\n\nfn keep_f(x) -> f64?:\n    x as f64?\n\nfn keep_b(x) -> bool?:\n    x as bool?\n\nfn keep_t(x) -> text?:\n    x as text?\n\nfn use_mk_i(n: i64?):\n    mk(n)\n\nfn use_mk_f(n: f64?):\n    mk(n)\n\nfn use_mk_plain(n: f64):\n    mk(n)\n\nfn use_keep_i(n: i64?) -> i64?:\n    keep_i(n)\n\nfn use_keep_f(n: f64?) -> f64?:\n    keep_f(n)\n\nfn use_keep_plain(n: f64) -> f64?:\n    keep_f(n)\n\nfn use_keep_b(n: bool?) -> bool?:\n    keep_b(n)\n\nfn use_keep_t(n: text?) -> text?:\n    keep_t(n)\n";
 
 #[test]
 fn a_captured_or_recast_erased_param_is_an_escape() {
     for mir in [lower_jit(ALIASING_CALLEES).expect("lowers"), lower(ALIASING_CALLEES).expect("lowers")] {
         for caller in [
+            "use_dfr_i",
+            "use_dfr_f",
+            "use_dfr_plain",
             "use_mk_i",
             "use_mk_f",
             "use_mk_plain",

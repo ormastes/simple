@@ -1180,7 +1180,7 @@ impl Lowerer {
     /// the module's own file. While the bare name is still free it is loaded
     /// from the module; a name bound to another declaration is left alone and
     /// the construction is refused, so loading never changes what a bare name
-    /// means.
+    /// means. A type the module only re-exports is not found here.
     fn qualified_import_constructor_type(&mut self, recv: &str, target: &str, member: &str) -> LowerResult<Option<TypeId>> {
         let Some(file) = self.module_import_type_file(recv, member) else {
             return Ok(None);
@@ -1213,7 +1213,7 @@ impl Lowerer {
             }
         }
         Err(LowerError::Unsupported(format!(
-            "cannot construct `{recv}.{member}` through the module import `{recv}`: `{member}` names another type in this module"
+            "cannot construct `{recv}.{member}` through the module import `{recv}`: the bare name `{member}` already names another type here (declared in this module, imported, or brought in by a dependency)"
         )))
     }
 

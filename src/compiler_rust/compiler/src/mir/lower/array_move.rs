@@ -1458,7 +1458,32 @@ fn expr_uses_tracked_safely(
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
             stmts_use_tracked_safely(stmts, value_escapes, tracked, table, excluded)
         }
-        _ => {
+        // No wildcard: a new expression kind must state how it treats a
+        // tracked value. These hand every child on as escaping.
+        HirExprKind::Integer { .. }
+        | HirExprKind::Float { .. }
+        | HirExprKind::String { .. }
+        | HirExprKind::Bool { .. }
+        | HirExprKind::Nil
+        | HirExprKind::Global { .. }
+        | HirExprKind::ConstGeneric { .. }
+        | HirExprKind::ContractResult
+        | HirExprKind::MethodCall { .. }
+        | HirExprKind::TypeParamStaticCall { .. }
+        | HirExprKind::FieldAccess { .. }
+        | HirExprKind::Index { .. }
+        | HirExprKind::Tuple { .. }
+        | HirExprKind::Array { .. }
+        | HirExprKind::ArrayRepeat { .. }
+        | HirExprKind::VecLiteral { .. }
+        | HirExprKind::StructInit { .. }
+        | HirExprKind::Dict { .. }
+        | HirExprKind::Ref { .. }
+        | HirExprKind::Deref { .. }
+        | HirExprKind::PointerNew { .. }
+        | HirExprKind::ContractOld { .. }
+        | HirExprKind::GpuIntrinsic { .. }
+        | HirExprKind::NeighborAccess { .. } => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
             children
@@ -1523,9 +1548,13 @@ fn stmts_use_tracked_safely(
             HirStmt::Assert { condition, .. } | HirStmt::Assume { condition, .. } | HirStmt::Admit { condition, .. } => {
                 expr_uses_tracked_safely(condition, false, tracked, table, excluded)
             }
-            _ => stmt_direct_exprs(stmt)
+            HirStmt::Calc { .. } | HirStmt::InlineAsm { .. } => stmt_direct_exprs(stmt)
                 .into_iter()
                 .all(|e| expr_uses_tracked_safely(e, true, tracked, table, excluded)),
+            // A deferred body runs at scope exit, after the tail value is
+            // taken: like a lambda body, it is an escape of every tracked
+            // parameter. (`errdefer` is the same node.)
+            HirStmt::Defer { .. } => tracked.is_empty(),
         };
         if !ok {
             return false;

@@ -10938,7 +10938,7 @@ fn native_module_alias_constructor_never_rebinds_a_bare_name() {
         format!("use a.util as g\n\n{LOCAL}fn build() -> i64:\n    val t = g.Thing(1, 2)\n    t.a\n"),
     ] {
         let error = format!("{:?}", lower(&entry).err().expect("a bound bare name must refuse the alias constructor"));
-        assert!(error.contains("names another type"), "{error}");
+        assert!(error.contains("already names another type"), "{error}");
     }
 
     let hir = lower(&format!(
