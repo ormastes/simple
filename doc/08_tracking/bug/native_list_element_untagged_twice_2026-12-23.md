@@ -47,7 +47,8 @@ The seed interpreter is the reference. `simple run` in the seed's JIT gives othe
 for `d[0] ** 2` in `int_shift`; that is not repaired here.
 
 Outside `SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap` lowering refuses `d[0] + 1`:
-"tagged Any addition requires the admitted core-c-bootstrap runtime owner". `native-build` sets the variable.
+"tagged Any addition requires the admitted core-c-bootstrap runtime owner". `--runtime-bundle` sets it. Row:
+`native_list_add_needs_core_c_bundle_2026-12-23`.
 
 Open, with their own rows: `native_option_of_any_payload_2026-12-23`, `native_nil_element_prints_empty_2026-12-23`,
 `native_field_of_untyped_object_reads_slot_zero_2026-12-23`. Crypto functions of `src/lib` that still declare `list` parameters

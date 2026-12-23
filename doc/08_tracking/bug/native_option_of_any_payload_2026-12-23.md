@@ -18,6 +18,10 @@ Measured on release 60129293dd4 through its lowering, clang and the C runtime.
 
 `d.first() ?? 1` and `d.last()! + 1` on integers are right.
 
+Measured again on release aa1432a187d, which has #19898 and #19951: `d.first() ?? "n"`, `u.get("a") ?? "n"` and
+`u.get("z") ?? "none"` are right as the result of a function that returns `text`. Inside a text, `"{d.first() ?? x}"` still prints an
+address, and `if val x = d.first(): x + 1` is still 26.
+
 The payload of an `Optional(Any)` is written as a decoded integer (`lower_array_first_or_last` decodes with the MIR type of
 `Any`, i64) and read back as `Any`. A consumer cannot know if the word is tagged. The `??` lowering keeps i64 for its result.
 `xs[i] ?? default` of #19898 uses the declared element type, and `Any` declares none, so it does not cover these.
