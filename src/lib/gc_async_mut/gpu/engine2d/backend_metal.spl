@@ -678,7 +678,9 @@ impl RenderBackend for MetalBackend:
             self.gpu_frame_complete = false
             return
         if self.initialized and self.d_framebuffer != 0 and self.session.pipe_clear != 0:
-            self.gpu_frame_complete = self._dispatch_metal_clear(color)
+            # Device ops ignore the mask, so a masked mirror stays authoritative.
+            self.gpu_frame_complete = (self._dispatch_metal_clear(color) and
+                (self.gpu_only or self.mirror.mask_buf.len() == 0))
             self.dirty = true
         else:
             self.gpu_frame_complete = false
@@ -964,14 +966,23 @@ impl MetalBackend:
             self.gpu_frame_complete = false
             return false
         # A partly off-frame image is fine: the kernel bounds-checks each pixel.
-        if (w <= 0 or h <= 0 or x >= self.w or y >= self.h or right <= 0 or
-            bottom <= 0 or right > 2147483647 or bottom > 2147483647 or
+        if (w <= 0 or h <= 0 or right > 2147483647 or bottom > 2147483647 or
             pixels.len() != exact_pixels or
             opacity_milli <= 0 or opacity_milli > 1000):
             self.gpu_frame_complete = false
             return false
+        if x >= self.w or y >= self.h or right <= 0 or bottom <= 0:
+            return true
         val completed = self._dispatch_metal_image_composite(x, y, w, h, pixels, opacity_milli)
         self.gpu_frame_complete = completed
+        if completed and not self.gpu_only:
+            var scaled = pixels
+            if opacity_milli < 1000:
+                scaled = []
+                for p in pixels:
+                    val alpha = ((p >> 24) * opacity_milli.to_u32() + 500u32) / 1000u32
+                    scaled.push((p & 0x00FFFFFFu32) | (alpha << 24))
+            self.mirror.draw_image_blend(x, y, w, h, scaled)
         self.dirty = self.dirty or completed
         completed
     me invalidate_font_atlas():
