@@ -1,0 +1,271 @@
+# Purpose and audience: shared account store contract for sshd, ftpd and ssod authors.
+# @req REQ-SVC-ACCOUNT-STORE
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (section 4.3)
+
+use std.spec.{describe, it, expect}
+use std.common.account.{
+    AccountRecord,
+    AccountStore,
+    account_find,
+    account_key_authorized,
+    account_new_password_verifier,
+    account_password_verifier_new,
+    account_store_parse,
+    account_store_render,
+    account_unusable_verifier_count,
+    account_verify_password_with
+}
+use std.common.jwt.encode.{base64url_decode_to_bytes, base64url_encode_bytes}
+use std.common.account.account.{AccountKdfProfile, _decode_into, _match_and_wipe, _password_workspace, _verifier_ok, _verifier_prefix, _parse_with, _verifier_with, _verify_with, account_kdf_profile}
+use std.common.crypto.argon2.{argon2id_bytes, argon2id_bytes_ks}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+
+fn _fill(value: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(value.to_u8())
+        i = i + 1
+    out
+
+# The product profile costs 64 MiB per attempt; behaviour is checked at 256 KiB.
+fn _small() -> AccountKdfProfile:
+    AccountKdfProfile(m_cost_kib: 256, t_cost: 2, parallelism: 1)
+
+fn _record(name: text, verifier: text, disabled: bool) -> AccountRecord:
+    AccountRecord(name: name, password_verifier: verifier, authorized_keys: [_fill(7, 51)],
+        home: "/srv/{name}", roles: ["user"], disabled: disabled)
+
+fn _store() -> AccountStore:
+    val verifier = _verifier_with(crypto_text_to_bytes("correct horse"), _fill(9, 16), _small())
+    AccountStore(records: [_record("alice", verifier, false), _record("off", verifier, true), _record("keyonly", "", false)])
+
+fn _refusal(source: text) -> text:
+    match _parse_with(source, _small()):
+        case Ok(_): "accepted"
+        case Err(reason): reason
+
+describe "Argon2id published vectors":
+    it "matches RFC 9106 section 5.3 and the reference implementation":
+        expect(bytes_to_hex(argon2id_bytes_ks(_fill(1, 32), _fill(2, 16), _fill(3, 8), _fill(4, 12), 3, 32, 4, 32))).to_equal("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+        expect(bytes_to_hex(argon2id_bytes(crypto_text_to_bytes("password"), crypto_text_to_bytes("somesalt"), 2, 256, 1, 32))).to_equal("9dfeb910e80bad0311fee20f9c0e2b12c17987b4cac90c2ef54d5b3021c68bfe")
+        expect(bytes_to_hex(argon2id_bytes(crypto_text_to_bytes("password"), crypto_text_to_bytes("somesalt"), 2, 256, 2, 32))).to_equal("6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037")
+
+    it "matches libsodium for the verifier's 16-byte salt shape":
+        expect(bytes_to_hex(argon2id_bytes(crypto_text_to_bytes("password"), crypto_text_to_bytes("somesaltsomesalt"), 2, 256, 1, 32))).to_equal("cab746b4621993fdc91ec50787980b414a90a692f0bc68dfe19f9c25b3cba9ec")
+
+describe "account passwords":
+    it "keeps the product cost at the RFC 9106 memory-constrained profile":
+        val profile = account_kdf_profile()
+        expect(profile.m_cost_kib).to_equal(65536)
+        expect(profile.t_cost).to_equal(3)
+        expect(profile.parallelism).to_equal(4)
+
+    it "accepts only the right password of an enabled account":
+        val store = _store()
+        expect(_verify_with(store, "alice", crypto_text_to_bytes("correct horse"), _small())).to_equal(true)
+        expect(_verify_with(store, "alice", crypto_text_to_bytes("correct horsf"), _small())).to_equal(false)
+        expect(_verify_with(store, "off", crypto_text_to_bytes("correct horse"), _small())).to_equal(false)
+        expect(_verify_with(store, "nobody", crypto_text_to_bytes("correct horse"), _small())).to_equal(false)
+
+    it "never matches an account without a password":
+        val store = _store()
+        expect(_verify_with(store, "keyonly", [], _small())).to_equal(false)
+        expect(_verify_with(store, "keyonly", _fill(0, 1), _small())).to_equal(false)
+
+    it "refuses empty, oversized and badly salted passwords":
+        expect(account_password_verifier_new([], _fill(9, 16))).to_equal("")
+        expect(account_password_verifier_new(_fill(65, 1025), _fill(9, 16))).to_equal("")
+        expect(account_password_verifier_new(_fill(65, 8), _fill(9, 15))).to_equal("")
+
+    it "salts the verifier and never stores the password":
+        val one = _verifier_with(crypto_text_to_bytes("hunter22"), _fill(1, 16), _small())
+        val two = _verifier_with(crypto_text_to_bytes("hunter22"), _fill(2, 16), _small())
+        expect(one == two).to_equal(false)
+        expect(one.contains("hunter22")).to_equal(false)
+        expect(one.starts_with("argon2id$m=256,t=2,p=1$")).to_equal(true)
+
+    it "never spends the cost a stored verifier asks for":
+        val verifier = _verifier_with(crypto_text_to_bytes("correct horse"), _fill(9, 16), _small())
+        for params in ["m=999999999,t=2,p=1", "m=256,t=999999999,p=1", "m=256,t=2,p=999999999", "m=8,t=1,p=1"]:
+            # Built directly, so account_store_parse has not filtered it.
+            val store = AccountStore(records: [_record("alice", verifier.replace("m=256,t=2,p=1", params), false)])
+            expect(_verify_with(store, "alice", crypto_text_to_bytes("correct horse"), _small())).to_equal(false)
+
+    it "never matches a tag that is not 32 bytes or a salt that is not 16":
+        val good = _verifier_with(crypto_text_to_bytes("correct horse"), _fill(9, 16), _small())
+        val parts = good.split("$")
+        val tag = base64url_decode_to_bytes(parts[3])
+        val head = parts[0] + "$" + parts[1] + "$"
+        var bad: [text] = [head + parts[2] + "$", head + parts[2], head + parts[2] + "$" + parts[3] + "$" + parts[3]]
+        for short in [_fill(0, 4), _fill(0, 7), _fill(0, 33), tag[0:4], tag[0:8], tag[0:16], tag[0:31]]:
+            bad.push(head + parts[2] + "$" + base64url_encode_bytes(short))
+        for salt in [_fill(9, 0), _fill(9, 15), _fill(9, 17)]:
+            bad.push(head + base64url_encode_bytes(salt) + "$" + parts[3])
+        expect(bad.len()).to_equal(13)
+        expect(_verify_with(AccountStore(records: [_record("alice", good, false)]), "alice", crypto_text_to_bytes("correct horse"), _small())).to_equal(true)
+        for verifier in bad:
+            # A store built without the parser, then the parser itself.
+            val store = AccountStore(records: [_record("alice", verifier, false)])
+            expect(_verify_with(store, "alice", crypto_text_to_bytes("correct horse"), _small())).to_equal(false)
+            expect(_verify_with(store, "alice", crypto_text_to_bytes("any other"), _small())).to_equal(false)
+            expect(_parse_with(account_store_render(store), _small()).is_err()).to_equal(true)
+
+    it "tells secrets apart for every difference in one byte":
+        # Every difference, in the compiled lanes that once took 19 for equal:
+        # test/03_system/ssod/account_secrets_native.spl.
+        val good = _verifier_with(crypto_text_to_bytes("correct horse"), _fill(9, 16), _small())
+        val cut = good.byte_len() - good.split("$")[3].byte_len()
+        val tag = base64url_decode_to_bytes(good.split("$")[3])
+        var accepted: [i64] = []
+        for flip in [1, 19, 128]:
+            var other = tag[0:32]
+            other[5] = ((other[5] as i64) ^ flip).to_u8()
+            val store = AccountStore(records: [_record("alice", good.slice(0, cut) + base64url_encode_bytes(other), false)])
+            if _verify_with(store, "alice", crypto_text_to_bytes("correct horse"), _small()):
+                accepted.push(flip)
+        expect(accepted).to_equal([])
+        var keys: [i64] = []
+        val holder = _store()
+        for flip in [1, 19, 128]:
+            var blob = _fill(7, 51)
+            blob[50] = (7 ^ flip).to_u8()
+            if account_key_authorized(holder, "alice", blob):
+                keys.push(flip)
+        expect(keys).to_equal([])
+
+    it "overwrites the derived and the stored tag on every outcome":
+        for other in [_fill(9, 32), _fill(8, 32), _fill(9, 31), []]:
+            var actual = _fill(9, 32)
+            var expected = other
+            expect(_match_and_wipe(actual, expected)).to_equal(other.len() == 32 and (other[0] as i64) == 9)
+            expect(actual).to_equal(_fill(0, 32))
+            expect(expected).to_equal(_fill(0, expected.len() as i64))
+        # Neither the caller's password nor its salt is touched.
+        var password = crypto_text_to_bytes("correct horse")
+        val store = AccountStore(records: [_record("alice", _verifier_with(password, _fill(9, 16), _small()), false)])
+        for i in 0..2:
+            expect(_verify_with(store, "alice", password, _small())).to_equal(true)
+        expect(password).to_equal(crypto_text_to_bytes("correct horse"))
+
+    it "answers the same from a reused workspace, and leaves nothing in it":
+        val store = _store()
+        val ws = _password_workspace(_small()).unwrap()
+        for name in ["alice", "off", "keyonly", "nobody", ""]:
+            for password in [crypto_text_to_bytes("correct horse"), crypto_text_to_bytes("wrong"), _fill(0, 0), _fill(97, 1025)]:
+                val answer = account_verify_password_with(ws, store, name, password)
+                expect(answer).to_equal(name == "alice" and password.len() == 13)
+                expect(answer).to_equal(_verify_with(store, name, password, _small()))
+                expect(ws.actual).to_equal(_fill(0, 32))
+                expect(ws.expected).to_equal(_fill(0, 32))
+        # Every status of the hash but Hashed is a refused login.
+        ws.argon.busy = true
+        expect(account_verify_password_with(ws, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(false)
+        ws.argon.busy = false
+        expect(account_verify_password_with(ws, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(true)
+        val other = _password_workspace(AccountKdfProfile(m_cost_kib: 128, t_cost: 2, parallelism: 1)).unwrap()
+        expect(account_verify_password_with(other, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(false)
+        ws.cost = other.cost
+        expect(account_verify_password_with(ws, store, "alice", crypto_text_to_bytes("correct horse"))).to_equal(false)
+        expect(_password_workspace(AccountKdfProfile(m_cost_kib: 4, t_cost: 2, parallelism: 1)).is_none()).to_equal(true)
+
+    it "refuses every shortened or respelled verifier and counts the unusable ones":
+        val good = _verifier_with(crypto_text_to_bytes("correct horse"), _fill(9, 16), _small())
+        val prefix = _verifier_prefix(_small())
+        expect(_verifier_ok(good, prefix)).to_equal(true)
+        var accepted: [text] = []
+        for size in 0..good.byte_len():
+            if _verifier_ok(good.slice(0, size), prefix):
+                accepted.push("first {size}")
+        val last = good.slice(good.byte_len() - 1, good.byte_len())
+        for ending in ["=", "+", "/", ".", " ", "$", last + "A", last + "="]:
+            # The two lowest bits of the last letter belong to no byte.
+            if _verifier_ok(good.slice(0, good.byte_len() - 1) + ending, prefix):
+                accepted.push("last {ending}")
+        for i in 1..4:
+            val letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            val at = (letters.index_of(last) ?? 0) + i
+            if _verifier_ok(good.slice(0, good.byte_len() - 1) + letters.slice(at, at + 1), prefix):
+                accepted.push("spelling {i}")
+        expect(accepted).to_equal([])
+        # Every byte value goes both ways through the decoder.
+        for start in [0, 32, 64, 96, 128, 160, 192, 224]:
+            var raw: [u8] = []
+            for i in 0..32:
+                raw.push((start + i).to_u8())
+            var back = _fill(0, 32)
+            expect(_decode_into(base64url_encode_bytes(raw), 0, back)).to_equal(true)
+            expect(back).to_equal(raw)
+        # The product cannot check verifiers of the small cost.
+        expect(account_unusable_verifier_count(_store())).to_equal(2)
+        expect(account_unusable_verifier_count(AccountStore(records: []))).to_equal(0)
+
+    it "refuses a low-cost verifier on the product path":
+        val good = account_store_render(_store())
+        expect(account_store_parse(good).unwrap_err()).to_equal("account 'alice' has an invalid password verifier")
+
+describe "account keys":
+    it "authorizes only a listed key of an enabled account":
+        val store = _store()
+        expect(account_key_authorized(store, "alice", _fill(7, 51))).to_equal(true)
+        expect(account_key_authorized(store, "alice", _fill(8, 51))).to_equal(false)
+        expect(account_key_authorized(store, "alice", _fill(7, 50))).to_equal(false)
+        expect(account_key_authorized(store, "alice", [])).to_equal(false)
+        expect(account_key_authorized(store, "off", _fill(7, 51))).to_equal(false)
+        expect(account_key_authorized(store, "nobody", _fill(7, 51))).to_equal(false)
+
+describe "account store format":
+    it "round-trips every field":
+        val rendered = account_store_render(_store())
+        val parsed = _parse_with(rendered, _small()).unwrap()
+        expect(parsed.records.len()).to_equal(3)
+        expect(account_store_render(parsed)).to_equal(rendered)
+        val alice = account_find(parsed, "alice").unwrap()
+        expect(alice.home).to_equal("/srv/alice")
+        expect(alice.roles.join(",")).to_equal("user")
+        expect(bytes_to_hex(alice.authorized_keys[0])).to_equal(bytes_to_hex(_fill(7, 51)))
+        expect(account_find(parsed, "off").unwrap().disabled).to_equal(true)
+        expect(account_find(parsed, "nobody").is_none()).to_equal(true)
+
+    it "refuses a verifier with other Argon2id parameters":
+        expect(account_store_parse(account_store_render(_store())).is_err()).to_equal(true)
+        val huge = account_store_render(_store()).replace("m=256", "m=999999999")
+        expect(_refusal(huge)).to_equal("account 'alice' has an invalid password verifier")
+
+    it "refuses malformed stores":
+        val good = account_store_render(_store())
+        expect(_refusal("")).to_start_with("account store is not valid SDN")
+        expect(_refusal(good.replace("version: 1", "version: 2"))).to_equal("unsupported account store version")
+        expect(_refusal(good.replace("name: keyonly", "name: alice"))).to_equal("duplicate account 'alice'")
+        expect(_refusal(good.replace("disabled: true", "disabled: maybe"))).to_equal("account field 'disabled' must be true or false")
+        expect(_refusal(good.replace("disabled: true", "disabled: true, admin: true"))).to_equal("unknown account field 'admin'")
+
+    it "refuses a home that escapes its jail root":
+        for home in ["", "srv", "/srv/../etc", "/srv//x", "/srv/", "/srv/./x"]:
+            val source = account_store_render(AccountStore(records: [AccountRecord(name: "alice", password_verifier: "",
+                authorized_keys: [], home: home, roles: [], disabled: false)]))
+            expect(_refusal(source)).to_equal("account 'alice' needs a normalised absolute home")
+
+    it "refuses names that can be mistaken for options, paths or separators":
+        for name in ["", "-x", ".x", "a/b", "a b", "a|b"]:
+            val source = account_store_render(AccountStore(records: [AccountRecord(name: name, password_verifier: "",
+                authorized_keys: [], home: "/", roles: [], disabled: false)]))
+            expect(_refusal(source)).to_equal("invalid account name")
+
+describe "a new password":
+    it "has 12 characters and does not contain the account name":
+        val salt = _fill(9, 16)
+        for weak in ["", "short", "elevenchars", "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"]:
+            expect(account_new_password_verifier("alice", crypto_text_to_bytes(weak), salt).unwrap_err()).to_contain("12 characters")
+        for named in ["alice-in-the-garden", "my friend ALICE 1", "0123456789Alice"]:
+            expect(account_new_password_verifier("alice", crypto_text_to_bytes(named), salt).unwrap_err()).to_contain("account name")
+        expect(account_new_password_verifier("Alice", crypto_text_to_bytes("my friend alice"), salt).is_err()).to_equal(true)
+        expect(account_new_password_verifier("", crypto_text_to_bytes("a long password"), salt).is_err()).to_equal(true)
+        expect(account_new_password_verifier("alice", crypto_text_to_bytes("a long password"), _fill(9, 15)).is_err()).to_equal(true)
+        # Any text contains a name of one or two letters sooner or later.
+        val made = account_new_password_verifier("al", crypto_text_to_bytes("also a long password"), salt).unwrap()
+        expect(made).to_equal(account_password_verifier_new(crypto_text_to_bytes("also a long password"), salt))
+
+    it "is not asked of a verifier that exists":
+        val old = AccountStore(records: [_record("alice", _verifier_with(crypto_text_to_bytes("alice"), _fill(9, 16), _small()), false)])
+        expect(_verify_with(old, "alice", crypto_text_to_bytes("alice"), _small())).to_equal(true)

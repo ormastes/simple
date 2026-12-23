@@ -3266,7 +3266,7 @@ impl MirLowering:
         None
 
     me receiver_is_optional_of_v1(receiver: HirExpr, owner: i64) -> bool:
-        """True when the receiver is declared `C?` for the class `owner`."""
+        """True when the receiver is declared `C?` for the class or struct `owner`."""
         if val declared = self.receiver_declared_type(receiver):
             match declared.kind:
                 case HirTypeKind.Optional(inner):
@@ -3274,16 +3274,15 @@ impl MirLowering:
                         case HirTypeKind.Named(owner_id, _):
                             if owner_id.id != owner: return false
                             val symbol: HirSymbol? = self.symbols.get_symbol_raw(owner)
-                            return symbol.? and symbol.unwrap().kind == SymbolKind.Class
+                            return symbol.? and (symbol.unwrap().kind == SymbolKind.Class or symbol.unwrap().kind == SymbolKind.Struct)
                         case _: ()
                 case _: ()
         false
 
     me receiver_is_optional_struct_v1(receiver: HirExpr, receiver_local: LocalId, method: text) -> bool:
         """True when a non-Option-API method call targets an un-unwrapped `S?`
-        struct receiver. Structs are left out of `unwrap_optional_class_receiver_v1`
-        until Option payload ownership (copy vs shared) is decided; fail closed
-        instead of passing the Option box as `self` (bug
+        struct receiver that `unwrap_optional_class_receiver_v1` could not open;
+        fail closed instead of passing the Option box as `self` (bug
         native_optional_struct_method_gets_option_box_2026-12-23)."""
         if mir_option_api_method_name_v1(method): return false
         val found_type: HirType? = self.receiver_declared_or_result_type(receiver, receiver_local)
@@ -3299,13 +3298,14 @@ impl MirLowering:
         false
 
     me unwrap_optional_class_receiver_v1(receiver: HirExpr, receiver_local: LocalId, method: text) -> LocalId?:
-        """A method call on a `C?` receiver for a class `C` that declares
+        """A method call on a `C?` receiver for a class or struct `C` that declares
         `method` (`val c = self.c.?` then `c.m()`, or `self.ffi.m()` after a
         nil guard). MIR has no flow typing, so the receiver stays
         `Optional(C)`; the interpreter calls `C.m` on the payload. Unwrap via
         the Option `.unwrap()` lowering -- rt_is_some test, rt_panic on nil --
-        and hand back the payload local tagged with `C`'s identity. Classes
-        only: a struct payload is a copy, so a `me` write would be dropped.
+        and hand back the payload local tagged with `C`'s identity. A struct
+        payload lives in the option slot, so a `me` write lands there (Fable
+        decision, 2026-12-23).
         doc/08_tracking/bug/stage2_optional_class_receiver_method_unresolved_2026-11-07.md"""
         # Option's own API stays Option-owned even when `C` declares a
         # same-named method: an Option call the Option lowering does not
@@ -3319,8 +3319,8 @@ impl MirLowering:
                         case HirTypeKind.Named(owner_id, _):
                             val owner_result: HirSymbol? = self.symbols.get_symbol_raw(owner_id.id)
                             if val owner = owner_result:
-                                if owner.kind != SymbolKind.Class: return None
-                                val identity = mir_class_identity_raw(self.symbols, owner_id.id)
+                                if owner.kind != SymbolKind.Class and owner.kind != SymbolKind.Struct: return None
+                                val identity = if owner.kind == SymbolKind.Class: mir_class_identity_raw(self.symbols, owner_id.id) else: owner.name
                                 if identity == "": return None
                                 val method_key = self.struct_owner_method_key(identity, method)
                                 self.provider_method_materialize_v1(method_key)
@@ -6071,12 +6071,15 @@ impl MirLowering:
                 # A `C?` receiver holds the Option handle; `C.method` takes the
                 # payload. The writeback below still stores the handle back.
                 val instance_recv_probe = if wb_kind != 0: wb_receiver elif has_prelowered_method_receiver: prelowered_method_receiver else: LocalId(id: -1)
-                if self.receiver_is_optional_struct_v1(receiver, instance_recv_probe, method):
-                    return self.reject_unresolved_method_call_v1(receiver, method, "optional-struct", "optional struct receiver must be unwrapped before calling '{method}'")
                 var optional_payload_receiver: LocalId? = None
                 if self.receiver_is_optional_of_v1(receiver, type_id.id):
                     val optional_receiver = if wb_kind != 0: wb_receiver elif has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
-                    optional_payload_receiver = self.unwrap_optional_class_receiver_v1(receiver, optional_receiver, method) ?? optional_receiver
+                    val opened_receiver = self.unwrap_optional_class_receiver_v1(receiver, optional_receiver, method)
+                    if opened_receiver == None and self.receiver_is_optional_struct_v1(receiver, optional_receiver, method):
+                        return self.reject_unresolved_method_call_v1(receiver, method, "optional-struct", "optional struct receiver must be unwrapped before calling '{method}'")
+                    optional_payload_receiver = opened_receiver ?? optional_receiver
+                elif self.receiver_is_optional_struct_v1(receiver, instance_recv_probe, method):
+                    return self.reject_unresolved_method_call_v1(receiver, method, "optional-struct", "optional struct receiver must be unwrapped before calling '{method}'")
                 val instance_pack = if val payload_receiver = optional_payload_receiver:
                     self.build_args_from_receiver_with_writebacks_v1(payload_receiver, args, effective_method_param_types, method_id)
                 else if wb_kind != 0:

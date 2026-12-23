@@ -1,0 +1,182 @@
+# `ftpd`: the FTP server as a process.
+
+use std.common.account.{
+    AccountRecord, AccountStore, account_new_password_verifier, account_store_parse, account_store_render
+}
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.common.text_bytes.{text_to_bytes}
+use std.io_runtime.{file_exists}
+use std.nogc_async_mut.ftp.server.{FTPD_CONFIG_KEYS, ftpd_options, ftpd_limits, ftpd_warnings, ftpd_shared, ftpd_load_throttle, ftpd_pump}
+use std.nogc_async_mut.ftp.server_files.{ftp_runs_as_root, ftp_umask_private, ftp_umask_restore}
+use std.nogc_async_mut.ftp.server_shared.{FTP_ROLE, ftp_hex_bytes}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit, svc_audit_open}
+use std.nogc_async_mut.net_service.config.{SvcConfig, svc_config_load}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, package_chmod}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+use std.sffi.cli_args.{cli_get_args}
+
+val EXIT_FAILED: i64 = 1
+val EXIT_USAGE: i64 = 2
+val EXIT_CONFIG: i64 = 3
+val DEFAULT_CONFIG: text = "/etc/simple/ftpd.sdn"
+val SECRET_FILE_MAX_BYTES: i64 = 1048576
+val DRAIN_MS: i64 = 30000
+
+val USAGE: text = """usage: ftpd serve [--config <file>] [--stop-file <file>]
+       ftpd check [--config <file>]
+       ftpd account --name <name> --home <dir> --password-file <file>
+
+  serve      run the server; it stops in order when <stop-file> appears
+  check      read the configuration and the accounts, then exit
+  account    print an account store with one account; its password is the first
+             line of <file>: 12 characters or more, without the name
+
+serve refuses to run as root. For port 21 start it as another user, with the
+capability cap_net_bind_service, or redirect the port to a higher one.
+
+The connection is not encrypted. Without tls.allow_cleartext the server
+listens on loopback addresses only."""
+
+fn say_error(message: text):
+    stderr_write("ftpd: {message}\n")
+    stderr_flush()
+
+# What is wrong with the options, "" when nothing.
+fn option_fault(args: [text], known: [text]) -> text:
+    var i = 2
+    while i < args.len():
+        if not known.contains(args[i]):
+            return "unknown option {args[i]}"
+        if i + 1 == args.len():
+            return "{args[i]} needs a value"
+        i = i + 2
+    ""
+
+fn option(args: [text], name: text, fallback: text) -> text:
+    var i = 2
+    while i + 1 < args.len():
+        if args[i] == name:
+            return args[i + 1]
+        i = i + 2
+    fallback
+
+fn secret_text(path: text, what: text) -> Result<text, text>:
+    if not secret_file_is_owner_only_v1(path):
+        return Err("{what} {path} must exist and have mode 0600")
+    match file_read_regular_no_follow_bounded(path, SECRET_FILE_MAX_BYTES):
+        case Ok(source): Ok(source)
+        case Err(_): Err("{what} {path} cannot be read")
+
+fn load_accounts(config: SvcConfig) -> Result<AccountStore, text>:
+    if config.account_store_path == "":
+        return Err("missing key auth.accounts")
+    val source = secret_text(config.account_store_path, "accounts file")?
+    account_store_parse(source)
+
+fn load(args: [text]) -> Result<SvcConfig, text>:
+    val config = svc_config_load(option(args, "--config", DEFAULT_CONFIG), FTPD_CONFIG_KEYS)?
+    if config.state_dir == "":
+        return Err("missing key state_dir")
+    val accounts = load_accounts(config)?
+    val options = ftpd_options(config, accounts)?
+    val limits = ftpd_limits(config.limits)?
+    Ok(config)
+
+fn serve(config: SvcConfig, stop_file: text) -> Result<(), text>:
+    if ftp_runs_as_root():
+        return Err("refused to run as root: start it as another user; port 21 needs the capability cap_net_bind_service or a port redirect")
+    val accounts = load_accounts(config)?
+    val options = ftpd_options(config, accounts)?
+    val limits = ftpd_limits(config.limits)?
+    # The audit log names accounts, files and addresses: for the owner only,
+    # also when it was created otherwise before.
+    val before = ftp_umask_private()
+    val opened = svc_audit_open(config.audit_path, true)
+    ftp_umask_restore(before)
+    opened?
+    if package_chmod(config.audit_path, 384) != 0:
+        return Err("cannot make {config.audit_path} private")
+    var quota = server_lifecycle_default_quota()
+    quota.max_connections = limits.max_connections
+    quota.drain_timeout_ms = DRAIN_MS
+    val throttle_path = config.state_dir + "/ftpd-throttle"
+    val shared = ftpd_shared(options, accounts, throttle_path)
+    var pump = ftpd_pump(shared, limits, server_lifecycle_v1_new("ftpd", quota))
+    var listeners: [i64] = []
+    for addr in config.listen:
+        val listener_id = pump.listen(addr, 0)?
+        listeners.push(listener_id)
+    val sound = ftpd_load_throttle(shared, throttle_path, pump.now_ms())?
+    if not sound:
+        svc_audit(SvcAuditEvent(service: "ftpd", peer_addr: "", principal: "", action: "open", target: throttle_path,
+            outcome: "error", reason: "saved login throttle is damaged"), current_time_ms())?
+    # Nobody was served yet: the first connection is taken by run_once.
+    for listener_id in listeners:
+        print "ftpd listening on {pump.listener_addr(listener_id)}"
+    # An Err means that an audit entry was lost or memory is no longer
+    # reclaimed: finish what runs, then exit with an error for the supervisor.
+    var failure = ""
+    while failure == "" and (stop_file == "" or not file_exists(stop_file)):
+        match pump.run_once(64, 200):
+            case Ok(_): pass_do_nothing
+            case Err(why): failure = why
+    # A password check that the drain ends counts for nobody.
+    val receipt = pump.run_until_drained()?
+    print "ftpd stopped"
+    if failure != "":
+        return Err(failure)
+    Ok(())
+
+fn new_salt() -> [u8]:
+    ftp_hex_bytes(random_hex(16) ?? "")
+
+fn print_account(args: [text]) -> Result<(), text>:
+    val source = secret_text(option(args, "--password-file", ""), "password file")?
+    val password = text_to_bytes(source.split("\n")[0])
+    val name = option(args, "--name", "")
+    # Without system randomness the salt is empty, which is an error here.
+    val verifier = account_new_password_verifier(name, password, new_salt())?
+    val store = account_store_render(AccountStore(records: [AccountRecord(name: name,
+        password_verifier: verifier, authorized_keys: [], home: option(args, "--home", ""), roles: [FTP_ROLE], disabled: false)]))
+    val checked = account_store_parse(store)?
+    print store
+    Ok(())
+
+fn finish(result: Result<(), text>) -> i64:
+    match result:
+        case Ok(_): 0
+        case Err(why):
+            say_error(why)
+            EXIT_FAILED
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val command = if args.len() > 1: args[1] else: ""
+    val known: [text] = match command:
+        case "serve": ["--config", "--stop-file"]
+        case "check": ["--config"]
+        case "account": ["--name", "--home", "--password-file"]
+        case _: []
+    val fault = if known.len() == 0: "" else: option_fault(args, known)
+    if fault != "":
+        say_error(fault)
+        return EXIT_USAGE
+    if command == "account":
+        return finish(print_account(args))
+    if command != "serve" and command != "check":
+        print USAGE
+        return EXIT_USAGE
+    match load(args):
+        case Err(why):
+            say_error(why)
+            EXIT_CONFIG
+        case Ok(config):
+            for warning in ftpd_warnings(config):
+                say_error("warning: " + warning)
+            if command == "check":
+                print "ftpd configuration is valid"
+                return 0
+            finish(serve(config, option(args, "--stop-file", "")))
