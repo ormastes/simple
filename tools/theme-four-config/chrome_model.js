@@ -145,9 +145,10 @@ function gradients(v) { if (v == null) return null; if (v.trim() === "none") ret
 // ---- light layers: sheen, glint and caustic of a surface as flat integer records ----
 // The record is described at ThemeChromeSurface in src/lib/common/ui/theme_render_snapshot.spl. `strip` is the box the
 // image is painted in: { edge: 0 whole surface | 1 top | 2 bottom, left, right, height, opacity }.
+const LIGHT_MAX_LAYERS = 16, LIGHT_MAX_STOPS = 16;   // THEME_LIGHT_MAX_* in theme_render_snapshot.spl
 const LIGHT_WHOLE = { edge: 0, left: 0, right: 0, height: 0, opacity: 1000 };
 function lightLayers(value, sizes, positions, strip, say) {
-  const out = []; if (value == null || value.trim() === "none") return out;
+  const out = []; let layers = 0; if (value == null || value.trim() === "none") return out;
   const sz = splitTop(sizes || "auto", ",").map(s => s.trim()), ps = splitTop(positions || "0px 0px", ",").map(s => s.trim());
   gradients(value).forEach((g, n) => {
     const drop = why => say(`layer ${n}: ${why}; layer left out`);
@@ -156,6 +157,7 @@ function lightLayers(value, sizes, positions, strip, say) {
     if (g.stops.every(s => s.rgba >>> 24 === 0)) return;                       // nothing to see
     const inPx = g.stops.some(s => s.px >= 0);
     if (g.stops.some(s => (inPx ? s.px : s.permille) < 0)) return drop("a stop without a position, or px and % mixed");
+    if (g.stops.length > LIGHT_MAX_STOPS) return drop(`more than ${LIGHT_MAX_STOPS} stops`);
     let rx = 0, ry = 0;
     if (g.size && g.size !== "farthest-corner") { const m = /^(\d+)% (\d+)%$/.exec(g.size); if (!m) return drop(`radial size "${g.size}"`); rx = m[1] * 10; ry = m[2] * 10; }
     if (g.cx_permille < 0 || g.cy_permille < 0) return drop("centre outside the box");
@@ -166,6 +168,7 @@ function lightLayers(value, sizes, positions, strip, say) {
       height = Number(m[1]);
       if (height !== strip.height && !(strip.edge === 1 ? /^0(px|%) 0(px|%)$/ : /^0(px|%) 100%$/).test(pos)) return drop(`background-position ${pos}`);
     }
+    if (layers++ >= LIGHT_MAX_LAYERS) return drop(`more than ${LIGHT_MAX_LAYERS} layers`);
     out.push(g.kind === "linear" ? 0 : g.shape === "circle" ? 1 : 2, g.kind === "linear" ? ((g.angle_deg % 360) + 360) % 360 : 0, g.cx_permille, g.cy_permille, rx, ry,
       strip.edge, strip.left, strip.right, height, strip.opacity, inPx ? 1 : 0, g.stops.length, ...g.stops.flatMap(s => [s.rgba, inPx ? s.px : s.permille]));
   });
