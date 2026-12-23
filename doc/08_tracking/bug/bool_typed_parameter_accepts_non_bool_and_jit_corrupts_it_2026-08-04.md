@@ -71,7 +71,7 @@ missing bool coercion measured above — `coerce_param` having no bool arm —
 together with the JIT's nil-truthiness.
 
 
-**Status:** OPEN (reopened 2026-12-23): the self-hosted compiler still accepts a call result, a field, an addition and an array element at a bool parameter. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
+**Status:** VERIFICATION PENDING (2026-12-23 lane-c70): extended `HirLowering.hir_non_bool_variable_kind` in `src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl` to reject non-bool scalar call results, field reads, arithmetic/bitwise expressions, unary `-`/`~`, array elements, `Const` symbols, `If`/`IfChain` scalar joins, and `Cast`/`binding_kind_type` expressions. `call_site_arity_spec.spl` 35/35 PASS, `bool_param_rejects_non_bool_spec.spl` 7/7 PASS, and all 6 repro fixtures reject; awaiting rebuilt Stage-2 Cranelift/LLVM native verification. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 **Found:** 2026-08-04
 **Related — SAME root cause, found independently by parallel lanes the same day.
 Fix once, close all of these. This file is the UNIT-tier record; its unique
