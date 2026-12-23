@@ -198,3 +198,23 @@ still hold, and a mid-module cut could not be compiled or run (workers are
 compiled code and no compiler rebuild was available). What the measurement
 adds is the size and the place: the fix has to bound the scratch of a single
 very large function, not the module count.
+
+### Do whole-table dict copies fill this scope? (2026-12-23, estimate)
+
+About a tenth of it. A seed-built compiler copies a dict on `self.f = local`
+and never frees it before the scope ends, at about 70 bytes per row (probe:
+3.4 GiB for 10,000 copies averaging 5,000 rows). Inside one module's scope:
+
+| copy | calls for `expr_dispatch` | bytes per call | total |
+|---|---|---|---|
+| `callable_text_value_abi`, per own function (`module_lowering.spl`, `lower_module_guarded_v1`) | 270 | 45,000 rows, about 3 MB | about 0.85 GB |
+| `HirModule` bind per provider method row | 1,000-2,000 | 750 rows, about 50 KB | 0.05-0.1 GB |
+| module function table per emitted function | 270, twice | up to 270 rows | under 0.01 GB |
+
+The first two are removed by the change recorded in
+`native_build_unit_worker_fixed_cost_2026-12-23.md`. The row count is the
+number of function declarations under `src/compiler` (44,931, by grep), an
+upper bound for a build that loads all of them; the call counts are read from
+the source, not counted at run time. The other 8 GB of the 9.3 GiB growth is
+not explained by dict copies. Copies of arrays and nested structs (HIR
+statement and expression values) were not measured.

@@ -1,7 +1,7 @@
-# Native-build unit worker: fixed cost per batch is I/O wait plus a growing MIR prescan (2026-12-23)
+# Native-build unit worker: fixed cost per batch is the parse phase plus a growing MIR prescan (2026-12-23)
 
 Bug id: `native_build_unit_worker_fixed_cost_2026-12-23`
-Status: OPEN — measured and attributed; no code fix landed (see "Why no code fix landed").
+Status: OPEN — the MIR prescan term (section 3) is fixed in source, not yet timed in a rebuilt compiler (section 4); the parse-phase terms are open.
 Related: `mir_setup_inventory_scope_quadratic_2026-11-05.md`,
 `mir_lowering_transient_scope_16m_objects_2026-11-22.md`,
 `native_build_shared_hir_cache_provider_entry_vanishes_2026-12-23.md`.
@@ -12,7 +12,7 @@ tool builds running at once on one host (63 GiB RAM, one SATA SSD, ext4
 `/proc` sampling (1 s) and from the build logs; nothing was attached or
 signalled.
 
-## 1. The "load_sources 65-150 s" bucket is the parse phase, and it is mostly waiting
+## 1. The "load_sources 65-150 s" bucket is the parse phase
 
 `[build] ... current=X dt_ms=N` prints when X starts. `load_sources` itself is
 5 s in the baseline log (`elapsed_ms=4897..5336 current=complete`); the
@@ -28,19 +28,21 @@ One worker, timed by log-line arrival against its CPU ticks
 | pre-pick (fresh flags, admitted graph, resume, pick) | 7.1 s | 0.3 s |
 | TLDR plan loop (`_unit_tldr_plan_core_v1`, 465 modules) | 255 s | 41 s |
 
-A second worker had used 22 s of CPU 155 s after start and 82 s after 511 s.
-Sampled at 10-20 Hz it was off-CPU in 84-88 % of samples, in
-`jbd2_log_wait_commit`, `__jbd2_log_wait_for_space`, `folio_wait_bit_common`,
-`do_get_write_access`, `wait_transaction_locked` and `__wait_on_buffer`, with a
-`.hirkey`, `.tldr`, `.tldrs`, `.spab.seal` or staging file open. Host I/O
-pressure (`/proc/pressure/io`) was `full avg300=50`, with 4 GiB dirty and swap
-exhausted. The same worker reads 20 k times and writes fewer than 300 times in
-its first 155 s, so the waits are per small-file operation (ext4 journal), not
-per byte.
+**The wall column is contaminated and must not be used.** Between 18:05 and
+18:30 two full worktree checkouts and another session's build lanes were
+writing to the same disk. In that window a second worker was off-CPU in
+84-88 % of samples, in `jbd2_log_wait_commit`, `__jbd2_log_wait_for_space`,
+`folio_wait_bit_common`, `do_get_write_access` and `wait_transaction_locked`,
+with a `.hirkey`, `.tldr`, `.tldrs` or `.spab.seal` file open, and host I/O
+pressure was `full avg300=50`. Outside that window the workers are CPU-bound:
+at 17:53 four workers had used 87-94 % of their elapsed time as CPU
+(954 s / 835 s, 331 / 310, 186 / 161, 221 / 203), at 18:50 four had 72-97 %,
+and an strace of a small cold native-build on a quieter disk showed 67 fsync
+calls at 0.96 ms each, 0.064 s of 3.9 s wall.
 
-So the wall time of this bucket is set by the number of small cache-file
-operations each worker performs while three builds share one journal; the
-compute part is about 40-55 s.
+So fsync and journal waits are a cost only under heavy disk load; they are not
+the term to fix, and `file_atomic_write` stays as it is. What holds from the
+table is the CPU column: about 41 s for the plan loop and 15 s for the load.
 
 ## 2. The frontend cache is used; the misses are first-time parses
 
@@ -98,35 +100,67 @@ build order):
 | 769 | 44.8 s | 58 | 476 / 54 |
 
 The time rises from 4.8 s to 44.8 s over the build (210 s summed over these
-ten workers) and is more than proportional to the module count overall, but
-the module count alone does not order the rows (437 modules cost more than
-494, 580 more than 598), and neither do hits or misses. The driver of the
-per-module cost is unknown.
+ten workers), more than proportionally to the module count. The module count
+alone does not order the rows (437 modules cost more than 494).
 
-## Why no code fix landed
+## 4. Cause of section 3: a whole-table copy per registered function
 
-- Workers run as compiled code inside the compiler, no compiler rebuild was
-  available, and attaching a profiler is blocked on this host. The cost in
-  section 3 could not be narrowed to a statement by reading alone, and
-  the candidates that could be measured with a native probe (sha256) turned
-  out to be 1-2 s.
+The compiler that ran these builds is seed-built (package `PHASE` 2). The Rust
+seed gives dicts value semantics by copying at a store from a place:
+`self.f = local` calls `rt_dict_copy`
+(`src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs:1161`). Binding
+`var d = self.f` does not copy; the store back does.
+`register_provider_callable_link_fields_v1` (`provider_metadata.spl`) did
+`var t = self.callable_text_value_abi; t[k] = v; self.callable_text_value_abi = t`
+for every function of every prescanned module. Two gdb samples of a small build stopped
+in that copy, and `objdump` shows the call in that function.
+
+Same statement shapes in a probe, seed JIT, one process per row:
+
+| shape | functions | time | peak RSS |
+|---|---|---|---|
+| store back (old) | 5,000 | 1.9 s | 952 MiB |
+| store back (old) | 10,000 | 8.5 s | 3,503 MiB |
+| store through the field (new) | 10,000 | 12 ms | 92 MiB |
+| store through the field (new) | 20,000 | 24 ms | 93 MiB |
+
+Twice the functions cost four times as much before and twice as much after.
+That is about 170 ns and 70 bytes per copied row, and the copies are not freed
+before the enclosing scope ends. The same probe built by the self-hosted
+compiler is linear in both shapes: it aliases instead of copying, so a compiler
+built by itself never paid this cost.
+
+Reasoned, not measured: 18,000 registered functions copied against a table of
+half that average size are 1.6e8 rows, about 28 s, the size of the 31-45 s seen
+for 580-769 modules. The effect on a real worker needs a compiler rebuild.
+
+Also changed, same cause: the link-table store per imported extern
+(`exact_extern_provenance.spl`), the signature store per extern
+(`record_exact_extern_declaration_v1`), and four provider ROW loops that bound
+`val m: HirModule = self.provider_method_modules[i]`. In the compiled function
+that bind copies all 11 dicts and, element by element, the arrays of the
+module. Probe with 200-entry modules: 20,000 binds took 807 ms and 364 MiB,
+reads through the place 3 ms and no growth.
+
+## Not done
+
 - Restricting the prescan to the modules a unit can reference would change
   which module wins a bare-name collision in the name-keyed layout maps
   (first module wins), so it is not a no-behaviour-change edit.
-- The largest term, section 1, is the durability policy of the shared
-  `file_atomic_write` (stage, fsync, rename) applied to rebuildable cache
-  files and per-build queue files. Dropping the fsync for those is a
-  crash-safety decision for the owner, not a mechanical change.
 
 ## Next steps
 
-1. Decide whether rebuildable cache artifacts and per-build queue sidecars
-   (`.hirkey`, `.tldr`, `.tldrs`, frontend `.spab.seal`) need fsync. Every
-   reader already verifies a digest or a format; what a host crash may leave
-   behind, and what cross-job resume then reads, is the part to check.
-2. With a rebuildable compiler, time the scope ends and the five calls in
-   `prescan_module_struct_names` separately (phase marks per call, summed over
-   the loop) to find what the per-module cost depends on.
+1. (Withdrawn 2026-12-23: fsync of cache files is not a cost on an unloaded
+   disk, see section 1. `file_atomic_write` is not to be weakened.)
+2. After the next compiler rebuild, compare `struct_prescan` against the table
+   in section 3.
 3. Cut the 320 `*-without-interface-hir` fallbacks by picking providers before
    their importers across batches; each fallback is a second parse and often a
    second HIR lowering of a module another unit owns.
+4. Known copies left in place (small tables, or an alias that is not provably
+   safe): a lifted lambda copies about 110 lowering tables
+   (`lower_lambda_value_for_type`); `lower_module_emit_fn_v1`,
+   `lower_struct_type`, `lower_class_type` and `lower_static` store back one
+   module's own table per declaration; `prescan_module_struct_names`,
+   `prescan_module_functions_v1` and `prescan_literal_lend_closure_v1` bind
+   each module once per pass, which is linear.
