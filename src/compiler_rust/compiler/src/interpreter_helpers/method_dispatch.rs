@@ -67,6 +67,7 @@ fn exec_method_with_values_and_self_checked(
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
     if let Some(exprs) = arg_exprs {
+        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, &func.params, exprs, env, classes, enums)?;
         crate::interpreter::interpreter_call::reject_typed_literal_args_with_self(
             &func.params,
             exprs,
@@ -793,54 +794,25 @@ pub(crate) fn call_method_on_value_with_args(
             _ => {}
         },
 
-        // Int methods
-        Value::Int(n) => match method {
-            "abs" => return Ok(Value::Int(n.abs())),
-            "to_string" | "to_text" => return Ok(Value::text(n.to_string())),
-            "to_float" | "to_f64" => return Ok(Value::Float(*n as f64)),
-            "to_f32" => return Ok(Value::Float32(*n as f32)),
-            // Unsigned view; see interpreter_method/primitives.rs.
-            "to_u64" => return Ok(Value::UInt { value: *n as u64, width: 64 }),
-            // Chained `x.f().to_hex()` must reach the builtin (same format as
-            // interpreter_method/primitives.rs), not a same-named free fn.
-            "to_hex" => return Ok(Value::text(format!("{:x}", n))),
-            "to_bin" => return Ok(Value::text(format!("{:b}", n))),
-            "to_oct" => return Ok(Value::text(format!("{:o}", n))),
-            "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
-                let tname = &method[3..];
-                let nt = NumericType::from_name(tname).expect("handled above");
-                return Ok(match cast_int_to_numeric(*n, nt) {
-                    CastNumericResult::Int(v) => Value::Int(v),
-                    CastNumericResult::Float(v) => Value::Float(v),
-                });
+        // Integer methods: the same list as a direct call, so that a method
+        // is not missing here only (`(line - 1).max(0).min(n)`).
+        Value::Int(_) | Value::UInt { .. } => {
+            use crate::interpreter::interpreter_method::primitives;
+            let result = match &recv_val {
+                Value::UInt { value, width } if method != "times" => {
+                    primitives::handle_uint_method_values(*value, *width, method, _args)?
+                }
+                _ if method == "times" => {
+                    let count = recv_val.as_int()?;
+                    let func = _args.first().cloned().unwrap_or(Value::Nil);
+                    Some(primitives::int_times(count, func, _functions, _classes, _enums, _impl_methods)?)
+                }
+                _ => primitives::handle_int_method_values(recv_val.as_int()?, method, _args)?,
+            };
+            if let Some(result) = result {
+                return Ok(result);
             }
-            _ => {}
-        },
-
-        // UInt methods (regression from W5-I commit 2ec2342969 — u8/u16/u32/u64
-        // values from `[u8]` indexing, casts, or width-typed annotations now
-        // produce `Value::UInt { value, width }`. Mirror the Int arm: feed the
-        // unsigned bit-pattern through cast_int_to_numeric as i64 — same view
-        // used by `value_impl.rs::as_int` and `value_bridge.rs:288`.
-        Value::UInt { value, .. } => match method {
-            "abs" => return Ok(recv_val.clone()), // unsigned: identity
-            "to_string" | "to_text" => return Ok(Value::text(value.to_string())),
-            "to_float" | "to_f64" => return Ok(Value::Float(*value as f64)),
-            "to_f32" => return Ok(Value::Float32(*value as f32)),
-            "to_u64" => return Ok(Value::UInt { value: *value, width: 64 }),
-            "to_hex" => return Ok(Value::text(format!("{:x}", value))),
-            "to_bin" => return Ok(Value::text(format!("{:b}", value))),
-            "to_oct" => return Ok(Value::text(format!("{:o}", value))),
-            "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
-                let tname = &method[3..];
-                let nt = NumericType::from_name(tname).expect("handled above");
-                return Ok(match cast_int_to_numeric(*value as i64, nt) {
-                    CastNumericResult::Int(v) => Value::Int(v),
-                    CastNumericResult::Float(v) => Value::Float(v),
-                });
-            }
-            _ => {}
-        },
+        }
 
         // Float methods
         Value::Float(f) => match method {
@@ -1188,6 +1160,7 @@ pub(crate) fn call_method_on_value_with_args(
         .cloned()
     {
         if let (Some(rest), Some(exprs)) = (func.params.get(1..), arg_exprs) {
+            crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, exprs, _env, _classes, _enums)?;
             crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, exprs)
                 .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
         }

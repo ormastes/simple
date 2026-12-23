@@ -115,6 +115,22 @@ fn f64_index_write_is_one_raw_typed_call() {
     assert_eq!(count(&mir, |i| matches!(i, MirInst::BoxInt { .. })), 0);
 }
 
+/// Codegen reads the missing `dest` as "the assignment `a[i] = v`" and stops the
+/// program when the writer wrote nothing; an unread `a.set(i, v)` answers false.
+#[test]
+fn only_the_index_assignment_has_no_dest() {
+    let without_dest = |source: &str| {
+        let mir = compile_to_mir(source).unwrap();
+        assert_eq!(calls(&mir, "rt_typed_f64_set"), 1);
+        count(&mir, |i| {
+            matches!(i, MirInst::Call { dest: None, target, .. }
+                if target == &CallTarget::from_name("rt_typed_f64_set"))
+        })
+    };
+    assert_eq!(without_dest("fn test(i: i64, v: f64):\n    var a: [f64] = [1.0]\n    a[i] = v\n"), 1);
+    assert_eq!(without_dest("fn test(i: i64, v: f64):\n    var a: [f64] = [1.0]\n    a.set(i, v)\n"), 0);
+}
+
 #[test]
 fn integer_literal_stored_into_f64_array_is_a_raw_double() {
     let mir = compile_to_mir("fn test():\n    var a: [f64] = [1.0]\n    a[0] = 3\n").unwrap();
