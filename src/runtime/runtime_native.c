@@ -20273,7 +20273,13 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     int fd = -1;
     for (struct addrinfo* item = results; item; item = item->ai_next) {
         if (deadline_ms != 0 && rt_http_remaining_ms(deadline_ms) == 0) break;
+        /* Close-on-exec: a child started during the request must not hold it. */
+#if defined(SOCK_CLOEXEC)
+        fd = socket(item->ai_family, item->ai_socktype | SOCK_CLOEXEC, item->ai_protocol);
+#else
         fd = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+        if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
         if (fd < 0) continue;
         if (deadline_ms != 0) {
             int flags = fcntl(fd, F_GETFL, 0);
@@ -26413,6 +26419,36 @@ static int ws_compat_fcntl(SOCKET s, int command, int argument) {
 #define MSG_NOSIGNAL 0
 #endif /* _WIN32 */
 
+/* Bug child_process_inherits_http_server_sockets_2026-12-23: every socket this
+ * section makes or accepts is close-on-exec from creation, so a child started
+ * while a server runs holds neither its listener nor its connections. Atomic
+ * where the OS can (SOCK_CLOEXEC, accept4). Where it cannot (macOS) a fork
+ * between the call and fcntl can still copy the descriptor. Windows socket
+ * handles are not changed here. */
+static int rt_io_socket_cloexec(int af, int type) {
+#if !defined(_WIN32) && defined(SOCK_CLOEXEC)
+    return socket(af, type | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(af, type, 0);
+#if !defined(_WIN32)
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+#endif
+}
+
+static int rt_io_accept_cloexec(int listener, struct sockaddr* peer, socklen_t* length) {
+#if !defined(_WIN32) && defined(SOCK_CLOEXEC)
+    return accept4(listener, peer, length, SOCK_CLOEXEC);
+#else
+    int fd = (int)accept(listener, peer, length);
+#if !defined(_WIN32)
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+#endif
+}
+
 /* Socket address operands arrive in BOTH text conventions: a tagged
  * RtCoreString (seed, interpreter, and the compiler's boxed-text externs such
  * as rt_io_tcp_bind) or the bare char* the compiler's default extern text
@@ -26456,7 +26492,7 @@ static int rt_io_addr_arg(int64_t addr_val, struct sockaddr_in* sa) {
 
 /* socket(AF_INET, type) with SO_REUSEADDR bound to `sa`; -1 on any failure. */
 static int rt_io_socket_bind_reuse(int type, const struct sockaddr_in* sa) {
-    int fd = socket(AF_INET, type, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, type);
     if (fd < 0) return -1;
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -26518,7 +26554,7 @@ static int64_t rt_make_addr_string(const struct sockaddr_storage* sa) {
 int64_t rt_io_tcp_socket_create(int64_t family) {
     if (family != 0 && family != 1) return -1;
     int af = family == 1 ? AF_INET6 : AF_INET;
-    return (int64_t)socket(af, SOCK_STREAM, 0);
+    return (int64_t)rt_io_socket_cloexec(af, SOCK_STREAM);
 }
 
 int64_t rt_io_tcp_bind(int64_t addr_val) {
@@ -26546,7 +26582,7 @@ bool rt_io_tcp_listen(int64_t fd, int64_t backlog) {
 int64_t rt_io_tcp_accept(int64_t fd) {
     struct sockaddr_in cl;
     socklen_t len = sizeof(cl);
-    return (int64_t)accept((int)fd, (struct sockaddr*)&cl, &len);
+    return (int64_t)rt_io_accept_cloexec((int)fd, (struct sockaddr*)&cl, &len);
 }
 
 int64_t rt_io_tcp_accept_timeout(int64_t fd, int64_t ms) {
@@ -26561,7 +26597,7 @@ int64_t rt_io_tcp_accept_timeout(int64_t fd, int64_t ms) {
 int64_t rt_io_tcp_connect(int64_t addr_val) {
     struct sockaddr_in sa;
     if (rt_io_addr_arg(addr_val, &sa) < 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) return -1;
     if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
     return (int64_t)fd;
@@ -26571,7 +26607,7 @@ int64_t rt_io_tcp_connect_timeout(int64_t addr_val, int64_t ms) {
     if (ms <= 0) return -1;
     struct sockaddr_in socket_address;
     if (rt_io_addr_arg(addr_val, &socket_address) < 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) return -1;
     int original_flags = fcntl(fd, F_GETFL, 0);
     if (original_flags < 0 || fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
