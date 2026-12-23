@@ -1508,7 +1508,22 @@ impl HirLowering:
                                     )
                     case ExprKind.OptionalChain(oc_receiver, oc_method):
                         # `recv?.m(args)` parses as Call(OptionalChain(recv, m), args).
-                        return self.lower_hir_expr(optional_chain_desugar(oc_receiver, oc_method, true, call_args_t, e.explicit_call_types, e.span, self.optional_chain_receiver_is_result(oc_receiver)))
+                        val oc_call_lowered = self.lower_hir_expr(optional_chain_desugar(oc_receiver, oc_method, true, call_args_t, e.explicit_call_types, e.span, self.optional_chain_receiver_is_result(oc_receiver)))
+                        if not oc_call_lowered.has_type_:
+                            if val oc_access = _oc_access_expr(oc_call_lowered):
+                                var oc_ret_opt: HirType? = None
+                                if oc_access.has_type_:
+                                    oc_ret_opt = Some(oc_access.type_)
+                                else:
+                                    match oc_access.kind:
+                                        case HirExprKind.MethodCall(_, _, _, _):
+                                            oc_ret_opt = self.instantiated_method_call_return_kind(oc_access.kind)
+                                        case HirExprKind.Call(_, _, _):
+                                            oc_ret_opt = self.instantiated_direct_call_return_kind(oc_access.kind)
+                                        case _: ()
+                                if val oc_ret = oc_ret_opt:
+                                    return _oc_wrap_optional(oc_call_lowered, oc_ret, e.span)
+                        return oc_call_lowered
                     case _:
                         pass
                 var hir_args: [HirCallArg] = []
@@ -1549,7 +1564,20 @@ impl HirLowering:
                     self.flag_immutable_receiver_call_args(lowered_call_callee, hir_args, e.span)
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
             case ExprKind.OptionalChain(oc_base, oc_field):
-                return self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
+                val oc_field_lowered = self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
+                if not oc_field_lowered.has_type_:
+                    if val oc_access = _oc_access_expr(oc_field_lowered):
+                        var oc_fty_opt: HirType? = None
+                        if oc_access.has_type_:
+                            oc_fty_opt = Some(oc_access.type_)
+                        else:
+                            match oc_access.kind:
+                                case HirExprKind.Field(oc_fb, oc_fname, _):
+                                    oc_fty_opt = Some(self.binding_field_type(oc_fb.kind, oc_fname, e.span))
+                                case _: ()
+                        if val oc_fty = oc_fty_opt:
+                            return _oc_wrap_optional(oc_field_lowered, oc_fty, e.span)
+                return oc_field_lowered
             case _:
                 pass
         # SEED PATTERN HAZARD (bug doc iteration 18): when a variant pattern's
@@ -2909,6 +2937,26 @@ impl HirLowering:
         match probe_type.kind:
             case HirTypeKind.Result(_, _): return true
             case _: return false
+
+fn _oc_access_expr(lowered: HirExpr) -> HirExpr?:
+    match lowered.kind:
+        case HirExprKind.Block(block):
+            if block.has:
+                match block.value.kind:
+                    case HirExprKind.If(_, then_block, _):
+                        if then_block.has:
+                            return Some(then_block.value)
+                    case _: ()
+        case _: ()
+    None
+
+fn _oc_wrap_optional(lowered: HirExpr, payload: HirType, span: Span) -> HirExpr:
+    match payload.kind:
+        case HirTypeKind.Error | HirTypeKind.Infer(_, _): return lowered
+        case HirTypeKind.Optional(_):
+            return HirExpr(kind: lowered.kind, has_type_: true, type_: payload, span: lowered.span)
+        case _:
+            return HirExpr(kind: lowered.kind, has_type_: true, type_: HirType(kind: HirTypeKind.Optional(payload), span: span), span: lowered.span)
 
 fn optional_chain_desugar(receiver: Expr, member: text, is_call: bool, args: [CallArg], call_types: [Type], span: Span, receiver_is_result: bool = false) -> Expr:
     val tmp = "__optchain_{span.line}_{span.col}_{optional_chain_spine_depth(receiver)}"
