@@ -49,3 +49,8 @@ Each fixture states its expected line. Run them with `$S run` and `native-build 
 ## Specs that fail with and without this branch
 
 Same counts on the original source: `optional_scalar_handle_representation` 3 of 5, `optional_scalar_static_some` 15 of 19, `optional_float_nil_compare_lowering` 1 of 2, `sibling_callable_placeholder` 4 of 9, `placeholder_presence_scan_fusion_contract` 2 of 3. `cranelift_int_pow_negative_exponent` is 2 of 4 here because this seed has no `rt_trap_negative_exponent`; it was not finished on the original source.
+
+## Checked again on release `625ebd6913d` (after #19888)
+
+- Still wrong there: `untyped_operand_width_spec.spl` 0 of 6, `cranelift_shift_width_spec.spl` 9 of 10. This branch merged with that tip: 6 of 6 and 10 of 10.
+- The cast in the `??` merge slot stays out. 15 review programs give the same numbers on the IR route as with the cast (one line prints an address and differs on every run, on the base too). Cranelift was not run for `??`; a word copy there keeps an out-of-range literal default (`o ?? 300` for a `u8?`) at 64 bits, as before.
