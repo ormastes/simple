@@ -1,55 +1,45 @@
 # JWT Decode — split a JWT token and decode its JSON payload.
 #
-# Provides: split_token, json_decode, json_parse_object.
+# Provides: split_token, json_decode, json_parse_object, json_parse_unique_object, json_value_plain_text.
+use std.common.json.parser.{json_parse_limits_default}
+use std.common.json.tokenizer.{json_tokenize}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_serialize, json_value_text_or, json_value_type}
 
 # Split a JWT token string into its three dot-separated parts.
 # Returns [header_b64, payload_b64, signature_b64].
 pub fn split_token(token: text) -> [text]:
     token.split(".")
 
-# Parse a shallow JSON object string into (key, value) text pairs.
-# Nested values are returned as their raw JSON substring.
+# Parse one JSON object from a token, a key set or a provider document.
+# Refused: text that is not one valid object, a name that occurs twice in an
+# object, and a name written with a \u escape (another reader may not see that
+# it is the same name).
+pub fn json_parse_unique_object(json: text) -> Result<JsonValue, text>:
+    val value = json_parse_value_strict_bounded(json, json_parse_limits_default())?
+    if json_value_type(value) != "object":
+        return Err("not a JSON object")
+    val tokens = json_tokenize(json)
+    for i in 1..tokens.len():
+        if tokens[i].0 == "COLON" and tokens[i - 1].1.contains("\\u"):
+            return Err("JSON name with a \\u escape")
+    Ok(value)
+
+# A string as its text, any other value as its JSON text.
+pub fn json_value_plain_text(value: JsonValue) -> text:
+    json_value_text_or(value, json_value_serialize(value))
+
+# The members of a JSON object as (name, value) text pairs; empty when
+# json_parse_unique_object refuses it. The members of nested values are not in the list.
 pub fn json_parse_object(json: text) -> [(text, text)]:
     var pairs: [(text, text)] = []
-    val s = json.trim()
-    if not s.starts_with("{"):
+    val parsed = json_parse_unique_object(json)
+    if parsed.is_err():
         return pairs
-    val inner = s.slice(1, s.byte_len() - 1).trim()
-    if inner.len() == 0:
-        return pairs
-    var i = 0
-    val n = inner.len()
-    while i < n:
-        while i < n and inner[i] == ' ':
-            i = i + 1
-        if i >= n:
-            break
-        if inner[i] != '"':
-            i = i + 1
-            continue
-        i = i + 1
-        var key = ""
-        while i < n and inner[i] != '"':
-            key = key + inner[i]
-            i = i + 1
-        i = i + 1
-        while i < n and (inner[i] == ' ' or inner[i] == ':'):
-            i = i + 1
-        var value = ""
-        if i < n and inner[i] == '"':
-            i = i + 1
-            while i < n and inner[i] != '"':
-                value = value + inner[i]
-                i = i + 1
-            i = i + 1
-        else:
-            while i < n and inner[i] != ',' and inner[i] != '}':
-                value = value + inner[i]
-                i = i + 1
-            value = value.trim()
-        pairs.push((key, value))
-        while i < n and (inner[i] == ' ' or inner[i] == ','):
-            i = i + 1
+    match parsed.unwrap():
+        case Object(keys, values):
+            for i in 0..keys.len():
+                pairs.push((keys[i], json_value_plain_text(values[i])))
+        case _: pass_do_nothing
     pairs
 
 # Alias for json_parse_object — used by auth_middleware.
