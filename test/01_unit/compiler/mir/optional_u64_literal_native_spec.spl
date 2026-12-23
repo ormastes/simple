@@ -1,0 +1,35 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Unsuffixed integer literals in `u64?` bindings are boxed as `u64`
+
+Reproducer and prevention for
+`selfhosted_run_u64_literal_above_i64_max_prints_negative_2026-12-23`:
+`emit_option_handle_with_disc` only boxed `payload_local` via `rt_value_u64`
+when the local's MIR type was already `U64`. An unsuffixed integer literal in a
+`u64?` binding has MIR type `I64`, so it was passed raw into `rt_enum_new`, and
+`rt_value_as_u64` on `o ?? 0u64` arithmetic-shifted it by `>> 3` (accidentally
+returning `-1` for `u64::MAX`, `1` for `10`, and `17293822569102704640` for
+`2^63`).
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "unsuffixed u64 literal above i64 max, native":
+    if host_os() != "linux":
+        skip("boxes unsuffixed integer literals for u64? bindings", "the link line uses Linux linker flags")
+    else:
+        it "prints u64 and u64? bindings from selfhosted_optional_u64_literal.spl":
+            step("Compile and run selfhosted_optional_u64_literal.spl natively via LLVM + clang")
+            expect(native_program_output(file_read("test/fixtures/repro/rel100_c21f/selfhosted_optional_u64_literal.spl"), "opt_u64_lit_repro")).to_equal("18446744073709551615 18446744073709551615\n")
+
+        it "preserves small, 2^63, and u64 max unsuffixed literals in u64? bindings":
+            val src =
+                "fn main():\n" +
+                "    val o10: u64? = 10\n" +
+                "    val ohi: u64? = 9223372036854775808\n" +
+                "    val omax: u64? = 18446744073709551615\n" +
+                "    print \"\{o10 ?? 0u64} \{ohi ?? 0u64} \{omax ?? 0u64}\"\n"
+            expect(native_program_output(src, "opt_u64_lit_values")).to_equal("10 9223372036854775808 18446744073709551615\n")

@@ -520,6 +520,38 @@ fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
     # enum-ctor match arm (`Opaque("enum")`) with a concrete `Result` / `Enum`
     # / aggregate / pointer arm must keep the richer concrete arm type (never
     # regressing to bare `I64` or void regardless of arm order).
+    # Decision 22 with amendment 1: joining two integer arms keeps the same
+    # type, keeps u64 beside a narrower unsigned type (u8/u16/u32), and yields
+    # i64 for any other pair of different integer types.
+    val first_int_code = match first.kind:
+        case I8: 1
+        case I16: 2
+        case I32: 3
+        case I64: 4
+        case U8: -1
+        case U16: -2
+        case U32: -3
+        case U64: -4
+        case _: 0
+    if first_int_code != 0:
+        val second_int_code = match second.kind:
+            case I8: 1
+            case I16: 2
+            case I32: 3
+            case I64: 4
+            case U8: -1
+            case U16: -2
+            case U32: -3
+            case U64: -4
+            case _: 0
+        if second_int_code != 0:
+            if first_int_code == second_int_code:
+                return first
+            if first_int_code == -4 and second_int_code < 0:
+                return first
+            if second_int_code == -4 and first_int_code < 0:
+                return second
+            return MirType.i64()
     match first.kind:
         case I64:
             match second.kind:
@@ -744,6 +776,9 @@ pub fn hir_float_collection_literal(value: HirExpr, declared: HirType) -> HirExp
                     for element_value in elements:
                         converted.push(hir_float_collection_literal(element_value, element))
                     return HirExpr(kind: HirExprKind.ArrayLit(converted, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case HirExprKind.ArrayRepeat(element_value, count, literal_type):
+                    val converted = hir_float_collection_literal(element_value, element)
+                    return HirExpr(kind: HirExprKind.ArrayRepeat(converted, count, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case _: ()
         case HirTypeKind.Dict(_, dict_value):
             match value.kind:
@@ -3849,7 +3884,7 @@ impl MirLowering:
                         var wrapped: [HirExpr] = []
                         for item in elements:
                             wrapped.push(self.int_elem_value_v1(item, element))
-                        return HirExpr(kind: HirExprKind.ArrayLit(wrapped, if self.takes_slot_type_v1(element): Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        return HirExpr(kind: HirExprKind.ArrayLit(wrapped, if self.takes_slot_type_v1(element) or self.has_narrow_integer_elements(element): Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case HirExprKind.ArrayRepeat(item, count, literal_type):
                         var fill = self.int_elem_value_v1(item, element)
                         match (fill.kind, element.kind):
@@ -4352,6 +4387,7 @@ impl MirLowering:
                 case _: ()
         var thread_cond_slot = false
         var expected_enum_slot = false
+        var expected_float_array_slot = false
         if value != None and declared != None:
             match declared.kind:
                 case HirTypeKind.Optional(optional_inner):
@@ -4362,6 +4398,12 @@ impl MirLowering:
                     expected_enum_slot = true
                 case HirTypeKind.Str:
                     thread_cond_slot = true
+                case HirTypeKind.Array(arr_elem, _):
+                    match arr_elem.kind:
+                        case HirTypeKind.Float(_):
+                            thread_cond_slot = true
+                            expected_float_array_slot = true
+                        case _: ()
                 case _: ()
         if thread_cond_slot:
             match value.kind:
@@ -4372,7 +4414,7 @@ impl MirLowering:
                     if else_ != None:
                         return self.lower_if_chain(arms, else_, Some(declared))
                 case HirExprKind.MatchCase(scrutinee, arms):
-                    if expected_enum_slot:
+                    if expected_enum_slot or expected_float_array_slot:
                         return self.lower_match_case(scrutinee, arms, Some(declared))
                 case _: ()
         if expected_enum_slot:
@@ -6751,7 +6793,13 @@ impl MirLowering:
         if if_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known and if_has_else:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = effective_expected:
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
         if effective_expected == None and else_ != None:
@@ -7002,7 +7050,13 @@ impl MirLowering:
         if chain_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known and chain_has_else:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = effective_expected:
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
         if effective_expected == None:
