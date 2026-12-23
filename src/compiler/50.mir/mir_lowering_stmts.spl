@@ -640,6 +640,12 @@ fn mir_let_type_is_any(t: HirType) -> bool:
         case HirTypeKind.Any: true
         case _: false
 
+fn mir_let_type_is_untyped_list_v1(t: HirType) -> bool:
+    """`list` or `[Any]`: every element is a tagged word of any kind."""
+    match t.kind:
+        case HirTypeKind.Array(elem, _): mir_let_type_is_any(elem)
+        case _: false
+
 fn mir_hir_let_type(k: HirStmtKind, fallback: HirType) -> HirType:
     match k:
         case HirStmtKind.Let(_, type_, _): type_ ?? fallback
@@ -2601,7 +2607,8 @@ impl MirLowering:
                                         self.builtin_remember_numeric_init(let_init, local)
                                         self.remember_untyped_let_nominal_init(let_init, local)
                                 self.stamp_declared_container_flags_v1(local.id, effective_type)
-                                self.builtin_remember_array_literal_init(let_init, local)
+                                if not (let_type_present and mir_let_type_is_untyped_list_v1(let_type_value)):
+                                    self.builtin_remember_array_literal_init(let_init, local)
                                 # Bug (array-of-structs field misread), CONFLICT-FLAG
                                 # (mir_lowering_stmts.spl is fenced, touched per the
                                 # fence rule's "CONFLICT-FLAG if must touch"
@@ -6192,13 +6199,19 @@ impl MirLowering:
                     case HirTypeKind.Int(bits, _):
                         if bits == 64 and declared_container > 0: return declared_container
                         if bits == 64 and declared_result: return 4
-                    case HirTypeKind.Array(_, _):
+                    case HirTypeKind.Array(init_elem, _):
                         # An explicit narrow-int container annotation (`var a: [i32] = [1]`,
                         # `var xs: [[u8]] = [[1]]`) outranks the unsuffixed-int literal's
                         # inferred `[i64]` / `[[i64]]` while keeping the initializer's
                         # runtime/ownership metadata (llvm_nested_array_literal_keeps_wide_elements_2026-12-23).
                         if declared_container == 2 and self.has_narrow_integer_elements(declared):
                             return 4
+                        # `var d: list = ints`: a later element may be of any kind. A packed
+                        # float array keeps its type, the plain read cannot unpack it.
+                        if mir_let_type_is_untyped_list_v1(declared):
+                            match init_elem.kind:
+                                case HirTypeKind.Float(_): ()
+                                case _: return 4
                     case HirTypeKind.Result(_, _):
                         if declared_result: return 4
                     case _: ()

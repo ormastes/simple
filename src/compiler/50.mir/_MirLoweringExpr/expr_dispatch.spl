@@ -3658,8 +3658,17 @@ impl MirLowering:
     # literal). Reads consult runtime_elem_value_type so decode takes the
     # rt_value_as_float arm instead of shredding the heap-box ptr via `>>3`.
     me note_container_elem_type(container: LocalId, value_local: LocalId):
-        self.infer_empty_array_elem_hir_type(container, value_local)
-        val vt = self.local_mir_type_of(value_local)
+        # A `list` holds elements of any kind: one store says nothing about the others.
+        # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
+        var holds_any = false
+        if val container_type = self.find_local_hir_type(container.id):
+            match container_type.kind:
+                case HirTypeKind.Array(stored, _):
+                    holds_any = stored.kind == HirTypeKind.Any
+                case _: ()
+        if not holds_any:
+            self.infer_empty_array_elem_hir_type(container, value_local)
+        val vt = if holds_any: None else: self.local_mir_type_of(value_local)
         # Presence test does not unwrap; .kind and the concrete
         # runtime_elem_value_type slot need the payload (4710b22a991 class).
         if val present_vt = vt:
@@ -3714,7 +3723,7 @@ impl MirLowering:
         # copied through, runtime_array_locals re-registered) instead of the
         # is_integer `>> 3`, which turned every `outer[i].len()` into a silent
         # 0 while the outer `.len()` stayed correct.
-        if self.local_is_runtime_array(value_local):
+        if not holds_any and self.local_is_runtime_array(value_local):
             var elem_array_type = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
             val optional_vt: MirType? = vt
             if optional_vt != None:
@@ -7587,8 +7596,10 @@ impl MirLowering:
                         case HirTypeKind.Str:
                             result_type = self.bootstrap_text_type()
                         case HirTypeKind.Any:
-                            val index_is_concrete = has_index_result_hir_type and index_result_hir_type.kind != HirTypeKind.Any
-                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none() and not index_is_concrete:
+                            # The expression's own type may name the kind that a
+                            # literal shows (`H(d: [7, 8]).d[1]`); the element is a
+                            # tagged word all the same.
+                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none():
                                 result_type = MirType.i64()
                                 erased_element_hir = Some(element_type)
                             else:
