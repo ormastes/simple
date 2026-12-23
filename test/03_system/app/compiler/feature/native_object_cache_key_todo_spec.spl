@@ -22,7 +22,7 @@ use std.io_runtime.{cwd, dir_create_all, dir_remove_all, getpid, time_now_unix_m
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.driver.cache.native_object_source_key_v1.*
 use compiler.driver.driver_types.{FrozenNativeModuleCapsuleV1, FrozenStorageModuleSnapshotV1}
-use compiler.driver.driver_build.incremental.{BuildCache, FileFingerprint, build_cache_record_entry_with_fp, build_cache_rebind_scv_snapshot_all_v1}
+use compiler.driver.driver_build.incremental.{BuildCache, FileFingerprint, build_cache_record_entry_with_fp, build_cache_rebind_scv_snapshot_all_v1, build_cache_persist}
 use compiler.mir.mir_data.{MirModule}
 
 val REV_A_ROOT: text = "build/scv/snapshots/scv-revision-v1-89766ed566d1220ecdd3320d0fa2b213e88b8b7ab002fc2349ca41cb482850d4/"
@@ -76,11 +76,48 @@ describe "native object cache key":
             expect(cache.entries.contains_key(src_a_rev_a)).to_equal(true)
             expect(cache.entries.contains_key(src_a_rev_b)).to_equal(false)
 
-            val rebound = build_cache_rebind_scv_snapshot_all_v1(cache, [src_a_rev_b])
+            val rebound = build_cache_rebind_scv_snapshot_all_v1(cache, [src_a_rev_b], "/tmp")
             expect(rebound).to_equal(1)
             expect(cache.entries.contains_key(src_a_rev_b)).to_equal(true)
             expect(cache.entries.contains_key(src_a_rev_a)).to_equal(false)
             expect(cache.entries[src_a_rev_b].outputs).to_equal(["/tmp/aot-keep.o"])
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+        it "still moves the entry at the third edit, and per cache folder":
+            step("save and load the manifest after every build, as separate processes do")
+            val tmp = cwd() + "/build/test/native-obj-key3-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+            for scope in ["one", "two"]:
+                expect(dir_create_all("{tmp}/cache/{scope}")).to_equal(true)
+                expect(file_atomic_write("{tmp}/cache/{scope}/aot-keep.o", "object")).to_equal(true)
+            val manifest = tmp + "/cache.sdn"
+            val source = \revision: "{tmp}/build/scv/snapshots/scv-revision-v1-{revision}/{MOD_A_REL}"
+            val build = \revision, folder:
+                val scope = "{tmp}/{folder}"
+                expect(dir_create_all("{tmp}/build/scv/snapshots/scv-revision-v1-{revision}/src/compiler/20.hir/hir_lowering")).to_equal(true)
+                expect(file_atomic_write(source(revision), "fn keep() -> i64: 1\n")).to_equal(true)
+                var cache = BuildCache.load(manifest)
+                val moved = build_cache_rebind_scv_snapshot_all_v1(cache, [source(revision)], scope)
+                if moved == 0:
+                    build_cache_record_entry_with_fp(cache, source(revision),
+                        FileFingerprint(path: source(revision), content_hash: "hash-a", modified_time: 1, size: 20),
+                        [], ["{scope}/aot-keep.o"], "witness-a")
+                expect(build_cache_persist(cache)).to_equal(true)
+                moved
+            expect(build("aa", "cache/one")).to_equal(0)
+            expect(build("bb", "cache/one")).to_equal(1)
+            expect(build("cc", "cache/one")).to_equal(1)
+            expect(BuildCache.load(manifest).entries.keys()).to_equal([source("cc")])
+            step("another cache folder has its own entry and leaves this one alone")
+            expect(build("dd", "cache/two")).to_equal(0)
+            expect(build("ee", "cache/one")).to_equal(1)
+            expect(build("ff", "cache/two")).to_equal(1)
+            step("several old entries of one folder: none is trusted and all go")
+            var cache = BuildCache.load(manifest)
+            build_cache_record_entry_with_fp(cache, source("99"),
+                FileFingerprint(path: source("99"), content_hash: "hash-a", modified_time: 1, size: 20), [], ["{tmp}/cache/two/aot-keep.o"], "witness-b")
+            expect(build_cache_persist(cache)).to_equal(true)
+            expect(build("a1", "cache/two")).to_equal(0)
+            expect(build("b2", "cache/two")).to_equal(1)
             expect(dir_remove_all(tmp)).to_equal(true)
 
         it "invalidates a cached object when its own closure changes":
