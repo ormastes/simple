@@ -15,7 +15,11 @@
 # Output: one line per scene "<name>: MATCH|DIVERGE ..." and a final
 # "PARITY: pass|fail" line consumed by the check script.
 
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
 use std.gc_async_mut.gpu.engine2d.backend_cpu.{CpuBackend}
+use std.gc_async_mut.gpu.engine2d.backend_emu_adv.{emu_draw_image_scaled_blend, emu_draw_shadow_rect}
+use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_alpha8_milli, css_opacity_group_composite_region}
+use std.gc_async_mut.gpu.engine2d.color.{blend}
 use std.gc_async_mut.gpu.engine2d.backend_metal.{MetalBackend}
 use std.env.variables.{env_get}
 
@@ -172,7 +176,7 @@ fn metal_gradient(w: i32, h: i32) -> MetalBackend:
     b
 
 # ---- scene: lines (thin + thick, several slopes) ----
-fn _draw_lines(b: any):
+fn _draw_lines(mut b: RenderBackend):
     b.clear(0xFF000000 as u32)
     b.draw_line(1, 1, 30, 6, 0xFFFF8040 as u32, 1)
     b.draw_line(2, 30, 28, 2, 0xFF40FF80 as u32, 1)
@@ -195,7 +199,7 @@ fn metal_lines(w: i32, h: i32) -> MetalBackend:
     b
 
 # ---- scene: circles (outline + filled) ----
-fn _draw_circles(b: any):
+fn _draw_circles(mut b: RenderBackend):
     b.clear(0xFF000000 as u32)
     b.draw_circle(16, 16, 12, 0xFF00FFAA as u32)
     b.draw_circle(16, 16, 7, 0xFFFFAA00 as u32)
@@ -216,7 +220,7 @@ fn metal_circles(w: i32, h: i32) -> MetalBackend:
     b
 
 # ---- scene: rounded rect outline ----
-fn _draw_rounded(b: any):
+fn _draw_rounded(mut b: RenderBackend):
     b.clear(0xFF000000 as u32)
     b.draw_rounded_rect(2, 2, 28, 24, 6, 0xFFFFFFFF as u32)
     b.draw_rounded_rect(8, 8, 16, 14, 3, 0xFF00AAFF as u32)
@@ -236,28 +240,34 @@ fn metal_rounded(w: i32, h: i32) -> MetalBackend:
     b
 
 # ---- scene: rounded rect thick outline (widget chrome) ----
-fn _draw_rounded_outline(b: any):
+fn cpu_rounded_outline(w: i32, h: i32) -> [u32]:
+    var b = CpuBackend.create()
+    b.init(w, h)
+    # Inlined per backend: draw_rounded_rect_outline is not a RenderBackend method.
     b.clear(0xFF000000 as u32)
     b.draw_rounded_rect_outline(2, 2, 28, 24, 6, 0xFFFFFFFF as u32, 2)
     b.draw_rounded_rect_outline(8, 8, 16, 14, 3, 0xFF00AAFF as u32, 1)
     b.draw_rounded_rect_outline(0, 0, 20, 20, 5, 0xFFFF8800 as u32, 3)
-
-fn cpu_rounded_outline(w: i32, h: i32) -> [u32]:
-    var b = CpuBackend.create()
-    b.init(w, h)
-    _draw_rounded_outline(b)
+    # Radius 16 takes the large-radius corner curve; translucent, so it blends.
+    b.draw_rounded_rect_outline(0, 0, 32, 32, 16, 0x8022CC66 as u32, 3)
     b.present()
     b.read_pixels()
 
 fn metal_rounded_outline(w: i32, h: i32) -> MetalBackend:
     var b = MetalBackend.create()
     b.init(w, h)
-    _draw_rounded_outline(b)
+    # Inlined per backend: draw_rounded_rect_outline is not a RenderBackend method.
+    b.clear(0xFF000000 as u32)
+    b.draw_rounded_rect_outline(2, 2, 28, 24, 6, 0xFFFFFFFF as u32, 2)
+    b.draw_rounded_rect_outline(8, 8, 16, 14, 3, 0xFF00AAFF as u32, 1)
+    b.draw_rounded_rect_outline(0, 0, 20, 20, 5, 0xFFFF8800 as u32, 3)
+    # Radius 16 takes the large-radius corner curve; translucent, so it blends.
+    b.draw_rounded_rect_outline(0, 0, 32, 32, 16, 0x8022CC66 as u32, 3)
     b.present()
     b
 
 # ---- scene: triangles ----
-fn _draw_triangles(b: any):
+fn _draw_triangles(mut b: RenderBackend):
     b.clear(0xFF000000 as u32)
     b.draw_triangle_filled(16, 2, 2, 28, 30, 28, 0xFFFF4040 as u32)
     b.draw_triangle_filled(4, 4, 28, 8, 10, 24, 0xFF4040FF as u32)
@@ -280,7 +290,7 @@ fn metal_triangles(w: i32, h: i32) -> MetalBackend:
 # Before the fix, kernel_draw_circle_filled wrote p.color raw (no blend),
 # so a translucent fill clobbered the background on Metal only while the
 # CPU mirror composited it via sw_hline_blend/color.blend().
-fn _draw_circle_filled_blend(b: any):
+fn _draw_circle_filled_blend(mut b: RenderBackend):
     b.clear(0xFF102030 as u32)
     b.draw_circle_filled(16, 16, 10, 0x80FF0000 as u32)
 
@@ -299,7 +309,7 @@ fn metal_circle_filled_blend(w: i32, h: i32) -> MetalBackend:
     b
 
 # ---- scene: triangle_filled with alpha blend (E2 regression pin) ----
-fn _draw_triangle_filled_blend(b: any):
+fn _draw_triangle_filled_blend(mut b: RenderBackend):
     b.clear(0xFF102030 as u32)
     b.draw_triangle_filled(16, 4, 4, 28, 28, 28, 0x80FF0000 as u32)
 
@@ -325,7 +335,7 @@ fn metal_triangle_filled_blend(w: i32, h: i32) -> MetalBackend:
 # each other AND from the plain clear color.
 val DEGENERATE_CLEAR: u32 = 0xFF203040 as u32
 
-fn _draw_degenerate(b: any):
+fn _draw_degenerate(mut b: RenderBackend):
     b.clear(DEGENERATE_CLEAR)
     b.draw_rect(10, 10, 20, -5, 0xFFFF0000 as u32)
     b.draw_circle_filled(10, 10, 0, 0xFF00FF00 as u32)
@@ -360,7 +370,7 @@ fn _image_src(w: i32, h: i32) -> [u32]:
         i = i + 1
     px
 
-fn _draw_image_scene(b: any):
+fn _draw_image_scene(mut b: RenderBackend):
     b.clear(0xFF0F172A as u32)
     b.draw_image(4, 4, 10, 8, _image_src(10, 8))
     b.draw_image(24, 24, 12, 12, _image_src(12, 12))
@@ -381,7 +391,113 @@ fn metal_image(w: i32, h: i32) -> MetalBackend:
     b
 
 # ---- scene: GPU-only clip + clear_clip restoration ----
-fn _draw_clip_scene(b: any):
+# ---- scene: scaled image, scaled blend, oversized source ----
+# Scaled images blit only their destination block (no full-frame round trip).
+# The oversized source has more pixels than w*h: only the first w*h may be
+# packed, never past the staging buffer.
+fn _translucent_src(w: i32, h: i32) -> [u32]:
+    var out: [u32] = []
+    var i = 0
+    while i < w * h:
+        out.push(0x80000000u32 | ((i * 2654435) as u32 & 0x00FFFFFFu32))
+        i = i + 1
+    out
+
+fn cpu_image_scaled(w: i32, h: i32) -> [u32]:
+    var b = CpuBackend.create()
+    b.init(w, h)
+    b.clear(0xFF203040u32)
+    b.draw_image_scaled(2, 2, 13, 9, 5, 4, _image_src(5, 4))
+    emu_draw_image_scaled_blend(b, 12, 12, 11, 7, 4, 3, _translucent_src(4, 3))
+    b.draw_image(20, 22, 6, 5, _image_src(8, 8))
+    b.present()
+    b.read_pixels()
+
+fn metal_image_scaled(w: i32, h: i32) -> MetalBackend:
+    var b = MetalBackend.create()
+    b.init(w, h)
+    b.use_gpu_only()
+    b.clear(0xFF203040u32)
+    b.draw_image_scaled(2, 2, 13, 9, 5, 4, _image_src(5, 4))
+    b.draw_image_scaled_blend(12, 12, 11, 7, 4, 3, _translucent_src(4, 3))
+    b.draw_image(20, 22, 6, 5, _image_src(8, 8))
+    b.present()
+    b
+
+# ---- scene: blurred shadows over opaque and transparent, clipped, off-frame ----
+fn cpu_shadow(w: i32, h: i32, bg: u32) -> [u32]:
+    var b = CpuBackend.create()
+    b.init(w, h)
+    b.clear(bg)
+    emu_draw_shadow_rect(b, 6, 6, 12, 9, 2, 3, 3, 0x90203050u32)
+    emu_draw_shadow_rect(b, 24, -4, 14, 10, 0, 0, 4, 0x00FF8800u32)
+    b.set_clip(0, 20, 14, 10)
+    emu_draw_shadow_rect(b, -3, 18, 12, 12, 1, 1, 2, 0xFF0044CCu32)
+    b.clear_clip()
+    b.read_pixels()
+
+fn metal_shadow(w: i32, h: i32, bg: u32) -> MetalBackend:
+    var b = MetalBackend.create()
+    b.init(w, h)
+    b.use_gpu_only()
+    b.clear(bg)
+    var ok = b.draw_shadow_rect_device(6, 6, 12, 9, 2, 3, 3, 0x90203050u32)
+    ok = b.draw_shadow_rect_device(24, -4, 14, 10, 0, 0, 4, 0x00FF8800u32) and ok
+    b.set_clip(0, 20, 14, 10)
+    ok = b.draw_shadow_rect_device(-3, 18, 12, 12, 1, 1, 2, 0xFF0044CCu32) and ok
+    b.clear_clip()
+    if not ok:
+        b.gpu_frame_complete = false
+    b
+
+# ---- scene: translucent layer composited on the device, partly off-frame ----
+fn _layer_px(w: i32, h: i32) -> [u32]:
+    var b = CpuBackend.create()
+    b.init(w, h)
+    b.clear(0u32)
+    b.draw_rect_filled(1, 1, 8, 5, 0xFFCC4411u32)
+    b.draw_rect_filled(6, 4, 7, 6, 0xFF1188DDu32)
+    b.read_pixels()
+
+fn cpu_layer(w: i32, h: i32, css_group: bool) -> [u32]:
+    if css_group:
+        # The parent is one flat colour, so the destination region is too.
+        val dst: [u32] = [0xFF405060u32; 14 * 11]
+        return css_opacity_group_composite_region(_layer_px(14, 11), dst, 14, 11, css_opacity_group_alpha8_milli(600))
+    # engine2d_composite_region_milli over a flat parent; engine.spl itself is not
+    # imported because it triples this harness's native build.
+    var out: [u32] = []
+    for s in _layer_px(14, 11):
+        val a = (((s >> 24) & 0xFFu32) as i32 * 600 + 500) / 1000
+        out.push(blend((s & 0x00FFFFFFu32) | ((a as u32) << 24), 0xFF405060u32))
+    out
+
+fn metal_layer_parity(name: text, w: i32, h: i32, css_group: bool):
+    var parent = MetalBackend.create()
+    parent.init(w, h)
+    parent.use_gpu_only()
+    parent.clear(0xFF405060u32)
+    var layer = MetalBackend.create()
+    val ready = layer.init_with_session(14, 11, parent.session)
+    layer.use_gpu_only()
+    layer.draw_rect_filled(1, 1, 8, 5, 0xFFCC4411u32)
+    layer.draw_rect_filled(6, 4, 7, 6, 0xFF1188DDu32)
+    val drawn = ready and parent.draw_layer_device(layer, -3, 5, 600, css_group)
+    val region = cpu_layer(w, h, css_group)
+    var expected: [u32] = [0xFF405060u32; w * h]
+    var ly = 0
+    while ly < 11:
+        var lx = 0
+        while lx < 14:
+            val px = lx - 3
+            if px >= 0:
+                expected[(ly + 5) * w + px] = region[ly * 14 + lx]
+            lx = lx + 1
+        ly = ly + 1
+    compare(name, expected, parent.read_pixels(), drawn and parent.gpu_frame_complete)
+    layer.shutdown()
+
+fn _draw_clip_scene(mut b: RenderBackend):
     b.clear(0xFF102030 as u32)
     b.set_clip(5, 6, 9, 7)
     b.draw_rect_filled(0, 0, 24, 20, 0xFFFF0000 as u32)
@@ -473,7 +589,35 @@ fn main():
     var m13 = metal_clip_gpu_only(32, 32)
     compare("clip_gpu_only", c13, m13.read_pixels(), m13.gpu_frame_complete)
 
-    print("SCOPE: asserts clear,rect_filled,rect_outline,gradient,line,circle(+filled),rounded_rect,rounded_rect_outline,triangle,circle_filled_blend,triangle_filled_blend,degenerate_dims,image,clip_gpu_only (all bit-exact CPU vs Metal GPU)")
+    val c14 = cpu_image_scaled(32, 32)
+    var m14 = metal_image_scaled(32, 32)
+    compare("image_scaled", c14, m14.read_pixels(), m14.gpu_frame_complete)
+    # Non-empty reason means the frame went through a CPU round trip.
+    if m14.cpu_composite_reason != "":
+        _failures = _failures + 1
+        print("image_scaled_device_only: DIVERGE reason={m14.cpu_composite_reason}")
+    else:
+        print("image_scaled_device_only: MATCH")
+
+    val c15 = cpu_shadow(32, 32, 0xFFE8EAF0u32)
+    var m15 = metal_shadow(32, 32, 0xFFE8EAF0u32)
+    compare("shadow_opaque", c15, m15.read_pixels(), m15.gpu_frame_complete)
+    val c16 = cpu_shadow(32, 32, 0x40102030u32)
+    var m16 = metal_shadow(32, 32, 0x40102030u32)
+    compare("shadow_translucent", c16, m16.read_pixels(), m16.gpu_frame_complete)
+
+    # Region crop of a frame, partly off the left edge.
+    var crop_cpu: [u32] = [0u32; 8 * 4]
+    var crop_i = 0
+    while crop_i < 32:
+        if crop_i % 8 >= 3:
+            crop_cpu[crop_i] = c2[(crop_i / 8 + 6) * 32 + crop_i % 8 - 3]
+        crop_i = crop_i + 1
+    compare("read_region", crop_cpu, m2.read_pixels_region(-3, 6, 8, 4).pixels, m2.gpu_frame_complete)
+
+    metal_layer_parity("layer_device", 32, 32, false)
+    metal_layer_parity("css_group_device", 32, 32, true)
+    print("SCOPE: asserts clear,rect_filled,rect_outline,gradient,line,circle(+filled),rounded_rect,rounded_rect_outline,triangle,circle_filled_blend,triangle_filled_blend,degenerate_dims,image,clip_gpu_only,image_scaled,read_region,layer_device,css_group_device,shadow_opaque,shadow_translucent (all bit-exact CPU vs Metal GPU)")
     if _failures == 0:
         print("PARITY: pass")
     else:
