@@ -22,18 +22,21 @@
 #   - robots.txt of every host is fetched first and applied to every URL
 #     (RFC 9309: longest match wins; 4xx = allowed; 5xx or no answer = refused).
 #     A refused page stops the capture; a refused sub-resource is skipped.
+#   - the manifest row must record rights and a terms_reviewed date, and the start
+#     URL must be on its domain. Redirects are followed one hop at a time: each
+#     hop passes the same URL, address (public only) and robots.txt checks.
 #   - signed out, no cookies sent, generic User-Agent, one page load per run,
 #     at most 4 transfers at once. Crawl-delay is not interpreted.
 #   - Set-Cookie and client-address headers are not stored: they describe the
 #     capturing host, not the site.
-#   - bodies are stored after content decoding, so Content-Encoding and
-#     Transfer-Encoding are dropped and Content-Length is recomputed.
+#   - bodies are requested without content coding; an encoded or oversized body is
+#     a failed transfer. Transfer-Encoding is dropped, Content-Length recomputed.
 #   - a redirected URL is stored as one bodiless redirect record to its final
 #     URL; the replay index maps it straight to the final body.
 #   - discovery is static (link, script, img, CSS url()/@import). URLs built by
 #     scripts are not found; list them in $CORPUS_EXTRA_URLS (one per line).
 #
-# Each phase starts a fixed number of processes, whatever the resource count.
+# Each phase and redirect hop starts a fixed number of processes, not one per URL.
 # Last stdout line is the verdict: PASS (0) / FAIL (1) / ERROR (2).
 
 set -u
@@ -46,6 +49,7 @@ MAX_BYTES=8388608
 
 self_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$self_dir/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$repo_root/scripts/lib/host.shs"
 MANIFEST=${SIMPLE_BROWSER_CORPUS_MANIFEST:-$repo_root/config/ui/browser_top100_corpus_manifest_v1.sdn}
 
 error() { echo "ERROR — nothing was captured or checked ($1)"; exit 2; }
@@ -59,10 +63,12 @@ store_root() {
     fi
 }
 
+# $1 = create: make the store when it does not exist yet.
 need_store() {
     ROOT=$(store_root)
     [ -n "$ROOT" ] || error "no store root"
-    mkdir -p "$ROOT" || error "cannot create $ROOT"
+    if [ "${1:-}" = create ]; then mkdir -p "$ROOT" || error "cannot create $ROOT"; fi
+    [ -d "$ROOT" ] || error "the store is missing: $ROOT"
     ROOT=$(cd "$ROOT" && pwd) || error "cannot open $ROOT"
     case $ROOT/ in "$repo_root"/*) error "the store must be outside the repository: $ROOT" ;; esac
 }
@@ -119,6 +125,8 @@ function resolve(base, ref,   o, p, h) {
     return o dots(p)
 }
 function url_origin2(u) { match(u, /^[A-Za-z]+:\/\/[^\/?#]*/); return substr(u, 1, RLENGTH) }
+function url_host(u) { u = url_origin(u); sub(/^https?:\/\//, "", u); sub(/:[0-9]+$/, "", u); return u }
+function url_port(u,   o) { o = url_origin(u); if (match(o, /:[0-9]+$/)) return substr(o, RSTART + 1); return (o ~ /^https:/ ? 443 : 80) }
 '
 
 # --- robots.txt --------------------------------------------------------------
@@ -179,27 +187,134 @@ robots_filter() {
 }
 
 # --- transfers ---------------------------------------------------------------
-# Fetch every URL of file $1 (one per line) into <stage>/$2NNNN.{b,h}, starting
-# at number $3, and append "num url exit status final-url content-type" rows
-# (tab separated) to file $4. Must run inside the staging directory.
-transfer() {
-    [ -s "$1" ] || return 0
-    awk -v pre="$2" -v n="$3" -v ua="$UA" -v max="$MAX_BYTES" '{
-        id = sprintf("%s%04d", pre, n + NR - 1)
-        if (NR > 1) print "next"
-        print "url = \"" $0 "\""
-        print "output = \"" id ".b\"\ndump-header = \"" id ".h\""
-        print "user-agent = \"" ua "\"\nheader = \"Accept-Language: en\""
-        print "silent\nlocation\ngloboff\ncompressed\nmax-redirs = 5"
-        print "proto = \"=http,https\"\nproto-redir = \"=http,https\""
-        print "connect-timeout = 10\nmax-time = 30\nmax-filesize = " max
-        print "write-out = \"" id "\\t%{exitcode}\\t%{http_code}\\t%{url_effective}\\t%{content_type}\\n\""
-    }' "$1" > "$2.cfg"
-    curl --parallel --parallel-max 4 --config "$2.cfg" < /dev/null 2>> transfer.log |
-        awk -v pre="$2" -v n="$3" -v urls="$1" '
-            BEGIN { i = n; while ((getline u < urls) > 0) url[sprintf("%s%04d", pre, i++)] = u; FS = OFS = "\t" }
-            { sub(/\r$/, ""); print $1, url[$1], $2, $3, $4, $5 }' >> "$4"
+# stdin: host names. Prints "host TAB address" for every address of each host.
+# No resolver on this machine means no output, so every host is refused.
+resolve_hosts() {
+    if command -v getent > /dev/null; then
+        while read -r host; do
+            getent ahosts "$host" < /dev/null | awk -v h="$host" '{ print h "\t" $1 }'
+        done
+    elif command -v powershell.exe > /dev/null; then
+        # shellcheck disable=SC2016
+        powershell.exe -NoProfile -Command '$input | % { $h=$_; try { [Net.Dns]::GetHostAddresses($h) | % { "$h`t$($_.IPAddressToString)" } } catch {} }' | tr -d '\r'
+    else
+        cat > /dev/null
+    fi
 }
+
+# stdin: "host TAB address". Prints "host TAB addr[,addr...]", or "host TAB -"
+# when any address is not a public one (loopback, private, link-local, shared,
+# reserved, multicast; IPv6 is accepted only from 2000::/3 less 6to4/Teredo).
+public_addresses() {
+    awk -F '\t' '
+    function public(a,   p, n) {
+        if (a ~ /:/) return a ~ /^[23][0-9a-f][0-9a-f][0-9a-f]:/ && a !~ /^2002:|^2001:(0*:|:)/ && a !~ /[.%]/
+        if (a !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 0
+        split(a, p, "."); for (n = 1; n <= 4; n++) { p[n] += 0; if (p[n] > 255) return 0 }
+        return !(p[1] == 0 || p[1] == 10 || p[1] == 127 || p[1] >= 224 || (p[1] == 100 && p[2] >= 64 && p[2] < 128) ||
+            (p[1] == 169 && p[2] == 254) || (p[1] == 172 && p[2] >= 16 && p[2] < 32) || (p[1] == 192 && p[2] == 168) ||
+            (p[1] == 192 && p[2] == 0 && p[3] == 0) || (p[1] == 198 && (p[2] == 18 || p[2] == 19)))
+    }
+    { a = tolower($2); if (!($1 in list)) { order[++n] = $1; list[$1] = "" }
+      if (!public(a)) bad[$1] = 1
+      if (seen[$1, a]++) next
+      if (a ~ /:/) a = "[" a "]"
+      list[$1] = list[$1] (list[$1] == "" ? "" : ",") a }
+    END { for (i = 1; i <= n; i++) print order[i] "\t" (order[i] in bad ? "-" : list[order[i]]) }'
+}
+
+# Resolve every host of URL file $1 that hosts.tsv lacks.
+addresses_for() {
+    touch hosts.tsv
+    awk "$AWK_URL"'
+        BEGIN { while ((getline l < "hosts.tsv") > 0) { split(l, f, "\t"); seen[f[1]] = 1 } }
+        { h = url_host($0); if (h != "" && !seen[h]++) print h }' "$1" > new_hosts.txt
+    [ -s new_hosts.txt ] || return 0
+    resolve_hosts < new_hosts.txt | public_addresses > new_addresses.tsv
+    awk -F '\t' 'NR == FNR { a[$1] = $2; next } { print $1 "\t" ($1 in a ? a[$1] : "-") }' new_addresses.tsv new_hosts.txt >> hosts.tsv
+}
+
+# Fetch every URL of file $1 (one per line) into <stage>/$2NNNN.{b,h}, starting
+# at number $3, and append one "num url exit status final-url content-type" row
+# per URL (tab separated) to file $4. Must run inside the staging directory.
+#
+# Redirects are followed here, one hop per pass, never by curl: before a hop is
+# requested its URL passes resolve(), its host must have only public addresses,
+# and (except for robots.txt itself, $2 = robots_) robots.txt of its origin must
+# allow it. curl is pinned to the checked addresses, so a second DNS answer
+# cannot move the request. A refused URL gets the exit value "refused".
+#
+# Bodies are requested without content coding, so MAX_BYTES counts real bytes.
+# It is checked again after the transfer (old curl versions do not stop a body
+# of unannounced length); a body that arrives encoded anyway is a failure.
+transfer() (
+    [ -s "$1" ] || exit 0
+    awk -v pre="$2" -v n="$3" '{ print sprintf("%s%04d", pre, n + NR - 1) "\t" $0 "\t" $0 }' "$1" > "$2.queue"
+    hop=0
+    while [ -s "$2.queue" ]; do
+        cut -f3 "$2.queue" > "$2.urls"
+        if [ "$hop" -gt 0 ] && [ "$2" != robots_ ]; then
+            robots_for "$2.urls"
+            robots_filter robots.tsv < "$2.urls" > "$2.verdicts"
+        else
+            awk '{ print "allow\t" $0 }' "$2.urls" > "$2.verdicts"
+        fi
+        addresses_for "$2.urls"
+        : > "$2.go"
+        awk -v verdicts="$2.verdicts" -v go="$2.go" "$AWK_URL"'
+            BEGIN {
+                FS = OFS = "\t"
+                while ((getline l < verdicts) > 0) { split(l, f, "\t"); ok[f[2]] = (f[1] == "allow") }
+                while ((getline l < "hosts.tsv") > 0) { split(l, f, "\t"); addr[f[1]] = f[2] }
+            }
+            { h = url_host($3); a = (h in addr ? addr[h] : "-")
+              if (ok[$3] && a != "-") print $1, $2, $3, h ":" url_port($3) ":" a >> go
+              else print $1, $2, "refused", "000", $3, "" }' "$2.queue" >> "$4"
+        : > "$2.queue"
+        [ -s "$2.go" ] || break
+        # An empty body leaves no file, so the body of the hop before must go.
+        # shellcheck disable=SC2046
+        rm -f $(cut -f1 "$2.go" | sed 's/$/.b/')
+        awk -F '\t' -v ua="$UA" -v max="$MAX_BYTES" '{
+            if (NR > 1) print "next"
+            print "url = \"" $3 "\"\nresolve = \"" $4 "\"\nnoproxy = \"*\""
+            print "output = \"" $1 ".b\"\ndump-header = \"" $1 ".hop\""
+            print "user-agent = \"" ua "\"\nheader = \"Accept-Language: en\""
+            print "silent\ngloboff\nproto = \"=http,https\""
+            print "connect-timeout = 10\nmax-time = 30\nmax-filesize = " max
+            print "write-out = \"" $1 "\\t%{exitcode}\\t%{http_code}\\t%{content_type}\\n\""
+        }' "$2.go" > "$2.cfg"
+        curl -q --parallel --parallel-max 4 --config "$2.cfg" < /dev/null 2>> transfer.log | tr -d '\r' > "$2.out"
+        find . -name "$2*.b" -size "+${MAX_BYTES}c" -print -exec rm -f {} + > "$2.over"
+        awk -v results="$2.out" -v over="$2.over" -v queue="$2.queue" -v hop="$hop" "$AWK_URL"'
+            BEGIN {
+                FS = OFS = "\t"
+                while ((getline l < over) > 0) { sub(/^\.\//, "", l); big[l] = 1 }
+                while ((getline l < results) > 0) { split(l, f, "\t"); ex[f[1]] = f[2]; code[f[1]] = f[3]; type[f[1]] = f[4] }
+            }
+            {
+                e = ($1 in ex ? ex[$1] : 99); c = ($1 in code ? code[$1] : "000"); place = enc = ""
+                while ((getline l < ($1 ".hop")) > 0) {
+                    print l >> ($1 ".h"); sub(/\r$/, "", l); low = tolower(l)
+                    if (l ~ /^HTTP\//) place = enc = ""
+                    else if (low ~ /^location:/) { place = l; sub(/^[^:]*:[ \t]*/, "", place) }
+                    else if (low ~ /^content-encoding:/) { enc = low; sub(/^[^:]*:[ \t]*/, "", enc) }
+                }
+                close($1 ".hop"); close($1 ".h")
+                if (e == 0 && c ~ /^30[12378]$/ && place != "") {
+                    to = resolve($3, place)
+                    if (to == "") print $1, $2, "refused", "000", $3, ""
+                    else if (hop >= 5) print $1, $2, 47, c, $3, ""
+                    else print $1, $2, to >> queue
+                    next
+                }
+                if (($1 ".b") in big) e = 63
+                else if (e == 0 && enc != "" && enc != "identity") e = 61
+                print $1, $2, e, c, $3, type[$1]
+            }' "$2.go" >> "$4"
+        hop=$((hop + 1))
+    done
+)
 
 # Fetch robots.txt of every origin in URL file $1 that robots.tsv lacks.
 robots_for() {
@@ -248,6 +363,7 @@ discover() {
     }
     BEGIN {
         FS = "\t"; RS = "\n"
+        while ((getline line < "denied.txt") > 0) seen[line] = 1
         while ((getline line < ARGV[1]) > 0) {
             split(line, f, "\t")
             seen[f[2]] = 1; seen[f[5]] = 1
@@ -273,38 +389,83 @@ fetch_allowed() {
     transfer wave.txt r "$next" rows.tsv
 }
 
+# Prints "domain" of the manifest row $1 when that row may be captured: its
+# rights are recorded and its terms were read on a date that is not in the future.
+capture_domain() {
+    row=$(awk -v id="$1" 'BEGIN { FS = ", " } { t = $1; gsub(/^ +/, "", t) } t == id && NF == 17 { print $3, $12, $11; n++ } END { exit n != 1 }' "$MANIFEST") ||
+        error "$1 has no single row in $MANIFEST"
+    read -r row_domain row_date row_rights << ROW
+$row
+ROW
+    case $row_rights in ''|-|unreviewed|hold*) error "$1: rights are '$row_rights'; read the site terms and record them in the manifest first" ;; esac
+    case $row_date in
+        [12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]) ;;
+        *) error "$1: no terms_reviewed date; read the site terms and record the date in the manifest first" ;;
+    esac
+    [ "$(printf '%s\n' "$row_date" "$(TZ=UTC0 date '+%Y-%m-%d')" | sort | head -n 1)" = "$row_date" ] ||
+        error "$1: terms_reviewed $row_date is in the future"
+    printf '%s\n' "$row_domain"
+}
+
+# Succeeds when the host of URL $1 is domain $2 or below it.
+on_domain() {
+    U=$1 D=$2 awk "$AWK_URL"'BEGIN { h = "." url_host(ENVIRON["U"]); d = "." ENVIRON["D"]
+        exit !(length(h) >= length(d) && substr(h, length(h) - length(d) + 1) == d) }'
+}
+
+# "" when rows.tsv and the staged body hold a usable main document, else why not.
+main_document_fault() {
+    m=$(awk -F '\t' 'NR == 1 && !($3 == 0 && $4 == 200) { print "page answered exit " $3 " status " $4 " at " $5 }' rows.tsv)
+    [ -n "$m" ] || [ -s r0000.b ] || m="page is empty"
+    printf '%s' "$m"
+}
+
+# A failed fetch leaves nothing that pack could take.
+fetch_fail() { cd "$ROOT" && rm -rf "$stage"; fail "$1"; }
+
 cmd_fetch() {
     check_id "$1"
-    need_store
+    domain=$(capture_domain "$1") || { echo "$domain"; exit 2; }
+    start=$(U=$2 awk "$AWK_URL"'BEGIN { if (ENVIRON["U"] ~ /^[Hh][Tt][Tt][Pp][Ss]?:/) print resolve("", ENVIRON["U"]) }')
+    [ -n "$start" ] || error "$1: not a fetchable http(s) URL"
+    on_domain "$start" "$domain" || error "$1: $start is not on $domain"
+    extra=
+    if [ -n "${CORPUS_EXTRA_URLS:-}" ]; then
+        extra=$(BASE=$start awk "$AWK_URL"'!NF { next } { u = resolve(ENVIRON["BASE"], $0); if (u == "") exit 1; print u }' "$CORPUS_EXTRA_URLS") ||
+            error "$1: $CORPUS_EXTRA_URLS holds a line that is not a fetchable URL"
+    fi
+    need_store create
     command -v curl > /dev/null || error "curl is not installed"
     stage="$ROOT/staging/$1"
     rm -rf "$stage" && mkdir -p "$stage" && cd "$stage" || error "cannot create $stage"
     : > rows.tsv; : > denied.txt
-    printf '%s\n' "$2" > start.txt
+    printf '%s\n' "$start" > start.txt
     TZ=UTC0 date '+%Y-%m-%dT%H:%M:%SZ' > date.txt
     fetch_allowed start.txt
-    [ -s rows.tsv ] || fail "$1: robots.txt refuses $2 (or could not be read)"
-    # A redirect may leave the host that was checked: check the final URL too.
-    awk -F '\t' '{ print $5 }' rows.tsv > final.txt
-    robots_for final.txt
-    robots_filter robots.tsv < final.txt | grep -q '^allow' || { rm -f r*.b; fail "$1: robots.txt refuses the redirect target"; }
-    awk -F '\t' '{ exit !($3 == 0 && $4 == 200) }' rows.tsv || fail "$1: page answered $(cut -f3-5 rows.tsv | tr '\t' ' ')"
+    [ -s rows.tsv ] || fetch_fail "$1: robots.txt refuses $start (or could not be read)"
+    fault=$(main_document_fault)
+    [ -z "$fault" ] || fetch_fail "$1: $fault"
+    on_domain "$(cut -f5 rows.tsv)" "$domain" || fetch_fail "$1: redirected off $domain to $(cut -f5 rows.tsv)"
     # Two waves: what the page names, then what its stylesheets name.
     for w in 1 2; do
         discover rows.tsv > found.txt
-        [ "$w" = 1 ] && [ -n "${CORPUS_EXTRA_URLS:-}" ] && cat "$CORPUS_EXTRA_URLS" >> found.txt
+        [ "$w" = 1 ] && [ -n "$extra" ] && printf '%s\n' "$extra" >> found.txt
         [ -s found.txt ] || break
         fetch_allowed found.txt
     done
+    : > complete  # pack takes only a stage whose fetch ran to its end
     echo "PASS — $1: $(awk 'END { print NR }' rows.tsv) response(s) staged, $(awk 'END { print NR }' denied.txt) refused by robots.txt"
 }
 
 # --- WARC --------------------------------------------------------------------
 cmd_pack() {
     check_id "$1"
+    domain=$(capture_domain "$1") || { echo "$domain"; exit 2; }
     need_store
     cd "$ROOT/staging/$1" 2> /dev/null || error "nothing staged for $1"
-    [ -s rows.tsv ] || error "nothing staged for $1"
+    [ -f complete ] && [ -s rows.tsv ] || error "the staged fetch of $1 did not finish"
+    fault=$(main_document_fault)
+    [ -z "$fault" ] || error "$1: $fault"
     rm -rf p && mkdir p
     awk -F '\t' '$3 == 0 && $4 >= 200 { print $1 ".b" }' rows.tsv > bodies.txt
     [ -s bodies.txt ] || error "no complete response staged for $1"
@@ -312,7 +473,7 @@ cmd_pack() {
     # shellcheck disable=SC2046
     touch -a $(cat bodies.txt)
     # shellcheck disable=SC2046
-    sha256sum $(cat bodies.txt) > sums.txt && wc -c $(cat bodies.txt) > sizes.txt || error "cannot digest bodies"
+    host_sha256_batch $(cat bodies.txt) > sums.txt && wc -c $(cat bodies.txt) > sizes.txt || error "cannot digest bodies"
     awk -v date="$(cat date.txt)" -v ua="$UA" '
     function put(file, s) { printf "%s", s > file; close(file); total += length(s); list = list " " file }
     function record_id(k, sha) {
@@ -320,7 +481,7 @@ cmd_pack() {
     }
     BEGIN {
         BINMODE = 3; FS = "\t"; CRLF = "\r\n"
-        while ((getline l < "sums.txt") > 0) { split(l, f, /[ *]+/); sha[f[2]] = f[1] }
+        while ((getline l < "sums.txt") > 0) { split(l, f, "\t"); sha[f[2]] = f[1] }
         while ((getline l < "sizes.txt") > 0) { sub(/^ +/, "", l); split(l, f, / +/); size[f[2]] = f[1] }
         info = "software: capture-browser-corpus.shs" CRLF "format: WARC File Format 1.1" CRLF \
                "http-header-user-agent: " ua CRLF "robots: obey" CRLF
@@ -373,7 +534,7 @@ cmd_pack() {
     END { print list > "list.txt"; print total > "total.txt"; print n > "records.txt" }' rows.tsv || error "cannot build records"
     # shellcheck disable=SC2046
     cat $(cat list.txt) > site.warc
-    set -- "$1" $(sha256sum site.warc replay.sdn | cut -c1-64) $(wc -c < site.warc) $(cat total.txt records.txt)
+    set -- "$1" $(host_sha256_batch site.warc replay.sdn | cut -c1-64) $(wc -c < site.warc) $(cat total.txt records.txt)
     [ "$4" = "$5" ] || error "archive is $4 bytes, records say $5"
     {
         echo 'schema: "simple.browser-corpus-capture/v1"'
@@ -394,7 +555,7 @@ cmd_pack() {
     if ! awk -v id="$1" -v url="$final" -v a="$2" -v i="$3" -v b="$4" -v n="$6" -v d="$(cut -c1-10 date.txt)" '
         BEGIN { FS = OFS = ", " }
         { t = $1; gsub(/^ +/, "", t) }
-        t == id && NF == 16 { $4 = url; $5 = "captured"; $6 = d; $7 = a; $8 = i; $9 = b; $10 = n; hit++ }
+        t == id && NF == 17 { $4 = url; $5 = "captured"; $6 = d; $7 = a; $8 = i; $9 = b; $10 = n; hit++ }
         { print }
         END { exit hit != 1 }' "$MANIFEST" > manifest.new; then
         fail "$1 is stored as $2 but has no row in $MANIFEST"
@@ -406,27 +567,32 @@ cmd_pack() {
 
 cmd_verify() {
     need_store
-    awk -v only="${1:-}" -v root="$ROOT" '
+    want=$(awk -v only="${1:-}" -v root="$ROOT" '
         BEGIN { FS = ", " }
-        NF == 16 && $5 == "captured" {
+        NF == 17 && $5 == "captured" {
             gsub(/^ +/, "", $1); if (only != "" && $1 != only) next
             print $7 "  " root "/" $7 "/site.warc"; print $8 "  " root "/" $7 "/replay.sdn"
-        }' "$MANIFEST" > "$ROOT/verify.$$"
-    n=$(awk 'END { print NR / 2 }' "$ROOT/verify.$$")
-    if [ "$n" = 0 ]; then rm -f "$ROOT/verify.$$"; error "no captured row selected"; fi
-    out=$(sha256sum --quiet -c "$ROOT/verify.$$" 2>&1); rc=$?
-    rm -f "$ROOT/verify.$$"
-    [ "$rc" -eq 0 ] || { printf '%s\n' "$out"; fail "stored archives differ from the manifest"; }
+        }' "$MANIFEST")
+    [ -n "$want" ] || error "no captured row selected"
+    n=$(($(printf '%s\n' "$want" | awk 'END { print NR }') / 2))
+    gone=$(printf '%s\n' "$want" | while read -r _ f; do [ -f "$f" ] || printf '%s\n' "$f"; done)
+    [ -z "$gone" ] || { printf '%s\n' "$gone"; fail "stored archives are missing"; }
+    # Store paths are digests below a root that may hold spaces.
+    set --; while read -r _ f; do set -- "$@" "$f"; done << WANT
+$want
+WANT
+    [ "$(host_sha256_batch "$@" | cut -c1-64)" = "$(printf '%s\n' "$want" | cut -c1-64)" ] ||
+        fail "stored archives differ from the manifest"
     echo "PASS — $n archive(s) match the manifest"
 }
 
 cmd_rank() {
-    need_store
+    need_store create
     case $1$2 in *[!A-Za-z0-9]*) error "bad list id or count" ;; esac
     mkdir -p "$ROOT/ranks"
     f="$ROOT/ranks/tranco_$1_$2.csv"
     curl -sSfL -m 60 -A "$UA" -o "$f" "https://tranco-list.eu/download/$1/$2" < /dev/null || error "cannot fetch list $1"
-    echo "PASS — $(awk 'END { print NR }' "$f") row(s), sha256 $(sha256sum "$f" | cut -c1-64)"
+    echo "PASS — $(awk 'END { print NR }' "$f") row(s), sha256 $(host_sha256_file "$f")"
 }
 
 # --- selftest ----------------------------------------------------------------
@@ -460,14 +626,15 @@ cmd_selftest() {
     printf 'r0000\thttps://corpus.test/\t0\t200\thttps://corpus.test/site/\ttext/html\nr0001\thttps://corpus.test/site/s.css\t0\t200\thttps://corpus.test/site/s.css\ttext/css\nr0002\thttps://corpus.test/slow\t28\t000\thttps://corpus.test/slow\t\n' > rows.tsv
     same discover "https://corpus.test/dot.gif https://corpus.test/site/more.css https://corpus.test/site/bg.png " "$(discover rows.tsv | tr '\n' ' ')"
     echo https://corpus.test/ > start.txt; echo 2026-12-22T00:00:00Z > date.txt; echo https://corpus.test/private > denied.txt
-    printf 'sites |x|\n    fixture_site, 1, corpus.test, -, pending, -, -, -, 0, 0, self-authored, 320x240@1, -, #m, load, dev\n' > "$MANIFEST"
+    : > complete
+    printf 'sites |x|\n    fixture_site, 1, corpus.test, -, pending, -, -, -, 0, 0, self-authored, 2026-12-22, 320x240@1, -, #m, load, dev\n' > "$MANIFEST"
     out=$(cmd_pack fixture_site) || { echo "$out"; fail "selftest: pack"; }
     d=$(awk -F ', ' 'NR == 2 { print $7 }' "$MANIFEST")
     same row "captured 2" "$(awk -F ', ' 'NR == 2 { print $5, $10 }' "$MANIFEST")"
     same index_rows 3 "$(grep -c "^    https" "$t/store/$d/replay.sdn")"
     set -- $(sed -n 's/,//g; s/^    https:\/\/corpus.test\/site\/s.css //p' "$t/store/$d/replay.sdn")
     tail -c "+$(($4 + 1))" "$t/store/$d/site.warc" | head -c "$5" > span
-    same body_span "$6" "$(sha256sum span | cut -c1-64)"
+    same body_span "$6" "$(host_sha256_file span)"
     same private_headers 0 "$(grep -aci 'set-cookie\|content-encoding' "$t/store/$d/site.warc")"
     same verify_ok "PASS — 1 archive(s) match the manifest" "$(cmd_verify)"
     if [ -n "${CORPUS_SELFTEST_KEEP:-}" ]; then
@@ -475,6 +642,102 @@ cmd_selftest() {
     fi
     printf x >> "$t/store/$d/site.warc"
     same verify_tamper "FAIL — stored archives differ from the manifest" "$(cmd_verify | tail -n 1)"
+    rm "$t/store/$d/replay.sdn"
+    same verify_missing "FAIL — stored archives are missing" "$(cmd_verify | tail -n 1)"
+    same verify_no_store "ERROR no" "$(SIMPLE_BROWSER_CORPUS_DIR=$t/none; cmd_verify | cut -d' ' -f1) $([ -d "$t/none" ] && echo yes || echo no)"
+
+    # --- fetch against a fake web: no socket is opened, every request is logged.
+    # The fake transfer honours the curl config it is given, `location` included.
+    curl() {
+        while [ "$1" != --config ]; do shift; done
+        awk -v web="$t/web.tsv" -v log_file="$t/requests.log" '
+        function go(   u, h, dump, code, type, ex, k) {
+            if (url == "") return
+            u = url; ex = 0; code = "000"; type = ""; dump = ""
+            for (h = 0; ; h++) {
+                print u >> log_file
+                if (!(u in st)) { ex = 6; code = "000"; break }
+                code = st[u]; type = ty[u]
+                dump = dump "HTTP/1.1 " code "\r\n" (loc[u] == "" ? "" : "Location: " loc[u] "\r\n") "Content-Type: " type "\r\n" hd[u] "\r\n"
+                if (!follow || loc[u] == "" || h >= 5) break
+                u = loc[u]
+            }
+            if (dump != "") { printf "%s", dump > hdr; close(hdr) }
+            if (ex == 0 && body[u] != "") { printf "%s", body[u] > out; close(out) }
+            k = fmt; gsub(/\\t/, "\t", k); gsub(/\\n/, "\n", k)
+            sub(/%\{exitcode\}/, ex, k); sub(/%\{http_code\}/, code, k); sub(/%\{url_effective\}/, u, k); sub(/%\{content_type\}/, type, k)
+            printf "%s", k; url = ""; follow = 0
+        }
+        BEGIN {
+            while ((getline l < web) > 0) { split(l, f, "\t"); st[f[1]] = f[2]; loc[f[1]] = f[3]; ty[f[1]] = f[4]; hd[f[1]] = f[5]; gsub(/~/, "\n", f[6]); body[f[1]] = f[6]
+                if (hd[f[1]] != "") hd[f[1]] = hd[f[1]] "\r\n" }
+        }
+        $0 == "next" { go(); next }
+        $0 == "location" { follow = 1; next }
+        { i = index($0, " = "); if (!i) next; k = substr($0, 1, i - 1); v = substr($0, i + 3); gsub(/^"|"$/, "", v)
+          if (k == "url") url = v; else if (k == "output") out = v; else if (k == "dump-header") hdr = v; else if (k == "write-out") fmt = v }
+        END { go() }' "$2"
+    }
+    resolve_hosts() { awk -v dns="$t/dns.tsv" 'BEGIN { FS = "\t"; while ((getline l < dns) > 0) { split(l, f, "\t"); a[f[1]] = f[2] } }
+        { n = split(a[$1], s, " "); for (i = 1; i <= n; i++) print $1 "\t" s[i] }'; }
+    row() { printf '    %s, 1, %s, -, pending, -, -, -, 0, 0, %s, %s, 320x240@1, -, #m, load, dev\n' "$1" "$2" "$3" "${4:-2026-12-22}"; }
+    asked() { if grep -qF "$1" "$t/requests.log"; then echo requested; else echo never; fi; }
+    { echo 'sites |x|'; row web_site corpus.test self-authored; row web_unread corpus.test unreviewed; row web_empty empty.test self-authored
+      row web_down down.test self-authored; row web_away away.test self-authored; row web_undated corpus.test self-authored -; row web_hold corpus.test 'hold: owner decision'; row web_future corpus.test self-authored 9999-01-01; } > "$MANIFEST"
+    printf 'corpus.test\t93.184.0.1\nok.test\t93.184.0.2 2606:4700::1\ndenied.test\t93.184.0.3\ninside.test\t93.184.0.4 10.0.0.5\nempty.test\t93.184.0.5\ndown.test\t93.184.0.6\naway.test\t93.184.0.7\n' > "$t/dns.tsv"
+    big=$(printf '%0200d' 0)
+    {
+        printf 'https://%s/robots.txt\t404\t\ttext/plain\t\t\n' corpus.test ok.test inside.test empty.test down.test away.test
+        printf 'https://denied.test/robots.txt\t200\t\ttext/plain\t\tUser-agent: *~Disallow: /~\n'
+        printf 'https://corpus.test/\t200\t\ttext/html\t\t<img src="a.png"><img src="to-denied"><img src="to-local"><img src="to-inside"><img src="https://inside.test/direct"><img src="loop"><img src="big"><img src="zip">\n'
+        printf 'https://corpus.test/a.png\t302\thttps://ok.test/a.png\ttext/html\t\tmoved\nhttps://ok.test/a.png\t200\t\timage/png\t\tPNG\n'
+        printf 'https://corpus.test/to-denied\t302\thttps://denied.test/x\ttext/html\t\t\nhttps://denied.test/x\t200\t\timage/png\t\tNO\n'
+        printf 'https://corpus.test/to-local\t302\thttp://127.0.0.1/x\ttext/html\t\t\nhttp://127.0.0.1/x\t200\t\timage/png\t\tNO\n'
+        printf 'https://corpus.test/to-inside\t302\thttps://inside.test/x\ttext/html\t\t\nhttps://inside.test/x\t200\t\timage/png\t\tNO\nhttps://inside.test/direct\t200\t\timage/png\t\tNO\n'
+        printf 'https://corpus.test/loop\t302\thttps://corpus.test/loop\ttext/html\t\t\nhttps://corpus.test/big\t200\t\timage/png\t\t%s\nhttps://corpus.test/zip\t200\t\timage/png\tContent-Encoding: gzip\tZIP\n' "$big$big"
+        printf 'https://empty.test/\t200\t\ttext/html\t\t\nhttps://down.test/\t500\t\ttext/html\t\toops\nhttps://away.test/\t302\thttps://ok.test/home\ttext/html\t\t\nhttps://ok.test/home\t200\t\ttext/html\t\tother site\n'
+    } > "$t/web.tsv"
+
+    same addresses "a.test 93.184.0.1,[2606:4700::1];b.test -;c.test -;d.test -;e.test -;f.test -;g.test -;h.test -;i.test -;" "$(printf '%s\t%s\n' a.test 93.184.0.1 a.test 2606:4700::1 \
+        b.test 127.0.0.1 c.test 192.168.1.1 d.test 169.254.169.254 e.test ::1 f.test fe80::1 g.test ::ffff:10.0.0.1 h.test 172.31.0.1 i.test 93.184.0.1 i.test fd00::1 |
+        public_addresses | tr '\t\n' ' ;')"
+
+    # B1: every redirect hop passes the host, address and robots checks first.
+    : > "$t/requests.log"; real_max=$MAX_BYTES; MAX_BYTES=300
+    out=$(cmd_fetch web_site https://corpus.test/ | tail -n 1); MAX_BYTES=$real_max
+    same fetch_ok "PASS — web_site: 8 response(s) staged, 1 refused by robots.txt" "$out"
+    same hop_allowed requested "$(asked https://ok.test/a.png)"
+    same hop_robots never "$(asked https://denied.test/x)"
+    same hop_loopback never "$(asked 127.0.0.1)"
+    same hop_private_name never "$(asked https://inside.test/)"
+    same outcomes "/ 0 200,/a.png 0 200,/big 63 200,/loop 47 302,/to-denied refused 000,/to-inside refused 000,/to-local refused 000,/zip 61 200," \
+        "$(awk -F '\t' '{ sub(/^https:\/\/corpus.test/, "", $2); print $2, $3, $4 }' "$t/store/staging/web_site/rows.tsv" | sort | tr '\n' ',')"
+    out=$(cmd_pack web_site | tail -n 1)
+    same pack_fetched "PASS — web_site: 2 record(s)" "${out%%, *}"
+
+    # B2: only a reviewed row, only on its own domain, only a plain URL.
+    : > "$t/requests.log"
+    for c in 'web_none https://corpus.test/' 'web_unread https://corpus.test/' 'web_undated https://corpus.test/' 'web_hold https://corpus.test/' 'web_future https://corpus.test/' 'web_site https://ok.test/' 'web_site https://notcorpus.test/' \
+        'web_site https://corpus.test/"x' 'web_site file:///x' 'web_site //corpus.test/'; do
+        same "refuses $c" ERROR "$(cmd_fetch "${c%% *}" "${c#* }" 2> /dev/null | tail -n 1 | cut -d' ' -f1)"
+    done
+    printf '/more.png\n/x"\noutput = "y\n' > "$t/extra.txt"
+    same refuses_extra ERROR "$(CORPUS_EXTRA_URLS="$t/extra.txt"; cmd_fetch web_site https://corpus.test/ | tail -n 1 | cut -d' ' -f1)"
+    same refused_silent 0 "$(awk 'END { print NR }' "$t/requests.log")"
+
+    # B3: a failed or interrupted fetch leaves nothing that pack takes.
+    for c in web_empty=https://empty.test/ web_down=https://down.test/ web_away=https://away.test/; do
+        i=${c%%=*}
+        same "fails $i" FAIL "$(cmd_fetch "$i" "${c#*=}" | tail -n 1 | cut -d' ' -f1)"
+        same "unpackable $i" ERROR "$(cmd_pack "$i" | tail -n 1 | cut -d' ' -f1)"
+    done
+    s="$t/store/staging/web_empty"; mkdir -p "$s"
+    printf 'r0000\thttps://empty.test/\t0\t200\thttps://empty.test/\ttext/html\n' > "$s/rows.tsv"
+    echo https://empty.test/ > "$s/start.txt"; echo 2026-12-22T00:00:00Z > "$s/date.txt"; : > "$s/denied.txt"
+    same pack_unfinished ERROR "$(cmd_pack web_empty | tail -n 1 | cut -d' ' -f1)"
+    : > "$s/complete"
+    same pack_empty_page ERROR "$(cmd_pack web_empty | tail -n 1 | cut -d' ' -f1)"
+    same still_pending "pending 7" "$(awk -F ', ' '$5 == "pending" { n++ } END { print "pending " n }' "$MANIFEST")"
     cd / || :
     echo "PASS — $checks selftest check(s)"
 }
