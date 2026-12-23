@@ -63,5 +63,9 @@ The components follow `tracking_component_candidate_for_path` in `tracking_taxon
 **Gates.** The seven rows were on release as closed. The gap in the gates, and 16 rows of other owners
 with a component outside the taxonomy, are in
 `bug_close_gates_accept_rows_the_tracking_policy_refuses_2026-12-24`.
-`simple tracking check` did not finish in 110 s on the loaded host; whether it reports these faults is
-not known.
+By reading, `simple tracking check` reports a component outside the taxonomy, but no gate runs it for bugs, and it
+does not compare a route with the selector groups. A run of it did not finish in 110 s on the loaded host.
+
+**To confirm by the owners.** Two selector values come from the way the named test runs and not from the text of the
+criterion: `primary` = seed, interpreter on the Windows failure bundle row, and `execution=interpreter` of
+`stage2_run` on the integer power row. On the mem guard row existing selectors were replaced, not added.
