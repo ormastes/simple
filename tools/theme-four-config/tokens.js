@@ -31,6 +31,10 @@ q("--ui-accent-cta-pressed", "#45b2f2", "#084fb4", "#434ec2", "#3943ba");
 q("--ui-accent-fg", "#7fd1ff", "#0046a8", "#aab5ff", "#323cae");
 q("--ui-accent-text", "#04121f", "#ffffff", "#ffffff", "#ffffff");
 q("--ui-border-control", "rgba(255,255,255,0.40)", "rgba(10,20,40,0.50)", "rgba(255,255,255,0.38)", "rgba(17,19,24,0.50)");
+// The control edge above 1 and below 1.5 device pixels per px (110 %, 125 %, 133 %): a rounded 1 px edge is anti-aliased there and the sides
+// between device pixels lose about a third of their contrast (measured 1.80 to 2.06:1). The weakest value that keeps every side at 3:1.
+// From 1.5 up the edge is as strong as at 1x (measured at 1.5, 1.75, 1.9 and 2), so those scales keep the value above.
+q("--ui-border-control-fractional", "rgba(255,255,255,0.57)", "rgba(10,20,40,0.77)", "rgba(255,255,255,0.60)", "rgba(17,19,24,0.85)");
 all("--ui-surface-active", "var(--ui-accent-dim)");
 q("--ui-error", "#ffb9b9", "#9c0f1a", "#ff8a8a", "#a1161d");
 q("--ui-warning", "#ffc861", "#703d00", "#f5c063", "#784400");

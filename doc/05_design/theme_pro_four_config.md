@@ -1749,6 +1749,26 @@ in all four configs); "a file name is cut at the pane edge without ellipsis" (th
 under the window in front); "no focus mark on the selected tab" (the picture page had set a class the themes do not use; a
 row of `theme_beauty_check.js` now holds the ring).
 
+**Gate G5: scales, a loud wallpaper, long strings, the opaque fallback.** Text contrast measured on the pictures, lowest run
+per config (liquid dark, liquid light, glass dark, glass light; need 4.5): loud generated wallpaper 6.38, 5.01, 5.54, 5.26;
+long strings over the worst backdrop 4.97, 4.69, 5.54, 4.84; opaque fallback 9.93, 5.68, 5.54, 6.36. Three faults were fixed:
+a long toast wraps at 480 px, a long context-menu entry ends with an ellipsis in a menu of at most 360 px, and in the opaque
+fallback a bar inside a surface has no fill of its own.
+
+Thin edges at fractional scales. A rounded 1 px edge is drawn anti-aliased, and above 1 and below 1.5 device pixels per px the
+sides that fall between device pixels are spread over two of them. Measured in a real window on every side of an unchecked box
+and a text field, weakest side against the surface outside it: 1.80 to 2.06:1 at 1.1, 1.25 and 1.33, against 2.90 to 3.23:1 at
+1, 1.5, 1.75, 1.9 and 2. The four configs therefore have a second edge value, `--ui-border-control-fractional`
+(`rgba(255,255,255,0.57)`, `rgba(10,20,40,0.77)`, `rgba(255,255,255,0.60)`, `rgba(17,19,24,0.85)`: the weakest that holds
+3:1 on every side, 3.03 to 3.13 at 1.25), taken by `--ui-border-control` inside
+`@media (min-resolution: 1.01dppx) and (max-resolution: 1.49dppx)`. At 1, 1.5 and 2 the query does not match and the pictures of
+the desktop scene are the same pixel for pixel. A renderer that does not know the resolution feature drops the block; the
+chrome model for the snapshots skips rules inside `@media`. `theme_edge_scale_check.js <scale>` holds both sides. An offscreen
+Electron page reports a device pixel ratio of 1 at every scale, so this check uses a real hidden window.
+Rendered glyph strokes do not lose at these scales: the strongest stroke level of each text run against its background rises
+from 1 to 1.25 to 1.5 in all four configs (small text, weakest run: 3.19, 4.13, 4.38 in liquid dark; 3.02, 3.36, 3.33 in glass
+dark; light configs 3.86 to 6.48).
+
 New CSS forms for the renderers in round 5: `transform: scaleX()` with `transform-origin: 0% 50%` in a keyframe; a
-`linear-gradient` with four colour stops at 45deg and 135deg as a drawn stroke (select arrow, close glyph); `align-self:
+`@media` with `min-resolution` and `max-resolution` in dppx (may be dropped whole); `linear-gradient` with four colour stops at 45deg and 135deg as a drawn stroke (select arrow, close glyph); `align-self:
 center` on a child of a bar. The keyframe with a property subset is now used by the liquid toast only.
