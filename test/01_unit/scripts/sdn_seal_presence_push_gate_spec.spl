@@ -1,0 +1,69 @@
+# @cover scripts/check/check-push-must-pass.shs 5%
+# @req REQ-SSPEC-UNIT
+# bug: seal_checker_skips_unsealed_glob_policy_files_2026-12-23
+"""
+## Purpose and audience
+
+The full seal scan hashes thousands of files, so it cannot block a push. This
+spec keeps the cheap presence check blocking there, and keeps it honest about
+what it covers, for the maintainers of the push gates.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv}
+
+val PRESENCE_COMMAND = "sh scripts/check/check-sdn-crc32-sealed.shs --no-selftest --presence"
+
+val PRESENCE_FIXTURE = "set -eu\n" +
+    "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n" +
+    "ROOT=$(pwd -P); R=\"$1/repo\"\n" +
+    "git init -q \"$R\"; cd \"$R\"\n" +
+    "git config user.name fixture; git config user.email fixture@example.invalid\n" +
+    "git config core.autocrlf false; git config core.hooksPath /dev/null; git config commit.gpgsign false\n" +
+    "mkdir -p config/check db other\n" +
+    "printf 'seal_policy |glob, algo|\\n    db/*.sdn, crc32\\n' > config/check/sdn_seal_policy.sdn\n" +
+    "echo x > db/a.sdn; : > db/a.crc32_00000000.csm; echo x > other/free.sdn\n" +
+    "git add -A; git commit -qm base\n" +
+    "check() { rc=0; sh \"$ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --root \"$R\" --presence \"$1\" || rc=$?; echo \"rc=$rc\"; }\n"
+
+fn run_presence(command: text) -> text:
+    val tmp = secure_temp_dir(get_temp_dir(), "sdn-seal-presence-").unwrap()
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    val (out, err, _code) = process_run_bounded(sh_bin, ["-c", PRESENCE_FIXTURE + command, "sdn-seal-presence", tmp], 60000, 1048576)
+    dir_remove_all(tmp)
+    out + err
+
+describe "seal presence at the push":
+
+    it "is a blocking push row with a matching dispatch arm":
+        # @req REQ-SSPEC-UNIT
+        step("read the gate manifest and the dispatcher")
+        val manifest = file_read("config/check/must_check_gates.sdn")
+        val dispatcher = file_read("scripts/check/check-push-must-pass.shs")
+        expect(manifest).to_contain("push-sdn-seal-presence, push, true, range, \"{PRESENCE_COMMAND}\"")
+        expect(dispatcher).to_contain("'push-sdn-seal-presence:range:{PRESENCE_COMMAND}')")
+
+    it "fails a push that adds a covered file without a seal":
+        # @req REQ-SSPEC-UNIT
+        step("add an unsealed shard")
+        val out = run_presence("echo y > db/new.sdn; git add -A; git commit -qm new; check HEAD~1..HEAD\n")
+        expect(out).to_contain("1 without a seal: db/new.sdn")
+        expect(out).to_contain("rc=1")
+
+    it "does not blame a push for a loss it did not cause":
+        # @req REQ-SSPEC-UNIT
+        step("push an unrelated change on top of a lost seal")
+        val out = run_presence("rm db/a.*.csm; git add -A; git commit -qm lost; echo z > note; git add -A; git commit -qm note; check HEAD~1..HEAD\n")
+        expect(out).to_contain("NOTE drift (not in range): db/a.sdn (no seal)")
+        expect(out).to_contain("rc=0")
+
+    it "leaves files that no policy row covers alone":
+        # @req REQ-SSPEC-UNIT
+        step("change an uncovered file")
+        val out = run_presence("echo y > other/free.sdn; git add -A; git commit -qm free; check HEAD~1..HEAD\n")
+        expect(out).to_contain("PASS — 1 policy-covered .sdn file(s) checked")
+        expect(out).to_contain("rc=0")

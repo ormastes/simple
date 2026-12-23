@@ -1382,7 +1382,7 @@ impl LlvmBackend {
             }
             MirInst::UnaryOp { dest, op, operand } => {
                 let operand_val = self.get_vreg(operand, vreg_map)?;
-                let result = self.compile_unaryop(*op, operand_val, builder)?;
+                let result = self.compile_unaryop(*op, operand_val, vreg_types.get(operand).copied(), builder)?;
                 vreg_map.insert(*dest, result);
             }
             MirInst::Cast {

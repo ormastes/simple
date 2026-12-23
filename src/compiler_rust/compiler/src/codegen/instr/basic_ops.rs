@@ -390,7 +390,60 @@ pub fn compile_unary_op<M: Module>(
                 }
             }
         }
-        UnaryOp::BitNot => builder.ins().bnot(val),
+        UnaryOp::BitNot => {
+            let inverted = builder.ins().bnot(val);
+            match ctx.vreg_types.get(&operand).copied() {
+                Some(TypeId::U8) => {
+                    let narrowed = if val_type.bits() > 8 {
+                        builder.ins().ireduce(types::I8, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().uextend(types::I64, narrowed)
+                }
+                Some(TypeId::U16) => {
+                    let narrowed = if val_type.bits() > 16 {
+                        builder.ins().ireduce(types::I16, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().uextend(types::I64, narrowed)
+                }
+                Some(TypeId::U32) => {
+                    let narrowed = if val_type.bits() > 32 {
+                        builder.ins().ireduce(types::I32, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().uextend(types::I64, narrowed)
+                }
+                Some(TypeId::I8) => {
+                    let narrowed = if val_type.bits() > 8 {
+                        builder.ins().ireduce(types::I8, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().sextend(types::I64, narrowed)
+                }
+                Some(TypeId::I16) => {
+                    let narrowed = if val_type.bits() > 16 {
+                        builder.ins().ireduce(types::I16, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().sextend(types::I64, narrowed)
+                }
+                Some(TypeId::I32) => {
+                    let narrowed = if val_type.bits() > 32 {
+                        builder.ins().ireduce(types::I32, inverted)
+                    } else {
+                        inverted
+                    };
+                    builder.ins().sextend(types::I64, narrowed)
+                }
+                _ => inverted,
+            }
+        }
     };
     ctx.vreg_values.insert(dest, result);
     Ok(())
