@@ -212,33 +212,68 @@ fn concurrency_api_lint_errors(source: text) -> [text]:
 
 # A failed retained-owner boundary cannot safely serve a later file.
 var checker_retained_owner_poisoned_v1: bool = false
+var checker_scope_failure_reason_v1: text = ""
+# Set by the first begin of the process. Booleans: a text set here would belong
+# to the scope that is open. The self-hosted interpreter has no scopes: its
+# begin, pause and end answer false.
+var checker_scope_seen_v1: bool = false
+var checker_scope_absent_v1: bool = false
 
 fn checker_scope_owner_poisoned_v1() -> bool:
     checker_retained_owner_poisoned_v1
+
+fn checker_poison_scope_owner(reason: text) -> bool:
+    checker_retained_owner_poisoned_v1 = true
+    checker_scope_failure_reason_v1 = reason
+    false
+
+fn checker_scope_failure_message(path: text) -> text:
+    "check: stopped at {path}: {checker_scope_failure_reason_v1}; this file and the files after it have no result"
+
+fn checker_accept_scope_begin(began: bool) -> bool:
+    """Decide from the answer of begin whether the file can be checked.
+
+    A false answer to the first begin means that the runtime has no scopes; the
+    checker then runs without one until the process ends. A false answer after a
+    true one is a failure.
+    """
+    if began:
+        checker_scope_seen_v1 = true
+        return true
+    if checker_scope_seen_v1:
+        return checker_poison_scope_owner("the memory scope did not begin")
+    checker_scope_absent_v1 = true
+    true
 
 fn checker_begin_file_scope() -> bool:
     if checker_retained_owner_poisoned_v1: return false
     reset_all_pools()
     ast_reset()
+    if checker_scope_absent_v1: return true
     val began = unsafe(capabilities: [ffi]): rt_transient_array_scope_begin()
-    if not began: checker_retained_owner_poisoned_v1 = true
-    began
+    checker_accept_scope_begin(began)
 
 fn checker_end_file_scope(parser_entered: bool = true) -> bool:
     if checker_retained_owner_poisoned_v1: return false
+    if checker_scope_absent_v1:
+        # No scope was opened: nothing to pause, promote or end.
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+        ast_reset()
+        return true
     val paused = transient_scope_pause()
     # Do not traverse global roots unless pause established the live owner.
     val retained = if paused: frontend_promote_retained_parse_owners_v1(parser_entered) else: false
     val ended = unsafe(capabilities: [ffi]): rt_transient_array_scope_end()
     if not ended:
-        checker_retained_owner_poisoned_v1 = true
-        return false
+        return checker_poison_scope_owner("the memory scope did not end")
     lexer_release_parse_source_globals()
     # Replace scope-owned token text before any subsequent lexer lookup.
     core_token_text_intern_reset()
-    if not paused or not retained:
-        checker_retained_owner_poisoned_v1 = true
-        return false
+    if not paused:
+        return checker_poison_scope_owner("the memory scope did not pause")
+    if not retained:
+        return checker_poison_scope_owner("the parser data was not kept past the memory scope")
     ast_reset()
     true
 
@@ -407,7 +442,9 @@ fn main() -> i64:
     for file in files:
         checked = checked + 1
         val (failed, file_warnings) = check_one_with_roots(file, as_json, phase_profile, syntax_only, checked, files.len(), source_roots)
-        if checker_retained_owner_poisoned_v1: return 2
+        if checker_retained_owner_poisoned_v1:
+            eprint checker_scope_failure_message(file)
+            return 2
         if file_warnings > 0:
             warnings_total = warnings_total + file_warnings
             files_with_warnings = files_with_warnings + 1

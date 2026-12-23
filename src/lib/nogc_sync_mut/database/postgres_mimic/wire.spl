@@ -23,6 +23,8 @@ enum PgWireMessageKind:
     SslRequest
     Startup
     SimpleQuery
+    # Parse, Bind, Describe, Execute, Close, Flush or Sync: `tag` and `payload`.
+    Extended
     Terminate
     CancelRequest
 
@@ -47,6 +49,8 @@ struct PgWireMessage:
     query: text
     process_id: i64
     secret_key: i64
+    tag: i64
+    payload: [i64]
 
 struct PgWireDecodeResult:
     status: PgWireDecodeStatus
@@ -82,10 +86,12 @@ class PgWireDecoder:
     fn query() -> text: self.result.message.query
     fn process_id() -> i64: self.result.message.process_id
     fn secret_key() -> i64: self.result.message.secret_key
+    fn tag() -> i64: self.result.message.tag
+    fn payload() -> [i64]: self.result.message.payload
 
 fn pgwire_empty_message() -> PgWireMessage:
     PgWireMessage(kind: PgWireMessageKind.None, user: "", database: "", application_name: "", query: "",
-        process_id: 0, secret_key: 0)
+        process_id: 0, secret_key: 0, tag: 0, payload: [])
 
 fn pgwire_need_more(required: i64) -> PgWireDecodeResult:
     PgWireDecodeResult(status: PgWireDecodeStatus.NeedMore, message: pgwire_empty_message(), consumed: 0,
@@ -173,12 +179,12 @@ fn pgwire_decode_startup(bytes: [i64], max_frame: i64 = PGWIRE_DEFAULT_MAX_FRAME
     if code == PGWIRE_SSL_REQUEST_CODE:
         if frame_length != 8: return pgwire_reject(PgWireErrorCode.InvalidLength, "SSLRequest length must be 8")
         return pgwire_decoded(PgWireMessage(kind: PgWireMessageKind.SslRequest, user: "", database: "",
-            application_name: "", query: "", process_id: 0, secret_key: 0), frame_length)
+            application_name: "", query: "", process_id: 0, secret_key: 0, tag: 0, payload: []), frame_length)
     if code == PGWIRE_CANCEL_REQUEST_CODE:
         if frame_length != 16: return pgwire_reject(PgWireErrorCode.InvalidLength, "CancelRequest length must be 16")
         return pgwire_decoded(PgWireMessage(kind: PgWireMessageKind.CancelRequest, user: "", database: "",
             application_name: "", query: "", process_id: pgwire_u32_be(bytes, 8),
-            secret_key: pgwire_u32_be(bytes, 12)), frame_length)
+            secret_key: pgwire_u32_be(bytes, 12), tag: 0, payload: []), frame_length)
     if code != PGWIRE_PROTOCOL_V3:
         return pgwire_reject(PgWireErrorCode.UnsupportedProtocol, "only PostgreSQL protocol 3.0 is supported")
     if bytes[frame_length - 1] != 0:
@@ -215,7 +221,11 @@ fn pgwire_decode_startup(bytes: [i64], max_frame: i64 = PGWIRE_DEFAULT_MAX_FRAME
     if user == "": return pgwire_reject(PgWireErrorCode.MissingUser, "startup user is required")
     if database == "": database = user
     pgwire_decoded(PgWireMessage(kind: PgWireMessageKind.Startup, user: user, database: database,
-        application_name: application_name, query: "", process_id: 0, secret_key: 0), frame_length)
+        application_name: application_name, query: "", process_id: 0, secret_key: 0, tag: 0, payload: []), frame_length)
+
+# B C D E H P S
+fn pgwire_is_extended(tag: i64) -> bool:
+    (tag >= 66 and tag <= 69) or tag == 72 or tag == 80 or tag == 83
 
 fn pgwire_decode_frontend(bytes: [i64], max_frame: i64 = PGWIRE_DEFAULT_MAX_FRAME) -> PgWireDecodeResult:
     if max_frame < 5: return pgwire_reject(PgWireErrorCode.InvalidLimit, "frontend frame limit is invalid")
@@ -231,7 +241,13 @@ fn pgwire_decode_frontend(bytes: [i64], max_frame: i64 = PGWIRE_DEFAULT_MAX_FRAM
     if tag == 88:
         if frame_length != 4: return pgwire_reject(PgWireErrorCode.InvalidLength, "Terminate length must be 4")
         return pgwire_decoded(PgWireMessage(kind: PgWireMessageKind.Terminate, user: "", database: "",
-            application_name: "", query: "", process_id: 0, secret_key: 0), total_length)
+            application_name: "", query: "", process_id: 0, secret_key: 0, tag: 0, payload: []), total_length)
+    if pgwire_is_extended(tag):
+        var extended = pgwire_empty_message()
+        extended.kind = PgWireMessageKind.Extended
+        extended.tag = tag
+        extended.payload = bytes.slice(5, total_length)
+        return pgwire_decoded(extended, total_length)
     if tag != 81: return pgwire_reject(PgWireErrorCode.UnsupportedMessage, "frontend message type is unsupported")
     if frame_length < 5 or bytes[total_length - 1] != 0:
         return pgwire_reject(PgWireErrorCode.MalformedPayload, "simple query must be NUL terminated")
@@ -245,9 +261,10 @@ fn pgwire_decode_frontend(bytes: [i64], max_frame: i64 = PGWIRE_DEFAULT_MAX_FRAM
     if not pgwire_valid_utf8(query_bytes): return pgwire_reject(PgWireErrorCode.InvalidUtf8, "simple query is not valid UTF-8")
     val query = pgwire_text(bytes, 5, total_length - 1)
     pgwire_decoded(PgWireMessage(kind: PgWireMessageKind.SimpleQuery, user: "", database: "",
-        application_name: "", query: query, process_id: 0, secret_key: 0), total_length)
+        application_name: "", query: query, process_id: 0, secret_key: 0, tag: 0, payload: []), total_length)
 
 export PGWIRE_PROTOCOL_V3, PGWIRE_SSL_REQUEST_CODE, PGWIRE_CANCEL_REQUEST_CODE
 export PGWIRE_DEFAULT_MAX_FRAME, PGWIRE_DEFAULT_MAX_PARAMETERS
 export PgWireDecodeStatus, PgWireMessageKind, PgWireErrorCode, PgWireMessage, PgWireDecodeResult
+export pgwire_valid_utf8, pgwire_text, pgwire_find_nul
 export PgWireDecoder, pgwire_decoder, pgwire_decode_startup, pgwire_decode_frontend
