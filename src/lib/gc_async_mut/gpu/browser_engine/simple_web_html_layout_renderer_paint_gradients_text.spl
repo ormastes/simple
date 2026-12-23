@@ -23,6 +23,7 @@ use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_byte
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex, SelectorContext, gradient_layer_list, parse_gradient_angle_deg, gradient_layer_entries, gradient_layer_split}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans, gradient_pixels_round_clip, gradient_layer_stack_over}
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
+use std.nogc_sync_mut.text_layout.font_renderer.{font_renderer_registered_face_bytes, font_renderer_registered_selected_bytes_only}
 use common.render_scene.engine_int.{IntEffectEngine, int_effect_engine}
 use common.render_scene.engine_float.{FloatEffectEngine, float_effect_engine}
 
@@ -1247,17 +1248,26 @@ fn _ttf_rasterize_glyph_phased(face: _TtfFaceEntry, gid: u32, font_size: i32, fo
 
 # --- Unified Subpixel Milli-px & Kerning TTF Painter (Browser Rasterizer) ----
 
+# The one face loader of the browser painters: this file and
+# simple_web_html_layout_renderer_paint_primitives.spl both draw from it.
 var _pgt_blob_paths: [text] = []
 var _pgt_blob_bytes: [[u8]] = []
 var _pgt_face_specs: [text] = []
 var _pgt_faces: [_TtfFaceEntry] = []
 var _pgt_face_kerns: [[i64]] = []
+# Counts how often the face list was emptied: a face slot is only good for the
+# generation it was resolved in.
+var _pgt_faces_generation: i64 = 0
 var _pgt_resolve_keys: [text] = []
 var _pgt_resolve_slots: [i32] = []
 var _pgt_dm_keys: [text] = []
 var _pgt_dm_vals: [_TtfGlyphBitmap] = []
 
 fn _pgt_read_blob(path: text) -> [u8]:
+    # A kernel has no font files to read, only the bytes registered at boot.
+    # The registry keeps them, so they are not cached here a second time.
+    if font_renderer_registered_selected_bytes_only():
+        return font_renderer_registered_face_bytes(path)
     var i: i32 = 0
     val n = _pgt_blob_paths.len() as i32
     while i < n:
@@ -1265,6 +1275,8 @@ fn _pgt_read_blob(path: text) -> [u8]:
             return _pgt_blob_bytes[i]
         i = i + 1
     val bytes: [u8] = browser_file_read_bytes(path) ?? []
+    if bytes.len() == 0:
+        return bytes
     if _pgt_blob_paths.len() >= (_TTF_BLOB_CACHE_LIMIT as i64):
         _pgt_blob_paths = []
         _pgt_blob_bytes = []
@@ -1275,6 +1287,8 @@ fn _pgt_read_blob(path: text) -> [u8]:
 # The bytes a face spec names. A weight of a variable font is kept under its
 # spec, next to the plain files.
 fn _pgt_read_face(spec: text, path: text) -> [u8]:
+    if font_renderer_registered_selected_bytes_only():
+        return font_renderer_registered_face_bytes(spec)
     if font_face_spec_weight(spec) == 0:
         return _pgt_read_blob(path)
     var i: i64 = 0
@@ -1299,6 +1313,8 @@ fn _pgt_load_face_spec(spec: text) -> i32:
         i = i + 1
     val path = font_face_spec_path(spec)
     val idx = font_face_spec_index(spec)
+    if path == "" or idx < 0:
+        return -1
     val raw = _pgt_read_face(spec, path)
     if raw.len() < 12:
         return -1
@@ -1399,6 +1415,7 @@ fn _pgt_load_face_spec(spec: text) -> i32:
         _pgt_face_specs = []
         _pgt_faces = []
         _pgt_face_kerns = []
+        _pgt_faces_generation = _pgt_faces_generation + 1
         _pgt_resolve_keys = []
         _pgt_resolve_slots = []
         _pgt_dm_keys = []
@@ -1459,6 +1476,12 @@ fn _pgt_resolve_face(identity: text, font_family: text, bold: bool, italic: bool
     _pgt_resolve_keys.push(key)
     _pgt_resolve_slots.push(chosen)
     chosen
+
+fn _pgt_face_at(face_slot: i32) -> _TtfFaceEntry:
+    _pgt_faces[face_slot]
+
+fn _pgt_face_generation() -> i64:
+    _pgt_faces_generation
 
 fn _pgt_glyph_phased_cached(face_slot: i32, font_size: i32, font_size_milli: i32, synth_bold: bool, synth_italic: bool, gid: u32, phase_q: i32) -> _TtfGlyphBitmap:
     if _pgt_dm_keys.len() == 0:
