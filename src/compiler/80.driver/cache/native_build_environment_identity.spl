@@ -1,6 +1,8 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.env.variables.{env_list_checked}
+use std.io_runtime.{file_hash_sha256_or_empty, host_os}
+use compiler.backend.io_compat.{backend_tool_on_path_in_env}
 use compiler.driver.driver_build.native_entry_closure_receipt.{NativePostMirReuseAuthorityV2}
 
 val NATIVE_BUILD_ENVIRONMENT_SCHEMA_V1: text =
@@ -267,6 +269,7 @@ fn native_build_environment_fingerprint_rows_v1(
 # admission (`native_build_environment_fingerprint_v1`) still includes them so
 # switching `SIMPLE_LINKER` triggers re-linking while reusing cached `.o`s.
 val NATIVE_BUILD_MODULE_EXCLUDED_FIELDS_V1: [text] = [
+    "PATH",
     "SIMPLE_FRONTEND_CACHE_DIR",
     "SIMPLE_HIR_CACHE_DIR",
     "SIMPLE_LINKER",
@@ -384,6 +387,20 @@ fn native_build_module_environment_field_allowed_v1(
     NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1.contains(name) or
         NATIVE_BUILD_MODULE_EXTRA_SEMANTIC_FIELDS_V1.contains(name)
 
+# Hash resolved object-emitting tools (`llc`, `clang`) by content instead of
+# folding raw `PATH` text, so identical tools under a different `PATH` reuse
+# cached module objects while a replaced or absent tool changes the key.
+fn _native_build_module_tool_identity_row_v1(
+    tool_name: text, candidates: [text], path_env: text?, pathext_env: text?
+) -> text:
+    val resolved = backend_tool_on_path_in_env(candidates, path_env, pathext_env)
+    if resolved == "":
+        return "tool|{tool_name}|absent"
+    val digest = file_hash_sha256_or_empty(resolved)
+    if digest == "":
+        return "tool|{tool_name}|unreadable|{resolved.len()}:{resolved}"
+    "tool|{tool_name}|present|{resolved.len()}:{resolved}|{digest}"
+
 # Project a validated complete environment snapshot onto the module-semantic
 # allowlist so unrelated/cosmetic `SIMPLE_*` variables, cache locations, and
 # per-run orchestration metadata do not invalidate cached objects/scopes.
@@ -393,9 +410,17 @@ fn native_build_module_environment_snapshot_fingerprint_v1(
     val complete = native_build_environment_snapshot_fingerprint_v1(snapshot)
     if not complete.valid: return complete
     var selective_objects = false
+    val is_windows = host_os() == "windows"
+    var path_env: text? = None
+    var pathext_env: text? = None
     for pair in snapshot:
+        val key = if is_windows: pair.0.lower() else: pair.0
         if pair.0 == "SIMPLE_MIR_SELECTIVE" and pair.1 == "1":
             selective_objects = true
+        elif (is_windows and key == "path") or (not is_windows and pair.0 == "PATH"):
+            path_env = Some(pair.1)
+        elif (is_windows and key == "pathext") or (not is_windows and pair.0 == "PATHEXT"):
+            pathext_env = Some(pair.1)
     var projected: [(text, text)] = []
     for pair in snapshot:
         if not native_build_module_environment_field_allowed_v1(
@@ -404,8 +429,14 @@ fn native_build_module_environment_snapshot_fingerprint_v1(
         projected = projected.push(pair)
     val module_capture = native_build_environment_snapshot_fingerprint_v1(projected)
     if not module_capture.valid: return module_capture
+    val llc_row = _native_build_module_tool_identity_row_v1(
+        "llc", ["llc-20", "llc-19", "llc-18", "llc-17", "llc-16", "llc"], path_env, pathext_env)
+    val clang_row = _native_build_module_tool_identity_row_v1(
+        "clang",
+        ["clang-23", "clang-22", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17", "clang-16", "clang"],
+        path_env, pathext_env)
     NativeBuildEnvironmentFingerprintV1(true,
-        sha256_text("simple-native-module-environment-v1\n" + module_capture.digest), "ok")
+        sha256_text("simple-native-module-environment-v1\n" + module_capture.digest + "\n" + llc_row + "\n" + clang_row), "ok")
 
 # Final emitted-module action only. The full module-environment v1 result is
 # retained separately for transport; unmatched/absent mandatory acquisition
