@@ -1,0 +1,71 @@
+# Which bindings of a body are tested for absence (decision 21).
+#
+# `val p = xs.pop()` has the type `T?` when a presence test names `p` anywhere
+# in its scope, closures included; otherwise it is a place of type `T` and an
+# empty array stops the program at the binding. One rule for every lane.
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_types.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+
+# reason: a set of raw symbol ids, the key every lowering table uses.
+# @allow(primitive_api)
+pub fn hir_presence_tested_symbols_v1(body: HirBlock) -> Dict<i64, bool>:
+    """Ids of the variables that a presence test in `body` names."""
+    var tested: Dict<i64, bool> = {}
+    var work: [HirNode] = hir_children_of_block(body)
+    while work.len() > 0:
+        val node: HirNode = work.pop().unwrap()
+        match node:
+            case HirNode.Expr(expr):
+                for subject in presence_test_subjects(expr):
+                    val id = presence_subject_symbol(subject)
+                    if id >= 0:
+                        tested[id] = true
+            case _: ()
+        for child in hir_children_of(node):
+            work.push(child)
+    tested
+
+fn presence_subject_symbol(subject: HirExpr) -> i64:
+    match subject.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
+        case _: -1
+
+fn presence_test_subjects(expr: HirExpr) -> [HirExpr]:
+    """The expressions that `expr` itself tests for absence."""
+    match expr.kind:
+        case HirExprKind.NullCoalesce(left, _): [left]
+        case HirExprKind.ExistsCheck(base) | HirExprKind.Unwrap(base) | HirExprKind.OptionalChain(base, _) | HirExprKind.Try(base): [base]
+        case HirExprKind.MethodCall(receiver, method, _, _):
+            if presence_method(method): [receiver] else: []
+        case HirExprKind.Binary(op, left, right):
+            val compares = match op:
+                case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Is: true
+                case _: false
+            if not compares: []
+            elif presence_is_nil(right): [left]
+            elif presence_is_nil(left): [right]
+            else: []
+        case HirExprKind.MatchCase(scrutinee, arms):
+            for arm in arms:
+                if presence_pattern(arm.pattern):
+                    return [scrutinee]
+            []
+        case _: []
+
+fn presence_method(method: text) -> bool:
+    ["is_some", "is_none", "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_or_default", "and_then", "or_else"].contains(method)
+
+fn presence_is_nil(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.NilLit: true
+        case HirExprKind.EnumLit(_, variant, _): variant == "None"
+        case HirExprKind.Field(_, field, _): field == "None"
+        case _: false
+
+fn presence_pattern(pattern: HirPattern) -> bool:
+    match pattern.kind:
+        case HirPatternKind.Enum(_, variant, _): variant == "Some" or variant == "None"
+        case HirPatternKind.Literal(value): presence_is_nil(value)
+        case HirPatternKind.Or(patterns): patterns.any(\p: presence_pattern(p))
+        case _: false

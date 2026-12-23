@@ -1,4 +1,5 @@
 use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.hir.return_type_interface_v1.{rti_method_parts, rti_symbol_defining_module, rti_type_param_names}
 # Part of src/compiler/50.mir/mir_lowering.spl: function/const/type/block/range/inline-asm lowering, field resolution
 use compiler.mir._MirLowering.module_lowering.*
@@ -832,6 +833,9 @@ impl MirLowering:
         val caller_last_method_factory_local: i64 = self.last_plain_method_factory_local
         val caller_push_copy_lets: Dict<i64, bool> = self.push_copy_let_syms
         val caller_borrow_body: HirBlock? = self.array_borrow_body
+        val caller_accessor_body: HirBlock? = self.accessor_tests_body
+        val caller_accessor_known: bool = self.accessor_tests_known
+        val caller_accessor_syms: Dict<i64, bool> = self.accessor_tested_syms
         val caller_push_chain_depth: i64 = self.push_chain_copy_depth
         val caller_push_chain_copied: bool = self.push_chain_copied
         self.reset_function_local_tracking()
@@ -845,6 +849,9 @@ impl MirLowering:
             array_move_sites_empty()
         self.array_move_let_symbols = array_move_sites.let_symbols
         self.array_borrow_body = Some(fn_.body)
+        self.accessor_tests_body = Some(fn_.body)
+        self.accessor_tests_known = false
+        self.accessor_tested_syms = {}
         self.compute_array_literal_moves_v1(fn_)
         self.compute_struct_return_releases_v1(fn_)
         self.param_copy_lend_planned = {}
@@ -1559,7 +1566,14 @@ impl MirLowering:
                 case HirTypeKind.Optional(_): tail_return_type
                 case _: tail_plain_expected
             self.check_integer_block_value(fn_.body, return_slot)
-            self.lower_block(self.int_slot_block_v1(fn_.body, return_slot))
+            var accessor_tail = ""
+            if fn_.body.has and array_accessor_name_v1(fn_.body.value) != "" and self.is_plain_accessor_place_v1(return_slot):
+                accessor_tail = array_accessor_site_of_v1(fn_.body.value)
+                self.accessor_plain_sites[accessor_tail] = true
+            val tail_local = self.lower_block(self.int_slot_block_v1(fn_.body, return_slot))
+            if accessor_tail != "":
+                self.accessor_plain_sites.remove(accessor_tail)
+            tail_local
         if self.current_fresh_object_symbol >= 0 and fn_.body.has and not self.builder.current_block_has_explicit_terminator():
             self.confirm_fresh_object_result_v1(result ?? LocalId(id: -1))
         self.check_object_release_proofs_v1()
@@ -1802,6 +1816,9 @@ impl MirLowering:
         self.last_plain_method_factory_local = caller_last_method_factory_local
         self.push_copy_let_syms = caller_push_copy_lets
         self.array_borrow_body = caller_borrow_body
+        self.accessor_tests_body = caller_accessor_body
+        self.accessor_tests_known = caller_accessor_known
+        self.accessor_tested_syms = caller_accessor_syms
         self.push_chain_copy_depth = caller_push_chain_depth
         self.push_chain_copied = caller_push_chain_copied
         final_fn

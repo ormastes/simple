@@ -1,5 +1,6 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 # Part of src/compiler/50.mir/mir_lowering_expr.spl: method calls, writeback, gpu intrinsics, array/tuple/set/const literals
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.function_field_call.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
@@ -908,7 +909,7 @@ impl MirLowering:
         retained Optional type (`d.get(k)` over `[T]` values decodes to an
         array-handle local typed `[T]?`) may win over the runtime-array flag
         for them only. `map` / `unwrap_or` keep the array short-circuit."""
-        if method == "unwrap" or method == "is_some" or method == "is_none":
+        if method == "unwrap" or method == "expect" or method == "is_some" or method == "is_none":
             if self.option_inner_hir_type_for_local(receiver, local) != None:
                 return true
         self.method_receiver_is_option(receiver, local)
@@ -1665,8 +1666,10 @@ impl MirLowering:
         # raw migration form. A present value yields its payload and nil/None
         # panics. Branch on rt_is_some(receiver), never truthiness, so a
         # present numeric zero is preserved.
-        if method == "unwrap" and args.len() == 0 and option_method_receiver:
+        # `.expect(message)` is the same read with the caller's message.
+        if ((method == "unwrap" and args.len() == 0) or (method == "expect" and args.len() == 1)) and option_method_receiver:
             val receiver_local = prelowered_method_receiver
+            val expect_message: LocalId? = if method == "expect": Some(self.lower_expr(args[0].value)) else: None
             var unwrap_result_type = MirType.i64()
             var unwrap_is_text = false
             var unwrap_is_bool = false
@@ -1758,7 +1761,11 @@ impl MirLowering:
             var b_none_uw = self.builder
             b_none_uw.switch_to_block(none_block_uw)
             self.builder = b_none_uw
-            val panic_msg_uw = b_none_uw.emit_const_str("called `.unwrap()` on a nil Option")
+            var panic_msg_uw = b_none_uw.emit_const_str(if method == "expect": "expect() failed: " else: "called `.unwrap()` on a nil Option")
+            if val message = expect_message:
+                self.builder = b_none_uw
+                panic_msg_uw = self.emit_interpolation_concat(panic_msg_uw, self.coerce_concat_operand(message))
+                b_none_uw = self.builder
             val panic_op_uw = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_panic"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))
@@ -2200,7 +2207,7 @@ impl MirLowering:
                 self.push_chain_copied = true
         val push_u64_receiver = self.array_push_receiver_is_u64_v1(actual_recv)
         val push_u8_receiver = self.array_push_receiver_is_u8_v1(actual_recv)
-        var push_val_raw = self.option_record_element_payload_v1(actual_recv, push_value, self.lower_expr(push_value))
+        var push_val_raw = self.option_record_element_payload_v1(actual_recv, push_value, self.lower_stored_element_v1(actual_recv, push_value))
         if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
         self.note_container_elem_type(actual_recv, push_val_raw)
@@ -3862,7 +3869,7 @@ impl MirLowering:
             (method == "is_some" and args.len() == 0) or
             (method == "is_none" and args.len() == 0) or
             (method == "map" and args.len() == 1) or
-            (method == "unwrap" and args.len() == 0 and result_ok_type == None) or
+            (((method == "unwrap" and args.len() == 0) or (method == "expect" and args.len() == 1)) and result_ok_type == None) or
             (method == "unwrap_or" and args.len() == 1 and result_ok_type == None) or
             ((method == "or" or method == "ok_or") and args.len() == 1)
         val probe_option_receiver = option_method_shape and (resolution_is_unresolved or declared_option_receiver)
@@ -4150,7 +4157,7 @@ impl MirLowering:
             return result_predicate
         # is_some/is_none/unwrap read a presence-bit word's bit; every other
         # Option method takes the handle that bit describes.
-        if option_method_receiver and has_prelowered_method_receiver and method != "is_some" and method != "is_none" and method != "unwrap":
+        if option_method_receiver and has_prelowered_method_receiver and method != "is_some" and method != "is_none" and method != "unwrap" and method != "expect":
             prelowered_method_receiver = self.presence_word_as_option_handle(prelowered_method_receiver)
         if val option_result = self.try_lower_option_method(receiver, method, args, result_ok_type, result_err_type, option_method_receiver, prelowered_method_receiver):
             return option_result
@@ -7094,7 +7101,7 @@ impl MirLowering:
                         # decoding rt_array_pop's nil sentinel directly would
                         # turn an empty pop into Some(0). Element representation
                         # follows the existing last() decoder, not a new guess.
-                        if val popped = self.lower_array_first_or_last(receiver, unresolved_receiver_local, true, None):
+                        if val popped = self.lower_array_first_or_last(receiver, unresolved_receiver_local, true, None, "pop"):
                             val pop_op = MirOperand(kind: MirOperandKind.Const(
                                 MirConstValue.Str("rt_array_pop"),
                                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -7240,7 +7247,7 @@ impl MirLowering:
                     # checks before reading and constructs a real Option<T>.
                     if (method == "get" or method == "at") and args.len() == 1:
                         val access_index_local = self.lower_expr(args[0].value)
-                        if val access_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, false, Some(access_index_local)):
+                        if val access_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, false, Some(access_index_local), method):
                             return access_result
 
                     # `.first()`/`.last()` have no MethodResolver entry either
@@ -7257,10 +7264,10 @@ impl MirLowering:
                     # `map`/`filter` above already do when their lambda arg
                     # doesn't match the liftable shape.
                     if method == "first" and args.len() == 0:
-                        if val first_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, false, None):
+                        if val first_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, false, None, "first"):
                             return first_result
                     if method == "last" and args.len() == 0:
-                        if val last_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, true, None):
+                        if val last_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, true, None, "last"):
                             return last_result
 
                 # Bug #149: `x.push(item)` never resolves via MethodResolver
@@ -8057,6 +8064,7 @@ impl MirLowering:
         var elem_struct_name = ""
         var elem_index = -1
         var all_elements_owned = true
+        val elements_are_plain = array_literal_is_plain_v1(elements)
         for elem in elements:
             elem_index = elem_index + 1
             # A Lambda literal element (`[\x: x+1, \x: x*2]`) is a first-class
@@ -8076,6 +8084,8 @@ impl MirLowering:
             var local: LocalId = 0
             if val expected = element_context:
                 local = self.lower_declared_enum_payload_expression(expected, elem)
+            elif elements_are_plain:
+                local = self.lower_plain_operand_v1(elem)
             else:
                 local = self.lower_expr(elem)
             if self.errors.len() != errors_before:
@@ -9200,7 +9210,7 @@ impl MirLowering:
         self.builder = b_exit
         acc
 
-    me lower_array_first_or_last(receiver: HirExpr, arr: LocalId, want_last: bool, access_index: LocalId?) -> LocalId?:
+    me lower_array_first_or_last(receiver: HirExpr, arr: LocalId, want_last: bool, access_index: LocalId?, method: text) -> LocalId?:
         """Real MIR lowering for `Array.first()`/`.last()` on a runtime
         array, returning a genuine `Option<T>` handle -- mirrors
         `Option.map`'s some/none/merge shape immediately above (the
@@ -9298,7 +9308,14 @@ impl MirLowering:
         # in `Optional(...)` and remember it on the result local below --
         # mirrors why `Option.map` above only calls `ensure_option_handle`
         # when `map_value_type != nil` at all.
-        val option_type = HirType(kind: HirTypeKind.Optional(elem_hir_type), span: receiver.span)
+        # An element of `[T?]` is the option itself: no place takes it as a `T`,
+        # and an empty array gives the nil that a stored nil gives.
+        var elem_is_optional = false
+        match elem_hir_type.kind:
+            case HirTypeKind.Optional(_): elem_is_optional = true
+            case _: ()
+        val option_type = if elem_is_optional: elem_hir_type else: HirType(kind: HirTypeKind.Optional(elem_hir_type), span: receiver.span)
+        val plain = not elem_is_optional and self.accessor_plain_sites.contains(array_accessor_site_v1(receiver, method))
         val name_prefix = if access_index != None: "get" else: if want_last: "last" else: "first"
 
         var b_len = self.builder
@@ -9340,7 +9357,7 @@ impl MirLowering:
         # An element of `[T]` keeps its tagged word, as `d[i]` does: its type
         # is not known in the one erased body, and the caller decodes it.
         val elem_is_type_param = self.hir_type_is_bare_type_param(elem_hir_type)
-        val elem_decoded = if elem_is_type_param: elem_tagged else: self.decode_runtime_value(elem_tagged, elem_type)
+        val elem_decoded = if elem_is_type_param or self.is_scalar_optional_type(elem_hir_type): elem_tagged else: self.decode_runtime_value(elem_tagged, elem_type)
         if elem_is_type_param:
             self.mark_runtime_value_local(elem_decoded.id)
             self.remember_local_hir_type(elem_decoded.id, elem_hir_type, 0, 0)
@@ -9356,14 +9373,14 @@ impl MirLowering:
         # (rt_value_as_int_wide passes heap handles through), which must pass
         # through unchanged rather than become Some(Some(x)).
         # doc/08_tracking/bug/native_option_int_sink_miss_and_payload_three_2026-11-07.md
-        var elem_is_optional = false
         var elem_is_concrete_scalar = false
         match elem_hir_type.kind:
-            case HirTypeKind.Optional(_): elem_is_optional = true
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: elem_is_concrete_scalar = true
             case _: ()
         var some_handle = elem_decoded
-        if option_payload_is_boxed(option_type) or elem_is_optional:
+        if self.is_scalar_optional_type(elem_hir_type):
+            some_handle = self.optional_slot_value_v1(elem_tagged, elem_hir_type)
+        elif option_payload_is_boxed(option_type) or elem_is_optional:
             some_handle = self.ensure_option_handle(elem_decoded, option_type)
         elif elem_is_concrete_scalar:
             some_handle = self.emit_option_handle_with_disc(elem_decoded, option_type, 0)
@@ -9377,14 +9394,17 @@ impl MirLowering:
         var b_none = self.builder
         b_none.switch_to_block(none_block)
         self.builder = b_none
-        val nil_local = b_none.emit_const_int(3)
-        self.builder = b_none
-        self.nil_locals[nil_local.id] = true
-        val none_handle = self.ensure_option_handle(nil_local, option_type)
-        var b_none_end = self.builder
-        b_none_end.emit_copy(result_local, none_handle)
-        b_none_end.terminate_goto(merge_block)
-        self.builder = b_none_end
+        if plain:
+            self.emit_runtime_panic_unreachable(if access_index != None: "get out of range" else: "{method} on empty array")
+        else:
+            val nil_local = b_none.emit_const_int(3)
+            self.builder = b_none
+            self.nil_locals[nil_local.id] = true
+            val none_handle = self.ensure_option_handle(nil_local, option_type)
+            var b_none_end = self.builder
+            b_none_end.emit_copy(result_local, none_handle)
+            b_none_end.terminate_goto(merge_block)
+            self.builder = b_none_end
 
         var b_merge = self.builder
         b_merge.switch_to_block(merge_block)
@@ -9392,7 +9412,9 @@ impl MirLowering:
         self.mark_runtime_value_local(result_local.id)
         self.option_value_locals[result_local.id] = true
         self.remember_local_hir_type(result_local.id, option_type, 2, 0)
-        Some(result_local)
+        # ponytail: builds the Option and takes it apart again; return the
+        # decoded element directly if a profile shows the allocation.
+        if plain: Some(self.plain_accessor_payload_v1(receiver, result_local, elem_hir_type)) else: Some(result_local)
 
     me lower_tuple_lit(elements: [HirExpr]) -> LocalId:
         """Lower tuple literal.
