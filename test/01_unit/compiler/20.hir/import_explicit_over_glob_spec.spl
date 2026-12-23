@@ -1,0 +1,96 @@
+# Purpose and audience: compiler engineers who own import binding in HIR.
+# @req REQ-SSPEC-COMPILER
+"""
+# An explicit import wins over a glob, in either order
+
+`use lib.a.*` and `use lib.b.\{Box\}` in one file: `Box` is `lib.b`'s, wherever
+the glob stands. Types used to keep the first binding, so a glob before the
+explicit import gave `lib.a`'s type. Functions and constants used to keep the
+last one, so a glob after it called `lib.a`'s function without a message
+(bug=same_name_enum_imports_bind_first_not_explicit_2026-12-24).
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirSymbol}
+
+val names = "\{Box, Kind, Show, Num, pick, LIMIT\}"
+val glob_a = "use lib.a.*\n"
+val from_b = "use lib.b.{names}\n"
+val own_types = "\nstruct Box:\n    c: i64\n\nenum Kind:\n    C1\n\ntrait Show:\n    fn sc() -> i64\n\ntype Num = i64\n"
+val own_values = "\nfn pick() -> i64:\n    3\n\nval LIMIT: i64 = 3\n"
+val body = "\nfn probe(b: Box, k: Kind, n: Num) -> i64:\n    pick() + LIMIT\n"
+
+fn library(tag: text, num: text) -> text:
+    "pub struct Box:\n    {tag}: i64\n\npub enum Kind:\n    {tag.upper()}1\n    {tag.upper()}2(n: i64)\n\npub trait Show:\n    fn s{tag}() -> i64\n\npub type Num = {num}\n\npub fn pick() -> i64:\n    1\n\npub val LIMIT: i64 = 1\n"
+
+fn owners(main_src: text) -> text:
+    """The module each name is bound to, then every HIR error."""
+    val log = Logger(level: 0)
+    val texts = [library("a", "i32"), library("b", "i64"), "export use lib.a.{names}\n", main_src]
+    val modules_of = ["lib.a", "lib.b", "lib.facade", "app.main"]
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    var i = 0
+    while i < texts.len():
+        val path = modules_of[i].replace(".", "/") + ".spl"
+        modules[modules_of[i]] = parse_full_frontend(texts[i], path, modules_of[i], log)
+        sources = sources.push(SourceFile(path: path, content: texts[i], module_name: modules_of[i]))
+        i = i + 1
+    var lowering = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
+    val _ = lowering.lower_module(modules["app.main"])
+    var out = ""
+    for name in ["Box", "Kind", "Show", "Num", "pick", "LIMIT"]:
+        val id = lowering.import_binding_or_invalid(name)
+        if id.is_valid():
+            val bound: HirSymbol = lowering.symbols.symbols[id.id]
+            out = out + (bound.defining_module ?? "?") + " "
+        else:
+            out = out + "unbound "
+    for e in lowering.errors:
+        out = out + "\n" + e.message
+    out
+
+val all_a = "lib.a lib.a lib.a lib.a lib.a lib.a "
+val all_b = "lib.b lib.b lib.b lib.b lib.b lib.b "
+
+describe "explicit import beside a glob that offers the same names":
+    it "wins over an earlier glob":
+        expect(owners(glob_a + from_b + body)).to_equal(all_b)
+
+    it "wins over a later glob":
+        expect(owners(from_b + glob_a + body)).to_equal(all_b)
+
+    it "wins through a facade that re-exports the names, in both orders":
+        val facade = "use lib.facade.{names}\n"
+        expect(owners("use lib.b.*\n" + facade + body)).to_equal(all_a)
+        expect(owners(facade + "use lib.b.*\n" + body)).to_equal(all_a)
+
+    it "wins over a later glob of a facade":
+        expect(owners(from_b + "use lib.facade.*\n" + body)).to_equal(all_b)
+
+    it "wins with `as`, in both orders":
+        val renamed = "use lib.b.\{Box as Box, Kind as Kind, Show as Show, Num as Num, pick as pick, LIMIT as LIMIT\}\n"
+        expect(owners(glob_a + renamed + body)).to_equal(all_b)
+        expect(owners(renamed + glob_a + body)).to_equal(all_b)
+
+    it "leaves the names it does not list to the glob":
+        expect(owners("use lib.b.\{Box, pick\}\n" + glob_a + body)).to_equal("lib.b lib.a lib.a lib.a lib.b lib.a ")
+
+    it "never displaces a declaration of the file itself":
+        expect(owners(glob_a + from_b + own_types + own_values + body)).to_equal("app.main app.main app.main app.main app.main app.main ")
+
+    it "accepts the arms of the explicit enum after a glob with another one":
+        val arms = "\nfn code(k: Kind) -> i64:\n    match k:\n        case B1: 1\n        case Kind.B2(n): n\n"
+        expect(owners(glob_a + from_b + body + arms)).to_equal(all_b)
