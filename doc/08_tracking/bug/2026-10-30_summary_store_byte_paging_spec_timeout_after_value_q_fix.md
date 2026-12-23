@@ -1,6 +1,6 @@
 # summary_store_byte_paging_spec times out (>900s) once `value?` parses
 
-- Status: VERIFICATION_PENDING (P2) 2026-12-17 (Linux seed tip PASS 4/4; macOS pure-Simple native/interpreter + Oct-23 seed FAIL)
+- Status: VERIFICATION_PENDING (P2) 2026-12-23 (Rust seed PASS 4/4 on Linux and macOS; native run on macOS waits for a Stage 2 with fd9b84d09f0, see `closure_generic_field_reads_erased_template_type_2026-12-23`)
 - Component: interpreter/seed runtime performance, or spec sizing
 - Spec: `test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl`
 - Found by: verification of PR #5478 (seed parser: trailing `?` glued onto member names)

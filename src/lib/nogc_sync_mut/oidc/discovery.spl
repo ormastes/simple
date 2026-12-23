@@ -16,6 +16,8 @@ val jwks = disco.fetch_jwks()?
 ```
 """
 
+use std.common.json.value.{json_value_field, json_value_items, json_value_text_or}
+use std.common.jwt.decode.{json_parse_unique_object}
 use std.io.types.{IoError, IoErrorKind}
 use std.nogc_sync_mut.io.http_get_core.{rt_http_get}
 
@@ -36,7 +38,8 @@ struct OidcConfig:
     static fn from_json(json_text: text) -> Result<OidcConfig, text>:
         """Parse a .well-known/openid-configuration JSON response.
 
-        Uses minimal key extraction; nested arrays are split on comma.
+        Only the members of the document count. A document that repeats a
+        member is refused.
         """
         val issuer = extract_json_string(json_text, "issuer")
         if issuer == "":
@@ -145,53 +148,23 @@ impl OidcDiscovery:
         self.discover()
 
 # ============================================================================
-# JSON Helpers (minimal extraction, no full parser dependency)
+# JSON Helpers
 # ============================================================================
 
 fn extract_json_string(json: text, key: text) -> text:
-    """Extract a quoted string value for a given key from flat JSON."""
-    val needle = "\"" + key + "\""
-    val idx = json.index_of(needle)
-    if idx < 0:
-        return ""
-
-    val after_key = json.substring(idx + needle.length())
-    val colon_idx = after_key.index_of(":")
-    if colon_idx < 0:
-        return ""
-
-    val after_colon = after_key.substring(colon_idx + 1).trim()
-    if not after_colon.starts_with("\""):
-        return ""
-
-    val rest = after_colon.substring(1)
-    val end_quote = rest.index_of("\"")
-    if end_quote < 0:
-        return ""
-
-    rest.substring(0, end_quote)
+    """The string member `key` of a JSON object; empty when there is none."""
+    match json_parse_unique_object(json):
+        Ok(value): json_value_text_or(json_value_field(value, key), "")
+        Err(_): ""
 
 fn extract_json_array(json: text, key: text) -> [text]:
-    """Extract a JSON array of strings for a given key."""
-    val needle = "\"" + key + "\""
-    val idx = json.index_of(needle)
-    if idx < 0:
-        return []
-
-    val after_key = json.substring(idx + needle.length())
-    val bracket_start = after_key.index_of("[")
-    if bracket_start < 0:
-        return []
-
-    val bracket_end = after_key.index_of("]")
-    if bracket_end < 0:
-        return []
-
-    val inner = after_key.substring(bracket_start + 1, bracket_end)
-    val parts = inner.split(",")
+    """The strings in the array member `key` of a JSON object."""
     var result: [text] = []
-    for part in parts:
-        val trimmed = part.trim().replace("\"", "")
-        if trimmed != "":
-            result = result + [trimmed]
+    match json_parse_unique_object(json):
+        Ok(value):
+            for item in json_value_items(json_value_field(value, key)):
+                val entry = json_value_text_or(item, "")
+                if entry != "":
+                    result.push(entry)
+        Err(_): pass_do_nothing
     result

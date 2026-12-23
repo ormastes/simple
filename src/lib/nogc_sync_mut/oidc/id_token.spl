@@ -7,7 +7,8 @@ issuer, audience, authorized party (`azp`), required timestamps (`exp`, `iat`, `
 and transaction `nonce`.
 """
 
-use std.common.jwt.decode.{split_token, json_parse_object}
+use std.common.json.value.{json_value_field, json_value_items, json_value_text_or}
+use std.common.jwt.decode.{split_token, json_parse_object, json_parse_unique_object}
 use std.common.jwt.claims.{get_claim}
 use std.common.jwt.encode.{base64url_decode}
 use std.common.jwt.verify.{verify_jwt_with_jwks}
@@ -77,23 +78,6 @@ fn _parse_strict_unix_time(raw: text) -> Result<i64, text>:
         return Err("time claim must be positive")
     Ok(result)
 
-fn _audience_matches(raw_aud: text, expected_aud: text) -> bool:
-    if raw_aud == expected_aud:
-        return true
-    # Support JSON array audience string `[ "c1", "c2" ]`
-    val trimmed = raw_aud.trim()
-    if trimmed.starts_with("[") and trimmed.ends_with("]"):
-        val needle = "\"" + expected_aud + "\""
-        return trimmed.contains(needle)
-    false
-
-fn _is_multi_audience(raw_aud: text) -> bool:
-    val trimmed = raw_aud.trim()
-    if not trimmed.starts_with("["):
-        return false
-    # Multiple audiences if more than one comma-separated element
-    trimmed.contains(",")
-
 # ============================================================================
 # IdTokenValidator
 # ============================================================================
@@ -148,9 +132,14 @@ impl IdTokenValidator:
             return Err("issuer mismatch: expected {self.expected_issuer}, got {iss}")
         if sub == "":
             return Err("missing required claim: sub")
-        if not _audience_matches(aud, self.expected_audience):
+        val audience = json_value_field(json_parse_unique_object(payload_json)?, "aud")
+        var listed = json_value_text_or(audience, "") == self.expected_audience
+        for entry in json_value_items(audience):
+            if json_value_text_or(entry, "") == self.expected_audience:
+                listed = true
+        if self.expected_audience == "" or not listed:
             return Err("audience mismatch: expected {self.expected_audience}, got {aud}")
-        if _is_multi_audience(aud) and azp != self.expected_audience:
+        if json_value_items(audience).len() > 1 and azp != self.expected_audience:
             return Err("authorized party (azp) mismatch for multi-audience ID token")
         if expected_nonce != "" and nonce_val != expected_nonce:
             return Err("OIDC nonce mismatch")
