@@ -1,0 +1,118 @@
+# An integer conversion on a local that comes from an `if` expression without a type.
+#
+# rc.71 compiled `EXPR.to_i64()` on such a local as a text parse, which gives 0.
+# On Vulkan this emptied every region read (solid white translucent button, black
+# rounded corners) and set the glyph count to 0 (overlapping glyphs then raced).
+# The interpreter gives the right value, so this has to run as a native program:
+#   simple native-build --source src/lib --entry <this file> --entry-closure --mode one-binary --output <exe>
+# Exit code: 0 all right, 1 a safe form (`as i64`, typed local) is wrong,
+# 2 only the plain `.to_i64()` form is wrong (the compiler fault).
+class IfQuad:
+    x: i32
+
+class IfBatch:
+    quads: [IfQuad]
+
+class IfRead:
+    pixels: [u32]
+
+trait IfReader:
+    fn width() -> i32
+    fn height() -> i32
+    me read_all() -> IfRead
+    me region_old(x: i32, y: i32, width: i32, height: i32) -> [u32]:
+        val full = self.read_all()
+        var cropped: [u32] = [0u32; width * height]
+        val fw = self.width()
+        val c0 = if x < 0: 0 - x else: 0
+        val c1 = if x + width > fw: fw - x else: width
+        var row = 0
+        while row < height:
+            val source_y = y + row
+            if c1 > c0 and source_y >= 0 and source_y < self.height():
+                cropped.write_span(full.pixels, row.to_i64() * width.to_i64() + c0.to_i64(),
+                    source_y.to_i64() * fw.to_i64() + (x + c0).to_i64(), (c1 - c0).to_i64())
+            row = row + 1
+        cropped
+    me region_new(x: i32, y: i32, width: i32, height: i32) -> [u32]:
+        val full = self.read_all()
+        var cropped: [u32] = [0u32; width * height]
+        val fw = self.width()
+        val c0 = if x < 0: 0 - x else: 0
+        val c1 = if x + width > fw: fw - x else: width
+        var row = 0
+        while row < height:
+            val source_y = y + row
+            if c1 > c0 and source_y >= 0 and source_y < self.height():
+                cropped.write_span(full.pixels, row.to_i64() * width.to_i64() + (c0 as i64),
+                    source_y.to_i64() * fw.to_i64() + ((x + c0) as i64), ((c1 - c0) as i64))
+            row = row + 1
+        cropped
+
+class IfBox:
+    w: i32
+    h: i32
+
+impl IfReader for IfBox:
+    fn width() -> i32:
+        self.w
+    fn height() -> i32:
+        self.h
+    me read_all() -> IfRead:
+        var px: [u32] = []
+        var i: i32 = 0
+        while i < self.w * self.h:
+            px.push((100 + i) as u32)
+            i = i + 1
+        IfRead(pixels: px)
+
+fn trimmed(b: IfBatch) -> IfBatch:
+    IfBatch(quads: [b.quads[0]])
+
+fn same(name: text, got: [u32], want: [u32]) -> bool:
+    var s = name
+    for p in got:
+        s = s + " " + (p as i64).to_text()
+    var ok = got.len() == want.len()
+    if ok:
+        var i: i32 = 0
+        while i < want.len() as i32:
+            if got[i] != want[i]:
+                ok = false
+            i = i + 1
+    print(s + (if ok: " PASS" else: " FAIL"))
+    ok
+
+fn same_count(name: text, got: i64, want: i64) -> bool:
+    print(name + " " + got.to_text() + (if got == want: " PASS" else: " FAIL"))
+    got == want
+
+fn main() -> i32:
+    var safe_bad: i32 = 0
+    var plain_bad: i32 = 0
+    var b = IfBox(w: 8, h: 6)
+    val inside: [u32] = [110u32, 111u32, 112u32, 118u32, 119u32, 120u32]
+    val edge: [u32] = [0u32, 132u32, 133u32, 134u32, 0u32, 140u32, 141u32, 142u32, 0u32, 0u32, 0u32, 0u32]
+    if not same("region as inside", b.region_new(2, 1, 3, 2), inside): safe_bad += 1
+    if not same("region as edge", b.region_new(-1, 4, 4, 3), edge): safe_bad += 1
+    if not same("region plain inside", b.region_old(2, 1, 3, 2), inside): plain_bad += 1
+    if not same("region plain edge", b.region_old(-1, 4, 4, 3), edge): plain_bad += 1
+    val batch = IfBatch(quads: [IfQuad(x: 1), IfQuad(x: 2), IfQuad(x: 3)])
+    for trim in [false, true]:
+        val want: i64 = if trim: 1 else: 3
+        val drawn = if not trim:
+            batch
+        else:
+            trimmed(batch)
+        val typed: IfBatch = if not trim:
+            batch
+        else:
+            trimmed(batch)
+        if not same_count("count as", drawn.quads.len() as i64, want): safe_bad += 1
+        if not same_count("count typed", typed.quads.len().to_i64(), want): safe_bad += 1
+        if not same_count("count plain", drawn.quads.len().to_i64(), want): plain_bad += 1
+    if safe_bad > 0:
+        return 1
+    if plain_bad > 0:
+        return 2
+    0
