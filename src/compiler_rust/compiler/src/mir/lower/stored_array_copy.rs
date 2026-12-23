@@ -342,6 +342,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     fn walk_list<'h>(&mut self, list: &'h [HirStmt], frames: &mut Vec<Frame<'h>>) {
+        let mut registered_defers = 0;
         for (i, stmt) in list.iter().enumerate() {
             let rest = &list[i + 1..];
             let first = self.site;
@@ -377,7 +378,21 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     }
                 }
             }
+            // A deferred body runs when this list ends, after everything in
+            // `rest`: for the statements that follow it is trailing code, like
+            // the rest of an enclosing list. Without this frame a store after
+            // `defer: print a[0]` saw no later read of `a` and shared it.
+            // seed_array_move_defer_bodies_unaudited_in_stmt_walkers_2026-12-23
+            if let HirStmt::Defer { body } = stmt {
+                frames.push(Frame {
+                    rest: body,
+                    loop_body: None,
+                    loop_cond: None,
+                });
+                registered_defers += 1;
+            }
         }
+        frames.truncate(frames.len() - registered_defers);
     }
 
     fn plan_stmt(&mut self, stmt: &HirStmt, rest: &[HirStmt], frames: &[Frame<'_>]) {

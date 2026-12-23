@@ -1,0 +1,29 @@
+# @cover src/app/cli/shard_worker_reap_v1.spl
+"""
+## Purpose and audience
+Purpose: reproduce the 2026-12-23 orphan. The RSS guard killed file worker
+931052; its batch child 1793839 kept its heap and ran on for minutes while the
+coordinator had already sealed its rows. An RSS-CAP kill must take the
+worker's descendants with it.
+See doc/08_tracking/bug/file_worker_rss_guard_killed_on_overcounted_tree_sum_2026-12-23.md
+Audience: engineers maintaining the native-build worker pools.
+"""
+
+use std.spec
+use app.io.env_ops.{host_os}
+use app.cli.shard_worker_reap_v1.{shard_child_wait_bounded_rss_v1, shard_proc_children_v1, SHARD_CHILD_RSS_CAP_CODE_V1}
+use app.io.process_ops.{process_spawn_async}
+use std.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+
+describe "RSS-CAP kill of a worker with a child of its own":
+    it "leaves no descendant running":
+        if host_os() == "linux":
+            val pid = process_spawn_async("sh", ["-c", "sleep 20 & wait"])
+            thread_sleep(500)
+            val children = shard_proc_children_v1(pid)
+            expect(children.len()).to_equal(1)
+            expect(shard_child_wait_bounded_rss_v1("spec", pid, 15000, 10)).to_equal(SHARD_CHILD_RSS_CAP_CODE_V1)
+            thread_sleep(200)
+            val cmdline = file_read_nullable("/proc/{children[0]}/cmdline") ?? ""
+            expect(cmdline.contains("sleep")).to_equal(false)

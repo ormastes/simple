@@ -1,6 +1,6 @@
 # The in-process LLVM route of `compile` defines `main` twice
 
-Status: open, P2. Found 2026-12-23 (linux_aarch64). The severity rests on one program; if every program with a `main` fails, it is P1.
+Status: VERIFICATION PENDING, P2. Found 2026-12-23 (linux_aarch64). Fixed in `src/compiler/70.backend/backend/native/layout_solver.spl` (`layout_optimize_module`); pending rebuilt Stage 2 verification. The severity rests on one program; if every program with a `main` fails, it is P1.
 
 ## Reproducer
 
