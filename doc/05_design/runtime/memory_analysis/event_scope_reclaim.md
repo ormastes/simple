@@ -417,26 +417,18 @@ Tracked (each `doc/08_tracking/bug/db/<id>.sdn`, reproducer
 `native_u8_array_oob_read_returns_zero_2026-12-23` (oob: the read stays
 inside the array and yields 0; no neighbouring byte in 139991 probes).
 
-First step, same shape as the existing text pass
-`src/compiler/50.mir/array_move/text_accum_release_v1.spl` (per function, on
-finished MIR, proves a local is the only holder of each value it holds):
+No separate pass (decision 2026-12-24): `_MirLowering/returned_struct_free_v1.spl` already frees a
+fresh array held by a local at scope end, early return and overwrite. A second pass would free the
+same arrays by its own rules. That file is extended instead:
 
-- New pass `src/compiler/50.mir/array_move/array_local_release_v1.spl`:
-  a `LocalKind.Var`/temp local of array type whose every value comes from a
-  fresh-allocation call (`rt_array_new*`, `rt_byte_array_new`, `rt_slice`, a
-  callee proven to return a fresh array) and that never escapes (not stored,
-  captured, returned, or passed to a callee that keeps it) gets
-  `rt_array_free` before each overwrite and at each function exit.
+- Done: the array without a name in `fresh(n).len()`
+  (`test/01_unit/compiler/50.mir/array_receiver_temp_release_spec.spl`).
+- Open: a local passed to a function that only reads it, a local chosen by `if`, a slice.
 - Then: fields (`self.line = []` releases the old value when the object is
   the sole holder), container element removal (AC-CONT-02), objects and
   closures, and the known copy in
   `doc/08_tracking/bug/2026-11-24_native_struct_array_field_read_leaks_copy.md`
   (binding an inner array copies it).
-- First failing spec: `test/01_unit/compiler/50.mir/array_local_release_spec.spl`
-  asserting the release call in the MIR of
-  `fn f(n: i64) -> i64: pushed(n).len()` and of a loop-local slice; native
-  acceptance: `array_free_main local` and `slice` at baseline RSS (today
-  65 MB against 1.5 MB).
 - Also for the compiler lane: `[0u8; n]` builds a word-per-element array; a
   store of a u64 >= 2^60 into `[u64]` allocates a box; an out-of-range read
   returns 0.

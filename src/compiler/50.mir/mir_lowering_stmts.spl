@@ -776,9 +776,6 @@ pub fn hir_float_collection_literal(value: HirExpr, declared: HirType) -> HirExp
                     for element_value in elements:
                         converted.push(hir_float_collection_literal(element_value, element))
                     return HirExpr(kind: HirExprKind.ArrayLit(converted, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
-                case HirExprKind.ArrayRepeat(element_value, count, literal_type):
-                    val converted = hir_float_collection_literal(element_value, element)
-                    return HirExpr(kind: HirExprKind.ArrayRepeat(converted, count, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case _: ()
         case HirTypeKind.Dict(_, dict_value):
             match value.kind:
@@ -3621,6 +3618,7 @@ impl MirLowering:
                                     elif hir_type_is_plain_scalar(declared_field_type):
                                         # `s.f += d[0]` holds the plain word of the field.
                                         assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)
+                            assigned_field_value = self.f32_slot_local_v1(assigned_field_value, declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -3955,6 +3953,28 @@ impl MirLowering:
                 if bits == 32:
                     return self.f32_slot_literal_v1(value, declared)
             case _: ()
+        value
+
+    me f32_slot_local_v1(value: LocalId, declared: HirType) -> LocalId:
+        """An f64 value on its way into an f32 field is rounded to f32, as
+        every other f32 store does. The field keeps float bits in its word:
+        the 64 bits of a double there read back as 0 (`p.v += x`, where the
+        sum is a double) or as garbage (`P(v: d)` with an f64 `d`).
+        Bugs: native_f32_field_compound_assign_gives_zero_2026-12-24,
+        native_f32_field_from_f64_expr_reads_garbage_2026-12-24"""
+        val into_f32 = match declared.kind:
+            case HirTypeKind.Float(bits): bits == 32
+            case _: false
+        if not into_f32:
+            return value
+        if val value_type = self.local_mir_type_of(value):
+            match value_type.kind:
+                case MirTypeKind.F64:
+                    var cast_builder = self.builder
+                    val rounded = cast_builder.emit_cast(mir_operand_copy(value), MirType.f32())
+                    self.builder = cast_builder
+                    return rounded
+                case _: ()
         value
 
     fn f32_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
@@ -4454,7 +4474,6 @@ impl MirLowering:
                 case _: ()
         var thread_cond_slot = false
         var expected_enum_slot = false
-        var expected_float_array_slot = false
         if value != None and declared != None:
             match declared.kind:
                 case HirTypeKind.Optional(optional_inner):
@@ -4465,12 +4484,6 @@ impl MirLowering:
                     expected_enum_slot = true
                 case HirTypeKind.Str:
                     thread_cond_slot = true
-                case HirTypeKind.Array(arr_elem, _):
-                    match arr_elem.kind:
-                        case HirTypeKind.Float(_):
-                            thread_cond_slot = true
-                            expected_float_array_slot = true
-                        case _: ()
                 case _: ()
         if thread_cond_slot:
             match value.kind:
@@ -4481,7 +4494,7 @@ impl MirLowering:
                     if else_ != None:
                         return self.lower_if_chain(arms, else_, Some(declared))
                 case HirExprKind.MatchCase(scrutinee, arms):
-                    if expected_enum_slot or expected_float_array_slot:
+                    if expected_enum_slot:
                         return self.lower_match_case(scrutinee, arms, Some(declared))
                 case _: ()
         if expected_enum_slot:
