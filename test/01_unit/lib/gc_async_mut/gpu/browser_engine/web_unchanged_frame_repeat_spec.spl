@@ -1,0 +1,207 @@
+# @covers src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl
+# An unchanged page is read again from the CPU engine that still shows it, not
+# painted again; anything that could change the picture paints
+# (bug=web_unchanged_page_painted_again_2026-12-23).
+#
+# Every "paints" example first proves that the same frame WOULD be repeated, so
+# only the one condition under test refuses, and then looks at the pixels.
+use std.spec.*
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.common.animation.timing.{TimingFunction}
+use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{BrowserCssAnimationInstance}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    SimpleWebLayoutEngine2DReadbackResult,
+    _web_fast_engine_acquire, _web_fast_engine_release, _web_still_frame_key,
+    simple_web_layout_render_html_pixels_engine2d,
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale,
+    simple_web_layout_render_html_readback_engine2d_result_with_overlay_at_device_scale,
+    web_document_cache_drain, web_draw_ir_engine_cache_drain,
+    web_paint_frame_repeated, web_paint_repeat_count
+}
+
+# A 10 x 10 box at the corner of a coloured page, both in the given colours.
+# The page is taller than the view, so it can scroll.
+fn page(ground: text, box: text) -> text:
+    ("<html><body style='margin:0;height:200px;background:" + ground + "'>" +
+        "<div style='position:absolute;left:0;top:0;width:10px;height:10px;background:" +
+        box + "'></div></body></html>")
+
+fn blue_on_white() -> text:
+    page("#ffffff", "#0000ff")
+
+fn frame_at(html: text, w: i32, h: i32, scale: i32, time_ms: i64, scroll_y: i32) -> SimpleWebLayoutEngine2DReadbackResult:
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+        html, w, h, scale, "software", time_ms, scroll_y, [])
+
+fn frame(html: text) -> SimpleWebLayoutEngine2DReadbackResult:
+    frame_at(html, 40, 30, 1, 0, 0)
+
+fn fresh():
+    web_draw_ir_engine_cache_drain()
+    web_document_cache_drain()
+
+# Paints the blue page and proves that it is repeated from here on.
+fn shown_and_repeatable() -> bool:
+    fresh()
+    val first = frame(blue_on_white())
+    val second = frame(blue_on_white())
+    not first.frame_repeated and second.frame_repeated
+
+fn same_pixels(a: [u32], b: [u32]) -> bool:
+    if a.len() != b.len() or a.len() == 0:
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+fn overlay(caret: bool) -> BrowserTextInputOverlay:
+    BrowserTextInputOverlay(
+        target_key: "field", anchor_byte: 0, focus_byte: 0,
+        view_start_byte: 0, caret_visible: caret)
+
+fn running() -> BrowserCssAnimationInstance:
+    BrowserCssAnimationInstance(
+        target_key: "target", signature: "tick", start_time_ms: 0,
+        paused: false, paused_elapsed_ms: 0, duration_ms: 100, delay_ms: 0,
+        timing: TimingFunction.Linear, iteration_count: 1.0,
+        name: "tick", list_index: 0, transition: [])
+
+describe "an unchanged page on the CPU lane":
+    it "is repeated with every pixel equal, and the receipt says so":
+        fresh()
+        val before = web_paint_repeat_count()
+        val first = frame(blue_on_white())
+        expect(first.frame_repeated).to_equal(false)
+        expect(first.readback.pixels[0]).to_equal(0xff0000ffu32)
+        expect(first.readback.pixels[20]).to_equal(0xffffffffu32)
+        val second = frame(blue_on_white())
+        expect(second.frame_repeated).to_equal(true)
+        expect(web_paint_frame_repeated()).to_equal(true)
+        expect(web_paint_repeat_count()).to_equal(before + 1)
+        expect(same_pixels(first.readback.pixels, second.readback.pixels)).to_equal(true)
+        expect(second.readback.checksum).to_equal(first.readback.checksum)
+        expect(second.readback.source).to_equal(first.readback.source)
+        expect(second.resolved_backend).to_equal(first.resolved_backend)
+
+    it "gives every caller its own pixels":
+        fresh()
+        val first = frame(blue_on_white())
+        var second = frame(blue_on_white()).readback.pixels
+        second[0] = 0xff00ff00u32
+        val third = frame(blue_on_white())
+        expect(third.frame_repeated).to_equal(true)
+        expect(third.readback.pixels[0]).to_equal(0xff0000ffu32)
+        expect(first.readback.pixels[0]).to_equal(0xff0000ffu32)
+
+    it "is repeated when an equal display list was built anew":
+        # At scale 2 every frame scales the composition into a new one.
+        fresh()
+        val first = frame_at(blue_on_white(), 20, 15, 2, 0, 0)
+        val second = frame_at(blue_on_white(), 20, 15, 2, 0, 0)
+        expect(first.frame_repeated).to_equal(false)
+        expect(second.frame_repeated).to_equal(true)
+        expect(same_pixels(first.readback.pixels, second.readback.pixels)).to_equal(true)
+
+    it "is repeated for the entry that returns bare pixels":
+        fresh()
+        val first = simple_web_layout_render_html_pixels_engine2d(blue_on_white(), 40, 30, "software")
+        expect(web_paint_frame_repeated()).to_equal(false)
+        val second = simple_web_layout_render_html_pixels_engine2d(blue_on_white(), 40, 30, "software")
+        expect(web_paint_frame_repeated()).to_equal(true)
+        expect(same_pixels(first, second)).to_equal(true)
+
+describe "a frame is painted":
+    it "when a colour in the display list changed":
+        expect(shown_and_repeatable()).to_equal(true)
+        val next = frame(page("#ffffff", "#ff0000"))
+        expect(next.frame_repeated).to_equal(false)
+        expect(next.readback.pixels[0]).to_equal(0xffff0000u32)
+
+    it "when only a style value deep in the display list changed":
+        fresh()
+        val a = page("#ffffff", "linear-gradient(90deg,#0000ff,#0000ff)")
+        val b = page("#ffffff", "linear-gradient(90deg,#00ff00,#00ff00)")
+        val first = frame(a)
+        expect(first.readback.pixels[0]).to_equal(0xff0000ffu32)
+        expect(frame(a).frame_repeated).to_equal(true)
+        val next = frame(b)
+        expect(next.frame_repeated).to_equal(false)
+        expect(next.readback.pixels[0]).to_equal(0xff00ff00u32)
+
+    it "when the page changed and changed back":
+        expect(shown_and_repeatable()).to_equal(true)
+        expect(frame(page("#ffffff", "#ff0000")).readback.pixels[0]).to_equal(0xffff0000u32)
+        val back = frame(blue_on_white())
+        expect(back.frame_repeated).to_equal(false)
+        expect(back.readback.pixels[0]).to_equal(0xff0000ffu32)
+        expect(frame(blue_on_white()).frame_repeated).to_equal(true)
+
+    it "when the size changed":
+        expect(shown_and_repeatable()).to_equal(true)
+        val next = frame_at(blue_on_white(), 30, 40, 1, 0, 0)
+        expect(next.frame_repeated).to_equal(false)
+        expect(next.readback.pixels.len()).to_equal(1200)
+        expect(next.readback.pixels[30]).to_equal(0xff0000ffu32)
+
+    it "when the scale changed on a surface of the same size":
+        expect(shown_and_repeatable()).to_equal(true)
+        val next = frame_at(blue_on_white(), 20, 15, 2, 0, 0)
+        expect(next.frame_repeated).to_equal(false)
+        # The box is 20 device pixels wide now.
+        expect(next.readback.pixels[15]).to_equal(0xff0000ffu32)
+
+    it "when something else drew on the engine":
+        expect(shown_and_repeatable()).to_equal(true)
+        var slot = _web_fast_engine_acquire(40, 30, "software")
+        slot.engine.clear(0xff123456u32)
+        _web_fast_engine_release(slot, 40, 30, "software")
+        val next = frame(blue_on_white())
+        expect(next.frame_repeated).to_equal(false)
+        expect(next.readback.pixels[0]).to_equal(0xff0000ffu32)
+        expect(next.readback.pixels[20]).to_equal(0xffffffffu32)
+
+    it "when the animation clock moved":
+        expect(shown_and_repeatable()).to_equal(true)
+        val next = frame_at(blue_on_white(), 40, 30, 1, 16, 0)
+        expect(next.frame_repeated).to_equal(false)
+        expect(next.readback.pixels[0]).to_equal(0xff0000ffu32)
+
+    it "when the page is scrolled, every time":
+        expect(shown_and_repeatable()).to_equal(true)
+        val once = frame_at(blue_on_white(), 40, 30, 1, 0, 5)
+        val twice = frame_at(blue_on_white(), 40, 30, 1, 0, 5)
+        expect(once.frame_repeated).to_equal(false)
+        expect(twice.frame_repeated).to_equal(false)
+
+    it "when a text input overlay is active, with and without its caret":
+        expect(shown_and_repeatable()).to_equal(true)
+        for caret in [true, false, false]:
+            val next = simple_web_layout_render_html_readback_engine2d_result_with_overlay_at_device_scale(
+                blue_on_white(), 40, 30, 1, "software", 0, 0, overlay(caret), [])
+            expect(next.frame_repeated).to_equal(false)
+
+    it "when the page has image resources, every time":
+        expect(shown_and_repeatable()).to_equal(true)
+        val image = SimpleOsHostGpuImageResource(
+            image_uri: "canvas:1", width: 1, height: 1, pixel_checksum: 1, pixels: [0xff00ff00u32])
+        for _round in [1, 2]:
+            val next = simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+                blue_on_white(), 40, 30, 1, "software", 0, 0, [image])
+            expect(next.frame_repeated).to_equal(false)
+
+    it "after the document cache was drained, for example for new fonts":
+        expect(shown_and_repeatable()).to_equal(true)
+        web_document_cache_drain()
+        val next = frame(blue_on_white())
+        expect(next.frame_repeated).to_equal(false)
+        expect(next.readback.pixels[0]).to_equal(0xff0000ffu32)
+
+describe "the key of a frame that may be repeated":
+    it "is empty while an animation instance runs":
+        val none: [BrowserCssAnimationInstance] = []
+        expect(_web_still_frame_key(0, none, 0, 1, []) != "").to_equal(true)
+        expect(_web_still_frame_key(0, [running()], 0, 1, [])).to_equal("")
