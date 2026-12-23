@@ -29,5 +29,5 @@ code before the fix 1/3 and 2/3. Both include a file with nothing executed and n
 ## Seen next to it, not repaired
 
 An example that does `return "skip: <reason>"` counts as passed with this seed, so
-`single_structured_evidence_precedence_spec.spl` fails 1 of 9 with and without this change. 45 spec files use that form.
+`single_structured_evidence_precedence_spec.spl` fails 1 of 9 with and without this change. 38 spec files use that form.
 See the note in `spec_skip_reported_as_pass_2026-11-19.md`.
