@@ -2529,6 +2529,21 @@ impl MirLowering:
     # param spill); the tiny caller now reads every needed field off the
     # for-in element as EXPRESSIONS (the has_rt_hal class) and only
     # scalars/small composites cross.
+    me register_link_param_defaults_v1(link_name: text, params: [HirParam], owner: text):
+        """Record a function's parameters under every spelling of its link name
+        that a call site looks up (`pad_trailing_default_args`).
+
+        The importing side spells the module path with `-` as `_`, and
+        `symbol_to_operand` rewrites "Owner::method" to "Owner.method" before
+        the lookup, so a row under the raw link name alone would be missed."""
+        bootstrap_fn_param_defaults_register(link_name, params, owner)
+        val sanitized = link_name.replace("-", "_")
+        if sanitized != link_name:
+            bootstrap_fn_param_defaults_register(sanitized, params, owner)
+        val dotted = link_name.replace("::", ".")
+        if dotted != link_name:
+            bootstrap_fn_param_defaults_register(dotted, params, owner)
+
     me prescan_one_function_v1(module_name: text, module_symbols: SymbolTable, fn_symbol: SymbolId,
             fn_name: text, fn_is_extern: bool, fn_is_method: bool,
             fn_is_static: bool, fn_has_export_attr: bool,
@@ -2682,21 +2697,9 @@ impl MirLowering:
         val default_owner = mir_layout_canonical_module_name(module_name)
         bootstrap_fn_param_defaults_register(fn_name, fn_params, default_owner)
         if prescan_call_name != fn_name:
-            bootstrap_fn_param_defaults_register(prescan_call_name, fn_params, default_owner)
-            val prescan_defaults_sanitized = prescan_call_name.replace("-", "_")
-            if prescan_defaults_sanitized != prescan_call_name:
-                bootstrap_fn_param_defaults_register(prescan_defaults_sanitized, fn_params, default_owner)
-        # `symbol_to_operand` (method_calls_literals.spl:3207) ALWAYS
-        # rewrites the symbol's raw "Owner::method" spelling to
-        # "Owner.method" before it ever reaches `direct_call_extern_name`,
-        # so a method-call lookup against the raw "::" spelling above
-        # would miss even for a SAME-module instance/static method.
-        # Register the dot-joined spelling too so the pad's lookup key
-        # matches exactly what the call site actually looks up.
-        if prescan_call_name.contains("::"):
-            val prescan_defaults_dotted = prescan_call_name.replace("::", ".")
-            if prescan_defaults_dotted != prescan_call_name:
-                bootstrap_fn_param_defaults_register(prescan_defaults_dotted, fn_params, default_owner)
+            self.register_link_param_defaults_v1(prescan_call_name, fn_params, default_owner)
+        elif fn_name.contains("::"):
+            bootstrap_fn_param_defaults_register(fn_name.replace("::", "."), fn_params, default_owner)
         if not fn_is_method:
             bootstrap_fn_ret_hir_type_register(fn_name, fn_return_type)
         # Cross-module METHOD return types (native_build_cross_module_
@@ -3545,6 +3548,16 @@ impl MirLowering:
                 func.is_static, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module, func.extern_link_name)
             val provider_call_name = mir_provider_function_name(module.name, module.symbols, func, is_entry_module)
             function_names.push(provider_call_name)
+            # A module loaded for its interface only reaches the prescan
+            # without its unreferenced private functions
+            # (hir_cache_interface_dead_weight_prune_v1); its full HIR is
+            # loaded again just before this lowering. Record those functions
+            # now, or a call that omits a trailing default is emitted short.
+            # Not under the bare name: two modules may share it, and a late
+            # second owner would make the row ambiguous. The declaration
+            # repository route never reads these rows.
+            if self.declaration_repository == None and provider_call_name != func.name:
+                self.register_link_param_defaults_v1(provider_call_name, func.params, self.current_module_id)
             if func.is_method and not func.is_static:
                 self.register_erased_method_params_v1(module.symbols, func.symbol, provider_call_name, func.params, func.return_type)
                 self.register_local_generic_method_params_v1(module.name, module.symbols, func, provider_call_name)
