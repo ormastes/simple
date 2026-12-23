@@ -10173,7 +10173,9 @@ impl MirLowering:
                     self.runtime_array_locals[result.id] = true
                     val record = self.optional_payload_struct_name(element)
                     if record != "": self.array_element_struct_syms[result.id] = record
-                case _: self.runtime_dict_locals[result.id] = true
+                case HirTypeKind.Dict(_, _): self.runtime_dict_locals[result.id] = true
+                case HirTypeKind.Tuple(_): ()
+                case _: ()
             self.mark_runtime_value_local(result.id)
             return true
         false
@@ -10291,7 +10293,7 @@ impl MirLowering:
                     case HirTypeKind.Array(member, _) | HirTypeKind.Slice(member): candidate = member
                     case _: return None
             match candidate.kind:
-                case HirTypeKind.Dict(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): return Some(candidate)
+                case HirTypeKind.Dict(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_): return Some(candidate)
                 case _: return None
         None
 
@@ -10724,12 +10726,23 @@ impl MirLowering:
         var enum_name = ""
         var payload_param = ""
         var err_param = ""
+        var is_array_of_option = false
         match return_hir.kind:
             case HirTypeKind.Optional(inner):
                 match inner.kind:
                     case HirTypeKind.TypeParam(name, _):
                         enum_name = "Option"
                         payload_param = name
+                    case _: ()
+            case HirTypeKind.Array(arr_elem, _):
+                match arr_elem.kind:
+                    case HirTypeKind.Optional(inner):
+                        match inner.kind:
+                            case HirTypeKind.TypeParam(name, _):
+                                enum_name = "Option"
+                                payload_param = name
+                                is_array_of_option = true
+                            case _: ()
                     case _: ()
             case HirTypeKind.Result(ok_type, err_type):
                 match ok_type.kind:
@@ -10841,16 +10854,28 @@ impl MirLowering:
             val bound_kind_type: HirType = bound[payload_param]
             match bound_kind_type.kind:
                 case HirTypeKind.Int(64, false):
-                    val u64_instance = match return_hir.kind:
-                        case HirTypeKind.Result(_, err_type):
-                            val err_instance: HirType = if err_param != "": bound[err_param] else: err_type
-                            HirType(kind: HirTypeKind.Result(bound_kind_type, err_instance), span: return_hir.span)
-                        case _: HirType(kind: HirTypeKind.Optional(bound_kind_type), span: return_hir.span)
+                    val u64_instance = if is_array_of_option:
+                        HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Optional(bound_kind_type), span: return_hir.span), None), span: return_hir.span)
+                    else:
+                        match return_hir.kind:
+                            case HirTypeKind.Result(_, err_type):
+                                val err_instance: HirType = if err_param != "": bound[err_param] else: err_type
+                                HirType(kind: HirTypeKind.Result(bound_kind_type, err_instance), span: return_hir.span)
+                            case _: HirType(kind: HirTypeKind.Optional(bound_kind_type), span: return_hir.span)
                     self.remember_local_hir_type(result.id, u64_instance, 0, 0)
                     self.remember_result_err_record_owner(result.id, callee)
-                    if enum_name == "Option":
+                    if is_array_of_option:
+                        self.runtime_array_locals[result.id] = true
+                    elif enum_name == "Option":
                         self.option_value_locals[result.id] = true
                     self.mark_runtime_value_local(result.id)
+                    return result
+                case HirTypeKind.Str:
+                    if is_array_of_option:
+                        val str_arr_instance = HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Optional(bound_kind_type), span: return_hir.span), None), span: return_hir.span)
+                        self.remember_local_hir_type(result.id, str_arr_instance, 0, 0)
+                        self.runtime_array_locals[result.id] = true
+                        self.mark_runtime_value_local(result.id)
                     return result
                 case HirTypeKind.Int(_, _): decode_type = self.lower_type(bound_kind_type)
                 case HirTypeKind.Float(_):
@@ -10864,18 +10889,129 @@ impl MirLowering:
                 case HirTypeKind.Named(named_sym, _):
                     val rec_layout = self.optional_payload_struct_name(bound_kind_type)
                     if not self.bitfield_map.has(named_sym.id) and custom_primitive_underlying_type_tag_by_symbol(named_sym.id) < 0 and (rec_layout != "" or self.enum_constructor_symbol_owner(named_sym) != ""):
-                        val rec_instance = match return_hir.kind:
-                            case HirTypeKind.Result(_, err_type):
-                                val err_instance: HirType = if err_param != "": bound[err_param] else: err_type
-                                HirType(kind: HirTypeKind.Result(bound_kind_type, err_instance), span: return_hir.span)
-                            case _: HirType(kind: HirTypeKind.Optional(bound_kind_type), span: return_hir.span)
+                        val rec_instance = if is_array_of_option:
+                            HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Optional(bound_kind_type), span: return_hir.span), None), span: return_hir.span)
+                        else:
+                            match return_hir.kind:
+                                case HirTypeKind.Result(_, err_type):
+                                    val err_instance: HirType = if err_param != "": bound[err_param] else: err_type
+                                    HirType(kind: HirTypeKind.Result(bound_kind_type, err_instance), span: return_hir.span)
+                                case _: HirType(kind: HirTypeKind.Optional(bound_kind_type), span: return_hir.span)
                         self.remember_local_hir_type(result.id, rec_instance, 0, 0)
-                        if rec_layout != "" and not self.struct_value_syms.contains(result.id):
+                        if is_array_of_option:
+                            self.runtime_array_locals[result.id] = true
+                            self.mark_runtime_value_local(result.id)
+                        elif rec_layout != "" and not self.struct_value_syms.contains(result.id):
                             self.struct_value_syms[result.id] = rec_layout
                     return result
                 case _: return result
         val enum_id = self.enum_runtime_id(enum_name)
         if enum_id < 0: return result
+        if is_array_of_option:
+            val len_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_len"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val get_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_get"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val arr_type = self.local_mir_type_of(result) ?? MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
+            val new_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_new"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: arr_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val push_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val is_some_opt = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_is_some"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val unwrap_opt = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_unwrap_or_self"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val ctor_opt = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_new"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var ba = self.builder
+            val len_call = ba.emit_call(len_fn, [mir_operand_copy(result)], MirType.i64())
+            if len_call == None:
+                self.builder = ba
+                return result
+            val len_local = len_call.unwrap()
+            val new_call = ba.emit_call(new_fn, [mir_operand_copy(len_local)], arr_type)
+            if new_call == None:
+                self.builder = ba
+                return result
+            val fresh = new_call.unwrap()
+            val counter = ba.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero_idx = ba.emit_const_int(0)
+            ba.emit_copy(counter, zero_idx)
+            # Hoist the element slot out of the loop body so LLVM emits a
+            # fixed entry-block stack slot instead of O(N) dynamic allocas.
+            val elem_slot = ba.emit_alloc(MirType.i64())
+            val cond_block = ba.new_block(Some("erased_opt_arr_cond"))
+            val body_block = ba.new_block(Some("erased_opt_arr_body"))
+            val dec_block = ba.new_block(Some("erased_opt_arr_decode"))
+            val push_block = ba.new_block(Some("erased_opt_arr_push"))
+            val exit_block = ba.new_block(Some("erased_opt_arr_exit"))
+            ba.terminate_goto(cond_block)
+            ba.switch_to_block(cond_block)
+            val more = ba.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+            ba.terminate_if(mir_operand_copy(more), body_block, exit_block)
+            ba.switch_to_block(body_block)
+            val got = ba.emit_call(get_fn, [mir_operand_copy(result), mir_operand_copy(counter)], MirType.i64())
+            if got == None:
+                ba.terminate_goto(exit_block)
+                ba.switch_to_block(exit_block)
+                self.builder = ba
+                return result
+            val elem_word = got.unwrap()
+            ba.emit_store(mir_operand_copy(elem_slot), mir_operand_copy(elem_word))
+            val elem_is_some = ba.emit_call(is_some_opt, [mir_operand_copy(elem_word)], MirType.bool())
+            if elem_is_some == None:
+                ba.terminate_goto(push_block)
+            else:
+                ba.terminate_if(mir_operand_copy(elem_is_some.unwrap()), dec_block, push_block)
+            ba.switch_to_block(dec_block)
+            val tagged_elem = ba.emit_call(unwrap_opt, [mir_operand_copy(elem_word)], MirType.i64())
+            self.builder = ba
+            if val te = tagged_elem:
+                var decoded_elem = if is_bool: self.enum_payload_value(te, decode_type) else: self.decode_runtime_value(te, decode_type)
+                var da = self.builder
+                if is_float:
+                    decoded_elem = da.emit_bitcast(mir_operand_copy(decoded_elem), MirType.i64())
+                elif decode_type.kind != MirTypeKind.I64 and decode_type.kind != MirTypeKind.U64:
+                    decoded_elem = da.emit_cast(mir_operand_copy(decoded_elem), MirType.i64())
+                val eid_i32 = da.new_temp(MirType(kind: MirTypeKind.I32))
+                da.emit_const(eid_i32, MirConstValue.Int(enum_id), MirType(kind: MirTypeKind.I32))
+                val disc_i32 = da.new_temp(MirType(kind: MirTypeKind.I32))
+                da.emit_const(disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+                val rebuilt_elem = da.emit_call(ctor_opt, [mir_operand_copy(eid_i32), mir_operand_copy(disc_i32), mir_operand_copy(decoded_elem)], MirType.i64())
+                if val re = rebuilt_elem:
+                    da.emit_store(mir_operand_copy(elem_slot), mir_operand_copy(re))
+                self.builder = da
+            var pa = self.builder
+            pa.terminate_goto(push_block)
+            pa.switch_to_block(push_block)
+            val pushed_word = pa.emit_load(mir_operand_copy(elem_slot), MirType.i64())
+            pa.emit_call(push_fn, [mir_operand_copy(fresh), mir_operand_copy(pushed_word)], MirType(kind: MirTypeKind.I8))
+            val one_idx = pa.emit_const_int(1)
+            val next_idx = pa.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one_idx), MirType.i64())
+            pa.emit_copy(counter, next_idx)
+            pa.terminate_goto(cond_block)
+            pa.switch_to_block(exit_block)
+            self.builder = pa
+            val arr_bound: HirType = bound[payload_param]
+            val arr_instance = HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Optional(arr_bound), span: return_hir.span), None), span: return_hir.span)
+            self.remember_local_hir_type(fresh.id, arr_instance, 0, 0)
+            self.runtime_array_locals[fresh.id] = true
+            self.mark_runtime_value_local(fresh.id)
+            return fresh
         val check_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_enum_check_variant"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.bool(), is_variadic: false)))

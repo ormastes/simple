@@ -154,7 +154,19 @@ impl HirLowering:
             case HirExprKind.NullCoalesce(left, fallback):
                 val left_type: HirType = self.binding_source_type(left)
                 match left_type.kind:
-                    case HirTypeKind.Optional(inner): return inner
+                    case HirTypeKind.Optional(inner):
+                        # `f32?` beside an f64 fallback joins to f64 (decision
+                        # 26); beside an f32 or a plain literal it stays f32.
+                        # A fallback of unknown type decides nothing.
+                        val narrow_left = match inner.kind:
+                            case HirTypeKind.Float(bits): bits == 32
+                            case _: false
+                        if not narrow_left or self.plain_number_literal_class_v1(fallback.kind) > 0:
+                            return inner
+                        val fallback_type: HirType = self.binding_source_type(fallback)
+                        match fallback_type.kind:
+                            case HirTypeKind.Float(_): return fallback_type
+                            case _: return direct
                     case _: ()
                 # A left side of unknown type decides nothing: the fallback
                 # alone must not narrow `(d.get("k") ?? g) * 1.0` to f32.
@@ -1550,7 +1562,15 @@ impl HirLowering:
                         case ExprKind.BoolLit(_): HirTypeKind.Bool
                         case _: HirTypeKind.Int(64, true)
                     elem_types = elem_types.push(HirType(kind: elem_kind, span: elem.span))
-                self.local_tuple_types[sym.id] = elem_types
+                # A declared tuple type is the type of the parts: the f64 of
+                # the literal `0.1` is not the part's type in
+                # `val t: (f32, i64) = (0.1, 1)` (decision 13: `t.0 == 0.1`).
+                var recorded: [HirType] = elem_types
+                if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
+                    if val declared = self.symbols.get_symbol_type_raw(sym.id):
+                        val declared_parts = hir_binding_tuple_elements(declared, init_expr.span)
+                        if declared_parts.len() == elem_types.len(): recorded = declared_parts
+                self.local_tuple_types[sym.id] = recorded
             case _: ()
 
     fn lower_hir_assign_op(assign_op: AssignOp) -> HirAssignOp:

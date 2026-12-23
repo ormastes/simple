@@ -2242,6 +2242,25 @@ impl MirLowering:
         var push_val_raw = self.option_record_element_payload_v1(actual_recv, push_value, self.lower_expr(push_value))
         if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
+        # A bare integer literal carries no local HIR type, and `i64` MIR type
+        # is the erased default (ignored by infer_empty_array_elem_hir_type).
+        # Record `Int(64, true)` when the pushed expression is a literal `i64`
+        # (or negated literal `i64`) so `var c = []; c.push(1); c.get(0)` knows
+        # the element type without guessing on untyped variables.
+        if self.find_local_hir_type(push_val_raw.id) == None:
+            var push_int_lit = false
+            match push_value.kind:
+                case HirExprKind.IntLit(_, suffix):
+                    push_int_lit = suffix == None
+                case HirExprKind.Unary(op, inner):
+                    if op == HirUnaryOp.Neg:
+                        match inner.kind:
+                            case HirExprKind.IntLit(_, suffix):
+                                push_int_lit = suffix == None
+                            case _: ()
+                case _: ()
+            if push_int_lit:
+                self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Int(64, true), span: push_value.span), 0, 0)
         self.note_container_elem_type(actual_recv, push_val_raw)
         if push_u8_receiver:
             val u8_type = MirType(kind: MirTypeKind.U8)
@@ -8193,12 +8212,16 @@ impl MirLowering:
             # guard-only fix (still a clean loud build failure, never a crash).
             val errors_before = self.errors.len()
             var local: LocalId = 0
+            var trait_elem_owned = false
             if val expected = element_context:
                 local = self.lower_payload_element_v1(expected, elem, "enum payload array element type mismatch")
             else:
                 local = self.lower_expr(elem)
                 if val slot = slot_element:
+                    val before_slot = local
                     local = self.option_payload_for_slot_v1(elem, local, slot)
+                    if self.native_trait_value_type(slot) and local.id != before_slot.id and (mir_expr_kind_is_place(elem.kind) or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.rsf_object_literal_symbol_v1(elem) >= 0):
+                        trait_elem_owned = true
             if self.errors.len() != errors_before:
                 return self.builder.emit_const_int(0)
             if local == None:
@@ -8214,7 +8237,7 @@ impl MirLowering:
                 local = self.copy_array_literal_place_element_v1(elem, local, elem_moves_entry, elem_is_dup)
                 # The array alone holds the block when it is a snapshot, a moved entry copy, a struct literal or a
                 # plain fresh-struct call result (`array_lit_owned`, read by the fresh-array release).
-                if not (elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
+                if not (trait_elem_owned or elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
                     all_elements_owned = false
                 if operands.len() == 0:
                     # Bug (array_index_rw native-build failure): `local_mir_type_of`
@@ -8259,6 +8282,12 @@ impl MirLowering:
                                     current_hir = HirType(kind: HirTypeKind.Bool, span: elem.span)
                                 case HirExprKind.StringLit(_, _):
                                     current_hir = HirType(kind: HirTypeKind.Str, span: elem.span)
+                                case HirExprKind.NilLit:
+                                    current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
+                                case HirExprKind.NamedVar(_, nv_name):
+                                    if nv_name == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
+                                case HirExprKind.Var(nv_sym):
+                                    if self.symbols.symbol_name_scalar_raw(nv_sym.id) == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
                                 case _: ()
                         case _: ()
                     match current_hir.kind:
@@ -8269,7 +8298,36 @@ impl MirLowering:
                                 inferred_element_hir = current_hir
                                 observed_element_hir = true
                             elif not hir_types_equal(inferred_element_hir, current_hir):
-                                complete_element_hir = false
+                                var cur_is_nil = false
+                                var inf_is_nil = false
+                                var cur_is_opt = false
+                                var inf_is_opt = false
+                                match current_hir.kind:
+                                    case HirTypeKind.Nil: cur_is_nil = true
+                                    case HirTypeKind.Named(cur_sym, cur_args):
+                                        if cur_args.len() == 0 and self.symbols.symbol_name_scalar_raw(cur_sym.id) == "Option":
+                                            cur_is_nil = true
+                                    case HirTypeKind.Optional(cur_inner):
+                                        match cur_inner.kind:
+                                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: cur_is_nil = true
+                                            case _: cur_is_opt = true
+                                    case _: ()
+                                match inferred_element_hir.kind:
+                                    case HirTypeKind.Nil: inf_is_nil = true
+                                    case HirTypeKind.Named(inf_sym, inf_args):
+                                        if inf_args.len() == 0 and self.symbols.symbol_name_scalar_raw(inf_sym.id) == "Option":
+                                            inf_is_nil = true
+                                    case HirTypeKind.Optional(inf_inner):
+                                        match inf_inner.kind:
+                                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: inf_is_nil = true
+                                            case _: inf_is_opt = true
+                                    case _: ()
+                                if inf_is_opt and cur_is_nil:
+                                    ()
+                                elif inf_is_nil and cur_is_opt:
+                                    inferred_element_hir = current_hir
+                                else:
+                                    complete_element_hir = false
                 val boxed = self.box_runtime_value(local)
                 operands = operands.push(self.aggregate_literal_operand(elem, local, boxed))
 
@@ -8422,6 +8480,27 @@ impl MirLowering:
                                 current_key_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
                             elif val enum_key_hir = self.enum_match_expr_type(key_expr):
                                 current_key_hir = enum_key_hir
+                            else:
+                                match key_expr.kind:
+                                    case HirExprKind.IntLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_key_hir = HirType(kind: suffix_kind, span: key_expr.span)
+                                        else:
+                                            current_key_hir = HirType(kind: HirTypeKind.Int(64, true), span: key_expr.span)
+                                    case HirExprKind.FloatLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_key_hir = HirType(kind: suffix_kind, span: key_expr.span)
+                                        else:
+                                            current_key_hir = HirType(kind: HirTypeKind.Float(64), span: key_expr.span)
+                                    case HirExprKind.BoolLit(_):
+                                        current_key_hir = HirType(kind: HirTypeKind.Bool, span: key_expr.span)
+                                    case _:
+                                        if self.builtin_numeric_expr_kind(key_expr) == 1:
+                                            current_key_hir = HirType(kind: HirTypeKind.Int(64, true), span: key_expr.span)
+                                        elif self.builtin_numeric_expr_kind(key_expr) == 3:
+                                            current_key_hir = HirType(kind: HirTypeKind.Float(64), span: key_expr.span)
                         case _: ()
                     match current_key_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
@@ -8455,6 +8534,29 @@ impl MirLowering:
                                 current_val_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
                             elif val enum_val_hir = self.enum_match_expr_type(value_expr):
                                 current_val_hir = enum_val_hir
+                            elif val arr_val_hir = self.array_literal_type_v1(value_expr):
+                                current_val_hir = arr_val_hir
+                            else:
+                                match value_expr.kind:
+                                    case HirExprKind.IntLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                        else:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                    case HirExprKind.FloatLit(_, suffix):
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                        else:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                                    case HirExprKind.BoolLit(_):
+                                        current_val_hir = HirType(kind: HirTypeKind.Bool, span: value_expr.span)
+                                    case _:
+                                        if self.builtin_numeric_expr_kind(value_expr) == 1:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                        elif self.builtin_numeric_expr_kind(value_expr) == 3:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
                         case _: ()
                     match current_val_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
@@ -8543,6 +8645,165 @@ impl MirLowering:
                 true
             case _: false
 
+    me repeat_type_needs_deep_copy_v1(hir_type: HirType) -> bool:
+        match hir_type.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): true
+            case HirTypeKind.Named(_, _):
+                val key = self.rsf_value_struct_layout_key_v1(hir_type)
+                key != "" and self.struct_field_order.contains(key) and not self.class_type_names.contains(key)
+            case _: false
+
+    me copy_repeat_container_v1(source: LocalId, hir_type: HirType?, depth: i64) -> LocalId:
+        """Deep-copy a repeated container variable/call result for `[value; n]`
+        using only portable runtime helpers (`rt_array_*` and `rt_dict_*`).
+        Depth-bounded to avoid infinite recursion on self-referential types."""
+        if depth > 8:
+            return source
+        var is_dict = self.local_is_runtime_dict(source)
+        var is_array = self.local_is_runtime_array(source)
+        var dict_val_hir: HirType? = None
+        var array_elem_hir: HirType? = None
+        var record_key = self.struct_value_syms.get(source.id) ?? ""
+        if val ht = hir_type:
+            match ht.kind:
+                case HirTypeKind.Dict(_, v_ty):
+                    is_dict = true
+                    is_array = false
+                    dict_val_hir = Some(v_ty)
+                case HirTypeKind.Array(e_ty, _) | HirTypeKind.Slice(e_ty):
+                    is_array = true
+                    is_dict = false
+                    array_elem_hir = Some(e_ty)
+                case HirTypeKind.Named(_, _):
+                    if record_key == "":
+                        record_key = self.rsf_value_struct_layout_key_v1(ht)
+                case _: ()
+        if is_dict:
+            val unary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            val binary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            val keys_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_keys"), unary_i64), call_origin: MirCallOrigin.Runtime)
+            val len_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_len"), unary_i64), call_origin: MirCallOrigin.Runtime)
+            val elem_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+            val get_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+            val dict_type = self.local_mir_type_of(source) ?? MirType(kind: MirTypeKind.Dict(MirType.i64(), MirType.i64()))
+            val new_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_dict_new"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: dict_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val set_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_dict_set"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b = self.builder
+            val keys_call = b.emit_call(keys_fn, [mir_operand_copy(source)], MirType.i64())
+            if keys_call == None:
+                self.builder = b
+                return source
+            val keys_local = keys_call.unwrap()
+            val len_call = b.emit_call(len_fn, [mir_operand_copy(keys_local)], MirType.i64())
+            if len_call == None:
+                self.builder = b
+                return source
+            val len_local = len_call.unwrap()
+            val new_call = b.emit_call(new_fn, [mir_operand_copy(len_local)], dict_type)
+            if new_call == None:
+                self.builder = b
+                return source
+            val fresh = new_call.unwrap()
+            val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero = b.emit_const_int(0)
+            b.emit_copy(counter, zero)
+            val one = b.emit_const_int(1)
+            val cond_block = b.new_block(Some("repeat_dict_cond"))
+            val body_block = b.new_block(Some("repeat_dict_body"))
+            val exit_block = b.new_block(Some("repeat_dict_exit"))
+            b.terminate_goto(cond_block)
+            b.switch_to_block(cond_block)
+            val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+            b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+            b.switch_to_block(body_block)
+            val key_got = b.emit_call(elem_fn, [mir_operand_copy(keys_local), mir_operand_copy(counter)], MirType.i64())
+            if val key_word = key_got:
+                val value_got = b.emit_call(get_fn, [mir_operand_copy(source), mir_operand_copy(key_word)], MirType.i64())
+                self.builder = b
+                if val value_word = value_got:
+                    var copied_val = value_word
+                    if val vh = dict_val_hir:
+                        if self.repeat_type_needs_deep_copy_v1(vh):
+                            self.remember_local_hir_type(value_word.id, vh, 0, 0)
+                            copied_val = self.copy_repeat_container_v1(value_word, Some(vh), depth + 1)
+                    var p = self.builder
+                    p.emit_call(set_fn, [mir_operand_copy(fresh), mir_operand_copy(key_word), mir_operand_copy(copied_val)], MirType(kind: MirTypeKind.I8))
+                    self.builder = p
+            else:
+                self.builder = b
+            var inc = self.builder
+            val next = inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+            inc.emit_copy(counter, next)
+            inc.terminate_goto(cond_block)
+            inc.switch_to_block(exit_block)
+            self.builder = inc
+            self.mark_runtime_value_local(fresh.id)
+            return fresh
+        if is_array:
+            var need_deep = false
+            if val eh = array_elem_hir:
+                need_deep = self.repeat_type_needs_deep_copy_v1(eh)
+            if not need_deep:
+                self.runtime_array_locals[source.id] = true
+                return self.maybe_copy_array_value(source, self.local_mir_type_of(source) ?? MirType.i64(), true) ?? source
+            val arr_type = self.local_mir_type_of(source) ?? MirType.i64()
+            var b = self.builder
+            val len_call = b.emit_call(self.rt_array_len_operand(), [mir_operand_copy(source)], MirType.i64())
+            if len_call == None:
+                self.builder = b
+                return source
+            val len_local = len_call.unwrap()
+            val new_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_new"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: arr_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val new_call = b.emit_call(new_fn, [mir_operand_copy(len_local)], arr_type)
+            if new_call == None:
+                self.builder = b
+                return source
+            val fresh = new_call.unwrap()
+            val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero = b.emit_const_int(0)
+            b.emit_copy(counter, zero)
+            val one = b.emit_const_int(1)
+            val cond_block = b.new_block(Some("repeat_arr_cond"))
+            val body_block = b.new_block(Some("repeat_arr_body"))
+            val exit_block = b.new_block(Some("repeat_arr_exit"))
+            b.terminate_goto(cond_block)
+            b.switch_to_block(cond_block)
+            val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+            b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+            b.switch_to_block(body_block)
+            val got = b.emit_call(self.rt_array_get_operand(), [mir_operand_copy(source), mir_operand_copy(counter)], MirType.i64())
+            self.builder = b
+            if val elem_word = got:
+                var copied_elem = elem_word
+                if val eh = array_elem_hir:
+                    self.remember_local_hir_type(elem_word.id, eh, 0, 0)
+                    copied_elem = self.copy_repeat_container_v1(elem_word, Some(eh), depth + 1)
+                var p = self.builder
+                p.emit_call(self.rt_array_push_operand(), [mir_operand_copy(fresh), mir_operand_copy(copied_elem)], MirType(kind: MirTypeKind.I8))
+                self.builder = p
+            var inc = self.builder
+            val next = inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+            inc.emit_copy(counter, next)
+            inc.terminate_goto(cond_block)
+            inc.switch_to_block(exit_block)
+            self.builder = inc
+            self.runtime_array_locals[fresh.id] = true
+            self.mark_runtime_value_local(fresh.id)
+            return fresh
+        if record_key != "" and self.struct_field_order.contains(record_key) and not self.class_type_names.contains(record_key):
+            self.struct_value_syms[source.id] = record_key
+            return self.maybe_copy_struct_value(source, Some(record_key), true) ?? source
+        source
+
     me fill_repeat_slots_v1(value: HirExpr, first: LocalId, slot: HirType?, array: LocalId, count: LocalId):
         """`rt_array_repeat` puts one word in every slot. For a value type held by
         pointer, give each slot after the first its own copy: in `[[0; n]; n]`
@@ -8559,8 +8820,9 @@ impl MirLowering:
             record = self.rsf_value_struct_layout_key_v1(value.type_)
         val is_record = record != "" and self.struct_field_order.contains(record) and not self.class_type_names.contains(record)
         val is_array = self.local_is_runtime_array(first)
+        val is_dict = self.local_is_runtime_dict(first)
         val is_text = self.local_is_str(first)
-        if trait_slot.is_none() and (record != "" or is_array or is_text):
+        if trait_slot.is_none() and (record != "" or is_array or is_dict or is_text):
             # `var qs = [p; n]` has no declared type: it takes that of the value.
             if record != "":
                 self.array_element_struct_syms[array.id] = record
@@ -8569,7 +8831,7 @@ impl MirLowering:
                 known = Some(HirType(kind: HirTypeKind.Str, span: value.span))
             if val element = known:
                 self.remember_local_hir_type(array.id, HirType(kind: HirTypeKind.Array(element, None), span: value.span), 0, 0)
-        if trait_slot.is_none() and not again and not is_record and not is_array:
+        if trait_slot.is_none() and not again and not is_record and not is_array and not is_dict:
             return
         # A place is still named by its variable: its first slot is a copy too.
         val start = if mir_expr_kind_is_place(value.kind) and trait_slot.is_none(): 0 else: 1
@@ -8595,7 +8857,10 @@ impl MirLowering:
         elif is_record:
             own = self.maybe_copy_struct_value(first, Some(record), true) ?? first
         else:
-            own = self.maybe_copy_array_value(first, self.local_mir_type_of(first) ?? MirType.i64(), true) ?? first
+            var value_hir = self.find_local_hir_type(first.id)
+            if value_hir == None and value.has_type_:
+                value_hir = Some(value.type_)
+            own = self.copy_repeat_container_v1(first, value_hir, 0)
         val word = self.box_runtime_value(own)
         b = self.builder
         b.emit_call(MirOperand(kind: MirOperandKind.Const(

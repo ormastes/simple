@@ -106,3 +106,14 @@ The slot cases of that spec run on both lanes for a declaration, an assignment, 
 - D2: `val (u, w) = t; u == 0.1` for `t: (f32, i64) = (0.1, 1)` was false on both lanes, because the store rounds and the destructured part had no type. An f32 part of a destructured tuple keeps its type now.
 - Left for decision 26: `idt(h) == 0.1` through a generic `fn idt<T>` and `(if c: h else: 2.0) == 0.1` are false on the interpreter now (true before; native false before and after).
 - Rows filed from the review, all the same on the base: `native_f32_field_compound_assign_gives_zero_2026-12-24`, `native_f32_field_from_f64_expr_reads_garbage_2026-12-24`, `generic_f32_instance_keeps_f64_literal_bits_2026-12-24`, `interp_literal_through_fn_f32_value_not_rounded_2026-12-24`, `native_nested_optional_f32_e_mir_type_any_2026-12-24`, `dict_var_copy_interp_copies_native_aliases_2026-12-24`.
+
+## Review 82 round 2 and review 90 (2026-12-24)
+
+- N1: `(d.get("k") ?? g) * 1.0` on a `Dict<text, f64>` with an f32 `g` was stamped f32 from the fallback alone. A left side of unknown type decides nothing now.
+- N2: a part of a destructured part (`val (a, b) = t; val (u, w) = a`) keeps its f32 type: a part that is a tuple with an f32 in it takes the declared type too. A nested pattern `val ((u, w), b) = t` is not accepted by the lowering ("tuple destructure arity mismatch"), on both lanes, before and after.
+- M1: after the merge of release with #20148 the lookup of a tuple part finds `local_tuple_types`, which held the literal's f64 for `val t: (f32, i64) = (0.1, 1)`: `t.0 == 0.1` and `t.0 + 1.0` were f64 again. The declared tuple type is recorded there now (`try_register_local_tuple_type`).
+- N3: `o: f32?` beside a typed f64 fallback: `(o ?? d) * 1.0` is f64 on both lanes (decision 26). The `??` value is stamped f64 in HIR lowering; before, the interpreter was right on the base and wrong after D1, and native code cut the fallback to f32. Beside an f32 fallback or a plain literal it stays f32.
+
+Spec: 18 of 22 before these two repairs on the merged tip, 22 of 22 after; the fixture `test/fixtures/compiler/f32_literal/coalesce.spl` is compiled, linked and run (`coalesce 2 2 2`, `tuple 1` before; `coalesce 1 2 2`, `tuple 11` after).
+
+Audit of one-sided guesses (probe, both lanes): an `if` or `match` value with an f32 arm and an f64 arm gives the f64 value on the interpreter and loses digits natively, on release before this branch too (decision 26: first-arm type for floats). A method result, an element of an untyped list, a generic result and a part of an untyped tuple stay exact on both lanes.

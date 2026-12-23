@@ -2257,7 +2257,24 @@ impl HirLowering:
                         HirExprKind.Index(lowered_base, lowered_index)
 
             case ExprKind.NullCoalesce(left, right):
-                val coalesce_kind = HirExprKind.NullCoalesce(self.lower_hir_expr(left), self.lower_hir_expr(right))
+                val coalesce_left: HirExpr = self.lower_hir_expr(left)
+                val coalesce_fallback: HirExpr = self.lower_hir_expr(right)
+                val coalesce_kind = HirExprKind.NullCoalesce(coalesce_left, coalesce_fallback)
+                # `f32?` beside an f64 fallback is an f64 (decision 26): MIR
+                # sized the merge slot by the payload and cut the fallback.
+                val coalesce_left_f32 = match self.binding_source_type(coalesce_left).kind:
+                    case HirTypeKind.Optional(coalesce_inner):
+                        match coalesce_inner.kind:
+                            case HirTypeKind.Float(bits): bits == 32
+                            case _: false
+                    case _: false
+                if coalesce_left_f32:
+                    val coalesce_fallback_type: HirType = self.binding_source_type(coalesce_fallback)
+                    val fallback_f64 = match coalesce_fallback_type.kind:
+                        case HirTypeKind.Float(bits): bits == 64 and self.plain_number_literal_class_v1(coalesce_fallback.kind) == 0
+                        case _: false
+                    if fallback_f64:
+                        return HirExpr(kind: coalesce_kind, has_type_: true, type_: coalesce_fallback_type, span: e.span)
                 # A narrow or u64 result carries its type: MIR sizes the merge
                 # slot by it, and the interpreter wraps and shifts by it.
                 val coalesce_type: HirType = self.binding_kind_type(coalesce_kind, e.span)
