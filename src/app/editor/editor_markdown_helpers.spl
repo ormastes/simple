@@ -3,6 +3,8 @@
 # Markdown quickfix, heading, link resolution, wiki index, property, and task helpers.
 
 use std.editor.core.session.*
+use std.editor.extensions.host.{ExtensionHost}
+use app.editor.editor_controller_types.{EditorAction}
 use std.editor.buffer.buffer.*
 use std.editor.services.md_diagnostics.*
 use std.editor.services.md_wiki_index.*
@@ -29,6 +31,34 @@ fn _editor_markdown_quickfix_line(line: text) -> text:
     if line.ends_with(" ") or line.ends_with("\t"):
         return line.trim()
     line
+
+# Shared by the terminal palette and the desktop key handler. The command
+# registry owns lazy activation and formatting. Only this action applies the edit.
+pub fn editor_markdown_toggle_bold(session: EditSession, host: ExtensionHost) -> EditorAction:
+    val index = session.active_index
+    if index < 0 or index >= session.buffers.len() or index >= session.documents.len():
+        return EditorAction(redraw: true, quit: false, status_msg: "no file open")
+    if session.documents[index].language_id != "markdown":
+        return EditorAction(redraw: false, quit: false, status_msg: "markdown.toggle_bold: not a markdown document")
+    val buffer = session.buffers[index]
+    val row = buffer.cursor_row
+    val line = buffer.line_at(row)
+    var sel_start = -1
+    var sel_end = -1
+    if buffer.selection_range.active:
+        if buffer.selection_range.start_row == row and buffer.selection_range.end_row == row:
+            sel_start = buffer.selection_range.start_col
+            sel_end = buffer.selection_range.end_col
+    val payload = buffer.cursor_col.to_text() + "|" + sel_start.to_text() + "|" +
+        sel_end.to_text() + "|" + line
+    match host.dispatch_command("markdown.toggle_bold", payload):
+        case Ok(new_line):
+            if new_line != line:
+                _editor_markdown_replace_line(buffer, row, new_line)
+                session.update_active_buffer(buffer)
+            EditorAction(redraw: true, quit: false, status_msg: "markdown: toggle bold")
+        case Err(reason):
+            EditorAction(redraw: true, quit: false, status_msg: "markdown.toggle_bold failed: " + reason)
 
 # Replace one buffer line in place (used by kernel-dispatched markdown edits).
 fn _editor_markdown_replace_line(buffer: EditorBuffer, row: i64, new_line: text):

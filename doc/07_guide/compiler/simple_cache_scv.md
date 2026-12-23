@@ -32,6 +32,28 @@ Design rationale: [../../01_research/compiler/cache/global_content_addressed_cac
 The rest of this guide is about the second one. `SIMPLE_CACHE` never
 relocates an admitted snapshot (`compile_source_inventory_core.spl:319-320`).
 
+### 1.1 The VCS app in scripts: exit status and file ids
+
+**`scv snapshot` exits 1 in two different cases.** Read the first line of its output.
+
+| First line | Meaning | What a script does |
+|---|---|---|
+| `snapshot <commit> <op>` (exit 0) | recorded, every file has an id | nothing |
+| `ERROR snapshot: recorded, but not every file has an identity` (exit 1) | recorded; the second line is `snapshot <commit> <op>`, and an `ERROR identity:` line names each file without an id | do not repeat it for the content. Repair the file that the `ERROR identity:` line names; the next snapshot gives the ids |
+| any other `ERROR ...` (exit 1) | not confirmed as recorded | fix the reported cause, then repeat it |
+
+**File ids repeat after `.scv/meta` is restored from an older copy.** New ids go on
+after the highest one in `file_identity_seq`, the rows file and the edge log. When
+all three come from an older copy, the ids given out since that copy are given out
+again, to other files, and nothing in the repository shows it. So:
+
+- a file id is only unique within one unbroken history of `.scv/meta`. Do not use
+  it as a key outside the repository without the snapshot commit next to it;
+- after such a restore, discard ids noted down after the time of the copy.
+
+Restoring only one of the three files is safe: the other two still hold the
+highest id.
+
 ## 2. The model
 
 ### 2.1 Source authority

@@ -64,9 +64,20 @@ x86-64 bare-exec, still open after the third change:
   above 0x8000000000. That is safe only while a new address space copies slot 0
   and the kernel half, never slots 1 to 255: per-process code reads that bit as
   "private table".
-- `destroy_user_address_space` frees a program's page tables but not the pages
-  they map (image, 8 MiB stack, 512 MiB optional heap), although the loader's
-  comment says it does. Each launch loses that memory until reboot.
+- FIXED for the two x86-64 ELF loaders (`x86_64_fs_exec_ring3.spl`,
+  `hello_world_ovmf_entry.spl`): each launch lost the program's image, 8 MiB
+  stack and optional 512 MiB heap until reboot. They now use
+  `destroy_loaded_user_address_space`, which clears and frees those pages;
+  `check-simpleos-x86_64-user-range.shs` compares free pages around real
+  launches. Still open: programs started by the scheduler (`scheduler_exec.spl`,
+  `segment_mapper.spl`) lose their pages the same way. `fork` there copies
+  the page tables without taking a reference on each page, so freeing them
+  needs that fixed first.
+- mmap, DMA buffers and the partly filled pages of the segment mapper give a
+  program pages without clearing them, so it can read what the last owner of a
+  page left there (after a munmap, for example).
+- Fixed 2026-12-23: 14 x86-64 example kernels gave programs the kernel's own
+  memory. See `simpleos_x86_64_entries_understate_kernel_end_2026-12-23.md`.
 - `x86_64_fs_exec_ring3.spl` installs no exec token, so a program's exit is
   refused with -1 there and never returns to the kernel.
 - The bring-up launcher gives its program the full file record and says so on

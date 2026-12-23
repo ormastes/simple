@@ -727,12 +727,36 @@ impl<'a> MirLowerer<'a> {
         }
 
         self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            let typed_operand = if op == UnaryOp::BitNot
+                && matches!(
+                    operand.ty,
+                    TypeId::U8
+                        | TypeId::U16
+                        | TypeId::U32
+                        | TypeId::U64
+                        | TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                )
+            {
+                let typed = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                    dest: typed,
+                    source: operand_reg,
+                    from_ty: operand.ty,
+                    to_ty: operand.ty,
+                });
+                typed
+            } else {
+                operand_reg
+            };
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::UnaryOp {
                 dest,
                 op,
-                operand: operand_reg,
+                operand: typed_operand,
             });
             dest
         })

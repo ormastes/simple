@@ -485,7 +485,7 @@ impl CodegenEmitter for LlvmEmitter<'_> {
         let val = self.get(operand)?;
         let result = self
             .backend
-            .compile_unaryop(op, val, self.builder)
+            .compile_unaryop(op, val, None, self.builder)
             .map_err(|e| e.to_string())?;
         self.set(dest, result);
         Ok(())
