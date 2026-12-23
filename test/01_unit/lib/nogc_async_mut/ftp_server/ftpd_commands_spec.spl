@@ -1,0 +1,508 @@
+"""
+## Purpose and audience
+Purpose: Prove command limits, path confinement at the protocol level and the transfer replies of ftpd.
+Audience: authors and reviewers of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.nogc_async_mut.net_service.pump_types.{SvcChildPhase, SvcDeadline}
+use .ftpd_fixture.{FakeWorld, FakeClient, fake_shared, fake_client, shared_conn}
+
+fn code(reply: text) -> text:
+    reply.slice(0, 3)
+
+fn times(part: text, count: i64) -> text:
+    var out: [text] = []
+    var i = 0
+    while i < count:
+        out.push(part)
+        i = i + 1
+    out.join("")
+
+fn session(world: FakeWorld) -> FakeClient:
+    val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+    client.login("alice")
+    client.say("TYPE I")
+    client
+
+describe "ftpd command lines":
+    it "answers an over-long line once and goes on":
+        val client = session(FakeWorld.new())
+        expect(code(client.raw(times("x", 5000)))).to_equal("500")
+        expect(client.raw(times("y", 9000))).to_equal("")
+        expect(client.raw("tail\r\nNOOP\r\n")).to_equal("200 OK\r\n")
+        expect(client.did("close")).to_equal(false)
+        expect(client.raw("DELE " + times("z", 4100) + "\r\nNOOP\r\n")).to_equal("500 Command line too long\r\n200 OK\r\n")
+
+    it "refuses NUL and a bare CR":
+        val world = FakeWorld.new()
+        val client = session(world)
+        expect(code(client.raw("DELE a.txt\0\r\n"))).to_equal("500")
+        expect(code(client.raw("DELE a.txt\rX\r\n"))).to_equal("500")
+        expect(world.find("/a.txt")).to_equal(1)
+
+    it "joins a command split over reads":
+        val client = session(FakeWorld.new())
+        expect(client.raw("NO")).to_equal("")
+        expect(client.raw("OP\r")).to_equal("")
+        expect(client.raw("\nNOOP\r\n")).to_equal("200 OK\r\n200 OK\r\n")
+
+    it "looks at each byte of a slow line once":
+        val open = shared_conn(fake_shared(FakeWorld.new(), false))
+        val on_bytes = open.session.on_bytes
+        for i in 0..200:
+            on_bytes("x".bytes(), 1000000)
+            expect(open.conn.scanned).to_equal(i + 1)
+        expect(on_bytes("\n".bytes(), 1000000).len()).to_equal(1)
+        expect(open.conn.scanned).to_equal(0)
+        expect(open.conn.input.len()).to_equal(0)
+
+    it "runs a burst in steps and closes a flood":
+        val client = session(FakeWorld.new())
+        expect(client.raw(times("NOOP\r\n", 20))).to_equal(times("200 OK\r\n", 16))
+        expect(client.did("deadline 1000001")).to_equal(true)
+        expect(client.tick(1)).to_equal(times("200 OK\r\n", 4))
+        expect(client.raw(times("NOOP\r\n", 4000))).to_contain("421")
+        expect(client.did("close")).to_equal(true)
+
+describe "ftpd paths":
+    it "stays at the top on CWD .. and refuses paths above it":
+        val world = FakeWorld.new()
+        val client = session(world)
+        expect(code(client.say("CWD .."))).to_equal("250")
+        expect(client.say("PWD")).to_contain("\"/\"")
+        client.say("CWD d")
+        expect(code(client.say("CDUP"))).to_equal("250")
+        expect(client.say("PWD")).to_contain("\"/\"")
+        client.passive()
+        expect(code(client.say("RETR ../../x"))).to_equal("550")
+        client.passive()
+        expect(code(client.say("RETR /etc/passwd"))).to_equal("550")
+        client.passive()
+        expect(code(client.say("STOR ../up"))).to_equal("550")
+        expect(world.audited("read alice ../../x denied")).to_equal(true)
+
+    it "hides the names of unfinished uploads":
+        val client = session(FakeWorld.new())
+        client.passive()
+        expect(code(client.say("RETR .ftpd-1-2-3.part"))).to_equal("550")
+        expect(code(client.say("DELE .ftpd-1-2-3.part"))).to_equal("550")
+
+    it "does not touch the home itself":
+        val client = session(FakeWorld.new())
+        expect(code(client.say("RMD /"))).to_equal("550")
+        expect(code(client.say("RNFR /"))).to_equal("550")
+
+    it "takes RNTO only right after RNFR":
+        val client = session(FakeWorld.new())
+        client.say("RNFR a.txt")
+        client.say("NOOP")
+        expect(code(client.say("RNTO b.txt"))).to_equal("503")
+
+describe "ftpd transfers":
+    it "asks for large reads on an admitted data connection only":
+        val client = session(FakeWorld.new())
+        client.open()
+        expect(client.did("receive ")).to_equal(false)
+        client.login("alice")
+        client.passive()
+        client.data_open("127.0.0.2:41000")
+        expect(client.did("receive ")).to_equal(false)
+        client.passive()
+        client.data_open("127.0.0.1:41000")
+        expect(client.did("receive 65536")).to_equal(true)
+
+    it "sends a file and confirms it when the connection ended":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.data_open("127.0.0.1:41000")
+        expect(client.did("pause true")).to_equal(true)
+        client.child(SvcChildPhase.Opened, "", "")
+        expect(code(client.say("RETR a.txt"))).to_equal("150")
+        client.data_tick()
+        expect(client.sent).to_equal("hello")
+        client.data_flushed(3)
+        expect(client.did("close")).to_equal(false)
+        client.data_flushed(0)
+        expect(client.did("close transfer complete")).to_equal(true)
+        expect(code(client.data_close("transfer complete"))).to_equal("226")
+
+    it "restarts a download and refuses an offset past the end of an upload":
+        val client = session(FakeWorld.new())
+        client.passive()
+        expect(code(client.say("REST 3"))).to_equal("350")
+        client.say("RETR a.txt")
+        client.data_open("127.0.0.1:41000")
+        expect(client.sent).to_equal("lo")
+        client.data_close("peer_reset")
+        client.passive()
+        client.say("REST 2")
+        expect(code(client.say("STOR a.txt"))).to_equal("554")
+
+    it "refuses a restart past the end of a download":
+        val client = session(FakeWorld.new())
+        for offset in ["6", "9223372036854775807"]:
+            client.passive()
+            expect(code(client.say("REST " + offset))).to_equal("350")
+            expect(code(client.say("RETR a.txt"))).to_equal("554")
+        expect(code(client.say("REST 99999999999999999999"))).to_equal("501")
+
+    it "says 421 before the pump closes an idle connection":
+        val client = session(FakeWorld.new())
+        var burst = ""
+        for i in 0..20:
+            burst = burst + "NOOP\r\n"
+        client.raw(burst)
+        expect(client.tick(1).contains("421")).to_equal(false)
+        client.passive()
+        expect(client.tick(30000)).to_equal("")
+        expect(client.told(SvcDeadline.InputEnd)).to_equal("")
+        expect(code(client.told(SvcDeadline.Idle))).to_equal("421")
+        expect(code(session(FakeWorld.new()).told(SvcDeadline.Login))).to_equal("421")
+
+    it "says goodbye to a client without a transfer when the server stops":
+        val client = session(FakeWorld.new())
+        expect(code(client.told(SvcDeadline.Drain))).to_equal("421")
+        expect(client.did("close drain")).to_equal(true)
+        expect(client.say("PWD")).to_equal("")
+
+    it "finishes a running transfer before it stops":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR new.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("one")
+        expect(client.told(SvcDeadline.Drain)).to_equal("")
+        val on_deadline = client.data.on_deadline
+        client.data_take(on_deadline(SvcDeadline.Drain, client.now))
+        expect(client.acts.len()).to_equal(0)
+        client.data_bytes("two")
+        val end = client.data_close("peer_closed")
+        expect(end).to_contain("226 ")
+        expect(end).to_contain("421 ")
+        expect(client.did("close drain")).to_equal(true)
+        expect(world.contents[world.find("/new.txt")]).to_equal("onetwo")
+
+    it "publishes an upload only when it is complete":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR up.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("one ")
+        client.data_bytes("two")
+        expect(world.find("/up.txt")).to_equal(-1)
+        expect(code(client.data_close("peer_closed"))).to_equal("226")
+        expect(world.contents[world.find("/up.txt")]).to_equal("one two")
+        client.passive()
+        client.say("STOR half.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("one ")
+        expect(code(client.data_close("peer_reset"))).to_equal("426")
+        expect(world.find("/half.txt")).to_equal(-1)
+
+    it "does not publish the upload of a client that is gone":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR a.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("half")
+        # A killed process closes both connections; the data one is seen first.
+        val on_close = client.data.on_close
+        on_close("peer_closed", client.now)
+        expect(client.child(SvcChildPhase.Closed, "", "peer_closed")).to_equal("")
+        expect(client.did("deadline 1000100")).to_equal(true)
+        expect(world.contents[world.find("/a.txt")]).to_equal("hello")
+        client.close("peer_closed")
+        expect(world.contents[world.find("/a.txt")]).to_equal("hello")
+        expect(world.audited("write alice /a.txt error")).to_equal(true)
+        expect(world.audited("write alice /a.txt ok")).to_equal(false)
+
+    it "waits only when the upload replaces a file":
+        val world = FakeWorld.new()
+        val client = session(world)
+        for command in ["STOR new.txt", "APPE a.txt", "APPE other.txt"]:
+            client.passive()
+            client.say(command)
+            client.data_open("127.0.0.1:41000")
+            client.data_bytes("x")
+            val on_close = client.data.on_close
+            on_close("peer_closed", client.now)
+            val answer = client.child(SvcChildPhase.Closed, "", "peer_closed")
+            if command == "APPE a.txt": expect(code(answer)).to_equal("226") else: expect(code(client.publish(0))).to_equal("226")
+        client.passive()
+        client.say("STOR new.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("yy")
+        val on_close = client.data.on_close
+        on_close("peer_closed", client.now)
+        expect(client.child(SvcChildPhase.Closed, "", "peer_closed")).to_equal("")
+        expect(client.tick(100)).to_equal("")
+        expect(client.did("deadline ")).to_equal(true)
+        expect(code(client.tick(0))).to_equal("226")
+        expect(world.contents[world.find("/new.txt")]).to_equal("yy")
+
+    it "asks for the control connection once more before it publishes":
+        val world = FakeWorld.new()
+        val client = session(world)
+        for name in ["a.txt", "new.txt"]:
+            world.left = false
+            client.passive()
+            client.say("STOR " + name)
+            client.data_open("127.0.0.1:41000")
+            client.data_bytes("half")
+            world.left = true
+            expect(code(client.data_close("peer_closed"))).to_equal("426")
+        expect(world.contents[world.find("/a.txt")]).to_equal("hello")
+        expect(world.find("/new.txt")).to_equal(-1)
+        expect(world.audited("write alice /new.txt error")).to_equal(true)
+
+    it "ends a transfer after 60 s without a byte":
+        for command in ["STOR new.txt", "RETR a.txt"]:
+            val world = FakeWorld.new()
+            val client = session(world)
+            client.passive()
+            client.say(command)
+            client.data_open("127.0.0.1:41000")
+            expect(client.did("deadline 1060000")).to_equal(true)
+            client.now = client.now + 40000
+            if command.starts_with("STOR"): client.data_bytes("x") else: client.data_flushed(3)
+            client.now = client.now + 20000
+            client.data_tick()
+            expect(client.did("close")).to_equal(false)
+            expect(client.did("deadline 1100000")).to_equal(true)
+            client.now = client.now + 40000
+            client.data_tick()
+            expect(client.did("abort transfer stalled")).to_equal(true)
+            expect(code(client.data_close("transfer stalled"))).to_equal("426")
+            expect(world.find("/new.txt")).to_equal(-1)
+
+    it "bounds the size of an upload, the bytes already there included":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR new.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes(times("x", 20))
+        expect(client.did("close")).to_equal(false)
+        client.data_bytes("y")
+        expect(client.did("close local write error")).to_equal(true)
+        expect(code(client.data_close("local write error"))).to_equal("552")
+        expect(world.find("/new.txt")).to_equal(-1)
+        client.passive()
+        client.say("APPE a.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes(times("x", 16))
+        expect(code(client.data_close("local write error"))).to_equal("552")
+        expect(world.contents[world.find("/a.txt")]).to_equal("hello")
+
+    it "leaves the configured space on the disk":
+        val world = FakeWorld.new()
+        world.free = 1010
+        val client = session(world)
+        client.passive()
+        client.say("STOR new.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes(times("x", 10))
+        expect(client.did("close")).to_equal(false)
+        client.data_bytes(times("x", 9))
+        world.free = 1004
+        client.data_bytes("x")
+        expect(client.did("close")).to_equal(false)
+        expect(code(client.data_close("peer_closed"))).to_equal("226")
+        world.free = 1000
+        client.passive()
+        client.say("STOR other.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("x")
+        expect(code(client.data_close("local write error"))).to_equal("452")
+
+    it "keeps the old file when the data connection breaks":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR a.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("half")
+        expect(code(client.data_close("peer_reset"))).to_equal("426")
+        expect(world.contents[world.find("/a.txt")]).to_equal("hello")
+
+    it "resumes an upload at the end of the file and appends":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("REST 5")
+        client.say("STOR a.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes(" world")
+        expect(code(client.data_close("peer_closed"))).to_equal("226")
+        client.passive()
+        client.say("APPE a.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("!")
+        client.data_close("peer_closed")
+        expect(world.contents[1]).to_equal("hello world!")
+
+    it "aborts a running transfer":
+        val world = FakeWorld.new()
+        val client = session(world)
+        client.passive()
+        client.say("STOR up.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("one ")
+        expect(client.say("ABOR")).to_equal("")
+        client.data_tick()
+        expect(client.did("close aborted")).to_equal(true)
+        val replies = client.data_close("aborted")
+        expect(code(replies)).to_equal("426")
+        expect(replies).to_contain("\r\n226 ")
+        expect(world.find("/up.txt")).to_equal(-1)
+
+    it "never publishes when ABOR comes with the end of the data":
+        for name in ["a.txt", "new.txt"]:
+            val world = FakeWorld.new()
+            val client = session(world)
+            client.passive()
+            client.say("STOR " + name)
+            client.data_open("127.0.0.1:41000")
+            client.data_bytes("half")
+            # Both were ready at once and the server read the data end first.
+            val on_close = client.data.on_close
+            on_close("peer_closed", client.now)
+            expect(client.child(SvcChildPhase.Closed, "", "peer_closed")).to_equal("")
+            val answer = client.say("ABOR")
+            expect(code(answer)).to_equal("426")
+            expect(answer).to_contain("\r\n226 ")
+            expect(client.tick(100).contains("226")).to_equal(false)
+            expect(world.contents[world.find("/a.txt")]).to_equal("hello")
+            expect(world.find("/new.txt")).to_equal(-1)
+
+    it "sees an ABOR that arrives byte by byte behind another command":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.say("STOR up.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("one ")
+        for part in ["NO", "OP\r\nXABOR\r\n", "a", "b", "O", "r", "\r"]:
+            client.raw(part)
+        client.data_tick()
+        expect(client.did("close aborted")).to_equal(false)
+        client.raw("\n")
+        client.data_tick()
+        expect(client.did("close aborted")).to_equal(true)
+
+    it "wakes a waiting data connection instead of letting it poll":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.data_open("127.0.0.1:41000")
+        expect(client.did("deadline 1030000")).to_equal(true)
+        client.say("RETR a.txt")
+        expect(client.did("wake 2")).to_equal(true)
+        client.data_tick()
+        expect(client.did("deadline 1060000")).to_equal(true)
+        expect(client.sent).to_equal("hello")
+        client.say("ABOR")
+        expect(client.did("wake 2")).to_equal(true)
+        client.data_tick()
+        expect(client.did("close aborted")).to_equal(true)
+
+    it "wakes a data connection that a new passive command replaces":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.data_open("127.0.0.1:41000")
+        client.say("PASV")
+        expect(client.did("wake 2")).to_equal(true)
+        client.data_tick()
+        expect(client.did("close transfer is over")).to_equal(true)
+
+    it "closes a data connection without a command after 30 s":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.data_open("127.0.0.1:41000")
+        client.data_tick()
+        expect(client.did("close")).to_equal(false)
+        client.now = client.now + 30000
+        client.data_tick()
+        expect(client.did("close no transfer command")).to_equal(true)
+
+    it "holds commands sent during a transfer":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.say("RETR a.txt")
+        expect(client.say("NOOP")).to_equal("")
+        client.data_open("127.0.0.1:41000")
+        client.data_flushed(0)
+        expect(client.data_close("transfer complete")).to_equal("226 Transfer complete\r\n200 OK\r\n")
+
+    it "gives 425 when no data connection comes":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.say("RETR a.txt")
+        expect(code(client.tick(30000))).to_equal("425")
+
+    it "refuses file transfers in ASCII type":
+        val client = session(FakeWorld.new())
+        client.say("TYPE A")
+        client.passive()
+        expect(code(client.say("RETR a.txt"))).to_equal("504")
+
+    it "shows a link as a link":
+        val world = FakeWorld.new()
+        world.names.push("/link")
+        world.contents.push("x")
+        val client = session(world)
+        client.passive()
+        client.say("LIST")
+        client.data_open("127.0.0.1:41000")
+        client.data_flushed(0)
+        expect(client.sent).to_contain("\nlrwxrwxrwx 1 ftp ftp 3 ")
+
+    it "sends files and listings in pieces, each when the last one is gone":
+        val world = FakeWorld.new()
+        val deep = "/" + "d".repeat(4000)
+        world.names.push(deep + "/")
+        world.contents.push("")
+        world.names.push("/big")
+        world.contents.push(times("0123456789abcdef", 10000))
+        world.many = 40
+        for command in ["RETR big", "NLST " + deep, "MLSD " + deep]:
+            val client = session(world)
+            client.passive()
+            expect(code(client.say(command))).to_equal("150")
+            client.data_open("127.0.0.1:41000")
+            var pieces = 0
+            var total = 0
+            while not client.did("close transfer complete") and pieces < 100:
+                expect(client.out.byte_len() > 0 and client.out.byte_len() <= 65536).to_equal(true)
+                total = total + client.out.byte_len()
+                pieces = pieces + 1
+                client.data_flushed(1)
+                expect(client.out + "{client.acts.len()}").to_equal("0")
+                client.data_flushed(0)
+            expect(pieces >= 3).to_equal(true)
+            expect(total).to_equal(client.sent.byte_len())
+
+    it "lists in three formats":
+        val client = session(FakeWorld.new())
+        client.passive()
+        client.say("LIST -la")
+        client.data_open("127.0.0.1:41000")
+        expect(client.sent).to_contain(" ftp ftp 5 Jan  1  1970 a.txt\r\n")
+        client.data_flushed(0)
+        client.data_close("transfer complete")
+        client.sent = ""
+        client.passive()
+        client.say("NLST d/")
+        client.data_open("127.0.0.1:41000")
+        expect(client.sent).to_equal("d/a.txt\r\n")
+        client.data_flushed(0)
+        client.data_close("transfer complete")
+        client.sent = ""
+        client.passive()
+        client.say("MLSD")
+        client.data_open("127.0.0.1:41000")
+        expect(client.sent).to_contain("type=file;size=5;")

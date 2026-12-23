@@ -11,7 +11,7 @@ use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind}
 use compiler.mir.mir_instruction_graph.{MirInst}
 use compiler.mir.mir_types.{LocalId, MirType, MirConstValue}
-use compiler.mir.mir_lowering_stmts.{hir_type_is_declared_float_slot, hir_unsuffixed_int_literal_value, mir_expected_join_type_v1, mir_join_slot_is_payloadless, mir_join_slot_is_unit, mir_merge_arm_types}
+use compiler.mir.mir_lowering_stmts.{mir_stmts_unambiguous_array_hir_type, hir_type_is_declared_float_slot, hir_unsuffixed_int_literal_value, mir_expected_join_type_v1, mir_join_slot_is_payloadless, mir_join_slot_is_unit, mir_merge_arm_types}
 use compiler.mir._MirLowering.declaration_enum_metadata_v1.*
 use compiler.mir._MirLoweringExpr.optional_record_owner.*
 use compiler.mir._MirLowering.declaration_providers_v1.*
@@ -7958,6 +7958,7 @@ impl MirLowering:
             # `x: f64` initialised from an int literal is a float constant.
             if val float_literal = self.lower_literal_for_typed_slot(expression, expected):
                 return Some(float_literal)
+            return Some(self.lower_expr(self.int_slot_value_v1(expression, expected)))
         self.lower_expr(expression)
 
     me struct_field_requires_move(source: HirExpr, declared_type: HirType?) -> bool:
@@ -9952,7 +9953,7 @@ impl MirLowering:
             if not self.hir_type_mentions_type_param(return_hir, self.symbols): return
             # Before the record gate: another binder of the same call may be
             # bound to a record (`f<T, U>(d, rec)`) while `T` is a whole dict.
-            if self.infer_erased_call_result_dict(result, return_hir, args, call_param_types, lowered):
+            if self.infer_erased_call_result_container(result, return_hir, args, call_param_types, lowered):
                 return
             val bindings = self.erased_callback_record_bindings_for_call(args, call_param_types, lowered)
             if trace:
@@ -9982,14 +9983,15 @@ impl MirLowering:
                     self.mark_runtime_value_local(result.id)
                 case _: ()
 
-    me infer_erased_call_result_dict(result: LocalId, return_hir: HirType, args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand]) -> bool:
-        """A bare `T` result whose binder is bound to one whole concrete Dict
-        (`fn pick<T>(a: T, b: T) -> T` called as `pick(d, d)`) is that dict
-        at the call site. The erased body only moves the handle word, so this
+    me infer_erased_call_result_container(result: LocalId, return_hir: HirType, args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand]) -> bool:
+        """A bare `T` result whose binder is bound to one whole concrete Dict or array
+        (`fn pick<T>(a: T, b: T) -> T` called as `pick(d, d)`) is that
+        container at the call site. The erased body only moves the handle word, so this
         is type information only. Untyped, `pick(d, d)[k]` took the array
-        index path and `.len()` a non-dict len: a silent wrong value natively.
+        index path and `.len()` a non-dict len, and `pick(xs, xs)[0]` read the
+        array header: silent wrong values natively.
         Every positional argument bound to the binder (a bare `T`, or the
-        element of a `[T]`) must carry the same concrete Dict type; any other
+        element of a `[T]`) must carry the same concrete type; any other
         or unknown evidence types nothing."""
         var binder = ""
         match return_hir.kind:
@@ -10023,10 +10025,18 @@ impl MirLowering:
                     match lowered_operand.kind:
                         case MirOperandKind.Copy(lowered_local) | MirOperandKind.Move(lowered_local):
                             if val remembered = self.find_local_hir_type(lowered_local.id):
-                                if self.erased_result_dict_of_v1(arg_type, element_binder) == None:
+                                if self.erased_result_container_of_v1(arg_type, element_binder) == None:
                                     arg_type = Some(remembered)
+                            # A literal such as `[1.5, 2.5]` has only its MIR type.
+                            if self.erased_result_container_of_v1(arg_type, element_binder) == None:
+                                if val lowered_type = self.local_mir_type_of(lowered_local):
+                                    if val recovered = mir_stmts_unambiguous_array_hir_type(lowered_type, self.symbols):
+                                        arg_type = Some(recovered)
                         case _: ()
-                val actual = self.erased_result_dict_of_v1(arg_type, element_binder)
+                if self.erased_result_container_of_v1(arg_type, element_binder) == None:
+                    if val literal_type = self.array_literal_type_v1(arg_expr):
+                        arg_type = Some(literal_type)
+                val actual = self.erased_result_container_of_v1(arg_type, element_binder)
                 val found = actual ?? return_hir
                 if actual == None or self.hir_type_mentions_type_param(found, self.symbols):
                     return false
@@ -10036,9 +10046,14 @@ impl MirLowering:
                 else:
                     bound = Some(found)
             index = index + 1
-        if val dict_type = bound:
-            self.remember_local_hir_type(result.id, dict_type, 0, 0)
-            self.runtime_dict_locals[result.id] = true
+        if val container_type = bound:
+            self.remember_local_hir_type(result.id, container_type, 0, 0)
+            match container_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    self.runtime_array_locals[result.id] = true
+                    val record = self.optional_payload_struct_name(element)
+                    if record != "": self.array_element_struct_syms[result.id] = record
+                case _: self.runtime_dict_locals[result.id] = true
             self.mark_runtime_value_local(result.id)
             return true
         false
@@ -10121,8 +10136,33 @@ impl MirLowering:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: Some(ty)
             case _: None
 
-    fn erased_result_dict_of_v1(arg_type: HirType?, element_binder: bool) -> HirType?:
-        """The Dict an argument type binds: itself, or its element when the
+    me array_literal_type_v1(value: HirExpr) -> HirType?:
+        """`[T]` of an array literal whose elements all prove one type `T`; an
+        integer literal carries no type of its own."""
+        match value.kind:
+            case HirExprKind.ArrayLit(elements, _):
+                var proven: HirType? = None
+                for element in elements:
+                    var element_type = self.enum_match_expr_type(element)
+                    if element_type == None:
+                        element_type = self.array_literal_type_v1(element)
+                    if element_type == None and self.builtin_numeric_expr_kind(element) == 1:
+                        element_type = Some(HirType(kind: HirTypeKind.Int(64, true), span: element.span))
+                    if element_type == None:
+                        return None
+                    val current: HirType = element_type.unwrap()
+                    if val previous = proven:
+                        if not hir_types_equal(previous, current):
+                            return None
+                    else:
+                        proven = Some(current)
+                if val element_hir = proven:
+                    return Some(HirType(kind: HirTypeKind.Array(element_hir, None), span: value.span))
+            case _: ()
+        None
+
+    fn erased_result_container_of_v1(arg_type: HirType?, element_binder: bool) -> HirType?:
+        """The Dict or array an argument type binds: itself, or its element when the
         declared parameter is `[T]`. None for any other shape."""
         if val arg_hir = arg_type:
             var candidate = arg_hir
@@ -10131,7 +10171,7 @@ impl MirLowering:
                     case HirTypeKind.Array(member, _) | HirTypeKind.Slice(member): candidate = member
                     case _: return None
             match candidate.kind:
-                case HirTypeKind.Dict(_, _): return Some(candidate)
+                case HirTypeKind.Dict(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): return Some(candidate)
                 case _: return None
         None
 
@@ -11277,6 +11317,10 @@ impl MirLowering:
                 lw.global_constants_by_id = self.global_constants_by_id
                 lw.global_const_exprs = self.global_const_exprs
                 lw.struct_type_param_names = self.struct_type_param_names
+                # Both lanes: without these a closure reads a generic field
+                # (`a: T`, `value: T?`) as the erased template's type.
+                lw.struct_field_type_param = self.struct_field_type_param
+                lw.struct_field_over_type_param = self.struct_field_over_type_param
                 lw.module_fn_params = self.module_fn_params
                 if self.declaration_repository != None:
                     # Share only admitted declaration metadata and expression
@@ -11295,10 +11339,8 @@ impl MirLowering:
                     lw.struct_field_hir_type = self.struct_field_hir_type
                     lw.struct_field_type_ownership_key = self.struct_field_type_ownership_key
                     lw.struct_field_has_default = self.struct_field_has_default
-                    lw.struct_field_type_param = self.struct_field_type_param
                     lw.struct_type_param_names = self.struct_type_param_names
                     lw.module_fn_params = self.module_fn_params
-                    lw.struct_field_over_type_param = self.struct_field_over_type_param
                     lw.struct_method_ambiguous = self.struct_method_ambiguous
                     lw.struct_inherent_method_syms = self.struct_inherent_method_syms
                     lw.struct_trait_method_ambiguous = self.struct_trait_method_ambiguous
@@ -12540,7 +12582,7 @@ impl MirLowering:
                 # call_arity rejects a misbinding positional), so this slot's
                 # declared type is the one the value lands in: `takef(x: 3)`
                 # with `x: f64` is the float 3.0, not an i64 word.
-                self.lower_literal_for_typed_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)) ?? self.lower_expr(arg_value)
+                self.lower_literal_for_typed_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)) ?? self.lower_expr(self.int_slot_value_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)))
             else:
                 self.lower_expr(arg_value)
             if current_arg_index < call_param_types.len():

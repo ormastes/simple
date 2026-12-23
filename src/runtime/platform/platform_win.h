@@ -586,15 +586,6 @@ int64_t rt_getpid(void) {
     return (int64_t)GetCurrentProcessId();
 }
 
-char* rt_hostname(void) {
-    char buf[MAX_COMPUTERNAME_LENGTH + 1];
-    DWORD size = sizeof(buf);
-    if (GetComputerNameA(buf, &size)) {
-        return rt_oom_strdup("text", buf);
-    }
-    return rt_oom_strdup("text", "localhost");
-}
-
 int64_t rt_thread_available_parallelism(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -704,7 +695,7 @@ int64_t rt_process_spawn_guarded(const char* cmd, const char** args, int64_t arg
 }
 
 int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
-    if (pid <= 0) return -1;
+    if (pid <= 0 || pid > UINT32_MAX) return -1;
 
     HANDLE hProcess = (HANDLE)pid;
     DWORD timeout = (timeout_ms <= 0) ? INFINITE : (DWORD)timeout_ms;
@@ -727,7 +718,7 @@ int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
 }
 
 bool rt_process_is_running(int64_t pid) {
-    if (pid <= 0) return false;
+    if (pid <= 0 || pid > UINT32_MAX) return false;
 
     /* pid is the spawn handle. Not GetExitCodeProcess: a child that exits
      * with code 259 (STILL_ACTIVE) would read as alive forever. */
@@ -752,7 +743,7 @@ int64_t rt_process_start_identity(int64_t pid) {
 }
 
 bool rt_process_kill(int64_t pid) {
-    if (pid <= 0) return false;
+    if (pid <= 0 || pid > UINT32_MAX) return false;
 
     HANDLE hProcess = (HANDLE)pid;
     if (!TerminateProcess(hProcess, 1)) {

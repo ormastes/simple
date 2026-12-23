@@ -117,7 +117,7 @@ fn nested_block_lambda_keeps_outer_capture_slot_after_scope_restore() {
 #[test]
 fn test_lower_while_loop() {
     let module =
-        parse_and_lower("fn count() -> i64:\n    let x: i64 = 0\n    while x < 10:\n        x = x + 1\n    return x\n")
+        parse_and_lower("fn count() -> i64:\n    var x: i64 = 0\n    while x < 10:\n        x = x + 1\n    return x\n")
             .unwrap();
 
     let func = &module.functions[0];

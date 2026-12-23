@@ -32,6 +32,7 @@ def fixture(root, production, ambient, fail_seed):
     shutil.copyfile(REPO / "scripts/bootstrap/build-next-phase-ci.shs",
                     scripts / "build-next-phase-ci.shs")
     write_script(scripts / "resolve-bootstrap-compiler.shs", """#!/bin/sh
+echo "${SIMPLE_BOOTSTRAP_COMPILER:-unset}" > "$FIXTURE_ROOT/resolver-mode"
 echo 'controlled resolver: no candidate' >&2
 exit 1
 """)
@@ -123,9 +124,12 @@ printf 'phase-ladder-1-ok\\n'
     return env
 
 
-def run_case(base, production, name, ambient, fail_seed):
+def run_case(base, production, name, ambient, fail_seed, first_compiler=None):
     root = base / name
     env = fixture(root, production, ambient, fail_seed)
+    env.pop("PHASE_LADDER_FIRST_COMPILER", None)
+    if first_compiler:
+        env["PHASE_LADDER_FIRST_COMPILER"] = first_compiler
     result = subprocess.run(["sh", "scripts/bootstrap/phase-ladder-step.shs",
                              PLATFORM, "in", "out", "1"], cwd=root, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
@@ -134,6 +138,7 @@ def run_case(base, production, name, ambient, fail_seed):
     observed = dict(line.split("=", 1) for line in
                     (root / "seed-env").read_text(encoding="utf-8").splitlines())
     assert observed == {"SIMPLE_NO_STUB_FALLBACK": "1", "SIMPLE_BOOTSTRAP": "1"}, observed
+    assert (root / "resolver-mode").read_text().strip() == (first_compiler or "auto")
     assert (root / "cargo-count").read_text() == "2\n"
     assert len((root / "cargo-calls").read_text().splitlines()) == 2
     phases = list((root / "out").glob("*/PHASE"))
@@ -393,11 +398,12 @@ def main():
              ("zero-qualified-fixture", "0", False)]
     for name, ambient, fail_seed in cases:
         print("PASS " + run_case(base, production, name, ambient, fail_seed), flush=True)
+    print("PASS " + run_case(base, production, "fresh-uses-seed", "0", False, "seed"), flush=True)
     resolver_contract(base)
     next_phase_sharding_contract(base)
     next_phase_os_root_contract(base)
     ladder_rung_budget_contract()
-    print("PASS: 3 controlled seed-command harness cases; no compiler qualification")
+    print("PASS: 4 controlled seed-command harness cases; no compiler qualification")
 
 
 if __name__ == "__main__":

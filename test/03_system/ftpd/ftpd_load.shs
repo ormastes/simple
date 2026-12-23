@@ -1,0 +1,289 @@
+#!/bin/sh
+# FTP server under load, at its end and with a full login throttle.
+#
+#   ftpd_load.shs <native ftpd> <native ftp client> <native throttle_full_main>
+#
+# Independent peer: Python's ftplib, driven from here-documents; the second
+# peer is this repository's own client. Everything stays on 127.0.0.0/8, with a
+# generated account. Prints one ok/FAIL line per item; exit 0 only when every
+# item passed.
+set -u
+export LC_ALL=C
+[ $# -eq 3 ] && [ -x "$1" ] && [ -x "$2" ] && [ -x "$3" ] || { echo "ERROR — nothing was checked (usage: $0 <ftpd> <ftp client> <throttle_full_main>)"; exit 2; }
+python3 -I -c 'import ftplib' 2>/dev/null || { echo "ERROR — nothing was checked (no python3 with ftplib)"; exit 2; }
+bin=$1; client=$2; filler=$3; work=$(mktemp -d /tmp/ftpd-load-XXXXXX) || exit 2
+home="$work/home"; server=""; checked=0; failed=0
+cleanup() { [ -n "$server" ] && kill -9 "$server" 2>/dev/null; rm -rf "$work"; }
+trap cleanup EXIT
+. "$(dirname "$0")/processor_wait.shs"
+umask 077; mkdir -p "$home" "$work/out"
+od -An -N12 -tx1 /dev/urandom | tr -d ' \n' >"$work/pw"
+head -c 67108864 /dev/urandom >"$work/big"; head -c 4000000 "$work/big" >"$work/part"
+
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+now_ms() { date +%s%3N; }
+rss() { awk '/VmRSS/{print $2}' "/proc/$server/status"; }
+start() {
+    rm -f "$work/stop"; t_start=$(now_ms)
+    # Emptied here: the server's shell does it some time later, and until then
+    # the port of the last server would be read, or none.
+    : >"$work/log"
+    "$bin" serve --config "$work/ftpd.sdn" --stop-file "$work/stop" >"$work/log" 2>&1 & server=$!
+    n=0; until grep -q '^ftpd listening on .*:[0-9][0-9]*$' "$work/log"; do
+        n=$((n + 1)); [ $n -gt 200 ] && { echo "ERROR — the server did not start"; cat "$work/log"; exit 2; }; sleep 0.05
+    done
+    t_start=$(($(now_ms) - t_start)); port=$(sed -n 's/^ftpd listening on .*://p' "$work/log")
+}
+stop() { touch "$work/stop"; wait "$server"; server_rc=$?; server=""; }
+# peer <source address>: runs the script on stdin; `login()` gives a session,
+# its last line of output is the detail of the item.
+peer() {
+    { processor_wait_py; cat <<'PY'
+import ftplib, hashlib, io, os, socket, sys, threading, time
+port, work, source = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+word = open(work + '/pw').read()
+def login(password=word, user='bob'):
+    f = ftplib.FTP(source_address=(source, 0)); f.connect('127.0.0.1', port, timeout=120); f.login(user, password); return f
+def whole(f, name):
+    h = hashlib.sha256(); f.retrbinary('RETR ' + name, h.update, 65536); return h.digest()
+def digest(path):
+    return hashlib.sha256(open(path, 'rb').read()).digest()
+PY
+    cat; } >"$work/peer.py"
+    python3 -I "$work/peer.py" "$port" "$work" "$1" >"$work/peer.out" 2>&1; rc=$?; said=$(tail -1 "$work/peer.out"); return $rc
+}
+
+"$bin" account --name bob --home "$home" --password-file "$work/pw" >"$work/accounts.sdn" 2>"$work/log" || { echo "ERROR — nothing was checked (no account)"; cat "$work/log"; exit 2; }
+cat >"$work/ftpd.sdn" <<SDN
+listen: ["127.0.0.1:0"]
+state_dir: "$work"
+passive_ports: "50200-50499"
+stall_timeout_ms: 60000
+auth:
+  accounts: "$work/accounts.sdn"
+audit:
+  path: "$work/audit.log"
+limits:
+  max_connections: 400
+  max_connections_per_peer: 200
+  preauth_deadline_ms: 120000
+SDN
+start
+
+# ---- ftplib: login, large files, resume
+peer 127.0.0.1 <<'PY'
+t = time.time(); login().quit(); good = time.time() - t
+try: login('wrong'); print('wrong password accepted'); sys.exit(1)
+except ftplib.error_perm as e: print('good %d ms, bad: %s' % (good * 1000, e)); sys.exit(0 if str(e).startswith('530') else 1)
+PY
+item $? "ftplib: good and bad password" "$said"
+peer 127.0.0.2 <<'PY'
+f = login(); t = time.time(); f.storbinary('STOR big', open(work + '/big', 'rb'), 65536); up = time.time() - t
+t = time.time(); same = whole(f, 'big') == digest(work + '/big'); down = time.time() - t
+print('up %d MB/s, down %d MB/s' % (67 / up, 67 / down)); sys.exit(0 if same and f.size('big') == 67108864 else 1)
+PY
+item $? "ftplib: 64 MB up and down" "$said"
+peer 127.0.0.2 <<'PY'
+f = login(); src = open(work + '/big', 'rb'); src.seek(0)
+f.storbinary('STOR half', io.BytesIO(src.read(30000001))); at = f.size('half')
+src.seek(at); f.storbinary('STOR half', src, 65536, rest=at)
+got = bytearray(open(work + '/big', 'rb').read(20000003)); f.retrbinary('RETR half', got.extend, 65536, rest=len(got))
+print('up from %d, down from 20000003' % at); sys.exit(0 if hashlib.sha256(got).digest() == digest(work + '/big') and at == 30000001 else 1)
+PY
+item $? "ftplib: resume in both directions" "$said"
+peer 127.0.0.2 <<'PY'
+f = login(); f.sendcmd('TYPE I'); s = f.transfercmd('STOR silent'); s.sendall(b'x' * 100000); time.sleep(3)
+g = login(); t = time.time(); ok = whole(g, 'big') == digest(work + '/big'); took = time.time() - t
+names = g.nlst(); s.sendall(b'y'); s.close(); end = f.voidresp()
+print('64 MB for another client in %d ms, then: %s' % (took * 1000, end)); sys.exit(0 if ok and 'silent' not in names and f.size('silent') == 100001 else 1)
+PY
+item $? "a client that pauses in an upload holds up nobody" "$said"
+
+# ---- our own client
+own() { SIMPLE_FTP_PASSWORD=$(cat "$work/pw") "$client" "$@" --user bob >"$work/own" 2>&1; }
+own put "127.0.0.1:$port" "$work/big" own; second=$?
+own get "127.0.0.1:$port" own "$work/out/own"; third=$?
+[ $second -eq 0 ] && [ $third -eq 0 ] && cmp -s "$work/big" "$work/out/own"; item $? "own client: 64 MB up and down" "rc $second and $third $(tail -1 "$work/own")"
+own put "127.0.0.1:$port" "$work/part" own --force; [ $? -eq 0 ] && cmp -s "$work/part" "$home/own"; item $? "own client: replaces a file" "$(tail -1 "$work/own")"
+own ls "127.0.0.1:$port" /; grep -q own "$work/own"; item $? "own client: lists" "$(wc -l <"$work/own") lines"
+own mv "127.0.0.1:$port" own moved && own rm "127.0.0.1:$port" moved && [ ! -e "$home/own" ] && [ ! -e "$home/moved" ]; item $? "own client: renames and deletes" "$(tail -1 "$work/own")"
+SIMPLE_FTP_PASSWORD=no "$client" ls "127.0.0.1:$port" / --user bob >"$work/own" 2>&1; [ $? -eq 1 ]; item $? "own client: a wrong password is an error" "$(tail -1 "$work/own")"
+
+# ---- many clients at once
+# A check stops the server for about 0.37 s and as long again is kept free, so
+# about 27 logins fit into the 20 s that one waits; the others get 421 and come
+# back, as the reply says. Fewer than 20 at the first try, a third 421 or any
+# other error fails. When ftpd uses the password pool: 30 without a 421.
+peer 127.0.0.3 <<'PY'
+data = open(work + '/part', 'rb').read(); good = []; why = []; away = []
+def patient(n):
+    for i in range(2):
+        try: return login()
+        except ftplib.error_temp as e:
+            if not str(e).startswith('421 Too many logins'): raise
+            away.append(n); time.sleep(1)
+    return login()
+def one(n):
+    try:
+        f = patient(n); f.storbinary('STOR many%d' % n, io.BytesIO(data)); got = bytearray(); f.retrbinary('RETR many%d' % n, got.extend); f.delete('many%d' % n); f.quit()
+        good.append(bytes(got) == data)
+    except Exception as e: why.append(repr(e))
+t = time.time(); all = [threading.Thread(target=one, args=(n,)) for n in range(30)]
+[x.start() for x in all]; [x.join() for x in all]
+first = 30 - len(set(away))
+print('%d of 30 whole in %d ms, %d in at the first try, %d times 421 %s' % (sum(good), (time.time() - t) * 1000, first, len(away), why[:1])); sys.exit(0 if sum(good) == 30 and first >= 20 else 1)
+PY
+item $? "30 clients at once, 4 MB up and down each" "$said"
+
+# ---- logins given up by the client: they cost the server next to nothing and
+# keep nothing. Every password check leaves one audit entry, written before the
+# answer: action=login, or action=auth with "attempt n" or an unsaved throttle
+# (auth ok is the pump's second entry for the same login). At most two checks
+# may run for the 60. The CPU time of the server is bounded as well, against
+# work that is no check, in units of a login that is alone (average of five).
+# The time of a login is compared less the time in which the server or this
+# client was ready to run and had no processor, see processor_wait.shs.
+k=0; for stage in connect user right wrong; do for how in close reset; do
+k=$((k + 1)); echo "$server $k $stage $how" >"$work/case"
+peer 127.0.0.4 <<'PY'
+import re, struct
+server, k, stage, how = open(work + '/case').read().split()
+gone, other = ['127.1.%s.%d' % (k, n) for n in (1, 2)]
+def cpu(): return int(open('/proc/%s/schedstat' % server).read().split()[0]) / 1e6
+def quiet():
+    calm = 0                                # not running and not waiting to run
+    while calm < 10:
+        calm = calm + 1 if open('/proc/%s/stat' % server).read().rsplit(')', 1)[1].split()[0] == 'S' else 0
+        time.sleep(0.1)
+def fds(): return len(os.listdir('/proc/%s/fd' % server))
+def enter(address):
+    # answer, time, time less the waits for a processor, all of it as text
+    w = starved(server, 'self'); at = [time.time()]; f = ftplib.FTP(); f.af = socket.AF_INET
+    f.sock = socket.create_connection(('127.0.0.1', port), 300, (address, 0)); f.file = f.sock.makefile('r', encoding='utf-8'); at.append(time.time())
+    try:
+        f.welcome = f.getresp(); at.append(time.time())
+        f.sendcmd('USER bob'); at.append(time.time())
+        answer = f.sendcmd('PASS ' + word)[:3]
+    except ftplib.Error as e: answer = str(e)[:3]
+    at.append(time.time()); w = waits(w, server, 'self'); f.close(); t = at[-1] - at[0]
+    return answer, t, t - max(w), '%s in %.1f s (%s ms), %.1f s without the wait for a processor (server %.1f, client %.1f)' % (answer, t,
+        ' '.join('%d' % ((b - a) * 1000) for a, b in zip(at, at[1:])), t - max(w), w[0], w[1])
+def ran():
+    return sum(1 for l in open(work + '/audit.log') if gone + ':' in l and
+        re.search(r'action=login |action=auth .*reason=(attempt%20|login%20throttle%20not%20saved)', l))
+quiet(); c = cpu(); lone = [enter('127.1.%s.%d' % (k, n)) for n in range(3, 8)]; quiet(); one = (cpu() - c) / 5
+first = all(l[0] == '230' for l in lone); t_alone = sum(l[2] for l in lone) / 5; before = fds(); c = cpu(); begun = time.time() * 1000
+all = [socket.create_connection(('127.0.0.1', port), 300, (gone, 0)) for n in range(60)]
+if stage != 'connect':
+    for s in all: s.recv(200); s.sendall(b'USER bob\r\n')
+if stage in ('right', 'wrong'):
+    for s in all: s.recv(200)
+for s in all:
+    if stage in ('right', 'wrong'): s.sendall(b'PASS ' + (word if stage == 'right' else 'no').encode() + b'\r\n')
+    if how == 'reset': s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    s.close()
+a, _, t_other, said_other = enter(other); b, _, t_same, said_same = enter(gone); quiet()
+used = cpu() - c; work_done = used / one - (a == '230') - (b == '230'); checks = ran() - (b == '230'); after = fds()
+good = (first and 0 <= checks <= 2 and work_done <= 3 and before == after and a == '230' and t_other <= max(5, 4 * t_alone)
+    and (stage == 'wrong' or (b == '230' and t_same <= max(20, 8 * t_alone))))
+stamps = re.findall(r'"timestamp_ms":(\d+)', open(work + '/audit.log').read())
+print('alone %.1f s and %d ms CPU; %d checks, CPU time of %.1f, %d ms in all; other address %s; same address %s; descriptors %d then %d%s' %
+    (t_alone, one, checks, work_done, used, said_other, said_same, before, after,
+    '' if good else '; entries of the audit after ' + ' '.join('%d' % (int(m) - begun) for m in stamps if int(m) >= begun) + ' ms'))
+sys.exit(0 if good else 1)
+PY
+# A place that is not given back would show within 32 of the 480: a login that
+# has to wait, as the one from the same address, would get 421.
+item $? "60 logins given up after $stage, by $how" "$said"
+done; done
+
+# ---- memory: 1000 sessions, each with a login, a listing and two transfers
+sessions() { peer 127.0.0.4 <<'PY'
+data = open(work + '/part', 'rb').read(100000)
+for n in range(200):
+    f = login(); f.storbinary('STOR s', io.BytesIO(data)); f.nlst(); got = bytearray(); f.retrbinary('RETR s', got.extend); f.quit()
+    if bytes(got) != data: print('wrong bytes in session %d' % n); sys.exit(1)
+print('200 sessions')
+PY
+}
+bad=0; sessions || bad=1; warm=$(rss); line=$warm
+for i in 1 2 3 4 5; do sessions || bad=1; line="$line $(rss)"; done
+grown=$(($(rss) - warm)); [ $bad -eq 0 ] && [ $grown -lt 2048 ]; item $? "1000 sessions leave no memory behind" "+$grown kB, RSS every 200: $line; $said"
+
+# ---- a second server at the same address leaves the state alone
+sum=$(cksum "$work/ftpd-throttle" "$work/ftpd-throttle.key"); sed "s/127.0.0.1:0/127.0.0.1:$port/" "$work/ftpd.sdn" >"$work/second.sdn"
+"$bin" serve --config "$work/second.sdn" --stop-file "$work/stop" >"$work/log2" 2>&1; rc=$?
+[ $rc -ne 0 ] && [ "$sum" = "$(cksum "$work/ftpd-throttle" "$work/ftpd-throttle.key")" ]; item $? "a second server fails at the port and touches no state" "rc=$rc $(tail -1 "$work/log2")"
+
+# ---- the end: a transfer that runs is finished, one that stands still is not waited for
+( peer 127.0.0.5 <<'PY'
+f = login(); idle = login(); f.sendcmd('TYPE I'); s = f.transfercmd('STOR last'); s.sendall(b'a' * 70000)
+open(work + '/running', 'w').close()
+while not os.path.exists(work + '/stop'): time.sleep(0.05)
+time.sleep(1); bye = idle.getmultiline()
+try: login(); print('new client served'); sys.exit(1)
+except OSError: pass
+for n in range(20): s.sendall(b'b' * 70000); time.sleep(0.05)
+s.close(); end = f.getmultiline(); last = f.getmultiline()
+print(bye + ' | ' + end + ' | ' + last); sys.exit(0 if bye[:3] == '421' and end[:3] == '226' and last[:3] == '421' else 1)
+PY
+echo "$rc $said" >"$work/drain" ) & talk=$!
+n=0; until [ -e "$work/running" ] || [ $n -gt 200 ]; do n=$((n + 1)); sleep 0.1; done
+t0=$(now_ms); stop; took=$(($(now_ms) - t0)); wait $talk; read -r rc said <"$work/drain"
+[ "$rc" -eq 0 ] && [ $server_rc -eq 0 ] && [ "$(wc -c <"$home/last")" -eq 1470000 ] && [ $took -lt 15000 ]; item $? "a stopping server finishes the running upload" "$took ms, $said"
+rm -f "$work/running"; start
+( peer 127.0.0.5 <<'PY'
+f = login(); f.sendcmd('TYPE I'); s = f.transfercmd('STOR never'); s.sendall(b'a' * 70000)
+open(work + '/running', 'w').close(); time.sleep(45)
+PY
+) & talk=$!
+n=0; until [ -e "$work/running" ] || [ $n -gt 200 ]; do n=$((n + 1)); sleep 0.1; done
+t0=$(now_ms); stop; took=$(($(now_ms) - t0)); wait $talk
+[ $server_rc -eq 0 ] && [ $took -gt 25000 ] && [ $took -lt 40000 ] && [ ! -e "$home/never" ] && ! ls -A "$home" | grep -q '^\.ftpd-'; item $? "a client that stands still is dropped after 30 s" "$took ms, rc=$server_rc"
+
+# ---- a full login throttle
+filled=$("$filler" "$work/ftpd-throttle" 127.0.0.9); start
+peer 127.0.0.6 <<'PY'
+t = time.time(); login().quit(); print('login in %d ms' % ((time.time() - t) * 1000))
+PY
+[ $? -eq 0 ] && [ "${filled%% *}" = 4096 ]; item $? "a full throttle serves an address it does not know" "$filled, start $t_start ms, $said"
+peer 127.0.0.9 <<'PY'
+t = time.time()
+try: login(); print('let in'); sys.exit(1)
+except ftplib.error_temp as e: print('%s after %d ms' % (e, (time.time() - t) * 1000)); sys.exit(0 if str(e).startswith('421') else 1)
+PY
+item $? "and keeps the lock of a locked address, right password or not" "$said"
+before=$(grep -c 'action=auth .*outcome=denied' "$work/audit.log")
+peer 127.0.0.9 <<'PY'
+t = time.time()
+for i in range(300):
+    s = socket.create_connection(('127.0.0.1', port), 30, (source, 0)); s.sendall(b'USER bob\r\n' + b'PASS no\r\n' * 6)
+    try:
+        while s.recv(4096): pass
+    except ConnectionResetError: pass
+    s.close()
+print('%d' % (time.time() - t + 1))
+PY
+rc=$?; entries=$(($(grep -c 'action=auth .*outcome=denied' "$work/audit.log") - before))
+[ $rc -eq 0 ] && [ $entries -ge 1 ] && [ $entries -le $((20 * (said + 1))) ] && [ $entries -le 300 ]; item $? "1800 guesses of a locked address write few audit entries" "$entries entries in $said s"
+stop
+
+# ---- a lost key or a damaged table: clients still get in, slowly, and the
+# damaged file is kept for a look at it
+modes=$(stat -c %a "$work/ftpd-throttle" "$work/ftpd-throttle.key" | tr '\n' ' '); [ "$modes" = "600 600 " ]; item $? "throttle and its key are private" "$modes"
+lost=0
+for how in key cut stuck; do
+    before=$(grep -c 'reason=saved%20login%20throttle%20is%20damaged' "$work/audit.log")
+    # stuck: a directory with a file in it stands where the damaged file should go
+    if [ $how = stuck ]; then mkdir "$work/ftpd-throttle.damaged"; : >"$work/ftpd-throttle.damaged/x"; fi
+    if [ $how = key ]; then rm "$work/ftpd-throttle.key"; else head -c 5000 "$work/ftpd-throttle" >"$work/t"; cat "$work/t" >"$work/ftpd-throttle"; fi
+    start; [ "$(grep -c 'reason=saved%20login%20throttle%20is%20damaged' "$work/audit.log")" -eq $((before + 1)) ] || lost=$((lost + 1))
+    peer 127.0.0.7 <<'PY' || lost=$((lost + 1))
+t = time.time(); login().quit(); took = time.time() - t; print('login after %d ms' % (took * 1000)); sys.exit(0 if took < 10 else 1)
+PY
+    [ -s "$work/ftpd-throttle.damaged" ] || lost=$((lost + 1)); rm -rf "$work/ftpd-throttle.damaged"; stop
+done
+start; stop; [ $lost -eq 0 ] && [ "$(grep -c 'reason=saved%20login%20throttle%20is%20damaged' "$work/audit.log")" -eq 3 ]; item $? "a lost key, a cut table and one that cannot be moved are reported once each, clients get in" "$(grep -c 'reason=saved%20login%20throttle%20is%20damaged' "$work/audit.log") entries, $lost wrong, $said"
+
+if [ "$failed" -eq 0 ]; then echo "PASS — $checked item(s) checked"; exit 0; fi
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

@@ -10,8 +10,8 @@ use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResul
 use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
 use compiler.driver.driver_public_headers.{generate_headers as public_generate_headers}
 use compiler.common.shared_lib_flags.{get_shared_lib_flags, SharedLibFlags}
-use std.io_runtime.{process_run, file_delete}
-use compiler.backend.runtime_compiler.{find_c_compiler, cxx_driver_for_c_driver_v1}
+use std.io_runtime.{process_run, file_delete, host_os}
+use compiler.backend.runtime_compiler.{find_c_compiler, cxx_driver_for_c_driver_v1, compile_runtime_objects, cleanup_runtime_objects}
 
 fn _project_build_compile(options: CompileOptions) -> CompileResult:
     val driver = compiler_driver_create(options)
@@ -48,84 +48,68 @@ pub fn aot_shared_library(path: text, output: text) -> CompileResult:
     options.input_files = [path]
     options.mode = CompileMode.Aot
     val cpp_output = output + ".simple_public.cpp"
-    val source_obj = output + ".simple_public.o"
-    val runtime_obj = output + ".runtime.o"
     options.output_file = Some(cpp_output)
     options.backend = "c"
     options.release = true
     options.optimize = true
     val compile_result = _project_build_compile(options)
-
     match compile_result:
-        case CompileResult.Success(_):
-            val flags: SharedLibFlags = get_shared_lib_flags()
-            # Clang-only toolchain (CLAUDE.md: Never use GCC): bare `cc`/`c++`
-            # resolve to gcc/g++ on Debian-family hosts, so select clang.
-            val cc = find_c_compiler()
-            if cc == "":
-                file_delete(cpp_output)
-                return CompileResult.CodegenError("No clang C compiler found (clang-only toolchain, gcc is never used). Source scripts/setup/llvm-toolchain-env.shs or set SIMPLE_CC=clang-23.")
-            val cxx = cxx_driver_for_c_driver_v1(cc)
+        case CompileResult.Success(_): link_shared_library_v1(cpp_output, output)
+        case _: compile_result
 
-            var source_args: [text] = []
-            var i = 0
-            while i < flags.compile_flags.len():
-                source_args.push(flags.compile_flags[i])
-                i = i + 1
-            i = 0
-            while i < flags.defines.len():
-                source_args.push("-D" + flags.defines[i])
-                i = i + 1
-            source_args.push("-c")
-            source_args.push(cpp_output)
-            source_args.push("-o")
-            source_args.push(source_obj)
+pub fn link_shared_library_v1(cpp_output: text, output: text) -> CompileResult:
+    """Compile the generated C++ file, link it with the C runtime of a default native link, and delete it."""
+    val flags: SharedLibFlags = get_shared_lib_flags()
+    # Clang-only toolchain (CLAUDE.md: Never use GCC): bare `cc`/`c++`
+    # resolve to gcc/g++ on Debian-family hosts, so select clang.
+    val cc = find_c_compiler()
+    if cc == "":
+        file_delete(cpp_output)
+        return CompileResult.CodegenError("No clang C compiler found (clang-only toolchain, gcc is never used). Source scripts/setup/llvm-toolchain-env.shs or set SIMPLE_CC=clang-23.")
+    val cxx = cxx_driver_for_c_driver_v1(cc)
+    val source_obj = output + ".simple_public.o"
 
-            val (src_out, src_err, src_code) = process_run(cxx, source_args)
-            if src_code != 0:
-                file_delete(cpp_output)
-                return CompileResult.CodegenError(_combine_driver_api_process_error("C++ object compilation failed", src_out, src_err))
+    var source_args: [text] = []
+    for flag in flags.compile_flags:
+        source_args.push(flag)
+    for define in flags.defines:
+        source_args.push("-D" + define)
+    source_args.push("-c")
+    source_args.push(cpp_output)
+    source_args.push("-o")
+    source_args.push(source_obj)
+    val (src_out, src_err, src_code) = process_run(cxx, source_args)
+    file_delete(cpp_output)
+    if src_code != 0:
+        return CompileResult.CodegenError(_combine_driver_api_process_error("C++ object compilation failed", src_out, src_err))
 
-            var runtime_args: [text] = []
-            i = 0
-            while i < flags.compile_flags.len():
-                runtime_args.push(flags.compile_flags[i])
-                i = i + 1
-            i = 0
-            while i < flags.defines.len():
-                runtime_args.push("-D" + flags.defines[i])
-                i = i + 1
-            runtime_args.push("-c")
-            runtime_args.push("src/runtime/runtime.c")
-            runtime_args.push("-I")
-            runtime_args.push("src/runtime")
-            runtime_args.push("-o")
-            runtime_args.push(runtime_obj)
-
-            val (rt_out, rt_err, rt_code) = process_run(cc, runtime_args)
-            if rt_code != 0:
-                file_delete(cpp_output)
-                file_delete(source_obj)
-                return CompileResult.CodegenError(_combine_driver_api_process_error("Runtime object compilation failed", rt_out, rt_err))
-
-            var link_args: [text] = []
-            i = 0
-            while i < flags.link_flags.len():
-                link_args.push(flags.link_flags[i])
-                i = i + 1
-            link_args.push(source_obj)
-            link_args.push(runtime_obj)
-            link_args.push("-o")
-            link_args.push(output)
-
-            val (link_out, link_err, link_code) = process_run(cxx, link_args)
-            file_delete(cpp_output)
+    val runtime_objects = match compile_runtime_objects(false, 2, compiler: cc):
+        case Ok(objects): objects
+        case Err(reason):
             file_delete(source_obj)
-            file_delete(runtime_obj)
+            return CompileResult.CodegenError("Runtime object compilation failed: {reason}")
 
-            if link_code != 0:
-                return CompileResult.CodegenError(_combine_driver_api_process_error("Shared library link failed", link_out, link_err))
-
-            CompileResult.Success(output)
-        case _:
-            compile_result
+    var link_args: [text] = []
+    for flag in flags.link_flags:
+        link_args.push(flag)
+    link_args.push(source_obj)
+    for object in runtime_objects:
+        link_args.push(object)
+    # As in the native link: runtime.c and runtime_native.c define some functions twice, and the first one counts.
+    # Mach-O has no such option; there the copies in runtime.c are weak.
+    val os = host_os()
+    if os != "macos" and os != "windows":
+        link_args.push("-Wl,-z,muldefs")
+    if os != "windows":
+        link_args.push("-lpthread")
+        link_args.push("-lm")
+    if os == "linux":
+        link_args.push("-ldl")
+    link_args.push("-o")
+    link_args.push(output)
+    val (link_out, link_err, link_code) = process_run(cxx, link_args)
+    file_delete(source_obj)
+    cleanup_runtime_objects(runtime_objects)
+    if link_code != 0:
+        return CompileResult.CodegenError(_combine_driver_api_process_error("Shared library link failed", link_out, link_err))
+    CompileResult.Success(output)

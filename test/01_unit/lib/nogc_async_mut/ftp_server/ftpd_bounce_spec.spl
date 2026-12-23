@@ -1,0 +1,187 @@
+"""
+## Purpose and audience
+Purpose: Prove that ftpd cannot be used to reach third parties and that nobody but the client gets its data port.
+Audience: authors and reviewers of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.nogc_async_mut.net_service.pump_types.{SvcChildPhase, SvcPeer, SvcSocket, SvcDeadline}
+use std.nogc_async_mut.ftp.server_conn.{ftp_conn_session}
+use .ftpd_fixture.{FakeWorld, FakeClient, fake_shared, fake_client}
+
+fn logged_in(active_mode: bool) -> FakeClient:
+    val client = fake_client(fake_shared(FakeWorld.new(), active_mode), 0, "127.0.0.1")
+    client.login("alice")
+    client.say("TYPE I")
+    client
+
+describe "ftpd active mode":
+    it "is off by default":
+        val client = logged_in(false)
+        expect(client.say("PORT 127,0,0,1,200,10").slice(0, 3)).to_equal("502")
+        expect(client.say("EPRT |1|127.0.0.1|51210|").slice(0, 3)).to_equal("502")
+        expect(client.say("RETR a.txt").slice(0, 3)).to_equal("425")
+        expect(client.did("connect")).to_equal(false)
+
+    it "refuses an address other than the control peer and never connects":
+        val client = logged_in(true)
+        expect(client.say("PORT 10,0,0,9,200,10").slice(0, 3)).to_equal("501")
+        expect(client.say("EPRT |1|10.0.0.9|51210|").slice(0, 3)).to_equal("501")
+        expect(client.say("RETR a.txt").slice(0, 3)).to_equal("425")
+        expect(client.did("connect")).to_equal(false)
+
+    it "refuses ports below 1024":
+        val client = logged_in(true)
+        expect(client.say("PORT 127,0,0,1,0,22").slice(0, 3)).to_equal("501")
+        expect(client.say("EPRT |1|127.0.0.1|22|").slice(0, 3)).to_equal("501")
+        expect(client.did("connect")).to_equal(false)
+
+    it "connects to the control peer when enabled":
+        val client = logged_in(true)
+        expect(client.say("PORT 127,0,0,1,200,10").slice(0, 3)).to_equal("200")
+        expect(client.did("connect")).to_equal(false)
+        expect(client.say("RETR a.txt").slice(0, 3)).to_equal("150")
+        expect(client.did("connect 127.0.0.1:51210")).to_equal(true)
+
+describe "ftpd passive mode":
+    it "closes strangers on the data port and still serves the client":
+        for early in [true, false]:
+            val client = logged_in(false)
+            client.passive()
+            if early:
+                expect(client.stranger()).to_equal("")
+                expect(client.did("unlisten 9")).to_equal(false)
+            expect(client.say("RETR a.txt").slice(0, 3)).to_equal("150")
+            expect(client.stranger()).to_equal("")
+            expect(client.did("unlisten 9")).to_equal(false)
+            expect(client.sent).to_equal("")
+            client.data_open("127.0.0.1:41000")
+            client.child(SvcChildPhase.Opened, "127.0.0.1:50001", "")
+            expect(client.did("unlisten 9")).to_equal(true)
+            client.data_flushed(0)
+            expect(client.sent).to_equal("hello")
+            expect(client.data_close("transfer complete").slice(0, 3)).to_equal("226")
+
+    it "keeps the port open when the pump refuses a stranger":
+        val client = logged_in(false)
+        client.passive()
+        client.say("RETR a.txt")
+        expect(client.refused("127.0.0.2:41000")).to_equal("")
+        expect(client.did("unlisten 9")).to_equal(false)
+        client.data_open("127.0.0.1:41000")
+        client.data_flushed(0)
+        expect(client.sent).to_equal("hello")
+
+    it "says 425 at once when the pump refuses the client's own data connection":
+        val client = logged_in(false)
+        client.passive()
+        client.say("RETR a.txt")
+        expect(client.refused("127.0.0.1:41000").slice(0, 3)).to_equal("425")
+        expect(client.did("unlisten 9")).to_equal(true)
+
+    it "does not let a late connection end a running transfer":
+        val client = logged_in(false)
+        client.passive()
+        client.say("STOR new.txt")
+        client.data_open("127.0.0.1:41000")
+        client.child(SvcChildPhase.Opened, "127.0.0.1:50001", "")
+        val late = ftp_conn_session(client.shared, 2)
+        val on_open = late.on_open
+        on_open(SvcPeer(conn_id: 5, parent_id: 1, listener_id: 9, kind: client.key, peer_addr: "127.0.0.1:41001",
+            local_addr: "127.0.0.1:50001", opened_ms: client.now, socket: SvcSocket(fd: 9)), client.now)
+        val on_close = late.on_close
+        on_close("data port already used", client.now)
+        client.data_bytes("kept")
+        expect(client.data_close("peer_closed").slice(0, 3)).to_equal("226")
+
+    it "gives 425 at the deadline when only strangers came":
+        val client = logged_in(false)
+        client.passive()
+        client.say("RETR a.txt")
+        client.stranger()
+        expect(client.tick(30000).slice(0, 3)).to_equal("425")
+
+    it "listens inside the configured range on the address the client reached":
+        val client = logged_in(false)
+        client.say("PASV")
+        expect(client.did("listen 127.0.0.1:5000")).to_equal(true)
+        expect(client.listening()).to_contain("(127,0,0,1,195,81)")
+
+    it "uses a passive port once":
+        val client = logged_in(false)
+        client.passive()
+        client.data_open("127.0.0.1:41000")
+        client.child(SvcChildPhase.Opened, "127.0.0.1:50001", "")
+        expect(client.did("unlisten 9")).to_equal(true)
+
+    it "closes an unused passive port after 30 s":
+        val client = logged_in(false)
+        client.passive()
+        expect(client.did("deadline 1030000")).to_equal(true)
+        client.now = 1030000
+        client.told(SvcDeadline.Own)
+        expect(client.did("unlisten 9")).to_equal(true)
+        expect(client.say("RETR a.txt").slice(0, 3)).to_equal("425")
+
+    it "closes an unused passive port also after a burst of commands":
+        val client = fake_client(fake_shared(FakeWorld.new(), false), 0, "127.0.0.1")
+        client.login("alice")
+        client.passive()
+        var burst = ""
+        for i in 0..20:
+            burst = burst + "NOOP\r\n"
+        client.raw(burst)
+        client.tick(1)
+        expect(client.did("deadline 1030000")).to_equal(true)
+        client.tick(30000)
+        expect(client.did("unlisten 9")).to_equal(true)
+
+describe "ftpd over IPv6":
+    it "offers EPSV on the address the client reached, and no PASV":
+        val client = fake_client(fake_shared(FakeWorld.new(), true), 0, "[::1]")
+        client.login("alice")
+        expect(client.say("PASV").slice(0, 3)).to_equal("425")
+        expect(client.did("listen")).to_equal(false)
+        expect(client.say("EPSV 1").slice(0, 3)).to_equal("522")
+        client.say("EPSV 2")
+        expect(client.did("listen [::1]:5000")).to_equal(true)
+        expect(client.child(SvcChildPhase.Listening, "[::1]:50001", "")).to_contain("(|||50001|)")
+
+    it "takes a data connection from the control peer only":
+        for stranger in ["[::2]:41000", "[fe80::1]:41000", "127.0.0.1:41000", "[::ffff:127.0.0.1]:41000"]:
+            val client = fake_client(fake_shared(FakeWorld.new(), true), 0, "[::1]")
+            client.login("alice")
+            client.passive()
+            client.data_open(stranger)
+            expect(client.did("close data connection from another address")).to_equal(true)
+        val client = fake_client(fake_shared(FakeWorld.new(), true), 0, "[::1]")
+        client.login("alice")
+        client.passive()
+        client.data_open("[0:0:0:0:0:0:0:1]:41000")
+        expect(client.did("close")).to_equal(false)
+
+    it "checks EPRT like PORT":
+        val client = fake_client(fake_shared(FakeWorld.new(), true), 0, "[::1]")
+        client.login("alice")
+        client.say("TYPE I")
+        for bad in ["|2|::2|5000|", "|2|fe80::1|5000|", "|1|127.0.0.1|5000|", "|2|::1|22|", "|2|::ffff:127.0.0.1|5000|"]:
+            expect(client.say("EPRT " + bad).slice(0, 3)).to_equal("501")
+        expect(client.say("EPRT |2|::1|5000|").slice(0, 3)).to_equal("200")
+        client.say("RETR a.txt")
+        expect(client.did("connect [::1]:5000")).to_equal(true)
+
+    it "treats an IPv4 client of a dual-stack listener as an IPv4 client":
+        val client = fake_client(fake_shared(FakeWorld.new(), true), 0, "[::ffff:127.0.0.1]")
+        client.login("alice")
+        client.say("TYPE I")
+        client.say("PASV")
+        expect(client.did("listen 127.0.0.1:5000")).to_equal(true)
+        expect(client.child(SvcChildPhase.Listening, "127.0.0.1:50001", "")).to_contain("(127,0,0,1,195,81)")
+        client.data_open("127.0.0.1:41000")
+        expect(client.did("close")).to_equal(false)
+        expect(client.say("PORT 127,0,0,2,19,136").slice(0, 3)).to_equal("501")
+        expect(client.say("PORT 127,0,0,1,19,136").slice(0, 3)).to_equal("200")
+        client.say("RETR a.txt")
+        expect(client.did("connect 127.0.0.1:5000")).to_equal(true)

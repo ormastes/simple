@@ -87,6 +87,11 @@ pub(crate) fn seed_owner_globals(owner: &Arc<str>) {
     });
 }
 
+/// See `FLATTENED_OWNERS`.
+pub(crate) fn is_flattened_owner(owner: &str) -> bool {
+    FLATTENED_OWNERS.with(|cell| cell.borrow().contains(owner))
+}
+
 /// Reset every live store to its module-load value (module cache reuse).
 pub(crate) fn reset_owned_globals_from_initial() {
     let initial = MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| {
@@ -96,6 +101,7 @@ pub(crate) fn reset_owned_globals_from_initial() {
             .collect::<HashMap<_, _>>()
     });
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(initial));
+    FLATTENED_OWNERS.with(|cell| cell.borrow_mut().clear());
 }
 
 pub(crate) fn owner_bindings(owner: &str) -> Option<Arc<ModuleBindings>> {
@@ -1082,6 +1088,9 @@ thread_local! {
     pub(crate) static GLOBAL_DECLARED_SLOT_TYPES: RefCell<HashMap<(Option<String>, String), Type>> = RefCell::new(HashMap::new());
     /// Live globals keyed by their defining module.
     pub(crate) static MODULE_GLOBALS_BY_OWNER: RefCell<OwnedGlobals> = RefCell::new(Arc::new(HashMap::new()));
+    /// Every imported module whose globals or top-level statements the loader
+    /// put into the running entry unit: that unit runs them, once.
+    pub(crate) static FLATTENED_OWNERS: RefCell<std::collections::HashSet<Arc<str>>> = RefCell::new(std::collections::HashSet::new());
     /// Initial owner-qualified globals retained with the module cache.
     pub(crate) static MODULE_GLOBALS_INITIAL_BY_OWNER: RefCell<HashMap<Arc<str>, HashMap<String, Value>>> = RefCell::new(HashMap::new());
     /// Immutable filtered module environments keyed by owner.
@@ -1855,6 +1864,7 @@ pub fn clear_interpreter_state() {
     GLOBAL_DECLARED_SLOT_TYPES.with(|cell| cell.borrow_mut().clear());
     crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
+    FLATTENED_OWNERS.with(|cell| cell.borrow_mut().clear());
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_ENV_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| cell.borrow_mut().clear());
@@ -2513,6 +2523,7 @@ interpreter_thread_state! {
     global_impl_methods: HashMap<String, Vec<Arc<FunctionDef>>> = GLOBAL_IMPL_METHODS,
     function_overloads: HashMap<String, Vec<Arc<FunctionDef>>> = FUNCTION_OVERLOADS,
     last_eval_unit_functions: Vec<usize> = LAST_EVAL_UNIT_FUNCTIONS,
+    flattened_owners: std::collections::HashSet<Arc<str>> = FLATTENED_OWNERS,
     active_eval_owners: std::collections::HashSet<Arc<str>> = ACTIVE_EVAL_OWNERS,
     function_module_owner: HashMap<usize, Arc<str>> = FUNCTION_MODULE_OWNER,
     current_exec_module: Option<Arc<str>> = CURRENT_EXEC_MODULE,

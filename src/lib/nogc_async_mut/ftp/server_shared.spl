@@ -1,0 +1,335 @@
+# State shared by all connections of one FTP server: accounts, throttle, the
+# transfer channels and the budget for password checks.
+#
+# The pump keeps, at the end of an event, all that the sessions of that event
+# reach. A session that reached this object would make it walk the channels of
+# every other connection and all accounts, each time. So the servers of the
+# process are in a module table that is filled before the first event, and a
+# session has the number of its server. What an event changes here is numbers
+# and bytes in place; a channel is kept by the session of its slot.
+
+use std.common.account.{AccountStore, account_find, account_verify_password}
+use std.common.net.peer_address.{peer_limit_key}
+use std.nogc_async_mut.ftp.data_channel.{FtpChannel, fifo_text}
+use std.nogc_async_mut.ftp.server_files.{FtpFiles, ftp_host_files, ftp_peer_left}
+use std.nogc_async_mut.io.time_ops.{current_time_ms, time_now_nanos}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.pump_core.{PUMP_DENIALS_PER_SECOND}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+
+# @allow(primitive_api) reason: port numbers and one switch, checked where the configuration is read.
+pub struct FtpServerOptions:
+    passive_first: i64
+    passive_last: i64
+    active_mode: bool
+    stall_ms: i64
+    max_upload_bytes: i64                                   # 0 = no limit
+    min_free_bytes: i64
+
+# A login that has to wait longer than this for the throttle is refused.
+val LOGIN_HOLD_MS: i64 = 5000
+val LOGIN_WAITING_MAX: i64 = 32
+# Password checks running at a time, one per name and per address at most.
+val CHECKS_MAX: i64 = 32
+# How soon a login asks again for a free checker.
+val CHECK_AGAIN_MS: i64 = 100
+
+# An account may use this server only with this role, as sshd asks for its own.
+pub val FTP_ROLE: text = "ftp"
+
+# What a password check ended with, as the password pool says it. After Busy and
+# Unavailable the check was never started: the attempt goes back to the throttle.
+# NoResult was started, but nobody knows the answer: it does not count.
+pub enum FtpVerdict:
+    Match
+    NoMatch
+    Busy
+    Unavailable
+    NoResult
+
+# What the checker does with a request.
+pub enum FtpCheck:
+    Done(verdict: FtpVerdict)                               # checked at once, the pump stood still
+    Queued                                                  # FtpConn.on_password is called later
+
+pub enum FtpLogin:
+    Accepted
+    Refused                                                 # checked: wrong, unknown or disabled
+    NoRole                                                  # right password, but no role for this server
+    Wait(until_ms: i64)
+    Broken                                                  # the throttle cannot be saved
+    Busy                                                    # not checked: too many wait
+    Locked                                                  # not checked: too many failures, locked or a long delay
+    Checking                                                # the answer comes through answered
+    Unchecked                                               # no result; not a failed login
+
+# A password check that is running. It stays when its client leaves.
+class FtpPending:
+    job: i64                                                # 0 = not in use
+    peer: ByteFifo
+    name: ByteFifo
+
+var _servers: [FtpServerShared] = []
+
+# @allow(primitive_api) reason: the number FtpServerShared.new gave out.
+pub fn ftp_server(id: i64) -> FtpServerShared:
+    _servers[id]
+
+# @allow(primitive_api) reason: slot indexes, channel keys and clock values as the service pump delivers them.
+pub class FtpServerShared:
+    id: i64
+    options: FtpServerOptions
+    accounts: AccountStore
+    throttle: AuthThrottle
+    check: fn(i64, text, [u8]) -> FtpCheck                  # job, name, password
+    audit: fn(SvcAuditEvent) -> Result<(), text>
+    save_throttle: fn(AuthThrottle, i64) -> bool
+    new_files: fn(i64) -> FtpFiles
+    peer_left: fn(i64) -> bool                              # descriptor of a control connection; has its client closed it?
+    channels: [FtpChannel]                                  # by slot, see make_room
+    pending: [FtpPending]
+    jobs: i64                                               # number of the last job
+    waiting: i64
+    verify_free_ms: i64
+    failures_max: i64                                       # refused logins of one connection, see ftpd_pump
+    away_second: i64                                        # see turned_away
+    away: i64
+    away_untold: i64
+
+    # `throttle_path` receives the login throttle after every password check, so
+    # that a restart, also a provoked one, gives nobody fresh attempts.
+    static fn new(options: FtpServerOptions, accounts: AccountStore, throttle: AuthThrottle, throttle_path: text) -> FtpServerShared:
+        val run_id = ftp_random_below(1073741824)
+        val made = FtpServerShared(id: _servers.len(), options: options, accounts: accounts, throttle: throttle,
+            check: \job, name, password: FtpCheck.Done(if account_verify_password(accounts, name, password): FtpVerdict.Match else: FtpVerdict.NoMatch),
+            audit: \event: svc_audit(event, current_time_ms()),
+            save_throttle: \state, now: state.save(throttle_path, now),
+            new_files: \slot: ftp_host_files(slot, run_id),
+            peer_left: \fd: ftp_peer_left(fd),
+            channels: [], pending: _no_checks(), jobs: 0, waiting: 0, verify_free_ms: 0, failures_max: 6,
+            away_second: 0, away: 0, away_untold: 0)
+        _servers.push(made)
+        made
+
+    # Decides one login attempt, or hands it to the checker as job self.jobs.
+    # The throttle is asked first; a refusal by it runs no check. A guess
+    # counts when its check ends, so a name and an address have one at a time.
+    # A check that is done at once stops the pump for about 0.4 s. After one the
+    # next waits as long as it took: checks use at most half of the time.
+    # `held` tells whether this connection is already counted as waiting.
+    me login(peer_addr: text, name: text, password: [u8], held: bool, now_ms: i64) -> FtpLogin:
+        val delay = self.throttle.delay_ms(peer_addr, name, now_ms)
+        if delay < 0 or delay > LOGIN_HOLD_MS:
+            return FtpLogin.Locked
+        var at = now_ms + delay
+        if self.verify_free_ms > at:
+            at = self.verify_free_ms
+        val row = self._free_check(peer_addr, name)
+        if row < 0 and now_ms + CHECK_AGAIN_MS > at:
+            at = now_ms + CHECK_AGAIN_MS
+        if at > now_ms:
+            return self._wait(at, held)
+        # Asked last, so that a grant is only taken for a check that starts
+        # now: a row of `pending` is a grant that answered 0.
+        val more = self.throttle.grant(peer_addr, name, now_ms)
+        if more < 0:
+            return FtpLogin.Locked
+        if more > 0:
+            return self._wait(now_ms + more, held)
+        val start = time_now_nanos()
+        self.jobs = self.jobs + 1
+        self.pending[row].job = self.jobs
+        self.pending[row].peer.append(peer_addr.bytes())
+        self.pending[row].name.append(name.bytes())
+        val check = self.check
+        match check(self.jobs, name, password):
+            case FtpCheck.Queued: return FtpLogin.Checking
+            case FtpCheck.Done(verdict):
+                val result = self.answered(self.jobs, verdict, now_ms + (time_now_nanos() - start) / 1000000)
+                self.verify_free_ms = now_ms + 2 * ((time_now_nanos() - start) / 1000000)
+                return result
+
+    # Audits a login that was refused without a check. That costs the client
+    # nothing, so the entries are limited like the denials of the pump, or a
+    # flood would fill the disk; the next one tells how many were left out.
+    me turned_away(peer_addr: text, name: text, outcome: text, why: text, now_ms: i64):
+        val second = now_ms / 1000
+        if second != self.away_second:
+            self.away_second = second
+            self.away = 0
+        self.away = self.away + 1
+        if self.away > PUMP_DENIALS_PER_SECOND:
+            self.away_untold = self.away_untold + 1
+            return
+        var reason = why
+        if self.away_untold > 0:
+            reason = "{why} suppressed:{self.away_untold}"
+            self.away_untold = 0
+        val store = self.audit
+        # The login is refused anyway, a missing entry changes nothing.
+        store(SvcAuditEvent(service: "ftpd", peer_addr: peer_addr, principal: name, action: "auth", target: "",
+            outcome: outcome, reason: reason))
+
+    fn _wait(at_ms: i64, held: bool) -> FtpLogin:
+        if not held and self.waiting >= LOGIN_WAITING_MAX:
+            return FtpLogin.Busy
+        FtpLogin.Wait(at_ms)
+
+    # A row for a check of this name from this address; -1 while there is one
+    # running for either, or no row left.
+    fn _free_check(peer_addr: text, name: text) -> i64:
+        val host = peer_limit_key(peer_addr)
+        var free = -1
+        for i in 0..self.pending.len():
+            if self.pending[i].job == 0:
+                free = i
+            elif fifo_text(self.pending[i].name) == name or peer_limit_key(fifo_text(self.pending[i].peer)) == host:
+                return -1
+        free
+
+    # Records an attempt; false when that could not be stored.
+    me _count(peer_addr: text, name: text, known: bool, now_ms: i64) -> bool:
+        # A missing role is a failure too: the pace of further tries must not
+        # tell that the password was right.
+        self.throttle.record(peer_addr, name, known and self.has_role(name), now_ms)
+        val save = self.save_throttle
+        save(self.throttle, now_ms)
+
+    # The checker's answer to a job; every job gets at most one, here or in late.
+    # This is the one place that turns an answer into what the throttle counts.
+    me answered(job: i64, verdict: FtpVerdict, now_ms: i64) -> FtpLogin:
+        val row = self._row_of(job)
+        if row < 0:
+            return FtpLogin.Unchecked
+        val peer_addr = fifo_text(self.pending[row].peer)
+        val name = fifo_text(self.pending[row].name)
+        self._end_check(row)
+        match verdict:
+            case FtpVerdict.Busy:
+                self.throttle.release(peer_addr, name, now_ms)
+                return FtpLogin.Wait(now_ms + CHECK_AGAIN_MS)
+            case FtpVerdict.Unavailable:
+                self.throttle.release(peer_addr, name, now_ms)
+                return FtpLogin.Unchecked
+            # Counts nothing. When the checker tells why, a check during which it
+            # crashed or ran out of time becomes a failure of the address here
+            # (record_cancelled), never of the account.
+            case FtpVerdict.NoResult: return FtpLogin.Unchecked
+            case FtpVerdict.NoMatch: return if self._count(peer_addr, name, false, now_ms): FtpLogin.Refused else: FtpLogin.Broken
+            case FtpVerdict.Match:
+                if not self._count(peer_addr, name, true, now_ms):
+                    return FtpLogin.Broken
+                return if self.has_role(name): FtpLogin.Accepted else: FtpLogin.NoRole
+
+    # The answer to a job whose client has left. A wrong password counts as
+    # always, or one address could keep a name waiting for ever by hanging up;
+    # a right one counts nothing, for nobody has logged in.
+    me late(job: i64, verdict: FtpVerdict, now_ms: i64):
+        val row = self._row_of(job)
+        if row < 0:
+            return
+        val peer_addr = fifo_text(self.pending[row].peer)
+        val name = fifo_text(self.pending[row].name)
+        if verdict == FtpVerdict.Match:
+            self._end_check(row)
+        else:
+            self.answered(job, verdict, now_ms)
+        val store = self.audit
+        # Nothing is left that a missing entry could refuse.
+        store(SvcAuditEvent(service: "ftpd", peer_addr: peer_addr, principal: name, action: "auth", target: "",
+            outcome: if verdict == FtpVerdict.NoMatch: "denied" else: "error", reason: "client left"))
+
+    fn _row_of(job: i64) -> i64:
+        for i in 0..self.pending.len():
+            if job != 0 and self.pending[i].job == job:
+                return i
+        -1
+
+    me _end_check(row: i64):
+        self.pending[row].job = 0
+        self.pending[row].peer.clear()
+        self.pending[row].name.clear()
+
+    fn has_role(name: text) -> bool:
+        match account_find(self.accounts, name):
+            case Some(record): record.roles.contains(FTP_ROLE)
+            case None: false
+
+    # A free port of the passive range, from a random start so that the next
+    # port cannot be guessed; 0 when all are in use or there is no entropy.
+    fn pick_port() -> i64:
+        val count = self.options.passive_last - self.options.passive_first + 1
+        val start = ftp_random_below(count)
+        if start < 0:
+            return 0
+        var i = 0
+        while i < count:
+            val port = self.options.passive_first + (start + i) % count
+            if not self.port_used(port):
+                return port
+            i = i + 1
+        0
+
+    fn port_used(port: i64) -> bool:
+        for channel in self.channels:
+            if channel.key != 0 and not channel.active and not channel.connected and channel.port == port:
+                return true
+        false
+
+    # The channel a data connection of this kind belongs to; -1 when the
+    # transfer is over.
+    fn channel_of(kind: i64) -> i64:
+        val slot = kind % 65536 - 1
+        if slot >= 0 and slot < self.channels.len() and self.channels[slot].key == kind: slot else: -1
+
+    # Before the first event: the table must not grow during one, see above.
+    me make_room(slots: i64):
+        val unused = self._new_channel(self.channels.len())
+        while self.channels.len() < slots:
+            self.channels.push(unused)
+
+    me add_slot(slot: i64) -> FtpChannel:
+        self.make_room(slot + 1)
+        val channel = self._new_channel(slot)
+        self.channels[slot] = channel
+        channel
+
+    fn _new_channel(slot: i64) -> FtpChannel:
+        val new_files = self.new_files
+        FtpChannel.new(new_files(slot), self.options.stall_ms, self.options.max_upload_bytes, self.options.min_free_bytes)
+
+fn _no_checks() -> [FtpPending]:
+    var out: [FtpPending] = []
+    while out.len() < CHECKS_MAX:
+        out.push(FtpPending(job: 0, peer: ByteFifo.with_capacity(128), name: ByteFifo.with_capacity(255)))
+    out
+
+# 32 random bits modulo `bound`: uniform enough for ports and names. -1 when
+# the system has no entropy to give.
+fn ftp_random_below(bound: i64) -> i64:
+    val digits = random_hex(4) ?? ""
+    if digits == "":
+        return -1
+    var value = 0
+    for byte in ftp_hex_bytes(digits):
+        value = value * 256 + byte.to_i64()
+    value % bound
+
+pub fn ftp_hex_bytes(digits: text) -> [u8]:
+    """The bytes of lower-case hexadecimal digits; none when it is anything else."""
+    var out: [u8] = []
+    var high = 0
+    for i in 0..digits.byte_len():
+        val c = digits.byte_at(i) as i64
+        val digit = if c >= 48 and c <= 57: c - 48 elif c >= 97 and c <= 102: c - 87 else: -1
+        if digit < 0:
+            return []
+        if i % 2 == 0:
+            high = digit
+        else:
+            out.push((high * 16 + digit).to_u8())
+    out
+
+export FtpServerShared, FtpServerOptions, ftp_server, ftp_hex_bytes, FtpLogin, FtpCheck, FtpVerdict, FTP_ROLE

@@ -1,0 +1,342 @@
+"""
+## Purpose and audience
+Purpose: Prove who gets in: accounts, throttle before the password check, audit before the reply, no state left on a reused slot.
+Audience: authors and reviewers of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.nogc_async_mut.net_service.pump_types.{SvcChildPhase}
+use .ftpd_fixture.{FakeWorld, FakeClient, fake_shared, fake_client, shared_conn}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+
+fn code(reply: text) -> text:
+    reply.slice(0, 3)
+
+# A saved table without a free row, written row by row: 120 bytes each, with the
+# key at 0, the kind at 16 (1 = address), then failures at 24, the first at 32,
+# the last at 40 and the end of the lock at 48. Three quarters are locked,
+# among them `host`; nobody else has these keys.
+fn full_table(throttle: AuthThrottle, host: text, now_ms: i64) -> [u8]:
+    var out = throttle.export_bytes(now_ms)[0:23]
+    val key = throttle._key(1, host)
+    for row in 0..16:
+        for k in 0..16:
+            out.push(if row == 0: key[k] else: (row * 16 + k).to_u8())
+        for k in 0..8:
+            out.push(if k == 0: 1u8 else: 0u8)
+        put_number(out, if row < 12: 10 else: 1)
+        put_number(out, now_ms - 1000)
+        put_number(out, now_ms - 1000)
+        put_number(out, if row < 12: now_ms + 900000 else: 0)
+        for k in 0..64:
+            out.push(0u8)
+    out
+
+fn put_number(out: [u8], value: i64):
+    var rest = value
+    for k in 0..8:
+        out.push((rest % 256).to_u8())
+        rest = rest / 256
+
+describe "ftpd login":
+    it "accepts the right password and nothing else":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        val good = fake_client(shared, 0, "127.0.0.1")
+        expect(good.login("alice").slice(0, 3)).to_equal("230")
+        expect(good.did("auth alice")).to_equal(true)
+        val bad = fake_client(shared, 2, "127.0.0.2")
+        bad.say("USER alice")
+        expect(code(bad.pass_word("nope"))).to_equal("530")
+        expect(world.audited("auth alice  denied attempt 1")).to_equal(true)
+        expect(code(bad.say("PWD"))).to_equal("530")
+
+    it "refuses anonymous and an account whose home is missing":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER anonymous")
+        expect(code(client.say("PASS me@example.org"))).to_equal("530")
+        val lost = fake_client(shared, 2, "127.0.0.2")
+        expect(code(lost.login("lost"))).to_equal("530")
+        expect(world.audited("login lost /missing error home is not available")).to_equal(true)
+        expect(world.audit_lines.len()).to_equal(2)
+
+    it "needs the role ftp and does not tell the client":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        val wrong = fake_client(shared, 2, "127.0.0.3")
+        wrong.say("USER bob")
+        expect(client.login("shell")).to_equal(wrong.pass_word("no"))
+        expect(world.audited("login shell /home/shell denied role ftp")).to_equal(true)
+        # One entry each: a second one takes time that would tell it as well.
+        expect(world.audit_lines.len()).to_equal(2)
+        # It counts as a failure: a faster second try would tell the password was right.
+        expect(shared.throttle.delay_ms("127.0.0.1:1", "shell", client.now) > 0).to_equal(true)
+
+    it "answers 530 to commands before login and refuses TLS":
+        val client = fake_client(fake_shared(FakeWorld.new(), false), 0, "127.0.0.1")
+        for line in ["PWD", "LIST", "RETR a.txt", "STOR x", "DELE a.txt", "PASV", "EPSV", "PORT 127,0,0,1,200,10", "XYZZY"]:
+            expect(code(client.say(line))).to_equal("530")
+        expect(client.did("listen")).to_equal(false)
+        expect(code(client.say("AUTH TLS"))).to_equal("502")
+        expect(code(client.say("PASS x"))).to_equal("503")
+
+    it "asks the throttle before it checks a password":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS nope")
+        # Only the wait for the throttle counts here, not the time the fake check
+        # took on a loaded host (see pass_word).
+        shared.verify_free_ms = 0
+        expect(world.verify_calls).to_equal(1)
+        expect(client.say("PASS nope")).to_equal("")
+        expect(world.verify_calls).to_equal(1)
+        expect(client.did("deadline 1001")).to_equal(true)
+        # The pump moves the time limit of the whole login by the same delay.
+        expect(client.did("logindelay ")).to_equal(true)
+        client.now = client.now + 1100
+        client.tick(0)
+        expect(code(client.out)).to_equal("530")
+        expect(world.verify_calls).to_equal(2)
+
+    it "refuses a locked address without a check, the right password included":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        var i = 0
+        while i < 10:
+            shared.throttle.record("127.0.0.1:1", "x{i}", false, 1000000)
+            i = i + 1
+        val client = fake_client(shared, 0, "127.0.0.1")
+        expect(code(client.login("alice"))).to_equal("421")
+        expect(client.did("close ")).to_equal(true)
+        expect(world.audited("auth alice  denied too many failed logins")).to_equal(true)
+        expect(world.verify_calls).to_equal(0)
+        expect(code(fake_client(shared, 2, "127.0.0.2").login("alice"))).to_equal("230")
+
+    it "writes few audit entries however often a locked address comes back":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        for i in 0..10:
+            shared.throttle.record("127.0.0.1:1", "x{i}", false, 1000000)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        val guesses = "USER alice\r\n" + "PASS no\r\n".repeat(6)
+        for i in 0..50:
+            client.reopen("127.0.0.1")
+            # The first refusal ends the connection; the other guesses are not read.
+            expect(client.raw(guesses).split("421 ").len()).to_equal(2)
+        expect(world.audit_lines.len()).to_equal(20)
+        expect(world.verify_calls).to_equal(0)
+
+    it "ends the connection after the configured number of wrong passwords":
+        val shared = fake_shared(FakeWorld.new(), false)
+        shared.failures_max = 2
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        expect(code(client.pass_word("no"))).to_equal("530")
+        expect(client.did("close ")).to_equal(false)
+        client.now = client.now + 60000
+        expect(code(client.pass_word("no"))).to_equal("530")
+        expect(client.did("close max_auth_attempts")).to_equal(true)
+        expect(client.say("NOOP")).to_equal("")
+        client.reopen("127.0.0.2")
+        client.say("USER bob")
+        expect(code(client.pass_word("no"))).to_equal("530")
+        expect(client.did("close ")).to_equal(false)
+
+    it "serves clients with a full table and keeps its locks":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        shared.throttle = AuthThrottle.with_rows(10, 600000, 900000, [], 16)
+        expect(shared.throttle.import_bytes(full_table(shared.throttle, "127.0.0.9", 1000000), 1000000)).to_equal(16)
+        expect(shared.throttle.count()).to_equal(16)
+        expect(code(fake_client(shared, 0, "127.0.0.1").login("alice"))).to_equal("230")
+        val wrong = fake_client(shared, 2, "127.0.0.2")
+        wrong.say("USER bob")
+        expect(code(wrong.pass_word("no"))).to_equal("530")
+        expect(shared.throttle.delay_ms("127.0.0.2:5", "x", wrong.now) > 0).to_equal(true)
+        val calls = world.verify_calls
+        expect(code(fake_client(shared, 4, "127.0.0.9").login("alice"))).to_equal("421")
+        expect(world.verify_calls).to_equal(calls)
+        expect(shared.throttle.locked_rows()).to_equal(12)
+
+    it "lets new addresses in after a damaged throttle, one check a second":
+        val shared = fake_shared(FakeWorld.new(), false)
+        expect(shared.throttle.import_bytes([1u8, 2u8, 3u8], 1000000)).to_equal(-1)
+        var inside = 0
+        for n in 0..3:
+            val client = fake_client(shared, 2 * n, "127.0.0.{n + 1}")
+            client.now = 1000000 + 1500 * n
+            client.say("USER alice")
+            shared.verify_free_ms = 0
+            var answer = client.say("PASS pw-alice")
+            var waits = 0
+            while answer == "" and waits < 5:
+                answer = client.tick(1000)
+                waits = waits + 1
+            if code(answer) == "230": inside = inside + 1
+        expect(inside).to_equal(3)
+        # Two at the same moment: the second one waits.
+        val first = fake_client(shared, 6, "127.0.0.7")
+        val second = fake_client(shared, 8, "127.0.0.8")
+        first.now = 1020000
+        second.now = 1020000
+        first.say("USER alice")
+        second.say("USER bob")
+        first.say("PASS nope")
+        shared.verify_free_ms = 0
+        expect(second.say("PASS pw-bob")).to_equal("")
+
+    it "saves the throttle after every password check, before the reply":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS nope")
+        expect(world.saves).to_equal(1)
+        world.save_fails = true
+        client.now = client.now + 5000
+        expect(code(client.login("alice"))).to_equal("421")
+        expect(client.did("auth ")).to_equal(false)
+        expect(world.audited("auth alice")).to_equal(true)
+
+    it "spaces password checks over all addresses":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        shared.verify_free_ms = 1000400
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        expect(client.say("PASS pw-alice")).to_equal("")
+        expect(world.verify_calls).to_equal(0)
+        expect(client.did("deadline 1000400")).to_equal(true)
+        expect(shared.waiting).to_equal(1)
+        client.close("peer_closed")
+        expect(shared.waiting).to_equal(0)
+        shared.waiting = 32
+        val late = fake_client(shared, 2, "127.0.0.2")
+        late.say("USER alice")
+        expect(code(late.say("PASS pw-alice"))).to_equal("421")
+        expect(late.did("close")).to_equal(true)
+
+describe "ftpd audit":
+    it "refuses the login when its entry cannot be stored":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        world.audit_fails = true
+        expect(code(client.login("alice"))).to_equal("421")
+        expect(client.did("auth ")).to_equal(false)
+
+    it "does not answer a refused login whose entry cannot be stored":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        world.audit_fails = true
+        val wrong = fake_client(shared, 0, "127.0.0.1")
+        wrong.say("USER alice")
+        val answer = wrong.pass_word("no")
+        expect(code(answer)).to_equal("421")
+        expect(answer.contains("530")).to_equal(false)
+        expect(wrong.did("close audit failed")).to_equal(true)
+        val role = fake_client(shared, 2, "127.0.0.2")
+        expect(role.login("shell")).to_equal(answer)
+        expect(role.did("close audit failed")).to_equal(true)
+        val home = fake_client(shared, 4, "127.0.0.3")
+        expect(home.login("lost")).to_equal(answer)
+        expect(home.did("close audit failed")).to_equal(true)
+
+    it "refuses every change and transfer when its entry cannot be stored":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        client.say("RNFR a.txt")
+        world.audit_fails = true
+        expect(code(client.say("RNTO b.txt"))).to_equal("451")
+        expect(code(client.say("DELE a.txt"))).to_equal("451")
+        expect(code(client.say("MKD new"))).to_equal("451")
+        expect(code(client.say("RMD d"))).to_equal("451")
+        client.passive()
+        expect(code(client.say("RETR a.txt"))).to_equal("451")
+        client.passive()
+        expect(code(client.say("STOR a.txt"))).to_equal("451")
+        expect(world.names.join(" ")).to_equal("/d/ /a.txt")
+
+    it "does not publish an upload whose result cannot be recorded":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        client.passive()
+        client.say("STOR up.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("data")
+        world.audit_fails = true
+        expect(code(client.data_close("peer_closed"))).to_equal("451")
+        expect(world.find("/up.txt")).to_equal(-1)
+
+    it "records logins, transfers, deletes, renames and escapes":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("RNFR a.txt")
+        client.say("RNTO b.txt")
+        client.say("DELE b.txt")
+        client.say("DELE ../../x")
+        expect(world.audited("login alice /home/alice ok")).to_equal(true)
+        expect(world.audited("rename alice /a.txt begin to /b.txt")).to_equal(true)
+        expect(world.audited("delete alice /b.txt ok")).to_equal(true)
+        expect(world.audited("delete alice ../../x denied")).to_equal(true)
+
+describe "ftpd slot reuse":
+    it "starts from nothing after another user's connection":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, true)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        client.say("CWD d")
+        client.say("RNFR /a.txt")
+        client.say("REST 3")
+        client.say("PORT 127,0,0,1,200,10")
+        client.close("peer_closed")
+        client.host = "127.0.0.2"
+        client.open()
+        expect(code(client.say("PWD"))).to_equal("530")
+        expect(code(client.say("RNTO /stolen"))).to_equal("530")
+        expect(code(client.say("PASS pw-alice"))).to_equal("503")
+        expect(client.login("bob").slice(0, 3)).to_equal("230")
+        expect(client.say("PWD")).to_contain("\"/\"")
+        expect(code(client.say("RNTO /stolen"))).to_equal("503")
+        expect(code(client.say("SIZE a.txt"))).to_equal("550")
+        client.say("TYPE I")
+        expect(code(client.say("RETR a.txt"))).to_equal("425")
+        client.passive()
+        client.say("RETR a.txt")
+        client.data_open("127.0.0.2:41000")
+        expect(client.sent).to_equal("hello")
+
+    it "wipes the password and command buffers at close":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        shared.verify_free_ms = 2000000
+        val conn = shared_conn(shared)
+        val on_bytes = conn.session.on_bytes
+        on_bytes("USER alice\r\nPASS secret\r\nNOOP".bytes(), 1000000)
+        expect(conn.dirty()).to_equal(true)
+        val on_close = conn.session.on_close
+        on_close("peer_closed", 1000000)
+        expect(conn.dirty()).to_equal(false)
+
+    it "closes a data connection of an earlier transfer":
+        val shared = fake_shared(FakeWorld.new(), false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.login("alice")
+        client.passive()
+        val old = client.key
+        client.passive()
+        client.key = old
+        client.data_open("127.0.0.1:41000")
+        expect(client.did("close transfer is over")).to_equal(true)
