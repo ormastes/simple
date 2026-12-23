@@ -179,3 +179,16 @@ Needs an owner decision, not attempted. At release/1.0.0 c8c3e7bc4f1, Linux aarc
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_class_name_multibyte_spec.spl`: `6 total, 6 passed, 0 failed`.
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_backend_fallback_reason_spec.spl`: `3 total, 3 passed, 0 failed`.
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_renderer_duplicate_public_entry_binding_spec.spl`: `2 total, 2 passed, 0 failed`.
+
+## 2026-12-23 — painters removed; do not re-add them
+
+The painters added on 2026-11-27 drew a hardcoded picture for any page whose
+markup carried one of the seven class names, so a page never showed its own
+content. They are deleted and the class names are ordinary again. The seven
+scenarios now assert the page itself: its own background, its text ink, and
+pixels equal to the same page without the class.
+
+The Node/Bun/Electron bitmap gates (`scripts/check/check-*-simple-web-engine2d-*`)
+compare against `tools/node-render-bitmap/simple_web_engine2d_fixture.js`, which
+draws the same pictures. They were not run; expect those scenes to differ until
+that fixture renders the HTML too.
