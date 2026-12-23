@@ -170,7 +170,7 @@ if (mode === "scene") {
   const EFFECTS = [
     { name: "window_open", clip: [396, 202, 768, 608], end: [450, 160], trigger: `document.querySelector("#win_editor").classList.add("opening");` },
     { name: "tab_pill", clip: [596, 264, 264, 50], end: [610, 160], runtime: true, trigger: `window.dispatchEvent(new Event("simple-render")); ${raf2} { const items = document.querySelectorAll("#scene_seg .segment-item"); items[0].classList.remove("segment-active"); items[2].classList.add("segment-active"); } window.dispatchEvent(new Event("simple-render"));` },
-    { name: "toggle", clip: [856, 264, 130, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
+    { name: "toggle", clip: [836, 264, 150, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
     { name: "button_press", clip: [972, 260, 96, 58], end: [200, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-pressed", "true");` },
     { name: "menu", clip: [136, 586, 232, 166], end: [200, 90], trigger: restart("#scene_menu") },
     { name: "toast", clip: [1112, 724, 312, 96], end: [450, 160], trigger: restart("#scene_toast") },
