@@ -8,6 +8,10 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Previous status:** OPEN
 **Found:** 2026-08-04
+**Correction 2026-12-23:** "code that was never written" is not true for most of them. The census of 2026-11-30 below
+found that `fcbec1c3b62` and `e9da588ee61` set the modules aside (its date 2026-08-30 is wrong, the commits are from
+2026-08-27). The commits, the refs that keep them and the full list for all of `test/` are in
+`specs_import_modules_missing_from_tree_2026-12-23.md`.
 **Severity:** medium — these are not broken tests, they are tests for code that
 was never written; they cost a red suite and hide the specs that fail for a
 real reason
