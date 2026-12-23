@@ -1,0 +1,142 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `x?` on an Optional or Result in a Unit-signature function emits a bare Ret
+
+Reproducer and prevention for
+`cranelift_try_on_optional_in_unit_function_refused_2026-12-23`:
+`lower_try_expr` ended the absent/Err branch with `terminate_return(Some(...))`
+even when the enclosing function (or closure block such as `describe`/`it`)
+had a `Unit` MIR signature, which the Cranelift verifier rejects with
+`arguments of return must match function signature`.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn try_ret_shapes_of(source: text, fn_name: text) -> text:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var out = ""
+    for e in mir_lowering.errors:
+        out = out + "mir: " + e.message + "\n"
+    for entry in mir.functions.values():
+        if entry.name == fn_name or entry.name.ends_with("." + fn_name):
+            for block in entry.blocks:
+                match block.terminator:
+                    case MirTerminator.Ret(value):
+                        if value.?:
+                            out = out + "ret-value\n"
+                        else:
+                            out = out + "ret-void\n"
+                    case _:
+                        ()
+    out
+
+fn try_all_closure_ret_shapes(source: text) -> text:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var out = ""
+    for entry in mir.functions.values():
+        if entry.signature.return_type.kind == MirTypeKind.Unit and entry.name != "main":
+            for block in entry.blocks:
+                match block.terminator:
+                    case MirTerminator.Ret(value):
+                        if value.?:
+                            out = out + entry.name + ":ret-value\n"
+                        else:
+                            out = out + entry.name + ":ret-void\n"
+                    case _:
+                        ()
+    out
+
+describe "try operator in a Unit-signature function":
+    it "lowers Option `?` in a Unit function to Ret(None), never Ret(Some)":
+        val src = file_read("test/fixtures/repro/vpclean_l3/try_optional_in_unit_fn.spl")
+        val shapes = try_ret_shapes_of(src, "show")
+        expect(shapes.contains("ret-void")).to_equal(true)
+        expect(shapes.contains("ret-value")).to_equal(false)
+
+    it "lowers Result `?` in a Unit function to Ret(None), never Ret(Some)":
+        val src =
+            "fn grab(ok: bool) -> Result<i64, text>:\n" +
+            "    if ok: Ok(7) else: Err(\"no\")\n" +
+            "fn show(ok: bool):\n" +
+            "    val x = grab(ok)?\n" +
+            "    print \"x=\{x}\"\n" +
+            "fn main():\n" +
+            "    show(true)\n"
+        val shapes = try_ret_shapes_of(src, "show")
+        expect(shapes.contains("ret-void")).to_equal(true)
+        expect(shapes.contains("ret-value")).to_equal(false)
+
+    it "lowers Option `?` inside a Unit closure block to Ret(None)":
+        val src =
+            "fn some(v: i64) -> i64?:\n" +
+            "    if v > 0: Some(v) else: None\n" +
+            "fn run(f: fn()):\n" +
+            "    f()\n" +
+            "fn main():\n" +
+            "    run:\n" +
+            "        val x = some(4)?\n" +
+            "        print \"x=\{x}\"\n"
+        val shapes = try_all_closure_ret_shapes(src)
+        expect(shapes.contains("ret-void")).to_equal(true)
+        expect(shapes.contains("ret-value")).to_equal(false)
+
+    it "keeps Ret(Some) for Option `?` in an Option-returning function":
+        val src =
+            "fn some(v: i64) -> i64?:\n" +
+            "    if v > 0: Some(v) else: None\n" +
+            "fn forward(v: i64) -> i64?:\n" +
+            "    val x = some(v)?\n" +
+            "    Some(x + 1)\n" +
+            "fn main():\n" +
+            "    val _ = forward(4)\n"
+        val shapes = try_ret_shapes_of(src, "forward")
+        expect(shapes.contains("ret-value")).to_equal(true)
+        expect(shapes.contains("ret-void")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("runs try_optional_in_unit_fn.spl natively and returns early on None", "the link line uses Linux linker flags")
+    else:
+        it "runs try_optional_in_unit_fn.spl natively and returns early on None":
+            val src =
+                "fn some(v: i64) -> i64?:\n" +
+                "    if v > 0: Some(v) else: None\n" +
+                "fn show(v: i64):\n" +
+                "    val x = some(v)?\n" +
+                "    print \"x=\{x}\"\n" +
+                "fn main():\n" +
+                "    show(4)\n" +
+                "    show(0)\n" +
+                "    print \"done\"\n"
+            expect(native_program_output(src, "try_opt_unit_fn")).to_equal("x=4\ndone\n")
