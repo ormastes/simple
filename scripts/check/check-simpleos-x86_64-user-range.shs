@@ -1,0 +1,113 @@
+#!/bin/sh
+# An x86_64 SimpleOS program can place pages only in the user window
+# [0x40000000,0x50000000) or the high range [0x8000000000,0x800000000000),
+# never over the kernel, and its pages are its own.
+# Needs SIMPLE_BIN: a compiler that can native-build a freestanding kernel.
+# PASS exit 0 / FAIL exit 1 / ERROR exit 2: nothing was checked.
+set -eu
+cd "$(dirname "$0")/../.."
+arch=examples/09_embedded/simple_os/arch/x86_64
+out=${OUT_DIR:-build/verify/simpleos-x86_64-user-range}
+simple=${SIMPLE_BIN:-bin/simple}
+qemu=${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}
+for tool in "$simple" llvm-objcopy "$qemu"; do
+    command -v "$tool" >/dev/null || { echo "ERROR - nothing was checked: no $tool" >&2; exit 2; }
+done
+mkdir -p "$out/gen/generated"
+work=$(mktemp -d "$out/run.XXXXXX")
+echo "Evidence directory: $work"
+cat > "$out/gen/generated/simpleos_log_config.spl" <<'SPL'
+val SIMPLEOS_LOG_COMPILED: bool = false
+
+fn simpleos_log_compile_enabled() -> bool:
+    SIMPLEOS_LOG_COMPILED
+
+fn simpleos_log_compile_mode_name() -> text:
+    if SIMPLEOS_LOG_COMPILED:
+        return "on"
+    "off"
+SPL
+if ! SIMPLE_BOOTSTRAP=1 SIMPLE_LIB="$PWD/src" SIMPLE_OS_LOG_MODE=off \
+    SIMPLE_ALLOW_FREESTANDING_STUBS=1 "$simple" native-build \
+    --source "$out/gen" --source src/os --source src/lib --source "$arch" \
+    --backend cranelift --cpu x86-64-v1 --opt-level=aggressive --log off \
+    --entry-closure --cache-dir "$out/cache" --entry "$arch/user_range_probe_entry.spl" \
+    --target x86_64-unknown-none --linker-script "$arch/linker.ld" \
+    -o "$work/probe64.elf" > "$work/build.log" 2>&1; then
+    tail -n 15 "$work/build.log" >&2
+    echo "ERROR - nothing was checked: the probe kernel did not build" >&2
+    exit 2
+fi
+# QEMU loads only 32-bit multiboot files; the code in it stays 64-bit.
+llvm-objcopy -O elf32-i386 "$work/probe64.elf" "$work/probe.elf"
+log=$work/serial.log
+: > "$log"
+timeout "${BOOT_TIMEOUT:-120}" "$qemu" -machine q35 -cpu qemu64 -m 2G -display none \
+    -nodefaults -monitor none -no-reboot -serial "file:$log" -kernel "$work/probe.elf" 2>/dev/null &
+guest=$!
+trap 'kill "$guest" 2>/dev/null || true' EXIT
+# The last launch never returns to the kernel; its exit(7) is the end marker.
+while kill -0 "$guest" 2>/dev/null; do
+    sed '1,/^RANGE_DONE/d' "$log" | grep -aFq '[sc] n=0 a0=0x7' && break
+    sleep 1
+done
+kill "$guest" 2>/dev/null || true
+grep -a '^RANGE' "$log" | tr -d '\r' > "$work/actual"
+cat > "$work/expected" <<'EOF'
+RANGE kernel-in-window: refused
+RANGE unsafe low: refused
+RANGE unsafe rw: false
+RANGE unsafe in: false
+RANGE unsafe high: mapped
+RANGE safe RAM ends inside: false
+RANGE safe RAM ends below: true
+RANGE safe 2G: true
+RANGE frames already used: false
+RANGE firmware: inside=true below=false above=false usable=false
+RANGE window: admitted
+RANGE window: ran taken=1 rc=7
+RANGE high: admitted
+RANGE high: ran taken=1 rc=7
+RANGE kernel: refused
+RANGE crossing: refused
+RANGE map 0x1000: refused
+RANGE map 0x3FFFF000: refused
+RANGE map 0x40000000: mapped
+RANGE map 0x4FFFF000: mapped
+RANGE map 0x50000000: refused
+RANGE map 0x7FFFFFF000: refused
+RANGE map 0x8000000000: mapped
+RANGE map 0xBFFFFFF000: mapped
+RANGE map 0xC000000000: refused
+RANGE map 0xFFFFFFF000: refused
+RANGE map 0x10000000000: mapped
+RANGE map 0x7FFFFFFFF000: mapped
+RANGE map_in 0x600000: false
+RANGE map_rw 0x1000: false
+RANGE isolation: own=true other=false root=false
+RANGE teardown frees: 2
+RANGE root user 0x8000000: refused
+RANGE root user 0x40000000: refused
+RANGE root user 0x200000000: refused
+RANGE root kernel 0x8000000: refused
+RANGE root unmap 0x8000000: false
+RANGE root protect 0x8000000: -14
+RANGE mmap hint 0x8000000: false
+RANGE mmap auto: true protect=0
+RANGE protect kernel page: mapped -14
+RANGE munmap kernel page: kept=true freed=0
+RANGE vma munmap kernel page: rc=0 kept=true
+RANGE mmap kernel page: false kept=true
+RANGE frames 2G: inside=0 plenty=true
+RANGE frames 512M: inside=0 plenty=true
+RANGE frames 1280M: inside=0 plenty=true
+RANGE_DONE
+EOF
+if ! diff -u "$work/expected" "$work/actual" >&2; then
+    tail -c 400 "$log" >&2
+    echo "FAIL x86_64 user range" >&2
+    exit 1
+fi
+sed '1,/^RANGE_DONE/d' "$log" | grep -aFq '[sc] n=0 a0=0x7' ||
+    { tail -c 400 "$log" >&2; echo "FAIL x86_64 user range: the loader launch did not run" >&2; exit 1; }
+echo "PASS x86_64 user range: $(wc -l < "$work/expected") results"

@@ -1,0 +1,187 @@
+#![allow(primitive_api)] # wire codec: a port as written on the wire, and an admission predicate
+# Data-connection addresses: PASV/PORT (RFC 959) and EPSV/EPRT (RFC 2428),
+# plus the RFC 2577 admission rule against bounce attacks.
+
+use std.common.net.addr.{IpAddr, ip_addr_parse, ip_addr_to_bytes}
+use std.common.text_bytes.{text_to_bytes}
+use std.common.ftp.wire_text.{ftp_decimal, ftp_find_byte, ftp_text_slice}
+
+pub struct FtpDataAddr:
+    """A literal IP address (no brackets) and a port in 1..65535."""
+    host: text
+    port: i64
+
+fn _is_digit(c: i64) -> bool:
+    c >= 48 and c <= 57
+
+# Six comma-separated octets from `start`, and the index after the last one.
+fn _six_octets(bytes: [u8], start: i64) -> Result<(FtpDataAddr, i64), text>:
+    var octets: [i64] = []
+    var at = start
+    while octets.len() < 6:
+        var end = at
+        while end < bytes.len() and _is_digit(bytes[end] as i64):
+            end = end + 1
+        val octet = ftp_decimal(bytes, at, end, 255)
+        if octet < 0:
+            return Err("data address octet is missing or over 255")
+        octets.push(octet)
+        at = end
+        if octets.len() < 6:
+            if at >= bytes.len() or (bytes[at] as i64) != 44:
+                return Err("data address needs six comma-separated octets")
+            at = at + 1
+    val port = octets[4] * 256 + octets[5]
+    if port == 0:
+        return Err("data port is zero")
+    Ok((FtpDataAddr(host: "{octets[0]}.{octets[1]}.{octets[2]}.{octets[3]}", port: port), at))
+
+pub fn ftp_pasv_parse(reply_text: text) -> Result<FtpDataAddr, text>:
+    """Address of a 227 reply text. Parentheses are optional (RFC 1123 4.1.2.6)."""
+    val bytes = text_to_bytes(reply_text)
+    val open = ftp_find_byte(bytes, 40, 0)
+    var start = open + 1
+    if open < 0:
+        while start < bytes.len() and not _is_digit(bytes[start] as i64):
+            start = start + 1
+    val (addr, end) = _six_octets(bytes, start)?
+    if open >= 0 and (end >= bytes.len() or (bytes[end] as i64) != 41):
+        return Err("data address is not closed")
+    if open < 0 and end < bytes.len() and (bytes[end] as i64) == 44:
+        return Err("data address has more than six octets")
+    Ok(addr)
+
+pub fn ftp_port_parse(argument: text) -> Result<FtpDataAddr, text>:
+    """Argument of PORT: exactly h1,h2,h3,h4,p1,p2."""
+    val bytes = text_to_bytes(argument)
+    val (addr, end) = _six_octets(bytes, 0)?
+    if end != bytes.len():
+        return Err("PORT argument has trailing text")
+    Ok(addr)
+
+pub fn ftp_port_render(addr: FtpDataAddr) -> Result<text, text>:
+    """h1,h2,h3,h4,p1,p2 for PORT and for the parentheses of a 227 reply."""
+    if addr.port < 1 or addr.port > 65535:
+        return Err("data port is out of range")
+    val octets = _address_bytes(addr.host)
+    if octets.len() != 4:
+        return Err("PASV and PORT need an IPv4 address")
+    Ok("{octets[0]},{octets[1]},{octets[2]},{octets[3]},{addr.port / 256},{addr.port % 256}")
+
+pub fn ftp_epsv_parse(reply_text: text) -> Result<i64, text>:
+    """Port of a 229 reply text: `(<d><d><d>port<d>)`, any printable delimiter."""
+    val bytes = text_to_bytes(reply_text)
+    val open = ftp_find_byte(bytes, 40, 0)
+    if open < 0 or open + 5 >= bytes.len():
+        return Err("EPSV reply has no address")
+    val delimiter = bytes[open + 1] as i64
+    if delimiter < 33 or delimiter > 126 or _is_digit(delimiter):
+        return Err("EPSV delimiter is malformed")
+    if (bytes[open + 2] as i64) != delimiter or (bytes[open + 3] as i64) != delimiter:
+        return Err("EPSV reply names an address")
+    val end = ftp_find_byte(bytes, delimiter, open + 4)
+    if end < 0 or end + 1 >= bytes.len() or (bytes[end + 1] as i64) != 41:
+        return Err("EPSV reply is not closed")
+    val port = ftp_decimal(bytes, open + 4, end, 65535)
+    if port < 1:
+        return Err("EPSV port is out of range")
+    Ok(port)
+
+pub fn ftp_epsv_render(port: i64) -> text:
+    "(|||{port}|)"
+
+pub fn ftp_eprt_parse(argument: text) -> Result<FtpDataAddr, text>:
+    """Argument of EPRT: `<d>family<d>address<d>port<d>`, family 1 or 2."""
+    val bytes = text_to_bytes(argument)
+    if bytes.len() < 2:
+        return Err("EPRT argument is malformed")
+    val delimiter = bytes[0] as i64
+    if delimiter < 33 or delimiter > 126 or _is_digit(delimiter):
+        return Err("EPRT delimiter is malformed")
+    val family_end = ftp_find_byte(bytes, delimiter, 1)
+    val host_end = if family_end < 0: -1 else: ftp_find_byte(bytes, delimiter, family_end + 1)
+    val port_end = if host_end < 0: -1 else: ftp_find_byte(bytes, delimiter, host_end + 1)
+    if port_end < 0 or port_end != bytes.len() - 1:
+        return Err("EPRT argument is malformed")
+    val family = ftp_decimal(bytes, 1, family_end, 2)
+    val host = ftp_text_slice(bytes, family_end + 1, host_end)
+    val size = _address_bytes(host).len()
+    if not ((family == 1 and size == 4) or (family == 2 and size == 16)):
+        return Err("EPRT address does not match its family")
+    val port = ftp_decimal(bytes, host_end + 1, port_end, 65535)
+    if port < 1:
+        return Err("EPRT port is out of range")
+    Ok(FtpDataAddr(host: host, port: port))
+
+pub fn ftp_eprt_render(addr: FtpDataAddr) -> Result<text, text>:
+    val size = _address_bytes(addr.host).len()
+    if size == 0 or addr.port < 1 or addr.port > 65535:
+        return Err("EPRT needs an IP address and a port")
+    val family = if size == 4: 1 else: 2
+    Ok("|{family}|{addr.host}|{addr.port}|")
+
+# Octets of a literal address; empty when it is not one.
+fn _address_bytes(host: text) -> [u8]:
+    match ip_addr_parse(host):
+        case Ok(addr): ip_addr_to_bytes(addr)
+        case Err(_): []
+
+pub fn ftp_addr_split(addr: text) -> Result<FtpDataAddr, text>:
+    """Split `1.2.3.4:21` or `[::1]:21`; the host must be a literal address."""
+    val bytes = text_to_bytes(addr)
+    var colon = bytes.len() - 1
+    while colon >= 0 and (bytes[colon] as i64) != 58:
+        colon = colon - 1
+    if colon < 1:
+        return Err("address has no port")
+    val port = ftp_decimal(bytes, colon + 1, bytes.len(), 65535)
+    if port < 0:
+        return Err("address port is malformed")
+    var first = 0
+    var last = colon
+    if (bytes[0] as i64) == 91:
+        if (bytes[colon - 1] as i64) != 93:
+            return Err("address bracket is not closed")
+        first = 1
+        last = colon - 1
+    val host = ftp_text_slice(bytes, first, last)
+    val size = _address_bytes(host).len()
+    if size == 0 or (size == 16) != (first == 1):
+        return Err("address is not a literal IP address")
+    Ok(FtpDataAddr(host: host, port: port))
+
+# ::ffff:a.b.c.d names the same peer as a.b.c.d on a dual-stack socket.
+fn _same_address(a: [u8], b: [u8]) -> bool:
+    val left = _unmapped(a)
+    val right = _unmapped(b)
+    if left.len() == 0 or left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if left[i] != right[i]:
+            return false
+        i = i + 1
+    true
+
+fn _unmapped(address: [u8]) -> [u8]:
+    if address.len() != 16:
+        return address
+    var i = 0
+    while i < 12:
+        val wanted = if i < 10: 0 else: 255
+        if (address[i] as i64) != wanted:
+            return address
+        i = i + 1
+    address[12:16]
+
+pub fn ftp_data_addr_admitted(control_peer: text, requested: text) -> bool:
+    """RFC 2577: a data connection may only involve the control peer's own
+    address and a port of 1024 or above. Both arguments are `host:port` with a
+    literal host; anything else is refused."""
+    match ftp_addr_split(control_peer):
+        case Err(_): false
+        case Ok(peer):
+            match ftp_addr_split(requested):
+                case Err(_): false
+                case Ok(wanted):
+                    wanted.port >= 1024 and _same_address(_address_bytes(peer.host), _address_bytes(wanted.host))

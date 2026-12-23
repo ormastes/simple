@@ -1,0 +1,69 @@
+"""A receiver of unknown type is an error or its own type, never a stranger's static.
+
+Prevention for `static_method_leaf_guess_calls_foreign_static_2026-12-23`: MIR
+took any static method whose bare name was unique. The reproducer spec uses one
+name (`total`) on module values. Here the receivers are nested fields, loop
+variables and indexed reads of a second module value, the static names vary, and
+one static takes parameters.
+@req: REQ-SSPEC-UNIT
+"""
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val TYPES = "struct Clock:\n    n: i64\n    static fn new() -> i64: 111\n    static fn scaled(by: i64) -> i64: by * 111\n\nstruct Cell:\n    n: i64\n    fn new() -> i64: self.n\n    fn scaled(by: i64) -> i64: self.n * by\n\nstruct Plain:\n    n: i64\n\nstruct Grid:\n    cells: [Cell]\n    plain: [Plain]\n\nval GRID: Grid = Grid(cells: [Cell(n: 4)], plain: [Plain(n: 5)])\nval GRIDS: [Grid] = [GRID]\n\n"
+
+# (rendered body of `probe`, HIR and MIR error messages)
+fn lower_probe(statements: text) -> (text, text):
+    val source = TYPES + "fn probe() -> i64:\n    " + statements + "\n\nfn main():\n    print probe()\n"
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    var lowering = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["main_hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan, "main_hir")
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var errors = ""
+    for error in lowering.errors:
+        errors = errors + error.message + "\n"
+    for error in mir_lowering.errors:
+        errors = errors + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            return ("{function.blocks}", errors)
+    ("", errors)
+
+describe "receivers held in fields and loops":
+    it "calls the receiver's own method":
+        for statements in ["GRID.cells[0].new()", "GRID.cells[0].scaled(3)", "GRIDS[0].cells[0].new()", "var s = 0\n    for c in GRID.cells:\n        s = s + c.scaled(2)\n    s"]:
+            val (body, errors) = lower_probe(statements)
+            expect(statements + errors).to_equal(statements)
+            expect(statements + body.contains("Clock.").to_text()).to_equal(statements + "false")
+            expect(statements + body.contains("Cell.").to_text()).to_equal(statements + "true")
+
+    it "refuses a method that only another type has as a static":
+        for statements in ["GRID.plain[0].new()", "GRIDS[0].plain[0].scaled(3)"]:
+            val (body, errors) = lower_probe(statements)
+            expect(errors).to_contain("unresolved method call")
+            expect(body.contains("Clock.")).to_equal(false)
+
+    it "still calls a static through the type that declares it":
+        val (body, errors) = lower_probe("Clock.new() + Clock.scaled(2)")
+        expect(errors).to_equal("")
+        expect(body).to_contain("Clock.new")
+        expect(body).to_contain("Clock.scaled")
