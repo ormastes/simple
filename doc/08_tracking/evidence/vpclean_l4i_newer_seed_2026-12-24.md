@@ -16,7 +16,7 @@ Lane vpclean-l4, linux_aarch64. Row `llvm_plugin_pipeline_optional_raw_cast_2026
 | `llvm_plugin_optional_raw_cast_spec.spl` | 1 of 1 | `cac0b195f3caa00b` |
 | `llvm_plugin_optional_raw_cast_prevention_spec.spl` | 2 of 2 | `ef52c39566b1a64b` |
 | `optional_raw_cast_accepted.spl` | exit 0, prints `true` | `236d424d7b8c0d1b` |
-| `optional_raw_cast_refused.spl` | exit 1, ERR-01, no fallback to the interpreter | `2e0f1888c3d9b490` |
+| `optional_raw_cast_refused.spl` | exit 1, ERR-01. The log first has a `[jit-fallback] HIR lowering error` line; strict mode then stops with "refusing to fall back to the interpreter" | `2e0f1888c3d9b490` |
 
 **Not run.** The Rust unit test `llvm_pipeline_optional_destination_keeps_narrow_unsafe_boundary`; the row asked
 for it or for the runs above. No Stage 2 newer than `e5941fe64de1` was built: log 14 of the row says why its
