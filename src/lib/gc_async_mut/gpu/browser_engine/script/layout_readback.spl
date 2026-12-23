@@ -17,6 +17,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     empty_i32_lists, simple_web_layout_prepare_retained,
     web_html_layout_tree
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{html_generated_tag}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{_simple_web_animation_target_keys}
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_animation_tracks.{
     WebTransitionItem, web_anim_style_value, web_style_transition_items}
@@ -35,6 +36,8 @@ use std.gc_async_mut.gpu.browser_engine.style.transform.{
 # One running transition of one longhand, on the session clock.
 pub class CssTransitionState:
     node_id: i64
+    # "::before" or "::after" for a generated box of the node, else "".
+    pseudo: text
     # Where the renderer finds the element (animation target key).
     target_key: text
     property: text
@@ -66,7 +69,7 @@ pub class CssTransitionState:
 
     fn with_progress(target_key: text, fired_run: bool, fired_start: bool) -> CssTransitionState:
         CssTransitionState(
-            node_id: self.node_id, target_key: target_key, property: self.property,
+            node_id: self.node_id, pseudo: self.pseudo, target_key: target_key, property: self.property,
             start_time_ms: self.start_time_ms, delay_ms: self.delay_ms,
             duration_ms: self.duration_ms, timing: self.timing, track: self.track,
             reversing_start: self.reversing_start, reversing_factor: self.reversing_factor,
@@ -77,6 +80,12 @@ pub class LayoutVarRule:
     selector: text
     property: text
     value: text
+
+# A ::before or ::after box of an element: what a transition is detected with.
+pub class LayoutGeneratedBox:
+    pseudo: text
+    base_style: Style
+    not_rendered: bool
 
 pub class LayoutElementSnapshot:
     node_id: i64
@@ -134,6 +143,7 @@ pub class LayoutElementSnapshot:
     # display:none on the element or an ancestor.
     not_rendered: bool
     target_key: text
+    generated: [LayoutGeneratedBox]
     style_attr_base: text
 
 pub class LayoutReadbackResult:
@@ -206,7 +216,7 @@ pub fn layout_format_transform_matrix(raw: text) -> text:
     "matrix({a}, {b}, {c}, {d}, {e}, {f})"
 
 val LAYOUT_TRANSITION_PROPERTIES: [text] = [
-    "width", "height", "opacity", "left", "top", "transform", "box-shadow",
+    "width", "height", "opacity", "left", "top", "right", "bottom", "transform", "box-shadow",
     "color", "background-color", "border-top-color", "border-right-color",
     "border-bottom-color", "border-left-color"]
 
@@ -220,13 +230,25 @@ fn _layout_transition_covers(listed: text, longhand: text) -> bool:
         return longhand.starts_with("border-")
     listed.starts_with("border-") and longhand == listed + "-color"
 
+# One box, an element's or a generated one, before and after a style change.
+class _LayoutTransitionBox:
+    node_id: i64
+    pseudo: text
+    owner_key: text
+    old_style: Style
+    new_style: Style
+
+    # Built only for a box with a running transition.
+    fn target_key() -> text:
+        if self.pseudo == "": self.owner_key else: self.owner_key + self.pseudo
+
 fn _layout_transition_start(
-    new_s: LayoutElementSnapshot, property: text, timing: TimingFunction,
+    box: _LayoutTransitionBox, property: text, timing: TimingFunction,
     from_value: WebAnimValue, to_value: WebAnimValue, duration_ms: f64, delay_ms: f64,
     reversing_start: WebAnimValue, reversing_factor: f64, now_ms: i64
 ) -> CssTransitionState:
     CssTransitionState(
-        node_id: new_s.node_id, target_key: new_s.target_key, property: property,
+        node_id: box.node_id, pseudo: box.pseudo, target_key: box.target_key(), property: property,
         start_time_ms: now_ms, delay_ms: delay_ms.ceil().to_i64(),
         duration_ms: duration_ms.ceil().to_i64(), timing: timing,
         track: WebAnimTransition(
@@ -238,18 +260,18 @@ fn _layout_transition_start(
 # The transitions of one longhand after a style change (CSS Transitions 1
 # sec. 3): none or one. `running` holds none or one.
 fn _layout_transition_step(
-    old_s: LayoutElementSnapshot, new_s: LayoutElementSnapshot, item: WebTransitionItem,
+    box: _LayoutTransitionBox, item: WebTransitionItem,
     property: text, running: [CssTransitionState], now_ms: i64
 ) -> [CssTransitionState]:
-    val target = web_anim_style_value(new_s.base_style, property)
+    val target = web_anim_style_value(box.new_style, property)
     val none: [CssTransitionState] = []
     var from_value = target
     if running.len() > 0:
         if web_anim_value_equal(running[0].track.to_value, target):
-            return [running[0].with_progress(new_s.target_key, running[0].fired_run, running[0].fired_start)]
+            return [running[0].with_progress(box.target_key(), running[0].fired_run, running[0].fired_start)]
         from_value = running[0].current_value(now_ms)
     else:
-        from_value = web_anim_style_value(old_s.base_style, property)
+        from_value = web_anim_style_value(box.old_style, property)
     if web_anim_value_equal(from_value, target) or not web_anim_interpolable(from_value, target):
         return none
     val duration = item.duration_ms.to_f64()
@@ -264,11 +286,32 @@ fn _layout_transition_step(
                 old.reversing_factor)
             val scaled_delay: f64 = if delay < 0.0: delay * factor else: delay
             return [_layout_transition_start(
-                new_s, property, timing, from_value, target, duration * factor, scaled_delay,
+                box, property, timing, from_value, target, duration * factor, scaled_delay,
                 old.track.to_value, factor, now_ms)]
         return [_layout_transition_start(
-            new_s, property, timing, from_value, target, duration, delay, from_value, 1.0, now_ms)]
+            box, property, timing, from_value, target, duration, delay, from_value, 1.0, now_ms)]
     none
+
+# The transitions of one box after a style change. `node_running` holds those
+# of the element and of its generated boxes.
+fn _layout_box_transitions(
+    box: _LayoutTransitionBox, items: [WebTransitionItem],
+    node_running: [CssTransitionState], now_ms: i64
+) -> [CssTransitionState]:
+    var next: [CssTransitionState] = []
+    for property in LAYOUT_TRANSITION_PROPERTIES:
+        # The last entry that names the property counts.
+        var item_index = items.len() - 1
+        while item_index >= 0 and not _layout_transition_covers(items[item_index].property, property):
+            item_index = item_index - 1
+        if item_index >= 0:
+            var running: [CssTransitionState] = []
+            for tr in node_running:
+                if tr.property == property and tr.pseudo == box.pseudo:
+                    running.push(tr)
+            for tr in _layout_transition_step(box, items[item_index], property, running, now_ms):
+                next.push(tr)
+    next
 
 pub fn layout_detect_transitions(
     old_snaps: [LayoutElementSnapshot],
@@ -288,22 +331,29 @@ pub fn layout_detect_transitions(
         if new_idx < 0 or new_idx >= new_snaps.len():
             continue
         val new_s = new_snaps[new_idx]
-        val items = web_style_transition_items(new_s.base_style)
-        if items.len() == 0 or old_s.not_rendered or new_s.not_rendered:
+        if old_s.not_rendered or new_s.not_rendered:
             continue
         val node_running = running_by_node.get("{old_s.node_id}") ?? []
-        for property in LAYOUT_TRANSITION_PROPERTIES:
-            # The last entry that names the property counts.
-            var item_index = items.len() - 1
-            while item_index >= 0 and not _layout_transition_covers(items[item_index].property, property):
-                item_index = item_index - 1
-            if item_index >= 0:
-                var running: [CssTransitionState] = []
-                for tr in node_running:
-                    if tr.property == property:
-                        running.push(tr)
-                for tr in _layout_transition_step(old_s, new_s, items[item_index], property, running, now_ms):
-                    next.push(tr)
+        val own_items = web_style_transition_items(new_s.base_style)
+        if own_items.len() > 0:
+            val own = _LayoutTransitionBox(
+                node_id: new_s.node_id, pseudo: "", owner_key: new_s.target_key,
+                old_style: old_s.base_style, new_style: new_s.base_style)
+            for tr in _layout_box_transitions(own, own_items, node_running, now_ms):
+                next.push(tr)
+        # A generated box has transitions only while it stays (Chromium 148):
+        # none when it appears, and a running one is cancelled when it goes.
+        for old_g in old_s.generated:
+            for new_g in new_s.generated:
+                if new_g.pseudo != old_g.pseudo or old_g.not_rendered or new_g.not_rendered:
+                    continue
+                val part_items = web_style_transition_items(new_g.base_style)
+                if part_items.len() > 0:
+                    val part = _LayoutTransitionBox(
+                        node_id: new_s.node_id, pseudo: new_g.pseudo, owner_key: new_s.target_key,
+                        old_style: old_g.base_style, new_style: new_g.base_style)
+                    for tr in _layout_box_transitions(part, part_items, node_running, now_ms):
+                        next.push(tr)
     next
 
 # The running transitions as overlay entries for the renderer, whose clock
@@ -435,6 +485,21 @@ fn _layout_find_element_hidx(nodes: [HNode], tag_lower: text, generated_start: i
         i = i + 1
     -1
 
+# The ::before and ::after boxes of one element, in that order.
+fn _layout_generated_boxes(
+    hidx: i32, nodes: [HNode], child_index: HtmlChildIndex,
+    base_styles: [Style], not_rendered: [bool]
+) -> [LayoutGeneratedBox]:
+    var out: [LayoutGeneratedBox] = []
+    var child = child_index.first_child[hidx]
+    while child >= 0:
+        if html_generated_tag(nodes[child].tag):
+            out.push(LayoutGeneratedBox(
+                pseudo: nodes[child].tag, base_style: base_styles[child],
+                not_rendered: not_rendered[child]))
+        child = child_index.next_sibling[child]
+    out
+
 fn _layout_position_name(st: Style) -> text:
     if st.position_fixed: return "fixed"
     if st.position_sticky: return "sticky"
@@ -527,10 +592,12 @@ pub fn layout_compute_dom_readback(
 
     var trans_by_nid: Dict<text, [CssTransitionState]> = {}
     for tr in active_transitions:
-        val key = "{tr.node_id}"
-        var lst = trans_by_nid.get(key) ?? []
-        lst.push(tr)
-        trans_by_nid[key] = lst
+        # getComputedStyle(element) does not show its generated boxes.
+        if tr.pseudo == "":
+            val key = "{tr.node_id}"
+            var lst = trans_by_nid.get(key) ?? []
+            lst.push(tr)
+            trans_by_nid[key] = lst
 
     # Parents come before their children in the arena.
     var not_rendered: [bool] = []
@@ -551,6 +618,8 @@ pub fn layout_compute_dom_readback(
     )
 
     val xf = simple_web_paint_transforms_build(nodes, styles, boxes, false)
+    # Shared by every element of a page without generated content; never written.
+    val no_generated: [LayoutGeneratedBox] = []
     var snapshots: [LayoutElementSnapshot] = []
     var idx_map: Dict<text, i32> = {}
     var pi = 0
@@ -603,6 +672,8 @@ pub fn layout_compute_dom_readback(
         var opacity_text = layout_format_f64_clean(st.opacity_pct.to_f64() / 100.0)
         var left_text = if st.left_auto: "auto" else: "{st.left_px}px"
         var top_text = if st.top_auto: "auto" else: "{st.top_px}px"
+        var right_text = if st.right_auto: "auto" else: "{st.right_px}px"
+        var bottom_text = if st.bottom_auto: "auto" else: "{st.bottom_px}px"
         if val Some(tr_list) = trans_by_nid.get("{dnode.node_id}"):
             for tr in tr_list:
                 val t_str = tr.current_css_text(now_ms)
@@ -613,11 +684,15 @@ pub fn layout_compute_dom_readback(
                     elif tr.property == "height": height_text = t_str
                     elif tr.property == "left": left_text = t_str
                     elif tr.property == "top": top_text = t_str
+                    elif tr.property == "right": right_text = t_str
+                    elif tr.property == "bottom": bottom_text = t_str
 
-        val right_text = if st.right_auto: "auto" else: "{st.right_px}px"
-        val bottom_text = if st.bottom_auto: "auto" else: "{st.bottom_px}px"
         val client_w = bw - st.border_l - st.border_r
         val client_h = bh - st.border_t - st.border_b
+        val generated: [LayoutGeneratedBox] = if gen_start >= 0:
+            _layout_generated_boxes(hidx, nodes, child_index, base_styles, not_rendered)
+        else:
+            no_generated
         val snap = LayoutElementSnapshot(
             node_id: dnode.node_id,
             doc_left: doc_left,
@@ -671,6 +746,7 @@ pub fn layout_compute_dom_readback(
             base_style: base_styles[hidx],
             not_rendered: not_rendered[hidx],
             target_key: target_keys[hidx],
+            generated: generated,
             style_attr_base: be_dom_get_attr(dnode, "style")
         )
         idx_map["{dnode.node_id}"] = snapshots.len() as i32
@@ -700,7 +776,8 @@ fn _layout_neg_one_i32_list(count: i32) -> [i32]:
     out
 
 pub fn layout_find_node_id_for_target_key(dom: BeDomNode, target_key: text) -> i64:
-    """Resolve an animation target_key ('id:...', 'path:', or 'path:0/1') to a BeDomNode.node_id."""
+    """Resolve an animation target_key ('id:...', 'path:', or 'path:0/1') to a BeDomNode.node_id.
+    The key of a ::before or ::after box gives its owner."""
     if target_key.starts_with("id:"):
         val author_id = target_key.slice(3, target_key.len())
         if val Some(found) = be_dom_find_by_id(dom, author_id):
@@ -723,7 +800,10 @@ pub fn layout_find_node_id_for_target_key(dom: BeDomNode, target_key: text) -> i
     var cur = match body_opt:
         Some(b): b
         None: return -1
-    val suffix = target_key.slice(5, target_key.len())
+    var suffix = target_key.slice(5, target_key.len())
+    for tag in ["::before", "::after"]:
+        if suffix.ends_with(tag):
+            suffix = suffix.slice(0, suffix.len() - tag.len())
     if suffix == "":
         return cur.node_id
     for part in suffix.split("/"):

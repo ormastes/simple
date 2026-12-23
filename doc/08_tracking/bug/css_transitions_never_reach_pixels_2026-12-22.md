@@ -1,9 +1,9 @@
 # A running CSS transition is computed for getComputedStyle but never painted
 
 **Bug ID:** `css_transitions_never_reach_pixels_2026-12-22`
-**Status:** open (fix on branch `work/rel100-theme-rw23-20261222`)
+**Status:** open (fix on branch `work/rel100-theme-rw23b-20261222`, not yet shown by a native run)
 **Created:** 2026-12-22
-**Updated:** 2026-12-22
+**Updated:** 2026-12-23
 **File:** `src/lib/gc_async_mut/web/browser_session_runtime.spl` (`render`, `render_to_pixels`)
 **Reproducible by:** `test/01_unit/browser_engine/css_transition_pixels_spec.spl`
 
@@ -33,5 +33,20 @@ compares cascaded styles, without animations and transitions.
 
 ## Still open
 
+- No native run has shown a transition in the pixels yet. The status stays open until
+  `css_transition_pixels_spec.spl` passes in a native build.
 - `src/os/hosted/hosted_web_content_session.spl` (frozen) schedules its next frame from
-  `css_animation_instances` only, so that host does not wake up for a transition.
+  `css_animation_instances` only, so that host does not wake up for a transition. Its
+  `_move_ui_state` also sets the hover, press and focus marks without
+  `begin_style_state_change` and `finish_style_state_change`, so by reading no
+  transition starts there. The fix for both is not on this branch.
+- `right` and `bottom` were missing in `LAYOUT_TRANSITION_PROPERTIES`
+  (`src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl`), so the right edge
+  of the theme's switch thumb jumped to the end while its left edge still moved. Added on
+  this branch with cases in `css_transition_session_spec.spl`, whose values were measured in
+  Chromium 148; neither the code nor the spec has been compiled yet.
+- No transition runs on `::before` and `::after`: detection knows DOM elements only. The
+  themes use this for the title bar buttons (`.wm-traffic-lights button::before`
+  background-color, `::after` opacity) and `.wm-resize-handle::after` (opacity). Found by
+  reading; not fixed.
+- A length and a percentage do not interpolate (Chromium does). No theme does this.

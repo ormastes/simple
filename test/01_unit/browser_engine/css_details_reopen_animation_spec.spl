@@ -1,0 +1,61 @@
+# @tag:in-development
+"""
+## Purpose and audience
+Purpose: Hold that a CSS keyframe animation inside `<details>` keeps its time
+while the element is closed and reopened, as in Chromium. Expected to FAIL
+until the closed content stops being `display:none` in our cascade.
+Audience: browser-engine animation maintainers.
+
+Chromium 148 (Electron 42.5.0), `k` opacity 1 -> .6, 200 ms linear both, on a
+div inside `<details>`: finished, closed for 300 ms, reopened: still finished,
+opacity 0.6, no new event. With 1000 ms, closed at 100 ms for 300 ms: goes on
+at 420 ms, no new animationstart.
+"""
+# @tag: unit, browser_engine, animation
+# Tracks: doc/08_tracking/bug/css_details_reopen_restarts_animation_2026-12-23.md
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+fn _text(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        _: "not a string"
+
+fn _details_page(ms: text) -> text:
+    r"<style>@keyframes k{from{opacity:1}to{opacity:.6}}#c{animation:k " + ms + r"ms linear both}</style><details id='b'><summary>s</summary><div id='c'>x</div></details>"
+
+# Opens the details, runs `first_ms`, closes it for 320 ms, reopens it and
+# runs 96 ms: the opacity right after reopening, then the events.
+fn _reopen(ms: text, first_ms: i64) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", _details_page(ms)):
+        return "OpenError: {e}"
+    val steps: [text] = [
+        r"var b = document.getElementById('b'); var c = document.getElementById('c'); var log = []; ['animationstart','animationend','animationcancel'].forEach(function (t) { c.addEventListener(t, function (e) { log.push(t.slice(9)); }); }); b.setAttribute('open', ''); getComputedStyle(c).opacity; 'x'",
+        r"b.removeAttribute('open'); getComputedStyle(c).opacity; 'x'",
+        r"b.setAttribute('open', ''); var o = getComputedStyle(c).opacity; 'x'",
+        r"(o === '1' ? 'restarted' : 'kept') + ' ' + log.join(',')"]
+    val waits: [i64] = [first_ms, 320, 96, 0]
+    var now: i64 = 0
+    var last = ""
+    var i = 0
+    while i < steps.len():
+        match session.eval_script(steps[i]):
+            Ok(v): last = _text(v)
+            Err(e): return "Error: {e}"
+        val target = now + waits[i]
+        while now < target:
+            now = now + 16
+            session.advance_time(now)
+        i = i + 1
+    last
+
+describe "a keyframe animation inside a reopened details":
+    it "stays finished":
+        expect(_reopen("200", 320)).to_equal("kept start,end")
+
+    it "goes on where its time is":
+        expect(_reopen("1000", 96)).to_equal("kept start")
