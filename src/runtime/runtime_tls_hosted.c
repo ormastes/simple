@@ -23,8 +23,6 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#endif
 
 const char *rt_byte_char(int64_t value) {
     char *result = (char *)rt_oom_malloc("text", 2);

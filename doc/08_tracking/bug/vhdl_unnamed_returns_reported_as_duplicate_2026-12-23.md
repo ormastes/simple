@@ -14,3 +14,11 @@ A first repair compared only returns of one type, so two unnamed returns of diff
 (review63). `return_label_validation_spec` has cases for two and three different types and for one missing name.
 
 Runs with the seed: `hardware_spawn_lower_spec` 50 of 51 before and 51 of 51 now; `return_label_validation_spec` 6 of 6.
+
+## Still different from the language reference
+
+The check refuses every unnamed return among two or more, also of different types. The language reference
+(`doc/07_guide/quick_reference/syntax_quick_reference.md`, "Anonymous tuple returns") allows `-> (i64, bool)` and
+refuses only repeated types, and `pure_simple_vhdl_source_of_truth_spec.spl` expects the ports `out0` and `out1` for
+`-> (bool, bool)`. Nothing in production calls this check today (`lower_hardware_spawn` has no caller outside its own
+file and the specs). Before it is wired, unnamed returns must get the port names `out<i>`, as in the real VHDL path.
