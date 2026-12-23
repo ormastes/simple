@@ -84,5 +84,6 @@ underlying copy retention).
 `Array(T, n)` of a literal names the size at construction. `_bce_drop_resized_arrays` keeps it as a proof only for a local whose every
 use, through all copies, is known to keep the length. A call of a user function, an unknown runtime call, and a store into a field, a
 global, an aggregate or another array drop it: the holder can shorten the array. A new runtime call that keeps the length of its
-receiver belongs in `mir_is_structure_preserving_collection_runtime` (`loop_licm.spl`). The static of a `var` array has size 0
-(`lower_module_initializer_v1`), of a `val` array its size.
+receiver belongs in `mir_is_structure_preserving_collection_runtime` (`loop_licm.spl`). A copy, move, load or store from an array of
+another or an unknown size drops it too (`vs = [9]`). The static of a module array has size 0, `val` or `var`: HIR accepts `T.pop()` on a
+`val` (`lower_module_initializer_v1`).
