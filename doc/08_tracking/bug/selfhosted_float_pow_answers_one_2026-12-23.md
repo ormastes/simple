@@ -1,7 +1,7 @@
 # Self-hosted compiler: `**` on floats answers 1.0
 
 - **Date:** 2026-12-23
-- **Status:** VERIFICATION_PENDING (repaired in source; needs a self-hosted binary with the new runtime archive)
+- **Status:** VERIFICATION_PENDING (repaired in source; needs a runtime archive built from the repaired source)
 - **Severity:** P1, a wrong value without an error
 - **Component:** Rust runtime archive `libsimple_native_all.a`
 
@@ -34,9 +34,18 @@ In rc.78 only `rt_math_pow` calls one of the five. The interpreter uses it. The 
 (`mir_instruction_graph.spl`) uses it too, but a native program with `2.0 ** 3.0` was right, so no wrong constant
 was seen.
 
+Affected is a program that links `libsimple_native_all.a`. rc.78 is one: the Rust seed built it. A program or a
+compiler built with the bundle `core-c-bootstrap` does not link this archive (`_llvm_bootstrap_native_all_path`).
+The Phase 4 binary of 2026-12-10, built by a self-hosted compiler, takes `pow` and `sqrt` from glibc.
+
 ## Repair
 
-The five aliases are removed. `native_all_no_libm_names_spec.spl` refuses such a name in the runtime.
+The five aliases are removed. `native_all_no_libm_names_spec.spl` refuses such a name in every crate of
+`src/compiler_rust` and in `src/runtime/hosted`.
+
+All symbols of a Stage 2 archive, with its C objects, were compared with glibc and libm of linux aarch64. Apart from
+the five, only weak functions of `compiler_builtins` (`fmod`, `floor`, `fma` and others) have such a name. They have
+the C signature.
 
 Found with it: the self-hosted interpreter refused `%` when an operand was a float ("invalid operands for %").
 Repaired in `interpreter_binop.spl`; `interpreter_float_pow_remainder_spec.spl` covers both operators.
@@ -46,5 +55,8 @@ Repaired in `interpreter_binop.spl`; `interpreter_float_pow_remainder_spec.spl` 
 ## Missing
 
 - The Rust change was not compiled, because no cargo build was allowed on this host at that time.
-- The first self-hosted binary built after the repair must print the right column of the table with `run`, and pass
-  `test/fixtures/compiler/cranelift_arithmetic/power_remainder.spl`.
+- The proof: an archive built from the repaired source, and a self-hosted binary that links it. Its `run` must print
+  the right column of the table and pass `test/fixtures/compiler/cranelift_arithmetic/power_remainder.spl`. A binary
+  built with `core-c-bootstrap` says nothing about the archive.
+- Link lines without libm (wasm, freestanding) were not checked. `simple_core/core_math.spl` declares `sqrt`; without
+  libm it now fails to link, where it took the integer function before.
