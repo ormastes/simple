@@ -47,8 +47,7 @@ built from `eefba6a212f834f738da33261ca7a7b9d0d8344f`. It is older than the sour
 
 - `t32_directory_alias_snapshot_provider_missing_2026_10_12`: closed, see "Second batch".
 - `nativeall_process_capture_tuple_provider_missing_2026_11_06`: held, see "Second batch".
-- `compiler_lib_order_flakes_condvar_snapshot_discriminants_2026-12-13`: both platform runs have passed. No machine is
-  missing. Two spec files for the close evidence are missing.
+- `compiler_lib_order_flakes_condvar_snapshot_discriminants_2026-12-13`: closed, see "Second batch".
 - `bootstrap_portability_prefix_owner_drift_2026_10_12`: the old condition said that this host has the FreeBSD 14.4
   images. It has only a cloud-init seed ISO. Corrected.
   The gate `check-bootstrap-portability.shs` had failed since `7aea5901c5c`. That commit dropped a redundant cast in
@@ -122,3 +121,20 @@ Tree `628a7d1b2e2`, same Stage 2 as above.
 - Five platform rows now name fixtures that exist and full commands. For
   `bootstrap_portability_prefix_owner_drift_2026_10_12` the FreeBSD command is `--full`, because `--smoke` only
   boots the guest.
+
+### Seed test order (`compiler_lib_order_flakes_condvar_snapshot_discriminants_2026-12-13`, closed)
+
+Tree `39cc3f9b0eb`, debug build of `simple-compiler`. "Without the fix" means that the `lock_test_registry()` line at
+`concurrency.rs:1368` was removed for one build and then put back; `src` has no difference to the commit.
+
+| Run | As committed | Without the fix |
+|---|---|---|
+| `seed_concurrency_registry_test_order_reproducer_spec.spl` | 1/1 | 0/1 |
+| `seed_process_global_state_tests_parallel_prevention_spec.spl` | 2/2 | 1/2 |
+| the two tests alone, eight threads, 20 runs | 20 pass | 17 fail: `unknown SFFI mutex handle` or `unknown SFFI condvar handle` |
+
+- The first version of the reproducer named the tests wrongly, matched no test and failed on its own count check. The
+  results above are from the corrected version, run after the source was restored.
+- The fault is only in Rust tests, and the close gate accepts only `_spec.spl` files, so the specs run `cargo test`.
+- Only the condition variable flake was shown to fail without its fix. The snapshot and ordinal tests pass in the
+  prevention spec; their fixes were not reverted.

@@ -123,4 +123,3 @@ The script of the first row starts the guest, downloads the image and builds Sta
 
 - `mem_infra_parity_specs_cranelift_arm_demotes_to_interpreter_2026-08-09` is open: guard pages for Windows are not written.
 - `windows_p4_scv_admission_compiler_import_rss_2026_11_30` is open: the compiler import still needs too much memory.
-- `compiler_lib_order_flakes_condvar_snapshot_discriminants_2026-12-13` needs no machine: both platform runs passed, but the two spec files for a close do not exist.
