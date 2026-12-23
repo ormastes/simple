@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** OPEN (mitigated 2026-12-22: `down` about 51 -> 11 ms, over the 8 ms target; see "Remaining")
+- **Status:** OPEN (mitigated 2026-12-23: `down` is under the 8 ms target; hover can still lag at 120/144 Hz, see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
@@ -138,13 +138,29 @@ Regression check: `test/01_unit/lib/nogc_sync_mut/ui/session_pointer_press_reuse
 (with the layout revision dropped from the cache key, 5 of its 7 cases fail)
 and the covered-titlebar case in `window_scene_content_hit_migration_spec.spl`.
 
+## Down, third step (2026-12-23)
+
+Three more reuses. Same click cycle, 5 rounds that alternate the four commits;
+median of the run averages, with the range (ms):
+
+| after | `down` | `up` | `move` |
+|---|---|---|---|
+| start | 9.3 (8.7-10.7) | 6.3 (5.9-7.3) | 7.9 (7.4-8.8) |
+| + tree scan kept with the layout revision | 8.5 (7.7-9.2) | 6.5 (5.8-6.9) | 8.0 (7.3-8.6) |
+| + window scene kept until an input changes | 7.3 (6.2-7.5) | 5.0 (4.4-5.1) | 6.7 (5.8-6.9) |
+| + chrome computed once per event | 6.6 (5.6-6.9) | 4.6 (4.0-4.9) | 6.3 (5.4-6.7) |
+
+`down` is under the 8 ms target in every run. The first change only helps
+`down`; its `up` and `move` differences are noise.
+
+The scene is keyed on the layout revision, the size and new revisions for window
+bindings and stacking, open surfaces and their roots, and the chrome theme.
+Regression check: `test/01_unit/app/ui/host_wm_scene_reuse_spec.spl`; without any
+one of the five keys a case fails.
+
 ## Remaining
 
-- `down` is still over the 8 ms target. Largest pieces left:
-  the per-event scene rebuild below, `update_state` (~2 ms) and the focus
-  command (~0.8 ms).
-- `_host_wm_scene_from_session` (~1.9 ms) and `UISession.dispatch_to_surface`
-  surface swaps are still per event; dropping superseded buffered moves (see the
+- `UISession.dispatch_to_surface` surface swaps are still per event; dropping superseded buffered moves (see the
   rate-limit note below) would cut the number of hover dispatches.
 - The underlying 60-130 us per widget-store read is an interpreter cost of
   indexing module-global bucket arrays; not addressed here.
