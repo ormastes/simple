@@ -34,14 +34,18 @@ fn library(tag: text) -> text:
 fn messages(main_src: text) -> text:
     """Every HIR message of a file that may import lib.a and lib.b (the same
     names, different definitions), two facades of lib.a, and two modules with
-    externs and two with a function that is not `pub`."""
+    externs and two with a function that is not `pub`; lib.ext_h
+    writes the types of lib.ext_a through an alias, lib.ext_far through a
+    name nothing declares."""
     val log = Logger(level: 0)
     val texts = [library("a"), library("b"),
         "export use lib.a.\{Box, Kind, pick, LIMIT\}\n", "export use lib.a.*\n",
         "extern fn rt_same(x: i64) -> i64\nextern fn rt_diff(x: i64) -> i64\n",
         "extern fn rt_same(y: i64) -> i64\nextern fn rt_diff(x: text) -> i64\n",
-        "pub fn other() -> i64:\n    1\n", "fn pick() -> i64:\n    1\n", "fn pick() -> i64:\n    2\n", main_src]
-    val modules_of = ["lib.a", "lib.b", "lib.facade", "lib.glob_facade", "lib.ext_a", "lib.ext_b", "lib.bare", "lib.plain_a", "lib.plain_b", "app.main"]
+        "pub fn other() -> i64:\n    1\n", "fn pick() -> i64:\n    1\n", "fn pick() -> i64:\n    2\n",
+        "pub type H = i64\npub struct Box:\n    z: i64\n", "use lib.types.\{H\}\nextern fn rt_same(x: H) -> int\nextern fn rt_diff(x: H?) -> i64\n",
+        "use lib.absent.\{Far\}\nextern fn rt_same(x: Far) -> i64\n", main_src]
+    val modules_of = ["lib.a", "lib.b", "lib.facade", "lib.glob_facade", "lib.ext_a", "lib.ext_b", "lib.bare", "lib.plain_a", "lib.plain_b", "lib.types", "lib.ext_h", "lib.ext_far", "app.main"]
     var builder = ModuleSurfaceBuilder.new()
     var i = 0
     while i < texts.len():
@@ -77,12 +81,17 @@ describe "one name from two imports":
         expect(messages(globs + "\nfn probe(b: Box) -> i64:\n    LIMIT\n")).to_equal(two_globs("Box") + two_globs("LIMIT"))
         expect(messages(globs + "\nfn probe(k: i64) -> Kind:\n    Kind.A1\n")).to_equal(two_globs("Kind"))
 
+    it "counts a pattern as a use":
+        expect(messages(globs + "\nfn probe(n: i64) -> i64:\n    match n:\n        case LIMIT: 1\n        case _: 2\n")).to_equal(two_globs("LIMIT"))
+        expect(messages(globs + "\nfn probe(n: i64) -> i64:\n    match n:\n        case pick: pick\n")).to_equal("")
+
     it "says nothing about a name of two globs that the file does not use":
         expect(messages(globs + "\nfn probe() -> i64:\n    1\n")).to_equal("")
 
     it "says nothing about a local or an own declaration of the name":
         expect(messages(globs + "\nfn probe(pick: i64) -> i64:\n    pick\n")).to_equal("")
-        expect(messages(globs + "\nfn pick() -> i64:\n    3\n" + calls)).to_equal("")
+        for imports in [globs, "use lib.a.\{pick, Box\}\nuse lib.b.\{pick, Box\}\n"]:
+            expect(messages(imports + "\nstruct Box:\n    own: i64\n\nfn pick() -> i64:\n    3\n\nfn use_box(b: Box) -> i64:\n    b.own\n" + calls)).to_equal("")
 
     it "counts two routes to one definition as one":
         for route in ["use lib.facade.*\n", "use lib.glob_facade.*\n", "use lib.a.*\n"]:
@@ -110,6 +119,9 @@ describe "one name from two imports":
         val both = "[W-HIR-IMPORT-NAME-003] extern `rt_diff` is imported with two signatures: (i64,) -> i64 from `lib.ext_a` and (text,) -> i64 from `lib.ext_b`\n"
         expect(messages("use lib.ext_a.\{rt_same\}\nuse lib.ext_b.\{rt_same\}\n" + use_same)).to_equal("")
         expect(messages("use lib.ext_a.*\nuse lib.ext_b.*\n" + use_same)).to_equal(both)
+        expect(messages("use lib.ext_a.\{rt_same\}\nuse lib.ext_h.\{rt_same\}\n" + use_same)).to_equal("")
+        expect(messages("use lib.ext_a.\{rt_same\}\nuse lib.ext_far.\{rt_same\}\n" + use_same).contains("NAME-003")).to_equal(false)
+        expect(messages("use lib.ext_a.\{rt_diff\}\nuse lib.ext_h.\{rt_diff\}\n" + "\nfn probe() -> i64:\n    1\n")).to_contain("NAME-003] extern `rt_diff` is imported with two signatures: (i64,) -> i64 from `lib.ext_a` and (Option<H,>,) -> i64")
         expect(messages("use lib.ext_a.\{rt_diff\}\nuse lib.ext_b.\{rt_diff\}\n" + "\nfn probe() -> i64:\n    1\n")).to_equal(both)
 
     it "names the import a missing explicit name falls back to":
