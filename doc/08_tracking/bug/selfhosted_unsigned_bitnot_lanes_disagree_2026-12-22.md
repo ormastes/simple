@@ -1,6 +1,6 @@
 # `~` of an unsigned narrow value: the lanes disagree
 
-**Status:** VERIFICATION PENDING (P2)
+**Status:** CLOSED (P2) 2026-12-23: verified on a Stage 2 that has the fix, see [the evidence](../evidence/bugclose_c2_2026-12-23.md)
 **Date:** 2026-12-22
 
 `(~a) as i64` with a `u32` `a` of 0 was 4294967295 in self-hosted native code and -1 on the self-hosted HIR interpreter and on both lanes of the Rust seed. The program is `test/fixtures/repro/rel100_value_gaps/unsigned_bitnot.spl`.
