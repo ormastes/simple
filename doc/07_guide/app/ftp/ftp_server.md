@@ -33,9 +33,7 @@ tls:
   writable, else every login is refused.
 - Only accounts with the role `ftp` may log in (`ftpd account` sets it). Without
   it the client sees "Login incorrect"; the audit log has the reason.
-- A transfer in which no byte moves for `stall_timeout_ms` ends with 426. For a
-  download the answer comes 5 s later: the service base still waits for the bytes
-  it holds, although a stalled client takes none. Closing at once is an open point.
+- A transfer in which no byte moves for `stall_timeout_ms` ends with 426.
   The idle timeout of the service (`limits.idle_timeout_ms`) counts for control
   connections only.
 - An upload that makes a file larger than `max_upload_bytes` (0: any size) ends
@@ -51,7 +49,9 @@ tls:
   a piece of a file or listing (at most 64 KiB) and the replies to a burst of
   commands. Every connection has one.
 - Failed logins slow an address and a name down, and lock an address after ten:
-  a login that is locked or has to wait more than 5 s gets 421 without a check.
+  a login that is locked or has to wait more than 5 s gets 421 without a check. The client reads "Too many
+  logins" as on a full server; the audit log has `too many failed logins` for the
+  first and `too many logins` for the second.
   `state_dir/ftpd-throttle` keeps that over a restart, under the key in
   `ftpd-throttle.key` (both 0600). When the key is lost or the table damaged, the
   audit log says so, the old table is kept as `ftpd-throttle.damaged`, and for ten
