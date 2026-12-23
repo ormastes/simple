@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** verification_pending — ARM64 NEON native execution and SIMD dispatch verified (2026-12-17); physical RISC-V RVV host execution remains pending.
+**Status:** open — the native build still refuses the ML-KEM provider as a trait object (2026-12-23, see the end). ARM64 NEON dispatch was verified on 2026-12-17; a run on a physical RISC-V host with RVV is also missing.
 
 **Scope:** `X25519MLKEM768` candidate execution on AArch64 NEON and RISC-V V.
 
@@ -127,3 +127,13 @@ before any SIMD promotion; this fix does not authorize promotion.
   - `MLKEM_SIMD_EXPECTED_BACKEND=1 sh scripts/check/check-x25519mlkem768-cpu-simd.shs` -> `PASS — 7 SIMD gate(s) checked` (`backend=1`, `0` mismatches, `scalar=8793ns`, `simd=6091ns`, `1.444x`, `RC=0`; SHA-256 `b42e1663a55bb01f7f758a8406dd72c960df047826379e0005d50597c0ceaf204`).
   - Cross `riscv64-linux-gnu` compile failed (`riscv64` glibc headers absent: `/usr/include/bits/pthreadtypes-arch.h`).
 - **Closure Gate:** ARM64 NEON and RISC-V RVV NTT targets unverified live and missing `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair; kept `verification_pending`.
+
+## 2026-12-23 (vpclean-l9): reopened
+
+Admitted Stage 2 (sha256 `12300caf1aed9aeed21b232843595e7bdff750f95257bca5766b48df645b4eb7`, source `eefba6a212f`), `compile --format=native --backend=cranelift`, library sources `68a0cb597b5`:
+
+- A program that passes `CpuMlKemNttBatchProvider` as `MlKemNttBatchProvider` is refused: `incompatible native trait object signature: ... method forward: unsupported declaration return type`. The methods return `Result<list, text>`. The error comes from `native_trait_implementation_rejection` in `src/compiler/50.mir/_MirLowering/native_trait_registration.spl`: the signature key of the return type is empty. This file has not changed since that Stage 2.
+- The cause is the bare `list`. A small trait with `Result<list, text>` gives the same error; with `Result<[i64], text>` it compiles and prints the right values.
+- A program that only calls `kpke_keygen_params` is refused earlier: `unresolved method call: get` at `src/os/crypto/ml_kem_kpke.spl:112`.
+
+Remaining work: give a bare `list` a signature key in the compiler, or declare element types in the trait and its implementation (`src/os` is changed in its own repository); make the `get` call above resolve; then a native run of the provider path. After that, a run on a physical riscv64 host with RVV. The small program and the QEMU run of the RVV kernel are in `doc/08_tracking/evidence/vpclean_l9_2026-12-23.md`.
