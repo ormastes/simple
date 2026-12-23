@@ -21,7 +21,7 @@
 //      RENDER_JOBS_BUILD_NOTE labels the table and every sheet (e.g. a local link aid).
 //
 // Exact equality is the only pass. RGB is compared with Chromium; our own frames
-// must also be fully opaque and the same when drawn twice in one process.
+// must also be fully opaque and the same each time they are drawn in one process.
 // Text: our glyphs are drawn like Chromium's on Linux; Chromium on Windows uses
 // DirectWrite. LINUX_REFERENCE_DIR = the folder set up by linux_reference_fetch.shs:
 // whole pages are then compared with Electron on Linux (WSL), and the Windows
@@ -161,8 +161,8 @@ function parseFrameLines(log) {
       f.newSubmits = Number(f.submits) - submitsBefore;
       submitsBefore = Number(f.submits);
     }
-    // Second drawing of the same page in the same process (see runSimple).
-    if (/_again\.argb$/.test(f.out || "")) { if (frames[f.t]) frames[f.t].again = f; } else frames[f.t] = f;
+    // Further drawings of the same page in the same process (see runSimple).
+    if (/_again\d+\.argb$/.test(f.out || "")) { if (frames[f.t]) frames[f.t].again.push(f); } else frames[f.t] = Object.assign(f, { again: [] });
   }
   return frames;
 }
@@ -177,7 +177,7 @@ function notVulkan(f) {
   if (f.source !== "device_readback") return "source=" + f.source;
   if (!(Number(f.handle) > 0) || !(Number(f.identity) > 0)) return "no device handle";
   if (!(f.newSubmits > 0)) return "no compute submit";
-  if (f.material !== "none") return "material=" + f.material;
+  if (!["none", "vulkan-device-composited-material"].includes(f.material)) return "material=" + f.material;
   if (f.degraded !== "false") return "degraded";
   return "";
 }
@@ -189,16 +189,25 @@ function notSupported(f) {
   return v ? "not supported: " + v.replace(/-/g, " ") : "";
 }
 
-// The same page drawn twice in one process must give the same bytes, alpha
+// Every drawing of a page in one process must give the same bytes, alpha
 // included. "" when it does, else what differs. Both files are ARGB8888.
 function notRepeatable(first, again) {
-  if (!first || !again) return "NOT-REPEATABLE no second frame";
+  if (!first || !again) return "NOT-REPEATABLE a repeated frame is missing";
   if (first.length !== again.length) return "NOT-REPEATABLE another size";
   let px = 0;
   for (let i = first.indexOf(10) + 1; i < first.length; i += 4) if (first.readUInt32BE(i) !== again.readUInt32BE(i)) px++;
   return px ? `NOT-REPEATABLE ${px} px differ between two drawings` : "";
 }
 
+// File name endings of one page's drawings: 2, or "draws" from pages.json. Pages
+// with overlapping glyphs take 10, because a race does not show every time.
+const suffixes = p => Array.from({ length: p.draws || 2 }, (_, i) => i ? "_again" + i : "");
+// A snapshot program that only copies the page would show every time as time 0.
+// "" when at least one snapshot differs from the page that went in.
+const scriptNotRun = (page, snapshots) => {
+  const flat = s => s.replace(/\r\n/g, "\n");
+  return snapshots.every(s => flat(s) === flat(page)) ? "page script not run: every snapshot equals the input page" : "";
+};
 const notOpaque = img => img.clear ? `NOT-OPAQUE ${img.clear} px` : "";
 
 function selftest() {
@@ -241,6 +250,8 @@ function selftest() {
     assert.notStrictEqual(notVulkan({ ...f, [k]: v }), "", k);
   }
   assert.notStrictEqual(notVulkan(undefined), "");
+  assert.strictEqual(notVulkan({ ...f, material: "vulkan-device-composited-material" }), "");
+  assert.notStrictEqual(notVulkan({ ...f, material: "directx-device-composited-material" }), "");
   assert.strictEqual(notSupported(f), ""); // a build without the key
   assert.strictEqual(notSupported(parseFrameLines(line.replace(" submits=", " not_applied= submits="))["50"]), "");
   const clip = parseFrameLines(line.replace(" submits=", " not_applied=round-clip not applied submits="))["50"];
@@ -271,16 +282,21 @@ function selftest() {
   assert.match(badReference(null, "software", "x"), /no reference/);
   assert.match(badReference({ ...good, mode: "gpu" }, "software", "x"), /is gpu/);
   assert.match(badReference(good, "software", "y"), /another version/);
-  const drawn = parseFrameLines(line.replace("out=x", "out=x_t50.argb") + "\n" + line.replace("out=x", "out=x_t50_again.argb").replace("submits=4", "submits=5"))["50"];
+  const drawn = parseFrameLines(line.replace("out=x", "out=x_t50.argb") + "\n" + line.replace("out=x", "out=x_t50_again1.argb").replace("submits=4", "submits=5"))["50"];
   assert.strictEqual(drawn.out, "x_t50.argb");
   assert.strictEqual(notVulkan(drawn), "");
-  assert.strictEqual(notVulkan(drawn.again), "");
+  assert.strictEqual(notVulkan(drawn.again[0]), "");
+  assert.deepStrictEqual(suffixes({}), ["", "_again1"]);
+  assert.strictEqual(suffixes({ draws: 10 }).length, 10);
   const raw = (...v) => Buffer.concat([Buffer.from("ARGB8888 2 1\n"), Buffer.from(v)]);
   const one1 = raw(255, 1, 2, 3, 255, 4, 5, 6);
   assert.strictEqual(notRepeatable(one1, raw(255, 1, 2, 3, 255, 4, 5, 6)), "");
   assert.match(notRepeatable(one1, raw(255, 1, 2, 3, 255, 4, 5, 7)), /1 px/);
   assert.match(notRepeatable(one1, raw(38, 1, 2, 3, 255, 4, 5, 6)), /1 px/); // alpha only
-  assert.match(notRepeatable(one1, null), /no second frame/);
+  assert.match(notRepeatable(one1, null), /repeated frame is missing/);
+  assert.strictEqual(scriptNotRun("<p>", ["<p>", "<p style=x>"]), "");
+  assert.match(scriptNotRun("<p>", ["<p>", "<p>"]), /not run/);
+  assert.match(scriptNotRun("<p>\n", ["<p>\r\n"]), /not run/);
   const tmp = path.join(require("os").tmpdir(), `engine_equality_selftest_${process.pid}.argb`);
   fs.writeFileSync(tmp, raw(255, 1, 2, 3, 38, 4, 5, 6));
   assert.strictEqual(notOpaque(readArgb(tmp)), "NOT-OPAQUE 1 px");
@@ -466,7 +482,9 @@ function snapshotPage(p, page, o) {
   fs.writeFileSync(job, p.times.map(t => [page.replace(/\\/g, "/"), t, pages[t]].join("|") + "\n").join(""));
   const r = runJobs(exe, "eq_snap_" + p.id, job, "SIMPLE_SNAPSHOT_JOBS", dir);
   const missing = p.times.filter(t => !fs.existsSync(pages[t]));
-  return (o.snapshots[p.id] = { pages, note: missing.length ? `script snapshot failed at t=${missing.join(",")} ${r.note}`.trim() : "" });
+  const read = f => fs.readFileSync(f, "utf8");
+  const note = missing.length ? `script snapshot failed at t=${missing.join(",")} ${r.note}`.trim() : scriptNotRun(read(page), Object.values(pages).map(read));
+  return (o.snapshots[p.id] = { pages, note });
 }
 
 function runSimple(p, page, backend, o) {
@@ -475,14 +493,14 @@ function runSimple(p, page, backend, o) {
   const dir = path.join(o.out, "simple");
   const prefix = path.join(dir, `${p.id}_${backend}`).replace(/\\/g, "/");
   const job = path.join(dir, label + ".jobs").replace(/\\/g, "/");
-  for (const t of p.times) for (const x of ["", "_again"]) fs.rmSync(`${prefix}_t${t}${x}.argb`, { force: true });
+  for (const t of p.times) for (const x of suffixes(p)) fs.rmSync(`${prefix}_t${t}${x}.argb`, { force: true });
   let source = () => page.replace(/\\/g, "/");
   if (p.mode === "script") {
     const snap = snapshotPage(p, page, o);
     if (snap.note) return { frames: {}, note: snap.note };
     source = t => snap.pages[t];
   }
-  fs.writeFileSync(job, p.times.flatMap(t => ["", "_again"].map(x => [source(t), p.w, p.h, 1, t, backend, `${prefix}_t${t}${x}.argb`].join("|") + "\n")).join(""));
+  fs.writeFileSync(job, p.times.flatMap(t => suffixes(p).map(x => [source(t), p.w, p.h, 1, t, backend, `${prefix}_t${t}${x}.argb`].join("|") + "\n")).join(""));
   const r = runJobs(o.exe, label, job, "SIMPLE_RENDER_JOBS", dir);
   return { frames: parseFrameLines(r.log), peakMB: r.peakMB, note: r.note };
 }
@@ -538,8 +556,9 @@ function main() {
       };
       const flawed = (name, img) => notOpaque(img) || repeat(name);
       const repeat = name => {
-        const [first, again] = ["", "_again"].map(x => path.join(o.out, "simple", `${p.id}_${name}_t${t}${x}.argb`)).map(f => fs.existsSync(f) ? fs.readFileSync(f) : null);
-        const why = first ? notRepeatable(first, again) : "";
+        const [first, ...rest] = suffixes(p).map(x => path.join(o.out, "simple", `${p.id}_${name}_t${t}${x}.argb`)).map(f => fs.existsSync(f) ? fs.readFileSync(f) : null);
+        const lane = name === "vulkan" && vk.frames[t].again.map(notVulkan).find(Boolean);
+        const why = lane ? "NOT-VULKAN in a repeated drawing: " + lane : rest.map(b => notRepeatable(first, b)).find(Boolean) || "";
         if (why) row.notes.push(`${name} ${why}`);
         return why;
       };
