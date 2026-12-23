@@ -2273,11 +2273,27 @@ impl MirLowering:
         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
         actual_recv
 
+    me emit_insert_index_check_v1(receiver_local: LocalId, index: LocalId) -> LocalId:
+        """Stop unless `index` is the length (append) or names an element.
+        Returns the length before the insert."""
+        var b = self.builder
+        val old_len = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(receiver_local)], MirType.i64())
+        val inside = b.new_block(Some("array_insert_bounds"))
+        val checked = b.new_block(Some("array_insert_append"))
+        val at_end = b.emit_binop(MirBinOp.Eq, mir_operand_copy(index), mir_operand_copy(old_len), MirType.bool())
+        b.terminate_if(mir_operand_copy(at_end), checked, inside)
+        b.switch_to_block(inside)
+        val no_dest: LocalId? = None
+        b.emit(MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(index), mir_operand_copy(old_len)]), span: b.current_span))
+        b.terminate_goto(checked)
+        b.switch_to_block(checked)
+        self.builder = b
+        old_len
+
     me lower_unresolved_array_insert_v1(receiver_local: LocalId, args: [HirCallArg], wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
         if not self.runtime_array_locals.contains(receiver_local.id):
             return self.reject_runtime_array_slice("array insert requires a proven runtime array handle", None)
-        # Evaluate arguments once, including for an out-of-range no-op. The
-        # reference insert saturates negative indices to zero and returns self.
+        # Evaluate arguments once. An index outside 0..=len stops the program.
         val raw_index = self.lower_expr(args[0].value)
         if not self.array_slice_bound_is_integer(args[0].value, raw_index):
             return self.reject_runtime_array_slice("array insert index must be an integer", Some(args[0].value.span))
@@ -2298,28 +2314,16 @@ impl MirLowering:
         var b = self.builder
         val zero = b.emit_const_int(0)
         val one = b.emit_const_int(1)
-        val index = b.new_local(None, MirType.i64(), LocalKind.Var)
-        val widened_index = b.emit_cast(mir_operand_copy(raw_index), MirType.i64())
-        b.emit_copy(index, widened_index)
-        val old_len = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(receiver_local)], MirType.i64())
-        val clamp = b.new_block(Some("array_insert_clamp"))
-        val bounds = b.new_block(Some("array_insert_bounds"))
-        val append = b.new_block(Some("array_insert_append"))
+        val index = b.emit_cast(mir_operand_copy(raw_index), MirType.i64())
+        self.builder = b
+        val old_len = self.emit_insert_index_check_v1(receiver_local, index)
+        b = self.builder
         val condition = b.new_block(Some("array_insert_shift_cond"))
         val shift = b.new_block(Some("array_insert_shift"))
         val store = b.new_block(Some("array_insert_store"))
         val done = b.new_block(Some("array_insert_done"))
         val cursor = b.new_local(None, MirType.i64(), LocalKind.Var)
         b.emit_copy(cursor, old_len)
-        val negative = b.emit_binop(MirBinOp.Lt, mir_operand_copy(index), mir_operand_copy(zero), MirType.bool())
-        b.terminate_if(mir_operand_copy(negative), clamp, bounds)
-        b.switch_to_block(clamp)
-        b.emit_copy(index, zero)
-        b.terminate_goto(bounds)
-        b.switch_to_block(bounds)
-        val in_bounds = b.emit_binop(MirBinOp.Le, mir_operand_copy(index), mir_operand_copy(old_len), MirType.bool())
-        b.terminate_if(mir_operand_copy(in_bounds), append, done)
-        b.switch_to_block(append)
         # Append must succeed before any existing slot can be overwritten.
         val pushed = b.emit_call_value(self.rt_array_push_operand(), [mir_operand_copy(receiver_local), value_operand], MirType(kind: MirTypeKind.I8))
         val push_zero = b.emit_cast(mir_operand_copy(zero), MirType(kind: MirTypeKind.I8))
@@ -7103,7 +7107,8 @@ impl MirLowering:
                             return popped
                     # `arr.remove(i)`: rt_array_remove shifts the tail down
                     # through the stable handle and returns the removed
-                    # element's tagged word (nil when out of range).
+                    # element's tagged word. It answers nil when out of range,
+                    # so the check has to stop the program before the call.
                     if method == "remove" and args.len() == 1:
                         val remove_index_local = self.lower_expr(args[0].value)
                         # Check bounds before rt_array_remove so out-of-range
@@ -7153,9 +7158,10 @@ impl MirLowering:
                             self.mark_runtime_value_local(removed_local.id)
                             return removed_local
                     # `arr.insert(i, v)`: rt_array_insert grows the stable
-                    # handle in place (index == len appends; out of range is
-                    # a no-op) and returns an I8 status; the expression value
-                    # is the receiver, like clear/sort above.
+                    # handle in place (index == len appends) and returns an I8
+                    # status; it ignores an index out of range, so the check
+                    # stops the program first. The expression value is the
+                    # receiver, like clear/sort above.
                     if method == "insert" and args.len() == 2:
                         val insert_index_local = self.lower_expr(args[0].value)
                         # Element slot is the tagged runtime ABI: box exactly
@@ -7164,6 +7170,7 @@ impl MirLowering:
                         self.note_container_elem_type(unresolved_receiver_local, insert_value_raw)
                         val insert_value_tagged = self.box_runtime_value(insert_value_raw)
                         val insert_value_op = self.aggregate_literal_operand(args[1].value, insert_value_raw, insert_value_tagged)
+                        self.emit_insert_index_check_v1(unresolved_receiver_local, insert_index_local)
                         val insert_op = MirOperand(kind: MirOperandKind.Const(
                             MirConstValue.Str("rt_array_insert"),
                             MirType(kind: MirTypeKind.FuncPtr(MirSignature(
