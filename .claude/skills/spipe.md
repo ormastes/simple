@@ -511,7 +511,8 @@ needed. When a PR sits `BLOCKED`, read the cause instead of waiting:
 `QUEUED` means runner starvation (cancel
 in-progress runs whose PR is already merged or closed), a missing `SPipe Self Review Admission` means do the
 self review: a **higher model than the authoring session** (Fable/Opus, effort
-`high`+) reviews the exact head, posts it as `gh pr review --comment`, and on
+`high`+; for web, GUI, browser and window-manager work it must be Fable, see
+rule 3 of "Which repo, which tip, which reviewer" below) reviews the exact head, posts it as `gh pr review --comment`, and on
 zero P0/P1 dispatches the admission. Never park a self-authored PR "awaiting
 review".
 

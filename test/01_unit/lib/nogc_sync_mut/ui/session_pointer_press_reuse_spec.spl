@@ -1,0 +1,113 @@
+# UISession pointer down/up/wheel layout reuse (deterministic, no wall clock).
+#
+# Bug: doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md
+# Down and up used to re-lay-out the whole tree on every event. They now share
+# the hover path's cached layout, keyed on the layout revision. That is exact
+# only while (a) the props a press writes never change the layout and (b) every
+# other store write invalidates it. Both halves are checked here.
+
+use std.spec
+use common.ui.builder.{column, button, build_tree_with_title}
+use common.ui.widget.{UIEvent, WidgetNode, WidgetRect}
+use common.ui.layout.{compute_pixel_layout}
+use common.ui.widget_store_ops.{widget_store_revision, widget_layout_revision, widget_layout_neutral_props}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+
+fn _session() -> UISession:
+    for id in ["pr_root", "pr_a", "pr_b"]:
+        val node = WidgetNode(id: id)
+        node.set_visible(true)
+        node.set_prop("padding", "")
+        node.set_prop("height", "")
+    new_session(build_tree_with_title(column("pr_root", [button("pr_a", "A", "a"), button("pr_b", "B", "b")]), "pr", "glass_dark"))
+
+fn _layout_text() -> text:
+    var out = ""
+    for r in compute_pixel_layout(WidgetNode(id: "pr_root"), 0, 0, 640, 480):
+        out = out + "{r.id}:{r.x},{r.y},{r.w},{r.h};"
+    out
+
+fn _rect(id: text) -> WidgetRect:
+    var found = WidgetRect(id: "", x: 0, y: 0, w: 0, h: 0)
+    for r in compute_pixel_layout(WidgetNode(id: "pr_root"), 0, 0, 640, 480):
+        if r.id == id:
+            found = r
+    found
+
+fn _send(session: UISession, r: WidgetRect, kind: text):
+    session.dispatch(UIEvent.MouseEvent(x: (r.x + r.w / 2) as f64, y: (r.y + r.h / 2) as f64, button: "left", kind: kind))
+
+fn _prop(id: text, key: text) -> text:
+    WidgetNode(id: id).get_prop(key)
+
+describe "UISession pointer press reuse":
+    it "keeps the layout revision across a whole press while still writing press state":
+        var session = _session()
+        val a = _rect("pr_a")
+        val layout_revision = widget_layout_revision()
+        val store_revision = widget_store_revision()
+        _send(session, a, "move")
+        _send(session, a, "down")
+        expect(_prop("pr_a", "ui_pressed")).to_equal("true")
+        expect(_prop("pr_root", "ui_captured_id")).to_equal("pr_a")
+        _send(session, a, "up")
+        expect(_prop("pr_a", "ui_pressed")).to_equal("false")
+        expect(_prop("pr_root", "ui_captured_id")).to_equal("")
+        expect(widget_layout_revision()).to_equal(layout_revision)
+        # Repaint consumers key on the store revision, so it must still move.
+        expect(widget_store_revision() > store_revision).to_equal(true)
+
+    it "lists only props that leave the computed layout unchanged":
+        val _s = _session()
+        val before = _layout_text()
+        for key in widget_layout_neutral_props():
+            for id in ["pr_root", "pr_a", "pr_b"]:
+                val old = _prop(id, key)
+                WidgetNode(id: id).set_prop(key, "37")
+                expect(_layout_text()).to_equal(before)
+                WidgetNode(id: id).set_prop(key, "true")
+                expect(_layout_text()).to_equal(before)
+                WidgetNode(id: id).set_prop(key, old)
+
+    it "presses the widget at its new place after padding moves it between events":
+        var session = _session()
+        val old_a = _rect("pr_a")
+        _send(session, old_a, "down")
+        _send(session, old_a, "up")
+        WidgetNode(id: "pr_root").set_prop("padding", "120")
+        val new_b = _rect("pr_b")
+        expect(new_b.y != old_a.y).to_equal(true)
+        val clicks = _prop("pr_b", "click_count").to_int() ?? 0
+        _send(session, new_b, "down")
+        expect(session.state.focused_id).to_equal("pr_b")
+        expect(_prop("pr_b", "click_count").to_int() ?? 0).to_equal(clicks + 1)
+        _send(session, new_b, "up")
+
+    it "releases against the moved layout when geometry changes during the press":
+        var session = _session()
+        val a = _rect("pr_a")
+        _send(session, a, "down")
+        val before = widget_layout_revision()
+        WidgetNode(id: "pr_a").set_prop("height", "200")
+        expect(widget_layout_revision() > before).to_equal(true)
+        val grown = _rect("pr_a")
+        expect(grown.h).to_equal(200)
+        # A held move below the old bottom edge is inside pr_a only in the new layout.
+        session.dispatch(UIEvent.MouseEvent(x: (grown.x + 5) as f64, y: (grown.y + 190) as f64, button: "", kind: "move"))
+        expect(_prop("pr_a", "ui_pressed")).to_equal("true")
+        _send(session, grown, "up")
+        expect(_prop("pr_a", "ui_pressed")).to_equal("false")
+
+    it "stops hitting a widget that was hidden between two presses":
+        var session = _session()
+        val b = _rect("pr_b")
+        _send(session, b, "down")
+        _send(session, b, "up")
+        val clicks = _prop("pr_b", "click_count")
+        val before = widget_layout_revision()
+        WidgetNode(id: "pr_b").set_visible(false)
+        expect(widget_layout_revision() > before).to_equal(true)
+        _send(session, b, "down")
+        expect(_prop("pr_b", "click_count")).to_equal(clicks)
+        _send(session, b, "up")
+        WidgetNode(id: "pr_b").set_visible(true)
