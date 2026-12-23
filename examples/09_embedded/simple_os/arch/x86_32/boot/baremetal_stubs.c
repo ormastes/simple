@@ -891,6 +891,166 @@ static void x86_32_capture_multiboot_modules(uint32_t magic, uint32_t mbi_addr)
     }
 }
 
+/* -------------------------------------------------------------------
+ * Multiboot framebuffer facts and the bounded WM scanout
+ *
+ * The boot loader reports the framebuffer; the kernel entry reads the facts,
+ * validates them (src/os/kernel/arch/x86_32/wm_scanout_contract.spl) and binds
+ * the scanout. Drawing and readback work only between a successful bind and
+ * the next bind, and only inside the bound span.
+ *
+ * QEMU's own `-kernel` loader reports no framebuffer: flag bit 12 stays clear
+ * and rt_x86_32_multiboot_fb_present() returns 0.
+ * ------------------------------------------------------------------- */
+
+static uint32_t x86_32_mb_fb_present = 0;
+static uint32_t x86_32_mb_fb_addr_low = 0;
+static uint32_t x86_32_mb_fb_addr_high = 0;
+static uint32_t x86_32_mb_fb_pitch = 0;
+static uint32_t x86_32_mb_fb_width = 0;
+static uint32_t x86_32_mb_fb_height = 0;
+static uint32_t x86_32_mb_fb_bpp = 0;
+static uint32_t x86_32_mb_fb_type = 0;
+static uint32_t x86_32_mb_fb_color[6];  /* red, green, blue: position, mask size */
+
+static uint32_t x86_32_gui_fb_addr = 0;
+static uint32_t x86_32_gui_fb_width = 0;
+static uint32_t x86_32_gui_fb_height = 0;
+static uint32_t x86_32_gui_fb_pitch = 0;
+static uint32_t x86_32_gui_fb_span = 0;
+
+static uint32_t x86_32_mbi_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void x86_32_capture_multiboot_framebuffer(uint32_t magic, uint32_t mbi_addr)
+{
+    if (magic != 0x2BADB002U || mbi_addr == 0U) return;
+    const uint8_t *mbi = (const uint8_t *)(uintptr_t)mbi_addr;
+    uint32_t flags = x86_32_mbi_le32(mbi);
+    if ((flags & (1U << 12)) == 0U) return;
+    x86_32_mb_fb_addr_low = x86_32_mbi_le32(mbi + 88U);
+    x86_32_mb_fb_addr_high = x86_32_mbi_le32(mbi + 92U);
+    x86_32_mb_fb_pitch = x86_32_mbi_le32(mbi + 96U);
+    x86_32_mb_fb_width = x86_32_mbi_le32(mbi + 100U);
+    x86_32_mb_fb_height = x86_32_mbi_le32(mbi + 104U);
+    x86_32_mb_fb_bpp = mbi[108U];
+    x86_32_mb_fb_type = mbi[109U];
+    if (x86_32_mb_fb_type == 1U) {
+        /* The colour layout is defined for direct RGB only. The Multiboot
+         * document puts it at byte 110. GRUB and Limine align it to byte 112
+         * and leave two zero bytes; a red mask cannot be 0 bits wide, so a
+         * zero at byte 111 means the aligned layout. */
+        if (mbi[111U] != 0U) {
+            x86_32_mb_fb_color[0] = mbi[110U];
+            x86_32_mb_fb_color[1] = mbi[111U];
+            x86_32_mb_fb_color[2] = mbi[112U];
+            x86_32_mb_fb_color[3] = mbi[113U];
+            x86_32_mb_fb_color[4] = mbi[114U];
+            x86_32_mb_fb_color[5] = mbi[115U];
+        } else {
+            for (uint32_t i = 0; i < 6U; i++)
+                x86_32_mb_fb_color[i] = mbi[112U + i];
+        }
+    }
+    x86_32_mb_fb_present = 1U;
+}
+
+RuntimeValue rt_x86_32_multiboot_fb_present(void) { return x86_32_mb_fb_present; }
+RuntimeValue rt_x86_32_multiboot_fb_addr_low(void) { return x86_32_mb_fb_addr_low; }
+RuntimeValue rt_x86_32_multiboot_fb_addr_high(void) { return x86_32_mb_fb_addr_high; }
+RuntimeValue rt_x86_32_multiboot_fb_width(void) { return x86_32_mb_fb_width; }
+RuntimeValue rt_x86_32_multiboot_fb_height(void) { return x86_32_mb_fb_height; }
+RuntimeValue rt_x86_32_multiboot_fb_pitch(void) { return x86_32_mb_fb_pitch; }
+RuntimeValue rt_x86_32_multiboot_fb_bpp(void) { return x86_32_mb_fb_bpp; }
+RuntimeValue rt_x86_32_multiboot_fb_type(void) { return x86_32_mb_fb_type; }
+RuntimeValue rt_x86_32_multiboot_fb_red_position(void) { return x86_32_mb_fb_color[0]; }
+RuntimeValue rt_x86_32_multiboot_fb_red_mask_size(void) { return x86_32_mb_fb_color[1]; }
+RuntimeValue rt_x86_32_multiboot_fb_green_position(void) { return x86_32_mb_fb_color[2]; }
+RuntimeValue rt_x86_32_multiboot_fb_green_mask_size(void) { return x86_32_mb_fb_color[3]; }
+RuntimeValue rt_x86_32_multiboot_fb_blue_position(void) { return x86_32_mb_fb_color[4]; }
+RuntimeValue rt_x86_32_multiboot_fb_blue_mask_size(void) { return x86_32_mb_fb_color[5]; }
+
+/* Binds the scanout the boot loader reported, and no other memory. Returns 1
+ * on success. A failed bind leaves no scanout bound. */
+RuntimeValue rt_x86_32_wm_bind_scanout(uint64_t address, uint64_t width,
+                                       uint64_t height, uint64_t pitch,
+                                       uint64_t span)
+{
+    x86_32_gui_fb_span = 0;
+    x86_32_gui_fb_addr = 0;
+    x86_32_gui_fb_width = 0;
+    x86_32_gui_fb_height = 0;
+    x86_32_gui_fb_pitch = 0;
+    if (address == 0U || (address & 3U) != 0U || width == 0U || height == 0U) return 0;
+    if (x86_32_mb_fb_present == 0U || x86_32_mb_fb_bpp != 32U ||
+        x86_32_mb_fb_type != 1U) return 0;
+    if (address != (((uint64_t)x86_32_mb_fb_addr_high << 32) | x86_32_mb_fb_addr_low) ||
+        width != x86_32_mb_fb_width || height != x86_32_mb_fb_height ||
+        pitch != x86_32_mb_fb_pitch) return 0;
+    /* All four factors are below 2^32 here, so no product can wrap. */
+    if (pitch != width * 4U || span != pitch * height) return 0;
+    if (address > 0xFFFFFFFFULL || span > 0xFFFFFFFFULL ||
+        address + span > 0x100000000ULL) return 0;
+    x86_32_gui_fb_addr = (uint32_t)address;
+    x86_32_gui_fb_width = (uint32_t)width;
+    x86_32_gui_fb_height = (uint32_t)height;
+    x86_32_gui_fb_pitch = (uint32_t)pitch;
+    x86_32_gui_fb_span = (uint32_t)span;
+    return 1;
+}
+
+RuntimeValue rt_x86_32_wm_scanout_read_pixel(uint64_t x, uint64_t y)
+{
+    if (x86_32_gui_fb_span < 4U) return 0;
+    if (x >= x86_32_gui_fb_width || y >= x86_32_gui_fb_height) return 0;
+    uint32_t offset = (uint32_t)y * x86_32_gui_fb_pitch + (uint32_t)x * 4U;
+    if (offset > x86_32_gui_fb_span - 4U) return 0;
+    return *(volatile const uint32_t *)(uintptr_t)(x86_32_gui_fb_addr + offset);
+}
+
+/* xy = x << 32 | y, wh = width << 32 | height; clipped to the bound scanout. */
+RuntimeValue rt_gui_fill4(uint64_t xy, uint64_t wh, uint64_t color, uint64_t unused)
+{
+    (void)unused;
+    if (x86_32_gui_fb_span == 0U) return 0;
+    uint32_t x = (uint32_t)(xy >> 32);
+    uint32_t y = (uint32_t)xy;
+    uint32_t w = (uint32_t)(wh >> 32);
+    uint32_t h = (uint32_t)wh;
+    if (x >= x86_32_gui_fb_width || y >= x86_32_gui_fb_height) return 0;
+    if (w > x86_32_gui_fb_width - x) w = x86_32_gui_fb_width - x;
+    if (h > x86_32_gui_fb_height - y) h = x86_32_gui_fb_height - y;
+    for (uint32_t row = 0; row < h; row++) {
+        volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)
+            (x86_32_gui_fb_addr + (y + row) * x86_32_gui_fb_pitch + x * 4U);
+        for (uint32_t col = 0; col < w; col++) dst[col] = (uint32_t)color;
+    }
+    return 0;
+}
+
+RuntimeValue rt_gui_hline(int64_t y, int64_t x, int64_t count, int64_t color)
+{
+    if (y < 0 || x < 0 || count <= 0) return 0;
+    if (y > 0xFFFFFFFFLL || x > 0xFFFFFFFFLL) return 0;
+    if (count > 0xFFFFFFFFLL) count = 0xFFFFFFFFLL;
+    return rt_gui_fill4(((uint64_t)x << 32) | (uint64_t)y,
+                        ((uint64_t)count << 32) | 1U, (uint64_t)color, 0U);
+}
+
+/* No span kernel on this architecture. 0 tells the framebuffer driver to blend
+ * pixel by pixel with its own exact code. */
+RuntimeValue rt_gui_blend_span8(uint64_t framebuffer_addr, uint64_t width,
+                                uint64_t height, uint64_t pitch, uint64_t xy,
+                                RuntimeValue src, uint64_t src_offset, uint64_t count)
+{
+    (void)framebuffer_addr; (void)width; (void)height; (void)pitch;
+    (void)xy; (void)src; (void)src_offset; (void)count;
+    return 0;
+}
+
 static int x86_32_initrd_contains_ascii(const char *needle)
 {
     if (x86_32_initrd_start == 0U || x86_32_initrd_end <= x86_32_initrd_start) return 0;
@@ -1691,6 +1851,7 @@ RuntimeValue rt_x86_32_fault_probe_entry(RuntimeValue kind)
 void _start(uint32_t multiboot_magic, uint32_t multiboot_info)
 {
     x86_32_capture_multiboot_modules(multiboot_magic, multiboot_info);
+    x86_32_capture_multiboot_framebuffer(multiboot_magic, multiboot_info);
     _serial_init();
 
     serial_puts("SimpleOS x86_32 boot OK\r\n");
@@ -2592,6 +2753,43 @@ RuntimeValue rt_volatile_read_u8_real(RuntimeValue addr)
 
 RuntimeValue rt_volatile_read_u8(RuntimeValue)
     __attribute__((alias("rt_volatile_read_u8_real")));
+
+/* Raw kernel MMIO: addresses and values are untagged, and there is no bound.
+ * WM scanout readback uses rt_x86_32_wm_scanout_read_pixel instead. */
+RuntimeValue rt_volatile_read_u16(uint64_t address)
+{
+    return (RuntimeValue)*(volatile const uint16_t *)(uintptr_t)(uint32_t)address;
+}
+
+RuntimeValue rt_volatile_read_u32(uint64_t address)
+{
+    return (RuntimeValue)*(volatile const uint32_t *)(uintptr_t)(uint32_t)address;
+}
+
+RuntimeValue rt_volatile_read_u64(uint64_t address)
+{
+    return (RuntimeValue)*(volatile const uint64_t *)(uintptr_t)(uint32_t)address;
+}
+
+void rt_volatile_write_u8(uint64_t address, uint64_t value)
+{
+    *(volatile uint8_t *)(uintptr_t)(uint32_t)address = (uint8_t)value;
+}
+
+void rt_volatile_write_u16(uint64_t address, uint64_t value)
+{
+    *(volatile uint16_t *)(uintptr_t)(uint32_t)address = (uint16_t)value;
+}
+
+void rt_volatile_write_u32(uint64_t address, uint64_t value)
+{
+    *(volatile uint32_t *)(uintptr_t)(uint32_t)address = (uint32_t)value;
+}
+
+void rt_volatile_write_u64(uint64_t address, uint64_t value)
+{
+    *(volatile uint64_t *)(uintptr_t)(uint32_t)address = value;
+}
 
 /* --- CPU: real x86_32 implementations --- */
 
