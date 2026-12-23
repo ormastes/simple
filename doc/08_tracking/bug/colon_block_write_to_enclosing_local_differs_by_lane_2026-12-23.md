@@ -1,6 +1,8 @@
 # A write from a colon block to an enclosing local differs by lane
 
-Status: open. How such a write is to be treated is waiting for a decision.
+Status: open. Decided on 2026-12-23: such a write is refused like any closure
+write, first as a warning. The state goes into a class object or a module
+variable.
 
 A colon block becomes a lambda argument, and a lambda captures by value.
 `capture_write_check.spl` and its seed twin treat the block as a scope and
@@ -45,8 +47,24 @@ In a spec, with the locals declared in `describe`:
 | `before_each`, read in the example | visible, fresh for each example | lost |
 | `after_each`, read in a later example | visible (`after_each_capture_writeback_spec`) | not measured |
 
-Not measured: a native build of the spec (it did not finish in the time limit)
-and the self-hosted HIR interpreter.
+The self-hosted HIR interpreter was not measured. rc.78 native cannot build the
+spec: `to_equal` is an unresolved method call, and "cannot materialize lambda for
+its declared function slot". With hooks of the same shape in a file with
+`fn main`, a `before_each` write to a local on rc.78 native reaches the example
+for `xs.push` and is lost for `n = n + 1`.
 
-A class object or a module variable is not affected. Related:
+## The two replacements
+
+Written from `block`, `it`, `before_each` and `after_each`, read in the block, in
+a later example and in a function:
+
+| Lane | class object field | module variable |
+|---|---|---|
+| seed interpreter | kept | kept in a spec; lost between two closures in a file with `fn main` (`seed_interp_module_var_write_lost_between_closures_2026-12-23.md`) |
+| seed JIT | kept | kept |
+| rc.78 `run` | kept | kept |
+| rc.78 native, file with `fn main` | kept | kept |
+| rc.78 native, script file | kept (`block` only) | two copies (`native_script_module_var_two_copies_2026-12-23.md`) |
+
+Only the class object holds in every cell that could be measured. Related:
 `native_closure_index_write_reaches_captured_array_2026-12-22.md`.
