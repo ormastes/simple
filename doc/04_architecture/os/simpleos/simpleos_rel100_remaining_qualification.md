@@ -26,8 +26,7 @@ hardware proofs and boards); item *n* is section *n*+1 of this document.
    (`.claude/rules/vcs.md`); that is the `BLOCKED` form for shell checks.
 2. **Judge the verdict line, not the exit code.** Several existing checks exit
    0 without evidence `[S]`: `check-gpu-runnable.shs:30-33` (`skip`),
-   `check-windows-native-mdi-evidence.ps1:205` (`skip` off Windows),
-   `check-simpleos-native-board-gpu-2d.shs:115-121` (`blocked`). A release row
+   `check-windows-native-mdi-evidence.ps1:205` (`skip` off Windows). A release row
    is closed only by a retained `PASS` line that states what was examined.
 3. **Evidence classes are not interchangeable.** Each receipt names one:
    `host-native`, `qemu-tcg`, `qemu-accelerated` (KVM/HVF/WHPX proven from the
@@ -107,17 +106,19 @@ enforced. Findings, most important first:
 **Chosen design for the gaps.** Keep the branch's structure and add three
 things to the combined check, nothing else:
 
-- a tracked expected-source list (the files whose conditions must appear) and
-  a recorded minimum required count, updated only by a reviewed change, in the
-  same style as the other `scripts/check/*_baseline.txt` ratchets. The count is
-  taken from the first full run; this document sets no number;
+- once OD-1 has fixed the scope: a tracked expected-source list (the files
+  whose conditions must appear) and a recorded minimum required count, updated
+  only by a reviewed change, in the same style as the other
+  `scripts/check/*_baseline.txt` ratchets. The count is taken from the first
+  full run; this document sets no number;
 - a `PASS` line that names every excluded spec and the exclusion count, and a
   `FAIL` when an exclusion is not on a tracked allow-list;
 - one caller: a row in `config/check/must_check_gates.sdn` in the tier the
-  release procedure runs. Its run time is unmeasured; it builds and runs 14
-  native specs, so it should not enter the push tier (budget under 20 s)
-  without a measurement. Which tier the release procedure runs was not
-  verified.
+  release procedure runs. It must not be a `push` row (budget under 20 s) or a
+  `local` row: the required CI job runs the whole `local` tier with
+  `--budget 240` (`required-gates.yml:899`) `[R]`, and this check builds and
+  runs 14 native specs. Its run time is unmeasured, and which tier the release
+  procedure runs was not verified.
 
 **Rejected.** Failing each single spec on incomplete coverage (the option the
 owner turned down), and using the runner switch alone as the release gate
@@ -140,8 +141,8 @@ Item 6 for landing.
 | Step | Check |
 |---|---|
 | 1. Finish the native run on the branch. | The script's own verdict line. |
-| 2. Add the source list, the count floor and the exclusion rule. | New self-test fixtures: shrunken count, missing source and unlisted exclusion each `FAIL`. |
-| 3. Decide the fd-table spec (OD-1). | Either it builds natively and is included, or the allow-list names it. |
+| 2. Add the exclusion rule. | New self-test fixture: an unlisted exclusion is a `FAIL`. |
+| 3. Owner decides the scope and the fd-table spec (OD-1); then add the source list and the count floor. | Fixtures: a shrunken count and a missing source each `FAIL`. The fd-table spec either builds natively and is included, or the allow-list names it. |
 | 4. Wire the full check as one row. | The row appears in the tier run and its verdict line is retained. |
 | 5. Correct the handover. | Done in this change. |
 
@@ -283,7 +284,7 @@ reports `BLOCKED: no interactive desktop` and the TODO waits for a machine.
 
 | Step | Check |
 |---|---|
-| 1. Make the off-Windows result fail closed. | Running it on Linux prints the `ERROR` line and exits 2. |
+| 1. Make the off-Windows result fail closed, in the `.ps1`, in its wrapper `check-windows-native-mdi-evidence.shs` and in `test/03_system/gui/windows_native_mdi_evidence_spec.spl:82-90`, which today expects `status=skip` `[R]`. | Running it on Linux prints the `ERROR` line and exits 2; the spec expects that. |
 | 2. Add the lane; build and run the input self-check in it. | The lane log shows the three posted messages received. |
 | 3. Run the window check in the lane. | `PASS` line with window and pixel evidence. |
 | 4. Owner decides whether the class closes the TODO (OD-4). | TODO updated with the class named. |
@@ -332,10 +333,12 @@ outside its class.
 
 **Proposal for the open criteria (not a decision).** Where a criterion is
 missing (I/O other than the two filesystem rows, boot time on ARM64), do not
-write a number in advance. Take the first run on the qualifying host as the
-baseline under the contract's existing comparable-baseline fields, and let the
-owner either adopt an existing NFR row or approve a threshold after seeing that
-baseline. The 5% regression rule then applies from the second run on.
+write a number in advance. Record the first run on the qualifying host as a
+baseline measurement only: the contract rejects a run without a comparable
+baseline as `NonComparable` (`simpleos_performance_v1.spl:358-360`) `[R]`, so
+that run cannot pass and must be reported as a baseline, not a verdict. The
+owner then either adopts an existing NFR row or approves a threshold after
+seeing it. The 5% regression rule applies from the second run on.
 
 **Rejected.** Scaling TCG timings to estimate native performance; both NFR
 documents forbid it.
@@ -343,10 +346,13 @@ documents forbid it.
 **Components.** `simpleos_performance_v1.spl` (judge);
 `scripts/check/check-simpleos-wm-frame-budget.shs` (prints `accel=`, `p50_us=`,
 `p95_us=`; today it does not refuse TCG even when given a budget, `:79-88`
-`[S]`); `scripts/check/lib/simpleos-qemu-host.shs:159` (tests `/dev/kvm` for
-read and write `[S]`); `scripts/check/check-simpleos-arm64-wm-qemu-readiness.shs:26`
-(tests only existence, so it would select KVM on this host and then fail
-`[S]`).
+`[S]`; its self-test at `:115-120` asserts a `PASS` for a budgeted TCG run
+`[R]` and changes with it);
+`scripts/check/check-simpleos-arm64-wm-qemu-readiness.shs:26` (tests only that
+`/dev/kvm` exists, so it would select KVM on this host and then fail `[S]`).
+The read-and-write test to copy is in `scripts/check/lib/simpleos-qemu-host.shs:159`
+`[R]`; a review reports that library serves the x86_64 lane only, so the ARM64
+check gets the same test in place rather than a shared probe.
 
 **Evidence that closes it.** For each criterion the owner selects: a receipt
 accepted by the contract on a host of the class that criterion requires, with
@@ -367,7 +373,7 @@ producer.
 | Step | Check |
 |---|---|
 | 1. Owner selects the governing criteria and the admissible host classes. | The selected rows are listed in the TODO. |
-| 2. Make the two KVM probes agree and make the frame-budget check refuse a budget under TCG. | On this host both report TCG; a budgeted TCG run ends blocked. |
+| 2. In the ARM64 readiness check, test `/dev/kvm` for read and write instead of existence. Make the frame-budget check, and its self-test, refuse a budget under TCG. | On this host both report TCG; a budgeted TCG run ends blocked. |
 | 3. Record TCG correctness runs now. | Receipts carry `qemu-tcg`; the contract returns `NonNativeCannotPass`. |
 | 4. Read the existing harness; wire or add the boot-to-first-frame producer in simple-os. | It emits the interval for 10 cold boots. |
 | 5. Run on each admitted host class. | Receipts accepted by the contract. |
@@ -385,8 +391,10 @@ producer.
   `el1-permissions` (page-table walk for kernel and user permissions),
   `file-permission` (refused open, delete, rename; its permission owner is a
   stand-in), `mmap-exhaustion`, `fat32-reject` (six rejection cases),
-  `fd-flags` (flag storage only), `load-segments`, `el0-fsync`. x86_64 has one
-  file-permission check, also `-kernel`. RISC-V 64 has none, although its
+  `fd-flags` (flag storage only), `load-segments`, `el0-fsync`. x86_64 has two,
+  `check-simpleos-x86_64-bare-exec-file-permission.shs` `[S]` and
+  `check-simpleos-x86_64-user-port-io.shs` `[R: exists, uses `-kernel`]`, both
+  `-kernel`. RISC-V 64 has none, although its
   other lanes boot through OpenSBI. No fuzzing check exists.
 - Status conflict: the five bug shards are `closed` in this repository's
   database and `verification_pending` in simple-os `[S]`. simple-os is the
@@ -422,10 +430,17 @@ boot path raised to real firmware.
    requirement list the repository lacks; it is not a full threat model.
 2. *Matrix.* Rows are claims, columns are targets, each cell names one check
    and its evidence class. A cell with no check is `BLOCKED`, visibly.
-3. *Boot path.* The existing ARM64 checks move from `-kernel` to the EDK2/AAVMF
-   chain already built for `check-simpleos-arm64-efi-real-firmware-boot.shs`.
-   Until then their class is `qemu-tcg` and they cannot close a release cell
-   under the board rule.
+3. *Boot path.* First one probe: boot one existing ARM64 check payload through
+   the EDK2/AAVMF chain of `check-simpleos-arm64-efi-real-firmware-boot.shs`.
+   That chain's ESP builder defaults to the Limine protocol
+   (`scripts/os/build-simpleos-aarch64-efi-esp.shs:65,82-83`) `[R]`, while
+   these checks use small crt0 payloads that would need `BOOT_PROTOCOL=linux`;
+   that they boot this way is unproven. If the probe boots, the ARM64 checks
+   move to the chain; if not, the result is `BLOCKED: payload not bootable
+   under firmware` and the cells stay blocked. Either way the present runs are
+   class `qemu-tcg` and cannot close a release cell under the board rule. The
+   x86_64 and RISC-V cells are not moved by this step and stay `BLOCKED` until
+   they have a firmware-booted check of their own.
 4. *New evidence, limited to the blockers.* A guest-level negative test for
    #13/#26 (a caller without authority is refused, and the refusal is observed
    from user mode), on each supported target, under real firmware.
@@ -463,7 +478,7 @@ lists the admitted Stage 2 binary); simple-os access.
 | Step | Check |
 |---|---|
 | 1. Write the claim list and matrix; owner approves. | Every cell names a check or says `BLOCKED`. |
-| 2. Move the ARM64 checks to the firmware chain. | Each receipt's argv shows pflash firmware and no `-kernel`. |
+| 2. Probe one ARM64 check under the firmware chain; move the rest only if it boots. | The receipt's argv shows pflash firmware and no `-kernel`, or the probe ends `BLOCKED`. x86_64 and RISC-V cells remain `BLOCKED`. |
 | 3. Add the #13/#26 guest negative test. | Refusal observed from user mode on each supported target. |
 | 4. Add the ELF and VirtIO corpora. | Each corpus entry is rejected; one accepted control entry proves the parser runs. |
 | 5. Reconcile the two databases. | simple-os status is the single record. |
@@ -477,7 +492,11 @@ lists the admitted Stage 2 binary); simple-os access.
 and contract gates on the PR range" with `FAIL — 120 row(s) checked, 3 failed:
 local-shs-host-constructs local-cli-help-surface-codegen
 push-runtime-api-regression` `[S]`. Each of those needs an ordinary fix.
-Whether they still fail on the current tip was not checked.
+A plain local-tier run at `367ecb61e82` on 2026-12-23 (reported by the
+coordinator, not run here) failed only `local-clang-policy-native-dependency`
+and `local-item5-app-runner-preflight`, because that host lacks `cmake` and
+`/usr/bin/time`; none of the three rows above failed there. That run used the
+plain tier, not the trusted launcher CI uses.
 
 *Problem B — the stale step.* The last step of job `fast-gates`
 (`.github/workflows/required-gates.yml:950-967`) `[R]` takes the first parent
@@ -500,14 +519,20 @@ hold:
    range" (`required-gates.yml:913-914`) `[R]` — so a green dispatch run is
    vacuous and never counts;
 2. every step ran and passed, including the stale step, unmodified;
-3. the tree that lands is the tree the run validated: after the merge, the
-   tree of the new branch tip equals the tree of the run's merge commit. This
-   identity is the criterion, whichever merge command produced it;
-4. the release candidate is that tip. It is pinned at once under `candidate/*`
+3. the tree that lands is the tree the run validated. A check after the merge
+   only detects a stale merge, so there are two checks. *Immediately before
+   merging:* the live tip of the release branch (`git ls-remote`) equals the
+   first parent of the run's merge commit; if not, do not merge. *After
+   merging:* the new tip has that same first parent and the same tree as the
+   run's merge commit. If the second check fails the attempt is void and no
+   candidate ref is created;
+4. only then is the release candidate pinned, at that tip, under `candidate/*`
    (the name `candidate/1.0.0-rc.<n>` is a proposal), a namespace that policy
    makes create-once (`.spipe/policy/vcs.sdn:41-45`; rulesets
    `spipe-vcs-v3-candidates.json` and `spipe-vcs-v3-candidate-creation.json`
-   cover creation and deny update, deletion and non-fast-forward) `[R]`. A
+   cover creation and deny update, deletion and non-fast-forward) `[R]`.
+   Because the ref can never be moved or removed, it is created last, and
+   creating it is an owner-only step. A
    `v*` tag is admitted only for a commit already on remote `main`
    (`.claude/rules/vcs.md`, "Pushing a release tag"), so tagging follows the
    release-promotion PR and is outside this item.
@@ -518,9 +543,11 @@ PR is opened, it is invalidated by every push to the release line and it
 expires after ten minutes, which is why release PRs are normally landed with
 `gh pr merge --admin`. Inside a window with no other merges it can be
 dispatched after the gates job is green and the PR merged normally. If it
-still cannot be held green, an admin merge is tolerable for this evidence only
-when criteria 1–3 hold: the gates job was fully green and the tree identity is
-verified after the merge. Whether that exception is allowed is part of OD-10.
+still cannot be held green, the only exception this design allows is an admin
+merge that bypasses *that check alone*: the gates job fully green, and both
+checks of criterion 3 made, the first one immediately before the merge
+command. Whether to allow it is part of OD-10. An admin merge with the gates
+job red, pending or stale is never evidence.
 
 **Chosen design: a candidate window.** The evidence PR is the release-candidate
 PR itself (the last release-preparation change). The owner declares a short
@@ -530,11 +557,15 @@ is merged (see the note on the second required check above). No workflow, rulese
 to cover the runner queue plus one job; the measurements above size it, and
 the owner sets it.
 
-Before the window, problem A is cleared locally: the same tier the job runs is
-executed against the PR range
-(`sh scripts/check/run-gate-tier.shs --tier local --range <base>..<head>`, the
-command the workflow itself uses at `:906-907` `[R]`), so the window is not
-spent discovering a red row.
+Before the window, problem A is cleared locally, so the window is not spent
+discovering a red row. The local run has to match what CI runs, which is two
+things: the trusted launcher, extracted from the base commit and run over
+`<base>..<merge commit>` (`run-trusted-base-gate.shs --base … --ref … --tier
+local --range … --jobs 8 --budget 240`, `required-gates.yml:896-903`) `[R]`,
+and the background gates the job waits for afterwards (`:929-931` and the
+lines after) `[R]`. The plain `run-gate-tier.shs` call at `:906-907` is only
+the fallback for a base without the launcher. The local host also needs the
+tools the tier expects (see the run reported above).
 
 **Rejected alternatives.**
 
@@ -549,8 +580,9 @@ spent discovering a red row.
 - *Removing the stale step, marking it `continue-on-error`, or moving the
   `ls-remote` to the start of the job.* Each lets a tree land that no run
   validated.
-- *Admin-merging and citing the run.* The merged tree then differs from the
-  validated one, which is the stale-snapshot class
+- *Admin-merging past a red, pending or stale gates job and citing the run.*
+  The merged tree then differs from the validated one, which is the
+  stale-snapshot class
   (`doc/07_guide/infra/vcs/stale_merge_snapshot_rewind.md`).
 - *Re-running only the failed job.* It reuses the same merge commit, so it
   fails again; it is harmless but useless.
@@ -564,8 +596,8 @@ behaviour was not read).
 **Evidence that closes it.** The run URL, its merge commit and first parent,
 the tree identity of the merged tip, the `PASS — <n> row(s) checked` line, and
 the candidate ref. **Does not count:** a dispatch run, a run with any step
-skipped by an edit, a green run followed by an admin merge, a run on a PR other
-than the candidate.
+skipped by an edit, a green run followed by a merge that fails either check of
+criterion 3, a run on a PR other than the candidate.
 
 **Failure behaviour.** If the base moves inside the window the step fails as
 designed and the attempt is void; the window is repeated, the check is never
@@ -578,10 +610,10 @@ they change gated sources.
 
 | Step | Check |
 |---|---|
-| 1. Run the tier locally on the candidate PR range and fix red rows. | `PASS — <n> row(s) checked` locally. |
+| 1. Run the trusted launcher and the background gates locally on the candidate PR range, on a host with the tier's tools; fix red rows. | `PASS — <n> row(s) checked` locally, and each background gate green. |
 | 2. Owner opens the window. | No other merge appears in the release line during it. |
-| 3. Sync the PR, let the job run, dispatch the admission check, merge. | Job green including the last step; tip tree equals the validated tree. |
-| 4. Create the candidate ref and record the receipt. | `git ls-remote` shows the ref at the validated commit. |
+| 3. Sync the PR, let the job run, dispatch the admission check. Check live tip = the run's first parent, then merge at once. | Job green including the last step; after the merge, same first parent and same tree as the run's merge commit. |
+| 4. Owner creates the candidate ref; record the receipt. | `git ls-remote` shows the ref at the validated commit. |
 
 ## 8. Compiler — 64-bit struct fields on 32-bit targets
 
@@ -591,8 +623,10 @@ Summary: struct and tuple slots in the LLVM backend become 64 bits wide on
 every target instead of one native word, so a field's slot no longer depends
 on its type; the Cosmos runtime provides `rt_panic` and the 64-bit division
 helper in its C runtime, with the policy gate's allowed list changed to match
-(OD-11). It blocks the Cosmos ARM32 image and therefore the Cosmos part of
-item 8.
+(OD-11). The compiler item closes on executed value tests and unchanged
+64-bit IR. The Cosmos image (H0) is tracked separately under item 8: the
+layout defect is one known blocker of that build, and it is not shown that
+fixing it is enough (see the compiler document, "An open question").
 
 ## 9. Hardware proofs and board evidence
 
@@ -628,7 +662,7 @@ third-party binaries on the shared host needs the owner's agreement (OD-12).
 - Cosmos+ is an ARM32 (Zynq, Cortex-A9) board, not ARM64. Its production
   status is "BLOCKED/FAIL … H2 board proof remain required"
   (`cosmos_openssd_production_hal.md`, "Current Production Gate") `[R]`, and
-  its image cannot be built until item 7 is fixed.
+  its image cannot be built while the item 7 defect is open.
 - No ARM64 board is named anywhere that was searched `[S]`. ARM64 has a
   real-firmware QEMU lane (`check-simpleos-arm64-efi-real-firmware-boot.shs`),
   which is `qemu-real-firmware`, not `board`.
@@ -636,17 +670,19 @@ third-party binaries on the shared host needs the owner's agreement (OD-12).
 *Chosen design.* Board rows stay in the release record as `BLOCKED: no board`,
 with the exact resume condition from the board rule (identity, boot path,
 transcript). For Cosmos the existing H0/H1/H2 ladder in
-`cosmos_openssd_production_hal.md` is used as it is: H0 (build) reopens when
-item 7 lands, H1 (QEMU) follows, H2 needs the board. *Rejected:* treating the
+`cosmos_openssd_production_hal.md` is used as it is: H0 (build) is retried
+when item 7 lands and may still stop at the symbol gates, H1 (QEMU) follows a
+passing H0, H2 needs the board. *Rejected:* treating the
 real-firmware QEMU lane as board evidence; the rule file says a QEMU-only
 result is a defect, and the handover already separates the two.
 
 Whether 1.0.0 ships with board rows blocked, and which ARM64 board is the
 target, are OD-13 and OD-14.
 
-**Failure behaviour.** A check that reports `blocked` with exit 0
-(`check-simpleos-native-board-gpu-2d.shs:115-121` `[S]`) must not be read by
-its exit code (rule 2).
+**Failure behaviour.** `check-simpleos-native-board-gpu-2d.shs` returns 1 for
+an unattached board in a normal strict run; its exit 0 at `:108-121` is the
+self-test, which expects that status `[R]`. Board rows are still read from the
+verdict line (rule 2).
 
 **Steps.**
 
@@ -654,7 +690,7 @@ its exit code (rule 2).
 |---|---|
 | 1. Owner decides the proof scope and the install. | Recorded in the TODO. |
 | 2. Install and pin the suite; run the two checks. | Each ends in its own `PASS` status line; a missing tool still ends `FAIL … missing-formal-prereqs`. |
-| 3. After item 7: rebuild the Cosmos image (H0), then H1. | `build.shs` completes with its symbol gates unchanged except as item 7 specifies. |
+| 3. After item 7: retry the Cosmos image (H0), then H1. | `build.shs` completes with its symbol gates unchanged except as item 7 specifies; if it stops at a gate, H0 stays `BLOCKED` with that gate named. |
 | 4. Board runs when hardware exists. | Identity, boot path and transcript retained. |
 
 ## 10. Dependencies and landing order
@@ -662,7 +698,7 @@ its exit code (rule 2).
 ```
 OD-1 ──────────────► [1] FAT32 combined check ─────────────┐
                                                            │
-[7] LLVM slot layout ──► Cosmos image (H0/H1) ──► [8] H2 ──┤  (H2 needs a board)
+[7] LLVM slot layout ··► Cosmos image (H0/H1) ──► [8] H2 ──┤  (·· necessary, not shown sufficient; H2 needs a board)
         │                                                  │
         └─ OD-11 (Cosmos runtime symbols, simple-os)       │
                                                            ▼
@@ -680,7 +716,8 @@ from item 4 change sources and must land before it.
 
 **Landing order.**
 
-1. Item 7 (compiler), behind its own tests; it unblocks the Cosmos build.
+1. Item 7 (compiler), behind its own tests. The Cosmos build is retried after
+   it and tracked on its own.
 2. Item 1 (branch plus the three additions).
 3. Items 4 and 5 fixes in simple-os, then their backports.
 4. Item 3 lane and item 2 check corrections (small, independent).
@@ -689,18 +726,22 @@ from item 4 change sources and must land before it.
 
 ## 11. What can start now without the owner
 
-- Item 1: finish the native run; add the count floor, the source list and the
-  exclusion rule with self-test fixtures.
-- Item 7: the census and the differential test described in the compiler
-  document, then the backend change.
+- Item 1: finish the native run; add the exclusion rule with its self-test
+  fixture. The count floor and the source list wait for OD-1.
+- Item 7: the census (producers, readers, allocator return convention and
+  alignment per 32-bit runtime), the differential test and the IR corpus. The
+  backend change follows only if the census passes.
 - Item 2: record the readiness result on Thor; review the three permissive
   checks.
-- Item 3: make the Windows check fail closed off Windows.
-- Item 4: align the two KVM probes; make the frame-budget check refuse a
-  budget under TCG; record TCG correctness runs.
-- Item 5: draft the claim list and matrix for approval; move the ARM64 checks
-  to the firmware chain.
-- Item 6: run the local tier on the current tip and fix red rows.
+- Item 3: make the Windows check, its wrapper and its spec fail closed off
+  Windows.
+- Item 4: fix the ARM64 readiness probe; make the frame-budget check and its
+  self-test refuse a budget under TCG; record TCG correctness runs.
+- Item 5: draft the claim list and matrix for approval; run the one firmware
+  boot probe for an ARM64 check payload.
+- Item 6: run the trusted launcher and the background gates locally on a host
+  that has the tier's tools, and fix red rows. Creating the candidate ref is
+  not in this list; it is the owner's step.
 - Item 8: nothing beyond recording the blocked status.
 
 ## 12. Owner decisions
@@ -718,7 +759,7 @@ None of these has been decided. Recommendations are the author's.
 | OD-7 | Add this user to the `kvm` group on Thor. | Yes; it only enables ARM64 guests. |
 | OD-8 | Approve the security claim list and the supported targets for 1.0.0. | — |
 | OD-9 | Are dynamic provider loading (#28) and TLS (#20) part of the 1.0.0 surface? | If yes they block; if no, state the exclusion in the release notes. |
-| OD-10 | Declare a candidate window on `release/1.0.0`, and its length; and whether an admin merge is allowed inside it when only the admission check is missing. | Yes; size it from the measured queue wait. Allow the admin merge only with verified tree identity. |
+| OD-10 | Declare a candidate window on `release/1.0.0`, and its length; whether an admin merge is allowed inside it when only the admission check is missing; and create the candidate ref. | Yes; size it from the measured queue wait. Allow the admin merge only with the gates job green and both tip checks of item 6. |
 | OD-11 | Cosmos policy objects may reference `rt_panic` (and one 64-bit division helper) from the Cosmos C runtime, changing the "empty undefined closure" admission. | Accept; see the compiler document for the alternative. |
 | OD-12 | Are the RISC-V RTL formal proofs in the 1.0.0 scope, and may the tool suite be installed on the shared host? | — |
 | OD-13 | May 1.0.0 ship with board rows recorded as blocked? | — |

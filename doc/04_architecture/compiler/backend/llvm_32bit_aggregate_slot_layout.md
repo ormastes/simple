@@ -19,17 +19,33 @@ native integer:
 | What | Where | Code |
 |---|---|---|
 | Native word | `B/_MirToLlvm/class_def.spl:469` `[R]` | `val nit = if target.is_32bit(): "i32" else: "i64"` |
-| 32-bit targets | `B/llvm_target.spl:387-392`, `is_32bit` `[R]` | i686, i386, armv7, armv7a, riscv32, riscv32imac, wasm32, thumbv6m–v8m |
+| 32-bit targets | `B/backend_types.spl:163-166`, `CodegenTarget.is_32bit` `[R]` | `X86`, `Arm`, `Riscv32`, `Wasm32` (the `target` at `class_def.spl:469` is a `CodegenTarget`; `B/llvm_target.spl:387` is a different, name-based predicate) |
 | Struct construct | `A:200-229`, `llvm_emit_aggregate_impl`, `Struct` arm `[R]` | `alloc_bytes = n * word_bytes`; `rt_alloc` or `rt_alloc_ptrmap`; `getelementptr inbounds {nit}, ptr {agg}, i32 {i}`; `emit_store(nit, …)` |
 | Tuple construct | `A:232-275`, same function `[S]` | same shape with `tup_nit` |
 | Field read | `A:581-650`, `llvm_get_field_impl` `[R]` | `getelementptr inbounds {nit}, ptr {base}, i32 {field}`; load `nit`; if the destination type differs, `trunc {nit} … to {dest_ty}` |
 | Field write | `A:652-666`, `llvm_set_field_impl` `[R]` | same address; value converted to `nit`; `emit_store(nit, …)` |
 | Value → word | `A:726-767`, `store_field_bits_verbatim`, `store_field_bits` `[R]` | integers converted to `nit`; pointers `ptrtoint … to {nit}`; floats `bitcast` to the same-size integer, then converted to `nit` |
 | Word → float | `A:769-783`, `load_field_bits` `[R]` | load `nit`, convert `nit` to the float's integer width, `bitcast` |
+| Tuple element by index | `A:117-141`, `llvm_gep_impl`; element type from `A:102-115`, `llvm_gep_element_type` `[R]` | GEP over a remembered element type; with none recorded it falls back to the operand's LLVM type, which for a tuple is `ptr` (`class_def.spl:382`) `[R]`, a 4-byte stride on a 32-bit target |
+| Tagged base | `A:667-682`, `untag_aggregate_base_ptr` `[R]` | field read and write strip a heap tag: if the low three bits are 1, `and … -8` |
 | Pointer map | `A:300-340`, `remember_struct_scalar_word_masks`, `struct_alloc_ptrmap` `[R/S]` | one bit per field; disabled unless `native_int() == "i64"` `[S]` |
 
 Read and write take only a base pointer and an index. They do not know the
 struct's type.
+
+Tuples have a second access path. Indexing a tuple, and writing back through a
+tuple index, is lowered to a raw GEP plus load or store, not to a field
+instruction: `50.mir/_MirLoweringExpr/expr_dispatch.spl:2486,7392`,
+`50.mir/mir_lowering_stmts.spl:4222,4358`,
+`50.mir/_MirLoweringExpr/method_calls_literals.spl:4990,7612` `[R]`. Its
+stride is whatever `llvm_gep_element_type` returns.
+
+The allocator's result may be tagged. The ARM32 SimpleOS runtime returns
+`ENCODE_PTR(p)`, the pointer with the heap tag in bit 0
+(`examples/09_embedded/simple_os/arch/arm32/boot/baremetal_stubs.c:100,184-191`)
+`[R]`. Struct construct stores through the `rt_alloc` result without
+untagging (`A:219-227`) `[R]`, while reads and writes untag. Untagging clears
+three bits, so it is only correct for blocks aligned to 8.
 
 **Effect on a 32-bit target.**
 
@@ -60,7 +76,8 @@ struct's type.
 | `A:300-340` pointer map `[S]` | bit per field, 64-bit only | no: slot index still equals field index |
 | `A:178-179` array literal `[R]` | elements are already `i64` on every target | no |
 | `A:276-298` other aggregates (`case _`) `[S]` | typed `alloca` with a two-index GEP | not word-based; to confirm in step 1 |
-| `A:117-141` `llvm_gep_impl` `[R]` | GEP by a remembered element type, indices as `nit` | no field layout; to confirm it is never used on a struct block |
+| `A:102-141` `llvm_gep_element_type`, `llvm_gep_impl` `[R]` | stride of a tuple index access; falls back to `ptr` | yes: a tuple base uses the slot stride |
+| `A:219-227` use of the `rt_alloc` result, `A:667-682` untag `[R]` | base address of the block | yes on 32-bit: untag after allocation |
 | `A:1235-1257` `llvm_ref_impl` `[R]` | copies the base pointer | no |
 | `B/llvm_ir_builder.spl:296-304` `emit_load`/`emit_store` `[R]` | alignment = `natural_alignment(type)` | yes: see section 3, alignment |
 | `B/llvm_type_mapper.spl:257,292` `size_of`/`align_of` `[S]` | struct = pointer size; called only from `cuda_backend.spl` | no |
@@ -73,6 +90,8 @@ struct's type.
 - Declared-field accesses resolve the index through
   `50.mir/_MirLowering/function_lowering.spl:2890` `resolve_field_index` `[R:
   definition located]`.
+- Tuple index reads and write-backs through `emit_gep`: the six sites listed
+  in section 1 `[R]`.
 - Raw slot reads that have no struct type: trait objects and their tables
   (`_MirLowering/native_trait_dispatch.spl:56-60` `[R]`,
   `native_trait_conversion.spl:643-645,716-720` `[R]`), which are themselves
@@ -109,7 +128,22 @@ struct's type.
 `rt_array_push(SplArray*, int64_t)` `[S]`. The 32-bit freestanding runtime
 `src/lib/nogc_async_mut_noalloc/baremetal/freestanding/bm_rt32.spl` exports
 scalar `rt_*` functions; no struct-stride code was found in it `[R: header and
-a search for word arithmetic]`.
+a search for word arithmetic]`. The kernel runtimes for the 32-bit
+architectures were not read: `src/os/kernel/arch/arm32/`
+(`runtime_value_shims.spl`, `runtime_array_shims.spl`, `text_runtime_shims.spl`,
+`kernel_shims.spl`), `src/os/kernel/arch/riscv32/` (`core_runtime.spl`,
+`core_runtime_layout.spl`) and `src/os/kernel/arch/x86_32/`. The ARM32 shims
+state that a runtime value is a 64-bit word on every architecture and that
+arrays hold inline 8-byte words (`runtime_value_shims.spl:10-11`,
+`runtime_array_shims.spl:13-17`) `[R]`, which agrees with the chosen slot
+width; each still needs the census of section 8.
+
+**Tests that pin today's layout and must change with it.**
+`test/01_unit/compiler/backend/llvm_tagged_aggregate_field_spec.spl:59-61`
+expects `inttoptr i32` and `getelementptr inbounds i32` `[R]`;
+`test/01_unit/compiler/backend/llvm_struct_word_store_width_spec.spl:22-28`
+expects `store_field_bits_verbatim(…, "i64", "i32")` to emit `trunc i64 … to
+i32` and `store i32` `[R]`.
 
 **Not opened.** `50.mir/mir_bitfield.spl`, `70.backend/bitfield.spl`,
 `50.mir/_MirLoweringExpr/lambda_abi.spl` (a search found no aggregate or field
@@ -130,19 +164,29 @@ type is a constant `i64`; it stops following the native integer.
   `trunc`. Pointer: `trunc` to the native integer if needed, then `inttoptr`.
   `f64`: `bitcast`. `f32`: `trunc` to `i32`, `bitcast`.
 - **Write.** The mirror of construct.
-- **Alignment.** `emit_load`/`emit_store` use the type's natural alignment,
-  which for `i64` is 8. On a 32-bit target the allocator may return blocks
-  aligned to 4. Slot accesses there are emitted with `align 4` unless the
-  target's allocator is shown to return 8-aligned blocks. This is the one new
-  parameter in the builder calls.
+- **Tuple index access.** `llvm_gep_element_type` returns the slot type `i64`
+  for a base whose MIR type is a tuple, instead of falling through to `ptr`,
+  so the raw GEP path and the field path use the same stride. Where the base's
+  type is not known to be a tuple the fallback is unchanged, and the census
+  (step 1) must show that no tuple block reaches it.
+- **Untag after allocation.** On a 32-bit target the `rt_alloc` result is
+  passed through `untag_aggregate_base_ptr` before the constructor stores
+  through it. On 64-bit targets the emitted IR stays as it is today.
+- **Alignment.** Blocks must be aligned to 8: the untag mask requires it, and
+  `emit_load`/`emit_store` use the natural alignment of `i64`, which is 8.
+  Lowering the access alignment to 4 would not make untagging correct, so it
+  is not used. Each 32-bit runtime's allocator must be shown to return
+  8-aligned blocks (step 1); a runtime that does not is fixed or the target
+  stays unsupported for aggregates.
 - **Native integer.** `native_int()` keeps its meaning for everything else
   (indices, pointer casts, runtime call arguments).
 
 **Why this one.**
 
 1. *Slot index equals field index, whatever the types are.* Construct and
-   access cannot disagree, and the 37 MIR call sites, the raw slot readers and
-   the pointer map need no change.
+   field access cannot disagree, and the 37 MIR call sites, the raw slot
+   readers and the pointer map need no change. The one path that does carry a
+   stride of its own, tuple indexing, is handled above.
 2. *64-bit targets emit the same IR as today,* because there the native
    integer already is `i64`. Release targets x86_64, ARM64 and RISC-V 64 are
    untouched; step 2 checks this by comparing IR.
@@ -160,7 +204,8 @@ products were not searched. Step 1 must confirm this for every 32-bit product
 before the change.
 
 **Cost.** On 32-bit targets every struct with pointer or 32-bit fields doubles
-in size. That affects all twelve `is_32bit` targets, not only ARM32.
+in size. That affects all four 32-bit code-generation targets (`X86`, `Arm`,
+`Riscv32`, `Wasm32`), not only ARM32.
 
 **This departs from the bug report,** which asks for "a field layout with two
 words for 64-bit fields". That is the rejected alternative below.
@@ -221,6 +266,13 @@ clang applies the ARM calling convention for the 64-bit argument. Add
 have a dynamic initializer. Do the same for the division helper only if step
 6 shows the divide cannot be removed at the source.
 
+The allowed list is shared by the host and the ARM object of each policy:
+`cosmos_validate_policy_object` is called with the same `$_cp_undefined` for
+both (`build.shs:430-431,443-444`) `[R]`. The host objects therefore reference
+`rt_panic` too, and the host link needs a definition of it. The NFC ECC and
+PCIe objects are checked by their own inline gates, which require an empty
+undefined set (`build.shs:902-910,967-975`) `[R]`; they need separate edits.
+
 This changes the documented "empty undefined closure" admission of the policy
 objects, and it is a change in simple-os with a frozen-copy backport. It needs
 the owner's agreement (OD-11 in the release design).
@@ -256,16 +308,22 @@ the symbol gate instead. Step 1 answers this before any code is written.
 
 ## 7. Evidence, and what does not count
 
-Closes the compiler item:
+Closes the compiler item (the Cosmos image is not part of it):
 
 - a differential value test on a 32-bit target: structs and tuples with
   `i64`, `u64`, `f64`, pointer and narrow fields in every position, values
-  with a non-zero upper half, compiled for `armv7-unknown-none-eabi` and one
-  other 32-bit target, **executed** (QEMU user or system mode) and compared
-  with the same program on a 64-bit host;
-- unchanged LLVM IR for a fixed corpus on a 64-bit target, before and after;
-- the Cosmos image builds with every symbol gate passing (H0 of the Cosmos
-  evidence ladder).
+  with a non-zero upper half; tuple access by a non-literal index and tuple
+  write-back; a block obtained from a tagging allocator. Compiled for
+  `armv7-unknown-none-eabi` and one other 32-bit target, **executed** and
+  compared with the same program on a 64-bit host. The harness has to be an
+  existing 32-bit QEMU lane; the candidate is
+  `scripts/check/check-arm32-qemu-real-exec-markers.shs` (located, not read),
+  and step 2 names the one actually used;
+- unchanged LLVM IR for a fixed corpus on a 64-bit target, before and after.
+
+Tracked separately, under item 8 of the release design: the Cosmos image
+builds with every symbol gate passing (H0). The layout defect is a known
+blocker of that build; section 6 explains why fixing it may not be enough.
 
 Does not count: a 32-bit object that only compiles; a test that reads back the
 low half; a QEMU run of the Cosmos image as board evidence.
@@ -280,11 +338,12 @@ extension instead of the invalid truncation (the bug report explains why).
 | Step | Check |
 |---|---|
 | 1. Census. `llvm_get_field_impl` serves every field read, so list every *producer* of a block it can be applied to (struct and tuple construct, the typed-`alloca` arm, enum payloads, objects returned by a runtime) and every reader outside the backend (C code, other runtimes), for each 32-bit product. Read the unread sites in section 2. Build one Cosmos policy and list which functions are emitted (section 6). | A table with one line per producer and reader and its stride; the section 6 answer. If any block reaching a field read is not built by the struct or tuple arm, or any outside reader uses a 4-byte stride, stop and revisit section 4. |
-| 2. Write the differential value test and the IR-identity corpus first. | The value test fails or cannot build today; the corpus is recorded. |
-| 3. Introduce the slot type and change construct, read and write for structs and tuples, with the alignment rule. | Value test passes on both 32-bit targets; IR identical on the 64-bit target. |
+| 1a. For each 32-bit runtime (ARM32, RISC-V 32 and x86-32 kernel runtimes, `bm_rt32`, Cosmos), record what `rt_alloc` returns (raw or tagged) and its block alignment. | One line per runtime. A runtime with blocks not aligned to 8 is fixed first or excluded. |
+| 2. Choose the 32-bit execution harness; write the differential value test and the IR-identity corpus first. | The value test fails or cannot build today; the corpus is recorded. |
+| 3. Introduce the slot type and change construct, read and write for structs and tuples; the tuple stride in `llvm_gep_element_type`; untag after allocation on 32-bit. Update the two specs that pin the old layout. | Value test passes on both 32-bit targets, including non-literal tuple indexes, tuple write-back and a tagged block; IR identical on the 64-bit target. |
 | 4. Add an `f64`-field case explicitly. | Passes; it is the silent-wrong-value path of section 1. |
 | 5. File the RISC-V 32 instruction-selector defect. | Bug record exists. |
-| 6. Cosmos: find the source of the 64-bit divide; apply section 5 after the owner decides. | `build.shs` passes; the changed allowed lists are reviewed in simple-os. |
+| 6. Cosmos (tracked separately): find the source of the 64-bit divide; apply section 5 after the owner decides, including the host link and the two inline gates. | `build.shs` passes, or stops at a named gate; the changed lists are reviewed in simple-os. |
 | 7. Re-run the existing 32-bit LLVM specs and the bootstrap sanity stages. | No regression. |
 
 ## 9. Not verified
@@ -297,7 +356,10 @@ extension instead of the invalid truncation (the bug report explains why).
 - That `f64` fields build and return wrong values on 32-bit targets today.
 - That no code outside the LLVM construct/read/write functions walks a struct
   or tuple block at native-word stride on a 32-bit target.
-- The allocator alignment of each 32-bit runtime.
+- The allocator return convention and alignment of each 32-bit runtime other
+  than the ARM32 SimpleOS stub read above.
+- That every tuple base reaching `llvm_gep_element_type` carries a tuple MIR
+  type.
 - The cause of the 64-bit divide, and why the coverage structs reach the board
   object.
 - Closures, bitfields, enum payloads, the wasm and C text backends, the
