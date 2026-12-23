@@ -290,6 +290,15 @@ impl HirLowering:
         self.error("`case {name}` is not a variant of enum `{enum_name}` (variants: {known}); use one of them, `_`, or a lowercase name to bind the value", span)
         HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
 
+    me refuse_unseen_enum(enum_name: text, variant_name: text, span: Span) -> bool:
+        """`case Nope.Off` where no type `Nope` is visible. Without the enum
+        the arm was matched by the variant name alone, so it took the `Off` of
+        any enum. Option and Result need no import."""
+        if enum_name == "" or enum_name == "Option" or enum_name == "Result" or self.symbols.lookup_or_invalid(enum_name).is_valid():
+            return false
+        self.error("`case {enum_name}.{variant_name}`: no enum `{enum_name}` is visible here; import it or correct the name", span)
+        true
+
     me warn_bare_variant(name: text, message: text):
         """Advisory on stderr, once per (module, name); lowering is unchanged.
         `SIMPLE_BARE_VARIANT_WARN=0` silences it."""
@@ -635,9 +644,7 @@ impl HirLowering:
             val builtin_wrapper = enum_name == "" and (variant_name == "Some" or variant_name == "Ok" or variant_name == "Err")
             if owner.is_valid() and not builtin_wrapper and self.enum_lacks_variant(owner.id, variant_name):
                 return Some(self.refuse_unknown_variant(owner.id, variant_name, p.span))
-            # The old lowering would match by the variant name alone.
-            if enum_name != "" and enum_name != "Option" and enum_name != "Result" and not owner.is_valid():
-                self.error("`case {enum_name}.{variant_name}`: no enum `{enum_name}` is visible here; import it or correct the name", p.span)
+            val _ = self.refuse_unseen_enum(enum_name, variant_name, p.span)
             return None
         if enum_name != "" and subject_owner.is_valid() and self.pattern_enum_owner_provably_differs(owner, subject_owner):
             # Only a proven enum slot participates; struct patterns retain
@@ -1098,6 +1105,8 @@ impl HirLowering:
                 # rejects with a genuine "unknown variant" compile error
                 # (verified empirically: build fails loudly, no binary --
                 # never silently wrong), so this branch is purely additive.
+                if self.refuse_unseen_enum(enum_, variant, p.span):
+                    return HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
                 val positional_struct_symbol = self.symbols.lookup_or_invalid(variant)
                 val positional_record_owner: text = self.symbols.record_owner_identity_scalar_raw(positional_struct_symbol.id)
                 # Qualified declaration identity wins. Local prescan rows use
