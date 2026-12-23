@@ -7,8 +7,9 @@ this lane; that is what `reviewed` with this file as reference means.
 Binaries:
 
 - **old seed**: `bin/local/simple` of 2026-12-05, sha256 `7822808ad2d7...`.
-- **new seed**: built by lane vp-l1, sha256 `0e6f67906e5c...`. The branch it was built from stood at
-  77e27fb6bfb; whether that tree had uncommitted changes was not checked.
+- **new seed**: built by lane vp-l1, which records 77e27fb6bfb as its source, sha256 `0e6f67906e5c...`.
+  Whether that tree had uncommitted changes was not checked. 77e27fb6bfb contains the fixes
+  3980b941a28 (dict literal), 8b7ddcf10d4 (placeholder) and 9d53fd32459 (mkdirat).
 - **S2A**, **S2B**: Stage 2 from eefba6a212f and 92c632e24ed.
 
 No compiler, seed or runtime was built from these commits. Compiler and library sources ran as
@@ -25,6 +26,16 @@ source on a seed. The C runtime changes were compiled with clang 23 and run in a
 
 The two seed specs pass with `SIMPLE_EXECUTION_MODE` set to `interpret` and to `jit`. They fail
 on the seed that is in `bin/local` today.
+
+### Identity corrections
+
+link, unlink, split and merge first write `.scv/meta/identity_pending`: the command, its result
+line, and the text and offset of every write that follows. The file is deleted after the last
+write. The next writer finds it and repeats the writes, so a retry prints the result of the first
+try. A pending file that is cut off or cannot be replayed stops all identity writes with a
+message. Each example runs the four commands; writes to the pending file, the rows, the edges and
+the corrections log are each made to fail. A crash is imitated by stopping after a step, not by
+killing a process. An older compiler does not know the pending file and ignores it.
 
 ## Fixed in source, row still open
 
@@ -47,7 +58,10 @@ fixed text cannot sign until it sets a key.
 A program built with S2A calls `rt_privspawn_new_v1` with a text and is refused; the same call with
 an explicit pointer and length succeeds. The parity spec of the two text-argument tables was
 already red: the self-hosted table lacked `rt_value_format_string`, `rt_pty_write` and
-`rt_path_normalize`. They are added from the C signatures, and the spec is 5/5. The program
+`rt_path_normalize`. They are added from the C signatures, and the spec is 5/5. This changes what compiled code
+passes to those three functions; no compiled program tested it. In
+`boxed_text_extern_abi_source_spec` three expected source lines were stale and now match the code.
+The Rust edits in `calls.rs` and `driver/src/main.rs` were not compiled. The program
 `test/02_integration/lib/io/privdrop_v1_native.spl` compiles with S2A; it was only run as an ordinary user,
 where it stops at its first check.
 
@@ -55,7 +69,7 @@ where it stops at its first check.
 
 The test program of the C runtime runs with a 64 KiB limit and with `kill` replaced by a recorder.
 Unfixed, it ends with `panic: out of memory` on endless output, and it records `kill(-1)` for pid
-4294967295. The real limit is 256 MiB on one stream. A program that needs more from one child
+4294967295. The real limit is 256 MiB on one stream, on POSIX only; the Windows path stays unlimited. A program that needs more from one child
 now gets an error. The C compile
 gate passes (495 files) and the out-of-memory test still passes.
 The pid checks in `platform/unix_common.h` were compiled but not run.
@@ -63,9 +77,9 @@ The pid checks in `platform/unix_common.h` were compiled but not run.
 ### Block-device open
 
 A shell swaps the path between a file, a link and nothing. Without the fix 4 of 3545 opens
-followed the link, and an empty file was made. The change was not tested in a compiled program: S2A did not finish compiling one in 500 s.
+followed the link, and an empty file was made. Both specs also pass with `SIMPLE_EXECUTION_MODE=jit` on the new seed. A compiled program was not tested: S2A did not finish compiling one in 500 s.
 file_block_device_spec is 14/14. `file_block_device_owner_contract_spec` is 0/3 with and without
-the change.
+the change; it describes a class and an open mode that do not exist yet.
 
 ## Regressions run
 
@@ -73,13 +87,18 @@ Old seed, with the fixes: debug_broker owner_loop 3/3, worker_default_isolation 
 owner_worker_isolation 3/3; bootstrap_builder transport 3/3, transport_identity 5/5; SCV
 split_live_path 2/2, writer_lock_prevention 2/2, writer_lock_repro 1/1, file_identity 16/16,
 identity_corrections 7/7; privdrop_v1 16/16; text_extern_abi_ptr_len_registry 5/5;
-retained_file_metadata_record 3/3, retained_file_windows_abi 2/2. identity_merge 3/3.
+retained_file_metadata_record 3/3, retained_file_windows_abi 2/2. identity_merge 3/3. New seed: 14 session, CSRF and web_framework specs, 98 examples, all pass.
 No new direct `rt_*` call: 6537 at the base and at the tip. The recorded baseline of 6290 was
 already exceeded at the base.
 
 ## Checked, no change
 
-See the notes in the shards of bug_add_rc78, seed_placeholder_nested_call and jit_interpreter_keys_compiled_code.
+- option_narrow_trait_field: compiled with S2B, `compile --format=native --backend=cranelift`. `var`, `val` and `guarded_none` are right and `none_traps` is refused, as wanted. `trait_opt` and `trait_opt_call` are refused although the native spec wants them built. The guard on a `val` does not carry over to `var parent = active`.
+- seed_interp_mkdirat: 5/7 on the new seed, no missing extern. One failure is an approval window of 60 s that ran out; the other is an unexplained `local_lock_leaf_invalid`.
+- llvm_backend_specs: S2B stops at `describe "...", tag: [...]:` with a parse error in the first spec. The run was ended there.
+- bug_add: S2A and the old seed read the flags and exit 1.
+- seed_placeholder_nested_call: right on the new seed in both modes; the row waits for a deployed seed.
+- jit_interpreter_keys_compiled_code: the row's program is right on S2B; it was not checked that anything was compiled.
 
 ## Triage of the 74 rows
 
@@ -109,7 +128,7 @@ sorted by reading the row and its last log line, not by running anything.
 | jit_interpreter_keys_compiled_code_by_bare_name_2026-12-22 | the row's program is right on S2B in three modes, so the fault is still not reproduced |
 | nil_return_non_optional_deferred_2026-10-31 | batch work in steps |
 | status_zero_callers_left_alone_2026-12-23 | the fix belongs in the linker refusal list |
-| seed_interp_mkdirat_extern_missing_2026-12-23 | fixed in the seed source; the acceptance spec has no verdict on the new seed yet, 600 s was not enough |
+| seed_interp_mkdirat_extern_missing_2026-12-23 | the extern works on a rebuilt seed; its spec is 5/7 there, not green |
 
 ### Already fixed, evidence missing
 
@@ -118,8 +137,8 @@ sorted by reading the row and its last log line, not by running anything.
 | seed_interpolation_reads_int_dict_literal_as_format_2026-12-22 | closed with a seed built after the fix |
 | seed_placeholder_nested_call_in_interpolation_2026-12-23 | passes on a rebuilt seed in both modes; the row also asks for deployment |
 | bug_add_rc78_ignores_flags_2026-12-23 | S2A reads the flags and exits 1; no full CLI newer than rc.78 to test |
-| llvm_backend_specs_hidden_failures_2026-12-22 | eight specs still need a run on a Stage 2; queued behind other lanes, no result |
-| option_narrow_trait_field_assign_empty_owner_2026-11-29 | the fix is in S2B; the native spec was queued behind other lanes, no result |
+| llvm_backend_specs_hidden_failures_2026-12-22 | S2B cannot parse one of the eight specs; no receipt |
+| option_narrow_trait_field_assign_empty_owner_2026-11-29 | the wanted refusal works on S2B; two fixtures are refused that the spec wants built, a decision is needed |
 | native_u8_array_repeat_literal_word_per_element_2026-12-23 | closed on release/1.0.0 after this branch was cut |
 
 ### Needs a compiler, seed or runtime rebuild
