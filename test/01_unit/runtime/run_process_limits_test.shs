@@ -10,14 +10,20 @@ command -v "$cc" >/dev/null 2>&1 || { echo "ERROR - nothing was checked (no comp
 out=$(mktemp -d "${TMPDIR:-/tmp}/rt-process-limits.XXXXXX") || exit 2
 trap 'rm -rf "$out"' EXIT
 rt="$root/src/runtime"
-if ! "$cc" -std=gnu11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -DSIMPLE_CORE_C_STANDALONE -DRT_PROCESS_RUN_OUTPUT_LIMIT=65536 -Dkill=recorded_kill -I"$rt" \
+# Compile runtime_process.c with -Dkill=recorded_kill so bad-pid tests prove
+# rt_process_kill/is_running/exists/wait never signal the kernel, while
+# runtime_native.c uses real kill(pid, SIGKILL) to terminate runaway children.
+if ! "$cc" -std=gnu11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections -c \
+    -DSIMPLE_CORE_C_STANDALONE -Dkill=recorded_kill -I"$rt" \
+    "$rt/runtime_process.c" -o "$out/runtime_process.o" >"$out/build.txt" 2>&1 || \
+   ! "$cc" -std=gnu11 -D_GNU_SOURCE -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -DSIMPLE_CORE_C_STANDALONE -DRT_PROCESS_RUN_OUTPUT_LIMIT=65536 -I"$rt" \
     "$root/test/01_unit/runtime/runtime_process_limits_test.c" \
-    "$rt/runtime_native.c" "$rt/runtime_process.c" "$rt/runtime_process_tree.c" "$rt/runtime_fork.c" \
+    "$rt/runtime_native.c" "$out/runtime_process.o" "$rt/runtime_process_tree.c" "$rt/runtime_fork.c" \
     "$rt/runtime_legacy_core.c" "$rt/runtime_memtrack.c" "$rt/runtime_simd_utf8.c" "$rt/runtime_db.c" \
-    -lm -lpthread -ldl -o "$out/test" >"$out/build.txt" 2>&1; then
+    -lm -lpthread -ldl -o "$out/test" >>"$out/build.txt" 2>&1; then
     grep -E "error|undefined" "$out/build.txt" | head -20
     echo "ERROR - nothing was checked (build failed)"; exit 2
 fi
-if ( ulimit -v 2097152; exec timeout 60 "$out/test" ); then echo "PASS - 5 process limits checked"; exit 0; fi
+if ( ulimit -v 2097152; exec timeout 60 "$out/test" ); then echo "PASS - 7 process limits checked"; exit 0; fi
 echo "FAIL - a process limit is missing"; exit 1

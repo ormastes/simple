@@ -1,9 +1,19 @@
 # Native: text fields read from the summary store print as raw numbers
 
-- Status: open
+- Status: VERIFICATION PENDING
 - Severity: P1
-- Seen on: macos_aarch64 only so far (LLVM, compiler sha256 `99fe945acd6a3f1e25a2c2bf0f0156a47d983244f8f87dbc43dd9fc72f73eba5`, source `99b482682fd` plus PR #19996)
+- Fixed on: `linux_aarch64` (LLVM, awaiting rebuilt Stage 2 `macos_aarch64` verification of `summary_store_byte_paging_spec`)
 - Split from: `2026-10-30_summary_store_byte_paging_spec_timeout_after_value_q_fix`
+
+## Root cause & fix (2026-12-23, lane-a34)
+
+Reproduced on `linux_aarch64` via tip LLVM+clang lowering (`native_program_output`): `generic_lookup_text_field.spl` failed 4/9 (`writer`, `both`, `block writer`, `block both` all printed `got=25817019805328` while direct typed text interpolation printed `abc123`).
+
+`option_text_value` in `src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl:1029` called `rt_interp_cstr`, stripping the tagged `SplString` handle to a raw `char*` (`s->data`). Typed text consumers tolerated the raw pointer, but untyped/generic `RuntimeValue` consumers (`same()`, `std.spec`'s `expect().to_equal()`, `rt_value_to_string`, `rt_native_eq`) read the 8-byte-aligned raw pointer as an integer/mismatch.
+
+Replaced the `rt_interp_cstr` call in `option_text_value` with a copy to `result_type` (`Opaque("str")`), which LLVM lowers to `inttoptr i64 ... to ptr` and preserves the tagged `RuntimeValue` string handle. Verified post-fix: `generic_lookup_text_field` 9/9 PASS, `option_text_unwrap_preserves_handle_native_spec.spl` 1/1 PASS, `annotated_let_from_optional_arm_spec.spl` 2/2 PASS.
+
+Stays `verification_pending` until a rebuilt Stage 2 compiler runs `test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl` 4/4 on `macos_aarch64`.
 
 `test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl` builds natively and 1 of 4 examples passes. Text fields such as `content_digest` print as numbers. The interpreter passes 4 of 4.
 

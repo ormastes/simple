@@ -48,7 +48,13 @@ int main(void) {
     check("a child that never stops writing is ended with an error",
           code == -1 && out[0] == 0 && strcmp(err, message) == 0);
     code = run("head -c 65537 /dev/zero >&2", &out, &err);
-    check("an error stream over the limit is an error", code == -1 && strcmp(err, message) == 0);
+    check("an error stream over the limit is an error", code == -1 && out[0] == 0 && strcmp(err, message) == 0);
+    code = run("trap '' PIPE; exec yes", &out, &err);
+    check("a stdout child ignoring SIGPIPE is killed and reaped",
+          code == -1 && out[0] == 0 && strcmp(err, message) == 0);
+    code = run("trap '' PIPE; while :; do printf '0123456789abcdef0123456789abcdef\\n' >&2; done", &out, &err);
+    check("a stderr child ignoring SIGPIPE is killed and reaped",
+          code == -1 && out[0] == 0 && strcmp(err, message) == 0);
 
     int64_t pids[] = {4294967295LL, 4294967297LL, 2147483648LL, INT64_MAX};
     int refused = 1;
