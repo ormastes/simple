@@ -302,8 +302,31 @@ fn _animation_overlay(
 
 # The running CSS transitions (CSS Transitions 1): entries of one element are
 # adjacent, so each element is restyled once.
+# The node a transition belongs to, or -1. A generated box has no key of its
+# own: it is found below its owner, so other pages build no text for it.
+fn _transition_node_index(
+    nodes: [HNode], child_index: HtmlChildIndex,
+    index_by_target: Dict<text, i32>, target_key: text
+) -> i32:
+    val found = index_by_target.get(target_key) ?? -1
+    if found >= 0:
+        return found
+    for tag in ["::before", "::after"]:  # cpu-lane-loop-ok: the two generated-content kinds
+        if target_key.ends_with(tag):
+            val owner = index_by_target.get(
+                target_key.slice(0, target_key.byte_len() - tag.byte_len())
+            ) ?? -1
+            if owner < 0:
+                return -1
+            var child = child_index.first_child[owner]
+            while child >= 0:  # cpu-lane-loop-ok: the children of one element with a running transition
+                if nodes[child].tag == tag:
+                    return child
+                child = child_index.next_sibling[child]
+    -1
+
 fn _apply_css_transitions(
-    child_index: HtmlChildIndex, mut styles: [Style], animation_time_ms: i64,
+    nodes: [HNode], child_index: HtmlChildIndex, mut styles: [Style], animation_time_ms: i64,
     animation_instances: [BrowserCssAnimationInstance], target_keys: [text]
 ) -> i64:
     var index_by_target: Dict<text, i32> = {}
@@ -315,13 +338,14 @@ fn _apply_css_transitions(
     var own_color: Dict<text, bool> = {}
     for instance in animation_instances:  # cpu-lane-loop-ok: the running transitions
         if instance.transition.len() > 0 and instance.transition[0].property == "color":
-            own_color["{index_by_target.get(instance.target_key) ?? -1}"] = true
+            val colored = _transition_node_index(nodes, child_index, index_by_target, instance.target_key)
+            own_color["{colored}"] = true
     var work: i64 = 0
     var pending: [text] = []
     var pending_index: i32 = -1
     for instance in animation_instances:  # cpu-lane-loop-ok: the running transitions
         if instance.transition.len() > 0:
-            val target = index_by_target.get(instance.target_key) ?? -1
+            val target = _transition_node_index(nodes, child_index, index_by_target, instance.target_key)
             if target >= 0:
                 if target != pending_index:
                     if pending_index >= 0:
@@ -425,7 +449,7 @@ fn _apply_css_animations(
             break
     if has_transition:
         property_work_count = property_work_count + _apply_css_transitions(
-            child_index, animated, animation_time_ms, animation_instances,
+            nodes, child_index, animated, animation_time_ms, animation_instances,
             frame_index.target_keys
         )
     _SimpleWebAnimationApplyResult(
