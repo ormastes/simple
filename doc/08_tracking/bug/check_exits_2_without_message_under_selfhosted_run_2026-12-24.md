@@ -27,8 +27,14 @@ All 441 modules are lowered, then the process ends with exit 2. It prints no che
   names the file and the reason, in the text mode and in `--json`.
 - The interpreter still answers false. A true answer could be taken as leave to free memory.
 
-Limit: a native begin also answers false if the caller already holds a scope. The checker then uses that outer scope and
-opens none of its own. No caller in the source does this.
+## Known limits
+
+- A native begin can also answer false on the first call: the caller already holds a scope (no caller in the source does
+  this), the id counter is used up or the raw scope does not begin (`rt_transient_array_scope_begin` in
+  `src/compiler_rust/runtime/src/value/collections.rs`), or an aborted scope left objects behind (`core_memory.spl`). The
+  checker then goes on without its own scope. It frees nothing and only uses more memory.
+- With `--json` the stop message on stderr is plain text, while the other events there are JSON lines.
+- In the message spec, example 2 depends on the state that example 1 leaves.
 
 ## Tests
 
@@ -45,3 +51,6 @@ message on stderr and exit 2 from the real `main`.
 The reproducer on a self-hosted compiler:
 
     SIMPLE_LIB=src <stage2> run test/01_unit/app/check/check_without_scope_support_spec.spl
+
+Expected: exit 0 and `executed=2 passed=2 failed=0`. Then one real check: `<stage2> run src/app/check/main.spl
+test/fixtures/app/check/check_transient_valid.spl`, exit 0 and "Semantic check passed". Neither has been run yet.

@@ -1,0 +1,122 @@
+#!/bin/sh
+# Contract selftest for bootstrap_scope_reuse_check_not_run_2026-12-23:
+# Extracts the real Stage 2 gate block from bootstrap-from-scratch.sh and checks:
+#   1. check-stage2-interp-scope-reuse.shs passes -> Stage 2 stays accepted.
+#   2. check-stage2-interp-scope-reuse.shs fails (even with SIMPLE_ALLOW_STALE_RUST_SEED=1)
+#      -> fails closed (stage2_status=2, binary quarantined to .rejected).
+#   3. check-linked-tombstone-refs.shs fails -> scope-reuse probe is not executed.
+#   4. Stale-seed warning names both runtime and compiler fixes.
+#   5. requalify-stage2-worker.shs invokes check-stage2-interp-scope-reuse.shs --stage2 "$candidate".
+set -u
+script=${1:-scripts/bootstrap/bootstrap-from-scratch.sh}
+worker=${2:-scripts/bootstrap/lib/requalify-stage2-worker.shs}
+tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp)"; exit 2; }
+trap 'rm -rf "$tmp"' EXIT
+
+start=$(grep -n '^    stage2_tombstone_status=0$' "$script" | head -1 | cut -d: -f1)
+end=$(grep -n '^    receiver_status=fail$' "$script" | head -1 | cut -d: -f1)
+if [ -z "$start" ] || [ -z "$end" ]; then
+  echo "ERROR — nothing was checked (Stage 2 gate markers not found)"
+  exit 2
+fi
+
+# Extract lines from stage2_tombstone_status=0 through the closing fi of the sanity if.
+awk -v s="$start" '
+  NR >= s { print }
+  NR > s && /bootstrap_stage2_sanity_reserve_retry/ { in_sanity=1 }
+  in_sanity && /^    fi$/ { found=1; exit }
+  END { if (!found) exit 1 }
+' "$script" > "$tmp/block.sh" || {
+  echo "ERROR — nothing was checked (could not extract Stage 2 sanity block)"
+  exit 2
+}
+
+fails=0
+ok_count=0
+
+run_case() {
+  case_name=$1
+  tomb_rc=$2
+  scope_rc=$3
+  allow_stale=$4
+  want_status=$5
+  want_scope_called=$6
+
+  case_dir="$tmp/$case_name"
+  mkdir -p "$case_dir/repo/scripts/check" "$case_dir/cache"
+  printf '#!/bin/sh\nexit 0\n' > "$case_dir/stage2"
+  chmod +x "$case_dir/stage2"
+  printf '#!/bin/sh\nexit %s\n' "$tomb_rc" > "$case_dir/repo/scripts/check/check-linked-tombstone-refs.shs"
+  printf '#!/bin/sh\necho called > "%s/scope_called"\nexit %s\n' "$case_dir" "$scope_rc" > "$case_dir/repo/scripts/check/check-stage2-interp-scope-reuse.shs"
+  chmod +x "$case_dir/repo/scripts/check/check-linked-tombstone-refs.shs" "$case_dir/repo/scripts/check/check-stage2-interp-scope-reuse.shs"
+
+  {
+    printf 'repo_root="%s/repo"\n' "$case_dir"
+    printf 'stage2_bin="%s/stage2"\n' "$case_dir"
+    printf 'stage2_cache_absolute="%s/cache"\n' "$case_dir"
+    printf 'stage2_sanity_evidence="%s/sanity.env"\n' "$case_dir"
+    printf 'stage2_home_absolute="%s/home"\n' "$case_dir"
+    printf 'stage2_tmp_absolute="%s/tmp"\n' "$case_dir"
+    printf 'stage_build_path="%s"\n' "$PATH"
+    printf 'stage2_status=0\n'
+    printf 'SIMPLE_ALLOW_STALE_RUST_SEED="%s"\n' "$allow_stale"
+    printf 'export SIMPLE_ALLOW_STALE_RUST_SEED\n'
+    printf 'absolute_path() { printf "%%s\\n" "$1"; }\n'
+    printf 'bootstrap_stage2_sanity_reserve_retry() { return 0; }\n'
+    printf 'if true; then\n'
+    cat "$tmp/block.sh"
+    printf 'fi\n'
+    printf 'printf "status=%%s\\n" "$stage2_status"\n'
+  } > "$case_dir/run.sh"
+
+  sh "$case_dir/run.sh" > "$case_dir/out" 2>&1
+  got_status=$(grep '^status=' "$case_dir/out" | tail -1 | cut -d= -f2)
+  scope_called=0
+  if [ -f "$case_dir/scope_called" ]; then scope_called=1; fi
+
+  bad=0
+  if [ "$got_status" != "$want_status" ]; then bad=1; fi
+  if [ "$scope_called" != "$want_scope_called" ]; then bad=1; fi
+  if [ "$want_status" = "2" ] && { [ -e "$case_dir/stage2" ] || [ ! -e "$case_dir/stage2.rejected" ]; }; then bad=1; fi
+  if [ "$want_status" = "0" ] && { [ ! -e "$case_dir/stage2" ] || [ -e "$case_dir/stage2.rejected" ]; }; then bad=1; fi
+
+  if [ "$bad" -eq 0 ]; then
+    echo "ok   $case_name (status=$got_status, scope_called=$scope_called)"
+    ok_count=$((ok_count + 1))
+  else
+    echo "FAIL $case_name (status=$got_status want=$want_status, scope_called=$scope_called want=$want_scope_called)"
+    cat "$case_dir/out" >&2
+    fails=$((fails + 1))
+  fi
+}
+
+run_case "pass" 0 0 0 0 1
+run_case "scope-fail-refuses-with-allow-stale" 0 1 1 2 1
+run_case "tombstone-fail-skips-scope-probe" 1 0 0 2 0
+
+warn_line=$(grep 'reusing the stale Rust seed because SIMPLE_ALLOW_STALE_RUST_SEED=1' "$script" | head -1)
+case "$warn_line" in
+  *"src/compiler_rust/runtime/**"*"src/compiler_rust/compiler/**"*"check-stage2-interp-scope-reuse"*)
+    echo "ok   stale-seed-warning-names-runtime-and-compiler"
+    ok_count=$((ok_count + 1))
+    ;;
+  *)
+    echo "FAIL stale-seed-warning-names-runtime-and-compiler: $warn_line"
+    fails=$((fails + 1))
+    ;;
+esac
+
+if grep -q 'sh "\$fixture/scripts/check/check-stage2-interp-scope-reuse.shs" --stage2 "\$candidate"' "$worker"; then
+  echo "ok   requalify-stage2-worker-runs-scope-reuse"
+  ok_count=$((ok_count + 1))
+else
+  echo "FAIL requalify-stage2-worker-runs-scope-reuse"
+  fails=$((fails + 1))
+fi
+
+if [ "$fails" -eq 0 ]; then
+  echo "PASS — $ok_count case(s) checked"
+  exit 0
+fi
+echo "FAIL — $fails case(s) failed ($ok_count passed)"
+exit 1
