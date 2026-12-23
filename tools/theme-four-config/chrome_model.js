@@ -120,6 +120,15 @@ function cascade(pkg, chain, pseudo) {
   }
   return d;
 }
+// The colour of a glyph drawn as linear gradients: its first stop that is not transparent; 0 when it is not drawn so.
+function gradientInk(image) {
+  for (const layer of splitTop(image || "", ",")) {
+    const m = /^\s*linear-gradient\(([\s\S]*)\)\s*$/.exec(layer);
+    for (const stop of m ? splitTop(m[1], ",") : []) {
+      const ink = argb(splitTop(stop.trim(), " ")[0]); if (ink != null && ink >>> 24) return ink; }
+  }
+  return 0;
+}
 // A transform of translateY(Npx) and scale(N) as { lift, scale } (px upwards, 1/1000); null when it has anything else.
 function movement(v) {
   const out = { lift: 0, scale: 1000 }; if (!v || v === "none") return out;
@@ -400,7 +409,8 @@ function chrome(id) {
     if (R(C(over(button("maximize")), "::before"), "background-color") !== R(min, "background-color")) notes.push("button hover overlay: maximise differs from minimise; minimise is used");
     block.button_close_hover_overlay_rgba = bg("close button hover overlay", C(over(button("close")), "::before"));
     block.button_close_pressed_overlay_rgba = bg("close button pressed overlay", C(press(button("close")), "::before"));
-    { const d = C(over(button("close")), "::after"); block.button_close_hover_glyph_rgba = d.color == null ? 0 : col("close button hover glyph", R(d, "color")); }
+    { const d = C(over(button("close")), "::after"); const ink = gradientInk(R(d, "background-image"));
+      block.button_close_hover_glyph_rgba = ink || (d.color == null ? 0 : col("close button hover glyph", R(d, "color"))); }
     const move = (field, d) => { const m = movement(R(d, "transform")); if (!m) notes.push(`${field}: transform ${R(d, "transform")} has no field`); return m || movement("none"); };
     const pressedButton = C(press(button("minimize"))), mb = move("pressed button", pressedButton);
     block.button_pressed_scale_milli = mb.scale; if (mb.lift) notes.push("pressed button: moves, which has no field");
