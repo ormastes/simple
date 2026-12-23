@@ -10,6 +10,7 @@ use std.spec
 use common.ui.builder.{column, button, scroll, build_tree_with_title}
 use common.ui.widget.{UIEvent, WidgetNode, WidgetRect}
 use common.ui.layout.{compute_pixel_layout}
+use common.ui.widget_hit.{_hit_scan_tree}
 use common.ui.widget_store_ops.{widget_store_revision, widget_layout_revision, widget_layout_neutral_props}
 use nogc_sync_mut.ui.session.{UISession, new_session}
 
@@ -27,6 +28,13 @@ fn _layout_text() -> text:
     for r in compute_pixel_layout(WidgetNode(id: "pr_root"), 0, 0, 640, 480):
         out = out + "{r.id}:{r.x},{r.y},{r.w},{r.h};"
     out
+
+fn _scan_text() -> text:
+    var floating: [WidgetNode] = []
+    var excluded: [text] = []
+    var scrolls: [text] = []
+    val popup = _hit_scan_tree(WidgetNode(id: "pr_root"), true, false, floating, excluded, scrolls)
+    "{popup};{floating.len()};{excluded.len()};{scrolls.len()}"
 
 fn _rect(id: text) -> WidgetRect:
     var found = WidgetRect(id: "", x: 0, y: 0, w: 0, h: 0)
@@ -79,16 +87,19 @@ describe "UISession pointer press reuse":
         # Repaint consumers key on the store revision, so it must still move.
         expect(widget_store_revision() > store_revision).to_equal(true)
 
-    it "lists only props that leave the computed layout unchanged":
+    it "lists only props that leave the computed layout and the tree scan unchanged":
         val _s = _session()
         val before = _layout_text()
+        val scan = _scan_text()
         for key in widget_layout_neutral_props():
             for id in ["pr_root", "pr_a", "pr_b"]:
                 val old = _prop(id, key)
                 WidgetNode(id: id).set_prop(key, "37")
                 expect(_layout_text()).to_equal(before)
+                expect(_scan_text()).to_equal(scan)
                 WidgetNode(id: id).set_prop(key, "true")
                 expect(_layout_text()).to_equal(before)
+                expect(_scan_text()).to_equal(scan)
                 WidgetNode(id: id).set_prop(key, old)
 
     it "presses what is under the pointer after padding moves the tree between events":
@@ -153,3 +164,26 @@ describe "UISession pointer press reuse":
         expect(_prop("ps_list", "ui_scrollbar_dragging")).to_equal("true")
         _at(session, 633, 100, "up")
         expect(_prop("ps_list", "ui_scrollbar_dragging")).to_equal("false")
+
+    it "finds a scroll container that was added after the first press":
+        WidgetNode(id: "pn_top").set_prop("height", "60")
+        val root = column("pn_root", [button("pn_top", "T", "t")])
+        var session = new_session(build_tree_with_title(root, "pn", "glass_dark"))
+        _down_up(session, 633, 100)
+        val item = button("pn_item", "I", "i")
+        val list = scroll("pn_list", 200, [item.set_prop("height", "600")])
+        val _grown = root.add_child(list)
+        _at(session, 633, 100, "down")
+        expect(_prop("pn_list", "ui_scrollbar_dragging")).to_equal("true")
+        _at(session, 633, 100, "up")
+
+    it "presses the card that is on top after the z order changed":
+        for id in ["pz_a", "pz_b"]:
+            for entry in [("draggable", "true"), ("x", "50"), ("y", "50"), ("width", "200"), ("height", "100"), ("z_order", if id == "pz_a": "1" else: "2")]:
+                WidgetNode(id: id).set_prop(entry.0, entry.1)
+        var session = new_session(build_tree_with_title(column("pz_root", [button("pz_a", "A", "a"), button("pz_b", "B", "b")]), "pz", "glass_dark"))
+        _down_up(session, 100, 100)
+        expect(session.state.focused_id).to_equal("pz_b")
+        WidgetNode(id: "pz_a").set_prop("z_order", "50")
+        _down_up(session, 100, 100)
+        expect(session.state.focused_id).to_equal("pz_a")
