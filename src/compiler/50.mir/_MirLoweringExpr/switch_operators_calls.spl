@@ -10322,12 +10322,15 @@ impl MirLowering:
         instance here would read that tag raw. A bare `T` result (or a
         container of one) is left to the tagged erased decode arms, as the
         record route above does. Nothing is specialized: one erased body."""
+        var array_result = false
         match return_hir.kind:
             case HirTypeKind.Named(_, return_args):
                 if return_args.len() == 0: return
             # `fn stored<T>(r: Result<T, E>) -> Result<T, E>` / `-> T?`: the
             # same one-representation rule types the use site's payload.
             case HirTypeKind.Result(_, _) | HirTypeKind.Optional(_): ()
+            # `[T]`: a tuple is one word in the array as well; see below.
+            case HirTypeKind.Array(_, _): array_result = true
             case _: return
         val names: [text] = self.hir_type_param_names_into(return_hir, self.symbols, [])
         if names.len() == 0: return
@@ -10364,12 +10367,19 @@ impl MirLowering:
             # substituted raw read would add the tag bits; keep the tagged
             # erased decode arms (rt_value_as_int_wide / rt_value_truthy).
             if hir_type_is_plain_scalar(bound): return
+            if array_result:
+                match bound.kind:
+                    case HirTypeKind.Tuple(_): ()
+                    case _: return
             bound_args = bound_args.push(bound)
         val instance = self.substitute_struct_type_params(return_hir, names, bound_args)
         if self.hir_type_mentions_type_param(instance, self.symbols): return
         if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
             print "[erased-result-instance] result={result.id} params={names.len()} bound={bound_args.len()}"
         self.remember_local_hir_type(result.id, instance, 0, 0)
+        if array_result:
+            self.runtime_array_locals[result.id] = true
+            self.mark_runtime_value_local(result.id)
         val record = self.optional_payload_struct_name(instance)
         if record != "" and not self.struct_value_syms.contains(result.id):
             self.struct_value_syms[result.id] = record
@@ -13274,7 +13284,8 @@ impl MirLowering:
                     case _:
                         ()
             val scalar_call_result = self.decode_erased_scalar_call_payload(result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args, erased_opt_callable_inners)
-            val final_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
+            val decoded_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
+            val final_call_result = self.tuple_bound_call_result_v1(decoded_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
             if not self.verification_capture_enabled:
                 # A redirected generic call is published under its clone's link name: only that name reaches
                 # `fresh_*_returns`, so a call that stayed on the erased (aliasing) body is never released.
