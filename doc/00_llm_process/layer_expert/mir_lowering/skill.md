@@ -2247,8 +2247,12 @@ emitted entry is `__simple_main`.
   `optional_slot_value_v1(word, element)`, with `scalar_optional_element_type(arr)`
   to find `element`. Decoding the word as `T` gave 56 for 7.
 - Index, `for`, `map`, `filter`, `any`, `all` and `fold`, `enumerate` and
-  comprehensions use it. `first`, `last`, `get` and `pop` do not yet
-  (`native_optional_element_other_reads_tagged_2026-12-23`).
+  comprehensions use it, and `first`, `last`, `get`, `pop` and `remove`.
+- Never compare slots by word. `contains`, `index_of`, `==` and `!=` go through
+  `optional_array_scan_v1`: same presence, and absent or same payload. Storing
+  bare words instead does not help: `d.values()` and generic code write handles.
+  The runtime still compares by word for a `[T?]` inside a list, struct or enum
+  (`native_optional_list_copy_unequal_inside_containers_2026-12-23`).
 - Do not turn elements into handles in the literal: text, `contains`, `==` and
   generic code take the word as the runtime has it, and all of them broke.
 - `??` after a slice takes the type of the container; HIR types it as one element.
