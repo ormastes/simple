@@ -12,9 +12,9 @@ Host facts used (thor, linux aarch64, 122 GB): QEMU 8.2.2 with `qemu-img` and `x
 
 | Group | Rows | Missing condition | Exit |
 |---|---|---|---|
-| NOT-LANDED | 17 | The fix or a decision is missing; there is nothing to verify | Set to `open`, or split: close the verified part, file the rest |
+| NOT-LANDED | 17 | The fix or a decision is missing; there is nothing to verify | Reopen (6), owner sets the status (8), or lane work (3); see below |
 | S2-REPRO | 4 | One small run on an existing Stage 2 | Run now (2 rows), close or reopen |
-| FREEBSD | 3 | FreeBSD guest under QEMU | Run on thor (2 rows); 1 needs an in-guest Stage 2 |
+| FREEBSD | 3 | FreeBSD guest under QEMU | Smoke run on thor serves 2 rows; 1 needs an in-guest Stage 2 |
 | S2-BUILD | 5 | One instrumented full Stage 2 build | Receipts from the one build |
 | S2-BOOTSTRAP | 4 | A real bootstrap run, not only a build | Receipts from the same serial slot |
 | S3-REPLAY | 8 | One Stage 2 to Stage 3 self-host replay with profiling | Receipts from one replay |
@@ -46,6 +46,11 @@ These rows say "pending verification" but the shard itself says code or a decisi
 - `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`
 - `trace_seed_interp_refuses_owned_process_v3_2026-11-06`
 
+Three kinds, with different exits:
+- A failure is recorded in the shard, so the lane rule allows a reopen: `BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210`, `doctest_surfaces_registered_but_not_executed_2026-09-19`, `jit_caret_392_unregistered_externs_hybrid_splice_2026-11-13`, `mir_runtime_call_origin_ambiguity_2026-07-17`, `native_cache_mir_fingerprint_prerequisite_blocked_2026-08-02`, `seed_live_scope_object_retention_2026-12-11`.
+- The owner decided the work is after 1.0.0, or the code is not written; the owner sets the status (open, or split: close the verified part and file the rest): `pure_simple_returned_object_scope_parity_2026-12-11`, `smf_interpret_cache_never_admits_default_writer_rows_2026-12-12`, `prelude_builtins_rebindable_by_transitive_import_2026-08-10`, `pure_parser_const_generic_params_no_hir_typecheck_2026_12_11`, `pure_simple_ctype_perf_gap_2026-05-18`, `sffi_authority_census_ambient_call_gap_2026-08-24`, `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`, `trace_seed_interp_refuses_owned_process_v3_2026-11-06`.
+- A spec, a criterion or a review is missing; this is lane work, not a reopen: `non_discriminating_spec_family_2026-08-08`, `seed_array_option_local_memory_growth_2026-12-11`, `cuda_session_unconfirmed_retirement_owner_2026-12-22`.
+
 Called out:
 - `cuda_session_unconfirmed_retirement_owner_2026-12-22`: its criterion points at a file that exists only on the branch of draft PR #19458, which is closed and unmerged. It can never pass as written.
 - `pure_simple_ctype_perf_gap_2026-05-18`: asks for loop vectorization in Cranelift; its two criteria (Windows ctype specs) already pass and do not test that.
@@ -69,7 +74,7 @@ Both rows have no acceptance rows; add them before a close.
 - `smf_aarch64_elf_relocations_dropped_2026-11-13`
 - `stage3_scv_inventory_noncanonical_2026_09_20`
 
-`bootstrap_portability_prefix_owner_drift_2026_10_12`: blocker `qmp_w3_freebsd_vm` is stale (the tools exist now). `smf_aarch64_elf_relocations_dropped_2026-11-13`: thor boots arm64 FreeBSD guests under KVM. Both need `check-freebsd-bootstrap-qemu.shs --smoke` through a heavy slot; the base image is not downloaded yet. `stage3_scv_inventory_noncanonical_2026_09_20` needs a Stage 2 built inside the guest.
+`bootstrap_portability_prefix_owner_drift_2026_10_12`: blocker `qmp_w3_freebsd_vm` is stale (the tools exist now), but a close also needs acceptance rows and two specs that do not exist. `smf_aarch64_elf_relocations_dropped_2026-11-13`: thor boots arm64 FreeBSD guests under KVM (inferred, not run). Both use `check-freebsd-bootstrap-qemu.shs --smoke` through a heavy slot; the wrapper has to download the base image and install a seed in the guest first. `stage3_scv_inventory_noncanonical_2026_09_20` needs a Stage 2 built inside the guest.
 
 ### S2-BUILD (5) and S2-BOOTSTRAP (4)
 - `hir_phase_rss_slope_retained_bodies_2026-11-19`
@@ -116,6 +121,8 @@ The shared blocker `blk_c21fb_run` is on 22 rows, not one condition. 10 are abov
 - `test_only_functions_family_census_2026-08-04`
 - `web_style_producer_4s_per_node_interpreted_lane_2026-07-29`
 
+Seven of these ask only for a spec or a program on a self-hosted binary, not for `test`: `scv_receipt_bridge_module_surface_name_path_mismatch_2026_12_12`, `semantic_live_execution_r100_scope_generation_mismatch_2026_12_12`, `stage2_interp_unbound_rt_allocation_owner_identity_2026-12-14`, `flat_pool_reader_mir_lowering_spec_slow_2026-11-12`, `leak_check_source_hir_spec_timeout_900s_2026_12_12`, `parser_nested_block_do_import_typed_var_gaps_2026_11_07`, `stage4_bootstrap_receipt_planner_unavailable_2026-08-15` (its route says Stage 4). Whether `stage2-w9 run <spec>` gives a verdict is not proven: the one probe timed out. One run with a 30-minute limit through a heavy slot settles it; if it works, these rows move to "now".
+
 Notes: three rows changed after they were read (`parser_nested_block_do_import_typed_var_gaps_2026_11_07`, `smf_manifest_written_but_never_verified_2026-08-17`, `test_only_functions_family_census_2026-08-04`); a third session (c21f lane-a) is editing them. Blocker `blk_p5a_w3_thor` (3 rows) is a lane timeout note of 16 December, not a condition. `simple_lint_ast_rules_unwired_2026-07-19` has all five criteria passing on the seed.
 
 ### REWORD (2)
@@ -158,7 +165,7 @@ The first names a 24 GB host (thor has 122 GB; a 24 GB cgroup run needs the owne
 - `windows_stage4_compiler_backfill_capsule_missing_2026-12-15`
 - `windows_stage_runnable_pe_admission_2026-11-07`
 
-One rebuilt and deployed Stage 4 `simple.exe` serves about 12 of these; one live Stage 2/3 bootstrap about 11. Likely the same fault: `2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout` fails on rc.71 with the error of `simple_run_any_spec_invalid_operands_ge_windows_2026-12-16`. `trace_seed_lacks_owned_process_v3_adapter_2026-11-06` has a Linux fail receipt of 21 December while the same spec passes in its sibling row a day later: rerun it on the seed. Six rows in WINDOWS, DISPLAY-GPU and IN-FLIGHT carry fail receipts; they cannot close until the failing route passes or the row is split.
+By the condition text in the TSV: 13 rows need a rebuilt Stage 4 `simple.exe` or compiler, 13 a live Stage 2/3 or Phase 2 bootstrap, 6 something else. Five X1 rows that name Windows are in lanes L1-L4 and join this list if their lane holds them: `ci_stage2_native_build_one_file_fails_windows_msvc_and_linux_2026-12-21`, `spm_windows_sdk_install_path_msvc_abi_gaps_2026-12-21`, `stage2_phase_verification_cannot_bind_target_c_inputs_windows_msvc_2026-12-22`, `windows_bootstrap_failure_bundle_collects_zero_files_2026-12-21`, `windows_scv_inventory_cold_init_memory_2026-11-07`. Likely the same fault: `2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout` fails on rc.71 with the error of `simple_run_any_spec_invalid_operands_ge_windows_2026-12-16`. `trace_seed_lacks_owned_process_v3_adapter_2026-11-06` has a Linux fail receipt of 21 December while the same spec passes in its sibling row a day later: rerun it on the seed. Six rows in WINDOWS, DISPLAY-GPU and IN-FLIGHT carry fail receipts; they cannot close until the failing route passes or the row is split.
 
 ### MACOS (8)
 - `bootstrap_macos_blocked_seed_compile_and_linux_only_stage3_authority_2026-09-06`
@@ -170,7 +177,7 @@ One rebuilt and deployed Stage 4 `simple.exe` serves about 12 of these; one live
 - `stage3_resume_darwin_rss_cap_and_self_count_admission_traps_2026-11-13`
 - `stage3_selfhost_zerokind_compile_specialized_template_release_macos_2026-09-05`
 
-One exclusive Stage 2 rebuild plus Stage 3 run serves five rows (`2c89727c11c` is the fix for two of them). `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` is the only "frozen source" row, and only by its `file` field; the work is in non-frozen paths.
+Six rows need a Stage 2/3 bootstrap run on the mac (two cite the same fix, `2c89727c11c`); two need a Stage 4 binary. `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` is the only "frozen source" row, and only by its `file` field; the work is in non-frozen paths.
 
 ### DISPLAY-GPU (7), BOARD (4), IN-FLIGHT (3)
 - `editor_sdl_dock_visual_placement_2026-09-23`
@@ -190,11 +197,11 @@ One exclusive Stage 2 rebuild plus Stage 3 run serves five rows (`2c89727c11c` i
 
 In flight: PR #19794 closes `mem_guard_owner_attribution_trap_report_missing_2026-08-05` and adds a macOS log to `bootstrap_portability_stale_owner_contracts_2026_10_12` (stays pending). PR #19798 adds macOS pass receipts to `process_session_enumeration_errors_report_empty_2026_11_15` (stays pending: FreeBSD and Windows are left).
 
-No row was placed in NOT-LANDED or in a build group on an ancestry result: NOT-LANDED rests on what the shard logs say is missing, and the only ancestry results used are positive (`73aec3f28cd` is in `stage2-w9`) or for a fix newer than the binary (`6835ba2b147`).
+No row was placed in NOT-LANDED or in a build group on an ancestry result. NOT-LANDED rests on what the shard logs say is missing; the shas cited by the build-related rows were looked up in `sha_map.tsv` and none is a fix that is missing from `stage2-w9`.
 
 ## Order
 
-1. Now, no new build: the two S2-REPRO runs, the two FreeBSD smoke runs, the seed rerun of the trace spec, and the tracker decisions for NOT-LANDED and REWORD (17 + 2 rows leave the pile with no machine time).
+1. Now, no new build: the two S2-REPRO runs, one FreeBSD smoke run, the seed rerun of the trace spec, one long `stage2-w9 run` of a spec, the 6 reopens, and the owner's word on 8 NOT-LANDED and 2 REWORD rows.
 2. One serial slot, announced to the peer session: the instrumented Stage 2 build, then the bootstrap checks, then the Stage 3 replay with the binary it made. Reuse the Stage 2 matrix run for `922ec935bda` if it recorded the items below.
 3. When a Linux full CLI is deployed from that line: the LINUX-FULL-CLI batch (20 rows, the largest single unlock on this host).
 4. Hand the WINDOWS and MACOS lists to the sessions that have those hosts.
@@ -216,7 +223,7 @@ The campaign ends when a census with `scripts/check/bug-db-shard.shs count` show
 
 Existing gates only: `check-bug-close-evidence.shs`, `check-bug-status-consistency.shs`, `bug-db-shard.shs`.
 
-1. A row is pending verification only if its fix is merged on the release line. If code or a decision is missing, it is `open`.
+1. A row is pending verification only if its fix is merged on the release line. A row whose code or decision is missing is not moved to pending in the first place.
 2. A pending row has at least one acceptance row, and each blocker names a host, a command and the criterion it serves.
 3. Record the commit a binary was built from. A binary is evidence only if it contains the fix. Commit `7a26d97c111` squashed the history before 2026-12-18, so most fix ids cited in shards fail `git merge-base --is-ancestor` although their content landed. A failed ancestry check proves nothing: look the id up in `~/.cache/vpclean-20261223/sha_map.tsv`, or check the content with `git show <binary commit>:<file>`. A fix whose content is absent from the release tip is a finding to report.
 4. A blocker that names a tool, a PR or a host is checked again at each census; one that names a closed PR or a tool that is now present is removed.
