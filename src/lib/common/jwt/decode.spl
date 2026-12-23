@@ -1,9 +1,9 @@
 # JWT Decode — split a JWT token and decode its JSON payload.
 #
-# Provides: split_token, json_decode, json_parse_object, json_parse_unique_object, json_value_plain_text.
+# Provides: split_token, json_decode, json_parse_claims, json_parse_object, json_parse_unique_object, json_value_plain_text.
 use std.common.json.parser.{json_parse_limits_default}
 use std.common.json.tokenizer.{json_tokenize}
-use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_serialize, json_value_text_or, json_value_type}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_field, json_value_has, json_value_items, json_value_serialize, json_value_text_or, json_value_type}
 
 # Split a JWT token string into its three dot-separated parts.
 # Returns [header_b64, payload_b64, signature_b64].
@@ -41,6 +41,33 @@ pub fn json_parse_object(json: text) -> [(text, text)]:
                 pairs.push((keys[i], json_value_plain_text(values[i])))
         case _: pass_do_nothing
     pairs
+
+# The claims of a token, as json_parse_object gives them. Refused: a registered
+# claim of another JSON type than RFC 7519 section 4.1 says (iss, sub, jti:
+# string; exp, nbf, iat: number; aud: string or list of strings). The pairs
+# hold only text, so a null or a quoted number must be found here.
+pub fn json_parse_claims(json: text) -> Result<[(text, text)], text>:
+    val pairs = json_parse_object(json)
+    if pairs.len() == 0:
+        return Err("claims are not a JSON object with unique names")
+    val value = json_parse_unique_object(json)?
+    for name in ["iss", "sub", "jti"]:
+        if json_value_has(value, name) and json_value_type(json_value_field(value, name)) != "string":
+            return Err("claim {name} is not a string")
+    for name in ["exp", "nbf", "iat"]:
+        if json_value_has(value, name) and json_value_type(json_value_field(value, name)) != "number":
+            return Err("claim {name} is not a number of seconds")
+    if json_value_has(value, "aud") and not _is_audience(json_value_field(value, "aud")):
+        return Err("claim aud is not a string or a list of strings")
+    Ok(pairs)
+
+fn _is_audience(value: JsonValue) -> bool:
+    if json_value_type(value) == "string":
+        return true
+    for item in json_value_items(value):
+        if json_value_type(item) != "string":
+            return false
+    json_value_type(value) == "array"
 
 # Alias for json_parse_object — used by auth_middleware.
 fn json_decode(json: text) -> [(text, text)]:

@@ -1,0 +1,158 @@
+# @cover src/lib/common/jwt/decode.spl
+# @cover src/lib/nogc_sync_mut/oidc/id_token.spl
+# @cover src/lib/nogc_sync_mut/oidc/discovery.spl
+# @cover src/lib/nogc_sync_mut/security/sso/dpop_v1.spl
+"""
+# Required claims, claim types and the issuer of a provider document
+
+OpenID Connect Core 1.0, section 2: an ID token has iss, sub, aud, exp and iat.
+RFC 7519, section 4.1: iss, sub and jti are strings, exp, nbf and iat are
+numbers, aud is a string or a list of strings. OpenID Connect Discovery 1.0,
+section 4.3: the issuer of the document is identical to the issuer asked for.
+Every token here has a right signature.
+"""
+use std.spec.{describe, it, expect}
+use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.jwt.sign.{jwt_sign_eddsa}
+use std.nogc_sync_mut.oidc.discovery.{OidcConfig, oidc_configuration_url}
+use std.nogc_sync_mut.oidc.id_token.{IdTokenClaims, IdTokenValidator}
+use std.nogc_sync_mut.security.sso.dpop_v1.{verify_dpop_proof}
+use std.web_framework.auth_middleware.{JwtAuthConfig, verify_and_decode_jwt, compute_jwt_signature}
+
+fn obj(members: text) -> text:
+    "{" + members + "}"
+
+fn seed(tag: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push(((tag + i * 11) % 256).to_u8())
+    out
+
+# The claims iss, sub, aud, exp and iat; `name` is replaced by `with`.
+fn claims(name: text, with: text) -> text:
+    var out = ""
+    for claim in [("iss", "\"idp\""), ("sub", "\"alice\""), ("aud", "\"me\""), ("exp", "9999999999"), ("iat", "1000")]:
+        val value = if claim.0 == name: with else: claim.1
+        if value != "":
+            out = out + (if out == "": "" else: ",") + "\"" + claim.0 + "\":" + value
+    out
+
+fn jwks() -> text:
+    val x = base64url_encode_bytes(ed25519_pubkey(seed(3)))
+    obj("\"keys\":[" + obj("\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"" + x + "\"") + "]")
+
+fn lenient(members: text) -> text:
+    match IdTokenValidator.new("idp", "me").validate(jwt_sign_eddsa(obj(members), seed(3), "k1").unwrap(), jwks()):
+        Ok(found): "accepted " + found.subject
+        Err(reason): reason
+
+# The claims of a token whose signature is already checked; both verifiers use it.
+fn parsed(members: text) -> text:
+    match IdTokenClaims.from_jwt_claims(obj(members)):
+        Ok(found): "accepted " + found.subject
+        Err(reason): reason
+
+fn strict(members: text) -> text:
+    match IdTokenValidator.new("idp", "me").validate_strict(jwt_sign_eddsa(obj(members), seed(3), "k1").unwrap(), jwks(), "", ["EdDSA"], 2000):
+        Ok(found): "accepted " + found.subject
+        Err(reason): reason
+
+fn middleware(members: text) -> text:
+    val input = base64url_encode(obj("\"alg\":\"HS256\"")) + "." + base64url_encode(obj(members))
+    val config = JwtAuthConfig(secret: "s3cret", algorithm: "HS256", required_claims: [], issuer: nil, audience: nil)
+    match verify_and_decode_jwt(input + "." + compute_jwt_signature(input, "s3cret"), config):
+        Ok(found): "accepted " + found.user_id
+        Err(reason): reason
+
+# (claim, value of the wrong JSON type)
+val WRONG = [
+    ("iss", "null"), ("iss", "5"), ("sub", "null"), ("sub", "5"), ("sub", "[\"alice\"]"),
+    ("aud", "null"), ("aud", "5"), ("aud", "[\"me\",5]"), ("aud", "{\"me\":1}"),
+    ("exp", "null"), ("exp", "\"9999999999\""), ("exp", "true"),
+    ("iat", "null"), ("iat", "\"1000\""), ("iat", "[1000]")
+]
+
+fn wrong_type(name: text) -> text:
+    if name == "aud":
+        return "claim aud is not a string or a list of strings"
+    if name == "iss" or name == "sub":
+        return "claim " + name + " is not a string"
+    "claim " + name + " is not a number of seconds"
+
+describe "IdTokenValidator":
+    it "accepts a token with the five required claims":
+        expect(lenient(claims("", ""))).to_equal("accepted alice")
+        expect(strict(claims("", ""))).to_equal("accepted alice")
+        expect(lenient(claims("aud", "[\"me\"]"))).to_equal("accepted alice")
+
+    it "refuses a token without one of the required claims":
+        for name in ["iss", "sub", "aud", "exp", "iat"]:
+            expect(parsed(claims(name, ""))).to_equal("missing required claim: " + name)
+        expect(lenient(claims("exp", ""))).to_equal("missing required claim: exp")
+        expect(lenient(claims("iat", ""))).to_equal("missing required claim: iat")
+        expect(strict(claims("iat", ""))).to_equal("missing required claim: iat")
+
+    it "refuses a claim of the wrong JSON type":
+        for entry in WRONG:
+            val reason = wrong_type(entry.0)
+            expect(parsed(claims(entry.0, entry.1))).to_equal(reason)
+        expect(lenient(claims("sub", "null"))).to_equal("claim sub is not a string")
+        expect(strict(claims("exp", "\"9999999999\""))).to_equal("claim exp is not a number of seconds")
+        expect(lenient(claims("", "") + ",\"nbf\":\"1\"")).to_equal("claim nbf is not a number of seconds")
+
+    it "refuses a time that is no whole number of seconds":
+        for bad in ["-5", "0", "1.5", "9999999999999999999999999"]:
+            expect(parsed(claims("exp", bad)).starts_with("accepted")).to_equal(false)
+            expect(parsed(claims("iat", bad)).starts_with("accepted")).to_equal(false)
+
+    it "refuses an expired token, and one that is not valid yet":
+        expect(lenient(claims("exp", "1000"))).to_start_with("ID token expired")
+        expect(lenient(claims("", "") + ",\"nbf\":9999999999")).to_start_with("ID token not valid before")
+
+    it "keeps a subject whose text is null":
+        expect(parsed(claims("sub", "\"null\""))).to_equal("accepted null")
+
+describe "JWT middleware":
+    it "refuses a claim of the wrong JSON type":
+        expect(middleware(claims("", ""))).to_equal("accepted alice")
+        for entry in WRONG:
+            expect(middleware(claims(entry.0, entry.1))).to_equal("JWT " + wrong_type(entry.0))
+        expect(middleware(claims("", "") + ",\"nbf\":\"1\"")).to_equal("JWT claim nbf is not a number of seconds")
+
+fn proof(members: text) -> text:
+    val key = seed(7)
+    val jwk = obj("\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + base64url_encode_bytes(ed25519_pubkey(key)) + "\"")
+    val input = base64url_encode(obj("\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":" + jwk)) + "." + base64url_encode(obj("\"htm\":\"GET\",\"htu\":\"u\"" + members))
+    val sig = pure_ed25519_sign(key, ed25519_pubkey(key), crypto_text_to_bytes(input))
+    match verify_dpop_proof(input + "." + base64url_encode_bytes(sig), "GET", "u", "", "", 50, 60):
+        Ok(_): "accepted"
+        Err(reason): reason
+
+describe "verify_dpop_proof":
+    it "refuses jti and iat of the wrong JSON type, and a proof without iat":
+        expect(proof(",\"jti\":\"1\",\"iat\":50")).to_equal("accepted")
+        expect(proof(",\"jti\":null,\"iat\":50")).to_equal("DPoP claim jti is not a string")
+        expect(proof(",\"jti\":\"1\",\"iat\":\"50\"")).to_equal("DPoP claim iat is not a number of seconds")
+        expect(proof(",\"jti\":\"1\"")).to_equal("DPoP malformed iat")
+
+fn provider(asked: text, members: text) -> text:
+    match OidcConfig.from_issuer_json(asked, obj(members + "\"jwks_uri\":\"https://idp/k\"")):
+        Ok(config): "accepted " + config.issuer
+        Err(reason): reason
+
+describe "OidcConfig.from_issuer_json":
+    it "accepts only the issuer asked for":
+        expect(provider("https://idp", "\"issuer\":\"https://idp\",")).to_equal("accepted https://idp")
+        for other in ["https://evil", "https://idp/", "https://IDP", "http://idp"]:
+            expect(provider("https://idp", "\"issuer\":\"" + other + "\",")).to_start_with("issuer mismatch")
+
+    it "refuses a document without an issuer":
+        expect(provider("https://idp", "")).to_equal("missing required field: issuer")
+        expect(provider("", "")).to_equal("missing required field: issuer")
+        expect(provider("null", "\"issuer\":null,")).to_equal("missing required field: issuer")
+
+    it "asks at the issuer without its last slash":
+        expect(oidc_configuration_url("https://idp/a")).to_equal("https://idp/a/.well-known/openid-configuration")
+        expect(oidc_configuration_url("https://idp/")).to_equal("https://idp/.well-known/openid-configuration")
