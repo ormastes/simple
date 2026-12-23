@@ -60,7 +60,6 @@ Read in the tags, not run:
 ## Open
 
 - A negative `nbf` is refused.
-- `IdTokenValidator.validate_claims` takes claims built by hand; there an expiry of 0 still means no expiry.
 - `src/app/llm_caret/claude_full/bridge/jwtUtils.spl` has its own search for `exp`. It only plans when to refresh a token.
 
 ## Runs
