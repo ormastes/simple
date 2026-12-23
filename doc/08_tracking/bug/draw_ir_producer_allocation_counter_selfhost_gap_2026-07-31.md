@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN
+**Status:** CLOSED (2026-12-23)
 
 **Severity:** P2 — blocks complete AC-6 allocation evidence for retained Draw
 IR producers
@@ -76,7 +76,7 @@ natively and record non-zero allocation and capacity deltas.
 
 ## Update 2026-12-19 — Lane G2 (`thor`, `4157005c745`)
 
-- **Status:** `verification_pending` (kept open; formal blocker `blk_draw_ir_receipt_hir_lowering` recorded)
+- Status on that day: `verification_pending` (kept open; formal blocker `blk_draw_ir_receipt_hir_lowering` recorded)
 - `STAGE2_TIP` (`sha256=7c97737256b962fc0e5e8c42617ee28e0b48456534c12283ee7a1e84fa700323`) `native-build` of minimal `heap_probe.spl` succeeded and produced non-zero live counters:
   `HEAP_PROBE a0=0 a1=1 delta_a=1 c0=0 c1=512 delta_c=512 len=50`, proving `heap_alloc_count()` and `heap_array_capacity_bytes()` work in native `STAGE2_TIP` binaries.
 - `STAGE2_TIP` `native-build` of `test/05_perf/graphics_2d/draw_ir_producer_storage_receipt_spec.spl` (completed in `task-564`, 37m15s) failed in HIR lowering (`rc=1`, `failed_modules=6`) with `unresolved type: WidgetDrawIrStorage (undeclared import from lib.common.ui.widget_draw_ir.WidgetDrawIrStorage)` at lines 48 and 62 (the spec is also `# @tag:in-development` importing `app.test.bench.*`).
@@ -87,3 +87,12 @@ natively and record non-zero allocation and capacity deltas.
 - Source check confirms `WidgetDrawIrStorage` is absent from `src/` and referenced only in `test/05_perf/graphics_2d/draw_ir_producer_storage_receipt_spec.spl` lines `14, 36, 48, 62`.
 - `test/01_unit/runtime/heap_collection_counters_facade_spec.spl` on seed `<tip-seed>` interp: `FAIL` (`0/1`, `rc=1`, `expected 257 to be greater than 257` / `expected 0 to be greater than 0`; expected on seed because seed values do not use the core-C heap registry).
 - Added non-vacuous `bug_scope_selectors` matching `stage2_native_build` (`execution=native_build`, `backend=self_hosted_stage2`, `stage=stage2`, `host_os=linux`, `host_arch=aarch64`) while preserving prior Stage-2 receipts and `blk_draw_ir_receipt_hir_lowering`. The `WidgetDrawIrStorage` grep check and seed-interpreter `heap_collection_counters_facade_spec.spl` observation are kept in `bug_investigation_logs` only (not as required closure criteria or cross-route receipts).
+
+## 2026-12-23 — closed
+
+- Compiler: rc.78 self-hosted, `sha256:737153014fed8853d82bcb003a9786ddc26317362cd1adb2531edc4f75829a08`; specs at `be2f6d95fbf`, run by the seed `21c05364c248`.
+- `test/01_unit/runtime/native_heap_counters_growth_native_spec.spl` 1/1 and `test/01_unit/runtime/native_heap_counters_scale_native_spec.spl` 1/1.
+  Both fail when no compiler is named and when the binary does not report the growth.
+- The same two programs print `alloc=false capacity=false` in the seed interpreter.
+- AC-6 needs the type `WidgetDrawIrStorage`, which does not exist. It is feature `FR-UI-RETAINED-WIDGET-DRAW-IR-0001` now,
+  with its failed receipt; the spec keeps its in-development tag and names the item.

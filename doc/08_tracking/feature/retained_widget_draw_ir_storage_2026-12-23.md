@@ -25,3 +25,9 @@ walk the tree again. The type does not exist, and no production code asks for it
 - A production caller uses it. Without one the type is not added.
 - The receipt spec passes for 64, 1,000 and 10,000 commands with a self-hosted binary, and its
   in-development tag is removed.
+
+## Known failure, moved from the bug record
+
+Receipt `rcpt_g2_stage2_draw_ir_receipt_20261219` (Stage 2 `7c97737256b9`, source `4157005c745`,
+linux_aarch64): the native build of the receipt spec fails in HIR lowering with
+"unresolved type WidgetDrawIrStorage" at lines 48 and 62, 6 modules failed.
