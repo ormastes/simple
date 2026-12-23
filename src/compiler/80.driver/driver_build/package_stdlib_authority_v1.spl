@@ -38,6 +38,9 @@ var _g_package_stdlib_ready: bool = false
 var _g_package_stdlib_root: text = ""
 var _g_package_stdlib_error: text = ""
 var _g_package_stdlib_request_pinned: bool = false
+# This process opened the closure request, or wrote it itself. Never set from
+# the environment.
+var _g_package_stdlib_request_known: bool = false
 var _g_package_stdlib_epoch: i64 = 0
 
 fn _package_stdlib_identity_valid_v1(identity: text) -> bool:
@@ -125,6 +128,7 @@ pub fn package_stdlib_pin_request_v1(root: text, digest: text) -> text:
         elif not _g_package_stdlib_request_pinned:
             _g_package_stdlib_epoch = _g_package_stdlib_epoch + 1
         _g_package_stdlib_request_pinned = true
+        _g_package_stdlib_request_known = true
         return ""
     if not builder_digest_valid_v1(digest): return "package-stdlib-request-invalid"
     if root != _g_package_stdlib_root or not _g_package_stdlib_ready or
@@ -135,10 +139,21 @@ pub fn package_stdlib_pin_request_v1(root: text, digest: text) -> text:
     if _g_package_stdlib[0].digest != digest:
         _package_stdlib_clear_v1()
         return "package-stdlib-digest-mismatch: " + root
+    _g_package_stdlib_request_known = true
     ""
+
+# The coordinator wrote the request from its own verified package choice.
+pub fn package_stdlib_request_published_v1():
+    _g_package_stdlib_request_known = true
+
+# "" unless a request is named (`requested`) that this process neither opened
+# nor wrote: its package is unknown, so package files could not be verified.
+pub fn package_stdlib_request_error_v1(requested: text) -> text:
+    if requested == "" or _g_package_stdlib_request_known: "" else: "package-stdlib-request-not-opened: " + requested
 
 # The request that pinned this process is gone; the next build decides anew.
 pub fn package_stdlib_request_release_v1():
+    _g_package_stdlib_request_known = false
     if _g_package_stdlib_request_pinned:
         _g_package_stdlib_request_pinned = false
         _package_stdlib_clear_v1()
@@ -267,6 +282,7 @@ pub fn package_stdlib_visibility_reads_v1(path: text) -> Result<VisibilityManife
 # builds get their own maps back untouched.
 pub fn package_stdlib_scope_v1(paths: [text], digests: Dict<text, text>,
         scope_digest: text) -> (Dict<text, text>, text):
+    if not _g_package_stdlib_ready: return (digests, scope_digest)
     var with_package: Dict<text, text> = {}
     for path in paths:
         if package_stdlib_identity_v1(path) != "":
