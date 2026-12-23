@@ -191,11 +191,18 @@ are the same (`file_worker_inc_reuse_digest_v1`); each object is hashed first.
 this off. The linked output is kept under a second identity
 (`native_build_link_identity_v1`: link settings, linker programs, runtime C
 sources, archives, scripts and provider objects, by content), so a repaired
-runtime source links again without a compile. A new environment name in the linker
-sources must be listed in `native_build_environment_identity.spl`;
-`native_build_link_identity_spec.spl` fails otherwise. Two builds on one output
-need no lock: each has its own `pending.<pid>.<record>` file, and a commit that
-sees another one records no output.
+runtime source links again without a compile.
+
+Every `SIMPLE_*` name that is in no list of `native_build_environment_identity.spl`
+refuses the reuse when its value changes. A setting that differs at every start and
+cannot change the output (a trace path, a memory limit) therefore belongs in
+`NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1`, or no build reuses anything. A new name
+without that prefix must be listed; `native_build_link_identity_spec.spl` fails otherwise.
+
+Two builds on one output need no lock: objects are named by content and never
+overwritten, each build has its own `pending.<pid>.<record>` file, and a commit that
+sees another one records no output. Old objects are deleted at the end of a compile
+when no other build of that output runs (`build.<pid>`).
 
 ## Bug-linked source workarounds
 

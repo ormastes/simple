@@ -4,7 +4,8 @@ use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, file_write, f
 use app.io.time_ops.{time_now_unix_micros}
 use app.cli.native_build_warm_receipt.{native_build_link_identity_v1}
 use compiler.driver.cache.native_build_environment_identity.{NATIVE_BUILD_LINK_FIELDS_V1,
-    NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1, native_build_module_environment_field_allowed_v1}
+    NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1, NATIVE_BUILD_FOREIGN_TOOL_FIELDS_V1,
+    native_build_unlisted_environment_field_v1, native_build_module_environment_field_allowed_v1}
 
 val ARGS: [text] = ["--entry", "a.spl", "-o", "out"]
 
@@ -95,12 +96,11 @@ describe "native build link identity":
         expect(one).to_start_with("unavailable-")
         expect(two).to_not_equal(one)
 
-    it "knows every environment name that the linker sources read":
-        var files = spl_files_under("src/compiler/70.backend/linker")
-        for name in dir_list_or_empty("src/compiler/70.backend/backend") ?? []:
-            if name.ends_with(".spl") and (name.contains("_link") or name.starts_with("runtime_") or
-                    name.starts_with("simple_core_runtime")):
-                files.push("src/compiler/70.backend/backend/" + name)
+    it "knows every name without our prefix that the driver reads":
+        # A SIMPLE_* name that is in no list refuses the reuse by itself.
+        var files: [text] = []
+        for dir in ["src/compiler/70.backend", "src/compiler/80.driver"]:
+            for path in spl_files_under(dir): files.push(path)
         var names: [text] = []
         var unknown: [text] = []
         for path in files:
@@ -109,9 +109,13 @@ describe "native build link identity":
                 names.push(name)
                 if not (NATIVE_BUILD_LINK_FIELDS_V1.contains(name.upper()) or
                         NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1.contains(name) or
+                        NATIVE_BUILD_FOREIGN_TOOL_FIELDS_V1.contains(name) or
+                        native_build_unlisted_environment_field_v1(name) or
                         native_build_module_environment_field_allowed_v1(name, "1", false)):
-                    unknown.push("{name} ({path})")
-        print "link environment names checked: {names.len()} in {files.len()} files"
-        expect(names.len() > 60).to_equal(true)
-        expect(names).to_contain("SIMPLE_LINKER")
-        expect(unknown).to_equal([])
+                    unknown.push(name)
+        print "environment names checked: {names.len()} in {files.len()} files"
+        expect(names.len() > 100).to_equal(true)
+        expect(native_build_unlisted_environment_field_v1("SIMPLE_NATIVE_LIBRARY_UNITS")).to_equal(true)
+        expect(native_build_unlisted_environment_field_v1("SIMPLE_LINKER")).to_equal(false)
+        # Host facts and test hooks of the source inventory, not build settings.
+        expect(unknown.sorted()).to_equal(["CI", "SCV_FAULT_AFTER", "SCV_FORCE_FALLBACK"])

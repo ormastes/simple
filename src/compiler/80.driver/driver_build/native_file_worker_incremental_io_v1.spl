@@ -6,7 +6,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.source_change.contracts_v1.{SourceChangeLimitsV1}
 use std.common.source_change.reconcile_v1.{source_reconcile_v1}
 use std.io_runtime.{file_exists, file_read, file_delete,
-    dir_create_all, dir_list_or_empty, getpid, file_size_raw, process_is_running}
+    dir_create_all, dir_list_or_empty, getpid, file_size_raw, file_move_cross_device, process_is_running}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{file_copy, file_hash_sha256_or_empty}
 use compiler.driver.cache.incremental_rebuild_plan_v1.{incremental_link_decision_v1}
@@ -71,12 +71,12 @@ pub fn file_worker_inc_producer_v1(scope: text, args: [text]) -> text:
     sha256_text(scope + "\n" + args.join("\n"))
 
 # The identity a record is bound to: the source rows and everything outside them
-# that can change an object (unit_resume_producer_v1). "" (no reuse) when one
-# of them is unknown.
-pub fn file_worker_inc_reuse_digest_v1(rows_digest: text, object_producer: text) -> text:
-    if rows_digest == "" or object_producer == "":
+# that can change an object (unit_resume_producer_v1, and every setting that it
+# does not know). "" (no reuse) when one of them is unknown.
+pub fn file_worker_inc_reuse_digest_v1(rows_digest: text, object_producer: text, unlisted_environment: text) -> text:
+    if rows_digest == "" or object_producer == "" or unlisted_environment == "":
         return ""
-    sha256_text("file-worker-reuse-v1\n{rows_digest}\n{object_producer}")
+    sha256_text("file-worker-reuse-v1\n{rows_digest}\n{object_producer}\n{unlisted_environment}")
 
 # One directory per (producer, output): another compiler, lane or option set
 # never sees this cache.
@@ -143,6 +143,41 @@ fn _pending_owner_runs_v1(path: text) -> bool:
     val parts = path.substring(path.rfind("/") + 1).split(".")
     if parts.len() == 3: process_is_running(parts[1].to_int() ?? 0) else: false
 
+# A cached object is named by its content, so a build never changes the object
+# that another build has checked and will link.
+fn _object_path_v1(dir: text, module_key: text, digest: text) -> text:
+    "{dir}/obj/{module_key}.{digest}.o"
+
+# A copy of `source` under its content name; "" when the copy is not `digest`.
+fn _publish_object_v1(source: text, dir: text, module_key: text, digest: text) -> text:
+    val path = _object_path_v1(dir, module_key, digest)
+    if source == path: return path
+    val staged = "{path}.{getpid()}.tmp"
+    if file_copy(source, staged) and file_hash_sha256_or_empty(staged) == digest and file_move_cross_device(staged, path):
+        return path
+    val _dropped = file_delete(staged)
+    ""
+
+# A build shows itself here from before it reads a record until its process
+# ends. Objects that no record names are deleted only while no other build
+# does: such a build may have checked them, or published them without a record.
+fn _claim_path_v1(dir: text) -> text:
+    "{dir}/build.{getpid()}"
+
+fn _sweep_objects_v1(dir: text, own_pending: text, records: [[FileWorkerIncRowV1]]):
+    if _other_pending_v1(dir, own_pending).len() > 0: return
+    for name in dir_list_or_empty(dir) ?? []:
+        if name.starts_with("build.") and "{dir}/{name}" != _claim_path_v1(dir):
+            if process_is_running(name.substring(6).to_int() ?? 0): return
+            val _ended = file_delete("{dir}/{name}")
+    var kept: Dict<text, bool> = {}
+    for rows in records:
+        for r in rows:
+            kept[r.cached_object] = true
+    for name in dir_list_or_empty("{dir}/obj") ?? []:
+        if not kept.contains_key("{dir}/obj/{name}"):
+            val _swept = file_delete("{dir}/obj/{name}")
+
 # The recorded output digest covers what the link read besides the objects:
 # with another linker, runtime or link setting the record has no output.
 fn _bound_output_digest_v1(link_identity: text, output_digest: text) -> text:
@@ -158,6 +193,9 @@ pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selec
         snapshot: FileWorkerIncSnapshotV1) -> FileWorkerIncPrepareResultV1:
     var counters = FileWorkerIncReadCountersV1()
     if dir == "" or selected_scope_digest == "" or selected_inventory_digest == "":
+        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    # Before the first read. Without a claim another build may delete what is read here.
+    if not dir_create_all(dir) or not _publish_v1(_claim_path_v1(dir), "build\n"):
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
     val committed = _record_of_v1(_manifest_path_v1(dir), producer, selected_scope_digest, selected_inventory_digest)
     var previous_text = committed.0
@@ -284,7 +322,7 @@ pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selec
     for r in sel.reuse:
         if r.cached_object == "":
             verified = verified.push(r)
-        else:
+        elif r.cached_object.ends_with(".{r.object_digest}.o"):
             counters.disk_object_hashes = counters.disk_object_hashes + 1
             if file_exists(r.cached_object) and file_hash_sha256_or_empty(r.cached_object) == r.object_digest:
                 verified = verified.push(r)
@@ -398,10 +436,15 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
         var digest = "objectless"
         var ok = sc.len() == 5
         if ok and sc[0] != "":
-            cached = "{dir}/obj/{sha256_text(name)}.o"
             counters.disk_object_hashes = counters.disk_object_hashes + 1
             digest = file_hash_sha256_or_empty(sc[0])
-            ok = digest != "" and (sc[0] == cached or file_copy(sc[0], cached))
+            if sc[0].starts_with("{dir}/obj/") and not sc[0].ends_with(".{digest}.o"):
+                # Not the bytes this build checked at its start. The file goes,
+                # so the link stops here and the next start compiles the module.
+                val _damaged = file_delete(sc[0])
+                digest = ""
+            if digest != "": cached = _publish_object_v1(sc[0], dir, sha256_text(name), digest)
+            ok = cached != ""
         if not ok:
             # Failed production never erases the prior committed inventory.
             # Only a staged candidate from this attempt may be discarded.
@@ -492,6 +535,8 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
         selected_scope_digest, selected_inventory_digest)
     if encoded_pending == "" or not _publish_v1(pending_path, encoded_pending):
         return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    # The previous record stays valid until this build commits.
+    _sweep_objects_v1(dir, pending_path, [prev, rows])
     val _reuse_receipt_saved = file_worker_inc_write_reuse_receipt_v1(dir, producer, unit_receipts)
     FileWorkerIncFinishWithCountersV1(
         finish: FileWorkerIncFinishV1(rebuilt: rebuilt, reused: reused, relink: true, unit_receipts: unit_receipts),
