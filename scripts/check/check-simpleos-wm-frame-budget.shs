@@ -90,6 +90,11 @@ scan() {
     rm -rf "$_work"
     _detail="$_samples frame(s) checked (last of $_total measured, ${_skipped:-0} unmeasured) accel=$_accel resolution=$_res path=$_paths p50_us=$_p50 p95_us=$_p95"
     if [ -n "$_budget" ]; then
+        # A longer number overflows the shell comparison, which would then PASS.
+        if [ "${#_p95}" -gt 15 ] || [ "${#_budget}" -gt 15 ]; then
+            echo "ERROR — nothing was checked (time out of range: p95_us=$_p95 budget_p95_us=$_budget)"
+            return 2
+        fi
         if [ "$_p95" -gt "$_budget" ]; then
             echo "FAIL — $_detail over budget_p95_us=$_budget"
             return 1
@@ -176,6 +181,13 @@ selftest() {
     # A trailing flag with no value is an error, not an endless loop.
     _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --samples)"; _rc=$?
     _expect missing-value 2 "missing value for --samples" "$_rc" "$_out"
+    _out="$(main --serial "$_st/ok.log" --accel tcg --resolution 1024x768 --budget-p95-us "")"; _rc=$?
+    _expect empty-budget 2 "empty value for --budget-p95-us" "$_rc" "$_out"
+    printf '[wm-perf] frame_us=99999999999999999998 path=software\n' > "$_st/huge.log"
+    _out="$(scan "$_st/huge.log" 1 5 "" kvm 1024x768)"; _rc=$?
+    _expect huge-frame 2 "time out of range" "$_rc" "$_out"
+    _out="$(scan "$_st/ok.log" 20 99999999999999999998 "" kvm 1024x768)"; _rc=$?
+    _expect huge-budget 2 "time out of range" "$_rc" "$_out"
     _out="$(main --serial "$_st/ok.log" --accel tcg --bogus)"; _rc=$?
     _expect unknown-arg 2 "unknown argument: --bogus" "$_rc" "$_out"
     # The resolution is WxH with positive integers, never free text.
@@ -205,6 +217,10 @@ main() {
                 # argument left that shift fails and the loop never ends.
                 if [ "$#" -lt 2 ]; then
                     echo "ERROR — nothing was checked (missing value for $1)"
+                    return 2
+                fi
+                if [ "$1" = --budget-p95-us ] && [ -z "$2" ]; then
+                    echo "ERROR — nothing was checked (empty value for $1)"
                     return 2
                 fi
                 case "$1" in
