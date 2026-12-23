@@ -695,6 +695,14 @@ impl JitInterpreterBackend:
         `self.jit_failed` so subsequent calls never retry compilation.
         In AlwaysJit mode, failures surface `Err(BackendError)`.
         """
+        if fn_.is_method or fn_.is_static:
+            # Methods and static methods share bare `fn_.name` with free
+            # functions and other types' methods, so never key them in the
+            # bare-name JIT cache or execution manager.
+            if self.config.mode == JitMode.AlwaysJit:
+                return Err(BackendError.compile_error("JIT cannot key method {fn_.name} by bare function name", Some(fn_.span)))
+            return Ok(())
+
         if self.jit_compiled.contains(fn_.name):
             return Ok(())  # Already compiled
 
@@ -875,6 +883,12 @@ fn _jit_release_backend(slot: i64) -> JitInterpreterBackend:
 
 fn _jit_dispatch_step(slot: i64, fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
     var b = _jit_backends[slot]
+    if fn_.is_method or fn_.is_static:
+        if b.config.verbose:
+            print "[jit] Interpreting method: {fn_.name}"
+        b.fallback_calls = b.fallback_calls + 1
+        _jit_backends[slot] = b
+        return b.interp.call_hir_function(fn_, args, ctx)
     b.record_call(fn_.name)
     if b.config.mode != JitMode.AlwaysInterpret:
         if b.jit_compiled.len() > 0:
@@ -1030,6 +1044,12 @@ impl JitInterpreterBackend:
 impl JitInterpreterBackend:
     pub me call_hir_function(fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
         """Call a HIR function - try JIT first, fall back to reusable `self.interp`."""
+        if fn_.is_method or fn_.is_static:
+            if self.config.verbose:
+                print "[jit] Interpreting method: {fn_.name}"
+            self.fallback_calls = self.fallback_calls + 1
+            return self.interp.call_hir_function(fn_, args, ctx)
+
         # Record call for threshold tracking
         self.record_call(fn_.name)
 

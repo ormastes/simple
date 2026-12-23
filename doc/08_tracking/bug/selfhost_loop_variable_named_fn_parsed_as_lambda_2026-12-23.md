@@ -1,7 +1,8 @@
 # A loop variable named `fn` is accepted, and every use of it is read as a lambda
 
-Status: open. Found on 2026-12-23 by the census of colon-block writes
-(linux_aarch64).
+Status: VERIFICATION PENDING. Found on 2026-12-23 by the census of colon-block writes
+(linux_aarch64). Repaired in the self-hosted parser (`parse_for_binding_name` in
+`src/compiler/10.frontend/core/parser_stmts.spl` rejects keyword `fn`).
 
 ```simple
 class N:
