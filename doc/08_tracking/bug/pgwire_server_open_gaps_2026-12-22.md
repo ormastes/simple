@@ -32,6 +32,13 @@ acknowledged commits survived `kill -9` in three of three rounds).
 - CancelRequest is counted but not acted on: one loop runs each statement to its
   end, so a request is not seen before then.
 - Per-user permissions are all or read-only; none per table.
+- A decimal value can be announced as int8: `sum` over an INTEGER column that
+  also holds decimals, and arithmetic on parameters alone (`SELECT $1 + 1`).
+  Text results carry the right value; binary ones are refused with `22P03`.
+- The memory limit of a connection counts a result only after it was read, so
+  up to 64 portals can each load a large one first.
+- One transaction at a time: a client that keeps one open and sends something
+  now and then blocks the others.
 - psql, psycopg, JDBC and pgbench were not tried: they are not installed here.
 
 Done on 2026-12-23: the extended query protocol (prepared statements,
