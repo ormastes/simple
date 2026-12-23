@@ -297,6 +297,14 @@ impl<'a> MirLowerer<'a> {
                 ty: declared_ty,
                 value,
             } => {
+                if value.as_ref().is_some_and(|v| !Self::is_raw_scalar_type(v.ty) && self.is_plain_scalar_join(v)) {
+                    self.plain_join_locals.insert(*local_index);
+                }
+                if let (Some(filled), Some(HirExprKind::MethodCall { method, args, .. })) =
+                    (self.accessor_option_locals.get_mut(local_index), value.as_ref().map(|v| &v.kind))
+                {
+                    *filled = args.is_empty() && matches!(method.as_str(), "first" | "last" | "pop");
+                }
                 let mut effective_declared_ty = *declared_ty;
                 self.with_func(|func, _| {
                     let param_count = func.params.len();

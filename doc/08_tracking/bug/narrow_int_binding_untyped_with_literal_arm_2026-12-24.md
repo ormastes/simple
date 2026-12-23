@@ -1,6 +1,6 @@
 # A binding from an `if` with a narrow integer arm and a literal arm is not narrow
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2)
 **Found:** 2026-12-24, while checking the arm join (reviews 86 and 89)
 
 ## What is wrong

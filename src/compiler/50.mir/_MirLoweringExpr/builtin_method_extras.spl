@@ -177,6 +177,23 @@ impl MirLowering:
             return false
         self.builtin_array_elem_hir_type(receiver, arr) != None
 
+    me builtin_iterable_is_text(iterable: HirExpr, local: LocalId) -> bool:
+        """A text local, or an erased word whose DECLARED type is text; the
+        texts lower_for_iterator admits."""
+        if self.local_is_str(local):
+            return true
+        var erased_word = false
+        if val local_mir = self.local_mir_type_of(local):
+            match local_mir.kind:
+                case MirTypeKind.I64: erased_word = true
+                case _: ()
+        if erased_word:
+            if val declared = self.for_collection_declared_type(local, iterable):
+                match declared.kind:
+                    case HirTypeKind.Str: return true
+                    case _: ()
+        false
+
     me builtin_array_elem_mir_type(receiver: HirExpr, arr: LocalId) -> MirType?:
         """Element MIR type used to DECODE a tagged element. The declared HIR
         element type wins (an array born from `[]` carries the erased
@@ -245,7 +262,7 @@ impl MirLowering:
                 self.array_element_struct_syms[result.id] = source_struct ?? ""
         result
 
-    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None) -> LocalId:
+    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None, tuple_slot0: [MirType] = [], declared_slot0: HirType? = None) -> LocalId:
         """Convert an array of RUNTIME tuples into an array of NATIVE tuples.
 
         The runtime builds a pair with rt_tuple_new: a heap object with a
@@ -300,6 +317,8 @@ impl MirLowering:
             if rebuild_struct_slot0 and field_index == 0:
                 # A dict entry's struct key is stored as its canonical word.
                 field_value = self.rebuild_struct_dict_key_v1(slot_word, field_type)
+            elif tuple_slot0.len() > 0 and field_index == 0:
+                field_value = self.rebuild_tuple_dict_key_v1(slot_word, declared_slot0, tuple_slot0)
             elif optional_slot1.is_some() and field_index == 1:
                 if val element = optional_slot1:
                     field_value = self.optional_slot_value_v1(slot_word, element)
@@ -321,7 +340,7 @@ impl MirLowering:
         self.builder = b_push
         self.builtin_mark_array_result(result_arr, Some(tuple_type), None, result_arr)
 
-    me builtin_dict_entries_array(dict_local: LocalId, field_types: [MirType]) -> LocalId:
+    me builtin_dict_entries_array(dict_local: LocalId, field_types: [MirType], declared_key: HirType? = None) -> LocalId:
         """Snapshot paired slots, then use the same native tuple layout as a dict loop."""
         var b_entries = self.builder
         val entries = b_entries.emit_call_value(
@@ -336,7 +355,8 @@ impl MirLowering:
                 case MirTypeKind.Struct(key_symbol):
                     struct_key = self.dict_key_struct_is_word_v1(self.mir_struct_symbol_name(key_symbol))
                 case _: ()
-        self.builtin_runtime_tuples_to_native(entries, field_types, struct_key)
+        val tuple_key = if field_types.len() > 0: self.tuple_dict_key_fields_v1(declared_key, Some(field_types[0])) else: []
+        self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, None, tuple_key, declared_key)
 
     me extern_runtime_tuple_array_to_native(result: LocalId, symbol: SymbolId) -> LocalId:
         """An extern declared `-> [(A, B, ..)]` or `-> [(A, B, ..)]?` returns
@@ -404,6 +424,7 @@ impl MirLowering:
                     key_mir = if self.mir_type_is_str(k): self.bootstrap_text_type() else: k
                     value_mir = if self.mir_type_is_str(v): self.bootstrap_text_type() else: v
                 case _: ()
+        var declared_key: HirType? = None
         var declared: HirType? = self.find_local_hir_type(dict_local.id)
         if declared == None:
             declared = self.receiver_declared_type(receiver)
@@ -416,6 +437,7 @@ impl MirLowering:
                 case _: ()
             match dict_hir.kind:
                 case HirTypeKind.Dict(k, v):
+                    declared_key = Some(k)
                     key_mir = self.builtin_dict_entry_field_type(Some(k), key_mir)
                     if val struct_key_mir = self.word_struct_key_mir_type_v1(k):
                         key_mir = struct_key_mir
@@ -429,7 +451,7 @@ impl MirLowering:
             case MirTypeKind.Never:
                 return self.builtin_extra_fail_closed("Dict.items requires a known value type", Some(receiver.span))
             case _: ()
-        self.builtin_dict_entries_array(dict_local, [key_mir, value_mir])
+        self.builtin_dict_entries_array(dict_local, [key_mir, value_mir], declared_key)
 
     me builtin_dict_entry_field_type(declared: HirType?, mir_fallback: MirType) -> MirType:
         """Field type of one side of a dict entry: the declared key/value type
@@ -716,6 +738,10 @@ impl MirLowering:
                         val found_at = self.lower_first_element_match_v1(arr, needle, element, false)
                         self.remember_local_hir_type(found_at.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
                         return Some(found_at)
+            if val optional_element = self.scalar_optional_element_type(arr):
+                val found_index = self.optional_array_scan_v1(arr, needle_raw, optional_element, false)
+                self.remember_local_hir_type(found_index.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
+                return Some(found_index)
             val needle_boxed = self.box_runtime_value(needle_raw)
             var b_index = self.builder
             val index_local = b_index.emit_call_value(
@@ -1122,6 +1148,9 @@ impl MirLowering:
                 next_acc = self.lower_inline_lambda_with_locals(params, body, [acc, elem_raw])
             case _:
                 next_acc = self.emit_typed_function_value_call(callback.unwrap(), [mir_operand_copy(acc), mir_operand_copy(elem_raw)], callback_type, combiner.span, None, [], 2)
+        # `a + n` with an element `n` of a `list`: the accumulator holds the plain word.
+        if not acc_is_text and not self.local_is_list_element_word_v1(acc):
+            next_acc = self.decode_erased_word_v1(next_acc, self.local_mir_type_of(acc) ?? MirType.i64())
         var next_class = 0
         if self.local_is_str(next_acc):
             next_class = 5
@@ -2089,7 +2118,7 @@ impl MirLowering:
         """`[f(x) for x in xs if c]` -> counted loop + push into a fresh array.
 
         Lowered: a LIST comprehension with exactly one `for` clause (first)
-        over a runtime array or an integer range, followed by any number of
+        over a runtime array, a text or an integer range, followed by any number of
         `if` filters (seed: `[y*y for y in [1,-2,3] if y > 0] == [1, 9]`).
         Dict/set/generator comprehensions, nested `for` clauses and other
         iterables fail CLOSED with an error naming the construct."""
@@ -2159,6 +2188,10 @@ impl MirLowering:
                 bound_local = self.lower_expr(end_expr)
         else:
             collection_local = self.lower_expr(iter_expr)
+            if self.builtin_iterable_is_text(iter_expr, collection_local):
+                # The characters, as in a `for` loop over a text.
+                val chars_local = self.text_chars_array_v1(collection_local)
+                collection_local = self.builtin_mark_array_result(chars_local, Some(self.bootstrap_text_type()), None, chars_local)
             if not self.builtin_array_receiver_proven(iter_expr, collection_local):
                 return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an iterable that is not a typed array or an integer range", Some(span))
             var known_elem = self.builtin_array_elem_mir_type(iter_expr, collection_local)
@@ -2315,15 +2348,15 @@ impl MirLowering:
             loop_ty = self.lower_type(int_hir_ty)
         var start_local: LocalId = 0
         if val start_expr = start:
-            start_local = self.lower_expr(start_expr)
+            start_local = self.decode_erased_word_v1(self.lower_expr(start_expr), loop_ty)
         else:
             var b_zero = self.builder
             val zero_temp = b_zero.new_temp(loop_ty)
             b_zero.emit_const(zero_temp, self.numeric_int_const_for(0, loop_ty), loop_ty)
             start_local = zero_temp
             self.builder = b_zero
-        val raw_end_local = self.lower_expr(end)
-        val raw_step_local = self.lower_expr(step)
+        val raw_end_local = self.decode_erased_word_v1(self.lower_expr(end), loop_ty)
+        val raw_step_local = self.decode_erased_word_v1(self.lower_expr(step), MirType.i64())
         start_local = self.widen_unsigned_word_operand(start_local, loop_ty)
         val end_local = self.widen_unsigned_word_operand(raw_end_local, loop_ty)
         val step_local = self.widen_unsigned_word_operand(raw_step_local, MirType.i64())

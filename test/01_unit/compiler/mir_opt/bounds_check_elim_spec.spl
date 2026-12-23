@@ -414,7 +414,24 @@ fn bce_build_sized_array_func(call_name: text) -> MirFunction:
     val literal = b.new_local(Some("a"), one_ty, LocalKind.Temp)
     val shared = b.new_local(Some("b"), one_ty, LocalKind.Var)
     b.emit_copy(shared, literal)
-    if call_name != "":
+    if call_name == "user call":
+        b.emit_call_value(bce_rt_callee("shrink", [one_ty], i64_ty, MirCallOrigin.Source), [mir_operand_copy(shared)], i64_ty)
+    elif call_name == "user call of another array":
+        val other = b.new_local(Some("c"), one_ty, LocalKind.Var)
+        b.emit_call_value(bce_rt_callee("shrink", [one_ty], i64_ty, MirCallOrigin.Source), [mir_operand_copy(other)], i64_ty)
+    elif call_name == "field":
+        val holder = b.new_local(Some("h"), i64_ty, LocalKind.Var)
+        b.emit(MirInst(kind: MirInstKind.SetField(mir_operand_copy(holder), 0, mir_operand_copy(shared)), span: None))
+    elif call_name == "copy from an array of one element":
+        b.emit_copy(shared, b.new_local(Some("d"), one_ty, LocalKind.Temp))
+    elif call_name == "copy from an array of two elements":
+        b.emit_copy(shared, b.new_local(Some("d"), MirType(kind: MirTypeKind.Array(i64_ty, 2)), LocalKind.Temp))
+    elif call_name == "copy from an array of unknown size":
+        b.emit_copy(shared, b.new_local(Some("d"), MirType(kind: MirTypeKind.Array(i64_ty, 0)), LocalKind.Temp))
+    elif call_name == "row of an array":
+        val rows = b.new_local(Some("rows"), i64_ty, LocalKind.Var)
+        b.emit_call_value(bce_rt_callee("rt_array_push", [i64_ty, one_ty], i64_ty, MirCallOrigin.Runtime), [mir_operand_copy(rows), mir_operand_copy(shared)], i64_ty)
+    elif call_name != "":
         val call_fn = bce_rt_callee(call_name, [one_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
         b.emit_call_value(call_fn, [mir_operand_copy(shared), mir_operand_const_int(0)], i64_ty)
     val len_l = b.emit_call_value(bce_rt_callee("rt_array_len", [one_ty], i64_ty, MirCallOrigin.Runtime), [mir_operand_copy(literal)], i64_ty)
@@ -629,8 +646,10 @@ describe "BoundsCheckElimination TODO 759 checked-byte contract":
         expect(bce_count_runtime_calls_in_func(opt_ver, "rt_bytes_u8_set")).to_equal(2)
 
     it "takes the size of a literal for a proof only while no call can make the array shorter":
-        step("One check of index 0 on an array of one element, before it a runtime call on a copy")
-        for (name, left) in [("", 0), ("rt_array_push", 0), ("rt_array_get", 0), ("rt_array_remove", 1), ("rt_array_pop", 1)]:
+        step("One check of index 0 on an array of one element, before it a call or a store of a copy")
+        for (name, left) in [("", 0), ("rt_array_push", 0), ("rt_array_get", 0), ("rt_array_remove", 1), ("rt_array_pop", 1),
+                ("user call of another array", 0), ("user call", 1), ("field", 1), ("row of an array", 1),
+                ("copy from an array of one element", 0), ("copy from an array of two elements", 1), ("copy from an array of unknown size", 1)]:
             var pass_sized = create_bounds_check_elim_pass()
             expect(bce_count_checks_in_func(pass_sized.run_on_function(bce_build_sized_array_func(name)))).to_equal(left)
 
