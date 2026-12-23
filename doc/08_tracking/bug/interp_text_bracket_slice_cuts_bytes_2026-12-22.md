@@ -1,6 +1,6 @@
 # The self-hosted interpreter cuts `text[a:b]` by byte and ignores negative bounds
 
-**Status:** VERIFICATION PENDING (P2). Fixed in source. The closure of 2026-12-23 is withdrawn: its Stage 2 receipt came from `run` of a compiler built by a stale seed. See the log of the row.
+**Status:** CLOSED (P2), fixed by `97b940e09cf`. An admitted Stage 2 with the fix (sha256 `e5941fe64de1`, source `52511d7e419`) prints the right values with `run`. Evidence: `doc/08_tracking/evidence/bugclose_v1_2026-12-23.md`.
 **Date:** 2026-12-22
 
 `s[a:b]` on text is code points and `s.slice(a, b)` is bytes (owner decision 2026-11-13). Both reach the
@@ -20,4 +20,4 @@ With `t = "héllo"`:
 
 Fix: `interpreter_expr.spl` passes `bracket_slice` and `interpreter_control.spl` cuts by code point when it is
 set. `test/01_unit/compiler/backend/interpreter_text_bracket_slice_spec.spl` went from 2 of 5 to 5 of 5. That
-spec runs the interpreter source on the seed; no self-hosted binary has been built with the fix.
+spec runs the interpreter source on the seed. The Stage 2 named above has the fix and prints `él`, `ll`, `llo`, `lo`, `llo`.

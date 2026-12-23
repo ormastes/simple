@@ -1,6 +1,6 @@
 # `~` of an unsigned narrow value: the lanes disagree
 
-**Status:** VERIFICATION PENDING (P2). Fixed in source. The closure of 2026-12-23 is withdrawn: its Stage 2 receipt came from `run` of a compiler built by a stale seed. See the log of the row.
+**Status:** CLOSED (P2), fixed by `31584586e1c`. An admitted Stage 2 with the fix (sha256 `e5941fe64de1`, source `52511d7e419`) prints the nine values with `run`, Cranelift and LLVM. The seed half is a row of its own. Evidence: `doc/08_tracking/evidence/bugclose_v1_2026-12-23.md`.
 **Date:** 2026-12-22
 
 `(~a) as i64` with a `u32` `a` of 0 was 4294967295 in self-hosted native code and -1 on the self-hosted HIR interpreter and on both lanes of the Rust seed. The program is `test/fixtures/repro/rel100_value_gaps/unsigned_bitnot.spl`.
@@ -35,4 +35,4 @@ HIR (`expression_core.spl`): `-` and `~` of a narrow integer, signed or unsigned
 ## Verification
 
 - `test/01_unit/compiler/mir/unsigned_bitnot_width_spec.spl` on the Rust seed running `src/compiler` as source (HIR interpreter, and LLVM IR built with clang and run): 0 of 3 pass without the fix, 3 of 3 with it. A fourth case runs at `OptLevel.Speed`; 4 of 4 pass. Without the fix the native half of every case was already right.
-- Pending: the reproducer on a self-hosted compiler built from this source with `run` prints the first line of the table.
+- Done on 2026-12-23: the reproducer on the Stage 2 named above, with `run`, prints the first line of the table.

@@ -1,6 +1,6 @@
 # Native code: an operator on two results of a generic call computes on their boxes
 
-**Status:** VERIFICATION PENDING. Fixed in source; the closure of 2026-12-23 is withdrawn, see the log of the row.
+**Status:** CLOSED, fixed by `5797bcc6610`. An admitted Stage 2 with the fix (sha256 `e5941fe64de1`, source `52511d7e419`) builds the right program with Cranelift and LLVM. Evidence: `doc/08_tracking/evidence/bugclose_v1_2026-12-23.md`.
 **Date:** 2026-12-22
 
 A free generic function returns its `T` as a tagged word (a small integer is `value * 8`). With such a word on both sides of an operator, MIR lowering decoded neither. The program is `test/fixtures/repro/rel100_value_gaps/generic_result_pair.spl`.
@@ -36,7 +36,7 @@ With the operands decoded to `i32`, the sum of two `i32` results wraps at 32 bit
 ## Verification
 
 - `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl` on the Rust seed running `src/compiler` as source (HIR interpreter, and LLVM IR built with clang and run): 2 of 8 pass without the fix, 8 of 8 with it. The i64 boxing calls of the runtime are replaced by stand-ins in that spec, and the f64 case reads the IR text.
-- Pending: the reproducer through a self-hosted compiler built from this source, with `compile --format=native --backend=cranelift` and with `native-build --backend llvm`. Both must print the seed's line.
+- Done on 2026-12-23: the Stage 2 named above builds the reproducer with `compile --format=native --backend=cranelift` and with `native-build --backend llvm`. Both programs print the seed's line.
 
 ## A mutable variable bound to a generic result (fixed 2026-12-23)
 
