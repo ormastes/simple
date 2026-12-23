@@ -149,6 +149,39 @@ describe "HM generalization membership indexes":
         val resolved_owner = gen_var_id(ctx.resolve(owner))
         expect(scheme.vars).to_equal([resolved_owner])  # oracle: substitution collapses alias and owner to one quantified variable
 
+    it "quantifies a freshly minted variable exactly as generalize_all does":
+        # @req REQ-TI-GMI-007
+        # @capture(statistics): the walked and the direct scheme for one fresh variable, retained for review
+        step("Mint one generalized variable through each owner in two equal contexts")
+        var walked = HmInferContext.new()
+        var direct = HmInferContext.new()
+        walked.bind_mono("outer", walked.fresh_var(gen_span()))
+        direct.bind_mono("outer", direct.fresh_var(gen_span()))
+        val expected = walked.generalize_all(walked.fresh_var(gen_span()))
+        val actual = direct.fresh_generalized_var_scheme_v1(gen_span())
+        expect(actual.vars).to_equal(expected.vars)  # oracle: the direct owner quantifies the one variable the environment walk would have found free
+        expect(gen_var_id(actual.ty)).to_equal(gen_var_id(expected.ty))  # oracle: both schemes carry the same variable as their body
+        expect(actual.vars).to_equal([gen_var_id(actual.ty)])  # oracle: exactly the minted variable, once
+        expect(direct.next_var).to_equal(walked.next_var)  # oracle: one variable minted either way, so later ids do not shift
+
+    it "does not quantify variable zero when a declared type holds the placeholder":
+        # @req REQ-TI-GMI-007
+        # @capture(statistics): the walked and the direct scheme for variable zero beside an `Infer(0, 0)` placeholder, retained for review
+        step("Bind a declared type holding HIR lowering's Infer(0, 0), then mint variables zero and one through each owner")
+        var walked = HmInferContext.new()
+        var direct = HmInferContext.new()
+        val declared = gen_fn([HirType(kind: HirTypeKind.Infer(0, 0), span: gen_span())], HirType(kind: HirTypeKind.Unit, span: gen_span()))
+        walked.bind_mono("declared", declared)
+        direct.bind_mono("declared", declared)
+        val walked_zero = walked.generalize_all(walked.fresh_var(gen_span()))
+        val direct_zero = direct.fresh_generalized_var_scheme_v1(gen_span())
+        val walked_one = walked.generalize_all(walked.fresh_var(gen_span()))
+        val direct_one = direct.fresh_generalized_var_scheme_v1(gen_span())
+        expect(walked_zero.vars.len()).to_equal(0)  # oracle: the placeholder makes variable zero free in the environment
+        expect(direct_zero.vars.len()).to_equal(0)  # oracle: the direct owner must take the walk for variable zero
+        expect(walked_one.vars).to_equal([1])  # oracle: any later variable is absent from the environment
+        expect(direct_one.vars).to_equal([1])  # oracle: and the direct owner quantifies it without the walk
+
 describe "HM generalization membership-index source contract":
     it "uses dictionaries only for membership and retains an ordered output":
         # @req REQ-TI-GMI-006
@@ -179,3 +212,13 @@ describe "HM generalization membership-index source contract":
         expect(no_scheme_vars_scan).to_equal(false)  # oracle: a linear scheme.vars scan would regress the index contract
         expect(no_env_vars_scan).to_equal(false)  # oracle: a linear env scan would regress the index contract
         expect(no_output_scan).to_equal(false)  # oracle: a linear output scan would regress the index contract
+
+    it "binds untyped imported symbols without one environment walk per symbol":
+        # @req REQ-TI-GMI-008
+        # @capture(bit_table): the import-binding owner checklist for the shipped inference source, retained for review
+        step("Read the shipped import-binding source and check which owner mints its polymorphic schemes")
+        val control = file_read("src/compiler/30.types/type_infer/inference_control.spl")
+        val walks_per_symbol = control.contains("self.generalize_all(self.fresh_var(sym.span))")
+        val direct_owner_uses = control.count("self.fresh_generalized_var_scheme_v1(sym.span)")
+        expect(walks_per_symbol).to_equal(false)  # oracle: generalize_all before the module snapshot walks the whole environment for every imported symbol
+        expect(direct_owner_uses).to_equal(2)  # oracle: the constant and the function import branch both use the walk-free owner
