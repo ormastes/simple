@@ -63,7 +63,8 @@ use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_draw_census_line, vulkan_draw_census_reset, vulkan_readback_census_line, vulkan_readback_census_reset, vulkan_timing_table, vulkan_timing_reset}
 use common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
-use common.ui.draw_ir.{DrawIrComposition, draw_ir_composition_content_equal}
+use common.ui.draw_ir.{DrawIrComposition}
+use std.gc_async_mut.gpu.browser_engine.web_shown_frame.{WebFrameConditions, WebShownFrame, web_frame_may_repeat}
 use common.ui.draw_ir_device_scale.{draw_ir_composition_at_device_scale}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale, layout_device_scale_set, draw_ir_viewport_cull, draw_ir_viewport_cull_set}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
@@ -197,13 +198,10 @@ val WEB_DRAW_IR_ROUTE_CACHE_MAX: i32 = 16
 # back as though the requested backend had initialized), or a device whose
 # in-flight work state is unknown (`completion_unknown`, `vulkan_font_state_unknown`).
 # Fail closed: when in doubt, discard and recreate.
-# What the surface of a parked CPU engine shows, so that an unchanged page is
-# read again instead of painted again. It lives in the engine slot, and
-# `_web_fast_engine_acquire`, the only way to a parked engine, always drops it:
-# a record therefore exists only while nobody has touched the surface since.
+# The receipt of the painting a parked CPU engine still shows, so that an
+# unchanged page is read again instead of painted again. The slot's `shown`
+# decides whether that is allowed (web_shown_frame.spl).
 class _WebPaintedFrame:
-    still_key: text
-    composition: DrawIrComposition
     # The name the engine gave itself when it painted.
     engine_backend: text
     # The painting's result without its pixels.
@@ -217,6 +215,9 @@ class _WebFastEngineSlot:
     # teardown, so they are never sufficient to distinguish two allocations.
     owner_generation: i64
     engine: Engine2D
+    # `_web_fast_engine_acquire`, the only way to a parked engine, forgets both:
+    # they hold something only while nobody has used the engine since.
+    shown: WebShownFrame
     # None or one entry.
     painted: [_WebPaintedFrame]
 
@@ -421,7 +422,7 @@ fn _web_fast_engine_acquire(
     if found >= 0:
         val slot = _web_fast_engine_slots[found]
         _web_fast_engine_slots.remove(found)
-        slot.painted = []
+        _web_slot_forget_frame(slot)
         var reusable = slot.width == width and slot.height == height
         if reusable:
             reusable = _web_fast_engine_healthy(slot.engine, canonical, width, height)
@@ -466,7 +467,7 @@ fn _web_fast_engine_acquire(
     _WebFastEngineSlot(
         backend: canonical, width: width, height: height,
         owner_generation: owner_generation,
-        engine: engine, painted: [])
+        engine: engine, shown: WebShownFrame.unknown(), painted: [])
 
 fn _web_fast_engine_release(
     slot: _WebFastEngineSlot, width: i32, height: i32, backend_name: text
@@ -507,28 +508,31 @@ pub fn web_paint_frame_repeated() -> bool:
 pub fn web_paint_repeat_count() -> i32:
     _web_paint_repeats
 
+fn _web_slot_forget_frame(slot: _WebFastEngineSlot):
+    slot.shown.touched()
+    slot.painted = []
+
 fn _web_forget_painted_frames():
     var index = 0
     while index < _web_fast_engine_slots.len():
-        _web_fast_engine_slots[index].painted = []
+        _web_slot_forget_frame(_web_fast_engine_slots[index])
         index = index + 1
 
-fn _web_still_frame_key(
+fn _web_frame_conditions(
+    width: i32, height: i32,
     animation_time_ms: i64, animation_instances: [BrowserCssAnimationInstance],
     scroll_y: i32, device_scale: i32, images: [SimpleOsHostGpuImageResource]
-) -> text:
-    """Paint inputs outside the Draw IR of a frame that may be repeated, or "".
-
-    "" (always paint) for running animations, a scrolled page, a text input
-    overlay (caret, composition) and image resources: a caller may redraw an
-    image in place, which only a compare of all its pixels would notice."""
-    if animation_instances.len() > 0 or scroll_y != 0 or images.len() > 0:
-        return ""
-    if _active_text_input_overlay.target_key != "":
-        return ""
-    ("time=" + animation_time_ms.to_text() + ";scale=" + device_scale.to_text() +
-        ";lcd=" + _web_draw_ir_key_text(_web_draw_ir_env("SIMPLE_WEB_LCD_TEXT")) +
-        ";ee=" + _web_draw_ir_key_text(effect_engine_override()))
+) -> WebFrameConditions:
+    """The paint inputs of a frame outside its Draw IR; sizes in device pixels."""
+    WebFrameConditions(
+        width: width, height: height, device_scale: device_scale,
+        scroll_y: scroll_y, animation_time_ms: animation_time_ms,
+        running_animations: animation_instances.len(),
+        image_resources: images.len(),
+        text_overlay_target: _active_text_input_overlay.target_key,
+        caret_visible: _active_text_input_overlay.caret_visible,
+        lcd_text: _web_draw_ir_env("SIMPLE_WEB_LCD_TEXT"),
+        effect_engine: effect_engine_override())
 
 fn _web_render_with_readback(
     painted: Engine2dDrawIrAdvResult, readback: Engine2DReadback
@@ -577,14 +581,16 @@ fn _web_render_with_readback(
         frame_width: painted.frame_width, frame_height: painted.frame_height)
 
 fn _web_remember_painted_frame(
-    slot: _WebFastEngineSlot, still_key: text, composition: DrawIrComposition,
+    slot: _WebFastEngineSlot, still: [WebFrameConditions], composition: DrawIrComposition,
     engine_backend: text, render: Engine2dDrawIrAdvResult
 ):
     """Keep what `slot` shows, if it is a complete CPU frame that may repeat."""
     # Only these two hand every caller its own copy of the surface.
     if slot.backend != "software" and slot.backend != "cpu":
         return
-    if still_key == "" or simple_web_layout_last_render_degraded():
+    if still.len() != 1 or simple_web_layout_last_render_degraded():
+        return
+    if not web_frame_may_repeat(still[0]):
         return
     if render.skipped_command_count != 0 or render.fallback_required:
         return
@@ -593,18 +599,18 @@ fn _web_remember_painted_frame(
     val nothing = Engine2DReadback(
         pixels: [], source: render.readback_source, backend_handle: 0,
         device_identity: 0, pixel_count: 0, checksum: 0)
+    slot.shown.painted(still[0], composition)
     slot.painted = [_WebPaintedFrame(
-        still_key: still_key, composition: composition,
         engine_backend: engine_backend,
         render: _web_render_with_readback(render, nothing))]
 
 fn _web_repeated_frame(
     composition: DrawIrComposition, width: i32, height: i32,
-    backend_name: text, still_key: text
+    backend_name: text, still: [WebFrameConditions]
 ) -> [_WebPaintedFrame]:
     """The parked engine's painting with its pixels, if it is exactly this
     frame; else empty."""
-    if still_key == "" or simple_web_layout_last_render_degraded():
+    if still.len() != 1 or simple_web_layout_last_render_degraded():
         return []
     val canonical = backend_canonical_name(backend_name)
     val found = _web_fast_engine_slot_index(canonical)
@@ -615,13 +621,11 @@ fn _web_repeated_frame(
         return []
     if not _web_fast_engine_healthy(slot.engine, canonical, width, height):
         return []
+    # Compositions are made in this file and never handed out, so nobody
+    # changes the kept one.
+    if not slot.shown.shows(still[0], composition):
+        return []
     val painted = slot.painted[0]
-    if painted.still_key != still_key:
-        return []
-    # The content itself, not `generation` and no hash. Compositions are made
-    # in this file and never handed out, so nobody changes the kept one.
-    if not draw_ir_composition_content_equal(painted.composition, composition):
-        return []
     val readback = slot.engine.read_pixels_with_source()
     # Second line of defence: the painting's own readback had this sum.
     if (readback.source != painted.render.readback_source or
@@ -632,7 +636,6 @@ fn _web_repeated_frame(
             heap_release_sole_u32_array(readback.pixels)
         return []
     [_WebPaintedFrame(
-        still_key: still_key, composition: composition,
         engine_backend: painted.engine_backend,
         render: _web_render_with_readback(painted.render, readback))]
 
@@ -779,11 +782,11 @@ fn _simple_web_layout_execute_draw_ir_composition(
     composition: DrawIrComposition, material_witness: SimpleWebLayoutMaterialWitness,
     width: i32, height: i32, backend_name: text,
     image_resources: [SimpleOsHostGpuImageResource],
-    # `_web_still_frame_key`: "" always paints.
-    still_key: text
+    # `_web_frame_conditions`; empty always paints.
+    still: [WebFrameConditions]
 ) -> SimpleWebLayoutEngine2DExecutionResult:
     val (render, engine_backend) = _simple_web_layout_render_draw_ir_composition_with_backend(
-        composition, width, height, backend_name, image_resources, still_key)
+        composition, width, height, backend_name, image_resources, still)
     val frame_repeated = _web_paint_last_repeated
     # A caller that asked for an accelerated backend and got its pixels back
     # from a CPU fallback surface received a DEMOTED frame. Before 2026-08-02
@@ -848,9 +851,9 @@ fn _simple_web_layout_execute_draw_ir_composition(
 fn _simple_web_layout_render_draw_ir_composition_with_backend(
     composition: DrawIrComposition, width: i32, height: i32,
     backend_name: text, image_resources: [SimpleOsHostGpuImageResource],
-    still_key: text
+    still: [WebFrameConditions]
 ) -> (Engine2dDrawIrAdvResult, text):
-    val repeated = _web_repeated_frame(composition, width, height, backend_name, still_key)
+    val repeated = _web_repeated_frame(composition, width, height, backend_name, still)
     _web_paint_last_repeated = repeated.len() == 1
     if _web_paint_last_repeated:
         _web_paint_repeats = _web_paint_repeats + 1
@@ -868,7 +871,7 @@ fn _simple_web_layout_render_draw_ir_composition_with_backend(
     val render = engine2d_draw_ir_adv_composition_with_images(
         slot.engine, composition, true, images
     )
-    _web_remember_painted_frame(slot, still_key, composition, engine_backend, render)
+    _web_remember_painted_frame(slot, still, composition, engine_backend, render)
     _web_fast_engine_release(slot, width, height, backend_name)
     (render, engine_backend)
 
@@ -877,7 +880,7 @@ fn _simple_web_layout_render_draw_ir_composition(
     backend_name: text, image_resources: [SimpleOsHostGpuImageResource]
 ) -> Engine2dDrawIrAdvResult:
     val (render, _engine_backend) = _simple_web_layout_render_draw_ir_composition_with_backend(
-        composition, width, height, backend_name, image_resources, ""
+        composition, width, height, backend_name, image_resources, []
     )
     render
 
@@ -1126,7 +1129,7 @@ fn _simple_web_layout_render_html_engine2d_execution(
     val _phase_execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
         width, height, backend_name, image_resources,
-        _web_still_frame_key(animation_time_ms, animation_instances, 0, 1, image_resources))
+        [_web_frame_conditions(width, height, animation_time_ms, animation_instances, 0, 1, image_resources)])
     if _phase_on:
         print "[web-phase] phase=paint elapsed_ms={(_fast_clock.now_micros() - _phase_paint_start_us) / 1000} repeated={_phase_execution.frame_repeated}"
     _phase_execution
@@ -1719,7 +1722,7 @@ pub fn simple_web_layout_render_html_engine2d_result_with_images(
 
 fn _simple_web_layout_execute_pixels_from_result(
     layout_result: SimpleWebLayoutDrawIrResult, width: i32, height: i32, backend_name: text,
-    still_key: text
+    still: [WebFrameConditions]
 ) -> [u32]:
     if (
         web_gpu_paint_enabled() and
@@ -1731,7 +1734,7 @@ fn _simple_web_layout_execute_pixels_from_result(
     _web_font_frame_evidence_dropped = true
     val execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
-        width, height, backend_name, [], still_key)
+        width, height, backend_name, [], still)
     _web_font_frame_evidence_dropped = prior
     if execution.render.skipped_command_count != 0:
         return []
@@ -1761,7 +1764,7 @@ pub fn simple_web_layout_render_html_pixels_engine2d(html: text, width: i32, hei
     val layout_result = _simple_web_layout_draw_ir_cached(
         html, width, height, -1, [], [], true)
     _simple_web_layout_execute_pixels_from_result(
-        layout_result, width, height, backend_name, _web_still_frame_key(-1, [], 0, 1, []))
+        layout_result, width, height, backend_name, [_web_frame_conditions(width, height, -1, [], 0, 1, [])])
 
 # reason: mirrors sibling simple_web_layout_render_html_pixels_engine2d(html, width, height, backend_name) scalar API
 # @allow(primitive_api)
@@ -1793,7 +1796,7 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_scroll_with_images(
     selection_css_rules_clear()
     _simple_web_layout_execute_pixels_from_result(
         layout_result, width, height, backend_name,
-        _web_still_frame_key(animation_time_ms, [], scroll_y, 1, images))
+        [_web_frame_conditions(width, height, animation_time_ms, [], scroll_y, 1, images)])
 
 # reason: mirrors simple_web_layout_render_html_pixels_engine2d_at_device_scale with active text-input/selection overlay
 # @allow(primitive_api)
@@ -1856,7 +1859,7 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images
     val execution = _simple_web_layout_execute_draw_ir_composition(
         composition, layout_result.material_witness,
         width, height, backend_name, images,
-        _web_still_frame_key(-1, [], 0, device_scale, images))
+        [_web_frame_conditions(width, height, -1, [], 0, device_scale, images)])
     if _phase_on:
         print "[web-phase] phase=paint elapsed_ms={(_fast_clock.now_micros() - _phase_paint_start_us) / 1000}"
     if execution.render.skipped_command_count != 0:
@@ -1967,7 +1970,7 @@ pub fn simple_web_layout_render_html_presentable_engine2d(html: text, width: i32
             skipped_command_count: 0, occluded_command_count: 0, skip_reason: "")
     val execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
-        width, height, backend_name, [], _web_still_frame_key(-1, [], 0, 1, []))
+        width, height, backend_name, [], [_web_frame_conditions(width, height, -1, [], 0, 1, [])])
     _web_presentable_frame(execution.render, width, height)
 
 fn _web_presentable_frame(render: Engine2dDrawIrAdvResult, width: i32, height: i32) -> SimpleWebLayoutEngine2DPresentableFrame:
@@ -2018,7 +2021,7 @@ pub fn simple_web_layout_render_html_presentable_engine2d_at_time_with_animation
     )
     val execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
-        width, height, backend_canonical_name(backend_name), images, ""
+        width, height, backend_canonical_name(backend_name), images, []
     )
     _web_presentable_frame(execution.render, width, height)
 
@@ -2159,7 +2162,9 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
     val execution = _simple_web_layout_execute_draw_ir_composition(
         composition, layout_result.material_witness,
         css_width * device_scale, css_height * device_scale, backend_name, images,
-        _web_still_frame_key(animation_time_ms, [], scroll_y, device_scale, images))
+        [_web_frame_conditions(
+            css_width * device_scale, css_height * device_scale,
+            animation_time_ms, [], scroll_y, device_scale, images)])
     _readback_result_from_execution(execution)
 
 # reason: mirrors simple_web_layout_render_html_readback_engine2d_result_at_device_scale with active text-input/selection overlay
