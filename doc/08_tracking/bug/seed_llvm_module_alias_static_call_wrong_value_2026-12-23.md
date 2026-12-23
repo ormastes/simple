@@ -57,7 +57,7 @@ Fix: when `ns.Type` names a class of the aliased module (the same lookup
 with `lower_static_member_call_with_sugar`, as `Type.static_fn(...)` is. It
 applies only when the type has that static member; anything else keeps the
 old path. A bare `Type` that already names another class in the module is
-refused, as for the alias constructor.
+refuses and the call keeps the old path (not fixed, not a new error).
 
 Test: `pipeline::native_project::tests::native_module_alias_static_call_lowers_as_a_plain_call`
 compares the MIR of the alias form with the selective import (no

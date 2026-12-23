@@ -2174,7 +2174,8 @@ impl Lowerer {
                         .and_then(|functions| functions.get(&qualified))
                         .cloned();
                     if let Some(target) = target {
-                        if let Some(struct_ty) = self.qualified_import_constructor_type(ns, &target, inner_field)? {
+                        // A refusal (bare name bound to another class) keeps the old path.
+                        if let Ok(Some(struct_ty)) = self.qualified_import_constructor_type(ns, &target, inner_field) {
                             let type_name = if self.module.types.lookup(inner_field) == Some(struct_ty) {
                                 Some(inner_field.clone())
                             } else {
