@@ -1,6 +1,6 @@
 # Stage 2 interpreter: a free function call runs a method with the same name
 
-**Status:** VERIFICATION PENDING (P2): fixed in source 2026-12-22, not yet run on a rebuilt Stage 2
+**Status:** CLOSED (P2) 2026-12-23: verified on a Stage 2 that has the fix, see [the evidence](../evidence/bugclose_c2_2026-12-23.md)
 **Date:** 2026-12-22
 
 ## Symptom

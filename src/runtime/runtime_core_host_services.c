@@ -32,7 +32,6 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,20 +130,6 @@ int64_t rt_file_stat(const uint8_t* path, uint64_t path_len) {
     buffer[path_len] = '\0';
     struct stat metadata;
     return stat(buffer, &metadata) == 0 ? (int64_t)metadata.st_mtime : 0;
-}
-
-bool rt_process_exists(int64_t pid) {
-    if (pid <= 0) return false;
-#if defined(_WIN32)
-    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
-    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
-    /* Not the exit code: exit 259 would read as STILL_ACTIVE forever. */
-    DWORD status = WaitForSingleObject(process, 0);
-    CloseHandle(process);
-    return status == WAIT_TIMEOUT;
-#else
-    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
-#endif
 }
 
 /* ELF spellings emitted by the self-hosted method fallback. Keep these as

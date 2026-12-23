@@ -1,0 +1,103 @@
+"""
+Purpose: Pin that a font face switch costs no native provider open, and that
+the pixels drawn across face switches are exact.
+
+A page whose headings and paragraphs use two faces switches face for every
+run. Each switch asked the 15 candidate paths of the optional native font
+provider again; on a host without the provider every one of those opens
+failed, at about 0.8 ms each on Windows. 61 switches took 725 ms of a 1 s
+frame at 7680x4320, more than all drawing. An absent provider path is now
+opened once per working
+directory; one that exists but does not open is tried again. Failed opens are
+counted, so the assertions hold with and without a provider on the host.
+Exact pixels: font_face_switch_exact_pixels_spec.spl.
+Audience: text-layout / Engine2D font maintainers.
+"""
+
+"""
+Traceability: REQ-TEXT-LAYOUT-FACE-SWITCH-PROVIDER-001 — a face switch opens no provider path already known to be absent from the working directory, retries one that exists, and changes no pixel.
+"""
+# @tag: unit, text_layout, font, engine2d
+# @cover src/lib/nogc_sync_mut/sffi/spl_fonts.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_identity_for_path}
+use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer, font_provider_failed_opens}
+use std.nogc_sync_mut.sffi.env.{env_set_cwd_raw}
+use std.io_runtime.{cwd, dir_create_all, file_delete, file_write}
+
+val SANS = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val MONO = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+val WIDTH: i32 = 200
+val HEIGHT: i32 = 60
+val INK = 0xff1d4ed8u32
+val PAPER = 0xffffffffu32
+
+fn draw_two_faces(eng: Engine2D) -> [u32]:
+    var e = eng
+    e.clear(PAPER)
+    assert_true(e.select_font_identity(selected_font_asset_identity_for_path(SANS)))
+    e.draw_text(4, 6, "Section 7", INK, 20)
+    assert_true(e.select_font_identity(selected_font_asset_identity_for_path(MONO)))
+    e.draw_text(4, 34, "lazy dog 42", INK, 16)
+    e.read_pixels()
+
+fn mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn failed_opens_of(path: text) -> i64:
+    val before = font_provider_failed_opens()
+    expect(FontRasterizer.load(path, SANS).loaded_generation <= 0).to_equal(true)
+    font_provider_failed_opens() - before
+
+describe "A font face switch":
+    it "opens an absent provider path once":
+        # 1 where the provider is opened at all; the HIR interpreter returns first.
+        expect(failed_opens_of("build/lib/no-such-font-provider.so") <= 1).to_equal(true)
+        expect(failed_opens_of("build/lib/no-such-font-provider.so")).to_equal(0)
+
+    it "tries a provider file again when it exists but does not open":
+        val per_open = failed_opens_of("build/lib/no-such-font-provider-2.so")
+        val broken = "build/test-tmp/font-provider-half-written.so"
+        expect(dir_create_all("build/test-tmp")).to_equal(true)
+        expect(file_write(broken, "half written")).to_equal(true)
+        val first = failed_opens_of(broken)
+        val second = failed_opens_of(broken)
+        expect(file_delete(broken)).to_equal(true)
+        expect(first).to_equal(per_open)
+        expect(second).to_equal(per_open)
+
+    it "makes no failed open once both faces are loaded, and draws the same pixels":
+        var warm = Engine2D.create_with_backend(WIDTH, HEIGHT, "software")
+        val reference = draw_two_faces(warm)
+        expect(reference.len()).to_equal((WIDTH * HEIGHT).to_i64())
+        val failed = font_provider_failed_opens()
+        var round = 0
+        while round < 3:
+            expect(mismatches(draw_two_faces(warm), reference)).to_equal(0)
+            round = round + 1
+        expect(font_provider_failed_opens()).to_equal(failed)
+
+        step("a fresh engine draws those pixels too")
+        var fresh = Engine2D.create_with_backend(WIDTH, HEIGHT, "software")
+        expect(mismatches(draw_two_faces(fresh), reference)).to_equal(0)
+
+    it "looks again after the working directory changes":
+        val path = "build/lib/no-such-font-provider-3.so"
+        val home = cwd()
+        val at_home = failed_opens_of(path)
+        val moved = env_set_cwd_raw("src")
+        val elsewhere = failed_opens_of(path)
+        val back = env_set_cwd_raw(home)
+        expect(moved).to_equal(true)
+        expect(back).to_equal(true)
+        expect(cwd()).to_equal(home)
+        expect(elsewhere).to_equal(at_home)

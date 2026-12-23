@@ -58,13 +58,16 @@ function Emit-And-Exit($status, $reason, $exitCode, $windowFound) {
     Add-Row $rows "windows_native_mdi_evidence_simple_bin_status" "$script:SimpleBinStatus"
     Add-Row $rows "windows_native_mdi_evidence_host_os" "$script:HostOs"
     Add-Row $rows "windows_native_mdi_evidence_window_found" "$windowFound"
-    Add-Row $rows "windows_native_mdi_evidence_proof_path" $(if ($status -eq "skip") { "" } else { $ProofPath })
-    Add-Row $rows "windows_native_mdi_evidence_screenshot_path" $(if ($status -eq "skip") { "" } else { $ScreenshotPath })
-    Add-Row $rows "windows_native_mdi_evidence_log_path" $(if ($status -eq "skip") { "" } else { $LogPath })
+    Add-Row $rows "windows_native_mdi_evidence_proof_path" $(if ($status -eq "error") { "" } else { $ProofPath })
+    Add-Row $rows "windows_native_mdi_evidence_screenshot_path" $(if ($status -eq "error") { "" } else { $ScreenshotPath })
+    Add-Row $rows "windows_native_mdi_evidence_log_path" $(if ($status -eq "error") { "" } else { $LogPath })
     Add-Row $rows "windows_native_mdi_evidence_report_path" "$ReportPath"
     Write-Rows $EvidencePath $rows
     Write-Report
     Get-Content -LiteralPath $EvidencePath
+    # [char]0x2014 is the em dash: Windows PowerShell 5.1 misreads a literal one
+    # in a file without a BOM.
+    if ($status -eq "error") { "ERROR $([char]0x2014) nothing was checked ($reason; host_os=$script:HostOs)" }
     exit $exitCode
 }
 
@@ -203,7 +206,7 @@ $script:HostOs = if ($env:OS -eq "Windows_NT") { "windows" } else { "non-windows
 $script:ResolvedSimpleBin = Resolve-SimpleBin
 
 if ($script:SimpleBinStatus -eq "forbidden") { Emit-And-Exit "fail" "simple-bin-forbidden" 1 "false" }
-if ($script:HostOs -ne "windows") { Emit-And-Exit "skip" "requires-windows" 0 "false" }
+if ($script:HostOs -ne "windows") { Emit-And-Exit "error" "requires-windows" 2 "false" }
 if ([string]::IsNullOrWhiteSpace($script:ResolvedSimpleBin) -or -not (Test-Path -LiteralPath $script:ResolvedSimpleBin)) {
     Emit-And-Exit "fail" "missing-simple-bin" 1 "false"
 }

@@ -30,7 +30,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 | 1576 | ARM64 guest link and boot | done in QEMU | Default internal linker and LLD links, QEMU boot and Simple ARP receipts captured (see below). |
 | 1577 | SPipe with MC/DC | measured; decided, not landed | FAT32 driver coverage is complete natively (see below). The owner decided on 2026-12-23 that one spec only reports incomplete MC/DC and one combined release check requires it in full. The implementation is on branch `work/rel100-mcdc-report-only` and is not landed. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
-| 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
+| 1579 | Native Windows | window, input and pixels pass on a hosted runner; GPU rendering blocked | See [Windows hosted result](#windows-hosted-result-todo-1579). Still open: a Simple application, and hardware rendering on a Windows machine with a GPU. |
 | 1580 | FAT32 power-loss recovery | done in QEMU | All 141 power-cut states recover (see below). |
 | 1581 | Performance (now tracked in simple-os) | 1–3 days | Record boot, rendering and I/O results against release criteria. |
 | 1582 | Defensive security (now tracked in simple-os) | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
@@ -43,7 +43,9 @@ Architecture for every open row, with the owner decisions each one needs:
 The compiler defect that stops the Cosmos ARM32 image has its own design:
 [LLVM 32-bit aggregate slot layout](../../../04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md)
 ([bug](../../../08_tracking/bug/llvm_32bit_target_i64_struct_field_one_word_2026-12-23.md)).
-Both are proposals; nothing in them is implemented or approved.
+Both are proposals and are not approved. Only the parts of the first design that
+need no owner decision have been started: checks that now fail closed, and the
+Thor readiness record below.
 
 ## ARM64 guest result (TODO 1576)
 
@@ -168,6 +170,59 @@ redundant and has been removed. Counts per spec are in
   fixed. Remaining risks:
   `doc/08_tracking/bug/fat32_directory_change_open_risks_2026-12-22.md`.
 - The power-cut matrix still passes 141 of 141 with this driver.
+
+## Thor GPU readiness record (TODO 1578)
+
+Run on 2026-12-23 on the Thor host (aarch64 Linux), base commit `6dcc4d6560d`,
+clang 23. TODO 1578 stays blocked: neither check reached a pass, and neither
+got as far as testing a device.
+
+`check-cuda-device-query-native.shs`, exit 2. The two inputs it needs, the
+native probe and `build/sffi/libsimple_gpu_cuda.so`, are not built on this host,
+so no CUDA device query was executed:
+
+```text
+ERROR — nothing was checked (usage: <probe-bin> <provider.so> [name])
+```
+
+`check-processing-ir-vulkan-break-even.shs`, exit 1. It stopped before device
+admission because `spirv-val` is not installed:
+
+```text
+processing_ir_vulkan_status=unavailable
+processing_ir_vulkan_reason=spirv-val-missing
+```
+
+The Vulkan producer that check had compiled was then run by hand with the
+check's default arguments. This is not a result of the check. Exit 3:
+
+```text
+processing_ir_vulkan_offload_status=fail
+processing_ir_vulkan_offload_reason=physical-vulkan-device-unavailable
+```
+
+No cause is established. To get a device result from both checks, build the CUDA
+probe and provider and install `spirv-val`. If the producer itself fails, the
+Vulkan check exits 1 and prints nothing; the reason is only in
+`producer.out` in its build directory.
+
+These are not hardware evidence for this TODO, and now say so in their output:
+`check-gui-vulkan-window.shs`, `check-gpu-runnable.shs` and
+`check-simpleos-arm64-wm-vulkan-pixel-evidence.shs`.
+
+## Windows hosted result (TODO 1579)
+
+[Run 51220915988](https://github.com/ormastes/simple/actions/runs/51220915988)
+passed on 2026-12-23 at `6ad9e482530`, class `windows-hosted-runner`, image
+`win25-vs2026 20261213.340.1`:
+`PASS: windows-hosted-runner window, posted input and GDI pixels`. A visible
+320x240 window received posted key, character, wheel and click messages. All
+76,800 pixels read back from the screen matched, before and after the click. The
+run's artifact holds the logs and images.
+
+This covers the C runtime's `hosted_win32.c` only: no Simple application, GPU,
+DirectX or swapchain. The owner has not confirmed that this class closes the
+window and input part of the TODO (OD-4).
 
 ## Parallel execution
 

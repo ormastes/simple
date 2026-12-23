@@ -1,0 +1,75 @@
+#!/bin/sh
+# CPU cost of one echo beside idle connections (review of ad76cb86b59, fix 1).
+#
+#   net_service_cost.shs <pump_echo binary> <iodriver_defects binary> [idle connections] [echoes]
+#
+# Run it with 250, 1000 and 5000 idle connections (the descriptor limit of
+# the shell must allow it).
+#
+# Measures the server's own CPU time (user + system, /proc/<pid>/stat) per
+# one-byte echo round trip, which is two events of the pump: wall time says
+# nothing on a busy host. Four figures: a fresh server, the same server
+# beside N idle connections, after they left, and a second fresh server
+# measured last (the host's load may have changed meanwhile).
+# Limit: beside and after must be at most 1.5 times the slower fresh figure.
+# Prints one ok/FAIL line per item; exit 0 only when every item passed.
+set -u
+echo_bin=$1; io_bin=$2; idle=${3:-250}; echoes=${4:-20000}
+work=$(mktemp -d) || exit 2
+server=""; holders=""; checked=0; failed=0; run=0
+cleanup() { [ -n "$server" ] && kill $server 2>/dev/null; [ -n "$holders" ] && kill $holders 2>/dev/null; rm -rf "$work"; }
+trap cleanup EXIT
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+start() {
+    run=$((run + 1)); dir="$work/$run"; mkdir "$dir"
+    { echo 'listen: ["127.0.0.1:0"]'; echo "audit:"; echo "  path: \"$dir/audit.log\""; echo "limits:"
+      echo "  max_connections: $((idle + 50))"; echo "  max_connections_per_peer: $((idle + 50))"
+      echo "  preauth_deadline_ms: 3600000"; echo "  idle_timeout_ms: 3600000"
+      # A slot keeps its whole send queue: the default of 1 MiB times 5,000
+      # does not fit a test host.
+      echo "  max_send_queue_bytes: 65536"; } >"$dir/c.sdn"
+    ( ulimit -n $((idle + 100)) 2>/dev/null; exec "$echo_bin" "$dir/c.sdn" "$dir/stop" ) >"$dir/log" 2>&1 &
+    server=$!; n=0
+    until grep -q '^listening' "$dir/log"; do
+        n=$((n + 1)); [ $n -gt 100 ] && { echo "ERROR — no server"; cat "$dir/log"; exit 2; }; sleep 0.1
+    done
+    port=$(sed -n 's/^listening .*://p' "$dir/log")
+}
+stop() { touch "$dir/stop"; wait $server; server=""; }
+ticks() { awk '{print $14 + $15}' "/proc/$server/stat"; }
+tick_hz=$(getconf CLK_TCK)
+# Microseconds of server CPU per echo over $echoes round trips.
+measure() {
+    "$io_bin" pingpong "127.0.0.1:$port" 500 MIRRORSMALL >/dev/null    # warm
+    c0=$(ticks)
+    "$io_bin" pingpong "127.0.0.1:$port" "$echoes" MIRRORSMALL >/dev/null || { echo "ERROR — echo client failed"; exit 2; }
+    c1=$(ticks)
+    echo $(( (c1 - c0) * 1000000 / tick_hz / echoes ))
+}
+
+ulimit -n $((idle + 100)) 2>/dev/null
+start
+fresh=$(measure)
+"$io_bin" hold "127.0.0.1:$port" "$idle" "$work/release" >"$work/hold.log" 2>&1 &
+holders=$!
+n=0; until [ "$(ls "/proc/$server/fd" | wc -l)" -ge $((idle + 5)) ]; do n=$((n + 1)); [ $n -gt 3000 ] && break; sleep 0.1; done
+open=$(ls "/proc/$server/fd" | wc -l)
+beside=$(measure)
+touch "$work/release"; wait $holders; holders=""
+n=0; until [ "$(ls "/proc/$server/fd" | wc -l)" -le 8 ]; do n=$((n + 1)); [ $n -gt 300 ] && break; sleep 0.1; done
+left=$(ls "/proc/$server/fd" | wc -l)
+after=$(measure)
+stop
+start
+fresh2=$(measure)
+stop
+
+base=$fresh; [ "$fresh2" -gt "$base" ] && base=$fresh2
+[ "$base" -gt 0 ] || { echo "ERROR — nothing was measured (0 us per echo: use more echoes)"; exit 2; }
+echo "     server CPU per echo: fresh ${fresh} us, beside $idle idle ${beside} us, after they left ${after} us, fresh again ${fresh2} us"
+[ "$open" -ge $((idle + 5)) ]; item $? "the idle connections were open during the measurement" "$open descriptors"
+[ $((beside * 10)) -le $((base * 15)) ]; item $? "an echo beside $idle idle connections costs at most 1.5 times a fresh server" "${beside} us of ${base} us"
+[ $((after * 10)) -le $((base * 15)) ]; item $? "after they left the cost is the fresh one again" "${after} us of ${base} us, $left descriptors"
+
+[ $failed -eq 0 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

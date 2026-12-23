@@ -567,3 +567,97 @@ setup (or its in-spec helpers' literal logic) were fixed. 8 examples / 3 files.
   implemented for `i64` in `src/lib/nogc_sync_mut/spec.spl`, so it is not
   provable without execution that these assert (or even compile) — deferred
   to the spec-DSL owning lane.
+
+## Update 2026-12-23 — lane as6-c (work/as6-c-20261223, Windows host)
+
+Wave 6. Worked the wave-3/5 recorded queues: `dsl_spec` re-verified still
+`# @tag:in-development` (line 9, seed Rust BDD builtin registry state gaps) —
+**still blocked**; contract_persistence pass_placeholder=2 re-verified
+**stale** — both twins are fully asserting today (no `pass` bodies), zero
+action needed. Took the next deferred examples from a fresh scoped
+`check-vacuous-specs.shs --report-only --tsv` pass over `test/01_unit`
+(19,430 files, 192 V1 firings), filtered to genuinely assertion-free blocks
+(no assertion-family token, no `"""` tracking artifact, untagged, not a
+wave-3-deferred class). 8 examples / 6 files (cap 8).
+
+### Fixed (6 files, 8 examples) — oracles unambiguous from the spec's own setup/sibling idiom
+
+- `test/01_unit/lib/common/decorators_comprehensive_spec.spl` (2): "shows
+  custom message when provided" and "shows default message when no message
+  provided" called the deprecated wrapper and asserted nothing; each now
+  asserts the message is retained on the wrapper (`df.extra`) and the wrapped
+  call forwards (`call0(df)` result), the stub-model observables the in-spec
+  `FnWrapper`/`deprecated` definitions make literal.
+- `test/01_unit/std/perf_optimization_spec.spl` +
+  `test/01_unit/lib/common/perf_optimization_spec.spl` (1+1): "frees 20
+  handles without error" joined but never observed; each iteration now
+  asserts `h.join() == i` — the exact paren-less idiom sibling examples in
+  the same files already use (`expect h.join() == round`).
+- `test/01_unit/lib/common/mock_phase5_spec.spl` (1): "chains when with
+  returns" ended at the chain expression; it now binds the chained builder
+  and asserts `chained.mockfn.name == "processor"` (mirrors the sibling
+  "sets predicate condition" oracle), then completes `.returns(...)`.
+- `test/01_unit/lib/scv/compile_source_inventory_spec.spl` (1): "replaces the
+  complete inventory on an explicit cold rebuild" was a two-line skeleton
+  (cache root + `dir_remove` only). Completed with the file's own API idiom:
+  seed two sources (generation 2, 2 entries), then a `cold_rebuild: true`
+  listing with `src/a.spl` changed and `src/c.spl` added — asserts valid,
+  generation 3, exactly 2 sorted entries (`src/a.spl`, `src/c.spl` — proving
+  `src/b.spl` disappeared), and read-back digest equality. Generation
+  semantics verified in `src/compiler/80.driver/scv/compile_source_inventory.spl`
+  (warm seed `events.len()`, cold rebuild `current.generation + 1`) and
+  `compile_source_inventory_core.spl:447` (sorted unique-create batch).
+- `test/01_unit/lib/gpu/engine2d/engine_branch_coverage_spec.spl` (2):
+  "submits batches on the cpu backend" now asserts `read_pixels()[0] == BLACK`
+  after `submit_batch()` + `present()` (sibling "presents and reads pixels
+  back" oracle); "unload_font restores the bitmap path" now asserts
+  `read_pixels().len() == W * H` after drawing (sibling "draws bitmap text"
+  oracle).
+
+### Verification
+
+- Scoped `check-vacuous-specs.shs --report-only` over copies of the 6 files:
+  **10 V1_ZERO_ASSERT before → 2 after** (both remaining are the blur/shadow
+  and alpha-blend examples deferred below); selftest 24/24.
+- 4 pre-existing V2_CONST_ASSERT on the two perf files ("yield does not
+  crash" / "sleep for 1ms does not crash", `expect true` at base) left
+  untouched — row-1265 Z2 territory, recorded there.
+- No `test/unit` or `test/feature` mirrors exist for any of the 6 files; none
+  carries `@tag:in-development`.
+- Generated manuals embedding the old source are stale; docgen regeneration
+  deferred (no self-hosted binary in this worktree), per tooling rule.
+- Spec execution deferred (no deployed binary on this host); every new
+  assertion uses the same APIs the files' sibling examples already call, or
+  values pinned by the in-spec stub/implementation logic.
+
+### Deferred this wave (named, with reasons)
+
+- `test/01_unit/lib/gpu/engine2d/engine_branch_coverage_spec.spl` (2 of 4):
+  "draws blur and shadow rects and transformed images" and "blends rects
+  with alpha and blend modes" — exact pixel values depend on the blur kernel,
+  shadow compositor and blend-mode enum semantics not pinned by any sibling;
+  needs the owning lane or execution evidence.
+- `trait_dispatch_vtable_spec.spl` (10 firings) — every block carries
+  `check(literal == literal)`: assertion-carrying per SPIPE005 (the `check(`
+  family), so outside this row's rule; it is a row-1265 constant-assertion
+  candidate instead.
+- `dsl_spec` (11) — still `@tag:in-development`; unblocks when the tag lifts.
+- `lsp_spec` (3), `test_runner_timeout` (1), `autograd` twins (6), 
+  `package_unfold` (1) — dead scaffolding whose oracle requires driving
+  product code that is not importable/executable in interpreter mode (the
+  known cross-module interpreter defect), or an unpinned semantic decision
+  (package_unfold's either-or arms); redesign decisions, not patches.
+- `engine_branch_coverage` blur/blend + the postfix-matcher files
+  (`aggregator_compose` 11, `aggregator_walker` 9, `frame_scheduler` 2,
+  `postfix_matcher_chained_receiver` 1) — spec-DSL owning lane per wave 3.
+- Scanner-miss classes recorded for the lint lane (not spec defects):
+  `_expect_empty_failure_v1` helper (`os/installer` 3), `expect_style_difference`
+  (`web_layout_manager` 1), `expect_resolution` (`qemu_host_adapters_v1` 1),
+  `check_promptless_dispatch` (`chat_tui_runtime` 1), paren-less
+  `expect`/`fail` (`expect_spec` 1, `doctest/parser` 1, `spipe_system_test` 1),
+  `expect_panic_with` (`decl_body_stmt_id_guard` 1), deliberate
+  `planned`/`skip` meta-tests (`test_runner_group_json` 1, `skip_in_it_body` 1),
+  timing-report-only fixtures (`simd_isa_provider` 2, `rsa_contract_parity` 2
+  with reasoned skip), CUDA-gated (`gpu_runtime` 1).
+
+Status remains **`open`** (repo-wide setup-only/mixed burn-down).

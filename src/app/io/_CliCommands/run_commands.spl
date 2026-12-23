@@ -6,6 +6,7 @@
 
 use compiler.driver.driver_api_interpret.{interpret_file, interpret_file_as_command, interpret_script_file}
 use app.io._CliCommands.run_link_options.{cli_register_linked_libraries}
+use app.io._CliCommands.bundled_source_path.{cli_bundled_source_path_v1}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.backend.backend_types.{Value}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
@@ -19,6 +20,7 @@ use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete}
 use std.io_runtime.{env_get, dir_create_all}
 use app.io.process_ops.{process_run_inherit, process_spawn_inherit, process_wait}
 use app.io.file_ops.{file_write}
+use app.test_daemon.light_protocol.{ran_verdict_line}
 
 use std.io_runtime.{read_file_text}
 use std.io_runtime.{platform_name}
@@ -110,7 +112,7 @@ pub fn cli_run_code(code: text, gc_log: bool, gc_off: bool) -> i64:
 
 # @allow(primitive_api) reason: CLI command switches and process exit status retain the command dispatcher contract.
 pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forward_program_args: bool = false, script_argv: bool = false) -> i64:
-    cli_run_file_with_links(path, args, gc_log, gc_off, [], forward_program_args, script_argv)
+    cli_run_file_with_links(cli_bundled_source_path_v1(path, env_get("SIMPLE_ASSET_ROOT") ?? ""), args, gc_log, gc_off, [], forward_program_args, script_argv)
 
 # @allow(primitive_api) reason: CLI command switches, linked library paths, and process exit status retain the command dispatcher contract.
 pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: bool, link_libs: [text], forward_program_args: bool = false, script_argv: bool = false) -> i64:
@@ -196,15 +198,19 @@ fn _cli_interp_bdd_total(name: text) -> i64:
             case Err(_): return 0
     0
 
-fn _cli_spec_run_verdict(command_status: i64) -> i64:
-    if command_status != 0:
-        return command_status
-    val executed = _cli_interp_bdd_total("rt_bdd_executed_total")
-    if executed <= 0:
-        return command_status
+# The `SPEC FILE VERDICT:` line is printed for every spec file that ran to its
+# end, also when nothing was executed (all examples skipped). The test runner
+# reads a missing line as an early end, for example a top-level exit(0).
+# Bug: doc/08_tracking/bug/test_file_without_verdict_line_reads_as_pass_2026-12-23.md
+fn _cli_spec_run_verdict(path: text, command_status: i64) -> i64:
     if (env_get("SIMPLE_SPEC_PANIC_TARGET") ?? "") != "":
         return command_status
+    val executed = _cli_interp_bdd_total("rt_bdd_executed_total")
     val failed = _cli_interp_bdd_total("rt_bdd_failed_total")
+    if executed > 0 or path.ends_with("_spec.spl"):
+        print ran_verdict_line(path, executed - failed, failed)
+    if command_status != 0 or executed <= 0:
+        return command_status
     val harnessed = (env_get("SIMPLE_TEST_RESULT_FILE") ?? "") != "" or (env_get("SIMPLE_TEST_CHILD_ENV_SCRUB") ?? "") == "1"
     if not harnessed:
         print "Results: {executed} total, {executed - failed} passed, {failed} failed"
@@ -220,11 +226,11 @@ fn cli_report_interpret_result(path: text, result: CompileResult, command_status
             # Source scripts and cached SMFs both carry the integer as text.
             if val code = status.parse_int():
                 if code >= 0 and code <= 255:
-                    return _cli_spec_run_verdict(code)
+                    return _cli_spec_run_verdict(path, code)
             _cli_eprint("Interpreter returned an invalid script exit status")
             1
         case CompileResult.Success(None):
-            _cli_spec_run_verdict(command_status)
+            _cli_spec_run_verdict(path, command_status)
         case CompileResult.ParseError(errs):
             _cli_eprint("Parse error in {path}:")
             for e in errs:

@@ -6035,12 +6035,12 @@ fn expr_references_set(expr: &simple_parser::ast::Expr) -> bool {
             expr_references_set(expr) || type_args.iter().any(type_references_set)
         }
         Expr::FString { parts, .. } => parts.iter().any(|p| match p {
-            FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_references_set(e),
+            FStringPart::Expr(e) => expr_references_set(e),
             FStringPart::Literal(_) => false,
         }),
         Expr::I18nTemplate { parts, args, .. } => {
             parts.iter().any(|p| match p {
-                FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_references_set(e),
+                FStringPart::Expr(e) => expr_references_set(e),
                 FStringPart::Literal(_) => false,
             }) || args.iter().any(|(_, e)| expr_references_set(e))
         }
