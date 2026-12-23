@@ -21,5 +21,6 @@ pictures equal on three pages.
 
 ## Open
 
-The passes touch all code: more pages and the full specs must be compared first. The compiler's own option
+`bootstrap_debug_spy_and_release_perf_2026-12-02.md` describes the same switch for debug and release builds of
+the compiler. The passes touch all code: more pages and the full specs must be compared first. The compiler's own option
 for it has not been tried; SimpleOS builds were not examined.

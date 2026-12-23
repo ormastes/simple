@@ -29,7 +29,7 @@ no table entry and its release raises no epoch, so it is never remembered.
   epoch comparison it fails and the sanitizer reports use after free; with slab floats remembered it fails.
 - Speed there, 15 pairs, middle value, ns per access, before / after. One thread: 1 array 3.36 / 3.37,
   3 arrays 4.97 / 4.90, 8 arrays 16.92 / 17.20, 64 arrays 16.77 / 17.13. Two threads: 12.91 / 4.48,
-  28.70 / 4.47, 28.22 / 4.50, 27.91 / 29.27.
+  28.70 / 4.47, 28.22 / 4.50, 27.91 / 29.27. So 64 arrays in turn are about 5 % slower with two threads.
 - Web renderer on Windows, 1440 x 920, only this object exchanged, pictures equal, 3 runs, middle value,
   first / second frame in s: 6.65 / 2.40 -> 4.19 / 1.42, 5.06 / 1.85 -> 3.18 / 1.12, 7.33 / 2.68 -> 4.65 / 1.57.
 
