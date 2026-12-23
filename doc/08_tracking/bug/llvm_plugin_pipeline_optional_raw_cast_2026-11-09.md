@@ -1,9 +1,9 @@
 # LLVM plugin PipelineOp raw optional destination fails strict bootstrap lowering
 
-Status: held (2026-12-24). A self-hosted Stage 2 (`e5941fe64de1`) builds the plugin object: 358 modules, exit 0, no
-`E-OPT-CAST` line. Missing: that the same Stage 2 refuses the unfixed cast in
-`test/fixtures/repro/vpclean_l4/optional_raw_cast_refused.spl`. One attempt on 2026-12-24 gave no verdict, because the command
-could not start its worker. See the blocker in the shard.
+**Status:** CLOSED (2026-12-24): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4_s2c_2026-12-23.md`
+
+A self-hosted Stage 2 (`e5941fe64de1`) builds the plugin object without an `E-OPT-CAST` line. The same Stage 2 refuses the unfixed cast
+(`optional_raw_cast_refused.spl`) and accepts the repaired one (`optional_raw_cast_accepted.spl`), both in `test/fixtures/repro/vpclean_l4`.
 
 Build Binaries run42551927286 and Phase Ladder run42551927129, source c72e2c57,
 failed Linux and MinGW Stage2 at
