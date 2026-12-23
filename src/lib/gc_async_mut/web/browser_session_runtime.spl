@@ -2683,6 +2683,8 @@ impl BrowserSession:
                 step_ms = self.monotonic_time_ms
             val is_final_step = step_ms >= current_time_ms
             var step_ran: i64 = 0
+            # Page callbacks of this step read the time of the step.
+            self._publish_document_timeline()
             if val Some(state) = self.runtime_state:
                 var runtime = state.runtime
                 val js_ran = runtime.drain_due_timers_until(
@@ -2786,6 +2788,7 @@ impl BrowserSession:
             val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var ran: i64 = 0
+        self._publish_document_timeline()
         if self.runtime_state.is_some():
             val tx_snap = self._capture_runtime_tx_snapshot()
             var pre_microtasks = false
@@ -3932,6 +3935,7 @@ impl BrowserSession:
                 BROWSER_DOM_DISPATCH_LISTENER_MAX
             )
             self.last_dispatch_ran_js = false
+            self._publish_document_timeline()
             if self.layout_readback_active and self.layout_readback_dirty:
                 self._ensure_layout_readback_published()
         self.dom_dispatch_depth = self.dom_dispatch_depth + 1
@@ -5146,10 +5150,11 @@ impl BrowserSession:
                 _: return
             if rev == self.waapi_rev and self.dom_revision == self.waapi_dom_revision:
                 return
-            if rev != self.waapi_rev:
-                val _ = runtime.eval("__simple_waapi_publish();")
-                state.runtime = runtime
-                self.runtime_state = Some(state)
+            # Also after a DOM change alone: animations follow their element out
+            # of the document and back.
+            val _ = runtime.eval("__simple_waapi_publish();")
+            state.runtime = runtime
+            self.runtime_state = Some(state)
             self.waapi_style_css = match runtime.get_host_property(state.document_id, "__simple_waapi_css"):
                 JsValue.String(css): css
                 _: ""
@@ -6467,8 +6472,7 @@ impl BrowserSession:
             script.contains("transitionrun") or
             script.contains("transitionstart") or
             script.contains("transitioncancel") or
-            script.contains("animate(") or
-            script.contains("document.timeline")
+            _script_uses_waapi(script)
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
@@ -6794,12 +6798,11 @@ impl BrowserSession:
             return true
         if self.waapi_checked_doc_seq != self.current_document_seq:
             self.waapi_checked_doc_seq = self.current_document_seq
-            val src = self.source_html
-            self.waapi_in_use = src.contains("animate(") or src.contains("document.timeline")
+            self.waapi_in_use = _script_uses_waapi(self.source_html)
         self.waapi_in_use
 
     me _note_waapi_use(script: text):
-        if not self.waapi_in_use and (script.contains("animate(") or script.contains("document.timeline")):
+        if not self.waapi_in_use and _script_uses_waapi(script):
             self.waapi_in_use = true
             # Republish before this script so the WAAPI prelude is loaded.
             self.layout_readback_dirty = true
@@ -7137,7 +7140,8 @@ impl BrowserSession:
         event_type: text, state_value: JsValue, old_url: text, new_url: text
     ):
         """Fire `popstate` / `hashchange` at the window: its listeners, then
-        its `on<type>` handler."""
+        its `on<type>` handler. `event_type` becomes part of a script, so
+        callers pass a literal, never page text."""
         if not self.csp_sandbox_policy.allow_scripts:
             return
         if val Some(state) = self.runtime_state:
@@ -7311,12 +7315,28 @@ fn _browser_dom_js_i32_val(v: JsValue, fallback: i32) -> i32:
         JsValue.Number(n): n.round().to_i32()
         _: fallback
 
+# Whether a script can reach element.animate or document.timeline: `.animate` as
+# a whole word, or the name as a string. A page's own `function animate()` does
+# not count; jQuery's `.animate(` does, at the cost of the idle API.
+fn _script_uses_waapi(src: text) -> bool:
+    if src.contains("document.timeline") or src.contains("'animate'") or src.contains("\"animate\""):
+        return true
+    val parts = src.split(".animate")
+    var i = 1
+    while i < parts.len():
+        val next = parts[i].substring(0, 1)
+        if next == "" or not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$-".contains(next):
+            return true
+        i = i + 1
+    false
+
 fn _browser_anim_end_key(inst: BrowserCssAnimationInstance) -> text:
     "{inst.target_key}:{inst.start_time_ms}:{inst.name}"
 
 # One record of __simple_waapi_publish(): id, held, start, hold, duration,
-# delay, iterations (-1 infinite), rate, due, direction, fill, easing. Page
-# text only ever lands in the last field, which is parsed strictly.
+# delay, iterations (-1 infinite), rate, due, direction, fill, easing. The last
+# three are page text that the prelude checked against their CSS values, so none
+# can hold a separator.
 fn _browser_script_animation(fields: [text], target_key: text) -> BrowserCssAnimationInstance?:
     if fields.len() != 12:
         return None

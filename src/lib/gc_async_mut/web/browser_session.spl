@@ -1231,7 +1231,30 @@ function __simple_waapi_error(name, message) {
   if (typeof DOMException === 'function') { return new DOMException(message, name); }
   var e = new Error(message); e.name = name; return e;
 }
-function __simple_waapi_num(v, dflt) { var n = Number(v); return n !== n ? dflt : n; }
+// A finite number, or a TypeError as for a Web IDL `double`.
+function __simple_waapi_finite(v, what) {
+  var n = Number(v);
+  if (n !== n || n === Infinity || n === -Infinity) { throw new TypeError('invalid ' + what); }
+  return n;
+}
+function __simple_waapi_one_of(v, list, what) {
+  // The engine reads a missing `fill` as Array.prototype.fill (js_plain_object_missing_key_reads_array_method_2026-12-23).
+  if (v === undefined || typeof v === 'function') { return list[0]; }
+  if (list.indexOf(String(v)) < 0) { throw new TypeError('invalid ' + what); }
+  return String(v);
+}
+var __simple_waapi_easings = ['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end'];
+function __simple_waapi_easing(v) {
+  if (v === undefined) { return 'linear'; }
+  var s = String(v).trim().toLowerCase();
+  if (__simple_waapi_easings.indexOf(s) >= 0) { return s; }
+  var open = s.indexOf('(');
+  var args = open > 0 && s.indexOf(')') === s.length - 1 ? s.slice(open + 1, s.length - 1) : '';
+  var ok = args !== '' && ['cubic-bezier', 'steps', 'linear'].indexOf(s.slice(0, open)) >= 0;
+  for (var i = 0; ok && i < args.length; i = i + 1) { ok = 'abcdefghijklmnopqrstuvwxyz0123456789.,%+- '.indexOf(args.charAt(i)) >= 0; }
+  if (!ok) { throw new TypeError('invalid easing'); }
+  return s;
+}
 // Both keyframe forms become a list of { offset, easing, props }.
 function __simple_waapi_frames(keyframes) {
   var out = []; var i; var k;
@@ -1267,13 +1290,20 @@ function __simple_waapi_frames(keyframes) {
 }
 function __simple_waapi_keyframes_css(name, frames) {
   var css = '@keyframes ' + name + ' {';
-  // Text that could close the declaration, rule or style element is dropped.
-  function put(k, v) { var s = String(v); if (!/[{};<]/.test(k + s)) { css = css + ' ' + k + ': ' + s + ';'; } }
+  // Text that could end the declaration, rule or style element, or open a
+  // comment, string or bracket that runs into the next rule, is dropped.
+  function count(s, c) { return s.split(c).length; }
+  function plain(s) {
+    var bad = ['{', '}', ';', '<', '\\', '/*'];
+    for (var i = 0; i < bad.length; i = i + 1) { if (s.indexOf(bad[i]) >= 0) { return false; } }
+    return count(s, '"') % 2 === 1 && count(s, "'") % 2 === 1 && count(s, '(') === count(s, ')');
+  }
+  function put(k, v) { var s = String(v); if (plain(k + s)) { css = css + ' ' + k + ': ' + s + ';'; } }
   for (var i = 0; i < frames.length; i = i + 1) {
     var f = frames[i];
     css = css + ' ' + __simple_clean_num(f.offset * 100) + '% {';
     for (var k in f.props) { put(__simple_css_norm_key(k), f.props[k]); }
-    if (f.easing) { put('animation-timing-function', f.easing); }
+    if (f.easing !== undefined) { put('animation-timing-function', __simple_waapi_easing(f.easing)); }
     css = css + ' }';
   }
   return css + ' }';
@@ -1281,17 +1311,17 @@ function __simple_waapi_keyframes_css(name, frames) {
 function __SimpleAnimation(target, keyframes, options) {
   var o = (typeof options === 'number') ? { duration: options } : (options || {});
   var a = this;
-  a.__duration = o.duration === 'auto' ? 0 : __simple_waapi_num(o.duration || 0, -1);
-  a.__iterations = (o.iterations === undefined) ? 1 : __simple_waapi_num(o.iterations, -1);
-  if (a.__duration < 0 || a.__iterations < 0) { throw new TypeError('invalid duration or iterations'); }
+  if (o.pseudoElement !== undefined && o.pseudoElement !== null) { throw __simple_waapi_error('NotSupportedError', 'pseudo-elements cannot be animated'); }
+  a.__duration = (o.duration === undefined || o.duration === 'auto') ? 0 : (typeof o.duration === 'string' ? NaN : Number(o.duration));
+  a.__iterations = (o.iterations === undefined) ? 1 : Number(o.iterations);
+  if (!(a.__duration >= 0) || !(a.__iterations >= 0)) { throw new TypeError('invalid duration or iterations'); }
   if (a.__duration < 1) { a.__duration = 0; }
-  a.__delay = __simple_waapi_num(o.delay || 0, 0);
-  a.__end_delay = __simple_waapi_num(o.endDelay || 0, 0);
-  a.__easing = o.easing || 'linear';
-  a.__fill = o.fill || 'auto';
-  a.__direction = o.direction || 'normal';
+  a.__delay = __simple_waapi_finite(o.delay === undefined ? 0 : o.delay, 'delay');
+  a.__end_delay = __simple_waapi_finite(o.endDelay === undefined ? 0 : o.endDelay, 'endDelay');
+  a.__easing = __simple_waapi_easing(o.easing);
+  a.__fill = __simple_waapi_one_of(o.fill, ['auto', 'none', 'forwards', 'backwards', 'both'], 'fill');
+  a.__direction = __simple_waapi_one_of(o.direction, ['normal', 'reverse', 'alternate', 'alternate-reverse'], 'direction');
   a.__target = target;
-  a.__pseudo = o.pseudoElement ? String(o.pseudoElement) : null;
   __simple_waapi_seq = __simple_waapi_seq + 1;
   a.__id = __simple_waapi_seq;
   var frames = __simple_waapi_frames(keyframes || []);
@@ -1306,7 +1336,7 @@ function __SimpleAnimation(target, keyframes, options) {
   a.oncancel = null;
   a.timeline = document.timeline;
   a.pending = false;
-  a.effect = { target: target, pseudoElement: a.__pseudo, getTiming: function () {
+  a.effect = { target: target, pseudoElement: null, getTiming: function () {
     return { duration: a.__duration, delay: a.__delay, endDelay: a.__end_delay, iterations: a.__iterations, easing: a.__easing, fill: a.__fill, direction: a.__direction };
   } };
   a.ready = Promise.resolve(a);
@@ -1319,8 +1349,8 @@ __SimpleAnimation.prototype.__renew_finished = function () {
   a.finished.catch(function () {});
 };
 __SimpleAnimation.prototype.__end = function () {
-  if (this.__duration > 0 && this.__iterations === Infinity) { return Infinity; }
-  var e = this.__delay + (this.__duration > 0 ? this.__duration * this.__iterations : 0) + this.__end_delay;
+  if (this.__duration > 0 && this.__iterations > 0 && (this.__duration === Infinity || this.__iterations === Infinity)) { return Infinity; }
+  var e = this.__delay + (this.__duration > 0 && this.__iterations > 0 ? this.__duration * this.__iterations : 0) + this.__end_delay;
   return e > 0 ? e : 0;
 };
 __SimpleAnimation.prototype.__time = function () {
@@ -1335,12 +1365,14 @@ __SimpleAnimation.prototype.__done = function () {
   return this.__rate > 0 ? t >= this.__end() - 1e-6 : t <= 1e-6;
 };
 __SimpleAnimation.prototype.__changed = function () {
-  var i = __simple_waapi_all.indexOf(this);
+  var i = __simple_waapi_all.indexOf(this); var self = this;
+  var kept = this.__target.__simple_waapi_kept;
+  if (kept) { this.__target.__simple_waapi_kept = kept.filter(function (o) { return o !== self; }); }
   var t = this.__time();
   var fwd = this.__fill === 'forwards' || this.__fill === 'both';
   var back = this.__fill === 'backwards' || this.__fill === 'both';
   var live = t !== null && (!this.__settled || !this.__done() || (this.__rate > 0 ? fwd : back));
-  if (live && i < 0) { __simple_waapi_all.push(this); __simple_waapi_trim(this); }
+  if (live && i < 0) { __simple_waapi_all.push(this); }
   if (!live && i >= 0) { __simple_waapi_all.splice(i, 1); }
   document.__simple_waapi_rev = document.__simple_waapi_rev + 1;
 };
@@ -1362,12 +1394,15 @@ __SimpleAnimation.prototype.__settle = function () {
 // A finished filling animation is replaced once a later one covers its properties.
 __SimpleAnimation.prototype.__drop_covered = function () {
   var self = this;
-  __simple_waapi_all = __simple_waapi_all.filter(function (o) {
-    if (o === self || o.__target !== self.__target || o.__pseudo !== self.__pseudo || o.__id > self.__id || !o.__settled || !o.__done()) { return true; }
+  function stays(o) {
+    if (o === self || o.__target !== self.__target || o.__id > self.__id || !o.__settled || !o.__done()) { return true; }
     if (self.__fill !== 'forwards' && self.__fill !== 'both') { return true; }
     for (var k in o.__props) { if (!self.__props[k]) { return true; } }
     return false;
-  });
+  }
+  __simple_waapi_all = __simple_waapi_all.filter(stays);
+  var kept = this.__target.__simple_waapi_kept;
+  if (kept) { this.__target.__simple_waapi_kept = kept.filter(stays); }
 };
 __SimpleAnimation.prototype.play = function () {
   var t = this.__time(); var e = this.__end();
@@ -1398,9 +1433,9 @@ __SimpleAnimation.prototype.finish = function () {
   this.__go(e);
 };
 __SimpleAnimation.prototype.reverse = function () { this.__set_rate(-this.__rate); this.play(); };
-__SimpleAnimation.prototype.updatePlaybackRate = function (r) { this.__set_rate(Number(r)); };
+__SimpleAnimation.prototype.updatePlaybackRate = function (r) { this.__set_rate(r); };
 __SimpleAnimation.prototype.__set_rate = function (r) {
-  if (r !== r) { throw new TypeError('invalid playbackRate'); }
+  r = __simple_waapi_finite(r, 'playbackRate');
   var t = this.__time();
   this.__rate = r;
   if (t !== null) {
@@ -1439,9 +1474,10 @@ function __simple_waapi_accessors(a) {
     },
     set: function (t) {
       if (t === null && a.__time() === null) { return; }
-      if (t === null || Number(t) !== Number(t)) { throw new TypeError('invalid currentTime'); }
+      if (t === null) { throw new TypeError('invalid currentTime'); }
+      t = __simple_waapi_finite(t, 'currentTime');
       if (a.__time() === null) { a.__paused = true; }
-      a.__go(Number(t));
+      a.__go(t);
     },
     configurable: true
   });
@@ -1449,26 +1485,48 @@ function __simple_waapi_accessors(a) {
     get: function () { return a.__start; },
     set: function (t) {
       if (t === null) { a.__hold = a.__time(); a.__start = null; a.__paused = a.__hold !== null; a.__changed(); return; }
+      t = __simple_waapi_finite(t, 'startTime');
       a.__paused = false;
-      a.__go((__simple_waapi_now() - Number(t)) * a.__rate);
+      a.__go((__simple_waapi_now() - t) * a.__rate);
     },
     configurable: true
   });
-  Object.defineProperty(a, 'playbackRate', { get: function () { return a.__rate; }, set: function (r) { a.__set_rate(Number(r)); }, configurable: true });
+  Object.defineProperty(a, 'playbackRate', { get: function () { return a.__rate; }, set: function (r) { a.__set_rate(r); }, configurable: true });
 }
-// ponytail: a detached element's endless or paused animation is kept so it
-// resumes when re-attached, but only up to this list size; then the oldest go.
-var __simple_waapi_limit = 256;
-function __simple_waapi_trim(added) {
-  if (__simple_waapi_all.length <= __simple_waapi_limit) { return; }
+// An animation that has nothing left to report and whose element is not in the
+// document is kept on that element only: it goes away with the element, and
+// comes back when the element is inserted again. Runs before each publish.
+var __simple_waapi_parked = false;
+var __simple_waapi_mark = 0;
+function __simple_waapi_idle(o) { return o.__settled || o.__paused || o.__rate === 0 || o.__end() === Infinity; }
+function __simple_waapi_rehome() {
+  if (!__simple_waapi_parked && !__simple_waapi_all.some(__simple_waapi_idle)) { return; }
+  var els = document.__simple_elements || []; var back = false; var i;
+  __simple_waapi_mark = __simple_waapi_mark + 1;
+  for (i = 0; i < els.length; i = i + 1) {
+    var el = els[i];
+    if (!el) { continue; }
+    el.__simple_waapi_seen = __simple_waapi_mark;
+    if (el.__simple_waapi_kept) {
+      __simple_waapi_all = __simple_waapi_all.concat(el.__simple_waapi_kept);
+      el.__simple_waapi_kept = null; back = true;
+    }
+  }
+  if (back) { __simple_waapi_all.sort(function (x, y) { return x.__id - y.__id; }); }
   __simple_waapi_all = __simple_waapi_all.filter(function (o) {
-    return o === added || !(o.__paused || o.__end() === Infinity) || __simple_is_connected(o.__target);
+    var t = o.__target;
+    if (t.__simple_waapi_seen === __simple_waapi_mark || !__simple_waapi_idle(o)) { return true; }
+    t.__simple_waapi_kept = (t.__simple_waapi_kept || []).concat([o]);
+    __simple_waapi_parked = true;
+    return false;
   });
-  __simple_waapi_limit = __simple_waapi_all.length > 128 ? __simple_waapi_all.length * 2 : 256;
 }
 // The session reads these when __simple_waapi_rev moved: keyframes text, one
 // record per animation, and the target elements by animation id.
+// Whole ms, inside the range the session's integers hold exactly.
+function __simple_waapi_ms(v) { return Math.round(Math.max(-1e15, Math.min(1e15, v))); }
 function __simple_waapi_publish() {
+  __simple_waapi_rehome();
   var css = ''; var recs = []; var targets = {};
   for (var i = 0; i < __simple_waapi_all.length; i = i + 1) {
     var a = __simple_waapi_all[i];
@@ -1479,11 +1537,11 @@ function __simple_waapi_publish() {
     var due = -1;
     if (!held && a.__rate !== 0 && !a.__settled) {
       var at = a.__rate > 0 ? a.__start + a.__end() / a.__rate : a.__start;
-      if (at !== Infinity) { due = Math.max(0, Math.ceil(at - 1e-6)); }
+      if (at !== Infinity) { due = Math.max(0, Math.min(1e15, Math.ceil(at - 1e-6))); }
     }
     css = css + a.__css + ' ';
-    if (!a.__pseudo) { targets['t' + a.__id] = a.__target; }
-    recs.push([a.__id, held ? 1 : 0, Math.round(a.__start || 0), Math.round(hold), Math.round(a.__duration), Math.round(a.__delay),
+    targets['t' + a.__id] = a.__target;
+    recs.push([a.__id, held ? 1 : 0, __simple_waapi_ms(a.__start || 0), __simple_waapi_ms(hold), __simple_waapi_ms(a.__duration), __simple_waapi_ms(a.__delay),
       a.__iterations === Infinity ? -1 : a.__iterations, a.__rate, due, a.__direction, a.__fill === 'auto' ? 'none' : a.__fill, a.__easing].join('\u001f'));
   }
   document.__simple_waapi_css = css;
