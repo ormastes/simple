@@ -9,71 +9,22 @@ literal and a dict store boxed it as an integer. Calling the element jumped
 to eight times the handle and the process died with SIGSEGV.
 
 The fixture is lowered with this tree's compiler, linked with this tree's C
-runtime and run. The expected text is what the interpreter prints.
+runtime and run. The expected text is what the interpreter prints. The link
+line uses Linux linker flags, so other hosts skip the case.
 """
 
 use std.spec.{describe, it, expect, step}
-use std.io_runtime.{file_read, file_write, dir_create_all, cwd_process, process_run_timeout}
-use compiler.common.config.{Logger}
-use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.core.parser.{parser_has_errors, parser_get_errors}
-use compiler.hir.hir_lowering.types.{HirLowering}
-use compiler.hir.hir_lowering.items.*
-use compiler.hir.hir_types.*
-use compiler.hir.hir_definitions.*
-use compiler.mir.mir.*
-use compiler.mir.mir_lowering.{MirLowering}
-use compiler.mir._MirLowering.module_lowering.*
-use compiler.backend.mir_to_llvm.{MirToLlvm}
-use compiler.backend.backend.backend_types.{CodegenTarget}
-use compiler.backend.llvm_capability.{find_clang_portable}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
 
 val CC_FIXTURE = "test/fixtures/compiler/fn_array_element/main.spl"
-val CC_EXPECTED = "bound 2 7\npushed 2 7\nfield 2 7\nstored 15 7\nnamed 8 4 8\nparam 20\nliteral 0 15 6\nloop 15\ndict 6\n"
-
-fn cc_native_ir(source: text) -> text:
-    val ast = parse_full_frontend(source, "cc.spl", "cc", Logger(level: 0))
-    if parser_has_errors():
-        return "parse: " + parser_get_errors().join("; ")
-    var hir_lowering = HirLowering.with_filename("cc.spl")
-    val hir = hir_lowering.lower_module(ast)
-    for error in hir_lowering.errors:
-        return "hir: " + error.message
-    var mir_lowering = MirLowering.new(hir.symbols)
-    val mir = mir_lowering.lower_module(hir)
-    for error in mir_lowering.errors:
-        return "mir: " + error.message
-    var llvm = MirToLlvm.create("cc", CodegenTarget.Host, None)
-    val ir = llvm.translate_module(mir)
-    if llvm.codegen_errors.len() > 0:
-        return "llvm: " + llvm.codegen_errors[0]
-    ir
-
-fn cc_run(ir: text) -> text:
-    """Exit-checked stdout of the program linked with the C runtime."""
-    val root = cwd_process()
-    val dir = root + "/build/test/closure_in_container"
-    expect(dir_create_all(dir)).to_equal(true)
-    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nint main(void) \{ return (int)__simple_main(); \}\n"
-    expect(file_write(dir + "/main.ll", ir)).to_equal(true)
-    expect(file_write(dir + "/shim.c", shim)).to_equal(true)
-    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
-        "-ffunction-sections", "-fdata-sections", dir + "/main.ll", dir + "/shim.c"]
-    for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
-        args.push(root + "/src/runtime/" + unit + ".c")
-    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", dir + "/main.exe"]
-    val clang = find_clang_portable()
-    expect(clang == "").to_equal(false)
-    val (_, cerr, crc) = process_run_timeout(clang, args, 150000)
-    if crc != 0:
-        return "clang: " + cerr
-    val (out, err, rc) = process_run_timeout(dir + "/main.exe", [], 60000)
-    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+val CC_EXPECTED = "bound 2 7\npushed 2 7\nfield 2 7\nstored 15 7\nnamed 8 4 8\nparam 20\nliteral 0 15 6\nloop 15\ndict 6\ndict_get 7\nmade 5 6\njoined 6 10 101 8\n"
 
 describe "Closures kept in containers, native":
-    it "calls every stored closure like the interpreter does":
-        step("Lower the fixture to LLVM IR with this tree's compiler")
-        val ir = cc_native_ir(file_read(CC_FIXTURE))
-        expect(ir).to_contain("rt_closure_new")
-        step("Link the C runtime, run, and compare with the interpreter's text")
-        expect(cc_run(ir)).to_equal(CC_EXPECTED)
+    if host_os() != "linux":
+        skip("calls every stored closure like the interpreter does", "the link line uses Linux linker flags")
+    else:
+        it "calls every stored closure like the interpreter does":
+            step("Lower the fixture, link the C runtime, run, and compare with the interpreter's text")
+            expect(native_program_output(file_read(CC_FIXTURE), "closure_in_container")).to_equal(CC_EXPECTED)

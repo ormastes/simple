@@ -782,11 +782,12 @@ fn count_real_skips(output: text) -> (i64, i64):
     from real coverage.
 
     Markers recognised, matching what the interpreter and std.spec actually
-    emit: `○ <name> (skipped)` (interpreter pending(), bdd.rs), `... skipped`
+    emit: `○ <name> (skipped)` (interpreter pending(), bdd.rs), `○ <name>
+    (skip in body)` (skip() called inside the example), `... skipped`
     (std.spec skip()/skip_it()) and `... pending` (std.spec pending()). Counted
     separately so a deliberate skip and an unimplemented pending stay
     distinguishable in the verdict."""
-    val skipped = count_lines_containing(output, "(skipped)") + count_lines_containing(output, "... skipped")
+    val skipped = count_lines_containing(output, "(skipped)") + count_lines_containing(output, "... skipped") + count_lines_containing(output, "(skip in body)")
     val pending = count_lines_containing(output, "... pending")
     (skipped, pending)
 
@@ -1984,7 +1985,10 @@ fn _run_single_target_impl(args: [text]) -> i64:
         passed = blocked_passed
         failed = 0
         blocked_count = blocked_total
-    elif real_executed == 0 and real_failed == 0 and real_skipped > 0 and code == 0 and not was_truncated and (has_summary == 0 or summary_failed == 0) and (has_verdict == 0 or (verdict_executed == 0 and verdict_failed == 0 and verdict_dropped == 0)):
+    elif real_executed == 0 and real_failed == 0 and real_skipped > 0 and code == 0 and not was_truncated and (has_summary == 0 or summary_failed == 0) and has_verdict == 1 and verdict_passed == 0 and verdict_failed == 0 and verdict_dropped == 0 and (verdict_executed == 0 or verdict_executed == real_skipped):
+        # Without the child's verdict line the file is never skipped: a top-level
+        # exit(0) after the skips would hide the examples behind it.
+        # A verdict line counts an example that skips in its body as executed.
         # ALL-SKIPPED: every declared example was deliberately deferred
         # (skip_if / skip / `return "skip: ..."` -- the `... skipped (reason)`
         # and `○ ... (skipped)` markers count_real_skips() recognises) and
@@ -1999,7 +2003,7 @@ fn _run_single_target_impl(args: [text]) -> i64:
         # markers (`... pending`) stay in the fail-closed branch, because an
         # unimplemented example is an authoring gap, not a deferral with a
         # reason. The `code == 0`, no-truncation, clean-summary, and
-        # clean-or-absent-verdict conjuncts keep this from softening any run
+        # clean-verdict conjuncts keep this from softening any run
         # that carries real failure evidence. Placed ahead of the
         # structured-evidence and --assert-ran branches so a deliberately
         # all-skipped file reports the same SKIP verdict on every lane;
@@ -2008,11 +2012,6 @@ fn _run_single_target_impl(args: [text]) -> i64:
         passed = 0
         failed = 0
         all_skipped = true
-        if not has_verdict_line(combined):
-            # outcome=NOT_RUN matches the platform-os-mismatch skip precedent
-            # above; `reason=all-examples-skipped` plus `skipped=` carry the
-            # distinction sweeps need.
-            print "SPEC FILE VERDICT: {run.path} outcome=NOT_RUN declared>={real_skipped} executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0 skipped={real_skipped} reason=all-examples-skipped"
     elif has_evidence == 1 and evidence_passed + evidence_failed == 0:
         failed = 1
         passed = 0
@@ -2149,6 +2148,11 @@ fn _run_single_target_impl(args: [text]) -> i64:
                 failed = real_failed
         if not exit_ok and failed == 0:
             failed = 1
+        if has_verdict == 0 and failed == 0:
+            # The driver prints the verdict line last. Without it the file ended
+            # early, for example with exit(0), and examples behind that never ran.
+            failed = 1
+            print "error: test-runner: the spec ended without its verdict line"
         if failed > 0:
             print "error: test-runner: spec failed"
     # (real_skipped / real_pending are counted up front, next to

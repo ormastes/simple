@@ -183,6 +183,18 @@ class PumpCore:
     grew: bool
     # Descriptor of the socket the next `accepted` is for (-1: none).
     accept_fd: i64
+    # A time before which no connection is due (0 = none is due at all), so
+    # tick and next_deadline need not look at every connection in every
+    # event. It is never later than the truth: a touched slot folds its time
+    # in when that is EARLIER. A time that moved later leaves the floor too
+    # early, which costs one look at all connections when the floor is
+    # reached; that look takes the true earliest. So a busy connection, also
+    # one with the shortest limit, causes a full look once per its limit,
+    # not per message.
+    due_floor: i64
+    due_known: bool
+    # Full looks so far (full_looks).
+    looks: i64
     active: i64
     next_serial: i64
     ops: [PumpOp]
@@ -193,7 +205,7 @@ class PumpCore:
 
     static fn new(service_id: text, limits: SvcLimits, new_session: fn(i64) -> SvcSession) -> PumpCore:
         PumpCore(service_id: service_id, limits: limits, new_session: new_session,
-            conns: [], free_head: -1, touched: [], grew: false, accept_fd: -1, active: 0, next_serial: 1, ops: [], draining: false,
+            conns: [], free_head: -1, touched: [], grew: false, accept_fd: -1, due_floor: 0, due_known: false, looks: 0, active: 0, next_serial: 1, ops: [], draining: false,
             denial_second: 0, denials: 0, suppressed: 0)
 
     # Slot of a live connection, or -1: the id is unknown, ended, or older
@@ -220,8 +232,30 @@ class PumpCore:
             self.conns[slot].touched = true
             self.touched.push(slot)
 
+    me _fold_touched():
+        var k = 0
+        while k < self.touched.len():
+            val i = self.touched[k]
+            val at = if self.conns[i].active: self._due_ms(i) else: 0
+            if at > 0 and (self.due_floor == 0 or at < self.due_floor):
+                self.due_floor = at
+            k = k + 1
+
+    me _rescan_due():
+        var next = 0
+        var i = 0
+        while i < self.conns.len():
+            if self.conns[i].active:
+                val at = self._due_ms(i)
+                if at > 0 and (next == 0 or at < next):
+                    next = at
+            i = i + 1
+        self.due_floor = next
+        self.due_known = true
+
     # After the shell has kept the touched slots.
     me clear_touched():
+        self._fold_touched()
         var i = 0
         while i < self.touched.len():
             self.conns[self.touched[i]].touched = false
@@ -448,6 +482,20 @@ class PumpCore:
         if self.conns[i].idle_ms > 0: self.conns[i].idle_ms else: self.limits.idle_timeout_ms
 
     me tick(now_ms: i64):
+        self._fold_touched()
+        # Nothing is due before the floor. This holds because every method
+        # that changes a time takes its slot from slot_of or _touch.
+        if self.due_known and (self.due_floor == 0 or now_ms < self.due_floor):
+            return
+        self._tick_all(now_ms)
+        self._rescan_due()
+
+    # How often all connections were looked at (tests and the cost of a tick).
+    fn full_looks() -> i64:
+        self.looks
+
+    me _tick_all(now_ms: i64):
+        self.looks = self.looks + 1
         for conn_id in self._ids():
             val i = self.find(conn_id)
             if i < 0:
@@ -476,17 +524,13 @@ class PumpCore:
                 self.apply(conn_id, actions, now_ms)
                 self.settle(conn_id, now_ms)
 
-    # Earliest clock value at which tick() has work; 0 when there is none.
-    fn next_deadline() -> i64:
-        var next = 0
-        var i = 0
-        while i < self.conns.len():
-            if self.conns[i].active:
-                val at = self._due_ms(i)
-                if at > 0 and (next == 0 or at < next):
-                    next = at
-            i = i + 1
-        next
+    # A clock value at which tick() must be called; 0 when there is none. It
+    # can be earlier than the earliest deadline (see due_floor), never later.
+    me next_deadline() -> i64:
+        self._fold_touched()
+        if not self.due_known:
+            self._rescan_due()
+        self.due_floor
 
     # The session may still send a goodbye, but a peer that already left bytes
     # unread for the whole period gets no further grace.

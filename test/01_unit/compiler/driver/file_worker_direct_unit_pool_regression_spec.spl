@@ -37,6 +37,10 @@ fn direct_test_root() -> text:
     expect(dir_create_all(root + "/mir")).to_equal(true)
     root
 
+# How often the subprocess fallback closure ran.
+class FallbackCalls:
+    count: i64
+
 describe "Wave P3-R2 direct N+1 unit worker pool regression":
     it "resolves direct unit mode, owner rounds, single-round gating, and stripped direct argv":
         expect(NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1).to_equal("SIMPLE_FILE_WORKER_DIRECT_UNIT")
@@ -114,7 +118,7 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
         expect(native_file_unit_direct_ledger_drained_v1(hir_q)).to_equal(false)
 
         # Simulate multi-round fallback only when unclaimed > 0, then drained short-circuit.
-        var fallback_calls: i64 = 0
+        val fallback = FallbackCalls(count: 0)
         val invoker = NativeFileUnitDirectInvokerV1(
             simple_bin: "unused",
             args: ["--file-worker=1/2"],
@@ -125,7 +129,7 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
             mode: "auto",
             single_round_closure: false,
             subprocess_fallback: \h_own, m_own:
-                fallback_calls = fallback_calls + 1
+                fallback.count = fallback.count + 1
                 val start_b = t0 + 25
                 val _hc = hir_shard_recovery_claim(hir_q, h_own, src_b, "k")
                 val _ht = hir_shard_recovery_terminal(hir_q, h_own, src_b, "PASS", true)
@@ -140,10 +144,10 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
         # Invoke round 0 in auto mode with single_round_closure=false: delegates to subprocess_fallback,
         # claims src_b, and verifies round 1 short-circuits via ledger_drained without a second fallback.
         expect(invoker.run_unit("1/2@0~h0", "1/2@0+fork-m0")).to_equal(0)
-        expect(fallback_calls).to_equal(1)
+        expect(fallback.count).to_equal(1)
         expect(native_file_unit_direct_ledger_drained_v1(hir_q)).to_equal(true)
         expect(invoker.run_unit("1/2@0~h1", "1/2@0+fork-m1")).to_equal(0)
-        expect(fallback_calls).to_equal(1)
+        expect(fallback.count).to_equal(1)
         expect(file_exists(worker_unit_drained_path_v1(hir_q, "1/2@0~h1"))).to_equal(true)
 
         # Also test worker loop end-to-end when queue drains via direct invoker.
@@ -159,7 +163,7 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
         expect(file_write(l_mir + "/" + sha256_text(mod_a) + ".object", obj_a + "\n1\n0\n\n")).to_equal(true)
         expect(hir_shard_recovery_terminal(l_mir, "0/1@0+fork-m0", mod_a, "PASS", true)).to_equal(true)
 
-        var loop_fallback: i64 = 0
+        val loop_fallback = FallbackCalls(count: 0)
         val loop_invoker = NativeFileUnitDirectInvokerV1(
             simple_bin: "unused",
             args: ["--file-worker=0/1"],
@@ -170,12 +174,12 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
             mode: "auto",
             single_round_closure: true,
             subprocess_fallback: \h_own, m_own:
-                loop_fallback = loop_fallback + 1
+                loop_fallback.count = loop_fallback.count + 1
                 0
         )
         val loop_rc = native_file_unit_worker_loop_v1(loop_invoker, "0/1@0", l_mir, l_hir)
         expect(loop_rc).to_equal(0)
-        expect(loop_fallback).to_equal(0)
+        expect(loop_fallback.count).to_equal(0)
         expect(hir_shard_recovery_finished(l_mir, "0/1@0")).to_equal(true)
 
         # Verify queue + mir-queue overlap receipts preserve worker_pid and overlap_proven.
