@@ -1,5 +1,6 @@
 # @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
 # @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
 """
 The call shapes that W_RECEIVER_COPY_WRITE used to miss, lowered from source.
 Each one writes through a copy of the immutable receiver of a plain `fn`
@@ -11,7 +12,10 @@ doc/08_tracking/bug/receiver_copy_write_warning_gaps_2026-12-15.md
 use std.spec.*
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
-use compiler.hir.hir_lowering.types.{HirLowering, LoweringError, LoweringErrorKind}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError, LoweringErrorKind, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 
 # "<receiver-copy warnings>/<errors>"
@@ -52,6 +56,27 @@ fn lower_holder_method(method: text, name: text) -> text:
     val _hir = hir_lowering.lower_module(parsed)
     receiver_diagnostics(hir_lowering.errors)
 
+# The free me function lives in another module and reaches the caller by import.
+fn lower_importing_method(method: text) -> text:
+    val lib_src = "struct Taker:\n    n: i64\n\nme take_far(t: Taker, v: i64) -> i64:\n    t.n = t.n + v\n    t.n\n\nexport Taker, take_far\n"
+    val use_src = "use rcw_lib.{Taker, take_far}\n\nstruct Holder:\n    far: Taker\n\nimpl Holder:\n" + method
+    val log = Logger(level: 0)
+    val lib_module = parse_full_frontend(lib_src, "rcw_lib.spl", "rcw_lib", log)
+    val use_module = parse_full_frontend(use_src, "rcw_use.spl", "rcw_use", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["rcw_lib"] = lib_module
+    modules["rcw_use"] = use_module
+    val sources = [
+        SourceFile(path: "rcw_lib.spl", content: lib_src, module_name: "rcw_lib"),
+        SourceFile(path: "rcw_use.spl", content: use_src, module_name: "rcw_use")
+    ]
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(surfaces):
+            var lowering = hirlowering_for_module("rcw_use.spl", surfaces)
+            val _hir = lowering.lower_module(use_module)
+            receiver_diagnostics(lowering.errors)
+        case Err(_): "no module surfaces"
+
 describe "W_RECEIVER_COPY_WRITE on the call shapes it used to miss":
     it "warns when self.field is given to a mut parameter":
         expect(lower_holder_method("    fn m(v: i64) -> i64:\n        bump(self.inner, v)\n", "rcw_mut_param")).to_equal("1/0")
@@ -65,3 +90,9 @@ describe "W_RECEIVER_COPY_WRITE on the call shapes it used to miss":
     it "stays silent in a me method and on a local variable":
         expect(lower_holder_method("    me m(v: i64) -> i64:\n        bump(self.inner, v)\n", "rcw_me_method")).to_equal("0/0")
         expect(lower_holder_method("    fn m(v: i64) -> i64:\n        var b = Box(n: 1)\n        bump(b, v)\n", "rcw_local")).to_equal("0/0")
+
+    it "warns when the free me function is imported from another module":
+        expect(lower_importing_method("    fn m(v: i64) -> i64:\n        take_far(self.far, v)\n")).to_equal("1/0")
+
+    it "stays silent for the imported function in a me method":
+        expect(lower_importing_method("    me m(v: i64) -> i64:\n        take_far(self.far, v)\n")).to_equal("0/0")

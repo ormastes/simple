@@ -202,3 +202,12 @@ never compares equal under `rt_native_eq`.
 - `SEED` (`7822808a`) `test/01_unit/lib/common/dict_native_shape_differential_spec.spl`: `6 total, 6 passed, 0 failed`.
 - C runtime selfcheck (`src/runtime/test/rt_dict_struct_key_hash_selfcheck.c` built with `clang-23` against `src/runtime/runtime_native.c`, sha256 `b1c565cf`): `P0 PASS`, `C1 PASS`, `C2 PASS`, `C3 PASS`, `G1 struct copy lookup (known gap, not asserted): miss`, `G2 insert via struct copy (known gap, not asserted): len=2` (`RESULT: PASS (0 failure(s))`).
 - `STAGE2` (`519d0a72`) interpreter probe (`dict_struct_probe.spl`): fails at runtime with `Interpret error: dict key must be text or int at :0:0` (`exit 1`).
+
+## 2026-12-23: what is still wrong
+
+No language route tested on this date misses silently. Stage 2 `run` (built
+from `eefba6a212f`) finds a copied struct key, and Stage 2 `compile` refuses a
+struct-keyed dict with `E-MIR-STRUCT-DICT-KEY`. The open fault is in the C
+runtime: `runtime_native.c` keys a struct by address, so its selfcheck still
+reports `G1 miss` and `G2 len=2`. A native route that supports struct keys
+needs the marker from todo 1221 first.
