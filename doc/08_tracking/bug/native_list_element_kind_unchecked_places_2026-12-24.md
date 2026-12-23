@@ -30,6 +30,12 @@ record in a literal that is or becomes a `list`, and `push`, store, `insert` or 
 and `unsafe` stay allowed. It narrows rule 3 of decision 20. Stages: a counted warning `W-ANY-RECORD-ELEMENT`, then the repair of the code, then the
 error. Until the error is active this row stays P1.
 
+Two more uses of a struct element give a wrong answer in native code while both should be refused, `Pt(x: 25185)` holding the bytes of "ab":
+`d[0] < "b"` and `d[0].starts_with("a")` are true; the interpreter stops. `!=`, `==` of two elements and a dictionary lookup by an element are right.
+
+An enum value is told from an integer, with or without a payload, also out of a typed `[E]`: its word has the heap tag. It stops at an integer place and
+matches no number or text. So decision 33 needs to refuse struct and class values only (class: read, not run).
+
 Release 2f27e95dcbb decodes these places the same way (read; the struct in an i64 place not run there). The narrow integers and `**` are in
 `native_list_element_narrow_integer_and_power_2026-12-24`.
 
