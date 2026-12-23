@@ -1,20 +1,34 @@
 """
 Closure capture policy (owner ruling 2026-09-27, .claude/rules/language.md):
-closures capture enclosing LOCALS by value and are read-only. A `seen.push(x)`
-on a captured local array is silently dropped and an assignment is a compile
-error. The supported pattern for accumulating from a callback is a
-module-level `var`, which these cases pin for `each`, `text_each`, a plain
-fn taking a callback, and a nested callback.
+closures capture enclosing LOCALS by value and are read-only. An assignment to
+a captured local and a `seen.push(x)` on a captured array are compile errors.
+A callback accumulates in a class object, or in a module-level `var`, which
+these cases pin for `each`, `text_each`, a plain fn taking a callback, and a
+nested callback.
 
 Re-scope of bug deprecated_removed_spec_closure_capture_mutation_not_visible_2026_11_10.
 """
 
 use std.iterable.{each}
 use std.text.{each as text_each}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
 
 var seen_ints: [i64] = []
 var seen_chars: [text] = []
 var counter: i64 = 0
+
+# What the compiler says about `source`; a captured write must not compile.
+fn _diagnostics(source: text) -> text:
+    val ast = parse_full_frontend(source, "probe.spl", "probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename("probe.spl")
+    lowering.lower_module(ast)
+    lowering.diagnostic_messages.join("\n")
+
+class Collected:
+    items: [i64]
 
 fn call_it(f: fn() -> void):
     f()
@@ -70,9 +84,13 @@ describe "closure capture: module-level var accumulates from callbacks":
             i = i + 1
         expect(seen_ints).to_equal([0, 2, 4])
 
-    it "a captured local array is a by-value snapshot (policy pin)":
-        var local_seen: [i64] = []
+    it "refuses a push on a captured local array (policy pin)":
+        val source = "fn each(xs: [i64], f: fn(i64) -> void):\n    f(xs[0])\nfn probe():\n    var local_seen: [i64] = []\n    each([1], \\n:\n        local_seen.push(n)\n    )\n"
+        expect(_diagnostics(source)).to_contain("cannot assign to captured variable `local_seen` inside a closure through `push` (line 6)")
+
+    it "a callback pushes into a captured class object":
+        val seen = Collected(items: [])
         each([1, 2, 3], \n:
-            local_seen.push(n)
+            seen.items.push(n)
         )
-        expect(local_seen.len()).to_equal(0)
+        expect(seen.items).to_equal([1, 2, 3])

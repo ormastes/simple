@@ -1,6 +1,6 @@
 # Compiler specs that fail on release/1.0.0 and had no record
 
-**Status:** OPEN (P2)
+**Status:** OPEN (P2). Five of the specs below pass since 2026-12-23, and `interpreter_dict_typed_keys` passes on a newer seed; see doc/08_tracking/evidence/bugclose_o2_2026-12-23.md
 **Date:** 2026-12-23
 
 Specs under `test/01_unit/compiler` that fail on the release line at `41bf79135e1`. Lane: the Rust seed (sha256 4656de10f253) running `src/compiler` as source, one spec per run. None of them was fixed here.
@@ -23,6 +23,55 @@ Specs under `test/01_unit/compiler` that fail on the release line at `41bf79135e
 | | | get and items keep int keys | "error:unresolved method call: get (receiver kind i64)", expected int:13 |
 | `backend/interpreter_backend_hotpath_perf_spec.spl` | 9 of 10 | guards interpolated itrace probes behind interp_trace_enabled | a source scan of the interpreter's call file |
 | `interp_jit_perf/hir_execir_hotpath_regression_spec.spl` | 2 of 4 | preserves identical results with SIMPLE_INTERP_TRACE off vs on and guards hot itrace; constructs structs and classes in O(1) and errors cleanly on missing types | expected false to equal true |
+
+## Second list, 2026-12-23
+
+Release source at `6c281957acb`, seed sha256 471f3e4839dc, one spec per run. A "source scan" compares the text of a source file; the first message is then the file itself.
+
+| spec | passed | failing test | first bad value |
+|---|---|---|---|
+| `10.frontend/statement_terminator_and_deref_spec.spl` | 6 of 7 | warns on juxtaposed statements in the pure parser | expected true to equal false, then expected 0 to equal 2 |
+| `80.driver/mir_setup_inventory_phase_scope_spec.spl` | 6 of 7 | the registries the phases write reach the lowering (enum, struct, class rows) | expected nil to equal [level, label] |
+| `backend/vhdl_clocked_global_state_contract_spec.spl` | 7 of 10 | lowers an RV32 product entry through frontend MIR and VHDL | VHDL backend does not support Unit local signal |
+| |  | resolves and emits the checked-in qualified RV64IMAC entry closure | unresolved name: core64_imac_reset_result (`imac_entry.spl:52`) |
+| |  | resolves and emits the checked-in qualified RV32 product entry closure | missing module surface for std.hardware.rv32i_rtl.protected_core |
+| `backend/vhdl_hardware_call_lowering_contract_spec.spl` | 6 of 9 | rejects duplicate call-result definitions across branches; rejects branch-local call input definitions | called unwrap_err on Ok: neither is rejected |
+| |  | renders an immutable BinOp SSA argument directly into the port map | expected false to equal true |
+| `bootstrap/stage4_smoke_gate_spec.spl` | 15 of 17 | gates test lint and duplicate-check on the fresh Stage 4 CLI | a source scan |
+| |  | initializes the Engine2D offscreen optional before backend selection | a source scan: expected -1 to be greater than 235413 |
+| `bootstrap/stage4_streaming_surfaces_contract_spec.spl` | 10 of 12 | walks retained graphs through raw struct allocations | a source scan of a C runtime file. The other failure, "bounds source 11 ...", has its record: `stage3_source11_interpreter_size_cap_exceeded_2026-11-29` |
+| `driver/bootstrap_flat_nonentry_globals_source_spec.spl` | 0 of 1 | recovers the entry HIR and emits every lowered module's globals and initializer | a source scan. `driver_bootstrap_source_contract_anchor_drift_2026-09-15` names this spec for older anchors |
+| `driver/bootstrap_indexed_global_dispatch_spec.spl` | 3 of 4 | routes globals through indexed scalar handlers | expected true to equal false |
+| `driver/bootstrap_module_initializer_default_arg_source_spec.spl` | 0 of 1 | passes the semantic minus-one default explicitly on the bootstrap call | a source scan |
+| `driver/native_mir_selective_worker_spec.spl` | no case runs | | Module "compiler.driver.driver_build" does not export `native_mir_selective_bundle_v1`. `seed_parse_multiline_list_driver_compile_options_2026-11-15` names this spec for a parse error that is gone |
+| `driver/parse_shard_fresh_hir_cache_prevention_spec.spl` | 1 of 2 | initializes fresh empty HIR and frontend cache dirs and promotes scope memo | ambiguous call to `env_unset`: 3 co-compiled definitions |
+| `frontend/lexer_env_save_slot_empty_array_guard_spec.spl` | 2 of 3 | still seeds the slot defensively before writing it | assert_true failed: got false |
+| `hir/join_point_attr_registry_epoch_spec.spl` | 4 of 5 | lowers attributeless functions without empty list allocation and matches partitioned registry contract | a source scan |
+| `host_bug_a08_freestanding_array_initializer_spec.spl` | 4 of 5 | retains exactly one caller edge for each discovered initializer | a source scan: no `simpleos_module_init_symbols(user_objects)` |
+| `linker/linker_perf_lane_a_spec.spl` | 4 of 5 | links hosted ELF objects with libsimple_rt.a via both external and internal core-c | expected false to equal true, then expected -1 to equal 42 |
+| `mir/folded_global_scalar_helper_spec.spl` | 0 of 3 | all three | expected 2 to equal 0 (twice), expected 1 to equal 0. `phase2_immutable_global_address_storage_missing_2026-10-10` records two of them with other values |
+| `mir/imported_inline_constant_address_spec.spl` | 2 of 4 | retains child fatal errors and advisories before rejecting publication; keeps warning-only diagnostics non-fatal and preserves prior errors | method `absorb_lifted_diagnostics` not found on type `MirLowering` |
+| `mir/module_global_function_pointer_lowering_spec.spl` | 1 of 4 | remaps same-named module statics and their accesses independently | function `bootstrap_mir_static_remap_add` not found |
+| |  | loads the mutable slot and calls its current function indirectly; keeps an ordinary top-level function call direct | expected false to equal true |
+| `mir/module_global_static_mirror_source_spec.spl` | 4 of 5 | sanitizes windows path characters out of a global link name | a source scan |
+| `mir/module_static_diagnostic_context_spec.spl` | 0 of 1 | preserves module static and source identity in fatal diagnostics | a source scan |
+| `mir/module_static_global_addr_contract_spec.spl` | 3 of 7 | lowers shared and mutable static references without loading first; merges storage first materialized inside a lifted lambda | expected 2 to equal 0; expected 1 to equal 0 |
+| |  | preserves GlobalAddr through SSA rewriting | expected false to equal true |
+| |  | emits canonical metadata and rejects unsupported interpretation | variable `g_linkage` not found |
+| `mir/module_top_level_expr_initializer_spec.spl` | 0 of 2 | executes the generated expression without inventing a static result | expected 3 to equal 2 |
+| |  | orders runtime initializers without a closure-valued comparator | a source scan |
+| `mir/mutable_text_literal_initializer_spec.spl` | 4 of 6 | preserves exact symbols owner names mutability and boxed storage type | expected MirTypeKind::I64 to equal MirTypeKind::Opaque(str) |
+| |  | stores literals once in declaration order before dependent initialization | expected MirTypeKind::Ptr(U8) to equal MirTypeKind::Opaque(str) |
+| `mir/transient_owner_promotes_every_field_spec.spl` | 7 of 10 | promotes every declared MirLowering field as a transient owner root | expected [erased_scalar_result_types] to equal [] |
+| |  | discovers both mutable-reference writeback arrays in the builder | expected false to equal true |
+| |  | promotes every declared MirBuilder child independently | expected 0 to be greater than 0 |
+| `mir/verification_obligation_module_spec.spl` | 0 of 4 | binds an exact pure leaf callee contract into the owner call VC; requires a resolver-backed exact call manifest for the V2 handoff | expected false to equal true |
+| |  | invalidates the closure when the callee contract changes | expected true to equal false |
+| |  | rejects missing contracts and effectful leaf calls | "FV2-E-REGION-CALL: call has no typed region/effect contract", expected CALL-CONTRACT |
+| `mir/verification_region_effects_spec.spl` | 10 of 11 | binds the frame identity to the exact written region set | expected false to equal true |
+| `parser/module_noinit_named_nil_parity_spec.spl` | 8 of 9 | retains one owner-qualified global and matching initializer assign and read operands | expected 0 to equal 1 |
+
+`transient_owner_promotes_every_field_spec` is the one that may show a defect in the product, not only in the test: the field `erased_scalar_result_types` of `MirLowering` is not kept when a module scope is released. It is emptied at the start of each function, which limits the effect. Not measured on a native compiler.
 
 ## Related records
 

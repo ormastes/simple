@@ -1,6 +1,6 @@
 # An inline lambda whose body is an assignment becomes an error node without a location
 
-**Status:** OPEN (P3, diagnostic only)
+**Status:** CLOSED 2026-12-23 (P3, diagnostic only). Fixed in 1321d98a5b3: the self-hosted parser refuses the form with line and column. Evidence: doc/08_tracking/evidence/bugclose_o2_2026-12-23.md
 **Date:** 2026-12-22
 
 ```simple

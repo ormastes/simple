@@ -106,6 +106,11 @@ type HirLocalTupleTypes = {i64: [HirType]}
 class HirLowering:
     symbols: SymbolTable
     local_annotation_provenance: Dict<i64, bool> = {}
+    # See HirModule.initialization_imports. The lines inside functions are kept
+    # apart with their positions: bodies are not lowered in source order.
+    initialization_imports: [text] = []
+    lexical_initialization_imports: [text] = []
+    lexical_initialization_positions: [i64] = []
     # Symbols declared `Immutable<T>` / `RevisionImmutable<T>` / `FrozenImmutable<T>`
     # (read-only handles, immutable-views plan P2), mapped to the handle name. A
     # write whose place roots at one is E_IMMUTABLE_WRITE; a mutable alias derived
@@ -817,10 +822,25 @@ class HirLowering:
     undeclared_import_owner: text = ""
     undeclared_import_locals: [text] = []
     undeclared_import_origins: [text] = []
+    # Where this module declares each `val`/`var`, by symbol id: what tells
+    # the replay in a script's synthetic main from another binding.
+    module_const_spans: Dict<i64, Span> = {}
     # Available only while registering and lowering a trait's methods.
     current_trait_assoc_names: [text] = []
     # Written destination for an ordinary function's explicit returns.
     contextual_integer_return_type: HirType? = None
+    # Symbol ids below this one belong outside the closure being lowered; 0
+    # outside every closure.
+    closure_first_symbol_id: i64 = 0
+    # The same for the innermost closure that is not a colon block.
+    strict_closure_first_symbol_id: i64 = 0
+    # Block scope of the synthetic `main` that runs a file's top-level
+    # statements; -1 in every other function. Names bound directly in it are
+    # the module's variables.
+    script_binding_scope_id: i64 = -1
+    # What an unannotated local holds when its symbol has no type (`[1]`,
+    # `P(x: 1)`): only the captured-write check reads it, codegen does not.
+    written_value_types: Dict<i64, HirType> = {}
     # A directly annotated lambda consumes this before lowering its body.
     staged_lambda_integer_return_type: HirType? = None
 
@@ -1340,6 +1360,11 @@ impl HirLowering:
             case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
             case HirTypeKind.Optional(inner): self.admits_contextual_integer_slot(inner)
             case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.admits_contextual_integer_slot(inner)
+            case HirTypeKind.Tuple(slots):
+                for slot in slots:
+                    if self.admits_contextual_integer_slot(slot):
+                        return true
+                false
             case _: false
 
     me validate_contextual_integer_tail(block: HirBlock, declared: HirType):
@@ -1408,6 +1433,14 @@ impl HirLowering:
                                 return
                     case _: ()
                 self.validate_contextual_integer_slot(value, inner)
+            case HirTypeKind.Tuple(slots):
+                match value.kind:
+                    case HirExprKind.TupleLit(items):
+                        var at = 0
+                        while at < items.len() and at < slots.len():
+                            self.validate_contextual_integer_slot(items[at], slots[at])
+                            at = at + 1
+                    case _: ()
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                 match value.kind:
                     case HirExprKind.ArrayLit(elements, _):

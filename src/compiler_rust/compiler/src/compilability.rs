@@ -846,7 +846,7 @@ fn analyze_expr(expr: &Expr, reasons: &mut Vec<FallbackReason>, mode: Compilabil
         // `ConstString` and the native backend compiles it directly, so it must
         // NOT force interpreter fallback.
         //
-        // Genuine interpolation (an `Expr`/`ExprWithFormat` part) lowers to
+        // Genuine interpolation (an `Expr` part) lowers to
         // `rt_value_to_string`/`rt_value_format_string` + `rt_string_concat`
         // calls (`hir/lower/expr/literals.rs::lower_fstring`), which are
         // ordinary runtime calls with real Cranelift AND LLVM codegen
@@ -862,8 +862,7 @@ fn analyze_expr(expr: &Expr, reasons: &mut Vec<FallbackReason>, mode: Compilabil
             let mut has_interpolation = false;
             for part in parts {
                 match part {
-                    simple_parser::ast::FStringPart::Expr(e)
-                    | simple_parser::ast::FStringPart::ExprWithFormat(e, _) => {
+                    simple_parser::ast::FStringPart::Expr(e) => {
                         has_interpolation = true;
                         analyze_expr(e, reasons, mode);
                     }
@@ -883,8 +882,7 @@ fn analyze_expr(expr: &Expr, reasons: &mut Vec<FallbackReason>, mode: Compilabil
         Expr::I18nTemplate { parts, args, .. } => {
             for part in parts {
                 match part {
-                    simple_parser::ast::FStringPart::Expr(e)
-                    | simple_parser::ast::FStringPart::ExprWithFormat(e, _) => {
+                    simple_parser::ast::FStringPart::Expr(e) => {
                         analyze_expr(e, reasons, mode);
                     }
                     _ => {}

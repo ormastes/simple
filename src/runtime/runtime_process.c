@@ -121,8 +121,18 @@ static int64_t piped_tail_take(struct PipedUtf8Tail* tail, uint8_t* out, int64_t
  * performs initialize/tools-list, so leaving the symbols absent makes a fresh
  * native server abort in dyld before main.
  */
+/* A pid that fits the OS type. 4294967295 would become -1 as pid_t, and
+ * kill(-1) signals every process of the user. */
+static bool rt_pid_is_valid(int64_t pid) {
+#ifdef _WIN32
+    return pid > 0 && pid <= UINT32_MAX;
+#else
+    return pid > 0 && pid <= INT32_MAX;
+#endif
+}
+
 bool rt_process_is_running(int64_t pid) {
-    if (pid <= 0) return false;
+    if (!rt_pid_is_valid(pid)) return false;
 #ifdef _WIN32
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
     if (!process) return false;
@@ -142,12 +152,28 @@ bool rt_process_is_running(int64_t pid) {
 /* One owner for the pid-reuse guard's birth identity: the per-OS arms
  * (Linux, macOS, FreeBSD, Windows) live in runtime_process_tree.c and are
  * shared with runtime_process_owned.c. */
+/* Any pid, not only a child. Here because the default native link and the
+ * core-C link both take this file. */
+bool rt_process_exists(int64_t pid) {
+    if (!rt_pid_is_valid(pid)) return false;
+#if defined(_WIN32)
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    /* Not the exit code: exit 259 would read as STILL_ACTIVE forever. */
+    DWORD status = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return status == WAIT_TIMEOUT;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+
 int64_t rt_process_start_identity(int64_t pid) {
     return rt_proc_start_time(pid);
 }
 
 bool rt_process_kill(int64_t pid) {
-    if (pid <= 0) return false;
+    if (!rt_pid_is_valid(pid)) return false;
 #ifdef _WIN32
     HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)pid);
     if (!process) return false;
@@ -4991,7 +5017,7 @@ static pid_t posix_wait_record_peak(pid_t pid, int* status, int options) {
 }
 
 int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
-    if (pid <= 0) return -1;
+    if (pid <= 0 || pid > INT32_MAX) return -1;
     if (timeout_ms <= 0) {
         int status = 0;
         pid_t waited;
