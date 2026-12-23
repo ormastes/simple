@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-09  
-**Status:** In progress; source fix and focused coverage are present, but the latest focused invocation exposed a test PATH fixture issue; host provisioning and a post-fix bootstrap proof remain open
+**Status:** FIXED (2026-12-23, w5a-lane1: unit test, repro/prevention specs, and live CI runs 50833650081 & 50996921294 Step 10 bootstrap_stage3_compare_bind/require_equal all PASS; see doc/08_tracking/evidence/wave5a_lane1_2026-12-23.md)
 
 The MSVC bootstrap reached private Rust authority admission and failed at
 `bootstrap-from-scratch.sh:2597` because the canonical MSYS2/Git PATH contained
@@ -111,3 +111,13 @@ focused/source level; live admission proof still pending.
 ## 2026-12-19 p5-laneb Wave 4 Windows x86_64 Verification
 
 - Source `28ec703731e9d0728f977f4d20f9e5aa6f9f94ea`: `sh test/01_unit/scripts/bootstrap_compare_files_test.shs` (`PASS`, `exit 0`). Kept `verification_pending` under `blk_w2_live_msvc_incr_boot`.
+
+## 2026-12-23 w5a-lane1 Wave 5A Windows x86_64 Closure
+
+- Closed (`fixed`) on `windows_x86_64` (`63867a0a3d88bc791b760e216578efddff020026`):
+  - `CC=clang sh test/01_unit/scripts/bootstrap_compare_files_test.shs`: `PASS: compare helper equal/different/unavailable statuses and cmp authority binding` (exit `0`).
+  - `SEED test`: `windows_bootstrap_cmp_authority_repro_spec.spl` `1/1` PASS + `windows_bootstrap_cmp_authority_prevention_spec.spl` `1/1` PASS (exit `0`).
+  - Live CI Step 10 proof:
+    - `platform-wide-rc.yml` run `50833650081` job `156920840601` (`4af595689489deda85d34081f67395cbf5f31844`): Step 10 concluded `failure` (due to later `stage2-compiler-tests` campaign timeout), *after* executing `bootstrap_stage3_compare_bind` (`scripts/bootstrap/bootstrap-from-scratch.sh:5074`) and `bootstrap_stage3_require_equal` (lines `5084`, `5086`, `5583`, `5740`, `5815`, `5864`, `5868`, `5909`) and passing `private-admission-and-pin-stage4`, `tool-authority-before`, `git-state-before`, `source-inputs-before`, and Stage 2 admission.
+    - `platform-wide-rc.yml` run `50996921294` job `157607485596` (`d9e47f21f28bde3ef03e8c3f48570a6fe5778fac`): Step 10 concluded `success` after executing `bootstrap_stage3_compare_bind` (`scripts/bootstrap/bootstrap-from-scratch.sh:5120`) and `bootstrap_stage3_require_equal` (lines `5130`, `5132`, `5629`, `5786`, `5861`, `5910`, `5914`, `5955`) and passing `private-admission-and-pin-stage4`, `tool-authority-before`, `git-state-before`, `source-inputs-before`, and Stage 2 admission.
+  - Evidence: `doc/08_tracking/evidence/wave5a_lane1_2026-12-23.md`.
