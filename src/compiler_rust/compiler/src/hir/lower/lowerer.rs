@@ -201,6 +201,10 @@ pub struct Lowerer {
     /// `a.b`. A module import loads none of the module's types; `g.Type(...)`
     /// loads the one it names (`qualified_import_constructor_type`).
     pub(super) module_import_paths: HashMap<String, simple_parser::ast::ModulePath>,
+    /// Per module import: the module's file and the names of the structs and
+    /// classes it declares (`None`: not a resolvable module). Filled on first
+    /// use by `module_import_type_file`.
+    pub(super) module_import_type_names: HashMap<String, Option<(PathBuf, HashSet<String>)>>,
     /// Enum names some `use` of the module being lowered requests explicitly.
     pub(super) direct_enum_wanted: HashSet<String>,
     /// Active `load_imported_types` import keys, outermost first.
@@ -697,6 +701,7 @@ impl Lowerer {
             direct_enum_owners: HashMap::new(),
             direct_type_aliases: HashMap::new(),
             module_import_paths: HashMap::new(),
+            module_import_type_names: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),
@@ -849,6 +854,7 @@ impl Lowerer {
             direct_enum_owners: HashMap::new(),
             direct_type_aliases: HashMap::new(),
             module_import_paths: HashMap::new(),
+            module_import_type_names: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),
@@ -1024,6 +1030,7 @@ impl Lowerer {
             direct_enum_owners: HashMap::new(),
             direct_type_aliases: HashMap::new(),
             module_import_paths: HashMap::new(),
+            module_import_type_names: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),

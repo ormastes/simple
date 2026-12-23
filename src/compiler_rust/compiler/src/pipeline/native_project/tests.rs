@@ -10896,6 +10896,69 @@ fn native_module_alias_constructor_lowers_to_struct_init() {
     }
 }
 
+/// `alias.Type(...)` must never change what a bare `Type` means in the
+/// module: a same-named class bound there (imported from a module with the
+/// same file stem, or declared locally) refuses the construction, and a plain
+/// `alias.fn(...)` call loads nothing.
+#[test]
+fn native_module_alias_constructor_never_rebinds_a_bare_name() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const LOCAL: &str = "class Thing:\n    z: text\n    w: i64\n    v: i64\n\n";
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("a/util.spl", "class Thing:\n    a: i64\n    b: i64\n\npub fn run(value: i64) -> i64:\n    value + 1\n"),
+            ("b/util.spl", LOCAL),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast)
+    };
+
+    for entry in [
+        "use b.util.{Thing}\nuse a.util as g\n\nfn build() -> i64:\n    val t = g.Thing(1, 2)\n    t.a\n".to_string(),
+        format!("use a.util as g\n\n{LOCAL}fn build() -> i64:\n    val t = g.Thing(1, 2)\n    t.a\n"),
+    ] {
+        let error = format!("{:?}", lower(&entry).err().expect("a bound bare name must refuse the alias constructor"));
+        assert!(error.contains("names another type"), "{error}");
+    }
+
+    let hir = lower(&format!(
+        "use a.util as g\n\n{LOCAL}fn build() -> i64:\n    val n = g.run(1)\n    val t = Thing(\"x\", 3, 4)\n    t.v + n\n"
+    ))
+    .expect("alias function call beside a local class");
+    let mir = crate::mir::lower_to_mir(&hir).expect("lower to MIR");
+    let build = mir.functions.iter().find(|function| function.name == "build").unwrap();
+    let field_counts: Vec<_> = build
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|inst| match inst {
+            crate::mir::MirInst::StructInit { field_values, .. } => Some(field_values.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_counts, [3], "the local Thing has three fields");
+}
+
 #[test]
 fn text_opt_kept_when_source_parses() {
     let src = "fn f(s: text?) -> i64:\n    match s:\n        case Some(v): 1\n        case None: 0\n";

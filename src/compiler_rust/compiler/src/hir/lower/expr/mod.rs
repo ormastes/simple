@@ -1171,33 +1171,50 @@ impl Lowerer {
         candidates
     }
 
-    /// The struct or class that use-map symbol `target` (`<owner>__<member>`)
-    /// names through module import `recv`, or `None` when it names a function.
-    /// Owner-exact: the type is taken by its owner key, else by its bare name
-    /// only when the registered declaration comes from the file of that owner
-    /// module. A module import registers no type of the module, so the first
-    /// such use loads the one it names.
-    fn qualified_import_constructor_type(&mut self, recv: &str, target: &str, member: &str) -> Option<TypeId> {
-        if let Some(ty) = self.registered_import_struct(target, member) {
-            return Some(ty);
+    /// The struct or class of the imported module that `recv.member(...)`
+    /// constructs (`target` is its use-map symbol), or `None` when the module
+    /// declares no such type and the call is a function call.
+    ///
+    /// A module import registers none of the module's types. The type is taken
+    /// by its owner key, else by its bare name when that name's declaration is
+    /// the module's own file. While the bare name is still free it is loaded
+    /// from the module; a name bound to another declaration is left alone and
+    /// the construction is refused, so loading never changes what a bare name
+    /// means.
+    fn qualified_import_constructor_type(&mut self, recv: &str, target: &str, member: &str) -> LowerResult<Option<TypeId>> {
+        let Some(file) = self.module_import_type_file(recv, member) else {
+            return Ok(None);
+        };
+        let is_struct = |this: &Self, ty: TypeId| matches!(this.module.types.get(ty), Some(HirType::Struct { .. }));
+        if let Some(ty) = self.module.types.lookup(target).filter(|ty| is_struct(self, *ty)) {
+            return Ok(Some(ty));
         }
-        let module = self.module_import_paths.get(recv)?.clone();
-        self.load_imported_types(&module, &ast::ast::ImportTarget::Single(member.to_string())).ok()?;
-        self.registered_import_struct(target, member)
-    }
-
-    fn registered_import_struct(&self, target: &str, member: &str) -> Option<TypeId> {
-        let ty = self.module.types.lookup(target).or_else(|| {
-            let owner = target.strip_suffix(member)?.strip_suffix("__")?;
-            let file = self.struct_decl_files.get(member)?.as_ref()?;
-            let stem = file.file_stem()?.to_str()?;
-            let module = if stem == "__init__" { file.parent()?.file_name()?.to_str()? } else { stem };
-            if owner != module && !owner.ends_with(&format!("__{module}")) {
-                return None;
+        let file_key = crate::interpreter::normalize_path_key(&file);
+        let declared_here = |this: &Self| {
+            let decl = this.struct_decl_files.get(member)?.as_ref()?;
+            (crate::interpreter::normalize_path_key(decl) == file_key)
+                .then(|| this.module.types.lookup(member))
+                .flatten()
+                .filter(|ty| is_struct(this, *ty))
+        };
+        if let Some(ty) = declared_here(self) {
+            return Ok(Some(ty));
+        }
+        let free = !self.struct_decl_files.contains_key(member)
+            && self.module.types.lookup(member).is_none_or(|ty| {
+                matches!(self.module.types.get(ty), Some(HirType::Struct { fields, .. }) if fields.is_empty())
+            });
+        if free {
+            if let Some(module) = self.module_import_paths.get(recv).cloned() {
+                self.load_imported_types(&module, &ast::ast::ImportTarget::Single(member.to_string()))?;
             }
-            self.module.types.lookup(member)
-        })?;
-        matches!(self.module.types.get(ty), Some(HirType::Struct { .. } | HirType::Bitfield { .. })).then_some(ty)
+            if let Some(ty) = declared_here(self) {
+                return Ok(Some(ty));
+            }
+        }
+        Err(LowerError::Unsupported(format!(
+            "cannot construct `{recv}.{member}` through the module import `{recv}`: `{member}` names another type in this module"
+        )))
     }
 
     fn static_member_return_type(&self, type_name: &str, member: &str) -> Option<TypeId> {
@@ -1936,7 +1953,7 @@ impl Lowerer {
                     // `use module.{Type}` would; a call of the type's symbol
                     // has nothing to call.
                     // seed_native_module_alias_constructor_2026-12-22
-                    if let Some(struct_ty) = self.qualified_import_constructor_type(recv_name, &target, method) {
+                    if let Some(struct_ty) = self.qualified_import_constructor_type(recv_name, &target, method)? {
                         return self.lower_resolved_constructor(method, struct_ty, args, ctx);
                     }
                     // The call binds the owner's mangled symbol, but the
