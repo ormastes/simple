@@ -84,6 +84,9 @@ val NATIVE_HTTP_WINDOW_HEADER_BYTES: i64 = 32768
 val NATIVE_HTTP_WINDOW_BODY_BYTES: i64 = 65536
 val NATIVE_HTTP_WINDOW_DEADLINE_MS: i64 = 250
 val NATIVE_HTTP_WINDOW_READ_BYTES: i64 = 4096
+# Most bytes one poll moves: the largest request the reader accepts, so a
+# queued request needs one turn and a flooding client cannot hold the frame.
+val NATIVE_HTTP_WINDOW_POLL_BYTES: i64 = NATIVE_HTTP_WINDOW_HEADER_BYTES + NATIVE_HTTP_WINDOW_BODY_BYTES
 val NATIVE_HTTP_WINDOW_WRITE_BYTES: i64 = 4096
 val NATIVE_HTTP_WINDOW_RESPONSE_BYTES: i64 = 262144
 
@@ -205,13 +208,23 @@ pub class NativeWindowRequestReader:
         if self.fd < 0 or now < 0 or now >= self.deadline_ms:
             return NativeWindowRequest.Refused
         val stream = TcpStream.from_accepted_fd(self.fd)
-        match stream.read(NATIVE_HTTP_WINDOW_READ_BYTES):
-            case Ok(chunk):
-                if chunk.len() == 0:
-                    return NativeWindowRequest.Refused
-                self.feed(chunk)
-            # The facade currently reports would-block as a read error.
-            case Err(_): NativeWindowRequest.Pending
+        var taken = 0
+        while taken < NATIVE_HTTP_WINDOW_POLL_BYTES:
+            match stream.read(NATIVE_HTTP_WINDOW_READ_BYTES):
+                case Ok(chunk):
+                    if chunk.len() == 0:
+                        return NativeWindowRequest.Refused
+                    taken = taken + chunk.len()
+                    val fed = self.feed(chunk)
+                    match fed:
+                        case NativeWindowRequest.Pending: ()
+                        case _: return fed
+                    # A short chunk drained the socket: no second read.
+                    if chunk.len() < NATIVE_HTTP_WINDOW_READ_BYTES:
+                        return NativeWindowRequest.Pending
+                # The facade currently reports would-block as a read error.
+                case Err(_): return NativeWindowRequest.Pending
+        NativeWindowRequest.Pending
 
     me feed(chunk: [u8]) -> NativeWindowRequest:
         for byte in chunk:

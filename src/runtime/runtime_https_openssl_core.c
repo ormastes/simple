@@ -204,7 +204,13 @@ static int simple_tls_connect_socket(
     for (address = addresses; address; address = address->ai_next) {
         int flags;
         int connected = 0;
+        /* Close-on-exec: a child started during the request must not hold it. */
+#if defined(SOCK_CLOEXEC)
+        fd = socket(address->ai_family, address->ai_socktype | SOCK_CLOEXEC, address->ai_protocol);
+#else
         fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
         if (fd < 0) continue;
         flags = fcntl(fd, F_GETFL, 0);
         if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {

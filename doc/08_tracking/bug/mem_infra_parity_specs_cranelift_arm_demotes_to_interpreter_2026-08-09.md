@@ -2,7 +2,7 @@
 # mem_infra parity specs: the "cranelift" arm never measured cranelift
 
 - **Filed:** 2026-08-09
-- Status: wait-verify (2026-12-08 ARM64 Linux: `guard_backend_parity_spec.spl` 5/5 PASS including Unix guard-page UAF trap; `harden_backend_parity_spec.spl` 5/6 PASS [interpreter sabotage-off `harden_poison_workload.spl` exits 139 SIGSEGV after `tampered_check=0`]; native-build cranelift parity verification pending). Header corrected 2026-11-25 (`p2w3-al` lane) and aligned with `.sdn` 2026-11-27 (`W2-3`).
+- Status: open (reopened 2026-12-23: guard pages are not implemented on Windows). Earlier: wait-verify (2026-12-08 ARM64 Linux: `guard_backend_parity_spec.spl` 5/5 PASS including Unix guard-page UAF trap; `harden_backend_parity_spec.spl` 5/6 PASS [interpreter sabotage-off `harden_poison_workload.spl` exits 139 SIGSEGV after `tampered_check=0`]; native-build cranelift parity verification pending). Header corrected 2026-11-25 (`p2w3-al` lane) and aligned with `.sdn` 2026-11-27 (`W2-3`).
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
   are GREEN for real reasons; the natively-linked-backend coverage gap is
   SCOPED OUT and recorded below. The interpreter-mode `_native` residual
@@ -435,3 +435,12 @@ Re-ran under Windows seed interpreter (`--mode=interpreter`):
   - `test/01_unit/lib/nogc_sync_mut/io/process_spec_child_explicit_mode_spec.spl`: `11 total, 11 passed, 0 failed` (`RC=0`).
   - `test/01_unit/lib/mem_infra/guard_backend_parity_spec.spl`: `5 total, 3 passed, 2 failed` (`probe-failed` from Windows `mem_guard.rs #[cfg(not(unix))]` stub; `launch-error` cleared).
 - Kept `verification_pending` under `blk_w5_mem_infra_win_parity` awaiting Windows guard-page UAF support (`mem_guard.rs`) and native-build Cranelift parity.
+
+## 2026-12-23 vpclean-ci
+
+Reopened. `mem_guard.rs` has only stubs for Windows (`guard_alloc_sampled`
+returns `None`, `guard_free_sampled` returns `false`), so two examples of
+`guard_backend_parity_spec.spl` fail there (3/5 on 2026-12-19). The demotion
+fault in the title is fixed. Guard pages for Windows are still to be written.
+
+Evidence: `doc/08_tracking/evidence/vpclean_ci_2026-12-23.md`.

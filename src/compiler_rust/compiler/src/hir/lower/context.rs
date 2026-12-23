@@ -148,6 +148,11 @@ pub(super) struct FunctionContext {
     /// `it` bodies) never collide. Only fully resolved, non-conflicting,
     /// non-escaping candidates appear.
     pub inferred_lambda_sigs: HashMap<usize, TypeId>,
+    /// Unannotated `val/var x = arr.pop()` bindings proven to be used only in
+    /// optional-testing positions (`??`, `.?`, `is_some`/`is_none`/`unwrap*`,
+    /// `if val`, `match Some|None`, `== nil`/`!= nil`). Address-keyed by
+    /// `&ast::LetStmt` so shadowed names never collide.
+    pub optionalized_pop_lets: std::collections::HashSet<usize>,
     /// Local slots explicitly declared via immutable `val` `Let` bindings
     /// (excluding function parameters and compiler-synthesized temporaries).
     /// Used to reject mutating array methods like `.push()` in HIR (TODO #1002).
@@ -192,6 +197,7 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
+            optionalized_pop_lets: std::collections::HashSet::new(),
             immutable_val_locals: std::collections::HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
         }
@@ -232,6 +238,7 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
+            optionalized_pop_lets: std::collections::HashSet::new(),
             immutable_val_locals: std::collections::HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
         }
