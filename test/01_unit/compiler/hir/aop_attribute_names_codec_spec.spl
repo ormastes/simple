@@ -7,6 +7,7 @@ field existed is refused instead of read as "no attributes".
 use std.spec.*
 use std.nogc_sync_mut.io.file_ops.{file_read}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.core.parser.{par_had_error_get}
 use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode, hir_codec_header}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_types.{HirModule}
@@ -31,6 +32,21 @@ describe "attribute names in HIR":
         expect(names_of(module, "erase")).to_equal("role")  # oracle: the argument is not kept
         expect(names_of(module, "shut")).to_equal("")
         expect(names_of(module, "plain")).to_equal("")
+
+    it "keeps them whatever word stands between the attribute and the method":
+        for owner in ["class V:\n    s: i64\n\nimpl V:\n", "trait T:\n    fn open(self) -> i64\n\nclass V:\n    s: i64\n\nimpl T for V:\n",
+                "class V:\n    s: i64\n\n", "struct V:\n    s: i64\n\n"]:
+            for word in ["fn", "pub fn", "pub(package) fn", "pri fn", "me", "pub me", "static fn", "pub static fn", "async fn", "pub async fn",
+                    "\"\"\"doc\"\"\"\n    pub fn"]:
+                val module = lowered(owner + "    @first\n    @guarded\n    " + word + " open() -> i64:\n        7\n\n    fn shut() -> i64:\n        0\n")
+                expect(word + ": " + names_of(module, "open")).to_equal(word + ": first,guarded")
+                expect(word + ": " + names_of(module, "shut")).to_equal(word + ": ")
+
+    it "refuses another word there instead of dropping the attribute":
+        for owner in ["class V:\n    s: i64\n\nimpl V:\n", "class V:\n    s: i64\n\n"]:
+            for word in ["unsafe", "extern"]:
+                lowered(owner + "    @guarded\n    " + word + " fn open() -> i64:\n        7\n")
+                expect(word + " {par_had_error_get()}").to_equal(word + " true")
 
     it "keeps the names through encode and decode":
         val restored = hir_module_decode(hir_module_encode(lowered(SOURCE))).unwrap()

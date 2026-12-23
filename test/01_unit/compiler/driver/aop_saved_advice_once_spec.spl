@@ -1,0 +1,26 @@
+"""
+A per-file worker loads the advice module again for each unit it takes. The
+rules of that module count once, else every advice runs once per unit.
+"""
+
+use std.spec.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_aop_injection.{aop_advices_requested}
+
+val GUARD = "fn seen():\n    print \"seen\"\n\non pc\{ execution(* open(..)) \} use seen before priority 50\n"
+
+describe "saved advice":
+    it "counts the rules of a module once however often its HIR is loaded":
+        var driver = CompilerDriver.create(driver_core_compile_options_default())
+        for unit in 0..3:
+            var lowering = HirLowering.new()
+            driver.ctx.hir_modules["guard"] = lowering.lower_module(parse_and_build_module(GUARD, "guard.spl"))
+            driver.ctx.save_aop_inputs("guard")
+        expect(driver.ctx.hir_aop_advices_saved.len()).to_equal(1)
+        # The module is still loaded when the last unit is woven.
+        driver.weave_aop_for_explicit_compilation()
+        expect(aop_advices_requested()).to_equal(1)
+        expect(driver.ctx.has_errors()).to_equal(false)
