@@ -1,6 +1,10 @@
 # Integration specs import product modules that do not exist (2026-11-12)
 
 Status: open
+
+> **Correction 2026-12-23:** the statements below that `git log --all` has no history for these names are wrong. The
+> modules were in the merge commit `e274cd33719` (2026-08-27) and `fcbec1c3b62` set them aside 45 minutes later, because
+> the merged tree did not build. They wait for a decision of the user, see `specs_import_modules_missing_from_tree_2026-12-23.md`.
 Area: src/compiler (HWIR/VHDL codegen modules), src/app/spipe, src/lib std.time
 
 ## Symptom
