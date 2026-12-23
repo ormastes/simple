@@ -54,7 +54,10 @@ Held rows had a condition in words. Each now has the command and the line or fil
 
 The archive defines both functions: `text_byte_facade_exports_prevention_spec` 1/1, 0/1 without the exports.
 `text_byte_facade_native_spec` 1/1 with `S2A`, but on linux `libsimple_rt.a` has both functions too and supplies them, also with
-`SIMPLE_RUNTIME_OWNER=rust`. Missing: a native-all link without `runtime_core_io_exports.c`, the case of the report.
+`SIMPLE_RUNTIME_OWNER=rust`. The current compiler puts
+`runtime_core_io_exports.c` into each hosted link, so no `native-build` decides this row. The archive linked alone with `ld.lld`,
+both names as roots, `-z defs` and `-Map`: exit 0, and the map takes both functions from `libsimple_native_all.a`. Missing: the same
+link on windows x86_64 MSVC, the host of the report. The blocker has the commands.
 
 ## New row: selfhosted_run_for_in_text_yields_empty_elements_2026-12-23
 
