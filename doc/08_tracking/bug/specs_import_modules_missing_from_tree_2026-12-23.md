@@ -1,6 +1,6 @@
 # 223 spec files import a module that is not in the tree
 
-**Status:** open. The set-aside modules wait for a decision of the user; the moved ones can be repaired.
+**Status:** open. The set-aside modules wait for a decision of the user; 41 of the 45 moved imports are repaired; the TRACE32 specs also wait for the user.
 
 A spec whose `use` line names a missing module does not load and executes nothing. Most of these specs are not
 tagged, so they are red. No spec was deleted, tagged or changed for this record.
@@ -13,9 +13,9 @@ directory names are ignored, and skipped directories are allowed. Imports of the
 | Cause | Modules | Specs | of these tagged in-development |
 |---|---|---|---|
 | Set aside on 2026-08-27, never merged again | 134 | 137 | 15 |
-| Moved or renamed, only the import is old | 18 | 42 | 36 |
+| Moved or renamed, only the import was old | 23 | 45 | 37 |
 | Removed on purpose with the `40.mono` pass, 2026-10-31 | 17 | 9 | 0 |
-| Not in the merge commit and not in 57 sampled branches and tags | 55 | 33 | 15 |
+| Not in the merge commit and not in 57 sampled branches and tags | 50 | 30 | 14 |
 | More than one cause | | 2 | 0 |
 
 ## The modules that were set aside
@@ -38,6 +38,48 @@ Both commits are not ancestors of `main` or `release/1.0.0`. They are kept by lo
 `refs/archived-worktrees/*`, which origin does not have. On origin no branch or tag holds them, only pull request refs
 such as `refs/pull/29/head`.
 
+## The moved imports, repaired on 2026-12-23
+
+Only import lines are changed, and 18 checks of the TRACE32 specs (below). No tag was removed and no skip added. Two
+fixtures of `test/fixtures/remote_jit` had the old path too. Runs with the seed on linux aarch64, before: no case.
+
+| spec | passed / failed |
+|---|---|
+| `test_runner_mcdc_transport_spec.spl` | 11 / 0 |
+| `lean_ir_spec.spl` | 3 / 1 |
+| `vhdl_builder_spec.spl` | 4 / 0 |
+| `remote_exec_host_spec.spl` | 82 / 0 |
+| `baremetal_library_host_spec.spl` | 1 / 0 |
+| `mir2_spec.spl`, `mir_spec.spl`, `repro_spec.spl` | 1 / 0, 1 / 0, 67 / 0 |
+| `physics_asteroids_spec.spl` | 5 / 0 |
+| `driver_framework_module_level_sugar_spec.spl` | 6 / 2 |
+| `hardware_spawn_lower_spec.spl` | 50 / 1 |
+
+- `physics_asteroids`, `driver_framework_module_level_sugar` and `hardware_spawn_lower` were listed as "not found". Their
+  modules are in the tree under another path.
+- `driver_framework_module_level_sugar_spec`: "class `DriverManifestAttr` has no field named `dclass`", and the lint does
+  not warn about a module `@driver(...)` without operations.
+- `hardware_spawn_lower_spec`: two returns of the same type without names are reported as a duplicate label with an empty
+  name; the spec expects the error for anonymous returns. `validate_hardware_attr` asks for duplicates first, and two empty
+  names are equal.
+
+- `lean_ir_spec`: the red case calls `emit_typed_theorem`, which does not exist in the plugin.
+- The 32 TRACE32 specs load now. Without a board: 00 has 1 passed and 4 failed; 01 has 5 failed; 02 has 1 passed and 4
+  failed; 10 to 30 stop at the first connection and run no case; 40 and 50 fail (6); the backends pass 18 and fail 14; the
+  modes pass 1 and fail 10. Of the passes, 17 check nothing. 30 cases are red because the helper calls `rt_tcp_connect`,
+  which no runtime has. What a missing board should mean is the user's decision, with a table in
+  `spec_skip_reported_as_pass_2026-11-19.md`. The tags stay until then.
+- 18 checks of these specs could not fail when the board answered with an error, for example
+  `Err(e): expect("eval failed: {e}").to_contain("eval")`. They are red in that case now. Without a board no result changes.
+- The four `std_lib.tooling` specs are not repaired: their modules exist only below `src/compiler_rust/lib/std`.
+- The plugin `src/plugins/backend_vhdl/vhdl/mod.spl` itself imports `plugins.backend_vhdl.vhdl.vhdl_hardware_spawn_lower`.
+  The file is only in `src/compiler/70.backend/backend/vhdl`. The spec takes it from there; the plugin is not changed.
+- `carbon_shared_memory_efficiency_spec.spl` has no import problem but runs no case either: "function arguments: expected
+  Comma, found Assign". `gen`, the name of a parameter in it, is reserved, and that is not the only error.
+
+Checks such as `expect("skipped").to_contain("skip")` cannot fail. 106 are left in these specs; the other 165 in 38 spec
+files are in `specs_compare_a_text_with_itself_2026-12-23.md`.
+
 ## The other causes
 
 - **Moved:** the t32 helpers and the `remote_baremetal` workload (`test/integration`, `test/feature` were renamed),
@@ -46,7 +88,7 @@ such as `refs/pull/29/head`.
   `std_lib.tooling` modules exist only below `src/compiler_rust/lib/std`.
 - **Removed on purpose:** `ab9305d783e` and `99751d3aaa9` removed the callers of the `40.mono` pass. These specs test code
   that no longer exists; whoever owns the pass has to decide about them.
-- **Not found:** the plan that each belongs to still has to be named. "Not found" means not in the merge commit and not in
+- **Not found:** the list names a document for each module that a text search found one for. "Not found" means not in the merge commit and not in
   one branch or tag for every second day from 2026-08-17 on. It does not prove that the module never existed.
 
 ## List
@@ -193,7 +235,7 @@ A module marked A was set aside, B moved, C removed on purpose, D not found.
 - `test/03_system/feature/usage/structured_owner_task_lifecycle_spec.spl`: `std.actor.structured_task_group`, `std.concurrent.structured_task_group`, `std.nogc_async_mut.process_transport.structured_task_group`. In development: Unresolved HIR symbols (StructuredOwnerV1, ActorStructuredTaskGroupV1, StructuredTaskSpecV1, structured_task_w
 - `test/03_system/runtime/hal_mission_critical_policy_spec.spl`: `compiler.common.hal.rt_hal_contract`
 
-### Moved or renamed, only the import is old (42 specs)
+### Moved or renamed, only the import was old (45 specs, 41 repaired)
 
 - `test/01_unit/app/test_runner_mcdc_transport_spec.spl`: `app.test_runner_new.test_executor_parsing`
 - `test/01_unit/compiler/backend/lean_ir_spec.spl`: `compiler.backend.lean_ir`
@@ -237,6 +279,9 @@ A module marked A was set aside, B moved, C removed on purpose, D not found.
 - `test/tmp_repro/mir2_spec.spl`: `compiler.mdsoc.transform.feature.mir_to_backend.entity_view.MirProgram`
 - `test/tmp_repro/mir_spec.spl`: `compiler.mdsoc.transform.feature.backend_to_linker.entity_view.ObjectFileView`, `compiler.mdsoc.transform.feature.hir_to_mir.entity_view.HirView`, `compiler.mdsoc.transform.feature.lexing_to_parsing.entity_view.TokenStreamView`, `compiler.mdsoc.transform.feature.loading_to_parsing.entity_view.LoadedModuleView`, `compiler.mdsoc.transform.feature.mir_to_backend.entity_view.MirDebugInfo`, `compiler.mdsoc.transform.feature.mir_to_backend.entity_view.MirProgram`, `compiler.mdsoc.transform.feature.mir_to_optimizer.entity_view.MirOptView`, `compiler.mdsoc.transform.feature.typing_to_hir.entity_view.TypedAstView`
 - `test/tmp_repro/repro_spec.spl`: `compiler.mdsoc.transform.feature.backend_to_linker.entity_view.ObjectFileView`, `compiler.mdsoc.transform.feature.hir_to_mir.entity_view.HirView`, `compiler.mdsoc.transform.feature.lexing_to_parsing.entity_view.TokenStreamView`, `compiler.mdsoc.transform.feature.loading_to_parsing.entity_view.LoadedModuleView`, `compiler.mdsoc.transform.feature.mir_to_backend.entity_view.MirDebugInfo`, `compiler.mdsoc.transform.feature.mir_to_backend.entity_view.MirProgram`, `compiler.mdsoc.transform.feature.mir_to_optimizer.entity_view.MirOptView`, `compiler.mdsoc.transform.feature.typing_to_hir.entity_view.TypedAstView`
+- `test/01_unit/compiler/vhdl/hardware_spawn_lower_spec.spl`: `plugins.backend_vhdl.vhdl.vhdl_hardware_spawn_lower`
+- `test/03_system/engine/physics_asteroids_spec.spl`: `std.nogc_sync_mut.engine.physics.simple.query.overlap`, `std.nogc_sync_mut.engine.physics.simple.query.raycast2d`
+- `test/03_system/plan_acceptance/driver_framework_module_level_sugar_spec.spl`: `compiler.20.hir.hir_definitions`, `compiler.50.mir.synthetic_driver_codegen`
 
 ### Removed on purpose with the 40.mono pass, 2026-10-31 (9 specs)
 
@@ -250,41 +295,38 @@ A module marked A was set aside, B moved, C removed on purpose, D not found.
 - `test/01_unit/compiler/driver/native_mir_selective_bundle_spec.spl`: `compiler.driver.driver_build.native_mir_selective_bundle_v1`, `compiler.driver.driver_build.native_mir_selective_manifest_envelope_v1`, `compiler.driver.driver_mir_selective_producer_v1`
 - `test/01_unit/compiler/driver/native_mir_selective_worker_spec.spl`: `compiler.driver.driver_build.native_mir_selective_bundle_v1`, `compiler.driver.driver_mir_selective_eligibility_v1`, `compiler.driver.driver_mir_selective_producer_v1`, `compiler.driver.driver_mir_selective_worker_v1`
 
-### Not in the merge commit and not in 57 sampled branches and tags (33 specs)
+### Not in the merge commit and not in 57 sampled branches and tags (30 specs)
 
-- `test/01_unit/app/cli/lsp_query_worker_protocol_spec.spl`: `app.cli.lsp_query_worker`
-- `test/01_unit/app/lifecycle_spec.spl`: `nogc_sync_mut.src.app.config`, `nogc_sync_mut.src.app.lifecycle`, `nogc_sync_mut.src.app.runner`
-- `test/01_unit/app/platform_spec.spl`: `nogc_sync_mut.src.app.config`
-- `test/01_unit/app/test/chrome_component_renderer_parity/performance_spec.spl`: `app.test.chrome_component_renderer_parity.performance`
-- `test/01_unit/app/tooling/probability_utils_spec.spl`: `std.probability_utils`
-- `test/01_unit/app/tooling/todo_parser_spec.spl`: `tooling.ParseError`, `tooling.ParseResult`, `tooling.TodoItem`
-- `test/01_unit/compiler/cache/semantic_phase_live_capability_adapters_v1_spec.spl`: `compiler.driver.cache.gateway.declaration_phase_live_capability_v1`, `compiler.driver.cache.gateway.macro_phase_live_capability_v1`, `compiler.driver.cache.gateway.syntax_phase_live_capability_v1`, `compiler.driver.cache.gateway.trait_phase_live_capability_v1`, `compiler.driver.cache.gateway.type_phase_live_capability_v1`
-- `test/01_unit/compiler/cache/three_payload_worker_admission_v2_spec.spl`: `compiler.driver.cache.gateway.three_payload_compile_coordinator_v2`
-- `test/01_unit/compiler/mdsoc/pipeline_integration_spec.spl`: `compiler.mdsoc.feature.cache.cache_port`
-- `test/01_unit/compiler/perf/demand_compile_counters_spec.spl`: `app.perf.demand_compile_receipt`, `app.spipe.testing`
-- `test/01_unit/compiler/vhdl/hardware_spawn_lower_spec.spl`: `plugins.backend_vhdl.vhdl.vhdl_hardware_spawn_lower`
-- `test/01_unit/hardware/rv32imac/rv32_alu_spec.spl`: `hardware.rv32imac.core.rv32_execute.alu_execute`, `hardware.rv32imac.pkg.rv32_types_pkg`. In development: Imports removed/unimplemented hardware.rv32imac.core.rv32_execute and rv32_types_pkg modules
-- `test/01_unit/hardware/rv32imac/rv32_muldiv_spec.spl`: `hardware.rv32imac.ext.rv32_muldiv.muldiv_execute`, `hardware.rv32imac.pkg.rv32_types_pkg`. In development: Imports removed/unimplemented hardware.rv32imac.ext.rv32_muldiv and rv32_types_pkg modules
-- `test/01_unit/hardware/rv32imac/rv32_pipeline_spec.spl`: `hardware.rv32imac.core.rv32_pipeline_ctrl`, `hardware.rv32imac.pkg.rv32_types_pkg`. In development: Imports removed/unimplemented hardware.rv32imac.* pipeline and types modules
-- `test/01_unit/hardware/rv32imac/rv32_regfile_spec.spl`: `hardware.rv32imac.core.rv32_regfile.Rv32RegFile`. In development: Imports removed/unimplemented hardware.rv32imac.core.rv32_regfile module
-- `test/01_unit/lib/debug/remote/t32_ffi/t32_version_detect_spec.spl`: `std.debug.remote.t32_ffi.t32_execute`, `std.debug.remote.t32_ffi.t32_notify`, `std.debug.remote.t32_ffi.t32_version_detect`. In development: doc/08_tracking/bug/lib_specs_import_133_modules_that_do_not_exist_2026-08-04.md — missing std.debug.remote.t3
-- `test/01_unit/os/drivers/audio/hda_pcm_pack_spec.spl`: `std.common.audio.pcm_i16`. In development: no reason given
-- `test/02_integration/app/demand_compile_profile_integration_spec.spl`: `app.compiler_service.demand_profile`, `app.mcp.demand_compile_profile`, `app.simple_lsp_mcp.demand_compile_profile`, `app.test_daemon.demand_profile`
-- `test/02_integration/compiler/demand_compile_observability_integration_spec.spl`: `app.perf.demand_compile_receipt`, `app.spipe.testing`. In development: Imports unimplemented app.perf.demand_compile_receipt module
-- `test/02_integration/hardware/rv32gc/rv32_linux_platform_contract_spec.spl`: `hardware.rv32gc.top.rv32_soc`. In development: Imports unimplemented hardware.rv32gc.* modules (src/hardware/rv32gc does not exist)
-- `test/02_integration/hardware/rv32imac/rv32_core_smoke_spec.spl`: `hardware.rv32gc.core.rv32_regfile.Rv32RegFile`. In development: Imports unimplemented hardware.rv32gc.* modules (src/hardware/rv32gc does not exist)
-- `test/02_integration/hardware/rv32imac/rv32_hello_world_spec.spl`: `hardware.rv32gc.mem.rv32_bus.Rv32Bus`, `hardware.rv32gc.mem.rv32_ram.Rv32Ram`, `hardware.rv32gc.periph.rv32_clint.Rv32Clint`, `hardware.rv32gc.periph.rv32_uart`. In development: Imports unimplemented hardware.rv32gc.* modules (src/hardware/rv32gc does not exist)
-- `test/02_integration/lib/std/doctest/discovery_spec.spl`: `std.doctest.discovery`. In development: no reason given
-- `test/02_integration/rv32_multi_backend_boot_spec.spl`: `test.helpers.riscv_encode`, `timing.hybrid_sim`, `timing.types`. In development: Imports nonexistent test.helpers.riscv_encode helper module
-- `test/03_system/coverage/coverage_build_spec.spl`: `compiler.driver.build.coverage`. In development: Imports nonexistent compiler.driver.build.coverage (src/compiler/80.driver/build/ does not exist on release/1.
-- `test/03_system/engine/physics_asteroids_spec.spl`: `std.nogc_sync_mut.engine.physics.simple.query.overlap`, `std.nogc_sync_mut.engine.physics.simple.query.raycast2d`
-- `test/03_system/infrastructure/perf_optimization_spec.spl`: `lib.common.collections.persistent_dict`, `lib.common.collections.persistent_vec`
-- `test/03_system/lib/database/postgres_mimic_server_spec.spl`: `std.database.deployment`
-- `test/03_system/performance/persistent_collections_mir_opt_perf_spec.spl`: `lib.common.collections.persistent_dict`, `lib.common.collections.persistent_vec`
-- `test/03_system/plan_acceptance/driver_framework_module_level_sugar_spec.spl`: `compiler.20.hir.hir_definitions`, `compiler.50.mir.synthetic_driver_codegen`. In development: no reason given
-- `test/03_system/security/security_aop_spec.spl`: `common.ui.capability_config`
-- `test/05_perf/compiler/demand_compile_pipeline_perf_spec.spl`: `app.spipe.testing`
-- `test/05_perf/simple_cross_language_perf_acceptance_v1_spec.spl`: `app.test.l10_collector.contracts`, `app.test.l10_collector.protocol`. In development: Imports app.test.* excluded from compilation by driver_entry_closure_core.
+- `test/01_unit/app/cli/lsp_query_worker_protocol_spec.spl`: `app.cli.lsp_query_worker` No plan names it.
+- `test/01_unit/app/lifecycle_spec.spl`: `nogc_sync_mut.src.app.config`, `nogc_sync_mut.src.app.lifecycle`, `nogc_sync_mut.src.app.runner` No plan names it.
+- `test/01_unit/app/platform_spec.spl`: `nogc_sync_mut.src.app.config` No plan names it.
+- `test/01_unit/app/test/chrome_component_renderer_parity/performance_spec.spl`: `app.test.chrome_component_renderer_parity.performance` No plan names it.
+- `test/01_unit/app/tooling/probability_utils_spec.spl`: `std.probability_utils` Named in: `doc/01_research/compiler/duplication/phase1_stdlib_utils_duplicates.md`.
+- `test/01_unit/app/tooling/todo_parser_spec.spl`: `tooling.ParseError`, `tooling.ParseResult`, `tooling.TodoItem` Named in: `doc/05_design/app/ui/markdown_todo_skip_design.md`.
+- `test/01_unit/compiler/cache/semantic_phase_live_capability_adapters_v1_spec.spl`: `compiler.driver.cache.gateway.declaration_phase_live_capability_v1`, `compiler.driver.cache.gateway.macro_phase_live_capability_v1`, `compiler.driver.cache.gateway.syntax_phase_live_capability_v1`, `compiler.driver.cache.gateway.trait_phase_live_capability_v1`, `compiler.driver.cache.gateway.type_phase_live_capability_v1` Named in: `doc/03_plan/release/1.0.0/completion_s1_frontend_source_routes_2026-12-09.sdn`.
+- `test/01_unit/compiler/cache/three_payload_worker_admission_v2_spec.spl`: `compiler.driver.cache.gateway.three_payload_compile_coordinator_v2` No plan names it.
+- `test/01_unit/compiler/mdsoc/pipeline_integration_spec.spl`: `compiler.mdsoc.feature.cache.cache_port` No plan names it.
+- `test/01_unit/compiler/perf/demand_compile_counters_spec.spl`: `app.perf.demand_compile_receipt`, `app.spipe.testing` Named in: `doc/03_plan/agent_tasks/demand_driven_smf_compile_pipeline.md`.
+- `test/01_unit/hardware/rv32imac/rv32_alu_spec.spl`: `hardware.rv32imac.core.rv32_execute.alu_execute`, `hardware.rv32imac.pkg.rv32_types_pkg`. In development: Imports removed/unimplemented hardware.rv32imac.core.rv32_execute and rv32_types_pkg modules Named in: `doc/01_research/domain/riscv_gen2_production_audit_2026-07-27.md`.
+- `test/01_unit/hardware/rv32imac/rv32_muldiv_spec.spl`: `hardware.rv32imac.ext.rv32_muldiv.muldiv_execute`, `hardware.rv32imac.pkg.rv32_types_pkg`. In development: Imports removed/unimplemented hardware.rv32imac.ext.rv32_muldiv and rv32_types_pkg modules Named in: `doc/01_research/domain/riscv_gen2_production_audit_2026-07-27.md`.
+- `test/01_unit/hardware/rv32imac/rv32_pipeline_spec.spl`: `hardware.rv32imac.core.rv32_pipeline_ctrl`, `hardware.rv32imac.pkg.rv32_types_pkg`. In development: Imports removed/unimplemented hardware.rv32imac.* pipeline and types modules Named in: `doc/01_research/domain/riscv_gen2_production_audit_2026-07-27.md`.
+- `test/01_unit/hardware/rv32imac/rv32_regfile_spec.spl`: `hardware.rv32imac.core.rv32_regfile.Rv32RegFile`. In development: Imports removed/unimplemented hardware.rv32imac.core.rv32_regfile module Named in: `doc/01_research/domain/riscv_gen2_production_audit_2026-07-27.md`.
+- `test/01_unit/lib/debug/remote/t32_ffi/t32_version_detect_spec.spl`: `std.debug.remote.t32_ffi.t32_execute`, `std.debug.remote.t32_ffi.t32_notify`, `std.debug.remote.t32_ffi.t32_version_detect`. In development: doc/08_tracking/bug/lib_specs_import_133_modules_that_do_not_exist_2026-08-04.md — missing std.debug.remote.t3 No plan names it.
+- `test/01_unit/os/drivers/audio/hda_pcm_pack_spec.spl`: `std.common.audio.pcm_i16`. In development: no reason given No plan names it.
+- `test/02_integration/app/demand_compile_profile_integration_spec.spl`: `app.compiler_service.demand_profile`, `app.mcp.demand_compile_profile`, `app.simple_lsp_mcp.demand_compile_profile`, `app.test_daemon.demand_profile` Named in: `doc/03_plan/agent_tasks/demand_driven_smf_compile_pipeline.md`.
+- `test/02_integration/compiler/demand_compile_observability_integration_spec.spl`: `app.perf.demand_compile_receipt`, `app.spipe.testing`. In development: Imports unimplemented app.perf.demand_compile_receipt module Named in: `doc/03_plan/agent_tasks/demand_driven_smf_compile_pipeline.md`.
+- `test/02_integration/hardware/rv32gc/rv32_linux_platform_contract_spec.spl`: `hardware.rv32gc.top.rv32_soc`. In development: Imports unimplemented hardware.rv32gc.* modules (src/hardware/rv32gc does not exist) Named in: `doc/01_research/domain/riscv_gen2_production_audit_2026-07-27.md`.
+- `test/02_integration/hardware/rv32imac/rv32_core_smoke_spec.spl`: `hardware.rv32gc.core.rv32_regfile.Rv32RegFile`. In development: Imports unimplemented hardware.rv32gc.* modules (src/hardware/rv32gc does not exist) Named in: `doc/01_research/domain/riscv_gen2_production_audit_2026-07-27.md`.
+- `test/02_integration/hardware/rv32imac/rv32_hello_world_spec.spl`: `hardware.rv32gc.mem.rv32_bus.Rv32Bus`, `hardware.rv32gc.mem.rv32_ram.Rv32Ram`, `hardware.rv32gc.periph.rv32_clint.Rv32Clint`, `hardware.rv32gc.periph.rv32_uart`. In development: Imports unimplemented hardware.rv32gc.* modules (src/hardware/rv32gc does not exist) Named in: `doc/01_research/domain/riscv_gen2_production_audit_2026-07-27.md`.
+- `test/02_integration/lib/std/doctest/discovery_spec.spl`: `std.doctest.discovery`. In development: no reason given Named in: `doc/03_plan/app/spipe/sspec_traceability_migration_map.md`.
+- `test/02_integration/rv32_multi_backend_boot_spec.spl`: `test.helpers.riscv_encode`, `timing.hybrid_sim`, `timing.types`. In development: Imports nonexistent test.helpers.riscv_encode helper module Named in: `doc/03_plan/agent_tasks/simple_os_rv64_native_build_timeout.md`.
+- `test/03_system/coverage/coverage_build_spec.spl`: `compiler.driver.build.coverage`. In development: Imports nonexistent compiler.driver.build.coverage (src/compiler/80.driver/build/ does not exist on release/1. Named in: `doc/02_requirements/language/features/coverage_system_tests.md`.
+- `test/03_system/infrastructure/perf_optimization_spec.spl`: `lib.common.collections.persistent_dict`, `lib.common.collections.persistent_vec` Named in: `doc/01_research/compiler/performance/performance_optimization_plan.md`.
+- `test/03_system/lib/database/postgres_mimic_server_spec.spl`: `std.database.deployment` Named in: `doc/01_research/local/postgres_mimic_server.md`.
+- `test/03_system/performance/persistent_collections_mir_opt_perf_spec.spl`: `lib.common.collections.persistent_dict`, `lib.common.collections.persistent_vec` Named in: `doc/01_research/compiler/performance/performance_optimization_plan.md`.
+- `test/03_system/security/security_aop_spec.spl`: `common.ui.capability_config` No plan names it.
+- `test/05_perf/compiler/demand_compile_pipeline_perf_spec.spl`: `app.spipe.testing` Named in: `doc/03_plan/agent_tasks/demand_driven_smf_compile_pipeline.md`.
+- `test/05_perf/simple_cross_language_perf_acceptance_v1_spec.spl`: `app.test.l10_collector.contracts`, `app.test.l10_collector.protocol`. In development: Imports app.test.* excluded from compilation by driver_entry_closure_core. No plan names it.
 
 ### More than one cause (2 specs)
 
