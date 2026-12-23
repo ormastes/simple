@@ -39,3 +39,16 @@ WAIT_VERIFY: qualify this independent reset obligation only after explicit runti
   - Explicit `--mode=interpreter`: `RC=1`, `error[E1002]: function '_mutex_handle_or_abort' not found`
   - Default `run` and `SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`: `RC=21`, emitted `[engine-demotion] reason=hybrid-interp-splice`, and `run_check` returned `E-REPO-HYGIENE` with `semantic_complete=false`.
 - Remains blocked pending admitted pure-Simple native runner execution yielding exact CLI success JSON, final marker, exit 0, and clean stderr. Evidence: [doc/08_tracking/evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md](../evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md).
+
+## Verification note 2026-12-23 (Lane A3)
+
+- **Disposition:** HOLD `verification_pending` (`source_sha=6d003c129ec`, `linux_aarch64`, tip seed, no `bin/release/` native runner present).
+- Confirmed `src/app/check/main.spl:238` calls `core_token_text_intern_reset()` after `lexer_release_parse_source_globals()`, and `src/compiler/10.frontend/core/lexer_struct.spl` tags `core_token_text_intern_owner_tag` by allocator owner key.
+- Frontend unit specs (`--mode=interpreter`): all 3 now PASS:
+  - `token_intern_owner_lifetime_spec.spl`: **6/6 PASS** (`RC=0`)
+  - `parse_scratch_scope_owner_spec.spl`: **5/5 PASS** (`RC=0`)
+  - `persistent_parse_owner_contract_spec.spl`: **5/5 PASS** (`RC=0`, up from 3/5 on 2026-12-22)
+- Authored probe `test/native_check_token_interner_teardown/main.spl` (with `fixture.spl`):
+  - `--mode=interpreter`: `RC=1`, `error[E1002]: function '_mutex_handle_or_abort' not found` (private helper in `src/lib/nogc_sync_mut/concurrent/mutex.spl:60`).
+  - `SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`: emitted `[engine-demotion] reason=hybrid-interp-splice` and killed (`RC=137`) by `MemoryMax=4G` after 60s.
+- Still blocked pending an admitted pure-Simple native runner yielding exact CLI success JSON, final marker, exit 0, and clean stderr.
