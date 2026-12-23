@@ -18,6 +18,7 @@ clang and run. An answer is the value as an i64, so 16777216 is the f32 sum of
 16777216.0 and 1.0, and 16777217 the f64 sum.
 """
 use std.spec.{describe, it, expect, step}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
 use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -85,17 +86,24 @@ fn fl_native(source: text, name: text, count: i64, level: OptLevel) -> text:
 fn fl_both(name: text, functions: text, answers: [text]) -> text:
     fl_both_at(name, functions, answers, OptLevel.NoOpt)
 
-fn fl_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
-    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+fn fl_answer_fn(functions: text, answers: [text]) -> text:
+    """`functions` plus `answer(k)`, which returns the k-th answer."""
     var program = functions + "\npub fn answer(k: i64) -> i64:\n"
-    var line = "fn main() -> text:\n    \""
     var i = 0
     for answer in answers:
         program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
-        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
         i = i + 1
-    program = program + "    0 - 1\n\n"
-    fl_interpret(program + line + "\"\n") + " | " + fl_native(program, name, answers.len(), level)
+    program + "    0 - 1\n\n"
+
+fn fl_interpreted(functions: text, answers: [text]) -> text:
+    """All answers as printed by an interpreted `main`."""
+    var line = "fn main() -> text:\n    \""
+    for i in 0..answers.len():
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+    fl_interpret(fl_answer_fn(functions, answers) + line + "\"\n")
+
+fn fl_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    fl_interpreted(functions, answers) + " | " + fl_native(fl_answer_fn(functions, answers), name, answers.len(), level)
 
 
 fn fl_twice(expected: text) -> text:
@@ -115,7 +123,12 @@ val UO_FNS = "fn quo(a: u64, b: u64) -> i64:\n    (a / b) as i64\n\n" +
     "fn gt(a: u64, b: u64) -> bool:\n    a > b\n\n" +
     "fn ge(a: u64, b: u64) -> bool:\n    a >= b\n\n"
 
-val FL_PRE = "fn ev() -> i32:\n    0 - 2000000000\n\nfn gv() -> f32:\n    16777216.0\n\nfn dv() -> f64:\n    1.0\n\nfn tenth() -> f32:\n    0.1 as f32\n\nfn yes(c: bool) -> i64:\n    if c:\n        return 1\n    0\n\n"
+val FL_PRE = "fn ev() -> i32:\n    0 - 2000000000\n\nfn gv() -> f32:\n    16777216.0\n\nfn dv() -> f64:\n    1.0\n\nfn tenth() -> f32:\n    0.1\n\nfn yes(c: bool) -> i64:\n    if c:\n        return 1\n    0\n\n"
+
+# The part of FL_SLOTS that needs no runtime: the clang harness links none.
+val FL_SCALAR = "fn eq(a: f32) -> bool:\n    a == 0.1\n\nfn decl() -> bool:\n    val x: f32 = 0.1\n    x == 0.1\n\nfn asg() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == 0.1\n\nfn cmpd() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\nfn eqt(a: f32) -> bool:\n    a == tenth()\n\nfn a0() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == tenth()\n\nfn a1() -> bool:\n    var x: f32 = 0.1\n    x == 0.1\n\nfn a7() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\n"
+
+val FL_SLOTS = "struct P:\n    v: f32\n\nfn eq(a: f32) -> bool:\n    a == 0.1\n\nfn decl() -> bool:\n    val x: f32 = 0.1\n    x == 0.1\n\nfn asg() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == 0.1\n\nfn fld() -> bool:\n    val p = P(v: 0.1)\n    p.v == 0.1\n\nfn fldset() -> bool:\n    var p = P(v: 0.5)\n    p.v = 0.1\n    p.v == 0.1\n\nfn arr() -> bool:\n    val xs: [f32] = [0.1, 0.2]\n    xs[0] == 0.1\n\nfn psh() -> bool:\n    var ys: [f32] = []\n    ys.push(0.1)\n    ys[0] == 0.1\n\nfn sto() -> bool:\n    var ys: [f32] = [0.5]\n    ys[0] = 0.1\n    ys[0] == 0.1\n\nfn dic() -> bool:\n    val d: {{text: f32}} = {{\"k\": 0.1}}\n    d[\"k\"] == 0.1\n\nfn dset() -> bool:\n    var e: {{text: f32}} = {{}}\n    e[\"k\"] = 0.1\n    e[\"k\"] == 0.1\n\nfn tup() -> bool:\n    val t: (f32, i64) = (0.1, 1)\n    t.0 == 0.1\n\nfn opt() -> bool:\n    val o: f32? = 0.1\n    (o ?? 0.5f32) == 0.1\n\nfn cmpd() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\nfn d64() -> bool:\n    val d: {{text: f64}} = {{\"k\": 0.1}}\n    val x: f64 = 0.1\n    d[\"k\"] == x\n\nfn eqt(a: f32) -> bool:\n    a == tenth()\n\nfn a0() -> bool:\n    var x: f32 = 0.5\n    x = 0.1\n    x == tenth()\n\nfn a1() -> bool:\n    var x: f32 = 0.1\n    x == 0.1\n\nfn a3() -> bool:\n    var p = P(v: 0.5)\n    p.v = 0.1\n    p.v == tenth()\n\nfn a4() -> bool:\n    var ys: [f32] = []\n    ys.push(0.1)\n    ys[0] == tenth()\n\nfn a5() -> bool:\n    val d: {{text: f32}} = {{\"k\": 0.1}}\n    d[\"k\"] == tenth()\n\nfn a6() -> bool:\n    val t: (f32, i64) = (0.1, 1)\n    t.0 == tenth()\n\nfn a7() -> i64:\n    var a: f32 = 16777216.0\n    a += 1.0\n    a as i64\n\nfn a8() -> bool:\n    val p = P(v: tenth())\n    p.v == 0.1\n\nfn a9() -> bool:\n    val ys: [f32] = [tenth()]\n    ys[0] == 0.1\n\nfn a10() -> bool:\n    val d: {{text: f32}} = {{\"k\": tenth()}}\n    d[\"k\"] == 0.1\n\nfn a11() -> bool:\n    val t: (f32, i64) = (tenth(), 1)\n    t.0 == 0.1\n\nfn a12() -> bool:\n    val o: f32? = tenth()\n    (o ?? 0.5f32) == 0.1\n\nfn a13() -> bool:\n    val o: f32? = 0.1\n    (o ?? 0.5f32) == tenth()\n\n"
 
 fn fl_run(name: text, answers: [text]) -> text:
     fl_both(name, FL_PRE, answers)
@@ -145,6 +158,49 @@ describe "a plain float literal beside an f32":
 
     it "compares as f32":
         expect(fl_run("fl_cmp", ["yes(tenth() == 0.1)", "yes(0.1 == tenth())", "yes(tenth() != 0.1)", "yes(tenth() < 0.1)", "yes(tenth() <= 0.1)", "yes(tenth() > 0.1)", "yes(tenth() >= 0.1)"])).to_equal("1 1 0 0 1 0 1 | 1 1 0 0 1 0 1")
+
+describe "a plain literal that enters an f32 slot is the f32 value":
+    # The slot kept the f64 bits of 0.1 while the literal beside `==` is an
+    # f32 since decision 13: `val x: f32 = 0.1; x == 0.1` was false.
+    it "in a declaration, an assignment, a parameter, a return and a compound assignment":
+        expect(fl_both("fl_slot_a", FL_PRE + FL_SCALAR, ["yes(decl())", "yes(asg())", "yes(eq(0.1))", "yes(tenth() == 0.1)", "yes(a0())", "yes(a1())", "yes(eqt(0.1))", "cmpd()", "a7()"])).to_equal(fl_twice("1 1 1 1 1 1 1 16777216 16777216"))
+
+    # Structs, arrays, dicts, tuples and optionals need the runtime, which the
+    # clang harness does not link: these run on the interpreter here.
+    it "in a field, by constructor and by assignment":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(fld())", "yes(fldset())", "yes(a3())", "yes(a8())"])).to_equal("1 1 1 1")
+
+    it "in an array: literal, push and index store":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(arr())", "yes(psh())", "yes(sto())", "yes(a4())", "yes(a9())"])).to_equal("1 1 1 1 1")
+
+    it "in a dict, a tuple and an optional":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(dic())", "yes(dset())", "yes(a5())", "yes(a10())", "yes(tup())", "yes(a6())", "yes(a11())", "yes(opt())", "yes(a12())", "yes(a13())"])).to_equal("1 1 1 1 1 1 1 1 1 1")
+
+    it "and a dict of f64 stays exact":
+        expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(d64())"])).to_equal("1")
+
+fn fl_check_errors(function: text) -> i64:
+    """Errors of an explicit check for one function."""
+    simple_semantic_check_source("struct P:\n    v: f32\n\nfn tk(a: f32) -> f32:\n    a\n\n" + function + "\n", "fc.spl").diagnostics.len()
+
+describe "an explicit check takes a plain literal in an f32 slot":
+    it "in a declaration, an assignment, an argument, a field and a return":
+        expect(fl_check_errors("fn c() -> f32:\n    val x: f32 = 0.1\n    x")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    var x: f32 = 0.5\n    x = -0.25\n    x")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    tk(0.5)")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    val p = P(v: 0.5)\n    p.v")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    0.5")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    return 0.5")).to_equal(0)
+
+    it "in an array, a tuple, an optional and a dict":
+        expect(fl_check_errors("fn c() -> i64:\n    val xs: [f32] = [0.5, -1.5]\n    xs.len()")).to_equal(0)
+        expect(fl_check_errors("fn c() -> [f32]:\n    [0.5, 1.5]")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    val t: (f32, i64) = (0.5, 1)\n    t.0")).to_equal(0)
+        expect(fl_check_errors("fn c() -> f32:\n    val o: f32? = 0.5\n    o ?? 0.25f32")).to_equal(0)
+        expect(fl_check_errors("fn c() -> i64:\n    val d: \{text: f32\} = \{\"k\": 0.5\}\n    d.len()")).to_equal(0)
+
+    it "and still refuses it in an integer slot":
+        expect(fl_check_errors("fn c() -> i32:\n    val x: i32 = 0.5\n    x")).to_equal(1)
 
 describe "an integer literal beside an f32":
     it "is f32":
