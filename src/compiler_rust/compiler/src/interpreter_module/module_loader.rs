@@ -3776,6 +3776,51 @@ mod private_fn_visibility_tests {
         assert!(check("scripts/check/tool.spl").is_err());
     }
 
+    /// private_stdlib_imports_refused_outside_baseline_checkout_2026-12-23: a
+    /// package has no `.git`; its baseline excuses only its own files.
+    #[test]
+    fn package_baseline_excuses_only_the_packages_own_files() {
+        let base = std::env::temp_dir().join(format!("simple_pkg_baseline_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let put = |rel: &str, text: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for pkg in ["pkg", "repo/pkg"] {
+            put(&format!("{pkg}/{}", super::PRIVATE_IMPORT_BASELINE), "src/lib/a/p.spl|listed\n");
+            put(&format!("{pkg}/src/lib/a/p.spl"), "");
+            put(&format!("{pkg}/src/lib/b/u.spl"), "");
+        }
+        put("repo/.git/HEAD", "");
+        put("pkg/examples/e.spl", "");
+        put("pkg/main.spl", "");
+        put("user/main.spl", "");
+        let allowed = |module: &str, name: &str, importer: &str| {
+            super::check_private_use_name_list(
+                &[name.to_string()],
+                Some(&base.join(importer)),
+                &base.join(module),
+                "lib.a.p",
+                &provided_with_private(&["listed", "unlisted"]),
+            )
+            .is_ok()
+        };
+        let module = "pkg/src/lib/a/p.spl";
+        assert!(allowed(module, "listed", "pkg/src/lib/b/u.spl"));
+        assert!(allowed(module, "listed", "pkg/examples/e.spl"));
+        assert!(!allowed(module, "unlisted", "pkg/src/lib/b/u.spl"));
+        assert!(!allowed(module, "listed", "user/main.spl"));
+        assert!(!allowed(module, "listed", "pkg/main.spl"));
+        assert!(!allowed("repo/pkg/src/lib/a/p.spl", "listed", "repo/pkg/src/lib/b/u.spl"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("user/main.spl"), base.join("pkg/examples/link.spl")).unwrap();
+            assert!(!allowed(module, "listed", "pkg/examples/link.spl"));
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn same_directory_sibling_and_pub_names_are_allowed() {
         let u = use_of("use app.lib_mod.{secret_helper}
