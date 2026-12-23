@@ -1,0 +1,143 @@
+"""
+## Purpose and audience
+Purpose: Pin that reading one value of a font does not copy the font. In a
+compiled program `val blob = font.blob` is a full copy that nothing frees, so
+one metrics read per glyph kept the whole file per glyph. Also pin that a glyph
+outline costs in proportion to its points, not to their square.
+Audience: maintainers of the Skia font tables and the text shaper.
+## Operator workflow
+Run it compiled: the interpreter owns its arrays by value, its counter does
+not move and the limits hold there without saying anything.
+## Compatibility and limitations
+Counts array buffers only (`heap_array_capacity_bytes`), not object headers.
+The font is a list of small hand-made tables in a buffer of 1 MiB.
+"""
+# @req: REQ-LIB-SKIA_RASTER_PRIMS-001
+# @cover src/lib/skia/feature/glyph/ot_parser_metrics.spl 60%
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+use std.common.encoding.sfnt.{OtFont, OtTable}
+use std.skia.feature.glyph.ot_parser_fvar.{parse_avar_mapping}
+use std.skia.feature.glyph.ot_parser_glyf.{parse_glyf_simple}
+use std.skia.feature.glyph.ot_parser_gvar.{parse_gvar}
+use std.skia.feature.glyph.ot_parser_layout.{parse_gsub_skeleton, parse_gpos_skeleton, parse_gdef_glyph_class, select_gsub_lookup_plan}
+use std.skia.feature.glyph.ot_parser_metrics.{parse_hmtx}
+
+fn put16(mut blob: [u8], at: i64, value: i64):
+    blob[at] = ((value >> 8) & 255) as u8
+    blob[at + 1] = (value & 255) as u8
+
+fn layout_table(mut blob: [u8], at: i64):
+    # version 1.0; script, feature and lookup list, all empty
+    put16(blob, at, 1)
+    put16(blob, at + 4, 10)
+    put16(blob, at + 6, 12)
+    put16(blob, at + 8, 14)
+
+fn big_font() -> OtFont:
+    var blob: [u8] = [0u8; 1048576]
+    put16(blob, 1000, 500)
+    put16(blob, 1002, 7)
+    layout_table(blob, 2000)
+    layout_table(blob, 3000)
+    put16(blob, 4000, 1)
+    put16(blob, 5000, 1)
+    put16(blob, 6000, 1)
+    OtFont(blob: blob, tables: [
+        OtTable(tag: 1752003704u32, offset: 1000u32, length: 8u32),
+        OtTable(tag: 1196643650u32, offset: 2000u32, length: 100u32),
+        OtTable(tag: 1196445523u32, offset: 3000u32, length: 100u32),
+        OtTable(tag: 1195656518u32, offset: 4000u32, length: 100u32),
+        OtTable(tag: 1635148146u32, offset: 5000u32, length: 100u32),
+        OtTable(tag: 1735811442u32, offset: 6000u32, length: 100u32)])
+
+fn advance_of(font: OtFont) -> i64:
+    match parse_hmtx(font, 1u32, 0u32):
+        case Some(m): return m.advance_width.to_i64()
+        case None: return -1
+
+fn read_once(font: OtFont, table: i64) -> i64:
+    if table == 0: return advance_of(font)
+    if table == 1: return parse_gsub_skeleton(font).len()
+    if table == 2: return parse_gpos_skeleton(font).len()
+    if table == 3: return select_gsub_lookup_plan(font, 1818326126u32, 0u32, []).lookup_indices.len()
+    if table == 4:
+        parse_gdef_glyph_class(font, 3u32)
+        return 0
+    if table == 5: return (parse_avar_mapping(font, 0u32, 0.5) * 100.0) as i64
+    match parse_gvar(font):
+        case Some(gvar): return gvar.glyph_count.to_i64()
+        case None: return -1
+
+fn kept_per_read(table: i64) -> i64:
+    val font = big_font()
+    val before: i64 = heap_array_capacity_bytes()
+    var i: i64 = 0
+    while i < 4:
+        read_once(font, table)
+        i = i + 1
+    val after: i64 = heap_array_capacity_bytes()
+    val kept: i64 = (after - before) / 4
+    print "kept per read of table {table}: {kept}"
+    kept
+
+fn answer_of(table: i64) -> i64:
+    read_once(big_font(), table)
+
+fn glyph_font(points: i64) -> OtFont:
+    """One contour of `points` on-curve points, each 3 right and 5 up."""
+    var blob: [u8] = [0u8; 12 + 2 + points * 5]
+    put16(blob, 0, 1)
+    put16(blob, 10, points - 1)
+    var i: i64 = 0
+    while i < points:
+        blob[14 + i] = 1u8
+        put16(blob, 14 + points + i * 2, 3)
+        put16(blob, 14 + points * 3 + i * 2, 5)
+        i = i + 1
+    val size: u32 = blob.len() as u32
+    OtFont(blob: blob, tables: [OtTable(tag: 1735162214u32, offset: 0u32, length: size)])
+
+fn segments_of(font: OtFont) -> i64:
+    match parse_glyf_simple(font, 0u32):
+        case Some(path): return path.segments.len()
+        case None: return -1
+
+fn kept_per_outline(points: i64) -> i64:
+    val font = glyph_font(points)
+    segments_of(font)
+    val before: i64 = heap_array_capacity_bytes()
+    segments_of(font)
+    val after: i64 = heap_array_capacity_bytes()
+    val kept: i64 = after - before
+    print "kept per outline of {points} points: {kept}"
+    kept
+
+describe "Reading a font does not copy it":
+    it "reads one glyph's metrics without keeping the font":
+        expect(answer_of(0)).to_equal(500)
+        expect(kept_per_read(0)).to_be_less_than(65536)
+
+    it "reads the substitution and positioning tables without keeping the font":
+        expect(kept_per_read(1)).to_be_less_than(65536)
+        expect(kept_per_read(2)).to_be_less_than(65536)
+
+    it "selects lookups without keeping the font":
+        expect(kept_per_read(3)).to_be_less_than(65536)
+
+    it "reads the glyph class without keeping the font":
+        expect(kept_per_read(4)).to_be_less_than(65536)
+
+    it "reads the variation tables without keeping the font":
+        expect(answer_of(5)).to_equal(50)
+        expect(answer_of(6)).to_equal(0)
+        expect(kept_per_read(5)).to_be_less_than(65536)
+        expect(kept_per_read(6)).to_be_less_than(65536)
+
+describe "Building a glyph outline":
+    it "costs in proportion to its points":
+        expect(segments_of(glyph_font(400))).to_be_greater_than(399)
+        val small = kept_per_outline(100)
+        val large = kept_per_outline(400)
+        expect(large).to_be_less_than(small * 6)
