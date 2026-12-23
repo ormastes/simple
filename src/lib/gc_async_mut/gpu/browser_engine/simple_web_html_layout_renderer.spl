@@ -12,6 +12,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry
 use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
     simple_web_paint_transforms_build, simple_web_paint_transform_on, simple_web_transform_clips,
     simple_web_transform_rect, simple_web_transform_round}
+use common.ui.draw_ir_round_clip.{DRAW_IR_ROUND_CLIP, draw_ir_round_clip_map, draw_ir_round_clip_value, draw_ir_round_clip_with}
+use std.gc_async_mut.gpu.browser_engine.simple_web_round_clip.{simple_web_round_clip_commands, simple_web_round_clip_node_commands}
 use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform_commands.{simple_web_transform_commands}
 use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform_raster.{simple_web_raster_layout}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{css_transform_set}
@@ -630,7 +632,8 @@ fn _simple_web_backdrop_root_split(
                 prop.key == "border-top-right-radius" or
                 prop.key == "border-bottom-right-radius" or
                 prop.key == "border-bottom-left-radius" or
-                prop.key == "device-space"
+                prop.key == "device-space" or
+                prop.key == DRAW_IR_ROUND_CLIP
             ):
                 backdrop_props.push(prop)
             rest.push(prop)
@@ -661,6 +664,16 @@ fn _simple_web_draw_ir_translate_command(
     translated.clip_rect = draw_ir_rect_translate(
         translated.clip_rect, dx, dy
     )
+    val round_clip = draw_ir_round_clip_value(translated.computed_style)
+    if round_clip != "":
+        # In `device-space` it counts from the command's own origin.
+        var absolute = true
+        for prop in translated.computed_style:  # cpu-lane-loop-ok: one command's props, rounded clips only
+            if prop.key == "device-space":
+                absolute = false
+        if absolute:
+            translated.computed_style = draw_ir_round_clip_with(
+                translated.computed_style, draw_ir_round_clip_map(round_clip, 1, dx, dy))
     translated
 
 fn _simple_web_layout_compose_retained(
@@ -929,7 +942,9 @@ fn _simple_web_layout_compose_retained(
         widget_chrome_text_active(nodes, widget_mode, width, height)
     )
     val (commands, command_owner_nodes) = simple_web_transform_commands(
-        laid_commands, laid_owner_nodes, paint_styles, boxes, paint_xf, paint_xf_clips, device_k
+        simple_web_round_clip_commands(
+            laid_commands, laid_owner_nodes, nodes, paint_styles, boxes, clip_cache, paint_xf),
+        laid_owner_nodes, paint_styles, boxes, paint_xf, paint_xf_clips, device_k
     )
     val canvas_color = _simple_web_layout_canvas_base(html, nodes, styles)
     val canvas = _html_draw_ir_canvas_command(width, height, canvas_color)
@@ -2650,11 +2665,11 @@ fn simple_web_layout_apply_sparse_updates(
     val image_index_by_uri = _html_draw_ir_image_index_by_uri(images)
     # cpu-lane-loop-ok: rebuilds DrawIR commands only for sparse paint-dirty nodes; bound is paint_dirty.len()
     for u in paint_dirty:
-        val new_cmds = _html_draw_ir_rebuild_node_commands(
+        val new_cmds = simple_web_round_clip_node_commands(_html_draw_ir_rebuild_node_commands(
             nodes, styles, next_boxes, width, height, prev.vector_fonts,
             images, image_index_by_uri, clip_cache, cache.doc_bottom_y,
             cache.has_any_fixed, cache.has_any_lang, u
-        )
+        ), u, nodes, styles, next_boxes, clip_cache)
         var old_slots: [i32] = []
         var sl = cache.owner_head[u]
         # cpu-lane-loop-ok: walks intrusive command-slot list for one dirty node; bound is that node's emitted command count

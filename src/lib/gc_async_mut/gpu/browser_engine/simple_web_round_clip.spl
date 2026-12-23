@@ -1,0 +1,248 @@
+# Rounded `overflow` clips of the painted commands (CSS Backgrounds 3, 4.3: the
+# content of a box with overflow other than visible is cut at the curve of its
+# padding edge). The straight edges are in each command's clip_rect already;
+# this pass names the rounded corners a command may reach (`round-clip`).
+use common.ui.draw_ir.{DRAW_IR_COMMAND_RECT, DrawIrCommand}
+use common.ui.draw_ir_round_clip.{draw_ir_round_clip_with}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{PaintClipCache}
+use std.gc_async_mut.gpu.engine2d.helpers.round_clip.{
+    engine2d_round_clip_apply, engine2d_round_clip_blocks, engine2d_round_clip_coverage, engine2d_round_clip_tables}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{ClipRect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{LayoutResult}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{SimpleWebPaintTransforms, simple_web_paint_transform_on}
+
+# [x, y, w, h, tl, tr, br, bl] of the padding box of node i, [] without a
+# rounded overflow clip. The radii are the used ones: scaled down together
+# when two neighbours do not fit a side, then minus the border. A corner
+# between two different border widths takes the larger one for both axes.
+fn _swrc_clip(node: HNode, st: Style, bx: i32, by: i32, bw: i32, bh: i32) -> [i32]:
+    if st.border_radius_tl_px <= 0 and st.border_radius_tr_px <= 0 and st.border_radius_br_px <= 0 and st.border_radius_bl_px <= 0:
+        return []
+    if not (st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y or node.tag == "textarea") or st.display == "none":
+        return []
+    val w = bw - st.border_l - st.border_r
+    val h = bh - st.border_t - st.border_b
+    if w <= 0 or h <= 0:
+        return []
+    val outer = [st.border_radius_tl_px, st.border_radius_tr_px, st.border_radius_br_px, st.border_radius_bl_px]
+    # The side that asks for the strongest scaling: num / den.
+    var num: i64 = 1
+    var den: i64 = 1
+    var i = 0
+    while i < 4:
+        val side = if i == 0 or i == 2: bw as i64 else: bh as i64
+        val need = outer[i] as i64 + outer[(i + 1) % 4] as i64
+        if need > side and side * den < num * need:
+            num = side
+            den = need
+        i = i + 1
+    val edge_h = [st.border_l, st.border_r, st.border_r, st.border_l]
+    val edge_v = [st.border_t, st.border_t, st.border_b, st.border_b]
+    var out = [bx + st.border_l, by + st.border_t, w, h]
+    var any = false
+    i = 0
+    while i < 4:
+        val used = (outer[i] as i64 * num / den) as i32
+        val edge = if edge_h[i] > edge_v[i]: edge_h[i] else: edge_v[i]
+        val r = if used > edge: used - edge else: 0
+        if r > 0:
+            any = true
+        out.push(r)
+        i = i + 1
+    if any: out else: []
+
+# True when the area [x0, y0, x1, y1] meets a corner block of `clip`.
+fn _swrc_touches(clip: [i32], x0: i32, y0: i32, x1: i32, y1: i32) -> bool:
+    var i = 0
+    while i < 4:
+        val r = clip[4 + i]
+        if r > 0:
+            val cx = if i == 1 or i == 2: clip[0] + clip[2] - r else: clip[0]
+            val cy = if i >= 2: clip[1] + clip[3] - r else: clip[1]
+            if x0 < cx + r and x1 > cx and y0 < cy + r and y1 > cy:
+                return true
+        i = i + 1
+    false
+
+# [x0, y0, x1, y1] that a box or run may paint, inside its clip: the box with a
+# margin of 1 px (device rounding) and `pad` for overhanging ink. Shadows and
+# outlines reach further: then the clip alone counts.
+fn _swrc_reach(x: i32, y: i32, w: i32, h: i32, pad: i32, st: Style, c: ClipRect) -> [i32]:
+    if st.box_shadow_raw != "" or st.box_shadow_blur_px != 0 or st.box_shadow_x_px != 0 or st.box_shadow_y_px != 0 or st.outline_w > 0 or st.text_shadow_x_px != 0 or st.text_shadow_y_px != 0:
+        return [c.x0, c.y0, c.x1, c.y1]
+    val m = pad + 1
+    val x0 = if x - m > c.x0: x - m else: c.x0
+    val y0 = if y - m > c.y0: y - m else: c.y0
+    val x1 = if x + w + m < c.x1: x + w + m else: c.x1
+    val y1 = if y + h + m < c.y1: y + h + m else: c.y1
+    [x0, y0, x1, y1]
+
+fn _swrc_command_reach(command: DrawIrCommand, st: Style) -> [i32]:
+    val c = command.clip_rect
+    val clip = if c.present:
+        ClipRect(x0: c.x, y0: c.y, x1: c.x + c.width, y1: c.y + c.height)
+    else:
+        ClipRect(x0: -1000000, y0: -1000000, x1: 1000000, y1: 1000000)
+    val pad = if command.kind != DRAW_IR_COMMAND_RECT and command.height > 0: command.height else: 0
+    _swrc_reach(command.x, command.y, command.width, command.height, pad, st, clip)
+
+fn _swrc_value(clip: [i32], node: i32) -> text:
+    "{node},{clip[0]},{clip[1]},{clip[2]},{clip[3]},{clip[4]},{clip[5]},{clip[6]},{clip[7]}"
+
+# `command` of node o with the rounded corners it may reach in the node's
+# clip-source chain. A command of a transformed node (`moved`) gets all of
+# them: where it is painted is known only after its matrix.
+fn _swrc_command(
+    command: DrawIrCommand, o: i32, moved: bool, nodes: [HNode], styles: [Style],
+    boxes: LayoutResult, clip_cache: PaintClipCache
+) -> DrawIrCommand:
+    val r = _swrc_command_reach(command, styles[o])
+    var value = ""
+    var cur = clip_cache.sources[o]
+    var depth = 0
+    while cur >= 0 and depth < 64:  # cpu-lane-loop-ok: the clip-source chain of one command, bounded as the straight clip's
+        val clip = _swrc_clip(nodes[cur], styles[cur], boxes.bx[cur], boxes.by[cur], boxes.bw[cur], boxes.bh[cur])
+        if clip.len() == 8 and (moved or _swrc_touches(clip, r[0], r[1], r[2], r[3])):
+            val one = _swrc_value(clip, cur)
+            value = if value == "": one else: one + ";" + value
+        cur = clip_cache.sources[cur]
+        depth = depth + 1
+    if value == "":
+        return command
+    var out = command
+    out.computed_style = draw_ir_round_clip_with(command.computed_style, value)
+    out
+
+# Adds `round-clip` to the finished commands of a page, before its transforms.
+fn simple_web_round_clip_commands(
+    commands: [DrawIrCommand], owners: [i32], nodes: [HNode], styles: [Style],
+    boxes: LayoutResult, clip_cache: PaintClipCache, xf: SimpleWebPaintTransforms
+) -> [DrawIrCommand]:
+    val n = nodes.len() as i32
+    if not clip_cache.has_node_clips or clip_cache.sources.len() != nodes.len():
+        return commands
+    var any = false
+    var i = 0
+    while i < n and not any:  # cpu-lane-loop-ok: one style test per node, pages with an overflow clip only
+        any = _swrc_clip(nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i]).len() == 8
+        i = i + 1
+    if not any:
+        return commands
+    var out: [DrawIrCommand] = []
+    var c = 0
+    while c < commands.len():  # cpu-lane-loop-ok: one visit per emitted command, pages with a rounded overflow clip only
+        val o = if c < owners.len(): owners[c] else: -1
+        if o >= 0 and o < n:
+            out.push(_swrc_command(commands[c], o, simple_web_paint_transform_on(xf, o), nodes, styles, boxes, clip_cache))
+        else:
+            out.push(commands[c])
+        c = c + 1
+    out
+
+# The same for the rebuilt commands of one node of a retained frame.
+fn simple_web_round_clip_node_commands(
+    commands: [DrawIrCommand], o: i32, nodes: [HNode], styles: [Style],
+    boxes: LayoutResult, clip_cache: PaintClipCache
+) -> [DrawIrCommand]:
+    if not clip_cache.has_node_clips or clip_cache.sources.len() != nodes.len():
+        return commands
+    var out: [DrawIrCommand] = []
+    for command in commands:  # cpu-lane-loop-ok: the few commands of one rebuilt node
+        out.push(_swrc_command(command, o, false, nodes, styles, boxes, clip_cache))
+    out
+
+# One node of the raster lane between two moments: the corner blocks its paint
+# may reach, as they were before it.
+class SimpleWebRasterRoundClip:
+    clips: [i32]
+    blocks: [i32]
+    before: [[u32]]
+
+# Keeps the corner blocks the paint of node i may reach; no blocks when no
+# rounded overflow clip of its clip-source chain is near.
+# @allow(primitive_api): raster framebuffer and its size, as the paint passes
+fn simple_web_round_clip_raster_keep(
+    fb: [u32], fbw: i32, fbh: i32, nodes: [HNode], styles: [Style],
+    bx: [i32], by: [i32], bw: [i32], bh: [i32], i: i32, clip_cache: PaintClipCache
+) -> SimpleWebRasterRoundClip:
+    val none = SimpleWebRasterRoundClip(clips: [], blocks: [], before: [])
+    if not clip_cache.has_node_clips or clip_cache.sources[i] < 0:
+        return none
+    var clips: [i32] = []
+    var cur = clip_cache.sources[i]
+    var depth = 0
+    while cur >= 0 and depth < 64:  # cpu-lane-loop-ok: the clip-source chain of one node
+        val clip = _swrc_clip(nodes[cur], styles[cur], bx[cur], by[cur], bw[cur], bh[cur])
+        if clip.len() == 8:
+            for v in [clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3], clip[4], clip[5], clip[6], clip[7]]:
+                clips.push(v)
+        cur = clip_cache.sources[cur]
+        depth = depth + 1
+    if clips.len() == 0:
+        return none
+    val own = clip_cache.clips[i]
+    val view = ClipRect(
+        x0: if own.x0 > 0: own.x0 else: 0, y0: if own.y0 > 0: own.y0 else: 0,
+        x1: if own.x1 < fbw: own.x1 else: fbw, y1: if own.y1 < fbh: own.y1 else: fbh)
+    val pad = if nodes[i].tag == "#text" or nodes[i].tag == "li": bh[i] + 32 else: 8
+    val reach = _swrc_reach(bx[i], by[i], bw[i], bh[i], pad, styles[i], view)
+    # A line may be wider than its box (nowrap, spacing): the clip's full width.
+    val area = if nodes[i].tag == "#text": [view.x0, reach[1], view.x1, reach[3]] else: reach
+    val blocks = engine2d_round_clip_blocks(clips, area)
+    var before: [[u32]] = []
+    var b = 0
+    while b * 4 < blocks.len():
+        before.push(_swrc_block(fb, fbw, blocks, b))
+        b = b + 1
+    SimpleWebRasterRoundClip(clips: clips, blocks: blocks, before: before)
+
+fn _swrc_block(fb: [u32], fbw: i32, blocks: [i32], b: i32) -> [u32]:
+    val w = blocks[b * 4 + 2]
+    val h = blocks[b * 4 + 3]
+    var out: [u32] = [0u32; w * h]
+    var y = 0
+    while y < h:  # cpu-lane-loop-ok: one corner block of a rounded clip
+        val row = (blocks[b * 4 + 1] + y) * fbw + blocks[b * 4]
+        var x = 0
+        while x < w:
+            out[y * w + x] = fb[row + x]
+            x = x + 1
+        y = y + 1
+    out
+
+# Cuts what was painted since `kept` by the coverage of its clips.
+# @allow(primitive_api): raster framebuffer and its width, as the paint passes
+fn simple_web_round_clip_raster_cut(mut out: [u32], fbw: i32, kept: SimpleWebRasterRoundClip, color: u32) -> [u32]:
+    var tables: [i32] = []
+    var b = 0
+    while b < kept.before.len():
+        val after = _swrc_block(out, fbw, kept.blocks, b)
+        if after != kept.before[b]:
+            if tables.len() == 0:
+                tables = engine2d_round_clip_tables(kept.clips)
+            val cut = engine2d_round_clip_apply(kept.before[b], after, color,
+                engine2d_round_clip_coverage(kept.clips, tables, kept.blocks, b))
+            val w = kept.blocks[b * 4 + 2]
+            var k = 0
+            while k < cut.len():  # cpu-lane-loop-ok: one corner block of a rounded clip
+                out[(kept.blocks[b * 4 + 1] + k / w) * fbw + kept.blocks[b * 4] + k % w] = cut[k]
+                k = k + 1
+        b = b + 1
+    out
+
+# Whether a rounded clip in node i's chain cuts into its box: such a box hides
+# nothing behind the corner, however opaque it is.
+fn simple_web_round_clip_cuts(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw: [i32], bh: [i32], i: i32, clip_cache: PaintClipCache) -> bool:
+    if not clip_cache.has_node_clips:
+        return false
+    var cur = clip_cache.sources[i]
+    var depth = 0
+    while cur >= 0 and depth < 64:  # cpu-lane-loop-ok: the clip-source chain of one node
+        val clip = _swrc_clip(nodes[cur], styles[cur], bx[cur], by[cur], bw[cur], bh[cur])
+        if clip.len() == 8 and _swrc_touches(clip, bx[i], by[i], bx[i] + bw[i], by[i] + bh[i]):
+            return true
+        cur = clip_cache.sources[cur]
+        depth = depth + 1
+    false

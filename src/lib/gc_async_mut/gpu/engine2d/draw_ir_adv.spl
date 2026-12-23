@@ -23,6 +23,7 @@ use std.common.ui.draw_ir.{
     DrawIrComposition,
     DrawIrRect,
     DrawIrEmbeddingConfig,
+    draw_ir_composition,
     draw_ir_embedding_config,
     DrawIrStyleProp,
     Simple2dDrawIrCompositionPlan,
@@ -63,6 +64,10 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     engine2d_glass_material_sample_window
 }
 use std.common.gpu.font_atlas_composite.{font_atlas_subrect_pixels, font_destination_origin}
+use common.ui.draw_ir_round_clip.{draw_ir_round_clip_value, draw_ir_round_clip_with}
+use std.gc_async_mut.gpu.engine2d.helpers.round_clip.{
+    engine2d_round_clip_apply, engine2d_round_clip_blocks, engine2d_round_clip_coverage,
+    engine2d_round_clip_parse, engine2d_round_clip_tables}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_backdrop_blur_pixels, engine2d_blur_coverage}
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{
     Engine2dDrawIrCornerRadii,
@@ -183,6 +188,10 @@ struct Engine2dDrawIrAdvResult:
     submission_generation: i64 = 0
     frame_width: i32 = 0
     frame_height: i32 = 0
+    # What the page asks for and this backend drew without, "" for nothing:
+    # every command is painted, but the frame is not the page as specified, so
+    # a comparison must call it not supported, never passed.
+    not_applied: text = ""
 
 # Explicit continuation boundary for ordinary rendering. Callers retain engine
 # for subsequent frames; result.pixels is evidence from this execution rather
@@ -221,6 +230,8 @@ struct Engine2dDrawIrAdvSubmitResult:
     readback_bytes: i64
     font_evidence_valid: bool
     submission_generation: i64 = 0
+    # Engine2dDrawIrAdvResult.not_applied.
+    not_applied: text = ""
 
 # Owner-result boundary for strict DrawIR followed by visible presentation.
 # The returned Engine2D is the sole mutable owner after both operations; callers
@@ -2677,6 +2688,45 @@ fn _engine2d_draw_ir_blurred_text_shadow(eng: Engine2D, x: i32, y: i32, command:
     eng.draw_image_blend(x - pad - origin_pad, y - pad, mw, mh, out)
     true
 
+# Noted beside the unsupported kinds, although its commands are painted.
+# bug=vulkan_rounded_overflow_clip_not_applied_2026-12-23
+val ENGINE2D_ROUND_CLIP_NOT_APPLIED: text = "round-clip not applied"
+
+fn _engine2d_draw_ir_cuts_round_clip(backend: text) -> bool:
+    backend == "cpu" or backend == "cpu_simd" or backend == "software"
+
+# ENGINE2D_ROUND_CLIP_NOT_APPLIED when `backend` draws a command of these
+# batches with square corners, else "". Read from the commands and not noted
+# while drawing: `unsupported_kinds` and `fallback_reason` make their readers
+# refuse the frame, and a refused frame loses more than a round corner.
+fn engine2d_draw_ir_not_applied(batches: [DrawIrBatch], backend: text) -> text:
+    if _engine2d_draw_ir_cuts_round_clip(backend):
+        return ""
+    for batch in batches:
+        for command in batch.commands:
+            if draw_ir_round_clip_value(command.computed_style) != "":
+                return ENGINE2D_ROUND_CLIP_NOT_APPLIED
+    ""
+
+# `composition` without its `round-clip` properties: square corners, and plain
+# rects are plain again for the preflights that admit only those.
+fn _engine2d_draw_ir_square_corners(composition: DrawIrComposition) -> DrawIrComposition:
+    if engine2d_draw_ir_not_applied(composition.batches, "") == "":
+        return composition
+    var batches: [DrawIrBatch] = []
+    for batch in composition.batches:
+        var commands: [DrawIrCommand] = []
+        for command in batch.commands:
+            var square = command
+            if draw_ir_round_clip_value(command.computed_style) != "":
+                square.computed_style = draw_ir_round_clip_with(command.computed_style, "")
+            commands.push(square)
+        var kept = batch
+        kept.commands = commands
+        batches.push(kept)
+    draw_ir_composition(
+        composition.composition_id, composition.scene_key, composition.backend_target, batches)
+
 fn _engine2d_draw_ir_append_unsupported_reason(reason: text, unsupported_kinds: text) -> text:
     if unsupported_kinds == "none":
         return reason
@@ -3472,6 +3522,10 @@ class _Engine2dDrawIrLoopState:
     # owner box and its CSS background images, under their `text-clip-key`.
     text_clip_keys: [text]
     text_clip_owners: [DrawIrCommand]
+    # The last `round-clip` clips and their coverage tables: the content of
+    # one box carries the same clips from command to command.
+    round_clip_clips: [i32]
+    round_clip_tables: [i32]
 
     static fn create(engine: Engine2D, css_background_pixel_work_budget: i64) -> _Engine2dDrawIrLoopState:
         val w = engine.width()
@@ -3494,7 +3548,9 @@ class _Engine2dDrawIrLoopState:
             glass_device_identity: 0,
             css_background_pixel_work_remaining: css_background_pixel_work_budget,
             text_clip_keys: [],
-            text_clip_owners: []
+            text_clip_owners: [],
+            round_clip_clips: [],
+            round_clip_tables: []
         )
 
     me skip_if_invalid(command: DrawIrCommand, command_weight: i32) -> bool:
@@ -3533,6 +3589,21 @@ class _Engine2dDrawIrLoopState:
         val command_kind: text = command.kind
         val x = offset_x + command.x
         val y = offset_y + command.y
+        val round_clip = draw_ir_round_clip_value(command.computed_style)
+        if round_clip != "":
+            if _engine2d_draw_ir_cuts_round_clip(self.engine.selected_backend_name):
+                self.render_round_clipped(
+                    command, round_clip, command_weight, offset_x, offset_y, images, blend_images,
+                    metal_device_glass_required, active_clip, lcd_enabled)
+                return
+            # Any other backend draws the command with square corners; the
+            # frame's result says so (engine2d_draw_ir_not_applied).
+            var square = command
+            square.computed_style = draw_ir_round_clip_with(command.computed_style, "")
+            self.execute_valid_command(
+                square, command_weight, offset_x, offset_y, images, blend_images,
+                metal_device_glass_required, active_clip, lcd_enabled)
+            return
         if _engine2d_draw_ir_outside_exact_clip(command, x, y, active_clip):
             self.skipped = self.skipped + 1
             return
@@ -3770,6 +3841,66 @@ class _Engine2dDrawIrLoopState:
                 )
             else:
                 self.engine.clear_clip()
+
+    # One command that reaches a rounded corner of an `overflow` clip
+    # (`round-clip`): the corner blocks are kept, the command is painted, and
+    # the blocks are cut by the clip's coverage. Per command, as Chromium cuts
+    # each draw: nothing stays open between two commands, and a later backdrop
+    # blur reads content that is already cut. CPU backends only: a device lane
+    # would need the pixels back in the middle of a frame, so there the command
+    # keeps square corners and the frame's result says so (`not_applied`).
+    # reason: Draw IR offsets and flags, as execute_valid_command.
+    # @allow(primitive_api)
+    me render_round_clipped(
+        command: DrawIrCommand, round_clip: text, command_weight: i32, offset_x: i32, offset_y: i32,
+        images: [Engine2dResolvedDrawIrImage], blend_images: bool,
+        metal_device_glass_required: bool, active_clip: DrawIrRect, lcd_enabled: bool
+    ):
+        var inner = command
+        inner.computed_style = draw_ir_round_clip_with(command.computed_style, "")
+        var area = draw_ir_rect_bounds(0, 0, self.surface_fb_w, self.surface_fb_h)
+        if active_clip.present:
+            area = draw_ir_rect_intersection(area, active_clip)
+        if command.clip_rect.present:
+            area = draw_ir_rect_intersection(
+                area, draw_ir_rect_translate(command.clip_rect, offset_x, offset_y))
+        if command.kind == DRAW_IR_COMMAND_RECT and inner.computed_style.len() == 0 and command.fractional_geometry == None:
+            # A plain rect paints nothing outside its box.
+            area = draw_ir_rect_intersection(area, draw_ir_rect_bounds(
+                offset_x + command.x, offset_y + command.y, command.width, command.height))
+        val clips = engine2d_round_clip_parse(round_clip, offset_x, offset_y)
+        val blocks = engine2d_round_clip_blocks(
+            clips, [area.x, area.y, area.x + area.width, area.y + area.height])
+        val count = blocks.len() / 4
+        var before: [[u32]] = []
+        var b = 0
+        while b < count:
+            before.push(_engine2d_read_pixels_region(
+                self.engine, blocks[b * 4], blocks[b * 4 + 1], blocks[b * 4 + 2], blocks[b * 4 + 3]).pixels)
+            b = b + 1
+        self.execute_valid_command(
+            inner, command_weight, offset_x, offset_y, images, blend_images,
+            metal_device_glass_required, active_clip, lcd_enabled)
+        if count == 0:
+            return
+        if self.round_clip_clips != clips:
+            self.round_clip_clips = clips
+            self.round_clip_tables = engine2d_round_clip_tables(clips)
+        val color = if command.kind == DRAW_IR_COMMAND_RECT: command.color else: 0u32
+        var eng = self.engine
+        b = 0
+        while b < count:
+            val bx = blocks[b * 4]
+            val by = blocks[b * 4 + 1]
+            val bw = blocks[b * 4 + 2]
+            val bh = blocks[b * 4 + 3]
+            val after = _engine2d_read_pixels_region(eng, bx, by, bw, bh).pixels
+            val kept = before[b]
+            if after != kept and after.len() == kept.len():
+                val cover = engine2d_round_clip_coverage(clips, self.round_clip_tables, blocks, b)
+                eng.draw_image(bx, by, bw, bh, engine2d_round_clip_apply(kept, after, color, cover))
+            b = b + 1
+        self.engine = eng
 
     # One `background-clip: text` mask run (Blink BackgroundClip::kText):
     # the owner's background is painted into a layer masked DstIn by the
@@ -4676,6 +4807,7 @@ fn engine2d_draw_ir_adv_batch_owner_with_images(engine: Engine2D, batch: DrawIrB
         unsupported_kinds,
         readback
     )
+    result.not_applied = engine2d_draw_ir_not_applied([batch], eng.selected_backend_name)
     result.cpu_composited_material_count = outcome.cpu_composited_material_count
     result.occluded_command_count = outcome.occluded
     result.metal_device_glass_material_count = (
@@ -4733,7 +4865,8 @@ fn engine2d_draw_ir_adv_composition_window_present_with_images(engine: Engine2D,
 
 fn engine2d_draw_ir_adv_fresh_device_composition_with_images(engine: Engine2D, composition: DrawIrComposition, images: [Engine2dResolvedDrawIrImage]) -> Engine2dDrawIrAdvResult:
     """Render/read back an exhaustively preflighted fresh device composition."""
-    val reason = _engine2d_draw_ir_fresh_device_reason(composition, images, engine.width(), engine.height())
+    val reason = _engine2d_draw_ir_fresh_device_reason(
+        _engine2d_draw_ir_square_corners(composition), images, engine.width(), engine.height())
     if reason != "":
         val plan = simple_2d_draw_ir_adv_composition_plan(composition, true)
         return _engine2d_draw_ir_result_from_composition_plan_with_unsupported(plan, 0, 1, reason, engine2d_readback([], "preflight_rejected"))
@@ -4936,6 +5069,12 @@ fn _engine2d_draw_ir_strict_vulkan_submit_rejected(engine: Engine2D, composition
 
 fn engine2d_draw_ir_adv_strict_vulkan_submit_with_images(engine: Engine2D, composition: DrawIrComposition, images: [Engine2dResolvedDrawIrImage]) -> Engine2dDrawIrAdvSubmitResult:
     """Submit and fence strict Vulkan DrawIR without framebuffer readback."""
+    val not_applied = engine2d_draw_ir_not_applied(composition.batches, engine.selected_backend_name)
+    if not_applied != "":
+        var square = engine2d_draw_ir_adv_strict_vulkan_submit_with_images(
+            engine, _engine2d_draw_ir_square_corners(composition), images)
+        square.not_applied = not_applied
+        return square
     val reason = _engine2d_draw_ir_strict_vulkan_primitive_reason(
         engine, composition, images)
     if reason != "":
@@ -5070,6 +5209,7 @@ fn engine2d_draw_ir_adv_strict_vulkan_readback(submission: Engine2dDrawIrAdvSubm
         result.device_fence_count = 0
         return result
     result.submission_generation = submission.submission_generation
+    result.not_applied = submission.not_applied
     result.frame_width = eng.width()
     result.frame_height = eng.height()
     result
@@ -5290,6 +5430,10 @@ fn _engine2d_draw_ir_adv_composition_owner_with_images(engine: Engine2D, composi
             eng.present()
     var result = _engine2d_draw_ir_result_from_composition_plan_with_unsupported(
         plan, rendered, skipped, unsupported_kinds, readback)
+    result.not_applied = engine2d_draw_ir_not_applied(composition.batches, eng.selected_backend_name)
+    if result.not_applied != "":
+        # Once per frame: the page is shown, but not as specified.
+        print "[draw-ir] {result.not_applied}: square corners on backend {eng.backend_name()}"
     if gpu_fallback_required:
         result.fallback_required = true
         if result.fallback_reason == "":
@@ -6042,6 +6186,12 @@ fn engine2d_draw_ir_adv_strict_vulkan_submit_damage_with_images(
     next revision. Any unsupported command, invalid damage, fallback, missing
     device observation, or host readback rejects the whole submission.
     """
+    val not_applied = engine2d_draw_ir_not_applied(composition.batches, engine.selected_backend_name)
+    if not_applied != "":
+        var square = engine2d_draw_ir_adv_strict_vulkan_submit_damage_with_images(
+            engine, _engine2d_draw_ir_square_corners(composition), images, damage_rects)
+        square.not_applied = not_applied
+        return square
     if engine.backend_name() != "vulkan":
         return _engine2d_draw_ir_strict_vulkan_submit_rejected(
             engine, composition, "strict-vulkan-backend-required")
@@ -6351,5 +6501,6 @@ export engine2d_draw_ir_prepare_damage_plan
 export engine2d_draw_ir_render_prepared_damage_plan_with_images
 export engine2d_draw_ir_render_composition_damaged
 export engine2d_draw_ir_render_composition_damaged_with_images
+export engine2d_draw_ir_not_applied
 export engine2d_draw_ir_render_composition_damaged_deferred_cpu_with_images
 export engine2d_resolved_draw_ir_image
