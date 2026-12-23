@@ -1,0 +1,106 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Small programs of repaired seed faults, on both engines
+
+Each program is another shape of a fault of December 2026 than the one in the
+spec of its repair. The interpreter and the JIT must print the same, right,
+text, or both must refuse the program with the same reason.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+val FIXTURES = "test/fixtures/compiler/seed_rows"
+
+fn both(name: text) -> text:
+    """What both engines print; both texts where they differ."""
+    val a = printed("interpreter", name)
+    val b = printed("jit", name)
+    if a == b: return a
+    "interpreter {a}; jit {b}"
+
+fn printed(mode: text, name: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/{name}.spl"])
+    if code != 0: return "exit {code}: {err}"
+    if err.contains("[engine-demotion]"): return "not run by the {mode}"
+    out.trim()
+
+fn stops(name: text, reason: text, before: text) -> bool:
+    """True when both engines end with `reason` and print only `before`."""
+    for mode in ["interpreter", "jit"]:
+        val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/{name}.spl"])
+        if code == 0 or not err.contains(reason) or out.trim() != before: return false
+    true
+
+describe "optional numbers in the seed":
+    it "keeps a number stored into a field, a module variable and a join":
+        expect(both("fieldopt")).to_equal("3 false 5.0 7")
+        expect(both("modopt")).to_equal("3 true 4 true\n9")
+        expect(both("niljoin")).to_equal("9 3")
+        expect(both("ifval")).to_equal("3 7")
+
+    it "makes a float of an integer that enters f64?":
+        expect(both("intofloat")).to_equal("1.5 2.0 1.5")
+
+    it "keeps a large u64 unsigned":
+        expect(both("u64opt")).to_equal("18446744073709551615 18446744073709551615 18446744073709551615 18446744073709551615")
+
+describe "values in the seed":
+    it "gives the payload or the default of a Result":
+        expect(both("rescoal")).to_equal("3 -1 2 yes none")
+
+    it "sets an imported module value once":
+        expect(both("once/main")).to_equal("set 1\nset 2\n1 2 12")
+
+    it "calls an integer method on a call result":
+        expect(both("chained")).to_equal("2 0 -1 5 9")
+
+    it "keeps the width of an unsigned complement":
+        expect(both("bitnot")).to_equal("4294967295 268435455 4294967295 15")
+
+    it "reads a placeholder call inside a text":
+        expect(both("nestedcall")).to_equal("[<007>, <012>] [3!, 4!]")
+
+describe "stores in the seed":
+    it "keeps writes of functions and closures to a variable":
+        expect(both("textappend")).to_equal("abcdefg [3, 5, 9, 7, 8]")
+        expect(both("closurevar")).to_equal("3 2 2\n10 11 11")
+
+    it "inserts into an array field":
+        expect(both("insertf")).to_equal("[3, 1]")
+
+    it "refuses an index outside the array":
+        expect(stops("negindex", "index is -4 but length is 3", "[1, 2, 9]")).to_equal(true)
+        expect(stops("negremove", "index is -1 but length is 3", "")).to_equal(true)
+
+    it "refuses a second value of a val and a read before the first":
+        expect(stops("valtwice", "cannot assign to const 'limit'", "")).to_equal(true)
+        expect(stops("late/main", "side", "")).to_equal(true)
+
+fn module_of(name: text) -> text: "build/test/seed_rows_{name}.smf"
+
+fn compiled(name: text) -> text:
+    """Compile to a `.smf` file and run it, or the text of the refusal."""
+    val (_, _, made) = process_run("mkdir", ["-p", "build/test"])
+    val (out, err, code) = process_run(simple_binary(), ["compile", "{FIXTURES}/{name}.spl", "-o", module_of(name)])
+    if made != 0 or code != 0: return "refused: {out}{err}"
+    val (shown, why, ended) = process_run(simple_binary(), ["run", module_of(name)])
+    if ended != 0: return "exit {ended}: {why}"
+    shown.trim()
+
+describe "a .smf file of the seed":
+    it "gives the value of a join and of an `if val`":
+        expect(compiled("niljoin")).to_equal("9 3")
+        expect(compiled("ifval")).to_equal("3 7")
+
+    it "keeps an f32 that crosses into the interpreter":
+        expect(printed("interpreter", "smf_f32")).to_equal("loop 4.0 -2.5")
+        expect(compiled("smf_f32")).to_equal("loop 4.0 -2.5")
+
+    it "is refused for a class object or an unmarked float that would cross":
+        expect(printed("interpreter", "smf_class")).to_equal("ann")
+        expect(compiled("smf_class")).to_contain("holds the type `Named`")
+        expect(printed("interpreter", "smf_result")).to_equal("err 1.5")
+        expect(compiled("smf_result")).to_contain("holds the type `Result`")

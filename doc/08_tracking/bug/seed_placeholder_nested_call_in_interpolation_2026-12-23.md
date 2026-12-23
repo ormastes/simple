@@ -1,7 +1,7 @@
 # Rust seed: placeholder in a nested call inside an interpolation
 
 - **Date:** 2026-12-23
-- **Status:** OPEN
+- **Status:** CLOSED on 2026-12-24, checked with a seed built from 2d6841e1801 (evidence/rel100_c21f_seed6_rows_2026-12-24.md).
 - **Severity:** P2
 - **Component:** Rust seed, placeholder lambdas in interpolated text
 
@@ -39,6 +39,6 @@ leaving `_1` for the enclosing FString.
 Fix: propagate `self.ho_arg_depth` into the FString sub-parsers in
 `src/compiler_rust/parser/src/expressions/primary/literals.rs` and
 `src/compiler_rust/parser/src/expressions/primary/i18n.rs`, with full-parser AST
-tests in `src/compiler_rust/parser/src/expressions/placeholder.rs`. Status
-remains `open` until a rebuilt seed binary is deployed and verified end-to-end
-in both interpreter and JIT lanes.
+tests in `src/compiler_rust/parser/src/expressions/placeholder.rs`. The
+status was `open` until a seed with the repair was verified on the interpreter
+and the JIT.

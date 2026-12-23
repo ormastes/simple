@@ -1,0 +1,72 @@
+# Regression spec for cross_directory_private_braced_import_accepted_2026-12-23:
+# [W-HIR-PRIVATE-IMPORT-001] must be printed on every driver warning-publication
+# route (not silently stored in ctx.warnings), while [E-HIR-PRIVATE-IMPORT-001]
+# remains fatal and unrelated warnings / public imports stay quiet.
+# @cover src/compiler/80.driver/driver_hir_pipeline_support.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read_result}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_hir_pipeline_support.{driver_collect_hir_errors}
+use compiler.hir.hir_lowering.types.{LoweringError, LoweringErrorKind}
+
+fn read_text(path: text) -> text:
+    match file_read_result(path):
+        case Ok(content): content
+        case Err(_): ""
+
+describe "driver HIR private-import warning visibility":
+    it "records [W-HIR-PRIVATE-IMPORT-001] as warning and keeps [E-HIR-PRIVATE-IMPORT-001] fatal":
+        step("Collect a recovered W-HIR-PRIVATE-IMPORT-001 warning")
+        var ctx = CompileContext.create(driver_core_compile_options_default())
+        val warn_err = LoweringError(
+            message: "[W-HIR-PRIVATE-IMPORT-001] private fn `secret` of module `sub.helper` is not visible",
+            span: Span.empty(),
+            kind: LoweringErrorKind.Recovered
+        )
+        driver_collect_hir_errors(ctx, "main", [warn_err])
+        expect(ctx.error_count()).to_equal(0)
+        expect(ctx.warnings.len()).to_equal(1)
+        expect(ctx.warnings[0]).to_contain("[W-HIR-PRIVATE-IMPORT-001]")
+
+        step("Collect a strict E-HIR-PRIVATE-IMPORT-001 error and confirm it stays fatal")
+        val strict_err = LoweringError(
+            message: "[E-HIR-PRIVATE-IMPORT-001] private fn `secret` of module `sub.helper` is not visible",
+            span: Span.empty(),
+            kind: LoweringErrorKind.Other
+        )
+        driver_collect_hir_errors(ctx, "main", [strict_err])
+        expect(ctx.error_count()).to_equal(1)
+        expect(ctx.error_message_at(0)).to_contain("[E-HIR-PRIVATE-IMPORT-001]")
+
+        step("Collect an unrelated recovered warning without affecting error count")
+        val other_warn = LoweringError(
+            message: "public import ok",
+            span: Span.empty(),
+            kind: LoweringErrorKind.Recovered
+        )
+        driver_collect_hir_errors(ctx, "main", [other_warn])
+        expect(ctx.error_count()).to_equal(1)
+        expect(ctx.warnings.len()).to_equal(2)
+
+    it "wires private-import warning emission into every driver warning-replay site":
+        step("Verify driver_hir_pipeline_support emits [W-HIR-PRIVATE-IMPORT-001] via eprint")
+        val support_src = read_text("src/compiler/80.driver/driver_hir_pipeline_support.spl")
+        expect(support_src).to_contain("formatted.contains(\"[W-HIR-PRIVATE-IMPORT-001]\")")
+        expect(support_src).to_contain("eprint(formatted)")
+
+        step("Verify all five driver_hir_pipeline_lowering.spl warning gates include private-import warnings")
+        val lowering_src = read_text("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        var written_any_sites = 0
+        var private_warn_sites = 0
+        for line in lowering_src.split("\n"):
+            if line.contains("if driver_hir_is_written_any_warning_v1("):
+                written_any_sites = written_any_sites + 1
+                if line.contains(".contains(\"[W-HIR-PRIVATE-IMPORT-001]\")"):
+                    private_warn_sites = private_warn_sites + 1
+        expect(written_any_sites).to_equal(5)
+        expect(private_warn_sites).to_equal(5)

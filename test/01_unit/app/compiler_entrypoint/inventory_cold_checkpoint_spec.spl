@@ -2,9 +2,11 @@ use std.spec.{describe, it, expect, fail}
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_create_all, dir_list_or_empty}
 use std.nogc_sync_mut.io_runtime.{dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_write, file_read, secure_temp_dir_raw}
-use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_git_event_v1}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_atomic_write, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+use compiler.driver.scv.compile_source_inventory.{CompileSourceEventV1, compile_source_inventory_git_event_v1}
 use app.compiler_entrypoint.inventory_cold_checkpoint.{
+    COLD_CHECKPOINT_HEADER_V1,
     cold_checkpoint_dir_v1,
     cold_checkpoint_write_chunk_v1,
     cold_checkpoint_read_v1,
@@ -81,3 +83,53 @@ describe "SCV cold-init checkpoint":
         expect(cold_checkpoint_write_chunk_v1(cache_root, "", [event_a])).to_equal(false)
         expect(cold_checkpoint_read_v1(cache_root, "").len()).to_equal(0)
         dir_remove_all(root)
+
+    it "rejects a validly sealed chunk carrying a wrong-length digest":
+        val root = secure_temp_dir_raw(".", ".scv-cold-ckpt-shape-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val dir = cold_checkpoint_dir_v1(cache_root)
+        dir_create_all(dir)
+        val valid_d = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val body = "count=1\nsrc/a.spl\tshort\t{valid_d}\t{valid_d}\t{valid_d}\t{valid_d}\t1"
+        val seal = sha256_text(body)
+        val header = "{COLD_CHECKPOINT_HEADER_V1}\nproducer={sha256_text(\"producer-a\")}\n"
+        expect(file_atomic_write("{dir}/chunk-{seal}.v1", "{header}sha256={seal}\n{body}")).to_equal(true)
+        expect(cold_checkpoint_read_v1(cache_root, "producer-a").len()).to_equal(0)
+        dir_remove_all(root)
+
+    it "reloads multiple chunks accurately with linear scaling":
+        val root_small = secure_temp_dir_raw(".", ".scv-cold-ckpt-scale-s-")
+        val root_large = secure_temp_dir_raw(".", ".scv-cold-ckpt-scale-l-")
+        if root_small == "" or root_large == "":
+            fail("could not create temp directory")
+            return
+        val producer = "producer-scale"
+        val d = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        var c = 0
+        while c < 8:
+            var evs: [CompileSourceEventV1] = []
+            var r = 0
+            while r < 400:
+                evs.push(CompileSourceEventV1("git", "create", "src/p{c}/f{r}.spl", d, d, d, d, d, c * 400 + r))
+                r = r + 1
+            if c < 2:
+                expect(cold_checkpoint_write_chunk_v1(root_small + "/build/scv", producer, evs)).to_equal(true)
+            expect(cold_checkpoint_write_chunk_v1(root_large + "/build/scv", producer, evs)).to_equal(true)
+            c = c + 1
+        val t0 = time_now_micros()
+        val small_loaded = cold_checkpoint_read_v1(root_small + "/build/scv", producer)
+        val t1 = time_now_micros()
+        val large_loaded = cold_checkpoint_read_v1(root_large + "/build/scv", producer)
+        val t2 = time_now_micros()
+        expect(small_loaded.len()).to_equal(800)
+        expect(large_loaded.len()).to_equal(3200)
+        expect(large_loaded.has("src/p7/f399.spl")).to_equal(true)
+        val small_us = t1 - t0
+        val large_us = t2 - t1
+        # 4x rows across 4x chunks must stay well under quadratic (16x) growth.
+        expect(large_us).to_be_less_than(small_us * 10 + 250000)
+        dir_remove_all(root_small)
+        dir_remove_all(root_large)
