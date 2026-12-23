@@ -1405,3 +1405,274 @@ With the renderer's tab stops, a focused switch, checkbox or radio showed two ma
 and the browser's own outline around the whole row. The row now has a transparent outline (still painted under forced
 colours); the ring on the mark is the one focus mark. State check: with page focus emulated, switch, checkbox, radio and
 tab are focused as the keyboard does; each must show the ring and no second outline (12 failures before the rule).
+
+### 17.14 Group items disabled by aria-disabled (2026-12-22, follow-up)
+
+The renderer disables a segment, pill, rail icon, list row, context, palette, menu and submenu item and a radio option
+with `aria-disabled="true"` and writes no class. They are dimmed to 45 % like the `.disabled` class rules and take no
+pointer, so no hover or pressed state can show. An option of a disabled radio group and anything inside a disabled item
+is dimmed once. A disabled menu item keeps its submenu closed. Difference to the class rules: those show the
+`not-allowed` cursor; an item that takes no pointer shows the cursor of what is behind it.
+
+### 17.15 After the state pass on the merge with the keyboard markup (2026-12-23, follow-up)
+
+| Item | Before | Now |
+|---|---|---|
+| Disabled controls | each kind had its own rule; a disabled checkbox and switch still reacted to the pointer | one rule for every control marked by `.disabled`, `[disabled]` or `aria-disabled="true"`: no pointer, 45 % once. No hover or pressed state can show. |
+| Pressed tab, segment, pill | `--ui-state-pressed`, which equalled the new hover tint in the light themes | `--ui-tab-pressed`: `rgba(0,0,0,0.30)`, `rgba(10,20,40,0.22)`, `rgba(0,0,0,0.34)`, `rgba(17,19,24,0.24)` |
+| Focused field | accent border, a gap line and a second accent ring | one ring: the border in the ring colour and one more pixel of it outside (`--ui-field-focus-shadow`). In liquid dark the ring has a dark edge outside, because a bright desktop can make the thin shell light and the ring would fall to 2:1 against it. |
+
+State check rows, all failing before: a disabled checkbox, switch, button, field, segment and row do not change under a
+real pointer (moved on, then pressed); a pressed tab and segment differ from the hovered one by at least 45; a focused
+field has exactly one accent line. Contrast table and spec: label of a pressed tab; the field ring against its fill, the
+well and the shell.
+
+### 17.16 Window-title typography in the snapshots (2026-12-23, follow-up)
+
+The window manager and SimpleOS draw window titles from the font fields of the snapshot's material. The generator took
+them from the base tokens (`--font-weight-normal`, `--font-size-base`), so the snapshots said weight 400 while the
+package CSS makes `.wm-title` bold.
+
+| Value | Package CSS, `.wm-title` (all four) | Snapshot before | Snapshot now |
+|---|---|---|---|
+| weight | 700 | 400 | 700 |
+| size | 14 px | 14 | 14 |
+| colour | `var(--ui-fg)` | `text_rgba` = `--ui-fg` | same |
+| family | inherited `--font-main` (Nunito) | `--font-main` | same |
+| line height | 20 px | no field | no field |
+| letter spacing | normal | no field | no field |
+
+The generator (`_material_from_css`) now reads weight and size from the last exact `.wm-title` rule of the composed
+package CSS and falls back to the base tokens. It accepts a plain number only. The composed CSS is unchanged.
+`verify_snapshots.js` and `snapshot_title_font.js` compare both and fail on the old files.
+
+Not changed: aetheric, fluid and aqua declare `font-weight: var(--font-weight-bold)` (650 or 600) on `.wm-title`, and
+their snapshots say 400 too. An existing assertion pins 400 for the default theme and other lanes hold baselines of those
+themes, so they keep the base weight until that is decided.
+
+### 17.17 Desktop chrome block in the snapshots (2026-12-23)
+
+Design of the reader: `doc/05_design/ui/wm_chrome_from_theme_snapshot.md` (SimpleOS lane). `ThemeRenderSnapshot.chrome`
+(`ThemeDesktopChrome`, 51 fields; 54 since 17.20) carries wallpaper layers, the focused and idle window surface, title strip, window
+buttons, content well, top bar and dock. It is outside `material`; `material_sha256`, `source_manifest_sha256` and the
+composed CSS do not change.
+
+- **Source:** the exact `.wm-*` rules of the composed package CSS with `var()` resolved, never a size token by name
+  (`.wm-window` is 26 px where `--radius-lg` is 20 px). Rules inside at-rules do not count; a comma inside `:is()` does
+  not split a selector list.
+- **Switch:** a package gets the block when its own `base.css` declares `--ui-solid-shell`. Only the four configs do.
+  A dedicated token is better and waits until the CSS is no longer frozen; a manifest key would change the
+  fingerprint written into the served CSS.
+- **Code:** resolver `_desktop_chrome_from_css` in `theme_package.spl`; print code in `theme_sync.spl`; reference
+  `tools/theme-four-config/chrome_model.js`; check and stand-in writer `snapshot_chrome.js`, also run by
+  `verify_snapshots.js` (all 51 fields of the four, and no trace of the block in the other five files).
+- **Wire:** `theme_render_snapshot_wire_v2_*`: the version 1 fields, then `semantic.*` and `chrome.*`. Version 1 is
+  unchanged; it never carried the semantic colours.
+
+What the block cannot say (listed by `node tools/theme-four-config/snapshot_chrome.js --notes`):
+
+| Theme | Not in the block |
+|---|---|
+| liquid dark, liquid light | the sheen of a window (a gradient image on `.wm-window`); the highlight of the window buttons (a gradient image) |
+| all four | glint and caustic lines (pseudo-elements); hover, pressed and focus states; the label plate under a title |
+| liquid, focused window | Chromium draws a 1 px separator under the title strip in the colour `--ui-titlebar-focus-border`, through a rule of the structural sheet that is more specific than the package rule. The package rule says transparent, and the block carries 0. |
+
+Chromium check of the scene (computed styles of the focused window, bar and dock in liquid light and glass dark):
+radius, rim, fill, blur, shadows, title height and padding, button size and gap, bar and dock rect all equal the block.
+Bar and dock are `border-box`: the bar is 40 / 36 px high, the dock 56 / 54 px (item 44, padding, 1 px border).
+### 17.18 Liquid dark: a calmer shell with plain labels (2026-12-23, follow-up)
+
+In the comparison picture every label of liquid dark sat on its own small dark plate, which looked patchy. Liquid dark
+now does what liquid light does: a denser, evenly tinted shell that carries plain text.
+
+| Token (liquid dark only) | Before | Now |
+|---|---|---|
+| `--app-surface` | `rgba(12,18,36,0.45)` | `rgba(12,18,36,0.70)` |
+| `--ui-label-plate`, plate paddings | `rgba(4,8,18,0.56)`, `2px 10px`, `4px 12px` | transparent, `0px` |
+| `--ui-dim-on-shell` | `--ui-dim` | `--ui-fg` (secondary text on the shell is 3.9:1 in `--ui-dim` over a white desktop) |
+| `--ui-chip-shell-*` | the plate | the status tints |
+| `--ui-field-focus-shadow` | ring plus a dark edge outside | the ring alone: it is 3:1 or more against the denser shell |
+
+Only `config/themes/liquid_dark/base.css` changes. The family widget file is shared with liquid light, so the other
+choice of the request, one continuous reading surface behind the content column, would have needed a rule in that file
+and changed liquid light's CSS. The shell now passes 30 % of the desktop (it was 55 %); rim, glint, caustic and the
+wells inside keep the liquid character.
+
+Contrast, every text run of the scene, the two comparison pages and the three gallery pages framed in a window:
+over a white desktop lowest 4.97, over black 7.05, on the theme's wallpaper 7.05; nothing under 4.5.
+
+Composed CSS of liquid light, glass dark and glass light: byte-identical (sha256 before and after), and so are their
+served CSS files and gallery pages. For that reason `config/themes/raw/liquid_glass/DESIGN.md`, the design note that
+both liquid themes name as their source, is NOT regenerated here: it is part of both manifests, and its change would
+alter the fingerprint in liquid light's served CSS. It is regenerated in 17.19, where liquid light changes anyway.
+
+### 17.19 Last change to the liquid family before the comparison (2026-12-23, follow-up)
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Sheen of both liquid themes | three layers: corner pool, wide ellipse, faint accent pool in the lower right corner | the first two | Faint vertical streaks on the shell. Measured in the comparison's still: 103 of 890 columns below the table departed from their neighbours in liquid light (64 in liquid dark), 2 in the reference libraries. The cause was not the saturation of the backdrop filter (100 % to 180 % all gave about 100 columns) but the accent pool: 10 % of a colour over 180 px is about 20 levels, and CSS gradients are not dithered, so every level shows as a ring. Without it: 6 of 890 in light, 1 in dark. The caustic line and the edge glow at the bottom stay. |
+| Heading on the shell | the plate geometry applied to it: radius 14 px and the width of the text, so its rule was a short line bent up at both ends | radius 0, full width of the column, 8 px above the rule | It looked like a mistake. The rule that fixes it doubles the class to outrank the plate rule. |
+| `--ui-titlebar-focus-border` | the hairline colour in all four | transparent in liquid, the hairline in glass | The structural sheet draws the separator of a focused title strip in this colour with a rule that outranks the package rule; liquid's package rule says none. Focused and idle now agree, and the chrome block's 0 is what Chromium draws. |
+| `raw/liquid_glass/DESIGN.md` | stale since 17.18 | regenerated | `gen_design.js --check` is clean. |
+
+Glass dark and glass light: composed CSS, served CSS and gallery pages byte-identical.
+State check rows added, failing before: the heading's rule in a window (liquid), and the same separator focused and idle.
+Open, glass only, because glass is frozen: a heading on the glass shell has the 4 px plate radius on its rule and no
+gap above it.
+
+### 17.20 App glyphs for window managers without SVG (2026-12-23)
+
+The window managers drew the first letter of an app label where the package CSS draws a glyph. A window manager in
+the kernel cannot read SVG, so the glyphs are flattened once, by a tool, into polylines.
+
+| Part | Where | Content |
+|---|---|---|
+| Table | `config/themes/app_glyphs.sdn` | the six glyphs and the label rules, for readers that are not Simple |
+| Generated module | `common.ui.generated.theme_app_glyphs` | `theme_app_glyph_text(name)`, `theme_app_glyph_names()`, `theme_app_glyph_name_for_label(label)`, `THEME_APP_GLYPH_BOX_256` = 4096, `THEME_APP_GLYPH_DEFAULT` = generic |
+| Parser, hand-written | `common.ui.theme_app_glyph` | `theme_app_glyph_parse(text)` and `theme_app_glyph(name)` give `ThemeAppGlyph(ok, points, counts)` |
+| Per theme | `ThemeDesktopChrome` | `glyph_rgba`, `glyph_stroke_256` (384 = 1.5 px), `glyph_px` (16), after `dock_dot_running_rgba` |
+
+- **Shapes are shared.** The six glyphs are the same drawing in all four configs; only the stroke colour differs.
+  `glyphs.js` stops if that ever changes. Glyphs: files, terminal, editor, inspector, browser (the ones the round
+  icons of title bar and dock use) and generic.
+- **Text of a glyph:** polylines separated by `;`, points separated by one space, a point is `x,y`, whole numbers in
+  1/256 px of the 16 px box (0 to 4096). A closed shape repeats its first point. The parser reads bytes, makes no
+  text pieces, sizes its lists once, and refuses anything else with `ok = false` and empty lists: other characters,
+  a trailing separator, a polyline of one point, more than four digits, more than 64 polylines or 1024 points.
+  `points` is flat (x0, y0, x1, y1, ...), `counts` has the number of points of each polyline. No nested lists.
+- **Unknown name:** `theme_app_glyph` gives the default glyph. **No rule for a label:**
+  `theme_app_glyph_name_for_label` gives "", and the first letter stays, as in the package CSS.
+- **Label rules:** the CSS matches a part of the label without regard to case, and a later rule wins. The list is in
+  the opposite order, so that the first match gives the same glyph: brows, web: browser; inspect, setting: inspector;
+  edit, note: editor; term, shell: terminal; file, finder: files.
+- **Stroke:** round caps and joins in every glyph. Colour and width are read from the `--ui-glyph-files` token of the
+  theme's `base.css`, the size from `background-size` of the round icon rule. The glyph is centred in its tile
+  (`title_icon_px` 20, `dock_icon_px` 26). `glyph_px` 0 means no glyphs.
+- **Wire:** the three fields are the last lines of the `chrome.*` part of version 2. Nothing read version 2 before
+  this change, so the version number stays.
+- **No SVG parser in Simple.** The Simple generator prints three numbers per theme and nothing of the shapes; the
+  module of shapes is written by `glyphs.js`, and `glyphs.js --check` (also run by `verify_snapshots.js`) fails when
+  the tokens in `base.css` and the two files differ.
+
+Flattening, measured by `tools/theme-four-config/test_glyphs.js` in Chromium (Electron 42.5.0), table against
+original SVG, largest difference of any pixel in levels of 255:
+
+| Segments per quarter turn / per cubic curve | 16 px | 20 px | 40 px |
+|---|---|---|---|
+| 4 / 8 | 20.6 | 34.8 | 68.6 |
+| 8 / 16 | 4.9 | 7.0 | 18.4 |
+| 16 / 32 (chosen) | 1.7 | 4.9 | 5.0 |
+
+- These are area figures: each drawing is made 16 times larger and averaged down, 256 samples per pixel. With the
+  chosen counts the table is as near to the original as Chromium's two ways of drawing the original are to each
+  other (a `rect` or `circle` element against the same outline as a path: up to 4.7).
+- Drawn directly at 16, 20 and 40 px the largest difference is 64 levels, and it does not fall with finer
+  flattening (the same with 64 segments). Chromium's antialiasing works in steps of 32 levels there, and its two
+  ways of drawing the original differ by up to 92 levels. So the direct figure does not measure the table.
+- At the largest radius (5.5 px) a chord of the chosen flattening is 0.007 px from the arc.
+- The same test checks the label rules: 16 labels, among them four that match two rules and two that match none,
+  get in all four configs the glyph that Chromium computes from the package CSS.
+
+Not done: the other ten glyphs of the packages (home, search, profile, settings as its own name, help, info, empty,
+star, tag, layers); one name in `glyphs.js` adds one.
+
+Native runs (rc.71, Windows): `theme_app_glyph_spec.spl` alone, 13 examples ok, 0 failed; the generator writes all
+nine snapshot files byte-identical to the committed ones, with the three fields. Not run natively yet: wire
+version 2 with the three fields (`theme_package_wire_chrome_spec.spl`).
+
+### 17.21 Outline and text-only buttons (design only, 2026-12-23)
+
+The comparison found that our library has no outline and no text-only button, which every reference library has.
+This section is the design. No CSS changes while the themes are being judged.
+
+**Names**
+
+| Variant | Markup | Use |
+|---|---|---|
+| Outline | `.widget-button[data-variant="outline"]`, class `.outline` | second action beside a primary button |
+| Text-only | `.widget-button[data-variant="text"]`, class `.text` | least important action: cancel in a row of three, an action inside a table row |
+
+- The existing forms stay: plain (filled control), `primary`, `danger`.
+- One name per variant. "Ghost" and "link" are not accepted as second names; a text-only button is not a link and
+  is never underlined.
+- Shape, height, padding, font size and focus ring are those of the plain button in the same config (pill in
+  liquid, 6 px in glass). Only fill, edge and shadow differ, so a row of mixed variants keeps one baseline.
+
+**States, the same in all four configs**
+
+| State | Outline | Text-only |
+|---|---|---|
+| Rest | no fill, no highlight image, no shadow; 1 px edge `--ui-border-control`; label `--ui-fg`, weight 600 | no fill, no edge, no shadow; label `--ui-fg`, weight 600 |
+| Hover | fill `--ui-row-hover`; edge and label unchanged | fill `--ui-row-hover` |
+| Pressed | fill `--ui-control-pressed-background`; no movement and no scale | the same |
+| Keyboard focus | the standard ring `--ui-focus-ring-shadow`, one mark only | the same |
+| Disabled | `--ui-disabled-opacity`, no pointer, no hover, as every other control | the same |
+| Reduced motion | colour changes only, no transition longer than `--motion-fast` | the same |
+| High contrast (`forced-colors`) | edge `ButtonText`, label `ButtonText` | label `ButtonText`, edge `ButtonText` so that it can still be told from text |
+
+- A danger form of either variant is not part of this design. A destructive action keeps the filled danger button.
+- The label is the foreground colour, not the accent. On the thin shells the accent is not proven to reach 4.5:1 over the
+  worst backdrop in every config, and the selected state of tabs already owns the accent.
+- New tokens only if a value differs between configs: `--ui-button-outline-border` and `--ui-button-quiet-hover`
+  start as aliases of the two tokens above, so that liquid light and dark can share the family file.
+
+**Contrast, by the worst-backdrop rule of section 12** (white behind the dark configs, black behind the light ones)
+
+| What | Need | Where it must hold |
+|---|---|---|
+| Label at rest, hover and pressed | 4.5:1 | on shell, on well and on elevated; pressed is the hardest case because the fill darkens or lightens under the label |
+| Outline edge against the surface beside it | 3:1 | on shell, well and elevated; the field edge uses the same token and passes today |
+| Text-only button at rest | none for a boundary | it has none; it must sit in a row with another button or carry an icon, so that it is not taken for plain text |
+| Hover against rest | visible: largest change of a pixel at least 45 of 765, the rule of the tab hover | over the worst backdrop and over the real wallpaper |
+| Pressed against hover | different picture | as for the other controls |
+| Focus ring | 3:1 against both neighbours | unchanged, the shared ring |
+
+No figure is claimed here. The rows are measured when the CSS is written; a row that fails changes the token, not
+the need.
+
+**Work when the freeze ends, tests first**
+
+1. State check: rows for rest, hover, pressed, focus, disabled of both variants in all four configs, failing first.
+2. Contrast rows in `contrast.js` and pins in `theme_four_config_spec.spl`.
+3. Template and tokens; liquid light and dark differ by tokens only.
+4. Gallery page: both variants beside plain and primary, enabled and disabled; markup through `data-variant`.
+5. Contrast sweep over all pages, then the comparison lane's pass.
+
+Not touched: `material`, the snapshots' hashes and the chrome block. The window manager draws no such buttons.
+
+### 17.22 Sheen, glint and caustic in the chrome block (2026-12-23)
+
+`ThemeChromeSurface` gets three lists: `sheen` (the image on the surface), `glint` (the line at the top edge) and
+`caustic` (the line at the bottom edge). They are read from the rules, not from the tokens by name:
+
+- `sheen` from `background-image` of the surface; for glass, which lights only the title strip of the focused window,
+  from `.wm-window.focused > .wm-titlebar`, as a strip without its separator line;
+- `glint` from `::before` and `caustic` from `::after`, with their insets, height, `background-size` and opacity;
+- the state rules count: an idle window has no sheen and half the glint, bars have the line without the glow.
+- `button.sheen` carries the highlight of the window buttons by the same rule.
+
+Each list is flat, `[i64]`, one record per layer, topmost first; the record is described at the class. A layer whose
+stops are all transparent (the glow of glass) is left out, and so is one the record cannot say;
+`snapshot_chrome.js --notes` names those. `theme_light_layers_count` checks a list and gives its number of layers, or
+-1; a reader draws nothing for -1. Wire version 2 carries one line per list and refuses a broken one. Version 2 is not
+in a release yet, so it grows in place; version 1 is unchanged.
+
+Not touched: the package CSS, `material`, both hashes, and the five themes without a chrome block.
+
+### 17.23 Pointer states in the chrome block (2026-12-23)
+
+`ThemeDesktopChrome` gets 28 fields for a hovered and a pressed window button and dock item: overlay colours of the
+buttons, the glyph colour of a hovered close button, fill and border of dock items (normal and active), scale and lift,
+the shadow of a hovered active dock item, and duration and curve of the change, separately for colour and movement.
+
+- "Pressed" is hovered and pressed together. Without the pointer on it neither part is shown pressed.
+- A button's state colour is the `::before` layer over the resting button, inside its border, not a new fill.
+- In a state several rules match one element. The value is the one CSS picks: `!important`, then specificity, then
+  order. The generator matches the selectors against the element with its ancestors and states; which selectors it
+  knows is said at the code (`theme_package.spl`, and `cascade()` in `chrome_model.js`, the reference).
+- Rules inside `@media` and the reduced-motion variants (`data-wm-motion`) are not recorded. A reader that honours
+  reduced motion leaves out scale and lift itself.
+- `snapshot_chrome.js --notes` names what the fields cannot say: other transforms, or a part whose duration or curve
+  differs from the recorded one.
+
+The four generated snapshots do not have these fields yet; they are written once, from the frozen package CSS.
