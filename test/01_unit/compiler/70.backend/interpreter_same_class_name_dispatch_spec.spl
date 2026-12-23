@@ -1,0 +1,66 @@
+# @cover src/compiler/70.backend/backend/objects.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter dispatches class methods to the receiver's defining module
+
+Reproducer and prevention for
+`selfhosted_method_of_same_named_local_class_called_2026-12-23`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_modules(named_sources: [(text, text, text)], entry_name: text) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for entry in named_sources:
+        val mod_name = entry.0
+        val path = entry.1
+        val src = entry.2
+        modules[mod_name] = parse_full_frontend(src, path, mod_name, log)
+        sources = sources.push(SourceFile(path: path, content: src, module_name: mod_name))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var progs: Dict<text, HirModule> = {}
+    for entry in named_sources:
+        val mod_name = entry.0
+        var lowering = hirlowering_for_module(mod_name, surfaces)
+        progs[mod_name] = lowering.lower_module(modules[mod_name])
+    val interp = InterpreterBackendImpl.new()
+    match interp.process_verified_module_with_providers(progs[entry_name], progs, true):
+        case Ok(BackendResult.Value(Value.Int(v))): "ok:{v}"
+        case Ok(_): "ok:other"
+        case Err(e): "err:{e.message}"
+
+describe "HIR interpreter same-named class method dispatch":
+    it "runs the defining module's Box2.nx2 for test/fixtures/repro/bugclose_r1/same_class_name":
+        val main_src = file_read("test/fixtures/repro/bugclose_r1/same_class_name/main.spl")
+        val shapes_src = file_read("test/fixtures/repro/bugclose_r1/same_class_name/shapes.spl")
+        val res = run_modules([
+            ("shapes", "test/fixtures/repro/bugclose_r1/same_class_name/shapes.spl", shapes_src),
+            ("main", "test/fixtures/repro/bugclose_r1/same_class_name/main.spl", main_src)
+        ], "main")
+        expect(res).to_equal("ok:0")
+
+    it "distinguishes three same-named classes across caller and two imported modules":
+        val mod_a = "class Item:\n    v: i64\nimpl Item:\n    fn score() -> i64:\n        self.v + 100\nfn make_a() -> Item:\n    Item(v: 1)\n"
+        val mod_b = "class Item:\n    v: i64\nimpl Item:\n    fn score() -> i64:\n        self.v + 200\nfn make_b() -> Item:\n    Item(v: 2)\n"
+        val mod_main = "use mod_a.\{make_a}\nuse mod_b.\{make_b}\nclass Item:\n    v: i64\nimpl Item:\n    fn score() -> i64:\n        self.v + 300\nfn main() -> i64:\n    val local_i = Item(v: 3)\n    val a = make_a()\n    val b = make_b()\n    local_i.score() * 1000000 + a.score() * 1000 + b.score()\n"
+        val res = run_modules([
+            ("mod_a", "mod_a.spl", mod_a),
+            ("mod_b", "mod_b.spl", mod_b),
+            ("main", "main.spl", mod_main)
+        ], "main")
+        expect(res).to_equal("ok:303101202")
