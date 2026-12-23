@@ -1,0 +1,37 @@
+"""
+## Purpose and audience
+Purpose: the listing reader of the FTP client stays bounded and never drops a line silently.
+Audience: engineers of the FTP client (lane L4) and of the file explorer.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/ftp/client_listing.spl
+
+use std.spec.*
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.ftp.client_listing.{FTP_MAX_LISTING_LINES, FtpListingReader}
+
+fn read_parts(parts: [text]) -> text:
+    var reader = FtpListingReader.new(true, 0)
+    for part in parts:
+        if not reader.add(text_to_bytes(part)):
+            return "over the limit"
+    reader.finish()
+    var names: [text] = []
+    for entry in reader.entries:
+        names.push(entry.name)
+    val joined = names.join(",")
+    "{joined}|{reader.skipped}"
+
+describe "FTP listing reader":
+    it "joins lines that arrive in pieces and accepts an unterminated last line":
+        expect(read_parts(["type=file; o", "ne\r", "\ntype=dir; two\ntype=file; three"])).to_equal("one,two,three|0")
+
+    it "counts what it cannot read or must not show":
+        expect(read_parts(["type=cdir; .\r\ntype=pdir; ..\r\n\r\ntype=file; ../x\r\nnonsense\r\ntype=file; a\r\n"])).to_equal("a|2")
+
+    it "counts a line over 4096 bytes and goes on after it":
+        expect(read_parts(["type=file; " + "x".repeat(9000), "y\r\ntype=file; a\r\n"])).to_equal("a|1")
+
+    it "refuses more lines than the limit, whatever they hold":
+        expect(read_parts(["\n".repeat(FTP_MAX_LISTING_LINES)])).to_equal("|0")
+        expect(read_parts(["\n".repeat(FTP_MAX_LISTING_LINES + 1)])).to_equal("over the limit")
