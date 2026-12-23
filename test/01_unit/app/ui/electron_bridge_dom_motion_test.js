@@ -553,6 +553,7 @@ test('effect table: quantised values, reduced and off modes', () => {
   // A press answers within 80 ms, and the focus ring has no fade-in.
   assert.strictEqual(motion.effectAt('liquid', 'press', 80, 'standard').done, true);
   assert.deepStrictEqual(motion.effectAt('liquid', 'focus-ring', 1, 'standard').values, { ringSpread: 4, ringAlpha: 1 });
+  assert.deepStrictEqual(motion.effectAt('glass', 'focus-ring', 1, 'standard').values, { ringAlpha: 1 });
   assert.strictEqual(open100.done, false);
   assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 450, 'standard'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 450 });
   assert.deepStrictEqual(motion.effectAt('glass', 'window-open', 0, 'standard').values, { opacity: 0, scale: 0.98, translateY: 6 });

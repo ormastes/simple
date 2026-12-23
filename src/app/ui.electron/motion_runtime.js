@@ -274,7 +274,7 @@
             'window-minimize': [['opacity', 1, 0, 'glass-move', 240], ['scale', 1, 0.2, 'glass-move', 240], ['translate', 0, 1, 'glass-move', 240]],
             'window-restore': [['opacity', 0, 1, 'glass-move', 240], ['scale', 0.2, 1, 'glass-move', 240], ['translate', 1, 0, 'glass-move', 240]],
             'glare-sweep': [['leftPercent', -40, 100, 'glass-move', 480]],
-            'focus-ring': [['ringAlpha', 0, 1, 'color-ease', 90]],
+            'focus-ring': [['ringAlpha', 1, 1, 'linear', 1]],
             'check-in': [['opacity', 0, 1, 'color-ease', 90]],
             'toast-in': [['opacity', 0, 1, 'glass-ease', 160], ['translateY', 8, 0, 'glass-ease', 160]],
             'toast-out': [['opacity', 1, 0, 'glass-exit', 90]],
