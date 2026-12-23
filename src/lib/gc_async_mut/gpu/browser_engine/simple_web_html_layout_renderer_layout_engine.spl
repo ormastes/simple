@@ -7372,6 +7372,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val col_child_margin_w = cml + col_child_outer_w + cmr
                 val col_ml_err = margin_l_err_milli(resolved_cst, iw)
                 val col_mr_err = margin_r_err_milli(resolved_cst, iw)
+                # The exact width of an aligned auto-width item is its content's:
+                # how far it is from the whole px (Chromium 148 centres a
+                # 154.469 px line of text in 458 px at 151.77).
+                val col_frac_w = if col_non_stretch and iw > col_child_margin_w and resolved_cst.width_px == 0 and not resolved_cst.width_zero and resolved_cst.min_width_px <= 0 and resolved_cst.min_width_milli <= 0:
+                    row_flex_auto_item_frac_delta_milli(nodes, styles, child_index, flex_c, resolved_cst, col_child_outer_w)
+                else:
+                    0
                 # Exact left edge (milli-px past ix) with fractional margins.
                 var col_exact_x = cml * 1000 + col_ml_err
                 var col_aligned = false
@@ -7380,17 +7387,17 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val col_free_l = if not resolved_cst.margin_l_auto: 0 elif resolved_cst.margin_r_auto: col_free_x / 2 else: col_free_x
                     child_x = ix + cml + col_free_l
                     child_w = col_child_outer_w
-                    col_exact_x = col_exact_x + (if resolved_cst.margin_l_auto and resolved_cst.margin_r_auto: col_free_x * 500 else: col_free_l * 1000)
+                    col_exact_x = col_exact_x + (if resolved_cst.margin_l_auto and resolved_cst.margin_r_auto: (col_free_x * 1000 - col_frac_w) / 2 elif resolved_cst.margin_l_auto: col_free_l * 1000 - col_frac_w else: 0)
                     col_aligned = true
                 elif col_item_align == "center" and iw > col_child_margin_w:
                     child_x = ix + cml + (iw - col_child_margin_w) / 2
                     child_w = col_child_outer_w
-                    col_exact_x = col_exact_x + (iw * 1000 - col_child_margin_w * 1000 - col_ml_err - col_mr_err) / 2
+                    col_exact_x = col_exact_x + (iw * 1000 - col_child_margin_w * 1000 - col_frac_w - col_ml_err - col_mr_err) / 2
                     col_aligned = true
                 elif (col_item_align == "flex-end" or col_item_align == "end") and iw > col_child_margin_w:
                     child_x = ix + cml + iw - col_child_margin_w
                     child_w = col_child_outer_w
-                    col_exact_x = (iw - cmr - col_child_outer_w) * 1000 - col_mr_err
+                    col_exact_x = (iw - cmr - col_child_outer_w) * 1000 - col_frac_w - col_mr_err
                     col_aligned = true
                 elif col_non_stretch:
                     child_w = col_child_outer_w
@@ -7424,11 +7431,23 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         # Whole px times k stay out of the milli product
                         # (`box_device_top_px` scales by 64): exact, no overflow.
                         box_device_extra_w_record(nodes.len() as i32, flex_c, col_fill_k * col_fill_w0 + box_device_top_px(col_fill_err * col_fill_k) - box_device_top_px(col_edge_err * col_fill_k) - col_fill_k * child_w - col_fill_dx)
-                if col_ml_err != 0 or col_mr_err != 0:
+                var col_hand_w = 0
+                if col_aligned or col_ml_err != 0 or col_mr_err != 0:
                     val col_err0 = box_line_start_err_at(i) as i32
                     val col_left = col_err0 + col_exact_x - (child_x - ix) * 1000
                     val col_sx = box_x_snap(nodes.len() as i32, flex_c, col_left)
                     child_x = child_x + col_sx
+                    if col_frac_w != 0:
+                        # Both edges snap; the item keeps its exact width for
+                        # its own text.
+                        val col_auto_w0 = child_w
+                        child_w = snap_milli_px(col_left + col_auto_w0 * 1000 + col_frac_w) - col_sx
+                        if child_w < 1:
+                            child_w = 1
+                        col_hand_w = (col_auto_w0 - child_w) * 1000 + col_frac_w
+                        val col_auto_k = layout_device_scale()
+                        if col_auto_k > 1:
+                            box_device_extra_w_record(nodes.len() as i32, flex_c, col_auto_k * col_auto_w0 + box_device_top_px((col_left + col_frac_w) * col_auto_k) - box_device_top_px(col_left * col_auto_k) - col_auto_k * child_w)
                     if not col_aligned and resolved_cst.width_px == 0 and not resolved_cst.width_zero and resolved_cst.min_width_px <= 0 and resolved_cst.max_width_px <= 0:
                         val col_right_w0 = child_w
                         val col_right = col_err0 + child_w * 1000 - col_mr_err
@@ -7489,12 +7508,16 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val col_float_max = g_float_max_y1
                 g_origin_frac_milli = col_item_frac
                 box_device_top_record(nodes.len() as i32, flex_c, col_item_frac)
+                if col_frac_w != 0:
+                    item_frac_w_hand_over(col_hand_w)
                 var child = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], if natural_first: sized_cst else: item_cst)
                 if natural_first and child.height < col_t:
                     # The natural pass placed this subtree's floats; drop them.
                     float_ctx_truncate(col_float_n)
                     g_float_max_y1 = col_float_max
                     g_origin_frac_milli = col_item_frac
+                    if col_frac_w != 0:
+                        item_frac_w_hand_over(col_hand_w)
                     child = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], item_cst)
                 cy_flex = cy_flex + child.height + (if resolved_cst.margin_b_auto: col_auto_main_margin_px else: resolved_cst.margin_b)
                 col_frac = if child.end_frac_valid and child.end_frac_milli >= -500 and child.end_frac_milli < 500 and not resolved_cst.margin_b_auto: child.end_frac_milli else: 0
