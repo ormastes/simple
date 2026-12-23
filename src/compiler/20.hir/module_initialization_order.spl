@@ -14,6 +14,7 @@ use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.common.module_path_naming.{module_numbered_compiler_candidates_v1}
 
 val STATEMENT_PREFIX = "_expr_"
 
@@ -132,16 +133,15 @@ pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule
         if not by_owner.has(owner):
             by_owner[owner] = all.len()
             all.push(module)
-            val parts = owner.split(".")
-            if parts.len() > 2 and parts[0] == "lib":
-                val untiered = "lib." + parts.slice(2, parts.len()).join(".")
-                if not by_untiered.has(untiered):
-                    by_untiered[untiered] = all.len() - 1
+            val untiered = untiered_lib_owner(owner)
+            if untiered != "" and not by_untiered.has(untiered):
+                by_untiered[untiered] = all.len() - 1
     var visited: [bool] = []
     for module in all:
         visited.push(false)
     var out: [ModuleInitialization] = []
-    # Imports of modules that are not here, by the last part of their name.
+    # Imports of modules that are not here, keyed by the resolved owner paths
+    # (and parent module for `use a.b.item`) they could refer to.
     var unmatched: Dict<text, text> = {}
     # An explicit stack: import chains are longer than the call stack is deep.
     var stack: [i64] = [0]
@@ -156,7 +156,9 @@ pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule
             next_import[top] = next_import[top] + 1
             val target = imported_module_index(name, by_owner, by_untiered)
             if target < 0:
-                unmatched[last_segment(name)] = name
+                for key in unmatched_import_keys(name):
+                    if key != "" and not unmatched.has(key):
+                        unmatched[key] = name
             elif not visited[target]:
                 visited[target] = true
                 stack.push(target)
@@ -170,6 +172,8 @@ pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule
     while rest < all.len():
         if not visited[rest]:
             val unreached: HirModule = all[rest]
+            val unreached_owner = initialization_owner(unreached.name)
+            val unreached_untiered = untiered_lib_owner(unreached_owner)
             var bindings: [HirConst] = []
             var unmatched_import = ""
             for item in hir_module_initializers_in_order(unreached):
@@ -177,11 +181,32 @@ pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule
                 if not initializer_is_statement(current.name):
                     bindings.push(current)
                 else:
-                    unmatched_import = unmatched.get(last_segment(unreached.name)) ?? ""
+                    unmatched_import = unmatched.get(unreached_owner) ?? (if unreached_untiered != "": unmatched.get(unreached_untiered) ?? "" else: "")
             out.push(ModuleInitialization(module: unreached, initializers: bindings, unmatched_import: unmatched_import))
         rest = rest + 1
     out.push(ModuleInitialization(module: entry, initializers: hir_module_initializers_in_order(entry), unmatched_import: ""))
     out
+
+fn untiered_lib_owner(owner: text) -> text:
+    val parts = owner.split(".")
+    if parts.len() > 2 and parts[0] == "lib":
+        return "lib." + parts.slice(2, parts.len()).join(".")
+    ""
+
+fn unmatched_import_keys(written: text) -> [text]:
+    var keys: [text] = []
+    val path = initialization_owner(written)
+    keys.push(path)
+    for candidate in module_numbered_compiler_candidates_v1(path):
+        keys.push(initialization_owner(candidate))
+    # An unresolved `use a.b.item` may name an item of `a.b`.
+    val parts = path.split(".")
+    if parts.len() > 1:
+        val parent = parts.slice(0, parts.len() - 1).join(".")
+        keys.push(parent)
+        for candidate in module_numbered_compiler_candidates_v1(parent):
+            keys.push(initialization_owner(candidate))
+    keys
 
 fn initialization_owner(name: text) -> text:
     val owner = hir_symbol_owner_module(name)
@@ -196,7 +221,3 @@ fn imported_module_index(name: text, by_owner: Dict<text, i64>, by_untiered: Dic
     val parts = path.split(".")
     val parent = parts.slice(0, parts.len() - 1).join(".")
     by_owner.get(parent) ?? by_untiered.get(parent) ?? -1
-
-fn last_segment(name: text) -> text:
-    val parts = initialization_owner(name).split(".")
-    parts[parts.len() - 1]
