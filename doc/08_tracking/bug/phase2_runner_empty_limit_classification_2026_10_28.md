@@ -1,7 +1,7 @@
 # Native runner reports a resource limit with an empty limit kind
 
 Canonical ID: `phase2_runner_empty_limit_classification_2026_10_28`
-Status: OPEN; authoritative DB reconciliation pending.
+Status: CLOSED 2026-12-23 (the original tuple pattern passes natively with LLVM and Cranelift).
 Owner: native test-runner result transport/classification; cached phase2 compiler.
 
 After the linked resource-scope shell-name workaround at `75a52c487ae`,
