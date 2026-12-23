@@ -66,3 +66,10 @@ self-hosted native-build deploy; no change made.
 
 - Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`, deployed `rc-1.0.0-rc.71`): live Windows measurement confirmed SCV `cold-init` (`109,979` lines, `53,443` events) + `cold-apply` exceeds the 180s lane timeout (`175,040ms` / CPU `134.89s` / `161 MB` WS, and `High`-priority `179,056ms` / CPU `137.02s` / `162 MB` WS), while warm runs with snapshots/dirty state printed `6x [scv] decode progress=50000/53558` (~60s) + 74s HIR (`2,982 MB` WS).
 - Held **BLOCKED** under `blk_win_compiled_native_build_deploy`.
+
+## 2026-12-23 — Wave 5A Lane 5A-4 Pre-verification
+
+- Source `63867a0a3d88bc791b760e216578efddff020026` (`windows_x86_64`, `SEED` sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`):
+  - `SEED test test/01_unit/app/cli/worker_failure_reason_fallback_spec.spl test/01_unit/app/compiler_entrypoint/inventory_cold_init_zero_dict_copy_spec.spl --mode=interpreter`: 9/9 + 3/3 PASS (`rc=0`)
+- Added `stage4_interpreter_sh` and `windows_compiled_native_build` selector groups to `bug_scope_selectors` (PR #19470).
+- Kept **VERIFICATION_PENDING** for Wave `5C-4a`. Evidence: `doc/08_tracking/evidence/wave5a_lane4_2026-12-23.md`.

@@ -34,3 +34,13 @@ PR #17594 was not effective: `run_matrix_task` (bootstrap-phase-verification.shs
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `phase-c-two-pass-mir-tree-budget-test.shs` PASS and `tree-rss-policy.shs --selftest` (134/134 PASS). Remains `verification_pending` awaiting live Windows Phase 2 `--mingw` 1-thread run.
+
+## 2026-12-23 — Wave 5A Lane 5A-4 Pre-verification
+
+- Source `63867a0a3d88bc791b760e216578efddff020026` (`windows_x86_64`, `SEED` sha256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`, `P3A` sha256 `66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`):
+  - `sh scripts/bootstrap/tests/phase-c-two-pass-mir-tree-budget-test.shs`: PASS (`rc=0`)
+  - `sh scripts/bootstrap/lib/tree-rss-policy.shs --selftest`: PASS (`134/134`, `rc=0`)
+  - `P3A test`: exited `rc=2` (`CORE-E-OPTIONAL-TOOL`: slim-core binary lacks `simple_test_runner.exe`)
+  - `SEED test test/01_unit/scripts/phase2_one_thread_mir_admission_repro_spec.spl test/01_unit/scripts/phase2_one_thread_mir_admission_prevention_spec.spl test/01_unit/app/cli/shard_mem_clamp_spec.spl --mode=interpreter`: `2/2 + 2/2 + 47/47` PASS (`rc=0`)
+- Normalized `bug_acceptance.route_ref=primary` (PR #19470).
+- Kept `verification_pending` for Wave `5C-6` (`blk_w1_phase2_mingw_1t`). Evidence: `doc/08_tracking/evidence/wave5a_lane4_2026-12-23.md`.

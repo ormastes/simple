@@ -1,6 +1,6 @@
 # Compiled code gives a wrong value for `len(x)`
 
-**Status:** VERIFICATION PENDING (P1): fixed in source, not yet run on a self-hosted compiler built from the fix
+**Status:** CLOSED (P1), fixed. Evidence: `doc/08_tracking/evidence/bugclose_v1_2026-12-23.md`
 **Date:** 2026-12-22
 
 `test/fixtures/repro/free_len/main.spl` and `test/fixtures/repro/verify_sweep/hir_free_len_call.spl` call `len(x)` as a free function. There was no diagnostic at build time.

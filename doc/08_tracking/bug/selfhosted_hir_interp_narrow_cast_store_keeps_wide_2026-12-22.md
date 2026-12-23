@@ -32,7 +32,7 @@ The decision named locals, elements and fields, not dictionaries. A dictionary v
 
 The rule was run over the real sources before it landed. Of the 12,801 `.spl` files under `src/compiler` and `src/lib`, 3,146 have a plain or compound store whose right side holds an integer literal above 127 or a negative one, or whose right side continues on another line. 3,134 of those, and 50 of the other 9,655 picked at random, were lowered to HIR with the check on: no rejection. Three deliberate errors in a canary file were reported in each sweep. The remaining 12 did not lower in the sweep harness. Those 12 and the 1,142 files with a module, name or type the harness could not resolve hold 975 stores of a bare literal of that size, the only form the rule can refuse; each was compared with the declaration of its target, and all fit.
 
-`xs.push(256)` on a `[u8]` is still accepted everywhere: the seed interpreter stores 256, the JIT and the self-hosted interpreter 0.
+`xs.push(256)` on a `[u8]` was still accepted everywhere then: the seed interpreter stores 256, the JIT and the self-hosted interpreter 0. Refused since the repair of 2026-12-23 below.
 
 ## Where the lanes disagree (not claimed by the spec)
 
@@ -82,3 +82,19 @@ These literals are still accepted: `xs.insert(0, 256)` and `val t: (u8, i64) = (
 `a: u8 = 256` are refused only when the interpreter runs them, not at lowering. Whether native refuses them is not checked.
 
 The dictionary rule is confirmed: `d[1] = 257` and `d[1] += 258` on a `Dict<i64, u8>` are E1003.
+
+## Repair of the residual, 2026-12-23
+
+- The seven places above narrow now, as do an array element of an array literal, a named or generic enum payload, and
+  a push onto a field. The expected values are those of an indexed read in rc.78 native code.
+  Native itself keeps the wide value in most containers, a tuple slot included
+  (`llvm_nested_array_literal_keeps_wide_elements_2026-12-23`).
+- HIR lowering, so every lane, refuses a literal that does not fit in `push`, `append`, `insert`, `extend`, a tuple slot,
+  an enum payload and a parameter default. rc.78 native accepted `insert`, `push`, tuple and enum payload literals and
+  stored 0, and accepted the parameter default.
+- Native already refuses `N(f: 256)` and a field default `f: u8 = 256` in MIR lowering, so those checks stay where they are.
+- Not refused: a literal in the payload of a generic enum (`G.V("a", 256)`).
+- An optional slot keeps the wide value, as native does.
+- Not narrowed: `xs.push([n])` on a variable declared `[[u8]]`.
+- Not narrowed: an `f32` array. `xs.push(0.1 + 0.2)` on `[f32]` reads back 0.300000000 on the interpreter and
+  0.300000011 in native code. The rows here speak of integers only.

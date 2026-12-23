@@ -42,6 +42,7 @@ use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.exact_extern_provenance.*
 use compiler.mir._MirLowering.provider_globals.*
 use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.script_main_v1.*
 use compiler.mir._MirLowering.function_lowering.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.generic_struct_spec_v1.*
@@ -720,7 +721,7 @@ fn runtime_module_initializer_type_fallback(const_: HirConst) -> bool:
         case Optional(_): true
         case _: false
 
-fn runtime_module_initializers_in_declaration_order(consts: [HirConst]) -> [HirConst]:
+fn runtime_module_initializers_in_declaration_order(consts: [HirConst], script_steps: Dict<i64, text> = {}) -> [HirConst]:
     # Sort INDICES over parallel scalar key arrays, never moving composite
     # HirConst elements between array slots. The previous insertion sort
     # read AND rewrote `dynamic[j + 1]` element-wise; Stage-2 stores array
@@ -738,7 +739,7 @@ fn runtime_module_initializers_in_declaration_order(consts: [HirConst]) -> [HirC
     var di = 0
     while di < consts.len():
         val const_: HirConst = consts[di]
-        if runtime_module_initializer_supported(const_):
+        if script_steps.contains_key(const_.symbol.id) or runtime_module_initializer_supported(const_):
             order.push(di)
             # Retained-HIR decode can nil-fill trailing fields of an
             # old-schema receipt (span included); a nil span must not reach
@@ -987,6 +988,8 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         callable_text_value_abi: {},
         module_fn_params: {},
         lowering_entry_module: false,
+        script_init_steps: {},
+        script_main_never_runs: false,
         declaration_repository: None,
         declaration_enum_provider_keys: {},
         declaration_enum_positions: {},
@@ -3342,7 +3345,7 @@ impl MirLowering:
         # enter/exit pair wraps the guarded body so every early return there
         # restores the scope depth; nested lowering inherits the outer decision.
         val saved_trace_scope_depth = mir_trace_scope_enter()
-        val guarded_module = self.apply_decl_cfg_guards(module)
+        val guarded_module = self.script_main_prepare_v1(self.apply_decl_cfg_guards(module), is_entry_module)
         var result = self.lower_module_guarded_v1(guarded_module, providers, is_entry_module,
             archive_function_symbols, archive_primary_globals, archive_trait_thunks)
         # Attribute access sites ride along as metadata (data plan W2b).
@@ -4617,6 +4620,9 @@ impl MirLowering:
         if folded.?:
             if not const_.is_mutable and const_.visibility.is_private():
                 return
+        elif self.script_init_steps.contains_key(const_.symbol.id):
+            # Its step creates the storage from the lowered value.
+            return
         elif not runtime_module_initializer_supported(const_):
             return
         else:
@@ -4751,6 +4757,62 @@ impl MirLowering:
             case NamedVar(symbol, name): self.is_known_top_level_function(name, symbol)
             case _: false
 
+    me lower_module_initializer_v1(const_: HirConst, module_name_raw: text) -> MirStatic?:
+        """Evaluate one module initializer in the current function and store it;
+        returns its storage, or None for a Unit value."""
+        # A typed trait val (`val t: Tag = Alpha(..)`) converts here
+        # exactly as an in-function typed let does (lower_let_stmt); a
+        # no-op for every non-trait declared type.
+        val value = self.coerce_native_trait_assignment(self.lower_expr(const_.value), const_.value.kind, const_.type_, const_.value.span)
+        var value_type = self.lookup_local_type(value)
+        # A dict initializer's SSA local is an i64 handle, but its MIR type
+        # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing
+        # the handle into that global is rejected by llc ("'%l1' defined
+        # with type 'i64' but expected 'ptr'"). Declare the storage as what
+        # is actually stored.
+        match const_.value.kind:
+            case DictLit(_, _, _): value_type = MirType.i64()
+            case _: ()
+        # A Unit-valued initializer (a top-level `main()` statement,
+        # lowered as `_expr_N`) runs for its side effects only: the call
+        # was just emitted above. Unit has no storage -- LLVM would emit
+        # `global void` (rejected by llc) and Cranelift has no Unit
+        # static -- so no static and no StoreGlobal.
+        if mir_type_is_unit(value_type) or hir_const_is_unit_typed(const_):
+            return None
+        var value_builder = self.builder
+        var value_module = value_builder.module
+        var statics = value_module.statics
+        var runtime_global_owner = module_name_raw
+        if val runtime_symbol_info = self.symbols.get_symbol_raw(const_.symbol.id):
+            if val runtime_defining_module = runtime_symbol_info.defining_module:
+                if runtime_defining_module != "":
+                    runtime_global_owner = self.canonical_module_owner_v1(runtime_defining_module)
+        val runtime_global_link_name = mir_global_storage_name(runtime_global_owner, const_.name)
+        val runtime_static = MirStatic(
+            symbol: const_.symbol,
+            name: runtime_global_link_name,
+            type_: value_type,
+            init: None,
+            is_mutable: const_.is_mutable,
+            alignment: 0,
+            visibility: const_.visibility,
+            is_external: false
+        )
+        statics[const_.symbol] = runtime_static
+        # Same mirror contract as `lower_static` above: this pass
+        # OVERWRITES the static with the type of the lowered initializer,
+        # so the i64 index must be re-pointed at the new entry or
+        # `find_global_static` would keep handing out the placeholder type
+        # (or nothing at all, for a runtime-only initializer).
+        if const_.symbol.id >= 0:
+            self.global_statics_by_id[const_.symbol.id] = runtime_static
+        value_module.statics = statics
+        value_builder.module = value_module
+        value_builder.emit(MirInst(kind: MirInstKind.StoreGlobal(const_.symbol, mir_operand_copy(value)), span: Some(const_.span)))
+        self.builder = value_builder
+        Some(runtime_static)
+
     me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1):
         # Bootstrap helpers invoke this entry before lower_function, and its
         # initializer bodies lower expressions directly.
@@ -4762,7 +4824,14 @@ impl MirLowering:
         unplanned_builder.module = unplanned_module
         self.builder = unplanned_builder
         reverse_reference_owner_mark_known_v1("initializer-dependent")
-        var dynamic = runtime_module_initializers_in_declaration_order(consts)
+        # A folded constant needs no step: its storage is set at compile time.
+        for raw_folded in consts:
+            val folded_const: HirConst = raw_folded
+            if self.script_init_steps.contains_key(folded_const.symbol.id) and
+                    not runtime_module_initializer_supported(folded_const) and
+                    self.lower_const_expr(folded_const.value).?:
+                self.script_init_steps.remove(folded_const.symbol.id)
+        var dynamic = runtime_module_initializers_in_declaration_order(consts, self.script_init_steps)
         # Function-pointer slots need the same runtime-initialized global
         # storage, but cannot be recognised by the free type-driven predicate
         # above (it has no view of the module's function names). Appended
@@ -4781,6 +4850,24 @@ impl MirLowering:
                         slot_already = true
                 if not slot_already:
                     dynamic = dynamic.push(slot_const)
+        if self.script_init_steps.len() > 0:
+            # The program's own `main` runs these, each at its binding.
+            var script_statics: [MirStatic] = []
+            var startup: [HirConst] = []
+            val script_init_name = mir_dynamic_module_init_name(module_name_raw, bootstrap_module_index)
+            for raw_step in dynamic:
+                val step_const: HirConst = raw_step
+                if self.script_init_steps.contains_key(step_const.symbol.id):
+                    if val step_static = self.lower_script_init_step_v1(step_const, module_name_raw, script_init_name, bootstrap_module_index):
+                        script_statics.push(step_static)
+                else:
+                    startup.push(step_const)
+            var script_builder = self.builder
+            var script_module = script_builder.module
+            script_module.statics = mir_static_storage_finalize(script_module.statics, script_statics)
+            script_builder.module = script_module
+            self.builder = script_builder
+            dynamic = startup
         var initializer_steps: [MirInitializerStepV1] = []
         for raw_planned in dynamic:
             val planned: HirConst = raw_planned
@@ -4825,58 +4912,8 @@ impl MirLowering:
 
         for raw_const in dynamic:
             val const_: HirConst = raw_const
-            # A typed trait val (`val t: Tag = Alpha(..)`) converts here
-            # exactly as an in-function typed let does (lower_let_stmt); a
-            # no-op for every non-trait declared type.
-            val value = self.coerce_native_trait_assignment(self.lower_expr(const_.value), const_.value.kind, const_.type_, const_.value.span)
-            var value_type = self.lookup_local_type(value)
-            # A dict initializer's SSA local is an i64 handle, but its MIR type
-            # is `Dict(K, V)`, which the LLVM backend declares as `ptr`. Storing
-            # the handle into that global is rejected by llc ("'%l1' defined
-            # with type 'i64' but expected 'ptr'"). Declare the storage as what
-            # is actually stored.
-            match const_.value.kind:
-                case DictLit(_, _, _): value_type = MirType.i64()
-                case _: ()
-            # A Unit-valued initializer (a top-level `main()` statement,
-            # lowered as `_expr_N`) runs for its side effects only: the call
-            # was just emitted above. Unit has no storage -- LLVM would emit
-            # `global void` (rejected by llc) and Cranelift has no Unit
-            # static -- so no static and no StoreGlobal.
-            if mir_type_is_unit(value_type) or hir_const_is_unit_typed(const_):
-                continue
-            var value_builder = self.builder
-            var value_module = value_builder.module
-            var statics = value_module.statics
-            var runtime_global_owner = module_name_raw
-            if val runtime_symbol_info = self.symbols.get_symbol_raw(const_.symbol.id):
-                if val runtime_defining_module = runtime_symbol_info.defining_module:
-                    if runtime_defining_module != "":
-                        runtime_global_owner = self.canonical_module_owner_v1(runtime_defining_module)
-            val runtime_global_link_name = mir_global_storage_name(runtime_global_owner, const_.name)
-            val runtime_static = MirStatic(
-                symbol: const_.symbol,
-                name: runtime_global_link_name,
-                type_: value_type,
-                init: None,
-                is_mutable: const_.is_mutable,
-                alignment: 0,
-                visibility: const_.visibility,
-                is_external: false
-            )
-            statics[const_.symbol] = runtime_static
-            finalized_statics = finalized_statics.push(runtime_static)
-            # Same mirror contract as `lower_static` above: this pass
-            # OVERWRITES the static with the type of the lowered initializer,
-            # so the i64 index must be re-pointed at the new entry or
-            # `find_global_static` would keep handing out the placeholder type
-            # (or nothing at all, for a runtime-only initializer).
-            if const_.symbol.id >= 0:
-                self.global_statics_by_id[const_.symbol.id] = runtime_static
-            value_module.statics = statics
-            value_builder.module = value_module
-            value_builder.emit(MirInst(kind: MirInstKind.StoreGlobal(const_.symbol, mir_operand_copy(value)), span: Some(const_.span)))
-            self.builder = value_builder
+            if val storage = self.lower_module_initializer_v1(const_, module_name_raw):
+                finalized_statics = finalized_statics.push(storage)
 
         self.finish_global_initializer_guard(initializer_guard)
         var finish = self.builder

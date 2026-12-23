@@ -1,0 +1,179 @@
+# Library-level checks of the FTP client against a running server.
+#   ftp_conformance_main suite <host:port> <user> <password> <scratch-dir>
+#   ftp_conformance_main range <host:port> <user> <password> <path> <offset>
+#   ftp_conformance_main write <host:port> <user> <password> <path> <offset>
+#   ftp_conformance_main abandon <host:port> <user> <password> <path> <offset>
+#   ftp_conformance_main drop <host:port> <user> <password> <path>
+#   ftp_conformance_main facade <host:port> <user> <password> <local-dir>
+#   ftp_conformance_main timeouts <host:port> - - -
+# `suite` runs the RemoteFs conformance suite, `range` prints the file from
+# <offset> on, `write` puts "XYZ" at <offset> of an existing file, `abandon` does the same and gives the upload up, `drop` gives up replacing the whole file, `facade` runs the older ftp_* functions of io/ftp_sffi, `timeouts` tries limits of a few ms on a silent peer. Test tool: the password is a generated one, given on argv.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.remote_fs_ftp.{FtpRemoteFs}
+use std.nogc_async_mut.remote_fs.conformance.{remote_fs_conformance}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.io.ftp_sffi.{
+    ftp_connect, ftp_connect_timeout, ftp_connect_secure, ftp_login, ftp_quit, ftp_pwd, ftp_cwd, ftp_cdup, ftp_mkdir, ftp_rmdir, ftp_list,
+    ftp_download, ftp_upload, ftp_append, ftp_delete, ftp_rename, ftp_size, ftp_get_modify_time, ftp_set_passive_mode,
+    ftp_set_active_mode, ftp_set_binary_mode, ftp_set_ascii_mode, ftp_noop, ftp_get_welcome, ftp_is_connected
+}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write}
+
+fn run_suite(fs: FtpRemoteFs, scratch: text) -> i64:
+    val failures = remote_fs_conformance(fs.remote(), scratch)
+    for reason in failures:
+        print "not ok: {reason}"
+    print "last error: {fs.last_error()}"
+    if failures.len() > 0:
+        print "FAIL - {failures.len()} failures"
+        return 1
+    print "PASS - conformance suite"
+    0
+
+fn run_range(fs: FtpRemoteFs, path: text, offset: i64) -> i64:
+    var at = offset
+    var out = ""
+    while true:
+        match fs.read_range(path, at, 4):
+            case Err(error):
+                print "errno {errno_of(error)}: {fs.last_error()}"
+                return 1
+            case Ok(part):
+                if part.len() == 0:
+                    print "range: {out}"
+                    return 0
+                out = out + bytes_to_text(part)
+                at = at + part.len()
+    1
+
+fn write_at(fs: FtpRemoteFs, path: text, offset: i64, commit: bool) -> Result<(), FsError>:
+    val transfer = fs.write_begin(path, offset, false)?
+    fs.write_chunk(transfer, "XYZ".bytes())?
+    fs.write_end(transfer, commit)
+
+# Starts to replace the whole file and gives up in the middle.
+fn drop_replacement(fs: FtpRemoteFs, path: text) -> Result<(), FsError>:
+    val transfer = fs.write_begin(path, 0, true)?
+    fs.write_chunk(transfer, "XYZ".bytes())?
+    fs.write_end(transfer, false)
+
+fn run_drop(fs: FtpRemoteFs, path: text) -> i64:
+    match drop_replacement(fs, path):
+        case Ok(_):
+            print "PASS - dropped"
+            0
+        case Err(error):
+            print "errno {errno_of(error)}: {fs.last_error()}"
+            1
+
+fn run_write(fs: FtpRemoteFs, path: text, offset: i64, commit: bool) -> i64:
+    match write_at(fs, path, offset, commit):
+        case Ok(_):
+            print "PASS - written"
+            0
+        case Err(error):
+            print "errno {errno_of(error)}: {fs.last_error()}"
+            1
+
+fn facade_failures(host: text, port: i64, user: text, password: text, local: text) -> [text]:
+    var bad: [text] = []
+    val dead = ftp_connect(host, 1)
+    if dead.is_valid or ftp_login(dead, user, password) or ftp_size(dead, "/") != -1 or ftp_is_connected(dead):
+        bad.push("a refused connection is usable")
+    if ftp_connect_secure(host, port).is_valid:
+        bad.push("ftp_connect_secure pretends to be secure")
+    val conn = ftp_connect_timeout(host, port, 5000)
+    if not conn.is_valid or not ftp_is_connected(conn) or ftp_get_welcome(conn) == "":
+        return ["connect"]
+    if ftp_login(conn, user, "{password}x"):
+        bad.push("a wrong password logs in")
+    if not ftp_login(conn, user, password):
+        return ["login"]
+    if not (ftp_set_passive_mode(conn) and ftp_set_binary_mode(conn)):
+        bad.push("passive binary mode refused")
+    if ftp_set_active_mode(conn) or ftp_set_ascii_mode(conn):
+        bad.push("an unsupported mode is accepted")
+    file_write("{local}/up", "hello ")
+    if not (ftp_mkdir(conn, "/facade") and ftp_cwd(conn, "facade")) or ftp_pwd(conn) != "/facade":
+        bad.push("mkdir, cwd, pwd")
+    if not ftp_upload(conn, "{local}/up", "a") or ftp_size(conn, "a") != 6:
+        bad.push("upload, size")
+    if ftp_get_modify_time(conn, "a").len() != 14:
+        bad.push("modify time")
+    if not ftp_rename(conn, "a", "b") or ftp_list(conn, "").join(",") != "b":
+        bad.push("rename, list")
+    if not ftp_download(conn, "b", "{local}/down") or file_read("{local}/down") != "hello ":
+        bad.push("download")
+    if ftp_download(conn, "missing", "{local}/down") or file_read("{local}/down") != "hello ":
+        bad.push("a failed download touches the local file")
+    # Twisted has no APPE: a refusal must be reported and change nothing.
+    val appended = ftp_append(conn, "{local}/up", "b")
+    if ftp_size(conn, "b") != (if appended: 12 else: 6):
+        bad.push("append")
+    if not (ftp_delete(conn, "b") and ftp_cdup(conn) and ftp_rmdir(conn, "/facade")) or ftp_pwd(conn) != "/":
+        bad.push("delete, cdup, rmdir")
+    if not ftp_noop(conn) or not ftp_quit(conn) or ftp_is_connected(conn):
+        bad.push("noop, quit")
+    bad
+
+fn run_facade(addr: text, user: text, password: text, local: text) -> i64:
+    val bad = facade_failures(addr.split(":")[0], addr.split(":")[1].to_int() ?? 0, user, password, local)
+    for reason in bad:
+        print "not ok: {reason}"
+    if bad.len() > 0:
+        return 1
+    print "PASS - facade"
+    0
+
+# Waits on a peer that neither sends nor reads. Compiled code took a present 3
+# in an i64? for an absent one, and such a wait had no end.
+fn run_timeouts(addr: text) -> i64:
+    match TcpStream.connect(addr):
+        case Err(_): 2
+        case Ok(stream):
+            for ms in [1, 2, 3, 4]:
+                stream.set_read_timeout(Some(ms))
+                print "read limit {ms} ms: ended {stream.read(1).is_err()}"
+            for ms in [3, 4]:
+                stream.set_write_timeout(Some(ms))
+                while stream.write([0u8; 65536]).is_ok():
+                    continue
+                print "write limit {ms} ms: ended true"
+            0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 6:
+        print "usage: ftp_conformance_main suite|range|write|abandon|drop|facade|timeouts <host:port> <user> <password> <path> [offset]"
+        return 2
+    if args[1] == "timeouts":
+        return run_timeouts(args[2])
+    if args[1] == "facade":
+        return run_facade(args[2], args[3], args[4], args[5])
+    match FtpClient.connect(args[2], 5000):
+        case Err(error):
+            print "connect: errno {errno_of(error)}"
+            1
+        case Ok(opened):
+            var client = opened
+            match client.login(args[3], args[4]):
+                case Err(error):
+                    print "login: errno {errno_of(error)}: {client.last_error()}"
+                    1
+                case Ok(_):
+                    print "features: {client.features().join(", ")}"
+                    val fs = FtpRemoteFs.new(client)
+                    val code = if args[1] == "range":
+                        run_range(fs, args[5], args[6].to_int() ?? 0)
+                    elif args[1] == "drop":
+                        run_drop(fs, args[5])
+                    elif args[1] == "write" or args[1] == "abandon":
+                        run_write(fs, args[5], args[6].to_int() ?? 0, args[1] == "write")
+                    else:
+                        run_suite(fs, args[5])
+                    fs.close()
+                    code

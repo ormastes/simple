@@ -1,40 +1,17 @@
 # Async I/O Driver Echo
 
-> Tests the async I/O driver with an echo server pattern including request-response round trips, connection handling, and buffer management. Verifies that the async driver correctly processes bidirectional data streams without data loss.
-
-<!-- sdn-diagram:id=async_driver_echo_spec.arch -->
-<details class="sdn-source">
-<summary>SDN source</summary>
-
-```sdn id=async_driver_echo_spec.arch hash=sha256:auto render=ascii
-@layout dag
-@direction LR
-
-async_driver_echo_spec
-```
-
-</details>
-
-<details class="sdn-ascii" open>
-<summary>Diagram</summary>
-
-```ascii generated-from=async_driver_echo_spec.arch hash=sha256:auto
-# run: simple md-diagram-update
-```
-
-</details>
-<!-- sdn-diagram:end -->
+> Purpose: the behavior asserted in this spec  Audience: engineers reading this spec to confirm the behavior still holds.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 1 | 1 | 0 | 0 |
+| 2 | 2 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
 
 # Async I/O Driver Echo
 
-Tests the async I/O driver with an echo server pattern including request-response round trips, connection handling, and buffer management. Verifies that the async driver correctly processes bidirectional data streams without data loss.
+Purpose: the behavior asserted in this spec  Audience: engineers reading this spec to confirm the behavior still holds.
 
 ## At a Glance
 
@@ -43,45 +20,89 @@ Tests the async I/O driver with an echo server pattern including request-respons
 | Category | I/O |
 | Status | In Progress |
 | Source | `test/03_system/feature/io/async_driver_echo_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-12-23 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-## Overview
+## Purpose and audience
 
-Tests the async I/O driver with an echo server pattern including request-response
-round trips, connection handling, and buffer management. Verifies that the async
-driver correctly processes bidirectional data streams without data loss.
+Purpose: the behavior asserted in this spec  Audience: engineers reading this spec to confirm the behavior still holds.
+
+## Operator workflow
+
+1. Run `bin/simple test test/03_system/feature/io/async_driver_echo_spec.spl`.
+2. Every scenario must pass; a failure is a regression in the behavior under test.
+
+## Compatibility and limitations
+
+Covers the behavior asserted here; platform-specific behavior is out of scope.
 
 ## Scenarios
 
 ### IoDriver Echo Integration
 
-#### skips echo tests in interpreter mode
+#### driver can be created for network use
 
-1. print "Would test IoDriver with depth
-2. print "Would test driver submit accept
-3. print "Would test driver submit connect
-   - Expected: compiled_block_ran is false
+- Create a driver for sockets
+   - Expected: driver.flush() equals `0`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var compiled_block_ran = false
-skip_on_interpreter "driver can be created for network use":
-    compiled_block_ran = true
-    print "Would test IoDriver.with_depth(512)"
-skip_on_interpreter "submit_accept returns valid op_id":
-    compiled_block_ran = true
-    print "Would test driver.submit_accept()"
-skip_on_interpreter "submit_connect returns valid op_id":
-    compiled_block_ran = true
-    print "Would test driver.submit_connect()"
-expect(compiled_block_ran).to_equal(false)
+step("Create a driver for sockets")
+# @req: REQ-SSPEC-LOCAL-001
+var driver = IoDriver.with_depth(512)
+expect(driver.flush()).to_equal(0)
+driver.close()
+```
+
+</details>
+
+#### submits an accept and a connect and completes both
+
+- Connect to a loopback listener through the driver
+   - Expected: accept_op equals `1`
+   - Expected: connect_op equals `2`
+- Send a request, echo it, and read the reply
+   - Expected: request equals `ping`
+   - Expected: echo_receive(driver, fds[1]) equals `ping`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 24 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Connect to a loopback listener through the driver")
+# @req: REQ-SSPEC-LOCAL-001
+var listener = TcpListener.bind("127.0.0.1:0").unwrap()
+val address = listener.local_addr().unwrap()
+var driver = IoDriver.with_depth(512)
+val accept_op = driver.submit_accept(listener.fd)
+val connect_op = driver.submit_connect(0, address, 0)
+expect(accept_op).to_equal(1)
+expect(connect_op).to_equal(2)
+val fds = echo_wait(driver, [accept_op, connect_op])
+expect(fds[0]).to_be_greater_than(0)
+expect(fds[1]).to_be_greater_than(0)
+
+step("Send a request, echo it, and read the reply")
+driver.submit_send(fds[1], "ping")
+val request = echo_receive(driver, fds[0])
+expect(request).to_equal("ping")
+driver.submit_send(fds[0], request)
+expect(echo_receive(driver, fds[1])).to_equal("ping")
+driver.submit_close(fds[0])
+driver.submit_close(fds[1])
+driver.poll_count(8, 200)
+driver.close()
+listener.close().unwrap()
 ```
 
 </details>
@@ -90,8 +111,8 @@ expect(compiled_block_ran).to_equal(false)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 1 |
-| Active scenarios | 1 |
+| Total scenarios | 2 |
+| Active scenarios | 2 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

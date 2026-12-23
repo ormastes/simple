@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** OPEN (mitigated 2026-12-22: hover 15.5-17.4 -> 7.8-8.2 ms, at the 8 ms target line; `up`/`down` still over budget, see "Remaining")
+- **Status:** OPEN (mitigated 2026-12-22: `up` under 8 ms, hover at the line; `down` 35-45 -> 8.2-11.2 ms, still over, see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
@@ -29,7 +29,8 @@ each rebuilding the Draw IR hit forest.
 
 ## Fix direction
 
-- Coalesce `move` per frame in the host loop (deliver the latest only).
+- Drop a `move` when a newer one is already buffered (deliver the latest only).
+  Never hold a move for a later frame; see the rate-limit note under "Remaining".
 - Skip the tree diff / access snapshot sync for pure hover when `update_state`
   leaves the tree unchanged.
 - Compute the chrome dispatch once per event in `wm_bridge` and reuse it.
@@ -92,21 +93,78 @@ revision unchanged and still records its access event; a store change that
 moves widgets re-routes hover through a fresh layout; same-value writes do not
 bump the revision; `get_props` == `get_prop`).
 
+## Down/up (2026-12-22, second step)
+
+Click cycle `move` -> `down` -> `up` on the body of a Headless window, 200
+cycles per run, base and new alternated 9 times on a loaded host (raw ranges;
+absolute times drift with host load, the new/base ratio for `down` is 0.21-0.25):
+
+| path | base | this change |
+|---|---|---|
+| host loop `down` | 35.5-45.4 ms | 8.2-11.2 ms |
+| host loop `up` | 10.4-13.5 ms | 5.8-7.7 ms |
+| host loop `move` (first hover after a click) | 11.3-14.4 ms | 7.0-9.5 ms |
+| `update_state(down)` / `(up)` | 8.0-9.6 / 5.1-6.3 ms | 2.1-2.5 / 1.3-1.5 ms |
+
+- `down` was mostly not layout. `host_taskbar_runtime_focus` rebuilt and
+  diffed the window tree on every click to set `visible` on an already visible
+  window (`_set_surface_visible` now returns early; the rebuild also dropped
+  the tree's viewport and keybinding tokens). The chrome hit test lifted every
+  window and button into a Draw IR hit forest (~7 ms); it now lifts only the
+  topmost window under the point, and only inside its button strip.
+- The layout cache serves move/down/up/wheel and is keyed on
+  `widget_layout_revision()`, which every store write bumps except the
+  pointer-interaction props in `WIDGET_LAYOUT_NEUTRAL_PROPS`.
+- Pointer-down does one tree walk for popups/floating/excluded nodes; release
+  does one walk for buttons and scrollbars.
+- `apply_host_wm_runtime_command` no longer activates the surface twice, so a
+  body click records one `surface_focus` access event instead of two.
+
+Regression check: `test/01_unit/lib/nogc_sync_mut/ui/session_pointer_press_reuse_spec.spl`
+and the covered-titlebar case in `window_scene_content_hit_migration_spec.spl`.
+
 ## Remaining
 
-- `up` still computes a fresh layout in `widget_dispatch_pointer_up` (the
-  reuse is move-only) plus `widget_clear_pressed` walks (~10.5 ms); `down` unchanged.
+- `down` is still over the 8 ms target (best run 8.2 ms). Largest pieces left:
+  the per-event scene rebuild below, `update_state` (~2 ms) and the focus
+  command (~0.8 ms).
 - `_host_wm_scene_from_session` (~1.9 ms) and `UISession.dispatch_to_surface`
-  surface swaps are still per event; a frame-level `move` coalescer in the
-  host loop would cap hover at one dispatch per frame.
+  surface swaps are still per event; dropping superseded buffered moves (see the
+  rate-limit note below) would cut the number of hover dispatches.
 - The underlying 60-130 us per widget-store read is an interpreter cost of
   indexing module-global bucket arrays; not addressed here.
 - No hover rate limit (2026-12-22): on a 120/144 Hz display raw moves arrive every
   8.3 / 6.9 ms, at or under the ~8 ms dispatch cost, so hover can queue up and lag.
   `HostWmPointerLane` (`wm_bridge.spl`) only drops a repeated position. It must not
-  hold a move for a later frame: the `/ui` loop blocks in `_read_ws_frame_conn` with
-  no idle tick, so a held trailing hover would be lost. The right fix is to drop a move
+  hold a move for a later frame: the `/ui` loop currently blocks in
+  `_read_ws_frame_conn` with no idle tick, so a held trailing hover would be lost.
+  That is how the loop works today, not a hard limit: `TcpStream.set_read_timeout`
+  exists (`io/tcp.spl`), so a tick could be added for TCP. The exact reads would then
+  have to survive a timeout in the middle of a frame, and TLS needs the same. The right fix is to drop a move
   when a newer one is already buffered, but the loop cannot see that today:
   `ConnStream.read_bytes` is a blocking exact read, and neither it nor `TcpStream`
   has a peek/readable/pending query. Needed: such a query for TCP and TLS, then
   drain consecutive buffered `move` frames before dispatch and keep the newest.
+
+## Host WM pointer lane follow-ups (Fable review of 587b12f9074, 2026-12-22)
+
+Not performance items; filed here because they concern the same frames. Fixed
+2026-12-23; specs in `test/01_unit/app/ui/host_wm_content_event_routing_spec.spl`.
+
+1. **Press origin was shared between connections.** Reproduced through
+   `_handle_host_wm_pointer` with two lanes on one `UISession`: another
+   connection's idle hover ended a held titlebar press, and its release made a
+   content release disappear. The origin is now `HostWmPointerLane.press_origin`
+   and `UISession.host_wm_press_origin` is gone.
+2. **Malformed `buttons`.** Only a short run of digits counts as reported;
+   anything else is -1. No wrong behaviour was reproduced: in the interpreter a
+   failed `parse_i32()` happened to read as 3, not 0.
+3. **Reconcile ran after dedupe.** Reproduced: a hover repeated at the same
+   position did not end a lost press. `host_wm_pointer_lane_admit` now reconciles
+   first.
+4. **Missing specs** added.
+
+Still open: `tls_serve_loop.spl` starts one handler thread per connection with the
+same `server`, which owns the one `UISession`. The spec shares the session in one
+thread; it does not show whether the threads really share the object, or whether
+their other session writes are safe if they do.

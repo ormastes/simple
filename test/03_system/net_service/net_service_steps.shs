@@ -1,0 +1,40 @@
+#!/bin/sh
+# L1 step 0 / 0c proof against a native echo binary, peer: OpenBSD nc.
+#
+#   net_service_steps.shs <echo-binary> [extra server args...]
+#
+# Two clients are held open at once and must both get every line back while an
+# idle third client and a fourth that never reads stay connected.
+set -u
+bin=$1; shift
+port=$((20000 + $$ % 20000))
+work=$(mktemp -d) || exit 2
+"$bin" "127.0.0.1:$port" 14000 "$@" >"$work/server.log" 2>&1 &
+server=$!
+idle=""; stuck=""; one=""; two=""
+trap 'kill $server $idle $stuck $one $two 2>/dev/null; rm -rf "$work"' EXIT
+tries=0
+until grep -q listening "$work/server.log"; do
+    tries=$((tries + 1))
+    [ "$tries" -gt 50 ] && { echo "ERROR — server did not listen"; cat "$work/server.log"; exit 2; }
+    sleep 0.1
+done
+sleep 12 | nc 127.0.0.1 "$port" >"$work/idle.out" & idle=$!
+# Never reads: stdout is a pipe whose reader sleeps; 8 MB is far over all buffers.
+head -c 8388608 /dev/zero | nc 127.0.0.1 "$port" | sleep 12 & stuck=$!
+sleep 1
+(echo a1; sleep 2; echo a2; sleep 2) | nc 127.0.0.1 "$port" >"$work/one.out" & one=$!
+(sleep 1; echo b1; sleep 2; echo b2; sleep 1) | nc 127.0.0.1 "$port" >"$work/two.out" & two=$!
+sleep 7
+fail=0; checked=0
+for want in one:a1 one:a2 two:b1 two:b2; do
+    checked=$((checked + 1))
+    file=${want%%:*}; line=${want##*:}
+    grep -q "$line" "$work/$file.out" || { echo "missing $line for client $file"; fail=1; }
+done
+wait $server; rc=$?
+cat "$work/one.out" "$work/two.out"
+grep -v '^echo: short' "$work/server.log" | tail -12
+[ "$rc" -eq 0 ] || { echo "server exit $rc"; fail=1; }
+[ "$fail" -eq 0 ] && { echo "PASS — $checked replies checked"; exit 0; }
+echo "FAIL — $checked replies checked"; exit 1

@@ -15,23 +15,36 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/rt-oom-stop.XXXXXX") || exit 2
 trap 'rm -rf "$out"' EXIT
 src="$root/test/01_unit/runtime/runtime_oom_stop_test.c"
 flags="-std=gnu11 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections -fno-builtin-malloc -I$root/src/runtime -Wl,--gc-sections"
-build() {
-    # shellcheck disable=SC2086
-    "$cc" $flags "$@" -lm -lpthread -ldl >"$out/build.log" 2>&1 || {
-        head -20 "$out/build.log"
-        echo "ERROR - nothing was checked (build failed)"
-        exit 2
-    }
-}
 rt="$root/src/runtime"
-build -DSIMPLE_RUNTIME_MEMORY_OWNER=1 "$src" "$rt/runtime_memory.c" "$rt/runtime_legacy_core.c" "$rt/runtime_memtrack.c" "$rt/runtime_simd_utf8.c" "$rt/runtime_db.c" -o "$out/owner"
-build "$src" "$rt/runtime_legacy_core.c" "$rt/runtime_memtrack.c" "$rt/runtime_simd_utf8.c" "$rt/runtime_db.c" -o "$out/standalone"
+common="$rt/runtime_legacy_core.c $rt/runtime_memtrack.c $rt/runtime_simd_utf8.c $rt/runtime_db.c"
+# lane <name> <mode> <flags and sources...>: build and run one composition.
+# Writes $out/<name>.txt and $out/<name>.rc (0 pass, 1 fail, 2 build failed).
+lane() {
+    name=$1; mode=$2; shift 2
+    # shellcheck disable=SC2086
+    if ! "$cc" $flags "$@" -lm -lpthread -ldl -o "$out/$name" >"$out/$name.txt" 2>&1; then
+        echo 2 >"$out/$name.rc"; return
+    fi
+    # shellcheck disable=SC2086
+    if "$out/$name" $mode >"$out/$name.txt" 2>&1; then echo 0 >"$out/$name.rc"; else echo 1 >"$out/$name.rc"; fi
+}
+# The lanes share nothing, so they run side by side; timings need a quiet run.
+# shellcheck disable=SC2086
+lane owner "${1:-}" -DSIMPLE_RUNTIME_MEMORY_OWNER=1 "$src" "$rt/runtime_memory.c" $common &
+[ "${1:-}" != bench ] || wait
+# shellcheck disable=SC2086
+lane standalone "${1:-}" "$src" $common &
+wait
 bad=0
-for lane in owner standalone; do
-    "$out/$lane" "$@" >"$out/$lane.txt" 2>&1
-    rc=$?
-    sed "s/^/$lane: /" "$out/$lane.txt"
-    [ "$rc" -eq 0 ] || bad=1
+for name in owner standalone; do
+    rc=$(cat "$out/$name.rc" 2>/dev/null) || rc=2
+    if [ "$rc" = 2 ]; then
+        head -20 "$out/$name.txt"
+        echo "ERROR - nothing was checked (build failed: $name)"
+        exit 2
+    fi
+    sed "s/^/$name: /" "$out/$name.txt"
+    [ "$rc" = 0 ] || bad=1
 done
 [ "$bad" -eq 0 ] || { echo "FAIL - an allocation failure did not stop the process"; exit 1; }
 echo "PASS - 2 compositions checked, every allocation failure stopped with its message"

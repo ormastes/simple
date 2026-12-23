@@ -433,6 +433,14 @@ in MIR to "fix" a dropped write. Escape: `SIMPLE_CAPTURE_WRITE_CHECK=warning|off
   `self.match_guards_expected` with a comment.** Guide:
   `doc/07_guide/compiler/robustness/match-guard-invariant.md`.
 
+**2026-12-23:** the flat check knows no types, so it sees only `n = v`. Writes
+through a captured value (`xs[0] = v`, `p.x = v`, `xs.push(v)`, a `me` call) are
+refused in HIR lowering (`flag_captured_value_write`, `statements.spl`), which
+stops at a class object. `Expr.colon_block` marks the lambda of a trailing block:
+a write out of it only warns until the sites are migrated. A script's top-level
+`var` looks like a local of the synthetic `main`; `script_binding_scope_id` keeps
+it a module variable. Spec: `20.hir/closure_captured_write_spec.spl`.
+
 ## 2026-10-19 — JIT array copies are never freed; `array_move.rs` moves instead
 
 - On the seed JIT lane every `rt_array_copy` lives forever: `Drop` is a no-op, nothing
@@ -2119,6 +2127,8 @@ static only, with no refcount and no struct header:
 - Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
 - A store narrows too. The HIR interpreter asks `check_narrow_slot` at each slot (it also raises E1003) and then calls `interp_narrow_init`; a new kind of slot needs both. HIR lowering gives an assignment target its narrow type (`narrow_typed_assign_target`), which is how the interpreter knows the slot of an inferred name.
 - `[0 as u8]` and `[0 as u8; n]` are `[u8]` (`binding_narrow_cast_array_type`). A literal that does not fit is E1003 in a declared or inferred slot and as an arithmetic compound operand, stricter than the seed; a bit pattern or shift count is not checked.
+- An array or tuple narrows only where it is built: `interp_builds_wide_elements` names the expressions that build one (literal, repeat, comprehension, `map`). A new builder of an array must be added there, or its elements stay wide. A tuple type is a narrow slot when any of its slots is.
+- A literal added by `push`/`append`/`insert`/`extend` is checked by `validate_added_element_literals` (HIR lowering, all lanes).
 - Bug: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. Spec: `test/01_unit/compiler/backend/interpreter_narrow_cast_store_spec.spl`.
 
 ### Two generic call results under one operator (2026-12-22)
@@ -2155,6 +2165,15 @@ static only, with no refcount and no struct header:
 - To time the HIR interpreter on a loaded host, compare user CPU seconds over alternated runs, not wall time.
 - Bug: `selfhosted_u64_divide_and_order_signed_2026-12-23`. Spec: `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl`.
 
+### A bare `T` in generic code (2026-12-23)
+
+- A bare `T` field of a generic **struct** always holds the tagged word: the constructor boxes, a read through a known scalar instance decodes, a write boxes. A generic **class** keeps raw words in fields and methods (`is_class_erased_container_owner_v1`); free generic code over a class field is still wrong (`native_generic_class_field_raw_word_in_generic_code_2026-12-23`).
+- `+` on two `T` words calls `rt_tagged_add`, not `rt_any_add`: the C `rt_any_add` adds the words, which is wrong for a heap box and past ±2^60.
+- A join of `T` arms (`if`, `match`) must be recorded as a `T` word (`remember_join_of_type_param_words_v1`), or the return boxes it twice.
+- `~` on a `T` is an integer operator (decode, complement, box). `**` on a `T` is refused (`E-MIR-GENERIC-POW`).
+- A generic result whose call bound `T` to a narrow integer is decoded by that type before a cast (`erased_scalar_result_types`).
+- Probe f64, text and struct results with `~/.claude/handover/rel100-bugfix-c21f/bin/irprobe.sh <file> <n>`: it runs `answer(k)` on the HIR interpreter and as LLVM IR linked against the C runtime. The spec harness with a C stand-in runtime covers integers only.
+
 ### `~` and `-` keep the operand's type (2026-12-22)
 
 - HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.
@@ -2173,3 +2192,33 @@ static only, with no refcount and no struct header:
 - Order between modules: `hir_module_initializations_in_order` (`20.hir/module_initialization_order.spl`): imports first, depth first, once each, as the Rust seed; a `use` inside a function counts, after the module-level ones; a module that no `use` names binds its variables and runs no statement. It reads `HirModule.initialization_imports`: the module names as import resolution found them. `HirModule.imports` has the module-level lines only; about twenty readers bind or digest them, so a `use` inside a function must not go there. The interpreter uses the order; a `val` may be bound before an earlier statement when nothing else makes progress, statements keep their order. Native code still sorts the initializers by symbol name, which can give a wrong value: `native_module_initializers_sorted_by_name_2026-12-23`.
 - An imported file that ends with `main()` or `exit(main())` therefore runs on import. Guard such a line on the program arguments, or keep it out of files that others import.
 - Specs: `test/01_unit/compiler/backend/imported_module_statements_run_spec.spl`, `test/01_unit/compiler/50.mir/module_statement_initializers_spec.spl`.
+
+### Script bindings have one copy, set at their place (2026-12-23)
+
+A script (a file with a non-declaration top-level statement and no `main`) gets a
+synthetic `main` that replays every top-level statement. Its top-level
+`val`/`var` are module constants too. Until 2026-12-23 HIR gave each replayed
+binding a second symbol, a local of `main`: a function and the statements
+changed different copies, and every initializer ran twice.
+
+- HIR (`statements.spl`, `replayed_module_symbol`) binds the replay to the module
+  symbol. It matches by name **and** declaration span (`module_const_spans`); the
+  symbol's own span is empty. A lambda-valued `val` stays a local.
+- MIR (`_MirLowering/script_main_v1.spl`) sorts the replayed bindings of the
+  entry module. One that no function and no closure names leaves
+  `module.constants` and is a plain local, with the metadata and speed of a
+  local. Each other one gets a function `__script_step_<module>_<id>`, called at
+  its `Let`, and is left out of the startup initializer.
+- A folded constant keeps its compile-time storage and gets no step.
+- An imported module keeps the startup initializer. Its own `main` never runs
+  (`script_main_never_runs`); its statements are initializers (see above).
+- A second assignment to a top-level `val` is refused, as inside a function.
+
+Spec: `test/01_unit/compiler/mir/script_module_var_one_copy_spec.spl` runs the
+emitted LLVM IR through clang. Its C stand-ins must define `rt_alloc`, and the
+emitted entry is `__simple_main`.
+
+## A new field of `MirLowering` or `MirBuilder` (2026-12-23)
+
+- Add it to `promote_transient_owner` (`_MirLowering/transient_owner.spl`), also when it is a per-function table. `transient_owner_promotes_every_field_spec` checks the list.
+- A table keyed by `LocalId` must also be emptied in `reset_function_local_tracking`.

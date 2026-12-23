@@ -1,0 +1,163 @@
+# @req bug a174_named_enum_payload_owner_2026_10_16
+# Named payload arguments of an enum constructor bind by name, not by position:
+# `Shape.Rect(h: 9, w: 2)` stores w in slot 0 and h in slot 1. The arguments are
+# evaluated in the order in which they are written.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+
+val DECLS = "enum Shape:\n    Rect(w: i64, h: i64)\n    Dot(at: i64)\n    Pair(i64, i64)\n\nenum Box<T>:\n    Full(item: T, count: i64)\n    Empty\n\nfn first() -> i64: 1\nfn second() -> i64: 2\n\n"
+
+struct Lowered:
+    functions: [MirFunction]
+    fatal: text
+
+fn lowered(body: text) -> Lowered:
+    val parsed = parse_full_frontend(DECLS + body, "reordered.spl", "reordered", Logger(level: 0))
+    var hir = HirLowering.with_filename("reordered.spl")
+    val module = hir.lower_module(parsed)
+    var lowering = MirLowering.new(module.symbols)
+    val mir = lowering.lower_module(module, [module])
+    var fatal: [text] = []
+    for error in lowering.errors:
+        if error.fatal: fatal.push(error.message)
+    for error in hir.errors:
+        fatal.push(error.message)
+    Lowered(functions: mir.functions.values(), fatal: fatal.join(" | "))
+
+# `body` in a module of its own; the enums come from lib.shapes.
+fn lowered_import(imports: text, body: text) -> Lowered:
+    val logger = Logger(level: 0)
+    val provider_ast = parse_full_frontend(DECLS, "lib/shapes.spl", "lib.shapes", logger)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.shapes"] = provider_ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "lib/shapes.spl", content: DECLS, module_name: "lib.shapes")]).unwrap()
+    var provider_hir = hirlowering_for_module("lib/shapes.spl", surfaces)
+    val provider = provider_hir.lower_module(provider_ast)
+    var hir = hirlowering_for_module("app/user.spl", surfaces)
+    val module = hir.lower_module(parse_full_frontend(imports + "\n" + body, "app/user.spl", "app.user", logger))
+    var lowering = MirLowering.new(module.symbols)
+    val mir = lowering.lower_module(module, [provider], true)
+    var fatal: [text] = []
+    for error in lowering.errors:
+        if error.fatal: fatal.push(error.message)
+    for error in hir.errors:
+        fatal.push(error.message)
+    Lowered(functions: mir.functions.values(), fatal: fatal.join(" | "))
+
+fn callee_name(callee: MirOperand) -> text:
+    match callee.kind:
+        case MirOperandKind.Const(MirConstValue.Str(name), _): name
+        case _: ""
+
+fn operand_local(operand: MirOperand) -> i64:
+    match operand.kind:
+        case MirOperandKind.Copy(local): local.id
+        case MirOperandKind.Move(local): local.id
+        case _: -1
+
+fn constant_of(constants: Dict<i64, i64>, operand: MirOperand) -> i64:
+    val local = operand_local(operand)
+    if constants.has(local): constants[local] else: -1
+
+# "slot=value" for every constant stored in the payload tuple of `make`. The
+# value reaches rt_tuple_set through a cast and rt_value_int_wide.
+fn stored_slots(result: Lowered) -> text:
+    var out: [text] = []
+    for function in result.functions:
+        if function.name != "make" and not function.name.ends_with(".make"): continue
+        var constants: Dict<i64, i64> = {}
+        for block in function.blocks:
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Const(dest, value, _):
+                        match value:
+                            case MirConstValue.Int(number): constants[dest.id] = number
+                            case _: ()
+                    case MirInstKind.Cast(dest, source, _):
+                        constants[dest.id] = constant_of(constants, source)
+                    case MirInstKind.Call(dest, callee, args):
+                        if callee_name(callee) == "rt_value_int_wide":
+                            if val boxed = dest: constants[boxed.id] = constant_of(constants, args[0])
+                        if callee_name(callee) == "rt_tuple_set":
+                            val slot = constant_of(constants, args[1])
+                            val stored = constant_of(constants, args[2])
+                            out.push("{slot}={stored}")
+                    case _: ()
+    out.join(",")
+
+fn call_order(result: Lowered) -> text:
+    var out: [text] = []
+    for function in result.functions:
+        if function.name != "make" and not function.name.ends_with(".make"): continue
+        for block in function.blocks:
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        val name = callee_name(callee)
+                        if name.ends_with("first"): out.push("first")
+                        if name.ends_with("second"): out.push("second")
+                    case _: ()
+    out.join(",")
+
+describe "named enum payload arguments":
+    it "bind by name when they are written in another order":
+        val written = lowered("fn make() -> Shape:\n    Shape.Rect(h: 9, w: 2)\n")
+        expect(written.fatal).to_equal("")
+        expect(stored_slots(written)).to_equal("0=2,1=9")
+
+    it "keep the declared order and the positional form":
+        for call in ["Shape.Rect(w: 2, h: 9)", "Shape.Rect(2, 9)", "Shape.Rect(2, h: 9)"]:
+            val written = lowered("fn make() -> Shape:\n    {call}\n")
+            expect(written.fatal).to_equal("")
+            expect(stored_slots(written)).to_equal("0=2,1=9")
+
+    it "bind by name in a generic enum":
+        val written = lowered("fn make() -> Box<i64>:\n    Box.Full(count: 9, item: 2)\n")
+        expect(written.fatal).to_equal("")
+        expect(stored_slots(written)).to_equal("0=2,1=9")
+
+    it "are evaluated in the written order":
+        val written = lowered("fn make() -> Shape:\n    Shape.Rect(h: second(), w: first())\n")
+        expect(written.fatal).to_equal("")
+        expect(call_order(written)).to_equal("second,first")
+
+    it "refuse a name that the variant does not declare":
+        expect(lowered("fn make() -> Shape:\n    Shape.Rect(w: 2, depth: 9)\n").fatal).to_contain("unknown named argument: depth")
+        expect(lowered("fn make() -> Shape:\n    Shape.Dot(where: 9)\n").fatal).to_contain("unknown named argument: where")
+        expect(lowered("fn make() -> Shape:\n    Shape.Pair(a: 2, b: 9)\n").fatal).to_contain("unknown named argument: a")
+
+    it "refuse a name that is given twice":
+        expect(lowered("fn make() -> Shape:\n    Shape.Rect(w: 2, w: 9)\n").fatal).to_contain("duplicate named argument: w")
+
+    it "bind by name when the enum comes from another module":
+        val direct = lowered_import("use lib.shapes.\{Shape\}", "fn make() -> Shape:\n    Shape.Rect(h: 9, w: 2)\n")
+        expect(direct.fatal).to_equal("")
+        expect(stored_slots(direct)).to_equal("0=2,1=9")
+        val renamed = lowered_import("use lib.shapes.\{Shape as Form\}", "fn make() -> Form:\n    Form.Rect(h: 9, w: 2)\n")
+        expect(renamed.fatal).to_equal("")
+        expect(stored_slots(renamed)).to_equal("0=2,1=9")
+        val generic = lowered_import("use lib.shapes.\{Box\}", "fn make() -> Box<i64>:\n    Box.Full(count: 9, item: 2)\n")
+        expect(generic.fatal).to_equal("")
+        expect(stored_slots(generic)).to_equal("0=2,1=9")
+
+    it "refuse a wrong name for an enum of another module":
+        expect(lowered_import("use lib.shapes.\{Shape\}", "fn make() -> Shape:\n    Shape.Dot(where: 9)\n").fatal).to_contain("unknown named argument: where")
+
+    it "are refused when the declaration of the enum is not known":
+        var lowering = MirLowering.new(HirLowering.with_filename("none.spl").symbols)
+        val span = Span.empty()
+        val value = HirExpr(kind: HirExprKind.IntLit(9, None), type_: None, span: span)
+        val named = lowering.enum_payload_argument_slots("", [HirCallArg(name: "h", has_name: true, value: value, span: span)])
+        expect(named.unwrap_err()).to_contain("declaration of the enum is not known")
+        val positional = lowering.enum_payload_argument_slots("", [HirCallArg(name: "", has_name: false, value: value, span: span)])
+        expect(positional.unwrap()).to_equal([0])
