@@ -16,6 +16,8 @@ val jwks = disco.fetch_jwks()?
 ```
 """
 
+use std.common.json.value.{json_value_field, json_value_items, json_value_text_or}
+use std.common.jwt.decode.{json_parse_unique_object}
 use std.io.types.{IoError, IoErrorKind}
 use std.nogc_sync_mut.io.http_get_core.{rt_http_get}
 
@@ -36,7 +38,8 @@ struct OidcConfig:
     static fn from_json(json_text: text) -> Result<OidcConfig, text>:
         """Parse a .well-known/openid-configuration JSON response.
 
-        Uses minimal key extraction; nested arrays are split on comma.
+        Only the members of the document count. A document that repeats a
+        member is refused.
         """
         val issuer = extract_json_string(json_text, "issuer")
         if issuer == "":
@@ -62,6 +65,23 @@ struct OidcConfig:
             supported_scopes: scopes,
             supported_response_types: response_types
         ))
+
+    static fn from_issuer_json(issuer_url: text, json_text: text) -> Result<OidcConfig, text>:
+        """Parse the document fetched for `issuer_url`.
+
+        OpenID Connect Discovery 1.0 section 4.3: its issuer must be identical
+        to the issuer asked for. Nothing is normalized before the comparison.
+        """
+        val config = OidcConfig.from_json(json_text)?
+        if config.issuer != issuer_url:
+            return Err("issuer mismatch: asked {issuer_url}, document says {config.issuer}")
+        Ok(config)
+
+fn oidc_configuration_url(issuer_url: text) -> text:
+    """Where the document of an issuer is; a last slash of the issuer is left
+    out (OpenID Connect Discovery 1.0 section 4.1)."""
+    val base = if issuer_url.ends_with("/"): issuer_url[0:issuer_url.len() - 1] else: issuer_url
+    base + "/.well-known/openid-configuration"
 
 # ============================================================================
 # OidcDiscovery
@@ -89,7 +109,7 @@ impl OidcDiscovery:
             nil:
                 pass_do_nothing("OIDC config cache miss")
 
-        val url = self.issuer_url + "/.well-known/openid-configuration"
+        val url = oidc_configuration_url(self.issuer_url)
         val result = rt_http_get(url)
         val status = result.0
         val body = result.1
@@ -101,7 +121,7 @@ impl OidcDiscovery:
         if status < 200 or status >= 300:
             return Err(IoError(kind: IoErrorKind.Other, message: "OIDC discovery HTTP {status}", source: nil))
 
-        val parsed = OidcConfig.from_json(body)
+        val parsed = OidcConfig.from_issuer_json(self.issuer_url, body)
         match parsed:
             case Ok(cfg):
                 self.config = Some(cfg)
@@ -145,53 +165,23 @@ impl OidcDiscovery:
         self.discover()
 
 # ============================================================================
-# JSON Helpers (minimal extraction, no full parser dependency)
+# JSON Helpers
 # ============================================================================
 
 fn extract_json_string(json: text, key: text) -> text:
-    """Extract a quoted string value for a given key from flat JSON."""
-    val needle = "\"" + key + "\""
-    val idx = json.index_of(needle)
-    if idx < 0:
-        return ""
-
-    val after_key = json.substring(idx + needle.length())
-    val colon_idx = after_key.index_of(":")
-    if colon_idx < 0:
-        return ""
-
-    val after_colon = after_key.substring(colon_idx + 1).trim()
-    if not after_colon.starts_with("\""):
-        return ""
-
-    val rest = after_colon.substring(1)
-    val end_quote = rest.index_of("\"")
-    if end_quote < 0:
-        return ""
-
-    rest.substring(0, end_quote)
+    """The string member `key` of a JSON object; empty when there is none."""
+    match json_parse_unique_object(json):
+        Ok(value): json_value_text_or(json_value_field(value, key), "")
+        Err(_): ""
 
 fn extract_json_array(json: text, key: text) -> [text]:
-    """Extract a JSON array of strings for a given key."""
-    val needle = "\"" + key + "\""
-    val idx = json.index_of(needle)
-    if idx < 0:
-        return []
-
-    val after_key = json.substring(idx + needle.length())
-    val bracket_start = after_key.index_of("[")
-    if bracket_start < 0:
-        return []
-
-    val bracket_end = after_key.index_of("]")
-    if bracket_end < 0:
-        return []
-
-    val inner = after_key.substring(bracket_start + 1, bracket_end)
-    val parts = inner.split(",")
+    """The strings in the array member `key` of a JSON object."""
     var result: [text] = []
-    for part in parts:
-        val trimmed = part.trim().replace("\"", "")
-        if trimmed != "":
-            result = result + [trimmed]
+    match json_parse_unique_object(json):
+        Ok(value):
+            for item in json_value_items(json_value_field(value, key)):
+                val entry = json_value_text_or(item, "")
+                if entry != "":
+                    result.push(entry)
+        Err(_): pass_do_nothing
     result

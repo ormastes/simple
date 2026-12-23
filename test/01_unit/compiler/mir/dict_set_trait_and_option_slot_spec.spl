@@ -1,0 +1,53 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `Dict.set(k, v)` applies `option_payload_for_slot_v1` matching `d[k] = v`
+
+Regression for the `d.set(k, v)` gap flagged alongside
+`native_array_of_trait_objects_stores_bare_records_2026-12-23`:
+`d.set(k, v)` bypassed `option_payload_for_slot_v1`, unlike `d[k] = v`
+(`mir_lowering_stmts.spl:3633-3636`), storing bare records into
+`Dict<text, Trait>` and un-unwrapped `Option` values into plain slots.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Dict.set slot coercion parity with d[k] = v, native":
+    if host_os() != "linux":
+        skip("coerces trait objects and Option payloads on Dict.set", "the link line uses Linux linker flags")
+    else:
+        it "coerces bare records into trait objects on Dict.set":
+            step("Compile and run Dict<text, Area>.set with Sq and Re records")
+            val src =
+                "trait Area:\n" +
+                "    fn area() -> i64\n" +
+                "struct Sq:\n" +
+                "    s: i64\n" +
+                "struct Re:\n" +
+                "    a: i64\n" +
+                "    b: i64\n" +
+                "impl Area for Sq:\n" +
+                "    fn area() -> i64: self.s * self.s\n" +
+                "impl Area for Re:\n" +
+                "    fn area() -> i64: self.a * self.b\n" +
+                "fn main() -> i64:\n" +
+                "    var d: Dict<text, Area> = {}\n" +
+                "    d.set(\"sq\", Sq(s: 3))\n" +
+                "    d.set(\"re\", Re(a: 2, b: 5))\n" +
+                "    print \"\{d[\"sq\"].area()} \{d[\"re\"].area()}\"\n" +
+                "    0\n"
+            expect(native_program_output(src, "dict_set_trait_slot")).to_equal("9 10\n")
+
+        it "unwraps Some payload on Dict<text, i64>.set":
+            step("Compile and run Dict<text, i64>.set with an optional value")
+            val src =
+                "fn maybe_n() -> i64?: Some(42)\n" +
+                "fn main() -> i64:\n" +
+                "    var d: Dict<text, i64> = {}\n" +
+                "    d.set(\"k\", maybe_n())\n" +
+                "    print \"\{d[\"k\"]}\"\n" +
+                "    0\n"
+            expect(native_program_output(src, "dict_set_opt_slot")).to_equal("42\n")

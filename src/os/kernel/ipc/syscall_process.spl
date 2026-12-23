@@ -26,6 +26,7 @@ use os.kernel.scheduler.scheduler.{Scheduler, wait_collect_result_pid, wait_coll
 use os.kernel.scheduler.scheduler_security_types.{task_security_binding_managed_child}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.ipc.notif_global.{g_notification_table}
+use os.kernel.ipc.syscall_notif.{notification_unblock_woken}
 use os.kernel.ipc.notification.{notification_wait_any, notification_register_multi_waiter}
 use os.kernel.log.klog.{KernelLog, klog_write}
 use os.kernel.log.klog_api.{log_raw_println}
@@ -36,7 +37,7 @@ use os.kernel.loader.process_image.{build_user_process_image}
 use os.kernel.loader.loader_api.{loader_dynopen_bytes, loader_dynsym, loader_dynclose}
 use os.kernel.hal.arch_context.{Architecture}
 use os.kernel.memory.vmm.{vmm_new_process_space, vmm_teardown_user_space, vmm_verify_user_write, vmm_copyin_string_vector, vmm_copyin_packed_string_vector, vmm_copyin_bytes_from_space, vmm_copy_string_vector_result_ok, vmm_copy_string_vector_result_errno, vmm_copy_string_vector_result_values}
-use os.kernel.boot.mmio.{mmio_read16, mmio_read32, mmio_write16, mmio_write32}
+use os.kernel.boot.mmio.{mmio_read8, mmio_read16, mmio_read32, mmio_write16, mmio_write32, mmio_test_mode_enabled}
 use os.kernel.ipc.capability.{register_task_vmspace, task_vmspace_of}
 use os.kernel.pipe_compat.{posix_pipe}
 use os.kernel.fd_io.{posix_close, posix_dup, posix_dup2, posix_lseek}
@@ -272,6 +273,7 @@ fn _handle_exit_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
 
     # Step 4: Close process descriptors for the current process lifecycle.
     _close_all_live_fds_with_backends()
+    notification_unblock_woken(sched)
     fat32_fd_clear_task(exiting_task.id)
 
     # Step 4: Mark as zombie in scheduler
@@ -457,6 +459,7 @@ fn _handle_exec_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscall
     val result = sched.exec_image(current, image_result.unwrap())
     if result == 0:
         _close_cloexec_fds_with_backends()
+        notification_unblock_woken(sched)
         val old_space = task_vmspace_of(current.id.to_u32())
         if old_space != nil:
             _ = vmm_teardown_user_space(old_space.unwrap())
@@ -545,10 +548,11 @@ fn _handle_pipe(args: SyscallArgs) -> SyscallResult:
         return SyscallResult(value: -14)
     SyscallResult(value: posix_pipe(args.arg0, args.arg0 + 4) as i64)
 
-fn _handle_dup2(args: SyscallArgs) -> SyscallResult:
+fn _handle_dup2(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
     """Duplicate oldfd onto newfd using POSIX dup2 replacement semantics."""
     val task_id = fd_current_task()
     val duplicated = posix_dup2(args.arg0 as i32, args.arg1 as i32)
+    notification_unblock_woken(scheduler)
     SyscallResult(value: _publish_fat32_dup_alias(
         task_id, args.arg0 as i32, duplicated) as i64)
 
@@ -753,6 +757,12 @@ fn _handle_getpid(scheduler: Scheduler) -> SyscallResult:
 # Copy-from-user helpers (used by spawn/exec/dlopen only)
 # ============================================================================
 
+fn _user_byte(addr: u64) -> u8:
+    """One byte of the caller's memory; of the simulated memory in a hosted spec."""
+    if mmio_test_mode_enabled():
+        return mmio_read8(addr)
+    rt_copy_user_byte(addr)
+
 fn _copy_user_bytes(ptr_addr: u64, len: u64) -> Result<[u8], text>:
     if ptr_addr == 0:
         return Err("null path pointer")
@@ -765,7 +775,7 @@ fn _copy_user_bytes(ptr_addr: u64, len: u64) -> Result<[u8], text>:
     var bytes: [u8] = []
     var i: u64 = 0
     while i < len:
-        bytes.push(rt_copy_user_byte(ptr_addr + i))
+        bytes.push(_user_byte(ptr_addr + i))
         i = i + 1
     Ok(bytes)
 
@@ -798,7 +808,7 @@ fn _copy_user_u64(ptr_addr: u64) -> Result<u64, text>:
             return Err("u64 pointer overflow")
         if not _is_user_read_range(current, 1):
             return Err("bad user pointer")
-        val b = rt_copy_user_byte(current)
+        val b = _user_byte(current)
         value = value | (b.to_u64() << (i * 8))
         i = i + 1
     Ok(value)
@@ -814,7 +824,7 @@ fn _copy_user_cstr(ptr_addr: u64, max_len: u64) -> Result<text, text>:
             return Err("string pointer overflow")
         if not _is_user_read_range(current, 1):
             return Err("bad string pointer")
-        val b = rt_copy_user_byte(current)
+        val b = _user_byte(current)
         if b == 0u8:
             val s: text = match kernel_text_checked(bytes):
                 case Ok(v): v

@@ -1,0 +1,63 @@
+# Pure-Simple HIR (backend) interpreter: `for ch in s` and `for ch in s.chars()`
+# must yield each UTF-8 code-point text element, matching `val cs = s.chars();
+# for ch in cs`. Uses `"{ch}"` in `eval_for`'s `Value.String` arm, matching the
+# sibling `case "chars"` arm in the same file.
+#
+# Bug: selfhosted_run_for_in_text_yields_empty_elements_2026-12-23
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_text(body: text) -> text:
+    val src = "fn main() -> text:\n" + body + "\n"
+    val module = parse_full_frontend(src, "for_text.spl", "for_text", Logger(level: 0))
+    var lowering = HirLowering.with_filename("for_text.spl")
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(lowering.lower_module(module)):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter for-in over text":
+    it "yields each ASCII character directly":
+        val got = run_text("    var out = \"\"\n    for ch in \"gab\":\n        out = out + \"[\" + ch + \"]\"\n    out")
+        expect(got).to_equal("[g][a][b]")
+
+    it "yields each character for inline s.chars()":
+        val got = run_text("    val s = \"gab\"\n    var out = \"\"\n    for ch in s.chars():\n        out = out + \"[\" + ch + \"]\"\n    out")
+        expect(got).to_equal("[g][a][b]")
+
+    it "matches iterating a bound s.chars() list":
+        val got = run_text("    val cs = \"gab\".chars()\n    var out = \"\"\n    for ch in cs:\n        out = out + \"[\" + ch + \"]\"\n    out")
+        expect(got).to_equal("[g][a][b]")
+
+    it "yields multi-byte UTF-8 code points and empty text cleanly":
+        val utf8 = run_text("    var out = \"\"\n    for ch in \"é한\":\n        out = out + \"[\" + ch + \"]\"\n    out")
+        expect(utf8).to_equal("[é][한]")
+        val empty = run_text("    var out = \"x\"\n    for ch in \"\":\n        out = out + \"[\" + ch + \"]\"\n    out")
+        expect(empty).to_equal("x")
+
+    it "preserves literal brace characters without double interpolation":
+        val got = run_text("    var out = \"\"\n    for ch in \"{{{{a}}}}\":\n        out = out + \"[\" + ch + \"]\"\n    out")
+        expect(got).to_equal("[{{][a][}}]")
+
+describe "HIR interpreter comprehension over text":
+    it "yields each character":
+        val got = run_text("    val cs = [for ch in \"aé한\": \"[\" + ch + \"]\"]\n    cs.join(\"\")")
+        expect(got).to_equal("[a][é][한]")
+        val filtered = run_text("    val cs = [for ch in \"gab\" if ch != \"a\": ch]\n    cs.join(\"\")")
+        expect(filtered).to_equal("gb")
+        val empty = run_text("    val cs = [for ch in \"\": ch]\n    \"x\" + cs.join(\"\")")
+        expect(empty).to_equal("x")
+
+    it "refuses a Dict":
+        val got = run_text("    val d = \{\"k1\": 1\}\n    val ks = [for k in d: k]\n    \"no\"")
+        expect(got).to_contain("comprehension over a value that is no array or text")

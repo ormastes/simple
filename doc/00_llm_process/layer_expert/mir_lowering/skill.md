@@ -2228,6 +2228,16 @@ emitted entry is `__simple_main`.
   `list` or `[T]` that holds one at run time (`rt_index_get`). An element of `[T]` keeps its tagged word, it is not decoded.
 - A `[char]` slot holds a text handle while the type `char` is a 32-bit code point
   (`native_char_value_is_text_handle_2026-12-23`): decode the element as text.
+- An element of a `list` is a tagged word: HIR type `Any` plus `is_runtime_value_local`. `local_is_unbound_type_param_word` is true for
+  it, so the operators of a bare `T` serve it. A place with a declared scalar calls `decode_erased_word_v1(local, target)`; a `match`
+  key calls `decode_match_word_v1`; arms of a join call `adapt_join_arm_v1`. Never mark a decoded integer as a runtime value while
+  its type is `Any`: the next consumer decodes it again (`native_list_element_untagged_twice_2026-12-23`,
+  `native_option_of_any_payload_2026-12-23`).
+- A new local that copies an old one needs both facts, the HIR type and the runtime-value mark. `copy_local_hir_type_metadata` copies
+  the type only; `snapshot_lambda_capture` lost the mark that way. The fixtures `list_copies` and `list_closures` send an element
+  through every such place.
+- New use of an element: add a function to `test/fixtures/compiler/array_element_reads/list_table.spl` and its line to
+  `list_table.txt`. Take the line from the seed with `SIMPLE_EXECUTION_MODE=interpreter`; `simple run` uses the JIT, which is wrong.
 - To see ownership in a native harness set `free_returned_structs = true` on the lowering and `SIMPLE_NATIVE_TEXT_RC=3`;
   without the first nothing is ever released.
 - Test with a multiple of eight and with a number that is not one: `rt_array_set` untags only words whose low three bits are
@@ -2259,3 +2269,18 @@ emitted entry is `__simple_main`.
   index stops. `insert` at the length appends (`emit_insert_index_check_v1`).
 - One text in every lane: "array index out of bounds: index is I but length is N". The C runtime functions ignore a bad index, so
   lowering has to emit the check before the call.
+
+## Tuples are raw aggregates (2026-12-23)
+
+A native tuple has no header: `rt_native_eq`, `rt_array_len` and `rt_contains`
+cannot read one. `==` therefore compares member by member
+(`lower_tuple_eq_v1`), and a constant member read emits no bounds check. An
+optional tuple is an option: test it with `rt_is_some`, then recover the tuple
+with `recover_optional_tuple_payload`; its word is not the tuple. The reverse trap: an
+optional value (`i64?`, `P?`) can carry the MIR type `(bool, payload)`, so MIR
+`Tuple` alone does not prove a tuple; ask the declared type first
+(`tuple_eq_arity_v1`). Structs and
+tuples in arrays compare per element (`element_equality_v1.spl`) when both sides are
+proven to hold that type; an `any` is a tagged word, so without proof the runtime compares.
+Optional elements, dictionaries, tuple keys and a bare `T` still compare addresses
+(`native_container_struct_tuple_equality_by_address_2026-12-23`).

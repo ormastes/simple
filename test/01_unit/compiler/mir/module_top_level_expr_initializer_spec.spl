@@ -50,16 +50,28 @@ describe "module top-level expression initializer":
 
         var initializer_count = 0
         var initializer_call_count = 0
+        var guard_panic_call_count = 0
         var expr_store_count = 0
         var ordinary_store_count = 0
         for function in mir.functions.values():
             if function.name.starts_with("__module_init_"):
                 initializer_count = initializer_count + 1
                 for block in function.blocks:
+                    val is_guard_cycle = block.label == Some("initializer_cycle")
                     for instruction in block.instructions:
                         match instruction.kind:
-                            case MirInstKind.Call(_, _, _):
-                                initializer_call_count = initializer_call_count + 1
+                            case MirInstKind.Call(_, callee, _):
+                                if is_guard_cycle:
+                                    match callee.kind:
+                                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                            if name == "rt_panic":
+                                                guard_panic_call_count = guard_panic_call_count + 1
+                                            else:
+                                                initializer_call_count = initializer_call_count + 1
+                                        case _:
+                                            initializer_call_count = initializer_call_count + 1
+                                else:
+                                    initializer_call_count = initializer_call_count + 1
                             case MirInstKind.StoreGlobal(symbol, _):
                                 if symbol.id == expr_symbol:
                                     expr_store_count = expr_store_count + 1
@@ -73,6 +85,7 @@ describe "module top-level expression initializer":
         expect(ordinary_static_count).to_equal(1)
         expect(ordinary_store_count).to_equal(1)
         expect(initializer_count).to_equal(1)
+        expect(guard_panic_call_count).to_equal(1)
         expect(initializer_call_count).to_equal(2)
 
     it "orders runtime initializers without a closure-valued comparator":
@@ -80,7 +93,9 @@ describe "module top-level expression initializer":
         val ordering = source.split("fn runtime_module_initializers_in_declaration_order")[1].split("fn mir_layout_module_segment_is_tier")[0]
 
         expect(ordering.contains("array_sort_by")).to_equal(false)
-        expect(ordering).to_contain("while i < dynamic.len():")
-        expect(ordering).to_contain("current.span.start < previous.span.start")
-        expect(ordering).to_contain("current.symbol.id < previous.symbol.id")
-        expect(ordering).to_contain("dynamic[j + 1] = current")
+        expect(ordering).to_contain("while i < order.len():")
+        expect(ordering).to_contain("cur_span < key_span[j]")
+        expect(ordering).to_contain("cur_symbol < key_symbol[j]")
+        expect(ordering).to_contain("order[j + 1] = cur_order")
+        expect(ordering).to_contain("key_span[j + 1] = cur_span")
+        expect(ordering).to_contain("key_symbol[j + 1] = cur_symbol")

@@ -1,6 +1,6 @@
 # SimpleOS CI: Stage 2 tool rows refused under `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` (2026-12-22)
 
-- **Status:** open. **Severity:** P1.
+- **Status:** VERIFICATION PENDING. **Severity:** P1.
 - **Tree:** `release/1.0.0` @ `f5de7b0a3bb`; the scripts involved are unchanged since `c7b278a23e0`.
 
 ## Symptom
@@ -63,3 +63,10 @@ Related one-worker records: `phase2_windows_one_thread_plan_cannot_run_file_obj_
 - `.github/workflows/platform-wide-rc.yml`: added `id: pure_simple_bootstrap` to `"Build and deploy admitted pure-Simple host CLI"` and added `"Upload pure-Simple bootstrap failure logs"` (`uses: actions/upload-artifact@v6`, mirroring `.github/workflows/simpleos-build.yml`).
 - Added unit test `test/01_unit/scripts/bootstrap_stage2_matrix_whole_program_test.shs`.
 - Status remains `open` until a real 16 GB CI run proves the Stage 2 matrix passes on the small-host single-unit route.
+
+## 2026-12-23 Verification Audit (Moved to `VERIFICATION PENDING`)
+
+- Audited on `release/1.0.0` @ `7853f62ac3e`: the fix from `bba787ad3f7` is intact with no remaining `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` refusal path in Stage 2 verification, while direct caller refusal guards in `scripts/bootstrap/phase-c-backend-commands.shs` and `scripts/bootstrap/lib/tree-rss-policy.shs` remain unchanged.
+- Prior CI runs `51093250447`, `51143730523`, and `51182956742` all passed the policy check and launched both tool builds (later failing for unrelated memory/typecheck/default-arg issues; the default-arg repair landed in `39fa8fd26e7`).
+- Local shell verification passed: `bootstrap_stage2_matrix_whole_program_test.shs`, `bootstrap_phase_c_small_host_single_unit_test.shs`, `posix-verification-file-worker-policy-test.shs`, `stage2-slim-cgroup-test.shs`, `stage2-slim-owner-callers-test.shs`, `sh -n` on all 6 bootstrap scripts, and `check-shs-host-constructs.shs` (2763 checked, 0 regressed).
+- Status updated to `verification_pending` until a full 16 GB `simpleos-build` CI run completes PASS on a commit containing `39fa8fd26e7` (run `51334656986` pending, `51332140024` queued at audit time).

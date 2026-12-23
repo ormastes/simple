@@ -114,6 +114,17 @@ fn check_interop_oracle():
 # Runs a whole SCRAM login; the last backend message.
 fn sasl_login(wire: PgWireListener, port: i64, user: text, password: text) -> text:
     val client = connect(port)
+    val answer = sasl_exchange(wire, client, user, password)
+    val _ = client.close()
+    answer
+
+# A connection that is signed in.
+fn sasl_client(wire: PgWireListener, port: i64, user: text, password: text) -> TcpStream:
+    val client = connect(port)
+    expect(sasl_exchange(wire, client, user, password)).to_equal("ZI")
+    client
+
+fn sasl_exchange(wire: PgWireListener, client: TcpStream, user: text, password: text) -> text:
     send_pgwire_exchange(wire, client, startup_packet(user), "R")
     val first = scram_sha256_client_first(bytes_of(""), bytes_of("rOprNGfwEbeRWgbNEkqO"))
     val challenge = send_pgwire_exchange(wire, client,
@@ -122,12 +133,42 @@ fn sasl_login(wire: PgWireListener, port: i64, user: text, password: text) -> te
     val (final_message, _) = scram_sha256_client_final(first, bytes_of(challenge.slice(5, challenge.len())),
         bytes_of(password), bytes_of("n,,"))
     expect(client.write_all(frame(112, final_message)).is_ok()).to_equal(true)
-    val answer = send_pgwire_exchange(wire, client, [], if password == "pencil" and user == "erp": "Z" else: "E")
-    val _ = client.close()
+    val answer = send_pgwire_exchange(wire, client, [], if password == "pencil" and user != "eve": "Z" else: "E")
     answer[answer.len() - 1]
 
+# Value of one row of `SHOW server_stats`: "D", two columns, name and number.
+fn counter(rows: [text], name: text) -> text:
+    for row in rows:
+        if row.contains("~{name}|||~"): return row.slice(row.byte_len() - 1, row.byte_len())
+    "missing"
+
 fn check_resource_counters():
-    fail("UNRESOLVED ORACLE: DB connection parser transaction commit and cancellation counters")
+    val server = PostgresMimicServer.memory().unwrap()
+    val limits = pgwire_linux_limits()
+    var wire = open_listener(server, 47867, {}, PgWireLinuxLimits(max_sessions: 1, read_chunk: limits.read_chunk,
+        max_frame: limits.max_frame, max_parameters: limits.max_parameters, max_buffer: limits.max_buffer,
+        max_response: limits.max_response, read_timeout_ms: limits.read_timeout_ms, write_timeout_ms: limits.write_timeout_ms))
+    rejected(wire, 47867, [81, 0, 0, 0, 0])
+    val canceller = connect(47867)
+    expect(canceller.write_all([0, 0, 0, 16, 4, 210, 22, 46, 0, 0, 0, 1, 0, 0, 0, 2]).is_ok()).to_equal(true)
+    send_pgwire_exchange(wire, canceller, [], "closed")
+    val _canceller = canceller.close()
+    wire.tick()
+    wire.tick()
+    val client = login(wire, 47867)
+    val extra = connect(47867)
+    send_pgwire_exchange(wire, extra, [], "E")
+    val _extra = extra.close()
+    send_pgwire_exchange(wire, client, query_packet("CREATE TABLE t (id INTEGER)"), "Z")
+    send_pgwire_exchange(wire, client, query_packet("BEGIN; INSERT INTO t VALUES (1); COMMIT"), "Z")
+    send_pgwire_exchange(wire, client, query_packet("BEGIN; INSERT INTO t VALUES (2); ROLLBACK"), "Z")
+    send_pgwire_exchange(wire, client, query_packet("SELECT * FROM missing"), "Z")
+    val stats = send_pgwire_exchange(wire, client, query_packet("SHOW server_stats"), "Z")
+    for pair in [("connections_accepted", "3"), ("connections_refused", "1"), ("logins", "2"), ("protocol_errors", "1"),
+            ("cancel_requests", "1"), ("statements", "9"), ("statement_errors", "1"), ("commits", "1"), ("rollbacks", "1")]:
+        expect("{pair.0}={counter(stats, pair.0)}").to_equal("{pair.0}={pair.1}")
+    val _ = client.close()
+    val _listener = wire.listener.close()
 
 describe "secure PostgreSQL subset server":
     describe "REQ-005 NFR-002: bounded single-owner command execution":
@@ -236,11 +277,11 @@ describe "secure PostgreSQL subset server":
                 max_parameters: limits.max_parameters, max_buffer: 512, max_response: 200,
                 read_timeout_ms: limits.read_timeout_ms, write_timeout_ms: limits.write_timeout_ms)
             var wire = open_listener(PostgresMimicServer.memory().unwrap(), 47862, {}, small)
-            step("reject malformed, oversized and extended-protocol messages")
+            step("reject malformed, oversized and unsupported messages")
             expect(rejected(wire, 47862, [81, 0, 0, 0, 0])).to_contain("C08P01|")
             expect(rejected(wire, 47862, [81, 0, 0, 0, 7, 255, 254, 0])).to_contain("C08P01|")
             expect(rejected(wire, 47862, [81, 127, 255, 255, 255])).to_contain("C54000|")
-            expect(rejected(wire, 47862, frame(80, [0, 0, 0]))).to_contain("C0A000|")
+            expect(rejected(wire, 47862, frame(100, [0, 0, 0]))).to_contain("C0A000|")
             step("reject an oversized startup packet before it is buffered")
             val huge = connect(47862)
             expect(huge.write_all([0, 0, 64, 0, 0, 3, 0, 0]).is_ok()).to_equal(true)
@@ -288,7 +329,26 @@ describe "secure PostgreSQL subset server":
             fail("NOT IMPLEMENTED: CancelRequest is not acted on")
 
         it "should deny statements outside the capabilities of a user":
-            fail("NOT IMPLEMENTED: every authenticated user has full access")
+            val server = PostgresMimicServer.memory().unwrap()
+            val verifier = pg_scram_make_verifier("pencil", bytes_of("0123456789abcdef"))
+            val users = pg_scram_parse_users("erp:{verifier}\nviewer:{verifier} read-only").unwrap()
+            expect(pg_scram_parse_users("viewer:{verifier} readonly").is_err()).to_equal(true)
+            var wire = open_listener(server, 47866, users, pgwire_linux_limits())
+            val owner = sasl_client(wire, 47866, "erp", "pencil")
+            send_pgwire_exchange(wire, owner, query_packet("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1)"), "Z")
+            val viewer = sasl_client(wire, 47866, "viewer", "pencil")
+            step("let the read-only user query")
+            expect(tags(send_pgwire_exchange(wire, viewer, query_packet("SELECT id FROM t"), "Z"))).to_equal("TDCZ")
+            step("refuse every change, alone or behind a query or in a transaction")
+            for sql in ["DELETE FROM t", "DROP TABLE t", "INSERT INTO t VALUES (2)", "UPDATE t SET id = 3"]:
+                expect(send_pgwire_exchange(wire, viewer, query_packet(sql), "Z")[0]).to_contain("C42501|")
+            expect(tags(send_pgwire_exchange(wire, viewer, query_packet("SELECT id FROM t; DELETE FROM t"), "Z"))).to_equal("TDCEZ")
+            expect(tags(send_pgwire_exchange(wire, viewer, query_packet("BEGIN; DELETE FROM t"), "Z"))).to_equal("CEZ")
+            send_pgwire_exchange(wire, viewer, query_packet("COMMIT"), "Z")
+            expect(tags(send_pgwire_exchange(wire, owner, query_packet("SELECT id FROM t"), "Z"))).to_equal("TDCZ")
+            val _ = owner.close()
+            val _viewer = viewer.close()
+            val _listener = wire.listener.close()
 
         it "should protect the connection with TLS and refuse a downgrade":
             fail("NOT IMPLEMENTED: SSLRequest is declined and the connection stays plaintext")

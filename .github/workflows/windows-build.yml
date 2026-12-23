@@ -436,6 +436,11 @@ jobs:
 
       - name: Strict full bootstrap
         id: strict_full_bootstrap
+        # The job is killed at 6 h (360 min) and a killed job skips the failure()
+        # steps below, so no log survives. About 37 min pass before this step; the
+        # compiler tests' own 6 h campaign limit starts hours later still. End the
+        # step first, as a failure, so the logs are staged and uploaded.
+        timeout-minutes: 300
         shell: bash
         env:
           SIMPLE_WINDOWS_ABI: ${{ matrix.linker-flavor }}
@@ -472,6 +477,20 @@ jobs:
               git -C "$pinned/.spipe/spipe" config --local core.longpaths true
               ;;
           esac
+          # Compiler-test rows write only to their own logs. Print how far the newest
+          # one is every 5 min. Display only: it never changes the step's result.
+          (
+            while sleep 300; do
+              row_log="$(ls -t "$bootstrap_out"/stage2-compiler-tests/*/verification/logs/*_build.log 2>/dev/null | head -n 1 || :)"
+              [ -n "$row_log" ] || continue
+              awk -v row="${row_log##*/}" '
+                /^\[file-worker\] unit-dispatch total=/ { split($3, a, "="); total = a[2] }
+                /^\[file-worker\] unit picked=/ { split($3, a, "="); done += a[2]; n++ }
+                END { printf "compiler-tests progress: %s batch=%d modules_started=%d/%s\n", row, n, done, total }' "$row_log" || :
+            done
+          ) &
+          progress_pid=$!
+          trap 'kill "$progress_pid" 2>/dev/null || :' EXIT
           bash scripts/bootstrap/bootstrap-windows.sh \
             --${{ matrix.toolchain }} \
             --backend=cranelift \

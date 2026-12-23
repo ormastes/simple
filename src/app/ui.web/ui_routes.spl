@@ -20,6 +20,8 @@ use app.ui.web.web_runtime_adapter.{WebRuntimeAdapter}
 use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_mark_delivered, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
 use app.ui.web.bounded_channel.{BoundedChannel}
 use app.ui.web.wire.{make_wire_frame}
+use app.ui.web.wm_gesture_route.{WmGestureEvent, WmGestureLane, wm_gesture_handle_event}
+use common.ui.window_scene.{SharedWmRect}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_is_enabled, host_taskbar_runtime_take_client_frames}
 
 extern fn rt_time_ms() -> i64
@@ -151,6 +153,9 @@ fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISe
     adapter.send_snapshot()
     _flush_out(stream, out_channel)
 
+    # Per-connection window drag / resize gesture.
+    var gesture_lane = WmGestureLane.new()
+
     # Read loop
     loop:
         val frame = _read_ws_frame_conn(stream)
@@ -159,7 +164,7 @@ fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISe
         val msg_type = extract_field(frame, "t")
         match msg_type:
             "hello":
-                val caps_payload = "{\"granted\": []}"
+                val caps_payload = "{\"granted\": [\"window_gesture\"]}"
                 val caps_frame = make_wire_frame("capabilities", session_id, "null", caps_payload)
                 send_ws_text(stream, caps_frame)
             "open_session":
@@ -180,6 +185,8 @@ fn _handle_ws_route(stream: ConnStream, path: text, headers: text, session: UISe
                 _handle_host_wm_pointer(frame, session, session_id, out_channel, host_wm_lane)
             "window_cmd":
                 _handle_window_cmd(frame, session, session_id, out_channel)
+            "window_gesture":
+                _handle_window_gesture(frame, session, session_id, out_channel, gesture_lane)
             "ping":
                 val nonce = extract_field(frame, "nonce")
                 val pong_payload = "{\"nonce\": \"{nonce}\"}"
@@ -220,6 +227,32 @@ fn _handle_input_event(frame: text, session: UISession, session_id: text, out_ch
             _send_error(out_ch, session_id, "CAP_DENIED", "InputInject capability denied")
         Ok(_):
             pass_do_nothing("input event dispatched; patches flush below")
+
+pub fn _handle_window_gesture(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>, mut lane: WmGestureLane):
+    """One raw window_gesture frame; replies with the geometry to paint."""
+    val payload = _extract_object(frame, "payload")
+    val event = WmGestureEvent(
+        kind: _json_field(payload, "kind"),
+        gesture: _json_i32(payload, "gesture", 0),
+        window_id: _json_field(payload, "window_id_hint"),
+        source: _json_field(payload, "source"),
+        direction: _json_field(payload, "direction"),
+        zone: _json_field(payload, "zone"),
+        x: _json_i32(payload, "x", 0),
+        y: _json_i32(payload, "y", 0),
+        buttons: _json_i32(payload, "buttons", -1),
+        window: SharedWmRect(x: _json_i32(payload, "win_x", 0), y: _json_i32(payload, "win_y", 0), width: _json_i32(payload, "win_w", 0), height: _json_i32(payload, "win_h", 0)),
+        desktop_w: _json_i32(payload, "width", 0),
+        desktop_h: _json_i32(payload, "height", 0)
+    )
+    val reply = wm_gesture_handle_event(WmBridge.new(session), lane, event)
+    if reply.error != "":
+        _send_error(out_ch, session_id, reply.error, "window gesture refused")
+    if reply.payload != "":
+        out_ch.send(make_wire_frame("window_geometry", session_id, "null", reply.payload))
+    if reply.committed and host_taskbar_runtime_is_enabled():
+        for client_frame in host_taskbar_runtime_take_client_frames(session_id):
+            out_ch.send(client_frame)
 
 fn _handle_window_cmd(frame: text, session: UISession, session_id: text, out_ch: BoundedChannel<text>):
     var cmd_kind = extract_field(frame, "cmd_type")
@@ -485,6 +518,10 @@ fn _json_skip_ws_bytes(json: text, start: i64, json_len: i64) -> i64:
         else:
             return i
     i
+
+# Integer field, or `missing` when it is absent or not a number (such as null).
+fn _json_i32(json: text, field: text, missing: i32) -> i32:
+    _json_field(json, field).parse_i32() ?? missing
 
 fn _json_field(json: text, field: text) -> text:
     val key = "\"{field}\":"

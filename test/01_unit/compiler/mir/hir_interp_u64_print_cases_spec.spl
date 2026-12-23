@@ -1,0 +1,77 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter formats u64 >= 2^63 expressions, locals, fields, and elements as unsigned
+
+Regression verification for `selfhosted_hir_interp_u64_prints_signed_2026-12-23`
+(repaired by `#20114` / `7ba8e8d1d91`): checks `un() - 6u64`, inferred and
+annotated `u64` locals, a `u64` struct field (both annotated `s: S` and
+unannotated `val s = S(...)` — fixed via `local_struct_types.has(...)` in
+`expression_support.spl`), and a `u64` array element via interpolation,
+`.to_text()`, and `.to_string()`, alongside a signed `i64` negative control.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn u64_hir_run(source: text, module_name: text) -> text:
+    val ast = parse_full_frontend(source, "{module_name}.spl", module_name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("{module_name}.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "HIR interpreter u64 acceptance cases":
+    it "prints u64 subtraction expression and locals as unsigned":
+        val src =
+            "fn un() -> u64: 5u64\n" +
+            "fn main() -> text:\n" +
+            "    val a = un() - 6u64\n" +
+            "    val b: u64 = un() - 6u64\n" +
+            "    \"\{un() - 6u64\}|\{a\}|\{b\}|\{(un() - 6u64).to_text()\}|\{a.to_text()\}|\{b.to_string()\}\"\n"
+        val max_u64 = "18446744073709551615"
+        expect(u64_hir_run(src, "u64_hir_expr")).to_equal("{max_u64}|{max_u64}|{max_u64}|{max_u64}|{max_u64}|{max_u64}")
+
+    it "prints a u64 struct field and u64 array element above 2^63 as unsigned":
+        val src =
+            "struct U64BoxFieldProbe:\n    v: u64\n" +
+            "fn un() -> u64: 5u64\n" +
+            "fn main() -> text:\n" +
+            "    val s: U64BoxFieldProbe = U64BoxFieldProbe(v: un() - 6u64)\n" +
+            "    val arr: [u64] = [un() - 6u64]\n" +
+            "    \"\{s.v\}|\{s.v.to_text()\}|\{s.v.to_string()\}|\{arr[0]\}|\{arr[0].to_text()\}|\{arr[0].to_string()\}\"\n"
+        val max_u64 = "18446744073709551615"
+        expect(u64_hir_run(src, "u64_hir_coll")).to_equal("{max_u64}|{max_u64}|{max_u64}|{max_u64}|{max_u64}|{max_u64}")
+
+    it "prints an unannotated u64 struct field above 2^63 as unsigned":
+        val src =
+            "struct U64BoxFieldProbe:\n    v: u64\n" +
+            "fn un() -> u64: 5u64\n" +
+            "fn main() -> text:\n" +
+            "    val s = U64BoxFieldProbe(v: un() - 6u64)\n" +
+            "    \"\{s.v\}|\{s.v.to_text()\}|\{s.v.to_string()\}\"\n"
+        val max_u64 = "18446744073709551615"
+        expect(u64_hir_run(src, "u64_hir_unannot_field")).to_equal("{max_u64}|{max_u64}|{max_u64}")
+
+    it "keeps signed i64 subtraction negative":
+        val src =
+            "fn sn() -> i64: 5\n" +
+            "fn main() -> text:\n" +
+            "    val a = sn() - 6\n" +
+            "    \"\{sn() - 6\}|\{a\}|\{a.to_text()\}|\{a.to_string()\}\"\n"
+        expect(u64_hir_run(src, "u64_hir_signed")).to_equal("-1|-1|-1|-1")

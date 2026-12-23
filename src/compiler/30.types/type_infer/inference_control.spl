@@ -702,7 +702,10 @@ impl HmInferContext:
             case Assign(target, assign_op, value):
                 # Synthesize target type, then check value against it
                 match self.synthesize_expr(target):
-                    case Ok(target_ty):
+                    case Ok(read_ty):
+                        # A nil check narrows what a read gives, not what the
+                        # variable may hold: `x = Some(v)` after it is legal.
+                        val target_ty = if assign_op.is_none(): self.unnarrowed_optional_type(target, read_ty) else: read_ty
                         # `x /= u` is `x = x / u`: the same E-TYPE-MIXED-SIGN rule.
                         val assign_sign_code = match assign_op:
                             case Some(HirAssignOp.Div): 1
@@ -718,6 +721,7 @@ impl HmInferContext:
                             case HirTypeKind.Int(_, _): true
                             case _: false
                         if assign_sign_code != 0 and assign_target_is_int and self.mixed_sign_literal_sign(value) != 1:
+                            val sign_err_mark = self.errors.len()
                             match self.synthesize_expr(value):
                                 case Ok(value_ty):
                                     val assign_sign = self.mixed_sign_diagnostic(assign_sign_code, target, value, target_ty, value_ty)
@@ -732,6 +736,13 @@ impl HmInferContext:
                                                 case Err(e): return Err(e)
                                                 case Ok(_): pass
                                         return Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
+                                    # No sign diagnostic: the path below synthesizes the
+                                    # value again, so what this pass reported inside it is
+                                    # dropped and not reported twice.
+                                    while self.errors.len() > sign_err_mark:
+                                        val _ = self.errors.pop()
+                                        if self.error_fn_names.len() > self.errors.len():
+                                            val _ = self.error_fn_names.pop()
                                 case Err(e): return Err(e)
                         match self.check_arrow_update(target, target_ty, value):
                             case Err(e): return Err(e)
@@ -903,6 +914,45 @@ impl HmInferContext:
                     Ok(())
                 case _:
                     Err(TypeInferError.Other("Option pattern 'None' cannot have a payload pattern", span))
+
+    fn is_option_pattern(pattern: HirPattern) -> bool:
+        match pattern.kind:
+            case Enum(_, variant, _): variant == "Some" or variant == "None"
+            case Or(patterns): patterns.any(\p: self.is_option_pattern(p))
+            case _: false
+
+    me unnarrowed_optional_type(subject: HirExpr, subject_ty: HirType) -> HirType:
+        """The declared type of a local that a nil check narrowed from `T?` to `T`.
+
+        `Some(v)` or `is_some()` after the check is redundant, not wrong. An enum
+        with its own Some/None variant keeps the narrowed type. So does a name
+        bound by `if val`/`while val`: it is the payload, only its slot is `T?`."""
+        var sym_id = -1
+        var name = ""
+        match subject.kind:
+            case Var(symbol):
+                sym_id = symbol.id
+                if self.symbol_names.contains_key(symbol.id):
+                    name = self.symbol_names[symbol.id]
+            case NamedVar(symbol, var_name):
+                sym_id = symbol.id
+                name = var_name
+            case _: ()
+        if sym_id < 0 or self.if_val_locals.contains_key(sym_id) or self.narrowing.lookup(sym_id).is_none():
+            return subject_ty
+        match self.resolve(subject_ty).kind:
+            case Named(sym, _):
+                val owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                val enum_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                if self.enum_has_variant(sym.id, owner, enum_name, "Some") or self.enum_has_variant(sym.id, owner, enum_name, "None"):
+                    return subject_ty
+            case _: ()
+        match self.lookup_local_or_name(sym_id, name, subject.span):
+            case Ok(declared):
+                match self.resolve(declared).kind:
+                    case Optional(_): declared
+                    case _: subject_ty
+            case Err(_): subject_ty
 
     me infer_option_pattern(variant: text, payload: HirPatternPayload?, expected: HirType, span: Span) -> Result<(), TypeInferError>:
         self.infer_option_pattern_with_owner(false, variant, payload, expected, span)
@@ -1756,7 +1806,7 @@ impl HmInferContext:
                     if val Some(declared) = sym.type_:
                         self.bind_mono(local_key, declared)
                     else:
-                        val poly_const = self.generalize_all(self.fresh_var(sym.span))
+                        val poly_const = self.fresh_generalized_var_scheme_v1(sym.span)
                         self.bind_poly(local_key, poly_const)
             if sym.kind == SymbolKind.Function and not module.functions.has(sym.id):
                 var bound = false
@@ -1770,5 +1820,5 @@ impl HmInferContext:
                                 case _: pass
                         case _: pass
                 if not bound:
-                    val poly_fn = self.generalize_all(self.fresh_var(sym.span))
+                    val poly_fn = self.fresh_generalized_var_scheme_v1(sym.span)
                     self.bind_poly(local_key, poly_fn)

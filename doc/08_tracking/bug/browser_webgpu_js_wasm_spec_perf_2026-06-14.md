@@ -81,3 +81,7 @@ integration spec while keeping the broad scenario manual intact.
 
 - Fresh GB10 seed baseline timing (no code change): `webgpu_queue_upload_spec.spl` **2/2 PASS** (`9585 ms`), `webgpu_queue_write_clamp_spec.spl` **2/2 PASS** (`8939 ms`), `webgpu_js_wasm_simple_spec.spl` **127/127 PASS** (`61418 ms`).
 - Status: **verification_pending** (pending warmed native Stage-4 perf threshold run, `execution=native`). Evidence: `doc/08_tracking/evidence/gpu_lane_rel100_2026-12-21.md`.
+
+## Update 2026-12-23 (Windows, gpu lane)
+
+- 2026-12-23 gpu-lane (windows_x86_64, source_sha=59584d65943, seed sha256 6a41f4bbd2b67f60, interpreter): webgpu_queue_upload_spec 2/2 PASS (71s wall), webgpu_queue_write_clamp_spec 2/2 PASS (39s), webgpu_js_wasm_simple_spec 127/127 PASS (126s wall). Seed timings only; not the execution=native measurement. Blocker unchanged: needs a warmed native Stage-4 pure-Simple binary; the only binary here, bin/release/x86_64-pc-windows-gnu/simple.exe dated Dec 8, timed out after 900s on a 15-line probe.

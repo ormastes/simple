@@ -811,6 +811,8 @@ impl MirLowering:
         val caller_lend_bad: Dict<i64, bool> = self.param_copy_lend_bad
         val caller_bind_lets: Dict<i64, i64> = self.param_copy_bind_lets
         val caller_literal_binds: Dict<i64, i64> = self.literal_bind_params
+        val caller_element_aliases: Dict<i64, i64> = self.element_alias_lines
+        self.element_alias_lines = {}
         # todo 611: the literal / factory / lend release state is per function too.
         val caller_literal_syms: Dict<i64, bool> = self.literal_object_release_syms
         val caller_owned_field_plan: Dict<i64, [text]> = self.literal_object_owned_field_plan
@@ -1521,8 +1523,13 @@ impl MirLowering:
         # lower_block_expected emits packed byte storage (`rt_byte_array_new` +
         # `rt_typed_bytes_u8_push`) instead of generic boxed slots.
         var fn_tail_array_lit_into_u8 = false
+        var fn_tail_into_float_array = false
         match tail_plain_expected.kind:
             case HirTypeKind.Array(tail_arr_elem, _):
+                match tail_arr_elem.kind:
+                    case HirTypeKind.Float(_):
+                        fn_tail_into_float_array = true
+                    case _: ()
                 val tail_arr_elem_mir = self.lower_type(tail_arr_elem)
                 match tail_arr_elem_mir.kind:
                     case MirTypeKind.U8:
@@ -1554,10 +1561,10 @@ impl MirLowering:
         # below: this is a hot site, and an if/elif over `LocalId?` arms is
         # the construct class this bug doc is about.
         var tail_block_expected: HirType = tail_return_type
-        if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8 or fn_tail_into_result:
+        if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8 or fn_tail_into_float_array or fn_tail_into_result:
             tail_block_expected = tail_plain_expected
         val has_narrow_return_literal = narrow_return_literal.is_some()
-        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_result or fn_tail_into_u64_option_ctor:
+        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_float_array or fn_tail_into_result or fn_tail_into_u64_option_ctor:
             self.lower_block_expected(fn_.body, tail_block_expected, narrow_return_literal)
         else:
             # This path lowers the tail without an expected type. Check the
@@ -1795,6 +1802,7 @@ impl MirLowering:
         self.param_copy_lend_bad = caller_lend_bad
         self.param_copy_bind_lets = caller_bind_lets
         self.literal_bind_params = caller_literal_binds
+        self.element_alias_lines = caller_element_aliases
         self.literal_object_release_syms = caller_literal_syms
         self.literal_object_owned_field_plan = caller_owned_field_plan
         self.factory_object_release_syms = caller_factory_syms
@@ -2613,8 +2621,16 @@ impl MirLowering:
             var tail_coerced_to_bool = false
             var tail_literal_coerced = false
             var tail_trait_expected = false
+            var tail_float_array_expected = false
             if val trait_expected = expected_type:
                 tail_trait_expected = self.native_trait_owner_for_type(trait_expected) != ""
+                match trait_expected.kind:
+                    case HirTypeKind.Array(float_arr_elem, _):
+                        match float_arr_elem.kind:
+                            case HirTypeKind.Float(_):
+                                tail_float_array_expected = true
+                            case _: ()
+                    case _: ()
             # Decode IfChain via value_access before pattern dispatch, matching
             # expr_dispatch.spl: staged native multi-field enum matches can miss
             # IfChain's ([HirIfArm], HirBlock?) tuple payload and fall into
@@ -2637,10 +2653,12 @@ impl MirLowering:
                         local = self.lower_match_case(scrutinee, arms, expected_type)
                     case HirExprKind.Block(inner_block):
                         # A desugared match (text/tuple patterns: `{ let s; if-chain }`)
-                        # into a `-> Trait` tail: keep the expected type so every
-                        # arm converts; lower_expr's Block arm would drop it.
-                        if tail_trait_expected:
-                            self.vm_check_desugared_match_block(value, inner_block)
+                        # into a `-> Trait` or `-> [f64]`/`-> [f32]` tail: keep the
+                        # expected type so every arm converts; lower_expr's Block
+                        # arm would drop it.
+                        if tail_trait_expected or tail_float_array_expected:
+                            if tail_trait_expected:
+                                self.vm_check_desugared_match_block(value, inner_block)
                             val inner_local = self.lower_block_expected(inner_block, expected_type)
                             local = inner_local ?? LocalId(id: 0)
                         else:
@@ -2652,7 +2670,7 @@ impl MirLowering:
                         else:
                             local = self.lower_expr(value)
                     case _:
-                        val slot_value = if val slot_type = expected_type: self.int_slot_value_v1(value, slot_type) else: value
+                        val slot_value = if val slot_type = expected_type: self.int_slot_value_v1(hir_float_collection_literal(value, slot_type), slot_type) else: value
                         var tail_typed_literal: LocalId? = None
                         var tail_packed_u8_literal: LocalId? = None
                         if val tail_expected_hir = expected_type:
@@ -2670,6 +2688,8 @@ impl MirLowering:
                                 tail_typed_literal = self.lower_literal_for_typed_slot(value, tail_expected_hir)
                                 if tail_typed_literal == None:
                                     tail_packed_u8_literal = self.lower_packed_u8_array_lit_v1(slot_value, tail_expected_hir)
+                                    if tail_packed_u8_literal == None:
+                                        tail_packed_u8_literal = self.lower_packed_f64_array_lit_v1(slot_value, tail_expected_hir)
                         if val literal_local = tail_typed_literal:
                             local = literal_local
                             # value.type_ names the literal's i64; do not record it.

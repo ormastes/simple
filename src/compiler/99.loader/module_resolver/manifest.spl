@@ -7,11 +7,8 @@
 # Port of: rust/compiler/src/module_resolver/manifest.rs (301 lines)
 
 
-use compiler.frontend.ast.{AstModule, Node}
-use compiler.common.dependency.visibility.{Visibility}
-use compiler.loader.module_resolver.types.{ModuleResolver, DirectoryManifest, ChildModule, Capability}
+use compiler.loader.module_resolver.types.{ModuleResolver, DirectoryManifest, Capability}
 use compiler.common.error.{CompileError, ErrorContext}
-use compiler.common.gc_config.{GcMode, GcConfig}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 
 # Module capability annotations have a distinct contract from HIR inference
@@ -67,7 +64,7 @@ impl ModuleResolver:
         ROBUSTNESS:
         - Returns cached manifest if available
         - Returns empty manifest if __init__.spl doesn't exist
-        - Parses and caches new manifests
+        - An existing __init__.spl is an error (see parse_manifest)
         """
         val init_path = path_join2(dir_path, "__init__.spl")
 
@@ -138,112 +135,10 @@ impl ModuleResolver:
         Ok(manifest)
 
     fn parse_manifest(source: text, dir_path: text) -> DirectoryManifest | CompileError:
-        """Parse a directory manifest from source.
-
-        Arguments:
-        - source: Source code of __init__.spl
-        - dir_path: Path to the directory (for error messages)
-
-        Returns:
-        - DirectoryManifest: The parsed manifest
-        - CompileError: If parsing fails
-
-        ROBUSTNESS:
-        - Returns detailed parse errors
-        - Delegates to parser for syntax errors
-        """
-        var parser = Parser.new(source)
-        val module = match parser.parse():
-            Ok(m): m
-            Err(err):
-                return Err(CompileError.parse("failed to parse {dir_path}/__init__.spl: {err}"))
-
-        self.extract_manifest(module, dir_path)
-
-    fn extract_manifest(module: AstModule, dir_path: text) -> DirectoryManifest | CompileError:
-        """Extract manifest information from parsed AST.
-
-        Processes:
-        - Module declarations (mod name, pub mod name)
-        - Common use statements (common use)
-        - Export use statements (export use)
-        - Auto import statements (auto import)
-        - Requires capabilities (requires [...])
-
-        Arguments:
-        - module: Parsed AST module
-        - dir_path: Path to the directory
-
-        Returns:
-        - DirectoryManifest: Extracted manifest
-        - CompileError: If validation fails
-
-        ROBUSTNESS:
-        - Extracts all manifest-relevant nodes
-        - Ignores non-manifest nodes (functions, types, etc.)
-        - Handles directory header attributes (@bypass)
-        """
-        val dir_name = path_basename(dir_path)
-
-        var manifest = DirectoryManifest.new(dir_name)
-
-        for item in module.items:
-            match item:
-                Node.ModDecl(decl):
-                    # Check if this is the directory header (mod <dirname>)
-                    if manifest.child_modules.is_empty() and decl.name == manifest.name:
-                        # This is the directory header - extract attributes
-                        manifest.attributes = decl.attributes.clone()
-
-                        # Check for directory-level attributes
-                        for attr in decl.attributes:
-                            if attr.name == "bypass":
-                                manifest.is_bypass = true
-                            elif attr.name == "no_gc":
-                                manifest.gc_config = Some(GcConfig.from_module(GcMode.NoGc))
-                            elif attr.name == "gc":
-                                manifest.gc_config = Some(GcConfig.from_module(GcMode.Gc))
-                    else:
-                        # This is a child module declaration
-                        # Check for GC attributes on child module
-                        var child_gc_config: GcConfig? = None
-                        for attr in decl.attributes:
-                            if attr.name == "no_gc":
-                                child_gc_config = Some(GcConfig.from_module(GcMode.NoGc))
-                            elif attr.name == "gc":
-                                child_gc_config = Some(GcConfig.from_module(GcMode.Gc))
-
-                        manifest.child_modules.push(ChildModule(
-                            name: decl.name.clone(),
-                            visibility: decl.visibility,
-                            attributes: decl.attributes.clone(),
-                            gc_config: child_gc_config
-                        ))
-
-                Node.CommonUseStmt(stmt):
-                    manifest.common_uses.push(stmt.clone())
-
-                Node.ExportUseStmt(stmt):
-                    manifest.exports.push(stmt.clone())
-
-                Node.AutoImportStmt(stmt):
-                    manifest.auto_imports.push(stmt.clone())
-
-                Node.RequiresCapabilities(stmt):
-                    # Extract capabilities from requires [...] statement
-                    manifest.capabilities = stmt.capabilities.clone()
-
-                Node.UseStmt(_):
-                    # Regular use statements in __init__.spl are allowed but
-                    # don't affect the manifest structure
-                    pass
-
-                _:
-                    # Other nodes in __init__.spl are not part of the manifest
-                    # (functions, types, etc. should not be in __init__.spl per spec)
-                    pass
-
-        Ok(manifest)
+        """Always an error: the parsed module keeps no `mod`, `common use`,
+        `auto import` or `requires` declarations, so there is no manifest to
+        read from it. An empty manifest here would mean "no restrictions"."""
+        Err(CompileError.semantic("directory manifests are not supported: cannot read {dir_path}/__init__.spl"))
 
 # ============================================================================
 # Capability Validation
@@ -321,13 +216,6 @@ fn path_join2(a: text, b: text) -> text:
     else:
         "{a}/{b}"
 
-fn path_basename(path: text) -> text:
-    """Get the basename of a path (last component)."""
-    val parts = path.split("/")
-    if parts.is_empty():
-        return ""
-    parts[parts.len() - 1]
-
 # ============================================================================
 # Usage Examples
 # ============================================================================
@@ -365,29 +253,6 @@ fn path_basename(path: text) -> text:
 # # Check if child is public
 # if manifest.is_child_public("router"):
 #     print "router is public"
-#
-# ============================================================================
-# Manifest Parsing Workflow
-# ============================================================================
-#
-# 1. Read __init__.spl file (or return empty manifest if not found)
-#
-# 2. Parse with Simple parser
-#    - Returns Module AST
-#    - Syntax errors returned as CompileError
-#
-# 3. Extract manifest information:
-#    a. ModDecl nodes:
-#       - First ModDecl matching directory name: header (extract attributes)
-#       - Other ModDecl nodes: child modules (name + visibility + attributes)
-#    b. CommonUseStmt nodes: common uses
-#    c. ExportUseStmt nodes: public re-exports
-#    d. AutoImportStmt nodes: macro auto-imports
-#    e. RequiresCapabilities nodes: capability restrictions
-#
-# 4. Cache the manifest in resolver.manifests
-#
-# 5. Return DirectoryManifest
 #
 # ============================================================================
 # Capability Inheritance
@@ -437,8 +302,6 @@ fn path_basename(path: text) -> text:
 # ============================================================================
 #
 # - load_manifest: O(1) cache lookup + O(n) parse (if not cached)
-# - parse_manifest: O(n) where n = file size
-# - extract_manifest: O(m) where m = number of AST nodes
 # - validate_function_effects: O(k*c) where k = effects, c = capabilities
 #
 # Expected performance: Same as Rust (parsing dominates)
@@ -468,13 +331,6 @@ fn path_basename(path: text) -> text:
 # - [x] Async always allowed (execution model)
 # - [x] Verification effects always allowed
 # - [x] Clear error messages per effect
-#
-# Manifest Extraction:
-# - [x] Directory header (first ModDecl with matching name)
-# - [x] Child modules (other ModDecl nodes)
-# - [x] @bypass attribute detection
-# - [x] All statement types (common use, export use, auto import, requires)
-# - [x] Ignores non-manifest nodes (functions, types)
 #
 # Edge Cases:
 # - [x] Empty __init__.spl (returns empty manifest)

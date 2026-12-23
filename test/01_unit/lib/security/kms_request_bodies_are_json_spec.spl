@@ -1,0 +1,36 @@
+# @cover src/lib/nogc_sync_mut/security/kms_vendor_adapters.spl
+"""
+# Every KMS request body is JSON
+
+A body is compared as a parsed value, because a text search does not see a
+missing brace.
+"""
+use std.spec.{describe, it, expect}
+use std.common.json.value.{json_parse_value_strict, json_value_field, json_value_text_or}
+use std.nogc_sync_mut.security.auth.credential_store.{CredentialStore}
+use std.security.kms_vendor_adapters.{aws_kms_sign_request, aws_kms_verify_request, gcp_kms_asymmetric_sign_request, gcp_kms_asymmetric_sign_request_from_credentials, azure_key_vault_sign_request, azure_key_vault_verify_request, pkcs11_hsm_sign_request, pkcs11_hsm_verify_request}
+
+fn member(body: text, name: text) -> text:
+    match json_parse_value_strict(body):
+        Ok(value): json_value_text_or(json_value_field(value, name), "not a string")
+        Err(reason): "not JSON: " + body
+
+fn gcp_digest(body: text) -> text:
+    match json_parse_value_strict(body):
+        Ok(value): json_value_text_or(json_value_field(json_value_field(value, "digest"), "sha256"), "not a string")
+        Err(reason): "not JSON: " + body
+
+describe "KMS request bodies":
+    it "Google Cloud: the digest is in a nested object":
+        expect(gcp_digest(gcp_kms_asymmetric_sign_request("https://k", "h", "AbC=", "t", 1, "system").body)).to_equal("AbC=")
+
+    it "Google Cloud with a credential store: the digest is in a nested object":
+        expect(gcp_digest(gcp_kms_asymmetric_sign_request_from_credentials("https://k", "h", "AbC=", CredentialStore.new(), "none", 1, "system").body)).to_equal("AbC=")
+
+    it "the other providers":
+        expect(member(aws_kms_sign_request("https://k", "h", "p", "A", "a", 1, "system").body, "Message")).to_equal("p")
+        expect(member(aws_kms_verify_request("https://k", "h", "p", "s", "A", "a", 1, "system").body, "Signature")).to_equal("s")
+        expect(member(azure_key_vault_sign_request("https://k", "h", "v", "A", "t", 1, "system").body, "value")).to_equal("v")
+        expect(json_parse_value_strict(azure_key_vault_verify_request("https://k", "h", "v", "s", "A", "t", 1, "system").body).is_ok()).to_equal(true)
+        expect(json_parse_value_strict(pkcs11_hsm_sign_request("https://k", "0", "h", "p", "M", "a", 1, "system").body).is_ok()).to_equal(true)
+        expect(json_parse_value_strict(pkcs11_hsm_verify_request("https://k", "0", "h", "p", "s", "M", "a", 1, "system").body).is_ok()).to_equal(true)

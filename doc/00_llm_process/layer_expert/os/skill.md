@@ -102,6 +102,12 @@ Operator facts, all measured on the board:
   (or 0 for legacy metadata). It has no caller-buffer form; receive into a
   user buffer is syscall 133, bounded owned-copy send is 132. The shim
   comments in `src/os/kernel/abi/syscall_shim_ipc.spl` state this.
+- Syscall 20 copies message bytes only when a4 is `IPC_COPIED_SERVICE_TAG`
+  (all ones); with any other a4 the receiver gets metadata and no payload. The
+  source port must be anonymous for the kernel to lift the method word out of
+  the payload. Ring-3 programs
+  receive with 133 plus yield on -EAGAIN; the address from 21 is unreadable to
+  them on x86-64. C clients: `examples/09_embedded/simpleos_remote_gui/`.
 - 132/133 rely on the per-arch copy helpers (`VMM_KERNEL_SPACE_START`, arm64
   TTBR0 walker) for user/kernel separation. `ipc_user_range_check`
   (`src/os/kernel/ipc/ipc_wire.spl`) hard-codes the x86_64 2^47 limit and must

@@ -15,8 +15,8 @@ use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
+use compiler.backend.interpreter_calls.{interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
 # at its bounds and takes 0 for NaN, compared before the conversion so a native
@@ -118,6 +118,12 @@ fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:
         case HirTypeKind.Named(sym, _): resolve_sym_name(sym, ctx)
         case _: ""
+
+fn interp_hir_type_identity(t: HirType, ctx: EvalContext) -> text:
+    val name = interp_hir_type_name(t, ctx)
+    match t.kind:
+        case HirTypeKind.Named(sym, _): interp_symbol_type_identity(name, sym, ctx)
+        case _: name
 
 fn interp_enum_struct_fields_in_module(mod_: HirModule, type_name: text, variant: text) -> [text]:
     var out: [text] = []
@@ -263,6 +269,26 @@ impl InterpreterBackendImpl:
         val v = self.eval_expr(base, ctx)?
         Ok(backend_value_bool_v1(not interp_exists_absent(v)))
 
+    fn eval_exists_for_interp(base: HirExpr, debug: bool, ctx: EvalContext) -> Result<Value, BackendError>:
+        """Evaluate `{x.?}` / `{x.?:?}` in string interpolation: yield the
+        payload (or `nil` when absent, filtering empty text/collections like
+        `eval_null_coalesce`), matching native fix `ecd299cff3f`. Debug form
+        wraps the result in `Value.Option`."""
+        val v = self.eval_expr(base, ctx)?
+        if interp_exists_absent(v):
+            if debug:
+                val none_v: Value? = None
+                return Ok(backend_value_option_v1(none_v))
+            return Ok(Value.Nil)
+        val payload = match v:
+            case Value.Result(ok, _):
+                if val ok_val = ok: ok_val else: interp_present_inner(v)
+            case _: interp_present_inner(v)
+        if debug:
+            val some_v: Value? = Some(payload)
+            return Ok(backend_value_option_v1(some_v))
+        Ok(payload)
+
     fn eval_unwrap(base: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val v = self.eval_expr(base, ctx)?
         match v:
@@ -319,6 +345,11 @@ impl InterpreterBackendImpl:
 
     fn fill_struct_lit_defaults(type_name: text, out: Dict<text, Value>, ctx: EvalContext) -> Result<Dict<text, Value>, BackendError>:
         if type_name == "":
+            return Ok(out)
+        if ctx.env.has_same_named_types and type_name.contains("\u001f"):
+            val parts = type_name.split("\u001f")
+            if val declaring = ctx.env.modules_by_name.get(parts[1]):
+                return self.fill_struct_lit_defaults(parts[0], out, self.module_context(declaring, ctx))
             return Ok(out)
         var decl_fields: [HirField] = []
         var found_type = false
@@ -393,7 +424,7 @@ impl InterpreterBackendImpl:
 
     fn eval_struct_lit(type_: HirType, fields: [(text, HirExpr)], ctx: EvalContext) -> Result<Value, BackendError>:
         val type_name = interp_hir_type_name(type_, ctx)
-        val decl_fields = self.resolve_decl_fields_for_type(type_name, ctx)
+        val decl_fields = self.resolve_decl_fields_for_type(interp_hir_type_identity(type_, ctx), ctx)
         var out: Dict<text, Value> = {}
         for f in fields:
             val fname: text = f[0]
@@ -407,8 +438,8 @@ impl InterpreterBackendImpl:
                     break
             val fvalue = self.eval_expr(fexpr, ctx)?
             out[fname] = if slot_type.is_some(): interp_narrow_init(fexpr, fvalue, slot_type.unwrap()) else: fvalue
-        val filled = self.fill_struct_lit_defaults(type_name, out, ctx)?
-        Ok(backend_value_struct_v1(type_name, filled))
+        val filled = self.fill_struct_lit_defaults(interp_hir_type_identity(type_, ctx), out, ctx)?
+        Ok(backend_value_struct_v1(interp_hir_type_identity(type_, ctx), filled))
 
     fn eval_enum_lit(type_: HirType, variant: text, payload: HirEnumPayload?, ctx: EvalContext) -> Result<Value, BackendError>:
         # Only an unqualified wrapper or its own declared type may use
@@ -469,6 +500,21 @@ impl InterpreterBackendImpl:
 
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val v = self.eval_expr(inner, ctx)?
+        match target.kind:
+            case HirTypeKind.Float(bits):
+                match v:
+                    case Value.Int(n):
+                        if interp_hir_expr_unsigned_ctx(inner, ctx):
+                            if bits == 32:
+                                if n < 0:
+                                    # Fold low bit as sticky so rounding once to f32 avoids double rounding via f64.
+                                    val half = ((n >> 1) & 0x7FFFFFFFFFFFFFFF) | (n & 1)
+                                    val f32h = half as f32
+                                    return Ok(backend_value_float_v1((f32h + f32h) as f64))
+                                return Ok(backend_value_float_v1((n as f32) as f64))
+                            return Ok(backend_value_float_v1(interp_int_to_f64(n, true)))
+                    case _: ()
+            case _: ()
         self.eval_cast_value(v, target, span)
 
     fn eval_cast_value(v: Value, target: HirType, span: Span) -> Result<Value, BackendError>:
@@ -630,9 +676,7 @@ impl InterpreterBackendImpl:
         if interp_copyout_pin_candidate(receiver):
             tm_prec = self.copyout_prepin_expr(receiver, ctx)?
         val recv = self.eval_expr(tm_prec, ctx)?
-        val type_name = match recv:
-            case Value.Object(ov): ctx.env.store.class_name_of(ov.handle)
-            case _: recv.type_name()
+        val type_name = interp_value_type_identity(recv, ctx)
         var arg_values: [Value] = [recv]
         val tm_recv = self.copyout_pin_place(tm_prec, ctx) ?? tm_prec
         var tm_pargs: [HirCallArg] = []
@@ -656,7 +700,7 @@ impl InterpreterBackendImpl:
         val tm_kept = self.xfer_release(tm_xfer, ctx)
         for impl_ in ctx.module.impls:
             val im: HirImpl = impl_
-            if interp_hir_type_name(im.type_, ctx) == type_name:
+            if interp_hir_type_identity(im.type_, ctx) == type_name:
                 val mid_opt = im.methods.get(method_name)
                 if mid_opt.is_some():
                     val tm_depth = self.copyout_begin(ctx)
@@ -664,4 +708,4 @@ impl InterpreterBackendImpl:
                         interp_call_publish_vals(tm_depth, tm_kept, true, receiver, args, arg_values)
                     val tm_res = self.call_function_by_id_with_hir_args(mid_opt.unwrap(), tm_args, true, 1, arg_values, ctx, span)
                     return self.copyout_finish(tm_res, true, tm_recv, tm_args, tm_depth, ctx, span)
-        Err(BackendError.runtime_error("no impl of {method_name} for {type_name}", Some(span)))
+        Err(BackendError.runtime_error("no impl of {method_name} for {type_name.split("\u001f")[0]}", Some(span)))

@@ -117,9 +117,21 @@ fn aliased_global_still_copies_on_index_store() {
     // Value semantics: a snapshot taken before the store must not observe it;
     // the global, a callee and the caller must all see it afterwards.
     simple_compiler::set_execution_limit(HIGH_LIMIT);
-    let lib = "var pool: [i64] = [1, 2, 3]\n\nfn read0() -> i64:\n    pool[0]\n\nfn set0(v: i64):\n    pool[0] = v\n\nfn check() -> i32:\n    val snapshot = pool\n    pool[0] = 99\n    if snapshot[0] != 1:\n        return 1\n    if pool[0] != 99:\n        return 2\n    if read0() != 99:\n        return 3\n    set0(5)\n    if pool[0] != 5:\n        return 4\n    pool[1] = read0() + 10\n    if pool[1] != 15:\n        return 5\n    pool[4] = 7\n    if pool.len() != 5:\n        return 6\n    0\n\nfn pool_at(i: i64) -> i64:\n    pool[i]\n";
-    let main = "use arena.{check, pool_at}\n\nfn main() -> i32:\n    val r = check()\n    if r != 0:\n        return r\n    if pool_at(1) != 15:\n        return 7\n    if pool_at(4) != 7:\n        return 8\n    0\n";
+    let lib = "var pool: [i64] = [1, 2, 3]\n\nfn read0() -> i64:\n    pool[0]\n\nfn set0(v: i64):\n    pool[0] = v\n\nfn check() -> i32:\n    val snapshot = pool\n    pool[0] = 99\n    if snapshot[0] != 1:\n        return 1\n    if pool[0] != 99:\n        return 2\n    if read0() != 99:\n        return 3\n    set0(5)\n    if pool[0] != 5:\n        return 4\n    pool[1] = read0() + 10\n    if pool[1] != 15:\n        return 5\n    pool[-1] = 7\n    if pool.len() != 3:\n        return 6\n    0\n\nfn pool_at(i: i64) -> i64:\n    pool[i]\n";
+    let main = "use arena.{check, pool_at}\n\nfn main() -> i32:\n    val r = check()\n    if r != 0:\n        return r\n    if pool_at(1) != 15:\n        return 7\n    if pool_at(2) != 7:\n        return 8\n    0\n";
     assert_eq!(run_modules(lib, main), Ok(0));
+}
+
+/// A store never grows the array: `push` adds an element.
+#[test]
+fn a_store_outside_a_global_array_is_an_error() {
+    simple_compiler::set_execution_limit(HIGH_LIMIT);
+    for index in ["3", "4", "-4"] {
+        let lib = format!("var pool: [i64] = [1, 2, 3]\n\nfn check() -> i32:\n    pool[{index}] = 7\n    0\n");
+        let error = run_modules(&lib, "use arena.{check}\n\nfn main() -> i32:\n    check()\n").unwrap_err();
+        let text = format!("array index out of bounds: index is {index} but length is 3");
+        assert!(error.contains(&text), "{index}: {error}");
+    }
 }
 
 #[test]

@@ -80,17 +80,24 @@ fn uo_native(source: text, name: text, count: i64, level: OptLevel) -> text:
 fn uo_both(name: text, functions: text, answers: [text]) -> text:
     uo_both_at(name, functions, answers, OptLevel.NoOpt)
 
-fn uo_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
-    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+fn uo_answer_fn(functions: text, answers: [text]) -> text:
+    """`functions` plus `answer(k)`, which returns the k-th answer."""
     var program = functions + "\npub fn answer(k: i64) -> i64:\n"
-    var line = "fn main() -> text:\n    \""
     var i = 0
     for answer in answers:
         program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
-        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
         i = i + 1
-    program = program + "    0 - 1\n\n"
-    uo_interpret(program + line + "\"\n") + " | " + uo_native(program, name, answers.len(), level)
+    program + "    0 - 1\n\n"
+
+fn uo_interpreted(functions: text, answers: [text]) -> text:
+    """All answers as printed by an interpreted `main`."""
+    var line = "fn main() -> text:\n    \""
+    for i in 0..answers.len():
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+    uo_interpret(uo_answer_fn(functions, answers) + line + "\"\n")
+
+fn uo_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    uo_interpreted(functions, answers) + " | " + uo_native(uo_answer_fn(functions, answers), name, answers.len(), level)
 
 
 fn uo_twice(expected: text) -> text:
@@ -99,6 +106,9 @@ fn uo_twice(expected: text) -> text:
 val US_TOP = "9223372036854775807"
 
 val UO_BIG = "16000000000000000000u64"
+
+# 2^63 + 1000
+val UO_HIGH = "9223372036854776808u64"
 
 fn uo_flag(call: text) -> text:
     "(if " + call + ": 1 else: 0)"
@@ -164,6 +174,47 @@ describe "u64 division, remainder and ordering":
             "fn test() -> i64:\n    val big: u64 = 18446744073709551615\n    if big > 5: 1 else: 0\n\n" +
             "fn quo(a: u64, b: u64) -> i64:\n    (a / b) as i64\n\n"
         expect(uo_both_at("uo_speed", functions, ["folded()", "test()", "quo(" + UO_BIG + ", 4294967296u64)"], OptLevel.Speed)).to_equal(uo_twice("9223372036854775807 1 3725290298"))
+
+    # Bug: selfhosted_u64_beside_narrow_unsigned_signed_2026-12-23
+    it "keeps the result of + - * between a u64 and a narrower unsigned value a u64":
+        for width in ["u8", "u16", "u32"]:
+            val functions = "fn sum(a: u64, b: " + width + ") -> bool:\n    (a + b) > 5\n\n" +
+                "fn half(a: u64, b: " + width + ") -> i64:\n    ((a + b) / 2) as i64\n\n" +
+                "fn dif(a: u64, b: " + width + ") -> bool:\n    (a - b) > 5\n\n" +
+                "fn mul(a: u64, b: " + width + ") -> bool:\n    (a * b) > 5\n\n" +
+                "fn rev(a: u64, b: " + width + ") -> bool:\n    (b + a) > 5\n\n" +
+                "fn loc(a: u64, b: " + width + ") -> i64:\n    val s = a + b\n    (s / 2) as i64\n\n"
+            val one = "1" + width
+            expect(uo_both("uo_narrow_" + width, functions, [uo_flag("sum(" + UO_HIGH + ", " + one + ")"), "half(" + UO_HIGH + ", " + one + ")", uo_flag("dif(" + UO_HIGH + ", " + one + ")"), uo_flag("mul(3074457345618258603u64, 3" + width + ")"), uo_flag("rev(" + UO_HIGH + ", " + one + ")"), "loc(" + UO_HIGH + ", " + one + ")"])).to_equal(uo_twice("1 4611686018427388404 1 1 1 4611686018427388404"))
+
+    it "keeps it for bit operators and a compound assignment":
+        val functions = "fn bor(a: u64, b: u8) -> bool:\n    (a | b) > 5\n\n" +
+            "fn bxor(a: u64, b: u16) -> bool:\n    (a ^ b) > 5\n\n" +
+            "fn band(a: u64, b: u32) -> i64:\n    (a & b) as i64\n\n" +
+            "fn comp(a: u64, b: u8) -> i64:\n    var s = a\n    s += b\n    (s / 2) as i64\n\n"
+        expect(uo_both("uo_narrow_more", functions, [uo_flag("bor(" + UO_HIGH + ", 1u8)"), uo_flag("bxor(" + UO_HIGH + ", 1u16)"), "band(" + UO_HIGH + ", 255u32)", "comp(" + UO_HIGH + ", 1u8)"])).to_equal(uo_twice("1 1 232 4611686018427388404"))
+
+    it "keeps it for constants in optimised native code":
+        val functions = "fn folded() -> i64:\n    val big: u64 = 9223372036854776808\n    val one: u8 = 1\n    ((big + one) / 2) as i64\n\n" +
+            "fn test() -> i64:\n    val big: u64 = 9223372036854776808\n    val one: u16 = 1\n    if (one + big) > 5: 1 else: 0\n\n" +
+            "fn half(a: u64, b: u32) -> i64:\n    ((a * b) / 2) as i64\n\n"
+        expect(uo_both_at("uo_narrow_speed", functions, ["folded()", "test()", "half(" + UO_HIGH + ", 1u32)"], OptLevel.Speed)).to_equal(uo_twice("4611686018427388404 1 4611686018427388404"))
+
+    # Structs and arrays need the runtime, which the clang harness does not link.
+    it "keeps it through a field and an element on the interpreter":
+        val functions = "struct UoH:\n    w: u64\n\nstruct UoS:\n    v: u8\n\n" +
+            "fn fld(a: u64) -> bool:\n    val h = UoH(w: a)\n    val s = UoS(v: 1)\n    (h.w + s.v) > 5\n\n" +
+            "fn fld_half(a: u64) -> i64:\n    val h = UoH(w: a)\n    val s = UoS(v: 1)\n    ((s.v + h.w) / 2) as i64\n\n" +
+            "fn elem(a: u64) -> bool:\n    val ws: [u64] = [a]\n    val xs: [u8] = [1]\n    (ws[0] + xs[0]) > 5\n\n" +
+            "fn elem_half(a: u64) -> i64:\n    val ws: [u64] = [a]\n    val xs: [u16] = [1]\n    ((ws[0] * xs[0]) / 2) as i64\n\n"
+        expect(uo_interpreted(functions, [uo_flag("fld(" + UO_HIGH + ")"), "fld_half(" + UO_HIGH + ")", uo_flag("elem(" + UO_HIGH + ")"), "elem_half(" + UO_HIGH + ")"])).to_equal("1 4611686018427388404 1 4611686018427388404")
+
+    it "keeps it for a power, a shift and joined branches":
+        val functions = "fn pw(a: u64, b: u8) -> bool:\n    (a ** b) > 5\n\n" +
+            "fn shl(a: u64, b: u8) -> bool:\n    (a << b) > 5\n\n" +
+            "fn shr(a: u64, b: u8) -> i64:\n    (a >> b) as i64\n\n" +
+            "fn pick(a: u64, b: u8, c: bool) -> i64:\n    val s = if c: a else: b\n    (s / 2) as i64\n\n"
+        expect(uo_both("uo_narrow_other", functions, [uo_flag("pw(" + UO_HIGH + ", 1u8)"), uo_flag("shl(4611686018427387905u64, 1u8)"), "shr(" + UO_HIGH + ", 1u8)", "pick(" + UO_HIGH + ", 1u8, true)", "pick(" + UO_HIGH + ", 9u8, false)"])).to_equal(uo_twice("1 1 4611686018427388404 4611686018427388404 4"))
 
     it "stays signed for i64":
         val functions = "fn quo(a: i64, b: i64) -> i64:\n    a / b\n\n" +
