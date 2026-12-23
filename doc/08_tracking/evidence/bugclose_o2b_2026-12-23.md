@@ -1,0 +1,200 @@
+# Bug closure lane O2b, 2026-12-23
+
+Host thor, linux aarch64. Branch `work/rel100-bugclose-o2b-20261223`, cut from release/1.0.0
+at afb344b7d0d. Not reviewed by anyone else yet. The scope of the closed rows was assessed by
+this lane; that is what `reviewed` with this file as reference means.
+
+Binaries:
+
+- **old seed**: `bin/local/simple` of 2026-12-05, sha256 `7822808ad2d7...`.
+- **new seed**: built by lane vp-l1, sha256 `0e6f67906e5c...`. The branch it was built from stood at
+  77e27fb6bfb; whether that tree had uncommitted changes was not checked.
+- **S2A**, **S2B**: Stage 2 from eefba6a212f and 92c632e24ed.
+
+No compiler, seed or runtime was built from these commits. Compiler and library sources ran as
+source on a seed. The C runtime changes were compiled with clang 23 and run in a test program.
+
+## Closed
+
+| Row | Spec | With the fix | Without it |
+|---|---|---|---|
+| scv_identity_correction_not_atomic_2026-12-22 | test/01_unit/compiler/driver/scv_identity_correction_recovery_spec.spl | 5/5, both seeds | 0/5 |
+| same | test/01_unit/compiler/driver/scv_identity_correction_write_failure_spec.spl | 5/5, both seeds | 0/5 |
+| seed_interpolation_reads_int_dict_literal_as_format_2026-12-22 | test/01_unit/compiler/parser/fstring_brace_reader_spec.spl | 3/3, new seed | 0/3, old seed |
+| same | test/01_unit/bugs/f64_contains_and_format_spec_spec.spl | 14/14, new seed | 5/14, old seed |
+
+The two seed specs pass with `SIMPLE_EXECUTION_MODE` set to `interpret` and to `jit`. They fail
+on the seed that is in `bin/local` today.
+
+## Fixed in source, row still open
+
+| Row | Spec | With the fix | Without it |
+|---|---|---|---|
+| credentials_from_clock_or_source_text_2026-12-23 | test/01_unit/app/debug_broker/broker_tokens_random_spec.spl | 2/2 | 0/2 |
+| privspawn_text_arguments_refused_in_compiled_code_2026-12-23 | test/01_unit/compiler/backend/privspawn_text_extern_abi_spec.spl | 3/3 | 0/3 |
+| process_run_reads_child_output_without_limit_2026-12-23 | test/01_unit/runtime/process_limits_runtime_spec.spl | 1/1 | its harness fails |
+| file_handle_no_follow_writable_open_missing_2026-12-22 | test/01_unit/lib/fs_driver/file_block_device_open_race_spec.spl | 2/2 | 1/2 |
+| cli_depgraph_routed_to_missing_app_2026-12-22 | test/01_unit/app/cli/pure_simple_tool_dispatch_reachability_spec.spl | 4/4 | not run |
+
+### Tokens
+
+Stored formats do not change: the tokens live as long as one process or one transfer. The default
+`secret_key` of the web framework is now empty. An application that relied on the old default
+fixed text cannot sign until it sets a key.
+
+### Privilege-dropping spawn
+
+A program built with S2A calls `rt_privspawn_new_v1` with a text and is refused; the same call with
+an explicit pointer and length succeeds. The parity spec of the two text-argument tables was
+already red: the self-hosted table lacked `rt_value_format_string`, `rt_pty_write` and
+`rt_path_normalize`. They are added from the C signatures, and the spec is 5/5. The program
+`test/02_integration/lib/io/privdrop_v1_native.spl` compiles with S2A; it was only run as an ordinary user,
+where it stops at its first check.
+
+### Child output and pids
+
+The test program of the C runtime runs with a 64 KiB limit and with `kill` replaced by a recorder.
+Unfixed, it ends with `panic: out of memory` on endless output, and it records `kill(-1)` for pid
+4294967295. The real limit is 256 MiB on one stream. A program that needs more from one child
+now gets an error. The C compile
+gate passes (495 files) and the out-of-memory test still passes.
+The pid checks in `platform/unix_common.h` were compiled but not run.
+
+### Block-device open
+
+A shell swaps the path between a file, a link and nothing. Without the fix 4 of 3545 opens
+followed the link, and an empty file was made. The change was not tested in a compiled program: S2A did not finish compiling one in 500 s.
+file_block_device_spec is 14/14. `file_block_device_owner_contract_spec` is 0/3 with and without
+the change.
+
+## Regressions run
+
+Old seed, with the fixes: debug_broker owner_loop 3/3, worker_default_isolation 2/2,
+owner_worker_isolation 3/3; bootstrap_builder transport 3/3, transport_identity 5/5; SCV
+split_live_path 2/2, writer_lock_prevention 2/2, writer_lock_repro 1/1, file_identity 16/16,
+identity_corrections 7/7; privdrop_v1 16/16; text_extern_abi_ptr_len_registry 5/5;
+retained_file_metadata_record 3/3, retained_file_windows_abi 2/2. identity_merge 3/3.
+No new direct `rt_*` call: 6537 at the base and at the tip. The recorded baseline of 6290 was
+already exceeded at the base.
+
+## Checked, no change
+
+See the notes in the shards of bug_add_rc78, seed_placeholder_nested_call and jit_interpreter_keys_compiled_code.
+
+## Triage of the 74 rows
+
+The group is what a row needed when this lane read it. Rows outside the first two groups were
+sorted by reading the row and its last log line, not by running anything.
+
+| Group | Rows |
+|---|---|
+| Fixable here | 11 |
+| Already fixed, evidence missing | 6 |
+| Needs a compiler, seed or runtime rebuild | 20 |
+| Needs another host or set-up | 8 |
+| Audit, census or programme | 17 |
+| Owner decision | 12 |
+
+### Fixable here
+
+| Row | Note |
+|---|---|
+| credentials_from_clock_or_source_text_2026-12-23 | broker and builder tokens fixed; payment vault and llm_caret are frozen, portal login needs a design |
+| privspawn_text_arguments_refused_in_compiled_code_2026-12-23 | fixed in source; needs a compiler built with it and a run as uid 0 |
+| process_run_reads_child_output_without_limit_2026-12-23 | C runtime fixed; Rust seed runtime and a child with endless error output remain |
+| file_handle_no_follow_writable_open_missing_2026-12-22 | fixed on Linux; other systems keep the race |
+| scv_identity_correction_not_atomic_2026-12-22 | closed |
+| cli_depgraph_routed_to_missing_app_2026-12-22 | entry removed from the seed source; needs a rebuilt seed |
+| std_init_bare_export_of_reexported_name_unbound_2026-12-22 | 22 facade files left, no caller fails today |
+| jit_interpreter_keys_compiled_code_by_bare_name_2026-12-22 | the row's program is right on S2B in three modes, so the fault is still not reproduced |
+| nil_return_non_optional_deferred_2026-10-31 | batch work in steps |
+| status_zero_callers_left_alone_2026-12-23 | the fix belongs in the linker refusal list |
+| seed_interp_mkdirat_extern_missing_2026-12-23 | fixed in the seed source; the acceptance spec has no verdict on the new seed yet, 600 s was not enough |
+
+### Already fixed, evidence missing
+
+| Row | Note |
+|---|---|
+| seed_interpolation_reads_int_dict_literal_as_format_2026-12-22 | closed with a seed built after the fix |
+| seed_placeholder_nested_call_in_interpolation_2026-12-23 | passes on a rebuilt seed in both modes; the row also asks for deployment |
+| bug_add_rc78_ignores_flags_2026-12-23 | S2A reads the flags and exits 1; no full CLI newer than rc.78 to test |
+| llvm_backend_specs_hidden_failures_2026-12-22 | eight specs still need a run on a Stage 2; queued behind other lanes, no result |
+| option_narrow_trait_field_assign_empty_owner_2026-11-29 | the fix is in S2B; the native spec was queued behind other lanes, no result |
+| native_u8_array_repeat_literal_word_per_element_2026-12-23 | closed on release/1.0.0 after this branch was cut |
+
+### Needs a compiler, seed or runtime rebuild
+
+| Row | Note |
+|---|---|
+| BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017 | wrong char at run time; compiler fix, then a new Stage 2 |
+| llvm_optional_narrow_slot_keeps_wide_2026-12-22 | lowering of lane O1 |
+| llvm_function_operators_call_missing_runtime_2026-12-22 | lowering of lane O1 |
+| native_primitive_to_i64_ufcs_collision_2026-07-24 | needs a new Stage 2 or 3 |
+| native_untyped_return_fn_drops_tail_value_2026-09-13 | wrong on the self-hosted LLVM lane |
+| native_erased_by_name_method_dispatch_absent_2026-08-18 | needs an object-model change |
+| resource_decl_and_sffi_attribute_not_parsed_2026-08-07 | parser work in seed and compiler |
+| seed_native_module_alias_constructor_2026-12-22 | Rust seed code generation |
+| seed_runtime_cache_misses_most_headers_2026-12-23 | Rust seed cache key |
+| seed_extern_drift_test_five_unregistered_2026-12-23 | Rust seed extern table |
+| seed_jit_option_wrapper_per_call_not_released_2026-12-22 | Rust seed JIT |
+| seed_unreachable_format_spec_code_2026-12-23 | dead code in the Rust seed |
+| panic_exit_hangs_while_thread_reads_stdin_2026-12-23 | C runtime; the open part needs Windows too |
+| table_aes_remaining_in_c_runtime_2026-12-23 | C runtime rewrite and rebuild |
+| full_cli_static_fast_path_link_closure_2026-09-03 | full CLI link |
+| native_build_fixed_cost_floor_hides_incrementality_2026-08-08 | measured on built compilers |
+| native_build_per_file_driver_overhead_2026-08-21 | measured on built compilers |
+| simple_frontend_profile_runtime_unavailable_2026-09-03 | needs a release runtime with profiling |
+| wm_native_regression_gate_blocked_2026-07-29 | needs a source-current compiler |
+| prores_cuda_aot_preflight_no_receipt_2026-12-22 | CUDA native build on the GB10 |
+
+### Needs another host or set-up
+
+| Row | Note |
+|---|---|
+| hosted_wm_glyph_oracle_uncalibratable_2026-08-01 | x86_64 with an X11 display |
+| retained_manual_system_link_old_seed_abi_2026_10_25 | macOS |
+| seed_arm_debug_spy_acceptance_native_build_lane_2026-12-16 | timed out on Linux x86_64 |
+| thor_linux_aarch64_container_and_ssh_lanes_blocked_2026-12-19 | host privileges and SSH setup |
+| native_build_interpreted_worker_rss_blowup_2026-08-18 | a Linux host with 12 GiB for one run |
+| riscv_gen2_qualification_receipt_authority_2026-08-12 | GHDL run with a Stage 4 |
+| tiny_ui_web_wm_integration_blockers_2026-08-14 | native run of a full CLI |
+| wp18_taclebench_import_blocked_by_network_fetch_2026-08-07 | network fetch is blocked here |
+
+### Audit, census or programme
+
+| Row | Note |
+|---|---|
+| specs_assert_against_nonexistent_product_paths_2026-08-10 | 126 specs |
+| vacuous_spec_corpus_census_and_inert_assertion_forms_2026-08-02 | spec census |
+| architecture_rule_audit_2026-08-10 | also waits for a policy on Perl and Python |
+| arity_census_reaudit_declaration_side_defects_2026-08-04 | census |
+| check_script_wiring_orphans_2026-08-01 | 549 baselined scripts |
+| check_scripts_vacuity_census_2026-08-17 | census |
+| compiler_semantic_cache_weakness_audit_2026-09-01 | audit |
+| fake_gate_audit_2026-08-11 | audit |
+| gate_oracle_soundness_census_2026-08-11 | census |
+| formal_verification_2_0_execution_linkage_and_test_runtime | programme |
+| preexisting_main_gate_debt_blocking_all_prs_2026-08-31 | gate debt |
+| scv_distributed_textual_db_missing_production_boundaries_2026-09-13 | programme |
+| simple_web_html_layout_renderer_layout_paint_coverage_gap_2026-08-07 | coverage programme |
+| spipe005_residual_assertion_free_examples_2026-08-01 | about 188 files |
+| squashed_snapshot_e274cd33719_gutted_81_files_2026-09-07 | 9 of 81 files were unrestored on 2026-11-29 |
+| stale_snapshot_clobber_4edef8fab8e_2026-08-26 | 290 absent, 260 rewound files |
+| verification_layer_orphans_and_dangling_refs_2026-08-02 | census |
+
+### Owner decision
+
+| Row | Note |
+|---|---|
+| compiler_product_set_aside_by_merge_rollback_never_relanded_2026-12-22 | port or retire, per group |
+| f32_unsuffixed_literal_width_interp_vs_compiled_2026-12-22 | language rule |
+| fn_self_mutation_migration_2026-12-14 | deferred past 1.0.0 |
+| rc_releases_without_linux_x86_64_package_2026-12-23 | release retention rule |
+| linux_riscv32_hosted_unsupported_2026-11-20 | in or out of 1.0 |
+| lsp_tree_handlers_unreached_undeclared_types_2026-12-23 | connect or delete |
+| private_import_visibility_remainder_1312_pairs_2026-11-13 | deferred past 1.0.0 |
+| resolve_methods_never_runs_on_real_compile_path_2026-09-01 | deferred past 1.0.0 |
+| string_interp_malformed_brace_warning_to_error_2026-11-09 | deferred past 1.0.0 |
+| theme_snapshot_catalog_review_hard_stop_2026-07-27 | catalogue review |
+| undefined_import_called_exits_zero_2026-08-17 | default not flipped, census too large |
+| use_list_names_never_checked_2026-08-04 | default not flipped, census too large |

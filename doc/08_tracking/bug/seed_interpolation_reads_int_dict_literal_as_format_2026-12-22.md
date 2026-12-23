@@ -1,6 +1,6 @@
 # The seed reads `"{1: 10}"` as a format width, the self-hosted compiler as text
 
-**Status:** OPEN (P3), fixed in the seed source on 2026-12-23; close from a seed built at the landed commit
+**Status:** CLOSED (P3) on 2026-12-23, with a seed built after the fix
 **Date:** 2026-12-22
 
 `print "[{1: 10}]"` prints `[1         ]` (the value 1 in width 10) on every seed lane. rc.78 prints `[{1: 10}]`
