@@ -1,4 +1,4 @@
-# GUI RenderDoc Feature Coverage SSpec Daemon Timeout
+# GUI RenderDoc feature coverage status spec: 10 of 32 examples fail (filed as a daemon timeout)
 
 ## Triage note 2026-09-13 — could not verify: the spec runner is broken on this host
 - **measured** (Windows Rust seed v1.0.0-rc.1): `bin/simple test` is non-functional here — a 3-line 1-assertion spec returns in under a second with `WARNING: test daemon unavailable; running directly`, `error: test-runner: code -1 (process_run_bounded killed the child at its budget)` and a false `reason=outer-bound-timeout budget_ms=930000`. Seven real specs produced byte-identical verdicts.

@@ -3,10 +3,10 @@
 - **Filed:** 2026-07-22 (Lane EE — JTAG hart-into-core integration)
 - **Component:** `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`
 - **Severity:** enhancement / cross-lane request (does NOT block the tb gate)
-- **Status:** verification_pending — the ports exist in the core, but nothing connects or simulates those of gaps 1 and 2 (2026-12-23, see the end) — Gap 1 (`clk_en_i`, `halt_i`,
+- **Status:** open — the core has the ports, but the glue does not connect those of gaps 1 and 2 and no testbench drives them (2026-12-23, see the end). Gap 1 (`clk_en_i`, `halt_i`,
   `halted_o`), Gap 2 (`dbg_imem_*` R/W SBA ports), and Gap 3 (`dbg_reg_*`/`dbg_pc`)
   all implemented in `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`;
-  awaiting GHDL / OpenOCD+GDB / KV260 hardware verification.
+  those of gaps 1 and 2 were never simulated or run on hardware.
 
 ## Context
 Lane EE integrated the REAL `rv32_exec_core` behind the landed
@@ -108,9 +108,13 @@ blocked on physical hardware.
   - Live `SIMPLE_BIN=/dev/shm/q2bin/simple sh scripts/check/check-riscv-hardware-gates.shs` -> `FAIL — 21 gate(s) checked, 21 failed` (`rc.76` `simple-bootstrap` has no `run` command; `ghdl` absent).
 - **Closure Gate:** Live RV32 simulation/execution gates and `close_evidence` (`reproducer`/`prevention`) `_spec.spl` pair remain incomplete; kept `verification_pending`.
 
-## 2026-12-23 (vpclean-l9)
+## 2026-12-23 (vpclean-l9): reopened
 
-- Read at `97e8af07649`: the ports of gaps 1 and 2 and their logic are in `rv32_exec_core.vhd`. The text contract spec passes 4/4 on the seed.
-- `src/lib/hardware/debug/hart_core_glue.vhd` does not connect them. It still gates the core clock, and its system bus master still goes to `sba_test_mem`. No testbench names `halt_i`, `clk_en_i` or `dbg_imem_*` of this core.
-- So `src/lib/hardware/debug/run_native_gdb_hart.shs` tests the old workaround, not these ports. (The path `scripts/fpga/run_native_gdb_hart.shs` above does not exist.)
-- Needed: a GHDL run of a testbench that drives the ports. GHDL is not installed on this host.
+Read at `97e8af07649`. The ports of gaps 1 and 2 and their logic are in `rv32_exec_core.vhd` (lines 37-43). The text contract spec passes 4/4 on the seed. The rest of the work was not done:
+
+- `src/lib/hardware/debug/hart_core_glue.vhd` still gates the core clock (lines 159-168). Use `halt_i` or `clk_en_i`, and take the halted state from `halted_o`.
+- The port map of the core (lines 170-180) leaves out `clk_en_i`, `halt_i`, `halted_o` and `dbg_imem_*`. The system bus master goes to `sba_test_mem` (line 185). Connect it to `dbg_imem_*`.
+- The header comment (lines 9-12) still says that the core has no such ports.
+- No testbench names the ports. Extend `src/lib/hardware/debug/tb_hart_integration.vhd`: a halt at an instruction boundary, a program word written over the system bus that the hart then executes, and an unchanged run with the ports at their defaults.
+
+Then run the testbench with GHDL, which is not installed on this host. `src/lib/hardware/debug/run_native_gdb_hart.shs` uses the same glue, so today it tests the old workaround. (The path `scripts/fpga/run_native_gdb_hart.shs` above does not exist.)
