@@ -19,6 +19,7 @@ use std.spec.step
 use std.nogc_sync_mut.io.file_ops.{file_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_async_mut.io.env_ops.{env_get}
 
@@ -67,9 +68,6 @@ fn rebind_early(mut xs: [i64], flag: bool) -> i64:
         return tmp[0] * 100 + xs[0] * 10 + xs.len()
     xs = xs
     tmp[0]
-
-fn seed_bin_cmd_prefix() -> text:
-    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
 
 describe "Stored-array mut-param and struct-push aliasing":
     it "isolates by-value ys from overwritten mut xs in g(b, b)":
@@ -138,7 +136,9 @@ describe "Stored-array mut-param and struct-push aliasing":
         expect(xs2[0].data[0] * 10 + v2.data[0]).to_equal(21)
 
     it "gives the same answers on the strict JIT, where the defect was":
-        step("Run the four shapes in a child process with --mode=jit and no fallback")
+        step("Run the four shapes in a child process of the binary that runs this spec")
+        val runner = self_exe_path() ?? ""
+        expect(runner).to_not_equal("")
         val base = env_get("TMPDIR")
         val root = if base != "": base else: "/tmp"
         val dir = "{root}/stored_array_alias_{getpid()}"
@@ -183,8 +183,10 @@ fn main() -> i64:
     0
 """
         file_write("{dir}/probe.spl", probe)
-        val res = shell(seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        val res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=jit 2>&1")
         dir_remove_all(dir)
 
         expect(res.stdout).to_contain("overwritten\n292\nreceiver\n231\nwriteback\n7\npushed\n12\n")
+        # The engine that ran writes this line; a fallback says demoted=yes.
+        expect(res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
         expect(res.exit_code).to_equal(0)
