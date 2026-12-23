@@ -1,0 +1,38 @@
+# @covers scripts/bootstrap/bootstrap-phase-verification.shs
+"""
+# Stage 2 target-C binding refuses mismatched SIMPLE_PROJECT_ROOT with guard label
+
+Reproducer for stage2_phase_verification_cannot_bind_target_c_inputs_windows_msvc_2026-12-22.
+windows-build run 50740435267 (b3d5cb62cd2) passed SIMPLE_PROJECT_ROOT=github.workspace
+into bootstrap-from-scratch.sh:6574 (which invokes bootstrap-phase-verification.shs
+directly without overriding it), while source_root was the pinned tree. The bare
+`return 1` guard in prepare_phase_c_tool_binding+8 emitted no reason.
+
+This spec extracts `_pctb_why` and `prepare_phase_c_tool_binding` from
+scripts/bootstrap/bootstrap-phase-verification.shs and runs it with
+SIMPLE_PROJECT_ROOT pointing outside source_root.
+"""
+use std.spec.{describe, it, expect}
+use std.io.{process_run, file_exists}
+
+fn _find_posix_sh() -> text:
+    val git_sh = "C:/dev/tool/Git/bin/sh.exe"
+    if file_exists(git_sh):
+        return git_sh
+    val pf_sh = "C:/Program Files/Git/bin/sh.exe"
+    if file_exists(pf_sh):
+        return pf_sh
+    "sh"
+
+fn _run_pctb_case(body: text) -> (text, text, i64):
+    val sh = _find_posix_sh()
+    val script = "set -u; fn_file=$(mktemp); src_dir=$(mktemp -d); other_dir=$(mktemp -d); work_root=$(mktemp -d); trap 'rm -rf \"$fn_file\" \"$src_dir\" \"$other_dir\" \"$work_root\"' EXIT; awk '/^_pctb_why\\(\\)/\{p=1\} p\{print\} p && /^\\}/\{if (++c==2) exit\}' scripts/bootstrap/bootstrap-phase-verification.shs > \"$fn_file\"; . \"$fn_file\"; source_root=$(CDPATH= cd -- \"$src_dir\" && pwd -P); phase=stage2; target_c_platform=x86_64-pc-windows-msvc; " + body
+    process_run(sh, ["-c", script])
+
+describe "prepare_phase_c_tool_binding SIMPLE_PROJECT_ROOT guard":
+    it "refuses SIMPLE_PROJECT_ROOT outside source_root and names guard +8":
+        val (_, err, code) = _run_pctb_case("SIMPLE_PROJECT_ROOT=\"$other_dir\"; prepare_phase_c_tool_binding")
+        expect(code).to_equal(1)
+        expect(err).to_contain("prepare_phase_c_tool_binding+8")
+        expect(err).to_contain("SIMPLE_PROJECT_ROOT")
+        expect(err).to_contain("source_root")
