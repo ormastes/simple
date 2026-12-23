@@ -15,6 +15,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{apply_text_transform_for_paint}
 
 class IntrinsicWidthResult:
     width: i32
@@ -1134,7 +1135,7 @@ fn _table_shrink_to_fit_cell_width(nodes: [HNode], styles: [Style], child_index:
     var cw = if cst.width_px > 0:
         css_outer_width(nodes[cell], cst, cst.width_px)
     else:
-        flex_item_max_content_width(nodes, styles, child_index, cell)
+        flex_item_max_content_width(nodes, styles, child_index, cell) + table_cell_spaced_run_excess_px(nodes, styles, child_index, cell)
     if cst.max_width_px > 0 or cst.min_width_px > 0:
         cw = constrained_outer_width(nodes[cell], cst, cw)
     if collapse and cw > 1:
@@ -1501,6 +1502,59 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
         widest = widest + form_control_button_label_correction_px(nodes, styles, child_index, i)
     widest + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
 
+# The one `#text` run that is a table cell's whole max-content width: the
+# cell's only child, or the only child of its only child when that is a
+# plain block (`<td><p>Alpha</p></td>`: no horizontal margin, padding,
+# border, width, min-width or max-width of its own). -1 otherwise.
+# reason: node indexes into the layout tables.
+# @allow(primitive_api)
+pub fn table_cell_sole_text_run(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> i32:
+    val only = child_index.first_child[cell]
+    if only < 0 or child_index.next_sibling[only] >= 0:
+        return -1
+    if nodes[only].tag == "#text":
+        return only
+    val bst = styles[only]
+    if bst.display != "block" or bst.width_px != 0 or bst.width_zero or bst.min_width_px != 0 or bst.max_width_px != 0 or bst.float_mode != 0 or bst.position_absolute or bst.position_fixed:
+        return -1
+    if bst.margin_l != 0 or bst.margin_r != 0 or bst.margin_l_milli != 0 or bst.margin_r_milli != 0 or bst.margin_l_pct or bst.margin_r_pct or bst.margin_l_auto or bst.margin_r_auto:
+        return -1
+    if bst.pad_l != 0 or bst.pad_r != 0 or bst.pad_l_milli != 0 or bst.pad_r_milli != 0 or bst.border_l != 0 or bst.border_r != 0:
+        return -1
+    val inner = child_index.first_child[only]
+    if inner < 0 or child_index.next_sibling[inner] >= 0 or nodes[inner].tag != "#text":
+        return -1
+    inner
+
+# Exact width (milli-px) of the text run `run_node`, spacing included; -1 when
+# it was not measured.
+# reason: a node index in, milli-px out; layout scalars.
+# @allow(primitive_api)
+pub fn text_run_exact_milli(nodes: [HNode], styles: [Style], run_node: i32) -> i64:
+    val st = styles[run_node]
+    if nodes[run_node].text_trimmed.len() == 0 or st.resolved_font_width <= 0:
+        return -1
+    if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0:
+        return spaced_run_exact_milli(nodes[run_node].text_trimmed, st)[0]
+    st.resolved_font_width_milli
+
+# Whole px a table cell's max-content width is off when its one text run has
+# letter- or word-spacing: the run's whole-px advances round the face's width
+# and the spacing apart, so their sum can miss the rounded exact width by 1.
+# reason: node indexes into the layout tables, a px difference out.
+# @allow(primitive_api)
+pub fn table_cell_spaced_run_excess_px(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> i32:
+    val run_node = table_cell_sole_text_run(nodes, styles, child_index, cell)
+    if run_node < 0:
+        return 0
+    val st = styles[run_node]
+    if st.letter_spacing_milli == 0 and st.word_spacing_milli == 0:
+        return 0
+    val exact = text_run_exact_milli(nodes, styles, run_node)
+    if exact <= 0:
+        return 0
+    (((exact + 500) / 1000) as i32) - st.resolved_font_width
+
 # Exact [run width, collapsed space advance] in milli-px of a letter- or
 # word-spaced text run, [-1, -1] when unknown. A spaced run keeps no exact
 # width of its own (its advances carry the spacing in whole px), so it is the
@@ -1514,8 +1568,6 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
 pub fn spaced_run_exact_milli(txt: text, cst: Style) -> [i64]:
     if cst.resolved_font_identity == "" or cst.direction_rtl:
         return [-1, -1]
-    if cst.text_transform != "" and cst.text_transform != "none":
-        return [-1, -1]
     val family = browser_font_family_for_css_weight(cst.font_family, cst.bold, cst.font_weight, cst.font_style_italic)
     val font_milli = font_milli_of(cst.font_size, cst.font_size_milli)
     val sp = resolve_font_metrics_with_language_milli(family, " ", font_milli, "")
@@ -1524,10 +1576,12 @@ pub fn spaced_run_exact_milli(txt: text, cst: Style) -> [i64]:
     val space = sp.width_milli + spaced_extra_milli([32], cst.letter_spacing_milli, cst.word_spacing_milli)
     if txt.len() == 0:
         return [0, space]
-    val m = resolve_font_metrics_with_language_milli(family, txt, font_milli, "")
+    # Measured as painted: `text-transform` changes the glyphs.
+    val shown = apply_text_transform_for_paint(txt, cst.text_transform)
+    val m = resolve_font_metrics_with_language_milli(family, shown, font_milli, "")
     if not m.valid or m.width_milli < 0:
         return [-1, -1]
-    val run_w = m.width_milli + spaced_extra_milli(text_codepoints(txt), cst.letter_spacing_milli, cst.word_spacing_milli)
+    val run_w = m.width_milli + spaced_extra_milli(text_codepoints(shown), cst.letter_spacing_milli, cst.word_spacing_milli)
     [if run_w < 0: 0 else: run_w, space]
 
 # Walk of `inline_line_exact_milli` over the children of `i`. State and result
