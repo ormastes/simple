@@ -10,8 +10,41 @@ use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.driver.cache.native_module_witness_facts.{
-    native_external_layout_facts_from_mir_v1
+    NativeModuleCacheFactSetV1, native_external_layout_facts_from_mir_v1
 }
+
+# The consumer builds, passes and matches `External` of lib.dep, while lib.other
+# declares an unrelated struct of the same name.
+fn payload_enum_consumer_facts(provider: text, prescan_provider: bool) -> NativeModuleCacheFactSetV1:
+    val log = Logger(level: 0)
+    val namesake = "pub struct External:\n    unrelated: text\n"
+    val body = if provider.contains("enum"):
+        "fn build() -> External:\n    External.Tagged(7)\n\nfn read(value: External) -> i64:\n    match value:\n        case External.Tagged(n): n\n        case External.Empty: 0\n"
+    else:
+        "fn read(value: External) -> i64:\n    value.value\n"
+    val consumer = "use lib.dep.\{External}\n\n" + body
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.dep"] = parse_full_frontend(provider, "lib/dep.spl", "lib.dep", log)
+    modules["lib.other"] = parse_full_frontend(namesake, "lib/other.spl", "lib.other", log)
+    val sources = [
+        SourceFile(path: "lib/dep.spl", content: provider, module_name: "lib.dep"),
+        SourceFile(path: "lib/other.spl", content: namesake, module_name: "lib.other")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var provider_lowering = hirlowering_for_module("lib/dep.spl", surfaces)
+    var namesake_lowering = hirlowering_for_module("lib/other.spl", surfaces)
+    var consumer_lowering = hirlowering_for_module("app/main.spl", surfaces)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["other"] = namesake_lowering.lower_module(modules["lib.other"])
+    val provider_hir = provider_lowering.lower_module(modules["lib.dep"])
+    if prescan_provider: prescan["dep"] = provider_hir
+    val consumer_hir = consumer_lowering.lower_module(
+        parse_full_frontend(consumer, "app/main.spl", "app.main", log))
+    expect(consumer_lowering.errors.len()).to_equal(0)
+    prescan["consumer"] = consumer_hir
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    for key in prescan.keys():
+        mir_lowering.prescan_module_struct_names(prescan, key)
+    native_external_layout_facts_from_mir_v1(mir_lowering.lower_module(consumer_hir), true)
 
 describe "external layout witness instrumentation":
     it "records the canonical layout actually referenced during consumer MIR lowering":
@@ -58,3 +91,13 @@ describe "external layout witness instrumentation":
         expect(facts.layouts.len()).to_equal(1)
         expect(facts.layouts[0].layout_digest).to_equal(
             consumer_mir.external_layout_traces[0].layout_digest)
+
+    it "keeps the witness facts free of a namesake struct when a payload enum is lowered":
+        val facts = payload_enum_consumer_facts("pub enum External:\n    Tagged(i64)\n    Empty\n", true)
+        expect(facts.valid).to_equal(true)
+        expect(facts.layouts.len()).to_equal(0)
+
+    it "refuses the witness facts when the struct's module registered no layout":
+        val facts = payload_enum_consumer_facts("pub struct External:\n    tag: u8\n    value: i64\n", false)
+        expect(facts.valid).to_equal(false)
+        expect(facts.reason).to_equal("missing-or-ambiguous-external-layout")
