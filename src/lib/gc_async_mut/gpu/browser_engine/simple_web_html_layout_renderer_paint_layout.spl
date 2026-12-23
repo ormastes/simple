@@ -36,6 +36,10 @@ use std.common.web.browser_renderer_protocol.{
     BrowserTextInputOverlay, browser_text_input_overlay_empty
 }
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.svg_data_image.{
+    SvgDataImageSize, svg_data_image_is_uri, svg_data_image_key,
+    svg_data_image_lowering, svg_data_image_resolve, svg_data_image_size,
+    svg_data_image_tile}
 use common.string_builder.{StringBuilder}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_tiles.{
     TILE_MARGIN_PX, TileOp, tile_bin_ops, tile_count, tile_grid_make,
@@ -71,6 +75,21 @@ fn _html_draw_ir_image_index_by_uri(
     by_uri
 
 
+# A `data:image/svg+xml` picture this render may lower itself. A resource the
+# caller supplied for the same URL wins (the browser session decodes <img>).
+fn _html_draw_ir_svg_picture(image_index: i32, uri: text) -> bool:
+    image_index < 0 and svg_data_image_lowering() and svg_data_image_is_uri(uri)
+
+# Raster key of the picture at `w` x `h` CSS px, drawn at device px so a 2x
+# page gets a sharp picture; "" when the picture is refused.
+fn _html_draw_ir_svg_raster_uri(uri: text, w: i32, h: i32) -> text:
+    val dsf = layout_device_scale()
+    val k = if dsf > 1: dsf else: 1
+    if w <= 0 or h <= 0 or w > 4096 or h > 4096:
+        return ""
+    val picture = svg_data_image_resolve(uri, w * k, h * k)
+    if picture.error != "": "" else: picture.key
+
 fn _html_draw_ir_image_command(
     nodes: [HNode], styles: [Style], boxes: LayoutResult,
     i: i32, images: [SimpleOsHostGpuImageResource],
@@ -96,7 +115,8 @@ fn _html_draw_ir_image_command(
                 image_index = ri
                 break
             ri = ri + 1
-    if image_index < 0:
+    val svg_picture = node.tag == "img" and _html_draw_ir_svg_picture(image_index, image_uri)
+    if image_index < 0 and not svg_picture:
         return None
     val st = styles[i]
     val box_x = boxes.bx[i] + st.border_l + st.pad_l
@@ -109,12 +129,24 @@ fn _html_draw_ir_image_command(
     )
     if box_w <= 0 or box_h <= 0:
         return None
-    val image = images[image_index]
-    val resolved_uri = image.image_uri
+    var natural: [i32] = []
+    if svg_picture:
+        natural = svg_data_image_tile(svg_data_image_size(image_uri), 0, 0, box_w, box_h)
+    else:
+        natural = [images[image_index].width, images[image_index].height]
+    if natural.len() != 2:
+        return None
     val (draw_w, draw_h) = _html_draw_ir_fit_size(
-        st.object_fit, box_w, box_h, image.width, image.height
+        st.object_fit, box_w, box_h, natural[0], natural[1]
     )
     if draw_w <= 0 or draw_h <= 0:
+        return None
+    var resolved_uri = ""
+    if svg_picture:
+        resolved_uri = _html_draw_ir_svg_raster_uri(image_uri, draw_w, draw_h)
+    else:
+        resolved_uri = images[image_index].image_uri
+    if resolved_uri == "":
         return None
     val draw_x = box_x + (
         (box_w.to_i64() - draw_w.to_i64()) *
@@ -180,9 +212,9 @@ fn _html_draw_ir_background_image_command(
     ):
         return None
     val image_index = _html_draw_ir_image_index(image_index_by_uri, layer.image_uri)
-    if image_index < 0:
+    val svg_picture = _html_draw_ir_svg_picture(image_index, layer.image_uri)
+    if image_index < 0 and not svg_picture:
         return None
-    val image = images[image_index]
     val (element_origin_x, element_origin_w) = _html_draw_ir_background_edge(
         layer.origin, boxes.bx[i], boxes.bw[i],
         st.border_l, st.border_r, st.pad_l, st.pad_r
@@ -229,17 +261,30 @@ fn _html_draw_ir_background_image_command(
         return None
     var tile_w = layer.size_w
     var tile_h = layer.size_h
-    if tile_w <= 0 and tile_h <= 0:
-        tile_w = image.width
-        tile_h = image.height
-    elif tile_w <= 0:
-        tile_w = (
-            tile_h.to_i64() * image.width.to_i64() / image.height.to_i64()
-        ).to_i32()
-    elif tile_h <= 0:
-        tile_h = (
-            tile_w.to_i64() * image.height.to_i64() / image.width.to_i64()
-        ).to_i32()
+    var paint_uri = layer.image_uri
+    if svg_picture:
+        val tile = svg_data_image_tile(
+            svg_data_image_size(layer.image_uri), tile_w, tile_h, origin_w, origin_h)
+        if tile.len() != 2:
+            return None
+        tile_w = tile[0]
+        tile_h = tile[1]
+        paint_uri = _html_draw_ir_svg_raster_uri(layer.image_uri, tile_w, tile_h)
+        if paint_uri == "":
+            return None
+    else:
+        val image = images[image_index]
+        if tile_w <= 0 and tile_h <= 0:
+            tile_w = image.width
+            tile_h = image.height
+        elif tile_w <= 0:
+            tile_w = (
+                tile_h.to_i64() * image.width.to_i64() / image.height.to_i64()
+            ).to_i32()
+        elif tile_h <= 0:
+            tile_h = (
+                tile_w.to_i64() * image.height.to_i64() / image.width.to_i64()
+            ).to_i32()
     if tile_w <= 0 or tile_h <= 0:
         return None
     val tile_x = origin_x + _html_draw_ir_background_offset(
@@ -285,7 +330,7 @@ fn _html_draw_ir_background_image_command(
         _html_draw_ir_component_id(nodes[i], i) + "_background_image" +
             if layer.index >= 0: "_{layer.index}" else: "",
         clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0,
-        layer.image_uri, props
+        paint_uri, props
     )
     command.clip_rect = draw_ir_rect_bounds(
         clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0
@@ -1846,7 +1891,8 @@ fn _html_draw_ir_emit_node_commands(
             val background_layers = _html_draw_ir_background_layers(styles[i])
             var backgrounds_ready = background_layers.len() > 0
             for layer in background_layers:
-                if _html_draw_ir_image_index(image_index_by_uri, layer.image_uri) < 0:
+                val layer_image_index = _html_draw_ir_image_index(image_index_by_uri, layer.image_uri)
+                if layer_image_index < 0 and not _html_draw_ir_svg_picture(layer_image_index, layer.image_uri):
                     backgrounds_ready = false
             var background_index = background_layers.len() - 1
             var lowered_backgrounds: [DrawIrCommand] = []
