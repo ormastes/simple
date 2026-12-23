@@ -496,8 +496,9 @@ impl InterpreterBackendImpl:
         # every earlier initializer and is never retried: its effects happen
         # once. The rest of its module waits with it; when nothing else makes
         # progress, one `val` behind a waiting statement is bound early
-        # (`val a = b + 1; note(a); val b = 41`). The main module comes last,
-        # evaluated in its own ctx.
+        # (`val a = b + 1; note(a); val b = 41`), but only one whose value no
+        # statement can change; any other stays an error. The main module
+        # comes last, evaluated in its own ctx.
         val imported: [HirModule] = if has_providers: providers.values() else: []
         var pending: [HirModule] = []
         var pending_left: [[HirConst]] = []
@@ -544,8 +545,8 @@ impl InterpreterBackendImpl:
 
     fn run_module_initializers(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool, bind_early: bool) -> Result<[HirConst], BackendError>:
         """Run the initializers in `left`; returns those to try again. With
-        `bind_early` the first `val` behind a waiting statement that has a value
-        is bound too."""
+        `bind_early` the first `val` behind a waiting statement whose value no
+        statement can change is bound too."""
         var still: [HirConst] = []
         var statement_waits = false
         var early = bind_early
@@ -553,7 +554,7 @@ impl InterpreterBackendImpl:
             val c: HirConst = c_
             if statement_waits:
                 var bound = false
-                if early and not initializer_is_statement(c.name):
+                if early and not c.is_mutable and not initializer_is_statement(c.name) and self.is_free_of_statements(c.value, eval_ctx):
                     bound = self.run_module_initializer(c, eval_ctx, ctx).is_ok()
                     early = not bound
                 if not bound:
@@ -569,6 +570,32 @@ impl InterpreterBackendImpl:
                     case Ok(_): ()
                     case Err(_): still.push(c)
         Ok(still)
+
+    fn is_free_of_statements(value: HirExpr, eval_ctx: EvalContext) -> bool:
+        """`value` is made of literals and of numbers, bools and texts in bound
+        `val`s of the module, so it is the same before and after a statement."""
+        match value.kind:
+            case HirExprKind.IntLit(_, _): true
+            case HirExprKind.FloatLit(_, _): true
+            case HirExprKind.BoolLit(_): true
+            case HirExprKind.StringLit(_, interpolations): (interpolations ?? []).len() == 0
+            case HirExprKind.Unary(_, operand): self.is_free_of_statements(operand, eval_ctx)
+            case HirExprKind.Binary(_, left, right):
+                self.is_free_of_statements(left, eval_ctx) and self.is_free_of_statements(right, eval_ctx)
+            case HirExprKind.NamedVar(_, name):
+                var fixed = false
+                for c_ in eval_ctx.module.constants.values():
+                    val c: HirConst = c_
+                    fixed = fixed or (c.name == name and not c.is_mutable)
+                if not fixed:
+                    return false
+                match self.eval_expr(value, eval_ctx):
+                    case Ok(Value.Int(_)): true
+                    case Ok(Value.Float(_)): true
+                    case Ok(Value.Bool(_)): true
+                    case Ok(Value.String(_)): true
+                    case _: false
+            case _: false
 
     fn run_module_initializer(c: HirConst, eval_ctx: EvalContext, ctx: EvalContext) -> Result<(), BackendError>:
         """Bind the `val`/`var` `c` to the value of its initializer."""
