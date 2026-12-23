@@ -292,6 +292,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
             );
         };
     }
+    // A refused owned-process entry names itself, so the caller can see which
+    // operation needs the native provider.
+    macro_rules! insert_owned_v3_unavailable {
+        ($name:literal) => {
+            m.insert(
+                $name,
+                (|_evaluated, _env, _functions, _classes, _enums, _impl_methods| {
+                    system::rt_process_owned_v3_adapter_unavailable($name)
+                }) as ExternHandler,
+            );
+        };
+    }
     insert_simple!("abs", math::abs);
     insert_simple!("rt_bdd_executed_total", crate::interpreter::interpreter_call::bdd::rt_bdd_executed_total);
     insert_simple!("rt_bdd_failed_total", crate::interpreter::interpreter_call::bdd::rt_bdd_failed_total);
@@ -2244,37 +2256,16 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_process_owned_v3_capabilities_value",
         system::rt_process_owned_v3_capabilities_unavailable
     );
-    insert_simple!(
-        "rt_process_owned_v3_set_capture_limits_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_owned_v3_observation_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
+    insert_owned_v3_unavailable!("rt_process_owned_v3_set_capture_limits_value");
+    insert_owned_v3_unavailable!("rt_process_owned_v3_observation_value");
 #[cfg(not(target_os = "macos"))]
 {
-    insert_simple!(
-        "rt_process_pin_executable_owned_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_close_pinned_executable_owned_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_pinned_executable_sha256_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
-    insert_simple!(
-        "rt_process_pinned_executable_producer_sha256_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
+    insert_owned_v3_unavailable!("rt_process_pin_executable_owned_value");
+    insert_owned_v3_unavailable!("rt_process_close_pinned_executable_owned_value");
+    insert_owned_v3_unavailable!("rt_process_pinned_executable_sha256_value");
+    insert_owned_v3_unavailable!("rt_process_pinned_executable_producer_sha256_value");
 }
-    insert_simple!(
-        "rt_process_owned_v3_start_pinned_value",
-        system::rt_process_owned_v3_adapter_unavailable
-    );
+    insert_owned_v3_unavailable!("rt_process_owned_v3_start_pinned_value");
     insert_simple!("rt_sosix_darwin_snapshot_v1_capabilities_value", system::rt_sosix_darwin_snapshot_v1_capabilities_unavailable);
     insert_simple!("rt_sosix_darwin_snapshot_v1_start_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
     insert_simple!("rt_sosix_darwin_snapshot_v1_poll_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
