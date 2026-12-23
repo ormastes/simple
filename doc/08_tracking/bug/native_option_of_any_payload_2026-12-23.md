@@ -37,7 +37,7 @@ once", is red on release for this reason (2 decodes instead of 1).
 The payload is always the tagged word, whoever builds the option: `first`, `last`, `get`, `at`, `pop`, `get` of a dict of `list` elements,
 `Some(d[0])`. The readers (`??`, `!`, `.unwrap()`, `.unwrap_or()`, `if val`, `Some(x)`, `.map`) hand it on tagged and typed `Any`; the
 place with a declared type decodes it. `"{x}"` of such an option prints the value or `nil`. `Some(d[0])` into `i64?`, `text?`, `f64?`, `bool?` and a struct option stores the form of the slot.
-Fixture `list_options` in `array_element_native_reads_spec` (every way to build one, every way to read one, five element types).
+Fixture `list_options` in `list_element_native_options_spec` (every way to build one, every way to read one, five element types).
 
 Not covered, the same on release: `val x = d.pop(); x + 5`, see `native_operator_on_popped_option_uses_handle_2026-12-24`. `[nil, 2].first().is_some()` is true; the seed interpreter gives false, the self-hosted one true.
 

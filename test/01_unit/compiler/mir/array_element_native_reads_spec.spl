@@ -10,105 +10,22 @@ the untagging gives eight times the value; a read that untags a raw byte
 gives an eighth of it. Both were silent.
 
 The fixtures are lowered with this tree's compiler, linked with this tree's C
-runtime and run. The expected text is what the interpreter prints. For the elements of a
-`list` (`native_list_element_untagged_twice_2026-12-23`) it is in
-`<fixture>.txt`; `list_table` holds one function for every use of an element. The link
-line uses Linux linker flags, so other hosts skip the cases.
+runtime and run. The expected text is what the interpreter prints. The elements
+of a `list` have their own files, `list_element_native_*_spec.spl`. The link line
+uses Linux linker flags, so other hosts skip the cases.
 """
 
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.spec.{skip}
-use std.env.variables.{env_set}
-use std.io_runtime.{env_get_nullable, host_arch, host_os, file_read, file_write, dir_create_all, cwd_process, process_run_timeout}
-use compiler.common.config.{Logger}
-use compiler.common.mir_target_context.{mir_target_context_from}
-use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.core.parser.{parser_has_errors, parser_get_errors}
-use compiler.hir.hir_lowering.types.{HirLowering}
-use compiler.hir.hir_lowering.items.*
-use compiler.hir.hir_types.*
-use compiler.hir.hir_definitions.*
-use compiler.mir.mir.*
-use compiler.mir.mir_lowering.{MirLowering}
-use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
-use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
-use compiler.mir._MirLowering.module_lowering.*
-use compiler.backend.mir_to_llvm.{MirToLlvm}
-use compiler.backend.backend.backend_types.{CodegenTarget}
-use compiler.backend.llvm_capability.{find_clang_portable}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.array_element_program.{AE_DIR, ae_run}
 
-val AE_DIR = "test/fixtures/compiler/array_element_reads/"
 val AE_OTHER = "u64 160 160 160 [160, 160]\nu64 insert [160, 160, 160] pop 160\ni8 -96 -96 -96 [-96, -96]\ni8 insert [-96, -96, -96] pop -96\nu16 160 160 160 [160, 160]\nu16 insert [160, 160, 160] pop 160\ni32 160 160 160 [160, 160]\ni32 insert [160, 160, 160] pop 160\nu32 160 160 160 [160, 160]\nu32 insert [160, 160, 160] pop 160\nf64 2.5 2.5 2.5 [2.5, 2.5]\nf64 insert [2.5, 2.5, 2.5] pop 2.5\nf32 2.5 2.5 2.5 [2.5, 2.5]\nf32 insert [2.5, 2.5, 2.5] pop 2.5\nbool true true true [true, true]\nbool insert [true, true, true] pop true\ntext ab ab ab [ab, ab]\ntext insert [ab, ab, ab] pop ab\n"
 val AE_REMOVE = "remove u8 200 200 7 [100, 8]\nremove i64 200 201 100 [3]\nremove i32 -200 true\nremove text ab true 2 [cd]\nremove f64 1.5 3.0 [2.5]\nremove bool false [true]\nremove struct x 40 1 y\nremove class 49 48 0\nremove optional 56 1\nremove array [8, 9] 8 [[10]]\nremove argument 41 arithmetic 82\nremove dropped []\n"
 val AE_BYTES = "first 200 200 200\nlast 7 7\nget 200 100 8 5\nunwrap 200 7\nif val 8 8\ncompare true true true\nargument 201 arithmetic 401\nstore [200, 7]\npop 7 8 100 left [200]\ninsert front [16, 200, 100, 8, 7]\ninsert middle [200, 100, 9, 8, 7]\ninsert end [1, 200, 100, 8, 7, 24]\ninsert field [200, 32, 100, 8, 7] 7\nmap [200, 100, 8, 7] [201, 101, 9, 8]\nfilter [200, 100] [200]\nany true false all true false\nloop [200, 100, 8, 7] 200 7\nlist 200 200 7 5\ngeneric 200 100 40 a\ngeneric insert [200, 16, 100, 8, 7] [200, 16, 100] [a, c, b]\ngeneric filter [200, 100, 8, 7] [1.5, 2.5]\ngeneric option 200 100 200 100\n"
 val AE_CHARS = "remove eq true false false true\nremove text a [c, a, b]\nremove stored [a, c]\nremove typed a true\nremove dropped 0\nfirst true a\nlast true c\nget true b z\nif val c true false\npop true [a, b]\ninsert [d, a, b]\nmap [a, b, c]\nmap eq [false, true, false]\nfilter [a, c]\nany true\n"
 
 val AE_STOPS = [("remove_out_of_range", "in range 5 7\n"), ("remove_negative", "in range b\n"), ("remove_empty_bytes", "in range 7 0\n"), ("insert_past_end", "in range [9, 5, 6] [5, 6, 9] [9]\n"), ("insert_negative", "in range [a, x, b]\n"), ("shrunk_literal_remove", "in range 7\n"), ("shrunk_literal_index", "in range 7\n")]
-
-# numeric_box_kind and core_values_float_bits_v1 of core_values.spl, over the C runtime's boxes.
-val AE_BOX_QUERIES = "#include <string.h>\nlong long rt_string_eq(long long, long long);\nsigned char rt_value_is_float(long long);\ndouble rt_value_as_float(long long);\nlong long numeric_box_kind(long long v) \{ if ((v & 7) != 1 || rt_string_eq(v, v)) return 0; return rt_value_is_float(v) ? 0x464C5431 : 0x494E5431; \}\nlong long core_values_float_bits_v1(long long v, long long fallback) \{ double d; long long bits; if (!rt_value_is_float(v)) return fallback; d = rt_value_as_float(v); memcpy(&bits, &d, 8); return bits; \}\n"
-
-fn ae_native_ir(source: text) -> text:
-    """LLVM text of `source`, lowered for the runtime bundle that native-build
-    links: without it lowering refuses `d[0] + 1` on a `list`."""
-    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
-    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
-    val ir = ae_lower(source)
-    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
-    ir
-
-fn ae_lower(source: text) -> text:
-    val ast = parse_full_frontend(source, "ae.spl", "ae", Logger(level: 0))
-    if parser_has_errors():
-        return "parse: " + parser_get_errors().join("; ")
-    var hir_lowering = HirLowering.with_filename("ae.spl")
-    val hir = hir_lowering.lower_module(ast)
-    for error in hir_lowering.errors:
-        return "hir: " + error.message
-    # A named target, as in the driver: an unknown one gets no division trap.
-    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
-    # The driver registers defaults and declared types in this pass.
-    mir_lowering.prescan_module_struct_names({"ae": hir}, "ae")
-    val mir = mir_lowering.lower_module(hir)
-    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
-        return "mir: " + error.message
-    # The build removes proven bounds checks before it emits code.
-    var checked = mir
-    for key in mir.functions.keys():
-        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
-    var llvm = MirToLlvm.create("ae", CodegenTarget.Host, None)
-    val ir = llvm.translate_module(checked)
-    if llvm.codegen_errors.len() > 0:
-        return "llvm: " + llvm.codegen_errors[0]
-    ir
-
-fn ae_run(source: text, name: text) -> text:
-    """Exit-checked stdout of the program linked with the C runtime."""
-    val ir = ae_native_ir(source)
-    if not ir.contains("define "):
-        return ir
-    ae_link_run(ir, name)
-
-fn ae_link_run(ir: text, name: text) -> text:
-    val root = cwd_process()
-    val dir = root + "/build/test/array_element_reads"
-    expect(dir_create_all(dir)).to_equal(true)
-    val base = dir + "/" + name
-    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ return (int)__simple_main(); \}\n" + AE_BOX_QUERIES
-    expect(file_write(base + ".ll", ir)).to_equal(true)
-    expect(file_write(dir + "/shim.c", shim)).to_equal(true)
-    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
-        "-ffunction-sections", "-fdata-sections", base + ".ll", dir + "/shim.c"]
-    for unit in ["runtime_native", "runtime_any_ops", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
-        args.push(root + "/src/runtime/" + unit + ".c")
-    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
-    val clang = find_clang_portable()
-    expect(clang == "").to_equal(false)
-    val (_, cerr, crc) = process_run_timeout(clang, args, 150000)
-    if crc != 0:
-        return "clang: " + cerr
-    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
-    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
 
 describe "Elements read from an array, native":
     if host_os() != "linux":
@@ -123,56 +40,10 @@ describe "Elements read from an array, native":
         it "reads characters like the interpreter does":
             step("Run the [char] fixture: compare, print and store the element")
             expect(ae_run(file_read(AE_DIR + "chars.spl"), "chars")).to_equal(AE_CHARS)
-        for name in ["generic_payloads", "list_table", "list_elements", "list_numbers", "list_objects", "list_joins", "list_more", "list_closures", "list_copies", "list_options", "list_match_kinds"]:
+        for name in ["generic_payloads"]:
             it "runs like the interpreter: {name}":
                 step("Run the {name} fixture and compare with the interpreter's text")
                 expect(ae_run(file_read(AE_DIR + name + ".spl"), name)).to_equal(file_read(AE_DIR + name + ".txt"))
-        it "stops when a float element is returned as an integer":
-            step("Three lines print, the return of 4.5 as i64 stops with its message")
-            val stopped = ae_run(file_read(AE_DIR + "list_float_beside_int.spl"), "list_float_beside_int")
-            expect(stopped).to_start_with("exit ")
-            expect(stopped).to_contain("after: 6\n6.5\n4\n")
-            expect(stopped).to_contain("list element is not an integer")
-        it "stops when an element that is no bool meets a declared bool place":
-            step("true and false pass the return, then 5 stops")
-            val refused = ae_run("fn flag(d: list) -> bool:\n    d[0]\nfn main():\n    print flag([true])\n    print flag([false])\n    print flag([5])\n", "list_bool_place")
-            expect(refused).to_start_with("exit ")
-            expect(refused).to_contain("after: true\nfalse\n")
-            expect(refused).to_contain("list element is not a bool")
-        for wrong in [("return", "nil"), ("binding", "true"), ("field", "[1, 2]"), ("parameter", "[Pt(x: 7)]")]:
-            it "stops when {wrong.1} meets a declared integer place: {wrong.0}":
-                step("A wide integer passes the place, then {wrong.1} stops with the message")
-                val calls = "fn main():\n    print by_" + wrong.0 + "([4611686018427387904])\n    print by_" + wrong.0 + "([" + wrong.1 + "])\n"
-                val refused = ae_run(file_read(AE_DIR + "list_int_places.spl") + calls, "list_int_place_" + wrong.0)
-                expect(refused).to_start_with("exit ")
-                expect(refused).to_contain("4611686018427387904\n")
-                expect(refused).to_contain("list element is not an integer")
-        it "stops when nil, true or a float is assigned to an integer local":
-            step("Lower one program that runs the assignment its number names")
-            var calls = "fn run(n: i64):\n"
-            var cases: [(text, text)] = []
-            for place in ["assignment", "inferred", "sum", "inferred_sum"]:
-                for element in ["nil", "true", "4.5"]:
-                    calls = calls + "    if n == " + cases.len().to_text() + ":\n        print by_" + place + "([4611686018427387904])\n        print by_" + place + "([" + element + "])\n"
-                    cases.push((place, element))
-            val ir = ae_native_ir(file_read(AE_DIR + "list_int_places.spl") + calls + "fn main():\n    run(777001)\n")
-            expect(ir).to_contain("777001")
-            step("A wide integer passes each local, then the other element stops")
-            var number = 0
-            for (place, element) in cases:
-                val refused = ae_link_run(ir.replace("777001", number.to_text()), "list_int_local")
-                val runtime_refuses = place.ends_with("sum") and element != "4.5"
-                val reason = if runtime_refuses: "operands require signed integer, float or text" else: "list element is not an integer"
-                val stops = refused.starts_with("exit ") and refused.contains("after: 4611686018427387904\n") and refused.contains(reason)
-                expect("{place} {element} " + (if stops: "stops" else: refused)).to_equal("{place} {element} stops")
-                number = number + 1
-            expect(number).to_equal(12)
-        it "stops when an element is divided by an element that is zero":
-            step("The first line prints, the second division stops")
-            val divided = ae_run(file_read(AE_DIR + "list_div_zero.spl"), "list_div_zero")
-            expect(divided).to_start_with("exit ")
-            expect(divided).to_contain("after: 2\n")
-            expect(divided).to_contain("division by zero")
         it "orders wide integers and floats in the pure-Simple runtime":
             step("Run rt_any_* of core_any_ops.spl on boxes that carry the tag of a text")
             val owner = file_read("src/runtime/simple_core/core_any_ops.spl").replace("rt_any_", "p_any_")
