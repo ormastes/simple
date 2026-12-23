@@ -594,3 +594,31 @@ release/1.0.0. The case that fails in each is the one for a 32-bit target.
 The kernels show no regression; they also pass without the change, so they do not
 prove it. Not repeated: the ARM32 and x86_32 context cases, the kernel lane build
 of `context.spl` and the Cosmos build.
+
+**The 51 checks missed a case.** None of them had an arithmetic field followed by a
+nested struct. The nested struct is checked for nil, which splits the constructor
+into several blocks, so the computed field gets a stack slot. The temporary behind
+a slot has no declared type, and `translate_binop` then used the native integer:
+on a 32-bit target `p.k + extra` was computed on `i32` and sign-extended into the
+slot. The same happened without a struct, as in `(a - b) + (if c > 5: 1 else: 2)`;
+release/1.0.0 has that fault too. `remember_slot_temps` now gives the temporary
+of an `i64` slot its type when the native integer is narrower. `slot_cases.spl` has
+seven more checks (500 to 506), 58 in total.
+
+Run on 2026-12-23 without building a compiler: the Rust seed interpreted the compiler
+sources of each tree and wrote the LLVM IR of `slot_cases.spl`; clang 23 compiled it
+with `slot_harness.c`. "With" is this branch with release/1.0.0 `614c1c3b490` merged
+in; "before" is the branch without this last change; "release" is `614c1c3b490`.
+
+| Check | Release | Before | With |
+|---|---|---|---|
+| 58 checks, 64-bit host | 58/58 | 58/58 | 58/58 |
+| 58 checks, ARM32 on QEMU, raw and tagging allocator | does not compile | 53/58, wrong values | 58/58 |
+| 58 checks, RISC-V 32 on QEMU, raw and tagging allocator | does not compile | 53/58, wrong values | 58/58 |
+| LLVM IR for `x86_64`, `aarch64` and `riscv64` | same as "with", byte for byte | see below | |
+| `llvm_struct_word_store_width_spec.spl`, seed | | 5/6 | 6/6 |
+
+The failing checks are 500 and 503 to 506. "Before" was taken from an older release
+merge, so its 64-bit IR was compared with the branch at that point, and is the same
+too. `run.shs` itself, which needs a self-hosted compiler, did not run with the new
+checks.
