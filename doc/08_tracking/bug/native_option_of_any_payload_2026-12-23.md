@@ -22,12 +22,24 @@ Measured again on release aa1432a187d, which has #19898 and #19951: `d.first() ?
 `u.get("z") ?? "none"` are right as the result of a function that returns `text`. Inside a text, `"{d.first() ?? x}"` still prints an
 address, and `if val x = d.first(): x + 1` is still 26.
 
-The payload of an `Optional(Any)` is written as a decoded integer (`lower_array_first_or_last` decodes with the MIR type of
-`Any`, i64) and read back as `Any`. A consumer cannot know if the word is tagged. The `??` lowering keeps i64 for its result.
+A plain use of the binder was right on release: `if val x = d.first(): x`, `return -x`, `match x`, `0..x`. Only the operators, `{x}` and
+the tuple and text forms above were wrong. A change that gives the binder another form has to keep the plain uses.
+
+The payload of an `Optional(Any)` was written as a decoded integer (`lower_array_first_or_last` decoded with the MIR type of
+`Any`, i64) and read back as `Any`. A consumer could not know if the word was tagged. The `??` lowering kept i64 for its result.
 `xs[i] ?? default` of #19898 uses the declared element type, and `Any` declares none, so it does not cover these.
 
 `test/01_unit/compiler/mir/list_any_get_scalar_sink_unwrap_spec.spl`, case "decodes an if-val binder on a list get exactly
 once", is red on release for this reason (2 decodes instead of 1).
 
-Repair: keep the tagged word as the payload, as for a bare `T` (`elem_is_type_param`), and let the readers of an optional
-payload (`??`, `!`, `.unwrap()`, `if val`, `Some(x)`, `.unwrap_or()`) hand it on tagged and typed `Any`.
+## Repair on `work/rel100-list-any-land-c21f`
+
+The payload is always the tagged word, whoever builds the option: `first`, `last`, `get`, `at`, `pop`, `get` of a dict of `list` elements,
+`Some(d[0])`. The readers (`??`, `!`, `.unwrap()`, `.unwrap_or()`, `if val`, `Some(x)`, `.map`) hand it on tagged and typed `Any`; the
+place with a declared type decodes it. `"{x}"` of such an option prints the value or `nil`. `Some(d[0])` into `i64?`, `text?`, `f64?`, `bool?` and a struct option stores the form of the slot.
+Fixture `list_options` in `array_element_native_reads_spec` (every way to build one, every way to read one, five element types).
+
+763 generated programs (every way to build such an option with every way to read it) through lowering, clang and the C runtime against
+the interpreter: release 2f27e95dcbb 387 right, the branch 726, none right on release and wrong on the branch. Of the other 37 most
+have no reference: the interpreter refuses `.map` on an option, prints `Option::Some(200)` for `"{Some(d[0])}"` where the owner's
+decision of 2026-12-05 asks for 200, or the program does not parse. Kept open until a rebuilt Stage 2 is measured.

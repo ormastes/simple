@@ -43,6 +43,34 @@ Repaired in MIR lowering:
   twins `rt_any_lt` and others still compare the words: open.
 - Division and modulo by zero stop the program before the helper is called; `rt_any_div` and `rt_any_mod` themselves still answer 0.
 
+### What the repair does not cover (measured on the branch after the merge with release 2f27e95dcbb)
+
+Silent wrong values, on release as well unless the table says otherwise. `d` is `[200, 8, 48]`.
+
+| Form | Native | Interpreter |
+| --- | --- | --- |
+| `fn pr(d: list) -> (i64, i64): (d[0], d[1])`, `pr(d).0` | 1600 | 200 |
+| `val t = (1, (d[0], 2))`, `t.1.0`; `(d[0], [d[1], 2]).0` | 1600 | 200 |
+| `"{t}"` for `t = (d[0], 1)` | (1600, 1) | (200, 1) |
+| `match E.P(d[0]): case P(a): a` for a generic `enum E<T>` | 1600 | 200 |
+| `val x = idt(d[0]); if x > 5: x - 1 else: 0` with a generic `idt<T>` | 1592 | 199 |
+| `val s = d[0..2]; for x in s: t += x` | 0 | 208 |
+| `if c: "a" else: d[0]`, a text arm beside a number | empty text | 200 |
+| `if c: 1 else: d[0]` with `d[0]` a bool | 1 (release: 11) | true |
+| `val t = ((d[0], 2), d[1])`, inner element after two destructurings | 1600 | 200 |
+
+`d[0] * 2` on `[u8]` elements is calculated as i64 (400), the interpreter wraps it to 144: the width of an element is not known here.
+
+So compound assignment, unary minus and tuples of a `list` element with numbers or texts are repaired, but a tuple that has a declared type,
+a nested tuple and a tuple printed as a whole are not.
+
+419 programs against the interpreter: release 2f27e95dcbb 204 right, the branch 357.
+
+
+Loud on the branch: a float element in an integer place. `var s = 0; s = d[0]` on `[1.5, 2.5]` stops with "list element is not an
+integer" when it runs, not when it is compiled; release and the interpreter print 1.5. This is the one form that worked on release and does not work now. It was
+accepted, because a float in an integer place is an error by the owner's decision of 2026-11-24.
+
 The seed interpreter is the reference. `simple run` in the seed's JIT gives other wrong values for the same table, for example 320000
 for `d[0] ** 2` in `int_shift`; that is not repaired here.
 

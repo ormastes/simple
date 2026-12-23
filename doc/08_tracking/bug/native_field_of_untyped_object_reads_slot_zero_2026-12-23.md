@@ -16,3 +16,5 @@ The class of `d[0]` is not known when the code is lowered. Field access falls ba
 the first is silently wrong. `val b: Box = d[0]` followed by `b.s` is right.
 
 Wanted: a compile error that names the field and asks for a declared type. A wrong slot is never acceptable.
+
+Measured again on 2026-12-24 on the merge of `work/rel100-list-any-land-c21f` with release 2f27e95dcbb: the same.
