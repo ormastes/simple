@@ -1,0 +1,289 @@
+"""
+## Purpose and audience
+Purpose: Pin how the renderer draws `data:image/svg+xml` pictures (CSS
+backgrounds and <img>): which URLs count, the size a picture takes, the
+bounded raster cache, and that a broken, unsupported or too large document
+draws nothing and says why.
+Audience: maintainers of the Simple web renderer.
+## Operator workflow
+Run with the test runner; offline, no window, no renderer import.
+## Compatibility and limitations
+The expected sizes are Chromium's (Electron 42.5.0, software raster, 80x50
+background area). One difference to Chromium is intended: a document that
+uses filters, text, images, style sheets or scripts is refused as a whole,
+where Chromium draws it.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/svg_data_image.spl 90%
+
+use std.spec.*
+use std.common.web.data_url.{browser_data_url_decode}
+use std.skia.feature.codec.svg_render.{svg_sized_work, SVG_MAX_SIZED_EDGE_ROWS, SVG_MAX_SIZED_FILL_PIXELS}
+use std.gc_async_mut.gpu.browser_engine.svg_data_image.{
+    SvgDataImage, SvgDataImageSize, svg_data_image_cache_clear, svg_data_image_cache_len,
+    svg_data_image_draw_count, svg_data_image_is_key, svg_data_image_is_uri,
+    svg_data_image_key, svg_data_image_last_error, svg_data_image_resolve,
+    svg_data_image_resolve_key, svg_data_image_size, svg_data_image_tile, svg_data_image_warning_count}
+
+val SQUARE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23ff0000'/%3E%3C/svg%3E"
+val WIDE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10'%3E%3Crect width='20' height='10' fill='%23ff0000'/%3E%3C/svg%3E"
+val SIZED = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='10' viewBox='0 0 20 10'%3E%3Crect width='20' height='10' fill='%23ff0000'/%3E%3C/svg%3E"
+val SQUARE_B64 = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAxNiAxNic+PHJlY3Qgd2lkdGg9JzE2JyBoZWlnaHQ9JzE2JyBmaWxsPScjZmYwMDAwJy8+PC9zdmc+"
+
+fn doc(body: text) -> text:
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E" + body + "%3C/svg%3E"
+
+fn square_then(more: text) -> text:
+    SQUARE + more
+
+fn before_square(head: text) -> text:
+    head + SQUARE
+
+fn tile(uri: text, w: i32, h: i32) -> text:
+    val t = svg_data_image_tile(svg_data_image_size(uri), w, h, 80, 50)
+    if t.len() != 2: "none" else: "{t[0]}x{t[1]}"
+
+fn all_are(image: SvgDataImage, color: u32) -> bool:
+    if image.pixels.len() != (image.width as i64) * (image.height as i64) or image.pixels.len() == 0:
+        return false
+    for p in image.pixels:
+        if p != color:
+            return false
+    true
+
+# "drawn", or the reason nothing was drawn; a refused picture has no pixels.
+fn outcome(uri: text, w: i32, h: i32) -> text:
+    val image = svg_data_image_resolve(uri, w, h)
+    if image.error == "":
+        return if image.pixels.len() > 0: "drawn" else: "no pixels and no reason"
+    if image.pixels.len() != 0: "refused with pixels" else: image.error
+
+fn bytes_of(encoded: text) -> [u8]:
+    match browser_data_url_decode("data:image/svg+xml," + encoded):
+        case Some(d): d.body
+        case None: []
+
+# "<n> px" of shape bounds at `side` x `side`, or the refusal.
+fn work(encoded: text, side: i64) -> text:
+    match svg_sized_work(bytes_of(encoded), side, side, 262144):
+        case Ok(w): "{w.fill_pixels} px"
+        case Err(reason): reason
+
+# `piece` n times; n is a power of two.
+fn repeated(piece: text, n: i64) -> text:
+    var out = piece
+    var k: i64 = 1
+    while k < n:
+        out = out + out
+        k = k * 2
+    out
+
+fn spaces(at_least: i64) -> text:
+    var out = "                "
+    while out.byte_len() < at_least:
+        out = out + out
+    out
+
+describe "which URLs are SVG pictures":
+    it "takes the media type with and without parameters, in any case":
+        expect(svg_data_image_is_uri(SQUARE)).to_equal(true)
+        expect(svg_data_image_is_uri(SQUARE_B64)).to_equal(true)
+        expect(svg_data_image_is_uri(SQUARE.replace("svg+xml,", "svg+xml;charset=utf-8,"))).to_equal(true)
+        expect(svg_data_image_is_uri("DATA:image/SVG+xml,x")).to_equal(true)
+
+    it "leaves other URLs alone":
+        expect(svg_data_image_is_uri("https://example.com/a.svg")).to_equal(false)
+        expect(svg_data_image_is_uri("data:image/png;base64,AAAA")).to_equal(false)
+        expect(svg_data_image_is_uri("data:image/svg+xmlx,abc")).to_equal(false)
+        expect(svg_data_image_is_uri("")).to_equal(false)
+
+describe "the size of a background tile":
+    it "sizes auto like contain when there is only a viewBox":
+        expect(tile(SQUARE, 0, 0)).to_equal("50x50")
+        expect(tile(WIDE, 0, 0)).to_equal("80x40")
+
+    it "takes the document's own size for auto":
+        expect(tile(SIZED, 0, 0)).to_equal("20x10")
+
+    it "derives the other side from the ratio":
+        expect(tile(SQUARE, 30, 0)).to_equal("30x30")
+        expect(tile(WIDE, 30, 0)).to_equal("30x15")
+        expect(tile(SIZED, 0, 20)).to_equal("40x20")
+
+    it "keeps a size with both sides":
+        expect(tile(WIDE, 30, 20)).to_equal("30x20")
+
+    it "has no tile for a document it cannot read":
+        expect(tile("data:image/svg+xml,hello", 0, 0)).to_equal("none")
+
+describe "drawing a picture":
+    it "draws the same picture from percent, charset and base64 forms":
+        expect(all_are(svg_data_image_resolve(SQUARE, 8, 8), 0xFFFF0000u32)).to_equal(true)
+        expect(all_are(svg_data_image_resolve(SQUARE_B64, 8, 8), 0xFFFF0000u32)).to_equal(true)
+        expect(all_are(svg_data_image_resolve(SQUARE.replace("svg+xml,", "svg+xml;charset=utf-8,"), 8, 8), 0xFFFF0000u32)).to_equal(true)
+
+    it "draws at the asked size and centres the viewBox in another shape":
+        val image = svg_data_image_resolve(SQUARE, 30, 20)
+        expect("{image.width}x{image.height}").to_equal("30x20")
+        expect(image.pixels[4]).to_equal(0u32)
+        expect(image.pixels[5]).to_equal(0xFFFF0000u32)
+        expect(image.pixels[24]).to_equal(0xFFFF0000u32)
+        expect(image.pixels[25]).to_equal(0u32)
+
+    it "draws a stroke with round caps":
+        val image = svg_data_image_resolve(doc("%3Cpath d='M8 8v.1' fill='none' stroke='%23000' stroke-width='6' stroke-linecap='round'/%3E"), 16, 16)
+        expect(image.error).to_equal("")
+        expect(image.pixels[8 * 16 + 8]).to_equal(0xFF000000u32)
+        expect(image.pixels[8 * 16 + 6]).to_equal(0xFF000000u32)
+        expect(image.pixels[8 * 16 + 2]).to_equal(0u32)
+
+describe "colour and opacity of an icon":
+    it "draws the new colour after a theme switch and keeps both pictures":
+        svg_data_image_cache_clear()
+        val light = SQUARE.replace("%23ff0000", "%23111318")
+        val dark = SQUARE.replace("%23ff0000", "%23eeeef1")
+        expect(all_are(svg_data_image_resolve(light, 8, 8), 0xFF111318u32)).to_equal(true)
+        expect(all_are(svg_data_image_resolve(dark, 8, 8), 0xFFEEEEF1u32)).to_equal(true)
+        expect(all_are(svg_data_image_resolve(light, 8, 8), 0xFF111318u32)).to_equal(true)
+        expect(svg_data_image_cache_len()).to_equal(2)
+
+    it "takes currentColor from the document, black without a colour":
+        expect(all_are(svg_data_image_resolve(SQUARE.replace("%23ff0000", "currentColor"), 8, 8), 0xFF000000u32)).to_equal(true)
+        val own = doc("%3Cg color='%2300ff00'%3E%3Crect width='16' height='16' fill='currentColor'/%3E%3C/g%3E")
+        expect(all_are(svg_data_image_resolve(own, 8, 8), 0xFF00FF00u32)).to_equal(true)
+
+    it "applies the document's opacity to the alpha only":
+        val half = doc("%3Crect width='16' height='16' fill='%23ff0000' opacity='.5'/%3E")
+        val image = svg_data_image_resolve(half, 8, 8)
+        expect(image.error).to_equal("")
+        val alpha = ((image.pixels[9] >> 24) & 255u32) as i64
+        expect(alpha >= 127 and alpha <= 128).to_equal(true)
+        expect(image.pixels[9] & 0xFFFFFFu32).to_equal(0xFF0000u32)
+
+describe "a picture that must not be drawn":
+    it "refuses content it cannot draw instead of drawing part of it":
+        val noise = "%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.8'/%3E%3C/filter%3E%3Crect width='16' height='16' filter='url(%23n)'/%3E"
+        expect(outcome(doc(noise), 16, 16)).to_equal("SVG uses an unsupported feature in <rect>")
+        expect(outcome(doc("%3Cimage href='https://example.com/a.png' width='16' height='16'/%3E"), 16, 16)).to_equal("SVG uses an unsupported feature in <image>")
+        expect(outcome(doc("%3Cuse href='https://example.com/a.svg%23x'/%3E"), 16, 16)).to_equal("SVG uses an unsupported feature in <use>")
+        expect(outcome(doc("%3Cstyle%3E@import 'https://example.com/a.css'%3C/style%3E"), 16, 16)).to_equal("SVG uses an unsupported feature in <style>")
+        expect(outcome(doc("%3Crect width='9' height='9' fill='url(https://example.com/a.svg%23p)'/%3E"), 16, 16)).to_equal("SVG uses an unsupported feature in <rect>")
+
+    it "refuses a document that ends early or goes on after its root":
+        expect(outcome("data:image/svg+xml,%3Csvg viewBox='0 0 16 16'%3E%3Crect width='16' height='16'/%3E", 16, 16)).to_equal("SVG root element is not closed")
+        expect(outcome("data:image/svg+xml,%3Csvg viewBox='0 0 16 16'%3E%3Crect width='16'", 16, 16)).to_equal("SVG tag is not closed")
+        expect(outcome(square_then("%3Crect width='16' height='16'/%3E"), 16, 16)).to_equal("SVG has content after its root element")
+        expect(outcome("data:image/svg+xml,hello", 16, 16)).to_equal("Invalid SVG signature")
+        expect(outcome("data:image/svg+xml;base64,", 16, 16)).to_equal("SVG URL is malformed or too long")
+
+    it "refuses a raster over the pixel or side limit":
+        expect(outcome(SQUARE, 2048, 1025)).to_equal("SVG raster size exceeds the limit")
+        expect(outcome(SQUARE, 4097, 1)).to_equal("SVG raster size exceeds the limit")
+        expect(outcome(SQUARE, 0, 16)).to_equal("SVG raster size exceeds the limit")
+
+    it "refuses a URL over the length limit without keeping it":
+        svg_data_image_cache_clear()
+        expect(outcome(doc(spaces(1572864)), 16, 16)).to_equal("SVG URL is malformed or too long")
+        expect(svg_data_image_cache_len()).to_equal(0)
+        expect(svg_data_image_last_error()).to_equal("SVG URL is malformed or too long")
+
+    it "gives up on a document that costs too much to draw":
+        val shapes = repeated("%3Crect width='16' height='16'/%3E", 512)
+        expect(outcome(doc(shapes), 512, 512)).to_equal("SVG is too complex")
+        val zigzag = repeated("L16 16 0 0 ", 16384)
+        expect(outcome(doc("%3Cpath d='M0 0" + zigzag + "'/%3E"), 512, 512)).to_equal("SVG is too complex")
+        val line = doc("%3Cpath fill='none' stroke='red' stroke-linejoin='round' d='M0 0" + repeated("l1 0-1 0", 16384) + "'/%3E")
+        expect(outcome(line, 16, 16)).to_equal("SVG is too complex")
+        expect(outcome(doc(repeated("%3Cg%3E", 128)), 16, 16)).to_equal("SVG nesting is too deep")
+
+    it "draws nothing at all, the same every time, and warns once":
+        val shapes = doc(repeated("%3Crect width='16' height='16' rx='1'/%3E", 512))
+        val before = svg_data_image_warning_count()
+        for _round in 0..3:
+            svg_data_image_cache_clear()
+            expect(outcome(shapes, 512, 512)).to_equal("SVG is too complex")
+            expect(outcome(shapes, 500, 500)).to_equal("SVG is too complex")
+        expect(svg_data_image_warning_count() - before).to_equal(1)
+
+    it "draws thousands of edges on one line, in the worst order":
+        # Steep lines from right to left: every crossing belongs before all others.
+        expect(outcome(doc("%3Cpath d='M16 0" + repeated("v.5l-.001 0v-.5l-.001 0", 4096) + "'/%3E"), 256, 256)).to_equal("drawn")
+
+    it "knows the cost before drawing, from the size it is drawn at":
+        val square = "%3Csvg viewBox='0 0 16 16'%3E%3Crect width='16' height='16'/%3E%3C/svg%3E"
+        expect(work(square, 16)).to_equal("256 px")
+        expect(work(square, 512)).to_equal("262144 px")
+        expect(work("%3Csvg viewBox='0 0 16 16'%3E" + repeated("%3Crect width='16' height='16'/%3E", 128) + "%3C/svg%3E", 512)).to_equal("SVG is too complex")
+
+    it "leaves a detailed illustration far below the limits":
+        # 64 round-stroked shapes at 512 x 512: about 9 layers over the whole
+        # picture. The heaviest drawable SVG of this repository has 7.4.
+        val shapes = repeated("%3Cpath d='M2 2c2 0 3 1 3 3s-1 3-3 3z' stroke='red' stroke-width='.1' stroke-linejoin='round'/%3E", 64)
+        match svg_sized_work(bytes_of("%3Csvg viewBox='0 0 16 16'%3E" + shapes + "%3C/svg%3E"), 512, 512, 262144):
+            case Ok(w):
+                expect(w.fill_pixels * 4 < SVG_MAX_SIZED_FILL_PIXELS).to_equal(true)
+                expect(w.edge_rows * 4 < SVG_MAX_SIZED_EDGE_ROWS).to_equal(true)
+            case Err(reason):
+                expect(reason).to_equal("")
+
+describe "the raster cache":
+    it "draws each picture and size once":
+        svg_data_image_cache_clear()
+        val before = svg_data_image_draw_count()
+        svg_data_image_resolve(SQUARE, 16, 16)
+        svg_data_image_resolve(SQUARE, 16, 16)
+        svg_data_image_resolve(SQUARE, 32, 32)
+        expect(svg_data_image_draw_count() - before).to_equal(2)
+        expect(svg_data_image_cache_len()).to_equal(2)
+
+    it "parses a refused picture once":
+        svg_data_image_cache_clear()
+        val before = svg_data_image_draw_count()
+        svg_data_image_resolve("data:image/svg+xml,hello", 16, 16)
+        svg_data_image_resolve("data:image/svg+xml,hello", 16, 16)
+        expect(svg_data_image_draw_count() - before).to_equal(1)
+
+    it "never holds more than 64 pictures and drops the oldest":
+        svg_data_image_cache_clear()
+        var i = 1
+        while i <= 70:
+            svg_data_image_resolve(SQUARE, i as i32, 1)
+            i += 1
+        expect(svg_data_image_cache_len()).to_equal(64)
+        val before = svg_data_image_draw_count()
+        svg_data_image_resolve(SQUARE, 70, 1)
+        expect(svg_data_image_draw_count() - before).to_equal(0)
+        svg_data_image_resolve(SQUARE, 1, 1)
+        expect(svg_data_image_draw_count() - before).to_equal(1)
+
+    it "never holds more than 4 Mi pixels":
+        svg_data_image_cache_clear()
+        svg_data_image_resolve(SQUARE, 1448, 1448)
+        svg_data_image_resolve(SQUARE, 1447, 1448)
+        svg_data_image_resolve(SQUARE, 1446, 1448)
+        expect(svg_data_image_cache_len()).to_equal(2)
+        svg_data_image_cache_clear()
+
+    it "counts the length of the URLs against the limit":
+        svg_data_image_cache_clear()
+        var i = 1
+        while i <= 40:
+            svg_data_image_resolve(doc(spaces(524288)), i as i32, 1)
+            i += 1
+        expect(svg_data_image_cache_len() < 33).to_equal(true)
+        expect(svg_data_image_cache_len() > 16).to_equal(true)
+        svg_data_image_cache_clear()
+
+    it "draws an evicted picture again from its key alone":
+        val key = svg_data_image_key(SQUARE, 12, 9)
+        svg_data_image_cache_clear()
+        val image = svg_data_image_resolve_key(key)
+        expect(image.key).to_equal(key)
+        expect("{image.width}x{image.height}").to_equal("12x9")
+        expect(image.pixels.len()).to_equal(108)
+
+    it "refuses keys that are not its own":
+        expect(svg_data_image_is_key(SQUARE)).to_equal(false)
+        expect(svg_data_image_resolve_key(SQUARE).error).to_equal("not an SVG raster key")
+        expect(svg_data_image_resolve_key(before_square("svg-raster:9x:")).error).to_equal("not an SVG raster key")
+        expect(svg_data_image_resolve_key(before_square("svg-raster:99999x2:")).error).to_equal("not an SVG raster key")
+        expect(svg_data_image_resolve_key("svg-raster:16").error).to_equal("not an SVG raster key")
