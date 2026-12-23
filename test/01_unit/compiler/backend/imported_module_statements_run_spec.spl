@@ -24,33 +24,66 @@ use compiler.common.config.{Logger}
 val DIR = "test/fixtures/compiler/import_init_order"
 val PREFIX = "test.fixtures.compiler.import_init_order."
 
+# Lowers each file with the surfaces of all; an error text or "". A second
+# entry for a file is another name of it.
+fn lower_together(sources: [SourceFile], lowered: Dict<text, HirModule>) -> (Dict<text, HirModule>, text):
+    val log = Logger(level: 0)
+    var out = lowered
+    var modules: Dict<text, ParserModule> = {}
+    for source_ in sources:
+        val source: SourceFile = source_
+        modules[source.module_name] = parse_full_frontend(source.content, source.path, source.module_name, log)
+        if parser_has_errors(): return (out, "parse error in {source.module_name}: {parser_get_errors().join(" ")}")
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var paths: [text] = []
+    for source_ in sources:
+        val source: SourceFile = source_
+        if paths.contains(source.path): continue
+        paths.push(source.path)
+        var lowering = hirlowering_for_module(source.path, surfaces)
+        val module = lowering.lower_parser_module_unstub(modules[source.module_name], out.len() == 0)
+        for error in lowering.errors:
+            match error.kind:
+                case LoweringErrorKind.Recovered: ()
+                case _: return (out, "hir error in {source.module_name}: {error.message}")
+        out[source.module_name] = module
+    (out, "")
+
 # Runs `names[0]` with the others as its imports; the value of its `main`.
 fn run_files(names: [text]) -> text:
-    val log = Logger(level: 0)
-    var modules: Dict<text, ParserModule> = {}
     var sources: [SourceFile] = []
     for name in names:
         # `main` returns the journal instead of printing it.
         val content = file_read("{DIR}/{name}.spl").replace("    print journal()", "    journal()")
-        modules[PREFIX + name] = parse_full_frontend(content, "{DIR}/{name}.spl", PREFIX + name, log)
-        if parser_has_errors(): return "parse error in {name}: {parser_get_errors().join(" ")}"
         sources.push(SourceFile(path: "{DIR}/{name}.spl", content: content, module_name: PREFIX + name))
-    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
-    var lowered: Dict<text, HirModule> = {}
-    for name in names:
-        var lowering = hirlowering_for_module("{DIR}/{name}.spl", surfaces)
-        val module = lowering.lower_parser_module_unstub(modules[PREFIX + name], name == names[0])
-        for error in lowering.errors:
-            match error.kind:
-                case LoweringErrorKind.Recovered: ()
-                case _: return "hir error in {name}: {error.message}"
-        lowered[PREFIX + name] = module
     val none: Dict<text, HirModule> = {}
+    val (lowered, problem) = lower_together(sources, none)
+    if problem != "": return problem
     match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[PREFIX + names[0]], none, lowered):
         case Ok(BackendResult.Value(Value.String(value))): value
         case Ok(BackendResult.Value(value)): "value:" + value.to_text()
         case Ok(_): "no value"
         case Err(error): "error: " + error.message
+
+# How many initializers of `steps` run when `use_line` is all that names it.
+# It has a `val` and a statement.
+fn steps_run(use_line: text) -> i64:
+    val content = "fn one() -> i64: 1\nval kept = one()\none()\n"
+    val path = "src/compiler/10.frontend/core/steps.spl"
+    # The driver enters such a file under both names, too.
+    val sources = [
+        SourceFile(path: "src/app/entry.spl", content: use_line + "\nfn main(): 1\n", module_name: "app.entry"),
+        SourceFile(path: path, content: content, module_name: "compiler.frontend.core.steps"),
+        SourceFile(path: path, content: content, module_name: "compiler.core.steps")]
+    val none: Dict<text, HirModule> = {}
+    val (lowered, problem) = lower_together(sources, none)
+    if problem != "":
+        print problem
+        return -1
+    for step_ in hir_module_initializations_in_order(lowered["app.entry"], [lowered["compiler.frontend.core.steps"]]):
+        val step: ModuleInitialization = step_
+        if step.module.name.ends_with("steps"): return step.initializers.len()
+    0
 
 fn hir_of(name: text, content: text) -> HirModule:
     val parsed = parse_full_frontend(content, "{name}.spl", name, Logger(level: 0))
@@ -100,7 +133,31 @@ describe "statements of an imported module":
         val names = ["waits_main", "journal", "waits_first", "waits_second"]
         expect(run_files(names)).to_equal("second 8;second last;first;main;")
 
+    it "keep their order when a val needs one that is bound after them":
+        expect(run_files(["later_main", "journal", "later"])).to_equal("later 42;then;main 42;")
+
+    it "run in a module that is named by a shorter path":
+        for use_line in ["use compiler.frontend.core.steps as steps", "use compiler.core.steps as steps", "use compiler.core.steps.*", "use compiler.core.steps", "use compiler.core.steps.\{one\}", "use compiler.core.steps.one"]:
+            expect("{use_line}: {steps_run(use_line)}").to_equal("{use_line}: 2")
+
+    it "do not make the use of a function an import of its module":
+        val entry = hir_of("app.entry", "use std.steps\nfn never():\n    use std.more\nfn main(): 1\n")
+        var paths: [text] = []
+        for import_ in entry.imports:
+            paths.push(import_.module_path)
+        expect(paths.join(" ")).to_equal("std.steps")
+        expect(entry.initialization_imports.join(" ")).to_equal("std.steps std.more")
+
+    it "are an error when their module cannot be matched with its use":
+        # Without module surfaces `compiler.core` is only a name.
+        val entry = hir_of("app.entry", "use compiler.core.steps\nfn main(): 1\n")
+        val steps = hir_of("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
+        val none: Dict<text, HirModule> = {}
+        match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(entry, none, {"app.entry": entry, "compiler.frontend.core.steps": steps}):
+            case Ok(_): expect("ran").to_equal("an error")
+            case Err(error): expect(error.message).to_contain("compiler.frontend.core.steps")
+
     it "are an error when the parser does not know their kind":
         # The seed runs a top-level `loop:`; see
         # doc/08_tracking/bug/db/toplevel_loop_and_with_refused_2026-12-23.sdn
-        expect(run_files(["looping_main", "journal", "looping"])).to_contain("parse error in looping: ")
+        expect(run_files(["looping_main", "journal", "looping"])).to_contain("import_init_order.looping: ")

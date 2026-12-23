@@ -485,13 +485,18 @@ impl InterpreterBackendImpl:
         # later one, `val A = B + 1; val B = 41`, or one of a module in an
         # import cycle), until no pass makes progress. A statement waits for
         # every earlier initializer and is never retried: its effects happen
-        # once. The rest of its module waits with it. The main module comes last, evaluated in its own ctx.
+        # once. The rest of its module waits with it; when nothing else makes
+        # progress, one `val` behind a waiting statement is bound early
+        # (`val a = b + 1; note(a); val b = 41`). The main module comes last,
+        # evaluated in its own ctx.
         val imported: [HirModule] = if has_providers: providers.values() else: []
         var pending: [HirModule] = []
         var pending_left: [[HirConst]] = []
         for step_ in hir_module_initializations_in_order(module, imported):
             val step: ModuleInitialization = step_
             val pm2: HirModule = step.module
+            if step.unmatched_import != "":
+                return Err(BackendError.runtime_error("the statements of module `{pm2.name}` would not run: `use {step.unmatched_import}` was not resolved to it", None))
             var left0: [HirConst] = step.initializers
             if pm2.name == module.name:
                 left0 = interp_entry_initializers(left0, script_replayed)
@@ -499,7 +504,9 @@ impl InterpreterBackendImpl:
                 pending.push(pm2)
                 pending_left.push(left0)
         var progress = true
-        while pending.len() > 0 and progress:
+        var bind_early = false
+        while pending.len() > 0 and (progress or not bind_early):
+            bind_early = not progress
             progress = false
             var next: [HirModule] = []
             var next_left: [[HirConst]] = []
@@ -510,7 +517,7 @@ impl InterpreterBackendImpl:
                 # Evaluate in the module's own scope: its initializers name
                 # its structs and functions.
                 val ectx = if pm3.name == module.name: ctx else: self.module_context(pm3, ctx)
-                val still: [HirConst] = self.run_module_initializers(left, ectx, ctx, next.len() > 0)?
+                val still: [HirConst] = self.run_module_initializers(left, ectx, ctx, next.len() > 0, bind_early and not progress)?
                 if still.len() < left.len():
                     progress = true
                 if still.len() > 0:
@@ -526,14 +533,22 @@ impl InterpreterBackendImpl:
             self.run_module_initializer(pending_left[0][0], sctx, ctx)?
         Ok(ctx)
 
-    fn run_module_initializers(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool) -> Result<[HirConst], BackendError>:
-        """Run the initializers in `left`; returns those to try again."""
+    fn run_module_initializers(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool, bind_early: bool) -> Result<[HirConst], BackendError>:
+        """Run the initializers in `left`; returns those to try again. With
+        `bind_early` the first `val` behind a waiting statement that has a value
+        is bound too."""
         var still: [HirConst] = []
         var statement_waits = false
+        var early = bind_early
         for c_ in left:
             val c: HirConst = c_
             if statement_waits:
-                still.push(c)
+                var bound = false
+                if early and not initializer_is_statement(c.name):
+                    bound = self.run_module_initializer(c, eval_ctx, ctx).is_ok()
+                    early = not bound
+                if not bound:
+                    still.push(c)
             elif initializer_is_statement(c.name):
                 if earlier_pending or still.len() > 0:
                     statement_waits = true

@@ -111,9 +111,12 @@ pub fn hir_module_initializers_in_order(module: HirModule) -> [HirConst]:
     out
 
 pub struct ModuleInitialization:
-    """A module and what it runs, in order."""
+    """A module and what it runs, in order. `unmatched_import` is a `use` that
+    seems to name the module and was not matched with it, so that its
+    statements are missing here; "" if there is none."""
     module: HirModule
     initializers: [HirConst]
+    unmatched_import: text
 
 pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule]) -> [ModuleInitialization]:
     """Every imported module before its importer and `entry` last. In an import
@@ -138,6 +141,8 @@ pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule
     for module in all:
         visited.push(false)
     var out: [ModuleInitialization] = []
+    # Imports of modules that are not here, by the last part of their name.
+    var unmatched: Dict<text, text> = {}
     # An explicit stack: import chains are longer than the call stack is deep.
     var stack: [i64] = [0]
     var next_import: [i64] = [0]
@@ -146,11 +151,13 @@ pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule
         val top = stack.len() - 1
         val at = stack[top]
         val current: HirModule = all[at]
-        if next_import[top] < current.imports.len():
-            val import_: HirImport = current.imports[next_import[top]]
+        if next_import[top] < current.initialization_imports.len():
+            val name = current.initialization_imports[next_import[top]]
             next_import[top] = next_import[top] + 1
-            val target = imported_module_index(current, import_, by_owner, by_untiered)
-            if target >= 0 and not visited[target]:
+            val target = imported_module_index(name, by_owner, by_untiered)
+            if target < 0:
+                unmatched[last_segment(name)] = name
+            elif not visited[target]:
                 visited[target] = true
                 stack.push(target)
                 next_import.push(0)
@@ -158,45 +165,38 @@ pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule
             stack.pop()
             next_import.pop()
             if at != 0:
-                out.push(ModuleInitialization(module: current, initializers: hir_module_initializers_in_order(current)))
+                out.push(ModuleInitialization(module: current, initializers: hir_module_initializers_in_order(current), unmatched_import: ""))
     var rest = 1
     while rest < all.len():
         if not visited[rest]:
             val unreached: HirModule = all[rest]
             var bindings: [HirConst] = []
+            var unmatched_import = ""
             for item in hir_module_initializers_in_order(unreached):
                 val current: HirConst = item
                 if not initializer_is_statement(current.name):
                     bindings.push(current)
-            out.push(ModuleInitialization(module: unreached, initializers: bindings))
+                else:
+                    unmatched_import = unmatched.get(last_segment(unreached.name)) ?? ""
+            out.push(ModuleInitialization(module: unreached, initializers: bindings, unmatched_import: unmatched_import))
         rest = rest + 1
-    out.push(ModuleInitialization(module: entry, initializers: hir_module_initializers_in_order(entry)))
+    out.push(ModuleInitialization(module: entry, initializers: hir_module_initializers_in_order(entry), unmatched_import: ""))
     out
 
 fn initialization_owner(name: text) -> text:
     val owner = hir_symbol_owner_module(name)
     if owner.ends_with(".__init__"): owner.substring(0, owner.len() - 9) else: owner
 
-fn imported_module_index(importer: HirModule, import_: HirImport, by_owner: Dict<text, i64>, by_untiered: Dict<text, i64>) -> i64:
-    val path = initialization_owner(import_.module_path)
+fn imported_module_index(name: text, by_owner: Dict<text, i64>, by_untiered: Dict<text, i64>) -> i64:
+    val path = initialization_owner(name)
     val direct = by_owner.get(path) ?? by_untiered.get(path) ?? -1
     if direct >= 0:
         return direct
-    # `use a.b.item` names an item of `a.b`.
-    if import_.items.len() == 0:
-        val parts = path.split(".")
-        val parent = parts.slice(0, parts.len() - 1).join(".")
-        val owner = by_owner.get(parent) ?? by_untiered.get(parent) ?? -1
-        if owner >= 0:
-            return owner
-    # A path alias (`compiler.core.x`); the imported symbols know their module.
-    for item in import_.items:
-        val symbol = importer.symbols.lookup_or_invalid(item.alias ?? item.name)
-        if symbol.is_valid():
-            if val found = importer.symbols.get_symbol_raw(symbol.id):
-                val defining = found.defining_module ?? ""
-                if defining != "":
-                    val index = by_owner.get(initialization_owner(defining)) ?? -1
-                    if index >= 0:
-                        return index
-    -1
+    # An unresolved `use a.b.item` names an item of `a.b`.
+    val parts = path.split(".")
+    val parent = parts.slice(0, parts.len() - 1).join(".")
+    by_owner.get(parent) ?? by_untiered.get(parent) ?? -1
+
+fn last_segment(name: text) -> text:
+    val parts = initialization_owner(name).split(".")
+    parts[parts.len() - 1]
