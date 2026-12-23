@@ -1,0 +1,1258 @@
+#!/bin/sh
+# Fast structural gate for changed guide Markdown files (doc/07_guide/**/*.md).
+#
+# Checks:
+#   1. Code fence closure and nesting (CommonMark-aware backtick/tilde fences,
+#      CRLF-safe, handles nested Markdown and opaque example blocks).
+#   2. Empty runnable fences (```simple / ```spl / ```sdoctest).
+#   3. Hidden/skipped runnable example ratchet (GUIDE-SKIP-RATCHET).
+#   4. Relative Markdown link targets in changed guides and untouched guides
+#      referencing deleted or renamed guides (GUIDE-LINK-TARGET).
+#   5. Relative Markdown #anchor fragments with ratchet against BASE
+#      (GUIDE-LINK-ANCHOR).
+#   6. Time-boxed exceptions in config/check/guide_structural_exceptions.sdn
+#      requiring reason, owner, and non-expired YYYY-MM-DD expiry.
+#
+# Modes:
+#   --github-event         Evaluate pull_request or merge_group diff range
+#   --range <BASE..HEAD>   Evaluate committed diff range (BASE..HEAD)
+#   --staged               Evaluate staged Git index changes against HEAD
+#   --worktree             Evaluate working tree changes against HEAD
+#   --repo <dir>           Repository root (default: .)
+#   --today <YYYY-MM-DD>   Override current UTC date for expiry checks
+#   --selftest             Run isolated synthetic test suite
+#
+# Exit codes:
+#   0  PASS (or fast-path skip with 0 guide files changed)
+#   1  FAIL (one or more structural violations or invalid/expired exceptions)
+#   2  ERROR (bad arguments, missing Git snapshot, or unreadable input)
+set -eu
+LC_ALL=C
+export LC_ALL
+
+MODE=""
+RANGE=""
+REPO_DIR="."
+TODAY=""
+TAB=$(printf '\t')
+EXCEPTIONS_REL="config/check/guide_structural_exceptions.sdn"
+
+usage() {
+    cat <<'EOF'
+Usage: sh scripts/check/check-guide-links-and-fences.shs [options]
+
+Options:
+  --github-event         Evaluate GitHub Actions pull_request / merge_group event
+  --range <BASE..HEAD>   Evaluate diff range between two commits
+  --staged               Evaluate staged index changes against HEAD
+  --worktree             Evaluate working tree changes (incl. untracked) against HEAD
+  --repo <dir>           Repository root (default: .)
+  --today <YYYY-MM-DD>   Deterministic UTC date override for expiry checks
+  --selftest             Run self-contained synthetic tests
+  -h, --help             Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --github-event) MODE="github-event"; shift ;;
+        --range)
+            [ "$#" -ge 2 ] || { echo "ERROR — --range requires BASE..HEAD" >&2; exit 2; }
+            MODE="range"; RANGE="$2"; shift 2 ;;
+        --range=*) MODE="range"; RANGE="${1#--range=}"; shift ;;
+        --staged) MODE="staged"; shift ;;
+        --worktree) MODE="worktree"; shift ;;
+        --repo)
+            [ "$#" -ge 2 ] || { echo "ERROR — --repo requires a directory" >&2; exit 2; }
+            REPO_DIR="$2"; shift 2 ;;
+        --repo=*) REPO_DIR="${1#--repo=}"; shift ;;
+        --today)
+            [ "$#" -ge 2 ] || { echo "ERROR — --today requires YYYY-MM-DD" >&2; exit 2; }
+            TODAY="$2"; shift 2 ;;
+        --today=*) TODAY="${1#--today=}"; shift ;;
+        --selftest) MODE="selftest"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR — unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+[ -n "$MODE" ] || { echo "ERROR — specify a mode (--github-event, --range, --staged, --worktree, or --selftest)" >&2; exit 2; }
+[ -n "$TODAY" ] || TODAY=$(date -u +%Y-%m-%d)
+
+case "$TODAY" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) echo "ERROR — invalid --today date '$TODAY' (expected YYYY-MM-DD)" >&2; exit 2 ;;
+esac
+
+emit_diag() {
+    _ed_code="$1"
+    _ed_path="$2"
+    _ed_line="$3"
+    _ed_target="$4"
+    _ed_msg="$5"
+    printf 'GUIDE_DIAG code=%s path=%s line=%s target=%s msg="%s"\n' \
+        "$_ed_code" "$_ed_path" "$_ed_line" "$_ed_target" "$_ed_msg" >&2
+}
+
+normalize_rel_path() {
+    awk -v src="$1" -v rel="$2" '
+        BEGIN {
+            if (substr(rel, 1, 1) == "/") {
+                print "__ABS__"
+                exit 0
+            }
+            n = split(src, sp, "/")
+            nd = 0
+            for (i = 1; i < n; i++) {
+                if (sp[i] != "") d[++nd] = sp[i]
+            }
+            m = split(rel, rp, "/")
+            for (i = 1; i <= m; i++) {
+                seg = rp[i]
+                if (seg == "" || seg == ".") continue
+                if (seg == "..") {
+                    if (nd == 0) {
+                        print "__ESCAPE__"
+                        exit 0
+                    }
+                    nd--
+                } else {
+                    d[++nd] = seg
+                }
+            }
+            out = ""
+            for (i = 1; i <= nd; i++) {
+                out = (i == 1 ? d[i] : out "/" d[i])
+            }
+            if (substr(rel, length(rel), 1) == "/" && out != "") out = out "/"
+            print out
+        }
+    '
+}
+
+snapshot_exists() {
+    _se_rev="$1"
+    _se_path="$2"
+    if [ "$_se_rev" = "WORKTREE" ]; then
+        [ -f "$REPO_DIR/$_se_path" ] && [ ! -L "$REPO_DIR/$_se_path" ]
+    elif [ "$_se_rev" = "INDEX" ]; then
+        git -C "$REPO_DIR" cat-file -e ":$_se_path" 2>/dev/null
+    else
+        git -C "$REPO_DIR" cat-file -e "$_se_rev:$_se_path" 2>/dev/null
+    fi
+}
+
+snapshot_dir_exists() {
+    _sde_rev="$1"
+    _sde_dir="$2"
+    _sde_dir="${_sde_dir%/}"
+    [ -n "$_sde_dir" ] || return 0
+    if [ "$_sde_rev" = "WORKTREE" ]; then
+        [ -d "$REPO_DIR/$_sde_dir" ] && [ ! -L "$REPO_DIR/$_sde_dir" ]
+    elif [ "$_sde_rev" = "INDEX" ]; then
+        _sde_hit=$(git -C "$REPO_DIR" ls-files -- "$_sde_dir/" 2>/dev/null | awk 'NR==1{print; exit}')
+        [ -n "$_sde_hit" ]
+    else
+        git -C "$REPO_DIR" cat-file -e "$_sde_rev:$_sde_dir" 2>/dev/null
+    fi
+}
+
+snapshot_read() {
+    _sr_rev="$1"
+    _sr_path="$2"
+    if [ "$_sr_rev" = "WORKTREE" ]; then
+        [ -f "$REPO_DIR/$_sr_path" ] && [ ! -L "$REPO_DIR/$_sr_path" ] || return 1
+        cat "$REPO_DIR/$_sr_path"
+    elif [ "$_sr_rev" = "INDEX" ]; then
+        git -C "$REPO_DIR" show ":$_sr_path" 2>/dev/null
+    else
+        git -C "$REPO_DIR" show "$_sr_rev:$_sr_path" 2>/dev/null
+    fi
+}
+
+# Parse a Markdown file and emit tab-separated records:
+#   FENCE_UNCLOSED\t<line>\t<info>
+#   FENCE_EMPTY\t<line>\t<info>
+#   SKIP\t<line>\t<token>
+#   LINK\t<line>\t<target>
+# Also handles CRLF, CommonMark backtick/tilde fences (including nested
+# Markdown and opaque blocks), HTML comments, and inline backtick code spans.
+parse_markdown() {
+    awk '
+        function trim(s) {
+            sub(/^[[:blank:]]+/, "", s)
+            sub(/[[:blank:]]+$/, "", s)
+            return s
+        }
+        function is_runnable(info,    tok) {
+            tok = info
+            sub(/[,[:blank:]:].*$/, "", tok)
+            tok = tolower(tok)
+            return (tok == "simple" || tok == "spl" || tok == "sdoctest")
+        }
+        function info_skip_token(info,    rest, n, i, tok) {
+            rest = info
+            if (!match(rest, /[,[:blank:]:]/)) return ""
+            rest = substr(rest, RSTART + 1)
+            n = split(rest, parts, /[,[:blank:]:]+/)
+            for (i = 1; i <= n; i++) {
+                tok = tolower(trim(parts[i]))
+                if (tok == "ignore" || tok == "skip" || tok == "no_run" || tok == "no-run" || tok == "hidden") {
+                    return tok
+                }
+            }
+            return ""
+        }
+        function strip_comments(s,    out, pos, cstart, cend) {
+            out = ""
+            while (length(s) > 0) {
+                if (in_comment) {
+                    cend = index(s, "-->")
+                    if (cend == 0) {
+                        return out
+                    }
+                    s = substr(s, cend + 3)
+                    in_comment = 0
+                } else {
+                    cstart = index(s, "<!--")
+                    if (cstart == 0) {
+                        return out s
+                    }
+                    out = out substr(s, 1, cstart - 1)
+                    s = substr(s, cstart + 4)
+                    in_comment = 1
+                }
+            }
+            return out
+        }
+        function strip_inline_code(s,    out, len, i, ch, tick_len, j, close_len, found) {
+            out = ""
+            len = length(s)
+            i = 1
+            while (i <= len) {
+                ch = substr(s, i, 1)
+                if (ch == "\\") {
+                    if (i + 1 <= len) {
+                        out = out substr(s, i, 2)
+                        i += 2
+                    } else {
+                        out = out ch
+                        i++
+                    }
+                } else if (ch == "`") {
+                    tick_len = 0
+                    while (i + tick_len <= len && substr(s, i + tick_len, 1) == "`") tick_len++
+                    found = 0
+                    j = i + tick_len
+                    while (j <= len) {
+                        if (substr(s, j, 1) == "`") {
+                            close_len = 0
+                            while (j + close_len <= len && substr(s, j + close_len, 1) == "`") close_len++
+                            if (close_len == tick_len) {
+                                i = j + close_len
+                                found = 1
+                                break
+                            }
+                            j += close_len
+                        } else {
+                            j++
+                        }
+                    }
+                    if (!found) {
+                        out = out substr(s, i, tick_len)
+                        i += tick_len
+                    }
+                } else {
+                    out = out ch
+                    i++
+                }
+            }
+            return out
+        }
+        function extract_links(s, lnum,    pos, len, i, ch, prev, open_br, close_br, p, depth, tstart, tend, raw, target, first_ws, c1, c_last, brace_d) {
+            len = length(s)
+            i = 1
+            while (i <= len) {
+                ch = substr(s, i, 1)
+                if (ch == "\\") {
+                    i += 2
+                    continue
+                }
+                if (ch == "[") {
+                    prev = (i > 1 ? substr(s, i - 1, 1) : "")
+                    if (prev == "!") {
+                        i++
+                        continue
+                    }
+                    # Find matching ]
+                    depth = 1
+                    p = i + 1
+                    close_br = 0
+                    while (p <= len) {
+                        c1 = substr(s, p, 1)
+                        if (c1 == "\\") { p += 2; continue }
+                        if (c1 == "[") depth++
+                        else if (c1 == "]") {
+                            depth--
+                            if (depth == 0) { close_br = p; break }
+                        }
+                        p++
+                    }
+                    if (close_br > 0 && close_br < len && substr(s, close_br + 1, 1) == "(") {
+                        tstart = close_br + 2
+                        # Match balanced parens
+                        brace_d = 1
+                        p = tstart
+                        tend = 0
+                        while (p <= len) {
+                            c1 = substr(s, p, 1)
+                            if (c1 == "\\") { p += 2; continue }
+                            if (c1 == "(") brace_d++
+                            else if (c1 == ")") {
+                                brace_d--
+                                if (brace_d == 0) { tend = p; break }
+                            }
+                            p++
+                        }
+                        if (tend > 0) {
+                            raw = trim(substr(s, tstart, tend - tstart))
+                            if (substr(raw, 1, 1) == "<") {
+                                first_ws = index(raw, ">")
+                                if (first_ws > 1) target = substr(raw, 2, first_ws - 2)
+                                else target = raw
+                            } else {
+                                target = raw
+                                sub(/[[:blank:]]+.*$/, "", target)
+                            }
+                            target = trim(target)
+                            if (target != "") {
+                                printf "LINK\t%d\t%s\n", lnum, target
+                            }
+                            i = tend + 1
+                            continue
+                        }
+                    }
+                }
+                i++
+            }
+        }
+        BEGIN {
+            fence_len = 0
+            fence_char = ""
+            fence_runnable = 0
+            fence_info = ""
+            fence_open_line = 0
+            fence_has_body = 0
+            fence_skip_reported = 0
+            in_comment = 0
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            indented = line
+            sub(/^ ? ? ?/, "", indented)
+
+            if (fence_len > 0) {
+                # Check fence close: 0-3 leading spaces, same marker, len >= open len, trailing blanks only
+                if (match(indented, /^(```+|~~~+)/)) {
+                    mchar = substr(indented, 1, 1)
+                    mlen = RLENGTH
+                    msuf = substr(indented, mlen + 1)
+                    if (mchar == fence_char && mlen >= fence_len && msuf ~ /^[[:blank:]]*$/) {
+                        if (fence_runnable && !fence_has_body) {
+                            printf "FENCE_EMPTY\t%d\t%s\n", fence_open_line, fence_info
+                        }
+                        fence_len = 0
+                        fence_char = ""
+                        fence_runnable = 0
+                        fence_info = ""
+                        fence_has_body = 0
+                        fence_skip_reported = 0
+                        next
+                    }
+                }
+                if (trim(line) != "") fence_has_body = 1
+                if (fence_runnable && !fence_skip_reported) {
+                    if (line ~ /^[[:blank:]]*#[[:blank:]]*(skip|sdoctest:[[:blank:]]*skip)([^A-Za-z0-9_-]|$)/ ||
+                        index(line, "<!-- sdoctest: skip -->") > 0) {
+                        printf "SKIP\t%d\t%s\n", NR, "directive"
+                        fence_skip_reported = 1
+                    }
+                }
+                next
+            }
+
+            # Not inside a code fence: strip HTML comments first (handles multi-line and inline).
+            # Check raw line if not in comment and it opens a fence directly before comments.
+            clean = strip_comments(line)
+            clean_indented = clean
+            sub(/^ ? ? ?/, "", clean_indented)
+            if (match(clean_indented, /^(```+|~~~+)/)) {
+                mchar = substr(clean_indented, 1, 1)
+                mlen = RLENGTH
+                msuf = substr(clean_indented, mlen + 1)
+                if (mchar != "`" || index(msuf, "`") == 0) {
+                    fence_char = mchar
+                    fence_len = mlen
+                    fence_info = trim(msuf)
+                    fence_open_line = NR
+                    fence_has_body = 0
+                    fence_runnable = is_runnable(fence_info)
+                    fence_skip_reported = 0
+                    if (fence_runnable) {
+                        sk = info_skip_token(fence_info)
+                        if (sk != "") {
+                            printf "SKIP\t%d\t%s\n", NR, sk
+                            fence_skip_reported = 1
+                        }
+                    }
+                    next
+                }
+            }
+
+            # Ignore inline code spans when scanning for links.
+            nocode = strip_inline_code(clean)
+            extract_links(nocode, NR)
+        }
+        END {
+            if (fence_len > 0) {
+                printf "FENCE_UNCLOSED\t%d\t%s\n", fence_open_line, fence_info
+            }
+        }
+    '
+}
+
+# Extract GitHub-style heading anchors and explicit <a id/name="..."> anchors.
+extract_anchors() {
+    awk '
+        function trim(s) {
+            sub(/^[[:blank:]]+/, "", s)
+            sub(/[[:blank:]]+$/, "", s)
+            return s
+        }
+        function strip_md_inline(s,    out) {
+            # Drop inline markdown link destinations [text](url) -> text
+            while (match(s, /\[[^]]*\]\([^)]*\)/)) {
+                prefix = substr(s, 1, RSTART - 1)
+                chunk = substr(s, RSTART, RLENGTH)
+                suffix = substr(s, RSTART + RLENGTH)
+                sub(/^\[/, "", chunk)
+                sub(/\]\([^)]*\)$/, "", chunk)
+                s = prefix chunk suffix
+            }
+            gsub(/`/, "", s)
+            return s
+        }
+        function emit_slug(raw,    slug, idx, out) {
+            raw = strip_md_inline(raw)
+            slug = tolower(raw)
+            gsub(/[^[:alnum:] _-]/, "", slug)
+            gsub(/ /, "-", slug)
+            if (slug == "") return
+            idx = seen[slug]
+            if (idx == 0) {
+                out = slug
+            } else {
+                out = slug "-" idx
+            }
+            seen[slug] = idx + 1
+            print out
+        }
+        function strip_comments(s,    out, cstart, cend) {
+            out = ""
+            while (length(s) > 0) {
+                if (in_comment) {
+                    cend = index(s, "-->")
+                    if (cend == 0) return out
+                    s = substr(s, cend + 3)
+                    in_comment = 0
+                } else {
+                    cstart = index(s, "<!--")
+                    if (cstart == 0) return out s
+                    out = out substr(s, 1, cstart - 1)
+                    s = substr(s, cstart + 4)
+                    in_comment = 1
+                }
+            }
+            return out
+        }
+        function extract_html_anchors(s,    rest, val) {
+            rest = s
+            while (match(rest, /<a[[:blank:]][^>]*(id|name)="[^"]+"/)) {
+                chunk = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                if (match(chunk, /(id|name)="[^"]+"/)) {
+                    val = substr(chunk, RSTART, RLENGTH)
+                    sub(/^(id|name)="/, "", val)
+                    sub(/"$/, "", val)
+                    if (val != "") print val
+                }
+            }
+            rest = s
+            while (match(rest, /<a[[:blank:]][^>]*(id|name)=\047[^\047]+\047/)) {
+                chunk = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                if (match(chunk, /(id|name)=\047[^\047]+\047/)) {
+                    val = substr(chunk, RSTART, RLENGTH)
+                    sub(/^(id|name)=\047/, "", val)
+                    sub(/\047$/, "", val)
+                    if (val != "") print val
+                }
+            }
+        }
+        BEGIN {
+            fence_len = 0
+            fence_char = ""
+            in_comment = 0
+            prev_text = ""
+            prev_plain = 0
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            indented = line
+            sub(/^ ? ? ?/, "", indented)
+
+            if (fence_len > 0) {
+                if (match(indented, /^(```+|~~~+)/)) {
+                    mchar = substr(indented, 1, 1)
+                    mlen = RLENGTH
+                    msuf = substr(indented, mlen + 1)
+                    if (mchar == fence_char && mlen >= fence_len && msuf ~ /^[[:blank:]]*$/) {
+                        fence_len = 0
+                        fence_char = ""
+                    }
+                }
+                prev_text = ""
+                prev_plain = 0
+                next
+            }
+
+            clean = strip_comments(line)
+            clean_indented = clean
+            sub(/^ ? ? ?/, "", clean_indented)
+            if (match(clean_indented, /^(```+|~~~+)/)) {
+                mchar = substr(clean_indented, 1, 1)
+                mlen = RLENGTH
+                msuf = substr(clean_indented, mlen + 1)
+                if (mchar != "`" || index(msuf, "`") == 0) {
+                    fence_char = mchar
+                    fence_len = mlen
+                    prev_text = ""
+                    prev_plain = 0
+                    next
+                }
+            }
+
+            extract_html_anchors(clean)
+
+            if (clean_indented ~ /^[[:blank:]]*$/) {
+                prev_text = ""
+                prev_plain = 0
+                next
+            }
+            if (prev_plain && clean_indented ~ /^(=+|-+)[[:blank:]]*$/) {
+                emit_slug(prev_text)
+                prev_text = ""
+                prev_plain = 0
+                next
+            }
+            if (match(clean_indented, /^#+/) && RLENGTH <= 6 && substr(clean_indented, RLENGTH + 1) ~ /^[[:blank:]]/) {
+                h = substr(clean_indented, RLENGTH + 1)
+                h = trim(h)
+                sub(/[[:blank:]]+#+[[:blank:]]*$/, "", h)
+                h = trim(h)
+                emit_slug(h)
+                prev_text = ""
+                prev_plain = 0
+                next
+            }
+            prev_text = trim(clean_indented)
+            prev_plain = (prev_text ~ /^[[:alnum:]\[`*]/)
+        }
+    '
+}
+
+# Validate and flatten config/check/guide_structural_exceptions.sdn into TSV:
+#   <path>\t<kind>\t<target>\t<expiry>
+# Returns 0 on valid/absent, 1 if any row is malformed or expired.
+load_exceptions() {
+    _le_rev="$1"
+    _le_out_tsv="$2"
+    : > "$_le_out_tsv"
+    if ! snapshot_exists "$_le_rev" "$EXCEPTIONS_REL"; then
+        return 0
+    fi
+    _le_raw="$_tmp/exceptions.sdn"
+    snapshot_read "$_le_rev" "$EXCEPTIONS_REL" > "$_le_raw" || {
+        emit_diag "GUIDE-EXCEPTION-INVALID" "$EXCEPTIONS_REL" 0 "*" "cannot read exceptions file"
+        return 1
+    }
+    _le_exc_err="$_tmp/exceptions.err"
+    : > "$_le_exc_err"
+    awk -v today="$TODAY" -v out_tsv="$_le_out_tsv" -v err_file="$_le_exc_err" '
+        function trim(s) {
+            sub(/^[[:blank:]]+/, "", s)
+            sub(/[[:blank:]]+$/, "", s)
+            return s
+        }
+        function unquote(s) {
+            s = trim(s)
+            if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+                s = substr(s, 2, length(s) - 2)
+            }
+            return trim(s)
+        }
+        function valid_date(d,    mm, dd) {
+            if (d !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) return 0
+            mm = substr(d, 6, 2) + 0
+            dd = substr(d, 9, 2) + 0
+            if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return 0
+            return 1
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (trim(line) == "" || line ~ /^[[:blank:]]*#/) next
+            if (line ~ /^guide_structural_exceptions[[:blank:]]*\|/) {
+                if (header_seen++) {
+                    printf "INVALID\t%d\tduplicate table header\n", NR >> err_file
+                    bad = 1
+                }
+                in_table = 1
+                next
+            }
+            if (!in_table) {
+                printf "INVALID\t%d\trow outside guide_structural_exceptions table\n", NR >> err_file
+                bad = 1
+                next
+            }
+            # Split CSV respecting double quotes (6 fields expected)
+            row = line
+            nf = 0
+            while (length(row) > 0) {
+                row = trim(row)
+                if (substr(row, 1, 1) == "\"") {
+                    pos = 2
+                    val = ""
+                    closed = 0
+                    while (pos <= length(row)) {
+                        c = substr(row, pos, 1)
+                        if (c == "\\" && pos < length(row)) {
+                            val = val substr(row, pos + 1, 1)
+                            pos += 2
+                        } else if (c == "\"") {
+                            closed = 1
+                            pos++
+                            break
+                        } else {
+                            val = val c
+                            pos++
+                        }
+                    }
+                    if (!closed) {
+                        nf = -1
+                        break
+                    }
+                    fields[++nf] = trim(val)
+                    rest = trim(substr(row, pos))
+                    if (rest == "") break
+                    if (substr(rest, 1, 1) != ",") { nf = -1; break }
+                    row = substr(rest, 2)
+                } else {
+                    comma = index(row, ",")
+                    if (comma == 0) {
+                        fields[++nf] = unquote(row)
+                        break
+                    } else {
+                        fields[++nf] = unquote(substr(row, 1, comma - 1))
+                        row = substr(row, comma + 1)
+                    }
+                }
+            }
+            if (nf != 6) {
+                printf "INVALID\t%d\texpected 6 columns (path, kind, target, reason, owner, expiry)\n", NR >> err_file
+                bad = 1
+                next
+            }
+            p = fields[1]; k = fields[2]; t = fields[3]; r = fields[4]; o = fields[5]; e = fields[6]
+            if (p == "" || k == "" || t == "" || r == "" || o == "" || e == "") {
+                printf "INVALID\t%d\tempty required field (path, kind, target, reason, owner, expiry)\n", NR >> err_file
+                bad = 1
+                next
+            }
+            if (k != "GUIDE-LINK-ANCHOR" && k != "GUIDE-SKIP-RATCHET") {
+                printf "INVALID\t%d\tunsupported exception kind %s\n", NR, k >> err_file
+                bad = 1
+                next
+            }
+            if (!valid_date(e)) {
+                printf "INVALID\t%d\tinvalid expiry date %s (expected YYYY-MM-DD)\n", NR, e >> err_file
+                bad = 1
+                next
+            }
+            if (e < today) {
+                printf "EXPIRED\t%d\texception expired on %s (today %s) for %s %s %s\n", NR, e, today, p, k, t >> err_file
+                bad = 1
+                next
+            }
+            printf "%s\t%s\t%s\t%s\n", p, k, t, e >> out_tsv
+        }
+        END {
+            if (!header_seen) {
+                printf "INVALID\t0\tmissing guide_structural_exceptions table header\n" >> err_file
+                bad = 1
+            }
+            exit(bad ? 1 : 0)
+        }
+    ' "$_le_raw" || {
+        while IFS="$TAB" read -r _le_etype _le_eline _le_emsg; do
+            if [ "$_le_etype" = "EXPIRED" ]; then
+                emit_diag "GUIDE-EXCEPTION-EXPIRED" "$EXCEPTIONS_REL" "$_le_eline" "*" "$_le_emsg"
+            else
+                emit_diag "GUIDE-EXCEPTION-INVALID" "$EXCEPTIONS_REL" "$_le_eline" "*" "$_le_emsg"
+            fi
+        done < "$_le_exc_err"
+        return 1
+    }
+    return 0
+}
+
+has_exception() {
+    _he_exc_tsv="$1"
+    _he_path="$2"
+    _he_kind="$3"
+    _he_target="$4"
+    [ -s "$_he_exc_tsv" ] || return 1
+    awk -F '\t' -v p="$_he_path" -v k="$_he_kind" -v t="$_he_target" '
+        $1 == p && $2 == k && ($3 == t || $3 == "*") { found = 1; exit 0 }
+        END { exit(found ? 0 : 1) }
+    ' "$_he_exc_tsv"
+}
+
+get_anchor_file() {
+    _gaf_rev="$1"
+    _gaf_target_path="$2"
+    _gaf_tag="$3"
+    _gaf_hash=$(printf '%s:%s' "$_gaf_tag" "$_gaf_target_path" | cksum | awk '{ print $1 "_" $2 }')
+    _gaf_af="$_tmp/anchors_${_gaf_tag}_${_gaf_hash}"
+    if [ ! -f "$_gaf_af" ]; then
+        snapshot_read "$_gaf_rev" "$_gaf_target_path" | extract_anchors > "$_gaf_af" || return 1
+    fi
+    printf '%s\n' "$_gaf_af"
+}
+
+is_external_link() {
+    case "$1" in
+        http://*|https://*|mailto:*|file://*|data:*|javascript:*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# List broken anchors in a file at a given revision, one normalized target per line.
+collect_broken_anchors() {
+    _cba_rev="$1"
+    _cba_src="$2"
+    _cba_tag="$3"
+    _cba_out="$4"
+    : > "$_cba_out"
+    _cba_parsed="$_tmp/base_parsed.tsv"
+    snapshot_read "$_cba_rev" "$_cba_src" | parse_markdown > "$_cba_parsed" || return 0
+    while IFS="$TAB" read -r _cba_rec _cba_line _cba_raw_target; do
+        [ "$_cba_rec" = "LINK" ] || continue
+        is_external_link "$_cba_raw_target" && continue
+        case "$_cba_raw_target" in
+            *#*)
+                _cba_file_part="${_cba_raw_target%%#*}"
+                _cba_frag="${_cba_raw_target#*#}"
+                ;;
+            *) continue ;;
+        esac
+        [ -n "$_cba_frag" ] || continue
+        if [ -z "$_cba_file_part" ]; then
+            _cba_dest="$_cba_src"
+        else
+            _cba_dest=$(normalize_rel_path "$_cba_src" "$_cba_file_part")
+            [ "$_cba_dest" != "__ABS__" ] && [ "$_cba_dest" != "__ESCAPE__" ] || continue
+        fi
+        case "$_cba_dest" in
+            *.md) ;;
+            *) continue ;;
+        esac
+        snapshot_exists "$_cba_rev" "$_cba_dest" || continue
+        _cba_af=$(get_anchor_file "$_cba_rev" "$_cba_dest" "$_cba_tag") || continue
+        if ! grep -Fxq -- "$_cba_frag" "$_cba_af"; then
+            printf '%s\n' "$_cba_raw_target" >> "$_cba_out"
+        fi
+    done < "$_cba_parsed"
+}
+
+run_check() {
+    _base_rev="$1"
+    _cand_rev="$2"
+    _diff_mode="$3"
+
+    _tmp=$(mktemp -d "${TMPDIR:-/tmp}/guide-struct-gate.XXXXXX") || {
+        echo "ERROR — mktemp failed" >&2
+        exit 2
+    }
+    trap 'rm -rf "$_tmp"' EXIT HUP INT TERM
+
+    _changed_tsv="$_tmp/changed.tsv"
+    : > "$_changed_tsv"
+    _exc_changed=0
+
+    case "$_diff_mode" in
+        range)
+            git -C "$REPO_DIR" -c core.quotePath=false diff --no-renames --name-status "$_base_rev" "$_cand_rev" -- doc/07_guide "$EXCEPTIONS_REL" > "$_tmp/raw_diff.tsv" || {
+                echo "ERROR — git diff failed for $_base_rev..$_cand_rev" >&2
+                exit 2
+            }
+            ;;
+        staged)
+            git -C "$REPO_DIR" -c core.quotePath=false diff --cached --no-renames --name-status "$_base_rev" -- doc/07_guide "$EXCEPTIONS_REL" > "$_tmp/raw_diff.tsv" || {
+                echo "ERROR — git diff --cached failed" >&2
+                exit 2
+            }
+            ;;
+        worktree)
+            git -C "$REPO_DIR" -c core.quotePath=false diff --no-renames --name-status "$_base_rev" -- doc/07_guide "$EXCEPTIONS_REL" > "$_tmp/raw_diff.tsv" || {
+                echo "ERROR — git diff worktree failed" >&2
+                exit 2
+            }
+            git -C "$REPO_DIR" -c core.quotePath=false ls-files --others --exclude-standard -- doc/07_guide "$EXCEPTIONS_REL" | \
+                awk 'NF { printf "A\t%s\n", $0 }' >> "$_tmp/raw_diff.tsv"
+            ;;
+    esac
+
+    _deleted_list="$_tmp/deleted.txt"
+    : > "$_deleted_list"
+    _to_check="$_tmp/to_check.tsv"
+    : > "$_to_check"
+
+    while IFS="$TAB" read -r _status _path; do
+        [ -n "$_path" ] || continue
+        if [ "$_path" = "$EXCEPTIONS_REL" ]; then
+            _exc_changed=1
+            continue
+        fi
+        case "$_path" in
+            doc/07_guide/*.md) ;;
+            *) continue ;;
+        esac
+        case "$_status" in
+            D*)
+                printf '%s\n' "$_path" >> "$_deleted_list"
+                ;;
+            A*)
+                printf 'A\t%s\n' "$_path" >> "$_to_check"
+                ;;
+            M*|T*)
+                printf 'M\t%s\n' "$_path" >> "$_to_check"
+                ;;
+        esac
+    done < "$_tmp/raw_diff.tsv"
+
+    if [ ! -s "$_to_check" ] && [ ! -s "$_deleted_list" ] && [ "$_exc_changed" -eq 0 ]; then
+        echo "check-guide-links-and-fences: fast-path skip (0 guide files changed, 0 docs read)"
+        exit 0
+    fi
+
+    _exc_tsv="$_tmp/exceptions.tsv"
+    _violations=0
+    if ! load_exceptions "$_cand_rev" "$_exc_tsv"; then
+        _violations=$((_violations + 1))
+        echo "FAIL — check-guide-links-and-fences: invalid or expired exception(s) in $EXCEPTIONS_REL"
+        exit 1
+    fi
+
+    # For deleted or renamed guide files, pull in any candidate guides referencing their basename.
+    if [ -s "$_deleted_list" ]; then
+        _already="$_tmp/checked_paths.txt"
+        awk -F '\t' '{ print $2 }' "$_to_check" > "$_already"
+        while IFS= read -r _dpath; do
+            [ -n "$_dpath" ] || continue
+            _base=$(basename -- "$_dpath")
+            _ref_hits="$_tmp/ref_hits.txt"
+            : > "$_ref_hits"
+            case "$_cand_rev" in
+                WORKTREE)
+                    git -C "$REPO_DIR" -c core.quotePath=false grep -l -F -- "$_base" -- 'doc/07_guide/' > "$_ref_hits" 2>/dev/null || true
+                    git -C "$REPO_DIR" -c core.quotePath=false ls-files --others --exclude-standard -- 'doc/07_guide/' | \
+                        while IFS= read -r _up; do
+                            [ -f "$REPO_DIR/$_up" ] && grep -Fq -- "$_base" "$REPO_DIR/$_up" && printf '%s\n' "$_up" >> "$_ref_hits"
+                        done || true
+                    ;;
+                INDEX)
+                    git -C "$REPO_DIR" -c core.quotePath=false grep --cached -l -F -- "$_base" -- 'doc/07_guide/' > "$_ref_hits" 2>/dev/null || true
+                    ;;
+                *)
+                    git -C "$REPO_DIR" -c core.quotePath=false grep -l -F -- "$_base" "$_cand_rev" -- 'doc/07_guide/' 2>/dev/null | \
+                        sed "s|^$_cand_rev:||" > "$_ref_hits" || true
+                    ;;
+            esac
+            while IFS= read -r _rpath; do
+                [ -n "$_rpath" ] || continue
+                case "$_rpath" in
+                    doc/07_guide/*.md) ;;
+                    *) continue ;;
+                esac
+                if ! grep -Fxq -- "$_rpath" "$_already"; then
+                    printf 'M\t%s\n' "$_rpath" >> "$_to_check"
+                    printf '%s\n' "$_rpath" >> "$_already"
+                fi
+            done < "$_ref_hits"
+        done < "$_deleted_list"
+    fi
+
+    _checked_count=0
+    while IFS="$TAB" read -r _status _path; do
+        [ -n "$_path" ] || continue
+        if ! snapshot_exists "$_cand_rev" "$_path"; then
+            continue
+        fi
+        _checked_count=$((_checked_count + 1))
+
+        _cand_parsed="$_tmp/cand_parsed.tsv"
+        snapshot_read "$_cand_rev" "$_path" | parse_markdown > "$_cand_parsed" || {
+            echo "ERROR — cannot read candidate guide $_path" >&2
+            exit 2
+        }
+
+        _base_exists=0
+        if [ "$_status" = "M" ] && snapshot_exists "$_base_rev" "$_path"; then
+            _base_exists=1
+        fi
+
+        _base_broken="$_tmp/base_broken.txt"
+        : > "$_base_broken"
+        _base_skips=0
+        if [ "$_base_exists" -eq 1 ]; then
+            collect_broken_anchors "$_base_rev" "$_path" "base" "$_base_broken"
+            _base_skips=$(awk -F '\t' '$1 == "SKIP" { c++ } END { print c + 0 }' "$_tmp/base_parsed.tsv")
+        fi
+
+        _cand_skips=0
+        _first_skip_line=0
+        _first_skip_tok=""
+
+        while IFS="$TAB" read -r _rec _line _val; do
+            case "$_rec" in
+                FENCE_UNCLOSED)
+                    emit_diag "GUIDE-FENCE-UNCLOSED" "$_path" "$_line" "$_val" "unclosed code fence at EOF"
+                    _violations=$((_violations + 1))
+                    ;;
+                FENCE_EMPTY)
+                    emit_diag "GUIDE-FENCE-EMPTY" "$_path" "$_line" "$_val" "empty runnable code fence"
+                    _violations=$((_violations + 1))
+                    ;;
+                SKIP)
+                    _cand_skips=$((_cand_skips + 1))
+                    if [ "$_first_skip_line" -eq 0 ]; then
+                        _first_skip_line="$_line"
+                        _first_skip_tok="$_val"
+                    fi
+                    ;;
+                LINK)
+                    is_external_link "$_val" && continue
+                    case "$_val" in
+                        *#*)
+                            _file_part="${_val%%#*}"
+                            _frag="${_val#*#}"
+                            ;;
+                        *)
+                            _file_part="$_val"
+                            _frag=""
+                            ;;
+                    esac
+                    if [ -z "$_file_part" ]; then
+                        _dest="$_path"
+                    else
+                        _dest=$(normalize_rel_path "$_path" "$_file_part")
+                        if [ "$_dest" = "__ABS__" ] || [ "$_dest" = "__ESCAPE__" ]; then
+                            emit_diag "GUIDE-LINK-TARGET" "$_path" "$_line" "$_val" "relative link escapes repository root"
+                            _violations=$((_violations + 1))
+                            continue
+                        fi
+                    fi
+
+                    _target_ok=0
+                    case "$_dest" in
+                        */)
+                            if snapshot_exists "$_cand_rev" "${_dest}README.md" ||
+                               snapshot_exists "$_cand_rev" "${_dest}index.md" ||
+                               snapshot_dir_exists "$_cand_rev" "$_dest"; then
+                                _target_ok=1
+                            fi
+                            ;;
+                        *)
+                            if snapshot_exists "$_cand_rev" "$_dest" ||
+                               snapshot_dir_exists "$_cand_rev" "$_dest"; then
+                                _target_ok=1
+                            fi
+                            ;;
+                    esac
+                    if [ "$_target_ok" -eq 0 ]; then
+                        emit_diag "GUIDE-LINK-TARGET" "$_path" "$_line" "$_val" "missing relative link target $_dest"
+                        _violations=$((_violations + 1))
+                        continue
+                    fi
+
+                    if [ -n "$_frag" ]; then
+                        case "$_dest" in
+                            *.md)
+                                if snapshot_exists "$_cand_rev" "$_dest"; then
+                                    _af=$(get_anchor_file "$_cand_rev" "$_dest" "cand") || {
+                                        echo "ERROR — cannot extract anchors from $_dest" >&2
+                                        exit 2
+                                    }
+                                    if ! grep -Fxq -- "$_frag" "$_af"; then
+                                        if [ "$_base_exists" -eq 1 ] && grep -Fxq -- "$_val" "$_base_broken"; then
+                                            echo "check-guide-links-and-fences: NOTE grandfathered broken anchor $_path:$_line -> $_val"
+                                        elif has_exception "$_exc_tsv" "$_path" "GUIDE-LINK-ANCHOR" "$_val"; then
+                                            echo "check-guide-links-and-fences: NOTE excepted broken anchor $_path:$_line -> $_val"
+                                        else
+                                            emit_diag "GUIDE-LINK-ANCHOR" "$_path" "$_line" "$_val" "missing anchor #$_frag in $_dest"
+                                            _violations=$((_violations + 1))
+                                        fi
+                                    fi
+                                fi
+                                ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        done < "$_cand_parsed"
+
+        if [ "$_cand_skips" -gt "$_base_skips" ]; then
+            if has_exception "$_exc_tsv" "$_path" "GUIDE-SKIP-RATCHET" "$_first_skip_tok"; then
+                echo "check-guide-links-and-fences: NOTE excepted skip ratchet $_path (base=$_base_skips cand=$_cand_skips)"
+            else
+                emit_diag "GUIDE-SKIP-RATCHET" "$_path" "$_first_skip_line" "$_first_skip_tok" \
+                    "hidden/skipped runnable example count increased (base=$_base_skips, candidate=$_cand_skips)"
+                _violations=$((_violations + 1))
+            fi
+        fi
+    done < "$_to_check"
+
+    if [ "$_violations" -gt 0 ]; then
+        echo "FAIL — check-guide-links-and-fences: $_violations violation(s) in $_checked_count guide(s)"
+        exit 1
+    fi
+    echo "PASS — check-guide-links-and-fences: $_checked_count guide(s) checked, 0 violations"
+    exit 0
+}
+
+run_selftest() {
+    _st=$(mktemp -d "${TMPDIR:-/tmp}/guide-struct-selftest.XXXXXX") || {
+        echo "ERROR — mktemp failed" >&2
+        exit 2
+    }
+    trap 'rm -rf "$_st"' EXIT HUP INT TERM
+
+    _script_abs=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+    _repo="$_st/repo"
+    mkdir -p "$_repo/doc/07_guide/lang" "$_repo/src" "$_repo/config/check"
+    git -C "$_repo" init -q
+    git -C "$_repo" config core.autocrlf false
+    git -C "$_repo" config user.email "selftest@example.com"
+    git -C "$_repo" config user.name "Selftest"
+
+    # Initial base commit
+    printf 'fn main():\n    pass\n' > "$_repo/src/app.spl"
+    printf '# Overview\n\nSee [Guide](guide.md#missing-old).\n' > "$_repo/doc/07_guide/lang/overview.md"
+    printf '# Guide\n\n## Section\n\n## Section\n\n```simple\nval x = 1\n```\n' > "$_repo/doc/07_guide/lang/guide.md"
+    printf '# Target\n\nHello.\n' > "$_repo/doc/07_guide/lang/target.md"
+    printf '# Ref\n\nRead [Target](target.md).\n' > "$_repo/doc/07_guide/lang/ref.md"
+    git -C "$_repo" add .
+    git -C "$_repo" commit -q -m "base"
+    _base=$(git -C "$_repo" rev-parse HEAD)
+
+    _pass=0
+    expect_rc() {
+        _label="$1"
+        _want_rc="$2"
+        _want_pat="$3"
+        shift 3
+        _rc=0
+        _out=$("$@" 2>&1) || _rc=$?
+        if [ "$_rc" -ne "$_want_rc" ]; then
+            echo "SELFTEST FAIL [$_label]: expected rc=$_want_rc got rc=$_rc" >&2
+            printf '%s\n' "$_out" >&2
+            exit 1
+        fi
+        if [ -n "$_want_pat" ] && ! printf '%s\n' "$_out" | grep -Fq -- "$_want_pat"; then
+            echo "SELFTEST FAIL [$_label]: missing pattern '$_want_pat'" >&2
+            printf '%s\n' "$_out" >&2
+            exit 1
+        fi
+        _pass=$((_pass + 1))
+    }
+
+    # 1. Fast-path skip on unrelated src change
+    printf 'fn main():\n    val y = 2\n' > "$_repo/src/app.spl"
+    git -C "$_repo" commit -q -am "unrelated"
+    expect_rc "fast-path-skip" 0 "fast-path skip (0 guide files changed, 0 docs read)" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 2. Clean guide with CRLF, nested 4-backtick markdown containing ```simple, HTML comments, opaque blocks
+    git -C "$_repo" checkout -q -b c2 "$_base"
+    printf '# Clean\r\n\r\n<!--\r\n[Bogus](nope.md#bad)\r\n## Hidden\r\n```simple\r\n-->\r\nInline <!-- [X](missing.md) --> comment.\r\n\r\n````markdown\r\n```simple\r\n```\r\n[Nested](nope.md)\r\n````\r\n\r\n```bash\r\necho "opaque"\r\n[NotALink](missing.md)\r\n```\r\n\r\n```text\r\nplain\r\n```\r\n\r\nDuplicate links: [one](guide.md#section) and [two](guide.md#section-1).\r\n' > "$_repo/doc/07_guide/lang/clean.md"
+    git -C "$_repo" add doc/07_guide/lang/clean.md
+    git -C "$_repo" commit -q -m "clean crlf nested"
+    expect_rc "clean-crlf-nested-comments" 0 "PASS — check-guide-links-and-fences: 1 guide(s) checked, 0 violations" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 3. Unclosed code fence
+    git -C "$_repo" checkout -q -b c3 "$_base"
+    printf '# Bad Fence\n\n```simple\nval x = 1\n' > "$_repo/doc/07_guide/lang/unclosed.md"
+    git -C "$_repo" add doc/07_guide/lang/unclosed.md
+    git -C "$_repo" commit -q -m "unclosed"
+    expect_rc "unclosed-fence" 1 "GUIDE-FENCE-UNCLOSED" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 4. Empty runnable fence
+    git -C "$_repo" checkout -q -b c4 "$_base"
+    printf '# Empty Fence\n\n```simple\n\n```\n' > "$_repo/doc/07_guide/lang/empty.md"
+    git -C "$_repo" add doc/07_guide/lang/empty.md
+    git -C "$_repo" commit -q -m "empty"
+    expect_rc "empty-fence" 1 "GUIDE-FENCE-EMPTY" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 5. Broken relative link target
+    git -C "$_repo" checkout -q -b c5 "$_base"
+    printf '# Broken Link\n\nSee [Missing](does_not_exist.md).\n' > "$_repo/doc/07_guide/lang/broken_link.md"
+    git -C "$_repo" add doc/07_guide/lang/broken_link.md
+    git -C "$_repo" commit -q -m "broken link"
+    expect_rc "broken-link-target" 1 "GUIDE-LINK-TARGET" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 6. Broken #anchor & valid duplicate -1 anchor
+    git -C "$_repo" checkout -q -b c6 "$_base"
+    printf '# Anchor Test\n\nOK: [dup](guide.md#section-1).\nBad: [nope](guide.md#no-such-heading).\n' > "$_repo/doc/07_guide/lang/anchor.md"
+    git -C "$_repo" add doc/07_guide/lang/anchor.md
+    git -C "$_repo" commit -q -m "broken anchor"
+    expect_rc "broken-anchor" 1 "GUIDE-LINK-ANCHOR" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 7a. Ratchet: unrelated edit on file with pre-existing broken anchor passes
+    git -C "$_repo" checkout -q -b c7a "$_base"
+    printf '# Overview\n\nUpdated text.\n\nSee [Guide](guide.md#missing-old).\n' > "$_repo/doc/07_guide/lang/overview.md"
+    git -C "$_repo" commit -q -am "unrelated edit on old broken anchor"
+    expect_rc "ratchet-grandfathered-anchor" 0 "grandfathered broken anchor" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 7b. Ratchet: adding a NEW broken anchor fails
+    git -C "$_repo" checkout -q -b c7b "$_base"
+    printf '# Overview\n\nSee [Guide](guide.md#missing-old).\nNew: [Bad](guide.md#missing-new).\n' > "$_repo/doc/07_guide/lang/overview.md"
+    git -C "$_repo" commit -q -am "new broken anchor"
+    expect_rc "ratchet-new-anchor" 1 "GUIDE-LINK-ANCHOR" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 7c. Ratchet: adding ```simple,ignore fails GUIDE-SKIP-RATCHET
+    git -C "$_repo" checkout -q -b c7c "$_base"
+    printf '# Guide\n\n## Section\n\n## Section\n\n```simple\nval x = 1\n```\n\n```simple,ignore\nval y = 2\n```\n' > "$_repo/doc/07_guide/lang/guide.md"
+    git -C "$_repo" commit -q -am "new ignored fence"
+    expect_rc "ratchet-skip-ignore" 1 "GUIDE-SKIP-RATCHET" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 7d. Ratchet: adding ```simple,skip fails GUIDE-SKIP-RATCHET
+    git -C "$_repo" checkout -q -b c7d "$_base"
+    printf '# Guide\n\n## Section\n\n## Section\n\n```simple\nval x = 1\n```\n\n```simple,skip\nval y = 2\n```\n' > "$_repo/doc/07_guide/lang/guide.md"
+    git -C "$_repo" commit -q -am "new skipped fence"
+    expect_rc "ratchet-skip-attr" 1 "GUIDE-SKIP-RATCHET" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 8a. Valid exception passes
+    git -C "$_repo" checkout -q -b c8a "$_base"
+    printf '# Anchor Test\n\nBad: [nope](guide.md#no-such).\n' > "$_repo/doc/07_guide/lang/exc.md"
+    printf 'guide_structural_exceptions |path, kind, target, reason, owner, expiry|\n    doc/07_guide/lang/exc.md, GUIDE-LINK-ANCHOR, guide.md#no-such, "legacy cross-ref", @docs, 2027-06-01\n' > "$_repo/config/check/guide_structural_exceptions.sdn"
+    git -C "$_repo" add doc/07_guide/lang/exc.md config/check/guide_structural_exceptions.sdn
+    git -C "$_repo" commit -q -m "valid exception"
+    expect_rc "exception-valid" 0 "excepted broken anchor" \
+        sh "$_script_abs" --repo "$_repo" --today 2026-12-23 --range "$_base..HEAD"
+
+    # 8b. Expired exception fails
+    expect_rc "exception-expired" 1 "GUIDE-EXCEPTION-EXPIRED" \
+        sh "$_script_abs" --repo "$_repo" --today 2027-06-02 --range "$_base..HEAD"
+
+    # 8c. Malformed exception (missing owner) fails
+    git -C "$_repo" checkout -q -b c8c "$_base"
+    mkdir -p "$_repo/config/check"
+    printf 'guide_structural_exceptions |path, kind, target, reason, owner, expiry|\n    doc/07_guide/lang/exc.md, GUIDE-LINK-ANCHOR, guide.md#no-such, "legacy", , 2027-06-01\n' > "$_repo/config/check/guide_structural_exceptions.sdn"
+    git -C "$_repo" add config/check/guide_structural_exceptions.sdn
+    git -C "$_repo" commit -q -m "malformed exception"
+    expect_rc "exception-invalid" 1 "GUIDE-EXCEPTION-INVALID" \
+        sh "$_script_abs" --repo "$_repo" --today 2026-12-23 --range "$_base..HEAD"
+
+    # 9a. git mv leaving untouched consumer dangling fails
+    git -C "$_repo" checkout -q -b c9a "$_base"
+    git -C "$_repo" mv doc/07_guide/lang/target.md doc/07_guide/lang/target_moved.md
+    git -C "$_repo" commit -q -m "rename target without updating ref"
+    expect_rc "rename-dangling" 1 "GUIDE-LINK-TARGET" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 9b. Repairing reference passes
+    printf '# Ref\n\nRead [Target](target_moved.md).\n' > "$_repo/doc/07_guide/lang/ref.md"
+    git -C "$_repo" commit -q -am "repair ref"
+    expect_rc "rename-repaired" 0 "PASS — check-guide-links-and-fences:" \
+        sh "$_script_abs" --repo "$_repo" --range "$_base..HEAD"
+
+    # 10. Staged vs dirty worktree isolation
+    git -C "$_repo" checkout -q -b c10 "$_base"
+    printf '# Clean Staged\n\nOK: [Guide](guide.md#section).\n' > "$_repo/doc/07_guide/lang/staged_iso.md"
+    git -C "$_repo" add doc/07_guide/lang/staged_iso.md
+    printf '# Dirty Broken\n\n```simple\nval broken = 1\n' > "$_repo/doc/07_guide/lang/staged_iso.md"
+    expect_rc "staged-ignores-dirty-worktree" 0 "PASS — check-guide-links-and-fences: 1 guide(s) checked, 0 violations" \
+        sh "$_script_abs" --repo "$_repo" --staged
+    expect_rc "worktree-catches-dirty-edit" 1 "GUIDE-FENCE-UNCLOSED" \
+        sh "$_script_abs" --repo "$_repo" --worktree
+
+    echo "PASS — check-guide-links-and-fences selftest: $_pass fixture(s) checked, 0 failures"
+    exit 0
+}
+
+case "$MODE" in
+    selftest)
+        run_selftest
+        ;;
+    github-event)
+        _ev="${GITHUB_EVENT_NAME:-}"
+        case "$_ev" in
+            pull_request)
+                _b="${BASE_SHA:-}"
+                [ -n "$_b" ] || { echo "ERROR — pull_request missing BASE_SHA" >&2; exit 2; }
+                run_check "$_b" "HEAD" "range"
+                ;;
+            merge_group)
+                _b="${QUEUE_BASE_SHA:-}"
+                [ -n "$_b" ] || { echo "ERROR — merge_group missing QUEUE_BASE_SHA" >&2; exit 2; }
+                run_check "$_b" "HEAD" "range"
+                ;;
+            *)
+                echo "check-guide-links-and-fences: fast-path skip (event=${_ev:-none}, 0 docs read)"
+                exit 0
+                ;;
+        esac
+        ;;
+    range)
+        case "$RANGE" in
+            *..*)
+                _b="${RANGE%%..*}"
+                _h="${RANGE#*..}"
+                [ -n "$_b" ] && [ -n "$_h" ] || { echo "ERROR — invalid range '$RANGE'" >&2; exit 2; }
+                run_check "$_b" "$_h" "range"
+                ;;
+            *)
+                echo "ERROR — --range requires BASE..HEAD, got '$RANGE'" >&2
+                exit 2
+                ;;
+        esac
+        ;;
+    staged)
+        run_check "HEAD" "INDEX" "staged"
+        ;;
+    worktree)
+        run_check "HEAD" "WORKTREE" "worktree"
+        ;;
+esac
