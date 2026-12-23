@@ -121,7 +121,9 @@ class PgWireConn:
             Ok(id):
                 self.session = id
                 self.extended = PgExtendedSession.new(id)
-            Err(reason): return self.fail("28000", reason)
+            Err(reason):
+                self.fail("28000", reason)
+                return
         if val Some(verifier) = users.get(self.user):
             if verifier.read_only: server.make_read_only(self.session)
         server.count("logins")
@@ -178,12 +180,17 @@ class PgWireConn:
         val buffered = self.auth_buffer.len()
         if buffered < 5: return
         if self.auth_buffer[0] != 112:
-            return self.fail("08P01", "expected a SASL response")
+            self.fail("08P01", "expected a SASL response")
+            return
         val length = self.auth_buffer[1] * 16777216 + self.auth_buffer[2] * 65536 +
             self.auth_buffer[3] * 256 + self.auth_buffer[4]
-        if length < 4 or length > PG_MAX_AUTH_FRAME: return self.fail("08P01", "invalid SASL response length")
+        if length < 4 or length > PG_MAX_AUTH_FRAME:
+            self.fail("08P01", "invalid SASL response length")
+            return
         if buffered < length + 1: return
-        if buffered > length + 1: return self.fail("08P01", "data received during authentication")
+        if buffered > length + 1:
+            self.fail("08P01", "data received during authentication")
+            return
         var payload = self.auth_buffer.slice(5, length + 1)
         self.auth_buffer = []
         var exchange = self.exchange.unwrap()
@@ -192,12 +199,14 @@ class PgWireConn:
             val start = PG_SCRAM_MECHANISM.byte_len() + 5
             if payload.len() < start or _pg_ascii(payload.slice(0, start - 5)) != PG_SCRAM_MECHANISM or
                     payload[start - 5] != 0:
-                return self.fail("28000", "only {PG_SCRAM_MECHANISM} is supported")
+                self.fail("28000", "only {PG_SCRAM_MECHANISM} is supported")
+                return
             payload = payload.slice(start, payload.len())
-            val nonce = match sosix_random_bytes(18):
-                Ok(random): base64_encode_bytes(random)
-                Err(_): return self.fail("XX000", "no secure random source")
-            match exchange.first(_pg_ascii(payload), nonce):
+            val random = sosix_random_bytes(18)
+            if random.is_err():
+                self.fail("XX000", "no secure random source")
+                return
+            match exchange.first(_pg_ascii(payload), base64_encode_bytes(random.unwrap())):
                 Ok(message):
                     self.exchange = Some(exchange)
                     self.phase = PgWirePhase.SaslFinal
@@ -208,7 +217,8 @@ class PgWireConn:
         self.exchange = None
         if final_message.is_none():
             server.count("login_failures")
-            return self.fail("28P01", "password authentication failed for user \"{self.user}\"")
+            self.fail("28P01", "password authentication failed for user \"{self.user}\"")
+            return
         self.send(pgwire_authentication_sasl(12, final_message.unwrap()))
         self.open_session(server, users)
 
