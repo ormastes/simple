@@ -5289,7 +5289,12 @@ impl Lowerer {
         };
 
         // Restore the concrete owner for arrays and for structs/enums with a
-        // same-owner, nonnullable fallback. Retaining the optional wrapper
+        // same-owner, nonnullable fallback. The owner is compared by
+        // declaration, not by id: one declaration can hold two ids in a large
+        // import closure, and comparing ids left `opt ?? T.empty()` optional.
+        // Bug: doc/08_tracking/bug/db/
+        // seed_coalesce_static_default_stays_optional_2026-12-23.sdn
+        // Retaining the optional wrapper
         // loses array element inference, struct callable-field dispatch, and
         // non-optional parameter compatibility. Struct/enum nil/optional
         // fallbacks retain their wrapper. Scalar slots keep the tagged/raw
@@ -5300,7 +5305,7 @@ impl Lowerer {
                 inner,
                 ..
             }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. }))
-                || (default_hir.ty == *inner
+                || (self.module.types.same_declared_type(default_hir.ty, *inner)
                     && (matches!(self.module.types.get(*inner), Some(HirType::Struct { .. }))
                         || matches!(self.module.types.get(*inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result"))) =>
             {
@@ -5309,7 +5314,7 @@ impl Lowerer {
             Some(HirType::Enum { name, .. }) if name == "Option" => {
                 match self.optional_enum_payload_inner(result_ty) {
                     Some(inner)
-                        if default_hir.ty == inner
+                        if self.module.types.same_declared_type(default_hir.ty, inner)
                             && (matches!(self.module.types.get(inner), Some(HirType::Struct { .. }))
                                 || matches!(self.module.types.get(inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result")) =>
                     {
