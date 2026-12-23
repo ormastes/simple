@@ -18,7 +18,7 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 use compiler.backend.interpreter_calls.*
-use compiler.backend.interpreter_calls.{interp_wrap_narrow_result}
+use compiler.backend.interpreter_calls.{interp_wrap_narrow_result, interp_round_f32_result}
 use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_open_accessor, interp_open_element, interp_present_inner}
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 
@@ -361,7 +361,12 @@ impl InterpreterBackendImpl:
                 val bo_res = self.eval_binop_values(bin_op_t, lv, rv, left_u, right_u, ctx, expr.span)
                 if tracing:
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
-                if expr.has_type_: interp_wrap_narrow_result(bo_res, hir_narrow_int_code(expr.type_)) else: bo_res
+                if not expr.has_type_:
+                    return bo_res
+                match expr.type_.kind:
+                    case HirTypeKind.Float(result_bits):
+                        if result_bits == 32: interp_round_f32_result(bo_res) else: bo_res
+                    case _: interp_wrap_narrow_result(bo_res, hir_narrow_int_code(expr.type_))
 
             case HirExprKind.Unary(op, operand):
                 if tracing:
@@ -489,7 +494,7 @@ impl InterpreterBackendImpl:
                                     val target_ctx = if imported.is_some(): self.module_context(owner, ctx) else: ctx
                                     self.validate_call_args_contextual_integers(target, cp_args, 0, ctx)?
                                     val depth = self.copyout_begin(ctx)
-                                    val result = self.dispatch_hir_call(target, arg_values, target_ctx)
+                                    val result = self.dispatch_hir_call_by_names(target, cp_args, 0, arg_values, ctx, target_ctx)
                                     return self.copyout_finish(result, false, call_callee_t, cp_args, depth, ctx, expr.span)
                             if special_code == 17:
                                 return self.call_spec_catch_panic(arg_values, ctx, expr.span)
@@ -533,7 +538,7 @@ impl InterpreterBackendImpl:
                                         val alias_depth = self.copyout_begin(ctx)
                                         if interp_publish_wanted(cp_kept, arg_values):
                                             interp_call_publish_args(alias_depth, cp_kept, call_args_t, arg_values)
-                                        val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
+                                        val alias_res = self.dispatch_hir_call_by_names(alias_fn, cp_args, 0, arg_values, ctx, alias_ctx)
                                         return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
                             if cp_args.len() > 0:
                                 if self.validate_param_args_contextual_integers(named_fn.params, cp_args, 0, ctx)?:
@@ -541,7 +546,7 @@ impl InterpreterBackendImpl:
                             val named_depth = self.copyout_begin(ctx)
                             if interp_publish_wanted(cp_kept, arg_values):
                                 interp_call_publish_args(named_depth, cp_kept, call_args_t, arg_values)
-                            val named_res = self.dispatch_hir_call(named_fn, arg_values, ctx)
+                            val named_res = self.dispatch_hir_call_by_names(named_fn, cp_args, 0, arg_values, ctx, ctx)
                             if interp_copyout_pending_v1(named_depth):
                                 return self.copyout_finish(named_res, false, call_callee_t, cp_args, named_depth, ctx, expr.span)
                             return named_res

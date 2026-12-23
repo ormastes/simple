@@ -13,6 +13,7 @@ use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1
 use compiler.hir.hir_types.{HirSymbol, HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value}
@@ -441,6 +442,11 @@ fn interp_callsite_publish(depth: i64, has_recv: bool, recv: HirExpr, call_args:
         else:
             _interp_cs_recv[0] = recv
     _interp_cs_args = call_args
+
+# Parameters a named call left out before its last supplied one: the callee
+# entering at this depth evaluates their defaults (dispatch_named_hir_call).
+var _interp_hole_depth: i64 = -1
+var _interp_hole_idx: [i64] = []
 
 fn interp_callsite_clear():
     if _interp_cs_depth >= 0:
@@ -1499,6 +1505,13 @@ pub fn interp_wrap_narrow_result(result: Result<Value, BackendError>, code: i64)
         case Ok(Value.Int(v)): Ok(Value.Int(narrow_int_wrap(v, code)))
         case _: result
 
+# The result of f32 arithmetic: `Value.Float` stores an f64, so the result is
+# rounded to f32 as native code does (16777216.0 + 1.0 is 16777216.0).
+pub fn interp_round_f32_result(result: Result<Value, BackendError>) -> Result<Value, BackendError>:
+    match result:
+        case Ok(Value.Float(f)): Ok(Value.Float((f as f32) as f64))
+        case _: result
+
 # A value stored in a slot of type `slot`. 0..127 fits every narrow type.
 pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
     match value:
@@ -1507,6 +1520,10 @@ pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
                 return value
             val code = hir_narrow_int_code(slot)
             if code == 0: value else: backend_value_int_v1(narrow_int_wrap(v, code))
+        case Value.Float(f):
+            match slot.kind:
+                case HirTypeKind.Float(bits): (if bits == 32: Value.Float((f as f32) as f64) else: value)
+                case _: value
         case _: value
 
 # True when `init` builds an array whose elements were never stored in a narrow
@@ -1522,6 +1539,7 @@ fn interp_builds_wide_elements(init: HirExpr) -> bool:
 pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
     match value:
         case Value.Int(v): v < 0 or v >= 128
+        case Value.Float(_): true
         case Value.Array(_): interp_builds_wide_elements(init)
         case Value.Tuple(_): true
         case _: false
@@ -1530,7 +1548,7 @@ pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
 # builds. An optional slot is left alone: native code keeps the wide value there.
 pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
     match slot.kind:
-        case HirTypeKind.Int(_, _): interp_narrow_to_slot(value, slot)
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_narrow_to_slot(value, slot)
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
             if not interp_builds_wide_elements(init) or not interp_admits_narrow_int_slot(element):
                 return value
@@ -1552,6 +1570,31 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
                         narrowed.push(interp_narrow_init(interp_part_init(init, at), item, slots[at]))
                     Value.Tuple(narrowed)
                 case _: value
+        # f32 values only: a narrow integer in a dict or an optional keeps its
+        # wide value here, as before.
+        case HirTypeKind.Dict(_, dict_value):
+            match value:
+                case Value.Dict(entries):
+                    val wide: Dict<text, Value> = entries
+                    var rounded: Dict<text, Value> = {}
+                    for key in wide.keys():
+                        rounded[key] = interp_round_f32_slot(wide[key], dict_value)
+                    Value.Dict(rounded)
+                case _: value
+        case HirTypeKind.Optional(payload): interp_round_f32_slot(value, payload)
+        case _: value
+
+# `value` rounded when `slot` is f32; every other slot keeps it.
+fn interp_round_f32_slot(value: Value, slot: HirType) -> Value:
+    # `Some(0.1)` into an `f32?`: the payload is the value that enters.
+    match value:
+        case Value.Option(present):
+            if val payload = present:
+                return Value.Option(Some(interp_round_f32_slot(payload, slot)))
+            return value
+        case _: ()
+    match slot.kind:
+        case HirTypeKind.Float(bits): (if bits == 32: interp_narrow_to_slot(value, slot) else: value)
         case _: value
 
 # The expression that builds part `at` of `init`; `init` when it has none.
@@ -1873,8 +1916,110 @@ impl InterpreterBackendImpl:
     fn dispatch_hir_call_with_hir_args(fn_: HirFunction, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
         if has_hir_args:
             if self.validate_call_args_contextual_integers(fn_, hir_args, param_offset, caller_ctx)?:
-                return self.dispatch_hir_call(fn_, self.narrow_array_literal_args(fn_.params, hir_args, param_offset, args), callee_ctx)
+                return self.dispatch_hir_call_by_names(fn_, hir_args, param_offset, self.narrow_array_literal_args(fn_.params, hir_args, param_offset, args), caller_ctx, callee_ctx)
+            return self.dispatch_hir_call_by_names(fn_, hir_args, param_offset, args, caller_ctx, callee_ctx)
         self.dispatch_hir_call(fn_, args, callee_ctx)
+
+    fn dispatch_hir_call_by_names(fn_: HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+        """dispatch_hir_call for arguments in written order: a call that names
+        an argument is bound by name first. One bool scan otherwise."""
+        for raw_arg in hir_args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and arg.name != "":
+                return self.dispatch_named_hir_call(fn_, hir_args, param_offset, args, caller_ctx, callee_ctx)
+        self.dispatch_hir_call(fn_, args, callee_ctx)
+
+    fn dispatch_named_hir_call(fn_: HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+        """Bind named arguments to their parameters. `args` holds the values in
+        written order (receiver first), already evaluated; the slot of each is
+        decided by the resolver native lowering uses (call_argument_slots_v1).
+        Values, the call-site slots (transfer, argument places) and the
+        callee's `mut` copy-out all move with the argument. A parameter left
+        out before the last supplied one is published as a hole, and the
+        callee evaluates its default in its own frame."""
+        val recv = args.len() - hir_args.len()
+        var names: [text] = []
+        for raw_arg in hir_args:
+            val arg: HirCallArg = raw_arg
+            names.push(if arg.has_name: arg.name else: "")
+        var parameters: [text] = []
+        var defaults: [bool] = []
+        var pi = param_offset
+        while pi < fn_.params.len():
+            val np: HirParam = fn_.params[pi]
+            parameters.push(np.name)
+            defaults.push(np.has_default)
+            pi = pi + 1
+        val planned = mir_call_argument_slots_v1(parameters, defaults, names)
+        if planned.is_err():
+            val reason = planned.unwrap_err()
+            return Err(BackendError.type_error("call of '{fn_.name}': {reason}", Some(hir_args[0].span)))
+        val slots: [i64] = planned.unwrap()
+        var in_order = true
+        var top = -1
+        var si = 0
+        while si < slots.len():
+            if slots[si] != si:
+                in_order = false
+            if slots[si] > top:
+                top = slots[si]
+            si = si + 1
+        if in_order or recv < 0:
+            return self.dispatch_hir_call(fn_, args, callee_ctx)
+        # slot -> written index, -1 for a parameter that takes its default
+        var written: [i64] = []
+        var wi = 0
+        while wi <= top:
+            written.push(-1)
+            wi = wi + 1
+        si = 0
+        while si < slots.len():
+            written[slots[si]] = si
+            si = si + 1
+        var ordered: [Value] = []
+        var ri = 0
+        while ri < recv:
+            ordered.push(args[ri])
+            ri = ri + 1
+        var ordered_args: [HirCallArg] = []
+        var holes: [i64] = []
+        wi = 0
+        while wi <= top:
+            if written[wi] >= 0:
+                ordered.push(args[recv + written[wi]])
+                ordered_args.push(hir_args[written[wi]])
+            else:
+                val hole_param: HirParam = fn_.params[wi + param_offset]
+                ordered.push(Value.Nil)
+                ordered_args.push(HirCallArg(has_name: false, name: "", value: hole_param.default, span: hir_args[0].span))
+                holes.push(wi + param_offset)
+            wi = wi + 1
+        val depth = caller_ctx.env.scope_depth()
+        if _interp_xfer_depth == depth and _interp_xfer_idx.len() > 0:
+            var moved: [i64] = []
+            for from_idx in _interp_xfer_idx:
+                moved.push(if from_idx >= recv and from_idx - recv < slots.len(): recv + slots[from_idx - recv] else: from_idx)
+            _interp_xfer_idx = moved
+        if _interp_cs_depth == depth and _interp_cs_args.len() == hir_args.len():
+            _interp_cs_args = ordered_args
+        if holes.len() > 0:
+            _interp_hole_depth = depth
+            _interp_hole_idx = holes
+        val result = if holes.len() > 0: self.call_hir_function(fn_, ordered, callee_ctx) else: self.dispatch_hir_call(fn_, ordered, callee_ctx)
+        _interp_hole_depth = -1
+        # The callee published its `mut` params by parameter index; the call
+        # site reads them by written position.
+        if _interp_copyout_depth == depth and _interp_copyout_idx.len() > 0:
+            var back: [i64] = []
+            for raw_out in _interp_copyout_idx:
+                val param_at = raw_out % INTERP_COPYOUT_OWNED_FLAG
+                var arg_at = param_at
+                if param_at >= recv:
+                    val slot = param_at - recv
+                    arg_at = recv + (if slot <= top and written[slot] >= 0: written[slot] else: hir_args.len())
+                back.push(raw_out - param_at + arg_at)
+            _interp_copyout_idx = back
+        result
 
     fn call_function_with_hir_args(fn_value: Value, hir_args: [HirCallArg], has_hir_args: bool, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val tracing = interp_trace_enabled()
@@ -1956,6 +2101,11 @@ impl InterpreterBackendImpl:
         # ownership transfer); taken before advice or defaults can call.
         var xfer_idx: [i64] = _interp_empty_i64
         var cs_names: [text] = _interp_empty_text
+        var hole_idx: [i64] = _interp_empty_i64
+        if _interp_hole_depth >= 0:
+            if _interp_hole_depth == ctx.env.scope_depth():
+                hole_idx = _interp_hole_idx
+            _interp_hole_depth = -1
         if _interp_xfer_depth >= 0:
             xfer_idx = interp_xfer_take(ctx.env.scope_depth())
         if _interp_cs_depth >= 0:
@@ -2050,7 +2200,7 @@ impl InterpreterBackendImpl:
                     case _: ()
                 if copyout_candidate:
                     has_mut_param = param.name != "self" and param.name != "me"
-            val value = if i < n_args:
+            val value = if i < n_args and not (hole_idx.len() > 0 and hole_idx.contains(i)):
                 call_vals[i]
             elif param.has_default:
                 val def_chk = if (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance) or hir_local_annotation_state(ctx.module, param.symbol) != 0):
@@ -2084,6 +2234,9 @@ impl InterpreterBackendImpl:
             match param.type_.kind:
                 case HirTypeKind.Int(bits, _):
                     if bits < 64:
+                        bound = interp_narrow_to_slot(value, param.type_)
+                case HirTypeKind.Float(bits):
+                    if bits == 32:
                         bound = interp_narrow_to_slot(value, param.type_)
                 case _: ()
             ctx.env.define(param.name, bound)
@@ -3492,7 +3645,22 @@ impl InterpreterBackendImpl:
             case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, false, false)
             case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, false, false)
             case _: Err(BackendError.not_implemented("assignment operator not implemented"))
-        if target.has_type_: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_)) else: combined
+        if not target.has_type_:
+            # `a += 1.0` on a declared f32 variable: the target carries no
+            # type, the binding does.
+            match combined:
+                case Ok(Value.Float(_)):
+                    if val declared = self.resolve_assign_slot_type(target, ctx):
+                        match declared.kind:
+                            case HirTypeKind.Float(bits):
+                                if bits == 32:
+                                    return interp_round_f32_result(combined)
+                            case _: ()
+                case _: ()
+            return combined
+        match target.type_.kind:
+            case HirTypeKind.Float(bits): (if bits == 32: interp_round_f32_result(combined) else: combined)
+            case _: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_))
 
     fn eval_fn_body(fn_: HirFunction, has_return_type: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """The value of the body or of its `return`. An option opens for a declared
