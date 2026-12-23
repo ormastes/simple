@@ -2,7 +2,7 @@
 
 - Canonical id: native_optional_fn_payload_binding_arity_mir_2026_10_20
 - Date: 2026-10-20
-- Status: open (workaround active)
+- Status: VERIFICATION PENDING (workarounds removed in `parallel.spl`; awaiting rebuilt Stage-2/native `--backend llvm` run of `test/fixtures/repro/vpclean_l4/parallel_optional_fn/main.spl`)
 - Producer: producer4 strict (source 02ca146 + 81e50f5d441), phase-3 native-build of
   `src/app/cli/bootstrap_main.spl`, x86_64-pc-windows-msvc, llvm.
 - Original failure: `dynamic callable requires proven arity before indirect emission` at
