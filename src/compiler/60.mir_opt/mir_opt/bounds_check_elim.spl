@@ -105,6 +105,43 @@ fn _bce_inst_may_mutate_collection_len(inst: MirInst) -> bool:
         case _:
             false
 
+fn _bce_drop_resized_arrays(func: MirFunction, sizes: Dict<i64, i64>) -> Dict<i64, i64>:
+    """The type of an array literal names its first size. It is no proof for a
+    local whose array a runtime call can make shorter (`remove`, `pop`), nor
+    for a local that shares this array through a copy."""
+    var resized: Dict<i64, bool> = {}
+    var copies: [(i64, i64)] = []
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                    copies.push((dest.id, src.id))
+                case MirInstKind.Load(dest, slot):
+                    copies.push((dest.id, _bce_operand_local_id(slot)))
+                case MirInstKind.Store(slot, value):
+                    copies.push((_bce_operand_local_id(slot), _bce_operand_local_id(value)))
+                case MirInstKind.Call(_, callee, args):
+                    val name = _bce_runtime_call_name(callee)
+                    # A push or insert only adds elements: the first size stays a lower limit.
+                    val only_grows = name.starts_with("rt_array_push") or name == "rt_array_insert"
+                    if name.starts_with("rt_") and not only_grows and not _bce_is_length_preserving_runtime_name(name):
+                        for arg in args:
+                            resized[_bce_operand_local_id(arg)] = true
+                case _: pass_do_nothing
+    var changed = true
+    while changed:
+        changed = false
+        for (a, b) in copies:
+            if a >= 0 and b >= 0 and resized.has(a) != resized.has(b):
+                resized[a] = true
+                resized[b] = true
+                changed = true
+    var kept: Dict<i64, i64> = {}
+    for id in sizes.keys():
+        if not resized.has(id):
+            kept[id] = sizes[id]
+    kept
+
 fn _bce_operand_local_id(op: MirOperand) -> i64:
     match op.kind:
         case MirOperandKind.Copy(l) | MirOperandKind.Move(l): l.id
@@ -616,6 +653,8 @@ impl BoundsCheckElimination:
                         address_taken[dest.id] = true
                     case _:
                         pass_do_nothing
+        if not fixed_array_sizes.is_empty():
+            fixed_array_sizes = _bce_drop_resized_arrays(func, fixed_array_sizes)
 
         # Build shared CFG + dominator + def-use facts in O(V + E + I).
         val facts = perf_facts_build_requested(func, perf_fact_request_verification())
