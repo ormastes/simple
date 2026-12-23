@@ -5,6 +5,15 @@
 - **Area:** module naming of a `src/compositions/<name>/` overlay
 - **Producer:** P3a `build/phase3-a/simple`, sha256 `480241e1fa8d…`, built from frozen `be698e8279c`
 
+## Fix 2026-12-23 (Lane A6, `release/1.0.0 @ f26b02ef093`)
+
+Root cause of the persistent `STAGE2_TIP --emit-object` failure (`p1vp_v3_stage2_emit_20261219`):
+- `compile_targets.spl:1988` and `bootstrap_focused_native_build.spl:299` explicitly set `SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=0` before calling the driver so `driver_source_pipeline_loading.spl` enters `entry_closure_walk`; the driver flips it to `1` only at line `1468` after the walk finishes.
+- Both `_driver_collect_requested_entry_source` (`driver_entry_closure_core.spl:3082`) and `_driver_collect_entry_import_source` (`driver_entry_closure_core.spl:2976`) are only called inside that closure walk, yet passed `_driver_entry_closure_mode()` (which returned `false`), skipping `driver_composition_overlay_module_name_v1` and leaving `compositions.<overlay>.*` first for `_driver_unique_physical_sources`.
+- Fixed by passing `true` at both call sites in `src/compiler/80.driver/driver_entry_closure_core.spl`.
+- Added regression spec `test/01_unit/compiler/driver/composition_overlay_entry_closure_aliases_spec.spl` (2/2 PASS with `SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=0`).
+- Status stays `verification_pending` until a rebuilt Stage-2 binary confirms `crit_stage2_emit_object` emits canonical `plugins.backend_registry.*` and `compiler.driver.bootstrap_k1_selected.*`.
+
 ## Symptom (measured)
 
 `src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl`

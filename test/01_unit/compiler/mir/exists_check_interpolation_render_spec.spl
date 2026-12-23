@@ -1,0 +1,160 @@
+# Regression: bug stage2_presence_operator_in_interpolation_wrong_2026-12-23.
+# `x.?` has type `T?` (payload or nil). Written directly in an interpolation
+# slot, the native lowering handed the raw payload-or-nil WORD to the plain
+# scalar / text renderer: an absent `i64?` printed the nil sentinel `3`, an
+# absent `text?` dereferenced address 3 (SIGSEGV), a `bool?` / `f64?` printed
+# raw bits and an absent struct printed its label.
+#
+# The lowered MIR must branch on the presence bit (one interp_opt_some /
+# interp_opt_none pair per slot) and render the payload by its declared type.
+# The controls pin the shapes that must NOT gain that branch.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+# Raw ('...') pieces keep `{a.?}` as text for the compiled fixture; in a "..."
+# literal this spec would interpolate it itself.
+val ec_producers = "fn pi(have: bool) -> i64?:\n    if have: 5 else: nil\nfn pu(have: bool) -> u64?:\n    if have: 7u64 else: nil\nfn pt(have: bool) -> text?:\n    if have: \"abc\" else: nil\nfn pb(have: bool) -> bool?:\n    if have: true else: nil\nfn pf(have: bool) -> f64?:\n    if have: 1.5 else: nil\n"
+val ec_direct = "fn ri(have: bool) -> text:\n    val a = pi(have)\n" + '    "I {a.?}"' + "\nfn ru(have: bool) -> text:\n    val a = pu(have)\n" + '    "U {a.?}"' + "\nfn rt(have: bool) -> text:\n    val a = pt(have)\n" + '    "T {a.?}"' + "\nfn rb(have: bool) -> text:\n    val a = pb(have)\n" + '    "B {a.?}"' + "\nfn rf(have: bool) -> text:\n    val a = pf(have)\n" + '    "F {a.?}"' + "\nfn rtwo(have: bool) -> text:\n    val a = pi(have)\n    val b = pt(have)\n" + '    "X {a.?} {b.?}"' + "\n"
+val ec_controls = "fn cbinder(have: bool) -> text:\n    if val n = pi(have):\n" + '        return "N {n}"' + "\n    \"none\"\nfn cplain(n: i64) -> text:\n" + '    "P {n.?}"' + "\nfn cnone(n: i64, s: text) -> text:\n" + '    "Q {n} {s}"' + "\n"
+val ec_source = ec_producers + ec_direct + ec_controls
+# A struct payload, in its own module: this one-module harness gives `Pt` no
+# defining module, so lowering `ps` reports E-RTI-004 (a harness limit, not
+# part of this bug). Only that source tolerates that one diagnostic.
+val ec_struct_source = "struct Pt:\n    x: i64\nfn ps(have: bool) -> Pt?:\n    if have: Pt(x: 1) else: nil\nfn rs(have: bool) -> text:\n    val a = ps(have)\n" + '    "S {a.?}"' + "\n"
+
+fn ec_callee_is(callee: MirOperand, name: text) -> bool:
+    match callee.kind:
+        case MirOperandKind.Const(MirConstValue.Str(actual), _):
+            return actual == name or actual.ends_with("." + name)
+        case _: return false
+
+fn ec_call_count(function: MirFunction, name: text) -> i64:
+    var count = 0
+    for block in function.blocks:
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Call(_, callee, _):
+                    if ec_callee_is(callee, name): count = count + 1
+                case _: ()
+    count
+
+fn ec_block_count(function: MirFunction, label: text) -> i64:
+    var count = 0
+    for block in function.blocks:
+        if val block_label = block.label:
+            if block_label == label: count = count + 1
+    count
+
+fn ec_str_const_count(function: MirFunction, value: text) -> i64:
+    var count = 0
+    for block in function.blocks:
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Const(_, MirConstValue.Str(actual), _):
+                    if actual == value: count = count + 1
+                case _: ()
+    count
+
+fn ec_lowered_from(source: text, name: text, tolerated: text) -> MirFunction:
+    val parsed = parse_full_frontend(source, "existsinterp.spl", "existsinterp", Logger(level: 0))
+    var hir = HirLowering.new()
+    val module = hir.lower_module(parsed)
+    expect(hir.errors.len()).to_equal(0)
+    var lowering = MirLowering.new(module.symbols)
+    val mir = lowering.lower_module(module, [module])
+    var unexpected = 0
+    for mir_error in lowering.errors:
+        if tolerated == "" or not mir_error.message.contains(tolerated):
+            unexpected = unexpected + 1
+            print "unexpected MIR error: " + mir_error.message
+    expect(unexpected).to_equal(0)
+    for function in mir.functions.values():
+        if function.name == name or function.name.ends_with("." + name): return function
+    fail("missing lowered function {name}")
+
+fn ec_lowered(name: text) -> MirFunction:
+    ec_lowered_from(ec_source, name, "")
+
+fn run_pi(have: bool) -> i64?:
+    if have: 5 else: nil
+
+fn run_pt(have: bool) -> text?:
+    if have: "abc" else: nil
+
+describe "stage2_presence_operator_in_interpolation_wrong: `x.?` in an interpolation slot":
+    it "branches on presence for an i64 payload and renders it as an integer":
+        val function = ec_lowered("ri")
+        expect(ec_block_count(function, "interp_opt_some")).to_equal(1)
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(ec_str_const_count(function, "nil")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "renders a u64 payload unsigned":
+        val function = ec_lowered("ru")
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_u64_to_string")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(0)
+
+    it "branches on presence for a text payload and never renders it as a number":
+        val function = ec_lowered("rt")
+        expect(ec_block_count(function, "interp_opt_some")).to_equal(1)
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(ec_str_const_count(function, "nil")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(0)
+
+    it "renders a bool payload as a bool, not as the raw word":
+        val function = ec_lowered("rb")
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_bool_to_string")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(0)
+
+    it "renders an f64 payload as a float, not as its bit pattern":
+        val function = ec_lowered("rf")
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_f64_to_string")).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(0)
+
+    it "renders an absent struct as nil instead of its label":
+        val function = ec_lowered_from(ec_struct_source, "rs", "E-RTI-004")
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(1)
+        expect(ec_str_const_count(function, "nil")).to_equal(1)
+        expect(ec_str_const_count(function, "<Pt>")).to_equal(1)
+
+    it "branches once per slot":
+        val function = ec_lowered("rtwo")
+        expect(ec_block_count(function, "interp_opt_some")).to_equal(2)
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(2)
+
+    it "adds no presence branch to a payload-typed `if val` binder":
+        val function = ec_lowered("cbinder")
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(0)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "adds no presence branch to `.?` on a plain scalar":
+        val function = ec_lowered("cplain")
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(0)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "leaves an interpolation without `.?` exactly as it was":
+        val function = ec_lowered("cnone")
+        expect(ec_block_count(function, "interp_opt_none")).to_equal(0)
+        expect(function.blocks.len()).to_equal(1)
+        expect(ec_call_count(function, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "matches the interpreter oracle":
+        val a = run_pi(true)
+        val b = run_pi(false)
+        val c = run_pt(false)
+        expect("PRESENT {a.?}").to_equal("PRESENT 5")
+        expect("ABSENT {b.?}").to_equal("ABSENT nil")
+        expect("TEXT {c.?}").to_equal("TEXT nil")

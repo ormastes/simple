@@ -1081,38 +1081,28 @@ pub(crate) fn evaluate_method_call(
                 );
             }
         }
-        // Self-named module shadowing: `use a.b.Foo.{Foo}` binds the *module*
-        // namespace dict to `Foo` when the module file and the class share a
-        // name, so `Foo.static_method(..)` reached here as a Dict receiver and
-        // died with "method `static_method` not found on type `dict`". The
-        // module dict still carries both the class constructor (`Foo`) and its
-        // mangled static (`Foo__static_method`), so resolve through them.
-        // Ambiguity (two classes in the module both exposing the static) is
-        // deliberately left to the normal error below.
+        // Self-named module: `use a.b.Foo` binds the *module* `Foo`, and
+        // `Foo.static_method(..)` means the class `Foo` inside it. Only the
+        // class with the module's name, or with the name it is bound to, is
+        // taken; a static of any other class is not a function of the module.
         {
-            let mut hit: Option<Value> = None;
-            let mut ambiguous = false;
-            let mut visit = |entry: &Value| {
-                if let Value::Constructor { class_name } = entry {
-                    if let Some(static_fn) = lookup(&format!("{class_name}__{method}")) {
-                        if matches!(static_fn, Value::Function { .. }) {
-                            if hit.is_some() {
-                                ambiguous = true;
-                            }
-                            hit = Some(static_fn);
-                        }
-                    }
-                }
+            let owner = crate::interpreter::module_cache::module_exports_owner(&recv_val);
+            let module_name = owner
+                .as_deref()
+                .and_then(|path| std::path::Path::new(path).file_stem())
+                .and_then(|stem| stem.to_str());
+            let bound_name = match receiver_base {
+                Expr::Identifier(name) | Expr::FieldAccess { field: name, .. } => Some(name.as_str()),
+                _ => None,
             };
-            match layers() {
-                Some(view) => view.for_each_visible(|_, entry| visit(entry)),
-                None => module_dict.values().for_each(&mut visit),
-            }
-            if !ambiguous {
-                if let Some(Value::Function { def, captured_env, .. }) = &hit {
-                    let mut captured_env_clone = Env::clone(captured_env);
+            for class_key in [bound_name, module_name].into_iter().flatten() {
+                let Some(Value::Constructor { class_name }) = lookup(class_key) else {
+                    continue;
+                };
+                if let Some(Value::Function { def, captured_env, .. }) = lookup(&format!("{class_name}__{method}")) {
+                    let mut captured_env_clone = Env::clone(&captured_env);
                     return exec_function_with_captured_env(
-                        def,
+                        &def,
                         args,
                         env,
                         &mut captured_env_clone,

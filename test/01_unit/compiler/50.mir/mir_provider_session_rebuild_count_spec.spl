@@ -25,6 +25,7 @@ use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.{HirModule, HirFunction, SymbolId}
+use std.io_runtime.{file_read}
 use compiler.mir.mir.*
 use compiler.mir._MirLowering.provider_metadata.{mir_provider_session_reuse_reason_v1,
     MIR_PROVIDER_SESSION_HIT_V1, MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1,
@@ -125,3 +126,36 @@ describe "MIR provider session rebuild accounting":
         expect(again.len()).to_equal(expected.len())
         expect(lowering.provider_links_demand_cache.len()).to_equal(1)
         expect(lowering.provider_links_demand_cache.has(0)).to_equal(false)
+
+    it "serves provider row loops without binding a provider module per row":
+        val providers = prc_typed_providers()
+        var lowering = MirLowering.new(providers[0].symbols)
+        lowering.provider_session_requested_key = mir_provider_session_content_key_v1(providers)
+        lowering.ensure_provider_session_v1(providers)
+        lowering.provider_method_modules = providers
+        step("The row accessor returns the same table and builds it once")
+        val expected = prc_expected_links(providers[1])
+        val links = lowering.provider_links_at_v1(1)
+        expect(links.len()).to_equal(expected.len())
+        for raw_id in expected.keys():
+            val id: i64 = raw_id
+            expect(links[id]).to_equal(expected[id])
+        val again = lowering.provider_links_at_v1(1)
+        expect(again.len()).to_equal(expected.len())
+        expect(lowering.provider_links_demand_cache.len()).to_equal(1)
+        # native_build_unit_worker_fixed_cost_2026-12-23: a seed-built compiler
+        # copies every table of the module at a bind, and the whole registry at
+        # a store-back. This lane does not execute those copies, so the shape
+        # is checked in the source.
+        step("Only provider_links_at_v1 binds a module out of provider_method_modules")
+        val bind_text = "val provider_module: HirModule = self.provider_method_modules["
+        val metadata = file_read("src/compiler/50.mir/_MirLowering/provider_metadata.spl")
+        expect(metadata.split(bind_text).len() - 1).to_equal(1)
+        val dispatch = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")
+        expect(dispatch.contains(bind_text)).to_equal(false)
+        step("Per-function and per-extern registrations store through the field")
+        expect(metadata.contains("= self.callable_text_value_abi\n")).to_equal(false)
+        val externs = file_read("src/compiler/50.mir/_MirLowering/exact_extern_provenance.spl")
+        expect(externs.contains("= self.callable_link_names\n")).to_equal(false)
+        val module_lowering = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
+        expect(module_lowering.contains("= self.exact_extern_signatures\n")).to_equal(false)

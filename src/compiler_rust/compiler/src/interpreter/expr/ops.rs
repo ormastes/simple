@@ -280,7 +280,7 @@ fn fast_int_binop(op: &BinOp, left: i64, right: i64) -> Result<Option<Value>, Co
                     ctx,
                 ));
             }
-            Value::Int(left.wrapping_pow(right as u32))
+            Value::Int(crate::semantics::wrapping_int_pow(left, right as u64))
         }
         BinOp::BitAnd => Value::Int(left & right),
         BinOp::BitOr => Value::Int(left | right),
@@ -1610,7 +1610,8 @@ pub(super) fn eval_op_expr(
                     } else {
                         let base = left_val.as_int()?;
                         let exp = right_val.as_int()?;
-                        if exp < 0 {
+                        // `as_int` shows a u64 of 2^63 or more as a negative number.
+                        if exp < 0 && !matches!(right_val, Value::UInt { .. }) {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INVALID_OPERATION)
                                 .with_help("use float exponentiation for negative exponents");
@@ -1619,9 +1620,9 @@ pub(super) fn eval_op_expr(
                                 ctx,
                             ))
                         } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
-                            Ok(wrap_uint((base as u64).wrapping_pow(exp as u32), width))
+                            Ok(wrap_uint(crate::semantics::wrapping_int_pow(base, exp as u64) as u64, width))
                         } else {
-                            Ok(Value::Int(base.wrapping_pow(exp as u32)))
+                            Ok(Value::Int(crate::semantics::wrapping_int_pow(base, exp as u64)))
                         }
                     }
                 }

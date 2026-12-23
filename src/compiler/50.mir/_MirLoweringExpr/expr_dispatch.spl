@@ -32,6 +32,7 @@ use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
 use compiler.mir._MirLoweringExpr.text_index_ranges.*
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free, enum_payload_nominal_kind}
 use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.mir._MirLoweringExpr.element_equality_v1.*
 # MIR Lowering - Expression Lowering
 #
 # Expression lowering from HIR to MIR:
@@ -2209,9 +2210,10 @@ impl MirLowering:
             var field_enum_eq_fn = ""
             if not compare_nested and (declared_field_is_enum or self.mir_layout_or_runtime_key_is_enum(nested_ownership) or self.mir_layout_or_runtime_key_is_enum(nested_layout)):
                 field_enum_eq_fn = self.enum_eq_function_for_field_v1(declared_field_enum_owner, declared_field_enum_type, nested_ownership, nested_layout)
-            # 0 = runtime word, 1 = text, 2 = raw scalar, 3 = nested record, 4 = structural enum, 5 = tuple
+            # 0 = runtime word, 1 = text, 2 = raw scalar, 3 = nested record, 4 = structural enum, 5 = tuple, 6 = array
             var field_mode = 0
             var declared_tuple_arity = 0
+            var array_element: HirType? = None
             var field_type = MirType.i64()
             if compare_nested:
                 field_mode = 3
@@ -2233,6 +2235,11 @@ impl MirLowering:
                             declared_tuple_arity = elements.len()
                             field_mode = 5
                             field_type = self.lower_type(declared)
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                        array_element = self.array_field_typed_element_v1(layout_key, fi, declared)
+                        if array_element.is_some():
+                            field_mode = 6
+                            field_type = self.lower_type(HirType(kind: HirTypeKind.Array(array_element.unwrap(), None), span: declared.span))
                     case _: ()
             elif fi < repr_names.len() and repr_names[fi] == "str":
                 field_mode = 1
@@ -2258,6 +2265,8 @@ impl MirLowering:
                 self.remember_local_hir_type(left_field.id, declared_field_types[fi], 0, 0)
                 self.remember_local_hir_type(right_field.id, declared_field_types[fi], 0, 0)
                 field_equal = self.lower_tuple_eq_v1(left_field, right_field, None, None, declared_tuple_arity, false, Span.empty())
+            elif field_mode == 6:
+                field_equal = self.lower_typed_array_eq_v1(left_field, right_field, array_element.unwrap(), false)
             elif field_mode == 2:
                 var sb = self.builder
                 field_equal = sb.emit_binop(MirBinOp.Eq, mir_operand_copy(left_field), mir_operand_copy(right_field), MirType.bool())
@@ -2331,12 +2340,14 @@ impl MirLowering:
         None
 
     fn compares_member_v1(operand: HirExpr) -> bool:
-        """`operand` is a member read written by `lower_tuple_eq_v1`. A tuple
-        compares the fields of a record member and never its own `__eq__`."""
+        """`operand` is a member read of a tuple or array comparison. Both
+        compare the fields of a record member and never its own `__eq__`."""
         match operand.kind:
             case HirExprKind.Index(base, _):
                 match base.kind:
-                    case HirExprKind.Var(symbol): self.symbols.symbol_name_scalar_raw(symbol.id) == "__tuple_eq"
+                    case HirExprKind.Var(symbol):
+                        val name = self.symbols.symbol_name_scalar_raw(symbol.id)
+                        name == "__tuple_eq" or name == "__element_eq"
                     case _: false
             case _: false
 
@@ -4741,8 +4752,16 @@ impl MirLowering:
                     present = b_cmp.emit_binop(MirBinOp.Ne, mir_operand_copy(local), mir_operand_copy(nil_word), MirType.bool())
                     self.builder = b_cmp
                 return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, bare, "")))
-            if self.presence_word_bit(local.id) >= 0:
-                return None
+            # A text payload-or-nil word that carries its own presence bool
+            # and is still typed `text?`: the value of `x.?` bound to a name
+            # (`val held = x.?`). It is not a boxed handle. Returning None
+            # here let the caller render the word as a (tag, payload) pair
+            # (rt_raw_bool_to_string + rt_interp_cstr), and a present text
+            # stopped with SIGSEGV. Branch on the bool; the word is the text.
+            # bug let_bound_exists_present_text_native_segv_2026-12-23
+            val text_word_present = self.presence_word_bit(local.id)
+            if text_word_present >= 0:
+                return Some(mir_operand_copy(self.render_option_by_presence(LocalId(id: text_word_present), local, 0, bare, "")))
             return Some(mir_operand_copy(self.render_boxed_option_text(local, bare)))
         # Integer payload.
         if self.presence_word_bit(local.id) >= 0 and self.presence_scalar_word_bit(local) < 0:
@@ -6385,22 +6404,23 @@ impl MirLowering:
                 val provider_index: i64 = self.provider_method_row_provider[row]
                 if provider_index < 0 or provider_index >= self.provider_method_modules.len():
                     continue
-                val provider_module: HirModule = self.provider_method_modules[provider_index]
-                if provider_module.name == self.provider_method_consumer:
+                if self.provider_method_modules[provider_index].name == self.provider_method_consumer:
                     continue
+                # See provider_links_at_v1: never bind the HirModule per row.
+                val provider_symbols: SymbolTable = self.provider_method_modules[provider_index].symbols
                 val method_symbol = SymbolId(id: self.provider_method_row_symbol[row])
-                val dispatch_key = self.provider_method_dispatch_key_v1(method_symbol, provider_module.symbols)
+                val dispatch_key = self.provider_method_dispatch_key_v1(method_symbol, provider_symbols)
                 if dispatch_key == "":
                     continue
                 val row_key = if static_key: "static::{dispatch_key}" else: dispatch_key
                 if row_key != rkey:
                     continue
                 if consumer_owner_mod != "":
-                    val prov_owner = _hir_symbol_owner_module(provider_module.symbols.symbol_defining_module_scalar_raw(method_symbol.id))
+                    val prov_owner = _hir_symbol_owner_module(provider_symbols.symbol_defining_module_scalar_raw(method_symbol.id))
                     if prov_owner != "" and prov_owner != consumer_owner_mod:
                         continue
                 val raw_row_ret: HirType = self.provider_method_row_return_type[row]
-                val row_ret = self.relocate_provider_type(raw_row_ret, provider_module.symbols)
+                val row_ret = self.relocate_provider_type(raw_row_ret, provider_symbols)
                 match row_ret.kind:
                     case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
                     case _:
@@ -9884,6 +9904,12 @@ impl MirLowering:
                     case _:
                         ()
                 if bin_is_array_eq:
+                    if val element = self.common_element_type_v1(left, left_local, right, right_local):
+                        if self.element_needs_typed_eq_v1(element):
+                            val negate_arrays = match op:
+                                case NotEq: true
+                                case _: false
+                            return self.lower_typed_array_eq_v1(left_local, right_local, element, negate_arrays)
                     val array_eq_local = self.emit_runtime_word_eq(left_local, right_local)
                     match op:
                         case NotEq:
@@ -11407,6 +11433,27 @@ impl MirLowering:
                         match bare_left_type.kind:
                             case HirTypeKind.Named(_, _): nc_inner_opt = Some(bare_left_type)
                             case _: ()
+                var coalesce_erased_type_param: HirType? = None
+                if not coalesce_keep_optional_handle and coalesce_optional_fallback == None and not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local):
+                    if val nc_tp = nc_inner_opt:
+                        val nc_tp_name = self.erased_type_param_name_v1(nc_tp)
+                        var expr_allows_erased_tp = coalesce_missing_type
+                        if not coalesce_missing_type:
+                            if val expr_ann = expr_value.type_:
+                                if self.hir_type_is_bare_type_param(expr_ann):
+                                    expr_allows_erased_tp = true
+                        var right_is_concrete_scalar_or_text_lit = false
+                        match right.kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _):
+                                right_is_concrete_scalar_or_text_lit = true
+                            case HirExprKind.Unary(_, inner_u):
+                                match inner_u.kind:
+                                    case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _):
+                                        right_is_concrete_scalar_or_text_lit = true
+                                    case _: ()
+                            case _: ()
+                        if nc_tp_name != "" and self.current_rti_consumer_params.contains(nc_tp_name) and expr_allows_erased_tp and not right_is_concrete_scalar_or_text_lit:
+                            coalesce_erased_type_param = Some(nc_tp)
                 if val nc_inner_type = nc_inner_opt:
                     if not coalesce_keep_optional_handle:
                         # Bug (native_typed_array_text_element_destroyed_at_store,
@@ -11585,7 +11632,12 @@ impl MirLowering:
                             left_value = left_local
                 elif nc_presence_bit < 0:
                     left_value = self.option_payload_or_self(left_local)
-                    if self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
+                    if coalesce_erased_type_param != None:
+                        # Erased `T? ?? other` inside a generic body: the Some payload
+                        # is already a tagged RuntimeValue (`T` ABI), so keep it tagged
+                        # instead of decoding as i64 (bug native_generic_array_option_of_text_reads_handle_2026-12-23).
+                        ()
+                    elif self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                         left_value = self.decode_runtime_value(left_local, result_type)
                     elif self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
@@ -11691,9 +11743,12 @@ impl MirLowering:
                             else:
                                 right_value = right_local
                     else:
-                        val right_runtime = self.is_runtime_value_local(right_local.id)
-                        if right_runtime:
-                            right_value = self.decode_runtime_value(right_local, result_type)
+                        if coalesce_erased_type_param != None:
+                            right_value = self.box_runtime_value(right_local)
+                        else:
+                            val right_runtime = self.is_runtime_value_local(right_local.id)
+                            if right_runtime:
+                                right_value = self.decode_runtime_value(right_local, result_type)
                     b_right = self.builder
                     b_right.emit_copy(result_local, right_value)
                     b_right.terminate_goto(merge_block)
@@ -11756,6 +11811,9 @@ impl MirLowering:
                         # payload owner. Materialize it on the merged temp so
                         # field/match access keeps its owner.
                         self.remember_local_hir_type(result_local.id, default_owner, 0, 0)
+                if val erased_tp = coalesce_erased_type_param:
+                    self.mark_runtime_value_local(result_local.id)
+                    self.remember_local_hir_type(result_local.id, erased_tp, 0, 0)
                 if result_struct_name != "":
                     self.struct_value_syms[result_local.id] = result_struct_name
 
