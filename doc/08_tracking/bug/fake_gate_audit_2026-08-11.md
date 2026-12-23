@@ -908,3 +908,65 @@ outcome.
   binary, unavailable in this worktree). Execution verification deferred for
   the same reason; every spliced file is byte-identical to a file that passed
   20/20 on hardware.
+
+## 2026-12-23 V2 constant-assertion sweep — wave 7 (lane as7-f, work/as7-f-20261223, Windows host)
+
+TODO 1265 wave 7 — arm-style-literal queue. Worked the wave-6 recorded queue: the
+`auto_coverage_*` family remainder in app / compiler-coverage / lib — 13
+verification-first splices + 2 in-place Z2 conversions (15 files, cap reached).
+
+### Fixed (15 specs, cap reached)
+
+1. `test/01_unit/app/auto_coverage_12_spec.spl` — deferred wave-6 sibling;
+   verification-first splice, provenance = wave-1-fixed
+   `test/01_unit/app/auto_coverage_5_spec.spl` (20/20 PASS on linux_aarch64_gb10
+   hardware, 2026-12-18 note). Twin proof: diff vs fixed `_5` confined to the
+   5 transform blocks (tests 7/8/10/11/15) plus one dead scaffolding line
+   (`var chosen = 1`) inside block 8 — subsumed by the splice. Result
+   byte-identical to fixed `_5` (md5 `51524b75dc80a928669ae3183019ac82`).
+2-13. `test/01_unit/compiler/coverage/auto_coverage_{1..12}_spec.spl` —
+   verification-first splice, same provenance. Twin proofs by md5: the 12
+   pre-fix files form 3 clusters byte-identical to pre-fix app template blobs
+   (`2ce29db7…` = cc 1; `19642e08…` = cc 9; `cce5d4a4…` =
+   cc {2,3,4,5,6,7,8,10,11,12}); each cluster's diff vs fixed `_5` is confined
+   to the 5 transform blocks plus dead scaffolding lines inside those blocks.
+   All 13 spliced files byte-identical to the hardware-verified fixed `_5`.
+14-15. `test/01_unit/lib/auto_coverage_{1,2}_spec.spl` — near-twins, NOT
+   splice-safe (tests 6/16 carry lib-specific inline-loop variants outside the
+   transform blocks). In-place Z2 idiom conversion on the 5 transform blocks
+   only (arm-binding `var chosen/arm/branch/depth` + observed-value assertion),
+   byte-identical to the fixed `_5` template inside those blocks; lib
+   inline-loop variants and all other content preserved. Expected values
+   unchanged (99 / "nil" / "big" / "small" / depth 2). lib 1 vs lib 2 differ
+   only by a dead scaffolding line in block 8, subsumed by the rewrite.
+   150 arm-style literal checks removed across the 15 files (10 each).
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- Manual literal census on touched files: **150 → 0** literal
+  `check(true/false)` (15 × 10). Scanner findings **0 → 0** (arm-style literals
+  were never V2-flagged — same scanner blind spot as wave 6).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `git diff` on the lib files touches only the 5 transform blocks; spliced
+  files are byte-identical to the hardware-verified `_5`; trailing newline
+  preserved.
+
+### Still triaged (remaining queue for wave 8+)
+
+- `lib/auto_coverage_{3..12}` (10 files, 10 arm-style literals each) — same
+  near-twin shape as lib {1,2}; the in-place Z2 conversion on the 5 blocks
+  applies (verify each file's out-of-block variants first).
+- `compiler_core/auto_coverage_{1..12}` (12 files, 10 arm-style literals
+  each) — NOT template twins (backend compile-option specs with real imports);
+  per-example semantic review required, not splice.
+- Arm-style literal residual across the four families, re-measured this wave:
+  **124 files / 3,947** (was 139 / 4,097) — app 25/929, compiler/coverage
+  25/939, compiler_core 39/1,043 (unchanged), lib 35/1,036.
+- 14 `@tag:in-development` compiler_core `branch_coverage_*` files stay
+  blocked (unchanged); none of the 15 wave-7 files carries the tag (verified).
+- Generated manuals under `doc/06_spec/**/auto_coverage_*_spec.md` left stale,
+  matching the wave-1..6 precedent (`spipe-docgen` needs the self-hosted
+  binary, unavailable in this worktree). Execution verification deferred for
+  the same reason; every spliced file is byte-identical to a file that passed
+  20/20 on hardware, and the lib in-place blocks are byte-identical to the
+  same verified template sections.

@@ -23,7 +23,7 @@
 #   OK               exactly one matching sidecar, algorithm == policy
 #   CORRUPT          one sidecar that mismatches / unknown algo / bad width   FAIL
 #   MERGED_UNSEALED  more than one sidecar                      FAIL ("run reseal")
-#   MISSING          policy-listed file with no sidecar         FAIL
+#   MISSING          file a policy row covers, no sidecar       FAIL
 #   RESEAL_NEEDED    OK but algorithm differs from the policy   FAIL
 #   LEGACY           line-1 `#sdn-crc32:` header, matching       accepted (note)
 #   orphan seal      a .csm whose data file is absent            FAIL
@@ -39,6 +39,7 @@
 # Usage:
 #   sh scripts/check/check-sdn-crc32-sealed.shs --rev <sha> [--root <repo>]
 #   sh scripts/check/check-sdn-crc32-sealed.shs --range <base>..<head> [--root <repo>]
+#   sh scripts/check/check-sdn-crc32-sealed.shs --presence <base>..<head> [--root <repo>]
 #   sh scripts/check/check-sdn-crc32-sealed.shs --selftest
 #
 # RANGE MODE (--range): judge the tree at <head>, but FAIL only for sealed files
@@ -47,6 +48,11 @@
 # range did not touch prints `NOTE drift (not in range): <path>` and does not
 # fail: one session that forgets to reseal must not fail every other PR. Use
 # --rev (full mode) on main and in the extended job, where all drift is visible.
+#
+# PRESENCE MODE (--presence): the same range rule, but it only asks whether each
+# policy-covered .sdn the range touches still HAS a seal. No hashing, so it fits
+# the push budget and can block there. A merge that deletes sidecars wholesale
+# (77c51a411d1 dropped 3226 of 3227 bug shards' seals) stops at the push.
 
 set -u
 
@@ -59,10 +65,12 @@ RANGE=""
 ROOT=""
 SELFTEST_ONLY=0
 SKIP_SELFTEST=0
+PRESENCE=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --rev) REV=${2:-}; shift 2 ;;
         --range) RANGE=${2:-}; shift 2 ;;
+        --presence) PRESENCE=1; RANGE=${2:-}; shift 2 ;;
         --root) ROOT=${2:-}; shift 2 ;;
         --selftest) SELFTEST_ONLY=1; shift ;;
         --no-selftest) SKIP_SELFTEST=1; shift ;;
@@ -95,6 +103,17 @@ _scan_hash_list() { # algo outfile listfile
         cat "$_hl_part" >> "$_hl_o" || return 1
     fi
     rm -f "$_hl_part"
+}
+
+# Paths carrying a legacy header anywhere. Reads every .sdn blob, so presence
+# mode asks only once it has found a file without a sidecar.
+_seal_legacy_inventory() {
+    if git -C "$_root" -c core.quotePath=false grep -l '^#sdn-crc32:' "$_tip_oid" -- '*.sdn' > "$_work/headers"; then
+        sed 's/^[^:]*://' "$_work/headers" > "$_work/legacy.txt" || return 1
+    else
+        [ "$?" = 1 ] && [ ! -s "$_work/headers" ] || return 1
+        : > "$_work/legacy.txt" || return 1
+    fi
 }
 
 # Read one immutable commit throughout the scan, even if a branch moves.
@@ -134,14 +153,31 @@ _seal_inventory() {
             print path ".sdn\t" tag
         }
     ' "$_work/all_tree.txt" > "$_work/seals.tsv" || return 1
-    if git -C "$_root" -c core.quotePath=false grep -l '^#sdn-crc32:' "$_tip_oid" -- '*.sdn' > "$_work/headers"; then
-        sed 's/^[^:]*://' "$_work/headers" > "$_work/legacy.txt" || return 1
-    else
-        [ "$?" = 1 ] && [ ! -s "$_work/headers" ] || return 1
-        : > "$_work/legacy.txt" || return 1
-    fi
+    : > "$_work/legacy.txt" || return 1
+    [ "${1:-0}" -eq 1 ] || _seal_legacy_inventory || return 1
     awk '/^    / { sub(/^    /, ""); if (/^#/) next; sub(/,.*/, ""); if ($0 != "" && !/[*?]/) print }' \
         "$_work/policy.sdn" > "$_work/listed.txt" || return 1
+    # A glob row obliges every committed .sdn it covers, matched from any
+    # directory boundary as csm_policy_row_from does. Without this a file whose
+    # sidecar was deleted is in no list, and the scan passes over it.
+    awk '
+        FILENAME == ARGV[1] {
+            if (!/^    /) next
+            sub(/^    /, ""); if (/^#/) next
+            sub(/,.*/, ""); if (!/[*?]/) next
+            ere = ""
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == "*") ere = ere ".*"
+                else if (c == "?") ere = ere "."
+                else if (index(".+^$()|[]{}\\", c) > 0) ere = ere "\\" c
+                else ere = ere c
+            }
+            globs[++n] = "(^|/)" ere "$"
+            next
+        }
+        /\.sdn$/ { for (i = 1; i <= n; i++) if ($0 ~ globs[i]) { print; break } }
+    ' "$_work/policy.sdn" "$_work/all_tree.txt" >> "$_work/listed.txt" || return 1
     cut -f1 "$_work/seals.tsv" > "$_work/owners.txt" || return 1
     LC_ALL=C sort -u "$_work/owners.txt" "$_work/legacy.txt" "$_work/listed.txt" > "$_work/files.txt" || return 1
 }
@@ -149,7 +185,7 @@ _seal_inventory() {
 scan() {
     _root=$1; _rev=$2; _base=${3:-}
     _work=$(csm_mktemp_dir) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
-    _seal_inventory || { _seal_pass_error "cannot enumerate committed seals at $_rev"; return 2; }
+    _seal_inventory 0 || { _seal_pass_error "cannot enumerate committed seals at $_rev"; return 2; }
 
     # Vectorized existence partitioning + one-shot blob checkout (eliminates thousands of git cat-file / show forks)
     mkdir -p "$_work/h" "$_work/tree" || { _seal_pass_error "cannot create scan directories"; return 2; }
@@ -436,6 +472,53 @@ scan() {
     return "$_scan_rc"
 }
 
+# presence_scan <root> <rev> <base>: does every policy-covered .sdn touched by
+# the range still have a sidecar (or a legacy header)? Same verdict contract.
+presence_scan() {
+    _root=$1; _rev=$2; _base=$3
+    _work=$(csm_mktemp_dir) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    _seal_inventory 1 || { _seal_pass_error "cannot enumerate committed seals at $_rev"; return 2; }
+    _presence_judge
+    if [ "$_scan_rc" -eq 1 ]; then
+        _seal_legacy_inventory || { _seal_pass_error "cannot read legacy headers at $_rev"; return 2; }
+        _presence_judge
+    fi
+    case "$_scan_rc:$(tail -n 1 "$_work/verdict")" in
+        "0:PASS — "[1-9]*|"1:FAIL — "[1-9]*|"2:ERROR — nothing was checked "*) ;;
+        *) _seal_pass_error "incomplete presence verdict"; return 2 ;;
+    esac
+    cat "$_work/verdict" || { _seal_pass_error "cannot print verdict"; return 2; }
+    rm -rf "$_work"
+    return "$_scan_rc"
+}
+
+_presence_judge() { # writes $_work/verdict, sets _scan_rc
+    _scan_rc=0
+    awk -v all_scope="$_all_scope" -v at="$_rev" '
+        FILENAME == ARGV[1] { in_scope[$0] = 1; next }
+        FILENAME == ARGV[2] { sealed[$0] = 1; next }
+        FILENAME == ARGV[3] { sealed[$0] = 1; next }
+        FILENAME == ARGV[4] { listed[$0] = 1; next }
+        !($0 in listed) { next }
+        {
+            n++
+            if ($0 in sealed) next
+            if (!all_scope && !($0 in in_scope)) { print "NOTE drift (not in range): " $0 " (no seal)"; next }
+            k++; if (k <= 20) names = names " " $0
+        }
+        END {
+            if (!n) { print "ERROR — nothing was checked (no policy-covered .sdn file at " at ")"; exit 2 }
+            if (k) {
+                print "fix: restore the deleted .csm files, or sh scripts/check/reseal-sdn-crc32.shs <each .sdn>, and commit them"
+                print "FAIL — " n " policy-covered .sdn file(s) checked at " at ", " k " without a seal:" names (k > 20 ? " ..." : "")
+                exit 1
+            }
+            print "PASS — " n " policy-covered .sdn file(s) checked at " at ", 0 in range without a seal"
+        }
+    ' "$_work/scope.txt" "$_work/owners.txt" "$_work/legacy.txt" "$_work/listed.txt" "$_work/all_tree.txt" \
+        > "$_work/verdict" || _scan_rc=$?
+}
+
 # Fixtures are real git repositories scanned by the real scan(), never a mock.
 selftest() {
     _t=$(csm_mktemp_dir) || return 1
@@ -451,7 +534,7 @@ selftest() {
 
     # --- repo A: every offending state in ONE repo (git init is the slow part)
     _mk "$_t/a"; mkdir -p "$_t/a/config/check" "$_t/a/doc"
-    printf 'seal_policy |glob, algo|\n    doc/listed.sdn, crc32\n    doc/policy.sdn, xxh3\n' > "$_t/a/config/check/sdn_seal_policy.sdn"
+    printf 'seal_policy |glob, algo|\n    doc/listed.sdn, crc32\n    doc/policy.sdn, xxh3\n    doc/shard/*.sdn, crc32\n' > "$_t/a/config/check/sdn_seal_policy.sdn"
     # CORRUPT: content changed after sealing
     printf 'bugs |id|\n    a\n' > "$_t/a/doc/corrupt.sdn"; csm_seal_file "$_t/a/doc/corrupt.sdn" crc32 >/dev/null
     printf 'bugs |id|\n    a\n    b\n' > "$_t/a/doc/corrupt.sdn"
@@ -460,6 +543,8 @@ selftest() {
     : > "$_t/a/doc/merged.crc32_00000001.csm"
     # MISSING: policy-listed, no sidecar
     printf 'bugs |id|\n    a\n' > "$_t/a/doc/listed.sdn"
+    # MISSING: a policy GLOB covers the shard, no sidecar (77c51a411d1 lost 3226 so)
+    mkdir -p "$_t/a/doc/shard"; printf 'bugs |id|\n    a\n' > "$_t/a/doc/shard/lost.sdn"
     # unknown algorithm / wrong width fail closed
     printf 'bugs |id|\n    a\n' > "$_t/a/doc/unknown.sdn"; : > "$_t/a/doc/unknown.md5_cbf43926.csm"
     printf 'bugs |id|\n    a\n' > "$_t/a/doc/width.sdn"; : > "$_t/a/doc/width.crc32_cbf4.csm"
@@ -470,15 +555,16 @@ selftest() {
     : > "$_t/a/doc/gone.crc32_00000000.csm"
     _commit "$_t/a"
     _out=$(scan "$_t/a" HEAD); _rc=$?
-    _expect a-verdict "$_rc" 1 "$_out" "FAIL — 8 sealed .sdn file(s) checked at HEAD, 8 stale:"
+    _expect a-verdict "$_rc" 1 "$_out" "FAIL — 9 sealed .sdn file(s) checked at HEAD, 9 stale:"
     for _w in "CORRUPT doc/corrupt.sdn" "MERGED_UNSEALED doc/merged.sdn" "MISSING seal for policy-listed doc/listed.sdn" \
+              "MISSING seal for policy-listed doc/shard/lost.sdn" \
               "CORRUPT doc/unknown.sdn: unknown algorithm" "CORRUPT doc/width.sdn: wrong digest width" \
               "RESEAL_NEEDED doc/policy.sdn" "CORRUPT doc/badold.sdn" "orphan seal (data file absent): doc/gone.sdn"; do
         case "$_out" in *"$_w"*) ;; *) echo "selftest FAIL a: missing report '$_w'"; _fails=$((_fails + 1)) ;; esac
     done
 
     # --- repo B: every accepted state; the verdict must be PASS
-    _mk "$_t/b"; mkdir -p "$_t/b/doc" "$_t/b/config/check"
+    _mk "$_t/b"; mkdir -p "$_t/b/doc" "$_t/b/other" "$_t/b/config/check"
     printf 'seal_policy |glob, algo|
     doc/x3.sdn, xxh3
     doc/b3.sdn, blake3
@@ -496,7 +582,7 @@ selftest() {
     if { [ "${SDN_SEAL_HASHER:-}" = simple ] || csm_native_hasher blake3; } && csm_hasher_kat blake3 2>/dev/null; then csm_seal_file "$_t/b/doc/b3.sdn" blake3 >/dev/null
     else rm -f "$_t/b/doc/b3.sdn"; _nb=5; echo "selftest NOTE: blake3 fixture skipped (no b3sum / CLI hasher here)" >&2; fi
     printf 'bugs |id, status|\n    a, open\n' > "$_t/b/doc/good.sdn"; csm_seal_file "$_t/b/doc/good.sdn" crc32 >/dev/null
-    printf 'bugs |id, status|\n    d, open\n' > "$_t/b/doc/unsealed.sdn"
+    printf 'bugs |id, status|\n    d, open\n' > "$_t/b/other/unsealed.sdn"
     # CRLF content verifies against the LF seal
     printf 'bugs |id|\n    a\n' > "$_t/b/doc/crlf.sdn"; csm_seal_file "$_t/b/doc/crlf.sdn" crc32 >/dev/null
     printf 'bugs |id|\r\n    a\r\n' > "$_t/b/doc/crlf.sdn"
@@ -508,7 +594,7 @@ selftest() {
     _lc=$(gzip -c -n < "$_t/b/body" | tail -c 8 | head -c 4 | od -An -tu4 | tr -d ' \n')
     { printf '#sdn-crc32:%s\n' "$_lc"; cat "$_t/b/body"; } > "$_t/b/doc/legacy.sdn"; rm "$_t/b/body"
     # a header that is not on line 1 does not seal the file
-    printf 'bugs |id|\n#sdn-crc32:5\n    a\n' > "$_t/b/doc/later.sdn"
+    printf 'bugs |id|\n#sdn-crc32:5\n    a\n' > "$_t/b/other/later.sdn"
     _commit "$_t/b"
     _out=$(scan "$_t/b" HEAD); _rc=$?
     _expect b-pass "$_rc" 0 "$_out" "PASS — $_nb sealed .sdn file(s) checked at HEAD, 0 stale"
@@ -547,6 +633,22 @@ selftest() {
     _out=$(scan "$_t/d" HEAD "$_d3"); _rc=$?
     _expect d-csm-only "$_rc" 1 "$_out" "CORRUPT doc/ok.sdn"
     case "$_out" in *"stale: doc/ok.sdn"*) ;; *) echo "selftest FAIL d-csm-only: resealed drift.sdn should be clean, ok.sdn corrupt only"; _fails=$((_fails + 1)) ;; esac
+    # a range that only DELETES the sidecar of a glob-policy shard fails
+    csm_seal_file "$_t/d/doc/ok.sdn" crc32 >/dev/null; _commit "$_t/d"; _d5=$(git -C "$_t/d" rev-parse HEAD)
+    rm -f "$_t/d/doc/ok".crc32_*.csm; _commit "$_t/d"
+    _out=$(scan "$_t/d" HEAD "$_d5"); _rc=$?
+    _expect d-csm-deleted "$_rc" 1 "$_out" "MISSING seal for policy-listed doc/ok.sdn"
+    _out=$(presence_scan "$_t/d" HEAD "$_d5"); _rc=$?
+    _expect d-presence-deleted "$_rc" 1 "$_out" "2 policy-covered .sdn file(s) checked at HEAD, 1 without a seal: doc/ok.sdn"
+    _out=$(presence_scan "$_t/d" HEAD HEAD); _rc=$?     # the same loss, outside the range
+    { printf '#sdn-crc32:%s\n' "$_lc"; printf 'bugs |id|\n    a\n'; } > "$_t/d/doc/ok.sdn"; _commit "$_t/d"
+    _out2=$(presence_scan "$_t/d" HEAD "$_d5"); _expect d-presence-legacy "$?" 0 "$_out2" "0 in range without a seal"
+    git -C "$_t/d" revert -n HEAD >/dev/null 2>&1; _commit "$_t/d"
+    _expect d-presence-note "$_rc" 0 "$_out" "NOTE drift (not in range): doc/ok.sdn (no seal)"
+    _out=$(presence_scan "$_t/d" "$_d5" "$_d3"); _rc=$?
+    _expect d-presence-pass "$_rc" 0 "$_out" "PASS — 2 policy-covered .sdn file(s) checked"
+    _out=$(presence_scan "$_t/c" HEAD HEAD); _rc=$?
+    _expect c-presence-empty "$_rc" 2 "$_out" "ERROR — nothing was checked"
     # a changed policy puts every file in scope
     _d4=$(git -C "$_t/d" rev-parse HEAD)
     csm_seal_file "$_t/d/doc/ok.sdn" crc32 >/dev/null; printf 'bugs |id|\n    zz\n' > "$_t/d/doc/ok.sdn"
@@ -558,7 +660,7 @@ selftest() {
 
     rm -rf "$_t"
     [ "$_fails" -eq 0 ] || { echo "selftest: $_fails fixture(s) failed"; return 1; }
-    echo "selftest: 4 repos, 16 states + 7 range cases passed"
+    echo "selftest: 4 repos, 17 states + 8 range cases + 5 presence cases passed"
 }
 
 if [ "$SKIP_SELFTEST" -eq 0 ]; then
@@ -593,6 +695,11 @@ fi
 if [ -z "$ROOT" ]; then
     ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=""
     [ -n "$ROOT" ] || { echo "ERROR — nothing was checked (not inside a git repository and no --root)"; exit 2; }
+fi
+if [ "$PRESENCE" -eq 1 ]; then
+    [ -n "$RANGE_BASE" ] || { echo "ERROR — nothing was checked (--presence needs <base>..<head>)"; exit 2; }
+    presence_scan "$ROOT" "$REV" "$RANGE_BASE"
+    exit $?
 fi
 scan "$ROOT" "$REV" "${RANGE_BASE:-}"
 exit $?
