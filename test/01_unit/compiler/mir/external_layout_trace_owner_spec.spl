@@ -1,0 +1,69 @@
+"""An external layout trace names the module that declares the type.
+
+Reproducer for `external_layout_trace_takes_first_owner_by_leaf_2026-12-23`:
+a type whose declaring module registers no composite layout was traced to
+whichever other module has a struct of the same name.
+@req: REQ-SSPEC-UNIT
+@cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val STRUCT_SHAPE = "pub struct Shape:\n    tag: u8\n    value: i64\n"
+val ENUM_SHAPE = "pub enum Shape:\n    Round\n    Flat\n"
+val CONSUMER = "use lib.dep.\{Shape}\n\nfn accept(value: Shape) -> Shape:\n    value\n"
+
+# "owner::type#owner_count" of every trace; `dep` is imported, `other` is not.
+fn traces(dep: text, other: text, prescan_dep: bool) -> [text]:
+    traces_of(CONSUMER, dep, other, prescan_dep)
+
+fn traces_of(consumer: text, dep: text, other: text, prescan_dep: bool) -> [text]:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.dep"] = parse_full_frontend(dep, "lib/dep.spl", "lib.dep", log)
+    modules["lib.other"] = parse_full_frontend(other, "lib/other.spl", "lib.other", log)
+    val consumer_ast = parse_full_frontend(consumer, "app/main.spl", "app.main", log)
+    val sources = [SourceFile(path: "lib/dep.spl", content: dep, module_name: "lib.dep"),
+        SourceFile(path: "lib/other.spl", content: other, module_name: "lib.other")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var dep_lowering = hirlowering_for_module("lib/dep.spl", surfaces)
+    var other_lowering = hirlowering_for_module("lib/other.spl", surfaces)
+    var consumer_lowering = hirlowering_for_module("app/main.spl", surfaces)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["other"] = other_lowering.lower_module(modules["lib.other"])
+    val dep_hir = dep_lowering.lower_module(modules["lib.dep"])
+    if prescan_dep: prescan["dep"] = dep_hir
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    prescan["consumer"] = consumer_hir
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    for key in prescan.keys():
+        mir_lowering.prescan_module_struct_names(prescan, key)
+    var out: [text] = []
+    for error in consumer_lowering.errors: out.push("HIR " + error.message)
+    for trace in mir_lowering.lower_module(consumer_hir).external_layout_traces:
+        out.push("{trace.owner_module_id}::{trace.type_id}#{trace.owner_count}")
+    out
+
+describe "external layout trace owner":
+    it "does not trace an imported enum to another module's struct":
+        expect(traces(ENUM_SHAPE, STRUCT_SHAPE, true)).to_equal([])
+
+    it "traces an imported struct to its own module beside a namesake":
+        expect(traces(STRUCT_SHAPE, "pub struct Shape:\n    other: text\n", true)).to_equal(["lib.dep::Shape#1"])
+
+    it "does not trace a struct without a registered layout to a namesake":
+        expect(traces(STRUCT_SHAPE, "pub struct Shape:\n    other: text\n", false)).to_equal([])
+
+    it "does not trace the consumer's own enum to another module's struct":
+        val consumer = ENUM_SHAPE + "\nfn accept(value: Shape) -> Shape:\n    value\n"
+        expect(traces_of(consumer, "pub fn unused() -> i64: 0\n", STRUCT_SHAPE, true)).to_equal([])
