@@ -5,6 +5,7 @@
 # For compiled mode with JIT, prefer JitInterpreterBackend from jit_interpreter.spl.
 # Function calls, builtins, and SFFI conversion are in interpreter_calls.spl
 
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement}
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind, SymbolId}
 use compiler.hir.hir_definitions.{hir_contextual_integer_literal_value, hir_contextual_integer_fits}
@@ -485,46 +486,48 @@ impl InterpreterBackendImpl:
                 val g_fv2: FunctionValue = FunctionValue(symbol: fsym, name: f.name, owner: Some(module))
                 ctx.env.define_global(f.name, Value.Function(g_fv2))
 
-        # Module-level `val`/`var` (imported providers first, then the entry
-        # module): without a binding a NamedVar read fell back to a Function
-        # value, so `_aggregate_ledger_paths.len()` in std.spec failed with
-        # "unresolved method call: len (receiver kind function)".
-        # Providers come in Dict order, not import order: std.spec's
-        # `val _dir_prevention_armed = _dir_prevention_init()` read
-        # dir_prevention's DIR_PREVENTION_ENV before that module was bound, got
-        # a Function fallback, and every spec died ("env_get requires string
-        # name"). A provider whose initializer fails is retried from the
-        # failing constant after the others bind, until no pass makes progress.
-        # A failing constant is skipped within a pass so later ones (which it
-        # may reference, `val A = B + 1; val B = 41`) bind first. The main
-        # module takes part last-in-order, evaluated in its own ctx.
+        # Module-level `val`/`var` and top-level statements, in the shared
+        # initialization order: without a binding a NamedVar read fell back to
+        # a Function value, so `_aggregate_ledger_paths.len()` in std.spec
+        # failed with "unresolved method call: len (receiver kind function)".
+        # A `val` that fails is retried after the others bind (it may name a
+        # later one, `val A = B + 1; val B = 41`, or one of a module in an
+        # import cycle), until no pass makes progress. A statement waits for
+        # every earlier initializer and is never retried: its effects happen
+        # once. The rest of its module waits with it; when nothing else makes
+        # progress, one `val` behind a waiting statement is bound early
+        # (`val a = b + 1; note(a); val b = 41`), but only one whose value no
+        # statement can change; any other stays an error. The main module
+        # comes last, evaluated in its own ctx.
+        val imported: [HirModule] = if has_providers: providers.values() else: []
         var pending: [HirModule] = []
-        var pending_left: [[i64]] = []
-        if has_providers:
-            for pm2_ in providers.values():
-                val pm2: HirModule = pm2_
-                if pm2.name != module.name:
-                    val pm_cidxs = interp_const_indexes(pm2)
-                    if pm_cidxs.len() > 0:
-                        pending.push(pm2)
-                        pending_left.push(pm_cidxs)
-        val entry_cidxs = interp_entry_const_indexes(module, script_replayed)
-        if entry_cidxs.len() > 0:
-            pending.push(module)
-            pending_left.push(entry_cidxs)
+        var pending_left: [[HirConst]] = []
+        for step_ in hir_module_initializations_in_order(module, imported):
+            val step: ModuleInitialization = step_
+            val pm2: HirModule = step.module
+            if step.unmatched_import != "":
+                return Err(BackendError.runtime_error("the statements of module `{pm2.name}` would not run: `use {step.unmatched_import}` was not resolved to it", None))
+            var left0: [HirConst] = step.initializers
+            if pm2.name == module.name:
+                left0 = interp_entry_initializers(left0, script_replayed)
+            if left0.len() > 0:
+                pending.push(pm2)
+                pending_left.push(left0)
         var progress = true
-        while pending.len() > 0 and progress:
+        var bind_early = false
+        while pending.len() > 0 and (progress or not bind_early):
+            bind_early = not progress
             progress = false
             var next: [HirModule] = []
-            var next_left: [[i64]] = []
+            var next_left: [[HirConst]] = []
             var pi = 0
             while pi < pending.len():
                 val pm3: HirModule = pending[pi]
-                val left: [i64] = pending_left[pi]
+                val left: [HirConst] = pending_left[pi]
                 # Evaluate in the module's own scope: its initializers name
                 # its structs and functions.
                 val ectx = if pm3.name == module.name: ctx else: self.module_context(pm3, ctx)
-                val still: [i64] = self.bind_module_constants_pass(pm3, ectx, ctx, left)
+                val still: [HirConst] = self.run_module_initializers(left, ectx, ctx, next.len() > 0, bind_early and not progress)?
                 if still.len() < left.len():
                     progress = true
                 if still.len() > 0:
@@ -537,48 +540,72 @@ impl InterpreterBackendImpl:
             # No progress: surface the first remaining failure.
             val stuck: HirModule = pending[0]
             val sctx = if stuck.name == module.name: ctx else: self.module_context(stuck, ctx)
-            self.bind_module_constants_at(stuck, sctx, ctx, pending_left[0][0])?
+            self.run_module_initializer(pending_left[0][0], sctx, ctx)?
         Ok(ctx)
 
-    fn bind_module_constants_pass(m: HirModule, eval_ctx: EvalContext, ctx: EvalContext, left: [i64]) -> [i64]:
-        """Try to bind each constant of `m` whose index is in `left`; returns
-        the indexes whose initializer failed this pass (retry later)."""
-        var still: [i64] = []
-        var idx: i64 = 0
-        for c_ in m.constants.values():
-            if left.contains(idx):
-                val c: HirConst = c_
-                val has_declared_const = interp_local_annotation_state(eval_ctx.module, c.symbol) != 0
-                if has_declared_const:
-                    match self.validate_contextual_integer_slot(c.value, c.type_, eval_ctx):
-                        case Err(_):
-                            still.push(idx)
-                            idx = idx + 1
-                            continue
-                        case Ok(_): ()
-                match self.eval_expr(c.value, eval_ctx):
-                    case Ok(cv):
-                        val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: None
-                        ctx.env.define_global(c.name, if tracked_const.is_some(): interp_narrow_init(c.value, cv, tracked_const.unwrap()) else: cv)
-                        ctx.env.set_global_declared_type(c.name, tracked_const)
-                    case Err(_): still.push(idx)
-            idx = idx + 1
-        still
+    fn run_module_initializers(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool, bind_early: bool) -> Result<[HirConst], BackendError>:
+        """Run the initializers in `left`; returns those to try again. With
+        `bind_early` the first `val` behind a waiting statement whose value no
+        statement can change is bound too."""
+        var still: [HirConst] = []
+        var statement_waits = false
+        var early = bind_early
+        for c_ in left:
+            val c: HirConst = c_
+            if statement_waits:
+                var bound = false
+                if early and not c.is_mutable and not initializer_is_statement(c.name) and self.is_free_of_statements(c.value, eval_ctx):
+                    bound = self.run_module_initializer(c, eval_ctx, ctx).is_ok()
+                    early = not bound
+                if not bound:
+                    still.push(c)
+            elif initializer_is_statement(c.name):
+                if earlier_pending or still.len() > 0:
+                    statement_waits = true
+                    still.push(c)
+                else:
+                    self.eval_expr(c.value, eval_ctx)?
+            else:
+                match self.run_module_initializer(c, eval_ctx, ctx):
+                    case Ok(_): ()
+                    case Err(_): still.push(c)
+        Ok(still)
 
-    fn bind_module_constants_at(m: HirModule, eval_ctx: EvalContext, ctx: EvalContext, at: i64) -> Result<(), BackendError>:
-        """Re-evaluate constant `at` of `m` to surface its error."""
-        var idx: i64 = 0
-        for c_ in m.constants.values():
-            if idx == at:
-                val c: HirConst = c_
-                val has_declared_const = interp_local_annotation_state(eval_ctx.module, c.symbol) != 0
-                if has_declared_const:
-                    self.validate_contextual_integer_slot(c.value, c.type_, eval_ctx)?
-                val cv: Value = self.eval_expr(c.value, eval_ctx)?
-                val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: None
-                ctx.env.define_global(c.name, if tracked_const.is_some(): interp_narrow_init(c.value, cv, tracked_const.unwrap()) else: cv)
-                ctx.env.set_global_declared_type(c.name, tracked_const)
-            idx = idx + 1
+    fn is_free_of_statements(value: HirExpr, eval_ctx: EvalContext) -> bool:
+        """`value` is made of literals and of numbers, bools and texts in bound
+        `val`s of the module, so it is the same before and after a statement."""
+        match value.kind:
+            case HirExprKind.IntLit(_, _): true
+            case HirExprKind.FloatLit(_, _): true
+            case HirExprKind.BoolLit(_): true
+            case HirExprKind.StringLit(_, interpolations): (interpolations ?? []).len() == 0
+            case HirExprKind.Unary(_, operand): self.is_free_of_statements(operand, eval_ctx)
+            case HirExprKind.Binary(_, left, right):
+                self.is_free_of_statements(left, eval_ctx) and self.is_free_of_statements(right, eval_ctx)
+            case HirExprKind.NamedVar(_, name):
+                var fixed = false
+                for c_ in eval_ctx.module.constants.values():
+                    val c: HirConst = c_
+                    fixed = fixed or (c.name == name and not c.is_mutable)
+                if not fixed:
+                    return false
+                match self.eval_expr(value, eval_ctx):
+                    case Ok(Value.Int(_)): true
+                    case Ok(Value.Float(_)): true
+                    case Ok(Value.Bool(_)): true
+                    case Ok(Value.String(_)): true
+                    case _: false
+            case _: false
+
+    fn run_module_initializer(c: HirConst, eval_ctx: EvalContext, ctx: EvalContext) -> Result<(), BackendError>:
+        """Bind the `val`/`var` `c` to the value of its initializer."""
+        val has_declared_const = interp_local_annotation_state(eval_ctx.module, c.symbol) != 0
+        if has_declared_const:
+            self.validate_contextual_integer_slot(c.value, c.type_, eval_ctx)?
+        val cv: Value = self.eval_expr(c.value, eval_ctx)?
+        val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: None
+        ctx.env.define_global(c.name, if tracked_const.is_some(): interp_narrow_init(c.value, cv, tracked_const.unwrap()) else: cv)
+        ctx.env.set_global_declared_type(c.name, tracked_const)
         Ok(())
 
     fn process_function(fn_: HirFunction) -> Result<BackendResult, BackendError>:
@@ -1053,21 +1080,13 @@ fn interp_script_replayed_starts(module: HirModule, entry_fn: text, entry_idx: I
             case _: ()
     replayed
 
-fn interp_entry_const_indexes(module: HirModule, replayed: Dict<text, i64>) -> [i64]:
-    """Indexes of `module.constants` not replayed by synthetic script `main`."""
-    if replayed.len() == 0:
-        return interp_const_indexes(module)
-    var out: [i64] = []
-    var idx: i64 = 0
-    for c_ in module.constants.values():
+fn interp_entry_initializers(all: [HirConst], replayed: Dict<text, i64>) -> [HirConst]:
+    """`all` without the bindings that synthetic script `main` replays."""
+    var out: [HirConst] = []
+    for c_ in all:
         val c: HirConst = c_
-        var skip_replayed = false
-        if replayed.has(c.name):
-            if replayed[c.name] == c.span.start:
-                skip_replayed = true
-        if not skip_replayed:
-            out.push(idx)
-        idx = idx + 1
+        if (replayed.get(c.name) ?? -1) != c.span.start:
+            out.push(c)
     out
 
 # ============================================================================

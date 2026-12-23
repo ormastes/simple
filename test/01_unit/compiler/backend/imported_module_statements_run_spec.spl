@@ -1,0 +1,174 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# doc/08_tracking/bug/db/imported_module_statements_silently_lost_2026-12-23.sdn
+#
+# The top-level statements of an imported module run once, when the module is
+# initialised, in the order of the imports and before `main`. The expected
+# texts are the output of the Rust seed for the same files:
+#   simple run test/fixtures/compiler/import_init_order/diamond_main.spl
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val DIR = "test/fixtures/compiler/import_init_order"
+val PREFIX = "test.fixtures.compiler.import_init_order."
+
+# Lowers each file with the surfaces of all; an error text or "". A second
+# entry for a file is another name of it.
+fn lower_together(sources: [SourceFile], lowered: Dict<text, HirModule>) -> (Dict<text, HirModule>, text):
+    val log = Logger(level: 0)
+    var out = lowered
+    var modules: Dict<text, ParserModule> = {}
+    for source_ in sources:
+        val source: SourceFile = source_
+        modules[source.module_name] = parse_full_frontend(source.content, source.path, source.module_name, log)
+        if parser_has_errors(): return (out, "parse error in {source.module_name}: {parser_get_errors().join(" ")}")
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var paths: [text] = []
+    for source_ in sources:
+        val source: SourceFile = source_
+        if paths.contains(source.path): continue
+        paths.push(source.path)
+        var lowering = hirlowering_for_module(source.path, surfaces)
+        val module = lowering.lower_parser_module_unstub(modules[source.module_name], out.len() == 0)
+        for error in lowering.errors:
+            match error.kind:
+                case LoweringErrorKind.Recovered: ()
+                case _: return (out, "hir error in {source.module_name}: {error.message}")
+        out[source.module_name] = module
+    (out, "")
+
+# Runs `names[0]` with the others as its imports; the value of its `main`.
+fn run_files(names: [text]) -> text:
+    var sources: [SourceFile] = []
+    for name in names:
+        # `main` returns the journal instead of printing it.
+        val content = file_read("{DIR}/{name}.spl").replace("print journal()", "journal()")
+        sources.push(SourceFile(path: "{DIR}/{name}.spl", content: content, module_name: PREFIX + name))
+    val none: Dict<text, HirModule> = {}
+    val (lowered, problem) = lower_together(sources, none)
+    if problem != "": return problem
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[PREFIX + names[0]], none, lowered):
+        case Ok(BackendResult.Value(Value.String(value))): value
+        case Ok(BackendResult.Value(value)): "value:" + value.to_text()
+        case Ok(_): "no value"
+        case Err(error): "error: " + error.message
+
+# How many initializers of `steps` run when `use_line` is all that names it.
+# It has a `val` and a statement.
+fn steps_run(use_line: text) -> i64:
+    val content = "fn one() -> i64: 1\nval kept = one()\none()\n"
+    val path = "src/compiler/10.frontend/core/steps.spl"
+    # The driver enters such a file under both names, too.
+    val sources = [
+        SourceFile(path: "src/app/entry.spl", content: use_line + "\nfn main(): 1\n", module_name: "app.entry"),
+        SourceFile(path: path, content: content, module_name: "compiler.frontend.core.steps"),
+        SourceFile(path: path, content: content, module_name: "compiler.core.steps")]
+    val none: Dict<text, HirModule> = {}
+    val (lowered, problem) = lower_together(sources, none)
+    if problem != "":
+        print problem
+        return -1
+    for step_ in hir_module_initializations_in_order(lowered["app.entry"], [lowered["compiler.frontend.core.steps"]]):
+        val step: ModuleInitialization = step_
+        if step.module.name.ends_with("steps"): return step.initializers.len()
+    0
+
+fn hir_of(name: text, content: text) -> HirModule:
+    val parsed = parse_full_frontend(content, "{name}.spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename("{name}.spl")
+    lowering.lower_parser_module_unstub(parsed, false)
+
+fn block(name: text) -> text: "{name} first;{name} checked;{name} last;"
+
+describe "statements of an imported module":
+    it "run once per module, imports first":
+        val expected = block("leaf_c") + block("leaf_d") + block("mid_b") + block("mid_a") + "entry of mid_b and mid_a;main;"
+        expect(run_files(["diamond_main", "journal", "mid_a", "mid_b", "leaf_d", "leaf_c"])).to_equal(expected)
+        # The order in which the modules were loaded does not matter.
+        expect(run_files(["diamond_main", "leaf_c", "leaf_d", "mid_b", "mid_a", "journal"])).to_equal(expected)
+
+    it "run once in modules that import each other":
+        val expected = block("ring_a") + block("ring_b") + "entry of ring_b;main;"
+        expect(run_files(["ring_main", "journal", "ring_b", "ring_a"])).to_equal(expected)
+
+    it "stop the program when an assert is false":
+        expect(run_files(["failing_main", "journal", "failing", "leaf_c"])).to_contain("assertion failed")
+
+    it "assign to the variables of their module before the importer reads them":
+        val expected = "configured 70 308; configured 70 308;"
+        expect(run_files(["totals_main", "journal", "totals", "totals_with_main"])).to_equal(expected)
+        expect(run_files(["totals_main", "totals_with_main", "totals", "journal"])).to_equal(expected)
+
+    it "run in the modules that a use names, in any of its forms":
+        # reach_in_method and reach_in_function are named only by a `use` in a
+        # function: they run after the others. reach_stray is loaded, but named by nothing.
+        val names = ["reach_main", "reach_stray", "reach_in_function", "reach_in_method", "reach_lazily", "reach_dotted", "reach_aliased", "reach_whole", "journal"]
+        expect(run_files(names)).to_equal("whole;aliased;dotted;lazily;in_method;in_function;main dotted;")
+
+    it "run in a library module that is named without its tier":
+        val library = hir_of("std.nogc_sync_mut.steps", "fn one() -> i64: 1\none()\n")
+        val stray = hir_of("std.nogc_sync_mut.stray", "fn one() -> i64: 1\nval kept = 2\none()\n")
+        val entry = hir_of("app.entry", "use std.steps\nfn main(): 1\n")
+        var sizes: [text] = []
+        for step_ in hir_module_initializations_in_order(entry, [stray, library]):
+            val step: ModuleInitialization = step_
+            sizes.push("{step.module.name} {step.initializers.len()}")
+        # `stray` binds `kept` and does not call `one`.
+        expect(sizes.join(", ")).to_equal("std.nogc_sync_mut.steps 1, std.nogc_sync_mut.stray 1, app.entry 0")
+
+    it "keep the source order when an initializer has to wait":
+        # The seed refuses this program: it does not retry `needed`.
+        val names = ["waits_main", "journal", "waits_first", "waits_second"]
+        expect(run_files(names)).to_equal("second 8;second last;first;main;")
+
+    it "keep their order when a val needs one that is bound after them":
+        expect(run_files(["later_main", "journal", "later"])).to_equal("later 42;then;main 42;")
+
+    it "are not overtaken by a val that may depend on them":
+        # The seed reads 0 for `part` and `half` here.
+        expect(run_files(["early_main", "journal", "early"])).to_equal("seen 1 sum 42;main 1;")
+        # What cannot be ordered is an error, never a value.
+        expect(run_files(["undecided_main", "journal", "undecided"])).to_start_with("error: ")
+
+    it "run in a module that is named by a shorter path":
+        for use_line in ["use compiler.frontend.core.steps as steps", "use compiler.core.steps as steps", "use compiler.core.steps.*", "use compiler.core.steps", "use compiler.core.steps.\{one\}", "use compiler.core.steps.one"]:
+            expect("{use_line}: {steps_run(use_line)}").to_equal("{use_line}: 2")
+
+    it "do not make the use of a function an import of its module":
+        val entry = hir_of("app.entry", "use std.steps\nfn never():\n    use std.more\nfn main(): 1\n")
+        var paths: [text] = []
+        for import_ in entry.imports:
+            paths.push(import_.module_path)
+        expect(paths.join(" ")).to_equal("std.steps")
+        expect(entry.initialization_imports.join(" ")).to_equal("std.steps std.more")
+
+    it "do the same when the file is the entry of the program":
+        val expected = "one;grown 105 50;end 106;"
+        expect(run_files(["both_ways", "journal"])).to_equal(expected)
+        expect(run_files(["both_ways_main", "both_ways", "journal"])).to_equal(expected)
+
+    it "are an error when their module cannot be matched with its use":
+        # Without module surfaces `compiler.core` is only a name.
+        val entry = hir_of("app.entry", "use compiler.core.steps\nfn main(): 1\n")
+        val steps = hir_of("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
+        val none: Dict<text, HirModule> = {}
+        match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(entry, none, {"app.entry": entry, "compiler.frontend.core.steps": steps}):
+            case Ok(_): expect("ran").to_equal("an error")
+            case Err(error): expect(error.message).to_contain("compiler.frontend.core.steps")
+
+    it "are an error when the parser does not know their kind":
+        # The seed runs a top-level `loop:`; see
+        # doc/08_tracking/bug/db/toplevel_loop_and_with_refused_2026-12-23.sdn
+        expect(run_files(["looping_main", "journal", "looping"])).to_contain("import_init_order.looping: ")
