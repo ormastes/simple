@@ -101,3 +101,12 @@ full run was not repeated. Native timing remains open.
   refuses `unwrap().value?.rendered_size` (70:55) and `unwrap().value?.bytes` (145:24)
   as fields of an erased generic value, and three lambdas (56:42, 57:76, 110:83).
 - Still `verification_pending`: the native criterion needs those lowering faults fixed.
+
+## 2026-12-23 macOS, native run after the lowering fixes
+
+- Compiler: release `99b482682fd` plus PR #19996, LLVM. The spec builds and runs in 3.68 s
+  at 173.6 MB. 1 of 4 cases passes, so the time limit is no longer the problem.
+- Cause 1: `to_equal(nil)` in the `std.spec` library rejects `None`. The seed has its own
+  matcher, which accepts it, so the interpreter run passes. Fixed in `_check_equal`: a native
+  probe spec fails `None` against `nil` before the change and passes after it.
+- Cause 2: text fields read from the store (`content_digest`) print as raw numbers. Not found yet.
