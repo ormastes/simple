@@ -1,0 +1,139 @@
+# @tag: unit, text, font
+# @cover src/lib/nogc_sync_mut/text_layout/ui_symbol_glyph.spl 90%
+#
+# The check mark of a checked box in the Draw IR lanes. Nunito has no U+2713,
+# and the glyph fell through to the built-in bitmap placeholder, a box. It is
+# drawn as strokes, with no font, as the raster page painter does. The sums are
+# from an independent model of that painter. ui_symbol_glyph_raster_parity_spec.spl
+# compares the two; it is apart because it needs the whole web renderer.
+
+use std.spec.*
+use std.nogc_sync_mut.text_layout.font_types.{CachedGlyph, FontRenderQuad}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size}
+use std.nogc_sync_mut.text_layout.ui_symbol_glyph.{ui_symbol_is, ui_symbol_advance_milli, ui_symbol_glyph}
+
+fn face_at(weight: i64) -> text:
+    "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf@wght=" + weight.to_string()
+
+fn renderer_at(weight: i64, lcd: bool) -> FontRenderer:
+    var r = FontRenderer.new()
+    expect(r.try_load_runtime_ttf(face_at(weight))).to_equal(true)
+    r.set_lcd_text(lcd)
+    r
+
+fn ink_sum(g: CachedGlyph) -> i64:
+    var sum: i64 = 0
+    for v in g.pixels:
+        sum = sum + (v as i64)
+    sum
+
+fn stage(mut r: FontRenderer, content: text, size: i32) -> [FontRenderQuad]:
+    val advances = r.measure_text_advances(content, size)
+    val count = r.stage_text_with_advances_configured(content, advances, 0xFF000000u32, font_render_config_default_for_size(size))
+    expect(count > 0).to_equal(true)
+    r.staged_quads
+
+fn quad_of(quads: [FontRenderQuad], cp: i32) -> i64:
+    var i: i64 = 0
+    while i < quads.len():
+        if quads[i].codepoint == cp:
+            return i
+        i = i + 1
+    -1
+
+# Pixels of the quad's atlas cell that differ from `g`, or -1 for another size.
+fn cell_difference(r: FontRenderer, q: FontRenderQuad, g: CachedGlyph) -> i64:
+    if q.width != g.width or q.height != g.height or q.atlas_x < 0:
+        return -1
+    val words = r.atlas_live.pixels
+    var wrong: i64 = 0
+    var y: i64 = 0
+    while y < (g.height as i64):
+        var x: i64 = 0
+        while x < (g.width as i64):
+            val word = words[((q.atlas_y as i64) + y) * 1024 + (q.atlas_x as i64) + x]
+            val have = ((word >> 24) & 255u32) as i64
+            val want = g.pixels[y * (g.width as i64) + x] as i64
+            if have != want:
+                wrong = wrong + 1
+            x = x + 1
+        y = y + 1
+    wrong
+
+describe "UI symbols without a font glyph":
+    it "draws the shape of each symbol":
+        val sizes: [i32] = [12, 16, 21, 28]
+        val sums: [i64] = [4658, 8292, 14168, 25331]
+        val lefts: [i32] = [-2, -2, -2, -2]
+        val widths: [i32] = [13, 16, 20, 25]
+        val heights: [i32] = [12, 15, 20, 25]
+        var i: i64 = 0
+        while i < 4:
+            val g = ui_symbol_glyph(0x2713, sizes[i])
+            expect(ink_sum(g)).to_equal(sums[i])
+            expect(g.bearing_x).to_equal(lefts[i])
+            expect(g.width).to_equal(widths[i])
+            expect(g.height).to_equal(heights[i])
+            i = i + 1
+        val cps: [i32] = [0x2713, 0x2714, 0x2715, 0x00D7, 0x2022, 0x25B2, 0x25B4, 0x25B6, 0x25B8, 0x25BC, 0x25BE, 0x25C0, 0x25C2]
+        val at16: [i64] = [8292, 11530, 13454, 10920, 5320, 9644, 5240, 9446, 5124, 9242, 4968, 9446, 5124]
+        var k: i64 = 0
+        while k < 13:
+            expect(ui_symbol_is(cps[k])).to_equal(true)
+            expect(ink_sum(ui_symbol_glyph(cps[k], 16))).to_equal(at16[k])
+            k = k + 1
+
+    it "draws nothing for another codepoint":
+        expect(ui_symbol_is(0x2716)).to_equal(false)
+        expect(ui_symbol_glyph(0x2716, 16).width).to_equal(0)
+        expect(ui_symbol_glyph(0x2713, 0).width).to_equal(0)
+
+    it "takes three quarters of an em and at least six pixels":
+        expect(ui_symbol_advance_milli(12)).to_equal(9000)
+        expect(ui_symbol_advance_milli(21)).to_equal(15750)
+        expect(ui_symbol_advance_milli(6)).to_equal(6000)
+
+    it "puts the check mark into a run whose font lacks it":
+        val sizes: [i32] = [12, 16, 21, 28, 64]
+        for weight in [400, 700]:
+            for lcd in [false, true]:
+                for size in sizes:
+                    var r = renderer_at(weight, lcd)
+                    expect(r.selected_face_has_glyph(0x2713)).to_equal(false)
+                    expect(r.get_glyph_advance_milli(0x2713, size)).to_equal(ui_symbol_advance_milli(size))
+                    val advances = r.measure_text_advances("a\u{2713}b", size)
+                    val quads = stage(r, "a\u{2713}b", size)
+                    val g = ui_symbol_glyph(0x2713, size)
+                    val at = quad_of(quads, 0x2713)
+                    expect(quads.len()).to_equal(3)
+                    expect(at).to_equal(1)
+                    val q = quads[at]
+                    expect(cell_difference(r, q, g)).to_equal(0)
+                    expect(q.dst_x).to_equal(advances[0] + g.bearing_x)
+                    # On the baseline: the ascent is 1011/1000 em.
+                    val ascent: i32 = (size * 1011 + 500) / 1000
+                    expect(q.dst_y).to_equal(ascent - g.bearing_y - g.height)
+                    r.clear_ttf()
+
+    it "keeps a check mark alone at the height it has in a line":
+        for size in [12, 16, 28, 64]:
+            var r = renderer_at(700, false)
+            val alone = stage(r, "\u{2713}", size)
+            val y = alone[0].dst_y
+            val line = stage(r, "a\u{2713}", size)
+            expect(line[1].dst_y).to_equal(y)
+            r.clear_ttf()
+
+    it "leaves the font's own symbols and other missing characters alone":
+        var r = renderer_at(400, false)
+        # Nunito has U+00D7.
+        expect(r.selected_face_has_glyph(0x00D7)).to_equal(true)
+        val own = stage(r, "a\u{00D7}", 16)
+        expect(cell_difference(r, own[1], ui_symbol_glyph(0x00D7, 16)) == 0).to_equal(false)
+        # A private-use character is still the placeholder, in its own cell.
+        val both = stage(r, "\u{2713}\u{E000}", 16)
+        expect(both.len()).to_equal(2)
+        expect(both[1].width).to_equal(8)
+        expect(both[1].height).to_equal(16)
+        expect(both[0].atlas_x == both[1].atlas_x and both[0].atlas_y == both[1].atlas_y).to_equal(false)
+        r.clear_ttf()
