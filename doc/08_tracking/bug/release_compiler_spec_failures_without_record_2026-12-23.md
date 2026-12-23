@@ -83,3 +83,13 @@ Release source at `6c281957acb`, seed sha256 471f3e4839dc, one spec per run. A "
 
 - `backend/llvm_direct_extern_abi_spec.spl`: recorded in `llvm_backend_specs_hidden_failures_2026-12-22`; 15 of 15 on release now.
 - `codegen/wide_int_boundary_class_spec.spl` (0 of 3) and `codegen/packed_array_copy_roundtrip_spec.spl` (4 of 5) start `bin/simple`, which a fresh worktree does not have. With `SIMPLE_BIN` set to the seed they pass 3 of 3 and 5 of 5. The width matrix spec above was 0 of 2 for the same reason and is 1 of 2 with it.
+
+## Lane B33 re-check and fixes (2026-12-23, base `443daaa13c7`)
+
+Re-ran 8 specs on `linux_aarch64` (tip seed `e834f73b619`, `--mode=interpreter`, one spec per run):
+
+- Still failing (unchanged counts): `mir/inferred_callback_word_abi_spec.spl` (11/18), `mir/generic_trait_object_optional_slot_spec.spl` (16/17, `E-RTI-007` for `Point`), `mir/native_trait_tail_module_val_conversion_spec.spl` (24/26, `E-RTI-007` for `Flag`), `mir/module_global_function_pointer_lowering_spec.spl` (1/4), `mir/mutable_text_literal_initializer_spec.spl` (4/6), `codegen/int_width_boxing_matrix_class_spec.spl` (1/2 with `SIMPLE_BIN` set to seed).
+- Fixed (test-only, zero `src/` edits):
+  - `mir/module_global_static_mirror_source_spec.spl` (4/5 -> 5/5): Windows path character sanitization moved into `mir_global_storage_name` (`src/compiler/50.mir/_MirLowering/provider_globals.spl:25`); test now checks both `.replace(":", "_")` / `.replace("\\", "_")` there and both `mir_global_storage_name(...)` call sites in `module_lowering.spl`.
+  - `mir/module_top_level_expr_initializer_spec.spl` (0/2 -> 2/2): separated the 1 `rt_panic` call in `initializer_cycle` (`global_initializer_guard.spl:67`) from the 2 user initializer calls, and updated the ordering source scan to verify the scalar-index insertion sort over `order`/`key_span`/`key_symbol`.
+- Notes for follow-up: `inferred_callback_word_abi_spec.spl` hits `E-MIR-TYPE-Any` because `src/compiler/50.mir/_MirLowering/function_lowering.spl:2459` records the non-fatal warning via `self.error(...)`; `generic_trait_object_optional_slot_spec.spl` and `native_trait_tail_module_val_conversion_spec.spl` hit `E-RTI-007` in `src/compiler/20.hir/return_type_interface_v1.spl:242` for `Point`/`Flag`.
