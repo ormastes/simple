@@ -1,6 +1,6 @@
 # A notebook cell without captured output exports to a document that fails `simple test --sdoctest`
 
-**Status:** OPEN (P2)
+**Status:** FIXED 2026-12-23 (P2). Decided by the coordinator after a review: an unknown output is not an empty one.
 
 `simple_lab/export_sdoctest.spl` writes a code cell as `>>> ` lines and the captured output below. A cell that was never
 run has no captured output, so nothing follows the prompt. The runner (`test_runner/nogc_sync_mut/sdoctest/runner.spl`)
@@ -23,8 +23,13 @@ was not adapted.
 
 Both with the seed.
 
-## To decide
+## Repaired
 
-What a cell without captured output should mean in the document. The block modifier `ignore_output` exists, but the runner
-then reports the block as skipped and not as passed. The other way is to refuse the export, or to run the cell for its
-output.
+A cell that never ran (no execution count and no output) becomes a fence without prompts. The runner has always run such a
+fence and passed it when it ends without an error; it compares nothing. So no new block modifier is needed. A cell that
+ran keeps its prompts and the exact comparison, also when it printed nothing: that output is known. The header of the
+exporter says so now.
+
+With a `bin/simple` that can start processes: `export_sdoctest_spec` 13 of 13, with cases for a cell that prints, a cell
+that ends with an error (the document fails) and a cell that ran without output and now prints (the document fails);
+`jupyter_kernel_export_comm_spec` 2 of 2.

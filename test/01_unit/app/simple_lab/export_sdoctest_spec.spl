@@ -12,7 +12,7 @@ use std.spec.step
 
 use app.notebook.nogc_sync_mut.ipynb.{NbNotebook, NbCell, NbOutput, ipynb_serialize}
 use app.simple_lab.export_sdoctest.{nb_to_sdoctest_markdown, export_notebook_file}
-use std.io.{file_write, file_read}
+use std.io.{file_write, file_read, file_delete}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use app.test_runner.nogc_async_mut.sdoctest.extractor.{extract_blocks_from_content}
 use std.common.spec.evidence.untyped_capture.{UntypedCapture, untyped_capture_to_canonical}
@@ -77,6 +77,47 @@ describe "nb_to_sdoctest_markdown":
         val nb = make_hello_notebook()
         val md = nb_to_sdoctest_markdown(nb)
         expect(md).to_contain("Hello, Simple Lab!")
+
+fn code_cell(source: text, execution_count: i64) -> NbCell:
+    NbCell(cell_type: "code", metadata_json: "{}", source: source,
+        has_execution_count: true, execution_count: execution_count, outputs: [])
+
+fn code_notebook(source: text, execution_count: i64) -> NbNotebook:
+    NbNotebook(nbformat_minor: 5, metadata_json: "{}", cells: [code_cell(source, execution_count)])
+
+# Exit code and output of the real runner for one exported notebook.
+fn run_exported(name: text, nb: NbNotebook) -> (i64, text):
+    val path = "{FIXTURE_DIR}/{name}_sdoctest.md"
+    if not file_write(path, nb_to_sdoctest_markdown(nb)):
+        fail("cannot write {path}")
+        return (-1, "")
+    val run = process_run_bounded("bin/simple", ["test", "--sdoctest", path], 30000, 65536)
+    val removed = file_delete(path)
+    expect(removed).to_equal(true)
+    (run.2, run.0 + run.1)
+
+describe "a cell that never ran":
+    it "is a fence without prompts, because its output is not known":
+        val md = nb_to_sdoctest_markdown(code_notebook("print(\"later\")", -1))
+        expect(md).to_equal("```sdoctest\nprint(\"later\")\n```")
+        expect(extract_blocks_from_content(md, "x.md")[0].code).to_equal("print(\"later\")")
+
+    it "passes when it ends without an error, whatever it prints":
+        val run = run_exported("never_ran", code_notebook("print(\"later\")", -1))
+        if run.0 != 0:
+            fail("exit {run.0}: {run.1}")
+        expect(run.1.contains("1 passed")).to_equal(true)
+
+    it "fails when it ends with an error":
+        val run = run_exported("never_ran_error", code_notebook("no_such_function_here(1)", -1))
+        expect(run.0).to_equal(1)
+        expect(run.1.contains("1 failed")).to_equal(true)
+
+    it "is not confused with a cell that ran and printed nothing":
+        expect(nb_to_sdoctest_markdown(code_notebook("val a = 1", 1))).to_equal("```sdoctest\n>>> val a = 1\n```")
+        val run = run_exported("printed_nothing", code_notebook("print(\"now it prints\")", 1))
+        expect(run.0).to_equal(1)
+        expect(run.1.contains("Output mismatch")).to_equal(true)
 
 describe "exported fences round-trip through the real sdoctest extractor":
     it "recovers a single-line code cell's source exactly":

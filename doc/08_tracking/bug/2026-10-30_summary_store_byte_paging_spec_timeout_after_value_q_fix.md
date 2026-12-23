@@ -110,3 +110,13 @@ full run was not repeated. Native timing remains open.
   matcher, which accepts it, so the interpreter run passes. Fixed in `_check_equal`: a native
   probe spec fails `None` against `nil` before the change and passes after it.
 - Cause 2: text fields read from the store (`content_digest`) print as raw numbers. Not found yet.
+
+## 2026-12-23 linux aarch64, native build with rc.78
+
+- rc.78 (sha256 `737153014fed`), `native-build --entry-closure --backend llvm --threads 2 --runtime-bundle core-c-bootstrap` of the
+  spec's program, 4 GB limit, empty cache, other builds running on the host: stopped at the 2700 s limit, not finished.
+- The build has 235 modules. When it stopped, 53 worker processes had been started, each for a batch of at most 8 modules
+  (mostly 4), and each worker reads the whole snapshot (22,486 records) and lowers its imports again. The last lines of the
+  log are HIR lowering of a new worker. How many of the 235 modules were finished is not in the log.
+- For comparison, same compiler and host: a native build of the SQL engine took 1504 s, one of nvfs_posix 2026 s.
+- Not measured: the native running time of the spec, which this record asks for.
