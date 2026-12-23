@@ -1,0 +1,59 @@
+# @cover src/lib/nogc_sync_mut/dns/build.spl
+# @cover src/lib/nogc_sync_mut/dns/parse.spl
+# @cover src/lib/nogc_sync_mut/dns/utilities.spl
+# doc/08_tracking/bug/db/dns_package_modules_have_no_imports_2026-12-23.sdn
+#
+# Each submodule of std.nogc_sync_mut.dns must be importable standalone without
+# relying on another module having preloaded DNS_* constants or sibling dns_* fns.
+# Probes live under test/fixtures/lib/dns_standalone/ because the DNS modules
+# currently declare bare `fn` items (visibility tracked separately).
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout}
+
+fn run_dns_fixture(name: text) -> (text, i32):
+    val binary = env_get("SIMPLE_BINARY") ?? ""
+    if binary == "":
+        return ("ERROR: SIMPLE_BINARY is not set", 127)
+    val path = "test/fixtures/lib/dns_standalone/{name}_probe.spl"
+    val (stdout, stderr, code) = process_run_timeout("env", ["SIMPLE_LIB=src", "SIMPLE_TEST_RESULT_FILE=", binary, "run", path], 60000)
+    (stdout + "\n" + stderr, code)
+
+describe "std.nogc_sync_mut.dns standalone submodule imports":
+    it "imports build.spl standalone and resolves all sibling DNS symbols before pre-existing Array.size":
+        val (out, code) = run_dns_fixture("build")
+        # dns_build_a_query executes DNS_TYPE_A, DNS_FLAG_*, DNS_CLASS_IN,
+        # dns_create_*, and dns_get_* before hitting pre-existing questions.size()
+        # at src/lib/nogc_sync_mut/dns/build.spl:73 (tracked separately).
+        expect(code).to_equal(70)
+        expect(out).to_contain("Function 'Array.size' not found")
+
+    it "imports utilities.spl standalone and formats DNS types and headers":
+        val (out, code) = run_dns_fixture("utilities")
+        expect(code).to_equal(0)
+        expect(out).to_contain("A\n")
+        expect(out).to_contain("28\n")
+        expect(out).to_contain("IN\n")
+        expect(out).to_contain("NXDOMAIN\n")
+        expect(out).to_contain("Header: ID=9 FLAGS=256 QD=1 AN=0 NS=0 AR=0")
+
+    it "imports parse.spl standalone and extracts answers":
+        val (out, code) = run_dns_fixture("parse")
+        expect(code).to_equal(0)
+        expect(out).to_contain("ANS_LEN=1")
+
+    it "imports resolve.spl standalone and handles labels":
+        val (out, code) = run_dns_fixture("resolve")
+        expect(code).to_equal(0)
+        expect(out).to_contain("FQDN=1")
+        expect(out).to_contain("JOINED=example.com")
+
+    it "imports query.spl standalone and inspects headers":
+        val (out, code) = run_dns_fixture("query")
+        expect(code).to_equal(0)
+        expect(out).to_contain("ID=42")
+        expect(out).to_contain("IS_A=1")
+
+    it "imports wire.spl standalone and encodes a query":
+        val (out, code) = run_dns_fixture("wire")
+        expect(code).to_equal(0)
+        expect(out).to_contain("LEN=29")

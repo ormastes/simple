@@ -1,6 +1,6 @@
 # Stage 2 compiler-test matrix: src/app/_cg modules fail with "managed tool projection role/path/digest invalid"
 
-- Status: OPEN
+- **Status:** CLOSED (2026-12-23): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4_batch3_2026-12-23.md`
 - Date: 2026-10-20
 - Platform: aarch64-unknown-linux-gnu
 - Severity: P2 (blocks the full-CLI / Phase 4 matrix, not Stage 3)
