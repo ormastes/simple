@@ -1953,7 +1953,7 @@ impl Lowerer {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
         } else if declared_return_type.is_some_and(|ty| self.is_optional_source_type(ty)) {
             // `a.last()` at the end of a `-> T?` function: absent stays absent.
-            super::super::stmt_lowering::collect_tail_method_calls(&effective_body.statements, &mut tail_value_names);
+            super::super::stmt_lowering::collect_tail_accessor_values(&effective_body.statements, &mut tail_value_names);
         }
         let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
         // `-> T` with `T` a generic parameter: see `reject_generic_option_return`.

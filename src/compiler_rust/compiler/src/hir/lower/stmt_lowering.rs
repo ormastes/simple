@@ -880,9 +880,11 @@ pub(super) fn collect_tail_value_names(stmts: &[Node], out: &mut std::collection
     collect_tail_exprs_where(stmts, &|expr| matches!(expr, Expr::Identifier(_)), out);
 }
 
-/// The same for method calls: `a.last()` as the value of a `-> T?` function.
-pub(super) fn collect_tail_method_calls(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
-    collect_tail_exprs_where(stmts, &|expr| matches!(expr, Expr::MethodCall { .. }), out);
+/// The same for `a.last()` as the value of a `-> T?` function, also in an arm of
+/// an `if` or `match` expression.
+pub(super) fn collect_tail_accessor_values(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    let wanted = |expr: &Expr| matches!(expr, Expr::MethodCall { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::DoBlock(_));
+    collect_tail_exprs_where(stmts, &wanted, out);
 }
 
 /// Collects the addresses of every expression statement that is the value of

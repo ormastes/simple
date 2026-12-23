@@ -198,6 +198,45 @@ fn an_accessor_in_an_optional_place_tells_absent_from_three_for_every_type() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An accessor in an arm of an expression, under a condition with a method call.
+#[test]
+fn an_accessor_in_an_arm_of_an_optional_place_keeps_its_absence() {
+    let mut wrong = Vec::new();
+    for (element, three, nine) in [("i64", "3", "9"), ("u8", "3u8", "9u8"), ("f64", "3.0", "9.0")] {
+        for arms in [
+            "if a.len() < 9: a.last() else: nil",
+            "if a.len() < 9: a.last() else: THREE",
+            "if a.len() > 9: nil else: a.first()",
+            "if a.len() > 9: THREE else: a.first()",
+            "if a.len() > 9: nil elif a.len() > 8: THREE else: a.first()",
+            "if val k = some(1): a.last() else: nil",
+            "match a.len():\n        case 7: nil\n        case _: a.last()",
+            "match a.len():\n        case 7: THREE\n        case _: a.last()",
+        ] {
+            let arms = arms.replace("THREE", three);
+            for (list, want) in [(three, 3), ("", 9)] {
+                let decls = format!(
+                    "struct Slot:\n    v: {element}?\nfn some(n: i64) -> i64?:\n    if n > 0: return n\n    nil\nfn tail(a: [{element}]) -> {element}?:\n    {arms}\nfn early(a: [{element}]) -> {element}?:\n    return {arms}\n"
+                );
+                for value in [
+                    format!("    val v: {element}? = {arms}\n    v"),
+                    "    tail(a)".to_string(),
+                    "    early(a)".to_string(),
+                ] {
+                    let source = format!(
+                        "{decls}fn probe(a: [{element}]) -> {element}?:\n{value}\nfn main() -> i64:\n    val a: [{element}] = [{list}]\n    (probe(a) ?? {nine}) as i64\n"
+                    );
+                    let got = run_jit(&source);
+                    if got != want {
+                        wrong.push(format!("[{list}] of {element}, {arms:?}, {value:?}: {got}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `x.?` lowers to "the payload or nil", which a bool slot must not refuse as a
 /// join with a nil arm; an i64 slot must.
 #[test]

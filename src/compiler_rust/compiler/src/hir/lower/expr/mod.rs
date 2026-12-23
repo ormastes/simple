@@ -230,11 +230,44 @@ impl Lowerer {
         self.scalar_accessor_as_optional(expr)
     }
 
-    /// A direct accessor as the value of a branch whose place is `slot`.
-    pub(super) fn accessor_for_optional_slot(&mut self, expr: HirExpr, slot: Option<TypeId>, ctx: &mut FunctionContext) -> HirExpr {
-        match slot {
-            Some(slot) if self.is_scalar_array_accessor(&expr) => self.narrowed_value_for_slot(expr, slot, ctx),
-            _ => expr,
+    /// Gives every direct accessor that is the value of `expr`, also through the
+    /// arms of an `if` or `match` and the end of a block, the optional type
+    /// `slot`: `val i: i64? = if c: a.last() else: 1`. The join then takes that
+    /// type and MIR boxes its plain arms. True when an accessor was found.
+    fn retype_accessor_values(&self, expr: &mut HirExpr, slot: TypeId, payload: TypeId) -> bool {
+        let found = match &mut expr.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                self.retype_accessor_tail(stmts, slot, payload)
+            }
+            HirExprKind::LetIn { body, .. } => self.retype_accessor_values(body, slot, payload),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                let found = self.retype_accessor_values(then_branch, slot, payload);
+                self.retype_accessor_values(else_branch, slot, payload) || found
+            }
+            _ => expr.ty == payload && self.is_scalar_array_accessor(expr),
+        };
+        if found {
+            expr.ty = slot;
+        }
+        found
+    }
+
+    fn retype_accessor_tail(&self, stmts: &mut [HirStmt], slot: TypeId, payload: TypeId) -> bool {
+        match stmts.last_mut() {
+            Some(HirStmt::Expr(tail)) => self.retype_accessor_values(tail, slot, payload),
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => {
+                let found = self.retype_accessor_tail(then_block, slot, payload);
+                self.retype_accessor_tail(else_block, slot, payload) || found
+            }
+            _ => false,
         }
     }
 
@@ -1010,12 +1043,12 @@ impl Lowerer {
             // `a.pop()` into a `T?` place: absent stays absent.
             // A type parameter's `A?` is erased, the value keeps its own type.
             match self.option_payload(slot) {
-                Some(payload) if payload == expr.ty && self.is_scalar_array_accessor(&expr) => {
-                    expr.ty = slot;
+                Some(TypeId::ANY) => self.scalar_accessor_as_optional(expr),
+                Some(payload) => {
+                    self.retype_accessor_values(&mut expr, slot, payload);
                     expr
                 }
-                Some(TypeId::ANY) => self.scalar_accessor_as_optional(expr),
-                _ => expr,
+                None => expr,
             }
         } else if matches!(
             self.module.types.get(slot),
