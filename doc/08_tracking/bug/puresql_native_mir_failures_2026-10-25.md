@@ -1,6 +1,6 @@
 # pure_sql native MIR failures (Phase 3 run-27e)
 
-Status: source workarounds landed; compiler fix for cause 1 committed separately
+Status: open (reopened 2026-12-23: Stage 2 still refuses `puresql_shapes.spl`, "missing native trait implementation"; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
 (takes effect when the Phase 3 compiler rebuilds itself); causes 2 and 3 are open
 compiler bugs.
 
