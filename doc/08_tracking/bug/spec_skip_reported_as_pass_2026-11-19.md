@@ -219,6 +219,8 @@ column names what it needs.
 | `test/03_system/os/vulkan/board_vulkan_intel_gen12_submit_readback_system_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 | an Intel Gen12 GPU (i915) |
 | `test/05_perf/bench/pure_db_micro_spec.spl` | 7 / 0 / 0 | 6 / 0 / 1 |  |
 
+`remote_baremetal_runtime_spec.spl` had 16 passed and 1 failed. Now 4 pass, 12 are skipped and the same case fails.
+
 `x86_64_elf_load_spec.spl` had one case for two things. It is two cases now: the build case fails, as before, and the
 boot case is skipped.
 
