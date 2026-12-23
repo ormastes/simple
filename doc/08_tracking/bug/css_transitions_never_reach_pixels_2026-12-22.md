@@ -1,9 +1,9 @@
 # A running CSS transition is computed for getComputedStyle but never painted
 
 **Bug ID:** `css_transitions_never_reach_pixels_2026-12-22`
-**Status:** open (fix on branch `work/rel100-theme-rw23-20261222`)
+**Status:** open (fix on branch `work/rel100-theme-rw23b-20261222`, not yet shown by a native run)
 **Created:** 2026-12-22
-**Updated:** 2026-12-22
+**Updated:** 2026-12-23
 **File:** `src/lib/gc_async_mut/web/browser_session_runtime.spl` (`render`, `render_to_pixels`)
 **Reproducible by:** `test/01_unit/browser_engine/css_transition_pixels_spec.spl`
 
@@ -33,5 +33,10 @@ compares cascaded styles, without animations and transitions.
 
 ## Still open
 
+- No native run has shown a transition in the pixels yet. The status stays open until
+  `css_transition_pixels_spec.spl` passes in a native build.
 - `src/os/hosted/hosted_web_content_session.spl` (frozen) schedules its next frame from
-  `css_animation_instances` only, so that host does not wake up for a transition.
+  `css_animation_instances` only, so that host does not wake up for a transition. Its
+  `_move_ui_state` also sets the hover, press and focus marks without
+  `begin_style_state_change` and `finish_style_state_change`, so by reading no
+  transition starts there. The fix for both is not on this branch.
