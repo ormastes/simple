@@ -1,0 +1,143 @@
+# FTP server: start conditions and the pump (plan sections D2 and 4.5).
+#
+# Supported: RFC 959 minimum plus APPE REST ABOR SYST NOOP RNFR RNTO, EPSV and
+# EPRT (2428), FEAT OPTS (2389), UTF8 (2640), MLSD MLST SIZE MDTM (3659).
+# Not supported, by decision: anonymous login, SITE, ASCII file transfers,
+# third-party transfers, TLS (lane L9).
+
+use std.common.account.{AccountStore}
+use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1}
+use std.common.ftp.data_addr.{ftp_addr_split}
+use std.common.ftp.wire_text.{ftp_decimal_text}
+use std.io_runtime.{file_delete}
+use std.nogc_async_mut.ftp.server_conn.{ftp_conn_session}
+use std.nogc_async_mut.ftp.server_files.{ftp_umask_private, ftp_umask_restore}
+use std.nogc_async_mut.ftp.server_shared.{FtpServerShared, FtpServerOptions, FTP_ROLE, ftp_hex_bytes}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.config.{SvcConfig}
+use std.nogc_async_mut.net_service.limits.{SvcLimits}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+
+# Service keys beside the common ones (net_service.config).
+pub val FTPD_CONFIG_KEYS: [text] = ["passive_ports", "active_mode", "stall_timeout_ms", "max_upload_bytes", "min_free_bytes"]
+
+val THROTTLE_FAILURES: i64 = 10
+val THROTTLE_WINDOW_MS: i64 = 600000
+val THROTTLE_LOCK_MS: i64 = 900000
+
+# A channel key keeps slot + 1 in 16 bits.
+val MAX_SLOTS: i64 = 65535
+# A data connection sends at most 64 KiB, and more only when that is gone. The
+# rest is for the replies to a client that sends many commands at once.
+val SEND_QUEUE_BYTES: i64 = 131072
+val SECRET_BYTES: i64 = 32
+
+fn _is_loopback(addr: text) -> bool:
+    match ftp_addr_split(addr):
+        case Ok(parts): parts.host == "::1" or parts.host.starts_with("127.")
+        case Err(_): false
+
+fn _passive_range(value: text) -> Result<FtpServerOptions, text>:
+    val parts = value.split("-")
+    val first = if parts.len() == 2: ftp_decimal_text(parts[0], 65535) else: -1
+    val last = if parts.len() == 2: ftp_decimal_text(parts[1], 65535) else: -1
+    if first < 1024 or last < first:
+        return Err("passive_ports must be a range like \"50000-50100\", from port 1024 up")
+    Ok(FtpServerOptions(passive_first: first, passive_last: last, active_mode: false, stall_ms: 0,
+        max_upload_bytes: 0, min_free_bytes: 0))
+
+fn _number(config: SvcConfig, key: text, fallback: text, least: i64) -> Result<i64, text>:
+    val value = ftp_decimal_text(config.extra[key] ?? fallback, 4611686018427387904)
+    if value < least: Err("{key} must be a number of at least {least}") else: Ok(value)
+
+pub fn ftpd_options(config: SvcConfig, accounts: AccountStore) -> Result<FtpServerOptions, text>:
+    """Err names the reason why the server must not start."""
+    if accounts.records.len() == 0:
+        return Err("the account store is empty")
+    var usable = 0
+    for record in accounts.records:
+        if record.roles.contains(FTP_ROLE):
+            usable = usable + 1
+    if usable == 0:
+        return Err("no account has the role {FTP_ROLE}, so nobody could log in")
+    if config.tls_required or config.tls_cert_path != "":
+        return Err("TLS is configured but this server does not support it yet")
+    for addr in config.listen:
+        if addr.starts_with("["):
+            return Err("cannot listen on {addr}: the native runtime has no IPv6 yet")
+        if not config.allow_cleartext and not _is_loopback(addr):
+            return Err("{addr} is not a loopback address; passwords would be readable on the way (tls.allow_cleartext: true permits it)")
+    var options = _passive_range(config.extra["passive_ports"] ?? "50000-50100")?
+    val active = config.extra["active_mode"] ?? "false"
+    if active != "true" and active != "false":
+        return Err("active_mode must be true or false")
+    options.active_mode = active == "true"
+    options.stall_ms = _number(config, "stall_timeout_ms", "60000", 1)?
+    options.max_upload_bytes = _number(config, "max_upload_bytes", "0", 0)?
+    options.min_free_bytes = _number(config, "min_free_bytes", "104857600", 0)?
+    Ok(options)
+
+pub fn ftpd_warnings(config: SvcConfig) -> [text]:
+    """What the operator should know at every start."""
+    var out: [text] = []
+    for addr in config.listen:
+        if not _is_loopback(addr):
+            out.push("{addr} is served without encryption: passwords and files can be read on the way")
+    out
+
+pub fn ftpd_shared(options: FtpServerOptions, accounts: AccountStore, throttle_path: text) -> FtpServerShared:
+    FtpServerShared.new(options, accounts, AuthThrottle.new(THROTTLE_FAILURES, THROTTLE_WINDOW_MS, THROTTLE_LOCK_MS), throttle_path)
+
+# Call it after listen() has succeeded: a second server on the same directory
+# has failed there and must not touch the files of the first.
+# @allow(primitive_api) reason: the pump clock, and a plain answer.
+pub fn ftpd_load_throttle(shared: FtpServerShared, throttle_path: text, now_ms: i64) -> Result<bool, text>:
+    """Takes the saved login throttle; false when it was damaged or its key was lost."""
+    val secret = ftpd_throttle_secret(throttle_path + ".key")?
+    shared.throttle = AuthThrottle.with_secret(THROTTLE_FAILURES, THROTTLE_WINDOW_MS, THROTTLE_LOCK_MS, secret)
+    # Rows that can be read count even when others are damaged.
+    val taken = shared.throttle.load(throttle_path, now_ms)
+    if not shared.throttle.save(throttle_path, now_ms):
+        return Err("cannot write {throttle_path}")
+    Ok(taken >= 0)
+
+# The names and addresses in the saved throttle are hashed under this key.
+fn ftpd_throttle_secret(path: text) -> Result<[u8], text>:
+    if secret_file_is_owner_only_v1(path):
+        match file_read_regular_no_follow_bounded(path, 2 * SECRET_BYTES):
+            case Ok(digits):
+                val kept = ftp_hex_bytes(digits)
+                if kept.len() == SECRET_BYTES:
+                    return Ok(kept)
+            case Err(_): pass_do_nothing
+    # Missing or unusable. A table saved under another key is refused by load.
+    val digits = random_hex(SECRET_BYTES) ?? ""
+    val made = ftp_hex_bytes(digits)
+    if made.len() != SECRET_BYTES:
+        return Err("the system has no randomness for {path}")
+    file_delete(path)
+    val before = ftp_umask_private()
+    val written = file_create_exclusive(path, digits)
+    ftp_umask_restore(before)
+    if not written or not secret_file_is_owner_only_v1(path):
+        return Err("cannot write {path}")
+    Ok(made)
+
+# The pump allocates a send queue for every slot in use, control and data
+# alike, so ftpd sets what it needs, whatever is configured.
+pub fn ftpd_limits(limits: SvcLimits) -> Result<SvcLimits, text>:
+    var out = limits
+    if out.max_connections > MAX_SLOTS:
+        return Err("limits.max_connections must be at most {MAX_SLOTS}")
+    out.max_send_queue_bytes = SEND_QUEUE_BYTES
+    Ok(out)
+
+pub fn ftpd_pump(shared: FtpServerShared, limits: SvcLimits, lifecycle: ServerLifecycleV1) -> ServicePump:
+    shared.make_room(limits.max_connections)
+    shared.failures_max = limits.max_auth_attempts
+    ServicePump.new("ftpd", limits, lifecycle, \slot: ftp_conn_session(shared, slot))
+
+export FTPD_CONFIG_KEYS, ftpd_options, ftpd_warnings, ftpd_limits, ftpd_shared, ftpd_load_throttle, ftpd_pump

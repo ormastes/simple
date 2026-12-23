@@ -27,10 +27,10 @@ pub fn rt_env_get_counter_reset(_args: &[Value]) -> Result<Value, CompileError> 
 
 /// Owned-process V3 exposes opaque native leases that the interpreter cannot
 /// safely manufacture or project. Keep every registered entry fail-closed.
-pub fn rt_process_owned_v3_adapter_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
-    Err(CompileError::Runtime(
-        "OwnedProcessV3 opaque adapter is unavailable in the interpreter; it requires the native runtime provider".to_string(),
-    ))
+pub fn rt_process_owned_v3_adapter_unavailable(name: &str) -> Result<Value, CompileError> {
+    Err(CompileError::Runtime(format!(
+        "{name}: OwnedProcessV3 opaque adapter is unavailable in the interpreter; it requires the native runtime provider"
+    )))
 }
 
 fn clear_simple_child_stack_env(command: &mut std::process::Command) {
@@ -3644,7 +3644,9 @@ mod tests {
 
     #[test]
     fn owned_process_v3_adapter_fails_closed_in_interpreter() {
-        let error = rt_process_owned_v3_adapter_unavailable(&[]).expect_err("interpreter must not mint a lease");
+        let error = rt_process_owned_v3_adapter_unavailable("rt_process_owned_v3_observation_value")
+            .expect_err("interpreter must not mint a lease");
+        assert!(error.to_string().contains("rt_process_owned_v3_observation_value:"));
         assert!(error.to_string().contains("opaque adapter is unavailable"));
         assert!(error.to_string().contains("native runtime provider"));
     }
@@ -3659,8 +3661,9 @@ mod tests {
 
     #[test]
     fn owned_pinned_process_adapter_fails_closed_in_interpreter() {
-        let error =
-            rt_process_owned_v3_adapter_unavailable(&[]).expect_err("interpreter must not mint an executable pin");
+        let error = rt_process_owned_v3_adapter_unavailable("rt_process_pin_executable_owned_value")
+            .expect_err("interpreter must not mint an executable pin");
+        assert!(error.to_string().contains("rt_process_pin_executable_owned_value:"));
         assert!(error.to_string().contains("opaque adapter is unavailable"));
     }
 
