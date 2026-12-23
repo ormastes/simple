@@ -26044,11 +26044,23 @@ static void rt_io_recv_buffer_fit(RtCoreArray* ca, int64_t n) {
     ca->cap = fit;
 }
 
-static int64_t rt_make_addr_string(struct sockaddr_in* sa) {
-    char ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
+/* "1.2.3.4:80" or "[::1]:80", as the Rust runtime writes it. A socket that the
+ * program inherits or is handed can be an IPv6 one. nil for other families. */
+static int64_t rt_make_addr_string(const struct sockaddr_storage* sa) {
+    char ip[INET6_ADDRSTRLEN];
     char buf[80];
-    int n = snprintf(buf, sizeof(buf), "%s:%d", ip, ntohs(sa->sin_port));
+    int n;
+    if (sa->ss_family == AF_INET6) {
+        const struct sockaddr_in6* six = (const struct sockaddr_in6*)sa;
+        inet_ntop(AF_INET6, &six->sin6_addr, ip, sizeof(ip));
+        n = snprintf(buf, sizeof(buf), "[%s]:%d", ip, ntohs(six->sin6_port));
+    } else if (sa->ss_family == AF_INET) {
+        const struct sockaddr_in* four = (const struct sockaddr_in*)sa;
+        inet_ntop(AF_INET, &four->sin_addr, ip, sizeof(ip));
+        n = snprintf(buf, sizeof(buf), "%s:%d", ip, ntohs(four->sin_port));
+    } else {
+        return rt_core_nil();
+    }
     return rt_string_new((const uint8_t*)buf, (uint64_t)n);
 }
 
@@ -26447,14 +26459,14 @@ bool rt_io_tcp_close(int64_t fd) {
 }
 
 int64_t rt_io_tcp_local_addr(int64_t fd) {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
     socklen_t len = sizeof(sa);
     if (getsockname((int)fd, (struct sockaddr*)&sa, &len) < 0) return rt_core_nil();
     return rt_make_addr_string(&sa);
 }
 
 int64_t rt_io_tcp_peer_addr(int64_t fd) {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
     socklen_t len = sizeof(sa);
     if (getpeername((int)fd, (struct sockaddr*)&sa, &len) < 0) return rt_core_nil();
     return rt_make_addr_string(&sa);
@@ -26638,7 +26650,7 @@ int64_t rt_io_udp_recv_from(int64_t fd, int64_t size) {
     RtCoreArray* ca;
     SplArray* arr = rt_io_recv_buffer_new(size, &ca);
     if (!arr) return rt_core_nil();
-    struct sockaddr_in from;
+    struct sockaddr_storage from;
     socklen_t fromlen = sizeof(from);
     ssize_t n = recvfrom((int)fd, ca->data, (size_t)size, 0, (struct sockaddr*)&from, &fromlen);
     if (n < 0) {

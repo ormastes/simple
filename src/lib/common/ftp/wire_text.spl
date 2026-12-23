@@ -1,0 +1,209 @@
+#![allow(primitive_api)] # byte scanner: positions within one line, -1 for not found
+# Byte-level text helpers shared by the FTP codecs. Everything here works on
+# bytes, so results do not depend on how an engine counts text units.
+
+use std.common.text_bytes.{text_to_bytes, bytes_to_text, utf8_bytes_valid}
+
+# Longest line either side may send, without its terminator.
+pub val FTP_MAX_LINE_BYTES: i64 = 4096
+
+# Bytes to fill in place. Compiled code keeps every buffer until the program
+# ends; this one takes a byte per element, but `[0u8; n]`, a slice, and any
+# array that was pushed to take eight (measured on rc.78).
+fn _blank(size: i64) -> [u8]:
+    text_to_bytes(" ".repeat(size))
+
+pub fn ftp_wire_text(bytes: [u8]) -> text:
+    """Decode wire bytes for use as text.
+
+    Bytes that are not UTF-8 stay visible as U+FFFD, one per byte above 127,
+    so a server using another charset is displayed instead of dropped.
+    """
+    if bytes.len() == 0:
+        return ""
+    if utf8_bytes_valid(bytes):
+        return bytes_to_text(bytes)
+    var size = bytes.len()
+    for b in bytes:
+        if (b as i64) >= 128:
+            size = size + 2
+    var safe = _blank(size)
+    var at = 0
+    for b in bytes:
+        if (b as i64) < 128:
+            safe[at] = b
+            at = at + 1
+        else:
+            safe[at] = 0xEF.to_u8()
+            safe[at + 1] = 0xBF.to_u8()
+            safe[at + 2] = 0xBD.to_u8()
+            at = at + 3
+    bytes_to_text(safe)
+
+pub fn ftp_text_slice(bytes: [u8], start: i64, end: i64) -> text:
+    if end <= start:
+        return ""
+    if end - start <= 32:
+        return ftp_wire_text(bytes[start:end])   # smaller than two buffers
+    var part = _blank(end - start)
+    var i = 0
+    while i < part.len():
+        part[i] = bytes[start + i]
+        i = i + 1
+    ftp_wire_text(part)
+
+pub fn ftp_text_line_safe(value: text) -> bool:
+    """False when the text holds a byte that would end or split a line."""
+    for b in text_to_bytes(value):
+        val c = b as i64
+        if c == 0 or c == 10 or c == 13:
+            return false
+    true
+
+pub fn ftp_decimal(bytes: [u8], start: i64, end: i64, max: i64) -> i64:
+    """Unsigned decimal in bytes[start, end); -1 when empty, not all digits, or over max."""
+    if end <= start or end > bytes.len():
+        return -1
+    var value = 0
+    var i = start
+    while i < end:
+        val c = bytes[i] as i64
+        if c < 48 or c > 57:
+            return -1
+        val digit = c - 48
+        if digit > max or value > (max - digit) / 10:
+            return -1
+        value = value * 10 + digit
+        i = i + 1
+    value
+
+pub fn ftp_decimal_text(value: text, max: i64) -> i64:
+    val bytes = text_to_bytes(value)
+    ftp_decimal(bytes, 0, bytes.len(), max)
+
+pub fn ftp_find_byte(bytes: [u8], wanted: i64, start: i64) -> i64:
+    """Index of the first wanted byte at or after start; -1 when absent."""
+    ftp_find_byte_before(bytes, wanted, start, bytes.len())
+
+pub fn ftp_find_byte_before(bytes: [u8], wanted: i64, start: i64, end: i64) -> i64:
+    """Like ftp_find_byte, but looks at bytes[start, end) only."""
+    var i = start
+    while i < end:
+        if (bytes[i] as i64) == wanted:
+            return i
+        i = i + 1
+    -1
+
+pub class FtpLineBuffer:
+    """One line of wire bytes at a time, in storage that is allocated once.
+
+    push() is true when a line ended; bytes[0, used) then hold it without its
+    terminator until clear(). Of a longer line only the start is kept and
+    too_long is set at once.
+    """
+    bytes: [u8]
+    used: i64
+    too_long: bool
+
+    static fn new() -> FtpLineBuffer:
+        # One byte more: a CR whose LF has not arrived yet.
+        FtpLineBuffer(bytes: [0u8; FTP_MAX_LINE_BYTES + 1], used: 0, too_long: false)
+
+    me push(b: u8) -> bool:
+        if (b as i64) == 10:
+            if self.used > 0 and (self.bytes[self.used - 1] as i64) == 13:
+                self.used = self.used - 1
+            if self.used > FTP_MAX_LINE_BYTES:
+                self.too_long = true
+            return true
+        if self.used > FTP_MAX_LINE_BYTES:
+            self.too_long = true
+        else:
+            self.bytes[self.used] = b
+            self.used = self.used + 1
+        false
+
+    me clear():
+        self.used = 0
+        self.too_long = false
+
+# Controls, and characters that reorder or hide the text around them.
+fn _is_unprintable(point: i64) -> bool:
+    if point < 0xA0:
+        return point < 32 or point >= 127
+    point == 0xAD or point == 0x061C or point == 0x180E or (point >= 0x200B and point <= 0x200F)
+        or (point >= 0x2028 and point <= 0x202E) or (point >= 0x2060 and point <= 0x206F) or point == 0xFEFF
+        or (point >= 0xFFF9 and point <= 0xFFFB) or (point >= 0xE0000 and point <= 0xE0FFF)
+
+# Bytes of the UTF-8 character that starts with `lead`.
+fn _char_size(lead: i64) -> i64:
+    if lead < 0xC0: 1 elif lead < 0xE0: 2 elif lead < 0xF0: 3 else: 4
+
+fn _char_point(bytes: [u8], at: i64, size: i64) -> i64:
+    val lead = bytes[at] as i64
+    var point = if size == 1: lead elif size == 2: lead & 31 elif size == 3: lead & 15 else: lead & 7
+    var k = 1
+    while k < size and at + k < bytes.len():
+        point = point * 64 + ((bytes[at + k] as i64) & 63)
+        k = k + 1
+    point
+
+# "<U+202E>" has four digits, a point above U+FFFF five.
+fn _digits(point: i64) -> i64:
+    if point > 0xFFFF: 5 else: 4
+
+pub fn ftp_display_text(value: text) -> text:
+    """Text that is safe to show in a terminal or a window.
+
+    Server text can carry escape sequences, and direction overrides that make
+    `exe.png` out of `gnp.exe`. Such characters are spelled out, as in
+    `<U+202E>`. For showing only: operations need the original text.
+    """
+    # Nearly every name is plain ASCII; it costs no allocation.
+    var plain = true
+    var k = 0
+    while plain and k < value.byte_len():
+        val c = value.byte_at(k) as i64
+        plain = c >= 32 and c < 127
+        k = k + 1
+    if plain:
+        return value
+    val bytes = text_to_bytes(value)
+    var size = 0
+    var i = 0
+    while i < bytes.len():
+        val width = _char_size(bytes[i] as i64)
+        val point = _char_point(bytes, i, width)
+        size = size + (if _is_unprintable(point): _digits(point) + 4 else: width)
+        i = i + width
+    if size == bytes.len():
+        return value
+    # One buffer of the right size: a hostile name can consist of such
+    # characters only, and joining texts would copy it once for each.
+    var out = _blank(size)
+    var at = 0
+    i = 0
+    while i < bytes.len():
+        val width = _char_size(bytes[i] as i64)
+        val point = _char_point(bytes, i, width)
+        if _is_unprintable(point):
+            out[at] = 60.to_u8()
+            out[at + 1] = 85.to_u8()
+            out[at + 2] = 43.to_u8()
+            at = at + 3
+            k = _digits(point) * 4
+            while k > 0:
+                k = k - 4
+                val digit = (point >> k) & 15
+                out[at] = (if digit < 10: 48 + digit else: 55 + digit).to_u8()
+                at = at + 1
+            out[at] = 62.to_u8()
+            at = at + 1
+        else:
+            k = 0
+            while k < width:
+                out[at] = bytes[i + k]
+                at = at + 1
+                k = k + 1
+        i = i + width
+    bytes_to_text(out)
