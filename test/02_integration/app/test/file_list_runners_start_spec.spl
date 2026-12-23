@@ -1,0 +1,58 @@
+"""quick_runner and run_new_tests start, count and report.
+
+Both read their test list from `$SIMPLE_BINARY test --list` and run each file
+with it. A shell stand-in answers for the compiler here, so the counts are known.
+`SIMPLE_RUNNER_BIN`, default `bin/simple`, runs the two scripts.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, env_get, cwd, getpid, process_run}
+
+val STAND_IN = """#!/bin/sh
+if [ "$2" = --list ]; then
+  echo "/x/a_spec.spl: one"
+  echo "/x/b_spec.spl: two"
+  echo "/x/a_spec.spl: three"
+  exit 0
+fi
+case "$2" in */a_spec.spl) exit 0 ;; esac
+echo boom
+exit 1
+"""
+
+fn work_dir() -> text:
+    "{cwd()}/build/spec_file_list_runners_{getpid()}"
+
+fn run_runner(script: text, extra: text) -> (text, i64):
+    val dir = work_dir()
+    dir_create_all(dir)
+    file_write("{dir}/simple", STAND_IN)
+    val configured = env_get("SIMPLE_RUNNER_BIN")
+    val compiler = if configured == "": "{cwd()}/bin/simple" else: configured
+    val command = "chmod +x '{dir}/simple' && cd '{dir}' && SIMPLE_LIB='{cwd()}/src' SIMPLE_BINARY='{dir}/simple' '{compiler}' run '{cwd()}/src/app/test/{script}' {extra}"
+    val (out, err, code) = process_run("sh", ["-c", command])
+    (out + err, code.to_i64())
+
+describe "file list runners":
+    it "quick_runner runs the listed files and fails when one fails":
+        val (out, code) = run_runner("quick_runner.spl", "")
+        expect(out).to_contain("Total files:     3")
+        expect(out).to_contain("Passed files:    2")
+        expect(out).to_contain("Failed files:    1")
+        expect(code).to_equal(1)
+
+    it "quick_runner takes the number of files as its argument":
+        val (out, code) = run_runner("quick_runner.spl", "1")
+        expect(out).to_contain("Total files:     1")
+        expect(out).to_contain("Failed files:    0")
+        expect(code).to_equal(0)
+
+    it "run_new_tests runs each listed file once":
+        val (out, code) = run_runner("run_new_tests.spl", "")
+        expect(out).to_contain("Total files:     2")
+        expect(out).to_contain("Failed files:    1")
+        expect(code).to_equal(1)
+
+    it "run_new_tests takes the compiler as its argument":
+        val (out, code) = run_runner("run_new_tests.spl", "/nonexistent/simple")
+        expect(out).to_contain("Binary not found or not executable: /nonexistent/simple")
+        expect(code).to_equal(1)
