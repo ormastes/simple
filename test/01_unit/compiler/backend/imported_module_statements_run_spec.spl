@@ -1,0 +1,66 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# doc/08_tracking/bug/db/imported_module_statements_silently_lost_2026-12-23.sdn
+#
+# The top-level statements of an imported module run once, when the module is
+# initialised, in the order of the imports and before `main`. The expected
+# texts are the output of the Rust seed for the same files:
+#   simple run test/fixtures/compiler/import_init_order/diamond_main.spl
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val DIR = "test/fixtures/compiler/import_init_order"
+val PREFIX = "test.fixtures.compiler.import_init_order."
+
+# Runs `names[0]` with the others as its imports; the value of its `main`.
+fn run_files(names: [text]) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for name in names:
+        # `main` returns the journal instead of printing it.
+        val content = file_read("{DIR}/{name}.spl").replace("    print journal()", "    journal()")
+        modules[PREFIX + name] = parse_full_frontend(content, "{DIR}/{name}.spl", PREFIX + name, log)
+        sources.push(SourceFile(path: "{DIR}/{name}.spl", content: content, module_name: PREFIX + name))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for name in names:
+        var lowering = hirlowering_for_module("{DIR}/{name}.spl", surfaces)
+        val module = lowering.lower_parser_module_unstub(modules[PREFIX + name], name == names[0])
+        for error in lowering.errors:
+            match error.kind:
+                case LoweringErrorKind.Recovered: ()
+                case _: return "hir error in {name}: {error.message}"
+        lowered[PREFIX + name] = module
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[PREFIX + names[0]], none, lowered):
+        case Ok(BackendResult.Value(Value.String(value))): value
+        case Ok(BackendResult.Value(value)): "value:" + value.to_text()
+        case Ok(_): "no value"
+        case Err(error): "error: " + error.message
+
+fn block(name: text) -> text: "{name} first;{name} checked;{name} last;"
+
+describe "statements of an imported module":
+    it "run once per module, imports first":
+        val expected = block("leaf_c") + block("leaf_d") + block("mid_b") + block("mid_a") + "entry of mid_b and mid_a;main;"
+        expect(run_files(["diamond_main", "journal", "mid_a", "mid_b", "leaf_d", "leaf_c"])).to_equal(expected)
+        # The order in which the modules were loaded does not matter.
+        expect(run_files(["diamond_main", "leaf_c", "leaf_d", "mid_b", "mid_a", "journal"])).to_equal(expected)
+
+    it "run once in modules that import each other":
+        val expected = block("ring_a") + block("ring_b") + "entry of ring_b;main;"
+        expect(run_files(["ring_main", "journal", "ring_b", "ring_a"])).to_equal(expected)
+
+    it "stop the program when an assert is false":
+        expect(run_files(["failing_main", "journal", "failing", "leaf_c"])).to_contain("assertion failed")

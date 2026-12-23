@@ -2166,3 +2166,10 @@ static only, with no refcount and no struct header:
 - `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.
 - Such a binding never enters `lambda_bindings`: inline expansion would not end. In the lifted body the name is the hidden environment argument, or the code pointer without captures (`self_symbol_id` in `lower_lambda_value_for_type`), and never a capture.
 - Specs: `test/01_unit/compiler/mir/nested_fn_self_call_spec.spl` (HIR interpreter, and LLVM IR built with clang and run).
+
+### Top-level statements of a module (2026-12-23)
+
+- A file without `fn main` keeps its statements in a synthetic `main` (zero span). For an imported module `lower_parser_module_unstub(module, false)` turns them into `_expr_` initializers of type Unit, in source order; before that they were lost without an error. A direct `lower_module` call does not do this.
+- Order between modules: `hir_modules_in_initialization_order` (`20.hir/module_initialization_order.spl`): imports first, depth first, once each, as the Rust seed. The interpreter uses it. Native code still sorts the initializers by symbol name, which can give a wrong value: `native_module_initializers_sorted_by_name_2026-12-23`.
+- An imported file that ends with `main()` or `exit(main())` therefore runs on import. Guard such a line on the program arguments, or keep it out of files that others import.
+- Specs: `test/01_unit/compiler/backend/imported_module_statements_run_spec.spl`, `test/01_unit/compiler/50.mir/module_statement_initializers_spec.spl`.

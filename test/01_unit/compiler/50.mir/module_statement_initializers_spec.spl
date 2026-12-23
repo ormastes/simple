@@ -1,0 +1,58 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# doc/08_tracking/bug/db/imported_module_statements_silently_lost_2026-12-23.sdn
+#
+# Native code runs the top-level statements of a module in its initializer
+# function, in source order and whatever kind of statement they are.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+
+val STEPS = "fn one() -> i64: 1\nfn two() -> i64: 2\nfn three() -> i64: 3\nfn four() -> i64: 4\nfn five() -> i64: 5\n\n"
+val BODY = "one()\nval kept = two()\nassert three() == 3\nif kept == 2:\n    four()\nprint \"text\"\nfive()\n"
+
+fn step_name(callee: MirOperand) -> text:
+    match callee.kind:
+        case MirOperandKind.Const(MirConstValue.Str(name), _):
+            for step_ in ["one", "two", "three", "four", "five"]:
+                if name == step_ or name.ends_with("__" + step_) or name.ends_with("." + step_): return step_
+            if name.contains("print"): "print" else: ""
+        case _: ""
+
+# The functions of the source which its initializer calls, in the order of its
+# blocks: the body of the `if` (`four`) is a block after the straight line.
+fn initializer_calls(source: text, is_entry: bool) -> text:
+    val parsed = parse_full_frontend(source, "steps.spl", "steps", Logger(level: 0))
+    var hir = HirLowering.with_filename("steps.spl")
+    val module = hir.lower_parser_module_unstub(parsed, is_entry)
+    var lowering = MirLowering.new(module.symbols)
+    val mir = lowering.lower_module(module, [module])
+    for error in lowering.errors:
+        if error.fatal: return "error: " + error.message
+    var out: [text] = []
+    for function_ in mir.functions.values():
+        val function: MirFunction = function_
+        if function.name.starts_with("__module_init_"):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            val name = step_name(callee)
+                            if name != "": out.push(name)
+                        case _: ()
+    out.join(" ")
+
+describe "module initializer in native code":
+    it "runs the statements of an imported module without main":
+        expect(initializer_calls(STEPS + BODY, false)).to_equal("one two three print five four")
+
+    it "runs the statements of a module with main":
+        expect(initializer_calls(STEPS + BODY + "\nfn main():\n    print kept\n", true)).to_equal("one two three print five four")
+
+    it "leaves the statements of a script to its main":
+        expect(initializer_calls(STEPS + BODY, true)).to_equal("two")
