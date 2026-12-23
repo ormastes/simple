@@ -17,12 +17,11 @@ last one, so a glob after it called `lib.a`'s function without a message
 
 use std.spec.{describe, it, expect}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
-use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder, module_surface_placeholder_from_source_v1}
 use compiler.hir.hir_types.{HirSymbol}
 
 val names = "\{Box, Kind, Show, Num, pick, LIMIT\}"
@@ -35,21 +34,27 @@ val body = "\nfn probe(b: Box, k: Kind, n: Num) -> i64:\n    pick() + LIMIT\n"
 fn library(tag: text, num: text) -> text:
     "pub struct Box:\n    {tag}: i64\n\npub enum Kind:\n    {tag.upper()}1\n    {tag.upper()}2(n: i64)\n\npub trait Show:\n    fn s{tag}() -> i64\n\npub type Num = {num}\n\npub fn pick() -> i64:\n    1\n\npub val LIMIT: i64 = 1\n"
 
-fn owners(main_src: text) -> text:
-    """The module each name is bound to, then every HIR error."""
+fn owners(main_src: text, outside: [text] = []) -> text:
+    """The module each name is bound to, then every HIR message. A module in
+    `outside` is only a placeholder, as for a unit worker whose closure does
+    not reach it."""
     val log = Logger(level: 0)
-    val texts = [library("a", "i32"), library("b", "i64"), "export use lib.a.{names}\n", main_src]
-    val modules_of = ["lib.a", "lib.b", "lib.facade", "app.main"]
-    var modules: Dict<text, ParserModule> = {}
-    var sources: [SourceFile] = []
+    val texts = [library("a", "i32"), library("b", "i64"), "export use lib.a.{names}\n", "export use lib.facade.{names}\n", "pub fn other() -> i64:\n    1\n", main_src]
+    val modules_of = ["lib.a", "lib.b", "lib.facade", "lib.outer_facade", "lib.bare", "app.main"]
+    var builder = ModuleSurfaceBuilder.new()
     var i = 0
     while i < texts.len():
-        val path = modules_of[i].replace(".", "/") + ".spl"
-        modules[modules_of[i]] = parse_full_frontend(texts[i], path, modules_of[i], log)
-        sources = sources.push(SourceFile(path: path, content: texts[i], module_name: modules_of[i]))
+        val path = "src/" + modules_of[i].replace(".", "/") + ".spl"
+        val source = SourceFile(path: path, content: texts[i], module_name: modules_of[i])
+        if outside.contains(modules_of[i]):
+            val hole = module_surface_placeholder_from_source_v1(source, path, i).unwrap()
+            expect(builder.add_surface_canonical_identity(hole, modules_of[i], path).is_ok()).to_equal(true)
+        else:
+            val parsed = parse_full_frontend(texts[i], path, modules_of[i], log)
+            expect(builder.add_parsed_canonical(parsed, source, i, path).is_ok()).to_equal(true)
         i = i + 1
-    var lowering = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
-    val _ = lowering.lower_module(modules["app.main"])
+    var lowering = hirlowering_for_module("app.main", builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(main_src, "src/app/main.spl", "app.main", log))
     var out = ""
     for name in ["Box", "Kind", "Show", "Num", "pick", "LIMIT"]:
         val id = lowering.import_binding_or_invalid(name)
@@ -76,6 +81,24 @@ describe "explicit import beside a glob that offers the same names":
         val facade = "use lib.facade.{names}\n"
         expect(owners("use lib.b.*\n" + facade + body)).to_equal(all_a)
         expect(owners(facade + "use lib.b.*\n" + body)).to_equal(all_a)
+
+    it "wins through two facades in a row, in both orders":
+        val outer = "use lib.outer_facade.{names}\n"
+        expect(owners("use lib.b.*\n" + outer + body)).to_equal(all_a)
+        expect(owners(outer + "use lib.b.*\n" + body)).to_equal(all_a)
+
+    it "wins in a unit worker that holds the other modules as placeholders":
+        val outside = ["lib.facade", "lib.outer_facade", "lib.bare"]
+        expect(owners(glob_a + from_b + body, outside)).to_equal(all_b)
+        expect(owners(from_b + glob_a + body, outside)).to_equal(all_b)
+
+    it "still reports an explicit name its module does not have, beside a glob that has it":
+        # Today only a warning, and the glob's name is used. Decision 31 makes it
+        # an error (bug=explicit_import_of_missing_name_falls_back_to_glob_2026-12-24).
+        val missing = "use lib.bare.\{pick\}\n"
+        val report = "\n[W-HIR-UNDECL-IMPORT-001] `pick` is named in `use lib.bare.\{...\}` but that module neither declares nor re-exports it (importer app.main)"
+        expect(owners(glob_a + missing + body)).to_equal(all_a + report)
+        expect(owners(missing + glob_a + body)).to_equal(all_a + report)
 
     it "wins over a later glob of a facade":
         expect(owners(from_b + "use lib.facade.*\n" + body)).to_equal(all_b)
