@@ -1,6 +1,6 @@
 # The self-hosted interpreter refuses the cast of a char literal to an integer
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2). Fixed in `src/compiler/70.backend/backend/interpreter_optional.spl` and `interpreter_expr.spl`; pending rebuilt Stage 2 verification.
 **Date:** 2026-12-23
 
 ```
