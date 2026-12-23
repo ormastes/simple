@@ -387,6 +387,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_enum_payload", enum_sffi::rt_enum_payload_fn);
     insert_simple!("rt_enum_id", enum_sffi::rt_enum_id_fn);
     insert_simple!("rt_enum_new", enum_sffi::rt_enum_new_fn);
+    insert_simple!("rt_unwrap_or_self", enum_sffi::rt_unwrap_or_self_fn);
     insert_simple!("dprint", io::print::dprint);
     insert_simple!("eprintln", io::print::eprintln);
     insert_simple!("exit", process::exit);
