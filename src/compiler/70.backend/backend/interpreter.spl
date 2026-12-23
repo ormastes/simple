@@ -204,6 +204,16 @@ fn interp_int_to_f64(bits: i64, is_unsigned: bool) -> f64:
     else:
         bits.to_f64()
 
+# Format an i64 bit-pattern as an UNSIGNED 64-bit decimal string.
+# Overflow-free in signed i64 for every value in [2^63, 2^64 - 1].
+fn interp_u64_to_text(bits: i64) -> text:
+    if bits >= 0:
+        return "{bits}"
+    val half = (bits >> 1) & 0x7FFFFFFFFFFFFFFF
+    val q = half / 5
+    val r = (half - q * 5) * 2 + (bits & 1)
+    "{q}{r}"
+
 # True when a HIR operand's static type is an unsigned integer (u8/u16/u32/u64).
 # Consulted at every mixed int/float comparison/arith-promotion site so the
 # int->float conversion carries the operand's unsigned-ness (see
@@ -219,6 +229,26 @@ fn interp_hir_expr_unsigned(e: HirExpr) -> bool:
     match t.kind:
         case HirTypeKind.Int(_bits, signed):
             not signed
+        case _:
+            false
+
+# Like interp_hir_expr_unsigned, but also consults the module symbol table for
+# plain `Var`/`NamedVar` references (such as `u64` parameters and typed locals)
+# whose HIR expression node does not carry `has_type_`.
+fn interp_hir_expr_unsigned_ctx(e: HirExpr, ctx: EvalContext) -> bool:
+    if not rt_heap_ref_wellformed(e):
+        return false
+    if e.has_type_:
+        return interp_hir_expr_unsigned(e)
+    match e.kind:
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            if sym.id >= 0:
+                if val declared = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                    match declared.kind:
+                        case HirTypeKind.Int(_bits, signed):
+                            return not signed
+                        case _: ()
+            false
         case _:
             false
 
