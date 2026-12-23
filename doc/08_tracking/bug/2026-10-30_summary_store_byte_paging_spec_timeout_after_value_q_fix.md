@@ -93,3 +93,11 @@ full run was not repeated. Native timing remains open.
 - macOS Rust seed (`target/bootstrap.generations/8f950c49.../simple`, sha256 `59de8c475ac8e364ebbd082d080e435a7aaffb4606d8fbc276a5372dcb3f87e6`, `Simple Language v1.0.0-rc.1`): fails fast at tip parse (`src/lib/common/types.spl: Unexpected token: expected As, found Newline`, `0.09s`).
 - Sibling spec `test/01_unit/compiler/cache/virtual_source_unavailable_store_v1_spec.spl`: PASS `1/1` in `34417ms` (`39.48s` wall, `1163149312` B max RSS).
 - Bug remains `verification_pending` (not closed).
+
+## 2026-12-23 macOS
+
+- Rust seed, interpreter: PASS 4/4 in 708 s. The spec no longer times out on macOS.
+- Native, with a new Stage 2 (`72d7cd48b12`): the spec does not build. MIR lowering
+  refuses `unwrap().value?.rendered_size` (70:55) and `unwrap().value?.bytes` (145:24)
+  as fields of an erased generic value, and three lambdas (56:42, 57:76, 110:83).
+- Still `verification_pending`: the native criterion needs those lowering faults fixed.

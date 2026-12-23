@@ -7,7 +7,7 @@ use compiler.hir.hir_lowering.binding_types.{hir_binding_type_or_infer, hir_bind
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
-use compiler.hir.hir_definitions.{hir_narrow_int_code, hir_plain_int_literal}
+use compiler.hir.hir_definitions.{hir_narrow_int_code, hir_plain_int_literal, hir_is_plain_int_literal, hir_type_is_u64}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is not an import-origin for surface projection
@@ -54,6 +54,11 @@ fn binding_type_is_unknown(type_: HirType) -> bool:
     match type_.kind:
         case HirTypeKind.Error: true
         case _: false
+
+# An integer that an untyped i64 word misreads: narrower than 64 bits, so its
+# results wrap, or u64, so `>>`, `/`, `%` and ordering are unsigned.
+fn binding_int_is_sized(type_: HirType) -> bool:
+    hir_narrow_int_code(type_) != 0 or hir_type_is_u64(type_)
 
 fn binding_join_arm_conflicts(left: HirType, right: HirType) -> bool:
     if binding_type_is_unknown(left) or binding_type_is_unknown(right):
@@ -167,8 +172,13 @@ impl HirLowering:
                 return hir_binding_try_payload(self.binding_kind_type(operand.kind, span)) ?? unknown
             case HirExprKind.NullCoalesce(left, fallback):
                 # In opt ?? return Err(...) only the present edge reaches
-                # the binding. A live default still requires a real join.
+                # the binding. A live default still requires a real join,
+                # made here only for an integer whose width or sign matters.
                 if not self.binding_expr_diverges(fallback.kind):
+                    val sized_payload: HirType = self.binding_coalesce_sized_payload(source_kind, span)
+                    val fallback_type: HirType = if fallback.has_type_: fallback.type_ else: self.binding_kind_type(fallback.kind, span)
+                    if binding_int_is_sized(sized_payload) and (hir_is_plain_int_literal(fallback.kind) or hir_types_equal(fallback_type, sized_payload)):
+                        return sized_payload
                     return unknown
                 val carrier: HirType = if left.has_type_ and hir_const_type_settled(left.type_):
                     left.type_
@@ -188,6 +198,12 @@ impl HirLowering:
             case HirExprKind.Index(index_base, index_value):
                 match index_value.kind:
                     case HirExprKind.Range(_, _, _, _): return unknown
+                    # `t.0` is an index of the tuple `t`.
+                    case HirExprKind.IntLit(slot, _):
+                        val tuple_type: HirType = if index_base.has_type_: index_base.type_ else: self.binding_kind_type(index_base.kind, span)
+                        val slot_types = hir_binding_tuple_elements(tuple_type, span)
+                        if slot >= 0 and slot < slot_types.len() and binding_int_is_sized(slot_types[slot]):
+                            return slot_types[slot]
                     case _: ()
                 return hir_binding_index_element(self.binding_kind_type(index_base.kind, span)) ?? unknown
             # `e as T` is typed `T` (a trait-to-trait downcast yields `T?` only
@@ -213,7 +229,11 @@ impl HirLowering:
                 val joined: HirType = self.binding_branch_join(source_kind, span)
                 if self.binding_joined_result(joined) and hir_const_type_settled(joined):
                     return joined
+                if binding_int_is_sized(joined):
+                    return joined
                 return unknown
+            case HirExprKind.TupleLit(slots):
+                return self.binding_sized_tuple_type(slots, span)
             case HirExprKind.MatchCase(_, _):
                 val joined_match: HirType = self.binding_branch_join(source_kind, span)
                 if not binding_type_is_unknown(joined_match) and hir_const_type_settled(joined_match):
@@ -248,6 +268,54 @@ impl HirLowering:
         if val method_return = hir_binding_method_call_return_kind(source_kind, self.symbols):
             return method_return
         unknown
+
+    # `T` for `opt ?? ..` and `opt ?? opt2 ?? ..` over `T?` of one sized
+    # integer `T`, Error otherwise. The fallback of the outermost `??` is the
+    # caller's to check.
+    fn binding_coalesce_sized_payload(coalesce_kind: HirExprKind, span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        match coalesce_kind:
+            case HirExprKind.NullCoalesce(left, _):
+                match left.kind:
+                    case HirExprKind.NullCoalesce(_, inner_fallback):
+                        val inner_payload: HirType = self.binding_coalesce_sized_payload(left.kind, span)
+                        val inner_type: HirType = if inner_fallback.has_type_: inner_fallback.type_ else: self.binding_kind_type(inner_fallback.kind, span)
+                        match inner_type.kind:
+                            case HirTypeKind.Optional(inner_present):
+                                if hir_types_equal(inner_present, inner_payload): return inner_payload
+                            case _: ()
+                        return unknown
+                    # The builtin optional reads carry no declared signature.
+                    case HirExprKind.MethodCall(receiver, method, _, _):
+                        if method == "get" or method == "first" or method == "last" or method == "pop":
+                            val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+                            if val element = hir_binding_index_element(container):
+                                return element
+                    case _: ()
+                val carrier: HirType = if left.has_type_: left.type_ else: self.binding_kind_type(left.kind, span)
+                match carrier.kind:
+                    case HirTypeKind.Optional(present): return present
+                    case _: ()
+            case _: ()
+        unknown
+
+    # The type of a tuple literal that holds a sized integer, when every slot
+    # is known; Error otherwise, so other tuples stay as they were.
+    fn binding_sized_tuple_type(slots: [HirExpr], span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var slot_types: [HirType] = []
+        var has_sized = false
+        for slot in slots:
+            val slot_type: HirType = match slot.kind:
+                case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
+                case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
+                case HirExprKind.IntLit(_, _): HirType(kind: HirTypeKind.Int(64, true), span: span)
+                case _: if slot.has_type_: slot.type_ else: self.binding_kind_type(slot.kind, span)
+            if not hir_const_type_settled(slot_type):
+                return unknown
+            if binding_int_is_sized(slot_type): has_sized = true
+            slot_types = slot_types.push(slot_type)
+        if has_sized: HirType(kind: HirTypeKind.Tuple(slot_types), span: span) else: unknown
 
     # `[T]` when every element is a cast to one narrow integer type `T`.
     fn binding_narrow_cast_array_type(elements: [HirExpr], span: Span) -> HirType:
