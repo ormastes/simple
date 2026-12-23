@@ -38,6 +38,7 @@ use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
 use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.named_call_arguments_v1.*
+use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
 use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
 # MIR Lowering - Expression Lowering
 #
@@ -7276,12 +7277,36 @@ impl MirLowering:
             return pl
         res_local
 
-    me box_tuple_payload(values: [HirExpr], construct_key: text) -> LocalId:
+    me enum_payload_argument_slots(construct_key: text, args: [HirCallArg]) -> Result<[i64], text>:
+        """Declared payload slot of each constructor argument, in written order.
+        Payload fields have no defaults, so every field must be supplied."""
+        var names: [text] = []
+        var slots: [i64] = []
+        var has_named = false
+        for arg in args:
+            slots.push(names.len())
+            names.push(if arg.has_name: arg.name else: "")
+            if arg.has_name:
+                has_named = true
+        if construct_key == "" or not has_named:
+            return Ok(slots)
+        self.ensure_declaration_enum_payloads_v1(construct_key)
+        if not self.enum_variant_payload_names.has(construct_key):
+            return Err("missing declared payload names")
+        val declared: [text] = self.enum_variant_payload_names[construct_key]
+        var defaults: [bool] = []
+        for _field in declared:
+            defaults.push(false)
+        mir_call_argument_slots_v1(declared, defaults, names)
+
+    me box_tuple_payload(values: [HirExpr], construct_key: text, slots: [i64]) -> LocalId:
         """#164: box 2+ enum-constructor args into a heap tuple (rt_tuple_new
         + rt_tuple_set per field) so the single scalar payload slot of
         rt_enum_new can still carry them as one i64. The matching unbox
         (rt_tuple_get per field) lives in lower_enum_match. 1-field payloads
-        never call this -- they keep the original raw-i64 fast path."""
+        never call this -- they keep the original raw-i64 fast path.
+        `slots[i]` is the declared slot of `values[i]`: arguments are evaluated
+        in written order and stored in declared order."""
         var lowered: [LocalId] = []
         val typed_slots = self.enum_payload_key_uses_declared_slots(construct_key)
         if typed_slots and self.enum_variant_payload_types[construct_key].len() != values.len():
@@ -7293,12 +7318,19 @@ impl MirLowering:
             # the source argument ONCE before lowering it (the codec-pool
             # single-read class, see expression_core.spl's NamedVar arm).
             val value: HirExpr = values[vi]
-            val maybe_local = self.lower_enum_constructor_slot_v1(construct_key, vi, typed_slots, construct_key, value, value.span, construct_key)
+            val maybe_local = self.lower_enum_constructor_slot_v1(construct_key, slots[vi], typed_slots, construct_key, value, value.span, construct_key)
             if maybe_local == None:
                 return self.builder.emit_const_int(0)
             lowered.push(maybe_local.unwrap())
             vi = vi + 1
-        self.box_lowered_enum_tuple_payload(lowered, construct_key, values)
+        var ordered: [LocalId] = []
+        var ordered_values: [HirExpr] = []
+        for slot in 0..slots.len():
+            for written in 0..slots.len():
+                if slots[written] == slot:
+                    ordered.push(lowered[written])
+                    ordered_values.push(values[written])
+        self.box_lowered_enum_tuple_payload(ordered, construct_key, ordered_values)
 
     me box_lowered_enum_tuple_payload(lowered: [LocalId], construct_key: text, sources: [HirExpr]) -> LocalId:
         # The checked constructor path has already evaluated each argument.
@@ -7619,15 +7651,12 @@ impl MirLowering:
             if payload_reason != "":
                 self.error_fatal("enum construction '{metadata_key}': {payload_reason}", None)
                 return self.builder.emit_const_int(0)
-            # Full declaration-order named calls preserve their existing route.
-            # Reordered/default payload binding remains a separate owner task.
-            val declared_names = self.enum_variant_payload_names[metadata_key]
-            var ni = 0
-            while ni < args.len():
-                if args[ni].has_name and (ni >= declared_names.len() or args[ni].name != declared_names[ni]):
-                    self.error_fatal("named enum construction requires declared field binding", Some(args[ni].span))
-                    return self.builder.emit_const_int(0)
-                ni = ni + 1
+        var payload_slots: [i64] = []
+        match self.enum_payload_argument_slots(metadata_key, args):
+            case Ok(slots): payload_slots = slots
+            case Err(reason):
+                self.error_fatal("enum construction '{enum_name}.{variant}': {reason}", Some(args[0].span))
+                return self.builder.emit_const_int(0)
         val disc = self.enum_variant_discriminant(enum_name, variant)
         if disc < 0:
             # Was a FULLY SILENT -1 (this site had no guard at all, not even the
@@ -7687,7 +7716,7 @@ impl MirLowering:
             while ai < args.len():
                 values.push(args[ai].value)
                 ai = ai + 1
-            payload_local = self.box_tuple_payload(values, metadata_key)
+            payload_local = self.box_tuple_payload(values, metadata_key, payload_slots)
         else:
             var bz = self.builder
             payload_local = bz.emit_const_int(0)
