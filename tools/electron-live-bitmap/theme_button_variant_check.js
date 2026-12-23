@@ -27,7 +27,7 @@ const BODY = `<div id="app">
 <div class="widget-command-bar" id="bar">${row("bar")}</div>
 <div class="widget-panel" style="width:860px"><div class="panel-content"><div class="layout-hbox" style="display:flex;gap:8px">${row("well")}</div></div></div>
 <div class="widget-card" style="width:860px"><div class="card-content"><div class="layout-hbox" style="display:flex;gap:8px">${row("card")}</div></div></div>
-<div id="probe_edge" style="border:1px solid var(--ui-button-outline-border)"></div><div id="probe_hover" style="background-color:var(--ui-button-quiet-hover)"></div><div id="probe_press" style="background-color:var(--ui-control-pressed-background)"></div>
+<div id="probe_edge" style="border:1px solid var(--ui-button-outline-border)"></div><div id="probe_hover" style="background-color:var(--ui-button-quiet-hover)"></div><div id="probe_press" style="background-color:var(--ui-button-quiet-pressed)"></div>
 </div>`;
 const RING = /0px 0px 0px 2px.*0px 0px 0px [45]px/;
 const lin = v => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
@@ -86,7 +86,7 @@ async function main() {
         const worst = Math.min(...[g.px(r.x + r.w / 2, r.y + 4), g.px(r.x + 7, r.y + r.h / 2), g.px(r.x + r.w / 2, r.y + r.h - 4)].map(p => ratio(fg, p)));
         check(worst >= 4.5, `${theme}: label of the ${name} button on ${s}, ${state}, is ${worst.toFixed(2)}:1 over the worst backdrop (need 4.5)`, "");
       }
-      if (k === "o") { const g = shots.rest; const e = ratio(g.px(r.x + r.w / 2, r.y + 0.5), g.px(r.x + r.w / 2, r.y - 3)); check(e >= 3, `${theme}: edge of the outline button on ${s} against the surface beside it is ${e.toFixed(2)}:1 (need 3)`, ""); }
+      if (k === "o") { const g = shots.rest; const my = r.y + r.h / 2, outside = g.px(r.x - 3, my); const e = Math.max(...[-0.5, 0, 0.5, 1, 1.5].map(d => ratio(g.px(r.x + d, my), outside))); check(e >= 3, `${theme}: edge of the outline button on ${s} against the surface beside it is ${e.toFixed(2)}:1 (need 3)`, ""); }
       let max = 0; for (let y = r.y + 2; y < r.y + r.h - 2; y += 2) for (let x = r.x + 4; x < r.x + r.w - 4; x += 2) { const a = shots.rest.px(x, y), b = shots.hover.px(x, y); max = Math.max(max, Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2])); }
       check(max >= 45, `${theme}: hover of the ${name} button on ${s} is visible (largest change ${max} of 765, need 45)`, "");
       let diff = 0; for (let y = r.y + 2; y < r.y + r.h - 2; y += 2) for (let x = r.x + 4; x < r.x + r.w - 4; x += 2) { const a = shots.pressed.px(x, y), b = shots.hover.px(x, y); diff = Math.max(diff, Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2])); }

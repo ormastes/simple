@@ -188,6 +188,11 @@ all("--ui-disabled-background", "transparent");
 all("--ui-disabled-border", "var(--app-border)");
 all("--ui-disabled-shadow", "none");
 all("--ui-disabled-opacity", "0.45");
+// Outline and text-only buttons (17.21). Own values: the edge stands on the bare shell (3:1 over the worst backdrop),
+// where the field edge has a fill inside it; the hover must be seen without a fill at rest; pressed is darker than hover.
+q("--ui-button-outline-border", "rgba(255,255,255,0.56)", "rgba(10,20,40,0.60)", "rgba(255,255,255,0.50)", "rgba(17,19,24,0.58)");
+q("--ui-button-quiet-hover", "rgba(255,255,255,0.13)", "rgba(8,88,200,0.17)", "rgba(255,255,255,0.14)", "rgba(17,19,24,0.10)");
+q("--ui-button-quiet-pressed", "var(--ui-control-pressed-background)", "rgba(8,88,200,0.26)", "var(--ui-control-pressed-background)", "rgba(17,19,24,0.18)");
 all("--ui-readonly-text", "var(--ui-dim)");
 all("--ui-readonly-background", "transparent");
 all("--ui-readonly-border", "var(--app-border)");
