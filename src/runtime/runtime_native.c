@@ -23784,6 +23784,13 @@ static char* rt_core_write_shell_quoted(char* dst, const char* s) {
     return dst;
 }
 
+/* Most bytes rt_process_run takes from one stream of a child. More is an
+ * error: memory that runs out stops the whole program. */
+#ifndef RT_PROCESS_RUN_OUTPUT_LIMIT
+#define RT_PROCESS_RUN_OUTPUT_LIMIT ((size_t)256 * 1024 * 1024)
+#endif
+
+/* NULL with *out_len == SIZE_MAX when the stream holds more than the limit. */
 static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
     *out_len = 0;
     if (!stream) return NULL;
@@ -23801,6 +23808,11 @@ static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
         size_t got = fread(buf + len, 1, avail - 1, stream);
         if (got == 0) break;
         len += got;
+        if (len > RT_PROCESS_RUN_OUTPUT_LIMIT) {
+            free(buf);
+            *out_len = SIZE_MAX;
+            return NULL;
+        }
     }
     buf[len] = '\0';
     *out_len = len;
@@ -23940,6 +23952,8 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
 
     size_t stdout_len = 0;
     char* stdout_buf = rt_slurp_stream_bytes(pipe, &stdout_len);
+    /* Past the limit the pipe closes here with output unread, and the child
+     * ends with SIGPIPE at its next write. */
     int status = pclose(pipe);
     int exit_code = status == -1 ? -1 : (status >> 8);
 
@@ -23952,6 +23966,16 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
             fclose(err_file);
         }
         unlink(err_path);
+    }
+
+    if (stdout_len == SIZE_MAX || stderr_len == SIZE_MAX) {
+        static const char message[] = "process output is larger than the limit";
+        free(stdout_buf);
+        free(stderr_buf);
+        rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
+        rt_array_push(result, rt_string_new((const uint8_t*)message, sizeof(message) - 1));
+        rt_array_push(result, rt_value_int(-1));
+        return result;
     }
 
     rt_array_push(result, rt_string_new((const uint8_t*)(stdout_buf ? stdout_buf : ""), (uint64_t)stdout_len));

@@ -130,6 +130,8 @@ bool rt_process_is_running(int64_t pid) {
     CloseHandle(process);
     return status == WAIT_TIMEOUT;
 #else
+    /* A larger pid narrows to another process or, as -1, to all of them. */
+    if (pid > INT32_MAX) return false;
     int status = 0;
     pid_t waited = waitpid((pid_t)pid, &status, WNOHANG);
     if (waited == 0) return true;
@@ -154,7 +156,7 @@ bool rt_process_exists(int64_t pid) {
     CloseHandle(process);
     return status == WAIT_TIMEOUT;
 #else
-    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+    return pid <= INT32_MAX && (kill((pid_t)pid, 0) == 0 || errno == EPERM);
 #endif
 }
 
@@ -172,6 +174,7 @@ bool rt_process_kill(int64_t pid) {
     CloseHandle(process);
     return terminated != 0;
 #else
+    if (pid > INT32_MAX) return false;
     if (kill((pid_t)pid, SIGTERM) != 0) {
         return false;
     }
@@ -5007,7 +5010,7 @@ static pid_t posix_wait_record_peak(pid_t pid, int* status, int options) {
 }
 
 int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
-    if (pid <= 0) return -1;
+    if (pid <= 0 || pid > INT32_MAX) return -1;
     if (timeout_ms <= 0) {
         int status = 0;
         pid_t waited;
