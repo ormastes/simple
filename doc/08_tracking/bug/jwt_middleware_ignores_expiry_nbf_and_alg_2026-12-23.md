@@ -25,7 +25,7 @@ does not call it. They are public API of three tiers.
 - The simple function now calls v2 with HS256 and no required claims, so both make the same checks.
 - `alg` must be exactly `HS256`; it is checked before the signature.
 - `exp` is refused from its own second on, `nbf` is accepted from its own second on, without leeway. Every `exp` and `nbf` in the
-  token is checked, also a repeated one. A value that is not 1 to 15 digits is refused. RFC 7519 allows a fraction of a second; it is
+  token is checked; a repeated one is refused by the parser (other row). A value that is not 1 to 15 digits is refused. RFC 7519 allows a fraction of a second; it is
   refused here (v2 refused it before for `exp`).
 - A token without `exp` is still accepted, unless the caller names `exp` in `required_claims`. The documentation of both
   functions says so.
@@ -34,7 +34,7 @@ does not call it. They are public API of three tiers.
 
 ## Open
 
-- The claims parser also reads the fields of nested objects: own row, `jwt_claims_parser_reads_nested_objects_2026-12-23`.
+- The claims parser also read the fields of nested objects: own row, `jwt_claims_parser_reads_nested_objects_2026-12-23`.
 - No leeway for clocks that differ between issuer and server.
 
 ## Runs
