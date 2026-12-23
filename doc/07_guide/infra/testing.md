@@ -535,7 +535,8 @@ general mute button.
   don't know why" is not in-development; it is an unfiled bug.
 - **Never** for environmental unavailability — no GPU, no board, no network.
   That is `skip(name, reason)` / `pending(name)` (`src/lib/gc_async_mut/spec/__init__.spl:40-43`)
-  or the host-aware `skip:` / `blocked:` wording, not this tag.
+  followed by `return`, not this tag. Do not return or only print a `skip: ...` text: no runner
+  sees it and the example counts as passed (`check-spec-vacuity.shs` refuses the returned form).
 - **Never** as a substitute for deleting a spec that describes behaviour nobody
   intends to build. Delete it.
 
