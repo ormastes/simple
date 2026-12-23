@@ -1,5 +1,7 @@
 # Phase1 Unix millisecond clock extern missing
 
+Status: verification_pending
+
 The original Linux seed sweep failed the JavaScript compatibility spec with unknown extern rt_time_now_unix_millis. Its Date.now example explicitly requires registering the existing native clock rather than changing the assertion.
 
 Register an interpreter provider using the existing native Unix-microsecond bridge. Convert nonnegative microseconds to integer milliseconds and preserve the native -1 failure sentinel. Avoid floating-point conversion and introduce no clock substitute.

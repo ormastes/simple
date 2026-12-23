@@ -54,7 +54,48 @@ Simple publishes four distinct release roles so application teams know the exact
    simple native-build --entry src/main.spl --output ./my_app
    ./my_app
    ```
+   Up to rc.82 these commands do not work for every project. See
+   [Current limits](#current-limits-of-an-installed-package).
 4. **Portable deployment:** copy `./my_app` and any declared shared runtime dependencies from the release manifest to a clean target host that has no Simple source checkout, then run `./my_app`.
+
+---
+
+### Current limits of an installed package
+
+Measured with the rc.82 Linux ARM64 `simple-bootstrap` package on 2026-12-23,
+with only its `bin/` on `PATH`. That package has no `simple test` and no
+`simple lint`.
+
+- **The project must be a Git repository.** `compile` and `native-build` read
+  the project through Git. In a plain directory they stop with
+  `source-inventory-root-not-git`. Run `git init`, add your sources and commit.
+- **Name the source directory.** Without `--source`, `native-build` stops with
+  `SOURCE_ROOT_MAPPING_MISSING: src/app`.
+- **A program that imports `std` needs a copy of the library in the project.**
+  Without it the import is unresolved. Copy the two directories from the
+  package and commit them:
+
+  ```bash
+  cd my_project                      # a Git repository with src/main.spl
+  pkg=<unpacked package directory>
+  mkdir -p src/lib src/compiler
+  cp -R "$pkg/src/lib/common" src/lib/
+  cp -R "$pkg/src/compiler/00.common" src/compiler/
+  git add -A && git commit -m "Copy the Simple library"
+  simple native-build --source src --entry src/main.spl --output ./my_app
+  ./my_app
+  ```
+
+  Measured with a program that imports `std.common.ascii_pure`. For
+  other modules, such as `std.spec`, copy all of `src/lib` (not measured). Delete the old copy
+  and copy again when you change the compiler version.
+- **Do not link to `bin/simple`.** Put the directory on `PATH` instead: a link
+  to the launcher fails with `simple-runtime: not found`.
+
+Fixed in source after rc.82, not yet in a published package: `run` finds the
+library without a copy, links to the launcher work, and `--source` is optional.
+`native-build` of a program that imports `std` still needs the copy.
+Record: [released_compiler_unusable_in_user_git_project](../../08_tracking/bug/released_compiler_unusable_in_user_git_project_2026-12-23.md).
 
 ---
 
