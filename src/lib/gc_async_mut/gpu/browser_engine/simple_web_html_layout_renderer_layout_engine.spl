@@ -26,7 +26,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, box_right_edge_err_at, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_establishes_fixed_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout, grid_px_track_exact_milli}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{item_auto_size_stretches, input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli, is_google_logo_img}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{flex_item_has_no_content, empty_item_outer_w, item_auto_size_stretches, input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli, is_google_logo_img}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{relative_offset_x, absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set}
@@ -6203,6 +6203,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val child = layout_with_style(nodes, styles, child_index, fc_wrap, draw_x_wrap, cy_wrap + resolved_cst.margin_t, if frac_snapped_wrap: draw_w_wrap else: remaining_w, viewport_w, viewport_h, [], [], [], [], [], [], [], wrap_item_style)
                     if frac_snapped_wrap:
                         lay_set_bw(fc_wrap, draw_w_wrap)
+                    elif base_w_wrap == 0 and cst.width_px == 0 and not cst.width_zero and cst.flex_basis_px == 0 and not flex_item_zero_basis(cst):
+                        lay_set_bw(fc_wrap, 0)
                     if row_flex_main_reversed(st):
                         val shifted = rtl_row_flex_item_offset(
                             child_index, fc_wrap, ix, iw,
@@ -6458,6 +6460,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                                 shrink_floor_w[ps_i] = if mc > 0 and mc < base_w: mc else: flex_item_frame_w(pcst)
                             else:
                                 shrink_floor_w[ps_i] = flex_item_frame_w(pcst)
+                    elif pcst.flex_grow == 0 and flex_item_has_no_content(nodes, styles, child_index, ps):
+                        # Without content the item is its padding and border
+                        # wide; the free space is not its own.
+                        sum_explicit = sum_explicit + empty_item_outer_w(nodes[ps], pcst)
                     else:
                         val grow = if pcst.flex_grow > 0: pcst.flex_grow else: 1
                         auto_weight = auto_weight + grow
@@ -6748,6 +6754,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # the container inner width; px-width children ignore this.
                 var remaining_w = iw - (cx - ix) - cmr
                 var force_used_w = false
+                var empty_item = false
                 var item_frac_delta_milli = 0
                 # A growing item with a definite base size: base + its share
                 # of the free space, rounded cumulatively so the shares sum to
@@ -6838,6 +6845,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             item_carry_only_milli = auto_frac_delta
                         else:
                             item_frac_delta_milli = auto_frac_delta
+                    elif flex_item_has_no_content(nodes, styles, child_index, fc):
+                        remaining_w = empty_item_outer_w(nodes[fc], cst)
+                        empty_item = true
                     elif auto_weight > 0:
                         auto_grow_weight = 1
                 elif cst.width_px == 0 and not cst.width_zero and cst.flex_basis_px > 0 and cst.flex_grow == 0:
@@ -6917,7 +6927,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         item_frac_delta_milli = (min_w_outer_milli - (remaining_w as i64) * 1000) as i32
                         shrink_share_milli = 0
                     w_floor_milli = min_w_outer_milli
-                if remaining_w < 1:
+                if remaining_w < 1 and not empty_item:
                     remaining_w = 1
                 val child_height_px = resolve_percent_height_px(cst.height_px, content_height_limit)
                 var resolved_cst = if child_height_px > 0 and child_height_px != cst.height_px:
@@ -7085,7 +7095,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val item_use_draw_w = frac_snapped and force_used_w and draw_w != remaining_w and (resolved_cst.border_box or nodes[fc].has_widget_class or nodes[fc].has_icon_image_class or draw_w > item_frame) and nodes[fc].tag != "button" and not form_control_tag(nodes[fc].tag) and not grid_item_is_replaced(nodes[fc])
                 val item_layout_cst = if item_shrunk or item_use_draw_w: style_with_width(resolved_cst, if nodes[fc].has_widget_class or nodes[fc].has_icon_image_class or resolved_cst.border_box: draw_w else: draw_w - item_frame) else: resolved_cst
                 val child = layout_with_style(nodes, styles, child_index, fc, draw_x, child_y, draw_w, viewport_w, viewport_h, [], [], [], [], [], [], [], item_layout_cst)
-                if force_used_w:
+                if force_used_w or empty_item:
                     lay_set_bw(fc, remaining_w)
                 if force_used_w or frac_snapped:
                     lay_set_bw(fc, draw_w)

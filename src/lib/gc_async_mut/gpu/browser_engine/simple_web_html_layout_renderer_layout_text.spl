@@ -291,6 +291,37 @@ fn grid_item_is_replaced(node: HNode) -> bool:
         tag == "video" or tag == "svg"
     )
 
+# Whether flex item `item` has nothing that could give it a width: no text, no
+# replaced, sized or framed descendant. Hidden and out-of-flow children do not
+# count. Says false when in doubt (tables, generated boxes, themed widgets).
+fn flex_item_has_no_content(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, item: i32) -> bool:
+    val node = nodes[item]
+    if node.tag.starts_with("#") or node.tag.starts_with("::") or node.has_widget_class or node.has_icon_image_class:
+        return false
+    if grid_item_is_replaced(node) or styles[item].display.contains("table"):
+        return false
+    var pending: [i32] = [item]
+    var at = 0
+    while at < pending.len() as i32:  # cpu-lane-loop-ok: descendants of one flex item, up to its first content
+        var k = child_index.first_child[pending[at]]
+        at = at + 1
+        while k >= 0:  # cpu-lane-loop-ok: children of one of those nodes
+            val kst = styles[k]
+            if nodes[k].tag == "#text":
+                if nodes[k].text_trimmed != "" or kst.white_space_pre:
+                    return false
+            elif kst.display != "none" and not kst.position_absolute and not kst.position_fixed:
+                val inset = kst.pad_l + kst.pad_r + kst.border_l + kst.border_r
+                if inset != 0 or kst.margin_l != 0 or kst.margin_r != 0 or kst.pad_l_pct != 0 or kst.pad_r_pct != 0:
+                    return false
+                if kst.width_px != 0 or kst.min_width_px != 0 or kst.flex_basis_px != 0 or kst.display.contains("table"):
+                    return false
+                if nodes[k].tag.starts_with("::") or nodes[k].has_widget_class or nodes[k].has_icon_image_class or grid_item_is_replaced(nodes[k]):
+                    return false
+                pending.push(k)
+            k = child_index.next_sibling[k]
+    true
+
 # Whether a flex or grid item with an automatic size is stretched. Form
 # controls have their own intrinsic size but stretch like any box; an image,
 # a video or an `<input type=image>` keeps its natural size (Chromium 148).
@@ -1624,6 +1655,8 @@ fn _lay_flex_wrap_auto_base_width_inner(nodes: [HNode], styles: [Style], child_i
     if cst.flex_basis_px > 0 or cst.flex_basis_zero or cst.width_px != 0:
         return caller_base_w
     val max_content = flex_item_max_content_width(nodes, styles, child_index, item)
+    if max_content <= 0 and flex_item_has_no_content(nodes, styles, child_index, item):
+        return empty_item_outer_w(nodes[item], cst)
     if max_content <= 0 or max_content >= iw:
         return caller_base_w
     max_content
@@ -2363,6 +2396,16 @@ fn css_outer_width(node: HNode, st: Style, css_width: i32) -> i32:
     if st.border_box:
         return if css_width > 0 and css_width < frame: frame else: css_width
     css_width + frame
+
+# Outer width of an auto-width item without content: its padding and border,
+# inside its min- and max-width; 0 is possible.
+# reason: a px width is a layout-array scalar.
+# @allow(primitive_api)
+fn empty_item_outer_w(node: HNode, st: Style) -> i32:
+    val frame = st.pad_l + st.pad_r + st.border_l + st.border_r
+    if frame == 0 and st.min_width_px <= 0:
+        return 0
+    constrained_outer_width(node, st, frame)
 
 fn constrained_outer_width(node: HNode, st: Style, candidate_width: i32) -> i32:
     # CSS 2.1 10.4: max-width first, then min-width, so min wins a conflict.
