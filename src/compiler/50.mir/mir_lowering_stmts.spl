@@ -3640,6 +3640,7 @@ impl MirLowering:
                                     elif hir_type_is_plain_scalar(declared_field_type):
                                         # `s.f += d[0]` holds the plain word of the field.
                                         assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)
+                            assigned_field_value = self.f32_slot_local_v1(assigned_field_value, declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -3974,6 +3975,28 @@ impl MirLowering:
                 if bits == 32:
                     return self.f32_slot_literal_v1(value, declared)
             case _: ()
+        value
+
+    me f32_slot_local_v1(value: LocalId, declared: HirType) -> LocalId:
+        """An f64 value on its way into an f32 field is rounded to f32, as
+        every other f32 store does. The field keeps float bits in its word:
+        the 64 bits of a double there read back as 0 (`p.v += x`, where the
+        sum is a double) or as garbage (`P(v: d)` with an f64 `d`).
+        Bugs: native_f32_field_compound_assign_gives_zero_2026-12-24,
+        native_f32_field_from_f64_expr_reads_garbage_2026-12-24"""
+        val into_f32 = match declared.kind:
+            case HirTypeKind.Float(bits): bits == 32
+            case _: false
+        if not into_f32:
+            return value
+        if val value_type = self.local_mir_type_of(value):
+            match value_type.kind:
+                case MirTypeKind.F64:
+                    var cast_builder = self.builder
+                    val rounded = cast_builder.emit_cast(mir_operand_copy(value), MirType.f32())
+                    self.builder = cast_builder
+                    return rounded
+                case _: ()
         value
 
     fn f32_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
