@@ -49,6 +49,7 @@ use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use compiler.driver.driver_log_helpers.{log_phase}
 use compiler.driver.hir_admission_order_v1.{hir_admission_path_order_v1, hir_admission_identity_key_v1, hir_admission_unadmitted_indices_v1, hir_admission_group_positions_v1}
+use compiler.hir.hir_function_lookup.{hir_functions_by_symbol_number_v1}
 use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
 use compiler.hir.hir_lowering.module_surface.{module_surface_canonical_path}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
@@ -409,6 +410,7 @@ fn driver_nogc_param_effect_admission_round_v1(
         # round can grant callback slots. V1/name-only summaries stay unknown.
         val callbacks = verified_imported_callback_slots(actual, verified_providers, surfaces)
         val callback_regions = verified_imported_callback_regions(actual, verified_providers, surfaces)
+        val local_functions: Dict<i64, HirFunction> = hir_functions_by_symbol_number_v1(actual)
         val report = infer_param_effects_with_regions(actual, class_names, {}, callbacks, callback_regions)
         for diagnostic in report.diags:
             val formatted = "{diagnostic.code}: {actual.path}:{diagnostic.line}: {diagnostic.message}"
@@ -421,18 +423,17 @@ fn driver_nogc_param_effect_admission_round_v1(
             if diagnostic.code == "NOGC-IMPORT-CALLBACK-PENDING" and pending_symbol >= 0 and actual.symbols.symbols.contains_key(pending_symbol):
                 val resolved: HirSymbol = actual.symbols.symbols[pending_symbol]
                 val owner = resolved.defining_module ?? ""
-                missing_callback_proof = resolved.kind == SymbolKind.Function and not actual.functions.contains_key(resolved.id) and owner != "" and not callbacks.contains_key(pending_symbol)
+                missing_callback_proof = resolved.kind == SymbolKind.Function and not local_functions.has(resolved.id.id) and owner != "" and not callbacks.contains_key(pending_symbol)
             if not missing_callback_proof: fatal_errors.push(formatted)
         if report.diags.len() != 0: continue
         var symbol_ids: [i64] = []
         var rows: [[text]] = []
         var invalid = false
         for function in report.functions:
-            val symbol = SymbolId(id: function.symbol_id)
-            if not actual.functions.contains_key(symbol) or symbol_ids.contains(function.symbol_id):
+            if not local_functions.has(function.symbol_id) or symbol_ids.contains(function.symbol_id):
                 invalid = true
                 continue
-            val declaration: HirFunction = actual.functions[symbol]
+            val declaration: HirFunction = local_functions[function.symbol_id]
             if declaration.params.len() != function.params.len():
                 invalid = true
                 continue
