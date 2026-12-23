@@ -2542,6 +2542,28 @@ impl MirLowering:
                 case _: ()
         false
 
+    me closure_handle_as_function_value(handle: LocalId) -> LocalId:
+        """The handle of a capturing lambda, typed as the function value it is.
+
+        rt_closure_new returns a word, and left typed i64 an array, dict or
+        literal slot tagged it as an integer (handle << 3), so the call of the
+        element jumped to that word. The signature is marked unknown: this
+        type is no proof of the parameters."""
+        var b = self.builder
+        val function_value = b.emit_cast(mir_operand_copy(handle), MirType(kind: MirTypeKind.FuncPtr(
+            MirSignature(params: [], return_type: MirType.i64(), is_variadic: false, params_known: false))))
+        self.builder = b
+        function_value
+
+    fn box_runtime_value_local_is_callable(local: LocalId) -> bool:
+        """True when `local` is known to hold a function value (a code address
+        or a closure handle) although its MIR type may be the erased I64."""
+        if val callable_hir_type = self.find_local_hir_type(local.id):
+            match callable_hir_type.kind:
+                case HirTypeKind.Function(_, _, _): return true
+                case _: ()
+        false
+
     me box_runtime_value_local_is_record(local: LocalId) -> bool:
         """True when `local` is known to hold a struct/class value although
         its MIR type may be the erased I64: a struct-name provenance entry, or
@@ -3238,7 +3260,8 @@ impl MirLowering:
         # A Struct-typed local already passes through via `case _` below.
         # A registered native enum local is an rt_enum_new handle for the same
         # reason (bug native_index_store_miscompile_rc71_2026-12-13).
-        if self.box_runtime_value_local_is_record(local) or self.box_runtime_value_local_is_native_enum(local):
+        # So is a function value whose alias (`val g = f`) got an erased slot.
+        if self.box_runtime_value_local_is_record(local) or self.box_runtime_value_local_is_native_enum(local) or self.box_runtime_value_local_is_callable(local):
             return local
         # Take the builder only AFTER the `me` predicates above: a `me` call on
         # self inside a `var b = self.builder .. self.builder = b` window makes
@@ -12093,7 +12116,7 @@ impl MirLowering:
                             self.builder = lambda_b
                             lambda_local
                         case Copy(lambda_local) | Move(lambda_local):
-                            lambda_local
+                            self.closure_handle_as_function_value(lambda_local)
                         case _:
                             self.unsupported_expr_kind("E-MIR-EXPR-Lambda", "lambda expression (closure conversion has not run)", expr_value.span)
                 else:
