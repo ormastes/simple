@@ -1,6 +1,6 @@
 # SMF packaging refuses a multi-module program if one module has no code (types only)
 
-- Status: open
+- Status: VERIFICATION PENDING
 - Severity: P2
 - Owner: `src/compiler/80.driver/driver_aot_smf_output.spl` (`smf_package_spooled_parts_v1`)
 
@@ -51,3 +51,13 @@ fn main():
 
 `simple compile test/fixtures/repro/vpclean_ci/zz_types_main.spl --format=smf -o out.smf` exits 1 on Stage 2 `12300caf1aed`:
 `error: SMF part test.fixtures.repro.vpclean_ci.zz_types: extracted empty code section`.
+
+## 2026-12-23: multi-module packaging skips empty code parts
+
+`smf_package_spooled_parts_v1` in `src/compiler/80.driver/driver_aot_smf_output.spl` now skips valid ELF64 and Mach-O
+multi-module `code_only` parts whose extracted code section is empty, and fails closed if all parts combined have no
+code (`smf_object_packaging_error` stays strict for single-module callers). `src/compiler/80.driver/driver_aot_pipeline.spl`
+now prints the failure reason when `native-build` skips the SMF cache copy. Covered by
+`test/01_unit/compiler/driver/smf_multipart_packaging_spec.spl` (5/5 PASS; sibling `smf_macho_packaging_spec.spl` 6/6,
+`smf_object_spool_spec.spl` 10/10). Rebuilt Stage-2 verification of `directory_alias_import.spl --format=smf` remains
+pending before closure.
