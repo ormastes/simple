@@ -1,6 +1,6 @@
 # `SIMPLE_LINK_RECEIPT=1` never skips a `native-build` link
 
-Status: open, P3. Found 2026-12-23 (linux_aarch64). The setting is opt-in: without it no receipt is read or written.
+Status: VERIFICATION PENDING (2026-12-23 lane-c82), P3. Fixed in `src/compiler/80.driver/driver_build/native_link_receipt_v1.spl` by stripping `.simple-native-build-<pid>-<micros>.tmp` for the link key, receipt path, and cache-hit lookup, and staging the verified binary at the temporary path on hit; awaiting Stage-2 `native-build` verification. Found 2026-12-23 (linux_aarch64). The setting is opt-in: without it no receipt is read or written.
 The relinked program is right, so the only loss is the time of the link.
 
 ## Reproducer
