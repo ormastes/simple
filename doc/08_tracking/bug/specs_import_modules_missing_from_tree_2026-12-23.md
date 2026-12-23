@@ -1,19 +1,20 @@
-# 223 spec files import a module that is not in the tree
+# 225 spec files import a module that is not in the tree
 
-**Status:** open. The set-aside modules wait for a decision of the user; 41 of the 45 moved imports are repaired; the TRACE32 specs also wait for the user.
+**Status:** open. The set-aside modules wait for a decision of the user; 43 of the 47 moved imports are repaired; the TRACE32 specs also wait for the user.
 
 A spec whose `use` line names a missing module does not load and executes nothing. Most of these specs are not
 tagged, so they are red. No spec was deleted, tagged or changed for this record.
 
 Method (release/1.0.0 at dbf5739d67b, static, no spec was run for it): every `use` line outside doc strings in tracked
 `*_spec.spl` files below `test/` and `examples/`, compared with the tracked `.spl` paths. Layer numbers and dots in
-directory names are ignored, and skipped directories are allowed. Imports of the TRACE32 tools (`app.mcp_t32`,
+directory names are ignored, and skipped directories are allowed (this hid two specs that import `test.feature...`; a
+second search over all `test.` imports found no other). Imports of the TRACE32 tools (`app.mcp_t32`,
 `app.cmm_lsp`, `app.t32_cli`, `app.t32_lsp_mcp`) are left out; whether they resolve was not checked.
 
 | Cause | Modules | Specs | of these tagged in-development |
 |---|---|---|---|
 | Set aside on 2026-08-27, never merged again | 134 | 137 | 15 |
-| Moved or renamed, only the import was old | 23 | 45 | 37 |
+| Moved or renamed, only the import was old | 24 | 47 | 38 |
 | Removed on purpose with the `40.mono` pass, 2026-10-31 | 17 | 9 | 0 |
 | Not in the merge commit and not in 57 sampled branches and tags | 50 | 30 | 14 |
 | More than one cause | | 2 | 0 |
@@ -235,7 +236,7 @@ A module marked A was set aside, B moved, C removed on purpose, D not found.
 - `test/03_system/feature/usage/structured_owner_task_lifecycle_spec.spl`: `std.actor.structured_task_group`, `std.concurrent.structured_task_group`, `std.nogc_async_mut.process_transport.structured_task_group`. In development: Unresolved HIR symbols (StructuredOwnerV1, ActorStructuredTaskGroupV1, StructuredTaskSpecV1, structured_task_w
 - `test/03_system/runtime/hal_mission_critical_policy_spec.spl`: `compiler.common.hal.rt_hal_contract`
 
-### Moved or renamed, only the import was old (45 specs, 41 repaired)
+### Moved or renamed, only the import was old (47 specs, 43 repaired)
 
 - `test/01_unit/app/test_runner_mcdc_transport_spec.spl`: `app.test_runner_new.test_executor_parsing`
 - `test/01_unit/compiler/backend/lean_ir_spec.spl`: `compiler.backend.lean_ir`
@@ -282,6 +283,8 @@ A module marked A was set aside, B moved, C removed on purpose, D not found.
 - `test/01_unit/compiler/vhdl/hardware_spawn_lower_spec.spl`: `plugins.backend_vhdl.vhdl.vhdl_hardware_spawn_lower`
 - `test/03_system/engine/physics_asteroids_spec.spl`: `std.nogc_sync_mut.engine.physics.simple.query.overlap`, `std.nogc_sync_mut.engine.physics.simple.query.raycast2d`
 - `test/03_system/plan_acceptance/driver_framework_module_level_sugar_spec.spl`: `compiler.20.hir.hir_definitions`, `compiler.50.mir.synthetic_driver_codegen`
+- `test/01_unit/lib/remote_exec/remote_exec_host_spec.spl`: `test.feature.app.remote_baremetal.remote_baremetal_library_workload`
+- `test/02_integration/remote_jit/baremetal_library_host_spec.spl`: `test.feature.app.remote_baremetal.remote_baremetal_library_workload`
 
 ### Removed on purpose with the 40.mono pass, 2026-10-31 (9 specs)
 
