@@ -433,6 +433,14 @@ in MIR to "fix" a dropped write. Escape: `SIMPLE_CAPTURE_WRITE_CHECK=warning|off
   `self.match_guards_expected` with a comment.** Guide:
   `doc/07_guide/compiler/robustness/match-guard-invariant.md`.
 
+**2026-12-23:** the flat check knows no types, so it sees only `n = v`. Writes
+through a captured value (`xs[0] = v`, `p.x = v`, `xs.push(v)`, a `me` call) are
+refused in HIR lowering (`flag_captured_value_write`, `statements.spl`), which
+stops at a class object. `Expr.colon_block` marks the lambda of a trailing block:
+a write out of it only warns until the sites are migrated. A script's top-level
+`var` looks like a local of the synthetic `main`; `script_binding_scope_id` keeps
+it a module variable. Spec: `20.hir/closure_captured_write_spec.spl`.
+
 ## 2026-10-19 — JIT array copies are never freed; `array_move.rs` moves instead
 
 - On the seed JIT lane every `rt_array_copy` lives forever: `Drop` is a no-op, nothing
@@ -2175,3 +2183,28 @@ static only, with no refcount and no struct header:
 - `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.
 - Such a binding never enters `lambda_bindings`: inline expansion would not end. In the lifted body the name is the hidden environment argument, or the code pointer without captures (`self_symbol_id` in `lower_lambda_value_for_type`), and never a capture.
 - Specs: `test/01_unit/compiler/mir/nested_fn_self_call_spec.spl` (HIR interpreter, and LLVM IR built with clang and run).
+
+### Script bindings have one copy, set at their place (2026-12-23)
+
+A script (a file with a non-declaration top-level statement and no `main`) gets a
+synthetic `main` that replays every top-level statement. Its top-level
+`val`/`var` are module constants too. Until 2026-12-23 HIR gave each replayed
+binding a second symbol, a local of `main`: a function and the statements
+changed different copies, and every initializer ran twice.
+
+- HIR (`statements.spl`, `replayed_module_symbol`) binds the replay to the module
+  symbol. It matches by name **and** declaration span (`module_const_spans`); the
+  symbol's own span is empty. A lambda-valued `val` stays a local.
+- MIR (`_MirLowering/script_main_v1.spl`) sorts the replayed bindings of the
+  entry module. One that no function and no closure names leaves
+  `module.constants` and is a plain local, with the metadata and speed of a
+  local. Each other one gets a function `__script_step_<module>_<id>`, called at
+  its `Let`, and is left out of the startup initializer.
+- A folded constant keeps its compile-time storage and gets no step.
+- An imported module keeps the startup initializer. Its own `main` never runs
+  (`script_main_never_runs`), so statements between its bindings are still lost.
+- A second assignment to a top-level `val` is refused, as inside a function.
+
+Spec: `test/01_unit/compiler/mir/script_module_var_one_copy_spec.spl` runs the
+emitted LLVM IR through clang. Its C stand-ins must define `rt_alloc`, and the
+emitted entry is `__simple_main`.
