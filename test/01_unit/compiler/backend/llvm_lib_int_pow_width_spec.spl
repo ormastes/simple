@@ -12,8 +12,9 @@ error (`selfhosted_int_pow_negative_exponent_answers_zero_2026-12-22`), so a
 signed power calls a checked body first.
 
 A child process builds one function per width through the real LLVM C API. This
-spec compiles that IR with clang, which rejects a mistyped call, and checks the
-values. The child's exit status is not checked: a compiler that links its own
+spec compiles that IR with clang, which rejects a mistyped call, links the
+runtime's own `__simple_pow` and checks the values. The child's exit status is
+not checked: a compiler that links its own
 LLVM can crash while unloading a second one, after the files are written. A
 missing or mistyped file still fails the example.
 """
@@ -49,10 +50,17 @@ fn lib_pow_values(name: text, c_type: text, calls: [text]) -> text:
     val (out, _) = lib_pow_run(name, c_type, calls)
     out
 
+fn runtime_power_object(dir: text) -> text:
+    """The runtime's own `__simple_pow`; a signed overflow in it traps."""
+    val object = dir + "/runtime_core_intrinsics.o"
+    val (_, err, code) = process_run_timeout(find_clang_portable(),
+        ["-c", "-Isrc/runtime", "-fsanitize=signed-integer-overflow", "-fsanitize-trap=all", "src/runtime/runtime_core_intrinsics.c", "-o", object], 120000)
+    expect(err + "code {code}").to_equal("code 0")
+    object
+
 fn lib_pow_run(name: text, c_type: text, calls: [text]) -> (text, i64):
     val ll = lib_pow_emit(name)
     var main_c = "#include <stdio.h>\n#include <stdint.h>\n"
-    main_c = main_c + "int64_t __simple_pow(int64_t b, int64_t e) \{ uint64_t r = 1; if (e < 0) return 0; uint64_t x = (uint64_t)b; for (; e > 0; e >>= 1) \{ if (e & 1) r *= x; x *= x; \} return (int64_t)r; \}\n"
     # The runtime's report exits 1; 71 tells this stand-in from a crash.
     main_c = main_c + "#include <stdlib.h>\nvoid rt_trap_negative_exponent(void) \{ exit(71); \}\n"
     main_c = main_c + c_type + " f_" + name + "(" + c_type + ", " + c_type + ");\nint main(void) \{\n"
@@ -62,7 +70,7 @@ fn lib_pow_run(name: text, c_type: text, calls: [text]) -> (text, i64):
     val c_path = lib_pow_dir() + "/" + name + "_main.c"
     expect(file_write(c_path, main_c)).to_equal(true)
     val exe = lib_pow_dir() + "/" + name + ".exe"
-    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-Wno-override-module", ll, c_path, "-o", exe], 120000)
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-Wno-override-module", ll, c_path, runtime_power_object(lib_pow_dir()), "-o", exe], 120000)
     if crc != 0:
         return ("clang: " + cerr, crc)
     val (out, _, run_code) = process_run_timeout(exe, [], 60000)
@@ -81,6 +89,9 @@ describe "LLVM-library lowering of integer power":
 
     it "leaves i64 as it is":
         expect(lib_pow_values("i64", "int64_t", ["-7, 2", "2, 62"])).to_equal("49\n4611686018427387904\n")
+
+    it "wraps an answer that does not fit":
+        expect(lib_pow_values("i64", "int64_t", ["2, 64", "-2, 63", "3, 41"])).to_equal("0\n-9223372036854775808\n-420491770248316829\n")
 
     it "stops on a negative signed exponent and not on a large unsigned one":
         for (name, c_type) in [("i32", "int32_t"), ("i64", "int64_t")]:

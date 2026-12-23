@@ -1,7 +1,7 @@
 # method_calls_literals.spl exceeds fixed 300s native file timeout
 
 Severity P2 (perf, first-object-in-10s rule violated).
-Status: **fix-implemented-verification-pending** (2026-11-09). Native
+Status: **closed** (2026-12-23, fixed; see `doc/08_tracking/evidence/vpclean_l8_2026-12-23.md`). Native
 verification = a stage2 run without `--timeout` that compiles this file
 inside the default 300 s budget.
 
