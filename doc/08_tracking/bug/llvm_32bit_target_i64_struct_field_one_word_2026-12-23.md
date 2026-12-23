@@ -1,6 +1,9 @@
 # LLVM backend: 64-bit struct fields do not fit on 32-bit targets
 
-- Status: open
+- Status: fixed 2026-12-23. Every field is one 64-bit slot on every target; see
+  [the design, section 11](../../04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md).
+  Checked by `test/fixtures/compiler/llvm_32bit_slots/run.shs`, executed on ARM32
+  and RISC-V 32 QEMU. The Cosmos image is still blocked by the second blocker below.
 - Found: 2026-12-23, while compiling the Cosmos+ policies for `armv7-unknown-none-eabi`
 - Compiler: Stage 2 built from `work/rel100-mcdc-report-only` (LLVM 23.1.0)
 

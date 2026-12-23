@@ -1,8 +1,9 @@
 # LLVM backend: aggregate slot layout on 32-bit targets
 
-- Status: **blocked at the step 1 gate, 2026-12-23.** Not implemented. The
-  census in section 10 found C and assembly that use Simple structs at a 4-byte
-  stride on ARM32 and x86_32.
+- Status: **implemented, 2026-12-23,** with a boundary conversion for the ARM32
+  and x86_32 context code (section 11). The Cosmos image (section 6, step 6)
+  stays blocked and is tracked separately. Sections 1 to 9 are the design as
+  written before the work; section 11 lists where the result differs.
 - Bug: [64-bit struct fields do not fit on 32-bit targets](../../../08_tracking/bug/llvm_32bit_target_i64_struct_field_one_word_2026-12-23.md).
 - Release context: item 7 of the
   [remaining SimpleOS 1.0.0 qualification design](../../os/simpleos/simpleos_rel100_remaining_qualification.md).
@@ -363,7 +364,7 @@ extension instead of the invalid truncation (the bug report explains why).
 - Bitfields, the wasm and C text backends, the
   interpreter and the Rust seed.
 
-## 10. Census result (steps 1 and 1a, 2026-12-23): the gate stops the change
+## 10. Census result (steps 1 and 1a, 2026-12-23): the gate stopped the change
 
 Read at `6dcc4d6560d`. `X/` is `examples/09_embedded/simple_os/arch/`, `K/` is
 `src/os/kernel/arch/`. "Built" lines used the self-hosted compiler with SHA-256
@@ -446,17 +447,100 @@ structs are emitted into the board object. Fixing the
 layout alone would move the failure to the empty undefined-symbol gate.
 `cosmos_ftl_policy.spl` builds, with `rt_panic` as its only undefined symbol.
 
-**Before the backend can change,** one of these is needed. The first two are
-changes in simple-os and are not made here:
+**Before the backend could change,** one of these was needed:
 
 1. convert at the boundary: `context.spl` copies the fields with explicit
-   32-bit stores to and loads from a raw C-layout buffer, and passes that
-   (recommended; it removes the dependency on compiler slot width). A `[u32]`
-   array is not such a buffer: these runtimes keep 8-byte array elements;
+   32-bit stores to and loads from a raw C-layout buffer, and passes that. A
+   `[u32]` array is not such a buffer: these runtimes keep 8-byte elements;
 2. widen the C and assembly offsets to 8 bytes in the same landing;
-3. an owner decision that these context paths are dead and may break.
+3. a decision that these context paths are dead and may break.
 
-**Still not verified:** the kernel side of the user-library calls that pass
-`&struct as u64` to `syscall` (`src/os/userlib/net.spl:122`, `system.spl:17`,
-`device.spl:162,172`); products outside this repository; the `[S]` citations
+Option 1 was taken. The agent coordinating this work chose it as an
+**implementation choice; it is not an owner decision.** Section 11 records it.
+
+## 11. Boundary conversion and remaining boundaries (2026-12-23)
+
+The boundary change and the backend change must land in the same release
+branch. The context files are changed in simple-os first and copied here
+byte for byte.
+
+**ARM32** (`K/arm32/context.spl`). A context crosses as 18 explicit 32-bit words
+in one 72-byte raw area. `switch` saves, reads the area back into `from_ctx`,
+then writes `to_ctx` and transfers with a null outgoing pointer, which makes
+the C provider skip its own save. The read-back has to come first, because a
+successful transfer does not return.
+
+**x86_32** (`K/x86_32/context.spl`). `rt_x86_32_context_switch` returns only when
+the outgoing context is resumed, so a read-back after the call is too late for
+the code that resumes it. The outgoing context therefore keeps its own 60-byte
+area until then: before the transfer its `eflags` is set to 0, which no real
+EFLAGS image can be (bit 1 is always 1), and `esp` holds the area address. A
+switch to such a context passes that area. After the resume the registers are
+read back and the area is reused.
+
+**`from_ctx` is now a `mut` parameter in both.** A plain struct parameter is a
+value copy: a host-run program that wrote a field of one left the caller's
+struct unchanged, and the same program with `mut` changed it. With the old
+signature no read-back could have reached the caller.
+
+Nothing in the tree calls either `switch`.
+
+**System calls that pass `&struct` or `&array`.** No kernel handler uses a
+4-byte slot stride, so none needs a conversion for this change:
+
+| Call | Handler writes | Effect of 64-bit slots on a 32-bit target |
+|---|---|---|
+| 95 `MemInfoBuf` | `u64` at 0, 8, 16; `u32` at 24 and 28 | now matches; it did not before |
+| 6 `TaskInfoBuf` | `u64` at 0 and 8, `u8` at 16 and 17, `u64` at 24 and 32, `u32` at 40 | the C layout differs from slots from field 3 on, on every target; not changed here |
+| 80, 81 `DeviceInfoBuf` | bytes and `u16` at packed C offsets | same |
+| 82 `DeviceGrant` | packed C offsets, 120 bytes | same |
+| 77 `NetIfInfo` | nothing; the handler takes scalars and ignores the pointer | none |
+| 84 `[u64; 2]` | `u64` at 0 and 8 | none; an array, not a struct block |
+
+The three mismatches that exist on every target come from the handlers using
+the C layout (`@repr(C)`) while the LLVM backend has no code for that
+attribute. They are outside this change.
+
+**Where the implementation differs from sections 3 and 7**
+
+- On a 32-bit target the constructor untags the `rt_alloc` result **and yields
+  the untagged address.** The raw tuple index path never removes a tag.
+- The tuple stride is not selected by the MIR type. When a base has no recorded
+  element type, `llvm_gep_element_type` returns `i64` instead of `ptr`, on 32-bit
+  targets only. That covers tuple bases known only by their HIR type. It applies
+  to every such untyped base; by reading, arrays and slices use runtime calls
+  and declared pointers carry their element type, so only slot blocks reach it.
+- `translate_load` had the same class of defect. The load of a `mut i64`
+  parameter had no recorded type and was emitted as `load i32`, which lost the
+  upper half. On 32-bit targets the pointer's recorded element type now decides.
+  The value test found this; the compiler built before the fix failed 3 of 51
+  checks on ARM32 and RISC-V 32.
+- The harness is `test/fixtures/compiler/llvm_32bit_slots/run.shs`, not the
+  script section 7 named as a candidate.
+
+**Evidence** (self-hosted compiler SHA-256 `20251b0064eb...`, LLVM 23.1.0)
+
+| Check | Result |
+|---|---|
+| Value test before the change (compiler `c977f89e6f12...`) | host 51/51; ARM32 and RISC-V 32 do not compile, `invalid cast opcode` |
+| Value test after, executed on QEMU `virt` (Cortex-A15, RISC-V 32), with a raw and a tagging allocator | host, ARM32 and RISC-V 32: 51/51 each |
+| ARM32 `context.spl` against C-layout providers, executed on QEMU, both allocators | 55/55 |
+| x86_32 `context.spl` logic: a copy with its `x86` condition switched to `arm`, stand-in providers, executed on ARM32 QEMU; not committed | 27/27 |
+| LLVM IR for `aarch64`, `x86_64` and `riscv64`, 9 fixtures each | 27 of 27 identical after replacing the source-snapshot hash in one debug path. A tenth fixture does not compile before or after. The two compilers come from different base commits |
+| ARM32 `context.spl` with the kernel lane's flags | before: rejected by the borrow checker; after: builds |
+| `cosmos_nfc_ecc.spl` for ARM | builds as an object; its undefined symbols still fail the board's gate |
+
+x86_32 `context.spl` did not build with the kernel lane's flags before the change:
+its 526-file closure stops on unresolved names in unrelated files
+(`kernel/ipc/syscall_file.spl:167`, `syscall_ipc.spl:55`). KLX86
+
+**Found and not changed.** A struct method named `create` is compiled without a
+receiver parameter, but a call through an instance still passes the receiver, so
+every argument shifts by one. `src/os/kernel/arch_adapt/x86_32/context.spl:16`
+calls it that way. It is independent of slot width.
+
+**Not executed:** the assembly context switch itself, any kernel boot, and the
+order of the suspended mark against a real transfer on x86_32.
+
+**Still not verified:** products outside this repository; the `[S]` citations
 not listed above; hosted 32-bit targets and `Wasm32`, whose runtime was not read.
