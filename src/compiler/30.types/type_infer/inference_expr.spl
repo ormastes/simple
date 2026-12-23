@@ -467,12 +467,25 @@ impl HmInferContext:
             case HirTypeKind.Named(_, _): false
             case _: self.array_elem_scalar_name(leaf) == ""
 
-    me array_declares_number_elements(declared: HirType) -> bool:
+    fn array_fill_literal_class(fill: HirExpr) -> i64:
+        """1 a plain integer literal, 2 a plain float literal (also negated), 0 anything else."""
+        if self.mixed_sign_literal_sign(fill) != 0:
+            return 1
+        val inner_kind = match fill.kind:
+            case Unary(HirUnaryOp.Neg, operand): operand.kind
+            case _: fill.kind
+        match inner_kind:
+            case FloatLit(_, None): 2
+            case FloatLexeme(_, None): 2
+            case _: 0
+
+    me array_declares_number_elements(declared: HirType, float_only: bool) -> bool:
         val d: HirType = self.resolve(declared)
-        match d.kind:
-            case HirTypeKind.Array(el, _): self.array_elem_name_is_number(self.array_elem_scalar_name(self.resolve(el)))
-            case HirTypeKind.Slice(el): self.array_elem_name_is_number(self.array_elem_scalar_name(self.resolve(el)))
-            case _: false
+        val name = match d.kind:
+            case HirTypeKind.Array(el, _): self.array_elem_scalar_name(self.resolve(el))
+            case HirTypeKind.Slice(el): self.array_elem_scalar_name(self.resolve(el))
+            case _: ""
+        if float_only: name.starts_with("f") else: self.array_elem_name_is_number(name)
 
     fn array_elem_name_is_number(name: text) -> bool:
         (name.starts_with("i") or name.starts_with("u") or name.starts_with("f")) and not name.ends_with("?")
@@ -545,10 +558,13 @@ impl HmInferContext:
             case Ok(inferred):
                 # `val a: [u8] = [0; 4]`: the fill is a plain integer literal and
                 # takes the declared number type, as in `[0, 0, 0, 0]`.
+                # A float fill (`val a: [f32] = [0.0; 4]`) takes a declared float type.
                 val literal_fill = match expr.kind:
-                    case ArrayRepeat(fill, _, _): self.mixed_sign_literal_sign(fill) != 0
-                    case _: false
-                if literal_fill and self.array_declares_number_elements(expected):
+                    case ArrayRepeat(fill, _, _): self.array_fill_literal_class(fill)
+                    case _: 0
+                if literal_fill == 1 and self.array_declares_number_elements(expected, false):
+                    return Ok(())
+                if literal_fill == 2 and self.array_declares_number_elements(expected, true):
                     return Ok(())
                 if self.report_array_elem_crossing(cross_site, expr.span, inferred, expected):
                     return Ok(())
