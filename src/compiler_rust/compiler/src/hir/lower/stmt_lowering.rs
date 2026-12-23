@@ -877,48 +877,40 @@ fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool, slotted: 
 /// value of `stmts` -- its last statement, through a tail `if`/`elif`/`else`
 /// or `match`. See `Lowerer::fn_tail_value_names`.
 pub(super) fn collect_tail_value_names(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
-    match stmts.last() {
-        Some(node @ Node::Expression(Expr::Identifier(_))) => {
-            out.insert(node as *const Node as usize);
-        }
-        Some(Node::If(stmt)) => {
-            collect_tail_value_names(&stmt.then_block.statements, out);
-            for (_, _, block) in &stmt.elif_branches {
-                collect_tail_value_names(&block.statements, out);
-            }
-            if let Some(block) = &stmt.else_block {
-                collect_tail_value_names(&block.statements, out);
-            }
-        }
-        Some(Node::Match(stmt)) => {
-            for arm in &stmt.arms {
-                collect_tail_value_names(&arm.body.statements, out);
-            }
-        }
-        _ => {}
-    }
+    collect_tail_exprs_where(stmts, &|expr| matches!(expr, Expr::Identifier(_)), out);
+}
+
+/// The same for `a.last()` as the value of a `-> T?` function, also in an arm of
+/// an `if` or `match` expression.
+pub(super) fn collect_tail_accessor_values(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    let wanted = |expr: &Expr| matches!(expr, Expr::MethodCall { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::DoBlock(_));
+    collect_tail_exprs_where(stmts, &wanted, out);
 }
 
 /// Collects the addresses of every expression statement that is the value of
 /// `stmts`, through a tail `if`/`elif`/`else` or `match`. See
 /// `Lowerer::fn_generic_return_tails`.
 pub(super) fn collect_tail_value_exprs(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    collect_tail_exprs_where(stmts, &|_| true, out);
+}
+
+fn collect_tail_exprs_where(stmts: &[Node], wanted: &dyn Fn(&Expr) -> bool, out: &mut std::collections::HashSet<usize>) {
     match stmts.last() {
-        Some(node @ Node::Expression(_)) => {
+        Some(node @ Node::Expression(expr)) if wanted(expr) => {
             out.insert(node as *const Node as usize);
         }
         Some(Node::If(stmt)) => {
-            collect_tail_value_exprs(&stmt.then_block.statements, out);
+            collect_tail_exprs_where(&stmt.then_block.statements, wanted, out);
             for (_, _, block) in &stmt.elif_branches {
-                collect_tail_value_exprs(&block.statements, out);
+                collect_tail_exprs_where(&block.statements, wanted, out);
             }
             if let Some(block) = &stmt.else_block {
-                collect_tail_value_exprs(&block.statements, out);
+                collect_tail_exprs_where(&block.statements, wanted, out);
             }
         }
         Some(Node::Match(stmt)) => {
             for arm in &stmt.arms {
-                collect_tail_value_exprs(&arm.body.statements, out);
+                collect_tail_exprs_where(&arm.body.statements, wanted, out);
             }
         }
         _ => {}
@@ -2372,7 +2364,7 @@ impl Lowerer {
                         _ => {
                             let value = Self::narrowed_payload_read(lowered?, ctx);
                             if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
-                                self.scalar_accessor_as_optional(value)
+                                self.array_accessor_as_optional(value)
                             } else {
                                 value
                             }
