@@ -21,9 +21,9 @@ use std.spec.step
 use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get, env_set, getpid, time_now_unix_micros}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.driver.cache.native_object_source_key_v1.*
-use compiler.driver.driver_types.{FrozenNativeModuleCapsuleV1, FrozenStorageModuleSnapshotV1}
-use compiler.driver.driver_build.incremental.{BuildCache, FileFingerprint, build_cache_record_entry_with_fp, build_cache_rebind_scv_snapshot_all_v1, build_cache_persist, native_build_object_producer_identity, native_build_compiler_executable_hash, _native_build_compiler_executable_hash_uncached}
-use compiler.driver.driver_aot_native_output.{driver_native_build_cache_scope_for_compiler_id}
+use compiler.driver.driver_types.{FrozenNativeModuleCapsuleV1, FrozenStorageModuleSnapshotV1, frozen_storage_module_identity_v1}
+use compiler.driver.driver_build.incremental.{BuildCache, FileFingerprint, build_cache_record_entry_with_fp, build_cache_rebind_scv_snapshot_all_v1, build_cache_persist, build_cache_entry_is_valid, native_build_object_producer_identity, native_build_compiler_executable_hash, _native_build_compiler_executable_hash_uncached}
+use compiler.driver.driver_aot_native_output.{driver_native_build_cache_scope_for_compiler_id, _driver_native_capsule_result_bytes_impl_v1, driver_native_disk_source_identity}
 use compiler.mir.mir_data.{MirModule}
 
 val REV_A_ROOT: text = "build/scv/snapshots/scv-revision-v1-89766ed566d1220ecdd3320d0fa2b213e88b8b7ab002fc2349ca41cb482850d4/"
@@ -183,6 +183,54 @@ describe "native object cache key":
             expect(folders[0] == folders[1]).to_equal(false)
             expect(folders[0]).to_equal(folders[2])
             expect(native_build_object_producer_identity(false)).to_contain("exe=71:sha256:" + native_build_compiler_executable_hash())
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+        it "refuses an entry with a wrong source hash and an object with wrong bytes":
+            val tmp = cwd() + "/build/test/native-obj-key6-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+            expect(dir_create_all(tmp)).to_equal(true)
+            val source = tmp + "/a.spl"
+            val object = tmp + "/aot-a.o"
+            expect(file_atomic_write(source, "fn keep() -> i64: 1\n")).to_equal(true)
+            expect(file_atomic_write(object, "object one")).to_equal(true)
+            step("the manifest entry: true for the recorded source, false for another hash")
+            var cache = BuildCache.load(tmp + "/cache.sdn")
+            val right = FileFingerprint.from_file(source).unwrap()
+            build_cache_record_entry_with_fp(cache, source, right, [], [object], "witness")
+            expect(build_cache_entry_is_valid(cache, source)).to_equal(true)
+            build_cache_record_entry_with_fp(cache, source,
+                FileFingerprint(path: source, content_hash: "hash-of-other-bytes", modified_time: right.modified_time, size: right.size),
+                [], [object], "witness")
+            expect(build_cache_entry_is_valid(cache, source)).to_equal(false)
+            step("the object: accepted with its receipt")
+            var capsule = _make_capsule(source, driver_native_disk_source_identity(source), "mir")
+            capsule.object_path = object
+            capsule.storage_snapshot.module_identity = frozen_storage_module_identity_v1(
+                capsule.storage_snapshot.module_name, [], [])
+            capsule.capsule_identity = capsule.expected_identity()
+            val digest = FileFingerprint.from_file(object).unwrap().content_hash
+            expect(file_atomic_write(object + ".capsule-receipt",
+                "native-capsule-result-v1\n{capsule.capsule_identity}\n{object}\n10\n{digest}\n")).to_equal(true)
+            val verdict = \: match _driver_native_capsule_result_bytes_impl_v1(capsule, false):
+                case Ok(_): "accepted"
+                case Err(reason): reason.split(":")[0]
+            expect(verdict()).to_equal("accepted")
+            step("other bytes of the same size are refused")
+            expect(file_atomic_write(object, "object two")).to_equal(true)
+            expect(verdict()).to_equal("receipt-content-mismatch")
+            expect(file_atomic_write(object, "object one")).to_equal(true)
+            expect(verdict()).to_equal("accepted")
+            step("the object of another build of the module is refused")
+            val own_identity = capsule.capsule_identity
+            capsule.module_witness = "other"
+            capsule.capsule_identity = capsule.expected_identity()
+            expect(capsule.capsule_identity == own_identity).to_equal(false)
+            expect(verdict()).to_equal("receipt-content-mismatch")
+            capsule.module_witness = "w"
+            capsule.capsule_identity = own_identity
+            expect(verdict()).to_equal("accepted")
+            step("an edited source is refused")
+            expect(file_atomic_write(source, "fn keep() -> i64: 2\n")).to_equal(true)
+            expect(verdict()).to_equal("source-identity-mismatch")
             expect(dir_remove_all(tmp)).to_equal(true)
 
         it "invalidates a cached object when its own closure changes":
