@@ -11,7 +11,7 @@
 - **DOD Planner:** `src/compiler/80.driver/libver/pack_plan.spl` (`CarbonLibPackPlanV1`), naming helpers `name_lib_pack` / `parse_lib_pack_name` in `src/compiler/80.driver/libver/naming.spl`.
 - **Multi-Lib Ordered Link:** `DEPENDENCY_MANIFEST_SCHEMA_V2` in `src/app/build/targets/artifact_receipt.spl`, `src/app/build/targets/target_executor.spl`, `src/app/build/targets/target_plan_executor.spl`, `src/app/io/_CliCompile/native_dependency_inputs.spl` (emits consumers before providers in reverse topological order).
 - **Tooling & Tests:** `scripts/build/build-carbon-libs.shs` (`--explain`, `--plan`, `--check-versions`, `--build`, `--selftest`), `test/01_unit/scripts/build_carbon_libs_test.shs`, `test/01_unit/compiler/driver/libver/pack_plan_spec.spl`.
-- **Gate verdicts:** only `PASS — <n> pack(s) verified` with `n > 0` counts. An interrupt, a failed digest or an incomplete plan is `ERROR`, rc 2 (`carbon_version_gate_pass_after_interrupt_2026-12-23`).
+- **Gate verdicts:** only `PASS — <n> pack(s) verified` with `n > 0` counts. A failed digest or an incomplete plan is `ERROR`, rc 2; HUP/INT/TERM is `ERROR`, rc 129/130/143 (`carbon_version_gate_pass_after_interrupt_2026-12-23`).
 
 ## 2. Host-Signed CI Check Attestation v2 (`simple.ci-host-attest/v2`)
 
