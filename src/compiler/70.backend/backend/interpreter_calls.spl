@@ -3250,6 +3250,17 @@ impl InterpreterBackendImpl:
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         self.call_function_by_id_with_hir_args(method_id, [], false, 0, args, ctx, span)
 
+    fn module_declares_conflicting_type(mod: HirModule, obj_mod: text, obj_class: text, ctx: EvalContext) -> bool:
+        """True when `mod` is NOT `obj_mod` and declares its own class or struct
+        named `obj_class` (so methods in `mod` belong to a different type; split-impl
+        modules that do not redeclare `obj_class` return false)."""
+        if obj_mod == "" or obj_class == "":
+            return false
+        if hir_symbol_owner_module(mod.name) == obj_mod:
+            return false
+        val mod_idx = self.ensure_module_index(mod, ctx)
+        mod_idx.class_by_name.has(obj_class) or mod_idx.struct_by_name.has(obj_class)
+
     fn call_method_in_module_with_hir_args(mod_name: text, key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
         """Dispatch `Type::method` strictly within `mod_name` when known."""
         if mod_name == "" or key == "":
@@ -3273,38 +3284,41 @@ impl InterpreterBackendImpl:
         val raw_id: i64 = method_id.id
         # A class instance belongs to the module that defined its class; when
         # caller and defining module both have a class of the same bare name,
-        # route instance method calls to the receiver's module first.
+        # route instance method calls to the receiver's module first and never
+        # fall through to the caller's unrelated same-named type.
+        var skip_local_module = false
         if param_offset == 1 and args.len() > 0:
             match args[0]:
                 case Value.Object(ov):
                     val obj_mod = ctx.env.store.module_name_of(ov.handle)
+                    val obj_class = if ctx.env.store.class_name_of(ov.handle) != "": ctx.env.store.class_name_of(ov.handle) else: ov.class_name
                     if obj_mod != "" and obj_mod != hir_symbol_owner_module(ctx.module.name):
                         var mkey = ""
                         if val sym = ctx.module.symbols.get_symbol_raw(raw_id):
                             mkey = interp_method_key(sym.name)
-                            if mkey == "":
-                                val cname = ctx.env.store.class_name_of(ov.handle)
-                                if cname != "":
-                                    mkey = "{cname}::{sym.name}"
+                            if mkey == "" and obj_class != "":
+                                mkey = "{obj_class}::{sym.name}"
                         if mkey != "":
                             if val found = self.call_method_in_module_with_hir_args(obj_mod, mkey, hir_args, has_hir_args, param_offset, args, ctx):
                                 return found
+                        skip_local_module = self.module_declares_conflicting_type(ctx.module, obj_mod, obj_class, ctx)
                 case _: ()
-        if ctx.has_fn_by_id:
-            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
-            if hit_opt.is_some():
-                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
-        val mod_hit: HirFunction? = ctx.module.functions.get(method_id)
-        if mod_hit.is_some():
-            return self.dispatch_hir_call_with_hir_args(mod_hit.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
-        if not ctx.has_fn_by_id:
-            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
-            if hit_opt.is_some():
-                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
-            val lazy_idx = self.ensure_module_index(ctx.module, ctx)
-            val lazy_opt: HirFunction? = lazy_idx.fn_by_id.get(raw_id)
-            if lazy_opt.is_some():
-                return self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+        if not skip_local_module:
+            if ctx.has_fn_by_id:
+                val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+                if hit_opt.is_some():
+                    return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+            val mod_hit: HirFunction? = ctx.module.functions.get(method_id)
+            if mod_hit.is_some():
+                return self.dispatch_hir_call_with_hir_args(mod_hit.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+            if not ctx.has_fn_by_id:
+                val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+                if hit_opt.is_some():
+                    return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+                val lazy_idx = self.ensure_module_index(ctx.module, ctx)
+                val lazy_opt: HirFunction? = lazy_idx.fn_by_id.get(raw_id)
+                if lazy_opt.is_some():
+                    return self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
         # SymbolIds are per module: a method of an imported type carries the
         # caller module's id for it, never the provider's. Resolve it by its
         # `Type::method` name in the module that defines it instead.
@@ -3314,7 +3328,7 @@ impl InterpreterBackendImpl:
             qname = sym.name
             defining = sym.defining_module ?? ""
         val method_key = interp_method_key(qname)
-        if defining != "":
+        if defining != "" and (not skip_local_module or hir_symbol_owner_module(defining) != hir_symbol_owner_module(ctx.module.name)):
             if val found = self.call_method_in_module_with_hir_args(defining, method_key, hir_args, has_hir_args, param_offset, args, ctx):
                 return found
         if val found = self.call_method_by_key_with_hir_args(method_key, hir_args, has_hir_args, param_offset, args, ctx):
@@ -3328,29 +3342,34 @@ impl InterpreterBackendImpl:
     fn call_method_by_key_with_hir_args(key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
         """Call the `Type::method` function from the receiver's defining module
         (when known for a class object), else the entry module or the imported
-        module that defines it; None when no module has it."""
+        module that defines it; skip modules that declare a conflicting
+        same-named class or struct (while allowing split-impl modules)."""
         if key == "":
             return None
+        var obj_mod = ""
+        var obj_class = ""
+        var skip_local_module = false
         if args.len() > 0:
             match args[0]:
                 case Value.Object(ov):
-                    val obj_mod = ctx.env.store.module_name_of(ov.handle)
+                    obj_mod = ctx.env.store.module_name_of(ov.handle)
+                    obj_class = if ctx.env.store.class_name_of(ov.handle) != "": ctx.env.store.class_name_of(ov.handle) else: ov.class_name
                     if obj_mod != "":
                         if val found = self.call_method_in_module_with_hir_args(obj_mod, key, hir_args, has_hir_args, param_offset, args, ctx):
                             return found
-                        if obj_mod != hir_symbol_owner_module(ctx.module.name):
-                            return None
+                        skip_local_module = self.module_declares_conflicting_type(ctx.module, obj_mod, obj_class, ctx)
                 case _: ()
-        val own_opt: HirFunction? = ctx.method_by_key.get(key)
-        if own_opt.is_some():
-            return Some(self.dispatch_hir_call_with_hir_args(own_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
-        if not ctx.has_method_index:
-            val own_idx = self.ensure_module_index(ctx.module, ctx)
-            val lazy_opt: HirFunction? = own_idx.method_by_key.get(key)
-            if lazy_opt.is_some():
-                return Some(self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
-            if val fallback_own = interp_find_method(ctx.module, key):
-                return Some(self.dispatch_hir_call_with_hir_args(fallback_own, hir_args, has_hir_args, param_offset, args, ctx, ctx))
+        if not skip_local_module:
+            val own_opt: HirFunction? = ctx.method_by_key.get(key)
+            if own_opt.is_some():
+                return Some(self.dispatch_hir_call_with_hir_args(own_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
+            if not ctx.has_method_index:
+                val own_idx = self.ensure_module_index(ctx.module, ctx)
+                val lazy_opt: HirFunction? = own_idx.method_by_key.get(key)
+                if lazy_opt.is_some():
+                    return Some(self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
+                if val fallback_own = interp_find_method(ctx.module, key):
+                    return Some(self.dispatch_hir_call_with_hir_args(fallback_own, hir_args, has_hir_args, param_offset, args, ctx, ctx))
         if not ctx.has_fn_owner:
             return None
         if ctx.has_provider_method_index:
@@ -3358,13 +3377,24 @@ impl InterpreterBackendImpl:
             if pfn_opt.is_some():
                 val pmod_opt: HirModule? = ctx.provider_method_owner.get(key)
                 if pmod_opt.is_some():
-                    return Some(self.dispatch_hir_call_with_hir_args(pfn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pmod_opt.unwrap(), ctx)))
+                    val pmod: HirModule = pmod_opt.unwrap()
+                    if not self.module_declares_conflicting_type(pmod, obj_mod, obj_class, ctx):
+                        return Some(self.dispatch_hir_call_with_hir_args(pfn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pmod, ctx)))
+            if obj_mod != "":
+                if val collisions = ctx.provider_method_collisions.get(key):
+                    for candidate_mod in collisions:
+                        val cmod: HirModule = candidate_mod
+                        if not self.module_declares_conflicting_type(cmod, obj_mod, obj_class, ctx):
+                            if val found = self.call_method_in_module_with_hir_args(cmod.name, key, hir_args, has_hir_args, param_offset, args, ctx):
+                                return found
             return None
         var seen: Dict<text, bool> = {}
         for pm_ in ctx.fn_owner.values():
             val pm: HirModule = pm_
             if not seen.has(pm.name):
                 seen[pm.name] = true
+                if self.module_declares_conflicting_type(pm, obj_mod, obj_class, ctx):
+                    continue
                 val pm_idx = self.ensure_module_index(pm, ctx)
                 val pm_opt: HirFunction? = pm_idx.method_by_key.get(key)
                 if pm_opt.is_some():
