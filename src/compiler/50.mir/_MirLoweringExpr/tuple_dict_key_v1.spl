@@ -17,6 +17,10 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 # Named in the refusals of a key that meets erased generic code.
 val TUPLE_KEY_NAME_V1: text = "(tuple)"
 
+fn tuple_key_struct_label_v1(name: text) -> text:
+    val parts = name.split("::")
+    "struct '{parts[parts.len() - 1]}'"
+
 fn hir_expr_is_tuple_literal_v1(expression: HirExpr) -> bool:
     match expression.kind:
         case HirExprKind.TupleLit(_): true
@@ -80,11 +84,12 @@ impl MirLowering:
     me tuple_dict_key_word_v1(local: LocalId, literal: bool = false) -> LocalId?:
         """The runtime tuple for a native tuple key; None when `local` is not a
         tuple. Each member is boxed as if it were a key itself, so text, nested
-        tuples and one-word structs are compared by value. A struct of several
-        fields inside a tuple is still compared by address."""
+        tuples and one-word structs are compared by value, and a class by its
+        identity. A member the runtime can only compare by address is refused."""
         if self.nil_locals.contains(local.id):
             return None
-        val arity = self.tuple_dict_key_fields_v1(self.find_local_hir_type(local.id), self.local_mir_type_of(local), literal).len()
+        val declared = self.find_local_hir_type(local.id)
+        val arity = self.tuple_dict_key_fields_v1(declared, self.local_mir_type_of(local), literal).len()
         if arity == 0:
             return None
         val span = Span.empty()
@@ -96,11 +101,23 @@ impl MirLowering:
         for i in 0..arity:
             val position = HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: unknown, span: span)
             val member = self.lower_expr(HirExpr(kind: HirExprKind.Index(source, position), has_type_: false, type_: unknown, span: span))
-            val record = self.dict_key_struct_name_v1(member)
-            if record != "" and not self.dict_key_struct_is_word_v1(record):
-                words.push(self.box_runtime_value(member))
-            else:
-                words.push(self.box_dict_key_v1(member))
+            var member_type = self.find_local_hir_type(member.id)
+            if val tuple_type = declared:
+                match tuple_type.kind:
+                    case HirTypeKind.Tuple(items):
+                        if i < items.len(): member_type = Some(items[i])
+                    case _: ()
+            var refused = ""
+            if val known = member_type:
+                refused = self.tuple_key_member_by_address_v1(known, false, [])
+            if refused == "":
+                val record = self.dict_key_struct_name_v1(member)
+                if record != "" and not self.dict_key_struct_is_word_v1(record):
+                    refused = tuple_key_struct_label_v1(record)
+            if refused != "":
+                self.error_fatal("E-MIR-STRUCT-DICT-KEY: member {i} of a tuple dictionary key holds a {refused}, which native code compares by address: an equal key would not be found. Use its fields as members of the tuple instead (module: {self.current_module_id})", None)
+                return None
+            words.push(self.box_dict_key_v1(member))
         var b = self.builder
         val count = b.emit_const_int(arity)
         val key = b.emit_call_value(tuple_key_runtime_v1("rt_tuple_new", 1, MirType.i64()), [mir_operand_copy(count)], MirType.i64())
@@ -112,6 +129,38 @@ impl MirLowering:
         self.mark_runtime_value_local(key.id)
         self.fresh_tuple_keys = self.fresh_tuple_keys.push(key)
         Some(key)
+
+    me tuple_key_member_by_address_v1(type_: HirType, inside: bool, seen: [text]) -> text:
+        """What in a member of this type the runtime compares by address, "" when
+        nothing. A tuple and a one-word struct are converted only as a direct
+        member, not `inside` an optional, an array or an enum. A class is
+        compared by identity in every key, which is its meaning."""
+        match type_.kind:
+            case HirTypeKind.Tuple(_): return if inside: "tuple inside another value" else: ""
+            case HirTypeKind.Dict(_, _): return "dictionary"
+            case HirTypeKind.Optional(inner): return self.tuple_key_member_by_address_v1(inner, true, seen)
+            case HirTypeKind.Array(inner, _): return self.tuple_key_member_by_address_v1(inner, true, seen)
+            case HirTypeKind.Slice(inner): return self.tuple_key_member_by_address_v1(inner, true, seen)
+            case HirTypeKind.Named(owner, _):
+                if self.bitfield_map.has(owner.id): return ""
+                val name = self.mir_struct_symbol_name(owner)
+                if self.class_type_names.contains(name) or custom_primitive_underlying_type_tag_by_name(name) >= 0:
+                    return ""
+                if self.struct_field_order.contains(name):
+                    return if not inside and self.dict_key_struct_is_word_v1(name): "" else: tuple_key_struct_label_v1(name)
+                val table = self.enum_render_table_key_v1(owner.id)
+                if table == "" or seen.contains(table): return ""
+                val key = table.substring(2, table.byte_len())
+                val variants: [text] = if table.starts_with("q|"): self.enum_variant_index_q[key] else: self.enum_variant_index[key]
+                for variant in variants:
+                    val payload_key = "{key}::{variant}"
+                    self.ensure_declaration_enum_payloads_v1(payload_key)
+                    if self.enum_variant_payload_types.has(payload_key):
+                        for slot in self.enum_variant_payload_types[payload_key]:
+                            val found = self.tuple_key_member_by_address_v1(slot, true, seen + [table])
+                            if found != "": return found
+            case _: ()
+        ""
 
     me take_tuple_key_v1(key: LocalId) -> [LocalId]:
         """The runtime tuples made for `key`, for `release_tuple_key_v1`. Take
