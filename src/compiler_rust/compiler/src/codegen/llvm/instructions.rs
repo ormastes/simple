@@ -916,6 +916,7 @@ impl LlvmBackend {
         &self,
         op: crate::hir::UnaryOp,
         operand: inkwell::values::BasicValueEnum<'static>,
+        operand_ty: Option<crate::hir::TypeId>,
         builder: &Builder<'static>,
     ) -> Result<inkwell::values::BasicValueEnum<'static>, CompileError> {
         use crate::hir::UnaryOp;
@@ -933,9 +934,43 @@ impl LlvmBackend {
                             .map_err(|e| crate::error::factory::llvm_build_failed("build_not", &e))?;
                         self.scalar_bool_from_i1(negated, builder)?
                     }
-                    UnaryOp::BitNot => builder
-                        .build_not(val, "bitnot")
-                        .map_err(|e| crate::error::factory::llvm_build_failed("build_not", &e))?,
+                    UnaryOp::BitNot => {
+                        let inverted = builder
+                            .build_not(val, "bitnot")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("build_not", &e))?;
+                        let narrow = match operand_ty {
+                            Some(crate::hir::TypeId::U8) => Some((8, false)),
+                            Some(crate::hir::TypeId::U16) => Some((16, false)),
+                            Some(crate::hir::TypeId::U32) => Some((32, false)),
+                            Some(crate::hir::TypeId::I8) => Some((8, true)),
+                            Some(crate::hir::TypeId::I16) => Some((16, true)),
+                            Some(crate::hir::TypeId::I32) => Some((32, true)),
+                            _ => None,
+                        };
+                        let carrier = inverted.get_type();
+                        if let Some((bits, signed)) = narrow {
+                            if carrier.get_bit_width() > bits {
+                                let narrow_ty = match bits {
+                                    8 => self.context_ref().i8_type(),
+                                    16 => self.context_ref().i16_type(),
+                                    _ => self.context_ref().i32_type(),
+                                };
+                                let trunc = builder
+                                    .build_int_truncate(inverted, narrow_ty, "bitnot_narrow")
+                                    .map_err(|e| crate::error::factory::llvm_build_failed("build_int_truncate", &e))?;
+                                if signed {
+                                    builder.build_int_s_extend(trunc, carrier, "bitnot_sext")
+                                } else {
+                                    builder.build_int_z_extend(trunc, carrier, "bitnot_zext")
+                                }
+                                .map_err(|e| crate::error::factory::llvm_build_failed("bitnot_extend", &e))?
+                            } else {
+                                inverted
+                            }
+                        } else {
+                            inverted
+                        }
+                    }
                     _ => return Err(crate::error::factory::unsupported_operation("integer unary op", &op)),
                 };
                 Ok(result.into())
@@ -1464,7 +1499,7 @@ mod tests {
                 let scalar = backend.scalar_bool_from_runtime_truthiness(value, builder).unwrap();
                 assert_eq!(scalar.get_zero_extended_constant(), Some(expected));
                 let negated = backend.compile_unaryop(
-                    crate::hir::UnaryOp::Not, value.into(), builder,
+                    crate::hir::UnaryOp::Not, value.into(), None, builder,
                 ).unwrap().into_int_value();
                 assert_eq!(negated.get_zero_extended_constant(), Some(1 - expected));
                 let mut values = HashMap::new();

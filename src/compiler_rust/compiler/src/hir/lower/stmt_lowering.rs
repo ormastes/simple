@@ -735,7 +735,7 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             for part in parts {
                 match part {
                     ast::FStringPart::Literal(_) => {}
-                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                    ast::FStringPart::Expr(e) => {
                         invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
                     }
                 }
@@ -745,7 +745,7 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             for part in parts {
                 match part {
                     ast::FStringPart::Literal(_) => {}
-                    ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) => {
+                    ast::FStringPart::Expr(e) => {
                         invalidate_presence_guarded_places_in_expr(e, local_bindings, ctx, walk_bodies);
                     }
                 }
