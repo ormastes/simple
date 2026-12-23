@@ -2210,3 +2210,8 @@ changed different copies, and every initializer ran twice.
 Spec: `test/01_unit/compiler/mir/script_module_var_one_copy_spec.spl` runs the
 emitted LLVM IR through clang. Its C stand-ins must define `rt_alloc`, and the
 emitted entry is `__simple_main`.
+
+## A new field of `MirLowering` or `MirBuilder` (2026-12-23)
+
+- Add it to `promote_transient_owner` (`_MirLowering/transient_owner.spl`), also when it is a per-function table. `transient_owner_promotes_every_field_spec` checks the list.
+- A table keyed by `LocalId` must also be emptied in `reset_function_local_tracking`.
