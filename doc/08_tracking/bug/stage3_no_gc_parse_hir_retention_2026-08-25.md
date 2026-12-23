@@ -205,3 +205,12 @@ Verdict: **blocked:memory-budget**. Left open. No admitted Stage 3 or Stage 4 ar
 Still related and open: `full_cli_phase3_root_process_exceeds_50g_during_hir_readoption_2026-11-22` and `bootstrap_full_cli_does_not_fit_6gb_library_units_no_help_2026-12-07` (35.7 GB VmHWM for the Stage 2 full-CLI build at pin 35861602ee8f). An unreceipted 2026-12-08 Stage 3 replay completed only under MemoryMax=48G, which does not meet the budget.
 
 Artifact needed to settle this record: a receipted Stage 3 run with per-phase tree-RSS telemetry, judged against the owner's 6 GB rule.
+
+## Audit 2026-12-23 (Lane A5, `release/1.0.0 @ f5be1fa5371`)
+
+Disposition: **OPEN** (blocked on receipted Stage-3 bootstrap measurement; not moved to `verification_pending`).
+
+- Prior 2026-12-18 measurement (`plan15-p4-lane-a`, `linux_aarch64`) peaked at `17.17 GiB` (p3-from-s2-resume) and `19.74 GiB` (p4-from-p3) with `SIMPLE_PHASE_RSS=1` unset.
+- Recent perf PRs `#19998` (`7853f62ac3e`, HIR/types/check quadratic table copies) and `#19997` (`56c222ee1f0`, MIR struct prescan table copies) reduce churn, but neither directly resolves `driver_source_pipeline_parsing.spl` parse/HIR retention and neither carries a Stage-3 bootstrap RSS receipt.
+- Commit `34311ba2078` further confirms the per-module MIR scope still reaches a `14–16 GiB` peak (`+9.3 GiB` on `expr_dispatch`).
+- Still requires a receipted full Stage-3 dynload bootstrap with `SIMPLE_PHASE_RSS=1` and per-phase tree-RSS telemetry judged against the 6 GB budget (outside this lane's `MemoryMax=4G` cap and excluded `80.driver` ownership).

@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-06
-**Status: wait-verify
+**Status:** VERIFICATION PENDING — MIR refusal (`38ab75cfa8e`) applied; awaits Stage-3 native rebuild (`blk_c21f_native_rebuild_20261222`) and 157-file rescan
 **Found by:** orchestrator, while re-running the caret_workbench RED-before
 reproductions — a stale probe accessed `.content` on a `Result<MuxCapture,text>`
 and produced two FALSE test failures that looked like live defects.
@@ -134,3 +134,12 @@ Seed: `reject_unknown_result_method` in `hir/lower/expr/mod.rs` raises `LowerErr
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — seed `reject_unknown_result_method` verified live on `bin/local/simple` (`r.len()` exits 1 with HIR lowering error); pure-Simple `result_builtin_method_name` present in `inference_expr_calls.spl`; awaits self-hosted native verification and 2 distinct `_spec.spl` close evidence files.
+
+## 2026-12-23 Lane C6 — MIR refusal applied (`VERIFICATION PENDING`)
+
+- Applied `38ab75cfa8e` onto `release/1.0.0` @ `f26b02ef093` (after prerequisite `ad6b8f58453` landed): `src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl`, `result_predicates.spl`, and `test/01_unit/compiler/mir/result_unknown_method_rejected_spec.spl`.
+- Verified passing on `linux_aarch64` tip seed (`e834f73b619`, interpreter):
+  - `test/01_unit/compiler/mir/result_unknown_method_rejected_spec.spl` — 4/4 PASS
+  - `test/01_unit/compiler/interpreter/option_result_method_dispatch_spec.spl` — 7/7 PASS
+  - `test/01_unit/compiler/mir/static_method_never_owns_foreign_receiver_spec.spl` — 5/5 PASS
+- Still held `verification_pending`: `blk_c21f_native_rebuild_20261222` requires a rebuilt Stage-3 native binary refusing `result_push_rejected.spl` and `result_method_rejected.spl`, and the remaining 8 of 9 previously-affected files from the 157-file scan still need re-scanning.
