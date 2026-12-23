@@ -2329,15 +2329,20 @@ impl MirLowering:
         b.switch_to_block(retain)
         # The source may have moved into push. Read its stored tagged slot
         # once before shifting, rather than moving the source a second time.
-        val inserted_slot = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(receiver_local), mir_operand_copy(old_len)], MirType.i64())
+        self.builder = b
+        val inserted_slot = self.emit_array_slot_word_v1(receiver_local, old_len, None)
+        b = self.builder
         b.terminate_goto(condition)
         b.switch_to_block(condition)
         val more = b.emit_binop(MirBinOp.Gt, mir_operand_copy(cursor), mir_operand_copy(index), MirType.bool())
         b.terminate_if(mir_operand_copy(more), shift, store)
         b.switch_to_block(shift)
         val previous = b.emit_binop(MirBinOp.Sub, mir_operand_copy(cursor), mir_operand_copy(one), MirType.i64())
-        # Preserve tagged slots without an additional decode/box operation.
-        val slot = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(receiver_local), mir_operand_copy(previous)], MirType.i64())
+        # rt_array_set untags into a byte slot, so a raw byte read back with
+        # rt_array_get would be divided by eight: move tagged words only.
+        self.builder = b
+        val slot = self.emit_array_slot_word_v1(receiver_local, previous, None)
+        b = self.builder
         b.emit_call(set_op, [mir_operand_copy(receiver_local), mir_operand_copy(cursor), mir_operand_copy(slot)], MirType(kind: MirTypeKind.I8))
         b.emit_copy(cursor, previous)
         b.terminate_goto(condition)
@@ -7066,12 +7071,22 @@ impl MirLowering:
                             # handle for text and f64.
                             if val removed_mir = self.builtin_array_elem_mir_type(receiver, unresolved_receiver_local):
                                 val removed_owner = self.array_hof_element_record_owner(unresolved_receiver_local)
-                                val removed_type = if removed_owner != "": MirType(kind: MirTypeKind.Opaque(removed_owner)) else: removed_mir
+                                # A character literal is still a text, so a `[char]` slot
+                                # holds a text handle, not the code point `char` names.
+                                val removed_is_char = removed_mir.kind == MirTypeKind.Char
+                                val removed_type = if removed_owner != "":
+                                    MirType(kind: MirTypeKind.Opaque(removed_owner))
+                                elif removed_is_char:
+                                    self.bootstrap_text_type()
+                                else:
+                                    removed_mir
                                 if removed_owner != "":
                                     self.mark_runtime_value_local(removed_local.id)
                                 val removed_value = self.decode_runtime_value(removed_local, removed_type)
                                 if removed_owner != "":
                                     self.struct_value_syms[removed_value.id] = removed_owner
+                                if removed_is_char:
+                                    return removed_value
                                 if val removed_hir = self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local):
                                     self.remember_local_hir_type(removed_value.id, removed_hir, 0, 0)
                                 return removed_value
@@ -8450,6 +8465,67 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
 
+    me array_elem_is_erased_v1(arr: LocalId) -> bool:
+        """`arr` is declared `list` or `[T]`: its storage is not known here."""
+        if val arr_hir = self.find_local_hir_type(arr.id):
+            match arr_hir.kind:
+                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                    match elem.kind:
+                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return true
+                        case _: return false
+                case _: ()
+        false
+
+    me array_slot_getter_v1(arr: LocalId, declared_elem: HirType?) -> text:
+        """Runtime getter whose answer for a slot of `arr` can be decoded.
+
+        rt_array_get gives the slot as it is stored: a tagged word, but a raw
+        octet for a byte-packed `[u8]`. Known bytes use rt_bytes_u8_at. When
+        the static type does not name the element (`list`, `[T]`, unknown),
+        the array may still be packed: rt_index_get looks at the array and
+        answers a tagged word for every storage."""
+        var elem = declared_elem
+        if elem.is_none():
+            if val arr_hir = self.find_local_hir_type(arr.id):
+                match arr_hir.kind:
+                    case HirTypeKind.Array(array_elem, _): elem = Some(array_elem)
+                    case HirTypeKind.Slice(slice_elem): elem = Some(slice_elem)
+                    case _: ()
+        if val known = elem:
+            match known.kind:
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return "rt_index_get"
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case HirTypeKind.Int(8, false): return "rt_bytes_u8_at"
+                case _: return "rt_array_get"
+        if val arr_mir = self.local_mir_type_of(arr):
+            match arr_mir.kind:
+                case MirTypeKind.Array(mir_elem, _) | MirTypeKind.Slice(mir_elem):
+                    match mir_elem.kind:
+                        case MirTypeKind.U8: return "rt_bytes_u8_at"
+                        case MirTypeKind.I64: ()
+                        case _: return "rt_array_get"
+                case _: ()
+        "rt_index_get"
+
+    me emit_array_slot_word_v1(arr: LocalId, index: LocalId, declared_elem: HirType?) -> LocalId:
+        """Slot `index` of `arr` as a tagged word, for every storage."""
+        val getter_name = self.array_slot_getter_v1(arr, declared_elem)
+        if getter_name == "rt_index_get":
+            return self.lower_any_runtime_index_get(arr, index)
+        if getter_name == "rt_array_get":
+            var b_get = self.builder
+            val word = b_get.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(index)], MirType.i64())
+            self.builder = b_get
+            return word
+        val byte_getter = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(getter_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b_byte = self.builder
+        val octet = b_byte.emit_call_value(byte_getter, [mir_operand_copy(arr), mir_operand_copy(index)], MirType.i64())
+        self.builder = b_byte
+        self.box_runtime_value(octet)
+
     me rt_array_get_operand() -> MirOperand:
         MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_get"),
@@ -8564,10 +8640,7 @@ impl MirLowering:
             # supplies a double directly, with no temporary heap box to free.
             self.emit_typed_f64_at_v1(arr, counter)
         else:
-            var b_get = self.builder
-            val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-            val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-            self.builder = b_get
+            val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
             self.decode_runtime_value(elem_tagged, elem_type)
         # The untyped lambda parameter is bound to this element: give it the
         # element record, as the for-loop binding does, or `\f: f.c` reads
@@ -8766,10 +8839,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
+        val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
         val elem_raw = self.decode_runtime_value(elem_tagged, predicate_input)
 
         var pred_raw: LocalId = 0
@@ -8890,10 +8960,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
+        val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
         val elem_raw = self.decode_runtime_value(elem_tagged, MirType.i64())
 
         var b_call = self.builder
@@ -8979,10 +9046,7 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
+        val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
         val elem_raw = self.decode_runtime_value(elem_tagged, MirType.i64())
 
         var b_call = self.builder
@@ -9078,6 +9142,8 @@ impl MirLowering:
         if have_elem_hir:
             match elem_hir_type.kind:
                 case HirTypeKind.Error | HirTypeKind.Infer(_, _): have_elem_hir = false
+                # A `[char]` slot holds a text handle (see `remove`).
+                case HirTypeKind.Char: elem_hir_type = HirType(kind: HirTypeKind.Str, span: elem_hir_type.span)
                 case _: ()
 
         if not have_elem_hir:
@@ -9144,11 +9210,14 @@ impl MirLowering:
             val one = b_idx.emit_const_int(1)
             idx_local = b_idx.emit_binop(MirBinOp.Sub, mir_operand_copy(len_local), mir_operand_copy(one), MirType.i64())
         self.builder = b_idx
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(idx_local)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
-        val elem_decoded = self.decode_runtime_value(elem_tagged, elem_type)
+        val elem_tagged = self.emit_array_slot_word_v1(arr, idx_local, Some(elem_hir_type))
+        # An element of `[T]` keeps its tagged word, as `d[i]` does: its type
+        # is not known in the one erased body, and the caller decodes it.
+        val elem_is_type_param = self.hir_type_is_bare_type_param(elem_hir_type)
+        val elem_decoded = if elem_is_type_param: elem_tagged else: self.decode_runtime_value(elem_tagged, elem_type)
+        if elem_is_type_param:
+            self.mark_runtime_value_local(elem_decoded.id)
+            self.remember_local_hir_type(elem_decoded.id, elem_hir_type, 0, 0)
         # The some-arm is reached only after the bounds check, so the element
         # is present by construction: build Some statically. Re-deriving
         # presence at runtime (normalize_option_handle) compared the DECODED

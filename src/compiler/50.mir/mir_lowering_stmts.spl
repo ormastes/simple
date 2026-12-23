@@ -1525,10 +1525,17 @@ impl MirLowering:
             elem_tagged = self.box_runtime_value(raw_byte)
             b_get = self.builder
         else:
-            val get_call = b_get.emit_call(self.rt_array_get_operand(),
-                [mir_operand_copy(init_local), mir_operand_copy(counter)], MirType.i64())
-            if val stored_word = get_call:
-                b_get.emit_copy(elem_tagged, stored_word)
+            # A `list` or `[T]` source may be a packed `[u8]`.
+            var stored_word: LocalId? = None
+            if self.array_elem_is_erased_v1(init_local):
+                self.builder = b_get
+                stored_word = Some(self.emit_array_slot_word_v1(init_local, counter, None))
+                b_get = self.builder
+            else:
+                stored_word = b_get.emit_call(self.rt_array_get_operand(),
+                    [mir_operand_copy(init_local), mir_operand_copy(counter)], MirType.i64())
+            if val copied_word = stored_word:
+                b_get.emit_copy(elem_tagged, copied_word)
         self.builder = b_get
 
         var b_push = self.builder
@@ -7656,18 +7663,21 @@ impl MirLowering:
             MirConstValue.Str(if for_raw_unsigned_getter != "": for_raw_unsigned_getter else: "rt_array_get"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
         ))
-        var b_get = self.builder
-        val get_call = b_get.emit_call(
-            get_func,
-            [mir_operand_copy(collection_local), mir_operand_copy(counter)],
-            MirType.i64()
-        )
         var elem_local: LocalId = 0
-        if val get_value = get_call:
-            elem_local = get_value
+        if for_raw_unsigned_getter == "" and self.array_elem_is_erased_v1(collection_local):
+            elem_local = self.emit_array_slot_word_v1(collection_local, counter, None)
         else:
-            elem_local = b_get.new_temp(MirType.i64())
-        self.builder = b_get
+            var b_get = self.builder
+            val get_call = b_get.emit_call(
+                get_func,
+                [mir_operand_copy(collection_local), mir_operand_copy(counter)],
+                MirType.i64()
+            )
+            if val get_value = get_call:
+                elem_local = get_value
+            else:
+                elem_local = b_get.new_temp(MirType.i64())
+            self.builder = b_get
 
         # rt_array_get returns a TAGGED runtime value (value << 3 for small
         # ints, boxed handle otherwise). Decode it to the element's primitive

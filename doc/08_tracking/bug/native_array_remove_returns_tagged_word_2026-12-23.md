@@ -22,4 +22,11 @@ array. If the element type is not known, the word stays a runtime value as befor
 links the C runtime and runs it: 0 of 1 before, 1 of 1 after, for u8, i64, i32, text, f64, bool, struct, class, optional
 and nested array. The Phase 3 objects of 2026-12-23 were scanned: all eight calls in the 1031 finished objects drop the result.
 
-Not covered: `remove` with an index out of range. The seed gives nil; native code decodes the nil word, so an `i64` array gives 0.
+A `[char]` slot holds a text handle, because a character literal is still a text; `remove` reads it as text (`chars.spl` in the same spec).
+
+Ownership: 600,000 removes each on `[text]`, `[[i64]]` and `[class]`, result kept, passed on and dropped, give the right sums and
+leave the right array, at the default and with `SIMPLE_NATIVE_TEXT_RC=3`, also when freed memory is overwritten
+(`MALLOC_PERTURB_`). Nothing is freed twice. A removed element is not released with `SIMPLE_NATIVE_TEXT_RC=3`: 200,000 rounds on
+`[text]` grow by 12,159 pages, by 12,158 before the repair, while the same loop with `pop` grows by 27.
+
+Not covered: an index out of range (`native_array_remove_out_of_range_gives_zero_2026-12-23`).

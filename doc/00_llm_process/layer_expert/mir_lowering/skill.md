@@ -2217,6 +2217,12 @@ emitted entry is `__simple_main`.
   `rt_array_remove` and `rt_array_pop` give a tagged word for every storage. Decode a tagged word where it leaves the array
   (`decode_runtime_value` with the element type, `struct_value_syms` for a record); `mark_runtime_value_local` alone let
   `xs.remove(0)` read as eight times the value (`native_array_remove_returns_tagged_word_2026-12-23`).
+- Read a slot for a decode with `emit_array_slot_word_v1`, never with a bare `rt_array_get`: it is right for `[u8]`, and for a
+  `list` or `[T]` that holds one at run time (`rt_index_get`). An element of `[T]` keeps its tagged word, it is not decoded.
+- A `[char]` slot holds a text handle while the type `char` is a 32-bit code point
+  (`native_char_value_is_text_handle_2026-12-23`): decode the element as text.
+- To see ownership in a native harness set `free_returned_structs = true` on the lowering and `SIMPLE_NATIVE_TEXT_RC=3`;
+  without the first nothing is ever released.
 - Test with a multiple of eight and with a number that is not one: `rt_array_set` untags only words whose low three bits are
   zero, so 100 and 7 stay right by luck. An own native harness must call `prescan_module_struct_names`, or every
   omitted default argument reads 0. Spec: `array_element_native_reads_spec`.
