@@ -2246,8 +2246,8 @@ emitted entry is `__simple_main`.
   an element of type `i64?`). A read must accept all three:
   `optional_slot_value_v1(word, element)`, with `scalar_optional_element_type(arr)`
   to find `element`. Decoding the word as `T` gave 56 for 7.
-- Index, `for`, `map`, `filter`, `any`, `all` and `fold` use it. `first`, `last`,
-  `get`, `pop`, captured arrays, comprehensions and tuple members do not yet
+- Index, `for`, `map`, `filter`, `any`, `all` and `fold`, `enumerate` and
+  comprehensions use it. `first`, `last`, `get` and `pop` do not yet
   (`native_optional_element_other_reads_tagged_2026-12-23`).
 - Do not turn elements into handles in the literal: text, `contains`, `==` and
   generic code take the word as the runtime has it, and all of them broke.
