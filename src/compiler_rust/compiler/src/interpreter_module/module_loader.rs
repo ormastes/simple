@@ -933,7 +933,8 @@ fn fn_visibility_outcome(name: &str, owner: &Arc<str>, current: &str) -> FnVisib
     // `check_private_use_names`, where `_`-prefixed names are exempted from
     // the exemption). This evaluator is dir-agnostic on purpose.
     let owner_clean = clean_visibility_path(owner);
-    if private_import_is_baselined(Path::new(&owner_clean), name) {
+    let current_clean = clean_visibility_path(current);
+    if private_import_is_baselined(Path::new(&owner_clean), name, Path::new(&current_clean)) {
         return FnVisibilityOutcome::Allowed;
     }
     let is_friend = is_declared_friend_path(&policy.friends, current);
@@ -1204,7 +1205,7 @@ fn check_private_use_name_list(
         } else if has_policy {
             fn_visibility_outcome(name, &owner_key, &importer_str)
         } else if provided.private_fns.contains(name) {
-            if private_import_is_baselined(module_path, name) {
+            if private_import_is_baselined(module_path, name, importer) {
                 FnVisibilityOutcome::Allowed
             } else {
                 FnVisibilityOutcome::Private
@@ -1214,7 +1215,7 @@ fn check_private_use_name_list(
         };
         if matches!(outcome, FnVisibilityOutcome::Allowed) {
             if (provided.private_fns.contains(name) || lookup_owner_policy(&owner_key).is_some_and(|p| p.private_fns.contains(name)))
-                && private_import_is_baselined(module_path, name)
+                && private_import_is_baselined(module_path, name, importer)
                 && !simple_common::tool_closure_quiet::tool_closure_quiet()
                 && !use_warning_seen(format!("priv\u{1}{}\u{1}{}\u{1}{}", module_path.display(), name, importer.display()))
             {
@@ -1259,45 +1260,56 @@ const PRIVATE_IMPORT_BASELINE: &str = "scripts/check/private_import_baseline.txt
 
 /// Repo-root-relative, `/`-separated form of `module_path` plus the baseline
 /// entries of the repo that contains it. Only the baseline at the repository
-/// root counts; a module outside any repo (a scratch fixture) has no baseline,
-/// so every private import of it is "new".
-fn private_import_baseline_for(module_path: &Path) -> Option<(String, Arc<std::collections::HashSet<String>>)> {
+/// root counts. Outside any repo the baseline of an installed package counts
+/// for imports between the package's own files (`private_import_package_root`);
+/// every other private import there is "new".
+fn private_import_baseline_for(
+    module_path: &Path,
+    importer: &Path,
+) -> Option<(String, Arc<std::collections::HashSet<String>>)> {
     static CACHE: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<std::collections::HashSet<String>>>>> =
         OnceLock::new();
     let abs = std::fs::canonicalize(module_path).unwrap_or_else(|_| module_path.to_path_buf());
-    let mut dir = abs.parent();
-    while let Some(d) = dir {
-        // Only the baseline at the REPOSITORY ROOT (the first ancestor holding a
-        // `.git` entry) counts; a nested copy cannot whitelist pairs.
-        if !d.join(".git").exists() {
-            dir = d.parent();
-            continue;
-        }
-        let candidate = d.join(PRIVATE_IMPORT_BASELINE);
-        if !candidate.is_file() {
-            return None;
-        }
-        {
-            let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-            let set = {
-                let mut guard = cache.lock().ok()?;
-                guard
-                    .entry(d.to_path_buf())
-                    .or_insert_with(|| {
-                        let text = fs::read_to_string(&candidate).unwrap_or_default();
-                        Arc::new(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
-                    })
-                    .clone()
-            };
-            let rel = abs.strip_prefix(d).ok()?.to_string_lossy().replace('\\', "/");
-            return Some((rel, set));
-        }
+    // Only the baseline at the REPOSITORY ROOT (the first ancestor holding a
+    // `.git` entry) counts; a nested copy cannot whitelist pairs.
+    let root = match abs.ancestors().skip(1).find(|d| d.join(".git").exists()) {
+        Some(repo) => repo,
+        None => private_import_package_root(&abs, importer)?,
+    };
+    let candidate = root.join(PRIVATE_IMPORT_BASELINE);
+    if !candidate.is_file() {
+        return None;
     }
-    None
+    let set = CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?
+        .entry(root.to_path_buf())
+        .or_insert_with(|| {
+            let text = fs::read_to_string(&candidate).unwrap_or_default();
+            Arc::new(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        })
+        .clone();
+    let rel = abs.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+    Some((rel, set))
 }
 
-fn private_import_is_baselined(module_path: &Path, name: &str) -> bool {
-    match private_import_baseline_for(module_path) {
+/// Root of the installed package (no `.git`) that holds both files: the first
+/// ancestor of `module_abs` carrying the baseline. A baseline key does not name
+/// the importer, so it excuses only the package's own sources (`src/`,
+/// `examples/`); a program elsewhere is still refused. Mirror of the
+/// self-hosted `private_import_package_root`.
+fn private_import_package_root<'a>(module_abs: &'a Path, importer: &Path) -> Option<&'a Path> {
+    let root = module_abs.ancestors().skip(1).find(|d| d.join(PRIVATE_IMPORT_BASELINE).is_file())?;
+    let importer_abs = std::fs::canonicalize(importer).ok()?;
+    ["src", "examples"]
+        .iter()
+        .any(|tree| importer_abs.starts_with(root.join(tree)))
+        .then_some(root)
+}
+
+fn private_import_is_baselined(module_path: &Path, name: &str, importer: &Path) -> bool {
+    match private_import_baseline_for(module_path, importer) {
         Some((rel, set)) => set.contains(&format!("{rel}|{name}")),
         None => false,
     }
@@ -3762,6 +3774,51 @@ mod private_fn_visibility_tests {
         assert!(check("zz_fx/src/app/other/main.spl").is_err());
         assert!(check("zz_fx/src/app/contest/main.spl").is_err());
         assert!(check("scripts/check/tool.spl").is_err());
+    }
+
+    /// private_stdlib_imports_refused_outside_baseline_checkout_2026-12-23: a
+    /// package has no `.git`; its baseline excuses only its own files.
+    #[test]
+    fn package_baseline_excuses_only_the_packages_own_files() {
+        let base = std::env::temp_dir().join(format!("simple_pkg_baseline_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let put = |rel: &str, text: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for pkg in ["pkg", "repo/pkg"] {
+            put(&format!("{pkg}/{}", super::PRIVATE_IMPORT_BASELINE), "src/lib/a/p.spl|listed\n");
+            put(&format!("{pkg}/src/lib/a/p.spl"), "");
+            put(&format!("{pkg}/src/lib/b/u.spl"), "");
+        }
+        put("repo/.git/HEAD", "");
+        put("pkg/examples/e.spl", "");
+        put("pkg/main.spl", "");
+        put("user/main.spl", "");
+        let allowed = |module: &str, name: &str, importer: &str| {
+            super::check_private_use_name_list(
+                &[name.to_string()],
+                Some(&base.join(importer)),
+                &base.join(module),
+                "lib.a.p",
+                &provided_with_private(&["listed", "unlisted"]),
+            )
+            .is_ok()
+        };
+        let module = "pkg/src/lib/a/p.spl";
+        assert!(allowed(module, "listed", "pkg/src/lib/b/u.spl"));
+        assert!(allowed(module, "listed", "pkg/examples/e.spl"));
+        assert!(!allowed(module, "unlisted", "pkg/src/lib/b/u.spl"));
+        assert!(!allowed(module, "listed", "user/main.spl"));
+        assert!(!allowed(module, "listed", "pkg/main.spl"));
+        assert!(!allowed("repo/pkg/src/lib/a/p.spl", "listed", "repo/pkg/src/lib/b/u.spl"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("user/main.spl"), base.join("pkg/examples/link.spl")).unwrap();
+            assert!(!allowed(module, "listed", "pkg/examples/link.spl"));
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

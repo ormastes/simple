@@ -429,6 +429,8 @@ static void kq_complete_net_or_timer_op(kqueue_driver* kd, pending_op* op,
         socklen_t clen = sizeof(client);
         int client_fd = accept((int)op->fd, (struct sockaddr*)&client, &clen);
         if (client_fd >= 0) {
+            /* As the epoll and io_uring owners: a child must not hold it. */
+            (void)fcntl(client_fd, F_SETFD, FD_CLOEXEC);
             set_nonblocking(client_fd);
             op->result = client_fd;
         } else {

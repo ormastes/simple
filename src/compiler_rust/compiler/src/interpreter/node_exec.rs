@@ -75,6 +75,7 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
         // float-declared binding/parameter
         // (bug: seed_constructor_static_method_no_literal_coercion_2026-07-20).
         Some(Type::Simple(name)) if name == "f64" || name == "f32" => coerce_to_declared_float(value, ty),
+        Some(Type::Optional(inner)) if is_float_type(inner) => coerce_to_declared_float(value, ty),
         // A `:symbol` bound into a `text` slot becomes its bare text (the same
         // spelling `.to_text()` produces), so `method_missing(name: text, ...)`
         // interpolates `name` without a leading `:`.
@@ -219,20 +220,41 @@ pub(crate) fn coerce_to_declared_signed(value: Value, type_name: &str) -> Value 
 /// Float half of [`coerce_to_declared_type`]: an `f32`-declared slot narrows a
 /// `Value::Float` (e.g. an untyped literal or an `f64` intermediate) to
 /// `Value::Float32`, and an `f64`-declared slot widens `Value::Float32`.
+///
+/// A `f64?` / `f32?` slot converts the value it holds, bare or in `Some`; an
+/// absent value stays absent (seed_int_into_optional_float_reads_zero_2026-12-23).
 pub(crate) fn coerce_to_declared_float(value: Value, ty: Option<&Type>) -> Value {
     match ty {
+        Some(Type::Optional(inner)) if is_float_type(inner) => match value {
+            Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(payload),
+            } if enum_name == "Option" => Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(Box::new(coerce_to_declared_float(*payload, Some(inner)))),
+            },
+            other => coerce_to_declared_float(other, Some(inner)),
+        },
         Some(Type::Simple(name)) if name == "f32" => match value {
             Value::Int(i) => Value::Float32(i as f32),
+            Value::UInt { value, .. } => Value::Float32(value as f32),
             Value::Float(f) => Value::Float32(f as f32),
             other => other,
         },
         Some(Type::Simple(name)) if name == "f64" => match value {
             Value::Int(i) => Value::Float(i as f64),
+            Value::UInt { value, .. } => Value::Float(value as f64),
             Value::Float32(f) => Value::Float(f as f64),
             other => other,
         },
         _ => value,
     }
+}
+
+fn is_float_type(ty: &Type) -> bool {
+    matches!(ty, Type::Simple(name) if name == "f64" || name == "f32")
 }
 
 pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
@@ -2086,6 +2108,9 @@ pub(crate) fn exec_assignment(
         {
             if let Expr::Identifier(lname) = left.as_ref() {
                 if lname == name {
+                    // A function may have written this module variable since
+                    // `env` took its copy; append to the current value.
+                    super::place::refresh_module_global_root(env, name);
                     let items: Option<&[Expr]> = match right.as_ref() {
                         Expr::Array(v) | Expr::VecLiteral(v) => Some(v.as_slice()),
                         _ => None,
@@ -3786,6 +3811,8 @@ pub(crate) fn exec_augmented_assignment(
         // Only the non-suspending AddAssign case qualifies: the semantics of `~+=`
         // on arrays are not defined and field/index targets are handled below.
         if matches!(assign.op, AssignOp::AddAssign) {
+            // As in `exec_assignment`: append to the current module value.
+            super::place::refresh_module_global_root(env, name);
             let items: Option<&[Expr]> = match &assign.value {
                 Expr::Array(v) | Expr::VecLiteral(v) => Some(v.as_slice()),
                 _ => None,

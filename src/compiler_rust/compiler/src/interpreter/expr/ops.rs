@@ -33,6 +33,24 @@ fn uint_wrap_width(left: &Value, right: &Value) -> Option<u8> {
     }
 }
 
+thread_local! {
+    /// True when the last unsigned `<<` widened a u8 or u16. The wide result is
+    /// an i64 in HIR and in the JIT, but `Value::UInt { width: 64 }` here, the
+    /// same value a u64 has.
+    static LAST_SHIFT_WIDENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True when `value` is the wide result of `operand`, a u8 or u16 `<<`.
+/// Valid directly after the evaluation of `operand`.
+/// ponytail: sees a direct `~(b << n)` only; `~((b << 8) | c)`, `-(b << 8)`
+/// and `(b << 8) - n` stay unsigned until the value carries its i64 type
+/// (seed_interp_widened_u8_shift_is_unsigned_2026-12-23).
+fn is_widened_shift(operand: &Expr, value: &Value) -> bool {
+    matches!(value, Value::UInt { width: 64, .. })
+        && matches!(operand, Expr::Binary { op: BinOp::ShiftLeft, .. })
+        && LAST_SHIFT_WIDENED.with(|widened| widened.get())
+}
+
 /// Width selection for `+ - *`. Like `uint_wrap_width`, but a plain `Int`
 /// operand that cannot be represented in the unsigned operand's width
 /// cannot have been a same-typed literal/value, so it is a wider signed
@@ -1641,6 +1659,7 @@ pub(super) fn eval_op_expr(
                     if let Value::UInt { value: lv, width } = &left_val {
                         let rhs = right_val.as_int()? as u64;
                         let out_width = if *width < 32 { 64 } else { *width };
+                        LAST_SHIFT_WIDENED.with(|widened| widened.set(*width < 32));
                         Ok(wrap_uint(lv.wrapping_shl(rhs as u32), out_width))
                     } else {
                         Ok(Value::Int(left_val.as_int()? << right_val.as_int()?))
@@ -2045,6 +2064,7 @@ pub(super) fn eval_op_expr(
                 }
                 UnaryOp::Not => Value::Bool(!is_condition_present(operand, &val)),
                 UnaryOp::BitNot => match &val {
+                    Value::UInt { value, .. } if is_widened_shift(operand, &val) => Value::Int(!(*value as i64)),
                     Value::UInt { value, width } => Value::UInt {
                         value: match *width {
                             8 => (!(*value as u8)) as u64,

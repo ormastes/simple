@@ -8,14 +8,20 @@ Reproducer for native_default_link_misses_core_c_functions_2026-12-23. A
 `--runtime-bundle core-c-bootstrap`, so a program that called one of about 100
 runtime functions stopped at the link. One program for each file that was added
 to the default list, and one for the four functions that moved into one of them.
+The last program calls functions that only the default list had; it is built with
+both lists.
 Set SIMPLE_NATIVE_COMPILER to a self-hosted compiler; without it the cases are skipped.
 """
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.spec.{skip}
 use std.io_runtime.{env_get, process_run_timeout, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
 
-# What the program prints after a default native build, or why there is none.
-fn default_build_output(compiler: text, program: text) -> text:
+val DRIVER_WANTED = "created true idle 0\ntimer 1 same true\n"
+val CLOCK_WANTED = "unix_millis true\nmillis true\nms true\ndate_now true\nseconds true\nafter 2026 true before 2100 true\n"
+val BOTH_WANTED = "trace false true\nbase64 YT8-Yg\nhex 415a AZ\ncred 1234 1 0 true\nspawn true -65558\n"
+
+# What the program prints after a native build, or why there is none.
+fn default_build_output(compiler: text, program: text, bundle: [text]) -> text:
     val (_, version_err, version_code) = process_run_timeout("env", ["SIMPLE_RUST_SEED_WARNING=1", compiler, "--version"], 20000)
     if version_code != 0 or version_err.contains("bootstrap seed"):
         return "not a self-hosted compiler: {compiler}"
@@ -24,7 +30,7 @@ fn default_build_output(compiler: text, program: text) -> text:
     if not dir_create_all(directory):
         return "cannot create {directory}"
     # The test runner exports itself as SIMPLE_BINARY; a build refuses another producer.
-    val (_, build_err, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "native-build", "--backend", "llvm", "--threads", "2", "--entry-closure", "--entry", "test/fixtures/compiler/native_default_runtime_functions/{program}.spl", "-o", output], 900000)
+    val (_, build_err, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "native-build", "--backend", "llvm", "--threads", "2", "--entry-closure", "--entry", "test/fixtures/compiler/native_default_runtime_functions/{program}.spl", "-o", output] + bundle, 900000)
     if build_code != 0:
         dir_remove_all(directory)
         return "build rc={build_code}: {build_err}"
@@ -32,16 +38,19 @@ fn default_build_output(compiler: text, program: text) -> text:
     dir_remove_all(directory)
     "rc={code}\n{out}"
 
-fn check(name: text, program: text, wanted: text):
+fn check(name: text, program: text, wanted: text, bundle: [text] = []):
     val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
     if compiler == "":
         skip(name, "needs a self-hosted compiler; SIMPLE_NATIVE_COMPILER is unset")
         return
-    expect(default_build_output(compiler, program)).to_equal("rc=0\n" + wanted)
+    expect(default_build_output(compiler, program, bundle)).to_equal("rc=0\n" + wanted)
 
 describe "A native program without a named runtime bundle":
     it "reads the wall clock (runtime_core_host_services.c)":
         check("reads the wall clock (runtime_core_host_services.c)", "time", "after 2026 true before 2100 true\n")
+
+    it "reads every millisecond clock in milliseconds":
+        check("reads every millisecond clock in milliseconds", "clock_units", CLOCK_WANTED)
 
     it "runs a shell command (runtime_core_io_exports.c)":
         check("runs a shell command (runtime_core_io_exports.c)", "shell", "zero 0 seven 7\n")
@@ -51,3 +60,13 @@ describe "A native program without a named runtime bundle":
 
     it "keeps the values of the four moved functions":
         check("keeps the values of the four moved functions", "moved", "host true\nstat true 0\nsocket -1\ndebug false true false\n")
+
+    it "waits for a timeout of the async driver (platform/async_driver.c)":
+        check("waits for a timeout of the async driver (platform/async_driver.c)", "driver", DRIVER_WANTED)
+
+    it "runs the functions that left runtime.c":
+        check("runs the functions that left runtime.c", "both_links", BOTH_WANTED)
+
+describe "A native program with the core-c-bootstrap bundle":
+    it "runs the functions that left runtime.c":
+        check("runs the functions that left runtime.c", "both_links", BOTH_WANTED, ["--runtime-bundle", "core-c-bootstrap"])

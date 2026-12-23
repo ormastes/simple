@@ -2227,7 +2227,13 @@ impl HirLowering:
                         HirExprKind.Index(lowered_base, lowered_index)
 
             case ExprKind.NullCoalesce(left, right):
-                HirExprKind.NullCoalesce(self.lower_hir_expr(left), self.lower_hir_expr(right))
+                val coalesce_kind = HirExprKind.NullCoalesce(self.lower_hir_expr(left), self.lower_hir_expr(right))
+                # A narrow or u64 result carries its type: MIR sizes the merge
+                # slot by it, and the interpreter wraps and shifts by it.
+                val coalesce_type: HirType = self.binding_kind_type(coalesce_kind, e.span)
+                if hir_narrow_int_code(coalesce_type) != 0 or hir_type_is_u64(coalesce_type):
+                    return HirExpr(kind: coalesce_kind, has_type_: true, type_: coalesce_type, span: e.span)
+                coalesce_kind
 
             case ExprKind.ExistsCheck(base):
                 val checked = self.lower_hir_expr(base)
@@ -2406,11 +2412,15 @@ impl HirLowering:
                                 val is_div_mod = match hir_op:
                                     case HirBinOp.Div | HirBinOp.Mod: true
                                     case _: false
+                                # Kept as a backstop beside E-TYPE-MIXED-SIGN (type inference sees
+                                # inferred types too): inference does not run on every path. The
+                                # semantic check runs it only when lowering is clean, and callers
+                                # that lower to MIR directly never reach the typecheck gate.
                                 if is_div_mod:
                                     val signed_left = hir_type_is_signed_int(order_left_type) and not hir_is_plain_int_literal(lowered_left.kind)
                                     val signed_right = hir_type_is_signed_int(order_right_type) and not hir_is_plain_int_literal(lowered_right.kind)
                                     if signed_left or signed_right:
-                                        self.error("E-HIR-MIXED-SIGN-DIV: `/` and `%` between a signed integer and a u64 have no sound result for a negative value; cast one side (`x as u64` or `y as i64`)", e.span)
+                                        self.error("E-HIR-MIXED-SIGN-DIV: `/` and `%` between a signed integer and a u64 have no sound result for a negative value; cast one side (`len() as u64`, or `y as i64`)", e.span)
                                 # A plain literal beside a u64 is a u64.
                                 order_left = self.int_typed_operand_v1(lowered_left, if hir_is_plain_int_literal(lowered_left.kind): order_right_type else: order_left_type)
                                 order_right = self.int_typed_operand_v1(lowered_right, if hir_is_plain_int_literal(lowered_right.kind): order_left_type else: order_right_type)

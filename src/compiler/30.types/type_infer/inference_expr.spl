@@ -319,6 +319,7 @@ impl HmInferContext:
                     case Tuple(expected_elems) if expected_elems.len() == elements.len():
                         var i = 0
                         while i < elements.len():
+                            self.array_cross_site = "element of a tuple"
                             match self.check_expr(elements[i], expected_elems[i]):
                                 case Err(e): return Err(e)
                                 case _: pass
@@ -333,6 +334,7 @@ impl HmInferContext:
                 match resolved_expected.kind:
                     case Array(elem_ty, _):
                         for elem in elems:
+                            self.array_cross_site = "element of an outer array"
                             match self.check_expr(elem, elem_ty):
                                 case Err(e): return Err(e)
                                 case _: pass
@@ -383,6 +385,126 @@ impl HmInferContext:
             case _:
                 self._subsume_fallback(expr, expected)
 
+    fn array_elem_scalar_name(ty: HirType) -> text:
+        """Spelling of a primitive element type, "" for anything else."""
+        match ty.kind:
+            case HirTypeKind.Int(bits, signed): (if signed: "i" else: "u") + "{bits}"
+            case HirTypeKind.Float(bits): "f{bits}"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Char: "char"
+            case HirTypeKind.Str: "text"
+            case _: ""
+
+    me array_elem_crossing_pair(given: HirType, declared: HirType, depth: i64) -> text:
+        """"<given> <declared>" when both are arrays (or slices) of different
+        primitive element types, also below nested arrays and for an optional
+        element where a plain one is declared; "" otherwise. A type variable,
+        a type parameter, a named type and `list` never match: the element
+        kind is not known here, or the generic mismatch reports it."""
+        val g: HirType = self.resolve(given)
+        val d: HirType = self.resolve(declared)
+        var g_elem: HirType? = None
+        var d_elem: HirType? = None
+        match g.kind:
+            case HirTypeKind.Array(el, _): g_elem = Some(el)
+            case HirTypeKind.Slice(el): g_elem = Some(el)
+            case _: pass
+        match d.kind:
+            case HirTypeKind.Array(el, _): d_elem = Some(el)
+            case HirTypeKind.Slice(el): d_elem = Some(el)
+            case _: pass
+        if g_elem.is_some() and d_elem.is_some():
+            return self.array_elem_crossing_pair(g_elem.unwrap(), d_elem.unwrap(), depth + 1)
+        if depth == 0:
+            return ""
+        val d_name = self.array_elem_scalar_name(d)
+        if d_name == "":
+            return ""
+        var g_name = self.array_elem_scalar_name(g)
+        match g.kind:
+            case HirTypeKind.Optional(inner):
+                val inner_name = self.array_elem_scalar_name(self.resolve(inner))
+                if inner_name != "":
+                    g_name = inner_name + "?"
+            case _: pass
+        if g_name == "" or g_name == d_name:
+            return ""
+        g_name + " " + d_name
+
+    me report_array_elem_crossing(site: text, at: Span, given: HirType, declared: HirType) -> bool:
+        """Decision 20 (2026-12-23): an array type is invariant in its element
+        type. `[u8]` where `[i64]` is declared shares storage of another
+        layout: native code reads 25 for 200. A warning for now
+        (`[W-TYPE-ARRAY-ELEM]`); it becomes an error after the census.
+        True when reported: the caller then skips the generic mismatch."""
+        if self.array_declared_leaf_is_open(declared):
+            return false
+        val pair = self.array_elem_crossing_pair(given, declared, 0)
+        if pair == "":
+            return false
+        val names = pair.split(" ")
+        val where_ = if site == "": "value" else: site
+        self.report_array_elem_message("[W-TYPE-ARRAY-ELEM] ({where_}) an array of `{names[0]}` where an array of `{names[1]}` is declared in function `{self.current_fn_name}`: the two have different storage; convert the elements into a new array (`xs.map(\\x: x as {names[1]})`) or change the declaration", at)
+        # Only a pair of number types replaces the generic mismatch. With
+        # bool, char or text on one side that mismatch can be a mandatory
+        # error of the build (E-TYPE-BOOL-TEXT, E-TYPE-FLOAT-TEXT) and must
+        # still be raised.
+        self.array_elem_name_is_number(names[0]) and self.array_elem_name_is_number(names[1])
+
+    fn array_declared_leaf_is_open(declared: HirType) -> bool:
+        """True when the element type is not written in the declaration: a
+        type parameter (`fn pair<T>(a: [T], b: [T])`, a field `xs: [T]`). What
+        it stands for came from another argument, so `pair([1, 2], bs)` would
+        warn and `pair(bs, [1, 2])` would not. The generic mismatch reports it."""
+        var leaf: HirType = declared
+        var inside = true
+        while inside:
+            match leaf.kind:
+                case HirTypeKind.Array(el, _): leaf = el
+                case HirTypeKind.Slice(el): leaf = el
+                case _: inside = false
+        match leaf.kind:
+            case HirTypeKind.Named(_, _): false
+            case _: self.array_elem_scalar_name(leaf) == ""
+
+    me array_declares_number_elements(declared: HirType) -> bool:
+        val d: HirType = self.resolve(declared)
+        match d.kind:
+            case HirTypeKind.Array(el, _): self.array_elem_name_is_number(self.array_elem_scalar_name(self.resolve(el)))
+            case HirTypeKind.Slice(el): self.array_elem_name_is_number(self.array_elem_scalar_name(self.resolve(el)))
+            case _: false
+
+    fn array_elem_name_is_number(name: text) -> bool:
+        (name.starts_with("i") or name.starts_with("u") or name.starts_with("f")) and not name.ends_with("?")
+
+    me report_array_elem_message(message: text, at: Span):
+        for prior in self.errors:
+            match prior:
+                case TypeInferError.Other(prior_message, prior_span):
+                    if prior_message == message and prior_span.line == at.line and prior_span.col == at.col:
+                        return
+                case _: pass
+        self.error(TypeInferError.Other(message, at))
+
+    me report_array_push_crossing(method_name: text, receiver_ty: HirType, value_ty: HirType, at: Span):
+        """The same rule for one element: an optional value given to `push`,
+        `insert` or `append` of an array of plain primitives stores the
+        Option itself. A plain narrower value (`u8` into `[i64]`) widens and
+        is allowed."""
+        val recv: HirType = self.resolve(receiver_ty)
+        val elem_name = match recv.kind:
+            case HirTypeKind.Array(el, _): self.array_elem_scalar_name(self.resolve(el))
+            case _: ""
+        if elem_name == "":
+            return
+        val value: HirType = self.resolve(value_ty)
+        match value.kind:
+            case HirTypeKind.Optional(inner):
+                val inner_name = self.array_elem_scalar_name(self.resolve(inner))
+                if inner_name != "":
+                    self.report_array_elem_message("[W-TYPE-ARRAY-ELEM] (element) `{method_name}` of a `{inner_name}?` into an array of `{elem_name}` in function `{self.current_fn_name}`: the array would hold the Option itself; unwrap it first (`if val v = x: xs.push(v)`) or declare `[{elem_name}?]`", at)
+            case _: pass
+
     me _subsume_inferred(expr: HirExpr, inferred: HirType, expected: HirType) -> Result<(), TypeInferError>:
         """Validate an already-synthesized expression type against `expected`."""
         val expected_resolved: HirType = self.resolve(expected)
@@ -417,8 +539,19 @@ impl HmInferContext:
 
     me _subsume_fallback(expr: HirExpr, expected: HirType) -> Result<(), TypeInferError>:
         """Fallback for check mode: synthesize and then subsume against expected."""
+        val cross_site = self.array_cross_site
+        self.array_cross_site = ""
         match self.synthesize_expr(expr):
             case Ok(inferred):
+                # `val a: [u8] = [0; 4]`: the fill is a plain integer literal and
+                # takes the declared number type, as in `[0, 0, 0, 0]`.
+                val literal_fill = match expr.kind:
+                    case ArrayRepeat(fill, _, _): self.mixed_sign_literal_sign(fill) != 0
+                    case _: false
+                if literal_fill and self.array_declares_number_elements(expected):
+                    return Ok(())
+                if self.report_array_elem_crossing(cross_site, expr.span, inferred, expected):
+                    return Ok(())
                 # nil flowing INTO a non-optional scalar slot (call argument,
                 # annotated binding, assignment, struct field -- every Check-
                 # mode site funnels here). Mirror of the return-contract rule
@@ -562,6 +695,104 @@ impl HmInferContext:
             case Result(_, _): true
             case _: false
 
+    fn mixed_sign_op_text(code: i64) -> text:
+        match code:
+            case 1: "/"
+            case 2: "%"
+            case 3: "+"
+            case 4: "-"
+            case 5: "*"
+            case 6: "&"
+            case 7: "|"
+            case 8: "^"
+            case _: "comparison"
+
+    fn mixed_sign_literal_sign(e: HirExpr) -> i64:
+        """1 for a plain integer literal, -1 for a negated one, 0 for anything else.
+        A literal above the i64 range (18446744073709551615) arrives with a
+        negative value and is a u64 literal, not a negative one."""
+        match e.kind:
+            case IntLit(_, None): 1
+            case Unary(HirUnaryOp.Neg, operand):
+                match operand.kind:
+                    case IntLit(_, None): -1
+                    case _: 0
+            # `r += 1 + 1`, `r -= 2 * 3`, `r += (if c: 1 else: 2)`: made of plain
+            # literals only, so it has no sign of its own either. A subtraction
+            # is left out: its result can be negative.
+            case Binary(HirBinOp.Sub, _, _): 0
+            case Binary(_, left, right):
+                if self.mixed_sign_literal_sign(left) == 1 and self.mixed_sign_literal_sign(right) == 1: 1 else: 0
+            case If(_, then_, else_):
+                if not self.mixed_sign_literal_block(then_):
+                    return 0
+                if val other = else_:
+                    if self.mixed_sign_literal_block(other):
+                        return 1
+                0
+            case IfChain(arms, else_):
+                for arm in arms:
+                    if not self.mixed_sign_literal_block(arm.then_):
+                        return 0
+                if val other = else_:
+                    if self.mixed_sign_literal_block(other):
+                        return 1
+                0
+            case Block(block):
+                if self.mixed_sign_literal_block(block): 1 else: 0
+            case MatchCase(_, arms):
+                for arm in arms:
+                    if not self.mixed_sign_literal_block(arm.body):
+                        return 0
+                if arms.len() > 0: 1 else: 0
+            case _: 0
+
+    fn mixed_sign_literal_block(block: HirBlock) -> bool:
+        block.has and block.stmts.len() == 0 and self.mixed_sign_literal_sign(block.value) == 1
+
+    me mixed_sign_diagnostic(op_code: i64, left: HirExpr, right: HirExpr, left_ty: HirType, right_ty: HirType) -> text?:
+        """E-TYPE-MIXED-SIGN / W-TYPE-MIXED-SIGN: a signed integer beside a u64.
+        op_code: 1 `/`, 2 `%` (error); 3..8 `+ - * & | ^` (warning); 9 a
+        comparison (only the negative literal is refused); 0 not affected.
+        Fires only when both types are resolved integers, so a type that
+        inference does not know stays silent. A plain literal takes the type
+        of the other side; a negative one beside a u64 is always an error."""
+        if op_code == 0:
+            return None
+        val l_res = self.resolve(left_ty)
+        val r_res = self.resolve(right_ty)
+        val l_sign = match l_res.kind:
+            case HirTypeKind.Int(bits, signed): (if signed: 1 elif bits == 64: 2 else: 0)
+            case _: 0
+        val r_sign = match r_res.kind:
+            case HirTypeKind.Int(bits, signed): (if signed: 1 elif bits == 64: 2 else: 0)
+            case _: 0
+        val l_lit = self.mixed_sign_literal_sign(left)
+        val r_lit = self.mixed_sign_literal_sign(right)
+        val op_text = self.mixed_sign_op_text(op_code)
+        if (l_lit == -1 and r_sign == 2 and r_lit == 0) or (r_lit == -1 and l_sign == 2 and l_lit == 0):
+            return Some("[E-TYPE-MIXED-SIGN] a negative literal beside a `u64` ({op_text}) in function '{self.current_fn_name}': the literal is read as a u64 (-1 is 18446744073709551615); write the u64 value, or cast the other side (`x as i64`)")
+        if l_lit != 0 or r_lit != 0 or op_code == 9:
+            return None
+        if not ((l_sign == 1 and r_sign == 2) or (l_sign == 2 and r_sign == 1)):
+            return None
+        val signed_bits = match (if l_sign == 1: l_res.kind else: r_res.kind):
+            case HirTypeKind.Int(bits, _): bits
+            case _: 64
+        val code = if op_code <= 2: "[E-TYPE-MIXED-SIGN]" else: "[W-TYPE-MIXED-SIGN]"
+        Some("{code} `{op_text}` between a signed integer (`i{signed_bits}`) and a `u64` in function '{self.current_fn_name}': neither type holds every value of the other, and a negative value is read as a u64; cast one side (`len() as u64`, or `y as i64`)")
+
+    me report_mixed_sign(message: text, at: Span):
+        """Record the diagnostic once: inference visits a tail expression twice
+        (synthesis, then the check against the return type)."""
+        for seen in self.errors:
+            match seen:
+                case TypeInferError.Other(seen_message, seen_at):
+                    if seen_message == message and seen_at.line == at.line and seen_at.col == at.col:
+                        return
+                case _: pass
+        self.error(TypeInferError.Other(message, at))
+
     fn compare_anchor(span: Span, left: HirExpr, right: HirExpr) -> Span:
         if span.line > 0:
             return span
@@ -632,6 +863,8 @@ impl HmInferContext:
                                         # enclosing body-vs-return-type
                                         # subsume stays silent after this
                                         # diagnostic.
+                                        Ok(declared)
+                                    elif self.report_array_elem_crossing("return", v.span, value_ty, declared):
                                         Ok(declared)
                                     else:
                                         Ok(value_ty)
@@ -895,10 +1128,30 @@ impl HmInferContext:
                                 # Report it here with the declared type and a span;
                                 # the generic unification mismatch that used to fire
                                 # carried span 0:0 and named neither rule nor type.
+                                val mixed_sign_code = match op:
+                                    case Div: 1
+                                    case Mod: 2
+                                    case Add: 3
+                                    case Sub: 4
+                                    case Mul: 5
+                                    case BitAnd: 6
+                                    case BitOr: 7
+                                    case BitXor: 8
+                                    case Eq | NotEq | Lt | LtEq | Gt | GtEq: 9
+                                    case _: 0
+                                val mixed_sign = self.mixed_sign_diagnostic(mixed_sign_code, left, right, left_ty, right_ty)
                                 val nil_diag = self.nil_compare_diagnostic(op, left, right, left_ty, right_ty, span)
                                 if nil_diag.?:
                                     self.error(TypeInferError.Other(nil_diag.unwrap(), self.compare_anchor(span, left, right)))
                                     Ok(HirType(kind: HirTypeKind.Bool, span: span))
+                                elif mixed_sign.?:
+                                    # The diagnostic replaces the unification
+                                    # mismatch (span 0:0, no rule named).
+                                    self.report_mixed_sign(mixed_sign.unwrap(), self.compare_anchor(span, left, right))
+                                    if mixed_sign_code == 9:
+                                        Ok(HirType(kind: HirTypeKind.Bool, span: span))
+                                    else:
+                                        Ok(left_ty)
                                 elif self.option_vs_bare_eq_check(op, left, right, left_ty, right_ty, span):
                                     Ok(HirType(kind: HirTypeKind.Bool, span: span))
                                 else:

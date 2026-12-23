@@ -1547,7 +1547,19 @@ impl Lowerer {
                 )));
             }
         }
-        let args_hir = self.lower_call_args(args, ctx)?;
+        let mut args_hir = self.lower_call_args(args, ctx)?;
+        // Named arguments go to the fields of those names. An enum known only
+        // from the project-wide summary has no names here: written order stays.
+        if args.len() > 1 && args.iter().any(|arg| arg.name.is_some()) {
+            let names = match self.module.types.get(type_id) {
+                Some(HirType::Enum { name, .. }) => self.enum_payload_names_for(name, member, args),
+                _ => None,
+            };
+            if let Some(names) = names {
+                let callee = format!("{type_name}.{member}");
+                args_hir = self.bind_named_call_args(&callee, &names, &[], args, args_hir, ctx)?;
+            }
+        }
         Ok(HirExpr {
             kind: HirExprKind::Call {
                 func: Box::new(HirExpr {

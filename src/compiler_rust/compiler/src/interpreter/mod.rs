@@ -78,7 +78,7 @@ pub(crate) use interpreter_state::{
     UNIT_SUFFIX_TO_FAMILY, USER_MACROS, FUNCTION_OVERLOADS, CLASS_OVERLOADS, FUNCTION_MODULE_OWNER,
     CURRENT_EXEC_MODULE, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX, FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX,
     FLATTEN_MODULE_OWNER_ATTR_PREFIX, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX, tag_function_module_owner, report_globals_census, owned_globals_snapshot,
-    owned_global, owned_global_present, owner_has_globals, steal_owned_global, set_owned_global, seed_owner_globals,
+    owned_global, owned_global_present, owner_has_globals, steal_owned_global, set_owned_global, seed_owner_globals, is_flattened_owner, FLATTENED_OWNERS,
     reset_owned_globals_from_initial, owner_bindings, owner_glob_sources, record_owner_binding, record_owner_binding_layer, record_owner_glob_binding,
     reset_eval_unit_functions, note_eval_unit_function, note_active_eval_owner, is_active_eval_owner,
     GENERIC_TYPE_BINDINGS, GenericTypeBindingsGuard, PendingCallGenerics, PendingCallGenericsGuard,
