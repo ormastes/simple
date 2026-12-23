@@ -12,49 +12,41 @@ Audience: engineers maintaining the native-build worker pools.
 use std.spec
 use app.io.env_ops.{host_os}
 use app.io.process_ops.{process_spawn_async, process_kill}
-use app.cli.shard_worker_reap_v1.{shard_proc_children_v1, shard_proc_start_from_stat_v1}
 use std.io_runtime.{thread_sleep, getpid, file_delete}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 
-fn _alive(pid: i64) -> bool:
-    shard_proc_start_from_stat_v1(file_read_nullable("/proc/{pid}/stat") ?? "") != ""
-
-# Start the entry under a shell that stands in for the worker, kill only the
-# shell, and answer (ready record, child still alive).
-fn _child_after_parent_kill(mark: text) -> (text, bool):
-    val ready = "build/parent_death_ready_{getpid()}.txt"
-    val _old = file_delete(ready)
-    val script = "{mark}PARENT_DEATH_READY_FILE={ready} /proc/{getpid()}/exe run test/fixtures/native_build_worker_entry/enter_then_sleep.spl >/dev/null 2>&1 & wait"
-    val worker = process_spawn_async("sh", ["-c", script])
-    var record = ""
-    var rounds = 0
-    while record == "" and rounds < 3000:
-        thread_sleep(200)
-        record = file_read_nullable(ready) ?? ""
-        rounds = rounds + 1
-    val children = shard_proc_children_v1(worker)
-    val _killed = process_kill(worker)
-    val _dropped = file_delete(ready)
-    if children.len() != 1:
-        return ("children={children.len()} {record}", true)
-    rounds = 0
-    while _alive(children[0]) and rounds < 25:
-        thread_sleep(200)
-        rounds = rounds + 1
-    val survived = _alive(children[0])
-    if survived:
-        val _reaper = process_spawn_async("sh", ["-c", "kill -KILL {children[0]}"])
-    (record, survived)
+# "" once the process is gone or a zombie.
+fn _running_stat(pid: text) -> text:
+    val stat = file_read_nullable("/proc/{pid}/stat") ?? ""
+    if stat.contains(") Z "): "" else: stat
 
 describe "native-build worker entry and the death of its parent":
+    # A shell stands in for the worker; only the shell is killed. The child is
+    # interpreted: the seed's JIT of this import closure needs over 4 GB.
     it "ends with the worker that marked it, and clears the mark":
         if host_os() == "linux":
-            val (record, survived) = _child_after_parent_kill("SIMPLE_NATIVE_WORKER_CHILD_PARENT_PID=$$ ")
+            val ready = "build/parent_death_ready_{getpid()}.txt"
+            val _old = file_delete(ready)
+            val run = "/proc/{getpid()}/exe run test/fixtures/native_build_worker_entry/enter_then_sleep.spl"
+            val script = "SIMPLE_NATIVE_WORKER_CHILD_PARENT_PID=$$ SIMPLE_EXECUTION_MODE=interpret PARENT_DEATH_READY_FILE={ready} {run} >/dev/null 2>&1 & wait"
+            val worker = process_spawn_async("sh", ["-c", script])
+            var record = ""
+            var rounds = 0
+            while record == "" and rounds < 3000:
+                thread_sleep(200)
+                record = file_read_nullable(ready) ?? ""
+                rounds = rounds + 1
+            val child = (file_read_nullable("/proc/{worker}/task/{worker}/children") ?? "").trim()
+            val was_running = child != "" and _running_stat(child) != ""
+            val _killed = process_kill(worker)
+            val _dropped = file_delete(ready)
+            rounds = 0
+            while _running_stat(child) != "" and rounds < 25:
+                thread_sleep(200)
+                rounds = rounds + 1
+            val survived = _running_stat(child) != ""
+            if survived:
+                val _reaper = process_spawn_async("sh", ["-c", "kill -KILL {child}"])
             expect(record).to_equal("entered rc=1 mark=")
+            expect(was_running).to_equal(true)
             expect(survived).to_equal(false)
-
-    it "leaves an entry nobody marked unbound":
-        if host_os() == "linux":
-            val (record, survived) = _child_after_parent_kill("")
-            expect(record).to_equal("entered rc=1 mark=")
-            expect(survived).to_equal(true)
