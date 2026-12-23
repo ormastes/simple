@@ -1,4 +1,4 @@
-"""PostgreSQL v3 wire-protocol listener (`--pgwire`), simple queries only.
+"""PostgreSQL v3 wire-protocol listener (`--pgwire`).
 
 One loop owns the listener, every connection and the database, so there are no
 locks and statements run one at a time. Sockets never block: a client that is
@@ -12,6 +12,7 @@ idle in a transaction is disconnected and rolled back, so waiting is bounded.
 use std.database.postgres_mimic.{PostgresMimicServer, PgWireSslPolicy,
     PgWireTransportEventKind, PgWireErrorCode, PgWireTransportDriver, pgwire_transport_driver}
 use std.database.postgres_mimic.linux_limits.{PgWireLinuxLimits, pgwire_limits_valid}
+use std.database.postgres_mimic.extended.{PgExtendedSession}
 use std.database.postgres_mimic.scram.{PgScramVerifier, PgScramExchange, PG_SCRAM_MECHANISM}
 use std.database.postgres_mimic.wire_encode.{pgwire_authentication_ok, pgwire_authentication_sasl,
     pgwire_parameter_status, pgwire_error, pgwire_ready, pgwire_encode_results}
@@ -64,6 +65,13 @@ fn _pg_read(stream: TcpStream, limit: i64) -> [u8]:
         Ok(bytes): bytes
         Err(_): []
 
+# One message waiting to run. Tag 81 is a simple query and holds `sql`, any
+# other tag belongs to the extended protocol and holds `payload`.
+struct PgWireRequest:
+    tag: i64
+    sql: text
+    payload: [i64]
+
 class PgWireConn:
     stream: TcpStream
     driver: PgWireTransportDriver
@@ -74,7 +82,10 @@ class PgWireConn:
     database: text
     application: text
     session: i64
-    queries: [text]
+    extended: PgExtendedSession
+    # Everything the client asked for, in order; `next` is the first not yet run.
+    requests: [PgWireRequest]
+    next: i64
     output: [u8]
     written: i64
     last_activity_us: i64
@@ -95,7 +106,8 @@ class PgWireConn:
 
     # Writes what the socket takes. True when bytes moved.
     me flush() -> bool:
-        val end = min(self.written + PG_WRITE_WINDOW, self.output.len())
+        val window = self.written + PG_WRITE_WINDOW
+        val end = if window < self.output.len(): window else: self.output.len()
         val moved = _pg_write(self.stream, self.output.slice(self.written, end))
         if moved <= 0: return false
         self.written = self.written + moved
@@ -104,10 +116,17 @@ class PgWireConn:
             self.written = 0
         true
 
-    me open_session(server: PostgresMimicServer):
+    me open_session(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>):
         match server.startup(self.user, self.database, self.application):
-            Ok(id): self.session = id
-            Err(reason): return self.fail("28000", reason)
+            Ok(id):
+                self.session = id
+                self.extended = PgExtendedSession.new(id)
+            Err(reason):
+                self.fail("28000", reason)
+                return
+        if val Some(verifier) = users.get(self.user):
+            if verifier.read_only: server.make_read_only(self.session)
+        server.count("logins")
         self.phase = PgWirePhase.Ready
         self.send(pgwire_authentication_ok())
         # Drivers read these at connect and otherwise ask for them with SET/SHOW.
@@ -129,7 +148,7 @@ class PgWireConn:
                 self.database = self.driver.event_database()
                 self.application = self.driver.event_application_name()
                 if users.len() == 0:
-                    self.open_session(server)
+                    self.open_session(server, users)
                 elif self.driver.buffered_bytes() > 0:
                     self.fail("08P01", "data received before the authentication request")
                 else:
@@ -137,32 +156,41 @@ class PgWireConn:
                     self.phase = PgWirePhase.SaslFirst
                     self.send(pgwire_authentication_sasl(10, PG_SCRAM_MECHANISM))
             elif kind == PgWireTransportEventKind.ExecuteQuery:
-                self.queries.push(self.driver.event_query())
+                self.requests.push(PgWireRequest(tag: 81, sql: self.driver.event_query(), payload: []))
+            elif kind == PgWireTransportEventKind.Extended:
+                self.requests.push(PgWireRequest(tag: self.driver.event_tag(), sql: "", payload: self.driver.event_payload()))
             elif kind == PgWireTransportEventKind.CancelRequest:
+                server.count("cancel_requests")
                 self.closing = true
             elif kind == PgWireTransportEventKind.Close:
                 val wire_error = self.driver.event_wire_error()
+                if wire_error != PgWireErrorCode.None: server.count("protocol_errors")
                 if wire_error == PgWireErrorCode.None:
                     self.closing = true
                 elif wire_error == PgWireErrorCode.UnsupportedMessage:
-                    self.fail("0A000", "only simple queries are supported, not the extended query protocol")
+                    self.fail("0A000", "this message type is not supported")
                 elif wire_error == PgWireErrorCode.FrameTooLarge:
                     self.fail("54000", self.driver.event_detail())
                 else:
                     self.fail("08P01", self.driver.event_detail())
             kind = self.driver.next_event_kind()
 
-    me authenticate(server: PostgresMimicServer, bytes: [i64]):
+    me authenticate(server: PostgresMimicServer, users: Dict<text, PgScramVerifier>, bytes: [i64]):
         for byte in bytes: self.auth_buffer.push(byte)
         val buffered = self.auth_buffer.len()
         if buffered < 5: return
         if self.auth_buffer[0] != 112:
-            return self.fail("08P01", "expected a SASL response")
+            self.fail("08P01", "expected a SASL response")
+            return
         val length = self.auth_buffer[1] * 16777216 + self.auth_buffer[2] * 65536 +
             self.auth_buffer[3] * 256 + self.auth_buffer[4]
-        if length < 4 or length > PG_MAX_AUTH_FRAME: return self.fail("08P01", "invalid SASL response length")
+        if length < 4 or length > PG_MAX_AUTH_FRAME:
+            self.fail("08P01", "invalid SASL response length")
+            return
         if buffered < length + 1: return
-        if buffered > length + 1: return self.fail("08P01", "data received during authentication")
+        if buffered > length + 1:
+            self.fail("08P01", "data received during authentication")
+            return
         var payload = self.auth_buffer.slice(5, length + 1)
         self.auth_buffer = []
         var exchange = self.exchange.unwrap()
@@ -171,12 +199,14 @@ class PgWireConn:
             val start = PG_SCRAM_MECHANISM.byte_len() + 5
             if payload.len() < start or _pg_ascii(payload.slice(0, start - 5)) != PG_SCRAM_MECHANISM or
                     payload[start - 5] != 0:
-                return self.fail("28000", "only {PG_SCRAM_MECHANISM} is supported")
+                self.fail("28000", "only {PG_SCRAM_MECHANISM} is supported")
+                return
             payload = payload.slice(start, payload.len())
-            val nonce = match sosix_random_bytes(18):
-                Ok(random): base64_encode_bytes(random)
-                Err(_): return self.fail("XX000", "no secure random source")
-            match exchange.first(_pg_ascii(payload), nonce):
+            val random = sosix_random_bytes(18)
+            if random.is_err():
+                self.fail("XX000", "no secure random source")
+                return
+            match exchange.first(_pg_ascii(payload), base64_encode_bytes(random.unwrap())):
                 Ok(message):
                     self.exchange = Some(exchange)
                     self.phase = PgWirePhase.SaslFinal
@@ -186,13 +216,33 @@ class PgWireConn:
         val final_message = exchange.finish(_pg_ascii(payload))
         self.exchange = None
         if final_message.is_none():
-            return self.fail("28P01", "password authentication failed for user \"{self.user}\"")
+            server.count("login_failures")
+            self.fail("28P01", "password authentication failed for user \"{self.user}\"")
+            return
         self.send(pgwire_authentication_sasl(12, final_message.unwrap()))
-        self.open_session(server)
+        self.open_session(server, users)
 
-    me run_query(server: PostgresMimicServer, max_response: i64):
-        val query = self.queries[0]
-        self.queries = self.queries.slice(1, self.queries.len())
+    fn waiting() -> bool: self.next < self.requests.len()
+
+    # Runs requests up to the end of one query or one Sync, so that a client
+    # that sends many of them ahead does not hold up the others.
+    me run_requests(server: PostgresMimicServer, max_response: i64):
+        var ended = false
+        while not ended and self.waiting() and self.output.len() < PG_WRITE_WINDOW:
+            val request = self.requests[self.next]
+            self.next = self.next + 1
+            ended = request.tag == 81 or request.tag == 83
+            if request.tag != 81:
+                val sync_follows = self.waiting() and self.requests[self.next].tag == 83
+                self.send(self.extended.handle(server, request.tag, request.payload, sync_follows, max_response))
+            elif not self.extended.skipping:
+                self.send(self.extended.finish_implicit(server))
+                self.run_query(server, request.sql, max_response)
+        if not self.waiting():
+            self.requests = []
+            self.next = 0
+
+    me run_query(server: PostgresMimicServer, query: text, max_response: i64):
         val responses = server.simple_query_all(self.session, query)
         match pgwire_encode_results(responses, max_response):
             Ok(bytes): self.send(bytes)
@@ -223,16 +273,16 @@ class PgWireConn:
                 return true
             if expired or io_tcp_probe_peer(self.stream.fd) == 1: self.dead = true
             return self.dead
-        if self.closing and self.queries.len() == 0: return self.finish(expired)
-        if self.queries.len() > 0 and (server.transaction_session == 0 or server.transaction_session == self.session):
-            self.run_query(server, cfg.limits.max_response)
+        if self.closing and not self.waiting(): return self.finish(expired)
+        if self.waiting() and (server.transaction_session == 0 or server.transaction_session == self.session):
+            self.run_requests(server, cfg.limits.max_response)
             self.last_activity_us = now_us
             return true
         val peer = io_tcp_probe_peer(self.stream.fd)
         if peer == 1:
             self.dead = true
             return true
-        if peer == 2 and self.queries.len() == 0:
+        if peer == 2 and not self.waiting():
             val received = _pg_read(self.stream, cfg.limits.read_chunk)
             if received.len() == 0:
                 self.dead = true
@@ -240,14 +290,16 @@ class PgWireConn:
             var bytes: [i64] = []
             for byte in received: bytes.push(byte.to_i64())
             if self.phase == PgWirePhase.SaslFirst or self.phase == PgWirePhase.SaslFinal:
-                self.authenticate(server, bytes)
+                self.authenticate(server, cfg.users, bytes)
             else:
                 self.driver.feed(bytes)
                 self.take_events(server, cfg.users, secret)
             # Connecting has one deadline; it is not extended by each byte.
             if self.phase == PgWirePhase.Ready: self.last_activity_us = now_us
             return true
-        if expired and self.queries.len() == 0:
+        if expired and not self.waiting():
+            if self.phase != PgWirePhase.Ready or self.driver.buffered_bytes() > 0 or
+                    server.transaction_session == self.session: server.count("timeouts")
             if self.phase != PgWirePhase.Ready:
                 self.fail("08006", "connection startup timed out")
             elif self.driver.buffered_bytes() > 0:
@@ -273,7 +325,7 @@ fn _pg_conn(fd: i64, limits: PgWireLinuxLimits, now_us: i64) -> PgWireConn:
         driver: pgwire_transport_driver(PgWireSslPolicy.Disabled, limits.max_frame,
             limits.max_parameters, limits.max_buffer),
         phase: PgWirePhase.Startup, exchange: None, auth_buffer: [], user: "", database: "",
-        application: "", session: 0, queries: [], output: [], written: 0,
+        application: "", session: 0, extended: PgExtendedSession.new(0), requests: [], next: 0, output: [], written: 0,
         last_activity_us: now_us, closing: false, farewell: [], lingering: false, dead: false)
 
 class PgWireListener:
@@ -306,8 +358,10 @@ class PgWireListener:
         # A few clients over the limit are told so; a flood is just dropped.
         if self.conns.len() >= self.cfg.limits.max_sessions + 32 or conn.stream.enable_nonblocking().is_err():
             val _closed = conn.stream.close()
+            self.server.count("connections_refused")
             return true
         if self.conns.len() >= self.cfg.limits.max_sessions: conn.fail("53300", "too many connections")
+        self.server.count(if conn.closing: "connections_refused" else: "connections_accepted")
         self.conns.push(conn)
         self.accepted = self.accepted + 1
         true

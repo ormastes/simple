@@ -10,7 +10,13 @@
 
 use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{CanvasContext2D, canvas_create, canvas_font_face_path}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_raster.{page_canvas_image_uri}
-use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_text_advance_px, engine2d_sfnt_units_per_em}
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_resolve_path}
+use std.gc_async_mut.gpu.engine2d_host_io.{file_read_bytes_result}
+use std.common.encoding.sfnt.{OtFont, font_face_spec_path, font_face_spec_index, sfnt_is_ttc, parse_ttc_offset_table}
+use std.common.encoding.sfnt_glyf.{
+    sfnt_glyf_parse_offset_table, sfnt_glyf_find_table,
+    sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into
+}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource
 }
@@ -365,18 +371,85 @@ pub fn page_canvas_metrics_js() -> text:
         return _pc_metrics_js
     val faces = ["10px sans-serif", "bold 10px sans-serif", "10px serif", "bold 10px serif",
                  "10px monospace", "bold 10px monospace"]
+    var cps: [i64] = []
+    var cp_i = 32
+    while cp_i <= 126:
+        cps.push(cp_i)
+        cp_i = cp_i + 1
+    var cached_paths: [text] = []
+    var cached_upems: [i64] = []
+    var cached_rows: [text] = []
     var units = ""
     var advs = ""
     for desc in faces:
-        val path = canvas_font_face_path(desc)
-        val upem = engine2d_sfnt_units_per_em(path)
+        val resolved = engine2d_sfnt_resolve_path(canvas_font_face_path(desc))
+        var upem: i64 = 0
         var row = ""
-        if upem > 0:
-            var c = 32
-            while c <= 126:
-                val adv = engine2d_sfnt_text_advance_px(char_from_code(c), upem as f64, path) as i64
-                row = row + (if c > 32: "," else: "") + adv.to_text()
-                c = c + 1
+        var hit = -1
+        var hi = 0
+        while hi < cached_paths.len():
+            if cached_paths[hi] == resolved:
+                hit = hi
+                break
+            hi = hi + 1
+        if hit >= 0:
+            upem = cached_upems[hit]
+            row = cached_rows[hit]
+        elif resolved != "":
+            var blob: [u8] = []
+            match file_read_bytes_result(font_face_spec_path(resolved)):
+                Ok(b): blob = b
+                Err(_): blob = []
+            if blob.len() >= 12:
+                val font_opt = if sfnt_is_ttc(blob):
+                    parse_ttc_offset_table(blob, font_face_spec_index(resolved))
+                else:
+                    sfnt_glyf_parse_offset_table(blob)
+                match font_opt:
+                    Some(parsed_font):
+                        upem = 1000
+                        var num_hm: i64 = 0
+                        var hmtx_off: i64 = -1
+                        var hmtx_len: i64 = 0
+                        match sfnt_glyf_find_table(parsed_font, 1751474532u32):
+                            Some(t):
+                                val toff = t.offset as i64
+                                if toff + 20 <= blob.len():
+                                    val u = sfnt_glyf_read_u16_be(blob, toff + 18) as i64
+                                    if u > 0: upem = u
+                            None: ()
+                        match sfnt_glyf_find_table(parsed_font, 1751672161u32):
+                            Some(t):
+                                val toff = t.offset as i64
+                                if toff + 36 <= blob.len():
+                                    num_hm = sfnt_glyf_read_u16_be(blob, toff + 34) as i64
+                            None: ()
+                        match sfnt_glyf_find_table(parsed_font, 1752003704u32):
+                            Some(t):
+                                hmtx_off = t.offset as i64
+                                hmtx_len = t.length as i64
+                            None: ()
+                        if upem > 0:
+                            var gids: [i64] = [0i64; 95]
+                            sfnt_glyf_cmap_ids_into(parsed_font, cps, gids)
+                            var gi = 0
+                            while gi < 95:
+                                val gid = gids[gi]
+                                val adv = if hmtx_off < 0 or num_hm <= 0:
+                                    upem / 2
+                                else:
+                                    val midx = if gid < 0: 0 else: if gid < num_hm: gid else: num_hm - 1
+                                    val boff = hmtx_off + midx * 4
+                                    if boff < hmtx_off or boff + 2 > hmtx_off + hmtx_len or boff + 2 > blob.len():
+                                        upem / 2
+                                    else:
+                                        sfnt_glyf_read_u16_be(blob, boff) as i64
+                                row = row + (if gi > 0: "," else: "") + adv.to_text()
+                                gi = gi + 1
+                    None: ()
+            cached_paths.push(resolved)
+            cached_upems.push(upem)
+            cached_rows.push(row)
         units = units + (if units != "": "," else: "") + upem.to_text()
         advs = advs + (if advs != "": "," else: "") + "[" + row + "]"
     _pc_metrics_js = r"var __simple_canvas_metrics = { u: [" + units + "], a: [" + advs + r"] };"
