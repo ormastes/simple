@@ -1,6 +1,6 @@
 # Kernel-launch grammar has no `stream:` / `shared:` slot — 2026-08-25
 
-Status: VERIFICATION_PENDING (P3) — 2026-12-22 PR #19459 (ff8f8da4291, head 5879c05c69b) landed grammar + AST + lowering + unit tests on both pure-Simple and Rust parsers; awaiting full Rust seed rebuild and CUDA hardware stream execution verification. Filed while porting
+**Status:** OPEN (2026-12-23): the parsers accept `stream:` and `shared:`. Wider than the title: the self-hosted HIR has no lowering for any kernel launch (`unsupported expression kind`). Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`. Filed while porting
 `examples/08_gpu/simple_cuda_example/20.cuda_intermediate/22.Streams_and_Async`
 (clone of github.com/ormastes/simple_cuda_example) against the Rust seed.
 Per the repo rule ("when a short, safe grammar ... fails ... record a concrete

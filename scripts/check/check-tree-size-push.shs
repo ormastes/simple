@@ -132,7 +132,24 @@
 #   check-tree-size-push.shs --push-tip '<base>..<tip>' # bounded hook mode
 #   check-tree-size-push.shs --expect-files 109531 '<base>..<tip>'
 #   check-tree-size-push.shs --rev-list-args A --not --remotes=origin
+#   check-tree-size-push.shs --merge-result <base> <merge> # CI: the merged tree
 #   check-tree-size-push.shs --selftest            # fixtures only, no scan
+#
+# --merge-result bands the merged tree against the BASE it replaces and against
+# nothing else. The range modes accept a merge that is close to ANY parent, so a
+# PR whose own head lost files merges to a tree identical to that head and
+# passes. That happened 2026-12-22: 77c51a411d1 dropped 3,157 files (all but 4 of
+# 3,230 bug-record seals), and the merge of its PR was within band of it.
+#
+# STATED COUNT IN THE COMMIT: a change that legitimately moves more files than
+# the band allows carries one trailer line in the message of its LAST commit:
+#
+#   Expected-Tree-Files: <n>
+#
+# It means exactly what --expect-files means (it recentres the relative band on
+# <n> and is printed in the verdict), but it stays in history and reaches CI,
+# which a local command-line flag does not. --push-tip reads it from the tip,
+# --merge-result from the merged-in head (the second parent).
 #
 # Exit 0 = safe to push, 1 = structurally wrong tree found, 2 = could not
 # determine (ERROR — nothing was checked).
@@ -751,10 +768,62 @@ evaluate_rev_banded() {
     evaluate_commit "$1" "$2" "$REF_FILES"
 }
 
+# ---------------------------------------------------------------------------
+# stated_files <repo> <commit>
+#   Reads the Expected-Tree-Files trailer. Sets SF_FILES (-1 when absent).
+#   Returns 2 with IC_ERR set when the message cannot be read, the value is not
+#   a number, or the trailer is repeated: an unreadable statement is an ERROR,
+#   never the same as no statement.
+# ---------------------------------------------------------------------------
+stated_files() {
+    SF_FILES=-1
+    sf_msg=$(git -C "$1" log -1 --format='%(trailers:key=Expected-Tree-Files,valueonly)' "$2" 2>/dev/null) || {
+        IC_ERR="cannot read the commit message of $2"
+        return 2
+    }
+    [ -n "$sf_msg" ] || return 0
+    case "$sf_msg" in
+        *[!0-9]*)
+            IC_ERR="commit $2 must carry exactly one 'Expected-Tree-Files: <number>' trailer, got '$sf_msg'"
+            return 2 ;;
+    esac
+    SF_FILES=$sf_msg
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# evaluate_merge_result <repo> <base> <merge>
+#   Bands the merged tree against the base only (see --merge-result above).
+#   Same return convention as evaluate_commit.
+# ---------------------------------------------------------------------------
+evaluate_merge_result() {
+    MR_SOURCE="base $2"
+    mr_parents=$(git -C "$1" rev-list --parents -n1 "$3" 2>/dev/null) || {
+        IC_ERR="cannot read the parents of $3"
+        return 2
+    }
+    SF_FILES=-1
+    mr_head=$(printf '%s\n' "$mr_parents" | cut -d' ' -f3)
+    if [ -n "$mr_head" ]; then
+        stated_files "$1" "$mr_head" || return 2
+    fi
+    if [ "$SF_FILES" -ge 0 ]; then
+        MR_FILES=$SF_FILES
+        MR_SOURCE="stated via Expected-Tree-Files in $mr_head"
+    else
+        MR_FILES=$(file_count "$1" "$2") || {
+            IC_ERR="git ls-tree failed reading base $2"
+            return 2
+        }
+    fi
+    inspect_commit "$1" "$3" || return 2
+    evaluate_commit "$1" "$3" "$MR_FILES"
+}
+
 # ===========================================================================
-# SELFTEST — runs before every scan, FATAL. 29 fixtures.
+# SELFTEST — runs before every scan, FATAL. 36 fixtures.
 # ===========================================================================
-SELFTEST_EXPECTED=29
+SELFTEST_EXPECTED=36
 
 # --- FIXTURE HERMETICITY (2026-08-01) --------------------------------------
 # Every git call that BUILDS a fixture must go through st_git/st_git_init.
@@ -1004,6 +1073,18 @@ selftest() {
         fi
     }
 
+    st_assert_merged() {
+        # st_assert_merged <name> <base> <merge> <want 0|1|2>
+        evaluate_merge_result "$st_dir" "$2" "$3" 2>"$TMPROOT/st.err"
+        sm_got=$?
+        st_ran=$(( st_ran + 1 ))
+        if [ "$sm_got" -ne "$4" ]; then
+            echo "SELFTEST FAIL: fixture '$1' expected verdict $4, got $sm_got" >&2
+            cat "$TMPROOT/st.err" >&2
+            st_fail=1
+        fi
+    }
+
     # healthy: 200 files, src/ has 4 entries, runtime and os hold 40 each
     st_healthy=$(st_mktree "$st_dir" 40 src/runtime src/os src/lib src/std doc) || return 1
     # truncated: the wipe case — 4 files total
@@ -1103,6 +1184,29 @@ selftest() {
     st_merge_far=$(st_git "$st_dir" commit-tree "$st_jump^{tree}" -p "$st_c0" -p "$st_c5" -m merge </dev/null) || return 1
     st_assert_banded merge-closest-parent   "$st_merge_ok"   ''         -1  0
     st_assert_banded merge-far-from-parents "$st_merge_far"  ''         -1  1
+
+    # --merge-result: base only. A merge identical to a damaged second parent is
+    # the 2026-12-22 loss; the closest-parent band above accepts it.
+    st_lost=$(st_mktree_spec "$st_dir" "$st_c0" src/runtime:40 src/os:40 src/lib:40 src/std:40 doc:20) || return 1
+    st_lost_merge=$(st_git "$st_dir" commit-tree "$st_lost^{tree}" -p "$st_c0" -p "$st_lost" -m merge </dev/null) || return 1
+    st_assert_banded merge-of-damaged-head-range "$st_lost_merge" '' -1 0
+    st_assert_merged merge-of-damaged-head  "$st_c0" "$st_lost_merge" 1
+    st_assert_merged merge-result-unchanged "$st_c5" "$st_merge_ok"   0
+    # the stated count makes a legitimate large change pass, a wrong one does not
+    for st_n in 180 200 abc; do
+        st_said=$(st_git "$st_dir" commit-tree "$st_lost^{tree}" -p "$st_c0" -m "drop files
+
+Expected-Tree-Files: $st_n" </dev/null) || return 1
+        st_said_merge=$(st_git "$st_dir" commit-tree "$st_said^{tree}" -p "$st_c0" -p "$st_said" -m merge </dev/null) || return 1
+        case "$st_n" in 180) st_w=0 ;; 200) st_w=1 ;; *) st_w=2 ;; esac
+        st_assert_merged "merge-stated-$st_n" "$st_c0" "$st_said_merge" "$st_w"
+    done
+    # a stated count never excuses a wiped tree: the absolute checks still apply
+    st_said=$(st_git "$st_dir" commit-tree "$st_trunc^{tree}" -p "$st_c0" -m "wipe
+
+Expected-Tree-Files: 4" </dev/null) || return 1
+    st_said_merge=$(st_git "$st_dir" commit-tree "$st_said^{tree}" -p "$st_c0" -p "$st_said" -m merge </dev/null) || return 1
+    st_assert_merged merge-stated-wipe      "$st_c0" "$st_said_merge" 1
 
     # --- 16 fixtures that MUST FAIL ---------------------------------------
     st_assert truncated-tree      "$st_trunc"   -1  1   # the wipe, no base
@@ -1288,6 +1392,22 @@ fi
 if [ "${1:-}" = "--selftest" ]; then
     VERDICT_EMITTED=1
     echo "$SELF: PASS — $SELFTEST_EXPECTED fixture(s) checked (selftest only, scan skipped)"
+    exit 0
+fi
+
+if [ "${1:-}" = "--merge-result" ]; then
+    [ "$#" -eq 3 ] || die 2 "--merge-result needs exactly <base> <merge>"
+    mr_base=$(git rev-parse --verify --quiet "$2^{commit}") || die 2 "'$2' is not a commit"
+    mr_merge=$(git rev-parse --verify --quiet "$3^{commit}") || die 2 "'$3' is not a commit"
+    evaluate_merge_result "$(git rev-parse --show-toplevel)" "$mr_base" "$mr_merge"
+    mr_st=$?
+    [ "$mr_st" -ne 2 ] || die 2 "cannot verify merge $mr_merge: ${IC_ERR:-unknown git failure}"
+    VERDICT_EMITTED=1
+    if [ "$mr_st" -ne 0 ]; then
+        echo "$SELF: FAIL — 1 commit(s) checked: merge result $mr_merge does not match $MR_FILES file(s) ($MR_SOURCE); if the change is intended, state the new count as 'Expected-Tree-Files: <n>' in the last commit of the PR"
+        exit 1
+    fi
+    echo "$SELF: PASS — 1 commit(s) checked: merge result $mr_merge is within band of $MR_FILES file(s) ($MR_SOURCE), 0 structural faults"
     exit 0
 fi
 
@@ -1488,6 +1608,13 @@ checked=0
 # ranges and parent counts hit cache instead of re-walking earlier trees.
 tip_rev=""
 for rev in $revs; do tip_rev=$rev; break; done
+if [ "$expect_files" -lt 0 ]; then
+    stated_files "$toplevel" "$tip_rev" || die 2 "$IC_ERR"
+    if [ "$SF_FILES" -ge 0 ]; then
+        expect_files=$SF_FILES
+        base_source="stated via Expected-Tree-Files in $tip_rev"
+    fi
+fi
 scan_revs=$(printf '%s\n' "$revs" | awk '{ a[NR] = $0 } END { for (i = NR; i >= 1; i--) print a[i] }')
 for rev in $scan_revs; do
     evaluate_rev_banded "$toplevel" "$rev" "$tip_rev" "$expect_files"
@@ -1518,7 +1645,8 @@ Investigate before doing anything else:
   git fsck --no-dangling <sha>                  # authoritative, but >2min here
 
 If the tree is genuinely correct and merely large, either re-run stating the
-expected count (--expect-files <n>, which is recorded in the verdict), or raise
+expected count (an 'Expected-Tree-Files: <n>' trailer on the last commit, which
+CI reads too, or --expect-files <n>; both are recorded in the verdict), or raise
 the threshold in this script TO THE MEASURED BOUNDARY in the same commit. Do not
 relax it to make a run green.
 EOF
