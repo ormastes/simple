@@ -1,6 +1,6 @@
 # Two perf specs blocked: no self-hosted Simple binary, and an unregistered font fixture (2026-08-18)
 
-Status: wait-verify
+Status: open (2026-12-23: the fanout spec also fails on a self-hosted Stage 2, see the shard)
 registered test font-fixture provenance support and unit verification implemented; remaining blocker is deployment of a
 pure-Simple self-hosted binary plus host-pinned baseline env, both outside a
 P3 lane's grant.

@@ -4,7 +4,7 @@
 - **Found:** 2026-12-15, Fable ruling on `immutable_receiver_field_passed_to_me_param_no_diagnostic_2026-12-15`
 - **Component:** `src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl`
   `flag_immutable_receiver_field_to_free_me`
-- **Status:** CLOSED (2026-12-23): the specs pass on a Stage 2 that contains the fix, and `check` warns on all four shapes. Evidence: `doc/08_tracking/evidence/vpclean_l3_2026-12-23.md`
+- **Status:** verification pending (2026-12-23): the specs pass on a Stage 2 that contains the fix, but no self-hosted compiler has shown the warning to a user. Evidence: `doc/08_tracking/evidence/vpclean_l3_2026-12-23.md`
 
 The warning covers only a field chain of a plain `fn` method's struct receiver passed as
 argument 0 of a free `me` function called by name. Not covered:
