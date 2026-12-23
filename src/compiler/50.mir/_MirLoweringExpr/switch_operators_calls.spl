@@ -1000,6 +1000,38 @@ impl MirLowering:
                 return bit
         -1
 
+    me kept_exists_is_present_v1(local: LocalId) -> LocalId:
+        """Presence of a kept `x.?` value: its bit, or the test of its handle."""
+        val bit = self.presence_scalar_word_bit(local)
+        if bit >= 0:
+            return LocalId(id: bit)
+        val absent = self.scalar_optional_is_none_v1(local)
+        var b = self.builder
+        val present = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
+        self.builder = b
+        present
+
+    me kept_exists_truth_v1(local: LocalId) -> LocalId:
+        """A kept `x.?` value as a condition: present and not 0."""
+        val present = self.kept_exists_is_present_v1(local)
+        val word = self.option_scalar_payload_of(local)
+        var b = self.builder
+        val zero_word = b.emit_const_int(0)
+        val nonzero = b.emit_binop(MirBinOp.Ne, mir_operand_copy(word), mir_operand_copy(zero_word), MirType.bool())
+        val truth = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(present), mir_operand_copy(nonzero), MirType.bool())
+        self.builder = b
+        truth
+
+    me kept_exists_bool_slot_v1(local: LocalId, slot: HirType) -> LocalId:
+        """The kept value of `x.?` supplied to a `bool` parameter
+        answers whether `x` is present, like `x.?` written there."""
+        match slot.kind:
+            case HirTypeKind.Bool:
+                if self.kept_exists_int_locals.contains(local.id):
+                    return self.kept_exists_is_present_v1(local)
+            case _: ()
+        local
+
     me presence_optional_value_handle(local: LocalId) -> LocalId:
         """For a consumer that KEEPS a value (container element, dict value,
         tuple slot, generic argument, closure capture): an int presence word
@@ -1374,6 +1406,12 @@ impl MirLowering:
                     self.builder = b
                     payload_local = self.enum_payload_value(payload_local, payload_mir_type)
                     b = self.builder
+                case HirTypeKind.Int(64, false):
+                    # Every `u64?` handle holds its payload boxed (rt_value_u64).
+                    self.builder = b
+                    val unboxed = self.enum_payload_value(payload_local, MirType(kind: MirTypeKind.U64))
+                    b = self.builder
+                    payload_local = b.emit_cast(mir_operand_copy(unboxed), payload_mir_type)
                 case _:
                     if payload_mir_type.kind != MirTypeKind.I64:
                         payload_local = b.emit_cast(mir_operand_copy(payload_local), payload_mir_type)
@@ -1512,6 +1550,10 @@ impl MirLowering:
         Tracked in
         doc/08_tracking/bug/native_option_int_sink_miss_and_payload_three_2026-11-07.md
         doc/08_tracking/bug/native_list_any_get_i64_sink_returns_option_handle_2026-11-07.md"""
+        if self.kept_exists_int_locals.contains(local.id):
+            match sink_type.kind:
+                case HirTypeKind.Bool: return self.kept_exists_truth_v1(local)
+                case _: ()
         val scalar_payload = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
         if scalar_payload.id != local.id:
             return scalar_payload
@@ -9088,6 +9130,15 @@ impl MirLowering:
                         b.emit_copy(frozen, live_local)
                         self.builder = b
                         self.copy_local_hir_type_metadata(live_local.id, frozen.id)
+                        # The frozen word needs its presence bit: a present 3
+                        # is the nil word.
+                        val live_bit = self.presence_scalar_word_bit(live_local)
+                        if live_bit >= 0:
+                            var b_bit = self.builder
+                            val frozen_bit = b_bit.new_local(None, MirType.bool(), LocalKind.Var)
+                            b_bit.emit_copy(frozen_bit, LocalId(id: live_bit))
+                            self.builder = b_bit
+                            self.presence_word_locals[frozen.id] = frozen_bit.id
                         snap[fsid] = frozen
                     fi = fi + 1
                 snap
@@ -9171,7 +9222,13 @@ impl MirLowering:
             while sfi < snap_free.len():
                 val snap_sid = snap_free[sfi]
                 if snap.has(snap_sid):
-                    self.bind_local(snap_sid, snap[snap_sid])
+                    # The frozen copy has its own bit; bind_local drops the bit
+                    # of a `var`, whose slot it would otherwise share.
+                    val snap_local = snap[snap_sid]
+                    val snap_bit = self.presence_word_bit(snap_local.id)
+                    self.bind_local(snap_sid, snap_local)
+                    if snap_bit >= 0:
+                        self.presence_word_locals[snap_local.id] = snap_bit
                 sfi = sfi + 1
         var copy_pids: [i64] = []
         var copy_locals: [LocalId] = []
@@ -11888,6 +11945,8 @@ impl MirLowering:
                         lw.bind_local(capture_sid, loaded_local)
                         if val capture_hir = self.find_local_hir_type(source_local.id):
                             lw.remember_local_hir_type(loaded_local.id, capture_hir, 0, 0)
+                        if self.kept_exists_int_locals.contains(source_local.id):
+                            lw.kept_exists_int_locals[loaded_local.id] = true
                         if self.is_runtime_value_local(source_local.id) and not (boxes_f64 and self.lookup_local_type(source_local).kind == MirTypeKind.F64):
                             lw.mark_runtime_value_local(loaded_local.id)
                         val capture_struct = self.struct_value_syms.get(source_local.id)
@@ -13010,7 +13069,7 @@ impl MirLowering:
                         mut_ref_writebacks = mut_ref_writebacks.push(mut_ref_prep.writeback)
                     continue
             var arg_local = if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
-                self.lower_expr_for_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index))
+                self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)), mir_hir_type_at_v1(call_param_types, current_arg_index))
             elif current_arg_index < call_param_types.len():
                 # Named free-call args are passed in SOURCE order (HIR
                 # call_arity rejects a misbinding positional), so this slot's

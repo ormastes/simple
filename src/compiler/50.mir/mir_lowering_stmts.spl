@@ -2051,7 +2051,10 @@ impl MirLowering:
                                                 init_local = self.decode_runtime_value(init_local, self.lower_type(declared_type))
                                     match declared_type.kind:
                                         case HirTypeKind.Optional(_):
+                                            val keeps_exists_int = self.kept_exists_int_locals.contains(init_local.id)
                                             init_local = self.ensure_option_handle(init_local, declared_type)
+                                            if keeps_exists_int:
+                                                self.kept_exists_int_locals[init_local.id] = true
                                         case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                                             # any_slot_holds_untagged_scalar_2026-08-05
                                             # (pure-Simple parity gap): a scalar
@@ -2516,6 +2519,8 @@ impl MirLowering:
                                     self.static_scalar_locals[local.id] = true
                                 if self.exists_scalar_word_locals.contains(init_local.id):
                                     self.exists_scalar_word_locals[local.id] = true
+                                if self.kept_exists_int_locals.contains(init_local.id):
+                                    self.kept_exists_int_locals[local.id] = true
                                 # The binding gets its OWN bool slot holding a
                                 # copy of the bit: a `var`'s slot is rewritten
                                 # by every assignment (lower_assign_var), and a
@@ -4478,7 +4483,7 @@ impl MirLowering:
         if param_index < 0 or param_index >= param_types.len():
             return self.lower_expr(arg.value)
         val declared_param_type: HirType = param_types[param_index]
-        var arg_local: LocalId = self.lower_expr_for_slot(arg.value, declared_param_type)
+        var arg_local: LocalId = self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(arg.value, declared_param_type), declared_param_type)
         arg_local = self.coerce_native_trait_object(arg_local, arg.value, declared_param_type)
         match declared_param_type.kind:
             case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
@@ -5836,7 +5841,11 @@ impl MirLowering:
                                         case _: ()
                         case _:
                             ()
-                if cond_is_optional and self.presence_word_bit(cond_local.id) >= 0:
+                if self.kept_exists_int_locals.contains(cond_local.id) or (self.exists_scalar_word_locals.contains(cond_local.id) and self.presence_scalar_word_bit(cond_local) >= 0):
+                    # The kept value of `x.?`: its payload decides, and an
+                    # absent one is false.
+                    self.kept_exists_truth_v1(cond_local)
+                elif cond_is_optional and self.presence_word_bit(cond_local.id) >= 0:
                     # A bare presence-bit word (`if d.get(k):`) branches on
                     # its bit; rt_is_some read a present 3 as nil.
                     LocalId(id: self.presence_word_bit(cond_local.id))
