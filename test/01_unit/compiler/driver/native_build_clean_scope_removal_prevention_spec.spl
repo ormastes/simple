@@ -1,0 +1,43 @@
+# @tag: unit, compiler, driver
+# Prevention: native_build_clean_fails_when_cache_scope_absent_2026-12-24.
+# Accepting an absent scope must not hide a scope that is still there: a stale
+# object would then be reused by a build that asked for a clean one.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, file_exists, file_write, getpid, process_run}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.driver_aot_native_output.{driver_native_clean_cache_scope_v1}
+
+describe "native-build --clean with something at the scope path":
+    it "removes an existing scope with its stale objects":
+        val root = "{get_temp_dir()}/clean_scope_present_{getpid()}"
+        val scope = "{root}/s0123456789abcdef0123456789abcdef"
+        expect(dir_create_all(scope + "/object")).to_equal(true)
+        expect(file_write(scope + "/object/stale.o", "stale")).to_equal(true)
+        expect(driver_native_clean_cache_scope_v1(scope)).to_equal(true)
+        expect(dir_exists(scope)).to_equal(false)
+        expect(dir_exists(root)).to_equal(true)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "refuses when the directory cannot be removed":
+        val root = "{get_temp_dir()}/clean_scope_locked_{getpid()}"
+        val scope = "{root}/s0123456789abcdef0123456789abcdef"
+        expect(dir_create_all(scope)).to_equal(true)
+        val (_out, _err, locked) = process_run("chmod", ["555", root])
+        expect(locked).to_equal(0)
+        val accepted = driver_native_clean_cache_scope_v1(scope)
+        val still_there = dir_exists(scope)
+        val (_out2, _err2, unlocked) = process_run("chmod", ["755", root])
+        expect(unlocked).to_equal(0)
+        expect(still_there).to_equal(true)
+        expect(accepted).to_equal(false)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "refuses a file at the scope path and keeps it":
+        val root = "{get_temp_dir()}/clean_scope_file_{getpid()}"
+        val scope = "{root}/s0123456789abcdef0123456789abcdef"
+        expect(dir_create_all(root)).to_equal(true)
+        expect(file_write(scope, "not a directory")).to_equal(true)
+        expect(driver_native_clean_cache_scope_v1(scope)).to_equal(false)
+        expect(file_exists(scope)).to_equal(true)
+        expect(dir_remove_all(root)).to_equal(true)
