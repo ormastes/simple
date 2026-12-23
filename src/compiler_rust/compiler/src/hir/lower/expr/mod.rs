@@ -3672,6 +3672,37 @@ impl Lowerer {
             }
         }
 
+        // `.expect(msg)` on an optional integer: the dynamic call (it carries
+        // the message) returns the TAGGED payload. Typed as the bare integer it
+        // was read undecoded (`i64?` 41 -> 328, `u64?` -> an address). Keep the
+        // call typed as the optional, whose slot MIR knows to be tagged, and
+        // decode it through `rt_unwrap_or_self`, which leaves a payload that is
+        // not an enum alone.
+        if method == "expect" && hir_args.len() == 1 && !matches!(args[0].value, Expr::Spread(_)) {
+            let inner = self
+                .optional_boxint_scalar_inner(receiver.ty)
+                .or_else(|| self.module.types.optional_inner(receiver.ty).filter(|ty| *ty == TypeId::U64));
+            if let Some(inner) = inner {
+                let tagged = HirExpr {
+                    kind: HirExprKind::MethodCall {
+                        receiver: Box::new(receiver.clone()),
+                        method: method.to_string(),
+                        args: hir_args.clone(),
+                        dispatch: DispatchMode::Dynamic,
+                        generic_args: vec![],
+                    },
+                    ty: receiver.ty,
+                };
+                return Ok(Some(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_unwrap_or_self".to_string(),
+                        args: vec![tagged],
+                    },
+                    ty: inner,
+                }));
+            }
+        }
+
         if args.is_empty() {
             match method {
                 "ok" | "err" if matches!(self.module.types.get(receiver.ty), Some(HirType::Enum { name, .. }) if name == "Result") =>
@@ -3768,6 +3799,19 @@ impl Lowerer {
                                 args: vec![receiver.clone()],
                             },
                             ty: inner,
+                        }));
+                    }
+                    // `u64?`: a large value sits in its own heap cell, so the
+                    // slot is not BoxInt. Typed U64, the checked helper's
+                    // payload is decoded by `rt_value_as_u64` in MIR. Left to
+                    // dynamic dispatch, the address of the cell came back.
+                    if self.module.types.optional_inner(receiver.ty) == Some(TypeId::U64) {
+                        return Ok(Some(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_unwrap_or_trap".to_string(),
+                                args: vec![receiver.clone()],
+                            },
+                            ty: TypeId::U64,
                         }));
                     }
                     // `f32?`/`f64?` unwrap: the same flat-nullable tagged
