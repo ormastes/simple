@@ -1,0 +1,84 @@
+#!/bin/sh
+# Build one guest probe with a self-hosted compiler, boot it in QEMU with
+# -kernel, and compare the serial lines. A -kernel boot is not real-firmware or
+# board evidence.
+#
+# Usage: SIMPLE_BIN=<compiler> run.shs <arm64|x86_64|x86_32|arm32> <text|codepoint|enums>
+#   Optional: OUT_DIR, BOOT_SECONDS (60). Needs clang, ld.lld, llvm-objcopy, qemu.
+# Last line: PASS (exit 0), FAIL (exit 1) or ERROR - nothing was checked (exit 2).
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../../../.." && pwd)
+arch=${1:?architecture} probe=${2:?probe}
+out=${OUT_DIR:-$root/build/os/boot_text_probe}
+boot=examples/09_embedded/simple_os/arch/$arch/boot
+script=examples/09_embedded/simple_os/arch/$arch/linker.ld
+elf=$out/$arch-$probe.elf obj=$out/$arch-$probe.o
+log=$out/$arch-$probe.build.log serial=$out/$arch-$probe.serial
+error() { echo "ERROR - nothing was checked ($*)"; exit 2; }
+[ -x "${SIMPLE_BIN:-}" ] || error 'set SIMPLE_BIN to a self-hosted compiler'
+[ -f "$here/$probe.expected" ] || error "unknown probe $probe"
+cd "$root"
+mkdir -p "$out" build/os
+rm -f "$elf" "$obj" "$serial"
+
+simple() { # TARGET OUTPUT [arguments]
+    target=$1 output=$2; shift 2
+    SIMPLE_LIB=src SIMPLE_LINKER=lld "$SIMPLE_BIN" native-build --backend llvm --entry-closure \
+        --timeout 1800 --entry "$here/$probe.spl" --target "$target" "$@" -o "$output" >"$log" 2>&1 ||
+        error "compiler failed, see $log"
+}
+# The self-hosted compiler links 32-bit targets with its own small runtime, so
+# the SimpleOS boot files are linked here.
+link32() { # CLANG_TARGET EMULATION "FLAGS" SOURCE...
+    target=$1 emulation=$2 flags=$3; shift 3
+    start=$(llvm-nm --defined-only "$obj" | awk '$3 ~ /[.]spl_start$/ { print $3 }')
+    set -- "$@" --
+    while [ "$1" != -- ]; do
+        part=$out/$arch-$(basename "$1").o
+        # shellcheck disable=SC2086
+        clang --target="$target" $flags -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-pic -O2 -c "$boot/$1" -o "$part" >>"$log" 2>&1 || error "clang failed on $1, see $log"
+        shift
+        set -- "$@" "$part"
+    done
+    shift
+    ld.lld -m "$emulation" -static --gc-sections -T "$script" --defsym="spl_start=$start" \
+        "$@" "$obj" -o "$elf" >>"$log" 2>&1 || error "link failed, see $log"
+}
+case $arch in
+    arm64)
+        simple aarch64-unknown-none "$elf"
+        set -- qemu-system-aarch64 -machine virt -cpu cortex-a57 -m 1024M -kernel "$elf" ;;
+    x86_64)
+        simple x86_64-unknown-none "$elf"
+        # QEMU's Multiboot loader takes 32-bit ELF files only.
+        llvm-objcopy -O elf32-i386 "$elf" "$elf.boot" || error 'llvm-objcopy failed'
+        set -- qemu-system-x86_64 -machine q35 -m 1024M -kernel "$elf.boot" ;;
+    x86_32)
+        simple i686-unknown-none "$obj" --emit-object
+        link32 i686-unknown-none-elf elf_i386 '-march=i686 -mno-sse -mno-mmx -DSIMPLEOS_ARCH_X86_32=1' \
+            crt0.s enter_user_first.s baremetal_stubs.c
+        set -- qemu-system-i386 -m 128M -kernel "$elf" ;;
+    arm32)
+        simple armv7-unknown-none-eabihf "$obj" --emit-object
+        link32 armv7-unknown-none-eabihf armelf '-DSIMPLEOS_ARCH_ARM32=1' \
+            crt0.s baremetal_interrupt_control.S \
+            baremetal_stubs.c
+        set -- qemu-system-arm -machine virt -cpu cortex-a15 -m 128M -kernel "$elf" ;;
+    *) error "unknown architecture $arch" ;;
+esac
+rc=0
+timeout "${BOOT_SECONDS:-60}" "$@" -nodefaults -display none -monitor none -no-reboot \
+    -serial "file:$serial" </dev/null >"$serial.qemu" 2>&1 || rc=$?
+[ -s "$serial" ] || error "no serial output, QEMU exit $rc, see $serial.qemu"
+# The probe lines are those between the boot banner and the end marker.
+want=$(wc -l <"$here/$probe.expected")
+tr -d '\r' <"$serial" | grep -B$((want - 1)) -xF '[probe] end' >"$serial.lines" || :
+if cmp -s "$serial.lines" "$here/$probe.expected"; then
+    echo "PASS - $arch $probe: $want serial lines match"
+else
+    diff "$here/$probe.expected" "$serial.lines" || :
+    echo "FAIL - $arch $probe: serial lines differ, see $serial"
+    exit 1
+fi
