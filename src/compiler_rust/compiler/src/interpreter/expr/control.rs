@@ -931,7 +931,7 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
                 collect_free_vars_recursive(value, bound, vars);
             }
             for part in parts {
-                if let FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) = part {
+                if let FStringPart::Expr(expr) = part {
                     // Bare identifiers name placeholders, while complex expressions run inline.
                     if !matches!(expr, Expr::Identifier(_)) {
                         collect_free_vars_recursive(expr, bound, vars);
@@ -942,7 +942,7 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
         Expr::FString { parts, .. } => {
             for part in parts {
                 match part {
-                    FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => {
+                    FStringPart::Expr(e) => {
                         collect_free_vars_recursive(e, bound, vars);
                     }
                     _ => {}

@@ -268,7 +268,7 @@ Module-level `run_frames(driver, app, backend, snapshots, frame_dt_ns)` is the A
 | Canvas method | RenderCommand variant |
 |---|---|
 | `clear(color)` | `Clear { color }` |
-| `draw(image, pos)` / `draw(image, transform)` | `DrawSprite { tex, transform, tint }` |
+| `draw(image, pos)` / `draw_transformed(image, transform)` | `DrawSprite { tex, transform, tint }` |
 | `rect(Stroke, r, c)` | `DrawRectOutlined { rect, color }` (new) |
 | `rect(Fill, r, c)` | `DrawRect { rect, color }` |
 | `circle(Stroke, c, r, col)` | `DrawCircleOutlined { center, radius, color }` (new) |
