@@ -1,0 +1,83 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# doc/08_tracking/bug/db/hir_interpreter_reports_waiting_val_not_root_error_2026-12-23.sdn
+#
+# When a module-level `val` fails and another `val` (in the same module or an
+# importer) waits for it, the HIR interpreter reports the first non-missing-binding
+# error labelled with `<module>.<name>: <message>` instead of the waiting val's
+# missing-binding error, without executing waiting top-level statements.
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_sources(entry_name: text, sources: [SourceFile], provider_order: [text]) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    for s_ in sources:
+        val s: SourceFile = s_
+        modules[s.module_name] = parse_full_frontend(s.content, s.path, s.module_name, log)
+        if parser_has_errors():
+            return "parse error in {s.module_name}: {parser_get_errors().join(" ")}"
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for s_ in sources:
+        val s: SourceFile = s_
+        var lowering = hirlowering_for_module(s.path, surfaces)
+        val m = lowering.lower_parser_module_unstub(modules[s.module_name], lowered.len() == 0)
+        for e in lowering.errors:
+            match e.kind:
+                case LoweringErrorKind.Recovered: ()
+                case _: return "hir error in {s.module_name}: {e.message}"
+        lowered[s.module_name] = m
+    var providers: Dict<text, HirModule> = {}
+    for name in provider_order:
+        providers[name] = lowered[name]
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[entry_name], none, providers):
+        case Ok(BackendResult.Value(v)): "ok: " + v.to_text()
+        case Ok(_): "ok: unit"
+        case Err(e): "err: " + e.message
+
+describe "HIR interpreter module initializer root error":
+    it "reports the failing imported val instead of a waiting importer val":
+        val sources = [
+            SourceFile(path: "init_err_entry.spl", content: "use init_err_wait.\{waiting\}\nfn main():\n    waiting\n", module_name: "init_err_entry"),
+            SourceFile(path: "init_err_wait.spl", content: "use init_err_bad.\{bad\}\nval waiting = bad + 1\n", module_name: "init_err_wait"),
+            SourceFile(path: "init_err_bad.spl", content: "fn zero() -> i64: 0\nval bad = 10 / zero()\n", module_name: "init_err_bad")
+        ]
+        val r_wait_first = run_sources("init_err_entry", sources, ["init_err_wait", "init_err_bad", "init_err_entry"])
+        expect(r_wait_first).to_equal("err: init_err_bad.bad: division by zero")
+        val r_bad_first = run_sources("init_err_entry", sources, ["init_err_bad", "init_err_wait", "init_err_entry"])
+        expect(r_bad_first).to_equal("err: init_err_bad.bad: division by zero")
+
+    it "reports the failing val when a same-module val waits ahead of it":
+        val sources = [
+            SourceFile(path: "init_err_fwd.spl", content: "fn zero() -> i64: 0\nval waiting = bad + 1\nval bad = 10 / zero()\nfn main():\n    waiting\n", module_name: "init_err_fwd")
+        ]
+        val r = run_sources("init_err_fwd", sources, ["init_err_fwd"])
+        expect(r).to_equal("err: init_err_fwd.bad: division by zero")
+
+    it "reports the root error across an import cycle without running waiting statements":
+        val sources = [
+            SourceFile(path: "src/app/cyc_entry.spl", content: "use app.cyc_a.\{waiting\}\nfn main():\n    waiting\n", module_name: "app.cyc_entry"),
+            SourceFile(path: "src/app/cyc_a.spl", content: "use app.cyc_b.\{bad\}\nval waiting = bad + 1\nassert false\n", module_name: "app.cyc_a"),
+            SourceFile(path: "src/app/cyc_b.spl", content: "use app.cyc_a.\{waiting\}\nfn zero() -> i64: 0\nfn helper() -> i64: waiting\nval bad = 10 / zero()\n", module_name: "app.cyc_b")
+        ]
+        val r = run_sources("app.cyc_entry", sources, ["app.cyc_a", "app.cyc_b", "app.cyc_entry"])
+        expect(r).to_equal("err: app.cyc_b.bad: division by zero")
+
+    it "labels the first missing-binding error when no other root error exists":
+        val sources = [
+            SourceFile(path: "cyc_miss.spl", content: "val a = b + 1\nval b = a + 1\nfn main():\n    a\n", module_name: "cyc_miss")
+        ]
+        val r = run_sources("cyc_miss", sources, ["cyc_miss"])
+        expect(r).to_equal("err: cyc_miss.a: undefined variable")

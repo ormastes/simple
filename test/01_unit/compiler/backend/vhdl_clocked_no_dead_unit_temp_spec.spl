@@ -1,0 +1,143 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# No dead Unit local temps for else-less if/if-chain and return
+
+Regression coverage for failure (1) of
+`vhdl_backend_specs_eight_failures_after_mirstatic_field_2026-12-22`:
+lowering `core32_product_contract` previously emitted two unreferenced
+`LocalKind::Temp` locals of type `MirTypeKind::Unit` (from `lower_if_chain`
+when `else_ == None` and `lower_return`), which tripped VHDL backend
+validation (`Unit local signal`) even though `vhdl_backend_spec.spl`
+deliberately keeps rejecting explicit `Unit` locals.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_types.{MirTypeKind}
+use compiler.mir.mir_verify.{mir_verify_module}
+use compiler.backend.backend.backend_types.{CodegenTarget, compileoptions_default_options}
+use plugins.backend_vhdl.vhdl_backend.{VhdlBackend}
+
+val RV32_CONTRACT_SRC = r"""var product_state: u32 = 0u32
+
+@hardware
+@clocked(clk, none)
+fn core32_product_contract(clk: bool, reset_n: bool, reset_vec: u32) -> u32:
+    if not reset_n:
+        product_state = reset_vec
+        return reset_vec
+    val next_state = product_state + 1u32
+    product_state = next_state
+    next_state
+"""
+
+val SENTINEL_SAFETY_SRC = r"""fn g() -> i64:
+    1
+
+fn foo(x: i64) -> i64:
+    x
+
+fn take_let_discard(c: bool):
+    val _ = if c:
+        g()
+
+fn take_let_value(c: bool) -> i64:
+    val x = if c:
+        g()
+    else:
+        0
+    x
+
+fn take_tail_if(c: bool):
+    if c:
+        g()
+
+fn take_return_if(c: bool):
+    return if c:
+        g()
+
+fn take_return_in_let() -> i64:
+    val x = return 1
+    x
+
+fn take_return_in_call() -> i64:
+    foo(return 1)
+
+fn main():
+    if true:
+        g()
+"""
+
+describe "VHDL clocked entry MIR lowering":
+    it "emits no Unit Temp locals and compiles through VhdlBackend":
+        step("Lower core32_product_contract through frontend, HIR, MIR, and VHDL")
+        val parsed = parse_full_frontend(RV32_CONTRACT_SRC, "testdata/core32_product_contract.spl", "core32_product_contract", Logger(level: 0))
+        var hl = HirLowering.with_filename("testdata/core32_product_contract.spl")
+        val hir = hl.lower_module(parsed)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var unit_temp_count = 0
+        for fk in mir.functions.keys():
+            val f = mir.functions[fk]
+            if f.name.contains("core32_product_contract"):
+                for l in f.locals:
+                    match l.type_.kind:
+                        case MirTypeKind.Unit:
+                            unit_temp_count = unit_temp_count + 1
+                        case _: ()
+        expect(unit_temp_count).to_equal(0)
+        val res = VhdlBackend.create(CodegenTarget.Riscv32, compileoptions_default_options()).compile(mir)
+        expect(res.is_ok()).to_equal(true)
+        val vhdl = res.unwrap().vhdl
+        expect(vhdl).to_contain("p_clk: process(clk)")
+        expect(vhdl).to_contain("global_core32_product_contract__product_state")
+
+    it "never leaks LocalId(-1) into value-position if or return lowering":
+        step("Lower value-position else-less if and return shapes and run mir_verify_module")
+        val parsed = parse_full_frontend(SENTINEL_SAFETY_SRC, "testdata/sentinel_safety.spl", "sentinel_safety", Logger(level: 0))
+        var hl = HirLowering.with_filename("testdata/sentinel_safety.spl")
+        val hir = hl.lower_module(parsed)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var saw_take_let_discard = false
+        var saw_take_tail_if = false
+        var saw_take_return_if = false
+        var saw_take_return_in_let = false
+        var saw_take_return_in_call = false
+        var saw_main = false
+        for fk in mir.functions.keys():
+            val f = mir.functions[fk]
+            if f.name.contains("take_let_discard"):
+                saw_take_let_discard = true
+            elif f.name.contains("take_tail_if"):
+                saw_take_tail_if = true
+            elif f.name.contains("take_return_if"):
+                saw_take_return_if = true
+            elif f.name.contains("take_return_in_let"):
+                saw_take_return_in_let = true
+            elif f.name.contains("take_return_in_call"):
+                saw_take_return_in_call = true
+            elif f.name == "main" or f.name.ends_with(".main"):
+                saw_main = true
+            for l in f.locals:
+                expect(l.id.id >= 0).to_equal(true)
+        expect(saw_take_let_discard).to_equal(true)
+        expect(saw_take_tail_if).to_equal(true)
+        expect(saw_take_return_if).to_equal(true)
+        expect(saw_take_return_in_let).to_equal(true)
+        expect(saw_take_return_in_call).to_equal(true)
+        expect(saw_main).to_equal(true)
+        val report = mir_verify_module(mir)
+        var bad_local_findings: [text] = []
+        for finding in report.findings:
+            val msg = finding.message
+            if finding.rule == "MIRV-005b" or msg.contains("%-1") or msg.contains("not declared") or msg.contains("negative id"):
+                bad_local_findings.push("{finding.function}: {finding.rule}: {msg}")
+        expect(bad_local_findings.len()).to_equal(0)

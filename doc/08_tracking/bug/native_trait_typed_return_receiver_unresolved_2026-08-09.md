@@ -3,7 +3,7 @@
 - **Date:** 2026-08-09
 - **Lane:** `native-build` (AOT / MIR lowering). NOT reproducible via
   `bin/simple test` — the tree-walk interpreter resolves these receivers fine.
-- **Status:** OPEN (P2; reproduced again 2026-12-22, see the last section)
+- **Status:** VERIFICATION PENDING (P2; all 6/6 native probe shapes incl. `shape_e_array_element` pass on `28079f1b326`; awaiting rebuilt Stage-2 `check-native-trait-receiver-resolution.shs` run)
 - **Repro fixture:** `test/fixtures/native_trait_receiver_resolution/main.spl`
 - **Blocking decision doc:** `doc/02_requirements/language/type_system/native_trait_object_dispatch_options.md`
 
@@ -238,3 +238,13 @@ with exit 2 as a Rust seed. No native trait or guest/kernel PASS is claimed.
 Returned to open. The recorded fixture test/fixtures/native_trait_receiver_resolution/main.spl now builds and prints all four shapes correctly, including ret C. The gate probe probe_trait_typed_receiver_dispatch.spl still ends in SIGSEGV (exit 139) at shape_e_array_element; a minimal arr: [Greeter] then arr[0].greet(..) program crashes the same way. Remaining scope: method dispatch on a trait-typed array element.
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.
+
+## 2026-12-23 verification (linux_aarch64, source `28079f1b326`)
+
+- Native end-to-end compilation via `test.helpers.native_program_run` now passes **both**:
+  - `test/fixtures/native_trait_receiver_resolution/main.spl`: `local A`, `field B`, `optfield D`, `ret C` (`RC=0`).
+  - `test/01_unit/compiler/codegen/probe_trait_typed_receiver_dispatch.spl`: all 6/6 shapes including `PASS shape_e_array_element` (`TRAIT_RECEIVER PROBE: ALL PASS`, `RC=0`).
+- `test/01_unit/compiler/mir/trait_typed_return_receiver_spec.spl --mode=interpreter`: 4/4 PASS.
+- `sh scripts/check/check-native-trait-receiver-resolution-selftest.shs`: 10/10 PASS.
+- Added regression spec `test/01_unit/compiler/mir/trait_typed_receiver_array_elem_native_spec.spl`.
+- **Status:** `VERIFICATION PENDING` until `scripts/check/check-native-trait-receiver-resolution.shs` passes on a rebuilt Stage-2 binary (LLVM and Cranelift).

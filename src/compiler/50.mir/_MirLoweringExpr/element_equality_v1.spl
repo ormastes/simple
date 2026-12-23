@@ -28,6 +28,7 @@ impl MirLowering:
             case HirTypeKind.Tuple(members): members.len() > 0
             case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.element_needs_typed_eq_v1(inner)
             case HirTypeKind.Optional(inner): self.element_needs_typed_eq_v1(inner)
+            case HirTypeKind.Dict(_, _): true
             case HirTypeKind.Named(_, _): self.enum_eq_slot_needs_structural_v1(element, [])
             case _: false
     me common_element_type_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> HirType?:
@@ -36,6 +37,28 @@ impl MirLowering:
             if val other = self.builtin_array_elem_hir_type(right, right_local):
                 if hir_types_equal(element, other):
                     return Some(element)
+        None
+
+    me common_dict_types_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> (HirType, HirType)?:
+        """The key and value types that both dictionaries are known to have."""
+        var lk: HirType? = None
+        var lv: HirType? = None
+        for known in [self.receiver_declared_or_result_type(left, left_local), self.find_local_hir_type(left_local.id)]:
+            if val t = known:
+                if not lk.?: lk = self.runtime_dict_key_hir_type(t)
+                if not lv.?: lv = self.runtime_dict_value_hir_type(t)
+        var rk: HirType? = None
+        var rv: HirType? = None
+        for known in [self.receiver_declared_or_result_type(right, right_local), self.find_local_hir_type(right_local.id)]:
+            if val t = known:
+                if not rk.?: rk = self.runtime_dict_key_hir_type(t)
+                if not rv.?: rv = self.runtime_dict_value_hir_type(t)
+        if val lk_t = lk:
+            if val lv_t = lv:
+                if val rk_t = rk:
+                    if val rv_t = rv:
+                        if hir_types_equal(lk_t, rk_t) and hir_types_equal(lv_t, rv_t):
+                            return Some((lk_t, lv_t))
         None
 
 
@@ -176,6 +199,77 @@ impl MirLowering:
         self.builder = b
         result
 
+    me lower_typed_dict_eq_v1(left: LocalId, right: LocalId, key_type: HirType, value_type: HirType, negate: bool) -> LocalId:
+        """`==` / `!=` of two dictionaries: equal length, and every key of `left`
+        is present in `right` with a structurally equal value."""
+        val dict_type = HirType(kind: HirTypeKind.Dict(key_type, value_type), span: value_type.span)
+        val bool_type = HirType(kind: HirTypeKind.Bool, span: value_type.span)
+        val len_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_len"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val keys_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_keys"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val contains_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_contains"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val equal = b.new_local(None, MirType.bool(), LocalKind.Var)
+        val left_len = b.emit_call_value(len_fn, [mir_operand_copy(left)], MirType.i64())
+        val right_len = b.emit_call_value(len_fn, [mir_operand_copy(right)], MirType.i64())
+        val same_len = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_len), mir_operand_copy(right_len), MirType.bool())
+        b.emit_copy(equal, same_len)
+        val entries_block = b.new_block(Some("dict_eq_entries"))
+        val head = b.new_block(Some("dict_eq_head"))
+        val body = b.new_block(Some("dict_eq_body"))
+        val val_block = b.new_block(Some("dict_eq_val"))
+        val miss_block = b.new_block(Some("dict_eq_miss"))
+        val next_block = b.new_block(Some("dict_eq_next"))
+        val done = b.new_block(Some("dict_eq_done"))
+        b.terminate_if(mir_operand_copy(same_len), entries_block, done)
+        b.switch_to_block(entries_block)
+        val keys = b.emit_call_value(keys_fn, [mir_operand_copy(left)], MirType.i64())
+        val key_count = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(keys)], MirType.i64())
+        val at = b.new_local(None, MirType.i64(), LocalKind.Var)
+        b.emit_copy(at, b.emit_const_int(0))
+        b.terminate_goto(head)
+        b.switch_to_block(head)
+        val in_range = b.emit_binop(MirBinOp.Lt, mir_operand_copy(at), mir_operand_copy(key_count), MirType.bool())
+        b.terminate_if(mir_operand_copy(in_range), body, done)
+        b.switch_to_block(body)
+        val raw_key = b.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(keys), mir_operand_copy(at)], MirType.i64())
+        val has_raw = b.emit_call_value(contains_fn, [mir_operand_copy(right), mir_operand_copy(raw_key)], MirType(kind: MirTypeKind.I8))
+        val zero_has = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType(kind: MirTypeKind.I8)))
+        val has_key = b.emit_binop(MirBinOp.Ne, mir_operand_copy(has_raw), zero_has, MirType.bool())
+        b.terminate_if(mir_operand_copy(has_key), val_block, miss_block)
+        b.switch_to_block(val_block)
+        self.builder = b
+        val left_ref = self.bound_operand_v1(left, dict_type)
+        val right_ref = self.bound_operand_v1(right, dict_type)
+        val lv = self.lower_dict_runtime_read(left_ref, left, raw_key, false)
+        val rv = self.lower_dict_runtime_read(right_ref, right, raw_key, false)
+        val lv_ref = self.bound_operand_v1(lv, value_type)
+        val rv_ref = self.bound_operand_v1(rv, value_type)
+        val vals_eq = self.lower_expr(HirExpr(kind: HirExprKind.Binary(HirBinOp.Eq, lv_ref, rv_ref), has_type_: true, type_: bool_type, span: value_type.span))
+        b = self.builder
+        b.terminate_if(mir_operand_copy(vals_eq), next_block, miss_block)
+        b.switch_to_block(miss_block)
+        val dict_false = b.new_temp(MirType.bool())
+        b.emit_const(dict_false, MirConstValue.Bool(false), MirType.bool())
+        b.emit_copy(equal, dict_false)
+        b.terminate_goto(done)
+        b.switch_to_block(next_block)
+        val one_step = b.emit_const_int(1)
+        b.emit_copy(at, b.emit_binop(MirBinOp.Add, mir_operand_copy(at), mir_operand_copy(one_step), MirType.i64()))
+        b.terminate_goto(head)
+        b.switch_to_block(done)
+        val result = if negate: b.emit_unary(MirUnaryOp.Not, mir_operand_copy(equal), MirType.bool()) else: equal
+        self.builder = b
+        result
+
     me optional_inner_eq_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
         """Element type inside a proven Optional operand (handles `Some(x)`,
         declared `T?`, and indexed `[T?]` reads)."""
@@ -232,6 +326,8 @@ impl MirLowering:
                 self.lower_tuple_eq_v1(tl, tr, None, None, members.len(), false, span)
             case HirTypeKind.Optional(nested):
                 self.lower_optional_eq_v1(ul, ur, nested, false, span)
+            case HirTypeKind.Dict(key_t, value_t):
+                self.lower_typed_dict_eq_v1(ul, ur, key_t, value_t, false)
             case _:
                 self.enum_eq_slot_compare_v1(ul, ur, inner, false)
         var mb = self.builder

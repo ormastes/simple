@@ -80,12 +80,9 @@ allocator receipts are still a blocked implementation dependency.
 - `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_compute_oracle_spec.spl`
   — Engine2D Vulkan / Metal-on-Vulkan / DirectX-on-Vulkan vs Software.
 - `test/01_unit/lib/gc_async_mut/ui/web_render_engine2d_surface_spec.spl`
-  — the web-render API surface through the same three backends. NOTE: to make
-  the SSpec runner exercise real GPU, the spec creates `VulkanBackend` directly
-  in a prior `it` (priming the Vulkan SFFI facade), then uses **one** Engine2D-GPU backend
-  per `it`, created+drawn **inline** (routing through a helper fn or imported
-  module makes the runner fall back to CPU), with a direct `SoftwareBackend`
-  reference.
+  — a whole page (boxes, no text) through the page readback entry on the same
+  three backends; every one must equal the software page. The result names the
+  backend that rendered, and the run prints when no GPU was proved.
 
 ### RenderDoc capture (`scripts/check/check-renderdoc-vulkan-capture.shs`)
 A headless compute workload never presents a swapchain frame, so RenderDoc needs

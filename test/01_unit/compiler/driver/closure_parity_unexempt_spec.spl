@@ -1,0 +1,79 @@
+# @cover src/compiler/80.driver/driver_source_pipeline_loading.spl
+# @cover src/compiler/80.driver/driver_entry_closure_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Closure parity un-exempts already-loaded files reached by authored imports
+
+Regression coverage for `closure_parity_check_exempts_authored_imports_2026-12-23`:
+when a file is first reached through an implicit/synthetic ABI edge and later
+reached by an authored import, the `already-loaded` branch in
+`driver_source_pipeline_loading.spl` must clear its exemption (and propagate
+across non-synthetic exempt edges) before executing `continue`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.driver.driver_source_loading.{
+    driver_closure_parity_error_v1,
+    driver_closure_parity_exempt_v1,
+    driver_closure_set_digest_v1,
+    driver_closure_synthetic_spec_v1,
+    _driver_physical_source_key
+}
+use compiler.driver.driver_types.{SourceFile}
+
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+
+describe "closure parity authored-import un-exemption":
+    it "reports mismatch while exempt and passes once un-exempted":
+        step("Seed coordinator digest for authored main + helper A + helper B")
+        val path_main = "src/example/main.spl"
+        val path_synth = "src/lib/nogc_sync_mut/mcdc/dynamic_probe.spl"
+        val path_a = "src/example/a.spl"
+        val path_b = "src/example/b.spl"
+        val expected = driver_closure_set_digest_v1([path_main, path_a, path_b])
+        val scanned: [SourceFile] = [
+            SourceFile(path: path_main, content: "", module_name: "example.main"),
+            SourceFile(path: path_synth, content: "", module_name: "std.nogc_sync_mut.mcdc.dynamic_probe"),
+            SourceFile(path: path_a, content: "", module_name: "example.a"),
+            SourceFile(path: path_b, content: "", module_name: "example.b")
+        ]
+        val prev_check = rt_env_get("SIMPLE_CLOSURE_PARITY_CHECK") ?? ""
+        val prev_digest = rt_env_get("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST") ?? ""
+        val _c = rt_env_set("SIMPLE_CLOSURE_PARITY_CHECK", "1")
+        val _d = rt_env_set("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST", expected)
+
+        var exempt: Dict<text, bool> = {}
+        exempt[_driver_physical_source_key(path_synth)] = true
+        exempt[_driver_physical_source_key(path_a)] = true
+        exempt[_driver_physical_source_key(path_b)] = true
+        expect(driver_closure_synthetic_spec_v1("std.nogc_sync_mut.mcdc.dynamic_probe")).to_equal(true)
+        expect(driver_closure_parity_exempt_v1(exempt, path_a)).to_equal(true)
+        expect(driver_closure_parity_error_v1(scanned, exempt, [])).to_contain("CLOSURE_PARITY_MISMATCH")
+
+        # Simulate authored import un-exempting A and transitively B while
+        # keeping the genuinely synthetic probe exempt.
+        exempt[_driver_physical_source_key(path_a)] = false
+        exempt[_driver_physical_source_key(path_b)] = false
+        expect(driver_closure_parity_exempt_v1(exempt, path_synth)).to_equal(true)
+        expect(driver_closure_parity_exempt_v1(exempt, path_a)).to_equal(false)
+        expect(driver_closure_parity_exempt_v1(exempt, path_b)).to_equal(false)
+        expect(driver_closure_parity_error_v1(scanned, exempt, [])).to_equal("")
+
+        val _rc = rt_env_set("SIMPLE_CLOSURE_PARITY_CHECK", prev_check)
+        val _rd = rt_env_set("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST", prev_digest)
+
+    it "clears and transitively propagates exemption in the already-loaded branch":
+        step("Verify driver_source_pipeline_loading.spl tracks non-synthetic exempt edges and un-exempts before continue")
+        val src = file_read("src/compiler/80.driver/driver_source_pipeline_loading.spl")
+        expect(src).to_contain("var closure_parity_exempt_edges: Dict<text, [text]> = {}")
+        expect(src).to_contain("val closure_is_synthetic = driver_closure_synthetic_spec_v1(closure_mp_input)")
+        expect(src).to_contain("val closure_src_exempt = driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)")
+        val already_idx = src.index_of("phase1:load_sources:closure:already-loaded") ?? -1
+        expect(already_idx).to_be_greater_than(0)
+        val before_already = src[already_idx - 3000:already_idx]
+        expect(before_already).to_contain("elif not closure_edge_exempt and closure_parity_exempt.contains_key(loaded_phys_key) and closure_parity_exempt[loaded_phys_key]:")
+        expect(before_already).to_contain("closure_parity_exempt[uk] = false")
+        expect(before_already).to_contain("closure_parity_exempt_edges[uk]")
+        expect(before_already).to_contain("closure_src_exempt and not closure_is_synthetic")
