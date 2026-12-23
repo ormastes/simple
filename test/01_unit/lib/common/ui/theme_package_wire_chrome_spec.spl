@@ -1,0 +1,169 @@
+use std.spec.*
+use nogc_sync_mut.ui.theme_package.{theme_package_render_snapshot}
+use common.ui.theme_package_wire.{
+    theme_render_snapshot_wire_v1_encode,
+    theme_render_snapshot_wire_v1_decode,
+    theme_render_snapshot_wire_v2_encode,
+    theme_render_snapshot_wire_v2_decode
+}
+
+# Version 2 of the snapshot wire carries the semantic colours and the desktop chrome block
+# (doc/05_design/theme_pro_four_config.md, 17.17). Version 1 is unchanged.
+
+describe "Theme snapshot wire v2: semantic colours and desktop chrome":
+
+    it "gives liquid and glass a chrome block from their own rules, and no other theme":
+        expect(theme_package_render_snapshot("liquid_light").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("liquid_dark").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("glass_light").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("glass_dark").chrome.present).to_equal(true)
+        expect(theme_package_render_snapshot("aetheric_dark").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("fluid_light").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("fluid_dark").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("aqua_light").chrome.present).to_equal(false)
+        expect(theme_package_render_snapshot("aqua_dark").chrome.present).to_equal(false)
+
+    it "reads lengths from the .wm rules, not from size tokens":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        val glass = theme_package_render_snapshot("glass_light").chrome
+        # .wm-window is 26px where --radius-lg says 20px
+        expect(liquid.window_idle.radius_px).to_equal(26)
+        expect(glass.window_idle.radius_px).to_equal(12)
+        expect(liquid.title_height_px).to_equal(40)
+        expect(glass.title_height_px).to_equal(36)
+        expect(liquid.button_width_px).to_equal(34)
+        expect(glass.button_width_px).to_equal(32)
+        expect(liquid.button_gap_px).to_equal(6)
+        expect(glass.button_gap_px).to_equal(0)
+        expect(liquid.content_radius_top_px).to_equal(20)
+        expect(glass.content_radius_top_px).to_equal(0)
+        expect(glass.content_radius_bottom_px).to_equal(11)
+        expect(liquid.bar_height_px).to_equal(40)
+        expect(liquid.dock_bottom_px).to_equal(16)
+        expect(glass.dock_bottom_px).to_equal(12)
+        expect(liquid.dock_item_px).to_equal(44)
+        expect(liquid.item_border_px).to_equal(1)
+        expect(liquid.dock_item_gap_px).to_equal(6)
+        expect(liquid.icon_radius_px).to_equal(999)
+        expect(glass.icon_radius_px).to_equal(4)
+        # the mark below a running dock item: a 4 px dot in liquid, a 12 x 2 px line in glass
+        expect(liquid.dock_dot_px).to_equal(4)
+        expect(liquid.dock_dot_width_px).to_equal(4)
+        expect(glass.dock_dot_px).to_equal(2)
+        expect(glass.dock_dot_width_px).to_equal(12)
+        expect(liquid.window_idle.blur_px).to_equal(28)
+        expect(liquid.window_idle.saturation_milli).to_equal(1800)
+        expect(glass.window_idle.blur_px).to_equal(44)
+        expect(glass.window_idle.saturation_milli).to_equal(1250)
+        expect(liquid.dock.blur_px).to_equal(40)
+        expect(liquid.button_glyph_idle_opacity_milli).to_equal(500)
+
+    it "lists the wallpaper layers topmost first":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        val glass = theme_package_render_snapshot("glass_dark").chrome
+        expect(liquid.wallpaper.len()).to_equal(6)
+        expect(glass.wallpaper.len()).to_equal(4)
+        # the veil of --ui-desktop-backdrop-after
+        expect(liquid.wallpaper[0].radial).to_equal(false)
+        expect(liquid.wallpaper[0].angle_deg).to_equal(180)
+        expect(liquid.wallpaper[0].positions_permille[0]).to_equal(620)
+        expect(liquid.wallpaper[0].positions_permille[1]).to_equal(1000)
+        expect(liquid.wallpaper[1].radial).to_equal(true)
+        expect(liquid.wallpaper[1].circle).to_equal(true)
+        expect(liquid.wallpaper[1].center_x_permille).to_equal(140)
+        expect(liquid.wallpaper[1].center_y_permille).to_equal(160)
+        expect(liquid.wallpaper[5].radial).to_equal(false)
+        expect(liquid.wallpaper[5].angle_deg).to_equal(160)
+        expect(glass.wallpaper[1].circle).to_equal(false)
+
+    it "keeps the focused window apart from the idle one":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        expect(liquid.window_focused.shadows.len()).to_equal(4)
+        expect(liquid.window_idle.shadows.len()).to_equal(3)
+        expect(liquid.window_focused.border_rgba == liquid.window_idle.border_rgba).to_equal(false)
+        expect(liquid.window_focused.fill_rgba).to_equal(liquid.window_idle.fill_rgba)
+
+    it "gives glass a capsule around the three window buttons and liquid none":
+        expect(theme_package_render_snapshot("glass_light").chrome.button_group.radius_px).to_equal(999)
+        expect(theme_package_render_snapshot("liquid_light").chrome.button_group.radius_px).to_equal(0)
+        expect(theme_package_render_snapshot("liquid_light").chrome.button.radius_px).to_equal(999)
+
+    it "leaves the material and its hash as they were":
+        val snapshot = theme_package_render_snapshot("liquid_light")
+        # the material still carries the token radius; the chrome block carries the rule
+        expect(snapshot.material.corner_radius_px).to_equal(20)
+        expect(snapshot.material_sha256.len()).to_equal(64)
+
+    it "round-trips a snapshot with a chrome block through wire v2":
+        val before = theme_package_render_snapshot("glass_dark")
+        val wire = theme_render_snapshot_wire_v2_encode(before)
+        expect(wire.is_ok()).to_equal(true)
+        val decoded = theme_render_snapshot_wire_v2_decode(wire.unwrap())
+        expect(decoded.is_ok()).to_equal(true)
+        val after = decoded.unwrap()
+        expect(after.id).to_equal(before.id)
+        expect(after.material_sha256).to_equal(before.material_sha256)
+        expect(after.composed_css).to_equal(before.composed_css)
+        expect(after.semantic.info_rgba).to_equal(before.semantic.info_rgba)
+        expect(after.semantic.error_rgba).to_equal(before.semantic.error_rgba)
+        expect(after.chrome.present).to_equal(true)
+        expect(after.chrome.wallpaper.len()).to_equal(before.chrome.wallpaper.len())
+        expect(after.chrome.wallpaper[1].colors[0]).to_equal(before.chrome.wallpaper[1].colors[0])
+        expect(after.chrome.wallpaper[3].positions_permille[1]).to_equal(before.chrome.wallpaper[3].positions_permille[1])
+        expect(after.chrome.window_focused.shadows.len()).to_equal(before.chrome.window_focused.shadows.len())
+        expect(after.chrome.window_focused.shadows[1].blur_radius_px).to_equal(before.chrome.window_focused.shadows[1].blur_radius_px)
+        expect(after.chrome.window_idle.fill_rgba).to_equal(before.chrome.window_idle.fill_rgba)
+        expect(after.chrome.button_group.radius_px).to_equal(before.chrome.button_group.radius_px)
+        expect(after.chrome.title_separator_rgba).to_equal(before.chrome.title_separator_rgba)
+        expect(after.chrome.icon_radius_px).to_equal(before.chrome.icon_radius_px)
+        expect(after.chrome.item_border_px).to_equal(before.chrome.item_border_px)
+        expect(after.chrome.dock_item_gap_px).to_equal(before.chrome.dock_item_gap_px)
+        expect(after.chrome.dock_dot_width_px).to_equal(before.chrome.dock_dot_width_px)
+        expect(after.chrome.dock.blur_px).to_equal(before.chrome.dock.blur_px)
+        expect(after.chrome.dock_dot_running_rgba).to_equal(before.chrome.dock_dot_running_rgba)
+        expect(after.chrome.glyph_rgba).to_equal(before.chrome.glyph_rgba)
+        expect(after.chrome.glyph_stroke_256).to_equal(before.chrome.glyph_stroke_256)
+        expect(after.chrome.glyph_px).to_equal(before.chrome.glyph_px)
+        # encoding the decoded snapshot gives the same bytes
+        expect(theme_render_snapshot_wire_v2_encode(after).unwrap()).to_equal(wire.unwrap())
+
+    it "gives the app glyphs the stroke of the glyph tokens and the size of the round icon rule":
+        # stroke='%23...' and stroke-width='1.5' of --ui-glyph-files; background-size 16px of .wm-round-icon
+        expect(theme_package_render_snapshot("liquid_dark").chrome.glyph_rgba).to_equal(0xFFF3F7FFu32)
+        expect(theme_package_render_snapshot("liquid_light").chrome.glyph_rgba).to_equal(0xFF0A1428u32)
+        expect(theme_package_render_snapshot("glass_dark").chrome.glyph_rgba).to_equal(0xFFEEEEF1u32)
+        expect(theme_package_render_snapshot("glass_light").chrome.glyph_rgba).to_equal(0xFF111318u32)
+        expect(theme_package_render_snapshot("liquid_dark").chrome.glyph_stroke_256).to_equal(384)
+        expect(theme_package_render_snapshot("glass_light").chrome.glyph_stroke_256).to_equal(384)
+        expect(theme_package_render_snapshot("liquid_light").chrome.glyph_px).to_equal(16)
+        expect(theme_package_render_snapshot("glass_dark").chrome.glyph_px).to_equal(16)
+        # no chrome block, no glyphs: a reader keeps the first letter
+        expect(theme_package_render_snapshot("aqua_dark").chrome.glyph_px).to_equal(0)
+        expect(theme_package_render_snapshot("aqua_dark").chrome.glyph_stroke_256).to_equal(0)
+
+    it "round-trips a snapshot without a chrome block":
+        val before = theme_package_render_snapshot("aetheric_dark")
+        val wire = theme_render_snapshot_wire_v2_encode(before).unwrap()
+        val after = theme_render_snapshot_wire_v2_decode(wire).unwrap()
+        expect(after.chrome.present).to_equal(false)
+        expect(after.chrome.wallpaper.len()).to_equal(0)
+        expect(after.chrome.glyph_px).to_equal(0)
+        expect(after.semantic.success_rgba).to_equal(before.semantic.success_rgba)
+        expect(theme_render_snapshot_wire_v2_encode(after).unwrap()).to_equal(wire)
+
+    it "keeps version 1 as it was and refuses to mix the versions":
+        val snapshot = theme_package_render_snapshot("liquid_dark")
+        val v1 = theme_render_snapshot_wire_v1_encode(snapshot).unwrap()
+        val v2 = theme_render_snapshot_wire_v2_encode(snapshot).unwrap()
+        expect(v1.contains("chrome.")).to_equal(false)
+        expect(v1.contains("semantic.")).to_equal(false)
+        # a version 1 reader gives the defaults for what it does not carry
+        expect(theme_render_snapshot_wire_v1_decode(v1).unwrap().chrome.present).to_equal(false)
+        expect(theme_render_snapshot_wire_v1_decode(v2).is_err()).to_equal(true)
+        expect(theme_render_snapshot_wire_v2_decode(v1).is_err()).to_equal(true)
+
+    it "rejects a cut or padded version 2 wire":
+        val v2 = theme_render_snapshot_wire_v2_encode(theme_package_render_snapshot("liquid_light")).unwrap()
+        expect(theme_render_snapshot_wire_v2_decode(v2 + "chrome.extra=1\n").is_err()).to_equal(true)
+        val cut = v2.slice(0, v2.byte_len() - "chrome.glyph_px=".byte_len() - 1)
+        expect(theme_render_snapshot_wire_v2_decode(cut).is_err()).to_equal(true)

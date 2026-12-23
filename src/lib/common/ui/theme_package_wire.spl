@@ -5,13 +5,17 @@
 # or Unicode without becoming a framing delimiter. This module is common UI
 # code: it owns no cache, I/O, mutex, transaction candidate, or runtime extern.
 
-use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeRenderSnapshot, theme_material_sha256}
+use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors, ThemeRenderSnapshot, ThemeGradientLayer, ThemeChromeSurface, ThemeDesktopChrome, theme_material_sha256}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.text_bytes.{bytes_to_text}
 use common.string_builder.{StringBuilder}
 
 pub val THEME_RENDER_SNAPSHOT_WIRE_V1_MAGIC: text = "theme-render-snapshot-wire-v1"
 pub val THEME_PACKAGE_INSTALL_WIRE_V1_MAGIC: text = "theme-package-install-wire-v1"
+# Version 2 of the snapshot wire: the version 1 fields, then the semantic colours and the desktop chrome block.
+pub val THEME_RENDER_SNAPSHOT_WIRE_V2_MAGIC: text = "theme-render-snapshot-wire-v2"
+pub val THEME_RENDER_SNAPSHOT_WIRE_V2_MAX_GRADIENT_LAYERS: i64 = 16
+pub val THEME_RENDER_SNAPSHOT_WIRE_V2_MAX_GRADIENT_STOPS: i64 = 16
 pub val THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_BYTES: i64 = 1048576
 pub val THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES: i64 = 262144
 pub val THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_SHADOWS: i64 = 32
@@ -475,7 +479,314 @@ pub fn theme_package_install_wire_v1_decode(wire: text) -> Result<ThemePackageIn
     val snapshot = theme_render_snapshot_wire_v1_decode(snapshot_wire)?
     Ok(ThemePackageInstallProjection(requested_id: requested_id, default_id: default_id, registry_path: registry_path, snapshot: snapshot))
 
+
+# =========================================================================
+# Snapshot wire, version 2
+#
+# Layout: the magic line of version 2, every field of version 1 unchanged,
+# then `semantic.*` (4 fields) and `chrome.*`. All chrome fields are always
+# written, also for a theme without the block (`chrome.present=0`), so the
+# layout is fixed. Version 1 stays as it is: its encoder writes no extension
+# and its decoder gives the defaults for `semantic` and `chrome`.
+# =========================================================================
+
+fn _theme_wire_parse_bounded_count(value: text, limit: i64, what: text) -> Result<i64, text>:
+    val parsed = _theme_wire_parse_u32(value)?
+    val count = parsed.to_i64()
+    if count > limit:
+        return Err("theme wire: {what} count exceeds limit")
+    Ok(count)
+
+fn _theme_wire_encode_surface(builder: StringBuilder, prefix: text, surface: ThemeChromeSurface) -> Result<(), text>:
+    if surface.shadows.len() > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_SHADOWS:
+        return Err("theme wire: shadow count exceeds limit")
+    builder.push(_theme_wire_field("{prefix}.fill_rgba", _theme_wire_u32_text(surface.fill_rgba)))
+    builder.push(_theme_wire_field("{prefix}.solid_rgba", _theme_wire_u32_text(surface.solid_rgba)))
+    builder.push(_theme_wire_field("{prefix}.border_width_px", _theme_wire_i32_text(surface.border_width_px)))
+    builder.push(_theme_wire_field("{prefix}.border_rgba", _theme_wire_u32_text(surface.border_rgba)))
+    builder.push(_theme_wire_field("{prefix}.radius_px", _theme_wire_i32_text(surface.radius_px)))
+    builder.push(_theme_wire_field("{prefix}.blur_px", _theme_wire_i32_text(surface.blur_px)))
+    builder.push(_theme_wire_field("{prefix}.saturation_milli", _theme_wire_i32_text(surface.saturation_milli)))
+    builder.push(_theme_wire_field("{prefix}.shadow_count", "{surface.shadows.len()}"))
+    var shadow_index = 0
+    for shadow in surface.shadows:
+        _theme_wire_encode_shadow(builder, "{prefix}.shadow.{shadow_index}", shadow)
+        shadow_index = shadow_index + 1
+    Ok(())
+
+fn _theme_wire_surface_line_count(surface: ThemeChromeSurface) -> i64:
+    8 + 6 * surface.shadows.len()
+
+fn _theme_wire_decode_surface(lines: [text], index: i64, prefix: text) -> Result<ThemeChromeSurface, text>:
+    val fill_rgba = _theme_wire_parse_u32(_theme_wire_required(lines, index, "{prefix}.fill_rgba")?)?
+    val solid_rgba = _theme_wire_parse_u32(_theme_wire_required(lines, index + 1, "{prefix}.solid_rgba")?)?
+    val border_width_px = _theme_wire_parse_i32(_theme_wire_required(lines, index + 2, "{prefix}.border_width_px")?)?
+    val border_rgba = _theme_wire_parse_u32(_theme_wire_required(lines, index + 3, "{prefix}.border_rgba")?)?
+    val radius_px = _theme_wire_parse_i32(_theme_wire_required(lines, index + 4, "{prefix}.radius_px")?)?
+    val blur_px = _theme_wire_parse_i32(_theme_wire_required(lines, index + 5, "{prefix}.blur_px")?)?
+    val saturation_milli = _theme_wire_parse_i32(_theme_wire_required(lines, index + 6, "{prefix}.saturation_milli")?)?
+    val shadow_count = _theme_wire_parse_count(_theme_wire_required(lines, index + 7, "{prefix}.shadow_count")?)?
+    var shadows: [ThemeShadowLayer] = []
+    var shadow_index = 0
+    var at = index + 8
+    while shadow_index < shadow_count:
+        shadows.push(_theme_wire_decode_shadow(lines, at, "{prefix}.shadow.{shadow_index}")?)
+        at = at + 6
+        shadow_index = shadow_index + 1
+    Ok(ThemeChromeSurface(fill_rgba: fill_rgba, solid_rgba: solid_rgba, border_width_px: border_width_px, border_rgba: border_rgba, radius_px: radius_px, blur_px: blur_px, saturation_milli: saturation_milli, shadows: shadows))
+
+fn _theme_wire_encode_gradient(builder: StringBuilder, prefix: text, layer: ThemeGradientLayer) -> Result<(), text>:
+    if layer.colors.len() != layer.positions_permille.len():
+        return Err("theme wire: gradient colours and positions differ in count")
+    if layer.colors.len() > THEME_RENDER_SNAPSHOT_WIRE_V2_MAX_GRADIENT_STOPS:
+        return Err("theme wire: gradient stop count exceeds limit")
+    builder.push(_theme_wire_field("{prefix}.radial", if layer.radial: "1" else: "0"))
+    builder.push(_theme_wire_field("{prefix}.circle", if layer.circle: "1" else: "0"))
+    builder.push(_theme_wire_field("{prefix}.angle_deg", _theme_wire_i32_text(layer.angle_deg)))
+    builder.push(_theme_wire_field("{prefix}.center_x_permille", _theme_wire_i32_text(layer.center_x_permille)))
+    builder.push(_theme_wire_field("{prefix}.center_y_permille", _theme_wire_i32_text(layer.center_y_permille)))
+    builder.push(_theme_wire_field("{prefix}.stop_count", "{layer.colors.len()}"))
+    var stop_index = 0
+    while stop_index < layer.colors.len():
+        builder.push(_theme_wire_field("{prefix}.stop.{stop_index}.rgba", _theme_wire_u32_text(layer.colors[stop_index])))
+        builder.push(_theme_wire_field("{prefix}.stop.{stop_index}.permille", _theme_wire_i32_text(layer.positions_permille[stop_index])))
+        stop_index = stop_index + 1
+    Ok(())
+
+fn _theme_wire_decode_gradient(lines: [text], index: i64, prefix: text) -> Result<ThemeGradientLayer, text>:
+    val radial = _theme_wire_parse_bool(_theme_wire_required(lines, index, "{prefix}.radial")?)?
+    val circle = _theme_wire_parse_bool(_theme_wire_required(lines, index + 1, "{prefix}.circle")?)?
+    val angle_deg = _theme_wire_parse_i32(_theme_wire_required(lines, index + 2, "{prefix}.angle_deg")?)?
+    val center_x_permille = _theme_wire_parse_i32(_theme_wire_required(lines, index + 3, "{prefix}.center_x_permille")?)?
+    val center_y_permille = _theme_wire_parse_i32(_theme_wire_required(lines, index + 4, "{prefix}.center_y_permille")?)?
+    val stop_count = _theme_wire_parse_bounded_count(_theme_wire_required(lines, index + 5, "{prefix}.stop_count")?, THEME_RENDER_SNAPSHOT_WIRE_V2_MAX_GRADIENT_STOPS, "gradient stop")?
+    var colors: [u32] = []
+    var positions: [i32] = []
+    var stop_index = 0
+    var at = index + 6
+    while stop_index < stop_count:
+        colors.push(_theme_wire_parse_u32(_theme_wire_required(lines, at, "{prefix}.stop.{stop_index}.rgba")?)?)
+        positions.push(_theme_wire_parse_i32(_theme_wire_required(lines, at + 1, "{prefix}.stop.{stop_index}.permille")?)?)
+        at = at + 2
+        stop_index = stop_index + 1
+    Ok(ThemeGradientLayer(radial: radial, circle: circle, angle_deg: angle_deg, center_x_permille: center_x_permille, center_y_permille: center_y_permille, colors: colors, positions_permille: positions))
+
+fn _theme_wire_i32_field(builder: StringBuilder, key: text, value: i32):
+    builder.push(_theme_wire_field(key, _theme_wire_i32_text(value)))
+
+fn _theme_wire_u32_field(builder: StringBuilder, key: text, value: u32):
+    builder.push(_theme_wire_field(key, _theme_wire_u32_text(value)))
+
+fn _theme_wire_i32_at(lines: [text], index: i64, key: text) -> Result<i32, text>:
+    _theme_wire_parse_i32(_theme_wire_required(lines, index, key)?)
+
+fn _theme_wire_u32_at(lines: [text], index: i64, key: text) -> Result<u32, text>:
+    _theme_wire_parse_u32(_theme_wire_required(lines, index, key)?)
+
+pub fn theme_render_snapshot_wire_v2_encode(snapshot: ThemeRenderSnapshot) -> Result<text, text>:
+    val v1 = theme_render_snapshot_wire_v1_encode(snapshot)?
+    val c = snapshot.chrome
+    if c.wallpaper.len() > THEME_RENDER_SNAPSHOT_WIRE_V2_MAX_GRADIENT_LAYERS:
+        return Err("theme wire: gradient layer count exceeds limit")
+    val builder = StringBuilder.new()
+    builder.push(THEME_RENDER_SNAPSHOT_WIRE_V2_MAGIC)
+    builder.push(v1.slice(THEME_RENDER_SNAPSHOT_WIRE_V1_MAGIC.byte_len(), v1.byte_len()))
+    _theme_wire_u32_field(builder, "semantic.info_rgba", snapshot.semantic.info_rgba)
+    _theme_wire_u32_field(builder, "semantic.success_rgba", snapshot.semantic.success_rgba)
+    _theme_wire_u32_field(builder, "semantic.warning_rgba", snapshot.semantic.warning_rgba)
+    _theme_wire_u32_field(builder, "semantic.error_rgba", snapshot.semantic.error_rgba)
+    builder.push(_theme_wire_field("chrome.present", if c.present: "1" else: "0"))
+    builder.push(_theme_wire_field("chrome.wallpaper_count", "{c.wallpaper.len()}"))
+    var layer_index = 0
+    for layer in c.wallpaper:
+        _theme_wire_encode_gradient(builder, "chrome.wallpaper.{layer_index}", layer)?
+        layer_index = layer_index + 1
+    _theme_wire_encode_surface(builder, "chrome.window_focused", c.window_focused)?
+    _theme_wire_encode_surface(builder, "chrome.window_idle", c.window_idle)?
+    _theme_wire_i32_field(builder, "chrome.title_height_px", c.title_height_px)
+    _theme_wire_i32_field(builder, "chrome.title_pad_left_px", c.title_pad_left_px)
+    _theme_wire_i32_field(builder, "chrome.title_pad_right_px", c.title_pad_right_px)
+    _theme_wire_i32_field(builder, "chrome.title_gap_px", c.title_gap_px)
+    _theme_wire_u32_field(builder, "chrome.title_separator_rgba", c.title_separator_rgba)
+    _theme_wire_i32_field(builder, "chrome.title_icon_px", c.title_icon_px)
+    _theme_wire_u32_field(builder, "chrome.title_icon_fill_rgba", c.title_icon_fill_rgba)
+    _theme_wire_i32_field(builder, "chrome.icon_radius_px", c.icon_radius_px)
+    _theme_wire_i32_field(builder, "chrome.button_width_px", c.button_width_px)
+    _theme_wire_i32_field(builder, "chrome.button_height_px", c.button_height_px)
+    _theme_wire_i32_field(builder, "chrome.button_gap_px", c.button_gap_px)
+    _theme_wire_encode_surface(builder, "chrome.button", c.button)?
+    _theme_wire_encode_surface(builder, "chrome.button_group", c.button_group)?
+    _theme_wire_u32_field(builder, "chrome.button_glyph_rgba", c.button_glyph_rgba)
+    _theme_wire_i32_field(builder, "chrome.button_glyph_idle_opacity_milli", c.button_glyph_idle_opacity_milli)
+    _theme_wire_i32_field(builder, "chrome.content_margin_x_px", c.content_margin_x_px)
+    _theme_wire_i32_field(builder, "chrome.content_margin_bottom_px", c.content_margin_bottom_px)
+    _theme_wire_i32_field(builder, "chrome.content_radius_top_px", c.content_radius_top_px)
+    _theme_wire_i32_field(builder, "chrome.content_radius_bottom_px", c.content_radius_bottom_px)
+    _theme_wire_u32_field(builder, "chrome.content_fill_rgba", c.content_fill_rgba)
+    _theme_wire_i32_field(builder, "chrome.content_padding_px", c.content_padding_px)
+    _theme_wire_encode_surface(builder, "chrome.bar", c.bar)?
+    _theme_wire_i32_field(builder, "chrome.bar_left_px", c.bar_left_px)
+    _theme_wire_i32_field(builder, "chrome.bar_right_px", c.bar_right_px)
+    _theme_wire_i32_field(builder, "chrome.bar_top_px", c.bar_top_px)
+    _theme_wire_i32_field(builder, "chrome.bar_height_px", c.bar_height_px)
+    _theme_wire_i32_field(builder, "chrome.bar_padding_x_px", c.bar_padding_x_px)
+    _theme_wire_i32_field(builder, "chrome.bar_item_padding_x_px", c.bar_item_padding_x_px)
+    _theme_wire_i32_field(builder, "chrome.item_border_px", c.item_border_px)
+    _theme_wire_i32_field(builder, "chrome.bar_font_size_px", c.bar_font_size_px)
+    _theme_wire_encode_surface(builder, "chrome.dock", c.dock)?
+    _theme_wire_i32_field(builder, "chrome.dock_bottom_px", c.dock_bottom_px)
+    _theme_wire_i32_field(builder, "chrome.dock_padding_x_px", c.dock_padding_x_px)
+    _theme_wire_i32_field(builder, "chrome.dock_padding_y_px", c.dock_padding_y_px)
+    _theme_wire_i32_field(builder, "chrome.dock_gap_px", c.dock_gap_px)
+    _theme_wire_i32_field(builder, "chrome.dock_item_px", c.dock_item_px)
+    _theme_wire_i32_field(builder, "chrome.dock_item_padding_x_px", c.dock_item_padding_x_px)
+    _theme_wire_i32_field(builder, "chrome.dock_item_gap_px", c.dock_item_gap_px)
+    _theme_wire_i32_field(builder, "chrome.dock_item_radius_px", c.dock_item_radius_px)
+    _theme_wire_i32_field(builder, "chrome.dock_icon_px", c.dock_icon_px)
+    _theme_wire_i32_field(builder, "chrome.dock_font_size_px", c.dock_font_size_px)
+    _theme_wire_u32_field(builder, "chrome.dock_active_fill_rgba", c.dock_active_fill_rgba)
+    _theme_wire_i32_field(builder, "chrome.dock_dot_px", c.dock_dot_px)
+    _theme_wire_i32_field(builder, "chrome.dock_dot_width_px", c.dock_dot_width_px)
+    _theme_wire_i32_field(builder, "chrome.dock_dot_bottom_px", c.dock_dot_bottom_px)
+    _theme_wire_u32_field(builder, "chrome.dock_dot_active_rgba", c.dock_dot_active_rgba)
+    _theme_wire_u32_field(builder, "chrome.dock_dot_running_rgba", c.dock_dot_running_rgba)
+    _theme_wire_u32_field(builder, "chrome.glyph_rgba", c.glyph_rgba)
+    _theme_wire_i32_field(builder, "chrome.glyph_stroke_256", c.glyph_stroke_256)
+    _theme_wire_i32_field(builder, "chrome.glyph_px", c.glyph_px)
+    val out = builder.to_text()
+    if out.byte_len() > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_BYTES:
+        return Err("theme wire: encoded snapshot exceeds wire limit")
+    Ok(out)
+
+pub fn theme_render_snapshot_wire_v2_decode(wire: text) -> Result<ThemeRenderSnapshot, text>:
+    val lines = _theme_wire_check_envelope(wire, THEME_RENDER_SNAPSHOT_WIRE_V2_MAGIC)?
+    # The version 1 fields end where the extension starts. No version 1 field
+    # name starts with "semantic.", and text fields are hex, so the first such
+    # line is the border.
+    var split = -1
+    var scan = 1
+    while scan < lines.len() and split < 0:
+        if lines[scan].starts_with("semantic.info_rgba="):
+            split = scan
+        scan = scan + 1
+    if split < 0:
+        return Err("theme wire: version 2 extension is missing")
+    val v1_builder = StringBuilder.new()
+    v1_builder.push("{THEME_RENDER_SNAPSHOT_WIRE_V1_MAGIC}\n")
+    var copy = 1
+    while copy < split:
+        v1_builder.push(lines[copy])
+        v1_builder.push("\n")
+        copy = copy + 1
+    val base = theme_render_snapshot_wire_v1_decode(v1_builder.to_text())?
+
+    var index = split
+    val semantic = ThemeSemanticColors(
+        info_rgba: _theme_wire_u32_at(lines, index, "semantic.info_rgba")?,
+        success_rgba: _theme_wire_u32_at(lines, index + 1, "semantic.success_rgba")?,
+        warning_rgba: _theme_wire_u32_at(lines, index + 2, "semantic.warning_rgba")?,
+        error_rgba: _theme_wire_u32_at(lines, index + 3, "semantic.error_rgba")?
+    )
+    index = index + 4
+    val present = _theme_wire_parse_bool(_theme_wire_required(lines, index, "chrome.present")?)?
+    index = index + 1
+    val layer_count = _theme_wire_parse_bounded_count(_theme_wire_required(lines, index, "chrome.wallpaper_count")?, THEME_RENDER_SNAPSHOT_WIRE_V2_MAX_GRADIENT_LAYERS, "gradient layer")?
+    index = index + 1
+    var wallpaper: [ThemeGradientLayer] = []
+    var layer_index = 0
+    while layer_index < layer_count:
+        val layer = _theme_wire_decode_gradient(lines, index, "chrome.wallpaper.{layer_index}")?
+        index = index + 6 + 2 * layer.colors.len()
+        wallpaper.push(layer)
+        layer_index = layer_index + 1
+    val window_focused = _theme_wire_decode_surface(lines, index, "chrome.window_focused")?
+    index = index + _theme_wire_surface_line_count(window_focused)
+    val window_idle = _theme_wire_decode_surface(lines, index, "chrome.window_idle")?
+    index = index + _theme_wire_surface_line_count(window_idle)
+    val title_height_px = _theme_wire_i32_at(lines, index, "chrome.title_height_px")?
+    val title_pad_left_px = _theme_wire_i32_at(lines, index + 1, "chrome.title_pad_left_px")?
+    val title_pad_right_px = _theme_wire_i32_at(lines, index + 2, "chrome.title_pad_right_px")?
+    val title_gap_px = _theme_wire_i32_at(lines, index + 3, "chrome.title_gap_px")?
+    val title_separator_rgba = _theme_wire_u32_at(lines, index + 4, "chrome.title_separator_rgba")?
+    val title_icon_px = _theme_wire_i32_at(lines, index + 5, "chrome.title_icon_px")?
+    val title_icon_fill_rgba = _theme_wire_u32_at(lines, index + 6, "chrome.title_icon_fill_rgba")?
+    val icon_radius_px = _theme_wire_i32_at(lines, index + 7, "chrome.icon_radius_px")?
+    val button_width_px = _theme_wire_i32_at(lines, index + 8, "chrome.button_width_px")?
+    val button_height_px = _theme_wire_i32_at(lines, index + 9, "chrome.button_height_px")?
+    val button_gap_px = _theme_wire_i32_at(lines, index + 10, "chrome.button_gap_px")?
+    index = index + 11
+    val button = _theme_wire_decode_surface(lines, index, "chrome.button")?
+    index = index + _theme_wire_surface_line_count(button)
+    val button_group = _theme_wire_decode_surface(lines, index, "chrome.button_group")?
+    index = index + _theme_wire_surface_line_count(button_group)
+    val button_glyph_rgba = _theme_wire_u32_at(lines, index, "chrome.button_glyph_rgba")?
+    val button_glyph_idle_opacity_milli = _theme_wire_i32_at(lines, index + 1, "chrome.button_glyph_idle_opacity_milli")?
+    val content_margin_x_px = _theme_wire_i32_at(lines, index + 2, "chrome.content_margin_x_px")?
+    val content_margin_bottom_px = _theme_wire_i32_at(lines, index + 3, "chrome.content_margin_bottom_px")?
+    val content_radius_top_px = _theme_wire_i32_at(lines, index + 4, "chrome.content_radius_top_px")?
+    val content_radius_bottom_px = _theme_wire_i32_at(lines, index + 5, "chrome.content_radius_bottom_px")?
+    val content_fill_rgba = _theme_wire_u32_at(lines, index + 6, "chrome.content_fill_rgba")?
+    val content_padding_px = _theme_wire_i32_at(lines, index + 7, "chrome.content_padding_px")?
+    index = index + 8
+    val bar = _theme_wire_decode_surface(lines, index, "chrome.bar")?
+    index = index + _theme_wire_surface_line_count(bar)
+    val bar_left_px = _theme_wire_i32_at(lines, index, "chrome.bar_left_px")?
+    val bar_right_px = _theme_wire_i32_at(lines, index + 1, "chrome.bar_right_px")?
+    val bar_top_px = _theme_wire_i32_at(lines, index + 2, "chrome.bar_top_px")?
+    val bar_height_px = _theme_wire_i32_at(lines, index + 3, "chrome.bar_height_px")?
+    val bar_padding_x_px = _theme_wire_i32_at(lines, index + 4, "chrome.bar_padding_x_px")?
+    val bar_item_padding_x_px = _theme_wire_i32_at(lines, index + 5, "chrome.bar_item_padding_x_px")?
+    val item_border_px = _theme_wire_i32_at(lines, index + 6, "chrome.item_border_px")?
+    val bar_font_size_px = _theme_wire_i32_at(lines, index + 7, "chrome.bar_font_size_px")?
+    index = index + 8
+    val dock = _theme_wire_decode_surface(lines, index, "chrome.dock")?
+    index = index + _theme_wire_surface_line_count(dock)
+    val dock_bottom_px = _theme_wire_i32_at(lines, index, "chrome.dock_bottom_px")?
+    val dock_padding_x_px = _theme_wire_i32_at(lines, index + 1, "chrome.dock_padding_x_px")?
+    val dock_padding_y_px = _theme_wire_i32_at(lines, index + 2, "chrome.dock_padding_y_px")?
+    val dock_gap_px = _theme_wire_i32_at(lines, index + 3, "chrome.dock_gap_px")?
+    val dock_item_px = _theme_wire_i32_at(lines, index + 4, "chrome.dock_item_px")?
+    val dock_item_padding_x_px = _theme_wire_i32_at(lines, index + 5, "chrome.dock_item_padding_x_px")?
+    val dock_item_gap_px = _theme_wire_i32_at(lines, index + 6, "chrome.dock_item_gap_px")?
+    val dock_item_radius_px = _theme_wire_i32_at(lines, index + 7, "chrome.dock_item_radius_px")?
+    val dock_icon_px = _theme_wire_i32_at(lines, index + 8, "chrome.dock_icon_px")?
+    val dock_font_size_px = _theme_wire_i32_at(lines, index + 9, "chrome.dock_font_size_px")?
+    val dock_active_fill_rgba = _theme_wire_u32_at(lines, index + 10, "chrome.dock_active_fill_rgba")?
+    val dock_dot_px = _theme_wire_i32_at(lines, index + 11, "chrome.dock_dot_px")?
+    val dock_dot_width_px = _theme_wire_i32_at(lines, index + 12, "chrome.dock_dot_width_px")?
+    val dock_dot_bottom_px = _theme_wire_i32_at(lines, index + 13, "chrome.dock_dot_bottom_px")?
+    val dock_dot_active_rgba = _theme_wire_u32_at(lines, index + 14, "chrome.dock_dot_active_rgba")?
+    val dock_dot_running_rgba = _theme_wire_u32_at(lines, index + 15, "chrome.dock_dot_running_rgba")?
+    val glyph_rgba = _theme_wire_u32_at(lines, index + 16, "chrome.glyph_rgba")?
+    val glyph_stroke_256 = _theme_wire_i32_at(lines, index + 17, "chrome.glyph_stroke_256")?
+    val glyph_px = _theme_wire_i32_at(lines, index + 18, "chrome.glyph_px")?
+    index = index + 19
+    if index != lines.len() - 1:
+        return Err("theme wire: trailing or duplicate field")
+    val chrome = ThemeDesktopChrome(
+        present: present, wallpaper: wallpaper, window_focused: window_focused, window_idle: window_idle,
+        title_height_px: title_height_px, title_pad_left_px: title_pad_left_px, title_pad_right_px: title_pad_right_px, title_gap_px: title_gap_px,
+        title_separator_rgba: title_separator_rgba, title_icon_px: title_icon_px, title_icon_fill_rgba: title_icon_fill_rgba, icon_radius_px: icon_radius_px,
+        button_width_px: button_width_px, button_height_px: button_height_px, button_gap_px: button_gap_px, button: button, button_group: button_group,
+        button_glyph_rgba: button_glyph_rgba, button_glyph_idle_opacity_milli: button_glyph_idle_opacity_milli,
+        content_margin_x_px: content_margin_x_px, content_margin_bottom_px: content_margin_bottom_px, content_radius_top_px: content_radius_top_px,
+        content_radius_bottom_px: content_radius_bottom_px, content_fill_rgba: content_fill_rgba, content_padding_px: content_padding_px,
+        bar: bar, bar_left_px: bar_left_px, bar_right_px: bar_right_px, bar_top_px: bar_top_px, bar_height_px: bar_height_px, bar_padding_x_px: bar_padding_x_px,
+        bar_item_padding_x_px: bar_item_padding_x_px, item_border_px: item_border_px, bar_font_size_px: bar_font_size_px,
+        dock: dock, dock_bottom_px: dock_bottom_px, dock_padding_x_px: dock_padding_x_px, dock_padding_y_px: dock_padding_y_px, dock_gap_px: dock_gap_px,
+        dock_item_px: dock_item_px, dock_item_padding_x_px: dock_item_padding_x_px, dock_item_gap_px: dock_item_gap_px, dock_item_radius_px: dock_item_radius_px,
+        dock_icon_px: dock_icon_px, dock_font_size_px: dock_font_size_px, dock_active_fill_rgba: dock_active_fill_rgba, dock_dot_px: dock_dot_px, dock_dot_width_px: dock_dot_width_px,
+        dock_dot_bottom_px: dock_dot_bottom_px, dock_dot_active_rgba: dock_dot_active_rgba, dock_dot_running_rgba: dock_dot_running_rgba,
+        glyph_rgba: glyph_rgba, glyph_stroke_256: glyph_stroke_256, glyph_px: glyph_px
+    )
+    Ok(ThemeRenderSnapshot(
+        id: base.id, family_id: base.family_id, source_reference: base.source_reference, source_manifest_sha256: base.source_manifest_sha256,
+        material_sha256: base.material_sha256, composed_css: base.composed_css, background_rgba: base.background_rgba, foreground_rgba: base.foreground_rgba,
+        accent_rgba: base.accent_rgba, material: base.material, semantic: semantic, chrome: chrome
+    ))
+
 export ThemePackageInstallProjection
+export theme_render_snapshot_wire_v2_encode, theme_render_snapshot_wire_v2_decode
 export theme_render_snapshot_wire_v1_encode, theme_render_snapshot_wire_v1_decode
 export theme_package_install_wire_v1_encode, theme_package_install_wire_v1_decode
 export theme_package_install_wire_v1_utf8_byte_len, theme_package_install_wire_v1_within_bound
