@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-01
-**Status:** fix-implemented-verification-pending (P1 — deterministic lookup `#6183` & `#6111` landed; `enum_bare_name_collision_loud_miss_spec` 14/14, `enum_bare_name_collision_dual_key_spec` 16/16, `enum_bare_name_module_preference_spec` 3/3, and Stage-2 `9320c88e` LLVM & Cranelift `imported_enum_runtime_aliases`/`imported_enum_owner_identity` pass on `linux_aarch64`; awaiting owner decision & coordinated ABI lane for interpreter globals, `named_type_register`, match-fallthrough fatal promotion, 332 duplicate enums, and Rust `hash_variant_discriminant`).
+**Status:** OPEN (P1): the decided compile error for two reachable enums with one name and different variants is not written (24 Dec 2026)
 
 ## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
 
