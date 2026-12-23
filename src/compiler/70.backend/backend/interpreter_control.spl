@@ -275,15 +275,137 @@ fn interp_type_is_optional(t: HirType) -> bool:
         case HirTypeKind.Optional(_): true
         case _: false
 
+# Same `Type::method` key extraction as interpreter_calls.interp_method_key
+# (kept local so this private fix does not expand the module's import header).
+fn _interp_opt_method_key(qualified: text) -> text:
+    val sep = qualified.index_of("::")
+    if sep < 0: return ""
+    val owner = qualified.substring(0, sep)
+    val dot = owner.last_index_of(".")
+    val type_name = if dot >= 0: owner.substring(dot + 1, owner.byte_len()) else: owner
+    "{type_name}{qualified.substring(sep, qualified.byte_len())}"
+
+fn interp_fn_name_return_is_optional(name: text, ctx: EvalContext) -> bool:
+    if name == "": return false
+    val own_opt: HirFunction? = ctx.fn_by_name.get(name)
+    if own_opt.is_some():
+        return interp_type_is_optional(own_opt.unwrap().return_type)
+    if ctx.has_fn_owner:
+        val owner_opt: HirModule? = ctx.fn_owner.get(name)
+        if owner_opt.is_some():
+            for pf_ in owner_opt.unwrap().functions.values():
+                val pf: HirFunction = pf_
+                if pf.name == name:
+                    return interp_type_is_optional(pf.return_type)
+    val dot = name.last_index_of(".")
+    if dot >= 0:
+        val short_name = name.substring(dot + 1, name.byte_len())
+        if short_name != name:
+            return interp_fn_name_return_is_optional(short_name, ctx)
+    false
+
+fn interp_method_key_return_is_optional(mkey: text, ctx: EvalContext) -> bool:
+    if mkey == "": return false
+    val own_opt: HirFunction? = ctx.method_by_key.get(mkey)
+    if own_opt.is_some():
+        return interp_type_is_optional(own_opt.unwrap().return_type)
+    if ctx.has_provider_method_index:
+        val prov_opt: HirFunction? = ctx.provider_method_by_key.get(mkey)
+        if prov_opt.is_some():
+            return interp_type_is_optional(prov_opt.unwrap().return_type)
+    false
+
+fn interp_symbol_fn_return_is_optional(sym_id: i64, ctx: EvalContext) -> bool:
+    if sym_id < 0: return false
+    if ctx.has_fn_by_id:
+        val hit_opt: HirFunction? = ctx.fn_by_id.get(sym_id)
+        if hit_opt.is_some():
+            return interp_type_is_optional(hit_opt.unwrap().return_type)
+    val mod_hit: HirFunction? = ctx.module.functions.get(SymbolId(id: sym_id))
+    if mod_hit.is_some():
+        return interp_type_is_optional(mod_hit.unwrap().return_type)
+    if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
+        if val t = sym.type_:
+            match t.kind:
+                case HirTypeKind.Function(_, ret, _):
+                    return interp_type_is_optional(ret)
+                case _: ()
+        val mkey = _interp_opt_method_key(sym.name)
+        if mkey != "" and interp_method_key_return_is_optional(mkey, ctx):
+            return true
+        if interp_fn_name_return_is_optional(sym.name, ctx):
+            return true
+    false
+
+fn interp_expr_type_name(e: HirExpr, ctx: EvalContext) -> text:
+    if e.has_type_:
+        match e.type_.kind:
+            case HirTypeKind.Named(sym, _): return resolve_sym_name(sym, ctx)
+            case _: return ""
+    var sym_id: i64 = -1
+    match e.kind:
+        case HirExprKind.Var(s): sym_id = s.id
+        case HirExprKind.NamedVar(s, _): sym_id = s.id
+        case _: return ""
+    if sym_id < 0: return ""
+    if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
+        if val t = sym.type_:
+            match t.kind:
+                case HirTypeKind.Named(tsym, _): return resolve_sym_name(tsym, ctx)
+                case _: ()
+    ""
+
 # Lowering leaves `has_type_` false on local receivers (measured 2026-08-24,
-# expression_core.spl `keys`/`values` arm), so fall back to the declared type
-# on the receiver's symbol, the same route that arm uses.
+# expression_core.spl `keys`/`values` arm) and on call / method-call nodes
+# (selfhosted_interp_is_none_on_unnamed_result_refused_2026-12-23), so fall back
+# to the declared type on the receiver's symbol or the callee's return type.
 fn interp_receiver_statically_optional(e: HirExpr, ctx: EvalContext) -> bool:
     if e.has_type_: return interp_type_is_optional(e.type_)
     var sym_id: i64 = -1
     match e.kind:
         case HirExprKind.Var(s): sym_id = s.id
         case HirExprKind.NamedVar(s, _): sym_id = s.id
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.Var(cs):
+                    return interp_symbol_fn_return_is_optional(cs.id, ctx)
+                case HirExprKind.NamedVar(cs, cname):
+                    if interp_symbol_fn_return_is_optional(cs.id, ctx):
+                        return true
+                    return interp_fn_name_return_is_optional(cname, ctx)
+                case _: return false
+        case HirExprKind.MethodCall(inner_recv, mname, _, res):
+            val mid_id: i64 = match res:
+                case MethodResolution.InstanceMethod(_, mid): mid.id
+                case MethodResolution.TraitMethod(_, mid): mid.id
+                case MethodResolution.FreeFunction(fid): fid.id
+                case MethodResolution.StaticMethod(_, mid): mid.id
+                case _: -1
+            if mid_id >= 0:
+                if interp_symbol_fn_return_is_optional(mid_id, ctx):
+                    return true
+            val recv_type_name = interp_expr_type_name(inner_recv, ctx)
+            if recv_type_name != "":
+                if interp_method_key_return_is_optional("{recv_type_name}::{mname}", ctx):
+                    return true
+            return false
+        case HirExprKind.StaticCall(ty, mname, _, res):
+            val mid_id: i64 = match res:
+                case MethodResolution.InstanceMethod(_, mid): mid.id
+                case MethodResolution.TraitMethod(_, mid): mid.id
+                case MethodResolution.FreeFunction(fid): fid.id
+                case MethodResolution.StaticMethod(_, mid): mid.id
+                case _: -1
+            if mid_id >= 0:
+                if interp_symbol_fn_return_is_optional(mid_id, ctx):
+                    return true
+            val type_name = match ty.kind:
+                case HirTypeKind.Named(tsym, _): resolve_sym_name(tsym, ctx)
+                case _: ""
+            if type_name != "":
+                if interp_method_key_return_is_optional("{type_name}::{mname}", ctx):
+                    return true
+            return false
         case _: return false
     if sym_id < 0: return false
     if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
