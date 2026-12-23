@@ -1,6 +1,6 @@
 # Seed JIT: a second assignment to a val is accepted, and crashes for a top-level val
 
-Status: open. Found on 2026-12-23 (linux_aarch64, seed `471f3e4839dc`).
+Status: CLOSED on 2026-12-24, checked with a seed built from 2d6841e1801 (evidence/rel100_c21f_seed6_rows_2026-12-24.md). Found on 2026-12-23 (linux_aarch64, seed `471f3e4839dc`).
 
 | Program | interpreter | JIT |
 |---|---|---|

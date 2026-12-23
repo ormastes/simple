@@ -1,6 +1,6 @@
 # Seed JIT: a write, `remove` or `insert` outside the array is dropped without an error
 
-**Status:** OPEN (P1), repair written on work/rel100-seed-group2b-c21f, not built yet
+**Status:** CLOSED on 2026-12-24, checked with a seed built from 2d6841e1801 (evidence/rel100_c21f_seed6_rows_2026-12-24.md). Covers the JIT and the interpreter only: objects that the seed compiles with native-build still drop such writes, and session 1857306 files its own row for that.
 **Date:** 2026-12-23
 
 Measured with seed 63c7adbec804 (`run --mode=jit`) on `[1, 2, 3]`. The interpreter part is
