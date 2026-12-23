@@ -1,6 +1,6 @@
 # LLM Strict Host Completion Blockers
 
-Status: VERIFICATION_PENDING (P3) — Reopened in `ormastes/simple` (`2026-12-19`): required core CI contract `scripts/check/check-llm-strict-host-prereq-doctor.shs` (`ci-llm-strict-host-prereq-doctor-contract` in `config/check/must_check_gates.sdn`) and `check-llm-goal-evidence.shs --strict-host` cover `llm_dashboard`, `vLLM`, `svLLM`/Slang, `libtorch` CUDA optimizer, and fine-tune retry5–7 (`0` references to `llm_caret` or `devhub`).
+Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). Missing: a host with the five live resources (blocked_gate_count=5 today); see blk_vpl2_llm_strict_host. Earlier: VERIFICATION_PENDING (P3) — Reopened in `ormastes/simple` (`2026-12-19`): required core CI contract `scripts/check/check-llm-strict-host-prereq-doctor.shs` (`ci-llm-strict-host-prereq-doctor-contract` in `config/check/must_check_gates.sdn`) and `check-llm-goal-evidence.shs --strict-host` cover `llm_dashboard`, `vLLM`, `svLLM`/Slang, `libtorch` CUDA optimizer, and fine-tune retry5–7 (`0` references to `llm_caret` or `devhub`).
 
 ## Summary
 
