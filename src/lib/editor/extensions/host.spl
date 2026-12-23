@@ -62,14 +62,27 @@ fn _extension_host_is_manifest_path(path: text) -> bool:
         return false
     parts[parts.len() - 1] == "extension.sdn"
 
+val EXTENSION_PENDING_INVOCATION_LIMIT: i64 = 64
+val EXTENSION_PENDING_INVOCATION_BYTE_LIMIT: i64 = 1048576
+# The runtime's tagged integer range must also represent invocation IDs.
+val EXTENSION_HOST_ID_LIMIT: i64 = 1152921504606846975
+
 class ExtensionHost:
     extensions: [ExtensionEntry]
+    extension_slots: Dict<text, i64>
+    activation_slots: Dict<text, [i64]>
+    worker_command_slots: Dict<text, [i64]>
     command_registry: [ExtensionCommandEntry]
     language_index: LanguageIndex
     debug_adapter_registry: [ExtensionDebugAdapterEntry]
     context_registry: [ExtensionContextEntry]
+    context_subscriber_counts: Dict<text, i64>
     event_log: [ExtensionEventRecord]
+    event_log_next: i64
     invocation_queue: [ExtensionCommandInvocation]
+    next_invocation_id: i64
+    pending_invocation_items: i64
+    pending_invocation_bytes: i64
     runtime_policy: ExtensionRuntimePolicy
     runtime_dispatch_log: [ExtensionRuntimeDispatchRecord]
     crash_state: [ExtensionCrashState]
@@ -77,7 +90,13 @@ class ExtensionHost:
     listeners: EventListenerRegistry
     lifetimes: [ExtensionLifetimeEntry]
     activation_hooks: [ExtensionActivationHookEntry]
-    activation_diagnostics: [text]
+    # Present only during a synchronous callback. False means a registration
+    # superseded its result. Keep the owner blocked until the callback returns.
+    preparing_hooks: Dict<text, bool>
+    replacement_hooks: Dict<text, ExtensionReplacementHookEntry>
+    next_replacement_ticket: i64
+    activation_diagnostics_total: i64
+    activation_diagnostic_latest: text
     keybinding_manager: KeybindingManager
     keybinding_registry: [ExtensionKeybindingEntry]
     context_keys: [text]
@@ -114,15 +133,18 @@ struct ExtensionLifetimeEntry:
     owner: text
     disposables: [Disposable]
 
-# Activation entrypoint wiring (L6b). One optional hook per extension name,
-# run exactly once the first time that extension transitions to active
-# (guarded against re-activation across deactivate/activate cycles). Struct,
-# not a class, for the same array-field mutation reason as
-# ExtensionLifetimeEntry above: the host mutates `ran` by index reassignment.
+# One optional hook per extension. Guard nested activation while the
+# callback runs and retain its result only for the generation it prepared.
 struct ExtensionActivationHookEntry:
     owner: text
     hook: fn(text) -> Result<text, text>
+    attempted: bool
     ran: bool
+
+struct ExtensionReplacementHookEntry:
+    ticket: i64
+    hook: fn(text) -> Result<text, text>
+    attempted: bool
 
 struct ExtensionDebugAdapterEntry:
     extension_name: text
@@ -178,7 +200,7 @@ struct ExtensionContextEntry:
 
 struct ExtensionEventRecord:
     event: text
-    payload: text
+    payload_bytes: i64
     delivered_count: i64
 
 struct ExtensionCommandInvocation:
@@ -209,12 +231,20 @@ impl ExtensionHost:
     static fn new() -> ExtensionHost:
         ExtensionHost(
             extensions: [],
+            extension_slots: {},
+            activation_slots: {},
+            worker_command_slots: {},
             command_registry: [],
             language_index: LanguageIndex.new(),
             debug_adapter_registry: [],
             context_registry: [],
+            context_subscriber_counts: {},
             event_log: [],
+            event_log_next: 0,
             invocation_queue: [],
+            next_invocation_id: 0,
+            pending_invocation_items: 0,
+            pending_invocation_bytes: 0,
             runtime_policy: extension_runtime_policy_default(),
             runtime_dispatch_log: [],
             crash_state: [],
@@ -222,7 +252,11 @@ impl ExtensionHost:
             listeners: EventListenerRegistry.new(),
             lifetimes: [],
             activation_hooks: [],
-            activation_diagnostics: [],
+            preparing_hooks: {},
+            replacement_hooks: {},
+            next_replacement_ticket: 0,
+            activation_diagnostics_total: 0,
+            activation_diagnostic_latest: "",
             keybinding_manager: keybinding_manager_new(),
             keybinding_registry: [],
             context_keys: [],
@@ -253,56 +287,152 @@ impl ExtensionHost:
         indexed
 
     me register_manifest(manifest: ExtensionManifest, path: text):
-        if manifest.name == "":
+        val name = manifest.name
+        if name == "":
+            return
+        if me.extension_slots.contains_key(name):
+            val slot = me.extension_slots[name]
+            val previous = me.extensions[slot]
+            if previous.active and not me._prepare_replacement_hook(manifest):
+                return
+            if me.preparing_hooks.contains_key(name):
+                me.preparing_hooks[name] = false
+            me._cancel_pending_invocations(name, "manifest replaced")
+            me._retire_removed_command_handlers(previous.manifest, manifest)
+            me._unregister_contributions(name)
+            me._remove_activation_slots(previous.manifest.activation_events, slot)
+            me._remove_worker_commands(previous.manifest, slot)
+            me.extensions[slot] = ExtensionEntry(manifest: manifest, path: path, active: previous.active)
+            me._index_activation_slots(manifest.activation_events, slot)
+            me._index_worker_commands(manifest, slot)
+            if previous.active:
+                me._register_context(manifest, path)
+                me._register_contributions(manifest)
+            return
+        val slot = me.extensions.len().to_i64()
+        me.extensions.push(ExtensionEntry(manifest: manifest, path: path, active: false))
+        me.extension_slots[name] = slot
+        me._index_activation_slots(manifest.activation_events, slot)
+        me._index_worker_commands(manifest, slot)
+
+    me _index_worker_commands(manifest: ExtensionManifest, slot: i64):
+        if manifest.host != "worker":
+            return
+        for command in manifest.contributes_commands:
+            var owners: [i64] = if me.worker_command_slots.contains_key(command.id): me.worker_command_slots[command.id] else: []
+            if not owners.contains(slot):
+                owners.push(slot)
+                me.worker_command_slots[command.id] = owners
+
+    me _remove_worker_commands(manifest: ExtensionManifest, slot: i64):
+        if manifest.host != "worker":
+            return
+        for command in manifest.contributes_commands:
+            if me.worker_command_slots.contains_key(command.id):
+                var remaining: [i64] = []
+                for owner in me.worker_command_slots[command.id]:
+                    if owner != slot:
+                        remaining.push(owner)
+                if remaining.len() == 0:
+                    me.worker_command_slots = me.worker_command_slots.remove(command.id)
+                else:
+                    me.worker_command_slots[command.id] = remaining
+
+    me _retire_removed_command_handlers(previous: ExtensionManifest, replacement: ExtensionManifest):
+        var retained: Dict<text, bool> = {}
+        for command in replacement.contributes_commands:
+            retained[command.id] = true
+        var removed: Dict<text, bool> = {}
+        for command in previous.contributes_commands:
+            if not retained.contains_key(command.id):
+                removed[command.id] = true
+        if removed.keys().len() == 0:
+            return
+        val disposable_ids = me.commands.dispose_owner_commands(previous.name, removed)
+        if disposable_ids.len() == 0:
             return
         var i = 0
-        while i < me.extensions.len():
-            if me.extensions[i].manifest.name == manifest.name:
-                val was_active = me.extensions[i].active
-                me._unregister_contributions(manifest.name)
-                me.extensions[i] = ExtensionEntry(
-                    manifest: manifest,
-                    path: path,
-                    active: was_active
-                )
-                if was_active:
-                    me._register_context(manifest, path)
-                    me._register_contributions(manifest)
+        while i < me.lifetimes.len():
+            var entry = me.lifetimes[i]
+            if entry.owner == previous.name:
+                var kept: [Disposable] = []
+                for disposable in entry.disposables:
+                    if not (disposable.kind == "command" and disposable_ids.contains(disposable.id)):
+                        kept.push(disposable)
+                entry.disposables = kept
+                me.lifetimes[i] = entry
                 return
             i = i + 1
-        me.extensions.push(ExtensionEntry(
-            manifest: manifest,
-            path: path,
-            active: false
-        ))
+
+    me _index_activation_slots(events: [text], slot: i64):
+        for event in events:
+            var slots: [i64] = if me.activation_slots.contains_key(event): me.activation_slots[event] else: []
+            if slots.len() == 0 or slots[slots.len() - 1] < slot:
+                slots = slots.push(slot)
+                me.activation_slots[event] = slots
+            elif not slots.contains(slot):
+                # Replacement keeps the original owner slot and ordering.
+                var updated: [i64] = []
+                var inserted = false
+                for existing in slots:
+                    if not inserted and slot < existing:
+                        updated.push(slot)
+                        inserted = true
+                    updated.push(existing)
+                me.activation_slots[event] = updated
+
+    me _remove_activation_slots(events: [text], slot: i64):
+        for event in events:
+            if me.activation_slots.contains_key(event):
+                var kept: [i64] = []
+                for existing in me.activation_slots[event]:
+                    if existing != slot:
+                        kept.push(existing)
+                if kept.len() == 0:
+                    me.activation_slots = me.activation_slots.remove(event)
+                else:
+                    me.activation_slots[event] = kept
 
     me activate(name: text) -> bool:
-        var i = 0
-        while i < me.extensions.len():
-            if me.extensions[i].manifest.name == name and not me.extensions[i].active:
-                # Stage activation: run hook BEFORE publishing active state or contributions.
-                val hook_ok = me._run_activation_hook(name)
-                if not hook_ok:
-                    return false
-                var entry = me.extensions[i]
-                entry.active = true
-                me.extensions[i] = entry
-                me._register_context(entry.manifest, entry.path)
-                me._register_contributions(entry.manifest)
-                return true
-            i = i + 1
-        false
+        if not me.extension_slots.contains_key(name):
+            return false
+        val slot = me.extension_slots[name]
+        me._activate_slot(slot)
+
+    me _activate_slot(slot: i64) -> bool:
+        if me.extensions[slot].active or me.preparing_hooks.contains_key(me.extensions[slot].manifest.name):
+            return false
+        # The local host cannot publish a worker generation before a
+        # supervisor has completed its readiness handshake.
+        if me.extensions[slot].manifest.host == "worker":
+            return false
+        val name = me.extensions[slot].manifest.name
+        if not me._run_activation_hook(name):
+            return false
+        var entry = me.extensions[slot]
+        entry.active = true
+        me.extensions[slot] = entry
+        me._register_context(entry.manifest, entry.path)
+        me._register_contributions(entry.manifest)
+        true
 
     me activate_event(event: text) -> i64:
+        val exact: [i64] = if me.activation_slots.contains_key(event): me.activation_slots[event] else: []
+        val wildcard: [i64] = if event != "*" and me.activation_slots.contains_key("*"): me.activation_slots["*"] else: []
         var activated = 0
-        var i = 0
-        while i < me.extensions.len():
-            val entry = me.extensions[i]
-            if not extension_entry_is_active(entry):
-                if extension_entry_matches_activation(entry, event):
-                    if me.activate(extension_entry_manifest_name(entry)):
-                        activated = activated + 1
-            i = i + 1
+        var ei = 0
+        var wi = 0
+        while ei < exact.len() or wi < wildcard.len():
+            val slot = if wi >= wildcard.len() or (ei < exact.len() and exact[ei] <= wildcard[wi]):
+                exact[ei]
+            else:
+                wildcard[wi]
+            if ei < exact.len() and exact[ei] == slot:
+                ei = ei + 1
+            if wi < wildcard.len() and wildcard[wi] == slot:
+                wi = wi + 1
+            if me._activate_slot(slot):
+                activated = activated + 1
         activated
 
     me activate_language(language_id: text) -> i64:
@@ -329,42 +459,84 @@ impl ExtensionHost:
                 return entry.disposables.len()
         0
 
-    # Register (or replace) the activation hook run once when `name` first
-    # transitions to active. In-process builtins only today -- worker/
-    # external entrypoint execution stays future work (see runtime.spl
-    # dispatch seam / .spipe/ide_extension_kernel/state.md).
+    # Register an inactive hook directly. A live owner's candidate stays
+    # provisional until the replacement manifest can publish.
     me register_activation_hook(name: text, hook: fn(text) -> Result<text, text>):
+        if me.is_active(name):
+            if me.next_replacement_ticket == EXTENSION_HOST_ID_LIMIT:
+                return
+            me.replacement_hooks[name] = ExtensionReplacementHookEntry(
+                ticket: me.next_replacement_ticket, hook: hook, attempted: false)
+            me.next_replacement_ticket = me.next_replacement_ticket + 1
+            return
+        if me.preparing_hooks.contains_key(name):
+            me.preparing_hooks[name] = false
+        me._store_activation_hook(ExtensionActivationHookEntry(
+            owner: name, hook: hook, attempted: false, ran: false))
+
+    me _store_activation_hook(entry: ExtensionActivationHookEntry):
         var i = 0
         while i < me.activation_hooks.len():
-            if me.activation_hooks[i].owner == name:
-                me.activation_hooks[i] = ExtensionActivationHookEntry(
-                    owner: name, hook: hook, ran: false)
+            if me.activation_hooks[i].owner == entry.owner:
+                me.activation_hooks[i] = entry
                 return
             i = i + 1
-        me.activation_hooks.push(ExtensionActivationHookEntry(
-            owner: name, hook: hook, ran: false))
+        me.activation_hooks.push(entry)
 
-    # Runs `name`'s activation hook for the current generation (returns true if
-    # no hook is registered, it already ran, or it returned Ok). On Err, records
-    # a diagnostic and crash-state failure and returns false so activate() rolls
-    # back cleanly without publishing context or contributions.
+    me _prepare_replacement_hook(manifest: ExtensionManifest) -> bool:
+        val name = manifest.name
+        if not me.replacement_hooks.contains_key(name):
+            return true
+        var candidate = me.replacement_hooks[name]
+        if candidate.attempted:
+            return false
+        candidate.attempted = true
+        me.replacement_hooks[name] = candidate
+        if manifest.host == "worker":
+            me._record_activation_diagnostic("replacement worker runtime unavailable", name, "")
+            return false
+        val callback = candidate.hook
+        val result = callback(name)
+        # The callback may synchronously replace or close its own candidate.
+        if not me.replacement_hooks.contains_key(name):
+            return false
+        if me.replacement_hooks[name].ticket != candidate.ticket:
+            return false
+        match result:
+            case Err(reason):
+                me._record_activation_diagnostic("replacement hook failed", name, reason)
+                return false
+            case Ok(_):
+                me._store_activation_hook(ExtensionActivationHookEntry(
+                    owner: name, hook: candidate.hook, attempted: true, ran: true))
+                me.replacement_hooks = me.replacement_hooks.remove(name)
+                return true
+
+    # Prepare the current generation once. A failed hook records one diagnostic
+    # and stays refused until a replacement hook is registered.
     me _run_activation_hook(name: text) -> bool:
         var i = 0
         while i < me.activation_hooks.len():
             if me.activation_hooks[i].owner == name:
-                if me.activation_hooks[i].ran:
-                    return true
-                val callback = me.activation_hooks[i].hook
+                var entry = me.activation_hooks[i]
+                if entry.attempted:
+                    return entry.ran
+                me.preparing_hooks[name] = true
+                val callback = entry.hook
                 val result = callback(name)
+                val current = me.preparing_hooks[name]
+                me.preparing_hooks = me.preparing_hooks.remove(name)
+                if not current:
+                    return false
+                entry.attempted = true
                 match result:
                     case Ok(_):
-                        var entry = me.activation_hooks[i]
                         entry.ran = true
                         me.activation_hooks[i] = entry
                         return true
                     case Err(reason):
-                        me.activation_diagnostics.push(
-                            "activation hook failed for '" + name + "': " + reason)
+                        me.activation_hooks[i] = entry
+                        me._record_activation_diagnostic("activation hook failed", name, reason)
                         me.crash_state = runtime_crash_record(me.crash_state, name, false)
                         return false
             i = i + 1
@@ -376,13 +548,25 @@ impl ExtensionHost:
                 return entry.ran
         false
 
+    me _record_activation_diagnostic(summary: text, name: text, reason: text):
+        me.activation_diagnostics_total = me.activation_diagnostics_total + 1
+        # The only history exposed to callers is the latest diagnostic.
+        # Omit oversized details before formatting or retaining their payload.
+        var owner = name
+        if owner.byte_len() > 256:
+            owner = "<name too long>"
+        var detail = reason
+        if detail.byte_len() > 512:
+            detail = "<detail too long>"
+        me.activation_diagnostic_latest = summary + " for '" + owner + "'"
+        if detail != "":
+            me.activation_diagnostic_latest = me.activation_diagnostic_latest + ": " + detail
+
     fn activation_diagnostic_count() -> i64:
-        me.activation_diagnostics.len()
+        me.activation_diagnostics_total
 
     fn last_activation_diagnostic() -> text:
-        if me.activation_diagnostics.len() == 0:
-            return ""
-        me.activation_diagnostics[me.activation_diagnostics.len() - 1]
+        me.activation_diagnostic_latest
 
     # Register a typed command handler. The registration is owned by the
     # extension's lifetime and disposed on deactivation. First registration
@@ -397,33 +581,36 @@ impl ExtensionHost:
     fn command_handler_registered(command_id: text) -> bool:
         me.commands.has(command_id)
 
+    fn command_handler_owned_by(command_id: text, extension_name: text) -> bool:
+        extension_name != "" and me.commands.owner_of(command_id) == extension_name
+
     # Lazy activation + real dispatch: "onCommand:<id>" activates the owning
     # extension, then the registered typed handler executes.
     #
-    # L6 hooks (runtime.spl): a "worker"-placed extension must hold the
-    # process_spawn permission to dispatch at all (default-deny; the other
-    # five permissions are declared+checked via runtime_check_permission but
-    # not wired into any dispatch seam yet); an extension that has failed its
-    # last 3 consecutive dispatches is short-circuited with a fixed error
-    # instead of running its handler again (crash-loop containment).
+    # A worker placement requires a spawn grant and a bound worker. The
+    # typed local registry only executes handlers for in-process placements.
+    # Three consecutive handler faults disable dispatch until reenabled.
     me dispatch_command(command_id: text, payload: text) -> Result<text, text>:
-        if not me.command_enabled(command_id):
-            return Err("command disabled by when clause: " + command_id)
         me.activate_command(command_id)
         if not me.commands.has(command_id):
+            val worker = me.find_declared_worker_command(command_id)
+            if worker.command.id != "" and not me.command_registered(command_id):
+                if not context_when_eval(worker.command.when, me.context_keys):
+                    return Err("command disabled by when clause: " + command_id)
+                return me._unbound_worker_error(me.find_extension(worker.extension_name))
+            if not me.command_enabled(command_id):
+                return Err("command disabled by when clause: " + command_id)
             return Err("no handler registered for command '" + command_id + "'")
         val owner = me.commands.owner_of(command_id)
         val entry = me.find_extension(owner)
-        if entry.manifest.name != "" and not entry.active:
+        if entry.manifest.name != "" and not entry.active and entry.manifest.host != "worker":
             return Err("extension not active: " + owner)
+        if not me._command_enabled_for_owner(entry.manifest, command_id):
+            return Err("command disabled by when clause: " + command_id)
         if runtime_crash_is_disabled(me.crash_state, owner):
             return Err("extension disabled after repeated failures: " + owner)
         if entry.manifest.host == "worker":
-            match runtime_check_permission(entry.manifest.permissions, "process_spawn"):
-                case Err(reason):
-                    return Err(reason)
-                case Ok(_):
-                    pass_do_nothing
+            return me._unbound_worker_error(entry)
         val result = me.commands.run(command_id, payload)
         var dispatch_ok = false
         match result:
@@ -433,6 +620,11 @@ impl ExtensionHost:
                 dispatch_ok = false
         me.crash_state = runtime_crash_record(me.crash_state, owner, dispatch_ok)
         result
+
+    fn _unbound_worker_error(entry: ExtensionEntry) -> Result<text, text>:
+        match runtime_check_permission(entry.manifest.permissions, "process_spawn"):
+            case Err(reason): Err(reason)
+            case Ok(_): Err("extension worker runtime unavailable: " + entry.manifest.name)
 
     # Clear crash-loop state for `name` so its next dispatch runs normally.
     me runtime_reenable(name: text):
@@ -445,23 +637,23 @@ impl ExtensionHost:
         d
 
     me emit_event(event: text, payload: text) -> i64:
-        var delivered = 0
-        for entry in me.context_registry:
-            if extension_context_is_subscribed(entry.context, event):
-                delivered = delivered + 1
+        var delivered = me._context_subscriber_count("*")
+        if event != "*":
+            delivered = delivered + me._context_subscriber_count(event)
         delivered = delivered + me.listeners.deliver(event, payload)
-        me.event_log.push(ExtensionEventRecord(
-            event: event,
-            payload: payload,
+        # Event topics can come from extensions. Bound retained topic text
+        # independently of delivery and keep only the size of the payload.
+        val retained_event = if event.byte_len() <= 256: event else: ""
+        val record = ExtensionEventRecord(
+            event: retained_event,
+            payload_bytes: payload.byte_len(),
             delivered_count: delivered
-        ))
-        if me.event_log.len() > 64:
-            var trimmed_ev: [ExtensionEventRecord] = []
-            var ei = me.event_log.len() - 64
-            while ei < me.event_log.len():
-                trimmed_ev.push(me.event_log[ei])
-                ei = ei + 1
-            me.event_log = trimmed_ev
+        )
+        if me.event_log.len() < 64:
+            me.event_log.push(record)
+        else:
+            me.event_log[me.event_log_next] = record
+        me.event_log_next = (me.event_log_next + 1) % 64
         delivered
 
     me subscribe(extension_name: text, event: text) -> bool:
@@ -469,8 +661,13 @@ impl ExtensionHost:
         while i < me.context_registry.len():
             if me.context_registry[i].extension_name == extension_name:
                 var entry = me.context_registry[i]
-                entry.context = extension_context_subscribe(entry.context, event)
-                me.context_registry[i] = entry
+                val previous = entry.context
+                val updated = extension_context_subscribe(previous, event)
+                if updated.subscriptions.len() != previous.subscriptions.len():
+                    me._adjust_context_subscriptions(previous, -1)
+                    me._adjust_context_subscriptions(updated, 1)
+                    entry.context = updated
+                    me.context_registry[i] = entry
                 return true
             i = i + 1
         false
@@ -492,7 +689,9 @@ impl ExtensionHost:
 
     me dispatch_external_command(command_id: text, payload: text) -> ExtensionCommandInvocation:
         me.activate_command(command_id)
-        val entry = me.find_command(command_id)
+        var entry = me.find_command(command_id)
+        if entry.command.id == "":
+            entry = me.find_declared_worker_command(command_id)
         if entry.command.id == "":
             return ExtensionCommandInvocation(
                 id: -1,
@@ -501,15 +700,48 @@ impl ExtensionHost:
                 payload: payload,
                 status: "missing"
             )
-        val next_id = me.invocation_queue.len()
+        if not context_when_eval(entry.command.when, me.context_keys):
+            return ExtensionCommandInvocation(
+                id: -1,
+                extension_name: entry.extension_name,
+                command_id: command_id,
+                payload: "",
+                status: "disabled"
+            )
+        val owner = me.find_extension(entry.extension_name)
+        if owner.manifest.host == "worker":
+            val status = match runtime_check_permission(owner.manifest.permissions, "process_spawn"):
+                case Err(_): "not-authorized"
+                case Ok(_): "worker-unavailable"
+            return ExtensionCommandInvocation(
+                id: -1,
+                extension_name: entry.extension_name,
+                command_id: command_id,
+                payload: "",
+                status: status
+            )
+        val payload_bytes = payload.byte_len()
+        if (me.pending_invocation_items >= EXTENSION_PENDING_INVOCATION_LIMIT or
+            payload_bytes > EXTENSION_PENDING_INVOCATION_BYTE_LIMIT - me.pending_invocation_bytes or
+            me.next_invocation_id == EXTENSION_HOST_ID_LIMIT):
+            return ExtensionCommandInvocation(
+                id: -1,
+                extension_name: entry.extension_name,
+                command_id: command_id,
+                payload: "",
+                status: "backpressure"
+            )
         val invocation = ExtensionCommandInvocation(
-            id: next_id,
+            id: me.next_invocation_id,
             extension_name: entry.extension_name,
             command_id: command_id,
             payload: payload,
             status: "pending-runtime"
         )
         me.invocation_queue.push(invocation)
+        me.next_invocation_id = me.next_invocation_id + 1
+        me.pending_invocation_items = me.pending_invocation_items + 1
+        me.pending_invocation_bytes = me.pending_invocation_bytes + payload_bytes
         invocation
 
     me set_runtime_policy(policy: ExtensionRuntimePolicy):
@@ -523,15 +755,9 @@ impl ExtensionHost:
             var invocation = me.invocation_queue[i]
             if invocation.status == "pending-runtime":
                 val record = me._dispatch_runtime_invocation(invocation)
-                me.runtime_dispatch_log.push(record)
-                if me.runtime_dispatch_log.len() > 64:
-                    var trimmed_dl: [ExtensionRuntimeDispatchRecord] = []
-                    var di = me.runtime_dispatch_log.len() - 64
-                    while di < me.runtime_dispatch_log.len():
-                        trimmed_dl.push(me.runtime_dispatch_log[di])
-                        di = di + 1
-                    me.runtime_dispatch_log = trimmed_dl
+                me._record_runtime_dispatch(record)
                 invocation.status = record.status
+                invocation.payload = ""
                 drained = drained + 1
             next_queue.push(invocation)
             i = i + 1
@@ -543,7 +769,19 @@ impl ExtensionHost:
                 qi = qi + 1
             next_queue = trimmed_iq
         me.invocation_queue = next_queue
+        me.pending_invocation_items = 0
+        me.pending_invocation_bytes = 0
         drained
+
+    me _record_runtime_dispatch(record: ExtensionRuntimeDispatchRecord):
+        me.runtime_dispatch_log.push(record)
+        if me.runtime_dispatch_log.len() > 64:
+            var trimmed: [ExtensionRuntimeDispatchRecord] = []
+            var index = me.runtime_dispatch_log.len() - 64
+            while index < me.runtime_dispatch_log.len():
+                trimmed.push(me.runtime_dispatch_log[index])
+                index = index + 1
+            me.runtime_dispatch_log = trimmed
 
     fn runtime_dispatch_count() -> i64:
         me.runtime_dispatch_log.len()
@@ -561,7 +799,7 @@ impl ExtensionHost:
         me.runtime_dispatch_log[me.runtime_dispatch_log.len() - 1]
 
     fn pending_invocation_count() -> i64:
-        me.invocation_queue.len()
+        me.pending_invocation_items
 
     fn last_invocation() -> ExtensionCommandInvocation:
         if me.invocation_queue.len() == 0:
@@ -648,12 +886,15 @@ impl ExtensionHost:
                 me._unregister_contributions(entry.manifest.name)
                 me._unregister_context(entry.manifest.name)
                 me._dispose_lifetime(entry.manifest.name)
-                me._drop_pending_invocations(entry.manifest.name)
+                me._cancel_pending_invocations(entry.manifest.name, "extension deactivated")
+                if me.replacement_hooks.contains_key(name):
+                    me.replacement_hooks = me.replacement_hooks.remove(name)
                 # Reset activation hook flag so reactivation runs on a fresh generation.
                 var hi = 0
                 while hi < me.activation_hooks.len():
                     if me.activation_hooks[hi].owner == entry.manifest.name:
                         var hentry = me.activation_hooks[hi]
+                        hentry.attempted = false
                         hentry.ran = false
                         me.activation_hooks[hi] = hentry
                     hi = hi + 1
@@ -661,12 +902,23 @@ impl ExtensionHost:
             i = i + 1
         false
 
-    # A deactivated extension must not be dispatched later by a queued
-    # runtime invocation; completed records stay as history.
-    me _drop_pending_invocations(name: text):
+    # An invocation admitted under an earlier manifest cannot run under
+    # its replacement. Keep its terminal receipt and release queue credits.
+    me _cancel_pending_invocations(name: text, reason: text):
         var kept: [ExtensionCommandInvocation] = []
         for invocation in me.invocation_queue:
-            if not (invocation.extension_name == name and invocation.status == "pending-runtime"):
+            if invocation.extension_name == name and invocation.status == "pending-runtime":
+                me._record_runtime_dispatch(ExtensionRuntimeDispatchRecord(
+                    invocation_id: invocation.id,
+                    extension_name: invocation.extension_name,
+                    command_id: invocation.command_id,
+                    main: "",
+                    status: "cancelled-runtime",
+                    reason: reason
+                ))
+                me.pending_invocation_items = me.pending_invocation_items - 1
+                me.pending_invocation_bytes = me.pending_invocation_bytes - invocation.payload.byte_len()
+            else:
                 kept.push(invocation)
         me.invocation_queue = kept
 
@@ -744,9 +996,8 @@ impl ExtensionHost:
         me.listeners.dispose_owner(name)
 
     fn find_extension(name: text) -> ExtensionEntry:
-        for entry in me.extensions:
-            if entry.manifest.name == name:
-                return entry
+        if me.extension_slots.contains_key(name):
+            return me.extensions[me.extension_slots[name]]
         ExtensionEntry(
             manifest: extension_manifest_empty(),
             path: "",
@@ -788,6 +1039,22 @@ impl ExtensionHost:
     fn command_registered(command_id: text) -> bool:
         val entry = me.find_command(command_id)
         entry.command.id != ""
+
+    fn find_declared_worker_command(command_id: text) -> ExtensionCommandEntry:
+        if me.worker_command_slots.contains_key(command_id):
+            var slot: i64 = EXTENSION_HOST_ID_LIMIT
+            for owner in me.worker_command_slots[command_id]:
+                if owner < slot:
+                    slot = owner
+            if slot != EXTENSION_HOST_ID_LIMIT:
+                val manifest = me.extensions[slot].manifest
+                for command in manifest.contributes_commands:
+                    if command.id == command_id:
+                        return ExtensionCommandEntry(extension_name: manifest.name, command: command)
+        ExtensionCommandEntry(
+            extension_name: "",
+            command: ExtensionCommand(id: "", title: "", category: "", when: "")
+        )
 
     fn find_language_for_ext(file_ext: text) -> text:
         me.language_index.language_for_file_ext(file_ext)
@@ -920,6 +1187,7 @@ impl ExtensionHost:
         var ctx = extension_context_new(path, manifest.name)
         for activation_event in manifest.activation_events:
             ctx = extension_context_subscribe(ctx, activation_event)
+        me._adjust_context_subscriptions(ctx, 1)
         me.context_registry.push(ExtensionContextEntry(
             extension_name: manifest.name,
             context: ctx
@@ -1023,16 +1291,48 @@ impl ExtensionHost:
                 ids.push(entry.view.id)
         ids
 
-    # A contributed command is enabled when its `when` clause holds. A command
-    # with no manifest entry (handler-only) has no clause and is enabled.
+    # Typed dispatch and its availability query use the selected handler's
+    # owner. External dispatch evaluates the manifest entry it actually queues.
     fn command_enabled(command_id: text) -> bool:
+        val owner = me.commands.owner_of(command_id)
+        if owner != "":
+            val entry = me.find_extension(owner)
+            return me._command_enabled_for_owner(entry.manifest, command_id)
         val entry = me.find_command(command_id)
         context_when_eval(entry.command.when, me.context_keys)
+
+    fn _command_enabled_for_owner(manifest: ExtensionManifest, command_id: text) -> bool:
+        for command in manifest.contributes_commands:
+            if command.id == command_id:
+                return context_when_eval(command.when, me.context_keys)
+        true
+
+    fn _context_subscriber_count(event: text) -> i64:
+        if me.context_subscriber_counts.contains_key(event):
+            return me.context_subscriber_counts[event]
+        0
+
+    me _adjust_context_subscriber_count(event: text, delta: i64):
+        val count = me._context_subscriber_count(event) + delta
+        if count == 0:
+            me.context_subscriber_counts = me.context_subscriber_counts.remove(event)
+        else:
+            me.context_subscriber_counts[event] = count
+
+    me _adjust_context_subscriptions(ctx: ExtensionContext, delta: i64):
+        # A wildcard context contributes once, even if it also names a topic.
+        if ctx.subscriptions.contains("*"):
+            me._adjust_context_subscriber_count("*", delta)
+            return
+        for event in ctx.subscriptions:
+            me._adjust_context_subscriber_count(event, delta)
 
     me _unregister_context(name: text):
         var new_contexts: [ExtensionContextEntry] = []
         for entry in me.context_registry:
-            if entry.extension_name != name:
+            if entry.extension_name == name:
+                me._adjust_context_subscriptions(entry.context, -1)
+            else:
                 new_contexts.push(entry)
         me.context_registry = new_contexts
 

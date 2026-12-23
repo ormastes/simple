@@ -110,7 +110,7 @@ use std.gc_async_mut.gpu.engine2d.vulkan_context_admission.{
     vulkan_context_admission_without_backend
 }
 use std.common.render_scene.executor.{effect_engine_override_code}
-use std.common.encoding.sfnt.{OtFont, OtTable}
+use std.common.encoding.sfnt.{OtFont, OtTable, font_face_spec_path, font_face_spec_index, sfnt_is_ttc, parse_ttc_offset_table}
 use std.common.encoding.sfnt_kern.{sfnt_blob_line_metric_units, sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.sfnt_glyf.{
     SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE,
@@ -121,7 +121,7 @@ use std.common.encoding.sfnt_glyf.{
     SfntBaselineGlyph,
     sfnt_rasterize_glyph_baseline_aligned
 }
-use std.common.encoding.utf8.{text_codepoints}
+use std.common.encoding.utf8.{text_codepoints, text_is_ascii}
 
 # @allow(primitive_api): shared destructive-failure predicate for the vulkan and cuda_vulkan font arms
 pub fn engine2d_vulkan_font_evidence_destructive(evidence: VulkanFontCompositeEvidence) -> bool:
@@ -961,6 +961,25 @@ pub fn engine2d_sfnt_resolve_path(font_path: text) -> text:
         return bungee_path
     ""
 
+pub fn engine2d_sfnt_resolve_text_path(primary: text, value: text) -> text:
+    if text_is_ascii(value):
+        return primary
+    for cp in text_codepoints(value):
+        if (cp >= 0x1100 and cp <= 0x11ff) or
+            (cp >= 0x3130 and cp <= 0x318f) or
+            (cp >= 0xa960 and cp <= 0xa97f) or
+            (cp >= 0xac00 and cp <= 0xd7ff):
+            for face in [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#1",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc#0",
+                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                "C:/Windows/Fonts/malgun.ttf"
+            ]:
+                if _e2d_sfnt_load_slot(face) >= 0:
+                    return face
+            return primary
+    primary
+
 fn _e2d_sfnt_load_slot(path: text) -> i64:
     if path == "":
         return -1
@@ -970,14 +989,17 @@ fn _e2d_sfnt_load_slot(path: text) -> i64:
             return ci
         ci = ci + 1
     var blob: [u8] = []
-    match file_read_bytes_result(path):
+    match file_read_bytes_result(font_face_spec_path(path)):
         Ok(b):
             blob = b
         Err(_):
             return -1
     if blob.len() < 12:
         return -1
-    val font_opt = sfnt_glyf_parse_offset_table(blob)
+    val font_opt = if sfnt_is_ttc(blob):
+        parse_ttc_offset_table(blob, font_face_spec_index(path))
+    else:
+        sfnt_glyf_parse_offset_table(blob)
     var parsed_font = OtFont(blob: [], tables: [])
     var has_font = false
     match font_opt:
