@@ -3260,6 +3260,20 @@ impl MirLowering:
             case _: ()
         None
 
+    me receiver_is_optional_of_v1(receiver: HirExpr, owner: i64) -> bool:
+        """True when the receiver is declared `C?` for the class `owner`."""
+        if val declared = self.receiver_declared_type(receiver):
+            match declared.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Named(owner_id, _):
+                            if owner_id.id != owner: return false
+                            val symbol: HirSymbol? = self.symbols.get_symbol_raw(owner)
+                            return symbol.? and symbol.unwrap().kind == SymbolKind.Class
+                        case _: ()
+                case _: ()
+        false
+
     me unwrap_optional_class_receiver_v1(receiver: HirExpr, receiver_local: LocalId, method: text) -> LocalId?:
         """A method call on a `C?` receiver for a class `C` that declares
         `method` (`val c = self.c.?` then `c.m()`, or `self.ffi.m()` after a
@@ -6030,7 +6044,15 @@ impl MirLowering:
                     method_param_types = self.erased_method_param_types_v1(method_id, args)
                 val raw_generic_flags = self.class_erased_raw_slot_flags_v1(method_id, method_param_types, args, 1)
                 val effective_method_param_types = mask_class_erased_raw_param_types_v1(method_param_types, raw_generic_flags)
-                val instance_pack = if wb_kind != 0:
+                # A `C?` receiver holds the Option handle; `C.method` takes the
+                # payload. The writeback below still stores the handle back.
+                var optional_payload_receiver: LocalId? = None
+                if self.receiver_is_optional_of_v1(receiver, type_id.id):
+                    val optional_receiver = if wb_kind != 0: wb_receiver elif has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
+                    optional_payload_receiver = self.unwrap_optional_class_receiver_v1(receiver, optional_receiver, method) ?? optional_receiver
+                val instance_pack = if val payload_receiver = optional_payload_receiver:
+                    self.build_args_from_receiver_with_writebacks_v1(payload_receiver, args, effective_method_param_types, method_id)
+                else if wb_kind != 0:
                     self.build_args_from_receiver_with_writebacks_v1(wb_receiver, args, effective_method_param_types, method_id)
                 else if has_prelowered_method_receiver:
                     # Predicate dispatch may pre-lower a receiver to prove
@@ -6432,10 +6454,12 @@ impl MirLowering:
                                             unresolved_struct_name = Some(exact_owner_identity)
                                     case _: ()
                         case _: ()
-                if (unresolved_struct_name ?? "") == "":
-                    if val optional_payload = self.unwrap_optional_class_receiver_v1(receiver, unresolved_receiver_local, method):
-                        unresolved_receiver_local = optional_payload
-                        unresolved_struct_name = self.struct_value_syms.get(optional_payload.id)
+                # Also when an owner name is recorded: a `C?` call result carries
+                # the name of `C` while its word is still the Option handle (bug
+                # native_optional_class_local_method_gets_option_box_2026-12-23).
+                if val optional_payload = self.unwrap_optional_class_receiver_v1(receiver, unresolved_receiver_local, method):
+                    unresolved_receiver_local = optional_payload
+                    unresolved_struct_name = self.struct_value_syms.get(optional_payload.id)
                 if mir_mc_trace_state == 1:
                     eprint("[mir-method-call] unresolved-owner-get method={method}\n")
                 if val unresolved_owner = unresolved_struct_name:
