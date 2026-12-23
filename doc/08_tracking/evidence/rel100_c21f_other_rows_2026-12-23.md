@@ -15,24 +15,42 @@ seed from the same tree, refuses one with another input fingerprint (line 4149),
 `SIMPLE_NATIVE_BUILD_RUST=1` (line 5419), so the seed interprets no Simple lint code in the build. An older seed
 can only be given by hand (`SIMPLE_ALLOW_STALE_RUST_SEED=1`, `phase1.sh --seed-bundle`).
 
-## bootstrap_portability_stale_owner_contracts_2026_10_12: closed
+## bootstrap_portability_stale_owner_contracts_2026_10_12: stays open
 
 `check-bootstrap-portability.shs`: "Bootstrap portability contract PASS", exit code 0. The owner contract test
 had drifted itself: it removed `MirLowering.new_for_target`, which the driver no longer calls. 5adb4b76b39
-corrects it and adds a spec that runs it. The gate and the test only read source text, so their result does not
-depend on the operating system. The FreeBSD virtual machine run belongs to
-`bootstrap_portability_prefix_owner_drift_2026_10_12`, which stays open.
+corrects it and adds a spec that runs it (1 of 1).
 
-## checked_in_seed_stale_vs_release_miscompiles_aot_2026-11-06: closed
+Missing:
+- A second spec about source owners. `bootstrap_portability_contract_spec.spl` belongs to another row and tests
+  Stage 3 settings.
+- A run on macOS.
+- A run on Windows. The record names a `FileNotFoundError` there: the Python code in the test opens an MSYS path
+  (`/c/dev/...`). That is a fault of the test, and it gives no verdict about the contract. Not checked on Windows.
+
+## checked_in_seed_stale_vs_release_miscompiles_aot_2026-11-06: stays open
 
 The binary of the record is no longer in git, and git has no other `simple` binary. The record asks for a new
 seed or for a check of the seed's age in every script that produces AOT output. Four check scripts had that
-check. Two guest probe scripts (`scripts/os/clang_argv_tokenize_probe_run.shs` and
-`text_char_at_store_probe_run.shs`) did not; ab2e308ed2e adds it. `aot_scripts_require_fresh_seed_spec.spl`:
-1 of 2 before, 2 of 2 after. `seed_freshness_guard_spec.spl`: 3 of 3, and 9 fixtures in the script.
+check. ab2e308ed2e adds it to two guest probe scripts.
 
-Scripts that take the seed as an option are not covered by the new spec. Some of them build native programs,
-for example `check-native-seed-parity.shs`.
+The check itself was wrong in both directions, and is corrected in `scripts/check/lib/seed-freshness.shs`:
+- It refused a seed after a change in `src/compiler`. The build scripts of the seed do not read that directory; the
+  seed reads Simple source when it runs. `src/compiler` was in the list without a reason in the file.
+- It did not compare `src/runtime`, although `src/compiler_rust/runtime/build.rs` compiles the C files there into the
+  seed. So a seed with an old C runtime passed.
+- It refused a seed from a sibling worktree. Now it compares the source and not the ancestry.
+
+The script has 13 fixtures. Three of the new ones fail with the old check. Limit: a seed built from uncommitted
+source reports the commit below it, and the check cannot see that.
+
+Missing:
+- 37 more scripts name a local seed and call `native-build` without the check. `aot_scripts_require_fresh_seed_spec.spl`
+  lists them and refuses a new one. They were not read one by one, and some may only scan with the seed.
+- An answer to the Windows note of 2026-12-18: `bin/simple.exe` of 2026-11-17 still fails. That needs a run on
+  Windows with a seed built from release.
+- `driver/build.rs` watches `HEAD` and `packed-refs`, not the branch file. After a commit, a rebuild can keep the old
+  commit in the seed. The message of the check names the workaround. The correction needs a cargo build.
 
 ## BUG-INT-POW-NEGATIVE-EXPONENT-LANES-DIFFER-20261209: fixed in source, still open
 
@@ -47,8 +65,8 @@ The first version of the fixture did not pass rc.78: `MirFunction` was built wit
 0 errors for the fixture. It did not run the fixture: the 589 modules it needs do not fit in 4 GB, and the run was
 killed in the HIR phase. So the values above are proven with the seed only.
 
-14 other specs of the Cranelift adapter had the same omission and are corrected. Specs of the native instruction
-selectors and other backends still have it (about 130 places); they run on the seed, which does not check it.
+14 other specs of the Cranelift adapter had the same omission and are corrected. 314 of the 419
+`MirFunction` constructors in `test/` still have it; the seed, which runs these specs, does not check it.
 
 The rule "does this target link the hosted runtime" is written twice, and a new target has to be added to both:
 `int_pow_stop_symbol` in `_MirToLlvm/core_codegen.spl` (the OS name starts with a hosted OS) and
