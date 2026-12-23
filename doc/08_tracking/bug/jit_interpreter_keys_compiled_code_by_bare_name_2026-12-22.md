@@ -25,3 +25,10 @@ fn main():
 ```
 
 Expected: `400 1007`.
+
+**Partial update (2026-12-24):** `try_jit_compile`, `_jit_dispatch_step`, and `call_hir_function` in
+`src/compiler/70.backend/backend/jit_interpreter.spl` now bypass bare-name JIT state for methods and static methods
+(`fn_.is_method or fn_.is_static`), interpreting them directly (and returning `Err` from `try_jit_compile` in `AlwaysJit`
+mode). Verified by `test/01_unit/compiler/backend/jit_interpreter_method_bare_name_spec.spl` using a compiled free
+`get` sentinel. Kept `OPEN` pending self-hosted MIR-JIT verification and qualified naming for cross-module free
+functions / JIT-compiled methods.
