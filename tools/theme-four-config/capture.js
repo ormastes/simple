@@ -178,6 +178,8 @@ if (mode === "scene") {
   const DIALOG = `<div class="widget-dialog-overlay" id="scene_dlg_overlay" style="position:fixed;inset:0;z-index:60"><div class="widget-dialog" id="scene_dlg" role="dialog" aria-label="Publish"><div class="dialog-title">Publish release notes?</div><div class="dialog-content"><div class="widget-text">Four themes will be regenerated.</div><div class="layout-hbox" style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="widget-button text">Cancel</button><button type="button" class="widget-button primary">Publish</button></div></div></div></div>`;
   const addDialog = still => `document.querySelector("#wm-desktop").insertAdjacentHTML("beforeend", ${JSON.stringify(DIALOG)});` + (still ? ` document.querySelector("#scene_dlg").style.animation = "none"; ${raf2} { const d = document.querySelector("#scene_dlg"); d.style.animation = ""; d.classList.add("closing"); }` : "");
   const still = sel => `{ const el = document.querySelector(${JSON.stringify(sel)}); el.style.animation = "none"; ${raf2} el.style.animation = ""; el.classList.add("closing"); }`;
+  // Clips inside the Editor window follow its place: since its content was made to fit, it starts 36 px (liquid) or 12 px (glass) higher and is taller.
+  const IN_EDITOR = ["window_open", "window_close", "tab_pill", "toggle", "button_press", "focus_ring", "button_hover", "row_hover"];
   const EFFECTS = [
     { name: "window_open", clip: [396, 202, 768, 608], end: [450, 160], trigger: `document.querySelector("#win_editor").classList.add("opening");` },
     { name: "tab_pill", clip: [596, 264, 264, 50], end: [610, 160], runtime: true, trigger: `window.dispatchEvent(new Event("simple-render")); ${raf2} { const items = document.querySelectorAll("#scene_seg .segment-item"); items[0].classList.remove("segment-active"); items[2].classList.add("segment-active"); } window.dispatchEvent(new Event("simple-render"));` },
@@ -206,7 +208,7 @@ if (mode === "scene") {
         const out = path.join(outDir, "frames", `${e.name}_${theme}_t${t}.png`);
         const set = setAttrs([["data-wm-theme", theme]]);
         const pre = e.runtime ? `${set} (0, eval)(${JSON.stringify(runtimeSrc)}); ${e.trigger} window.__simpleMotion.seek(${t}); ${raf2}` : `${set} ${raf2} ${e.trigger} ${seekCss(t)}`;
-        jobs.push({ html, reload: true, wait: 420, out, clip: { x: e.clip[0], y: e.clip[1], width: e.clip[2], height: e.clip[3] }, pre });
+        jobs.push({ html, reload: true, wait: 420, out, clip: { x: e.clip[0], y: e.clip[1] + (IN_EDITOR.includes(e.name) ? (theme.startsWith("liquid") ? -36 : -12) : 0), width: e.clip[2], height: e.clip[3] + (/^window_(open|close)$/.test(e.name) ? (theme.startsWith("liquid") ? 56 : 6) : 0) }, pre });
         frames.push({ t, out });
       }
       strips.push({ theme, name: e.name, frames, w: e.clip[2], h: e.clip[3] });
