@@ -17,7 +17,8 @@ q("--ui-chip-shell-info", "var(--ui-chip-info)", "var(--ui-chip-info)", "var(--u
 q("--ui-chip-shell-success", "var(--ui-chip-success)", "var(--ui-chip-success)", "var(--ui-chip-success)", "var(--ui-chip-success)");
 q("--ui-chip-shell-warning", "var(--ui-chip-warning)", "var(--ui-chip-warning)", "var(--ui-chip-warning)", "var(--ui-chip-warning)");
 q("--ui-chip-shell-error", "var(--ui-chip-error)", "var(--ui-chip-error)", "var(--ui-chip-error)", "var(--ui-chip-error)");
-q("--ui-dim-on-shell", "var(--ui-fg)", "var(--ui-fg)", "var(--ui-dim)", "var(--ui-dim)");
+// Liquid: the clear shell cannot carry --ui-dim (below 4.5:1 over the worst backdrop); it carries a small step below the text colour.
+q("--ui-dim-on-shell", "#dde4f1", "#1c2740", "var(--ui-dim)", "var(--ui-dim)");
 q("--ui-color-scheme", "dark", "light", "dark", "light");
 q("--ui-fg", "#f3f7ff", "#0a1428", "#eeeef1", "#111318");
 q("--ui-dim", "#c6d0e2", "#2b3850", "#c2c6cf", "#353a46");
@@ -47,9 +48,9 @@ q("--ui-chip-error", "rgba(255,185,185,0.16)", "rgba(156,15,26,0.16)", "rgba(255
 q("--app-bg", "#0f1629", "#edf3fb", "#16181d", "#e8eaf0");
 q("--app-surface", "rgba(12,18,36,0.70)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
 q("--glass-surface", "rgba(12,18,36,0.70)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
-q("--app-content-well", "rgba(4,8,18,0.46)", "rgba(255,255,255,0.70)", "rgba(8,9,12,0.42)", "rgba(255,255,255,0.50)");
+q("--app-content-well", "rgba(4,8,18,0.40)", "rgba(255,255,255,0.70)", "rgba(8,9,12,0.42)", "rgba(255,255,255,0.50)");
 q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(8,9,12,0.21)", "rgba(255,255,255,0.25)");
-q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(41,45,56,0.94)", "rgba(252,252,253,0.86)");
+q("--app-surface-elevated", "rgba(20,27,48,0.84)", "rgba(248,251,255,0.78)", "rgba(41,45,56,0.94)", "rgba(252,252,253,0.86)");
 q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.16)", "rgba(255,255,255,0.85)");
 // Hover of an unselected tab, segment or pill: a calm tonal step, clearly seen on the tray and unlike the accent fill of the selected one.
 q("--ui-tab-hover", "rgba(132,144,168,0.22)", "rgba(8,88,200,0.10)", "rgba(255,255,255,0.08)", "rgba(68,80,208,0.14)");
@@ -206,8 +207,8 @@ all("--ui-disabled-opacity", "0.45");
 // Outline and text-only buttons (17.21). Own values: the edge stands on the bare shell (3:1 over the worst backdrop),
 // where the field edge has a fill inside it; the hover must be seen without a fill at rest; pressed is darker than hover.
 q("--ui-button-outline-border", "rgba(255,255,255,0.56)", "rgba(10,20,40,0.63)", "rgba(255,255,255,0.50)", "rgba(17,19,24,0.58)");
-q("--ui-button-quiet-hover", "rgba(255,255,255,0.13)", "rgba(8,88,200,0.17)", "rgba(255,255,255,0.14)", "rgba(17,19,24,0.10)");
-q("--ui-button-quiet-pressed", "var(--ui-control-pressed-background)", "rgba(8,88,200,0.26)", "var(--ui-control-pressed-background)", "rgba(17,19,24,0.18)");
+q("--ui-button-quiet-hover", "rgba(255,255,255,0.13)", "rgba(8,88,200,0.17)", "rgba(255,255,255,0.14)", "rgba(68,80,208,0.21)");
+q("--ui-button-quiet-pressed", "var(--ui-control-pressed-background)", "rgba(8,88,200,0.26)", "var(--ui-control-pressed-background)", "rgba(68,80,208,0.36)");
 all("--ui-readonly-text", "var(--ui-dim)");
 all("--ui-readonly-background", "transparent");
 all("--ui-readonly-border", "var(--app-border)");
@@ -317,7 +318,7 @@ all("--ui-reduced-motion-transition", "opacity 80ms linear");
 all("--simple-tab-pill-background", "var(--ui-accent-dim)");
 
 // ---- composite paint tokens used by the family widget files (widget CSS defines no tokens) ----
-q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.46), rgba(4,8,18,0.46))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(8,9,12,0.42), rgba(8,9,12,0.42))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
+q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.40), rgba(4,8,18,0.40))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(8,9,12,0.42), rgba(8,9,12,0.42))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
 // A card on the wallpaper (outside any shell): in glass dark its edge reaches 2:1 against the wallpaper and its fill is a little lighter.
 q("--ui-card-open-rim", "var(--ui-rim)", "var(--ui-rim)", "rgba(255,255,255,0.28)", "var(--ui-rim)");
 q("--ui-card-open-well", "var(--ui-well-layer)", "var(--ui-well-layer)", "linear-gradient(rgba(8,9,12,0.14), rgba(8,9,12,0.14))", "var(--ui-well-layer)");
@@ -415,5 +416,7 @@ for (const [k, body] of Object.entries(GLYPH)) q("--ui-glyph-" + k, ...FG.map(c 
 all("--ui-font-label", "var(--font-main)");
 q("--ui-label-plate", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
 q("--ui-control-selected-background", "rgba(27,55,76,0.57)", "rgba(177,208,248,0.52)", "var(--ui-accent-dim)", "var(--ui-accent-dim)");
+// A pressed plain or primary-less button. Dark configs: between rest and hover, with the selection edge; the darker common fill read as a text field.
+q("--ui-button-pressed-background", "rgba(47,50,59,0.55)", "var(--ui-control-pressed-background)", "rgba(255,255,255,0.13)", "var(--ui-control-pressed-background)");
 q("--ui-control-pressed-background", "rgba(3,7,15,0.59)", "rgba(190,203,222,0.88)", "var(--ui-state-pressed)", "rgba(192,197,212,0.90)");
 module.exports = { T, THEMES: ["liquid_dark", "liquid_light", "glass_dark", "glass_light"] };
