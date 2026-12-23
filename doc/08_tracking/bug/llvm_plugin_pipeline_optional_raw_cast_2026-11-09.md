@@ -36,6 +36,12 @@ Before evidence: `D:/dev/wt/lint-audit-evidence-20261109/release-build-nov9.log`
 lines1723 and3438. Successful validation requires the current Rust HIR test and
 the previously failing plugin file to compile in the actual Stage2 boundary.
 
+> Note, 2026-12-24: the row was closed without a new run of the Rust HIR test. Runs on a seed built from release
+> `4741e5d4982` (`seed-rel-4741e5d`, sha256 `3165b851551b`) replaced it: the reproducer 1 of 1, the prevention spec 2 of 2,
+> the accepted form and the refused form. They use the same cast check. They do not cover what only the Rust test asserts:
+> that the bound value has the type `i64`, that the `unsafe` block holds one statement, and that the production call uses
+> the raw binding. The last run of the Rust test was on 2026-12-07. The plugin file was compiled by Stage 2 `e5941fe64de1`.
+
 ## Verification Update (2026-12-07, Batch A1-V2, Linux ARM64)
 
 - Rust HIR test `cargo test -p simple-compiler --lib llvm_pipeline_optional_destination_keeps_narrow_unsafe_boundary`: 1/1 PASS (compiled and passed against `src/plugins/backend_llvm_lib/llvm_lib_translate_expr.spl`).
