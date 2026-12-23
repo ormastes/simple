@@ -2257,6 +2257,7 @@ emitted entry is `__simple_main`.
   sent through `ensure_option_handle`; `x.?` of a number asks `rt_is_some`, not `rt_is_present`.
 - A kept integer `x.?` is `T?` with a presence bit. The binder of `if val v = x.?` is the number:
   HIR gives its unknown type `Infer(0, 1)`, and the Let drops the `T?` (`binds_exists_payload_v1`).
+  Every reader of a Let type must take level 1 as "no annotation" like level 0: both use variable 0.
 - Do not turn elements into handles in the literal: text, `contains`, `==` and
   generic code take the word as the runtime has it, and all of them broke.
 - `??` after a slice takes the type of the container; HIR types it as one element.
