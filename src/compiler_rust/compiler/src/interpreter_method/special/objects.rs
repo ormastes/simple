@@ -421,7 +421,13 @@ pub fn handle_constructor_methods(
                 } else if positional_values.is_empty() {
                     None
                 } else {
-                    Some(Box::new(Value::Tuple(positional_values.clone())))
+                    let values = crate::interpreter::interpreter_call::bind_enum_payload(
+                        &enum_def,
+                        method,
+                        args,
+                        positional_values.clone(),
+                    )?;
+                    Some(Box::new(Value::Tuple(values)))
                 };
                 return Ok(Some(Value::Enum {
                     enum_name: class_name.to_string(),
@@ -517,7 +523,8 @@ pub fn handle_constructor_methods(
             } else if variant_values.is_empty() {
                 None
             } else {
-                Some(Box::new(Value::Tuple(variant_values)))
+                let values = crate::interpreter::interpreter_call::bind_enum_payload(&enum_def, method, args, variant_values)?;
+                Some(Box::new(Value::Tuple(values)))
             };
             return Ok(Some(Value::Enum {
                 enum_name: class_name.to_string(),
