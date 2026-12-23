@@ -1,6 +1,6 @@
 # Seed interpreter: a negative index in a write or in `remove`
 
-**Status:** OPEN (P1)
+**Status:** CLOSED on 2026-12-24, checked with a seed built from 2d6841e1801 (evidence/rel100_c21f_seed6_rows_2026-12-24.md).
 **Date:** 2026-12-23
 
 Measured with seed 471f3e4839dc in interpreter mode. The seed's JIT, rc.78 and native code are right for the write.
