@@ -1,6 +1,6 @@
 # Native code stores integer literals in a float array as raw integer bits
 
-**Status:** OPEN (P1)
+**Status:** VERIFICATION PENDING (P1)
 **Found:** 2026-12-23, review 74 of `work/rel100-typewarn-fix-c21f` (programs in the handover folder, `matrix74/`)
 
 ## What happens
@@ -31,7 +31,14 @@ A computed element as a tail (`fn b() -> [u8]: [200 * 2, 1]`) is 400 in the inte
 
 ## Repair
 
-Not done. Candidate: the store rule of decision 13 (a value that enters a float slot is the float value), extended to the elements and the fill of an array literal in every position.
+2026-12-23 (lane-b25): Fixed in `src/compiler/50.mir/mir_lowering_stmts.spl` and `src/compiler/50.mir/_MirLowering/function_lowering.spl`:
+
+- `hir_float_collection_literal`: handle `HirExprKind.ArrayRepeat` so `[3; 2]` and `return [200; 2]` convert unsuffixed integer fill literals to float literals for `[f64]` and `[f32]`.
+- `lower_expr_for_slot`: set `thread_cond_slot` and `expected_float_array_slot` for `HirTypeKind.Array(Float(_), _)` so `return if` and `return match` thread the float-array slot into every arm.
+- `lower_function`: add `fn_tail_into_float_array` and thread `tail_plain_expected` into `lower_block_expected` for `-> [f64]` / `-> [f32]` functions (plain tail, `if`/`elif` tail, `match` tail, fill tail, method tail).
+- `lower_block_expected`: add `tail_float_array_expected`, thread `expected_type` into desugared `Block` tails, wrap `slot_value` through `hir_float_collection_literal` before `int_slot_value_v1`, and try `lower_packed_f64_array_lit_v1` alongside `lower_packed_u8_array_lit_v1`.
+
+Regression test: `test/01_unit/compiler/mir/float_array_int_literal_native_spec.spl` + `test/fixtures/compiler/float_array_int_lit/main.spl`. Rebuilt Stage-2/native compiler verification and the non-blocking items above remain pending.
 
 ## Related
 
