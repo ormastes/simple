@@ -35,11 +35,20 @@ Also open:
 
 x86-64 bare-exec, still open after the third change:
 
-- **The gate limits a program's file calls, not a hostile program.** Programs
-  enter ring 3 with IOPL 3, so they can use I/O ports directly, disk controller
-  included, and mask interrupts. All x86-64 launches do: `arch_x86_64_enter_user_scalars` (every
-  authenticated launch), the bring-up launcher in `x86_64_fs_exec_ring3.spl`,
-  and `Scheduler` when it sets a user task's page table root.
+- FIXED: programs entered ring 3 with IOPL 3, so they could use every I/O port,
+  disk controller included, and mask interrupts. `rt_x86_enter_user_first` now
+  drops IOPL whatever the launcher passes. With IOPL 0 alone, ports 0-55 stayed
+  open: the TSS had its I/O map offset inside its own limit. The syscall entry
+  now also clears DF, TF, NT and AC, not only IF.
+  `check-simpleos-x86_64-user-port-io.shs` tries all 65536 ports.
+- **The gate still does not stop a hostile program: it can replace kernel code.**
+  Both loaders accept a segment at any address from 0x1000 up
+  (`_admit_raw_elf64`, `process_image.spl`), and `vmm_map_user_low_page` puts it
+  over the kernel's own pages in the program's page table. That table stays
+  active during a system call, so a program linked over the kernel's syscall
+  entry, fault handler or data runs its own code in ring 0. Found by reading,
+  not yet run. Refusing the kernel's range needs care: programs are linked at
+  0x400000 and 0x10000000, which a large kernel covers too.
 - The bring-up launcher gives its program the full file record and says so on
   serial. Only example kernels call it. `hello_world_ovmf_entry.spl` creates no
   task, so its program's file calls are refused.

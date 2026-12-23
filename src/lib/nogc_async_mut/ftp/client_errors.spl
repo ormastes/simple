@@ -1,0 +1,71 @@
+#![allow(primitive_api)] # a predicate on an error
+# One mapping from FTP outcomes to the FsError every RemoteFs reports.
+
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.common.ftp.reply.{FtpReply, ftp_reply_text}
+
+# FsError has no timeout variant: a stalled or unreachable peer is Transient
+# with this POSIX errno, and a lost connection is IoError with the next one.
+val _ETIMEDOUT: i32 = 110
+val _ECONNRESET: u32 = 104
+
+pub fn ftp_timeout_error() -> FsError:
+    FsError.Transient(code: _ETIMEDOUT)
+
+pub fn ftp_reset_error() -> FsError:
+    FsError.IoError(code: _ECONNRESET)
+
+pub fn ftp_error_is_timeout(error: FsError) -> bool:
+    match error:
+        case FsError.Transient(code): code == _ETIMEDOUT
+        case _: false
+
+fn _says_absent(t: text) -> bool:
+    t.contains("no such") or t.contains("not found") or t.contains("not exist") or t.contains("n't exist")
+
+fn _says_denied(t: text) -> bool:
+    t.contains("denied") or t.contains("permission") or t.contains("not permitted") or t.contains("not allowed")
+
+pub fn ftp_reply_says_absent(reply: FtpReply, path: text) -> bool:
+    """True when the refusal can only mean that `path` is not there. Servers
+    repeat the name, so a name like "not found.txt" leaves that open."""
+    if _says_absent(path.lower()):
+        return false
+    val t = ftp_reply_text(reply).lower()
+    reply.code == 550 and _says_absent(t) and not _says_denied(t) and not t.contains("access")
+
+# 550 and 553 cover missing files, permissions and more; only the text tells.
+fn _refused_path(said: text) -> FsError:
+    val t = said.lower()
+    if _says_absent(t):
+        return FsError.NotFound
+    if _says_denied(t):
+        return FsError.Permission
+    if t.contains("read-only") or t.contains("read only"):
+        return FsError.ReadOnly
+    if t.contains("exists"):
+        return FsError.AlreadyExists
+    if t.contains("not empty"):
+        return FsError.Busy
+    if t.contains("not a directory") or t.contains("is a directory") or t.contains("not a plain file"):
+        return FsError.InvalidArg
+    FsError.NotFound
+
+pub fn ftp_reply_error(reply: FtpReply) -> FsError:
+    """The FsError for a reply that is not the expected one."""
+    val code = reply.code
+    if code < 400:
+        return FsError.Corrupt                # a reply that fits no expected step
+    if code == 530 or code == 532 or code == 332 or (code >= 533 and code <= 536):
+        return FsError.Permission
+    if code == 550 or code == 553:
+        return _refused_path(ftp_reply_text(reply))
+    if code == 452 or code == 552:
+        return FsError.NoSpace
+    if code == 450:
+        return FsError.Busy
+    if code == 500 or code == 502 or code == 504:
+        return FsError.Unsupported
+    if code == 501 or code == 503:
+        return FsError.InvalidArg
+    if code < 500: FsError.Transient(code: code.to_i32()) else: FsError.IoError(code: code.to_u32())

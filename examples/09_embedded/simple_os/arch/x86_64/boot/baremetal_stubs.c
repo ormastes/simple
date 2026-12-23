@@ -79,7 +79,7 @@ static inline void io_wait(void)
  * first `syscall` (its exit) #UD'd into the recoverable-fault march. Programs
  * EFER.SCE, STAR (per the 5+1-entry GDT in crt0.s: kernel CS 0x08, user
  * 32-bit CS 0x18 | RPL3 = 0x1B), LSTAR = kernel_syscall_entry_asm, and
- * SFMASK = 0x200 (clear IF on entry). Returns the LSTAR target. */
+ * SFMASK (flags cleared on entry). Returns the LSTAR target. */
 uint64_t get_kernel_syscall_entry_addr(void);
 
 uint64_t rt_x86_install_syscall_entry_raw(void)
@@ -88,7 +88,9 @@ uint64_t rt_x86_install_syscall_entry_raw(void)
     rt_write_msr(0xC0000080u, efer | 1u);
     rt_write_msr(0xC0000081u, ((uint64_t)0x1B << 48) | ((uint64_t)0x08 << 32));
     rt_write_msr(0xC0000082u, get_kernel_syscall_entry_addr());
-    rt_write_msr(0xC0000084u, 0x200u);
+    /* TF, IF, DF, IOPL, NT, AC: a program must not choose the flags the kernel
+     * runs with (DF alone reverses every string copy). */
+    rt_write_msr(0xC0000084u, 0x47700u);
     return get_kernel_syscall_entry_addr();
 }
 
@@ -1466,7 +1468,8 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     return 0;
 }
 
-void rt_print_str(RuntimeValue str)
+/* Prints a text given as a tagged value. */
+static void print_text_value(RuntimeValue str)
 {
     if (IS_HEAP(str)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
@@ -1484,12 +1487,7 @@ void rt_print_str(RuntimeValue str)
     }
 }
 
-void rt_println_str(RuntimeValue str)
-{
-    rt_print_str(str);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
@@ -1499,12 +1497,12 @@ void rt_print_value(RuntimeValue val)
         serial_put_dec(DECODE_INT(val));
     } else if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_STRING) rt_print_str(val);
+        if (h && h->type == HEAP_STRING) print_text_value(val);
         else { serial_puts("<object>"); }
     } else {
         /* Try as raw pointer */
         RuntimeString *s = (RuntimeString *)(uintptr_t)val;
-        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) rt_print_str(val);
+        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) print_text_value(val);
         else serial_put_dec(val);
     }
 }
@@ -8571,9 +8569,7 @@ RuntimeValue rt_cli_print(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_println(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_cli_eprint(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_eprintln(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_eprint_str(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_eprint_value(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_eprintln_str(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_eprintln_value(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 int8_t rt_log_target_device_write_bytes(const char *ptr, int64_t len) {
     if (!ptr || len <= 0) return 0;
@@ -17185,10 +17181,11 @@ int64_t rt_x86_tss_init(void) {
 
     for (unsigned i = 0; i < sizeof(_kernel_tss); i++) _kernel_tss[i] = 0;
     /* TSS64 layout: RSP0 at byte offset 4; IOPB offset (u16) at byte 102.
-     * IOPB offset = 104 (== limit+1) means "no IO permission bitmap" — user
-     * port access is governed by RFLAGS.IOPL alone (the smokes run IOPL=3). */
+     * "No I/O permission bitmap" needs an IOPB offset past the limit. 104 is
+     * inside this 112-byte TSS: its zero bytes were a bitmap that opened ports
+     * 0-55, the interrupt controller included, to every ring-3 program. */
     *(volatile uint64_t *)(void *)(_kernel_tss + 4) = rsp0;
-    *(volatile uint16_t *)(void *)(_kernel_tss + 102) = 104;
+    *(volatile uint16_t *)(void *)(_kernel_tss + 102) = sizeof(_kernel_tss);
 
     uint64_t limit = sizeof(_kernel_tss) - 1;
     volatile uint8_t *d = gdt64_tss_desc;

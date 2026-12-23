@@ -1,6 +1,6 @@
 # TLS 1.2 helpers give wrong results or abort
 
-**Status:** open. **Severity:** P2 for plain use, P1 for anyone enabling the
+**Status:** fixed 2026-12-23 (seed evidence). **Severity was:** P2 for plain use, P1 for anyone enabling the
 TLS 1.2 path. **Lane:** reproduced with the Rust seed (interpreter and JIT) in
 a review; native not tested.
 
@@ -11,5 +11,17 @@ In `src/lib/nogc_sync_mut/tls/`:
 
 None of this is new. Servers should keep TLS in a proxy meanwhile.
 
-**Fix:** RFC 4231 vectors for `hmac_sha384` and a TLS 1.2 PRF vector for the
-hex path, then repair or delete the duplicates of `std.common.crypto`.
+**Causes and fix:** the module had its own SHA-384 that rotated with an
+arithmetic shift and carried wrong H0 and H7 constants; it now calls
+`std.common.crypto.sha512`. `to_bytes`, `starts_with`, `contains` and
+`char_at` indexed text as a byte list, which yields text, not numbers. Both
+HMACs left a hashed long key unpadded. Vectors (FIPS 180-4, RFC 4231, TLS 1.2
+PRF): `test/01_unit/lib/nogc_sync_mut/tls/tls12_key_derivation_spec.spl`.
+
+**Still true:** `tls_prf` is SHA-256 only, and the server side offers one suite,
+RSA key exchange with AES-128-GCM, which has no forward secrecy. That
+server (`src/lib/nogc_async_mut/io/tls_handshake.spl`, step 7) also sends an
+alert as soon as RSA decryption fails, a padding oracle; RFC 5246 7.4.7.1 asks
+for a random pre-master secret instead. Keep TLS in a proxy.
+`std.common.crypto.tls12_prf` has both PRFs; delegating to it would remove this
+copy.

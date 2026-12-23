@@ -1,8 +1,8 @@
 #!/bin/sh
 # seed-freshness.shs - shared fail-closed seed freshness check for AOT gates.
 # Bug: checked_in_seed_stale_vs_release_miscompiles_aot_2026-11-06 (owner decision).
-# A seed built before compiler changes in the tree miscompiles AOT output, so
-# AOT-producing gates must refuse a seed older than the source they compile.
+# A seed built from older Rust or C runtime source can miscompile AOT output, so
+# AOT-producing gates must refuse a seed that was built from other seed source.
 #
 # Usage (source it):  . "$(dirname "$0")/lib/seed-freshness.shs"
 #                     seed_freshness_require "$SEED_BIN" || exit 1
@@ -18,12 +18,16 @@ seed_freshness_verdict() {
         ""|unknown) echo "seed build commit unknown (seed lacks build-commit info)"; return 1 ;;
     esac
     git -C "$_repo" cat-file -e "$_sc^{commit}" 2>/dev/null || { echo "seed commit $_sc not present in repo"; return 1; }
-    git -C "$_repo" merge-base --is-ancestor "$_sc" HEAD 2>/dev/null || { echo "seed commit $_sc is not an ancestor of HEAD"; return 1; }
-    _chg=$(git -C "$_repo" diff --name-only "$_sc" HEAD -- src/compiler_rust src/compiler 2>/dev/null | head -3 | tr '\n' ' ')
+    # The seed is built from src/compiler_rust and the C runtime. It reads Simple source at run time, so that is
+    # never stale. The source is compared and not the ancestry: a seed from a sibling worktree with the same source
+    # is the same seed.
+    _chg=$(git -C "$_repo" diff --name-only "$_sc" HEAD -- src/compiler_rust src/runtime \
+        ':(exclude)src/runtime/*.spl' ':(exclude)src/runtime/*.md' 2>/dev/null) || { echo "cannot compare seed commit $_sc with HEAD"; return 1; }
+    _chg=$(printf '%s\n' "$_chg" | head -3 | tr '\n' ' ' | sed 's/ *$//')
     if [ -n "$_chg" ]; then
-        echo "seed built at $_sc predates compiler changes since (e.g. $_chg)"; return 1
+        echo "seed built at $_sc has other seed source than HEAD (e.g. $_chg)"; return 1
     fi
-    echo "seed commit $_sc has no compiler changes up to HEAD"; return 0
+    echo "seed commit $_sc has the seed source of HEAD"; return 0
 }
 
 # seed_freshness_require <seed_bin> [repo_dir]
@@ -38,7 +42,7 @@ seed_freshness_require() {
         echo "seed-freshness: OVERRIDDEN ($SIMPLE_SEED_STALE_OVERRIDE): $_why" >&2
         return 0
     fi
-    echo "seed-freshness: FAIL - $_why. Rebuild the seed from HEAD, or set SIMPLE_SEED_STALE_OVERRIDE=<reason> (recorded)." >&2
+    echo "seed-freshness: FAIL - $_why. Rebuild the seed from HEAD (touch src/compiler_rust/driver/build.rs first, so that it records the new commit), or set SIMPLE_SEED_STALE_OVERRIDE=<reason> (recorded)." >&2
     return 1
 }
 
@@ -65,9 +69,20 @@ seed_freshness_selftest() {
     git -C "$_t" -c user.email=a@b -c user.name=t commit -q -m docs
     _f=0
     seed_freshness_verdict "$_c0" "$_t" >/dev/null || { echo "FAIL fresh(docs-only)"; _f=1; }
-    echo a > "$_t/src/compiler/a.spl"; git -C "$_t" add -A
-    git -C "$_t" -c user.email=a@b -c user.name=t commit -q -m comp
-    seed_freshness_verdict "$_c0" "$_t" >/dev/null && { echo "FAIL stale passed"; _f=1; }
+    echo a > "$_t/src/compiler/a.spl"; mkdir -p "$_t/src/runtime"; echo a > "$_t/src/runtime/a.spl"; git -C "$_t" add -A
+    git -C "$_t" -c user.email=a@b -c user.name=t commit -q -m simple-source
+    seed_freshness_verdict "$_c0" "$_t" >/dev/null || { echo "FAIL fresh(Simple source only)"; _f=1; }
+    _c1=$(git -C "$_t" -c user.email=a@b -c user.name=t commit-tree "HEAD^{tree}" -m sibling)
+    seed_freshness_verdict "$_c1" "$_t" >/dev/null || { echo "FAIL fresh(sibling commit, same seed source)"; _f=1; }
+    _c3=$(git -C "$_t" rev-parse HEAD)
+    echo a > "$_t/src/runtime/a.c"; git -C "$_t" add -A
+    git -C "$_t" -c user.email=a@b -c user.name=t commit -q -m runtime
+    seed_freshness_verdict "$_c3" "$_t" >/dev/null && { echo "FAIL stale C runtime passed"; _f=1; }
+    _c2=$(git -C "$_t" rev-parse HEAD)
+    mkdir -p "$_t/src/compiler_rust"; echo a > "$_t/src/compiler_rust/a.rs"; git -C "$_t" add -A
+    git -C "$_t" -c user.email=a@b -c user.name=t commit -q -m seed
+    seed_freshness_verdict "$_c2" "$_t" >/dev/null && { echo "FAIL stale Rust source passed"; _f=1; }
+    seed_freshness_verdict "$_c1" "$_t" >/dev/null && { echo "FAIL sibling with other seed source passed"; _f=1; }
     seed_freshness_verdict "unknown" "$_t" >/dev/null && { echo "FAIL unknown passed"; _f=1; }
     seed_freshness_verdict "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "$_t" >/dev/null && { echo "FAIL missing commit passed"; _f=1; }
     printf '#!/bin/sh\necho "build-commit: %s"\n' "$_c0" > "$_t/fakeseed"; chmod +x "$_t/fakeseed"
@@ -78,7 +93,7 @@ seed_freshness_selftest() {
     seed_freshness_require_compiled_bin "$_t/nocommitseed" "$_t" 2>/dev/null || { echo "FAIL compiled_bin skip for non-seed"; _f=1; }
     seed_freshness_require_compiled_bin "$_t/fakeseed" "$_t" 2>/dev/null && { echo "FAIL compiled_bin stale passed"; _f=1; }
     rm -rf "$_t"
-    if [ "$_f" -eq 0 ]; then echo "PASS - 9 selftest check(s)"; return 0; fi
+    if [ "$_f" -eq 0 ]; then echo "PASS - 13 selftest check(s)"; return 0; fi
     echo "FAIL - selftest"; return 1
 }
 

@@ -34,7 +34,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 | 1580 | FAT32 power-loss recovery | done in QEMU | All 141 power-cut states recover (see below). |
 | 1581 | Performance (now tracked in simple-os) | 1–3 days | Record boot, rendering and I/O results against release criteria. |
 | 1582 | Defensive security (now tracked in simple-os) | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
-| 1583 | Release CI | 0.5–2 days | Obtain a clean structural and contract check on the release candidate. |
+| 1583 | Release CI | 0.5–2 days | Obtain a clean structural and contract check on the release candidate. The file-type check passes since 2026-12-23: the owner accepted the 241 existing Python and shell scripts for 1.0.0, and a new or edited one still fails. A full passing run is still needed. |
 
 ## ARM64 guest result (TODO 1576)
 

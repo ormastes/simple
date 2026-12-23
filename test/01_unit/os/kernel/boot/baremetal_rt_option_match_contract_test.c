@@ -68,6 +68,15 @@ int main(void)
     CHECK(rt_is_none_variant(named));
     CHECK(rt_unwrap_or_self(named) == named);
     CHECK(rt_enum_id(named) == 77 && rt_enum_discriminant(named) == 5 && rt_enum_payload(named) == table);
+#ifdef PINS_PAYLOAD
+    /* arm64 frees a text that nothing pinned, so both constructors pin theirs. */
+    pinned = 0;
+    rt_enum_new_none(77, 5, table);
+    CHECK(pinned == table);
+    pinned = 0;
+    rt_enum_new(77, 5, table);
+    CHECK(pinned == table);
+#endif
 
     return failures ? 1 : 0;
 }
