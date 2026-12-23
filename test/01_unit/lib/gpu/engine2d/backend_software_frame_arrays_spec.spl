@@ -1,0 +1,168 @@
+"""Software Backend Array Bytes Per Frame
+
+@tag: gpu, engine2d, software, damage, memory
+@cover src/lib/gc_async_mut/gpu/engine2d/backend_software.spl 20%
+
+A compiled program copies a whole array at `var x = self.field` and never frees
+the copy. A frame must not leave a surface, a row per filled span or an image
+row behind. Counts array buffers (`heap_array_capacity_bytes`); the interpreter
+owns arrays by value, there the byte limits hold without saying anything.
+"""
+# @req: REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+
+fn surface(simd: bool) -> SoftwareBackend:
+    var b = if simd: SoftwareBackend.create_cpu_simd() else: SoftwareBackend.create()
+    b.init(640, 400)
+    b.clear(0xff101820u32)
+    b.draw_rect_filled(10, 10, 200, 90, 0xff3050a0u32)
+    b
+
+fn differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return -1
+    var n: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn shade(i: i32) -> u32:
+    0xff000000u32 | ((i * 37 + 5) as u32)
+
+fn damaged_frames(b: SoftwareBackend, frames: i32) -> i64:
+    """Array bytes that one small-damage frame leaves behind."""
+    b.read_pixels_damaged(16)
+    b.present()
+    val before: i64 = heap_array_capacity_bytes()
+    var i = 0
+    while i < frames:
+        b.draw_rect_filled(20 + i, 30, 24, 24, shade(i))
+        b.read_pixels_damaged(16)
+        b.present()
+        i = i + 1
+    val kept: i64 = (heap_array_capacity_bytes() - before) / (frames as i64)
+    print "kept per damaged frame: {kept}"
+    kept
+
+fn wrong_pixels_over_frames(b: SoftwareBackend, frames: i32) -> i64:
+    """Pixels of the kept mirror that differ from a full read, all frames."""
+    var wrong: i64 = 0
+    var i = 0
+    while i < frames:
+        b.draw_rect_filled(20 + i * 9, 30 + i * 5, 24, 24, shade(i))
+        b.draw_rect_filled(600 - i * 3, 380, 30, 10, shade(i + 50))
+        val shown = b.read_pixels_damaged(16)
+        val diff = differing(shown, b.read_pixels())
+        if diff != 0:
+            wrong = wrong + (if diff < 0: 1000000 else: diff)
+        b.present()
+        i = i + 1
+    wrong
+
+fn filled_rows(b: SoftwareBackend, rows: i32, colours: i32) -> i64:
+    """Array bytes that one filled row of 640 pixels leaves behind."""
+    b.sw_fill_raw_span(0, 640, shade(0))
+    val before: i64 = heap_array_capacity_bytes()
+    var i = 0
+    while i < rows:
+        b.sw_fill_raw_span(i * 640, 640, shade(i % colours))
+        i = i + 1
+    val kept: i64 = (heap_array_capacity_bytes() - before) / (rows as i64)
+    print "kept per filled row, {colours} colours: {kept}"
+    kept
+
+fn wrong_rows(b: SoftwareBackend, rows: i32, colours: i32) -> i64:
+    val px = b.read_pixels()
+    var wrong: i64 = 0
+    var i = 0
+    while i < rows * 640:
+        if px[i] != shade((i / 640) % colours):
+            wrong = wrong + 1
+        i = i + 1
+    wrong
+
+fn picture(w: i32, h: i32) -> [u32]:
+    var px: [u32] = [0u32; w * h]
+    var i = 0
+    while i < w * h:
+        px[i] = shade(i)
+        i = i + 1
+    px
+
+fn scaled(b: SoftwareBackend, src: [u32], sw: i32, sh: i32, dw: i32, dh: i32) -> i64:
+    """Array bytes that one scaled image leaves behind."""
+    b.draw_image_scaled(3, 2, dw, dh, sw, sh, src)
+    val before: i64 = heap_array_capacity_bytes()
+    var i = 0
+    while i < 4:
+        b.draw_image_scaled(3, 2, dw, dh, sw, sh, src)
+        i = i + 1
+    val kept: i64 = (heap_array_capacity_bytes() - before) / 4
+    print "kept per scaled image {sw}x{sh} to {dw}x{dh}: {kept}"
+    kept
+
+fn wrong_scaled(b: SoftwareBackend, sw: i32, sh: i32, dw: i32, dh: i32) -> i64:
+    """Pixels of the drawn image that differ from the nearest source pixel."""
+    val px = b.read_pixels()
+    var wrong: i64 = 0
+    var y = 0
+    while y < dh:
+        var x = 0
+        while x < dw:
+            val from = (y * sh / dh) * sw + x * sw / dw
+            if px[(y + 2) * 640 + x + 3] != shade(from):
+                wrong = wrong + 1
+            x = x + 1
+        y = y + 1
+    wrong
+
+describe "a damaged read of the software surface":
+    it "leaves no copy of the surface behind":
+        val kept = damaged_frames(surface(false), 10)
+        expect(kept < 65536).to_equal(true)
+        expect(kept >= 0).to_equal(true)
+
+    it "equals a full read in every frame":
+        val b = surface(false)
+        b.read_pixels_damaged(16)
+        b.present()
+        expect(wrong_pixels_over_frames(b, 12)).to_equal(0)
+
+    it "equals a full read after the mirror was dropped":
+        val b = surface(false)
+        b.read_pixels_damaged(16)
+        b.present()
+        b.invalidate_damage_mirror()
+        expect(wrong_pixels_over_frames(b, 3)).to_equal(0)
+
+describe "rows filled with one colour":
+    it "leave no copy of the row behind":
+        val b = surface(true)
+        expect(filled_rows(b, 200, 1) < 256).to_equal(true)
+        expect(wrong_rows(b, 200, 1)).to_equal(0)
+
+    it "leave none behind when the colour changes":
+        val b = surface(true)
+        expect(filled_rows(b, 200, 3) < 256).to_equal(true)
+        expect(wrong_rows(b, 200, 3)).to_equal(0)
+
+describe "a scaled image":
+    it "leaves neither the image nor its rows behind":
+        val b = surface(false)
+        val src = picture(100, 80)
+        expect(scaled(b, src, 100, 80, 300, 200) < 512).to_equal(true)
+        expect(wrong_scaled(b, 100, 80, 300, 200)).to_equal(0)
+        expect(differing(src, picture(100, 80))).to_equal(0)
+
+    it "leaves none behind when it is as large as the surface":
+        val b = surface(false)
+        val src = picture(640, 400)
+        expect(scaled(b, src, 640, 400, 320, 200) < 512).to_equal(true)
+        expect(wrong_scaled(b, 640, 400, 320, 200)).to_equal(0)
+        expect(differing(src, picture(640, 400))).to_equal(0)
