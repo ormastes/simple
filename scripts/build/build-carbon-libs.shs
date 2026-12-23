@@ -1645,35 +1645,41 @@ EOF
     fi
     printf '%s\n' "$_vf" | grep -q 'invalid semver' || fail_verdict "selftest invalid version verdict: $_vf"
 
-    # Fail-closed verdicts: each fixture sidecar breaks the run at a fixed point.
-    # The gate must answer ERROR (rc 2, or 143 after TERM) and never print PASS.
-    _fc_dig="1$(printf '\t%064d\t%064d\t%064d' 1 2 3)"
+    # Fail-closed verdicts: each fixture breaks the run at a fixed point and must
+    # end in the ERROR of its own guard (rc 2, or 143 after TERM), never in PASS.
     printf '#!/bin/sh\nkill -TERM "$(cat "%s/gate.pid")"\nexit 1\n' "$_t" > "$_t/sc_interrupted"
-    # shellcheck disable=SC2016 # expanded by the fixture sidecar
-    _fc_work='for _a in "$@"; do _w=${_a%/exports.raw}; done'
-    printf '#!/bin/sh\n%s\nrm -f "$_w/plan.tsv"; mkdir -p "$_w/plan.tsv"\nprintf "%%s\\n" "%s"\n' "$_fc_work" "$_fc_dig" > "$_t/sc_empty-pack-count"
     printf '#!/bin/sh\necho truncated\n' > "$_t/sc_child-digest"
-    printf '#!/bin/sh\n%s\nmkdir -p "$_w/gfiles"\nexit 1\n' "$_fc_work" > "$_t/sc_child-base-digest"
-    chmod +x "$_t"/sc_*
+    # shellcheck disable=SC2016 # expanded by the fixture sidecar
+    printf '#!/bin/sh\n%s\nmkdir -p "$_w/gfiles"\nexit 1\n' \
+        'for _a in "$@"; do _w=${_a%/exports.raw}; done' > "$_t/sc_child-base-digest"
+    # No sidecar for the empty plan: an awk in front of the real one empties the
+    # plan table just before its rows are counted.
+    mkdir -p "$_t/empty_bin"
+    cat > "$_t/empty_bin/awk" <<EOF
+#!/bin/sh
+case "\$*" in *'NR+0'*/plan.tsv) for _a in "\$@"; do :; done; : > "\$_a" ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+    chmod +x "$_t"/sc_* "$_t/empty_bin/awk"
     _fc_bad=""
     for _fc in interrupted empty-pack-count child-digest child-base-digest; do
-        set --
-        if [ "$_fc" = child-base-digest ]; then
-            # An unbumped interface change must not pass as a cold build.
-            set -- --base HEAD
-            printf 'pub fn base_id(x: i64) -> i64: x\n' > "$_r/src/lib/common/mod.spl"
-        fi
-        # shellcheck disable=SC2016 # expanded by the child shell
-        _fc_out=$(sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$_t/gate.pid" "$0" \
-            --check-versions --root "$_r" --sidecar-bin "$_t/sc_$_fc" "$@" 2>/dev/null)
-        _fc_rc=$?
-        _fc_last=$(printf '%s\n' "$_fc_out" | tail -n 1)
-        _fc_want=2
-        [ "$_fc" = interrupted ] && _fc_want=143
-        case "$_fc_rc:$_fc_last" in
-            "$_fc_want:ERROR — "*) ;;
-            *) _fc_bad="$_fc_bad [$_fc rc=$_fc_rc: $_fc_last]" ;;
+        _fc_path=$PATH
+        case "$_fc" in
+            interrupted) _fc_want="143:ERROR — interrupted by a signal; nothing was verified" ;;
+            empty-pack-count)
+                _fc_path="$_t/empty_bin:$PATH"
+                _fc_want="2:ERROR — only 0 of 3 pack(s) planned; nothing was verified" ;;
+            child-digest) _fc_want="2:ERROR — cannot compute simple_common digests; nothing was verified" ;;
+            child-base-digest)
+                # An unbumped interface change must not pass as a cold build.
+                printf 'pub fn base_id(x: i64) -> i64: x\n' > "$_r/src/lib/common/mod.spl"
+                _fc_want="2:ERROR — cannot compute base simple_common digests; nothing was verified" ;;
         esac
+        # shellcheck disable=SC2016 # expanded by the child shell
+        _fc_out=$(PATH="$_fc_path" sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$_t/gate.pid" "$0" \
+            --check-versions --root "$_r" --base HEAD --sidecar-bin "$_t/sc_$_fc" 2>/dev/null)
+        _fc_got="$?:$(printf '%s\n' "$_fc_out" | tail -n 1)"
+        [ "$_fc_got" = "$_fc_want" ] || _fc_bad="$_fc_bad [$_fc: got $_fc_got, want $_fc_want]"
         case "$_fc_out" in *"PASS — "*) _fc_bad="$_fc_bad [$_fc printed PASS]" ;; esac
     done
     printf 'pub fn base_id() -> i64: 1\n' > "$_r/src/lib/common/mod.spl"
