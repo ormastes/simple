@@ -2509,10 +2509,10 @@ impl<M: Module> CodegenBackend<M> {
                 if let Some(&raw_init) = global_init_values.get(name) {
                     // Module-global slots hold *raw* values, not tag-boxed RuntimeValues:
                     // a typed BOOL is loaded as a raw i8 (see GlobalLoad in
-                    // codegen/instr/mod.rs + types_util::type_id_to_cranelift), and an
-                    // ANY-typed slot is loaded as a plain i64 and branched on directly.
-                    // `module_pass::bool_global_init` therefore now captures bool literals
-                    // as raw 0/1 for every declared type, so this untag is a no-op
+                    // codegen/instr/mod.rs + types_util::type_id_to_cranelift). The slot of
+                    // an `any` or an optional scalar holds a tagged word, which
+                    // `module_pass::const_slot_word` has made. A BOOL slot gets raw 0/1
+                    // from `module_pass::bool_global_init`, so this untag is a no-op
                     // backstop for any other producer that still hands us a tag-boxed
                     // (TAG_SPECIAL 0b011 | payload<<3) bool. It stays gated on
                     // TypeId::BOOL on purpose: for an untyped slot a tagged `true` (11)

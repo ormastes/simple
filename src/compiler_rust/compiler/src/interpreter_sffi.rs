@@ -11,7 +11,7 @@ use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-use simple_parser::ast::{ClassDef, Expr, FunctionDef, Node, Type, Visibility};
+use simple_parser::ast::{ClassDef, EnumDef, Expr, FunctionDef, Node, Type, Visibility};
 use simple_parser::token::Span;
 use simple_runtime::value::diagram_sffi;
 
@@ -39,6 +39,10 @@ thread_local! {
 
     /// Impl block methods
     static INTERP_IMPL_METHODS: RefCell<ImplMethods> = RefCell::new(HashMap::new());
+
+    /// Names of `INTERP_ENUMS` by runtime identity, built on first use for
+    /// the definition generation it carries.
+    static INTERP_ENUM_NAMES: RefCell<(u64, HashMap<u32, String>)> = RefCell::new((0, HashMap::new()));
 
     /// Generation of the definition maps currently installed on this thread.
     static INTERP_STATE_GENERATION: RefCell<u64> = const { RefCell::new(0) };
@@ -204,6 +208,34 @@ pub(crate) fn interp_enum_variant_index(name: &str, variant: &str) -> Option<u32
             simple_runtime::value::declared_variant_discriminant(def.variants.iter().map(|v| v.name.as_str()), variant)
         })
     })
+}
+
+/// The enum the hybrid interpreter knows as `name`.
+pub(crate) fn interp_enum_definition(name: &str) -> Option<Arc<EnumDef>> {
+    INTERP_ENUMS.with(|enums| enums.borrow().get(name).cloned())
+}
+
+/// The enum the hybrid interpreter knows under this runtime identity.
+pub(crate) fn interp_enum_by_runtime_id(enum_id: u32) -> Option<(String, Arc<EnumDef>)> {
+    let generation = INTERP_STATE_GENERATION.with(|g| *g.borrow());
+    let name = INTERP_ENUM_NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        if names.0 != generation {
+            let mut sorted: Vec<String> = INTERP_ENUMS.with(|enums| enums.borrow().keys().cloned().collect());
+            // Two names with one identity: the first one wins, as in `rt_enum_new_fn`.
+            sorted.sort_by(|a, b| b.cmp(a));
+            *names = (
+                generation,
+                sorted
+                    .into_iter()
+                    .map(|name| (crate::codegen::shared::enum_runtime_type_id(&name), name))
+                    .collect(),
+            );
+        }
+        names.1.get(&enum_id).cloned()
+    })?;
+    let def = interp_enum_definition(&name)?;
+    Some((name, def))
 }
 
 /// Clear interpreter state
@@ -616,6 +648,33 @@ fn report_unbacked_extern(name: &str, argc: usize) -> ! {
     std::process::exit(1);
 }
 
+/// End the program for an error of an interpreted Simple function that compiled
+/// code called.
+///
+/// The call has no error channel back into compiled code. Answering nil let the
+/// program go on with a wrong value and exit 0 after a failed `assert`, a
+/// division by zero or an index out of range. The text and the exit code are
+/// those of the interpreter lane.
+fn end_program_with_interpreted_error(error: &CompileError) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "error: {error}");
+    let _ = err.flush();
+    drop(err);
+    // Leaves only the sandboxed call, not the host, when that is what runs.
+    simple_runtime::sandbox_exit::before_fatal();
+    std::process::exit(1);
+}
+
+/// End the program when an argument or the result of the call of `name` has no
+/// form on the other side of the bridge.
+fn end_program_on_bridge_error(name: &str) {
+    if let Some(message) = crate::runtime_bridge::take_bridge_error() {
+        end_program_with_interpreted_error(&CompileError::semantic(format!("call of `{name}`: {message}")));
+    }
+}
+
 /// Internal handler for rt_interp_call.
 ///
 /// This is registered with the runtime via `init_interpreter_handlers()`.
@@ -655,20 +714,24 @@ unsafe extern "C" fn interp_call_handler(
     }
 
     // Convert arguments from RuntimeValue to interpreter Value
+    crate::runtime_bridge::take_bridge_error();
     let args: Vec<Value> = if argc > 0 && !argv.is_null() {
         let arg_slice = std::slice::from_raw_parts(argv, argc as usize);
         arg_slice.iter().map(|rv| runtime_to_value(*rv)).collect()
     } else {
         vec![]
     };
+    end_program_on_bridge_error(name);
 
     // Look up and call the function
+    let is_interpreted_function = std::cell::Cell::new(false);
     let result = with_interp_state(|mut env, funcs, classes, enums, impl_methods| {
         if runtime_only.is_some() {
             crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
                 name, &args, env, funcs, classes, enums, impl_methods,
             )
         } else if let Some(func) = funcs.get(name).cloned() {
+            is_interpreted_function.set(true);
             call_interpreted_function(&func, args.clone(), env, funcs, classes, enums, impl_methods)
         } else if name.starts_with("rt_host_gpu_lane_") {
             match name {
@@ -786,7 +849,10 @@ unsafe extern "C" fn interp_call_handler(
     match result {
         Ok(value) => {
             UNBACKED_EXTERN.with(|f| f.set(false));
-            value_to_runtime(&value)
+            crate::runtime_bridge::take_bridge_error();
+            let result = value_to_runtime(&value);
+            end_program_on_bridge_error(name);
+            result
         }
         Err(e) => {
             tracing::error!("rt_interp_call error: {:?}", e);
@@ -829,6 +895,9 @@ unsafe extern "C" fn interp_call_handler(
                 || format!("{e:?}").contains(&format!("unknown extern function: {name}\""));
             if unbacked {
                 report_unbacked_extern(name, args.len());
+            }
+            if is_interpreted_function.get() {
+                end_program_with_interpreted_error(&e);
             }
             simple_runtime::RuntimeValue::NIL
         }

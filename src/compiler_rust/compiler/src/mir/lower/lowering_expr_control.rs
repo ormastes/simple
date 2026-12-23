@@ -110,6 +110,20 @@ impl<'a> MirLowerer<'a> {
         Ok(result)
     }
 
+    /// Box the plain scalar arm of a join whose type is an optional scalar
+    /// (`if c: nil else: 3` is `i64?`): the raw word 3 is the nil word.
+    /// An `any` join is not covered: seed_any_join_raw_scalar_arm_2026-12-23.
+    fn box_scalar_join_arm(&mut self, join_ty: TypeId, arm_ty: TypeId, value: VReg) -> MirLowerResult<VReg> {
+        let optional_scalar = matches!(
+            self.type_registry.and_then(|types| types.get(join_ty)),
+            Some(crate::hir::HirType::Pointer { inner, .. }) if Self::is_raw_scalar_type(*inner)
+        );
+        if !optional_scalar {
+            return Ok(value);
+        }
+        self.box_scalar_for_tagged_slot(join_ty, arm_ty, value)
+    }
+
     pub(super) fn lower_if_expr(
         &mut self,
         condition: &HirExpr,
@@ -174,6 +188,7 @@ impl<'a> MirLowerer<'a> {
         // stored into a raw-scalar merge slot must be decoded, exactly like a
         // return/val slot; otherwise a boxed FALSE reads as true under the JIT.
         let then_value = self.unbox_scalar_for_raw_slot(expr_ty, then_branch.ty, then_raw)?;
+        let then_value = self.box_scalar_join_arm(expr_ty, then_branch.ty, then_value)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Store {
@@ -204,7 +219,10 @@ impl<'a> MirLowerer<'a> {
             (ev, None, false)
         };
         let else_value = match else_branch {
-            Some(else_expr) => self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_raw)?,
+            Some(else_expr) => {
+                let value = self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_raw)?;
+                self.box_scalar_join_arm(expr_ty, else_expr.ty, value)?
+            }
             None => else_raw,
         };
         self.with_func(|func, current_block| {
@@ -370,6 +388,7 @@ impl<'a> MirLowerer<'a> {
                 (Some(_), _) => None,
             });
             all_scalar_ok &= self.confirm_scalar_option_expr_for_slot(arm_body, v, result_ty, true)?;
+            let v = self.box_scalar_join_arm(result_ty, arm_body.ty, v)?;
             self.with_func(|func, current_block| {
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Store {
@@ -393,6 +412,7 @@ impl<'a> MirLowerer<'a> {
             (Some(_), _) => None,
         });
         all_scalar_ok &= self.confirm_scalar_option_expr_for_slot(default, v, result_ty, true)?;
+        let v = self.box_scalar_join_arm(result_ty, default.ty, v)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Store {

@@ -3,9 +3,11 @@
 //! This module provides conversion functions between RuntimeValue (used by compiled code)
 //! and interpreter Value types. It also provides conversions through BridgeValue.
 
+use simple_parser::ast::{EnumDef, EnumField, Type};
 use simple_runtime::RuntimeValue;
 
 use crate::codegen::shared::enum_runtime_type_id;
+use crate::interpreter::interpreter_extern::enum_sffi::{enum_by_runtime_id, enum_definition};
 use crate::value::Value;
 use crate::value_bridge::{bridge_tags, BridgeValue};
 
@@ -71,6 +73,7 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         Value::Float32(f) => RuntimeValue::from_float(*f as f64),
         Value::Bool(b) => RuntimeValue::from_bool(*b),
         Value::Str(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
+        Value::StrBytes(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
         Value::Symbol(s) => simple_runtime::value::rt_string_new(s.as_ptr(), s.len() as u64),
         Value::Array(items) | Value::FrozenArray(items) => values_to_runtime_array(items.iter()),
         Value::FixedSizeArray { data, .. } => values_to_runtime_array(data.iter()),
@@ -114,12 +117,19 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
             let enum_id = enum_runtime_type_id(enum_name);
             let discriminant =
                 crate::interpreter::interpreter_extern::enum_sffi::interpreter_enum_discriminant(enum_name, variant);
+            // Only a user enum has a declaration; Option and Result do not.
+            let def = (enum_id >= 2).then(|| enum_definition(enum_name)).flatten();
+            let fields = def
+                .as_ref()
+                .and_then(|def| def.variants.iter().find(|candidate| candidate.name == *variant))
+                .and_then(|variant| variant.fields.as_deref())
+                .unwrap_or_default();
             simple_runtime::value::register_enum_display_name(
                 enum_id,
                 discriminant,
                 enum_name,
                 variant,
-                u32::from(payload.is_some()),
+                (fields.len() as u32).max(u32::from(payload.is_some())),
             );
             // A user variant named `None` carries the stamp a compiled
             // constructor gives it (`enum_constructor_symbol`).
@@ -128,11 +138,24 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
             } else {
                 simple_runtime::value::rt_enum_new
             };
-            new_enum(
-                enum_id,
-                discriminant,
-                payload.as_deref().map_or(RuntimeValue::NIL, value_to_runtime),
-            )
+            let raw_f64 = def.as_ref().is_some_and(|def| stores_raw_f64(def, fields));
+            let payload = match payload.as_deref() {
+                None => RuntimeValue::NIL,
+                // Several fields are an array in compiled code, not a tuple.
+                Some(Value::Tuple(parts)) if fields.len() > 1 => values_to_runtime_array(parts.iter()),
+                Some(value @ (Value::Float(_) | Value::Float32(_) | Value::Int(_))) if raw_f64 => {
+                    let number = match value {
+                        Value::Float(number) => *number,
+                        Value::Float32(number) => f64::from(*number),
+                        Value::Int(number) => *number as f64,
+                        _ => unreachable!("only numbers reach this arm"),
+                    };
+                    simple_runtime::value::rt_enum_register_raw_f64_payload(enum_id, discriminant);
+                    RuntimeValue::from_raw(number.to_bits())
+                }
+                Some(value) => value_to_runtime(value),
+            };
+            new_enum(enum_id, discriminant, payload)
         }
         // A Dict must marshal to a real native `RuntimeDict` heap object (not
         // NIL) so a composite (Dict/Map) return value that is forced through
@@ -170,9 +193,14 @@ fn value_to_runtime_inner(v: &Value) -> RuntimeValue {
         Value::ClassInstance(instance) => object_bridge::class_to_runtime(instance),
         // A trait object is not unwrapped here: rebuilding it on the way back
         // would need the trait name, which the object layout does not carry.
-        // It stays an explicit, documented NIL rather than a silent wildcard.
-        Value::TraitObject { .. } => RuntimeValue::NIL,
-        _ => RuntimeValue::NIL,
+        // Like every other value without a compiled form it is an error.
+        other => {
+            record_bridge_error(format!(
+                "a value of the type {} cannot cross out of the interpreter",
+                other.type_name()
+            ));
+            RuntimeValue::NIL
+        }
     }
 }
 
@@ -197,6 +225,26 @@ thread_local! {
     static TO_VALUE_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The first value on this thread that became nil because it has no form
+    /// on the other side, in either direction.
+    static BRIDGE_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Take the message of a value that could not be converted since the last call.
+pub(crate) fn take_bridge_error() -> Option<String> {
+    BRIDGE_ERROR.with(|error| error.borrow_mut().take())
+}
+
+/// Record a value that has no form on the other side. The nil that takes its
+/// place must not reach a program: `interp_call_handler` ends it.
+fn record_bridge_error(message: String) {
+    tracing::error!("interpreter bridge: {message}");
+    BRIDGE_ERROR.with(|error| {
+        error.borrow_mut().get_or_insert(message);
+    });
+}
+
 /// `runtime_to_value` for a value the host does not trust (JIT sandbox
 /// results): `None` when it nests deeper than `max_depth`, instead of
 /// recursing past the host stack.
@@ -218,8 +266,8 @@ pub fn runtime_to_value_bounded(rv: RuntimeValue, max_depth: usize) -> Option<Va
 /// at or above `CLASS_ID_BASE` are assigned here; each names a
 /// `(class name, ordered field names, carrier)` layout in a process-global
 /// registry (marshal-out and marshal-in can run on different threads). Any
-/// other class id, or a field count that disagrees with the layout, decodes
-/// to nil exactly as before, so foreign RuntimeObjects are never misread.
+/// other class id, or a field count that disagrees with the layout, is
+/// recorded as a bridge error, so foreign RuntimeObjects are never misread.
 ///
 /// Semantics: VALUE semantics for both structs (`Value::Object`) and classes
 /// (`Value::ClassInstance`) -- classes are value types
@@ -395,12 +443,14 @@ mod object_bridge {
     /// Decode a `HeapObjectType::Object`. Unregistered ids and layout
     /// mismatches decode to nil.
     pub(super) fn runtime_to_object(rv: RuntimeValue) -> Value {
-        let Some(layout) = layout_of(rt_object_class_id(rv)) else {
+        let class_id = rt_object_class_id(rv);
+        let count = rt_object_field_count(rv);
+        let Some(layout) = layout_of(class_id).filter(|layout| count == layout.fields.len() as i64) else {
+            super::record_bridge_error(format!(
+                "an object of the unknown class {class_id} with {count} fields cannot cross into the interpreter"
+            ));
             return Value::Nil;
         };
-        if rt_object_field_count(rv) != layout.fields.len() as i64 {
-            return Value::Nil;
-        }
         match layout.carrier {
             Carrier::Struct => {
                 let mut fields = HashMap::with_capacity(layout.fields.len());
@@ -496,6 +546,75 @@ fn runtime_to_value_inner(rv: RuntimeValue) -> Value {
     runtime_to_value_level(rv)
 }
 
+/// Whether compiled code stores the payload of this variant as the bare bits
+/// of an `f64`: one `f64` field of an enum without type parameters. The same
+/// rule as `TypeRegistry::note_enum_positions`.
+fn stores_raw_f64(def: &EnumDef, fields: &[EnumField]) -> bool {
+    def.generic_params.is_empty()
+        && matches!(fields, [EnumField { ty: Type::Simple(name), .. }]
+            if matches!(name.as_str(), "f64" | "float" | "Float"))
+}
+
+/// The interpreter value of an enum that compiled code made. An identity or a
+/// variant without a declaration is an error, never nil.
+fn runtime_to_enum(object: &simple_runtime::value::RuntimeEnum) -> Result<Value, String> {
+    use simple_runtime::value::{enum_payload_is_raw_f64, hash_variant_discriminant, RT_ENUM_FLAG_RAW_F64_PAYLOAD};
+
+    let (enum_id, discriminant) = (object.enum_id, object.discriminant);
+    let raw_f64 =
+        object.header.reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD != 0 || enum_payload_is_raw_f64(enum_id, discriminant);
+    let payload = |raw_f64: bool| {
+        if raw_f64 && object.payload.as_heap_float_ptr().is_none() {
+            Value::Float(f64::from_bits(object.payload.to_raw()))
+        } else {
+            runtime_to_value(object.payload)
+        }
+    };
+    let builtin = match enum_id {
+        0 => Some(("Result", ["Ok", "Err"])),
+        1 => Some(("Option", ["Some", "None"])),
+        _ => None,
+    };
+    if let Some((name, variants)) = builtin {
+        let variant = variants
+            .get(discriminant as usize)
+            .ok_or_else(|| format!("{name} has no variant with the discriminant {discriminant}"))?;
+        return Ok(Value::Enum {
+            enum_name: name.to_string(),
+            variant: variant.to_string(),
+            payload: (*variant != "None").then(|| Box::new(payload(raw_f64))),
+        });
+    }
+    let (enum_name, def) =
+        enum_by_runtime_id(enum_id).ok_or_else(|| format!("no enum with the runtime identity {enum_id}"))?;
+    let variant = def
+        .variants
+        .get(discriminant as usize)
+        .or_else(|| {
+            // A constructor call whose owner was not resolved carries the name.
+            def.variants
+                .iter()
+                .find(|variant| hash_variant_discriminant(&variant.name) == discriminant)
+        })
+        .ok_or_else(|| format!("{enum_name} has no variant with the discriminant {discriminant}"))?;
+    let fields = variant.fields.as_deref().unwrap_or_default();
+    let payload = match fields.len() {
+        0 => None,
+        1 => Some(payload(raw_f64 || stores_raw_f64(&def, fields))),
+        // Several fields are an array in compiled code, a tuple here.
+        count => match runtime_to_value(object.payload) {
+            Value::Array(parts) if parts.len() == count => Some(Value::Tuple(parts.to_vec())),
+            Value::Tuple(parts) if parts.len() == count => Some(Value::Tuple(parts)),
+            _ => return Err(format!("{enum_name}.{} does not hold its {count} fields", variant.name)),
+        },
+    };
+    Ok(Value::Enum {
+        enum_name,
+        variant: variant.name.clone(),
+        payload: payload.map(Box::new),
+    })
+}
+
 fn runtime_to_value_level(rv: RuntimeValue) -> Value {
     use simple_runtime::value::tags as rt_tags;
 
@@ -570,7 +689,7 @@ fn runtime_to_value_level(rv: RuntimeValue) -> Value {
                             let slice = std::slice::from_raw_parts(data_ptr, len);
                             match std::str::from_utf8(slice) {
                                 Ok(s) => Value::text(s.to_string()),
-                                Err(_) => Value::Nil,
+                                Err(_) => Value::StrBytes(std::sync::Arc::new(slice.to_vec())),
                             }
                         }
                     }
@@ -614,8 +733,15 @@ fn runtime_to_value_level(rv: RuntimeValue) -> Value {
                         Value::Dict(std::sync::Arc::new(map))
                     }
                     HeapObjectType::Object => object_bridge::runtime_to_object(rv),
-                    _ => {
-                        // Other heap types not yet supported
+                    HeapObjectType::Enum => runtime_to_enum(&*ptr.cast::<simple_runtime::value::RuntimeEnum>())
+                        .unwrap_or_else(|message| {
+                            record_bridge_error(message);
+                            Value::Nil
+                        }),
+                    other => {
+                        record_bridge_error(format!(
+                            "a value of the kind {other:?} cannot cross into the interpreter"
+                        ));
                         Value::Nil
                     }
                 }
@@ -791,6 +917,48 @@ mod tests {
         assert_eq!(rt_enum_id(nested_runtime), i64::from(enum_runtime_type_id("Option")));
         assert_eq!(rt_enum_discriminant(nested_runtime), i64::from(hash_variant_discriminant("Some")));
         assert_eq!(runtime_to_value(rt_enum_payload(nested_runtime)), Value::text("payload".to_string()));
+    }
+
+    #[test]
+    fn an_enum_without_a_declaration_is_an_error_not_a_nil() {
+        use simple_runtime::value::rt_enum_new;
+
+        take_bridge_error();
+        assert_eq!(
+            runtime_to_value(rt_enum_new(0x7fff_fffe, 0, RuntimeValue::NIL)),
+            Value::Nil
+        );
+        let message = take_bridge_error().expect("the conversion must report the unknown identity");
+        assert!(message.contains("no enum with the runtime identity"), "{message}");
+
+        let some = Value::Enum {
+            enum_name: "Option".to_string(),
+            variant: "Some".to_string(),
+            payload: Some(Box::new(Value::Int(3))),
+        };
+        assert_eq!(runtime_to_value(value_to_runtime(&some)), some);
+        assert_eq!(take_bridge_error(), None);
+    }
+
+    #[test]
+    fn a_value_without_a_form_on_the_other_side_is_recorded() {
+        use simple_runtime::value::rt_closure_new;
+
+        take_bridge_error();
+        assert_eq!(runtime_to_value(rt_closure_new(std::ptr::null(), 0)), Value::Nil);
+        let message = take_bridge_error().expect("a closure must be reported");
+        assert!(message.contains("Closure"), "{message}");
+
+        let kind = Value::EnumType {
+            enum_name: "Color".to_string(),
+        };
+        assert_eq!(value_to_runtime(&kind), RuntimeValue::NIL);
+        assert!(take_bridge_error().is_some());
+
+        // Bytes that are not UTF-8 have a form on both sides.
+        let bytes = Value::StrBytes(std::sync::Arc::new(vec![0xe2, 0x82]));
+        assert_eq!(runtime_to_value(value_to_runtime(&bytes)), bytes);
+        assert_eq!(take_bridge_error(), None);
     }
 
     #[test]
@@ -1188,7 +1356,9 @@ mod tests {
     fn foreign_runtime_objects_still_decode_to_nil() {
         // A RuntimeObject whose class id the bridge never registered.
         let foreign = simple_runtime::value::rt_object_new(7, 1);
+        super::take_bridge_error();
         assert_eq!(runtime_to_value(foreign), Value::Nil);
+        assert!(super::take_bridge_error().is_some_and(|message| message.contains("unknown class 7")));
         let unregistered = simple_runtime::value::rt_object_new(0x7fff_fff0, 1);
         assert_eq!(runtime_to_value(unregistered), Value::Nil);
     }
