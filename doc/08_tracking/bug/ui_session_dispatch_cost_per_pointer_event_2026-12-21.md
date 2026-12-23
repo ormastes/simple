@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** OPEN (mitigated 2026-12-23: `down` is under the 8 ms target; hover can still lag at 120/144 Hz, see "Remaining")
+- **Status:** OPEN (mitigated 2026-12-23: median `down` is under the 8 ms target, not every run; hover can still lag at 120/144 Hz, see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
@@ -150,8 +150,12 @@ median of the run averages, with the range (ms):
 | + window scene kept until an input changes | 7.3 (6.2-7.5) | 5.0 (4.4-5.1) | 6.7 (5.8-6.9) |
 | + chrome computed once per event | 6.6 (5.6-6.9) | 4.6 (4.0-4.9) | 6.3 (5.4-6.7) |
 
-`down` is under the 8 ms target in every run. The first change only helps
-`down`; its `up` and `move` differences are noise.
+The first change only helps `down`; its `up` and `move` differences are noise.
+
+Again after the rebase onto the window-gesture change, 5 alternating rounds on a
+busier host: `down` 11.2 (10.4-12.0) -> 7.7 (6.8-9.4) ms, `up` 7.7 (7.1-8.1) ->
+5.4 (4.8-6.6) ms, `move` 9.5 (8.8-10.0) -> 7.1 (6.5-8.9) ms. The median `down` is
+under the 8 ms target; one of the five runs was over it, at 9.4 ms.
 
 The scene is keyed on the layout revision, the size and new revisions for window
 bindings and stacking, open surfaces and their roots, and the chrome theme.
