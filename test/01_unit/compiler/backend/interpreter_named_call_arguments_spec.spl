@@ -9,7 +9,9 @@ answered 123 where native code answers 231. One fixture runs on both lanes:
 free function, method, static function, trait method, generic, positional
 with named, a default in the middle and at the end, a default that reads an
 earlier parameter, arguments with side effects (evaluated as written), an
-enum payload, a constructor, and a `mut` array parameter given out of order.
+enum payload, a constructor, a `mut` array parameter given out of order, an
+extern, an owned array, recursion, and an imported function and method
+(interpreter; native code needs the multi-module driver).
 """
 
 use std.spec.{describe, it, expect}
@@ -19,12 +21,17 @@ use test.helpers.native_program_run.{native_program_output}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.core.parser.{parser_has_errors, parser_get_errors}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
 use compiler.hir.hir_lowering.items.*
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 
 val NC_CALLS = "231 271 921 21 922 4 231 271 258 231 231 21 21 27 9241 231 2357 278"
+val NC_MORE = "8 12 123 329 12749 12385 200007 55 9 16340"
 val NC_METHOD = "struct S:\n    k: i64\nimpl S:\n    fn m(a: i64, b: i64) -> i64:\n        return self.k * 100 + a * 10 + b\nfn main() -> text:\n    val s = S(k: 9)\n"
 
 fn nc_interpret(source: text) -> text:
@@ -41,10 +48,36 @@ fn nc_interpret(source: text) -> text:
         case Ok(_): "other"
         case Err(e): "error: " + e.message
 
+fn nc_interpret_two(main_text: text, shapes: text) -> text:
+    """`main` of two modules on the interpreter; the first module runs."""
+    val sources = [SourceFile(path: "main.spl", content: main_text, module_name: "main"), SourceFile(path: "shapes.spl", content: shapes, module_name: "shapes")]
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered["main"], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "no integer"
+        case Err(e): "error: " + e.message
+
 describe "Named call arguments":
     it "reach the parameter they name on the interpreter":
         val calls = file_read("test/fixtures/compiler/named_call_args/calls.spl")
         expect(nc_interpret(calls + "\nfn main() -> text:\n    report()\n")).to_equal(NC_CALLS)
+        expect(nc_interpret(calls + "\nfn main() -> text:\n    report_more()\n")).to_equal(NC_MORE)
+
+    it "reach the parameter of an imported function and of a method of an imported type":
+        val dir = "test/fixtures/compiler/named_call_args/two/"
+        expect(nc_interpret_two(file_read(dir + "main.spl"), file_read(dir + "shapes.spl"))).to_equal("271921")
 
     it "are refused in HIR when a method call names no parameter, names one twice or leaves one out":
         expect(nc_interpret(NC_METHOD + "    \"\{s.m(a: 1, z: 2)\}\"\n")).to_contain("requires argument(s) b")
@@ -56,4 +89,4 @@ describe "Named call arguments":
     else:
         it "reach the parameter they name in native code":
             val calls = file_read("test/fixtures/compiler/named_call_args/calls.spl")
-            expect(native_program_output(calls + "\nfn main() -> i64:\n    print report()\n    0\n", "named_call_args")).to_equal(NC_CALLS + "\n")
+            expect(native_program_output(calls + "\nfn main() -> i64:\n    print report()\n    print report_more()\n    0\n", "named_call_args")).to_equal(NC_CALLS + "\n" + NC_MORE + "\n")
