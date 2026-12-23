@@ -458,10 +458,14 @@ char *strcat(char *dst, const char *src)
  * 6. String operations
  * =================================================================== */
 
-RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
+/* Compiled code passes `data` as a 4-byte pointer and the length as 8 bytes. An
+ * 8-byte `data` would swallow the length, and every text would be empty. */
+RuntimeValue rt_string_new(uintptr_t data, RuntimeValue len_val)
 {
-    /* Parameters are raw (untagged) per the Rust runtime ABI.
-       len_val is the raw byte count, data is a raw pointer. */
+    /* Both are raw (untagged): a pointer and a byte count. Library modules that
+       declare `data` as i64 pass 8 bytes for it; the length then arrives in the
+       upper half. A real length never reaches the upper half. */
+    if ((uint32_t)len_val == 0) len_val >>= 32;
     int32_t len = len_val;
     if (len < 0 || len > 0x100000) return NIL_VALUE;
     /* len == 0 is valid: every empty text is one shared object, as in the hosted
@@ -478,8 +482,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     s->hdr.type = HEAP_STRING;
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + (size_t)len + 1);
     s->len = (uint32_t)len;
-    /* data is a raw pointer cast to i32 */
-    const char *src = (const char *)(uintptr_t)data;
+    const char *src = (const char *)data;
     if (src && len > 0) __builtin_memcpy(s->data, src, (size_t)len);
     s->data[len] = '\0';
     if (len == 0) __atomic_store_n(&shared_empty, s, __ATOMIC_RELEASE);
@@ -528,7 +531,7 @@ RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
     int32_t i = (int32_t)idx;
     if (!s || s->hdr.type != HEAP_STRING || i < 0 || idx != (RuntimeValue)i || (uint32_t)i >= s->len)
         return NIL_VALUE;
-    return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
+    return rt_string_new((uintptr_t)(s->data + i), 1);
 }
 
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
@@ -789,11 +792,29 @@ void rt_println_value(RuntimeValue val)
     serial_putchar('\n');
 }
 
-/* i686 twin of the x86_64 serial_println (arch/x86_64/boot/baremetal_stubs.c):
- * print any value then CRLF; the codegen extern is `serial_println(msg: text)`. */
-RuntimeValue serial_println(RuntimeValue val)
+/* The LLVM C ABI passes a `text` argument of an extern as a borrowed pointer to
+ * NUL-terminated bytes; compiled code gets that pointer here. The value is a
+ * tagged text or, as on x86_64, already such a pointer into the kernel image.
+ * Every heap string in this file keeps a trailing NUL and never moves. */
+const char *rt_interp_cstr(RuntimeValue val)
 {
-    rt_println_value(val);
+    extern uint8_t _kernel_end;
+    if (IS_HEAP(val)) {
+        uintptr_t object = (uintptr_t)DECODE_PTR(val);
+        if (object >= (uintptr_t)_heap && object < (uintptr_t)_heap + _heap_off)
+            return ((RuntimeString *)object)->hdr.type == HEAP_STRING ? ((RuntimeString *)object)->data : (const char *)0;
+    }
+    if (val < 0x100000U || val >= (uintptr_t)&_kernel_end) return (const char *)0;
+    return (const char *)(uintptr_t)val;
+}
+
+/* `extern fn serial_println(msg: text)`. The argument is one 4-byte pointer on
+ * i686. A RuntimeValue parameter would read 8 bytes and take the upper half
+ * from the caller's stack. */
+RuntimeValue serial_println(const char *msg)
+{
+    if (msg) serial_puts(msg);
+    serial_puts("\r\n");
     return NIL_VALUE;
 }
 
@@ -2016,7 +2037,8 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
 }
 
 /* The bool-returning push ABI cannot publish a moved heap handle. */
-int8_t rt_array_push(RuntimeValue arr, RuntimeValue val)
+/* Compiled code passes the array handle of push, get and set as a 4-byte pointer. */
+int8_t rt_array_push(uintptr_t arr, RuntimeValue val)
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
@@ -2025,7 +2047,7 @@ int8_t rt_array_push(RuntimeValue arr, RuntimeValue val)
     return 1;
 }
 
-RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
+RuntimeValue rt_array_get(uintptr_t arr, RuntimeValue idx)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
@@ -2035,7 +2057,7 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     return a->items[i];
 }
 
-int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
+int8_t rt_array_set(uintptr_t arr, RuntimeValue idx, RuntimeValue val)
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
@@ -2064,8 +2086,8 @@ RuntimeValue rt_string_chars(RuntimeValue str)
         if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) width = 2;
         else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
         else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
-        RuntimeValue ch = rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], (RuntimeValue)width);
-        if (ch == NIL_VALUE || !rt_array_push(arr, ch)) return NIL_VALUE;
+        RuntimeValue ch = rt_string_new((uintptr_t)&s->data[i], (RuntimeValue)width);
+        if (ch == NIL_VALUE || !rt_array_push((uintptr_t)arr, ch)) return NIL_VALUE;
         i += width;
     }
     return arr;
@@ -2304,34 +2326,8 @@ typedef struct __attribute__((packed)) {
     uint32_t base;
 } X86_32IdtPointer;
 
+/* The Simple handler, exported under this bare name. Weak: not every image has one. */
 extern int32_t x86_32_dispatch_installed_syscall_abi(
-    uint32_t id,
-    uint32_t arg0,
-    uint32_t arg1,
-    uint32_t arg2,
-    uint32_t arg3,
-    uint32_t arg4,
-    uint32_t arg5
-) __attribute__((weak));
-extern int32_t arch__x86_32__int80_probe_entry__x86_32_dispatch_installed_syscall_abi(
-    uint32_t id,
-    uint32_t arg0,
-    uint32_t arg1,
-    uint32_t arg2,
-    uint32_t arg3,
-    uint32_t arg4,
-    uint32_t arg5
-) __attribute__((weak));
-extern int32_t arch__x86_32__initrd_fs_exec_probe_entry__x86_32_dispatch_installed_syscall_abi(
-    uint32_t id,
-    uint32_t arg0,
-    uint32_t arg1,
-    uint32_t arg2,
-    uint32_t arg3,
-    uint32_t arg4,
-    uint32_t arg5
-) __attribute__((weak));
-extern int32_t os__kernel__arch__x86_32__early_syscall__x86_32_dispatch_installed_syscall_abi(
     uint32_t id,
     uint32_t arg0,
     uint32_t arg1,
@@ -2441,23 +2437,8 @@ int32_t simpleos_x86_32_dispatch_int80_probe(
         serial_putchar((char)(arg0 & 0xFFU));
         return 0;
     }
-    if (os__kernel__arch__x86_32__early_syscall__x86_32_dispatch_installed_syscall_abi) {
-        return os__kernel__arch__x86_32__early_syscall__x86_32_dispatch_installed_syscall_abi(
-            id, arg0, arg1, arg2, arg3, arg4, arg5
-        );
-    }
     if (x86_32_dispatch_installed_syscall_abi) {
         return x86_32_dispatch_installed_syscall_abi(id, arg0, arg1, arg2, arg3, arg4, arg5);
-    }
-    if (arch__x86_32__int80_probe_entry__x86_32_dispatch_installed_syscall_abi) {
-        return arch__x86_32__int80_probe_entry__x86_32_dispatch_installed_syscall_abi(
-            id, arg0, arg1, arg2, arg3, arg4, arg5
-        );
-    }
-    if (arch__x86_32__initrd_fs_exec_probe_entry__x86_32_dispatch_installed_syscall_abi) {
-        return arch__x86_32__initrd_fs_exec_probe_entry__x86_32_dispatch_installed_syscall_abi(
-            id, arg0, arg1, arg2, arg3, arg4, arg5
-        );
     }
     return -38;
 }
