@@ -129,20 +129,95 @@ fn hir_non_bool_scalar_type_kind(declared: HirType) -> text:
 
 impl HirLowering:
     # Bug bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04:
-    # the variable half. Reads the type the symbol table already holds.
+    # reject any argument expression positively proven to be a non-bool scalar
+    # (variable, const, call result, field read, array element, arithmetic, cast).
+    # Presence probes (`opt.?`), Option payloads (`T?`), `Any`, `Infer`, `Error`,
+    # generics, and comparisons/booleans return "" and stay allowed.
     fn hir_non_bool_variable_kind(value: HirExpr) -> text:
-        val symbol_id = match value.kind:
-            case HirExprKind.Var(symbol): symbol.id
-            case HirExprKind.NamedVar(symbol, _): symbol.id
-            case _: -1
-        if symbol_id < 0:
-            return ""
-        if val symbol = self.symbols.get_symbol_raw(symbol_id):
-            val holds_value = symbol.kind == SymbolKind.Variable or symbol.kind == SymbolKind.Parameter
-            if holds_value:
-                if val declared = symbol.type_:
-                    return hir_non_bool_scalar_type_kind(declared)
-        ""
+        if value.has_type_:
+            val direct_kind = hir_non_bool_scalar_type_kind(value.type_)
+            if direct_kind != "":
+                return direct_kind
+        match value.kind:
+            case HirExprKind.ExistsCheck(_):
+                return ""
+            case HirExprKind.Var(symbol):
+                if val sym = self.symbols.get_symbol_raw(symbol.id):
+                    if sym.kind == SymbolKind.Variable or sym.kind == SymbolKind.Parameter or sym.kind == SymbolKind.Const:
+                        if val declared = sym.type_:
+                            return hir_non_bool_scalar_type_kind(declared)
+                return ""
+            case HirExprKind.NamedVar(symbol, _):
+                if val sym = self.symbols.get_symbol_raw(symbol.id):
+                    if sym.kind == SymbolKind.Variable or sym.kind == SymbolKind.Parameter or sym.kind == SymbolKind.Const:
+                        if val declared = sym.type_:
+                            return hir_non_bool_scalar_type_kind(declared)
+                return ""
+            case HirExprKind.Unary(op, operand):
+                val numeric_un = match op:
+                    case HirUnaryOp.Neg | HirUnaryOp.BitNot: true
+                    case _: false
+                if not numeric_un:
+                    return ""
+                val lit_u = hir_non_bool_literal_kind(operand)
+                if lit_u == "integer" or lit_u == "float":
+                    return lit_u
+                val expr_u = self.hir_non_bool_variable_kind(operand)
+                if expr_u == "integer" or expr_u == "float":
+                    return expr_u
+                return ""
+            case HirExprKind.Binary(op, left, right):
+                val non_bool_op = match op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr: true
+                    case _: false
+                if not non_bool_op:
+                    return ""
+                val left_lit = hir_non_bool_literal_kind(left)
+                val left_kind = if left_lit != "": left_lit else: self.hir_non_bool_variable_kind(left)
+                val right_lit = hir_non_bool_literal_kind(right)
+                val right_kind = if right_lit != "": right_lit else: self.hir_non_bool_variable_kind(right)
+                if (left_kind == "integer" or left_kind == "float" or left_kind == "text") and (right_kind == "integer" or right_kind == "float" or right_kind == "text"):
+                    if left_kind == "float" or right_kind == "float":
+                        return "float"
+                    if left_kind == "text" or right_kind == "text":
+                        return "text"
+                    return "integer"
+                return ""
+            case HirExprKind.If(_, then_block, else_opt):
+                val eb_opt: HirBlock? = else_opt
+                if val else_block = eb_opt:
+                    if then_block.has and else_block.has:
+                        val then_lit = hir_non_bool_literal_kind(then_block.value)
+                        val then_kind = if then_lit != "": then_lit else: self.hir_non_bool_variable_kind(then_block.value)
+                        val else_lit = hir_non_bool_literal_kind(else_block.value)
+                        val else_kind = if else_lit != "": else_lit else: self.hir_non_bool_variable_kind(else_block.value)
+                        if (then_kind == "integer" or then_kind == "float" or then_kind == "text") and then_kind == else_kind:
+                            return then_kind
+                return ""
+            case HirExprKind.IfChain(arms, else_opt):
+                val eb_opt: HirBlock? = else_opt
+                if val else_block = eb_opt:
+                    if else_block.has:
+                        val else_lit = hir_non_bool_literal_kind(else_block.value)
+                        val joined_kind = if else_lit != "": else_lit else: self.hir_non_bool_variable_kind(else_block.value)
+                        if joined_kind == "integer" or joined_kind == "float" or joined_kind == "text":
+                            var all_match = arms.len() > 0
+                            for arm in arms:
+                                val arm_value: HirIfArm = arm
+                                if not arm_value.then_.has:
+                                    all_match = false
+                                    break
+                                val arm_lit = hir_non_bool_literal_kind(arm_value.then_.value)
+                                val arm_kind = if arm_lit != "": arm_lit else: self.hir_non_bool_variable_kind(arm_value.then_.value)
+                                if arm_kind != joined_kind:
+                                    all_match = false
+                                    break
+                            if all_match:
+                                return joined_kind
+                return ""
+            case _:
+                val inferred = self.binding_kind_type(value.kind, value.span)
+                return hir_non_bool_scalar_type_kind(inferred)
 
     me upsert_call_arity_row(symbol_id: i64, row: text):
         if symbol_id < 0 or row == "":
