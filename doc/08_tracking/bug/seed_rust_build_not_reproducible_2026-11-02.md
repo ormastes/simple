@@ -1,7 +1,7 @@
 # seed_rust_build_not_reproducible_2026-11-02
 
 **Severity:** P3 (perf and reproducibility. Blocks the fixpoint/reproducible-bootstrap story.)
-**Status: wait-verify** (2026-12-23: fixed and proven on Linux; Windows and Stage 3 checks remain)
+**Status: open** (2026-12-23: fixed and proven for builds started in `src/compiler_rust`; eight workflow calls do not get the setting)
 
 ## Observation
 I built `cargo build --profile bootstrap -p simple-driver --features llvm` twice from identical
@@ -60,4 +60,14 @@ The vendored mimalloc compiles `__DATE__` and `__TIME__` into its banner, so two
 string and in the build ID. `SOURCE_DATE_EPOCH = "0"` under `[env]` in `src/compiler_rust/.cargo/config.toml` fixes it:
 two clean builds of `fe4c5656b3438f52eafa26ecd4afc735981e8332` are byte-identical.
 
-Remaining: the same two builds on Windows, and the Stage 3 check. Details: `doc/08_tracking/evidence/vpclean_l3b_2026-12-23.md`.
+Limits:
+
+- Cargo finds `.cargo/config.toml` by working directory. Eight calls build a seed with `--manifest-path` from the
+  repository root and do not get the setting: `live-kms-security.yml` (4), `pure-simple-cross-host-qualification.yml` (3),
+  `simple-strict-lints.yml` (1). They use the seed to run specs or lints. Release builds, `build-seed.shs` and the
+  bootstrap do get it.
+- A `SOURCE_DATE_EPOCH` set by the caller wins.
+- An existing target directory keeps the old time until a clean build.
+- MSVC `cl.exe` ignores the variable. `clang-cl` was not tested.
+
+Remaining: these eight calls, the same two builds on Windows, and the Stage 3 check. Details: `doc/08_tracking/evidence/vpclean_l3b_2026-12-23.md`.
