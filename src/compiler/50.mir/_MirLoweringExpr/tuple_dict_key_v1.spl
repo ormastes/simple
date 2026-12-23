@@ -1,0 +1,193 @@
+# A tuple as a dictionary key. A native tuple is a block of fields without a
+# type, so the runtime can only compare its address. The dictionary therefore
+# holds a runtime tuple (`rt_tuple_new`), which the runtime hashes and compares
+# by value, and every place that hands a key out builds the native tuple again.
+# doc/08_tracking/bug/db/native_container_struct_tuple_equality_by_address_2026-12-23.sdn
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{LocalId, MirType}
+use compiler.mir.mir_instruction_support.{MirBinOp, mir_operand_copy}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+# Named in the refusals of a key that meets erased generic code.
+val TUPLE_KEY_NAME_V1: text = "(tuple)"
+
+fn hir_expr_is_tuple_literal_v1(expression: HirExpr) -> bool:
+    match expression.kind:
+        case HirExprKind.TupleLit(_): true
+        case _: false
+
+fn tuple_key_runtime_v1(name: text, words: i64, result: MirType) -> MirOperand:
+    var params: [MirType] = []
+    for _ in 0..words:
+        params.push(MirType.i64())
+    MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: result, is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+
+impl MirLowering:
+    me tuple_dict_key_fields_v1(declared: HirType?, mir: MirType?, literal: bool = false) -> [MirType]:
+        """The member types when a key of these types is a native tuple, else [].
+        An optional value and a trait object can carry a MIR tuple type too,
+        `(bool, x)` and `(pointer, x)`, so those two shapes count only when the
+        declared type is a tuple or the key is written as one (`literal`)."""
+        var proven = false
+        if val type_ = declared:
+            match type_.kind:
+                case HirTypeKind.Tuple(members):
+                    if members.len() == 0: return []
+                    proven = true
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _: return []
+            if proven:
+                match self.lower_type(type_).kind:
+                    case MirTypeKind.Tuple(fields): return fields
+                    case _: return []
+        if val type_ = mir:
+            match type_.kind:
+                case MirTypeKind.Tuple(fields):
+                    if fields.len() == 0: return []
+                    match fields[0].kind:
+                        case MirTypeKind.Bool | MirTypeKind.Ptr(_, _): return if literal: fields else: []
+                        case _: return fields
+                case _: ()
+        []
+
+    me declared_tuple_key_v1(key_expr: HirExpr, local: LocalId, declared_key: HirType?) -> LocalId:
+        """A key for a dictionary declared with tuple keys: the payload of an
+        optional tuple (an absent one stops, like an optional struct key), and
+        the declared type for a tuple that has none."""
+        if val key_type = declared_key:
+            match key_type.kind:
+                case HirTypeKind.Tuple(members):
+                    if members.len() == 0: return local
+                    if val given = self.receiver_declared_or_result_type(key_expr, local):
+                        match given.kind:
+                            case HirTypeKind.Optional(_):
+                                return self.recover_optional_tuple_payload(self.dict_key_some_payload_v1(local, "tuple"), key_type)
+                            case _: ()
+                    if self.find_local_hir_type(local.id).is_none():
+                        self.remember_local_hir_type(local.id, key_type, 0, 0)
+                case _: ()
+        local
+
+    me tuple_dict_key_word_v1(local: LocalId, literal: bool = false) -> LocalId?:
+        """The runtime tuple for a native tuple key; None when `local` is not a
+        tuple. Each member is boxed as if it were a key itself, so text, nested
+        tuples and one-word structs are compared by value. A struct of several
+        fields inside a tuple is still compared by address."""
+        if self.nil_locals.contains(local.id):
+            return None
+        val arity = self.tuple_dict_key_fields_v1(self.find_local_hir_type(local.id), self.local_mir_type_of(local), literal).len()
+        if arity == 0:
+            return None
+        val span = Span.empty()
+        val unknown = HirType(kind: HirTypeKind.Unit, span: span)
+        val symbol = self.symbols.define("__tuple_key", SymbolKind.Variable, None, span, Visibility.Private, false, None)
+        self.bind_local(symbol.id, local)
+        val source = HirExpr(kind: HirExprKind.Var(symbol), has_type_: false, type_: unknown, span: span)
+        var words: [LocalId] = []
+        for i in 0..arity:
+            val position = HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: unknown, span: span)
+            val member = self.lower_expr(HirExpr(kind: HirExprKind.Index(source, position), has_type_: false, type_: unknown, span: span))
+            val record = self.dict_key_struct_name_v1(member)
+            if record != "" and not self.dict_key_struct_is_word_v1(record):
+                words.push(self.box_runtime_value(member))
+            else:
+                words.push(self.box_dict_key_v1(member))
+        var b = self.builder
+        val count = b.emit_const_int(arity)
+        val key = b.emit_call_value(tuple_key_runtime_v1("rt_tuple_new", 1, MirType.i64()), [mir_operand_copy(count)], MirType.i64())
+        val set_fn = tuple_key_runtime_v1("rt_tuple_set", 3, MirType(kind: MirTypeKind.I8))
+        for i in 0..arity:
+            val position = b.emit_const_int(i)
+            b.emit_call(set_fn, [mir_operand_copy(key), mir_operand_copy(position), mir_operand_copy(words[i])], MirType(kind: MirTypeKind.I8))
+        self.builder = b
+        self.mark_runtime_value_local(key.id)
+        self.fresh_tuple_keys = self.fresh_tuple_keys.push(key)
+        Some(key)
+
+    me take_tuple_key_v1(key: LocalId) -> [LocalId]:
+        """The runtime tuples made for `key`, for `release_tuple_key_v1`. Take
+        them right after the key is lowered: the next key replaces them."""
+        val made = self.fresh_tuple_keys
+        self.fresh_tuple_keys = []
+        if made.len() > 0 and made[made.len() - 1].id == key.id: made else: []
+
+    me release_tuple_key_v1(made: [LocalId]):
+        """Free the key of a lookup. The dictionary did not keep it, and its text
+        and struct members belong to the tuple it was made from."""
+        if made.len() == 0:
+            return
+        val free_fn = tuple_key_runtime_v1("rt_array_free", 1, MirType.unit())
+        var b = self.builder
+        for word in made:
+            b.emit_call(free_fn, [mir_operand_copy(word)], MirType.unit())
+        self.builder = b
+
+    me tuple_key_count_v1(dict: LocalId, made: [LocalId]) -> LocalId:
+        """The length before a store, for `release_unused_tuple_key_v1`."""
+        if made.len() == 0:
+            return dict
+        var b = self.builder
+        val count = b.emit_call_value(tuple_key_runtime_v1("rt_dict_len", 1, MirType.i64()), [mir_operand_copy(dict)], MirType.i64())
+        self.builder = b
+        count
+
+    me release_unused_tuple_key_v1(dict: LocalId, before: LocalId, made: [LocalId]):
+        """After a store: the same length means that an equal key was there and
+        stays, so the new one is free."""
+        if made.len() == 0:
+            return
+        val after = self.tuple_key_count_v1(dict, made)
+        var b = self.builder
+        val replaced = b.emit_binop(MirBinOp.Eq, mir_operand_copy(before), mir_operand_copy(after), MirType.bool())
+        val unused = b.new_block(Some("tuple_key_unused"))
+        val done = b.new_block(Some("tuple_key_done"))
+        b.terminate_if(mir_operand_copy(replaced), unused, done)
+        b.switch_to_block(unused)
+        self.builder = b
+        self.release_tuple_key_v1(made)
+        b = self.builder
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        self.builder = b
+
+    me rebuild_tuple_dict_key_v1(word: LocalId, declared: HirType?, fields: [MirType]) -> LocalId:
+        """The native tuple for one key word, the inverse of `tuple_dict_key_word_v1`."""
+        var members: [HirType] = []
+        if val type_ = declared:
+            match type_.kind:
+                case HirTypeKind.Tuple(items): members = items
+                case _: ()
+        val get_fn = tuple_key_runtime_v1("rt_tuple_get", 2, MirType.i64())
+        var operands: [MirOperand] = []
+        for i in 0..fields.len():
+            var b = self.builder
+            val position = b.emit_const_int(i)
+            val slot = b.emit_call_value(get_fn, [mir_operand_copy(word), mir_operand_copy(position)], MirType.i64())
+            self.builder = b
+            val member: HirType? = if i < members.len(): Some(members[i]) else: None
+            operands.push(mir_operand_copy(self.rebuild_tuple_key_member_v1(slot, member, fields[i])))
+        val tuple_type = MirType(kind: MirTypeKind.Tuple(fields))
+        var b_tuple = self.builder
+        val rebuilt = b_tuple.emit_aggregate(AggregateKind.Tuple, operands, tuple_type)
+        self.builder = b_tuple
+        rebuilt
+
+    me rebuild_tuple_key_member_v1(slot: LocalId, declared: HirType?, field: MirType) -> LocalId:
+        val nested = self.tuple_dict_key_fields_v1(declared, Some(field))
+        if nested.len() > 0:
+            return self.rebuild_tuple_dict_key_v1(slot, declared, nested)
+        match field.kind:
+            case MirTypeKind.Struct(owner):
+                if self.dict_key_struct_is_word_v1(self.mir_struct_symbol_name(owner)):
+                    return self.rebuild_struct_dict_key_v1(slot, field)
+            case _: ()
+        if self.builtin_elem_mir_is_primitive(field): self.decode_runtime_value(slot, field) else: slot
