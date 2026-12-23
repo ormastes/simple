@@ -5,7 +5,7 @@
 # For compiled mode with JIT, prefer JitInterpreterBackend from jit_interpreter.spl.
 # Function calls, builtins, and SFFI conversion are in interpreter_calls.spl
 
-use compiler.hir.module_initialization_order.{hir_module_initializers_in_order, hir_modules_in_initialization_order, initializer_is_statement}
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order, initializer_is_statement}
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind, SymbolId}
 use compiler.hir.hir_definitions.{hir_contextual_integer_literal_value, hir_contextual_integer_fits}
@@ -485,15 +485,14 @@ impl InterpreterBackendImpl:
         # later one, `val A = B + 1; val B = 41`, or one of a module in an
         # import cycle), until no pass makes progress. A statement waits for
         # every earlier initializer and is never retried: its effects happen
-        # once. The main module comes last, evaluated in its own ctx.
-        var ordered: [HirModule] = [module]
-        if has_providers:
-            ordered = hir_modules_in_initialization_order(module, providers.values())
+        # once. The rest of its module waits with it. The main module comes last, evaluated in its own ctx.
+        val imported: [HirModule] = if has_providers: providers.values() else: []
         var pending: [HirModule] = []
         var pending_left: [[HirConst]] = []
-        for pm2_ in ordered:
-            val pm2: HirModule = pm2_
-            var left0: [HirConst] = hir_module_initializers_in_order(pm2)
+        for step_ in hir_module_initializations_in_order(module, imported):
+            val step: ModuleInitialization = step_
+            val pm2: HirModule = step.module
+            var left0: [HirConst] = step.initializers
             if pm2.name == module.name:
                 left0 = interp_entry_initializers(left0, script_replayed)
             if left0.len() > 0:
@@ -530,10 +529,14 @@ impl InterpreterBackendImpl:
     fn run_module_initializers(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool) -> Result<[HirConst], BackendError>:
         """Run the initializers in `left`; returns those to try again."""
         var still: [HirConst] = []
+        var statement_waits = false
         for c_ in left:
             val c: HirConst = c_
-            if initializer_is_statement(c.name):
+            if statement_waits:
+                still.push(c)
+            elif initializer_is_statement(c.name):
                 if earlier_pending or still.len() > 0:
+                    statement_waits = true
                     still.push(c)
                 else:
                     self.eval_expr(c.value, eval_ctx)?

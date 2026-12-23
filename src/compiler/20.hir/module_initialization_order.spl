@@ -3,7 +3,9 @@
 # A module's initializers are its `val`/`var` bindings and its top-level
 # statements, in source order. An imported module runs before its importer
 # (depth first, in the order of the `use` lines), once, and before `main`.
-# The Rust seed defines this order; both execution lanes follow it.
+# The Rust seed defines this order; both execution lanes follow it. A module
+# that no module-level `use` reaches (it is named only by a `use` inside a
+# function, or by nothing) binds its variables and runs no statement.
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserModule, ParserFunction, ParserFunctionHeader, ParserConst, StmtKind}
 use compiler.frontend.parser_types_expr.*
@@ -27,6 +29,14 @@ pub fn initializer_is_assignment(value: Expr) -> bool:
     match value.kind:
         case ExprKind.Assign(_, _, _): true
         case _: false
+
+fn statement_initializer(name: text, value: Expr, span: Span) -> ParserConst:
+    ParserConst(
+        name: name, has_type_: false,
+        type_: Type(kind: TypeKind.Infer, span: span),
+        value: value, is_mutable: false, visibility: Visibility.Private,
+        is_public: false, is_volatile: false, has_fixed_address: false,
+        fixed_address: 0, span: span)
 
 pub fn imported_module_statements_as_initializers(module: ParserModule) -> ParserModule:
     """The frontend puts the top-level statements of a file without `fn main`
@@ -57,14 +67,15 @@ pub fn imported_module_statements_as_initializers(module: ParserModule) -> Parse
         match stmt.kind:
             case StmtKind.Expr(value):
                 val name = "{STATEMENT_PREFIX}import_{index}"
-                constants[name] = ParserConst(
-                    name: name, has_type_: false,
-                    type_: Type(kind: TypeKind.Infer, span: stmt.span),
-                    value: value, is_mutable: false, visibility: Visibility.Private,
-                    is_public: false, is_volatile: false, has_fixed_address: false,
-                    fixed_address: 0, span: stmt.span)
+                constants[name] = statement_initializer(name, value, stmt.span)
             # The bindings are in `constants` already.
-            case _: ()
+            case StmtKind.Val(_, _, _): ()
+            case StmtKind.Var(_, _, _): ()
+            # The parser makes no other kind today; nothing may get lost.
+            case _:
+                val name = "{STATEMENT_PREFIX}import_{index}"
+                constants[name] = statement_initializer(name, Expr(
+                    kind: ExprKind.Block(Block(stmts: [stmt], span: stmt.span)), span: stmt.span), stmt.span)
         index = index + 1
     var out = module
     out.functions = functions
@@ -98,22 +109,34 @@ pub fn hir_module_initializers_in_order(module: HirModule) -> [HirConst]:
         out.push(selected)
     out
 
-pub fn hir_modules_in_initialization_order(entry: HirModule, modules: [HirModule]) -> [HirModule]:
-    """`modules` with every imported module before its importer and `entry`
-    last. In an import cycle the module that was reached first waits for the
-    others. A module that no import names keeps its place, before `entry`."""
+pub struct ModuleInitialization:
+    """A module and what it runs, in order."""
+    module: HirModule
+    initializers: [HirConst]
+
+pub fn hir_module_initializations_in_order(entry: HirModule, modules: [HirModule]) -> [ModuleInitialization]:
+    """Every imported module before its importer and `entry` last. In an import
+    cycle the module that was reached first waits for the others. A module that
+    no import reaches keeps its place, before `entry`, without its statements."""
     var all: [HirModule] = [entry]
     var by_owner: Dict<text, i64> = {}
+    # `use std.x` names no tier of the library: `lib.x` for `lib.<tier>.x`.
+    var by_untiered: Dict<text, i64> = {}
     by_owner[initialization_owner(entry.name)] = 0
     for module in modules:
         val owner = initialization_owner(module.name)
         if not by_owner.has(owner):
             by_owner[owner] = all.len()
             all.push(module)
+            val parts = owner.split(".")
+            if parts.len() > 2 and parts[0] == "lib":
+                val untiered = "lib." + parts.slice(2, parts.len()).join(".")
+                if not by_untiered.has(untiered):
+                    by_untiered[untiered] = all.len() - 1
     var visited: [bool] = []
     for module in all:
         visited.push(false)
-    var out: [HirModule] = []
+    var out: [ModuleInitialization] = []
     # An explicit stack: import chains are longer than the call stack is deep.
     var stack: [i64] = [0]
     var next_import: [i64] = [0]
@@ -125,7 +148,7 @@ pub fn hir_modules_in_initialization_order(entry: HirModule, modules: [HirModule
         if next_import[top] < current.imports.len():
             val import_: HirImport = current.imports[next_import[top]]
             next_import[top] = next_import[top] + 1
-            val target = imported_module_index(current, import_, by_owner)
+            val target = imported_module_index(current, import_, by_owner, by_untiered)
             if target >= 0 and not visited[target]:
                 visited[target] = true
                 stack.push(target)
@@ -134,24 +157,38 @@ pub fn hir_modules_in_initialization_order(entry: HirModule, modules: [HirModule
             stack.pop()
             next_import.pop()
             if at != 0:
-                out.push(current)
+                out.push(ModuleInitialization(module: current, initializers: hir_module_initializers_in_order(current)))
     var rest = 1
     while rest < all.len():
         if not visited[rest]:
-            out.push(all[rest])
+            val unreached: HirModule = all[rest]
+            var bindings: [HirConst] = []
+            for item in hir_module_initializers_in_order(unreached):
+                val current: HirConst = item
+                if not initializer_is_statement(current.name):
+                    bindings.push(current)
+            out.push(ModuleInitialization(module: unreached, initializers: bindings))
         rest = rest + 1
-    out.push(entry)
+    out.push(ModuleInitialization(module: entry, initializers: hir_module_initializers_in_order(entry)))
     out
 
 fn initialization_owner(name: text) -> text:
     val owner = hir_symbol_owner_module(name)
     if owner.ends_with(".__init__"): owner.substring(0, owner.len() - 9) else: owner
 
-fn imported_module_index(importer: HirModule, import_: HirImport, by_owner: Dict<text, i64>) -> i64:
-    val direct = by_owner.get(initialization_owner(import_.module_path)) ?? -1
+fn imported_module_index(importer: HirModule, import_: HirImport, by_owner: Dict<text, i64>, by_untiered: Dict<text, i64>) -> i64:
+    val path = initialization_owner(import_.module_path)
+    val direct = by_owner.get(path) ?? by_untiered.get(path) ?? -1
     if direct >= 0:
         return direct
-    # `use std.x` names no tier; the imported symbols know their module.
+    # `use a.b.item` names an item of `a.b`.
+    if import_.items.len() == 0:
+        val parts = path.split(".")
+        val parent = parts.slice(0, parts.len() - 1).join(".")
+        val owner = by_owner.get(parent) ?? by_untiered.get(parent) ?? -1
+        if owner >= 0:
+            return owner
+    # A path alias (`compiler.core.x`); the imported symbols know their module.
     for item in import_.items:
         val symbol = importer.symbols.lookup_or_invalid(item.alias ?? item.name)
         if symbol.is_valid():

@@ -9,12 +9,14 @@ use std.spec.*
 use std.nogc_sync_mut.io_runtime.{file_read}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
-use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order}
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.common.config.{Logger}
@@ -31,6 +33,7 @@ fn run_files(names: [text]) -> text:
         # `main` returns the journal instead of printing it.
         val content = file_read("{DIR}/{name}.spl").replace("    print journal()", "    journal()")
         modules[PREFIX + name] = parse_full_frontend(content, "{DIR}/{name}.spl", PREFIX + name, log)
+        if parser_has_errors(): return "parse error in {name}: {parser_get_errors().join(" ")}"
         sources.push(SourceFile(path: "{DIR}/{name}.spl", content: content, module_name: PREFIX + name))
     val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
     var lowered: Dict<text, HirModule> = {}
@@ -48,6 +51,11 @@ fn run_files(names: [text]) -> text:
         case Ok(BackendResult.Value(value)): "value:" + value.to_text()
         case Ok(_): "no value"
         case Err(error): "error: " + error.message
+
+fn hir_of(name: text, content: text) -> HirModule:
+    val parsed = parse_full_frontend(content, "{name}.spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename("{name}.spl")
+    lowering.lower_parser_module_unstub(parsed, false)
 
 fn block(name: text) -> text: "{name} first;{name} checked;{name} last;"
 
@@ -69,3 +77,30 @@ describe "statements of an imported module":
         val expected = "configured 70 308; configured 70 308;"
         expect(run_files(["totals_main", "journal", "totals", "totals_with_main"])).to_equal(expected)
         expect(run_files(["totals_main", "totals_with_main", "totals", "journal"])).to_equal(expected)
+
+    it "run in the modules that a module-level use names, in any of its forms":
+        # Not in reach_in_function (named only by a `use` in a function) and
+        # not in reach_stray (loaded, but named by nothing).
+        val names = ["reach_main", "reach_stray", "reach_in_function", "reach_lazily", "reach_dotted", "reach_aliased", "reach_whole", "journal"]
+        expect(run_files(names)).to_equal("whole;aliased;dotted;lazily;main dotted;")
+
+    it "run in a library module that is named without its tier":
+        val library = hir_of("std.nogc_sync_mut.steps", "fn one() -> i64: 1\none()\n")
+        val stray = hir_of("std.nogc_sync_mut.stray", "fn one() -> i64: 1\nval kept = 2\none()\n")
+        val entry = hir_of("app.entry", "use std.steps\nfn main(): 1\n")
+        var sizes: [text] = []
+        for step_ in hir_module_initializations_in_order(entry, [stray, library]):
+            val step: ModuleInitialization = step_
+            sizes.push("{step.module.name} {step.initializers.len()}")
+        # `stray` binds `kept` and does not call `one`.
+        expect(sizes.join(", ")).to_equal("std.nogc_sync_mut.steps 1, std.nogc_sync_mut.stray 1, app.entry 0")
+
+    it "keep the source order when an initializer has to wait":
+        # The seed refuses this program: it does not retry `needed`.
+        val names = ["waits_main", "journal", "waits_first", "waits_second"]
+        expect(run_files(names)).to_equal("second 8;second last;first;main;")
+
+    it "are an error when the parser does not know their kind":
+        # The seed runs a top-level `loop:`; see
+        # doc/08_tracking/bug/db/toplevel_loop_and_with_refused_2026-12-23.sdn
+        expect(run_files(["looping_main", "journal", "looping"])).to_contain("parse error in looping: ")
