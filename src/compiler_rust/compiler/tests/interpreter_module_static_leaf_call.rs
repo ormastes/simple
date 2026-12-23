@@ -37,14 +37,20 @@ fn refused(main: &str, name: &str) {
 #[test]
 fn a_static_of_a_class_is_not_a_function_of_its_module() {
     refused("use pkg.shapes\nfn main() -> i64:\n    shapes.only()\n", "only");
-    refused("use pkg.shapes\nuse pkg.shapes.{Counter}\nfn main() -> i64:\n    shapes.only()\n", "only");
+    refused(
+        "use pkg.shapes\nuse pkg.shapes.{Counter}\nfn main() -> i64:\n    shapes.only()\n",
+        "only",
+    );
     refused("use pkg.Foo\nfn main() -> i64:\n    Foo.bar()\n", "bar");
 }
 
 #[test]
 fn the_function_and_the_qualified_static_still_run() {
     assert_eq!(run("use pkg.shapes\nfn main() -> i64:\n    shapes.both()\n"), Ok(2));
-    assert_eq!(run("use pkg.shapes.{Counter}\nfn main() -> i64:\n    Counter.only()\n"), Ok(111));
+    assert_eq!(
+        run("use pkg.shapes.{Counter}\nfn main() -> i64:\n    Counter.only()\n"),
+        Ok(111)
+    );
 }
 
 #[test]
