@@ -262,7 +262,7 @@ impl MirLowering:
                 self.array_element_struct_syms[result.id] = source_struct ?? ""
         result
 
-    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None) -> LocalId:
+    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None, tuple_slot0: [MirType] = [], declared_slot0: HirType? = None) -> LocalId:
         """Convert an array of RUNTIME tuples into an array of NATIVE tuples.
 
         The runtime builds a pair with rt_tuple_new: a heap object with a
@@ -317,6 +317,8 @@ impl MirLowering:
             if rebuild_struct_slot0 and field_index == 0:
                 # A dict entry's struct key is stored as its canonical word.
                 field_value = self.rebuild_struct_dict_key_v1(slot_word, field_type)
+            elif tuple_slot0.len() > 0 and field_index == 0:
+                field_value = self.rebuild_tuple_dict_key_v1(slot_word, declared_slot0, tuple_slot0)
             elif optional_slot1.is_some() and field_index == 1:
                 if val element = optional_slot1:
                     field_value = self.optional_slot_value_v1(slot_word, element)
@@ -338,7 +340,7 @@ impl MirLowering:
         self.builder = b_push
         self.builtin_mark_array_result(result_arr, Some(tuple_type), None, result_arr)
 
-    me builtin_dict_entries_array(dict_local: LocalId, field_types: [MirType]) -> LocalId:
+    me builtin_dict_entries_array(dict_local: LocalId, field_types: [MirType], declared_key: HirType? = None) -> LocalId:
         """Snapshot paired slots, then use the same native tuple layout as a dict loop."""
         var b_entries = self.builder
         val entries = b_entries.emit_call_value(
@@ -353,7 +355,8 @@ impl MirLowering:
                 case MirTypeKind.Struct(key_symbol):
                     struct_key = self.dict_key_struct_is_word_v1(self.mir_struct_symbol_name(key_symbol))
                 case _: ()
-        self.builtin_runtime_tuples_to_native(entries, field_types, struct_key)
+        val tuple_key = if field_types.len() > 0: self.tuple_dict_key_fields_v1(declared_key, Some(field_types[0])) else: []
+        self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, None, tuple_key, declared_key)
 
     me extern_runtime_tuple_array_to_native(result: LocalId, symbol: SymbolId) -> LocalId:
         """An extern declared `-> [(A, B, ..)]` or `-> [(A, B, ..)]?` returns
@@ -421,6 +424,7 @@ impl MirLowering:
                     key_mir = if self.mir_type_is_str(k): self.bootstrap_text_type() else: k
                     value_mir = if self.mir_type_is_str(v): self.bootstrap_text_type() else: v
                 case _: ()
+        var declared_key: HirType? = None
         var declared: HirType? = self.find_local_hir_type(dict_local.id)
         if declared == None:
             declared = self.receiver_declared_type(receiver)
@@ -433,6 +437,7 @@ impl MirLowering:
                 case _: ()
             match dict_hir.kind:
                 case HirTypeKind.Dict(k, v):
+                    declared_key = Some(k)
                     key_mir = self.builtin_dict_entry_field_type(Some(k), key_mir)
                     if val struct_key_mir = self.word_struct_key_mir_type_v1(k):
                         key_mir = struct_key_mir
@@ -446,7 +451,7 @@ impl MirLowering:
             case MirTypeKind.Never:
                 return self.builtin_extra_fail_closed("Dict.items requires a known value type", Some(receiver.span))
             case _: ()
-        self.builtin_dict_entries_array(dict_local, [key_mir, value_mir])
+        self.builtin_dict_entries_array(dict_local, [key_mir, value_mir], declared_key)
 
     me builtin_dict_entry_field_type(declared: HirType?, mir_fallback: MirType) -> MirType:
         """Field type of one side of a dict entry: the declared key/value type

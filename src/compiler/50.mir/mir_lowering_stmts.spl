@@ -3650,6 +3650,7 @@ impl MirLowering:
                     # read and the write, so a side-effecting key expression
                     # runs exactly once (same rule as the array arm below).
                     val dict_key = self.lower_dict_key(index, Some(base))
+                    val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
                     if not op.?:
                         if val dict_type = self.receiver_declared_or_result_type(base, receiver):
@@ -3699,9 +3700,11 @@ impl MirLowering:
                         MirConstValue.Str("rt_dict_set"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
                     ), call_origin: MirCallOrigin.Runtime)
+                    val count_before = self.tuple_key_count_v1(receiver, made_key)
                     var b_dset = self.builder
                     b_dset.emit_call(dict_set_op, [mir_operand_copy(receiver), mir_operand_copy(dict_key), mir_operand_copy(boxed_value)], MirType.i64())
                     self.builder = b_dset
+                    self.release_unused_tuple_key_v1(receiver, count_before, made_key)
                     return
                 var index_local: LocalId = self.lower_expr(index)
                 index_local = self.option_payload_for_int_sink(
@@ -3857,6 +3860,8 @@ impl MirLowering:
     fn has_narrow_integer_elements(declared: HirType) -> bool:
         match declared.kind:
             case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
+            # Decision 13: a plain float literal is rounded on its way into an f32 slot.
+            case HirTypeKind.Float(bits): bits == 32
             case HirTypeKind.Optional(payload): self.has_narrow_integer_elements(payload)
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): self.takes_slot_type_v1(element) or self.has_narrow_integer_elements(element)
             case HirTypeKind.Dict(_, dict_value): self.native_trait_value_type(dict_value) or self.has_narrow_integer_elements(dict_value)
@@ -3936,8 +3941,29 @@ impl MirLowering:
                             wrapped.push((entry.0, self.int_elem_value_v1(entry.1, dict_value)))
                         return HirExpr(kind: HirExprKind.DictLit(wrapped, key_type, if self.native_trait_value_type(dict_value): Some(dict_value) else: value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case _: ()
+            case HirTypeKind.Float(bits):
+                if bits == 32:
+                    return self.f32_slot_literal_v1(value, declared)
             case _: ()
         value
+
+    fn f32_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """Decision 13: a plain float literal that enters an f32 slot is the
+        f32 value, in a field, an element, a tuple part, a dict value and an
+        optional as in a local: `P(v: 0.1).v == 0.1`. The slot kept the f64
+        bits of the literal while the literal beside `==` is an f32. Only a
+        plain literal (also negated): a suffixed one and a cast have their
+        type, and an f64 value stored into an f32 slot is not decided here."""
+        val plain = match value.kind:
+            case HirExprKind.FloatLit(_, suffix): suffix.is_none()
+            case HirExprKind.FloatLexeme(_, suffix): suffix.is_none()
+            case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+                match inner.kind:
+                    case HirExprKind.FloatLit(_, suffix): suffix.is_none()
+                    case HirExprKind.FloatLexeme(_, suffix): suffix.is_none()
+                    case _: false
+            case _: false
+        if plain: HirExpr(kind: HirExprKind.Cast(value, declared), has_type_: true, type_: declared, span: value.span) else: value
 
     me int_slot_block_v1(block: HirBlock, declared: HirType) -> HirBlock:
         if not block.has or not self.has_narrow_integer_elements(declared):
@@ -3986,6 +4012,15 @@ impl MirLowering:
         """`value` as assigned to `target`: a whole variable or field, or an element."""
         match target.kind:
             case HirExprKind.Index(container, _): return self.int_stored_value_v1(container, value)
+            # `p.v = 0.1` for a field `v: f32`: the target of an assignment
+            # carries no type, the declaration of the field does (decision 13).
+            case HirExprKind.Field(owner, field_name, _):
+                if val field_type = self.declared_field_hir_type(owner, field_name):
+                    match field_type.kind:
+                        case HirTypeKind.Float(bits):
+                            if bits == 32:
+                                return self.f32_slot_literal_v1(value, field_type)
+                        case _: ()
             case _: ()
         self.int_like_value_v1(target, value)
 
@@ -7911,7 +7946,7 @@ impl MirLowering:
                 entry_key_field,
                 self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
             ]
-            val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields)
+            val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir)
             return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, None, None, collection_sym_id)
 
         # Non-array iterable: no supported lowering (#143). Fail loudly.
