@@ -2540,6 +2540,20 @@ impl<'a> MirLowerer<'a> {
                             || matches!(tr.get(expr_ty), Some(HirType::Enum { name, .. }) if name == "Option")
                     })
                 {
+                    // The slot word of an integer or bool is already what a
+                    // `T?` holds: the tagged value, or nil. A box per call would
+                    // be made in every loop pass and never freed.
+                    if needs_int_unbox && self.type_registry.is_some_and(|tr| tr.optional_inner(expr_ty).is_some()) {
+                        return self.with_func(|func, current_block| {
+                            let stored = func.new_vreg();
+                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                                dest: Some(stored),
+                                target: crate::mir::effects::CallTarget::from_name(rt_name),
+                                args: vec![receiver_reg],
+                            });
+                            stored
+                        });
+                    }
                     let (stored, present) = self.with_func(|func, current_block| {
                         let stored = func.new_vreg();
                         let present = func.new_vreg();

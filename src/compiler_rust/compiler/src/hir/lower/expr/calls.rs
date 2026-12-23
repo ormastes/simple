@@ -1946,7 +1946,7 @@ impl Lowerer {
                 _ => None,
             };
             let optional_slots = match callee_symbol {
-                Some(symbol) if is_forward_callee => self.fn_param_optional_slots.get(symbol).map(Vec::as_slice),
+                Some(symbol) if is_forward_callee => self.fn_param_optional_slots.get(symbol).cloned(),
                 _ => None,
             };
             // Only now do named arguments (and forward-declared callees) have
@@ -1957,7 +1957,7 @@ impl Lowerer {
                     let is_trait_slot = callee_symbol.is_some_and(|sym| self.is_non_optional_trait_param(sym, i));
                     if (slot.is_some() || is_trait_slot) && self.arg_needs_presence_narrowing(arg, ctx) {
                         *arg = if is_forward_callee
-                            && optional_slots.and_then(|s| s.get(i)).copied().unwrap_or(false)
+                            && optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false)
                         {
                             self.optional_slot_value(arg.clone(), ctx)
                         } else if is_trait_slot {
@@ -1972,7 +1972,7 @@ impl Lowerer {
             }
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
-                    if !optional_slots.and_then(|s| s.get(i)).copied().unwrap_or(false) {
+                    if !optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false) {
                         self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
                         self.reject_accessor_argument(*pty, arg, i, callee_name)?;
                     }

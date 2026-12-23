@@ -5,12 +5,17 @@ use simple_compiler::{hir, mir};
 use simple_parser::Parser;
 
 fn run_jit(source: &str) -> i64 {
+    run_jit_function(source, "main")
+}
+
+/// `main` returns a C `int`; a wider result needs a function of another name.
+fn run_jit_function(source: &str, name: &str) -> i64 {
     let ast = Parser::new(source).parse().expect("parse");
     let hir_module = hir::lower(&ast).expect("HIR");
     let mir_module = mir::lower_to_mir(&hir_module).expect("MIR");
     let mut jit = JitCompiler::new_static().expect("Cranelift JIT");
     jit.compile_module(&mir_module).expect("compile");
-    unsafe { jit.call_i64_void("main").expect("execute main") }
+    unsafe { jit.call_i64_void(name).expect("execute") }
 }
 
 /// `use_of_o` reads `o`, the tested value 11, as a plain `i64`.
@@ -134,4 +139,74 @@ fn a_direct_accessor_in_an_optional_place_keeps_its_absence() {
 fn a_method_on_an_optional_field_reads_the_payload() {
     let source = "class Counter:\n    n: i64\n    fn value() -> i64: self.n\nclass Holder:\n    c: Counter?\nfn find(k: i64) -> Counter?:\n    if k > 0: return Some(Counter(n: k))\n    None\nfn main() -> i64:\n    val h = Holder(c: find(8))\n    if h.c != None: return h.c.value()\n    0\n";
     assert_eq!(run_jit(source), 8);
+}
+
+/// The slot word itself is the `T?`: 3, false and a wide word stay present.
+#[test]
+fn an_optional_accessor_of_every_integer_type_keeps_its_value() {
+    for (element, array, default, want) in [
+        ("i64", "[3]", "9", 3),
+        ("i64", "[0]", "9", 0),
+        ("i64", "[1152921504606846979]", "9", 1152921504606846979),
+        ("i64", "[-1152921504606846979]", "9", -1152921504606846979),
+        ("i64", "[-9223372036854775807]", "9", -9223372036854775807),
+        ("u8", "[3u8]", "9u8", 3),
+        ("i32", "[3i32]", "9i32", 3),
+        ("u64", "[9223372036854775809u64]", "9u64", -9223372036854775807),
+        ("i64", "[]", "9", 9),
+        ("u8", "[]", "9u8", 9),
+    ] {
+        let source = format!(
+            "fn through(x: {element}?) -> {element}?: x\nfn probe() -> i64:\n    val xs: [{element}] = {array}\n    val p = xs.last()\n    val present = p != nil\n    val q: {element}? = xs.last()\n    val a = (p ?? {default}) as i64\n    val b = (q ?? {default}) as i64\n    val c = (through(xs.last()) ?? {default}) as i64\n    if a != b or b != c or present != (xs.len() > 0): return 77\n    a\n"
+        );
+        assert_eq!(run_jit_function(&source, "probe"), want, "[{element}] {array}");
+    }
+    for (array, want) in [("[true]", 1), ("[false]", 0), ("[]", 9)] {
+        let source = format!(
+            "fn code(x: bool?) -> i64:\n    if x == nil: return 9\n    if x ?? true: return 1\n    0\nfn main() -> i64:\n    val xs: [bool] = {array}\n    code(xs.last())\n"
+        );
+        assert_eq!(run_jit(&source), want, "[bool] {array}");
+    }
+}
+
+/// Every call form and place of the fixture, for one element type at a time:
+/// a list with one value gives 3 everywhere, an empty list 9.
+#[test]
+fn an_accessor_in_an_optional_place_tells_absent_from_three_for_every_type() {
+    let fixture = include_str!("../../../../test/fixtures/compiler/seed_group2/accessor_argument/accept_types.spl");
+    let (declarations, _) = fixture.split_once("fn main():").expect("main");
+    let mut wrong = Vec::new();
+    for (name, element, value) in [
+        ("I", "i64", "3"),
+        ("B", "bool", "true"),
+        ("T", "text", "\"abc\""),
+        ("F", "f64", "3.0"),
+        ("P", "Point", "Point(k: 3)"),
+    ] {
+        for (list, expected) in [(value, 333333333333_i64), ("", 999999999999)] {
+            for function in ["calls", "places"] {
+                let source = format!(
+                    "{declarations}fn probe() -> i64:\n    val a: [{element}] = [{list}]\n    {function}{name}(a)\n"
+                );
+                let got = run_jit_function(&source, "probe");
+                if got != expected {
+                    wrong.push(format!("{function} for [{list}] of {element}: {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `x.?` lowers to "the payload or nil", which a bool slot must not refuse as a
+/// join with a nil arm; an i64 slot must.
+#[test]
+fn a_presence_test_is_accepted_in_a_bool_slot_only() {
+    let source = |callee: &str| {
+        format!("fn ask(b: bool) -> i64:\n    if b: 1 else: 2\nfn add(n: i64) -> i64:\n    n\nfn some(n: i64) -> i64?:\n    if n > 0: return n\n    nil\nfn main() -> i64:\n    val x = some(4)\n    {callee}\n")
+    };
+    assert_eq!(run_jit(&source("ask(x.?) * 10 + ask(some(0).?)")), 12);
+    let ast = Parser::new(&source("add(x.?)")).parse().expect("parse");
+    let error = hir::lower(&ast).err().expect("refused").to_string();
+    assert!(error.contains("one arm of its value is `nil`"), "{error}");
 }
