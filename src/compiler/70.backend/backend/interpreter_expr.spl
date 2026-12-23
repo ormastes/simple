@@ -302,10 +302,21 @@ impl InterpreterBackendImpl:
                 val is_shr = match bin_op_t:
                     case HirBinOp.Shr: true
                     case _: false
-                val need_left_u = is_shr or (lv.is_int() and not rv.is_int())
-                val need_right_u = rv.is_int() and not lv.is_int()
-                val left_u = if need_left_u: interp_hir_expr_unsigned(left) else: false
-                val right_u = if need_right_u: interp_hir_expr_unsigned(right) else: false
+                # HIR lowering stamps an operand with its type only where the
+                # signedness matters (a `>>`, a u64 beside it, a narrow type),
+                # so the untyped i64 path costs one field test for each side.
+                var left_u = false
+                var right_u = false
+                if left.has_type_ or right.has_type_:
+                    # `/ % < <= > >= == !=` of two ints go by value when a side
+                    # is unsigned (interpreter_binop.spl, interp_mixed_order).
+                    val by_value_op = match bin_op_t:
+                        case HirBinOp.Div | HirBinOp.Mod | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.Eq | HirBinOp.NotEq: lv.is_int() and rv.is_int()
+                        case _: false
+                    if left.has_type_ and (is_shr or by_value_op or (lv.is_int() and not rv.is_int())):
+                        left_u = interp_hir_expr_unsigned(left)
+                    if right.has_type_ and (by_value_op or (rv.is_int() and not lv.is_int())):
+                        right_u = interp_hir_expr_unsigned(right)
                 val bo_res = self.eval_binop_values(bin_op_t, lv, rv, left_u, right_u, ctx, expr.span)
                 if tracing:
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")

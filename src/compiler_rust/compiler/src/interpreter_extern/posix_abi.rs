@@ -15,6 +15,9 @@
 //!   branch): `getuid`, `getgid`, `getegid`, `gettid`, `getpid`,
 //!   `readlinkat`, `fstatfs`, `ioctl`, `sysconf` (the runtime-core
 //!   `ioctl(fd, request, argp)` three-argument form is accepted too)
+//! * `src/lib/nogc_sync_mut/io/host_identity_store_abi_v1.spl` and
+//!   `src/lib/nogc_sync_mut/io/linux_protected_storage_abi_v1.spl` (Linux
+//!   branch): `mkdirat`, `fchmod`, `linkat`, `renameat`, `unlinkat`, `flock`
 //! * `src/lib/nogc_sync_mut/io/darwin_image_owner.spl` (macOS branch):
 //!   `_NSGetExecutablePath`
 //!
@@ -81,6 +84,12 @@ pub const LINUX_NAMES: &[&str] = &[
     "fstatfs",
     "ioctl",
     "sysconf",
+    "mkdirat",
+    "fchmod",
+    "linkat",
+    "renameat",
+    "unlinkat",
+    "flock",
 ];
 
 /// Externs `darwin_image_owner.spl` declares only in its macOS branch. They
@@ -289,6 +298,10 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         // the nsfs `(fd, request)` form, runtime-core `(fd, request, argp)`.
         "ioctl" if cfg!(target_os = "linux") => &[2, 3],
         "sysconf" if cfg!(target_os = "linux") => &[1],
+        "mkdirat" | "unlinkat" if cfg!(target_os = "linux") => &[3],
+        "fchmod" | "flock" if cfg!(target_os = "linux") => &[2],
+        "renameat" if cfg!(target_os = "linux") => &[4],
+        "linkat" if cfg!(target_os = "linux") => &[5],
         "_NSGetExecutablePath" if cfg!(target_os = "macos") => &[2],
         _ => return Err(super::common::unknown_function(name)),
     };
@@ -369,6 +382,24 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             }
             #[cfg(target_os = "linux")]
             "sysconf" => libc::sysconf(a[0] as libc::c_int) as i64,
+            #[cfg(target_os = "linux")]
+            "mkdirat" => libc::mkdirat(a[0] as libc::c_int, ptr(a[1]), a[2] as libc::mode_t) as i64,
+            #[cfg(target_os = "linux")]
+            "fchmod" => libc::fchmod(a[0] as libc::c_int, a[1] as libc::mode_t) as i64,
+            #[cfg(target_os = "linux")]
+            "linkat" => libc::linkat(
+                a[0] as libc::c_int,
+                ptr(a[1]),
+                a[2] as libc::c_int,
+                ptr(a[3]),
+                a[4] as libc::c_int,
+            ) as i64,
+            #[cfg(target_os = "linux")]
+            "renameat" => libc::renameat(a[0] as libc::c_int, ptr(a[1]), a[2] as libc::c_int, ptr(a[3])) as i64,
+            #[cfg(target_os = "linux")]
+            "unlinkat" => libc::unlinkat(a[0] as libc::c_int, ptr(a[1]), a[2] as libc::c_int) as i64,
+            #[cfg(target_os = "linux")]
+            "flock" => libc::flock(a[0] as libc::c_int, a[1] as libc::c_int) as i64,
             _ => return Err(super::common::unknown_function(name)),
         }
     };
@@ -590,6 +621,128 @@ mod tests {
 
         assert_eq!(int_of(dispatch("close", &[Value::Int(fd)])), 0);
         for p in [name, buffer, root, statfs_buf, termios] {
+            dispatch("free", &[Value::Int(p)]).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_storage_externs_reach_libc_with_errno() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = c_text(temp.path().to_str().unwrap());
+        let dir_fd = int_of(dispatch(
+            "open",
+            &[Value::Int(dir), Value::Int((libc::O_RDONLY | libc::O_DIRECTORY) as i64)],
+        ));
+        assert!(dir_fd >= 0);
+        let cell = int_of(dispatch(ERRNO_ADDRESS_NAME.unwrap(), &[]));
+
+        // mkdirat creates a subdirectory and reports EEXIST on duplicate.
+        let sub = c_text("sub");
+        assert_eq!(
+            int_of(dispatch("mkdirat", &[Value::Int(dir_fd), Value::Int(sub), Value::Int(0o700)])),
+            0
+        );
+        assert!(temp.path().join("sub").is_dir());
+        assert_eq!(
+            int_of(dispatch("mkdirat", &[Value::Int(dir_fd), Value::Int(sub), Value::Int(0o700)])),
+            -1
+        );
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::EEXIST);
+
+        // fchmod updates mode bits and reports EBADF on an invalid fd.
+        let orig = c_text("orig");
+        let file_fd = int_of(dispatch(
+            "openat",
+            &[
+                Value::Int(dir_fd),
+                Value::Int(orig),
+                Value::Int((libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC) as i64),
+                Value::Int(0o600),
+            ],
+        ));
+        assert!(file_fd >= 0);
+        assert_eq!(int_of(dispatch("fchmod", &[Value::Int(file_fd), Value::Int(0o640)])), 0);
+        assert_eq!(
+            std::fs::metadata(temp.path().join("orig")).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(int_of(dispatch("fchmod", &[Value::Int(-1), Value::Int(0o600)])), -1);
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::EBADF);
+
+        // flock acquires and releases an exclusive non-blocking lock, and reports EBADF.
+        assert_eq!(
+            int_of(dispatch("flock", &[Value::Int(file_fd), Value::Int((libc::LOCK_EX | libc::LOCK_NB) as i64)])),
+            0
+        );
+        assert_eq!(int_of(dispatch("flock", &[Value::Int(file_fd), Value::Int(libc::LOCK_UN as i64)])), 0);
+        assert_eq!(int_of(dispatch("flock", &[Value::Int(-1), Value::Int(libc::LOCK_EX as i64)])), -1);
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::EBADF);
+        assert_eq!(int_of(dispatch("close", &[Value::Int(file_fd)])), 0);
+
+        // linkat creates a hard link and reports ENOENT for a missing source.
+        let linked = c_text("linked");
+        let missing = c_text("missing");
+        assert_eq!(
+            int_of(dispatch(
+                "linkat",
+                &[Value::Int(dir_fd), Value::Int(orig), Value::Int(dir_fd), Value::Int(linked), Value::Int(0)]
+            )),
+            0
+        );
+        assert!(temp.path().join("linked").exists());
+        assert_eq!(
+            int_of(dispatch(
+                "linkat",
+                &[Value::Int(dir_fd), Value::Int(missing), Value::Int(dir_fd), Value::Int(linked), Value::Int(0)]
+            )),
+            -1
+        );
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::ENOENT);
+
+        // renameat moves the linked entry and reports ENOENT for a missing source.
+        let renamed = c_text("renamed");
+        assert_eq!(
+            int_of(dispatch(
+                "renameat",
+                &[Value::Int(dir_fd), Value::Int(linked), Value::Int(dir_fd), Value::Int(renamed)]
+            )),
+            0
+        );
+        assert!(!temp.path().join("linked").exists());
+        assert!(temp.path().join("renamed").exists());
+        assert_eq!(
+            int_of(dispatch(
+                "renameat",
+                &[Value::Int(dir_fd), Value::Int(missing), Value::Int(dir_fd), Value::Int(renamed)]
+            )),
+            -1
+        );
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::ENOENT);
+
+        // unlinkat removes files and AT_REMOVEDIR directories, and reports ENOENT.
+        assert_eq!(int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(orig), Value::Int(0)])), 0);
+        assert_eq!(int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(renamed), Value::Int(0)])), 0);
+        assert_eq!(
+            int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(sub), Value::Int(libc::AT_REMOVEDIR as i64)])),
+            0
+        );
+        assert!(!temp.path().join("sub").exists());
+        assert_eq!(int_of(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(missing), Value::Int(0)])), -1);
+        assert_eq!(unsafe { *(cell as *const i32) }, libc::ENOENT);
+
+        // Arity mismatches fail closed before calling libc.
+        assert!(dispatch("mkdirat", &[Value::Int(dir_fd), Value::Int(sub)]).is_err());
+        assert!(dispatch("fchmod", &[Value::Int(dir_fd)]).is_err());
+        assert!(dispatch("linkat", &[Value::Int(dir_fd), Value::Int(orig), Value::Int(dir_fd), Value::Int(linked)]).is_err());
+        assert!(dispatch("renameat", &[Value::Int(dir_fd), Value::Int(orig), Value::Int(dir_fd)]).is_err());
+        assert!(dispatch("unlinkat", &[Value::Int(dir_fd), Value::Int(orig)]).is_err());
+        assert!(dispatch("flock", &[Value::Int(dir_fd)]).is_err());
+
+        assert_eq!(int_of(dispatch("close", &[Value::Int(dir_fd)])), 0);
+        for p in [dir, sub, orig, linked, missing, renamed] {
             dispatch("free", &[Value::Int(p)]).unwrap();
         }
     }

@@ -857,4 +857,126 @@ mod tests {
             other => panic!("expected lambda, got {other:?}"),
         }
     }
+
+    fn parse_call_first_arg(source: &str) -> Expr {
+        let mut parser = crate::Parser::new(source);
+        let module = parser.parse().expect("source should parse");
+        assert_eq!(module.items.len(), 1, "expected one item");
+        match &module.items[0] {
+            crate::ast::Node::Expression(Expr::MethodCall { args, .. }) => {
+                assert_eq!(args.len(), 1, "expected one argument");
+                args[0].value.clone()
+            }
+            other => panic!("expected method call expression, got {other:?}"),
+        }
+    }
+
+    fn contains_lambda(expr: &Expr) -> bool {
+        match expr {
+            Expr::Lambda { .. } => true,
+            Expr::Call { callee, args } => {
+                contains_lambda(callee) || args.iter().any(|a| contains_lambda(&a.value))
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                contains_lambda(receiver) || args.iter().any(|a| contains_lambda(&a.value))
+            }
+            Expr::Binary { left, right, .. } => contains_lambda(left) || contains_lambda(right),
+            Expr::Unary { operand, .. } => contains_lambda(operand),
+            Expr::FString { parts, .. } => parts.iter().any(|p| match p {
+                FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => contains_lambda(e),
+                FStringPart::Literal(_) => false,
+            }),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn fstring_nested_call_with_placeholder_in_map_produces_single_outer_lambda() {
+        let arg = parse_call_first_arg(r#"[7].map("b:{pad3(str(_1), 5)}")"#);
+        match arg {
+            Expr::Lambda { params, body, .. } => {
+                assert_eq!(params.len(), 1);
+                assert_eq!(params[0].name, "__p0");
+                match *body {
+                    Expr::FString { parts, .. } => {
+                        assert_eq!(parts[0], FStringPart::Literal("b:".to_string()));
+                        match &parts[1] {
+                            FStringPart::Expr(Expr::Call { callee, args }) => {
+                                assert_eq!(**callee, Expr::Identifier("pad3".to_string()));
+                                assert_eq!(args.len(), 2);
+                                assert!(!contains_lambda(&args[0].value), "inner call must not become a lambda");
+                                match &args[0].value {
+                                    Expr::Call {
+                                        callee: inner_callee,
+                                        args: inner_args,
+                                    } => {
+                                        assert_eq!(**inner_callee, Expr::Identifier("str".to_string()));
+                                        assert_eq!(inner_args.len(), 1);
+                                        assert_eq!(inner_args[0].value, Expr::Identifier("__p0".to_string()));
+                                    }
+                                    other => panic!("expected str(__p0), got {other:?}"),
+                                }
+                                assert_eq!(args[1].value, Expr::Integer(5));
+                            }
+                            other => panic!("expected call expression in interpolation, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected f-string body, got {other:?}"),
+                }
+            }
+            other => panic!("expected single outer lambda, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fstring_placeholder_variants_in_map_lift_under_outer_lambda() {
+        for source in [
+            r#"[7].map("count:{format_zero_pad(str(_1), 5)}")"#,
+            r#"[7].map("x:{f(g(_1), h(_1 + 1))}")"#,
+            r#"[7].map("a:{one(_1)}")"#,
+            r#"[7].map("b:{_1 + 1}")"#,
+        ] {
+            let arg = parse_call_first_arg(source);
+            match arg {
+                Expr::Lambda { params, body, .. } => {
+                    assert_eq!(params.len(), 1, "expected 1 param for {source}");
+                    assert_eq!(params[0].name, "__p0", "expected __p0 for {source}");
+                    assert!(
+                        matches!(*body, Expr::FString { .. }),
+                        "expected f-string body for {source}, got {body:?}"
+                    );
+                    assert!(
+                        !contains_lambda(&body),
+                        "expected no nested lambda in body for {source}: {body:?}"
+                    );
+                }
+                other => panic!("expected single outer lambda for {source}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fstring_outside_higher_order_call_still_transforms_inner_map_placeholder() {
+        let mut parser = crate::Parser::new(r#"val s = "x:{xs.map(_1 * 2)}""#);
+        let module = parser.parse().expect("source should parse");
+        assert_eq!(module.items.len(), 1);
+        match &module.items[0] {
+            crate::ast::Node::Let(let_stmt) => match let_stmt.value.as_ref().unwrap() {
+                Expr::FString { parts, .. } => match &parts[1] {
+                    FStringPart::Expr(Expr::MethodCall { method, args, .. }) => {
+                        assert_eq!(method, "map");
+                        assert_eq!(args.len(), 1);
+                        assert!(
+                            matches!(args[0].value, Expr::Lambda { .. }),
+                            "inner .map(_1 * 2) outside HO call must remain a lambda, got {:?}",
+                            args[0].value
+                        );
+                    }
+                    other => panic!("expected interpolated xs.map(...), got {other:?}"),
+                },
+                other => panic!("expected f-string initializer, got {other:?}"),
+            },
+            other => panic!("expected let statement, got {other:?}"),
+        }
+    }
 }

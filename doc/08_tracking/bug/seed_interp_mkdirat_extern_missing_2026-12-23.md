@@ -24,3 +24,14 @@ Rust seed). So the lock leaf check in
 Add `mkdirat` to `LINUX_NAMES` with a real implementation that keeps errno, as
 `openat` has. `fchmod`, `linkat` and `unlinkat` are declared in the same file and
 are also not in the two lists, so the spec may stop at one of them next.
+
+## Resolution (2026-12-23, source fix pending rebuilt seed deployment)
+
+Added all 6 Linux libc externs declared by `host_identity_store_abi_v1.spl` and
+`linux_protected_storage_abi_v1.spl` (`mkdirat`, `fchmod`, `linkat`, `renameat`,
+`unlinkat`, `flock`) to `LINUX_NAMES`, arity checks, and `dispatch()` in
+`src/compiler_rust/compiler/src/interpreter_extern/posix_abi.rs` with errno
+capture, pinned them in `extern_drift_tests.rs`, and added unit tests covering
+success, errno (`EEXIST`, `EBADF`, `ENOENT`), and arity checks. Status remains
+`open` until a rebuilt seed binary is deployed and
+`test/01_unit/app/pkg/registry_local_publication_spec.spl` is re-run.
