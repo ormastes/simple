@@ -54,9 +54,13 @@ Repaired in `interpreter_binop.spl`; `interpreter_float_pow_remainder_spec.spl` 
 
 ## Missing
 
-- The Rust change was not compiled, because no cargo build was allowed on this host at that time.
-- The proof: an archive built from the repaired source, and a self-hosted binary that links it. Its `run` must print
+- Done on 2026-12-23: the archive was built from the repaired source, and a C program linked with it gets 8 (1 with the
+  old source). See `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`.
+- The proof: a self-hosted binary that links the repaired archive. Its `run` must print
   the right column of the table and pass `test/fixtures/compiler/cranelift_arithmetic/power_remainder.spl`. A binary
   built with `core-c-bootstrap` says nothing about the archive.
 - Link lines without libm (wasm, freestanding) were not checked. `simple_core/core_math.spl` declares `sqrt`; without
   libm it now fails to link, where it took the integer function before.
+- Second reproducer: `test/fixtures/repro/bugclose_c2/float_pow.spl` must print 5.0625 with Stage 2 `run`.
+- In a Stage 2 binary the five names are also in the dynamic symbol table (seen by lane C2), so a loaded library such as
+  libLLVM may bind to them. Not tested.

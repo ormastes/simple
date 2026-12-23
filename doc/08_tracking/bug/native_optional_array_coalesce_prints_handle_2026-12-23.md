@@ -1,6 +1,6 @@
 # Native: `o[i] ?? 9` on an `[i64?]` gives the address of the option
 
-**Status:** OPEN (P1)
+**Status:** CLOSED (2026-12-23, fixed)
 **Date:** 2026-12-23
 
 ```

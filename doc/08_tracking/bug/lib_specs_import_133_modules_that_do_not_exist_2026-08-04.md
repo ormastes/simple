@@ -4,7 +4,9 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN
+**Status:** OPEN (reopened 2026-12-23, vpclean-l1). Modules that five specs import are still absent. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+**Previous status:** OPEN
 **Found:** 2026-08-04
 **Correction 2026-12-23:** "code that was never written" is not true for most of them. The census of 2026-11-30 below
 found that `fcbec1c3b62` and `e9da588ee61` set the modules aside (its date 2026-08-30 is wrong, the commits are from

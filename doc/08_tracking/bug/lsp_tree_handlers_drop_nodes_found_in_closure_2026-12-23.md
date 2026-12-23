@@ -1,6 +1,6 @@
 # LSP tree handlers return an empty list
 
-Status: repaired in source, verified on the seed only.
+**Status:** CLOSED (2026-12-23): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 
 Five handler functions collected nodes with a nested `fn traverse` that pushed
 into an array of the enclosing function: `find_all_references`,
