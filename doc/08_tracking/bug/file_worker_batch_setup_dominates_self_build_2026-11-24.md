@@ -222,7 +222,20 @@ each run stopped after 1750 s:
   with 67 modules still grew when it was stopped, by about 0.3 GiB per 16 modules.
 - The default budget of the tree is 6 GiB, and this child stayed well below it, so
   the planner still does not apply the cap of 16 modules for small trees to the
-  default budget. Modules of `src/compiler` may need more; that was not measured.
+  default budget. "Well below" holds for this program only. Two other rows measured
+  the closure of the compiler CLI, which has `src/compiler` in it:
+  - `windows_stage2_tests_exceed_hosted_job_limit_2026-12-23`: 4,488 modules, one
+    worker, peak of the tree 4,439 MiB with batches of 16 and 4,874 MiB with 64.
+    Only the first 144 and 194 modules were started.
+  - `compiler_cli_native_build_worker_spab_decode_rss_2026-12-17`: four children of
+    64 modules, one after the other, peaked at 2.69, 3.18, 3.85 and 5.53 GiB, and
+    the tree at 7.6 GB, which is over the budget. The cause was single modules that
+    took up to 2.26 GB in one decode. The repair has landed; that row is still
+    `verification_pending`.
+- The worker writes the resume records of a child only after that child exited with 0
+  (`native_file_unit_loop_v1.spl:142-154`). With one worker, a crash late in a child
+  now loses the records of up to 64 modules, before about 10. Their objects can
+  still come from the object cache.
 - A recorded peak only rises and is not kept per batch size. After a build with
   batches of 64 a later build with smaller ones can admit fewer workers than it could.
 - `SIMPLE_FILE_WORKER_BATCH=600` cannot work: the paths go to the child in one
