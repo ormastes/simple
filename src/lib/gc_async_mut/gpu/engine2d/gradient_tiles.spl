@@ -106,13 +106,14 @@ pub fn rounded_rect_coverage256(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32
 
 # Straight-ARGB layer pixels over the rect (x0, y0, w, h) with each alpha
 # scaled by its coverage of `shape` = [x, y, w, h, tl, tr, br, bl] (the
-# solid fill's `a * cov / 256`); pixels outside the shape become 0.
+# solid fill's `a * cov / 256`); pixels outside the shape become 0. Writes
+# into `pixels` and returns it: under the native compiler a `var out = pixels`
+# copied the image element by element.
 # reason: shared rounded clip of gradient layer pixels for the raster and Draw IR lanes; device px
 # @allow(primitive_api)
-pub fn gradient_pixels_round_clip(pixels: [u32], x0: i32, y0: i32, w: i32, h: i32, shape: [i32]) -> [u32]:
+pub fn gradient_pixels_round_clip(mut pixels: [u32], x0: i32, y0: i32, w: i32, h: i32, shape: [i32]) -> [u32]:
     if shape.len() < 8 or pixels.len() != w * h:
         return pixels
-    var out = pixels
     val sx = shape[0]
     val sy = shape[1]
     val sw = shape[2]
@@ -143,29 +144,28 @@ pub fn gradient_pixels_round_clip(pixels: [u32], x0: i32, y0: i32, w: i32, h: i3
                 cov = rounded_rect_coverage256(px, py, sx, sy, sw, sh, ra, rb, rc, rd)
             if cov < 256:
                 val idx = row * w + col
-                val p = out[idx]
+                val p = pixels[idx]
                 val a = ((p >> 24) & 255u32) as i32
-                out[idx] = (p & 0x00FFFFFFu32) | (((a * cov / 256) as u32) << 24)
+                pixels[idx] = (p & 0x00FFFFFFu32) | (((a * cov / 256) as u32) << 24)
             col = col + 1
         row = row + 1
-    out
+    pixels
 
 # `layer` (straight ARGB) composited src-over `acc`, pixel by pixel, with the
 # Engine2D image rule (`blend`; a transparent `acc` pixel takes the layer as
 # is). Builds one image of a whole gradient list so a rounded clip scales the
 # list's coverage once, as Chrome's single rounded clip of the background
-# does, not once per layer.
+# does, not once per layer. Writes into `acc` and returns it.
 # reason: shared gradient list composite for the raster and Draw IR rounded clips; straight ARGB pixel buffers
 # @allow(primitive_api)
-pub fn gradient_layer_stack_over(acc: [u32], layer: [u32]) -> [u32]:
+pub fn gradient_layer_stack_over(mut acc: [u32], layer: [u32]) -> [u32]:
     if acc.len() != layer.len():
         return acc
-    var out = acc
     var i = 0
     # cpu-lane-loop-ok: one composite per pixel of one clipped layer rect
-    while i < out.len():
+    while i < acc.len():
         val p = layer[i]
         if (p >> 24) != 0u32:
-            out[i] = _gt_blend(p, out[i])
+            acc[i] = _gt_blend(p, acc[i])
         i = i + 1
-    out
+    acc

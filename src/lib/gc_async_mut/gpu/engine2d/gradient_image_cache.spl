@@ -1,0 +1,147 @@
+use std.gc_async_mut.gpu.engine2d.backend_emu.{radial_gradient_pixels, linear_gradient_pixels}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+
+# Finished gradient images kept between frames.
+#
+# A repaint evaluates every gradient of the page again: 39-59 % of an unchanged
+# 1440 x 920 page's second frame went there
+# (bug=gradients_evaluated_again_every_frame_2026-12-23). A gradient image
+# depends only on its size, its stops and its geometry RELATIVE to the painted
+# rect, never on the frame, so an equal key gives equal pixels. A box that only
+# moves keeps its key as long as the same part of it is on screen.
+#
+# Contract: an image is handed out by reference, for one `draw_image_blend`.
+# The caller never writes to it, never releases it, and does not use it after
+# the next call into this module, which may drop and release it. One painting
+# thread, like Engine2D itself.
+#
+# The store is bounded by its total pixel count (8 bytes a pixel on compiled
+# lanes) and its entry count, and drops the oldest image first. An image above
+# the limit, or below GRADIENT_IMAGE_MIN_PIXELS (a small tile costs less than
+# its key), is not kept.
+
+val GRADIENT_IMAGE_MAX_ENTRIES: i64 = 256
+val GRADIENT_IMAGE_MIN_PIXELS: i64 = 256
+
+class GradientImage:
+    key: text
+    pixels: [u32]
+
+class GradientImageStore:
+    entries: [GradientImage]
+    held: i64
+    limit: i64
+    hit_count: i64
+    miss_count: i64
+
+    # Position of `key`, or -1.
+    me find(key: text) -> i64:
+        var i: i64 = 0
+        # cpu-lane-loop-ok: at most GRADIENT_IMAGE_MAX_ENTRIES key compares per gradient box
+        while i < self.entries.len():
+            if self.entries[i].key == key:
+                self.hit_count = self.hit_count + 1
+                return i
+            i = i + 1
+        self.miss_count = self.miss_count + 1
+        -1
+
+    # Drops the oldest images until `size` more pixels and one more entry fit.
+    me make_room(size: i64):
+        val count: i64 = self.entries.len()
+        var drop: i64 = 0
+        var left: i64 = self.held
+        # cpu-lane-loop-ok: drops whole images, at most GRADIENT_IMAGE_MAX_ENTRIES
+        while drop < count and (left + size > self.limit or count - drop >= GRADIENT_IMAGE_MAX_ENTRIES):
+            # Release through the field: a local would be a copy under the
+            # native compiler, and the kept image would stay allocated.
+            left = left - self.entries[drop].pixels.len()
+            heap_release_sole_u32_array(self.entries[drop].pixels)
+            drop = drop + 1
+        if drop == 0:
+            return
+        var rest: [GradientImage] = []
+        var i: i64 = drop
+        # cpu-lane-loop-ok: at most GRADIENT_IMAGE_MAX_ENTRIES references
+        while i < count:
+            rest.push(self.entries[i])
+            i = i + 1
+        self.entries = rest
+        self.held = left
+
+    me keep(key: text, pixels: [u32]):
+        val size: i64 = pixels.len()
+        if size > self.limit:
+            return
+        self.make_room(size)
+        self.entries.push(GradientImage(key: key, pixels: pixels))
+        val held: i64 = self.held + size
+        self.held = held
+
+val _gradient_images = GradientImageStore(entries: [], held: 0, limit: 8388608, hit_count: 0, miss_count: 0)
+
+# The kept image of `key`; empty when there is none.
+# reason: raw pixel image shared by the gradient painters; key is built by the caller from its inputs
+# @allow(primitive_api)
+pub fn gradient_image_find(key: text) -> [u32]:
+    val at = _gradient_images.find(key)
+    if at < 0:
+        return []
+    _gradient_images.entries[at].pixels
+
+# Takes over `pixels`: the caller may still draw them once, never write to them.
+# reason: raw pixel image shared by the gradient painters
+# @allow(primitive_api)
+pub fn gradient_image_keep(key: text, pixels: [u32]):
+    if pixels.len() >= GRADIENT_IMAGE_MIN_PIXELS:
+        _gradient_images.keep(key, pixels)
+
+# Limit in pixels, 0 = keep nothing. Drops everything kept so far. A target
+# with a small heap sets its own limit.
+# reason: plain pixel count set once by the host
+# @allow(primitive_api)
+pub fn gradient_image_cache_limit_set(pixels: i64):
+    _gradient_images.limit = 0
+    _gradient_images.make_room(1)
+    _gradient_images.hit_count = 0
+    _gradient_images.miss_count = 0
+    _gradient_images.limit = pixels
+
+# [images kept, pixels kept, hits, misses]
+# reason: plain counters for tests and evidence
+# @allow(primitive_api)
+pub fn gradient_image_cache_stats() -> [i64]:
+    [_gradient_images.entries.len(), _gradient_images.held, _gradient_images.hit_count, _gradient_images.miss_count]
+
+# `radial_gradient_pixels` / `linear_gradient_pixels` through the store.
+# reason: same raw pixel contract as the two evaluators; rect in device px, geometry in Q10 px, stop positions in permille
+# @allow(primitive_api)
+pub fn gradient_layer_image(radial: bool, x0: i32, y0: i32, w: i32, h: i32, g0: i64, g1: i64, g2: i64, g3: i64, colors: [u32], positions_permille: [i32]) -> [u32]:
+    if w <= 0 or h <= 0:
+        return []
+    var key = ""
+    if (w as i64) * (h as i64) >= GRADIENT_IMAGE_MIN_PIXELS:
+        # Both evaluators read positions only as (pixel - geometry).
+        val ox: i64 = (x0 as i64) * 1024
+        val oy: i64 = (y0 as i64) * 1024
+        val a: i64 = g0 - ox
+        val b: i64 = g1 - oy
+        val c: i64 = if radial: g2 else: g2 - ox
+        val d: i64 = if radial: g3 else: g3 - oy
+        val kind = if radial: "R" else: "L"
+        key = "{kind}|{w}|{h}|{a}|{b}|{c}|{d}|"
+        for color in colors:
+            val cv = color as i64
+            key = key + "{cv},"
+        for position in positions_permille:
+            key = key + ";{position}"
+        val kept = gradient_image_find(key)
+        if kept.len() > 0:
+            return kept
+    val pixels = if radial:
+        radial_gradient_pixels(x0, y0, w, h, g0, g1, g2, g3, colors, positions_permille)
+    else:
+        linear_gradient_pixels(x0, y0, w, h, g0, g1, g2, g3, colors, positions_permille)
+    if key != "":
+        gradient_image_keep(key, pixels)
+    pixels
