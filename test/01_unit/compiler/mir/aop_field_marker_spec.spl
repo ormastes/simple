@@ -111,6 +111,31 @@ describe "field advice":
         expect(other.1.join("; ")).to_equal("")
         expect(guards(other.0, "deny")).to_equal(0)
 
+    it "guards the reads of a struct copy and of an equality":
+        for shape in [("copy", "fn f(s: Safe) -> Safe:\n    Safe(..s, next: None)\n", 1), ("copy that sets the field", "fn f(s: Safe) -> Safe:\n    Safe(..s, key: 1)\n", 0),
+                ("equal", "fn f(a: Safe, b: Safe) -> bool:\n    a == b\n", 2), ("not equal", "fn f(a: Safe, b: Safe) -> bool:\n    a != b\n", 2),
+                ("lists", "fn f(a: [Safe], b: [Safe]) -> bool:\n    a == b\n", 2),
+                ("payload", "enum Box:\n    Full(safe: Safe)\n    Empty\n\nfn f(a: Box, b: Box) -> bool:\n    a == b\n", 2),
+                ("optional", "fn f(a: Safe?, b: Safe?) -> bool:\n    a == b\n", 2),
+                ("tuple", "fn f(a: (Safe, i64), b: (Safe, i64)) -> bool:\n    a == b\n", 2),
+                ("contains", "fn f(a: [Safe], b: Safe) -> bool:\n    a.contains(b)\n", 2)]:
+            val built = woven(USE + shape.1, on_get("Safe.key"))
+            expect(shape.0 + ": " + built.1.join("; ")).to_equal(shape.0 + ": ")
+            expect(shape.0 + ": {guards(built.0, \"deny\")}").to_equal(shape.0 + ": {shape.2}")
+        val nested = USE + "struct In:\n    key: i64\n\nstruct Out:\n    inner: In\n\nfn f(a: Out, b: Out) -> bool:\n    a == b\n"
+        expect(guards(woven(nested, on_get("In.key")).0, "deny")).to_equal(2)
+
+    it "leaves out the advice itself, and no other function of that name":
+        val rules = [WeavingRule(predicate_text: "get(Safe.key)", advice_function: "app.user.deny", form: AdviceForm.Before, priority: 50)]
+        val built = woven(USE + "fn deny(s: Safe) -> i64:\n    s.key\n\nclass Z:\n    fn deny(s: Safe) -> i64:\n        s.key + 1\n", rules)
+        expect(built.1.join("; ")).to_equal("")
+        for func in built.0.functions.values():
+            var calls = 0
+            for block in func.blocks:
+                for inst in block.instructions:
+                    if callee_of(inst) == "app.user.deny": calls = calls + 1
+            expect(func.name + " {calls}").to_equal(func.name + (if func.name == "app.user.deny": " 0" else: " 1"))
+
     it "refuses the build when a rule could match and the class is not known":
         val source = USE + "fn f(s: any) -> i64:\n    s.key\n"
         val refused = woven(source, on_get("Safe.key")).1.join("; ")
