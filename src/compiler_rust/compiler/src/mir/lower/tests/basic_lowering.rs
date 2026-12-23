@@ -217,7 +217,7 @@ fn test_lower_if_statement() {
 #[test]
 fn test_lower_while_loop() {
     let mir =
-        compile_to_mir("fn count() -> i64:\n    let x: i64 = 0\n    while x < 10:\n        x = x + 1\n    return x\n")
+        compile_to_mir("fn count() -> i64:\n    var x: i64 = 0\n    while x < 10:\n        x = x + 1\n    return x\n")
             .unwrap();
 
     let func = &mir.functions[0];

@@ -1,0 +1,69 @@
+# @req bug seed_nil_beside_scalar_join_typed_as_scalar_2026-12-23
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_control.rs
+# `if c: nil else: 3` has the type `i64?`. Compiled code gave it the type i64
+# and read the nil as 3, and 3 as nil.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val DIR = "test/fixtures/compiler/optional_scalar_join/"
+
+val VALUES = """let -1 3 3 -1
+return -1 3
+chain -1 3 -1 3 3
+first -1 3 4
+middle 3 -1 4
+last 3 4 -1
+dense 3 -1 5 6 -1
+block -1 3 4
+optional -1 3 3
+option -1 3 3
+float 9.5 2.5 3.5
+bool true false
+u8 1 200
+loop 2 3 3
+panic arm 4
+same 41 2 -1 3 3
+exit=0
+"""
+
+fn runner() -> text: "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+fn run_in(mode: text, name: text) -> text:
+    shell(runner() + " run --mode=" + mode + " " + DIR + name + ".spl 2>&1; echo \"exit=$?\"").stdout
+
+describe "a plain scalar beside nil in a value if or match":
+    it "keeps nil and the value apart in the JIT":
+        expect(run_in("jit", "values")).to_equal(VALUES)
+        expect(run_in("jit", "if_val")).to_equal("if val -1 3\nexit=0\n")
+
+    it "keeps them apart in the interpreter":
+        expect(run_in("interpreter", "values")).to_equal(VALUES)
+        expect(run_in("interpreter", "if_val")).to_equal("if val -1 3\nexit=0\n")
+
+    it "keeps them apart in a .smf file":
+        val module = "build/test/optional_scalar_join.smf"
+        val built = shell("mkdir -p build/test && rm -f " + module + " && " + runner() +
+            " compile " + DIR + "values.spl -o " + module + " 2>&1; echo \"exit=$?\"")
+        expect(built.stdout).to_contain("exit=0")
+        expect(shell(runner() + " run " + module + " 2>&1; echo \"exit=$?\"").stdout).to_equal(VALUES)
+
+    it "is not a number":
+        val out = run_in("jit", "read_as_number")
+        expect(out).to_contain("i64?")
+        expect(out.contains("got")).to_equal(false)
+        expect(out).to_contain("exit=1")
+
+    it "has no common type with a scalar of another kind":
+        val out = run_in("jit", "other_class")
+        expect(out).to_contain("value arms disagree")
+        expect(out.contains("got")).to_equal(false)
+        expect(out).to_contain("exit=1")
+
+    it "is refused where a plain scalar is declared":
+        for name in ["nil_into_i64", "nil_into_bool", "nil_into_argument"]:
+            val out = run_in("jit", name)
+            expect(out).to_contain("one arm of its value is `nil`")
+            expect(out.contains("got")).to_equal(false)
+            expect(out).to_contain("exit=1")

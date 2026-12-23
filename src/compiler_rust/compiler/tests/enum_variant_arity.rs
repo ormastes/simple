@@ -149,3 +149,31 @@ main = 0
     let error = lower(source).expect_err("original five-payload MethodCall must be rejected");
     assert_arity_error(error, 4, 5);
 }
+
+#[test]
+fn interpreter_binds_named_payloads_by_field_name() {
+    let source = |arguments: &str| {
+        format!(
+            "{ENUM_DECLARATION}\nfn main() -> i64:\n    match Arity.Four({arguments}):\n        case Arity.Four(a, b, c, d): return a * 1000 + b * 100 + c * 10 + d\n        case _: return 0\n"
+        )
+    };
+    let named = "fourth: 4, second: 2, first: 1, third: 3";
+    assert_eq!(evaluate(&source(named)), Ok(1234));
+    // Positional arguments fill the fields that no name takes.
+    assert_eq!(evaluate(&source("1, 2, fourth: 4, 3")), Ok(1234));
+    let error = evaluate(&source("first: 1, second: 2, third: 3, other: 4")).expect_err("unknown field");
+    assert!(error.contains("unknown argument 'other'"), "unexpected error: {error}");
+    let error = evaluate(&source("first: 1, second: 2, third: 3, third: 4")).expect_err("field given twice");
+    assert!(error.contains("'third' is given twice"), "unexpected error: {error}");
+}
+
+#[test]
+fn hir_binds_named_payloads_by_field_name() {
+    let module = lower(&hir_construction("fourth: 4, second: 2, first: 1, third: 3")).expect("named payloads lower");
+    let construct = module.functions.iter().find(|f| f.name == "construct").expect("construct");
+    let body = format!("{:?}", construct.body);
+    let at = |n: i64| body.find(&format!("Integer({n})")).unwrap_or_else(|| panic!("no payload {n}: {body}"));
+    assert!(at(1) < at(2) && at(2) < at(3) && at(3) < at(4), "fields are out of order: {body}");
+    let error = lower(&hir_construction("first: 1, second: 2, third: 3, other: 4")).expect_err("unknown field");
+    assert!(error.contains("unknown parameter `other`"), "unexpected error: {error}");
+}

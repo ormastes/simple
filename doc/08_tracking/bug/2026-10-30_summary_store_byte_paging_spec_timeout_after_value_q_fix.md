@@ -94,6 +94,14 @@ full run was not repeated. Native timing remains open.
 - Sibling spec `test/01_unit/compiler/cache/virtual_source_unavailable_store_v1_spec.spl`: PASS `1/1` in `34417ms` (`39.48s` wall, `1163149312` B max RSS).
 - Bug remains `verification_pending` (not closed).
 
+## 2026-12-23 macOS
+
+- Rust seed, interpreter: PASS 4/4 in 708 s. The spec no longer times out on macOS.
+- Native, with a new Stage 2 (`72d7cd48b12`): the spec does not build. MIR lowering
+  refuses `unwrap().value?.rendered_size` (70:55) and `unwrap().value?.bytes` (145:24)
+  as fields of an erased generic value, and three lambdas (56:42, 57:76, 110:83).
+- Still `verification_pending`: the native criterion needs those lowering faults fixed.
+
 ## 2026-12-23 linux aarch64, native build with rc.78
 
 - rc.78 (sha256 `737153014fed`), `native-build --entry-closure --backend llvm --threads 2 --runtime-bundle core-c-bootstrap` of the

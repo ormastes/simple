@@ -5,8 +5,8 @@ use compiler.backend.runtime_compiler.{CDriverProbeV1, c_driver_admit_v1, c_driv
 # CLAUDE.md Critical Rule: "Never use GCC. Toolchain is clang + lld (mold ...)".
 # The hosted native link path used to fall back to `/usr/bin/gcc` and bare `cc`
 # (gcc-13 + collect2 on Ubuntu). These are the pure decision functions behind
-# find_c_compiler(); the I/O shell only feeds them `command -v` / `readlink -f`
-# / `--version` results.
+# find_c_compiler(); the I/O shell only feeds them the PATH lookup, `readlink -f`
+# and `--version` results.
 
 val GCC_BANNER = "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\nCopyright (C) 2023 Free Software Foundation, Inc."
 val CLANG_BANNER = "clang version 23.1.0 (https://github.com/llvm/llvm-project.git ea7d852a70e8)"
@@ -171,4 +171,24 @@ if host_os() == "linux" or host_os() == "macos" or host_os() == "darwin":
             file_delete(opaque)
             file_delete(log)
             file_delete(wrapper)
+            process_run("rmdir", [root])
+
+        it "admits an explicit clang whose path contains a space":
+            # @req REQ-SSPEC-COMPILER
+            step("create a clang wrapper below a directory with a space")
+            val (created, _mkerr, mkcode) = process_run("mktemp", ["-d"])
+            expect(mkcode).to_equal(0)
+            val root = created.trim()
+            val dir = root + "/llvm tools"
+            val (_dir_out, _dir_err, dir_code) = process_run("mkdir", [dir])
+            expect(dir_code).to_equal(0)
+            val spaced = dir + "/clang"
+            expect(file_write(spaced, "#!/bin/sh\nprintf 'clang version 23\\n'\n")).to_equal(true)
+            val (_out, _err, mode) = process_run("chmod", ["700", spaced])
+            expect(mode).to_equal(0)
+            step("admit it, and still refuse a sibling that does not exist")
+            expect(c_driver_admit_v1(spaced).is_ok()).to_equal(true)
+            expect(c_driver_admit_v1(dir + "/absent").is_err()).to_equal(true)
+            file_delete(spaced)
+            process_run("rmdir", [dir])
             process_run("rmdir", [root])
