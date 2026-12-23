@@ -194,6 +194,8 @@ qualify_archive() {
   [ -n "$_evidence_base" ] || _evidence_base="file://${_out_abs}/logs"
 
   _tmp_work=$(mktemp -d "${TMPDIR:-/tmp}/qualify-sdk.XXXXXX")
+  # The build runner compares real paths: resolve a symlinked or doubled TMPDIR.
+  _tmp_work=$(cd "$_tmp_work" && pwd -P)
   trap 'rm -rf "$_tmp_work"' EXIT HUP INT TERM
 
   mkdir -p "$_tmp_work/install" "$_tmp_work/work"
@@ -680,7 +682,7 @@ EOF
       }
       # g3_expect <state no> <text>: the built program must run and print it.
       g3_expect() {
-        _got=$("$_tmp_work/work/g3/out$1/main.out" 2>&1) || true
+        _got=$("$_tmp_work/work/g3/out$1/main.out" 2>&1) || { echo "FAIL: build $1 program exited $?"; _g3_ok=0; }
         [ "$_got" = "$2" ] || { echo "FAIL: build $1 printed '$_got', expected '$2'"; _g3_ok=0; }
       }
 
@@ -696,7 +698,8 @@ EOF
       [ -f "$_g3_state/1/scv-session.sdn" ] && _snap_before=$(host_sha256_file "$_g3_state/1/scv-session.sdn")
       [ -n "$_snap_before" ] || { echo "FAIL: no SCV session written in state 1"; _g3_ok=0; }
 
-      # 3b. Warm snapshot repeat -> identity preserved
+      # 3b. Warm repeat -> identity preserved, published output restored
+      rm -f "$_tmp_work/work/g3/out1/main.out"
       if g3_build 1 src/main.spl; then
         g3_expect 1 scv-v1
         [ "$_snap_before" = "$(host_sha256_file "$_g3_state/1/scv-session.sdn")" ] || {
@@ -1041,8 +1044,8 @@ esac
 EOF
   fi
 
-  cat > "$_bms_dir/bin/simple_build_runner" <<'EOF'
-#!/bin/sh
+  printf '#!/bin/sh\nMOCK_MODE=%s\n' "$_bms_mode" > "$_bms_dir/bin/simple_build_runner"
+  cat >> "$_bms_dir/bin/simple_build_runner" <<'EOF'
 if [ "${1:-}" = "--help" ]; then
   echo "buildrunner run --manifest FILE --state DIR"
   echo "source snapshot opt-in for run/verify/verify-settled: --scv-session FILE"
@@ -1065,11 +1068,14 @@ if [ "${1:-}" = "run" ]; then
   # The real runner rejects a cache key that is not a SHA-256.
   sed -n 20p "$manifest" | grep -Eq '^[0-9a-f]{64}$' || { echo "builder: invalid task identity digest" >&2; exit 1; }
   mkdir -p "$state/receipts" "$out_root"
+  [ "$MOCK_MODE" != br_lazy ] || [ ! -f "$state/scv-session.sdn" ] || exit 0
   if [ ! -f "$state/scv-session.sdn" ]; then
     printf 'scv_plan_sha=%s\n' "$(cksum < "$scv" | awk '{print $1}')" > "$state/scv-session.sdn"
   fi
   _msg=$(sed -n 's/.*print "\(.*\)"$/\1/p' "$src_root/src/main.spl" | sed 's/{extra()}/7/')
   printf '#!/bin/sh\necho "%s"\n' "$_msg" > "$out_root/main.out"; chmod +x "$out_root/main.out"
+  [ "$MOCK_MODE" != br_crash ] || echo 'kill -SEGV $$' >> "$out_root/main.out"
+  [ "$MOCK_MODE" != br_stale ] || printf '#!/bin/sh\necho scv-v1\n' > "$out_root/main.out"
   printf 'status: OK\n' > "$state/receipts/compile.sdn"
   exit 0
 fi
@@ -1123,7 +1129,8 @@ exit 0
 EOF
   chmod +x "$_bms_dir/bin/"*
 
-  if [ "$_bms_mode" = "good" ] || [ "$_bms_mode" = "no_payload" ]; then
+  case "$_bms_mode" in good|no_payload|br_*) _bms_full=1 ;; *) _bms_full=0 ;; esac
+  if [ "$_bms_full" = 1 ]; then
     sh "$SCRIPT_DIR/assemble-sdk-spk.shs" \
       --version "$_bms_ver" \
       --platform "$_bms_plat" \
@@ -1260,6 +1267,19 @@ run_selftest() {
     "$_st_tmp/out_no_payload/logs/spm_install.log"
   echo "PASS: SDK qualification rejected SPM success without installed payload or receipt"
 
+  # Gate 3 rejects a runner whose program crashes, whose repeat publishes
+  # nothing, or whose output ignores an edit.
+  for _br in crash:exited lazy:exited stale:expected; do
+    build_mock_sdk_archive "$_st_tmp/br_${_br%%:*}" "1.0.0-rc.77" "linux-x86_64" "$_sha" "br_${_br%%:*}"
+    _spk_br="$_st_tmp/br_${_br%%:*}/pkg_out/$(basename "$_spk")"; _out_br="$_st_tmp/out_br_${_br%%:*}"
+    if sh "$0" --archive "$_spk_br" --sha256-file "${_spk_br}.sha256" --platform linux-x86_64 --abi gnu \
+      --source-revision "$_sha" --producer-digest "$_prod" --require-standalone-spm --out-dir "$_out_br" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: Gate 3 accepted a ${_br%%:*} build runner" >&2; exit 1
+    fi
+    grep -q "^FAIL: build .*${_br#*:}" "$_out_br/logs/scv_build_runner.log" && [ "$(grep -c 'result: fail' "$_out_br/receipts.sdn")" -eq 1 ] || {
+      echo "SELFTEST FAIL: ${_br%%:*} build runner failed for another reason" >&2; exit 1; }
+  done
+  echo "PASS: Gate 3 rejected a crashing program, a repeat without output and a stale output"
   # 2. Negative: corrupt SHA-256 rejected
   printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-sdk-1.0.0-rc.77-linux-x86_64.spk\n' > "$_st_tmp/corrupt.sha256"
   if sh "$0" \
