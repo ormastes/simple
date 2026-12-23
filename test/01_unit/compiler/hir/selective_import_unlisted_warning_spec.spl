@@ -1,0 +1,122 @@
+# Purpose and audience: executable evidence for self-hosted compiler engineers
+# that HIR lowering warns with [W-IMPORT-UNLISTED] when a file selectively
+# imports from a module (`use m.{a}`) and uses another symbol declared in `m`
+# (public function, private function, constant, or type) without listing it.
+# Bug: selective_import_makes_all_functions_callable_2026-12-23
+# Plan (Fable decision 10, Step 1): staged warning first + count over src/.
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val PROVIDER_SRC =
+    "pub fn open_helper() -> i64:\n    1\n" +
+    "pub fn other_helper() -> i64:\n    2\n" +
+    "fn secret_helper() -> i64:\n    42\n" +
+    "pub val SECRET_CONST: i64 = 9\n" +
+    "pub struct SecretBox:\n    value: i64\n"
+
+fn sel_probe(consumer_source: text, strict_private: text) -> [text]:
+    # Returns [hard_errors, unlisted_warning_count, joined_messages].
+    val log = Logger(level: 0)
+    val provider = parse_full_frontend(PROVIDER_SRC, "sel.helper", "sel.helper", log)
+    val consumer = parse_full_frontend(consumer_source, "app.consumer", "app.consumer", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["sel.helper"] = provider
+    modules["app.consumer"] = consumer
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: "sel/helper.spl", content: PROVIDER_SRC, module_name: "sel.helper"),
+            SourceFile(path: "app/consumer.spl", content: consumer_source, module_name: "app.consumer")
+        ]):
+        case Ok(value): surfaces = value
+        case Err(_): assert_true(false)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", strict_private)
+    var lowering = hirlowering_for_module("app.consumer", surfaces)
+    lowering.lower_module(consumer)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    var msgs = ""
+    var unlisted_count = 0
+    for m in lowering.diagnostic_messages:
+        msgs = msgs + m + "\n"
+        if m.contains("[W-IMPORT-UNLISTED]"):
+            unlisted_count = unlisted_count + 1
+    var hard = 0
+    for rec in lowering.diagnostic_recovered:
+        if not rec:
+            hard = hard + 1
+    ["{hard}", "{unlisted_count}", msgs]
+
+describe "HIR selective import unlisted symbol warning (W-IMPORT-UNLISTED)":
+    it "warns when calling an unlisted public function from a selectively imported module":
+        step("given selective import open_helper calling other_helper() then W-IMPORT-UNLISTED warns without failing lowering")
+        val r = sel_probe("use sel.helper.\{open_helper\}\nfn main() -> i64:\n    open_helper() + other_helper()", "")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("1")
+        expect(r[2]).to_contain("[W-IMPORT-UNLISTED]")
+        expect(r[2]).to_contain("`other_helper`")
+        expect(r[2]).to_contain("`sel.helper`")
+
+    it "warns when calling an unlisted private function in default mode":
+        step("given selective import open_helper calling private secret_helper() in default mode then W-IMPORT-UNLISTED warns")
+        val r = sel_probe("use sel.helper.\{open_helper\}\nfn main() -> i64:\n    secret_helper()", "")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("1")
+        expect(r[2]).to_contain("`secret_helper`")
+
+    it "denies an unlisted private function under SIMPLE_STRICT_PRIVATE_IMPORTS=1 without warning":
+        step("given SIMPLE_STRICT_PRIVATE_IMPORTS=1 when calling private secret_helper() then lowering fails without W-IMPORT-UNLISTED")
+        val r = sel_probe("use sel.helper.\{open_helper\}\nfn main() -> i64:\n    secret_helper()", "1")
+        expect(r[0] != "0").to_equal(true)
+        expect(r[1]).to_equal("0")
+
+    it "warns when referencing an unlisted constant from a selectively imported module":
+        step("given selective import open_helper reading SECRET_CONST then W-IMPORT-UNLISTED warns")
+        val r = sel_probe("use sel.helper.\{open_helper\}\nfn main() -> i64:\n    open_helper() + SECRET_CONST", "")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("1")
+        expect(r[2]).to_contain("`SECRET_CONST`")
+
+    it "warns when referencing an unlisted type from a selectively imported module":
+        step("given selective import open_helper using SecretBox then W-IMPORT-UNLISTED warns")
+        val r = sel_probe("use sel.helper.\{open_helper\}\nfn main() -> i64:\n    val b = SecretBox(value: 3)\n    b.value", "")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("1")
+        expect(r[2]).to_contain("`SecretBox`")
+
+    it "stays silent for listed symbols and glob imports":
+        step("given listed selective imports or glob import when lowered then zero W-IMPORT-UNLISTED warnings")
+        val r_listed = sel_probe("use sel.helper.\{open_helper, other_helper\}\nfn main() -> i64:\n    open_helper() + other_helper()", "")
+        expect(r_listed[0]).to_equal("0")
+        expect(r_listed[1]).to_equal("0")
+        val r_glob = sel_probe("use sel.helper.*\nfn main() -> i64:\n    open_helper() + other_helper()", "")
+        expect(r_glob[0]).to_equal("0")
+        expect(r_glob[1]).to_equal("0")
+
+    it "warns once per unlisted symbol even when referenced twice":
+        step("given two calls to unlisted other_helper() when lowered then W-IMPORT-UNLISTED fires once")
+        val r = sel_probe("use sel.helper.\{open_helper\}\nfn main() -> i64:\n    other_helper() + other_helper()", "")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("1")
+
+    it "warns when calling the original name after an aliased selective import":
+        step("given aliased selective import open_helper as oh calling bare open_helper() then W-IMPORT-UNLISTED warns")
+        val r = sel_probe("use sel.helper.\{open_helper as oh\}\nfn main() -> i64:\n    oh() + open_helper()", "")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("1")
+        expect(r[2]).to_contain("`open_helper`")
+
+    it "stays silent for a complete module alias import":
+        step("given use sel.helper as h when calling bare other_helper() then module-alias import is not treated as selective")
+        val r = sel_probe("use sel.helper as h\nfn main() -> i64:\n    other_helper()", "")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("0")
