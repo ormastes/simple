@@ -1,6 +1,6 @@
 # Kernel-launch grammar has no `stream:` / `shared:` slot — 2026-08-25
 
-**Status:** OPEN (2026-12-23): the parsers accept `stream:` and `shared:`, but the self-hosted compiler refuses every kernel launch (`unsupported expression kind`). Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
+**Status:** OPEN (2026-12-23): the parsers accept `stream:` and `shared:`, but the self-hosted compiler refuses every kernel launch (`unsupported expression kind`). Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md` Filed while porting
 `examples/08_gpu/simple_cuda_example/20.cuda_intermediate/22.Streams_and_Async`
 (clone of github.com/ormastes/simple_cuda_example) against the Rust seed.
 Per the repo rule ("when a short, safe grammar ... fails ... record a concrete

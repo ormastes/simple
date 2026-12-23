@@ -179,7 +179,7 @@ describe "host WM content event routing":
                 expect(marker).to_contain("content=none")
         expect(_content_events(bridge.session, "surf2", "mouse_move").len()).to_equal(0)
         # The same window still gets hover above the taskbar line (y=540 < 552).
-        val above = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 540, "", "move", 800, 600, 0, 0)
+        val above = WmBridge.for_lane(bridge.session, bridge.pointer_lane).handle_host_wm_pointer_event(200, 540, "", "move", 800, 600, 0, 0)
         match above:
             Err(_):
                 expect(false).to_equal(true)
@@ -217,10 +217,10 @@ describe "host WM content event routing":
                 expect(false).to_equal(true)
             Ok(marker):
                 expect(marker).to_contain("content=none")
-        expect(bridge.session.host_wm_press_origin).to_equal("chrome")
+        expect(bridge.pointer_lane.press_origin).to_equal("chrome")
         # The /ui route rebuilds the bridge per frame; the press origin must
-        # survive on the session. The release lands over win2's content.
-        val release_bridge = WmBridge.new(bridge.session)
+        # survive on the lane. The release lands over win2's content.
+        val release_bridge = WmBridge.for_lane(bridge.session, bridge.pointer_lane)
         val up = release_bridge.handle_host_wm_pointer_event(200, 250, "left", "up", 800, 600, 0, 0)
         match up:
             Err(_):
@@ -228,11 +228,11 @@ describe "host WM content event routing":
             Ok(marker):
                 expect(marker).to_contain("content=none press=chrome")
         expect(_content_events(bridge.session, "surf2", "mouse_up").len()).to_equal(0)
-        expect(bridge.session.host_wm_press_origin).to_equal("")
+        expect(bridge.pointer_lane.press_origin).to_equal("")
         # The next content press/release pair is delivered again.
-        val down2 = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 250, "left", "down", 800, 600, 0, 0)
+        val down2 = WmBridge.for_lane(bridge.session, bridge.pointer_lane).handle_host_wm_pointer_event(200, 250, "left", "down", 800, 600, 0, 0)
         expect(down2.is_ok()).to_equal(true)
-        val up2 = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 250, "left", "up", 800, 600, 0, 0)
+        val up2 = WmBridge.for_lane(bridge.session, bridge.pointer_lane).handle_host_wm_pointer_event(200, 250, "left", "up", 800, 600, 0, 0)
         match up2:
             Err(_):
                 expect(false).to_equal(true)
@@ -245,7 +245,7 @@ describe "host WM content event routing":
         # Titlebar press, then a raw hover over win2's content during the drag.
         val down = bridge.handle_host_wm_pointer_event(200, 130, "left", "down", 800, 600, 0, 0)
         expect(down.is_ok()).to_equal(true)
-        val hover = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 250, "left", "move", 800, 600, 0, 0)
+        val hover = WmBridge.for_lane(bridge.session, bridge.pointer_lane).handle_host_wm_pointer_event(200, 250, "left", "move", 800, 600, 0, 0)
         match hover:
             Err(_):
                 expect(false).to_equal(true)
@@ -346,7 +346,7 @@ describe "host WM raw pointer frames through the /ui route":
         # one must not be deduplicated against it.
         _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
         expect(_hover_count(session)).to_equal(1)
-        expect(session.host_wm_press_origin).to_equal("")
+        expect(lane.press_origin).to_equal("")
 
     it "keeps swallowing hover for a client that does not report held buttons":
         val session = _fresh_bridge().session
@@ -384,3 +384,75 @@ describe "host WM raw pointer frames through the /ui route":
         host_taskbar_runtime_enable("embedded", false)
         _handle_host_wm_pointer(_frame("move", 201, 250, "0"), session, "s", ch, lane)
         expect(_hover_count(session)).to_equal(1)
+
+# Two /ui connections: each socket loop owns its lane and channel, and
+# tls_serve_loop.spl hands every connection the same UISession.
+describe "host WM pointer state of two connections on one session":
+    it "keeps a held titlebar press while another connection hovers":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane_a = HostWmPointerLane.new()
+        var lane_b = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("down", 200, 130, "1"), session, "a", ch, lane_a)
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "b", ch, lane_b)
+        # B holds nothing, so its hover is delivered even though A is dragging.
+        expect(_hover_count(session)).to_equal(1)
+        # A is still dragging: its move belongs to the drag.
+        _handle_host_wm_pointer(_frame("move", 210, 250, "1"), session, "a", ch, lane_a)
+        expect(_hover_count(session)).to_equal(1)
+
+    it "delivers a content release after another connection released elsewhere":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane_a = HostWmPointerLane.new()
+        var lane_b = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("down", 200, 250, "1"), session, "a", ch, lane_a)
+        _handle_host_wm_pointer(_frame("up", 700, 500, "0"), session, "b", ch, lane_b)
+        _handle_host_wm_pointer(_frame("up", 200, 250, "0"), session, "a", ch, lane_a)
+        expect(_content_events(session, "surf2", "mouse_up").len()).to_equal(1)
+
+describe "host WM held-button reports":
+    it "delivers the release of a content press that moved with the button held":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("down", 200, 250, "1"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 210, 250, "1"), session, "s", ch, lane)
+        # A mouseup itself reports no button held; that must not void its press.
+        _handle_host_wm_pointer(_frame("up", 210, 250, "0"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(1)
+        expect(_content_events(session, "surf2", "mouse_up").len()).to_equal(1)
+
+    it "ends a lost press on a wheel that reports no button held":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("down", 200, 130, "1"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("wheel", 200, 250, "0"), session, "s", ch, lane)
+        # This move does not report buttons, so only the wheel can have ended it.
+        _handle_host_wm_pointer(_frame("move", 200, 250, ""), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(1)
+
+    it "treats a malformed buttons value as not reported":
+        for bad in ["null", "true", "-1", "0.5", "\"\"", "\"none\"", "99999999999"]:
+            val session = _fresh_bridge().session
+            var ch: BoundedChannel<text> = BoundedChannel.new(256)
+            var lane = HostWmPointerLane.new()
+            _handle_host_wm_pointer(_frame("down", 200, 130, "1"), session, "s", ch, lane)
+            _handle_host_wm_pointer(_frame("move", 200, 250, bad), session, "s", ch, lane)
+            # The press stays held, so the move is still swallowed.
+            expect("{bad}:{_hover_count(session)}").to_equal("{bad}:0")
+
+    it "ends a lost content press on a hover repeated at the same position":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("down", 200, 250, "1"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 210, 250, "1"), session, "s", ch, lane)
+        # Released outside the window; the pointer comes back to the same pixel.
+        # The hover itself is a repeat and is dropped, but it still ends the press.
+        _handle_host_wm_pointer(_frame("move", 210, 250, "0"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(1)
+        # A release that began off-page is therefore not a content click.
+        _handle_host_wm_pointer(_frame("up", 210, 250, "0"), session, "s", ch, lane)
+        expect(_content_events(session, "surf2", "mouse_up").len()).to_equal(0)

@@ -87,7 +87,9 @@ MIR knows the type and wraps; the HIR interpreter does not.
 - `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`, on the seed running `src/compiler` as source. Each program runs on the HIR interpreter and as LLVM IR built with clang.
 - The MIR destination types the Cranelift adapter wraps at: the same spec and `same_width_unsigned_binop_spec.spl`.
 
-## Not verified
+- 2026-12-23, Stage 2 built from the fix: the reproducer is right with `run`, Cranelift and LLVM. The coalesced `i32?` case above is wrong in Cranelift code too (`test/fixtures/repro/bugclose_c1/narrow_untyped_operand.spl`).
+
+## Not verified (on 2026-12-22)
 
 - No self-hosted binary was built from the fix, so the four lanes above were not re-run.
 - Cranelift output was not executed.

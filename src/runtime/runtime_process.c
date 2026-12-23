@@ -142,6 +142,22 @@ bool rt_process_is_running(int64_t pid) {
 /* One owner for the pid-reuse guard's birth identity: the per-OS arms
  * (Linux, macOS, FreeBSD, Windows) live in runtime_process_tree.c and are
  * shared with runtime_process_owned.c. */
+/* Any pid, not only a child. Here because the default native link and the
+ * core-C link both take this file. */
+bool rt_process_exists(int64_t pid) {
+    if (pid <= 0) return false;
+#if defined(_WIN32)
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    /* Not the exit code: exit 259 would read as STILL_ACTIVE forever. */
+    DWORD status = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return status == WAIT_TIMEOUT;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+
 int64_t rt_process_start_identity(int64_t pid) {
     return rt_proc_start_time(pid);
 }

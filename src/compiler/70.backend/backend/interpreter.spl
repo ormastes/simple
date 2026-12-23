@@ -103,11 +103,20 @@ fn interp_admits_narrow_int_slot(declared: HirType) -> bool:
         case HirTypeKind.Optional(inner): interp_admits_narrow_int_slot(inner)
         case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): interp_admits_narrow_int_slot(inner)
         case HirTypeKind.Function(_, ret, _): interp_admits_narrow_int_slot(ret)
+        case HirTypeKind.Tuple(slots):
+            for slot in slots:
+                if interp_admits_narrow_int_slot(slot):
+                    return true
+            false
         case _: false
+
+# HirBlock.value is no Option: lowering can set `has` and leave the value nil.
+fn interp_block_has_value(block: HirBlock) -> bool:
+    block.has and block.value != nil
 
 # The expression whose value a block yields, if it ends in one.
 pub fn interp_block_tail_expr(block: HirBlock) -> HirExpr?:
-    if block.has and block.value.?:
+    if interp_block_has_value(block):
         return block.value
     if block.stmts.len() == 0:
         return None
@@ -686,7 +695,7 @@ impl InterpreterBackendImpl:
                 for bs in block.stmts:
                     val bs_t: HirStmt = bs
                     self.exec_stmt(bs_t, ctx)?
-                if block.has and block.value.?:
+                if interp_block_has_value(block):
                     self.eval_discarded_expr(block.value, ctx)?
                 Ok(())
 
@@ -788,7 +797,7 @@ impl InterpreterBackendImpl:
         # Correct: gate on `block.has`, then eval `block.value` directly, guarding
         # against a nil expr (single-file lowering can set has=true with value nil,
         # iteration 10).
-        val result = if block.has and block.value != nil:
+        val result = if interp_block_has_value(block):
             if discard_tail:
                 self.eval_discarded_expr(block.value, ctx)?
             else:
@@ -880,6 +889,14 @@ impl InterpreterBackendImpl:
                                     case _: ()
                     case _: ()
                 return self.validate_contextual_integer_slot(value, inner, ctx)
+            case HirTypeKind.Tuple(slots):
+                match value.kind:
+                    case HirExprKind.TupleLit(items):
+                        var at = 0
+                        while at < items.len() and at < slots.len():
+                            self.validate_contextual_integer_slot(items[at], slots[at], ctx)?
+                            at = at + 1
+                    case _: ()
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                 match value.kind:
                     case HirExprKind.ArrayLit(elements, _):

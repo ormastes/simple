@@ -139,3 +139,13 @@ Re-verified on the fresh seed (`bin/simple.exe`, build-commit `46fe8f6b6def`,
   `src/compiler/70.backend/backend/native/isel_x86_64.spl:758`) — the
   "second defect" this false green hid. It has no false-green cover anymore
   but needs its own compiler-lane fix; flagged here, not re-diagnosed.
+
+## 2026-12-23: three files repaired
+
+`syscalls_test.spl`, `async_driver_spec.spl` and `async_driver_echo_spec.spl`
+expected `false` from a flag that their blocks set. They passed only because a
+colon block's write to an enclosing local was lost, and the
+`@tag:in-development` header skipped them in suite runs. The blocks printed
+"Would test ..." and tested nothing. The interpreter has the driver and the
+mapped reads now, so the files test them, without the helper and without the
+tag. Seed `471f3e4839dc`: 8/8, 7/7 and 2/2.
