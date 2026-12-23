@@ -2,7 +2,7 @@
 
 Host thor, linux aarch64. Branch `work/rel100-bugclose-o2b-20261223`, cut from release/1.0.0
 at afb344b7d0d and merged with it again at the end. The runs below are from before that merge,
-except where it says so. Not reviewed by anyone else yet. The scope of the closed rows was assessed by
+except where it says so. An independent review approved the branch after changes. The scope of the closed rows was assessed by
 this lane; that is what `reviewed` with this file as reference means.
 
 Binaries:
@@ -80,7 +80,7 @@ Another lane landed the same fix in 9819084e73c, with a native run as uid 0. The
 version; the version of this branch and its spec are gone, and with them a table row for
 `rt_path_normalize` that was wrong. `text_extern_abi_seed_parity_spec` is 5/5 after the merge.
 In `boxed_text_extern_abi_source_spec` three expected source lines were stale and now match the code.
-The Rust edit in `driver/src/main.rs` was not compiled.
+`cargo check --release --bin simple` passed at d257c70c1cb; it covers the Rust edit in `driver/src/main.rs`.
 
 ### Child output and pids
 
