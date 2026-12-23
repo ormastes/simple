@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** CLOSED (2026-12-23)
+**Status:** OPEN (2026-12-23: right in a native binary, still missing in the self-hosted interpreter)
 
 **Severity:** P2 — blocks complete AC-6 allocation evidence for retained Draw
 IR producers
@@ -88,11 +88,17 @@ natively and record non-zero allocation and capacity deltas.
 - `test/01_unit/runtime/heap_collection_counters_facade_spec.spl` on seed `<tip-seed>` interp: `FAIL` (`0/1`, `rc=1`, `expected 257 to be greater than 257` / `expected 0 to be greater than 0`; expected on seed because seed values do not use the core-C heap registry).
 - Added non-vacuous `bug_scope_selectors` matching `stage2_native_build` (`execution=native_build`, `backend=self_hosted_stage2`, `stage=stage2`, `host_os=linux`, `host_arch=aarch64`) while preserving prior Stage-2 receipts and `blk_draw_ir_receipt_hir_lowering`. The `WidgetDrawIrStorage` grep check and seed-interpreter `heap_collection_counters_facade_spec.spl` observation are kept in `bug_investigation_logs` only (not as required closure criteria or cross-route receipts).
 
-## 2026-12-23 — closed
+## 2026-12-23 — right in a native binary
 
 - Compiler: rc.78 self-hosted, `sha256:737153014fed8853d82bcb003a9786ddc26317362cd1adb2531edc4f75829a08`; specs at `be2f6d95fbf`, run by the seed `21c05364c248`.
 - `test/01_unit/runtime/native_heap_counters_growth_native_spec.spl` 1/1 and `test/01_unit/runtime/native_heap_counters_scale_native_spec.spl` 1/1.
-  Both fail when no compiler is named and when the binary does not report the growth.
+  They are skipped when no compiler is named and fail when the binary does not report the growth.
 - The same two programs print `alloc=false capacity=false` in the seed interpreter.
 - AC-6 needs the type `WidgetDrawIrStorage`, which does not exist. It is feature `FR-UI-RETAINED-WIDGET-DRAW-IR-0001` now,
   with its failed receipt; the spec keeps its in-development tag and names the item.
+
+## 2026-12-23 — reopened
+
+The reproduction above runs `--mode=interpreter`. There the counters are still missing on rc.78:
+`run test/fixtures/native_heap_counters/array_growth.spl` ends with
+`unbound extern function: rt_heap_alloc_count (no runtime binding)`, rc 1.

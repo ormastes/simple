@@ -4,9 +4,12 @@
 # evaluated in the order in which they are written.
 use std.spec.*
 use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.mir.mir.*
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.function_lowering.*
@@ -24,6 +27,26 @@ fn lowered(body: text) -> Lowered:
     val module = hir.lower_module(parsed)
     var lowering = MirLowering.new(module.symbols)
     val mir = lowering.lower_module(module, [module])
+    var fatal: [text] = []
+    for error in lowering.errors:
+        if error.fatal: fatal.push(error.message)
+    for error in hir.errors:
+        fatal.push(error.message)
+    Lowered(functions: mir.functions.values(), fatal: fatal.join(" | "))
+
+# `body` in a module of its own; the enums come from lib.shapes.
+fn lowered_import(imports: text, body: text) -> Lowered:
+    val logger = Logger(level: 0)
+    val provider_ast = parse_full_frontend(DECLS, "lib/shapes.spl", "lib.shapes", logger)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.shapes"] = provider_ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "lib/shapes.spl", content: DECLS, module_name: "lib.shapes")]).unwrap()
+    var provider_hir = hirlowering_for_module("lib/shapes.spl", surfaces)
+    val provider = provider_hir.lower_module(provider_ast)
+    var hir = hirlowering_for_module("app/user.spl", surfaces)
+    val module = hir.lower_module(parse_full_frontend(imports + "\n" + body, "app/user.spl", "app.user", logger))
+    var lowering = MirLowering.new(module.symbols)
+    val mir = lowering.lower_module(module, [provider], true)
     var fatal: [text] = []
     for error in lowering.errors:
         if error.fatal: fatal.push(error.message)
@@ -115,3 +138,26 @@ describe "named enum payload arguments":
 
     it "refuse a name that is given twice":
         expect(lowered("fn make() -> Shape:\n    Shape.Rect(w: 2, w: 9)\n").fatal).to_contain("duplicate named argument: w")
+
+    it "bind by name when the enum comes from another module":
+        val direct = lowered_import("use lib.shapes.\{Shape\}", "fn make() -> Shape:\n    Shape.Rect(h: 9, w: 2)\n")
+        expect(direct.fatal).to_equal("")
+        expect(stored_slots(direct)).to_equal("0=2,1=9")
+        val renamed = lowered_import("use lib.shapes.\{Shape as Form\}", "fn make() -> Form:\n    Form.Rect(h: 9, w: 2)\n")
+        expect(renamed.fatal).to_equal("")
+        expect(stored_slots(renamed)).to_equal("0=2,1=9")
+        val generic = lowered_import("use lib.shapes.\{Box\}", "fn make() -> Box<i64>:\n    Box.Full(count: 9, item: 2)\n")
+        expect(generic.fatal).to_equal("")
+        expect(stored_slots(generic)).to_equal("0=2,1=9")
+
+    it "refuse a wrong name for an enum of another module":
+        expect(lowered_import("use lib.shapes.\{Shape\}", "fn make() -> Shape:\n    Shape.Dot(where: 9)\n").fatal).to_contain("unknown named argument: where")
+
+    it "are refused when the declaration of the enum is not known":
+        var lowering = MirLowering.new(HirLowering.with_filename("none.spl").symbols)
+        val span = Span.empty()
+        val value = HirExpr(kind: HirExprKind.IntLit(9, None), type_: None, span: span)
+        val named = lowering.enum_payload_argument_slots("", [HirCallArg(name: "h", has_name: true, value: value, span: span)])
+        expect(named.unwrap_err()).to_contain("declaration of the enum is not known")
+        val positional = lowering.enum_payload_argument_slots("", [HirCallArg(name: "", has_name: false, value: value, span: span)])
+        expect(positional.unwrap()).to_equal([0])

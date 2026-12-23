@@ -650,8 +650,8 @@ Specs (Windows bootstrap seed evidence):
 ## 2026-12-23 — ratchet instead of deletions before 1.0.0
 
 Decision: nothing is deleted before 1.0.0, the number may only shrink. The lint that this record
-asks for is `scripts/check/check-compiler-modules-without-importer.shs` (local row
-`local-compiler-modules-without-importer`, required CI job). It lists the 389 of 3,067
+asks for is `scripts/check/check-compiler-modules-without-importer.shs` (extended
+CI job, code-idiom-gates.yml). It lists the 389 of 3,067
 `src/compiler` modules that no production file names; a new one fails.
 
 The number is larger than the 170 above because the check also lists modules without any importer
