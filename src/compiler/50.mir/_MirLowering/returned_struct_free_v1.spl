@@ -2148,6 +2148,7 @@ impl MirLowering:
     me compute_fresh_struct_returns_v1(module: HirModule):
         """Identify functions in `module` whose every result is a fresh `rt_alloc` struct."""
         self.fresh_array_returns = {}
+        self.array_lend_params = {}
         self.fresh_struct_returns = {}
         self.fresh_scalar_tuple_returns = {}
         self.fresh_rc_tuple_returns = {}
@@ -2244,6 +2245,7 @@ impl MirLowering:
         self.compute_fresh_wrapped_returns_v1(module)
         self.compute_fresh_wrapped_inner_v1(module)
         self.compute_fresh_array_returns_v1(module)
+        self.compute_array_lend_params_v1(module)
         self.compute_fresh_wrapped_array_returns_v1(module)
         self.compute_entry_copy_params_v1(module)
         self.compute_literal_lend_params_v1(module)
@@ -4217,6 +4219,64 @@ impl MirLowering:
                 if layouts[link_name] == RSF_PRIM_LAYOUT_V1 and safe_param_map.has(link_name):
                     self.fresh_array_safe_overwrite_params[link_name] = safe_param_map[link_name]
 
+    me compute_array_lend_params_v1(module: HirModule):
+        """Plain functions with a primitive array parameter they only read (`rsf_param_safe_for_overwrite_arg_v1`).
+        ponytail: functions of this module, and a parameter handed on to another function is no read; add a
+        fixed point and exported summaries when a measured leak needs them."""
+        if self.nogc_strict:
+            return
+        var seen: Dict<text, bool> = {}
+        var bad_links: Dict<text, bool> = {}
+        for fn_def in module.functions.values():
+            val link = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+            if seen.has(link):
+                bad_links[link] = true
+            seen[link] = true
+            if (fn_def.is_method or fn_def.is_extern or fn_def.is_async or fn_def.has_suspension or fn_def.type_params.len() > 0
+                or not rsf_name_eligible_v1(fn_def.name) or self.global_symbol_ids.contains(fn_def.symbol.id)):
+                bad_links[link] = true
+                continue
+            var lends: [bool] = []
+            var any_lend = false
+            for p in fn_def.params:
+                val lend = (not p.is_mutable and self.rsf_array_prim_elem_v1(p.type_)
+                    and self.rsf_param_safe_for_overwrite_arg_v1(fn_def, p.symbol.id, RSF_PRIM_LAYOUT_V1))
+                lends.push(lend)
+                any_lend = any_lend or lend
+            if any_lend:
+                self.array_lend_params[link] = lends
+        for link in bad_links.keys():
+            if self.array_lend_params.has(link):
+                self.array_lend_params.remove(link)
+
+    fn rsf_ix_array_lend_count_v1(ix: RsfBodyIndexV1, sid: i64) -> i64:
+        """Bare mentions of `sid` that are arguments of direct calls which only read them."""
+        var count: i64 = 0
+        if self.array_lend_params.len() == 0:
+            return count
+        for i in 0..ix.kind.len():
+            if ix.kind[i] == RSF_IX_CALL_V1:
+                match ix.nodes[i]:
+                    case HirNode.Expr(call):
+                        match call.kind:
+                            case HirExprKind.Call(callee, args, type_args):
+                                val link = self.rsf_direct_callee_link_v1(callee)
+                                if type_args.len() == 0 and link != "" and self.array_lend_params.has(link):
+                                    val lends = self.array_lend_params[link]
+                                    var here: i64 = 0
+                                    if lends.len() == args.len():
+                                        for ai in 0..args.len():
+                                            if args[ai].has_name:
+                                                here = -1
+                                                break
+                                            if lends[ai] and rsf_bare_symbol_v1(args[ai].value) == sid:
+                                                here = here + 1
+                                    if here > 0:
+                                        count = count + here
+                            case _: ()
+                    case _: ()
+        count
+
     # ------------------------------------------------------------------
     # Fresh `Option<[S]>` / `Result<[S], E>` (twin of the seed's
     # `fresh_wrapped_array_returns`, `wrapped_array_locals`,
@@ -5088,8 +5148,10 @@ impl MirLowering:
             overwrites = events.1
             if overwrites > 0:
                 safe_overwrite_args = events.2
+        # `x = f(x)` already counted its arguments above.
+        val lends = if safe_overwrite_args == 0 and rsf_buffer_only_layout_v1(elem_layout): self.rsf_ix_array_lend_count_v1(ix, sid) else: 0
         val bare = rsf_ix_escape_scan_v1(ix, sid, sid, false, overwrites > 0)
-        if bare < 0 or bare != push_count + overwrites + safe_overwrite_args + self.rsf_ix_array_read_exempt_count_v1(ix, sid, elem_layout):
+        if bare < 0 or bare != push_count + overwrites + safe_overwrite_args + self.rsf_ix_array_read_exempt_count_v1(ix, sid, elem_layout) + lends:
             return
         val total = rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid)
         val later = rsf_ix_tail_mentions_v1(ix, blk, stmt_index, sid)

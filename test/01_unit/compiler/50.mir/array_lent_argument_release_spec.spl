@@ -1,0 +1,257 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# A local array is freed although a function that only reads it got it as an argument
+
+`val a = words(n); total(a)` left the buffer of `a` behind
+(native_dropped_array_never_freed_rc78_2026-12-23): any call with `a` as an argument counted as a
+possible second holder. A plain function of the same module whose parameter is only measured,
+indexed, iterated or copied into a local of its own is no holder.
+
+Kept: the callee returns, stores, forwards, captures, writes or suspends with the parameter, takes it
+as `mut`, or is not known here (a method, a function value, another module).
+
+Counts are `rt_array_free` calls in the named MIR function. MIR level only.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val LENT_SOURCE = """
+class Hold:
+    line: [i64]
+    fn sum(a: [i64]) -> i64:
+        a[0]
+
+var stored: [[i64]] = []
+
+fn words(n: i64) -> [i64]:
+    [n, n + 1]
+
+fn names(n: i64) -> [text]:
+    ["a{n}", "b"]
+
+fn total(a: [i64]) -> i64:
+    var t = a.len()
+    for x in a:
+        t = t + x
+    t + a[0]
+
+fn joined(a: [text]) -> i64:
+    var t = 0
+    for x in a:
+        t = t + x.len()
+    t
+
+fn copied(a: [i64]) -> i64:
+    var own = a
+    own.push(3)
+    own.len()
+
+fn pair(a: [i64], b: [i64]) -> i64:
+    a[0] + b[0]
+
+fn same(a: [i64]) -> [i64]:
+    a
+
+fn store(a: [i64]) -> i64:
+    stored.push(a)
+    1
+
+fn put(h: Hold, a: [i64]) -> i64:
+    h.line = a
+    1
+
+fn forward(a: [i64]) -> i64:
+    total(a)
+
+fn capture(a: [i64]) -> i64:
+    val f = \x: a.len() + x
+    f(1)
+
+fn change(mut a: [i64]) -> i64:
+    a[0] = 5
+    1
+
+fn wrap(a: [i64]) -> [[i64]]:
+    [a]
+
+fn some(a: [i64]) -> [i64]?:
+    Some(a)
+
+fn part(a: [i64]) -> [i64]:
+    a[0..1]
+
+fn first_text(a: [text]) -> text:
+    a[0]
+
+fn read_one(n: i64) -> i64:
+    val a = words(n)
+    total(a)
+
+fn read_literal(n: i64) -> i64:
+    val a = [n, 2]
+    total(a) + a[1]
+
+fn read_pushed(n: i64) -> i64:
+    var a: [i64] = []
+    a.push(n)
+    total(a)
+
+fn read_texts(n: i64) -> i64:
+    val a = names(n)
+    joined(a)
+
+fn read_copied(n: i64) -> i64:
+    val a = words(n)
+    copied(a)
+
+fn read_loop(n: i64) -> i64:
+    var t = 0
+    for i in 0..n:
+        val a = words(i)
+        t = t + total(a)
+    t
+
+fn read_twice(n: i64) -> i64:
+    val a = words(n)
+    pair(a, a)
+
+fn keep_same(n: i64) -> i64:
+    val a = words(n)
+    val b = same(a)
+    b[0]
+
+fn keep_part(n: i64) -> i64:
+    val a = words(n)
+    val b = part(a)
+    b[0]
+
+fn read_first_text(n: i64) -> text:
+    val a = names(n)
+    first_text(a)
+
+fn keep_store(n: i64) -> i64:
+    val a = words(n)
+    store(a)
+
+fn keep_put(h: Hold, n: i64) -> i64:
+    val a = words(n)
+    put(h, a)
+
+fn keep_forward(n: i64) -> i64:
+    val a = words(n)
+    forward(a)
+
+fn keep_capture(n: i64) -> i64:
+    val a = words(n)
+    capture(a)
+
+fn keep_change(n: i64) -> i64:
+    var a = words(n)
+    change(a)
+
+fn keep_wrap(n: i64) -> i64:
+    val a = words(n)
+    val w = wrap(a)
+    w[0][0]
+
+fn keep_some(n: i64) -> i64:
+    val a = words(n)
+    val s = some(a)
+    1
+
+fn keep_method(h: Hold, n: i64) -> i64:
+    val a = words(n)
+    h.sum(a)
+
+fn keep_value(f: fn([i64]) -> i64, n: i64) -> i64:
+    val a = words(n)
+    f(a)
+
+fn keep_named(n: i64) -> i64:
+    val a = words(n)
+    pair(b: a, a: a)
+
+fn keep_mixed(n: i64) -> i64:
+    val a = words(n)
+    total(a) + store(a)
+"""
+
+fn lent_mir(enabled: bool) -> MirModule:
+    lent_lowering(enabled).0
+
+# The MIR, and how many functions the lowering then lists as only reading an array
+fn lent_lowering(enabled: bool) -> (MirModule, i64):
+    val ast = parse_full_frontend(LENT_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: LENT_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.array_lend_params["other.module"] = [true]
+    val mir = mir_lowering.lower_module(hir)
+    (mir, mir_lowering.array_lend_params.len())
+
+fn is_array_free(inst: MirInst) -> bool:
+    match inst.kind:
+        case MirInstKind.Call(_, func_op, _):
+            match func_op.kind:
+                case MirOperandKind.Const(value, _):
+                    match value:
+                        case MirConstValue.Str(name): name == "rt_array_free"
+                        case _: false
+                case _: false
+        case _: false
+
+# "name=count" for each named function, -1 when the function is absent
+fn frees(mir: MirModule, names: [text]) -> text:
+    var out: [text] = []
+    for name in names:
+        var count = -1
+        for fn_ in mir.functions.values():
+            if fn_.name == name or fn_.name.ends_with(".{name}"):
+                count = 0
+                for block in fn_.blocks:
+                    for inst in block.instructions:
+                        if is_array_free(inst):
+                            count = count + 1
+        out.push("{name}={count}")
+    out.join(" ")
+
+val FREED = ["read_one", "read_literal", "read_pushed", "read_texts", "read_first_text", "read_copied", "read_loop", "read_twice"]
+
+val KEPT = ["keep_same", "keep_part", "keep_store", "keep_put", "keep_forward", "keep_capture", "keep_change", "keep_wrap", "keep_some", "keep_method", "keep_value", "keep_named", "keep_mixed"]
+
+describe "a local array that a function got as an argument":
+    it "is freed once when the function only reads it":
+        expect(frees(lent_mir(true), FREED)).to_equal(FREED.map(\name: "{name}=1").join(" "))
+
+    it "is kept when the function may hold it, or is not known":
+        expect(frees(lent_mir(true), KEPT)).to_equal(KEPT.map(\name: "{name}=0").join(" "))
+
+    it "is kept when the release is off":
+        expect(frees(lent_mir(false), FREED)).to_equal(FREED.map(\name: "{name}=0").join(" "))
+
+    it "forgets the functions of the module before, also when the release stands down":
+        expect(lent_lowering(true).1).to_equal(5)
+        expect(lent_lowering(false).1).to_equal(0)
