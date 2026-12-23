@@ -68,8 +68,6 @@ ex.shutdown()
 """
 
 use std.spec
-use std.nogc_sync_mut.spec.{skip}
-use app.gpu_lane.lane_probe_verdict.{gpu_lane_probe_verdict}
 use app.gpu_lane.notebook.cuda_exec.{CudaExec}
 use app.notebook.nogc_sync_mut.types.{LaneStatus, session_opts_default}
 
@@ -77,13 +75,10 @@ val CUDA_LAUNCH_SPEC = "interpreter(remote(cuda(sm80)))"
 val CUDA_RESIDENT_SPEC = "interpreter(remote(cuda(sm80(resident))))"
 val CUDA_JIT_SPEC = "jit(remote(cuda(sm86)))"
 
-fn lane_is_absent(status_text: text) -> bool:
-    """True when this host has no cuda device. A lane that is unavailable on
-    a host with a device fails the example: it is not a skip and not a pass."""
-    val verdict = gpu_lane_probe_verdict("cuda", status_text)
-    if verdict != "skip":
-        assert_equal(verdict + " " + status_text, "a usable device")
-    verdict == "skip"
+fn lane_outcome_is_acceptable(status_text: text) -> bool:
+    """A live lane must self-report as one of these — anything else (a
+    panic, or a status string outside this convention) is the failure."""
+    status_text == "available" or status_text.starts_with("skip:") or status_text.starts_with("blocked:")
 
 describe "CudaExec — CUDA per-launch lane (Stream K, K5)":
     # @manual scenario evidence
@@ -94,10 +89,7 @@ describe "CudaExec — CUDA per-launch lane (Stream K, K5)":
         val ex = CudaExec.make(CUDA_LAUNCH_SPEC)
         expect(ex.mode_spec()).to_equal(CUDA_LAUNCH_SPEC)
         val status = ex.probe()
-        if not status.is_available():
-            if lane_is_absent(status.to_text()): skip("probe() reuses CudaLaneSession.probe() verbatim and never panics", status.to_text())
-            return
-        expect(status.to_text()).to_equal("available")
+        assert_true(lane_outcome_is_acceptable(status.to_text()))
 
     it "cross-cell VM-global persistence: cell1 writes, cell2 reads — SKIP-clean without CUDA":
         # @req REQ-SSPEC-INTEGRATION
@@ -106,25 +98,27 @@ describe "CudaExec — CUDA per-launch lane (Stream K, K5)":
         val status = ex.probe()
 
         if not status.is_available():
-            if lane_is_absent(status.to_text()): skip("cross-cell VM-global persistence: cell1 writes, cell2 reads — SKIP-clean without CUDA", status.to_text())
-            return
-        ex.start(session_opts_default("cuda-exec-spec", CUDA_LAUNCH_SPEC))
+            # Documented, non-failing outcome (design §3 skip:/blocked:
+            # wording): missing CUDA driver/device/artifact. SKIP-clean.
+            assert_true(lane_outcome_is_acceptable(status.to_text()))
+        else:
+            ex.start(session_opts_default("cuda-exec-spec", CUDA_LAUNCH_SPEC))
 
-        # Cell 1: store 424242 at logical DATA-region address 100.
-        val r1 = ex.execute_cell("PUSHI 100\nPUSHI 424242\nSTORE32\nHALT 0", "cell-1")
-        assert_true(r1.is_ok() or r1.error != "")
+            # Cell 1: store 424242 at logical DATA-region address 100.
+            val r1 = ex.execute_cell("PUSHI 100\nPUSHI 424242\nSTORE32\nHALT 0", "cell-1")
+            assert_true(r1.is_ok() or r1.error != "")
 
-        # Cell 2: load address 100 back and report it via SYS_RESULT.
-        # If cell1's write did NOT survive into cell2's arena (the gap
-        # this file's splice fixes), this record is either missing or
-        # carries a stale/zero value instead of 424242.
-        val r2 = ex.execute_cell("PUSHI 1\nPUSHI 100\nLOAD32\nSYS_RESULT\nHALT 0", "cell-2")
-        assert_true(r2.is_ok() or r2.error != "")
-        if r2.is_ok():
-            assert_true(r2.records.len() > 0)
-            assert_true(r2.records[0].contains("value=424242"))
+            # Cell 2: load address 100 back and report it via SYS_RESULT.
+            # If cell1's write did NOT survive into cell2's arena (the gap
+            # this file's splice fixes), this record is either missing or
+            # carries a stale/zero value instead of 424242.
+            val r2 = ex.execute_cell("PUSHI 1\nPUSHI 100\nLOAD32\nSYS_RESULT\nHALT 0", "cell-2")
+            assert_true(r2.is_ok() or r2.error != "")
+            if r2.is_ok():
+                assert_true(r2.records.len() > 0)
+                assert_true(r2.records[0].contains("value=424242"))
 
-        ex.shutdown()
+            ex.shutdown()
 
     it "interrupt mid-cell resolves per design §5.3 force-timeout path, then %reset recovers — SKIP-clean without CUDA":
         # @req REQ-SSPEC-INTEGRATION
@@ -133,31 +127,31 @@ describe "CudaExec — CUDA per-launch lane (Stream K, K5)":
         val status = ex.probe()
 
         if not status.is_available():
-            if lane_is_absent(status.to_text()): skip("interrupt mid-cell resolves per design §5.3 force-timeout path, then %reset recovers — SKIP-clean without CUDA", status.to_text())
-            return
-        ex.start(session_opts_default("cuda-exec-interrupt-spec", CUDA_LAUNCH_SPEC))
+            assert_true(lane_outcome_is_acceptable(status.to_text()))
+        else:
+            ex.start(session_opts_default("cuda-exec-interrupt-spec", CUDA_LAUNCH_SPEC))
 
-        val r1 = ex.execute_cell("PUSHI 1\nPUSHI 7\nSYS_RESULT\nHALT 0", "cell-1")
-        assert_true(r1.is_ok() or r1.error != "")
+            val r1 = ex.execute_cell("PUSHI 1\nPUSHI 7\nSYS_RESULT\nHALT 0", "cell-1")
+            assert_true(r1.is_ok() or r1.error != "")
 
-        ex.interrupt()
+            ex.interrupt()
 
-        # Per §5.3: no cooperative mid-kernel cancel channel exists, so
-        # interrupt() escalates straight to the force path — the
-        # session must self-report blocked:, never silently continue
-        # as if nothing happened.
-        val r2 = ex.execute_cell("PUSHI 1\nPUSHI 9\nSYS_RESULT\nHALT 0", "cell-2")
-        assert_true(not r2.is_ok())
-        assert_true(r2.error.starts_with("blocked:"))
+            # Per §5.3: no cooperative mid-kernel cancel channel exists, so
+            # interrupt() escalates straight to the force path — the
+            # session must self-report blocked:, never silently continue
+            # as if nothing happened.
+            val r2 = ex.execute_cell("PUSHI 1\nPUSHI 9\nSYS_RESULT\nHALT 0", "cell-2")
+            assert_true(not r2.is_ok())
+            assert_true(r2.error.starts_with("blocked:"))
 
-        ex.reset()
+            ex.reset()
 
-        # After reset a session that was blocked must either be usable
-        # again (fresh reconnect succeeded) or cleanly report why not.
-        val r3 = ex.execute_cell("PUSHI 1\nPUSHI 11\nSYS_RESULT\nHALT 0", "cell-3")
-        assert_true(r3.is_ok() or r3.error != "")
+            # After reset a session that was blocked must either be usable
+            # again (fresh reconnect succeeded) or cleanly report why not.
+            val r3 = ex.execute_cell("PUSHI 1\nPUSHI 11\nSYS_RESULT\nHALT 0", "cell-3")
+            assert_true(r3.is_ok() or r3.error != "")
 
-        ex.shutdown()
+            ex.shutdown()
 
 describe "CudaExec — CUDA resident lane (Stream K, K5, design §4.4)":
 
@@ -169,21 +163,21 @@ describe "CudaExec — CUDA resident lane (Stream K, K5, design §4.4)":
         val status = ex.probe()
 
         if not status.is_available():
-            if lane_is_absent(status.to_text()): skip("resident submode either serves resident, or honestly falls back to per-launch on watchdog refusal — SKIP-clean without CUDA", status.to_text())
-            return
-        ex.start(session_opts_default("cuda-exec-resident-spec", CUDA_RESIDENT_SPEC))
+            assert_true(lane_outcome_is_acceptable(status.to_text()))
+        else:
+            ex.start(session_opts_default("cuda-exec-resident-spec", CUDA_RESIDENT_SPEC))
 
-        # No `CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT` SFFI binding
-        # exists in this repo yet (cuda_resident_session.spl's own
-        # documented gap), so the watchdog attribute always reads
-        # WATCHDOG_UNKNOWN and the fail-safe gate refuses unless
-        # CUDA_RESIDENT_FORCE=1 is set — either branch below is a
-        # legitimate, non-failing outcome; CudaExec must not silently
-        # claim resident when it fell back.
-        val r1 = ex.execute_cell("PUSHI 1\nPUSHI 21\nSYS_RESULT\nHALT 0", "cell-1")
-        assert_true(r1.is_ok() or r1.error != "")
+            # No `CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT` SFFI binding
+            # exists in this repo yet (cuda_resident_session.spl's own
+            # documented gap), so the watchdog attribute always reads
+            # WATCHDOG_UNKNOWN and the fail-safe gate refuses unless
+            # CUDA_RESIDENT_FORCE=1 is set — either branch below is a
+            # legitimate, non-failing outcome; CudaExec must not silently
+            # claim resident when it fell back.
+            val r1 = ex.execute_cell("PUSHI 1\nPUSHI 21\nSYS_RESULT\nHALT 0", "cell-1")
+            assert_true(r1.is_ok() or r1.error != "")
 
-        ex.shutdown()
+            ex.shutdown()
 
 describe "CudaExec — CUDA JIT lane (jit(remote(cuda(sm86))))":
 
@@ -193,10 +187,9 @@ describe "CudaExec — CUDA JIT lane (jit(remote(cuda(sm86))))":
         val ex = CudaExec.make(CUDA_JIT_SPEC)
         expect(ex.mode_spec()).to_equal(CUDA_JIT_SPEC)
         val status = ex.probe()
-        if not status.is_available():
-            if lane_is_absent(status.to_text()): skip("probe() delegates to CudaLaneSession.probe() instead of returning Blocked", status.to_text())
-            return
-        expect(status.to_text()).to_equal("available")
+        assert_true(lane_outcome_is_acceptable(status.to_text()))
+        if status.is_available():
+            expect(status.to_text()).to_equal("available")
 
     it "compiles, loads, and executes repeated jit(remote(cuda(sm86))) cells and handles interrupt/reset — SKIP-clean without CUDA":
         # @req REQ-SSPEC-INTEGRATION
@@ -205,43 +198,43 @@ describe "CudaExec — CUDA JIT lane (jit(remote(cuda(sm86))))":
         val status = ex.probe()
 
         if not status.is_available():
-            if lane_is_absent(status.to_text()): skip("compiles, loads, and executes repeated jit(remote(cuda(sm86))) cells and handles interrupt/reset — SKIP-clean without CUDA", status.to_text())
-            return
-        ex.start(session_opts_default("cuda-exec-jit-spec", CUDA_JIT_SPEC))
+            assert_true(lane_outcome_is_acceptable(status.to_text()))
+        else:
+            ex.start(session_opts_default("cuda-exec-jit-spec", CUDA_JIT_SPEC))
 
-        val cell_noop = "@gpu(\"cuda\")\n" +
-            "fn noop_jit() -> ():\n" +
-            "    val _tid = gpu_global_id(0)\n"
-        val r1 = ex.execute_cell(cell_noop, "jit-cell-1")
-        assert_true(r1.is_ok())
-        expect(r1.stdout_delta).to_contain("target=sm_86")
-        expect(r1.stdout_delta).to_contain("entries=[noop_jit]")
-        expect(r1.display_data.len()).to_be_greater_than(0)
-        expect(r1.display_data[0].mime).to_equal("text/x-ptx")
-        expect(r1.records.len()).to_be_greater_than(0)
+            val cell_noop = "@gpu(\"cuda\")\n" +
+                "fn noop_jit() -> ():\n" +
+                "    val _tid = gpu_global_id(0)\n"
+            val r1 = ex.execute_cell(cell_noop, "jit-cell-1")
+            assert_true(r1.is_ok())
+            expect(r1.stdout_delta).to_contain("target=sm_86")
+            expect(r1.stdout_delta).to_contain("entries=[noop_jit]")
+            expect(r1.display_data.len()).to_be_greater_than(0)
+            expect(r1.display_data[0].mime).to_equal("text/x-ptx")
+            expect(r1.records.len()).to_be_greater_than(0)
 
-        val cell_vadd = "@gpu(\"cuda\")\n" +
-            "fn vector_add(mut output: [u32], a: [u32], b: [u32], n: u32) -> ():\n" +
-            "    val i = gpu_global_id(0)\n" +
-            "    if i < n:\n" +
-            "        output[i] = a[i] + b[i]\n"
-        val r2 = ex.execute_cell(cell_vadd, "jit-cell-2")
-        assert_true(r2.is_ok())
-        expect(r2.stdout_delta).to_contain("target=sm_86")
-        expect(r2.stdout_delta).to_contain("entries=[vector_add]")
-        expect(r2.records.len()).to_be_greater_than(1)
+            val cell_vadd = "@gpu(\"cuda\")\n" +
+                "fn vector_add(mut output: [u32], a: [u32], b: [u32], n: u32) -> ():\n" +
+                "    val i = gpu_global_id(0)\n" +
+                "    if i < n:\n" +
+                "        output[i] = a[i] + b[i]\n"
+            val r2 = ex.execute_cell(cell_vadd, "jit-cell-2")
+            assert_true(r2.is_ok())
+            expect(r2.stdout_delta).to_contain("target=sm_86")
+            expect(r2.stdout_delta).to_contain("entries=[vector_add]")
+            expect(r2.records.len()).to_be_greater_than(1)
 
-        val r_bad = ex.execute_cell("fn broken( -> ???", "jit-cell-bad")
-        assert_true(not r_bad.is_ok())
-        assert_true(r_bad.error != "")
+            val r_bad = ex.execute_cell("fn broken( -> ???", "jit-cell-bad")
+            assert_true(not r_bad.is_ok())
+            assert_true(r_bad.error != "")
 
-        ex.interrupt()
-        val r_blocked = ex.execute_cell(cell_noop, "jit-cell-blocked")
-        assert_true(not r_blocked.is_ok())
-        assert_true(r_blocked.error.starts_with("blocked:"))
+            ex.interrupt()
+            val r_blocked = ex.execute_cell(cell_noop, "jit-cell-blocked")
+            assert_true(not r_blocked.is_ok())
+            assert_true(r_blocked.error.starts_with("blocked:"))
 
-        ex.reset()
-        val r_after_reset = ex.execute_cell(cell_noop, "jit-cell-reset")
-        assert_true(r_after_reset.is_ok())
+            ex.reset()
+            val r_after_reset = ex.execute_cell(cell_noop, "jit-cell-reset")
+            assert_true(r_after_reset.is_ok())
 
-        ex.shutdown()
+            ex.shutdown()
