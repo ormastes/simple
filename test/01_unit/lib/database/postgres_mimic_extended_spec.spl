@@ -1,0 +1,283 @@
+# @cover src/lib/nogc_sync_mut/database/postgres_mimic/extended.spl 80%
+# @req REQ-005
+"""
+# PostgreSQL extended query protocol
+
+What a driver sends for a query with parameters: Parse, Bind, Describe,
+Execute and Sync. Each example feeds the messages of one connection and reads
+the backend messages, shown as their tag and payload with every NUL as `|`.
+"""
+
+use std.spec.*
+use std.database.postgres_mimic.{PostgresMimicServer}
+use std.database.postgres_mimic.extended.{PgExtendedSession}
+use std.common.encoding.utf8.{text_from_codepoints}
+
+fn be(value: i64, width: i64) -> [i64]:
+    var out: [i64] = []
+    for i in 0..width: out.push((value >> ((width - 1 - i) * 8)) & 255)
+    out
+
+fn cstr(value: text) -> [i64]: value.bytes().map(\b: b.to_i64()) + [0]
+
+fn parse_message(name: text, sql: text, types: [i64]) -> [i64]:
+    var out = cstr(name) + cstr(sql) + be(types.len(), 2)
+    for oid in types: out = out + be(oid, 4)
+    out
+
+# Text parameters; "NULL" stands for a null value.
+fn bind_message(params: [text], results: [i64] = [], portal: text = "", statement: text = "") -> [i64]:
+    var out = cstr(portal) + cstr(statement) + be(0, 2) + be(params.len(), 2)
+    for param in params:
+        out = out + (if param == "NULL": be(4294967295, 4) else: be(param.byte_len(), 4) + param.bytes().map(\b: b.to_i64()))
+    out = out + be(results.len(), 2)
+    for format in results: out = out + be(format, 2)
+    out
+
+val DESCRIBE_PORTAL: [i64] = [80, 0]
+val DESCRIBE_STATEMENT: [i64] = [83, 0]
+val EXECUTE_ALL: [i64] = [0, 0, 0, 0, 0]
+
+fn shown(bytes: [u8]) -> [text]:
+    var out: [text] = []
+    var at = 0
+    while at < bytes.len():
+        val size = bytes[at + 3].to_i64() * 256 + bytes[at + 4].to_i64()
+        var codes: [i64] = [bytes[at].to_i64()]
+        for raw in bytes.slice(at + 5, at + size + 1):
+            val byte = raw.to_i64()
+            codes.push(if byte == 0: 124 elif byte < 32 or byte > 126: 126 else: byte)
+        out.push(text_from_codepoints(codes))
+        at = at + size + 1
+    out
+
+fn tags(messages: [text]) -> text:
+    var out = ""
+    for message in messages: out = out + message.slice(0, 1)
+    out
+
+class Peer:
+    server: PostgresMimicServer
+    session: PgExtendedSession
+
+    # P B D E S of one unnamed statement.
+    me query(sql: text, params: [text], types: [i64] = [], results: [i64] = []) -> [text]:
+        self.send([(80, parse_message("", sql, types)), (66, bind_message(params, results)),
+            (68, DESCRIBE_PORTAL), (69, EXECUTE_ALL), (83, [])])
+
+    me send(messages: [(i64, [i64])]) -> [text]:
+        var out: [u8] = []
+        for i in 0..messages.len():
+            val sync_follows = i + 1 < messages.len() and messages[i + 1].0 == 83
+            out = out + self.session.handle(self.server, messages[i].0, messages[i].1, sync_follows, 100000)
+        shown(out)
+
+fn peer_of(server: PostgresMimicServer) -> Peer:
+    Peer(server: server, session: PgExtendedSession.new(server.startup("erp", "erp", "spec").unwrap()))
+
+fn new_peer() -> Peer:
+    val server = PostgresMimicServer.memory().unwrap()
+    val peer = peer_of(server)
+    val setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER, x BLOB); INSERT INTO t VALUES (1, 'a', 10, NULL), (2, '007', 20, NULL)"
+    for response in server.simple_query_all(peer.session.session, setup): expect(response.sqlstate).to_equal("")
+    peer
+
+fn count_rows(peer: Peer) -> i64:
+    peer.server.simple_query(peer.session.session, "SELECT id FROM t").rows.len()
+
+describe "PostgreSQL extended query protocol":
+    it "binds values and never reads them as SQL":
+        val peer = new_peer()
+        val hostile = "x'); DROP TABLE t; --"
+        expect(peer.query("INSERT INTO t (id, name, n) VALUES ($1, $2, $3)", ["3", hostile, "NULL"])).to_equal(
+            ["1", "2", "n", "CINSERT 0 1|", "ZI"])
+        val rows = peer.query("SELECT name, n FROM t WHERE name = $1", [hostile])
+        expect(tags(rows)).to_equal("12TDCZ")
+        expect(rows[3]).to_contain(hostile)
+        expect(count_rows(peer)).to_equal(3)
+
+    it "takes the type of an undeclared parameter from what it is compared with":
+        val peer = new_peer()
+        expect(tags(peer.query("SELECT id FROM t WHERE n * 2 > $1", ["30"]))).to_equal("12TDCZ")
+        expect(tags(peer.query("SELECT count(*) FROM t HAVING count(*) > $1", ["1"]))).to_equal("12TDCZ")
+        expect(tags(peer.query("SELECT count(*) FROM t HAVING count(*) > $1", ["10"]))).to_equal("12TCZ")
+        expect(tags(peer.query("SELECT id FROM t WHERE n + 0 IN ($1, $2)", ["10", "20"]))).to_equal("12TDDCZ")
+        expect(tags(peer.query("SELECT id FROM t WHERE lower(name) = $1", ["007"]))).to_equal("12TDCZ")
+        expect(tags(peer.query("SELECT id FROM t WHERE lower(name) = $1", ["7"]))).to_equal("12TCZ")
+        expect(tags(peer.query("SELECT id FROM t ORDER BY id LIMIT $2 OFFSET $1", ["1", "5"]))).to_equal("12TDCZ")
+        expect(tags(peer.query("SELECT id FROM t WHERE id = $1 OR n = $1 * 20", ["1"]))).to_equal("12TDDCZ")
+
+    it "describes parameters and columns before any value is bound":
+        val peer = new_peer()
+        val described = peer.send([(80, parse_message("", "SELECT id, name, x FROM t WHERE id = $1 AND x = $2", [])),
+            (68, DESCRIBE_STATEMENT), (83, [])])
+        expect(tags(described)).to_equal("1tTZ")
+        # Two parameters: bigint (20), bytea (17).
+        expect(described[1]).to_equal("t|~|||~|||~")
+        expect(described[2]).to_contain("name|")
+        expect(tags(peer.send([(80, parse_message("", "DELETE FROM t", [])), (68, DESCRIBE_STATEMENT), (83, [])]))).to_equal("1tnZ")
+
+    it "answers in the binary format when asked":
+        val peer = new_peer()
+        peer.query("UPDATE t SET x = $1 WHERE id = 1", ["\\x41ff"])
+        val answer = peer.query("SELECT id, name, x FROM t WHERE id = $1", ["1"], [], [1])
+        # Three values: 8 bytes, "a", and the two bytes 41 ff.
+        expect(answer[3]).to_equal("D|~|||~|||||||~|||~a|||~A~")
+
+    it "refuses a value that does not fit its type, and a wrong count":
+        val peer = new_peer()
+        expect(peer.query("SELECT id FROM t WHERE id = $1", ["1 OR 1=1"])[1]).to_contain("C22P02|")
+        expect(peer.query("SELECT id FROM t WHERE id = $1", [])[1]).to_contain("C08P01|")
+        expect(peer.query("SELECT 1; DELETE FROM t", [])[0]).to_contain("C42601|")
+        expect(count_rows(peer)).to_equal(2)
+
+    it "discards everything after an error up to Sync, then goes on":
+        val peer = new_peer()
+        val answer = peer.send([(80, parse_message("", "SELECT * FROM missing", [])), (66, bind_message([])),
+            (69, EXECUTE_ALL), (80, parse_message("", "DELETE FROM t", [])), (66, bind_message([])), (69, EXECUTE_ALL), (83, [])])
+        expect(tags(answer)).to_equal("12EZ")
+        expect(answer[2]).to_contain("C42P01|")
+        expect(count_rows(peer)).to_equal(2)
+        expect(tags(peer.query("SELECT 1", []))).to_equal("12TDCZ")
+
+    it "commits or rolls back everything up to one Sync together":
+        val peer = new_peer()
+        val insert = parse_message("", "INSERT INTO t (id) VALUES ($1)", [])
+        val good = peer.send([(80, insert), (66, bind_message(["5"])), (69, EXECUTE_ALL),
+            (66, bind_message(["6"])), (69, EXECUTE_ALL), (83, [])])
+        expect(tags(good)).to_equal("12C2CZ")
+        expect(count_rows(peer)).to_equal(4)
+        val bad = peer.send([(80, insert), (66, bind_message(["7"])), (69, EXECUTE_ALL),
+            (66, bind_message(["7"])), (69, EXECUTE_ALL), (83, [])])
+        expect(tags(bad)).to_equal("12C2EZ")
+        expect(bad[4]).to_contain("C23505|")
+        expect(bad[5]).to_equal("ZI")
+        expect(count_rows(peer)).to_equal(4)
+
+    it "undoes the batch when a later message is refused before it runs":
+        val peer = new_peer()
+        val insert = parse_message("", "INSERT INTO t (id) VALUES ($1)", [])
+        val refused = peer.send([(80, insert), (66, bind_message(["5"])), (69, EXECUTE_ALL),
+            (66, bind_message(["abc"])), (69, EXECUTE_ALL), (83, [])])
+        expect(tags(refused)).to_equal("12CEZ")
+        expect(count_rows(peer)).to_equal(2)
+        peer.query("BEGIN", [])
+        peer.query("DELETE FROM t", [])
+        expect(peer.query("SELECT id FROM t WHERE id = $1", ["abc"])[2]).to_equal("ZE")
+        expect(peer.query("COMMIT", [])[3]).to_equal("CROLLBACK|")
+        expect(count_rows(peer)).to_equal(2)
+
+    it "sends binary values in the type it announced":
+        val peer = new_peer()
+        # Nothing fixes the type of this expression, so it is announced as text.
+        peer.send([(80, parse_message("s", "SELECT coalesce(sum(n), 0) FROM t WHERE id = $1", [])), (68, [83] + cstr("s")), (83, [])])
+        val sum = peer.send([(66, bind_message(["1"], [1], "", "s")), (69, EXECUTE_ALL), (83, [])])
+        expect(sum[1]).to_equal("D|~|||~10")
+        peer.server.simple_query(peer.session.session, "INSERT INTO t (id, x) VALUES (8, 5), (9, 'abc')")
+        val mixed = peer.query("SELECT x FROM t WHERE id > $1 ORDER BY id", ["7"], [], [1])
+        expect(mixed[3]).to_equal("D|~|||~5")
+        expect(mixed[4]).to_equal("D|~|||~abc")
+
+    it "announces a type only where every value has it":
+        val peer = new_peer()
+        val server = peer.server
+        server.simple_query_all(peer.session.session, "CREATE TABLE e (id INTEGER, amount REAL, ok BOOLEAN); INSERT INTO e VALUES (1, 13.5, 1), (4, 2, 0)")
+        # Statement, parameter, type OID and value in text.
+        for item in [("SELECT count(*) FROM e WHERE id > $1", "0", 20, "2"), ("SELECT avg(id) FROM e WHERE id > $1", "0", 701, "2.5"),
+                ("SELECT sum(amount) FROM e WHERE id = $1", "1", 701, "13.5"), ("SELECT max(id) FROM e WHERE id > $1", "0", 20, "4"),
+                ("SELECT coalesce(sum(amount), 0) FROM e WHERE id = $1", "1", 25, "13.5"), ("SELECT ok FROM e WHERE id = $1", "1", 16, "t"),
+                ("SELECT sum(ok) FROM e WHERE id = $1", "1", 25, "1")]:
+            peer.send([(80, parse_message("", item.0, [])), (83, [])])
+            val raw = peer.session.handle(server, 68, DESCRIBE_STATEMENT, false, 100000)
+            # The type OID stands 12 bytes before the end of the only column.
+            val at = raw.len() - 12
+            expect("{item.0} {raw[at].to_i64() * 16777216 + raw[at + 1].to_i64() * 65536 + raw[at + 2].to_i64() * 256 + raw[at + 3].to_i64()}").to_equal("{item.0} {item.2}")
+            val answer = peer.send([(66, bind_message([item.1])), (69, EXECUTE_ALL), (66, bind_message([item.1], [1])), (69, EXECUTE_ALL), (83, [])])
+            expect(answer[1]).to_end_with("~{item.3}")
+            expect(tags(answer)).to_equal("2DC2DCZ")
+
+    it "always lets a transaction end, also after a large result":
+        val peer = new_peer()
+        # Pretends that rows of a result nobody fetched fill the limit.
+        peer.query("BEGIN", [])
+        peer.query("INSERT INTO t (id) VALUES ($1)", ["5"])
+        peer.send([(80, parse_message("big", "SELECT id FROM t", [])), (66, bind_message([], [], "p", "big")), (83, [])])
+        val portal = peer.session.portals["p"]
+        portal.size = 100000000
+        peer.session.portals["p"] = portal
+        expect(peer.query("SELECT 1", [])[0]).to_contain("C53000|")
+        expect(tags(peer.query("ROLLBACK", []))).to_equal("12nCZ")
+        expect(peer.session.portals.len()).to_equal(0)
+        expect(count_rows(peer)).to_equal(2)
+
+    it "keeps every other transaction command within the limits":
+        val peer = new_peer()
+        peer.query("BEGIN", [])
+        peer.send([(80, parse_message("big", "SELECT id FROM t", [])), (66, bind_message([], [], "", "big")), (83, [])])
+        val portal = peer.session.portals[""]
+        portal.size = 100000000
+        peer.session.portals[""] = portal
+        # The unnamed portal is about to be replaced, a named one is not.
+        expect(tags(peer.query("SELECT 1", []))).to_equal("12TDCZ")
+        peer.send([(66, bind_message([], [], "p", "big")), (83, [])])
+        peer.session.portals["p"] = portal
+        expect(peer.query("BEGIN", [])[0]).to_contain("C53000|")
+        expect(peer.send([(80, parse_message("named", "ROLLBACK", [])), (83, [])])[0]).to_contain("C53000|")
+        expect(tags(peer.query("ROLLBACK", []))).to_equal("12nCZ")
+
+    it "keeps no rows once they are sent":
+        val peer = new_peer()
+        peer.query("BEGIN", [])
+        for i in 0..3: expect(tags(peer.query("SELECT id, name FROM t", []))).to_equal("12TDDCZ")
+        expect(peer.session.portals[""].size).to_be_less_than(20)
+        peer.query("ROLLBACK", [])
+
+    it "compares an untyped parameter alike with and without a join":
+        val peer = new_peer()
+        peer.server.simple_query(peer.session.session, "CREATE TABLE m (id INTEGER, v BLOB); INSERT INTO m VALUES (1, 5)")
+        peer.server.simple_query(peer.session.session, "CREATE TABLE j (id INTEGER, mid INTEGER); INSERT INTO j VALUES (7, 1)")
+        # Declared as text, so that the column does not decide the type.
+        expect(tags(peer.query("SELECT id FROM m WHERE v = $1", ["5"], [25]))).to_equal("12TDCZ")
+        expect(tags(peer.query("SELECT j.id FROM j JOIN m ON m.id = j.mid WHERE m.v = $1", ["5"], [25]))).to_equal("12TDCZ")
+
+    it "leaves a transaction the client opened to the client":
+        val peer = new_peer()
+        expect(peer.query("BEGIN", [])[4]).to_equal("ZT")
+        expect(peer.query("DELETE FROM t WHERE id = $1", ["1"])[4]).to_equal("ZT")
+        expect(peer.query("ROLLBACK", [])[4]).to_equal("ZI")
+        expect(count_rows(peer)).to_equal(2)
+
+    it "returns a result in parts and keeps named statements":
+        val peer = new_peer()
+        peer.send([(80, parse_message("all", "SELECT id FROM t ORDER BY id", [])), (83, [])])
+        val one = [0, 0, 0, 0, 1]
+        val answer = peer.send([(66, bind_message([], [], "", "all")), (69, one), (69, one), (69, one), (83, [])])
+        expect(tags(answer)).to_equal("2DsDCCZ")
+        expect(peer.send([(80, parse_message("all", "SELECT 1", [])), (83, [])])[0]).to_contain("C42P05|")
+        expect(tags(peer.send([(67, [83] + cstr("all")), (66, bind_message([], [], "", "all")), (83, [])]))).to_equal("3EZ")
+
+    it "rejects truncated messages without reading past their end":
+        val peer = new_peer()
+        for tag in [80, 66, 68, 69, 67]:
+            for payload in [[], [0], [0, 0], [0, 0, 255], [0, 0, 255, 255, 255, 255]]:
+                expect(tags(peer.send([(tag, payload), (83, [])]))).to_end_with("Z")
+        expect(peer.send([(66, cstr("") + cstr("") + be(0, 2) + be(1, 2) + be(2147483647, 4)), (83, [])])[0]).to_contain("C08P01|")
+
+    it "limits what one connection can keep":
+        val peer = new_peer()
+        peer.send([(80, parse_message("one", "SELECT 1", [])), (83, [])])
+        var opened: [(i64, [i64])] = []
+        for i in 0..65: opened.push((66, bind_message([], [], "p{i}", "one")))
+        val answers = peer.send(opened)
+        expect(answers.len()).to_equal(65)
+        expect(answers[63]).to_equal("2")
+        expect(answers[64]).to_contain("C53000|")
+
+    it "lets a read-only user query but not change anything":
+        val peer = new_peer()
+        val viewer = peer_of(peer.server)
+        peer.server.make_read_only(viewer.session.session)
+        expect(tags(viewer.query("SELECT id FROM t WHERE id = $1", ["1"]))).to_equal("12TDCZ")
+        for sql in ["DELETE FROM t", "INSERT INTO t (id) VALUES (9)", "UPDATE t SET n = 0", "DROP TABLE t", "CREATE TABLE u (id INTEGER)", "/* SELECT */ DELETE FROM t"]:
+            expect(viewer.query(sql, [])[3]).to_contain("C42501|")
+        expect(count_rows(peer)).to_equal(2)
