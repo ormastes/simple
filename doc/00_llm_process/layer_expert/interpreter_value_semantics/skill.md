@@ -285,9 +285,8 @@ A returned `Self` is lowered as the receiver's type.
 
 The result type of any plain method comes from one place, `plain_method_return_type`, called by
 `instantiated_method_call_return_kind`, which types the receiver expression once. Do not type the receiver a second time in
-`binding_kind_type`: each link of a chain would double the time. Open: `xs = [Maker(..)]` without a declared type
-(`selfhosted_array_literal_of_instances_untyped_2026-12-23`), `t?.rec()`
-(`selfhosted_optional_chain_method_result_untyped_2026-12-23`).
+`binding_kind_type`: each link of a chain would double the time. An array literal of
+instances takes its type from `binding_narrow_cast_array_type`, `t?.rec()` from the block of its desugaring.
 
 A type belongs to its module. If several loaded modules declare one name, `Environment.note_type_declaration` marks it and a
 value of that type carries `Name\u001fmodule` (`interp_type_identity`), as enum values always do. Pass that text on to
