@@ -49,8 +49,12 @@ Render Template {{ expr }}  {% code %}
 {- count = props.start or 0 -}
 
 {+
-  on_click("#inc", fn(): count += 1)
-  on_click("#dec", fn(): count -= 1)
+  on_click("#inc", fn():
+    count += 1
+  )
+  on_click("#dec", fn():
+    count -= 1
+  )
 +}
 
 <div class="counter">
