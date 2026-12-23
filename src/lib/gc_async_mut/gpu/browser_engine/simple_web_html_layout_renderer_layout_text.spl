@@ -11,8 +11,9 @@ use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, 
 use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_css_weight}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, spaced_extra_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{display_is_flex, display_is_grid, display_is_atomic_inline}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 
 class IntrinsicWidthResult:
@@ -970,7 +971,7 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
                     width = width + (text_cell_width(txt) as i32) * ink_w
         elif (
             styles[c].display == "inline" or
-            styles[c].display == "inline-block"
+            display_is_atomic_inline(styles[c].display)
         ):
             val child = intrinsic_text_width(nodes, styles, child_index, c, out_widths)
             out_widths = child.widths
@@ -1226,6 +1227,80 @@ pub fn summary_marker_inline_milli_k1(font_size: i32) -> i64:
     val device_64 = (summary_marker_symbol_64(font_size) + font_size * 4 * 64 / 10) as i64
     (device_64 * 1000 + 63) / 64
 
+# Max-content content width of grid container `i`: the sum of its columns plus
+# gaps, or -1 for a single column and for authored placement (areas, lines),
+# which the caller's one-column measure keeps.
+# ponytail: `fr` columns take the largest per-fr item; `minmax()` bounds and
+# percent columns count as `auto`. Upgrade: share `resolve_grid_columns`.
+fn grid_max_content_width(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+    val st = styles[i]
+    if st.grid_template_areas.trim() != "":
+        return -1
+    val columns_raw = st.grid_template_columns.trim()
+    if columns_raw.contains("("):
+        return -1
+    var tokens: [text] = []
+    for token in columns_raw.split(" "):  # cpu-lane-loop-ok: the tracks of one grid container
+        if token != "" and token != "none":
+            tokens = tokens.push(token)
+    val explicit_n = tokens.len() as i32
+    if explicit_n == 0 and not st.grid_auto_flow_column:
+        return -1
+    var widths: [i32] = []
+    var item = 0
+    var c = child_index.first_child[i]
+    while c >= 0:  # cpu-lane-loop-ok: one pass over one grid container's items
+        val cst = styles[c]
+        val blank = nodes[c].tag == "#text" and nodes[c].text_trimmed.len() == 0
+        if not blank and cst.display != "none" and not cst.position_absolute and not cst.position_fixed:
+            if cst.grid_column.trim() != "" or cst.grid_row.trim() != "" or cst.grid_area.trim() != "":
+                return -1
+            var item_w = 0
+            if nodes[c].tag == "#text":
+                item_w = if cst.resolved_font_width_milli > 0: ((cst.resolved_font_width_milli + 999) / 1000) as i32 else: cst.resolved_font_width
+            else:
+                item_w = if cst.width_px > 0: css_outer_width(nodes[c], cst, cst.width_px) else: flex_item_max_content_width(nodes, styles, child_index, c)
+                val control_w = text_control_auto_outer_w(nodes[c], cst)
+                if control_w > item_w:
+                    item_w = control_w
+                val replaced_w = inline_replaced_predicted_width(nodes[c], cst)
+                if replaced_w > item_w:
+                    item_w = replaced_w
+                item_w = constrained_outer_width(nodes[c], cst, item_w)
+                item_w = item_w + (if cst.margin_l > 0 and not cst.margin_l_pct: cst.margin_l else: 0) + (if cst.margin_r > 0 and not cst.margin_r_pct: cst.margin_r else: 0)
+            val column = if st.grid_auto_flow_column: item else: item % explicit_n
+            if column < widths.len():
+                if item_w > widths[column]:
+                    widths[column] = item_w
+            else:
+                widths = widths.push(item_w)
+            item = item + 1
+        c = child_index.next_sibling[c]
+    while widths.len() < explicit_n:  # cpu-lane-loop-ok: empty explicit tracks of one grid container
+        widths = widths.push(0)
+    var fr_unit: i64 = 0
+    var t = 0
+    while t < explicit_n:  # cpu-lane-loop-ok: the tracks of one grid container
+        val fr = grid_track_fr_micro(tokens[t])
+        if fr > 0:
+            val per_fr = (widths[t] as i64) * 1000000000 / fr
+            if per_fr > fr_unit:
+                fr_unit = per_fr
+        t = t + 1
+    var total = 0
+    t = 0
+    while t < widths.len():  # cpu-lane-loop-ok: the tracks of one grid container
+        var track_w = widths[t]
+        if t < explicit_n:
+            val fr = grid_track_fr_micro(tokens[t])
+            if fr > 0:
+                track_w = ((fr_unit * fr + 500000000) / 1000000000) as i32
+            elif tokens[t].ends_with("px"):
+                track_w = parse_int(tokens[t])
+        total = total + track_w + (if t > 0: st.column_gap_px else: 0)
+        t = t + 1
+    total
+
 fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
     if nodes[i].tag == "textarea" or nodes[i].tag == "input":
         if styles[i].width_px > 0:
@@ -1241,12 +1316,19 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
             val spaced_ceil = layout_unit_ceil_milli(spaced_exact)
             val spaced_px = ((spaced_ceil + 500) / 1000) as i32
             return spaced_px + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
+    if display_is_grid(styles[i].display):
+        val grid_w = grid_max_content_width(nodes, styles, child_index, i)
+        if grid_w >= 0:
+            return grid_w + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
     val is_summary_marker = nodes[i].is_details_summary and styles[i].display == "list-item"
     var inline_run = if is_summary_marker: summary_marker_inline_width(styles[i].font_size) else: 0
     var widest = 0
     # A row flex container lays its items side by side: its max-content is
     # their sum (outer widths plus column gaps), not the widest one.
     val row_flex = (styles[i].display == "flex" or styles[i].display == "inline-flex") and styles[i].flex_direction != "column" and styles[i].flex_direction != "column-reverse"
+    # A column flex or a one-column grid stacks its items: an inline child is an
+    # item of its own there, not a piece of a shared line.
+    val stacked_items = display_is_grid(styles[i].display) or (display_is_flex(styles[i].display) and not row_flex)
     var row_items = 0
     # A collapsible space ended the previous inline piece: it is part of the
     # line when another piece follows (`ab <span>cd</span> ef` is three pieces
@@ -1283,13 +1365,19 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                 # width is ceiled. Inline pieces of one line are not: ceiling
                 # "ab ", "cd" and " ef" one by one grew a shrink-to-fit table
                 # or button by 2 px (combo matrix tt-td-code-w 65 -> 67).
-                val resolved = if row_flex and cst.resolved_font_width_milli > 0: (((cst.resolved_font_width_milli + 999) / 1000) as i32) else: cst.resolved_font_width
+                val item_start = inline_run
+                val resolved = if (row_flex or stacked_items) and cst.resolved_font_width_milli > 0: (((cst.resolved_font_width_milli + 999) / 1000) as i32) else: cst.resolved_font_width
                 if resolved > 0:
                     inline_run = inline_run + resolved
                 else:
                     val glyph_w = style_char_w(cst)
                     val ink_w = if glyph_w > 1: glyph_w - 1 else: glyph_w
                     inline_run = inline_run + (text_cell_width(txt) as i32) * ink_w
+                if stacked_items:
+                    if inline_run - item_start > widest:
+                        widest = inline_run - item_start
+                    inline_run = 0
+                    gap_pending = false
             elif not row_flex and nodes[c].text_data.byte_len() > 0 and not cst.white_space_pre and inline_run > 0:
                 # A whitespace-only text node between two inline boxes
                 # (`<a>Edit</a> <a>Del</a>`) is one collapsible space.
@@ -1319,7 +1407,7 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                 child_w = constrained_outer_width(nodes[c], cst, child_w)
             # Atomic inline boxes carry their horizontal margins on the line
             # (the run loop's `inline_takes_margin`): a checkbox's 3 + 4 px.
-            val atomic_margins = child_w > 0 and (cst.display == "inline-block" or ctag == "input" or ctag == "select" or ctag == "textarea")
+            val atomic_margins = child_w > 0 and (display_is_atomic_inline(cst.display) or ctag == "input" or ctag == "select" or ctag == "textarea")
             if atomic_margins:
                 if cst.margin_l > 0 and not cst.margin_l_pct:
                     child_w = child_w + cst.margin_l
@@ -1334,7 +1422,7 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                     child_w = child_w + cst.margin_r
                 inline_run = inline_run + child_w
                 row_items = row_items + 1
-            elif cst.display == "inline" or cst.display == "inline-block":
+            elif not stacked_items and (cst.display == "inline" or display_is_atomic_inline(cst.display)):
                 if child_w > 0:
                     # A space may also sit INSIDE the neighbour: `<span>ab
                     # </span>cd` ends with one, `ab<span> cd</span>` starts
