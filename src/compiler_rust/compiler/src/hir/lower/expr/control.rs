@@ -5297,6 +5297,20 @@ impl Lowerer {
             ty: subject_ty,
         };
 
+        // `result ?? d` is the `Ok` payload, else `d`. The nil test below is
+        // true for every Result, so the whole Result stayed in the slot.
+        let ok_payload = match self.module.types.get(subject_ty) {
+            Some(HirType::Enum { name, .. }) if name == "Result" => self.result_like_payload_type(subject_ty),
+            _ => None,
+        };
+        if let Some(payload_ty) = ok_payload {
+            let selected = self.result_or_default(&expr_hir, payload_ty, default_hir);
+            return Ok(HirExpr {
+                kind: HirExprKind::Block(vec![store_subject, HirStmt::Expr(selected)]),
+                ty: payload_ty,
+            });
+        }
+
         // Presence check: neither the nil sentinel nor a canonical
         // `Option::None`. A bare `expr != nil` compared the word against the
         // sentinel only, so a canonical None (e.g. `Dict.get` on a miss, which
@@ -5523,6 +5537,60 @@ impl Lowerer {
             kind: HirExprKind::Block(vec![store_subject, HirStmt::Expr(selected)]),
             ty: result_ty,
         })
+    }
+
+    /// `if subject is Ok(p) and p is present: p else: default`. A nil payload
+    /// is absence, as in the interpreter's `Expr::Coalesce`.
+    fn result_or_default(&self, subject: &HirExpr, payload_ty: TypeId, default: HirExpr) -> HirExpr {
+        let call = |name: &str, args: Vec<HirExpr>, ty: TypeId| HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: name.to_string(),
+                args,
+            },
+            ty,
+        };
+        let int = |value: i64| HirExpr {
+            kind: HirExprKind::Integer(value),
+            ty: TypeId::I64,
+        };
+        let ok_disc = self.owner_variant_discriminant(subject.ty, Some("Result"), "Ok", "hir result coalesce");
+        let is_ok = call(
+            "rt_enum_check_variant",
+            vec![
+                subject.clone(),
+                int(self.enum_runtime_id_for_type(subject.ty)),
+                int(ok_disc),
+            ],
+            TypeId::BOOL,
+        );
+        let payload = call("rt_enum_payload", vec![subject.clone()], payload_ty);
+        let may_be_nil = payload_ty == TypeId::ANY
+            || matches!(
+                self.module.types.get(payload_ty),
+                Some(HirType::Pointer { .. } | HirType::Any)
+            )
+            || matches!(self.module.types.get(payload_ty), Some(HirType::Enum { name, .. }) if name == "Option");
+        let condition = if may_be_nil {
+            HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(is_ok),
+                    right: Box::new(call("rt_is_some", vec![payload.clone()], TypeId::BOOL)),
+                },
+                ty: TypeId::BOOL,
+            }
+        } else {
+            is_ok
+        };
+        let default = self.box_scalar_into_tagged_result(payload_ty, default);
+        HirExpr {
+            kind: HirExprKind::If {
+                condition: Box::new(condition),
+                then_branch: Box::new(payload),
+                else_branch: Some(Box::new(default)),
+            },
+            ty: payload_ty,
+        }
     }
 
     /// Optional chaining `recv?.member` / `recv?.member(args)`.
