@@ -7089,7 +7089,7 @@ fn collect_identifiers_recursive(expr: &Expr, bound: &mut Vec<String>, identifie
         Expr::FString { parts, .. } => {
             for part in parts {
                 match part {
-                    simple_parser::FStringPart::Expr(e) | simple_parser::FStringPart::ExprWithFormat(e, _) => {
+                    simple_parser::FStringPart::Expr(e) => {
                         collect_identifiers_recursive(e, bound, identifiers);
                     }
                     _ => {}
