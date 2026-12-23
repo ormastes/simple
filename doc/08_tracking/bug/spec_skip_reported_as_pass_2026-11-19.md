@@ -186,7 +186,7 @@ case counted as passed. The condition and the reason of every such case are unch
 and returns. `check-spec-vacuity.shs` refuses the old form in `test/` and `examples/` (RETURNED_SKIP), without a baseline.
 
 Measured with the Rust seed 21c05364c248 on linux aarch64, one run each before and after, passed / failed / skipped:
-66 cases in 27 files counted as passed and are skipped now. A file with nothing but skips proves nothing here; the last
+64 cases in 26 files counted as passed and are skipped now. A file with nothing but skips proves nothing here; the last
 column names what it needs.
 
 | spec | before | after | needs |
@@ -199,7 +199,6 @@ column names what it needs.
 | `test/02_integration/sffi/rsa_sha512_reference_import_spec.spl` | 2 / 1 / 0 | 1 / 1 / 1 |  |
 | `test/03_system/coverage/coverage_check_api_spec.spl` | 24 / 0 / 0 | 23 / 0 / 1 |  |
 | `test/03_system/coverage/coverage_runtime_ffi_spec.spl` | 16 / 0 / 0 | 12 / 0 / 4 |  |
-| `test/03_system/feature/app/remote_baremetal/remote_baremetal_library_spec.spl` | 22 / 0 / 0 | 20 / 0 / 2 |  |
 | `test/03_system/feature/baremetal/ghdl_generated_riscv32_boot_info_real_dtb_spec.spl` | 2 / 0 / 0 | 1 / 0 / 1 |  |
 | `test/03_system/feature/baremetal/ghdl_generated_riscv32_ctrlflow_spec.spl` | 1 / 1 / 0 | 0 / 1 / 1 |  |
 | `test/03_system/feature/baremetal/ghdl_generated_riscv32_linux_handoff_spec.spl` | 2 / 0 / 0 | 1 / 0 / 1 |  |
@@ -219,7 +218,7 @@ column names what it needs.
 | `test/03_system/os/vulkan/board_vulkan_intel_gen12_submit_readback_system_spec.spl` | 1 / 0 / 0 | 0 / 0 / 1 | an Intel Gen12 GPU (i915) |
 | `test/05_perf/bench/pure_db_micro_spec.spl` | 7 / 0 / 0 | 6 / 0 / 1 |  |
 
-`remote_baremetal_runtime_spec.spl` had 16 passed and 1 failed. Now 4 pass, 12 are skipped and the same case fails.
+The two `remote_baremetal` specs are not changed, see the next section.
 
 `x86_64_elf_load_spec.spl` had one case for two things. It is two cases now: the build case fails, as before, and the
 boot case is skipped.
@@ -228,6 +227,42 @@ Not in the table: `callback_roundtrip`, `direction_a_c`, `direction_a_cpp`, `dir
 `layout_verification`, `find_simple_binary` and `interpreter_linked_sffi` have the tools they need here, so nothing
 skips and the counts are the same. `rv32_multi_backend_boot_spec.spl` and the t32_hw specs 23 and 30 run no case, before
 and after (own row for imports that do not resolve).
+
+## Open for a decision of the user: the `blocked:` texts of the two remote_baremetal specs
+
+`remote_baremetal_library_spec.spl` and `remote_baremetal_runtime_spec.spl` build a status text and accept `ok`, `ready`,
+`skip:` and `blocked:`. A case with a `blocked:` text therefore passes. To skip or to fail in these cases is a new
+condition, so both specs stay as they are here. The change is on the branch `work/rel100-remote-baremetal-skip-c21f`.
+14 texts would become a skip or a failure of the host:
+
+| # | text after `blocked:` | proposed result |
+|---|---|---|
+| 1 | custom qemu-system-riscv32-simple missing (a constant, the case can never run) | skip |
+| 2 | custom qemu-system-arm-simple missing | skip |
+| 3 | target-aware GDB unavailable for riscv32 remote memory lane | skip |
+| 4 | trace32 session not initialized | skip |
+| 5 | trace32 display not available | skip |
+| 6 | trace32 display authorization required | failure: the display is there, the host is set up wrongly |
+| 7 | openocd board config unavailable | skip |
+| 8 | stm openocd probe unavailable | skip |
+| 9 | no st-link probe detected | skip |
+| 10 | probe (serial) not present | skip |
+| 11 | st-info returned no probe serials | skip |
+| 12 | expected stm probe serials not present | skip |
+| 13 | wlink usb permission denied | failure: the board is there, the host is set up wrongly |
+| 14 | wlink device not connected | skip |
+
+Every other `blocked:` text becomes a failure: missing fixture ELF, no compiler backend, no or wrong output, a rejected or
+lost memory write, a timeout, unknown tool output.
+
+With that branch 14 cases are skipped on this host (linux aarch64, no board): 2 by texts 1 and 2, 1 by text 3, and 11
+because `t32rem`, `openocd`, `st-info` or `wlink` is not installed. These 11 had a `skip:` text before and passed.
+
+## Limits of the check
+
+`check-spec-vacuity.shs` sees `return "skip:` on one line inside a case, and a printed skip text followed by `return`. It does not see a text that a helper returns
+(`return status`), a text without the colon, a text in brackets or a `blocked:` text. It keeps the old form from coming
+back; it is not a count.
 
 ## Cases that print a skip message and return (2026-12-23)
 
@@ -372,6 +407,12 @@ function is gone. `passed / failed / skipped` with the same seed and host; the o
 The one failure before was "function `gpu_lane_report_skip` not found"; `metal_lane_session_spec.spl` had the same one
 (1 of 2 passed, now 2 of 2). The Vulkan specs fail now and then on this host with
 `skip:vulkan-instance-init-failed` or with wrong data. The old code calls that a failure too.
+
+With `SIMPLE_REQUIRE_GPU=1` a missing device is a failure. The CUDA and Vulkan debug session specs assert this and called
+`skip()` after it, and the seed then reports the case as skipped. They do not call `skip()` in strict mode now. Shown with
+a copy of each spec in which the verdict is fixed to `skip`: before 0 failed / 1 skipped, now 1 failed / 0 skipped;
+without the variable 1 skipped in both. A search over all `skip()` calls of this change for an earlier check on the same
+path found one more, `cuda_resident_session_spec.spl`: it returns now when the kernel file is empty.
 
 Not converted, because the text is what the case checks: the routing case of `metal_vm_executor_conformance_spec.spl`,
 `metal_debug_session_spec.spl`.

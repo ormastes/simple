@@ -932,8 +932,7 @@ mod interp_ast_guard {
                 Expr::FString { parts, .. } => {
                     for part in parts {
                         match part {
-                            simple_parser::ast::FStringPart::Expr(e)
-                            | simple_parser::ast::FStringPart::ExprWithFormat(e, _) => {
+                            simple_parser::ast::FStringPart::Expr(e) => {
                                 if let Some(err) = self.check_expr(e) {
                                     return Some(err);
                                 }

@@ -28,7 +28,7 @@ runner. The spec covers:
 - TRACE32 readiness state through `t32rem` discovery and repo-managed config
 
 This spec is intentionally host-aware. It treats missing optional host tools as
-skipped and any other error as a failure, so the test captures current
+`skip:` and host/runtime blockers as `blocked:` so the test captures current
 environment state without claiming a full hardware verification that the repo
 does not currently provide.
 
@@ -60,7 +60,6 @@ expect(status_is_acceptable(ch32_status)).to_equal(true)
 ```
 """
 
-use std.nogc_sync_mut.spec.{skip}
 use std.io_runtime.{shell}
 use std.nogc_sync_mut.test_runner.test_executor_composite_parse.{
     extract_base_runtime,
@@ -120,7 +119,7 @@ fn find_t32rem_cmd() -> text:
     ""
 
 fn status_is_acceptable(status: text) -> bool:
-    status == "ok" or status.starts_with("ready")
+    status == "ok" or status.starts_with("ready") or status.starts_with("blocked:") or status.starts_with("skip:")
 
 fn cleanup_temp_remote_files(tmpdir: text):
     shell("rm -rf '{tmpdir}' >/dev/null 2>&1 || true")
@@ -253,7 +252,7 @@ fn qemu_riscv32_remote_memory_status() -> text:
     if not command_available("gdb"):
         return "skip: gdb unavailable"
     if not has_target_aware_riscv_gdb():
-        return "skip: target-aware GDB unavailable for riscv32 remote memory lane"
+        return "blocked: target-aware GDB unavailable for riscv32 remote memory lane"
 
     val tmpdir = shell("mktemp -d").stdout.trim()
     if tmpdir == "":
@@ -351,12 +350,12 @@ fn qemu_riscv32_remote_memory_status() -> text:
                     val retry_bytes = retry_updated.ok.unwrap()
                     if retry_bytes.len() >= 4 and retry_bytes[0] == 0x21 and retry_bytes[1] == 0x43 and retry_bytes[2] == 0x65 and retry_bytes[3] == 0x87:
                         return "ok"
-                    return "error: qemu physical mode write retry did not persist"
+                    return "blocked: qemu physical mode write retry did not persist"
         gdb.disconnect()
         stop_process_if_running(qemu_pid)
         cleanup_temp_remote_files(tmpdir)
         if write_msg.contains("Cannot access memory"):
-            return "error: qemu gdb stub rejected memory write"
+            return "blocked: qemu gdb stub rejected memory write"
         return "error: memory write failed: {write_msg}"
 
     val updated = gdb.read_memory(addr, 4)
@@ -390,24 +389,16 @@ fn trace32_remote_status() -> text:
     if ping.exit_code == 0:
         return "ready"
     if ping.exit_code == 124:
-        return "error: trace32 ping timed out"
+        return "blocked: trace32 ping timed out"
     if trimmed.contains("error initializing TRACE32"):
-        return "skip: trace32 session not initialized"
+        return "blocked: trace32 session not initialized"
     if trimmed.contains("Can't open display"):
-        return "skip: trace32 display not available"
+        return "blocked: trace32 display not available"
     if trimmed.contains("Authorization required"):
-        return "skip: trace32 display authorization required"
+        return "blocked: trace32 display authorization required"
     if trimmed == "":
-        return "error: no TRACE32 response"
-    "error: {trimmed}"
-
-# The known texts of openocd when its board file or the debug probe is missing. Anything else is a failure.
-fn openocd_missing_requirement(output: text) -> text:
-    if output.contains("Can't find") or output.contains("No such file"):
-        return "skip: openocd board config unavailable"
-    if output.contains("unable to open CMSIS-DAP") or output.contains("unable to find a matching CMSIS-DAP device") or output.contains("unable to open ftdi device") or output.contains("open failed"):
-        return "skip: stm openocd probe unavailable"
-    ""
+        return "blocked: no TRACE32 response"
+    "blocked: {trimmed}"
 
 fn openocd_live_cpuid_status(cfg_path: text, serial: text, gdb_port: i32, expected_cpuid: i64) -> text:
     if not command_available("openocd"):
@@ -415,17 +406,11 @@ fn openocd_live_cpuid_status(cfg_path: text, serial: text, gdb_port: i32, expect
     val run = shell("timeout 15 openocd -f '{cfg_path}' -c 'adapter serial {serial}' -c 'gdb_port {gdb_port}' -c 'telnet_port {gdb_port + 1000}' -c 'init' -c 'reset halt' -c 'mdw 0xE000ED00 1' -c shutdown 2>&1")
     val combined = (run.stdout + run.stderr).trim()
     if run.exit_code != 0:
-        val missing = openocd_missing_requirement(combined)
-        return if missing != "": missing else: "error: {combined}"
+        return "blocked: {combined}"
     val cpuid = extract_hex_after_colon(combined, "0xe000ed00:")
     if cpuid == expected_cpuid:
         return "ok"
     "error: unexpected cpuid 0x{cpuid}"
-
-fn stlink_probe_error(output: text) -> text:
-    if output.contains("Couldn't find any ST-Link") or output.contains("No ST-Link detected"):
-        return "skip: no st-link probe detected"
-    "error: {output}"
 
 fn stlink_live_cpuid_status(serial: text, expected_chip_id: text, expected_flash: text, expected_sram: text, expected_cpuid: i64) -> text:
     if not command_available("st-info"):
@@ -435,10 +420,10 @@ fn stlink_live_cpuid_status(serial: text, expected_chip_id: text, expected_flash
 
     val probe_output = shell("st-info --probe 2>&1")
     if probe_output.exit_code != 0:
-        return stlink_probe_error((probe_output.stdout + probe_output.stderr).trim())
+        return "blocked: {(probe_output.stdout + probe_output.stderr).trim()}"
     val block = extract_probe_block(probe_output.stdout + probe_output.stderr, serial)
     if block == "":
-        return "skip: probe {serial} not present"
+        return "blocked: probe {serial} not present"
     if not block.contains("chipid:     {expected_chip_id}"):
         return "error: unexpected st-link chip id block"
     if not block.contains("flash:      {expected_flash}"):
@@ -448,7 +433,7 @@ fn stlink_live_cpuid_status(serial: text, expected_chip_id: text, expected_flash
 
     val cpuid_dump = shell("sh -c 'tmp=$(mktemp) && st-flash --serial={serial} read \"$tmp\" 0xE000ED00 4 >/dev/null 2>&1 && od -An -t x1 \"$tmp\" && rm -f \"$tmp\"' 2>&1")
     if cpuid_dump.exit_code != 0:
-        return "error: {(cpuid_dump.stdout + cpuid_dump.stderr).trim()}"
+        return "blocked: {(cpuid_dump.stdout + cpuid_dump.stderr).trim()}"
     val cpuid_text = cpuid_dump.stdout + cpuid_dump.stderr
     val cpuid_bytes = parse_stlink_hex_dump(cpuid_text)
     val cpuid = bytes_to_u32_le(cpuid_bytes)
@@ -472,8 +457,13 @@ fn openocd_stm_status() -> text:
 
     if probe.exit_code == 0:
         return "ready: {h7.openocd_cfg}"
-    val missing = openocd_missing_requirement(combined)
-    if missing != "": missing else: "error: {combined}"
+    if combined.contains("Can't find") or combined.contains("No such file"):
+        return "blocked: openocd board config unavailable"
+    if combined.contains("unable to open CMSIS-DAP") or combined.contains("unable to find a matching CMSIS-DAP device") or combined.contains("unable to open ftdi device") or combined.contains("init mode failed"):
+        return "blocked: stm openocd probe unavailable"
+    if combined == "":
+        return "blocked: openocd produced no readiness output"
+    "blocked: {combined}"
 
 fn stlink_tools_stm_status() -> text:
     if not command_available("st-info"):
@@ -487,12 +477,14 @@ fn stlink_tools_stm_status() -> text:
     val combined = (serials.stdout + serials.stderr).trim()
 
     if serials.exit_code != 0:
-        return stlink_probe_error(combined)
+        if combined.contains("Couldn't find any ST-Link") or combined.contains("No ST-Link detected"):
+            return "blocked: no st-link probe detected"
+        return "blocked: {combined}"
     if combined.contains(h7.stlink_serial) or combined.contains(wb.stlink_serial):
         return "ready"
     if combined == "":
-        return "skip: st-info returned no probe serials"
-    "skip: expected stm probe serials not present"
+        return "blocked: st-info returned no probe serials"
+    "blocked: expected stm probe serials not present"
 
 describe "Remote baremetal composite parsing":
     # @manual scenario evidence
@@ -562,9 +554,6 @@ describe "QEMU RISC-V32 remote smoke":
         # @req REQ-SSPEC-SYSTEM
         step("can build a temporary rv32 elf and read memory through gdb remote")
         val status = qemu_riscv32_remote_memory_status()
-        if status.starts_with("skip:"):
-            skip("can build a temporary rv32 elf and read memory through gdb remote", status)
-            return
         expect(status_is_acceptable(status)).to_equal(true)
 
 describe "TRACE32 readiness":
@@ -573,9 +562,6 @@ describe "TRACE32 readiness":
         # @req REQ-SSPEC-SYSTEM
         step("resolves to a non-error readiness state")
         val status = trace32_remote_status()
-        if status.starts_with("skip:"):
-            skip("resolves to a non-error readiness state", status)
-            return
         expect(status_is_acceptable(status)).to_equal(true)
 
 describe "STM debugger readiness":
@@ -584,26 +570,13 @@ describe "STM debugger readiness":
         # @req REQ-SSPEC-SYSTEM
         step("reports openocd readiness for stm targets without treating host blockers as hard failures")
         val status = openocd_stm_status()
-        if status.starts_with("skip:"):
-            skip("reports openocd readiness for stm targets without treating host blockers as hard failures", status)
-            return
         expect(status_is_acceptable(status)).to_equal(true)
 
     it "reports st-link tools readiness for stm targets without treating host blockers as hard failures":
         # @req REQ-SSPEC-SYSTEM
         step("reports st-link tools readiness for stm targets without treating host blockers as hard failures")
         val status = stlink_tools_stm_status()
-        if status.starts_with("skip:"):
-            skip("reports st-link tools readiness for stm targets without treating host blockers as hard failures", status)
-            return
         expect(status_is_acceptable(status)).to_equal(true)
-
-fn wlink_error(output: text) -> text:
-    if output.contains("Access denied"):
-        return "skip: wlink usb permission denied"
-    if output.contains("No such device") or output.contains("not found"):
-        return "skip: wlink device not connected"
-    "error: {output}"
 
 fn wlink_live_status(chip: text, expected_chip_name: text) -> text:
     if not command_available("wlink"):
@@ -612,7 +585,11 @@ fn wlink_live_status(chip: text, expected_chip_name: text) -> text:
     val combined = (run.stdout + run.stderr).trim()
     if combined.contains(expected_chip_name):
         return "ok"
-    wlink_error(combined)
+    if combined.contains("Access denied"):
+        return "blocked: wlink usb permission denied"
+    if combined.contains("No such device") or combined.contains("not found"):
+        return "blocked: wlink device not connected"
+    "blocked: {combined}"
 
 fn wlink_live_register_read_status(chip: text) -> text:
     if not command_available("wlink"):
@@ -621,7 +598,9 @@ fn wlink_live_register_read_status(chip: text) -> text:
     val combined = (run.stdout + run.stderr).trim()
     if combined.contains("dpc(pc):") and combined.contains("x0"):
         return "ok"
-    wlink_error(combined)
+    if combined.contains("Access denied"):
+        return "blocked: wlink usb permission denied"
+    "blocked: {combined}"
 
 fn wlink_live_memory_read_status(chip: text, addr: text, size: i32) -> text:
     if not command_available("wlink"):
@@ -630,7 +609,9 @@ fn wlink_live_memory_read_status(chip: text, addr: text, size: i32) -> text:
     val combined = (run.stdout + run.stderr).trim()
     if combined.contains("Read memory from"):
         return "ok"
-    wlink_error(combined)
+    if combined.contains("Access denied"):
+        return "blocked: wlink usb permission denied"
+    "blocked: {combined}"
 
 describe "WCH-Link RISC-V live smoke":
 
@@ -638,37 +619,33 @@ describe "WCH-Link RISC-V live smoke":
         # @req REQ-SSPEC-SYSTEM
         step("detects CH32V307 through wlink status")
         val status = wlink_live_status("CH32V30X", "CH32V307")
-        if status.starts_with("skip:"):
-            skip("detects CH32V307 through wlink status", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")
 
     it "reads CH32V307 registers through wlink":
         # @req REQ-SSPEC-SYSTEM
         step("reads CH32V307 registers through wlink")
         val status = wlink_live_register_read_status("CH32V30X")
-        if status.starts_with("skip:"):
-            skip("reads CH32V307 registers through wlink", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")
 
     it "reads CH32V307 flash memory through wlink":
         # @req REQ-SSPEC-SYSTEM
         step("reads CH32V307 flash memory through wlink")
         val status = wlink_live_memory_read_status("CH32V30X", "0x08000000", 64)
-        if status.starts_with("skip:"):
-            skip("reads CH32V307 flash memory through wlink", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")
 
     it "reads CH32V307 RAM through wlink":
         # @req REQ-SSPEC-SYSTEM
         step("reads CH32V307 RAM through wlink")
         val status = wlink_live_memory_read_status("CH32V30X", "0x20000000", 64)
-        if status.starts_with("skip:"):
-            skip("reads CH32V307 RAM through wlink", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")
 
 describe "STM live debugger smoke":
 
@@ -677,37 +654,33 @@ describe "STM live debugger smoke":
         step("reads the H7 cpuid through openocd plus gdb")
         val h7 = Stm32H7Target.default()
         val status = openocd_live_cpuid_status(h7.openocd_cfg, h7.stlink_serial, h7.gdb_port, CORTEX_M7_CPUID)
-        if status.starts_with("skip:"):
-            skip("reads the H7 cpuid through openocd plus gdb", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")
 
     it "reads the WB cpuid through openocd plus gdb":
         # @req REQ-SSPEC-SYSTEM
         step("reads the WB cpuid through openocd plus gdb")
         val wb = Stm32WbTarget.default()
         val status = openocd_live_cpuid_status(wb.openocd_cfg, wb.stlink_serial, wb.gdb_port, CORTEX_M4_CPUID)
-        if status.starts_with("skip:"):
-            skip("reads the WB cpuid through openocd plus gdb", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")
 
     it "reads the H7 cpuid through st-link tools":
         # @req REQ-SSPEC-SYSTEM
         step("reads the H7 cpuid through st-link tools")
         val h7 = Stm32H7Target.default()
         val status = stlink_live_cpuid_status(h7.stlink_serial, "0x480", "2097152", "131072", CORTEX_M7_CPUID)
-        if status.starts_with("skip:"):
-            skip("reads the H7 cpuid through st-link tools", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")
 
     it "reads the WB cpuid through st-link tools":
         # @req REQ-SSPEC-SYSTEM
         step("reads the WB cpuid through st-link tools")
         val wb = Stm32WbTarget.default()
         val status = stlink_live_cpuid_status(wb.stlink_serial, "0x495", "1048576", "262144", CORTEX_M4_CPUID)
-        if status.starts_with("skip:"):
-            skip("reads the WB cpuid through st-link tools", status)
-            return
-        expect(status).to_equal("ok")
+        expect(status_is_acceptable(status)).to_equal(true)
+        if not status.starts_with("skip:") and not status.starts_with("blocked:"):
+            expect(status).to_equal("ok")

@@ -1265,7 +1265,6 @@ fn fstring_parts_any(parts: &[ast::FStringPart], p: &AstProbe) -> bool {
     parts.iter().any(|part| match part {
         ast::FStringPart::Literal(_) => false,
         ast::FStringPart::Expr(expr) => expr_any(expr, p),
-        ast::FStringPart::ExprWithFormat(expr, _) => expr_any(expr, p),
     })
 }
 
