@@ -13,6 +13,8 @@ use compiler.mir.mir_types.{LocalId, LocalKind, MirType}
 use compiler.mir.mir_instruction_support.{MirBinOp, mir_operand_copy}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
 
@@ -20,6 +22,12 @@ fn hir_type_is_array_v1(type_: HirType) -> bool:
     match type_.kind:
         case HirTypeKind.Array(_, _): true
         case _: false
+
+fn hir_optional_inner_v1(type_: HirType) -> HirType:
+    """`T` for `T?`, and `T` itself for any other `T`."""
+    match type_.kind:
+        case HirTypeKind.Optional(inner): inner
+        case _: type_
 
 impl MirLowering:
     me element_needs_typed_eq_v1(element: HirType) -> bool:
@@ -86,6 +94,105 @@ impl MirLowering:
                 held != "" and self.declared_struct_layout_key(held) == self.declared_struct_layout_key(self.enum_eq_resolve_struct_key_v1(symbol))
             case _: false
 
+    me typed_needle_v1(expression: HirExpr, local: LocalId, element: HirType) -> LocalId?:
+        """The value searched in a `[element]`, ready for the element `==`.
+        None keeps the runtime comparison."""
+        if self.native_trait_value_type(element):
+            return self.trait_eq_operand_v1(expression, local, element)
+        if self.value_has_element_type_v1(expression, local, element): Some(local) else: None
+
+    me trait_value_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """`Trait` or `Trait?` when that is the static type of `expression`."""
+        for known in [self.nil_compare_operand_hir_type(expression, local), self.enum_match_expr_type(expression), self.declared_container_read_type(expression)]:
+            if val type_ = known:
+                if self.native_trait_value_type(type_):
+                    return Some(type_)
+        None
+
+    me trait_eq_operand_v1(expression: HirExpr, local: LocalId, target: HirType) -> LocalId?:
+        """`local` as the trait value `target`: itself, or the trait object of
+        a class or struct value that implements the trait."""
+        val inner = hir_optional_inner_v1(target)
+        val owner = self.native_trait_owner_for_type(inner)
+        if val type_ = self.trait_value_type_v1(expression, local):
+            if self.native_trait_owner_for_type(hir_optional_inner_v1(type_)) != owner:
+                return None
+            return Some(local)
+        val source = self.native_trait_declared_source_type(local, expression)
+        if val type_ = source:
+            if self.native_trait_implemented_by_v1(owner, hir_optional_inner_v1(type_)):
+                return Some(self.coerce_native_trait_object(local, expression, target))
+        None
+
+    me lower_trait_operands_eq_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId, negate: bool, span: Span) -> LocalId?:
+        """`==` / `!=` when one side is a `Trait` or `Trait?` value. None leaves
+        every other pair, and a test against nil, to the other forms."""
+        for side in [left, right]:
+            match side.kind:
+                case HirExprKind.NilLit: return None
+                case _: ()
+        if self.option_none_locals.contains(left_local.id) or self.option_none_locals.contains(right_local.id):
+            return None
+        val left_type = self.trait_value_type_v1(left, left_local)
+        val right_type = self.trait_value_type_v1(right, right_local)
+        if left_type == None and right_type == None: return None
+        val any_optional = self.trait_eq_side_is_optional_v1(left, left_local) or self.trait_eq_side_is_optional_v1(right, right_local)
+        if val both_left = left_type:
+            if val both_right = right_type:
+                if not any_optional:
+                    val equal = self.lower_native_trait_eq_v1(left_local, self.native_trait_owner_for_type(both_left), right_local, self.native_trait_owner_for_type(both_right))
+                    return Some(self.negated_v1(equal, negate))
+        val inner = hir_optional_inner_v1(left_type ?? (right_type ?? left.type_))
+        val target = if any_optional: HirType(kind: HirTypeKind.Optional(inner), span: span) else: inner
+        if val a = self.trait_eq_operand_v1(left, left_local, target):
+            if val b = self.trait_eq_operand_v1(right, right_local, target):
+                if any_optional:
+                    return Some(self.lower_optional_eq_v1(self.ensure_option_handle(a, target), self.ensure_option_handle(b, target), inner, negate, span))
+                val owner = self.native_trait_owner_for_type(inner)
+                return Some(self.negated_v1(self.lower_native_trait_eq_v1(a, owner, b, owner), negate))
+        None
+
+    fn layout_of_this_module_v1(layout: text) -> bool:
+        """Whether the type ids in the fields of `layout` belong to this module."""
+        var end = layout.last_index_of("::")
+        if end < 0:
+            end = layout.last_index_of(".")
+        end < 0 or mir_layout_canonical_module_name(layout.substring(0, end)) == self.current_module_id
+
+    me trait_field_type_v1(layout: text, index: i64, declared: HirType) -> HirType?:
+        """`Trait` or `Trait?` in this module's symbols when that is the type of
+        a field. No owner is recorded for the trait of a `Trait?` field, so such
+        a field of another module's record is not known here."""
+        if self.struct_field_ownership_key_at(layout, index) == "" and not self.layout_of_this_module_v1(layout):
+            return None
+        val known = self.declared_field_type_in_current_table(layout, index, declared)
+        if self.native_trait_value_type(known): Some(known) else: None
+
+    me lower_trait_slot_eq_v1(left: LocalId, right: LocalId, type_: HirType) -> LocalId:
+        """`==` of two slots that hold the trait value `type_`, `Trait` or `Trait?`."""
+        match type_.kind:
+            case HirTypeKind.Optional(inner): self.lower_optional_eq_v1(left, right, inner, false, type_.span)
+            case _:
+                val owner = self.native_trait_owner_for_type(type_)
+                self.lower_native_trait_eq_v1(left, owner, right, owner)
+
+    me trait_eq_side_is_optional_v1(expression: HirExpr, local: LocalId) -> bool:
+        var known = self.trait_value_type_v1(expression, local)
+        if known == None:
+            known = self.native_trait_declared_source_type(local, expression)
+        if val type_ = known:
+            match type_.kind:
+                case HirTypeKind.Optional(_): return true
+                case _: ()
+        false
+
+    me negated_v1(value: LocalId, negate: bool) -> LocalId:
+        if not negate: return value
+        var b = self.builder
+        val result = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(value), MirType.bool())
+        self.builder = b
+        result
+
     me array_field_typed_element_v1(layout: text, index: i64, declared: HirType) -> HirType?:
         """The element type of an array field that needs `lower_typed_array_eq_v1`,
         in this module's symbols. None keeps the runtime comparison: for a type
@@ -98,6 +205,8 @@ impl MirLowering:
         match element.kind:
             case HirTypeKind.Named(symbol, arguments):
                 val owner = self.struct_field_ownership_key_at(layout, index)
+                if owner == "" and self.layout_of_this_module_v1(layout) and self.native_trait_value_type(element):
+                    return Some(element)
                 if owner == "" or self.layout_contains_itself_v1(owner, []):
                     return None
                 if not self.symbol_matches_ownership_key(symbol.id, owner):

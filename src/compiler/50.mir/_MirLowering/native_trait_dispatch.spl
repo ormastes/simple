@@ -2,6 +2,7 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_types.*
 use compiler.mir.mir_instructions.*
+use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir.native_trait_metadata.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.function_lowering.*
@@ -25,7 +26,63 @@ fn native_trait_cast_id(owner: text) -> i64:
     # type's implementations fail its cast thunk loudly.
     (hm_hash_text(owner) % 2147483646) + 2
 
+pub fn word_eq_signature_v1() -> MirSignature:
+    # (value word, value word) -> 1 when equal, else 0.
+    MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+
 impl MirLowering:
+    fn native_trait_implemented_by_v1(owner: text, type_: HirType) -> bool:
+        """Whether this module knows an implementation of trait `owner` for the
+        class or struct `type_`."""
+        match type_.kind:
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    val concrete = native_trait_qualified_owner(info)
+                    for implementation in self.native_trait_implementations:
+                        if implementation.trait_owner == owner and implementation.concrete_owner == concrete:
+                            return true
+            case _: ()
+        false
+
+    me lower_native_trait_eq_v1(left: LocalId, left_owner: text, right: LocalId, right_owner: text) -> LocalId:
+        """`==` of two trait objects: values of one concrete type, the same
+        object of a class or equal contents of a struct. The trait objects are
+        made anew at each conversion, so their addresses say nothing.
+        doc/08_tracking/bug/db/native_trait_list_equality_by_address_2026-12-24.sdn"""
+        val left_layout = self.native_trait_layout_index(left_owner)
+        val right_layout = self.native_trait_layout_index(right_owner)
+        if left_layout < 0 or right_layout < 0:
+            self.error_fatal("native trait comparison lacks canonical declaration: {left_owner} == {right_owner}", None)
+            return left
+        val left_slot = self.native_trait_layouts[left_layout].methods.len() + 3
+        val right_slot = self.native_trait_layouts[right_layout].methods.len() + 3
+        val signature = word_eq_signature_v1()
+        var b = self.builder
+        val result_slot = b.emit_entry_alloc(MirType.bool())
+        val left_object = b.emit_bitcast(mir_operand_copy(left), native_trait_object_type())
+        val right_object = b.emit_bitcast(mir_operand_copy(right), native_trait_object_type())
+        val left_table = b.emit_get_field(mir_operand_copy(left_object), 1, native_trait_data_pointer_type())
+        val right_table = b.emit_get_field(mir_operand_copy(right_object), 1, native_trait_data_pointer_type())
+        val left_id = b.emit_get_field(mir_operand_copy(left_table), left_slot + 1, MirType.i64())
+        val right_id = b.emit_get_field(mir_operand_copy(right_table), right_slot + 1, MirType.i64())
+        val same_type = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_id), mir_operand_copy(right_id), MirType.bool())
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(same_type))
+        val compare = b.new_block(Some("trait_eq_compare"))
+        val done = b.new_block(Some("trait_eq_done"))
+        b.terminate_if(mir_operand_copy(same_type), compare, done)
+        b.switch_to_block(compare)
+        val left_data = b.emit_bitcast(mir_operand_copy(b.emit_get_field(mir_operand_copy(left_object), 0, native_trait_data_pointer_type())), MirType.i64())
+        val right_data = b.emit_bitcast(mir_operand_copy(b.emit_get_field(mir_operand_copy(right_object), 0, native_trait_data_pointer_type())), MirType.i64())
+        val function = b.emit_get_field(mir_operand_copy(left_table), left_slot, MirType(kind: MirTypeKind.FuncPtr(signature)))
+        val word = b.emit_call_indirect(mir_operand_copy(function), [mir_operand_copy(left_data), mir_operand_copy(right_data)], signature, MirType.i64()) ?? LocalId(id: 0)
+        val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_const_int(1), MirType.bool())
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(equal))
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        val result = b.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        self.builder = b
+        result
+
     me native_trait_slot_signature(slot: NativeTraitMethodSlot) -> MirSignature:
         # The thunk receiver is an erased data address, not a tagged Any or
         # guessed i64. Every other argument/result retains its declared type.
