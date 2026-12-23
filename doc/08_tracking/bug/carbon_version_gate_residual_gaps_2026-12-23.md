@@ -18,4 +18,4 @@ P4, line 67. A signal while a function runs with stdout redirected writes the ER
 
 ## carbon_gate_selftest_count_text_stale_2026-12-23
 
-P4, line 1839. The PASS text says `all 11 carbon lib pack selftests`, but release added case 5b and the fail-closed branch added case 0. The count is prose; no check reads it. Fix: drop the number.
+P4, line 1854. The PASS text said 11 although cases were added. It now says 13, and carbon_compiler_lib_cutover_spec.spl compares it with its own list of cases. Still open: the number is typed by hand in the script, so a new case needs an edit in both files. Fix: count the cases in the script.
