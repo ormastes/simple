@@ -71,7 +71,7 @@ val ok = update_smf_manifest_entry(
 expect(ok).to_be(true)
 
 step("Read the manifest back and confirm the entry is really there")
-val manifest = load_smf_manifest(smf_manifest_path_for_smf(smf_cache_path))
+val manifest = load_smf_manifest_checked(smf_manifest_path_for_smf(smf_cache_path)).unwrap()
 val found = smf_manifest_find(manifest, source_path)
 expect(found != nil).to_be(true)
 if val Some(entry) = found:

@@ -19,6 +19,40 @@ use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use std.common.math.math.{math_pow}
 
+# A zero divisor gives a NaN, as in compiled code. It is written out because the
+# interpreter of the Rust seed stops there with "modulo by zero".
+fn interp_float_rem(left: f64, right: f64) -> f64:
+    if right == 0.0:
+        return 0.0 / 0.0
+    left % right
+
+fn interp_u64_order(l: i64, r: i64) -> i64:
+    """-1, 0 or 1 for two words read as u64."""
+    if l == r:
+        return 0
+    if (l < 0) == (r < 0):
+        return if l < r: 0 - 1 else: 1
+    if l < 0: 1 else: 0 - 1
+
+fn interp_mixed_order(l: i64, l_unsigned: bool, r: i64, r_unsigned: bool) -> i64:
+    """Order by value: a negative signed operand is below every unsigned one."""
+    if not l_unsigned and l < 0:
+        return if not r_unsigned and r < 0: (if l < r: 0 - 1 elif l > r: 1 else: 0) else: 0 - 1
+    if not r_unsigned and r < 0:
+        return 1
+    interp_u64_order(l, r)
+
+fn interp_u64_div(l: i64, r: i64) -> i64:
+    """Quotient of two words read as u64; `r` is not zero."""
+    if r < 0:
+        return if interp_u64_order(l, r) >= 0: 1 else: 0
+    if l >= 0:
+        return l / r
+    val half = (l >> 1) & 9223372036854775807
+    val quotient = (half / r) << 1
+    val rest = l - quotient * r
+    if interp_u64_order(rest, r) >= 0: quotient + 1 else: quotient
+
 fn interp_pow_i64(base: i64, exp: i64) -> i64:
     """Integer exponentiation by squaring for non-negative exponents."""
     var acc: i64 = 1
@@ -101,11 +135,19 @@ impl InterpreterBackendImpl:
         self.call_method_by_key("{owner}::{dunder}", dunder_args, ctx)
 
     fn eval_binop_expr(op: HirBinOp, left: Value, right: Value, left_expr: HirExpr, right_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val left_unsigned = match op:
-            case HirBinOp.Shr: interp_hir_expr_unsigned(left_expr)
-            case _:
-                if left.is_int() and not right.is_int(): interp_hir_expr_unsigned(left_expr) else: false
-        val right_unsigned = if right.is_int() and not left.is_int(): interp_hir_expr_unsigned(right_expr) else: false
+        var left_unsigned = false
+        var right_unsigned = false
+        if left_expr.has_type_ or right_expr.has_type_:
+            val by_value_op = match op:
+                case HirBinOp.Div | HirBinOp.Mod | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.Eq | HirBinOp.NotEq: left.is_int() and right.is_int()
+                case _: false
+            val is_shr = match op:
+                case HirBinOp.Shr: true
+                case _: false
+            if left_expr.has_type_ and (is_shr or by_value_op or (left.is_int() and not right.is_int())):
+                left_unsigned = interp_hir_expr_unsigned(left_expr)
+            if right_expr.has_type_ and (by_value_op or (right.is_int() and not left.is_int())):
+                right_unsigned = interp_hir_expr_unsigned(right_expr)
         self.eval_binop_values(op, left, right, left_unsigned, right_unsigned, ctx, span)
 
     fn eval_binop_values(op: HirBinOp, left: Value, right: Value, left_unsigned: bool, right_unsigned: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -143,6 +185,34 @@ impl InterpreterBackendImpl:
                                 )
                                 if not chk.ok and sess.stop_before_effect:
                                     return Err(BackendError.runtime_error("spy pre-effect integer check failed", Some(span)))
+                        # An unsigned operand makes `/ % < <= > >=` unsigned: a
+                        # u64 of 2^63 or more was divided and ordered as a
+                        # negative i64. A signed operand beside it compares by
+                        # value: a negative one is below every unsigned value.
+                        # Bug: selfhosted_u64_divide_and_order_signed_2026-12-23
+                        if left_unsigned or right_unsigned:
+                            match op_t:
+                                case HirBinOp.Div:
+                                    if r == 0:
+                                        return Err(BackendError.runtime_error("division by zero", Some(span)))
+                                    return Ok(Value.Int(interp_u64_div(l, r)))
+                                case HirBinOp.Mod:
+                                    if r == 0:
+                                        return Err(BackendError.runtime_error("modulo by zero", Some(span)))
+                                    return Ok(Value.Int(l - interp_u64_div(l, r) * r))
+                                case HirBinOp.Lt:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) < 0))
+                                case HirBinOp.LtEq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) <= 0))
+                                case HirBinOp.Gt:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) > 0))
+                                case HirBinOp.GtEq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) >= 0))
+                                case HirBinOp.Eq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) == 0))
+                                case HirBinOp.NotEq:
+                                    return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) != 0))
+                                case _: ()
                         match op_t:
                             case HirBinOp.Add:
                                 if tracing:
@@ -380,6 +450,16 @@ impl InterpreterBackendImpl:
                                     Err(BackendError.runtime_error("modulo by zero", Some(span)))
                                 else:
                                     Ok(Value.Int(l % r))
+                            case Value.Float(r):
+                                Ok(Value.Float(interp_float_rem(interp_int_to_f64(l, left_unsigned), r)))
+                            case _:
+                                Err(BackendError.type_error("invalid operands for %", Some(span)))
+                    case Value.Float(l):
+                        match right:
+                            case Value.Float(r):
+                                Ok(Value.Float(interp_float_rem(l, r)))
+                            case Value.Int(r):
+                                Ok(Value.Float(interp_float_rem(l, interp_int_to_f64(r, right_unsigned))))
                             case _:
                                 Err(BackendError.type_error("invalid operands for %", Some(span)))
                     case _:

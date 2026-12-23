@@ -242,6 +242,18 @@ Wiring: advisory push-tier row `push-deployed-simple-runnable` in
 cannot block a binary-less host), and `scripts/setup/setup.shs` runs it and
 prints a `WARNING` naming the verdict when the deployed binary is unusable.
 
+### Before you deploy a new Rust seed
+
+**Blocked (`blk_fmtspec_seed_deploy`):** a seed built after "keep Python-style format specs as literal text"
+(2026-12-23) must not be deployed until the simple-os repository has converted its 20 sites. With that seed they
+print `{vendor:04x}` instead of the number. Run this in the simple-os repository; it must find nothing:
+
+```bash
+git grep -n -E '\{[A-Za-z_][A-Za-z0-9_.]*:#?[0-9]*x\}' -- src/os examples/09_embedded/simple_os
+```
+
+Bug: `python_style_format_specs_literal_on_self_hosted_2026-12-23`. Remove this section when it is closed.
+
 ### What to do on FAIL
 
 Use a seed built from the tree you are in, and name it explicitly — the test
