@@ -1,6 +1,6 @@
 # Native code: an operator on two results of a generic call computes on their boxes
 
-**Status:** VERIFICATION PENDING. Fixed in source; the closure of 2026-12-23 is withdrawn, see the log of the row.
+**Status:** FIXED 2026-12-24. Verified with an admitted Stage 2 that contains the repair (source `cdc0412cf66`); see `doc/08_tracking/evidence/rel100_c21f_stage2_cdc0412_2026-12-24.md`.
 **Date:** 2026-12-22
 
 A free generic function returns its `T` as a tagged word (a small integer is `value * 8`). With such a word on both sides of an operator, MIR lowering decoded neither. The program is `test/fixtures/repro/rel100_value_gaps/generic_result_pair.spl`.

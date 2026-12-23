@@ -67,6 +67,18 @@ const char *rt_rsa_decrypt_with_len(const char *ciphertext, int64_t ct_len,
     key_bio = BIO_new_mem_buf(private_key_pem, (int)key_len);
     if (!key_bio) goto done;
     private_key = PEM_read_bio_PrivateKey(key_bio, NULL, NULL, NULL);
+    if (!private_key) {
+        /* Also accept binary PKCS#8 / PKCS#1 DER keys (config.private_key.raw_der). */
+        const unsigned char *der_start = (const unsigned char *)private_key_pem;
+        const unsigned char *der_ptr = der_start;
+        private_key = d2i_AutoPrivateKey(NULL, &der_ptr, (long)key_len);
+        if (private_key &&
+            (der_ptr != der_start + key_len ||
+             EVP_PKEY_base_id(private_key) != EVP_PKEY_RSA)) {
+            EVP_PKEY_free(private_key);
+            private_key = NULL;
+        }
+    }
     if (!private_key) goto done;
 
     context = EVP_PKEY_CTX_new(private_key, NULL);
