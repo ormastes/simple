@@ -49,11 +49,14 @@ describe "JWT middleware":
         expect(middleware("\"x\":{\"a\":1,\"alg\":\"HS256\"},\"alg\":\"none\"", "\"sub\":\"alice\"")).to_equal("JWT algorithm is not HS256")
 
 fn id_token(claims: text) -> text:
+    id_token_trusting([], claims)
+
+fn id_token_trusting(trusted: [text], claims: text) -> text:
     val key = seed(3)
     val x = base64url_encode_bytes(ed25519_pubkey(key))
     val jwks = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"" + x + "\"}]}"
     val token = jwt_sign_eddsa(obj(claims), key, "k1").unwrap()
-    match IdTokenValidator.new("idp", "me").validate_strict(token, jwks, "", ["EdDSA"], 1000):
+    match IdTokenValidator(expected_issuer: "idp", expected_audience: "me", trusted_audiences: trusted, clock_skew_seconds: 60).validate_strict(token, jwks, "", ["EdDSA"], 1000):
         Ok(found): found.subject
         Err(reason): reason
 
@@ -67,7 +70,9 @@ describe "IdTokenValidator.validate_strict":
     it "compares whole entries of an audience list":
         val rest = "\"sub\":\"alice\",\"iss\":\"idp\",\"iat\":900,\"exp\":2000,\"aud\":"
         expect(id_token(rest + "[\"me\"]")).to_equal("alice")
-        expect(id_token(rest + "[\"me\",\"b\"],\"azp\":\"me\"")).to_equal("alice")
+        # OpenID Connect Core, 3.1.3.7 step 3: another audience must be trusted.
+        expect(id_token_trusting(["b"], rest + "[\"me\",\"b\"],\"azp\":\"me\"")).to_equal("alice")
+        expect(id_token(rest + "[\"me\",\"b\"],\"azp\":\"me\"")).to_equal("audience b is not trusted")
         expect(id_token(rest + "[\"me\",\"b\"]")).to_start_with("authorized party")
         # One entry with quotes in it, and a text that looks like a list.
         expect(id_token(rest + "[\"x\\\"me\\\"\"]")).to_start_with("audience mismatch")
