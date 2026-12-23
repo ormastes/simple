@@ -2481,7 +2481,21 @@ fn lambda_stmt_only_read(stmt: &HirStmt, p: usize, borrow: &BorrowSummary) -> bo
                 && lambda_param_only_read(iterable, p, false, borrow)
                 && body.iter().all(|s| lambda_stmt_only_read(s, p, borrow))
         }
-        _ => !stmt_direct_exprs(stmt).into_iter().any(|e| expr_mentions_local(e, p)),
+        // `stmt_direct_exprs` yields nothing for these two, so their bodies
+        // must be walked here: `loop: kept.push(p)` and `defer: kept.push(p)`
+        // keep the parameter (a deferred body runs before the lambda returns,
+        // so reading it there is still only a read).
+        // seed_array_move_defer_bodies_unaudited_in_stmt_walkers_2026-12-23
+        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => {
+            body.iter().all(|s| lambda_stmt_only_read(s, p, borrow))
+        }
+        HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => true,
+        HirStmt::Expr(_)
+        | HirStmt::Assert { .. }
+        | HirStmt::Assume { .. }
+        | HirStmt::Admit { .. }
+        | HirStmt::Calc { .. }
+        | HirStmt::InlineAsm { .. } => !stmt_direct_exprs(stmt).into_iter().any(|e| expr_mentions_local(e, p)),
     }
 }
 

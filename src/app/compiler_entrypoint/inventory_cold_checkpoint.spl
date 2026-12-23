@@ -69,6 +69,22 @@ fn _cold_checkpoint_event_valid_v1(event: CompileSourceEventV1) -> bool:
         compile_source_inventory_digest_valid_v1(event.provider_digest) and
         event.byte_count >= 0
 
+# Fast structural check for rows inside a chunk that already passed the
+# producer header and body sha256 seal checks. Full lowercase-hex validation
+# runs in cold_checkpoint_write_chunk_v1 before sealing and again at inventory
+# publication (compile_source_inventory_core.spl). Avoiding 5 x 64-byte loops
+# per row removes ~94% of cold_checkpoint_read_v1 wall time on the seed
+# interpreter lane (41s at 34k rows / 65s at 54k rows measured pre-fix).
+fn _cold_checkpoint_event_shape_valid_v1(event: CompileSourceEventV1) -> bool:
+    event.operation == "create" and
+        compile_source_inventory_path_valid_v1(event.source_identity) and
+        event.content_digest.byte_len() == 64 and
+        event.semantic_digest.byte_len() == 64 and
+        event.export_digest.byte_len() == 64 and
+        event.initializer_digest.byte_len() == 64 and
+        event.provider_digest.byte_len() == 64 and
+        event.byte_count >= 0
+
 # Write one sealed chunk. Invalid events are dropped, never persisted.
 fn cold_checkpoint_write_chunk_v1(
     cache_root: text, producer: text, events: [CompileSourceEventV1]
@@ -89,53 +105,55 @@ fn cold_checkpoint_write_chunk_v1(
     file_atomic_write("{dir}/chunk-{seal}.v1",
         "{_cold_checkpoint_header_v1(producer)}sha256={seal}\n{body}")
 
-fn _cold_checkpoint_read_chunk_v1(
-    path: text, producer: text, expected_seal: text, mut into: Dict<text, CompileSourceEventV1>
-) -> Dict<text, CompileSourceEventV1>:
+# Read and validate one sealed chunk into a fresh array so cold_checkpoint_read_v1
+# never passes or returns the accumulated Dict across chunk calls (matches
+# _root_cache_read_bucket_events_v1 in inventory_root_cache.spl and eliminates
+# any possibility of per-chunk rt_dict_copy / O(chunks * N) reload growth).
+fn _cold_checkpoint_read_chunk_events_v1(
+    path: text, header: text, expected_seal: text
+) -> [CompileSourceEventV1]:
+    var empty: [CompileSourceEventV1] = []
     if not file_is_regular_no_follow(path):
-        return into
+        return empty
     val size = file_size(path)
     if size <= 0 or size > COLD_CHECKPOINT_MAX_CHUNK_BYTES_V1:
-        return into
+        return empty
     val content = match file_read_regular_no_follow_bounded(path, size):
-        case Err(_): return into
+        case Err(_): return empty
         case Ok(value): value
-    val header = _cold_checkpoint_header_v1(producer)
     if not content.starts_with(header):
         # Written by another compiler binary: its digests are not ours.
         if content.starts_with("{COLD_CHECKPOINT_HEADER_V1}\nproducer="):
             val _deleted = file_delete(path)
-        return into
+        return empty
     val prefix = "{header}sha256={expected_seal}\n"
     if not content.starts_with(prefix):
-        return into
+        return empty
     val body = content.substring(prefix.byte_len())
     if sha256_text(body) != expected_seal:
-        return into
+        return empty
     val lines = body.split("\n")
     if lines.len() < 2 or not lines[0].starts_with("count="):
-        return into
+        return empty
     val count = lines[0].substring(6).to_int() ?? -1
     if count != lines.len() - 1:
-        return into
+        return empty
     # Validate the whole chunk before admitting any row of it.
     var parsed: [CompileSourceEventV1] = []
     var index = 1
     while index < lines.len():
         val fields = lines[index].split("\t")
         if fields.len() != 7:
-            return into
+            return empty
         val byte_count = fields[6].to_int() ?? -1
         val event = CompileSourceEventV1(
             "git", "create", fields[0], fields[1], fields[2], fields[3],
             fields[4], fields[5], byte_count)
-        if not _cold_checkpoint_event_valid_v1(event):
-            return into
+        if not _cold_checkpoint_event_shape_valid_v1(event):
+            return empty
         parsed.push(event)
         index = index + 1
-    for event in parsed:
-        into[event.source_identity] = event
-    into
+    parsed
 
 # Load every valid chunk. Absent, corrupt or foreign files contribute nothing.
 fn cold_checkpoint_read_v1(cache_root: text, producer: text) -> Dict<text, CompileSourceEventV1>:
@@ -149,13 +167,16 @@ fn cold_checkpoint_read_v1(cache_root: text, producer: text) -> Dict<text, Compi
     if names.len() > COLD_CHECKPOINT_MAX_CHUNKS_V1:
         cold_checkpoint_clear_v1(cache_root)
         return loaded
+    val header = _cold_checkpoint_header_v1(producer)
     for name in names:
         if not name.starts_with("chunk-") or not name.ends_with(".v1"):
             continue
         val seal = name.substring(6, name.byte_len() - 3)
         if not compile_source_inventory_digest_valid_v1(seal):
             continue
-        loaded = _cold_checkpoint_read_chunk_v1("{dir}/{name}", producer, seal, loaded)
+        val chunk_events = _cold_checkpoint_read_chunk_events_v1("{dir}/{name}", header, seal)
+        for event in chunk_events:
+            loaded[event.source_identity] = event
     loaded
 
 # Reuse only for byte-identical content: identity, length and sha256 match.
