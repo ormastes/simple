@@ -93,3 +93,18 @@ the lowering and passes 13/13 on the seed.
 path))` with assigning and with returning arms. `check-native-scoped-result.shs` passes nine cases with a fixture
 built by rc.78. `result_tuple_record_text_spec.spl` checks the lowering and passes 1/1 on the seed. No Windows
 run was made; the record says why the failure of 2026-11-07 there is not part of the condition.
+
+## single_run_all_body_skips_reported_failed_2026-12-23: fixed in source
+
+Rust seed 21c05364c248, linux aarch64, commit 414491e07c832f7f85576e2d8c55f4ce42b80a4e:
+
+- `body_skipped_single_run_spec.spl`: 3/3, on the code before the fix 1/3
+- `body_skipped_daemon_result_spec.spl`: 3/3, on the code before the fix 2/3
+
+Both check that a file with nothing executed and nothing skipped still fails.
+
+## native_default_link_misses_core_c_functions_2026-12-23: open
+
+`rt_process_exists` is repaired (6916e02fecf). `process_exists_native_spec.spl` with SIMPLE_NATIVE_COMPILER set to rc.78:
+1/1; with the change of `src/runtime` taken back 0/1, because the build ends at the link. The other 181 functions wait
+for a design decision; the record counts them by file.
