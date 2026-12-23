@@ -15,6 +15,13 @@ on the native `simple-erp` server (load about 8):
 RSS went from 10 MB to 2.9 GB over 4,000 writes and 3,300 reads; a restart on
 the same file used 145 MB.
 
+Under load this is the limit that matters, not speed. Measured on the same
+server with a Python client on one machine (load 22, so a lower bound):
+1,800 to 3,750 requests/s for `/healthz` and the login page with 1, 16 and 64
+clients, with and without keep-alive, and no failed request. The median was
+0.24 to 0.5 ms with one client and about 20 ms with 64. The process grew 29 to
+73 KB per request, to 7.5 GB after about 72 seconds.
+
 **What a server can do today:** exit cleanly at an RSS limit and be restarted,
 as `simple-erp` does. Running reads in a transient scope
 (`std.nogc_sync_mut.sffi.transient`) and promoting the long-lived root does
