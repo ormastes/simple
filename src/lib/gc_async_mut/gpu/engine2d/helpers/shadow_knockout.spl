@@ -1,0 +1,66 @@
+# The cut-out of outer box shadows under their own box (CSS Backgrounds 3, 7.1).
+# A leaf module without Engine2D, so that a small program can test it.
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_mix256}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
+
+# An outer shadow is clipped to outside the border box, so a translucent box
+# shows what was under it, not its own shadow. `pre` / `post` are the region
+# (kx, ky, kw, kh) read before / after the shadows. Restores `pre` inside the
+# rounded border box (x, y, width, height), written into `post` itself, and
+# returns `post`: the caller owns one plane, not a second one to release. Corner
+# pixels are mixed by their coverage of the box (Chrome anti-aliases the clip)
+# before their own slot is overwritten; the rest of a row is one span. The radii
+# are clamped by the caller to half the box.
+# `mut pre`: see `engine2d_backdrop_blur_pixels` (avoids copying before release).
+# reason: raw ARGB pixel planes shared with the Draw IR box painter
+# @allow(primitive_api)
+pub fn engine2d_shadow_knockout_plane(
+    mut pre: [u32], mut post: [u32], kx: i32, ky: i32, kw: i32, kh: i32,
+    x: i32, y: i32, width: i32, height: i32,
+    tl: i32, tr: i32, br: i32, bl: i32
+) -> [u32]:
+    if kw <= 0 or kh <= 0 or pre.len() != post.len() or post.len() != (kw as i64) * (kh as i64):
+        return post
+    val left = if tl > bl: tl else: bl
+    val right = if tr > br: tr else: br
+    var row = 0
+    # cpu-lane-loop-ok: one span copy per row of one shadowed translucent box; bound kh
+    while row < kh:
+        val py = ky + row
+        val off = (row as i64) * (kw as i64)
+        val top_band = py < y + (if tl > tr: tl else: tr)
+        val bottom_band = py >= y + height - (if bl > br: bl else: br)
+        var span_start: i32 = 0
+        var span_end: i32 = kw
+        if top_band or bottom_band:
+            var left_end = x + left - kx
+            if left_end > kw:
+                left_end = kw
+            if left_end < 0:
+                left_end = 0
+            var right_start = x + width - right - kx
+            if right_start < left_end:
+                right_start = left_end
+            if right_start > kw:
+                right_start = kw
+            span_start = left_end
+            span_end = right_start
+            var col = 0
+            while col < kw:
+                if col == left_end:
+                    col = right_start
+                    if col >= kw:
+                        break
+                val at = off + (col as i64)
+                val under = pre[at]
+                val cov = rounded_rect_coverage256(kx + col, py, x, y, width, height, tl, tr, br, bl)
+                if cov < 256:
+                    val shadowed = post[at]
+                    post[at] = engine2d_mix256(under, shadowed, cov)
+                else:
+                    post[at] = under
+                col = col + 1
+        if span_end > span_start:
+            post.write_span(pre, off + (span_start as i64), off + (span_start as i64), (span_end - span_start) as i64)
+        row = row + 1
+    post
