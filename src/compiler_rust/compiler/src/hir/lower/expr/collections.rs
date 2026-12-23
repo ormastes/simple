@@ -779,6 +779,11 @@ impl Lowerer {
                 } else {
                     self.lower_expr(expr, ctx)?
                 };
+                let optional_slot = registry_fields
+                    .as_ref()
+                    .and_then(|rf| rf.iter().find(|(f, _)| f == field_name))
+                    .is_some_and(|(_, ty)| self.is_optional_source_type(*ty));
+                let value = if optional_slot { Self::narrowed_view_retarget(value, true, ctx) } else { value };
                 if let Some(field_ty) = trusted_field_types.as_ref().and_then(|t| t.get(field_index)) {
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;

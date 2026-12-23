@@ -6,19 +6,22 @@
 missing names are equal, so an entity with two unnamed returns was refused with "duplicate return label: " and an empty
 name. It was refused rightly; only the reason was wrong. The spec that shows it had not run since its import path was old.
 
-The check for missing names is now first, for every return and whatever the types are: every return is a port, and a port
-needs a name. The message is "anonymous returns require labels". A single missing name among named returns was accepted
-before and would have become a port without a name; it is refused now. `vhdl_validation.spl` asks the same of a tuple.
+The check for missing names is first now. The rule is that of the language reference
+(`doc/07_guide/quick_reference/syntax_quick_reference.md`, "Anonymous tuple returns"):
 
-A first repair compared only returns of one type, so two unnamed returns of different types still gave the empty duplicate
-(review63). `return_label_validation_spec` has cases for two and three different types and for one missing name.
+- Unnamed returns of different types are allowed. Their ports are called `out0`, `out1`, `out2`, as in the VHDL of a
+  compiled entity (`vhdl_return_field_name`); `lower_hardware_spawn` fills the names in.
+- Two unnamed returns of one type are refused with "anonymous returns require labels".
+- Some names present and some missing is refused with the same text; the parser refuses that too.
 
-Runs with the seed: `hardware_spawn_lower_spec` 50 of 51 before and 51 of 51 now; `return_label_validation_spec` 6 of 6.
+A first repair compared types and still gave the empty duplicate for different ones, a second refused every unnamed return
+(both found in review63). Runs with the seed: `return_label_validation_spec` 7 of 9 before the last change and 9 of 9
+now, `hardware_spawn_lower_spec` 51 of 51.
 
-## Still different from the language reference
+## Still open around it
 
-The check refuses every unnamed return among two or more, also of different types. The language reference
-(`doc/07_guide/quick_reference/syntax_quick_reference.md`, "Anonymous tuple returns") allows `-> (i64, bool)` and
-refuses only repeated types, and `pure_simple_vhdl_source_of_truth_spec.spl` expects the ports `out0` and `out1` for
-`-> (bool, bool)`. Nothing in production calls this check today (`lower_hardware_spawn` has no caller outside its own
-file and the specs). Before it is wired, unnamed returns must get the port names `out<i>`, as in the real VHDL path.
+- A compiled entity with `-> (bool, bool)` is accepted and gets `out0` and `out1`
+  (`pure_simple_vhdl_source_of_truth_spec.spl` expects it), although the reference refuses it. The names are clear in VHDL,
+  so nothing is wrong in the output; reference and compiler should say the same.
+- `build_instance` maps only the first output to a port, and every signal is one bit wide. `lower_hardware_spawn` has no
+  caller outside the specs, so nothing uses that today; it must be finished before it is wired.
