@@ -1,0 +1,79 @@
+# @req REQ-SSPEC-UNIT
+"""Opening a block-device image never follows a link or creates a file, even in a race.
+
+Reproducer for file_handle_no_follow_writable_open_missing_2026-12-22. A shell
+swaps the path between a one-sector file, a link to a two-sector file and nothing
+while the device is opened again and again. The former check-then-open followed
+the link or made an empty file.
+"""
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.nogc_sync_mut.io_runtime.{getpid, process_run, process_spawn_async, process_wait}
+use std.nogc_sync_mut.fs_driver.file_block_device.{FileBlockDevice, file_block_device_open_existing_v1}
+use std.nogc_sync_mut.io.retained_file.{retained_existing_file_fd_v1}
+use std.nogc_sync_mut.io.retained_file_flags_v1.{retained_linux_file_flags_for_v1}
+
+val DIR = "/tmp/simple_block_open_race_{getpid()}"
+
+describe "FileBlockDevice.open while the path changes":
+    it "never opens the link target and never creates a file":
+        val (system_name, _e, _c) = process_run("uname", ["-s"])
+        if system_name.trim() != "Linux":
+            skip("never opens the link target and never creates a file", "only the Linux open is a single no-follow call")
+            return
+        val (_o, _r, made) = process_run("sh", ["-c", "mkdir {DIR} && cd {DIR} && head -c 512 /dev/zero > real && head -c 1024 /dev/zero > target"])
+        expect(made).to_equal(0)
+        # An empty regular file at the path can only come from the open call.
+        val swap = "cd {DIR}; i=0; while [ $i -lt 1500 ]; do i=$((i+1)); ln real path; rm path; if [ -e path ]; then touch created; rm -f path; fi; ln -s target path; rm path; if [ -e path ]; then touch created; rm -f path; fi; done; touch done"
+        val swapper = process_spawn_async("sh", ["-c", swap])
+        var followed = 0
+        var opened = 0
+        var finished = false
+        while not finished:
+            for _ in 0..50:
+                match FileBlockDevice.open("{DIR}/path", 512u32):
+                    case Err(_): pass_dn
+                    case Ok(device):
+                        opened = opened + 1
+                        if device.sector_count() != 1u64: followed = followed + 1
+                        val _ = device.close()
+            val (_a, _b, code) = process_run("test", ["-e", "{DIR}/done"])
+            finished = code == 0
+        val _ = process_wait(swapper, 10000)
+        val (_a, _b, created) = process_run("test", ["-e", "{DIR}/created"])
+        val _ = process_run("rm", ["-r", DIR])
+        print "opened {opened}, followed {followed}, created {created == 0}"
+        expect(followed).to_equal(0)
+        expect(created).to_equal(1)
+
+    it "opens an existing file for writing and refuses a link, a directory, a FIFO and a missing path":
+        val (system_name, _e, _c) = process_run("uname", ["-s"])
+        if system_name.trim() != "Linux":
+            expect(retained_existing_file_fd_v1("/tmp", true).is_err()).to_equal(true)
+            return
+        val (_o, _r, made) = process_run("sh", ["-c", "mkdir {DIR} && cd {DIR} && echo x > real && ln -s real link && mkfifo fifo"])
+        expect(made).to_equal(0)
+        for name in ["link", "fifo", "", "missing", "real/"]:
+            expect(retained_existing_file_fd_v1("{DIR}/{name}", true).is_err()).to_equal(true)
+        expect(retained_existing_file_fd_v1("{DIR}/real", true).is_ok()).to_equal(true)
+        val (_a, _b, missing) = process_run("test", ["-e", "{DIR}/missing"])
+        expect(missing).to_equal(1)
+        val _ = process_run("rm", ["-r", DIR])
+
+    it "keeps the checked open where the architecture has no known flags":
+        # O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC from the kernel headers of each one.
+        expect(retained_linux_file_flags_for_v1("aarch64")).to_equal(0o4000 + 0o100000 + 0o2000000)
+        for arch in ["x86_64", "riscv64"]:
+            expect(retained_linux_file_flags_for_v1(arch)).to_equal(0o4000 + 0o400000 + 0o2000000)
+        expect(retained_linux_file_flags_for_v1("ppc64le")).to_equal(0)
+        # What FileBlockDevice.open does there: it opens, and refuses a link.
+        val (_o, _r, made) = process_run("sh", ["-c", "mkdir {DIR} && cd {DIR} && echo x > real && ln -s real link"])
+        expect(made).to_equal(0)
+        match file_block_device_open_existing_v1("{DIR}/real", true, false):
+            case Err(message): expect(message).to_equal("")
+            case Ok(handle):
+                expect(handle.write_all([65u8]).is_ok()).to_equal(true)
+                expect(handle.close().is_ok()).to_equal(true)
+        expect(file_block_device_open_existing_v1("{DIR}/link", true, false).is_err()).to_equal(true)
+        expect(file_block_device_open_existing_v1("{DIR}/missing", true, false).is_err()).to_equal(true)
+        val _ = process_run("rm", ["-r", DIR])
