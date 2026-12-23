@@ -1245,7 +1245,10 @@ impl MirLowering:
     me option_payload_for_slot_v1(value: HirExpr, local: LocalId, slot: HirType) -> LocalId:
         """`T?` stored into a slot declared as a plain `T` (array element, dict
         value, record field): the payload, never the Option box. An absent
-        scalar stops, as in `val x: i64 = xs.get(9)`."""
+        scalar stops, as in `val x: i64 = xs.get(9)`. A record stored into a trait
+        slot becomes the trait object that a read of the slot expects."""
+        if self.native_trait_value_type(slot):
+            return self.coerce_native_trait_assignment_statement(local, value.kind, slot, value.span)
         match slot.kind:
             case HirTypeKind.Optional(_) | HirTypeKind.Any: local
             case HirTypeKind.Named(_, _): self.option_record_argument_payload_v1(value, local, slot)
@@ -2334,7 +2337,7 @@ impl MirLowering:
                 case MirTypeKind.U64:
                     return self.reject_runtime_array_slice("array insert requires a signed-representable index", Some(args[0].value.span))
                 case _: ()
-        var raw_value = self.lower_expr(args[1].value)
+        var raw_value = self.option_record_element_payload_v1(receiver_local, args[1].value, self.lower_expr(args[1].value))
         if val insert_float_literal = self.packed_f64_int_literal_v1(receiver_local, args[1].value.kind):
             raw_value = insert_float_literal
         self.note_container_elem_type(receiver_local, raw_value)
@@ -3640,6 +3643,20 @@ impl MirLowering:
         self.builder = b_meth
         dest
 
+    me method_call_trait_owner_v1(receiver: HirExpr) -> text:
+        """The trait whose table dispatches a call on `receiver`, or ""."""
+        if val found = self.enum_match_expr_type(receiver):
+            val owner = self.native_trait_owner_for_kind(found.kind)
+            if owner != "":
+                return owner
+        match receiver.kind:
+            case HirExprKind.Index(_, _):
+                # `h.d[k].m()`: the element type comes from the declared field.
+                if val element = self.declared_container_read_type(receiver):
+                    return self.native_trait_owner_for_kind(element.kind)
+            case _: ()
+        ""
+
     me lower_method_call(receiver: HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, static_receiver_name_hint: text, static_receiver_symbol_hint: i64, bracket_slice: bool = false) -> LocalId:
         """Lower method call based on resolution.
 
@@ -3666,10 +3683,9 @@ impl MirLowering:
         # A declared native trait value carries its own runtime implementation
         # table. Select that ABI before the legacy whole-closure direct-call
         # path, which cannot preserve distinct implementations or overrides.
-        if val native_receiver_type = self.enum_match_expr_type(receiver):
-            val native_owner = self.native_trait_owner_for_kind(native_receiver_type.kind)
-            if native_owner != "":
-                return self.lower_native_trait_method(receiver, native_owner, method, args)
+        val native_owner = self.method_call_trait_owner_v1(receiver)
+        if native_owner != "":
+            return self.lower_native_trait_method(receiver, native_owner, method, args)
         var resolution_admits_trait_dispatch = false
         match resolution:
             case Unresolved: resolution_admits_trait_dispatch = true
@@ -7202,7 +7218,7 @@ impl MirLowering:
                         val insert_index_local = self.lower_expr(args[0].value)
                         # Element slot is the tagged runtime ABI: box exactly
                         # as lower_unresolved_array_push does.
-                        val insert_value_raw = self.lower_expr(self.int_stored_value_v1(receiver, args[1].value))
+                        val insert_value_raw = self.option_record_element_payload_v1(unresolved_receiver_local, args[1].value, self.lower_expr(self.int_stored_value_v1(receiver, args[1].value)))
                         self.note_container_elem_type(unresolved_receiver_local, insert_value_raw)
                         val insert_value_tagged = self.box_runtime_value(insert_value_raw)
                         val insert_value_op = self.aggregate_literal_operand(args[1].value, insert_value_raw, insert_value_tagged)
@@ -8066,6 +8082,21 @@ impl MirLowering:
             )))
         ), call_origin: self.provider_callable_call_origin_v1(symbol)))
 
+    me lower_payload_element_v1(expected: HirType, element: HirExpr, mismatch: text) -> LocalId:
+        """An element of a container literal in an enum or constructor slot, as
+        `expected`. A trait slot takes the trait object of a record; every other
+        slot takes only its own type. The caller stops when an error was added."""
+        if self.native_trait_value_type(expected):
+            return self.option_payload_for_slot_v1(element, self.lower_expr(element), expected)
+        val errors_before = self.errors.len()
+        val local = self.lower_declared_enum_payload_expression(expected, element)
+        if self.errors.len() != errors_before:
+            return local
+        if not self.enum_payload_local_compatible(expected, element, local):
+            self.error_fatal(mismatch, Some(element.span))
+            return local
+        self.adapt_declared_enum_payload(expected, local)
+
     me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
         """Lower array literal. `slot_element` is the element type of the
         slot it fills: `[7, nil]` in a `[i64?]` is an array of options, or a read
@@ -8118,18 +8149,13 @@ impl MirLowering:
             val errors_before = self.errors.len()
             var local: LocalId = 0
             if val expected = element_context:
-                local = self.lower_declared_enum_payload_expression(expected, elem)
+                local = self.lower_payload_element_v1(expected, elem, "enum payload array element type mismatch")
             else:
                 local = self.lower_expr(elem)
                 if val slot = slot_element:
                     local = self.option_payload_for_slot_v1(elem, local, slot)
             if self.errors.len() != errors_before:
                 return self.builder.emit_const_int(0)
-            if val expected = element_context:
-                if not self.enum_payload_local_compatible(expected, elem, local):
-                    self.error_fatal("enum payload array element type mismatch", Some(elem.span))
-                    return self.builder.emit_const_int(0)
-                local = self.adapt_declared_enum_payload(expected, local)
             if local == None:
                 self.error_fatal("unsupported array element (cannot lower to a value)", None)
                 operands = operands.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64())))
@@ -8208,7 +8234,7 @@ impl MirLowering:
         if val expected = element_context:
             elem_type = self.lower_type(expected)
         if val slot = slot_element:
-            if self.is_scalar_optional_type(slot):
+            if self.is_scalar_optional_type(slot) or self.native_trait_value_type(slot):
                 elem_type = MirType.i64()
                 inferred_element_hir = slot
                 observed_element_hir = true
@@ -8259,13 +8285,14 @@ impl MirLowering:
             self.refuse_struct_key_on_erased_dict_v1(dict_expr, key_local)
         self.box_dict_key_v1(key_local)
 
-    me lower_dict_lit(entries: [(HirExpr, HirExpr)], key_context: HirType? = None, value_context: HirType? = None) -> LocalId:
+    me lower_dict_lit(entries: [(HirExpr, HirExpr)], key_context: HirType? = None, value_context: HirType? = None, slot_value: HirType? = None) -> LocalId:
         """Lower a dict literal `{k: v, ...}` to rt_dict_new + rt_dict_set calls.
 
         The result is a tagged i64 dict handle; the local is registered in
         runtime_dict_locals so a later `d[k]` read routes to rt_dict_get (see
         expr_dispatch `case Index`). All keys/values use the flat i64 runtime
         ABI; string-literal keys are tagged via lower_dict_key.
+        `slot_value` is the declared value type when the values are trait objects.
         """
         val new_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_dict_new"),
@@ -8357,16 +8384,14 @@ impl MirLowering:
                 val key_local = self.box_struct_or_runtime_value_key_v1(key_local_raw)
                 var value_local: LocalId = 0
                 if val expected = value_context:
-                    value_local = self.lower_declared_enum_payload_expression(expected, value_expr)
+                    value_local = self.lower_payload_element_v1(expected, value_expr, "enum payload dictionary value type mismatch")
                 else:
                     value_local = self.lower_expr(value_expr)
                 if self.errors.len() != errors_before:
                     return self.builder.emit_const_int(0)
-                if val expected = value_context:
-                    if not self.enum_payload_local_compatible(expected, value_expr, value_local):
-                        self.error_fatal("enum payload dictionary value type mismatch", Some(value_expr.span))
-                        return self.builder.emit_const_int(0)
-                    value_local = self.adapt_declared_enum_payload(expected, value_local)
+                if val slot = slot_value:
+                    if self.native_trait_value_type(slot):
+                        value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
                 if first_entry:
                     if not value_context.?:
                         value_type = self.local_mir_type_of(value_local) ?? value_type
@@ -8457,7 +8482,11 @@ impl MirLowering:
                     elem_type = self.lower_type(vt)
 
         # Lower and coerce operands to the RuntimeValue array ABI.
-        val value_local = self.lower_expr(value)
+        var value_local = self.lower_expr(value)
+        if val slot = slot_element:
+            if self.native_trait_value_type(slot):
+                value_local = self.option_payload_for_slot_v1(value, value_local, slot)
+                elem_type = self.lower_type(slot)
         val count_local = self.lower_expr(count)
         var cb = self.builder
         val count_i64 = cb.emit_cast(mir_operand_copy(count_local), MirType.i64())
@@ -8723,6 +8752,12 @@ impl MirLowering:
     me hof_element_value_v1(arr: LocalId, word: LocalId, wanted: MirType) -> LocalId:
         """An array element as a lambda takes it. A class or struct element is a
         plain pointer in its slot; decoding it as an integer shifted it."""
+        if val array_type = self.find_local_hir_type(arr.id):
+            match array_type.kind:
+                case HirTypeKind.Array(item, _) | HirTypeKind.Slice(item):
+                    if self.native_trait_value_type(item):
+                        return word
+                case _: ()
         if val element = self.scalar_optional_element_type(arr):
             return self.optional_slot_value_v1(word, element)
         if self.array_hof_element_record_owner(arr) != "":
