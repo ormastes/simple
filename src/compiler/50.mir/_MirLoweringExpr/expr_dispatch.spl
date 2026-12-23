@@ -3936,6 +3936,24 @@ impl MirLowering:
         b_go.switch_to_block(go_block)
         self.builder = b_go
 
+    me emit_bool_element_check_v1(word: LocalId):
+        """Stop when the element of a `list` in a place declared `bool` is not one:
+        everything but the word of true was read as false."""
+        var b = self.builder
+        # The words of true and false, as box_runtime_value writes them.
+        val is_true = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_const_int(11), MirType.bool())
+        val is_false = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_const_int(19), MirType.bool())
+        val is_bool = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_true), mir_operand_copy(is_false), MirType.bool())
+        val stop_block = b.new_block(Some("list_element_not_bool"))
+        val go_block = b.new_block(Some("list_element_bool"))
+        b.terminate_if(mir_operand_copy(is_bool), go_block, stop_block)
+        b.switch_to_block(stop_block)
+        self.builder = b
+        self.emit_runtime_panic_unreachable("list element is not a bool, but a bool is needed here")
+        var b_go = self.builder
+        b_go.switch_to_block(go_block)
+        self.builder = b_go
+
     me decode_erased_binop_operands(left: LocalId, right: LocalId) -> (LocalId, LocalId):
         """Arithmetic / ordering / bitwise operands: when exactly ONE side is
         an erased tagged word (`T` / Any, see local_needs_erased_decode) and
@@ -5433,6 +5451,7 @@ impl MirLowering:
         val saved_33 = self.extern_result_locals
         val saved_34 = self.static_scalar_locals
         val saved_35 = self.exists_scalar_word_locals
+        val saved_kept_exists_ints = self.kept_exists_int_locals
         val saved_36 = self.presence_word_locals
         val saved_37 = self.resource_owned_locals
         val saved_38 = self.consumed_resource_locals
@@ -5504,6 +5523,7 @@ impl MirLowering:
         self.extern_result_locals = saved_33
         self.static_scalar_locals = saved_34
         self.exists_scalar_word_locals = saved_35
+        self.kept_exists_int_locals = saved_kept_exists_ints
         self.presence_word_locals = saved_36
         self.resource_owned_locals = saved_37
         self.consumed_resource_locals = saved_38
@@ -9380,6 +9400,8 @@ impl MirLowering:
                     val tuple_arity = self.tuple_eq_arity_v1(left, left_local, left_optional_tuple)
                     if tuple_arity > 0 and tuple_arity == self.tuple_eq_arity_v1(right, right_local, right_optional_tuple):
                         return self.lower_tuple_eq_v1(left_local, right_local, left_optional_tuple, right_optional_tuple, tuple_arity, eq_negate, expr_value.span)
+                    if val optional_element = self.optional_array_pair_element_v1(left_local, right_local):
+                        return self.lower_optional_array_eq_v1(left_local, right_local, optional_element, eq_negate)
                     # Native trait objects are fat-pointer tuples `(data_ptr, vtable_ptr)`.
                     # Copying a trait object allocates a new tuple wrapper holding the same
                     # data and vtable pointers, so compare both words instead of the wrapper
@@ -10191,8 +10213,16 @@ impl MirLowering:
                         val truth_op = match op:
                             case NotEq: MirBinOp.Eq
                             case _: MirBinOp.Ne
+                        # A struct in a `list` is a plain address, which rt_text_eq_any
+                        # reads as a C text: `d[0] == ""` was true for `Pt(x: 0)`.
+                        var truth_word = eq_local
+                        for side in [left_local, right_local]:
+                            if self.local_is_list_element_word_v1(side):
+                                val side_is_text = self.emit_rt_is_tagged_string_cond(side)
+                                val side_truth = self.builder.emit_cast(mir_operand_copy(side_is_text), MirType.i64())
+                                truth_word = self.builder.emit_binop(MirBinOp.Mul, mir_operand_copy(truth_word), mir_operand_copy(side_truth), MirType.i64())
                         var b_narrow = self.builder
-                        val bool_local = b_narrow.emit_binop(truth_op, mir_operand_copy(eq_local), mir_operand_const_int(0), MirType.bool())
+                        val bool_local = b_narrow.emit_binop(truth_op, mir_operand_copy(truth_word), mir_operand_const_int(0), MirType.bool())
                         self.builder = b_narrow
                         return bool_local
 
@@ -11097,6 +11127,8 @@ impl MirLowering:
         if expr_disc == call_disc:
             match expr_value.kind:
                 case HirExprKind.Call(callee, args, call_type_args):
+                    if self.element_alias_places.len() > 0:
+                        self.note_container_args_v1(callee, args, expr_value.span.line)
                     # Built-in Option construction: `Some(v)` / `None(...)` ->
                     # rt_enum_new with Option's discriminants (Some=0, None=1,
                     # registered in enum_variant_index). The callee is a bare
@@ -11167,6 +11199,8 @@ impl MirLowering:
                     val pre_symbol_id = mir_expr_symbol_id_value(pre_symbol)
                     val pre_local = self.find_local(pre_symbol_id)
                     if pre_symbol_id >= 0 and pre_local.id >= 0:
+                        if self.element_alias_changed.len() > 0:
+                            self.warn_element_alias_read_v1(pre_symbol_id, expr_value.span)
                         return pre_local
                     # Module-level `val`/`var` read: without this, the fall
                     # through below mis-dispatches into UnitLit's bare
@@ -11203,6 +11237,8 @@ impl MirLowering:
             val named_var_symbol_id = mir_expr_symbol_id_value(named_var_symbol)
             val raw_named_local = self.find_local(named_var_symbol_id)
             if named_var_symbol_id >= 0 and raw_named_local.id >= 0:
+                if self.element_alias_changed.len() > 0:
+                    self.warn_element_alias_read_v1(named_var_symbol_id, expr_value.span)
                 return raw_named_local
             # Prefer the symbol id resolved onto the NamedVar node:
             # self.symbols.lookup(name) returns nil here (scope
@@ -11585,6 +11621,8 @@ impl MirLowering:
                 self.lower_if_chain(arms, else_, expected_if_chain_type)
 
             case MethodCall(receiver, method, args, resolution):
+                if self.element_alias_places.len() > 0:
+                    self.note_container_call_v1(receiver, args, resolution, expr_value.span.line)
                 if val declared_enum_call = self.try_lower_declared_enum_static_call(receiver, method, args, resolution):
                     if self.object_lend_expected.len() > 0:
                         self.confirm_object_method_lends_v1(receiver, args, resolution)
@@ -12304,6 +12342,12 @@ impl MirLowering:
                             # MIR (Bool, payload) envelope or a decoded tuple.
                             # Only the authored present edge may recover it.
                             result_type = MirType.i64()
+                        case HirTypeKind.Int(64, false):
+                            # The word is the opened u64 (or nil): as an i64 the
+                            # binder of `if val v = xs.last()` printed negative.
+                            # A `T` payload stays a tagged word.
+                            if not self.static_optional_payload_is_type_param(base):
+                                result_type = MirType(kind: MirTypeKind.U64)
                         case HirTypeKind.Named(exists_struct_symbol, _):
                             val exists_nominal_kind = enum_payload_nominal_kind(exists_struct_symbol, self.symbols)
                             if exists_nominal_kind >= 1 and exists_nominal_kind <= 3:
@@ -12361,10 +12405,10 @@ impl MirLowering:
                 val base_presence_bit = self.presence_word_bit(base_local.id)
                 var is_some_local = LocalId(id: base_presence_bit)
                 if base_presence_bit < 0:
-                    var b_ec = self.builder
                     # Bare if/while val tests the Option discriminant. Explicit .?
                     # also filters empty collections, which are valid payloads.
-                    val predicate = if expr.implicit_option_binding: "rt_is_some" else: "rt_is_present"
+                    val predicate = self.exists_check_predicate_v1(expr.implicit_option_binding, base, base_local)
+                    var b_ec = self.builder
                     val is_some_func = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str(predicate),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -12388,6 +12432,7 @@ impl MirLowering:
                 self.builder = b_then
                 val decoded_text_base = self.is_decoded_text_option_local(base_local.id)
                 var some_value = base_local
+                var exists_int_is_tagged = false
                 if base_presence_bit < 0 and not decoded_text_base:
                     some_value = self.option_payload_or_self(base_local)
                 if base_presence_bit >= 0 or decoded_text_base:
@@ -12462,7 +12507,9 @@ impl MirLowering:
                             match erased_inner.kind:
                                 case HirTypeKind.Int(64, false):
                                     self.mark_runtime_value_local(some_value.id)
-                                case HirTypeKind.Int(_, _) | HirTypeKind.Char: some_value = self.box_runtime_value(some_value)
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Char:
+                                    some_value = self.box_runtime_value(some_value)
+                                    exists_int_is_tagged = true
                                 case _: ()
                 b_then = self.builder
                 b_then.emit_copy(result_local, some_value)
@@ -12530,6 +12577,14 @@ impl MirLowering:
                 if val present_exists_payload_type = self.option_inner_hir_type_for_local(base, base_local):
                     val exists_payload_type: HirType = present_exists_payload_type
                     match exists_payload_type.kind:
+                        case HirTypeKind.Int(_, _):
+                            # An explicit `x.?` is `T?`, like `d.get(k)`: the
+                            # word and its presence bit. An `if val` binder is
+                            # the payload.
+                            if not expr.implicit_option_binding and not exists_int_is_tagged:
+                                val optional_int = HirType(kind: HirTypeKind.Optional(exists_payload_type), span: base.span)
+                                self.remember_local_hir_type(result_local.id, optional_int, 0, 0)
+                                self.kept_exists_int_locals[result_local.id] = true
                         case HirTypeKind.Float(_) | HirTypeKind.Bool:
                             self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                             self.exists_scalar_word_locals[result_local.id] = true

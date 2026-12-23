@@ -21,6 +21,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
+use compiler.backend.interpreter_optional.{interp_is_accessor_call}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use compiler.backend.interpreter_calls.{interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
@@ -1368,6 +1369,10 @@ impl InterpreterBackendImpl:
                 self.validate_contextual_integer_slot(rv, ret_ty, ctx)?
         var v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
         if value.?:
+            # The mark stays for a direct `return a.pop()` only (eval_fn_body).
+            val accessor = ctx.env.take_array_accessor()
+            if accessor != "" and interp_is_accessor_call(value.unwrap()):
+                ctx.env.mark_array_accessor(accessor)
             if val narrow_ty = ctx.env.current_return_type():
                 v = interp_narrow_init(value.unwrap(), v, narrow_ty)
         Err(BackendError.control_flow("return", Some(v)))
@@ -1755,6 +1760,7 @@ impl InterpreterBackendImpl:
                         self.write_back(receiver, cleared, ctx, span)?
                         return Ok(cleared)
                     case "pop":
+                        ctx.env.mark_array_accessor("pop")
                         if elements.len() == 0:
                             return Ok(backend_value_option_v1(None))
                         val popped = elements[elements.len() - 1]
@@ -2015,9 +2021,11 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_array_v1(rev2))
                     case "first":
                         if a.len() == 0:
+                            ctx.env.mark_array_accessor("first")
                             return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[0])))
                     case "last":
                         if a.len() == 0:
+                            ctx.env.mark_array_accessor("last")
                             return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[elements.len() - 1])))
                     case "count_of":
                         if a.len() == 1:
