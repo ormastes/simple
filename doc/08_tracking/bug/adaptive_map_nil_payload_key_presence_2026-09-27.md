@@ -1,6 +1,6 @@
 # Generic adaptive map key presence with nil optional payload (2026-09-27)
 
-Status: VERIFIED on interpreter (2026-12-11, `kimi-win-rel100-sub1-lane4`); native lane not run on this Windows host.
+Status: CLOSED 2026-12-23 (native run on the admitted Stage 2 passes). Earlier: verified on interpreter 2026-12-11.
 
 `AdaptiveMap.contains_key` used `self.get(key) != nil`, and `AdaptiveMap.remove` and `OrderedMap.remove` used a nullable value lookup as the existence guard. A key whose value is an optional nil must remain present until removed. Key membership is independent of the stored value.
 
