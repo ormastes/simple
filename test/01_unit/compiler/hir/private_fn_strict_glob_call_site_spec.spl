@@ -1,0 +1,91 @@
+# Purpose and audience: regression evidence for self-hosted compiler engineers
+# that under SIMPLE_STRICT_PRIVATE_IMPORTS=1 a cross-directory private function
+# cannot be called through a glob (`use m.*`) or selective (`use m.{open_api}`)
+# import via the lazy HIR body-lowering fallback
+# (`try_register_glob_reachable_symbol` / `try_register_bootstrap_global_symbol`).
+#
+# Bug: interp_private_names_selfhost_check_2026-11-09 (and related
+# selective_import_makes_all_functions_callable_2026-12-23 under strict mode).
+# Pass 0 already skipped binding `secret_helper`, so checking only the module
+# symbol table passed while lowering a call to `secret_helper()` silently
+# rescued it from the frozen surface registry.
+#
+# Harness note: run WITHOUT SIMPLE_BOOTSTRAP=1.
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val STRICT_CALL_PROVIDER = "fn secret_helper() -> i64:\n    42\npub fn open_api() -> i64:\n    secret_helper()"
+
+fn lower_with_call(consumer_source: text, consumer_name: text, consumer_path: text, strict: bool) -> text:
+    val provider_name = "privglob.sub.lib_mod"
+    val provider_path = "privglob/sub/lib_mod.spl"
+    val log = Logger(level: 0)
+    val provider = parse_full_frontend(STRICT_CALL_PROVIDER, provider_name, provider_name, log)
+    val consumer = parse_full_frontend(consumer_source, consumer_name, consumer_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[provider_name] = provider
+    modules[consumer_name] = consumer
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: provider_path, content: STRICT_CALL_PROVIDER, module_name: provider_name),
+            SourceFile(path: consumer_path, content: consumer_source, module_name: consumer_name)
+        ]):
+        case Ok(value): surfaces = value
+        case Err(_): assert_true(false)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", if strict: "1" else: "")
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    lowering.lower_module(consumer)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    var joined = ""
+    for err in lowering.errors:
+        if joined != "":
+            joined = joined + "\n"
+        joined = joined + err.message
+    joined
+
+describe "HIR strict private fn call-site enforcement":
+    it "rejects calling a cross-dir private fn via glob import in strict mode":
+        step("given privglob/main.spl globs privglob/sub/lib_mod.spl and calls secret_helper() under SIMPLE_STRICT_PRIVATE_IMPORTS=1 then HIR reports unresolved name")
+        val consumer = "use privglob.sub.lib_mod.*\nfn main() -> i64:\n    val x = secret_helper()\n    x"
+        val errs = lower_with_call(consumer, "privglob.main", "privglob/main.spl", true)
+        expect(errs).to_contain("unresolved name: secret_helper")
+
+    it "allows calling a cross-dir public fn via glob import in strict mode":
+        step("given the same strict glob importer calls open_api() then HIR emits no errors")
+        val consumer = "use privglob.sub.lib_mod.*\nfn main() -> i64:\n    val x = open_api()\n    x"
+        val errs = lower_with_call(consumer, "privglob.main", "privglob/main.spl", true)
+        expect(errs).to_equal("")
+
+    it "rejects calling an unlisted cross-dir private fn via selective import in strict mode":
+        step("given privglob/main.spl imports only open_api and calls secret_helper() under SIMPLE_STRICT_PRIVATE_IMPORTS=1 then HIR reports unresolved name")
+        val consumer = "use privglob.sub.lib_mod.{{open_api}}\nfn main() -> i64:\n    val x = secret_helper()\n    x"
+        val errs = lower_with_call(consumer, "privglob.main", "privglob/main.spl", true)
+        expect(errs).to_contain("unresolved name: secret_helper")
+
+    it "preserves default staged behavior for cross-dir glob calls":
+        step("given SIMPLE_STRICT_PRIVATE_IMPORTS is unset then calling secret_helper() via glob remains accepted until census flip")
+        val consumer = "use privglob.sub.lib_mod.*\nfn main() -> i64:\n    val x = secret_helper()\n    x"
+        val errs = lower_with_call(consumer, "privglob.main", "privglob/main.spl", false)
+        expect(errs).to_equal("")
+
+    it "allows same-directory glob calls to a private fn in strict mode":
+        step("given privglob/sub/peer.spl globs its sibling and calls secret_helper() under strict mode then HIR emits no errors")
+        val consumer = "use privglob.sub.lib_mod.*\nfn main() -> i64:\n    val x = secret_helper()\n    x"
+        val errs = lower_with_call(consumer, "privglob.sub.peer", "privglob/sub/peer.spl", true)
+        expect(errs).to_equal("")
+
+    it "allows test/** glob calls to a private fn in strict mode":
+        step("given test/01_unit/privglob/main_spec.spl globs the provider and calls secret_helper() under strict mode then HIR emits no errors")
+        val consumer = "use privglob.sub.lib_mod.*\nfn main() -> i64:\n    val x = secret_helper()\n    x"
+        val errs = lower_with_call(consumer, "privglob.main_spec", "test/01_unit/privglob/main_spec.spl", true)
+        expect(errs).to_equal("")
