@@ -51,3 +51,12 @@ The same cause in a caller, found in the review of `native_generic_result_pair_a
 - rc.78 `native-build --backend llvm` can only show the state before both fixes, for generic call results: `idt(1.5) + idt(2.5)` prints 525402770505874, the `f32` sum prints an address, and `idt("ab") + idt("cd")` ends in SIGSEGV. The seed JIT prints 4.0, 4.0 and abcd.
 - A text scan of the first 8 body lines of the 690 generic functions in `src/compiler`, `src/lib`, `src/app` and `src/os` finds no operator between two bare-`T` parameters.
 - Pending: the reproducer on a self-hosted compiler built from this source, with `compile --backend=cranelift` and `native-build --backend llvm`, prints the reference lines.
+
+## Follow-up records (2026-12-23)
+
+The items listed above as not fixed have their own records now:
+
+- `+` outside the 61 bit payload: `native_generic_add_past_60_bits_2026-12-23` (fixed).
+- `match` joins of `T` arms, `~` and `**`: `native_generic_match_join_and_complement_2026-12-23` (fixed; `**` is refused).
+- `sum(200u8, 100u8)`: `native_generic_narrow_result_not_wrapped_2026-12-23` (fixed in native code; the HIR interpreter still gives 300).
+- A bare `T` field of a generic struct: `native_generic_struct_getter_int_field_zero_2026-12-23` (fixed); of a generic class: `native_generic_class_field_raw_word_in_generic_code_2026-12-23` (open).

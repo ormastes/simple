@@ -1,0 +1,147 @@
+# What stays in memory when a kept object replaces a part of itself in an
+# event (native, event scopes of event_reclaim). One mode per way to replace;
+# the caller runs N and 2N events and compares the peak RSS.
+#
+#   replace_cost_main <mode> <events>
+#
+#   keys      20 arrays of 1 KB replaced (an SSH key exchange)
+#   release   the same, and the replaced arrays given back with rt_array_free_deep
+#   inplace   the same 20 arrays overwritten in place (the control)
+#   empty     a dictionary and an array reset to empty, then 8 entries each
+#   filter    an array of 1024 records replaced by a filtered copy
+#   record    d[key] = record with an array of 1024 texts, copied each time
+#   remove    one dictionary entry added and the one before removed
+#   text      a text field replaced
+#
+# Exit 0, or 3 when a value read back is wrong.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
+
+# Experiment only: the runtime's deep free of an array nobody else holds.
+@unsafe(reason: "gives back a replaced array that nothing else refers to", capabilities: [ffi])
+extern fn rt_array_free_deep<T>(value: T) -> i64
+
+class Record:
+    id: i64
+    names: [text]
+
+class Session:
+    keys: [[u8]]
+    table: Dict<text, i64>
+    list: [i64]
+    records: [Record]
+    by_name: Dict<text, Record>
+    name: text
+
+class Holder:
+    meter: EventReclaim
+    session: Session
+
+fn filled(count: i64, byte: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(byte.to_u8())
+        i = i + 1
+    out
+
+fn step(s: Session, mode: text, n: i64) -> bool:
+    if mode == "keys":
+        for key in s.keys:
+            if key.len() != 1024 or key[1023].to_i64() != (n - 1) % 251:
+                return false
+        var fresh: [[u8]] = []
+        while fresh.len() < 20:
+            fresh.push(filled(1024, n % 251))
+        s.keys = fresh
+    if mode == "release":
+        for key in s.keys:
+            if key.len() != 1024 or key[1023].to_i64() != (n - 1) % 251:
+                return false
+        var fresh: [[u8]] = []
+        while fresh.len() < 20:
+            fresh.push(filled(1024, n % 251))
+        val old = s.keys
+        s.keys = fresh
+        var freed = 0
+        unsafe(capabilities: [ffi]):
+            freed = rt_array_free_deep(old)
+        if n > 0 and freed != 1:
+            print "release refused at event {n}: {freed}"
+            return false
+    if mode == "inplace":
+        if s.keys.len() == 0:
+            while s.keys.len() < 20:
+                s.keys.push(filled(1024, 0))
+        var k = 0
+        while k < 20:
+            if s.keys[k][1023].to_i64() != (if n == 0: 0 else: (n - 1) % 251):
+                return false
+            var i = 0
+            while i < 1024:
+                s.keys[k][i] = (n % 251).to_u8()
+                i = i + 1
+            k = k + 1
+    if mode == "empty":
+        if n > 0 and (s.list.len() != 8 or s.list[7] != n - 1 + 7 or s.table.len() != 8):
+            return false
+        s.table = {}
+        s.list = []
+        var i = 0
+        while i < 8:
+            s.table["k{i}"] = n + i
+            s.list.push(n + i)
+            i = i + 1
+    if mode == "filter":
+        if s.records.len() == 0:
+            while s.records.len() < 1024:
+                s.records.push(Record(id: s.records.len(), names: []))
+        if s.records[1023].id != n + 1023:
+            return false
+        var kept: [Record] = []
+        var i = 1
+        while i < s.records.len():
+            kept.push(s.records[i])
+            i = i + 1
+        kept.push(Record(id: n + 1024, names: []))
+        s.records = kept
+    if mode == "record":
+        if n > 0 and s.by_name["alice"].names[1023] != "group-{n - 1}-1023":
+            return false
+        var names: [text] = []
+        while names.len() < 1024:
+            names.push("group-{n}-{names.len()}")
+        s.by_name["alice"] = Record(id: n, names: names)
+    if mode == "remove":
+        if n > 0 and (s.by_name.len() != 1 or s.by_name["user-{n - 1}"].id != n - 1):
+            return false
+        s.by_name["user-{n}"] = Record(id: n, names: ["a", "b"])
+        if n > 0:
+            s.by_name.remove("user-{n - 1}")
+    if mode == "text":
+        if n > 0 and s.name != "principal-{n - 1}-of-a-realm-with-a-long-name":
+            return false
+        s.name = "principal-{n}-of-a-realm-with-a-long-name"
+    true
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 3:
+        print "usage: replace_cost_main <mode> <events>"
+        return 2
+    val mode = args[1]
+    val events = args[2].to_int() ?? 0
+    val holder = Holder(meter: EventReclaim.new(0),
+        session: Session(keys: [], table: {}, list: [], records: [], by_name: {}, name: ""))
+    var n = 0
+    while n < events:
+        val began = event_begin(holder.meter)
+        val right = step(holder.session, mode, n)
+        event_end(holder.meter, began, holder)
+        if not right:
+            print "replace_cost {mode}: wrong value read back at event {n}"
+            return 3
+        n = n + 1
+    print "replace_cost {mode} events={events} scoped={holder.meter.events - holder.meter.unscoped} healthy={holder.meter.healthy()}"
+    0
