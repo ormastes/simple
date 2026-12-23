@@ -27,7 +27,8 @@ value. Seven `pop()` on `[bool]` drop it. The search is by text and reading, not
   It now reads the payload with `enum_payload_value`, as `??`, `unwrap` and `match` do. So every `u64?` is repaired that goes into a plain
   `u64`, into an operator or into text, not only one from an array.
 - The binder of `if val v = o` was an `i64`: 18446744073709551000 printed as -616. The word of `.?` over a `u64?` is now a `u64`.
-- `var y = xs` copied a packed `[u64]` word by word into an array of tagged words. It is now one `rt_array_copy`, as for `[u8]`.
+  An absent `u64?` no longer takes the `if val` branch: `native_if_val_absent_integer_option_enters_2026-12-24`.
+- `var y = xs` over a `[u64]`: a fault of its own, `native_u64_array_copy_reads_an_eighth_2026-12-24`.
 
 ## Not repaired here
 
