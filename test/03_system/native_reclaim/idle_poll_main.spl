@@ -1,0 +1,51 @@
+# Native proof that an idle server does not grow: IoDriver.poll_count must
+# allocate nothing when no descriptor is ready. One listener waits for a
+# client and one open connection waits for data, as in an idle HTTP worker.
+# Run by pump_reclaim_native_test.shs; prints kept_objects=<n>.
+
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr, tcp_backend_set_nonblocking}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.sffi.host_heap.{heap_registry_count}
+
+val IDLE_POLLS: i64 = 2000
+
+fn main() -> i64:
+    val listener = tcp_backend_bind("127.0.0.1:0")
+    if listener < 0:
+        print "bind failed"
+        return 2
+    tcp_backend_set_nonblocking(listener, true)
+    var driver = IoDriver.new()
+    driver.submit_accept(listener)
+    val address = tcp_backend_local_addr(listener) ?? ""
+    val dialled = TcpStream.connect(address)
+    if dialled.is_err():
+        print "connect failed"
+        return 2
+    var client = dialled.unwrap()
+    var accepted: i64 = -1
+    var tries = 0
+    while accepted < 0 and tries < 100:
+        if driver.poll_count(8, 50) > 0:
+            accepted = driver.poll_result(0)
+        tries = tries + 1
+    if accepted < 0:
+        print "no connection was accepted"
+        return 2
+    tcp_backend_set_nonblocking(accepted, true)
+    driver.submit_accept(listener)
+    driver.submit_recv(accepted, 8192)
+    var completions = driver.poll_count(8, 0)
+    val before = heap_registry_count()
+    var i = 0
+    while i < IDLE_POLLS:
+        completions = completions + driver.poll_count(64, 0)
+        i = i + 1
+    val kept = heap_registry_count() - before
+    print "idle_polls={IDLE_POLLS} completions={completions} kept_objects={kept} "
+    driver.close()
+    client.close()
+    tcp_backend_close(accepted)
+    tcp_backend_close(listener)
+    if kept == 0 and completions == 0: 0 else: 1
