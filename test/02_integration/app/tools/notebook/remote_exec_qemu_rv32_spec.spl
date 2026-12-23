@@ -50,6 +50,7 @@ ex.shutdown()
 """
 
 use std.spec
+use std.nogc_sync_mut.spec.{skip}
 use std.io_runtime.{shell}
 use app.notebook.nogc_sync_mut.remote_exec.{RemoteExec}
 use app.notebook.nogc_sync_mut.types.{LaneStatus, session_opts_default}
@@ -71,10 +72,13 @@ fn qemu_rv32_toolchain_present() -> bool:
         return true
     command_available("riscv64-unknown-elf-gdb")
 
-fn lane_outcome_is_acceptable(status_text: text) -> bool:
-    """A live lane must self-report as one of these — anything else (a
-    panic, or a status string outside this convention) is the failure."""
-    status_text == "available" or status_text.starts_with("skip:") or status_text.starts_with("blocked:")
+fn lane_is_absent(status_text: text) -> bool:
+    """True when the QEMU/GDB tools are missing. A lane that is unavailable
+    with the tools present fails the example: it is not a skip and not a pass."""
+    if qemu_rv32_toolchain_present():
+        assert_equal(status_text, "available")
+        return false
+    status_text.starts_with("skip:") or status_text.starts_with("blocked:")
 
 describe "RemoteExec — QEMU RV32 lane (Stream K, K4)":
 
@@ -82,7 +86,10 @@ describe "RemoteExec — QEMU RV32 lane (Stream K, K4)":
         val ex = RemoteExec.make(RV32_SPEC)
         expect(ex.mode_spec()).to_equal(RV32_SPEC)
         val status = ex.probe()
-        assert_true(lane_outcome_is_acceptable(status.to_text()))
+        if not status.is_available():
+            if lane_is_absent(status.to_text()): skip("probe() reuses probe_qemu_rv32 verbatim and never panics", status.to_text())
+            return
+        expect(status.to_text()).to_equal("available")
         if not qemu_rv32_toolchain_present():
             # Tooling genuinely absent in this sandbox — probe() must say so,
             # not silently claim availability.
@@ -93,36 +100,34 @@ describe "RemoteExec — QEMU RV32 lane (Stream K, K4)":
         val status = ex.probe()
 
         if not status.is_available():
-            # Documented, non-failing outcome (design §3 skip:/blocked:
-            # wording): missing tooling. SKIP-clean.
-            assert_true(lane_outcome_is_acceptable(status.to_text()))
-        else:
-            ex.start(session_opts_default("remote-exec-spec", RV32_SPEC))
+            if lane_is_absent(status.to_text()): skip("session lifecycle: connect once, 3 cells, %reset, shutdown — SKIP-clean without a live QEMU+GDB session", status.to_text())
+            return
+        ex.start(session_opts_default("remote-exec-spec", RV32_SPEC))
 
-            val r1 = ex.execute_cell("val x = 1", "cell-1")
-            val r2 = ex.execute_cell("fn f(): 2", "cell-2")
-            val r3 = ex.execute_cell("f()", "cell-3")
+        val r1 = ex.execute_cell("val x = 1", "cell-1")
+        val r2 = ex.execute_cell("fn f(): 2", "cell-2")
+        val r3 = ex.execute_cell("f()", "cell-3")
 
-            # Every cell result must be well-formed (design §4.1 CellResult
-            # contract: "error?" is populated whenever is_ok() is false —
-            # never a silent blank) — either a genuine execution, a session
-            # fault (§4.3 "a target fault reports the fault record and
-            # leaves the session usable"), or a documented blocked:
-            # diagnostic (e.g. this sandbox's live GDB-MI connect failure,
-            # tracked in
-            # doc/08_tracking/bug/gdb_mi_client_connect_times_out_despite_live_qemu_rv32_2026-08-07.md).
-            # Never a panic, never an untagged empty-string error.
-            assert_true(r1.is_ok() or r1.error != "")
-            assert_true(r2.is_ok() or r2.error != "")
-            assert_true(r3.is_ok() or r3.error != "")
+        # Every cell result must be well-formed (design §4.1 CellResult
+        # contract: "error?" is populated whenever is_ok() is false —
+        # never a silent blank) — either a genuine execution, a session
+        # fault (§4.3 "a target fault reports the fault record and
+        # leaves the session usable"), or a documented blocked:
+        # diagnostic (e.g. this sandbox's live GDB-MI connect failure,
+        # tracked in
+        # doc/08_tracking/bug/gdb_mi_client_connect_times_out_despite_live_qemu_rv32_2026-08-07.md).
+        # Never a panic, never an untagged empty-string error.
+        assert_true(r1.is_ok() or r1.error != "")
+        assert_true(r2.is_ok() or r2.error != "")
+        assert_true(r3.is_ok() or r3.error != "")
 
-            ex.reset()
+        ex.reset()
 
-            # After reset, a session that was live before must either still
-            # be usable (fresh reconnect succeeded) or cleanly report why not
-            # — the prior session's state is gone either way (fresh target
-            # process).
-            val r4 = ex.execute_cell("val y = 2", "cell-4")
-            assert_true(r4.is_ok() or r4.error != "")
+        # After reset, a session that was live before must either still
+        # be usable (fresh reconnect succeeded) or cleanly report why not
+        # — the prior session's state is gone either way (fresh target
+        # process).
+        val r4 = ex.execute_cell("val y = 2", "cell-4")
+        assert_true(r4.is_ok() or r4.error != "")
 
-            ex.shutdown()
+        ex.shutdown()
