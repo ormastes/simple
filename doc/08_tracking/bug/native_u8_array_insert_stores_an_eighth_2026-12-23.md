@@ -1,6 +1,6 @@
 # Native: insert into a `u8` array stores an eighth of a `u8` value
 
-**Status:** OPEN (P1)
+**Status:** CLOSED (P1, 2026-12-23, fixed in MIR lowering)
 **Date:** 2026-12-23
 
 ```
