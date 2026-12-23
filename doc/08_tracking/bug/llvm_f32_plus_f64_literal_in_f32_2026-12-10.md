@@ -75,7 +75,7 @@ Spec `test/01_unit/compiler/mir/f32_literal_operand_type_spec.spl`, each program
 
 Rust seed (source and tests written, **not built and not run**; the seed follows with its next redeploy): `hir/lower/expr/operators.rs` casts the literal in `lower_binary`, so `binop_result_type` and the Cranelift promote path see f32 beside f32 and need no change; `interpreter/expr/ops.rs` takes a left literal as f32 when the right side turns out f32. `test_lower_f32_plus_f64_literal_is_f64` is now `test_lower_f32_plus_f64_literal_is_f32`; `test_lower_mixed_float_width_binop_result_types` keeps f64 for typed operands and expects f32 for the literal.
 
-Not decided and not changed: the implicit f64 to f32 store (`val y: f32 = <f64 expression>`).
+The implicit f64 to f32 store (`val y: f32 = <f64 expression>`) is not decided. It is not refused, but it is no longer unchanged: the interpreter now rounds such a value at the store (`interp_narrow_to_slot`, parameter binding), as native code already did (review 82, R6).
 
 Open until the twelve examples agree on LLVM and Cranelift native binaries of a self-hosted compiler and on the redeployed seed.
 
@@ -99,3 +99,10 @@ Measured (irprobe: HIR interpreter and LLVM IR linked with the C runtime, seed 4
 The slot cases of that spec run on both lanes for a declaration, an assignment, a parameter, a return and a compound assignment, and on the interpreter only for a field, an array, a dict, a tuple and an optional: the clang harness of the spec links no runtime. Their native results are from the irprobe programs above. 9 of 15 without the store rule, 15 of 15 with it.
 
 **Seed: not done.** The Rust seed keeps the f64 in a dict value and a tuple part (`{text: f32}`, `d[k] = v`, `insert`, `(f32, i64)`); lane A reverted decision 13 on the seed branch until those are written. `chk_f32` in `test/01_unit/language/dict_f64_literal_value_exact_payload_spec.spl` pins the old f64 bits and changes with that work.
+
+## Review 82 (2026-12-24)
+
+- D1: the result of `t.0 + 1.0` (f32 tuple part) and `(o ?? 0.5) + 1.0` (`o: f32?`) was f32 natively and f64 on the interpreter (16777216 against 16777217). The result stamp asked `binding_source_type`, the literal cast `f32_operand_type_v1`; both ask `f32_operand_type_v1` now.
+- D2: `val (u, w) = t; u == 0.1` for `t: (f32, i64) = (0.1, 1)` was false on both lanes, because the store rounds and the destructured part had no type. An f32 part of a destructured tuple keeps its type now.
+- Left for decision 26: `idt(h) == 0.1` through a generic `fn idt<T>` and `(if c: h else: 2.0) == 0.1` are false on the interpreter now (true before; native false before and after).
+- Rows filed from the review, all the same on the base: `native_f32_field_compound_assign_gives_zero_2026-12-24`, `native_f32_field_from_f64_expr_reads_garbage_2026-12-24`, `generic_f32_instance_keeps_f64_literal_bits_2026-12-24`, `interp_literal_through_fn_f32_value_not_rounded_2026-12-24`, `native_nested_optional_f32_e_mir_type_any_2026-12-24`, `dict_var_copy_interp_copies_native_aliases_2026-12-24`.
