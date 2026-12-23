@@ -14257,12 +14257,16 @@ class SimpleWindowManager {
     const gesture = this._gesture;
     if (!gesture) return;
     // One move at a time: while one is unanswered only the newest is kept.
-    // pointer_up is never held back and carries its own position.
+    // pointer_up is never held back and carries its own position. A move with
+    // no button held ends the gesture where the last move left it, so the kept
+    // move goes out first.
     const frame = this._windowGestureFrame('pointer_move', e);
-    if (gesture.moveInFlight) {
+    if (gesture.moveInFlight && e.buttons !== 0) {
       gesture.nextMove = frame;
       return;
     }
+    if (gesture.nextMove) this._send(gesture.nextMove);
+    gesture.nextMove = null;
     gesture.moveInFlight = true;
     this._send(frame);
   }
