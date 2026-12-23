@@ -30,7 +30,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gr
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{clip_intersect}
 use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
     SimpleWebPaintTransforms, SimpleWebTransformClips, simple_web_paint_transform_on, simple_web_transform_at_scale,
-    simple_web_transform_snapped_size,
+    simple_web_transform_clip_size, simple_web_transform_snapped_size,
     simple_web_transform_point, simple_web_transform_rect, simple_web_transform_round}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_css_weight}
 use std.nogc_sync_mut.text_layout.font_renderer.{browser_face_ascent_descent_milli_px, resolve_font_metrics_with_language_milli}
@@ -587,7 +587,7 @@ fn _wpt_snapped_box(command: DrawIrCommand, st: Style, x: i32, y: i32, w: i32, h
 # painted, in device px: each through the matrix of the node that clips, which
 # may lie above the command's own transform.
 # ponytail: a circle under unequal scales stays a circle of the mean radius.
-fn _wpt_round_clips(value: text, xf: SimpleWebPaintTransforms, k: i32) -> text:
+fn _wpt_round_clips(value: text, styles: [Style], boxes: LayoutResult, xf: SimpleWebPaintTransforms, k: i32) -> text:
     val identity: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     val kf = k as f64
     var out: [text] = []
@@ -596,10 +596,18 @@ fn _wpt_round_clips(value: text, xf: SimpleWebPaintTransforms, k: i32) -> text:
         if v.len() != 9:
             continue
         val node = v[0] as i32
-        val m: [f64] = if simple_web_paint_transform_on(xf, node): xf.m[node] else: identity
+        val moved: bool = simple_web_paint_transform_on(xf, node)
+        val m: [f64] = if moved: xf.m[node] else: identity
+        # The far edges move with those of the straight clip (fractional sizes).
+        var w: f64 = v[3]
+        var h: f64 = v[4]
+        if moved:
+            val size = simple_web_transform_clip_size(styles[node], boxes.bw[node], boxes.bh[node], k)
+            w = w + size[0] - (boxes.bw[node] as f64)
+            h = h + size[1] - (boxes.bh[node] as f64)
         val map = _wpt_map(m)
         val mean = _wpt_mean(map)
-        val e = simple_web_transform_rect(m, v[1], v[2], v[1] + v[3], v[2] + v[4])
+        val e = simple_web_transform_rect(m, v[1], v[2], v[1] + w, v[2] + h)
         val x = simple_web_transform_round(e[0] * kf)
         val y = simple_web_transform_round(e[1] * kf)
         var words: [text] = ["{node}", "{x}", "{y}", "{simple_web_transform_round(e[2] * kf) - x}", "{simple_web_transform_round(e[3] * kf) - y}"]
@@ -641,7 +649,7 @@ fn simple_web_transform_commands(
                 simple_web_transform_round(c[2] * kf), simple_web_transform_round(c[3] * kf))
         if clip.x1 > clip.x0 and clip.y1 > clip.y0:
             val laid_round = draw_ir_round_clip_value(command.computed_style)
-            val round_clip: text = if laid_round == "": "" else: _wpt_round_clips(laid_round, xf, k)
+            val round_clip: text = if laid_round == "": "" else: _wpt_round_clips(laid_round, styles, boxes, xf, k)
             if k == 1:
                 var done: DrawIrCommand = if _wpt_is_whole_move(m):
                     _wpt_move_command(command, simple_web_transform_round(m[4]), simple_web_transform_round(m[5]))
