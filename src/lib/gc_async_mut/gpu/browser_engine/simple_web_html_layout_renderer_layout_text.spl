@@ -505,18 +505,6 @@ var _layout_images: [SimpleOsHostGpuImageResource] = []
 pub fn layout_set_images(images: [SimpleOsHostGpuImageResource]):
     _layout_images = images
 
-# reason: DOM image logo predicate shared with browser layout modules
-# @allow(primitive_api)
-pub fn is_google_logo_img(node: HNode) -> bool:
-    if node.tag != "img":
-        return false
-    val alt = attr_value(node.attrs_raw, "alt").trim().lower()
-    if alt == "google":
-        return true
-    val id_low = node.id_attr.trim().lower()
-    if id_low == "hplogo" or id_low == "logo":
-        return true
-    attr_value(node.attrs_raw, "src").trim().lower().contains("googlelogo")
 
 # [natural width, natural height] of the node's `src` resource, or [] when no
 # valid resource is supplied for it. First valid resource per uri, the same
@@ -583,6 +571,67 @@ fn img_resource_auto_outer_h(node: HNode, st: Style, outer_w: i32) -> i32:
         content_w = 0
     img_round_div(content_w.to_i64() * nat[1].to_i64(), nat[0].to_i64()) + st.pad_t + st.pad_b + st.border_t + st.border_b
 
+# The text an `<img>` shows in place of its picture: its `alt`, white space
+# collapsed, while no decoded resource is supplied for it. "" when it has a
+# picture, no `alt`, or the widget placeholder.
+# reason: the text is the element's own `alt` attribute.
+# @allow(primitive_api)
+pub fn img_alt_text(node: HNode) -> text:
+    if node.tag != "img" or node.has_widget_image_class:
+        return ""
+    val alt = attr_value(node.attrs_raw, "alt").replace("\n", " ").replace("\t", " ").replace("\r", " ").trim()
+    if alt == "" or img_resource_natural_size(node).len() == 2:
+        return ""
+    alt
+
+fn img_alt_width_px(st: Style, txt: text) -> i32:
+    val exact = input_button_label_spaced_exact_milli(st, txt)
+    if exact < 0:
+        return form_control_label_width_px(st, txt)
+    ((exact + 999) / 1000) as i32
+
+# The alt text of an `<img>` broken at spaces into lines of `content_w` px; a
+# word wider than that keeps its own line and is clipped by the box.
+# reason: node, style and px width in, the lines of the alt text out.
+# @allow(primitive_api)
+pub fn img_alt_lines(node: HNode, st: Style, content_w: i32) -> [text]:
+    var lines: [text] = []
+    var line = ""
+    # cpu-lane-loop-ok: greedy line fill over one alt text; bound is its word count
+    for word in img_alt_text(node).split(" "):
+        if word == "":
+            continue
+        val longer = if line == "": word else: line + " " + word
+        if line != "" and img_alt_width_px(st, longer) > content_w:
+            lines.push(line)
+            line = word
+        else:
+            line = longer
+    if line != "":
+        lines.push(line)
+    lines
+
+# BORDER-BOX width of an auto-width `<img>` that shows its alt text: the text
+# on one line, at most the available width (HTML "Rendering: Images": it is
+# laid out as that text). 0 when it shows none.
+fn img_alt_auto_outer_w(node: HNode, st: Style, available_w: i32) -> i32:
+    val alt = img_alt_text(node)
+    if alt == "":
+        return 0
+    val out = img_alt_width_px(st, alt) + st.pad_l + st.pad_r + st.border_l + st.border_r
+    if available_w > 0 and out > available_w: available_w else: out
+
+# True for an `<img>` with neither dimension given that shows its alt text:
+# it sits on the line as that text does, not on its bottom edge.
+# reason: a layout predicate over one node and its style.
+# @allow(primitive_api)
+pub fn img_is_alt_text_box(node: HNode, st: Style) -> bool:
+    if node.tag != "img" or st.width_px != 0 or st.width_zero or st.height_px != 0:
+        return false
+    if parse_int(attr_value(node.attrs_raw, "width")) > 0 or parse_int(attr_value(node.attrs_raw, "height")) > 0:
+        return false
+    img_alt_text(node) != ""
+
 fn replaced_auto_box_w(node: HNode, st: Style, available_w: i32) -> i32:
     """BORDER-BOX width of a replaced element whose CSS width is auto. Shared
     by the final box and the inline pen prediction so they cannot disagree.
@@ -618,11 +667,9 @@ fn replaced_auto_box_w(node: HNode, st: Style, available_w: i32) -> i32:
         val img_w = img_resource_auto_outer_w(node, st)
         if img_w > 0:
             return img_w
-        if is_google_logo_img(node):
-            val given_h = img_given_content_h(node, st)
-            if given_h > 0:
-                return img_round_div(given_h.to_i64() * 272, 92) + inset_x
-            return 272 + inset_x
+        val alt_w = img_alt_auto_outer_w(node, st, available_w)
+        if alt_w > 0:
+            return alt_w
     val default_w = replaced_default_box_w(node.tag)
     if replaced_default_is_content_size(node.tag):
         return default_w + inset_x
@@ -881,6 +928,9 @@ fn inline_replaced_predicted_width(node: HNode, st: Style) -> i32:
         val img_w = img_resource_auto_outer_w(node, st)
         if img_w > 0:
             return constrained_outer_width(node, st, img_w)
+        val alt_w = img_alt_auto_outer_w(node, st, 0)
+        if alt_w > 0:
+            return constrained_outer_width(node, st, alt_w)
     if attr_w <= 0 and node.tag == "svg" and svg_ratio_view_box_milli(node.attrs_raw).len() == 4:
         # An svg with a ratio and no width contributes its height-derived
         # width, or nothing: `replaced_auto_box_w` with no available width.
