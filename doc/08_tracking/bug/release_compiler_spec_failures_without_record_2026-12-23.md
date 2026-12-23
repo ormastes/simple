@@ -1,6 +1,6 @@
 # Compiler specs that fail on release/1.0.0 and had no record
 
-**Status:** OPEN (P2)
+**Status:** OPEN (P2). Five of the specs below pass since 2026-12-23, and `interpreter_dict_typed_keys` passes on a newer seed; see doc/08_tracking/evidence/bugclose_o2_2026-12-23.md
 **Date:** 2026-12-23
 
 Specs under `test/01_unit/compiler` that fail on the release line at `41bf79135e1`. Lane: the Rust seed (sha256 4656de10f253) running `src/compiler` as source, one spec per run. None of them was fixed here.
