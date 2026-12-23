@@ -20,6 +20,7 @@ use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
 use compiler.hir.hir_operators.{HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.types.{hir_float_slot_literal_v1}
 
 # Row spec per parameter: `?` prefix = has a default; `!` suffix = declared
 # with a non-Option, non-erased type (safe code may not pass `None` there).
@@ -317,18 +318,21 @@ impl HirLowering:
                     self.upsert_call_arity_row(found_symbol.id, call_arity_row_for_function(fn_, false))
             key_index = key_index + 1
 
-    me check_call_arity(callee: HirExpr, args: [HirCallArg], span: Span):
+    # Both checks give the arguments back: an integer literal in an array
+    # argument for a parameter or field declared as an array of floats is the
+    # float value in them (hir_float_slot_literal_v1).
+    me check_call_arity(callee: HirExpr, args: [HirCallArg], span: Span) -> [HirCallArg]:
         val callee_kind: HirExprKind = callee.kind
         var symbol_id = -1
         match callee_kind:
             case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
             case HirExprKind.Var(sym): symbol_id = sym.id
-            case _: return
+            case _: return args
         self.check_call_arity_by_symbol_id(symbol_id, args, span, false)
 
-    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false):
+    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false) -> [HirCallArg]:
         if symbol_id < 0:
-            return
+            return args
         var row_index = -1
         var scan = 0
         while scan < self.call_arity_symbol_ids.len():
@@ -339,11 +343,12 @@ impl HirLowering:
         if row_index < 0:
             if not has_bound_receiver:
                 self.check_constructor_arity_by_symbol_id(symbol_id, args, span)
-            return
+                return self.float_slot_constructor_args_v1(symbol_id, args, span)
+            return args
         val row: text = self.call_arity_rows[row_index]
         val bar = row.index_of("|")
         if bar < 0:
-            return
+            return args
         val fn_name = row.substring(0, bar)
         val metadata = if fn_name == "tiles" or fn_name == "gemm_region" or fn_name == "gemm_region_ready" or
                 fn_name == "gemm_region_two_slot_ready" or fn_name == "gemm_region_two_slot_ready_cpu":
@@ -355,7 +360,7 @@ impl HirLowering:
         val total = param_specs.len()
         if args.len() > total:
             self.error("function '{fn_name}' accepts at most {total} argument(s), but {args.len()} were provided", span)
-            return
+            return args
         var positional = 0
         var named: [text] = []
         for raw_arg in args:
@@ -408,11 +413,13 @@ impl HirLowering:
         # Safe code never passes a literal `None` to a parameter that is not
         # declared `T?` (nil only inside unsafe; the empty value is an Option).
         # Same binding walk as above; `!`-marked specs are the non-Option slots.
+        var slotted: [HirCallArg] = []
         if validates_presence or has_exact_slots:
             var bind_param = 0
             var arg_pos = 0
             for raw_arg in args:
                 val arg: HirCallArg = raw_arg
+                var slot_arg = arg
                 var bound = -1
                 if arg.has_name:
                     var k = 0
@@ -429,7 +436,7 @@ impl HirLowering:
                     bind_param = bind_param + 1
                 if bound >= 0 and validates_presence and param_specs[bound].ends_with("!") and hir_arg_is_none_literal(arg.value):
                     self.error("function '{fn_name}': argument {arg_pos + 1} passes None to parameter {call_arity_spec_name(param_specs[bound])}, which is not declared optional (`T?`); nil/None only inside unsafe", span)
-                    return
+                    return args
                 if bound >= 0 and has_exact_slots and misbind == "":
                     val slot_type: HirType = signature_params[bound + param_offset]
                     val takes_bool = match slot_type.kind:
@@ -438,12 +445,14 @@ impl HirLowering:
                     val literal_kind = if takes_bool: hir_non_bool_literal_kind(arg.value) else: ""
                     if literal_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {literal_kind} literal", span)
-                        return
+                        return args
                     val variable_kind = if takes_bool: self.hir_non_bool_variable_kind(arg.value) else: ""
                     if variable_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {variable_kind} variable", span)
-                        return
-                    self.validate_contextual_integer_slot(arg.value, slot_type)
+                        return args
+                    slot_arg = HirCallArg(has_name: arg.has_name, name: arg.name, value: hir_float_slot_literal_v1(arg.value, slot_type), span: arg.span)
+                    self.validate_contextual_integer_slot(slot_arg.value, slot_type)
+                slotted.push(slot_arg)
                 arg_pos = arg_pos + 1
         var missing: [text] = []
         var positional_left = if has_named: positional else: 0
@@ -460,9 +469,20 @@ impl HirLowering:
             param_index = param_index + 1
         if missing.len() > 0:
             self.error("function '{fn_name}' requires argument(s) {missing.join(", ")}, but {args.len()} were provided", span)
-            return
+            return args
         if misbind != "":
             self.error(misbind, span)
+        if slotted.len() == args.len(): slotted else: args
+
+    fn float_slot_constructor_args_v1(symbol_id: i64, args: [HirCallArg], span: Span) -> [HirCallArg]:
+        var slotted: [HirCallArg] = []
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name:
+                slotted.push(HirCallArg(has_name: true, name: arg.name, value: hir_float_slot_literal_v1(arg.value, self.binding_declared_field_type(symbol_id, arg.name, span)), span: arg.span))
+            else:
+                slotted.push(arg)
+        slotted
 
     me check_constructor_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span):
         if symbol_id < 0:
