@@ -12,7 +12,7 @@ fn bad() -> i64:
     (s * 10) as i64
 ```
 
-This is not refused. `bad()` gives 15 on the HIR interpreter and natively (LLVM IR linked with the C runtime, Rust seed running the compiler as source): the part keeps the float 0.5 although it is declared i64.
+This is not refused. `bad()` gives 15 on the HIR interpreter and natively (LLVM IR linked with the C runtime, Rust seed running the compiler as source): the part keeps the float 0.5 although it is declared i64. Where the sum is returned as a float (`t.0 + t.1` in a function `-> f64`), the interpreter gives 1.5 and native code 1 (reviewer probe, review 101).
 
 ## Expected
 

@@ -122,15 +122,19 @@ Audit of one-sided guesses (probe, both lanes): an `if` or `match` value with an
 
 `test/fixtures/compiler/f32_literal/source_by_use.spl` holds ten sources of an f32 value (a literal binding, `Some(0.1)`, an empty `f32?` with a literal, an f32 and an f64 fallback, a tuple part, a field, an element, a call result, an `if` with an f32 arm and a literal arm) against eight uses (bound first, `==`, `<`, `+`, `*`, argument, return, inside text). A cell is 1 when the value behaves as the f32 value of 0.1.
 
-| lane | release | tip before | after |
-|---|---|---|---|
-| interpreter | 80 of 80 | 65 of 80 | 80 of 80 |
-| native | 31 of 80 | 71 of 80 | 79 of 80 |
+The first eight columns are relative: a cell compares with `val r: f32 = 0.1` made by the same lane, so a lane that computes everything in f64 passes them. The ninth column is absolute (review 101): the value widened to f64 differs from the f64 value of 0.1 (row nil_f64: equals it).
+
+| lane | release, all 90 | after, all 90 | release, absolute column | after, absolute column |
+|---|---|---|---|---|
+| interpreter | 81 | 90 | 1 of 10 | 10 of 10 |
+| native | 38 | 89 | 7 of 10 | 10 of 10 |
+
+Before the last repair (eight relative columns only): interpreter 65 of 80, native 71 of 80.
 
 Repaired where the value enters:
 - the literal fallback of an `f32?` is rounded in the `??` expression, and the `??` value carries its type (f32, or f64 beside a typed f64 fallback), so a binding from it is typed;
 - the payload of `Some(0.1)` into an `f32?` is rounded in the interpreter (native code did it already);
 - a plain literal arm beside f32 arms of an `if` or `match` is an f32, and the `if` value is typed f32.
 
-Open cell (wrong on release too): natively `fn r() -> f64: (o ?? g)` with `o: f32?` and an f64 `g` returns the f32 value.
+Open cell (wrong on release too, row `native_f32_with_f64_join_loses_digits_2026-12-24`): natively `fn r() -> f64: (o ?? g)` with `o: f32?` and an f64 `g` returns the f32 value.
 
