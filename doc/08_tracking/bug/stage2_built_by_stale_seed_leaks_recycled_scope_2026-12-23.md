@@ -1,6 +1,6 @@
 # A Stage 2 built by an old seed leaks old variables through recycled scopes
 
-**Status:** verification_pending (P2)
+**Status:** CLOSED (2026-12-23): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4_s2c_2026-12-23.md`
 
 Under `run`, `test/fixtures/repro/vpclean_l6/scope_reuse_sum.spl` prints `sum 0` instead of `sum 6`, with exit 0.
 
