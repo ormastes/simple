@@ -65,8 +65,8 @@ The first version of the fixture did not pass rc.78: `MirFunction` was built wit
 0 errors for the fixture. It did not run the fixture: the 589 modules it needs do not fit in 4 GB, and the run was
 killed in the HIR phase. So the values above are proven with the seed only.
 
-14 other specs of the Cranelift adapter had the same omission and are corrected. 314 of the 419
-`MirFunction` constructors in `test/` still have it; the seed, which runs these specs, does not check it.
+14 other specs of the Cranelift adapter had the same omission and are corrected. 314 of the 419 `MirFunction`
+constructors in `test/` still have it; see specs_build_mirfunction_without_required_fields_2026-12-23.
 
 The rule "does this target link the hosted runtime" is written twice, and a new target has to be added to both:
 `int_pow_stop_symbol` in `_MirToLlvm/core_codegen.spl` (the OS name starts with a hosted OS) and
