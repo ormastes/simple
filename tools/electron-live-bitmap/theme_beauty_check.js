@@ -69,7 +69,7 @@ async function main() {
   for (const theme of THEMES) {
     const dark = theme.endsWith("dark");
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${adapter}\n${packageCss(theme)}</style>
-<style id="backdrop">html, body { background: ${dark ? "#ffffff" : "#000000"} !important; } body::before, body::after { display: none !important; }</style><style>#app { padding: 0 !important; gap: 8px; }</style><style id="still">* { transition: none !important; animation: none !important; }</style></head><body>${BODY}</body></html>`;
+<style id="backdrop">html, body { background: ${dark ? "#ffffff" : "#000000"} !important; } body::before, body::after { display: none !important; }</style><style>#app { padding: 0 !important; gap: 8px; }</style><style id="still">*, *::before, *::after { transition: none !important; animation: none !important; }</style></head><body>${BODY}</body></html>`;
     const file = path.join(tmp, theme + ".html");
     fs.writeFileSync(file, html);
     await win.loadFile(file);
@@ -95,24 +95,27 @@ async function main() {
     check(cards.inside < cards.open && (theme !== "glass_dark" || cards.open >= 0.26), `${theme}: rim of a card on the wallpaper (${cards.open}) against a card inside a shell (${cards.inside})`, "");
     // A press happens while the pointer is over the control: with the real pointer (:hover, then :hover:active) the pressed
     // picture must differ from the hovered one. Largest change of one pixel, as a sum over the three channels (of 765); need 30.
+    // Measured over the theme's own wallpaper, as the user sees it (a tint over the worst-case backdrop can vanish).
+    await js(`(() => { document.getElementById("backdrop").disabled = true; return true; })()`);
     const ids = await js(`[...document.querySelectorAll("[id^=p_]")].map(e => e.id)`);
     const mouse = (type, x, y) => win.webContents.sendInputEvent({ type, x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1 });
     for (const id of ids) {
       const q = await js(`(() => { const e = document.getElementById("${id}"); e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
       const cx = q.x + q.w / 2, cy = q.y + q.h / 2;
       mouse("mouseMove", cx, cy);
+      const until = sel => js(`(async () => { const e = document.getElementById("${id}"); for (let i = 0; i < 40 && !e.matches("${sel}"); i++) await new Promise(r => requestAnimationFrame(r)); return e.matches("${sel}"); })()`);
+      const hov = await until(":hover");
       const a = await grab();
-      const hov = await js(`document.getElementById("${id}").matches(":hover")`);
       mouse("mouseDown", cx, cy);
+      const act = await until(":hover:active");
       const b = await grab();
-      const act = await js(`document.getElementById("${id}").matches(":hover:active")`);
       mouse("mouseUp", cx, cy); mouse("mouseMove", 1, 1);
       await js("new Promise(r => requestAnimationFrame(() => r(1)))");
       let max = 0; for (let y = q.y - 4; y < q.y + q.h + 4; y += 1) for (let x = q.x - 4; x < q.x + q.w + 4; x += 1) { const u = a.px(x, y), v = b.px(x, y); max = Math.max(max, Math.abs(u[0] - v[0]) + Math.abs(u[1] - v[1]) + Math.abs(u[2] - v[2])); }
       check(hov && act && max >= 30, `${theme}: pressing the hovered #${id} is seen (largest change ${max} of 765, need 30)`, JSON.stringify({ hover: hov, active: act }));
       if (process.env.BEAUTY_VERBOSE) console.log(`     ${theme} ${id} ${max}`);
     }
-    await js(`scrollTo(0, 0)`);
+    await js(`(() => { document.getElementById("backdrop").disabled = false; scrollTo(0, 0); return true; })()`);
     // Motion, from the style sheet's own timing.
     const m = await js(`(async () => { document.getElementById("still").disabled = true; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))); const o = {};
       const dur = (e, prop) => { const c = getComputedStyle(e); const props = c.transitionProperty.split(",").map(s => s.trim()), ds = c.transitionDuration.split(",").map(s => parseFloat(s) * (s.trim().endsWith("ms") ? 1 : 1000)); let best = 0; props.forEach((p, i) => { if (p === prop || p === "all") best = Math.max(best, ds[i % ds.length]); }); return best; };

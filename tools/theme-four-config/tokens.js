@@ -56,7 +56,12 @@ q("--ui-tab-hover", "rgba(132,144,168,0.22)", "rgba(10,20,40,0.10)", "rgba(255,2
 // A pressed tab, segment or pill: a second calm tonal step in the same direction as hover.
 // Focus of a field: one accent ring (the border plus one pixel outside). It reaches 3:1 against every surface in all four.
 q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)");
-q("--ui-tab-pressed", "rgba(128,140,164,0.42)", "rgba(10,20,40,0.22)", "rgba(255,255,255,0.16)", "rgba(17,19,24,0.24)");
+q("--ui-tab-pressed", "rgba(150,164,192,0.46)", "rgba(10,20,40,0.24)", "rgba(255,255,255,0.22)", "rgba(17,19,24,0.26)");
+// A press happens while the pointer is over the control, so these fills are bound to :hover:active as well and win over hover.
+// Pressed fill of title bar buttons and dock items, of a selected item, and of a row.
+q("--ui-chrome-pressed", "rgba(255,255,255,0.22)", "rgba(10,20,40,0.18)", "rgba(255,255,255,0.30)", "rgba(17,19,24,0.18)");
+q("--ui-selected-pressed", "rgba(98,198,255,0.32)", "rgba(10,106,230,0.28)", "rgba(155,168,255,0.36)", "rgba(68,80,208,0.28)");
+q("--ui-row-pressed", "rgba(255,255,255,0.17)", "rgba(8,88,200,0.19)", "rgba(255,255,255,0.25)", "rgba(17,19,24,0.18)");
 q("--ui-row-hover", "rgba(255,255,255,0.07)", "rgba(8,88,200,0.08)", "rgba(255,255,255,0.12)", "rgba(17,19,24,0.08)");
 q("--ui-state-pressed", "rgba(0,0,0,0.18)", "rgba(10,20,40,0.10)", "rgba(0,0,0,0.20)", "rgba(17,19,24,0.08)");
 q("--app-border", "rgba(255,255,255,0.10)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.11)", "rgba(17,19,24,0.10)");
