@@ -39,6 +39,8 @@ The payload is always the tagged word, whoever builds the option: `first`, `last
 place with a declared type decodes it. `"{x}"` of such an option prints the value or `nil`. `Some(d[0])` into `i64?`, `text?`, `f64?`, `bool?` and a struct option stores the form of the slot.
 Fixture `list_options` in `array_element_native_reads_spec` (every way to build one, every way to read one, five element types).
 
+Not covered, the same on release: `val x = d.pop(); x + 5`, see `native_operator_on_popped_option_uses_handle_2026-12-24`. `[nil, 2].first().is_some()` is true; the seed interpreter gives false, the self-hosted one true.
+
 763 generated programs (every way to build such an option with every way to read it) through lowering, clang and the C runtime against
 the interpreter: release 2f27e95dcbb 387 right, the branch 726, none right on release and wrong on the branch. Of the other 37 most
 have no reference: the interpreter refuses `.map` on an option, prints `Option::Some(200)` for `"{Some(d[0])}"` where the owner's
