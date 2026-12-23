@@ -1405,3 +1405,87 @@ With the renderer's tab stops, a focused switch, checkbox or radio showed two ma
 and the browser's own outline around the whole row. The row now has a transparent outline (still painted under forced
 colours); the ring on the mark is the one focus mark. State check: with page focus emulated, switch, checkbox, radio and
 tab are focused as the keyboard does; each must show the ring and no second outline (12 failures before the rule).
+
+### 17.14 Group items disabled by aria-disabled (2026-12-22, follow-up)
+
+The renderer disables a segment, pill, rail icon, list row, context, palette, menu and submenu item and a radio option
+with `aria-disabled="true"` and writes no class. They are dimmed to 45 % like the `.disabled` class rules and take no
+pointer, so no hover or pressed state can show. An option of a disabled radio group and anything inside a disabled item
+is dimmed once. A disabled menu item keeps its submenu closed. Difference to the class rules: those show the
+`not-allowed` cursor; an item that takes no pointer shows the cursor of what is behind it.
+
+### 17.15 After the state pass on the merge with the keyboard markup (2026-12-23, follow-up)
+
+| Item | Before | Now |
+|---|---|---|
+| Disabled controls | each kind had its own rule; a disabled checkbox and switch still reacted to the pointer | one rule for every control marked by `.disabled`, `[disabled]` or `aria-disabled="true"`: no pointer, 45 % once. No hover or pressed state can show. |
+| Pressed tab, segment, pill | `--ui-state-pressed`, which equalled the new hover tint in the light themes | `--ui-tab-pressed`: `rgba(0,0,0,0.30)`, `rgba(10,20,40,0.22)`, `rgba(0,0,0,0.34)`, `rgba(17,19,24,0.24)` |
+| Focused field | accent border, a gap line and a second accent ring | one ring: the border in the ring colour and one more pixel of it outside (`--ui-field-focus-shadow`). In liquid dark the ring has a dark edge outside, because a bright desktop can make the thin shell light and the ring would fall to 2:1 against it. |
+
+State check rows, all failing before: a disabled checkbox, switch, button, field, segment and row do not change under a
+real pointer (moved on, then pressed); a pressed tab and segment differ from the hovered one by at least 45; a focused
+field has exactly one accent line. Contrast table and spec: label of a pressed tab; the field ring against its fill, the
+well and the shell.
+
+### 17.16 Window-title typography in the snapshots (2026-12-23, follow-up)
+
+The window manager and SimpleOS draw window titles from the font fields of the snapshot's material. The generator took
+them from the base tokens (`--font-weight-normal`, `--font-size-base`), so the snapshots said weight 400 while the
+package CSS makes `.wm-title` bold.
+
+| Value | Package CSS, `.wm-title` (all four) | Snapshot before | Snapshot now |
+|---|---|---|---|
+| weight | 700 | 400 | 700 |
+| size | 14 px | 14 | 14 |
+| colour | `var(--ui-fg)` | `text_rgba` = `--ui-fg` | same |
+| family | inherited `--font-main` (Nunito) | `--font-main` | same |
+| line height | 20 px | no field | no field |
+| letter spacing | normal | no field | no field |
+
+The generator (`_material_from_css`) now reads weight and size from the last exact `.wm-title` rule of the composed
+package CSS and falls back to the base tokens. It accepts a plain number only. The composed CSS is unchanged.
+`verify_snapshots.js` and `snapshot_title_font.js` compare both and fail on the old files.
+
+Not changed: aetheric, fluid and aqua declare `font-weight: var(--font-weight-bold)` (650 or 600) on `.wm-title`, and
+their snapshots say 400 too. An existing assertion pins 400 for the default theme and other lanes hold baselines of those
+themes, so they keep the base weight until that is decided.
+
+### 17.18 Liquid dark: a calmer shell with plain labels (2026-12-23, follow-up)
+
+In the comparison picture every label of liquid dark sat on its own small dark plate, which looked patchy. Liquid dark
+now does what liquid light does: a denser, evenly tinted shell that carries plain text.
+
+| Token (liquid dark only) | Before | Now |
+|---|---|---|
+| `--app-surface` | `rgba(12,18,36,0.45)` | `rgba(12,18,36,0.70)` |
+| `--ui-label-plate`, plate paddings | `rgba(4,8,18,0.56)`, `2px 10px`, `4px 12px` | transparent, `0px` |
+| `--ui-dim-on-shell` | `--ui-dim` | `--ui-fg` (secondary text on the shell is 3.9:1 in `--ui-dim` over a white desktop) |
+| `--ui-chip-shell-*` | the plate | the status tints |
+| `--ui-field-focus-shadow` | ring plus a dark edge outside | the ring alone: it is 3:1 or more against the denser shell |
+
+Only `config/themes/liquid_dark/base.css` changes. The family widget file is shared with liquid light, so the other
+choice of the request, one continuous reading surface behind the content column, would have needed a rule in that file
+and changed liquid light's CSS. The shell now passes 30 % of the desktop (it was 55 %); rim, glint, caustic and the
+wells inside keep the liquid character.
+
+Contrast, every text run of the scene, the two comparison pages and the three gallery pages framed in a window:
+over a white desktop lowest 4.97, over black 7.05, on the theme's wallpaper 7.05; nothing under 4.5.
+
+Composed CSS of liquid light, glass dark and glass light: byte-identical (sha256 before and after), and so are their
+served CSS files and gallery pages. For that reason `config/themes/raw/liquid_glass/DESIGN.md`, the design note that
+both liquid themes name as their source, is NOT regenerated here: it is part of both manifests, and its change would
+alter the fingerprint in liquid light's served CSS. It is regenerated in 17.19, where liquid light changes anyway.
+
+### 17.19 Last change to the liquid family before the comparison (2026-12-23, follow-up)
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Sheen of both liquid themes | three layers: corner pool, wide ellipse, faint accent pool in the lower right corner | the first two | Faint vertical streaks on the shell. Measured in the comparison's still: 103 of 890 columns below the table departed from their neighbours in liquid light (64 in liquid dark), 2 in the reference libraries. The cause was not the saturation of the backdrop filter (100 % to 180 % all gave about 100 columns) but the accent pool: 10 % of a colour over 180 px is about 20 levels, and CSS gradients are not dithered, so every level shows as a ring. Without it: 6 of 890 in light, 1 in dark. The caustic line and the edge glow at the bottom stay. |
+| Heading on the shell | the plate geometry applied to it: radius 14 px and the width of the text, so its rule was a short line bent up at both ends | radius 0, full width of the column, 8 px above the rule | It looked like a mistake. The rule that fixes it doubles the class to outrank the plate rule. |
+| `--ui-titlebar-focus-border` | the hairline colour in all four | transparent in liquid, the hairline in glass | The structural sheet draws the separator of a focused title strip in this colour with a rule that outranks the package rule; liquid's package rule says none. Focused and idle now agree, and the chrome block's 0 is what Chromium draws. |
+| `raw/liquid_glass/DESIGN.md` | stale since 17.18 | regenerated | `gen_design.js --check` is clean. |
+
+Glass dark and glass light: composed CSS, served CSS and gallery pages byte-identical.
+State check rows added, failing before: the heading's rule in a window (liquid), and the same separator focused and idle.
+Open, glass only, because glass is frozen: a heading on the glass shell has the 4 px plate radius on its rule and no
+gap above it.
