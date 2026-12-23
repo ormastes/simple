@@ -185,7 +185,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_unit_pool_pricing_selected_v1,
     native_file_worker_spec_from_args_v1,
     native_file_worker_spec_valid_v1, native_file_worker_final_role_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
-    NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
+    NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_live_count_v1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
     native_file_worker_effective_tree_cap_kib_v1, native_file_worker_plan_batch_for_host_and_tree_cap_v1,
     native_file_worker_mir_count_v1, native_file_worker_receipt_publish_v1, native_file_worker_receipts_in_v1,
     native_file_worker_owner_claims_v1, native_file_worker_terminal_state_v1, native_file_worker_inventory_rows_v1,
@@ -2039,7 +2039,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             # Recount and re-export only when an input moved (a probe, spawn or
             # reap): every ~10 ms round left ~170 B of count array and
             # formatted text behind in the native coordinator.
-            if label == "mir-shard" and (peers_exported < 0 or dynamic_window != peers_window or
+            if (label == "mir-shard" or label == "file-worker") and (peers_exported < 0 or dynamic_window != peers_window or
                     admit_headroom != peers_headroom or est_kib != peers_est):
                 peers_window = dynamic_window
                 peers_headroom = admit_headroom
@@ -4094,6 +4094,8 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         selected_inventory_digest, selected_scope_paths)
     val trace_receipts = (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
     val inline_pool_env = env_get(ONE_WORKER_INLINE_POOL_ENV) ?? ""
+    # The pool exports its admitted worker count under this name.
+    val old_live_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
     val run = if one_worker_inline_pool_selected(parallel, inline_pool_env):
         run_one_worker_inline_pool_v1(base, mir_queue, hir_queue, args)
     else:
@@ -4103,6 +4105,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     if trace_receipts:
         file_pool_trace_v1("pool.returned")
     native_file_worker_shm_env_end_v1(shm_guard)
+    native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_live_workers)
     native_build_env_restore_v1(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1, old_dirty_units)
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
     native_build_env_restore_v1(UNIT_RESUME_DIR_ENV_V1, old_unit_resume)
@@ -4263,11 +4266,13 @@ pub fn run_native_file_worker_v1(args: [text]) -> i64:
         val unit_effective_units = native_file_unit_direct_effective_units_v1(
             env_get_nullable(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1) ?? "",
             native_build_closure_selected_count_v1())
+        val unit_live_workers = native_file_worker_live_count_v1(
+            spec, env_get_nullable("SIMPLE_NATIVE_FILE_WORKERS") ?? "")
         val unit_plan = native_file_worker_plan_batch_for_host_and_tree_cap_v1(
-            unit_explicit_raw, spec, [unit_effective_units], unit_host_kib, unit_tree_cap_kib)
+            unit_explicit_raw, "0/{unit_live_workers}", [unit_effective_units], unit_host_kib, unit_tree_cap_kib)
         val unit_batch = unit_plan.batch_size
         val unit_single_round = native_file_unit_direct_single_round_closure_v1(
-            unit_effective_units, unit_plan.worker_count, unit_batch)
+            unit_effective_units, native_file_worker_live_count_v1(spec, ""), unit_batch)
         val unit_explicit = unit_explicit_raw.trim().to_int() ?? 0
         if unit_explicit > unit_batch:
             eprint "[file-worker] {NATIVE_FILE_WORKER_BATCH_ENV_V1}={unit_explicit} clamped to {unit_batch} by low-memory host/tree cap (host_total_kib={unit_host_kib} tree_cap_kib={unit_tree_cap_kib})"
