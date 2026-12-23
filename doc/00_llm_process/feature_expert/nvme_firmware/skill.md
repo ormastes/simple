@@ -123,11 +123,11 @@ Landmines:
   the `value` of `rt_mmio_write8(addr: i64, value: i64)` is in `a2`, or at `12(%esp)`.
 - RISC-V Simple objects are base `rv32i`/`rv64i`; the rv64 crt0 uses `lp64`
   (`baremetal_riscv_target_contract_not_applied_2026_11_16`).
-- With `--target thumbv7em-none-eabihf` alone, native-build emits ARMv7-A
-  ARM-state code, and the Cortex-M HardFaults. `build.shs` exports
-  `SIMPLE_NATIVE_BUILD_TARGET` (TODO workaround, bug
-  `native_build_target_flag_not_propagated_to_env_target_2026_11_16`), and the check requires a
-  Thumb `__simple_main`.
+- `--target thumbv7em-none-eabihf` alone gives a v7E-M Thumb-2 object since the
+  fix of bug `native_build_target_flag_not_propagated_to_env_target_2026_11_16`
+  (checked on 2026-12-23), so `build.shs` no longer exports
+  `SIMPLE_NATIVE_BUILD_TARGET`. An older compiler emits ARMv7-A code, and the
+  Cortex-M HardFaults; the check requires a Thumb `__simple_main`.
 - A thumbv7em image is hard-float only because no float values cross a call.
   The Simple object carries no `Tag_ABI_VFP_args`.
 - The rv and Cortex-M images are the reset-level firmware itself (no `-kernel`).
