@@ -271,3 +271,14 @@ still loses the push (interpreter 2, JIT 3); a closure replacing a captured
 struct field is `seed_closure_captured_struct_field_replacement_not_visible_2026-12-16`.
 Twins: `test/01_unit/compiler/backend/seed_by_value_param_whole_reassignment_spec.spl`
 and `test/01_unit/compiler/95.interp/interpreter/jit_by_value_param_whole_reassignment_spec.spl`.
+
+## 2026-12-23 - methods that another module adds to a type (self-hosted HIR)
+
+Importing a type registers only the methods of its own module. For `impl Table` in another module, HIR lowering records the
+declared return type under `#foreign#{module}.{Type}::{method}` in `class_method_return_types_by_name`
+(`note_foreign_method_return`, `module_reexport_materialization.spl`), so a local bound to the result is typed. Only the type
+is recorded; the call finds the method as before. The impl counts if the calling module reaches its module through imports.
+The seed counts every loaded impl, but a HIR shard worker has only empty placeholders outside the import closure. No type for
+generic types, traits or methods, or if two reachable modules add the same method.
+Spec: `test/01_unit/compiler/hir/foreign_impl_return_type_spec.spl`.
+Open: a constructor call as receiver, `selfhosted_constructor_receiver_method_result_untyped_2026-12-23`.

@@ -1,6 +1,8 @@
 # HIR item lowering - module, import, and bootstrap-flat lowering.
 use compiler.hir.hir_lowering.hir_phase_profile.{hir_ambig_dep_trace, hir_ambig_dep_trace_enabled, hir_phase_profile_now, hir_phase_profile_add, hir_phase_profile_count_qtype, hir_phase_profile_count_explicit_scan, HIR_PROF_RIS_SIGTYPE, HIR_PROF_RIS_CALLABLE_DEPS, HIR_PROF_RIS_DECLARED_DEP, HIR_PROF_RIS_EXPLICIT_DEP, HIR_PROF_RIS_PAYLOAD, HIR_PROF_RIS_METHODS}
 use compiler.hir.hir_lowering._Items.module_lowering.*
+use compiler.hir.hir_lowering._Expressions.expression_support.{_hir_expr_symbol_or_invalid}
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
 use compiler.hir.hir_lowering._Items.module_lowering.{HirReexportSource, HirReexportWalkState}
 # HIR Lowering - Item Lowering
 #
@@ -1901,6 +1903,230 @@ impl HirLowering:
                             surface_key, owner_module, imported_name,
                             local_owner, local_owner_defining_module,
                             import_span, materialize_enum)
+
+    me ensure_foreign_impl_index():
+        """Index, once per frozen registry, every method of an impl whose type
+        is declared in another module, by method name. A trait's default
+        methods count as methods of each such impl of the trait."""
+        if self.foreign_impl_generation == self.module_surfaces.generation:
+            return
+        self.foreign_impl_generation = self.module_surfaces.generation
+        for raw_surface in self.module_surfaces.surfaces:
+            val surface: ModuleSurface = raw_surface
+            var position = 0
+            while position < surface.impls.len():
+                val impl_row: ModuleSurfaceImpl = surface.impls[position]
+                val spelled = parser_type_kind_named_name(impl_row.type_.kind)
+                val none = HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+                val local = spelled == "" or hir_dependency_is_builtin_type(spelled) or hir_module_declares_item(surface, spelled)
+                val owner = if local: none else: self.surface_import_origin(surface, spelled)
+                if owner.found:
+                    for method_name in impl_row.methods.keys():
+                        self.add_foreign_impl_row(method_name, [surface.physical_index, position, owner.module_index, -1, -1], owner.item_name)
+                    if impl_row.has_trait_:
+                        val trait_name = parser_type_kind_named_name(impl_row.trait_.kind)
+                        val trait_source = self.surface_import_origin(surface, trait_name)
+                        if trait_source.found:
+                            val trait_module: ModuleSurface = self.module_surfaces.surfaces[trait_source.module_index]
+                            val trait_position = module_surface_name_position(trait_module.trait_names, trait_source.item_name)
+                            if trait_position >= 0:
+                                for trait_method in trait_module.trait_values[trait_position].methods:
+                                    if not impl_row.methods.contains_key(trait_method.name):
+                                        self.add_foreign_impl_row(trait_method.name,
+                                            [surface.physical_index, position, owner.module_index, trait_source.module_index, trait_position],
+                                            owner.item_name)
+                position = position + 1
+
+    me add_foreign_impl_row(method_name: text, row: [i64], type_name: text):
+        val key = self.module_surfaces.generation.to_text() + " " + method_name
+        var rows: [i64] = []
+        var names: [text] = []
+        if self.foreign_impl_rows.contains_key(key):
+            rows = self.foreign_impl_rows[key]
+            names = self.foreign_impl_names[key]
+        for value in row:
+            rows = rows.push(value)
+        self.foreign_impl_rows[key] = rows
+        self.foreign_impl_names[key] = names.push(type_name)
+
+    me surface_import_origin(surface: ModuleSurface, spelled: text) -> HirReexportSource:
+        """The declaration that `spelled` means in `surface`: its own, or the
+        one its imports bring in. Two glob imports with different answers give
+        none, and so does a name that is no class, struct, enum or trait."""
+        if hir_module_declares_item(surface, spelled):
+            return self.surface_nominal_origin(surface.physical_index, spelled)
+        val none = HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+        var found = none
+        var import_index = 0
+        while import_index < surface.import_target_indices.len():
+            val target_index = surface.import_target_indices[import_index]
+            val item_start = surface.import_item_offsets[import_index]
+            val item_end = surface.import_item_offsets[import_index + 1]
+            if target_index >= 0 and target_index < self.module_surfaces.surfaces.len():
+                if item_start == item_end:
+                    val candidate = self.surface_nominal_origin(target_index, spelled)
+                    if candidate.found:
+                        if found.found and (found.module_index != candidate.module_index or found.item_name != candidate.item_name):
+                            return none
+                        found = candidate
+                var item_index = item_start
+                while item_index < item_end:
+                    val item_name = surface.import_item_names[item_index]
+                    val local_name = if surface.import_item_has_alias[item_index]: surface.import_item_aliases[item_index] else: item_name
+                    if local_name == spelled:
+                        # A named import wins over every glob.
+                        return self.surface_nominal_origin(target_index, item_name)
+                    item_index = item_index + 1
+            import_index = import_index + 1
+        found
+
+    me surface_nominal_origin(target_index: i64, item_name: text) -> HirReexportSource:
+        var source = HirReexportSource(found: true, module_index: target_index, module_name: "", item_name: item_name)
+        if not hir_module_declares_item(self.module_surfaces.surfaces[target_index], item_name):
+            source = self.find_reexport_source(target_index, item_name)
+        if source.found and source.module_index >= 0:
+            val terminal: ModuleSurface = self.module_surfaces.surfaces[source.module_index]
+            if module_surface_name_position(terminal.composite_names, source.item_name) >= 0 or module_surface_name_position(terminal.enum_names, source.item_name) >= 0 or module_surface_name_position(terminal.trait_names, source.item_name) >= 0:
+                return source
+        HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+
+    me importer_reaches(importer_index: i64, target_index: i64) -> bool:
+        """Does the module being lowered import `target_index`, directly or
+        through other modules? A HIR shard worker holds only empty placeholders
+        for all other modules, so nothing outside this set may change the HIR."""
+        if self.import_reach_owner != self.module_filename:
+            self.import_reach_owner = self.module_filename
+            var reach: [bool] = []
+            for _surface in self.module_surfaces.surfaces:
+                reach.push(false)
+            reach[importer_index] = true
+            var queue: [i64] = [importer_index]
+            var head = 0
+            while head < queue.len():
+                val at: ModuleSurface = self.module_surfaces.surfaces[queue[head]]
+                head = head + 1
+                for next_index in at.import_target_indices:
+                    if next_index >= 0 and next_index < reach.len() and not reach[next_index]:
+                        reach[next_index] = true
+                        queue.push(next_index)
+            self.import_reach = reach
+        self.import_reach[target_index]
+
+    fn foreign_receiver_owner_raw(receiver: HirExpr) -> i64:
+        """Symbol id of the class, struct or enum whose method a call on
+        `receiver` runs; -1 when that is not known, or the type is generic."""
+        val symbol = _hir_expr_symbol_or_invalid(receiver.kind)
+        if symbol.is_valid():
+            if self.symbols.symbol_is_type_declaration_scalar_raw(symbol.id):
+                return symbol.id
+            val declared: i64 = self.symbols.binding_declared_record_owner_scalar_raw(symbol.id)
+            if declared >= 0:
+                return declared
+            # `val t = Table(..)` has no type yet; its constructor is recorded.
+            if self.local_struct_types.has(symbol.id):
+                return self.symbols.lookup_or_invalid(self.local_struct_types[symbol.id]).id
+        val type_: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, receiver.span)
+        match type_.kind:
+            case HirTypeKind.Named(owner, args):
+                val applied: [HirType] = args
+                if applied.len() == 0: owner.id else: -1
+            case _: -1
+
+    fn foreign_method_return_type(call_kind: HirExprKind) -> HirType?:
+        """What note_foreign_method_return recorded for the method that this call names."""
+        match call_kind:
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                val owner_raw = self.foreign_receiver_owner_raw(receiver)
+                if owner_raw >= 0:
+                    val key = "#foreign#" + self.symbols.method_symbol_name_raw(owner_raw, method)
+                    if self.class_method_return_types_by_name.has(key):
+                        return Some(self.class_method_return_types_by_name[key])
+            case _: ()
+        None
+
+    me note_foreign_method_return(receiver: HirExpr, method_name: text, call_span: Span):
+        """Record the declared return type of `receiver.method_name(..)` when the
+        method is written in another module than the receiver's type.
+
+        Importing a type registers only the methods of its own module. A local
+        bound to any other method's result had no type: `is_some()` on its nil
+        field stopped the interpreter, and `>>` on its u64 field was signed
+        (selfhosted_interp_is_some_nil_receiver_in_hir_lowering_2026-12-23).
+        Only the type is recorded. How the call finds the method is unchanged."""
+        self.ensure_foreign_impl_index()
+        val row_key = self.module_surfaces.generation.to_text() + " " + method_name
+        if not self.foreign_impl_rows.contains_key(row_key):
+            return
+        val owner_raw = self.foreign_receiver_owner_raw(receiver)
+        if owner_raw < 0 or self.symbols.lookup_method_in_type_raw(owner_raw, method_name).?:
+            return
+        val identity = self.symbols.method_symbol_name_raw(owner_raw, method_name)
+        val type_key = "#foreign#" + identity
+        if self.class_method_return_types_by_name.has(type_key):
+            return
+        val importer_index = self.lowered_surface_index()
+        if importer_index < 0 or importer_index >= self.module_surfaces.surfaces.len():
+            return
+        val rows: [i64] = self.foreign_impl_rows[row_key]
+        val names: [text] = self.foreign_impl_names[row_key]
+        var found = -1
+        var row = 0
+        while row < names.len():
+            val type_index = rows[row * 5 + 2]
+            val owner_module = if type_index == importer_index: self.module_filename else: self.module_surfaces.surfaces[type_index].module_name
+            # The module and the name of the type, never the name alone.
+            val declared_raw = self.symbols.lookup_qualified_type_raw(owner_module, names[row])
+            if declared_raw >= 0 and self.symbols.method_symbol_name_raw(declared_raw, method_name) == identity and self.importer_reaches(importer_index, rows[row * 5]):
+                # Two reachable modules add the same method: no choice is made here.
+                if found >= 0:
+                    return
+                found = row
+            row = row + 1
+        if found < 0:
+            return
+        # A generic type or trait needs its arguments put into the return type.
+        val type_module: ModuleSurface = self.module_surfaces.surfaces[rows[found * 5 + 2]]
+        val composite_position = module_surface_name_position(type_module.composite_names, names[found])
+        if composite_position >= 0 and type_module.composite_values[composite_position].type_params.len() > 0:
+            return
+        val enum_position = module_surface_name_position(type_module.enum_names, names[found])
+        if enum_position >= 0 and type_module.enum_values[enum_position].type_params.len() > 0:
+            return
+        var provider: ModuleSurface = self.module_surfaces.surfaces[rows[found * 5]]
+        val position = rows[found * 5 + 1]
+        if position >= provider.impls.len():
+            self.error(
+                hir_stale_surface_index_message("impls", provider.module_name, row_key, names[found], position, provider.impls.len()),
+                call_span)
+            return
+        var signature: ModuleSurfaceCallable? = None
+        if rows[found * 5 + 3] < 0:
+            signature = Some(provider.impls[position].methods[method_name])
+        else:
+            provider = self.module_surfaces.surfaces[rows[found * 5 + 3]]
+            val trait_: ModuleSurfaceTrait = provider.trait_values[rows[found * 5 + 4]]
+            if trait_.type_params.len() > 0:
+                return
+            for trait_method in trait_.methods:
+                if trait_method.name == method_name:
+                    signature = Some(trait_method)
+        if val method = signature:
+            self.record_foreign_method_return(type_key, provider, method, owner_raw, call_span)
+
+    me record_foreign_method_return(type_key: text, provider: ModuleSurface, method: ModuleSurfaceCallable, owner_raw: i64, call_span: Span):
+        if not method.has_return_type or method.type_params.len() > 0:
+            return
+        # The names in the return type belong to the impl's module.
+        var signature: ModuleSurfaceCallable = method
+        signature.params = []
+        self.materialize_imported_callable_type_dependencies(
+            provider, provider.preferred_registry_name, signature, call_span, true)
+        if val callable_type = self.declared_imported_surface_callable_type(signature, provider.module_name, Some(SymbolId(id: owner_raw))):
+            match callable_type.kind:
+                case HirTypeKind.Function(_, result, _):
+                    if hir_const_type_settled(result):
+                        self.class_method_return_types_by_name[type_key] = result
+                case _: ()
 
     me register_imported_trait_impl_methods(
         imported_mod: ModuleSurface,

@@ -1,0 +1,170 @@
+"""
+## Purpose and audience
+Purpose: a call of a method that another module adds to a type (`impl Box2` in
+a module that only imports `Box2`) must have the method's declared return type.
+Audience: HIR lowering maintainers.
+
+Importing a type brings in only the methods of the type's own module. A local
+bound to the result of any other method had no type, so `>>` on its u64 field
+was signed and `is_some()` on its nil field stopped the program. The programs
+are lowered together and run by the HIR interpreter; the expected values are
+those of the Rust seed. Types and impls are the files of the bug's fixture.
+"""
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_reexport_materialization.spl
+# doc/08_tracking/bug/db/selfhosted_interp_is_some_nil_receiver_in_hir_lowering_2026-12-23.sdn
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn source(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+# Lowers the files together and runs `main` of the first: "int:<n>" or an error.
+fn run_together(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir:" + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+# The methods of other modules whose return type lowering `main` recorded.
+fn recorded_in_main(sources: [SourceFile]) -> [text]:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    var lowering = hirlowering_for_module("main.spl", module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_parser_module_unstub(modules["main"], true)
+    var found: [text] = []
+    for key in lowering.class_method_return_types_by_name.keys():
+        if key.starts_with("#foreign#"):
+            found = found.push(key)
+    found
+
+val FIXTURE = "test/fixtures/repro/vpclean_l6/impl_other_module/"
+val TYPES = file_read(FIXTURE + "us/nu_types.spl")
+val METHODS = file_read(FIXTURE + "us/nu_methods.spl")
+val TOP = "fn main() -> i64:\n    val t = Box2(n: 1)\n    val r = t.rec()\n"
+val SHIFT = TOP + "    (r.big >> 60u64) as i64\n"
+val DIRECT = "use nu_types.\{Box2, Rec\}\nuse nu_methods.*\n\n"
+
+fn run_main(main_text: text) -> text:
+    run_together([source("main", main_text), source("nu_types", TYPES), source("nu_methods", METHODS)])
+
+describe "a method that another module adds to a type":
+    it "gives an unsigned field an unsigned shift and order":
+        expect(run_main(DIRECT + SHIFT)).to_equal("int:15")
+        expect(run_main(DIRECT + TOP + "    if r.big < 5u64: 1 else: 2\n")).to_equal("int:2")
+
+    it "gives a nil field its optional type":
+        val types = source("st_types", file_read(FIXTURE + "split/st_types.spl"))
+        val methods = source("st_methods", file_read(FIXTURE + "split/st_methods.spl"))
+        expect(run_together([source("main", file_read(FIXTURE + "split/main.spl")), types, methods])).to_equal("int:0")
+        val body = "fn main() -> i64:\n    val t = Table(n: 1)\n    if val d = t.raw(1):\n        if d.type_.is_some(): return 1\n    2\n"
+        expect(run_together([source("main", "use st_types.\{Table\}\nuse st_methods.*\n\n" + body), types, methods])).to_equal("int:2")
+
+    it "is typed on a field receiver and in a chain":
+        val low = "class Low:\n    tab: Box2\n\nimpl Low:\n    fn go() -> i64:\n        val r = self.tab.rec()\n        ((r.big >> 60u64) as i64) * 100 + ((self.tab.rec().big >> 60u64) as i64)\n\nfn main() -> i64:\n    Low(tab: Box2(n: 1)).go()\n"
+        expect(run_main(DIRECT + low)).to_equal("int:1515")
+
+    it "is typed when it is static":
+        val methods = METHODS.replace("fn rec", "static fn rec")
+        val body = "fn main() -> i64:\n    val r = Box2.rec()\n    (r.big >> 60u64) as i64\n"
+        expect(run_together([source("main", DIRECT + body), source("nu_types", TYPES), source("nu_methods", methods)])).to_equal("int:15")
+
+    it "is typed when it is a trait's default method":
+        val trait_text = "use nu_types.\{Rec\}\n\npub trait Maker:\n    fn tag() -> i64\n    fn rec() -> Rec:\n        Rec(big: 18446744073709551615u64, small: 1)\n"
+        val methods = "use nu_types.\{Box2\}\nuse nu_trait.\{Maker\}\n\nimpl Maker for Box2:\n    fn tag() -> i64: 1\n"
+        expect(run_together([source("main", DIRECT + SHIFT), source("nu_types", TYPES), source("nu_methods", methods), source("nu_trait", trait_text)])).to_equal("int:15")
+
+    it "is typed for an enum":
+        val types = "struct Rec:\n    big: u64\n\nenum Mode:\n    On\n    Off\n"
+        val methods = METHODS.replace("Box2", "Mode")
+        val body = "fn show(m: Mode) -> i64:\n    val r = m.rec()\n    (r.big >> 60u64) as i64\n\nfn main() -> i64: show(Mode.On)\n"
+        expect(run_together([source("main", "use nu_types.\{Mode, Rec\}\nuse nu_methods.*\n\n" + body), source("nu_types", types), source("nu_methods", methods.replace(", small: 2147483647", ""))])).to_equal("int:15")
+
+    it "is typed in the module that declares the type":
+        val types = "use nu_methods.*\n\n" + TYPES + "\npub fn own() -> i64:\n    val t = Box2(n: 1)\n    val r = t.rec()\n    (r.big >> 60u64) as i64\n"
+        expect(run_together([source("main", "use nu_types.\{own\}\n\nfn main() -> i64: own()\n"), source("nu_types", types), source("nu_methods", METHODS)])).to_equal("int:15")
+
+describe "how the caller reaches the other module":
+    it "may be an import by the type's module, also in a cycle":
+        val types = "use nu_methods.*\n\n" + TYPES
+        expect(run_together([source("main", "use nu_types.\{Box2, Rec\}\n\n" + SHIFT), source("nu_types", types), source("nu_methods", METHODS)])).to_equal("int:15")
+
+    it "may be an import by a third module":
+        val mid = "use nu_methods.*\n\npub fn one() -> i64: 1\n"
+        expect(run_together([source("main", "use nu_types.\{Box2, Rec\}\nuse nu_mid.\{one\}\n\n" + SHIFT), source("nu_types", TYPES), source("nu_methods", METHODS), source("nu_mid", mid)])).to_equal("int:15")
+
+    it "may use other names for the type":
+        val methods = METHODS.replace("\{Box2,", "\{Box2 as Tab,").replace("impl Box2", "impl Tab")
+        val main_text = DIRECT.replace("\{Box2,", "\{Box2 as T2,") + SHIFT.replace("Box2(", "T2(")
+        expect(run_together([source("main", main_text), source("nu_types", TYPES), source("nu_methods", methods)])).to_equal("int:15")
+
+    it "leaves the module's HIR alone when nothing imports the other module":
+        # A HIR shard worker does not have that module, so it must not matter.
+        val main_text = "use nu_types.\{Box2, Rec\}\n\n" + SHIFT
+        val sources = [source("main", main_text), source("nu_types", TYPES), source("nu_methods", METHODS)]
+        expect(recorded_in_main(sources).len()).to_equal(0)
+        val importing = [source("main", DIRECT + SHIFT), source("nu_types", TYPES), source("nu_methods", METHODS)]
+        expect(recorded_in_main(importing)).to_equal(["#foreign#nu_types.Box2::rec"])
+
+    it "is asked again for each module that one lowering handles":
+        val sources = [source("nu_near", DIRECT + SHIFT), source("main", "use nu_types.\{Box2, Rec\}\n\n" + SHIFT), source("nu_types", TYPES), source("nu_methods", METHODS)]
+        var modules: Dict<text, ParserModule> = {}
+        for file_ in sources:
+            val file: SourceFile = file_
+            modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+        var lowering = hirlowering_for_module("nu_near.spl", module_surfaces_from_modules(modules, sources).unwrap())
+        lowering.lower_parser_module_unstub(modules["nu_near"], false)
+        val key = "#foreign#nu_types.Box2::rec"
+        expect(lowering.class_method_return_types_by_name.contains_key(key)).to_equal(true)
+        lowering.begin_module("main.spl")
+        expect(lowering.class_method_return_types_by_name.contains_key(key)).to_equal(false)
+        lowering.lower_parser_module_unstub(modules["main"], false)
+        expect(lowering.class_method_return_types_by_name.contains_key(key)).to_equal(false)
+
+describe "a method that belongs to another type of the same name":
+    it "does not lend its return type":
+        # `gi_types.Rec.big` is signed. The order tells which type `r` got.
+        val other_types = TYPES.replace("u64", "i64")
+        val other_methods = METHODS.replace("nu_types", "gi_types").replace("18446744073709551615u64", "-1")
+        val main_text = "use gi_types.\{Box2, Rec\}\nuse gi_methods.*\nuse nu_mid.\{one\}\n\n" + TOP + "    if r.big < 0: 1 else: 2\n"
+        val mid = "use nu_methods.*\n\npub fn one() -> i64: 1\n"
+        val files = [source("nu_types", TYPES), source("nu_methods", METHODS), source("nu_mid", mid), source("gi_types", other_types), source("gi_methods", other_methods)]
+        expect(run_together([source("main", main_text)].concat(files))).to_equal("int:1")
+        val unsigned_main = main_text.replace("gi_", "nu_").replace("< 0", "< 5u64").replace("nu_mid.\{one\}", "gi_methods.*")
+        expect(run_together([source("main", unsigned_main)].concat(files))).to_equal("int:2")
+
+    it "is not taken when only the other type has the method":
+        val main_text = "use gi_types.\{Box2, Rec\}\nuse nu_methods.*\n\n" + SHIFT
+        val sources = [source("main", main_text), source("gi_types", TYPES), source("nu_types", TYPES), source("nu_methods", METHODS)]
+        expect(recorded_in_main(sources).len()).to_equal(0)
+
+    it "is not chosen when two modules add the same method":
+        val main_text = "use nu_types.\{Box2, Rec\}\nuse nu_methods.*\nuse nu_more.*\n\n" + SHIFT
+        val sources = [source("main", main_text), source("nu_types", TYPES), source("nu_methods", METHODS), source("nu_more", METHODS)]
+        expect(recorded_in_main(sources).len()).to_equal(0)
