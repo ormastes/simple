@@ -1,0 +1,146 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Array literal of homogeneous class/struct instances keeps its element type
+
+Regression for `selfhosted_array_literal_of_instances_untyped_2026-12-23`:
+`val inferred = [Maker(n: 1)]` previously lowered as `Infer` with no element
+type, so `inferred[0].rec()` and `for m in inferred: m.rec()` lost `Rec` and
+treated `big: u64` as signed. Homogeneous non-generic class/struct/enum array
+literals (and array repeats) now carry `[T]`, while empty, heterogeneous,
+generic-erased, and plain integer-literal arrays remain unchanged and narrow
+integer cast arrays continue to carry `[u8]` / `[i16]` etc.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.{HirStmtKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lower_arr_inst(source: text, name: text) -> HirModule:
+    val ast = parse_full_frontend(source, "{name}.spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename("{name}.spl")
+    hl.lower_module(ast)
+
+fn find_let_type_kind(hir: HirModule, target_name: text) -> text:
+    for f in hir.functions.values():
+        if f.name == "main":
+            for st in f.body.stmts:
+                match st.kind:
+                    case HirStmtKind.Let(sym, ty, _):
+                        if val s = hir.symbols.get_symbol_raw(sym.id):
+                            if s.name == target_name:
+                                match ty.kind:
+                                    case HirTypeKind.Array(elem, _):
+                                        match elem.kind:
+                                            case HirTypeKind.Named(esym, _):
+                                                if val es = hir.symbols.get_symbol_raw(esym.id):
+                                                    return "Array({es.name})"
+                                                return "Array(?)"
+                                            case HirTypeKind.Int(bits, signed):
+                                                val prefix = if signed: "i" else: "u"
+                                                return "Array({prefix}{bits})"
+                                            case _:
+                                                return "Array(other)"
+                                    case HirTypeKind.Named(nsym, _):
+                                        if val ns = hir.symbols.get_symbol_raw(nsym.id):
+                                            return ns.name
+                                        return "Named(?)"
+                                    case HirTypeKind.Infer(_, _):
+                                        return "Infer"
+                                    case _:
+                                        return "other"
+                    case _: ()
+    "missing"
+
+fn find_for_var_and_body_let(hir: HirModule, body_let: text) -> text:
+    for f in hir.functions.values():
+        if f.name == "main":
+            for st in f.body.stmts:
+                match st.kind:
+                    case HirStmtKind.For(sym, _, body):
+                        var vtype = "None"
+                        if val stype = hir.symbols.get_symbol_type_raw(sym.id):
+                            match stype.kind:
+                                case HirTypeKind.Named(nsym, _):
+                                    if val ns = hir.symbols.get_symbol_raw(nsym.id):
+                                        vtype = ns.name
+                                case _: vtype = "other"
+                        var btype = "missing"
+                        for bst in body.stmts:
+                            match bst.kind:
+                                case HirStmtKind.Let(bsym, bty, _):
+                                    if val bs = hir.symbols.get_symbol_raw(bsym.id):
+                                        if bs.name == body_let:
+                                            match bty.kind:
+                                                case HirTypeKind.Named(bnsym, _):
+                                                    if val bns = hir.symbols.get_symbol_raw(bnsym.id):
+                                                        btype = bns.name
+                                                case HirTypeKind.Infer(_, _): btype = "Infer"
+                                                case _: btype = "other"
+                                case _: ()
+                        return "{vtype}/{btype}"
+                    case _: ()
+    "no-for"
+
+describe "array literal of homogeneous instances":
+    it "types inferred class array literals, indexing calls, and repeat arrays":
+        val src =
+            "struct Rec:\n    big: u64\n" +
+            "class Maker:\n    n: i64\n" +
+            "impl Maker:\n    fn rec() -> Rec:\n        Rec(big: 18446744073709551615u64)\n" +
+            "fn main() -> i64:\n" +
+            "    val single = [Maker(n: 1)]\n" +
+            "    val multi = [Maker(n: 1), Maker(n: 2)]\n" +
+            "    val rep = [Maker(n: 1); 3]\n" +
+            "    val b = single[0].rec()\n" +
+            "    0\n"
+        val hir = lower_arr_inst(src, "arr_inst_pos")
+        expect(find_let_type_kind(hir, "single")).to_equal("Array(Maker)")
+        expect(find_let_type_kind(hir, "multi")).to_equal("Array(Maker)")
+        expect(find_let_type_kind(hir, "rep")).to_equal("Array(Maker)")
+        expect(find_let_type_kind(hir, "b")).to_equal("Rec")
+
+    it "computes u64 >> 60 as unsigned on inferred class array element and loop item":
+        val src =
+            "struct Rec:\n    big: u64\n" +
+            "class Maker:\n    n: i64\n" +
+            "impl Maker:\n    fn rec() -> Rec:\n        Rec(big: 18446744073709551615u64)\n" +
+            "fn main() -> text:\n" +
+            "    val inferred = [Maker(n: 1)]\n" +
+            "    val b = inferred[0].rec()\n" +
+            "    var loop_res = 0u64\n" +
+            "    for m in inferred:\n" +
+            "        val c = m.rec()\n" +
+            "        loop_res = c.big >> 60u64\n" +
+            "    \"\{b.big >> 60u64\}|\{loop_res\}\"\n"
+        val hir = lower_arr_inst(src, "arr_inst_u64")
+        var backend = InterpreterBackendImpl.new()
+        val out = match backend.interpret_hir_module(hir):
+            case Ok(BackendResult.Value(Value.String(s))): s
+            case Ok(_): "other"
+            case Err(e): "error: " + e.message
+        expect(out).to_equal("15|15")
+
+    it "preserves narrow cast arrays and leaves empty, mixed, generic, and int arrays untyped":
+        val src =
+            "class Maker:\n    n: i64\n" +
+            "class Other:\n    n: i64\n" +
+            "class Box<T>:\n    v: T\n" +
+            "fn main() -> i64:\n" +
+            "    val narrowed = [1 as u8, 2 as u8]\n" +
+            "    val empty = []\n" +
+            "    val mixed = [Maker(n: 1), Other(n: 2)]\n" +
+            "    val ints = [1, 2, 3]\n" +
+            "    val gen = [Box(v: 1)]\n" +
+            "    0\n"
+        val hir = lower_arr_inst(src, "arr_inst_neg")
+        expect(find_let_type_kind(hir, "narrowed")).to_equal("Array(u8)")
+        expect(find_let_type_kind(hir, "empty")).to_equal("Infer")
+        expect(find_let_type_kind(hir, "mixed")).to_equal("Infer")
+        expect(find_let_type_kind(hir, "ints")).to_equal("Infer")
+        expect(find_let_type_kind(hir, "gen")).to_equal("Infer")
