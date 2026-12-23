@@ -2871,7 +2871,10 @@ fn _engine2d_draw_ir_materialize_image_damage(
         handled: true, valid: true, x: clip.x, y: clip.y,
         width: clip.width, height: clip.height, pixels: cropped)
 
-fn _engine2d_draw_ir_plain_fill(command: DrawIrCommand) -> bool:
+# Nothing here writes to a `mut` command or rectangle: a compiled call copies
+# the struct otherwise and keeps the copy
+# (seed_struct_argument_copied_when_optional_field_read_2026-12-24).
+fn _engine2d_draw_ir_plain_fill(mut command: DrawIrCommand) -> bool:
     if command.? == None:
         return false
     # Field tests first: most commands fail one, and the v4 test is a call.
@@ -2883,8 +2886,8 @@ fn _engine2d_draw_ir_plain_fill(command: DrawIrCommand) -> bool:
     not (command.fractional_geometry.is_some() or draw_ir_command_has_unsupported_v4_state(command))
 
 fn _engine2d_draw_ir_exact_plain_bounds(
-    command: DrawIrCommand, offset_x: i32, offset_y: i32,
-    active_clip: DrawIrRect, viewport_w: i32, viewport_h: i32
+    mut command: DrawIrCommand, offset_x: i32, offset_y: i32,
+    mut active_clip: DrawIrRect, viewport_w: i32, viewport_h: i32
 ) -> DrawIrRect:
     if not _engine2d_draw_ir_plain_fill(command):
         return DrawIrRect(present: false, x: 0, y: 0, width: 0, height: 0)
@@ -2906,8 +2909,8 @@ fn _engine2d_draw_ir_exact_plain_bounds(
 
 fn _engine2d_draw_ir_prove_rect_covered_slice(
     commands: [DrawIrCommand], tile_items: [i32], use_indices: bool,
-    start_index: i64, end_index: i64, target: DrawIrRect,
-    offset_x: i32, offset_y: i32, active_clip: DrawIrRect,
+    start_index: i64, end_index: i64, mut target: DrawIrRect,
+    offset_x: i32, offset_y: i32, mut active_clip: DrawIrRect,
     viewport_w: i32, viewport_h: i32, budget: i32
 ) -> Engine2dOcclusionProof:
     if target.width <= 0 or target.height <= 0:
@@ -2918,16 +2921,26 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
             covered: false, remaining: 0, overflowed: true)
     var index = start_index
     while index < end_index:
-        val command = if use_indices:
-            commands[tile_items[index]]
-        else:
-            commands[index]
-        if command.? == None:
+        # `commands[at]` in place: a `val` of it is a copy of the command.
+        val at: i64 = if use_indices: tile_items[index].to_i64() else: index
+        if commands[at].? == None:
             index += 1
             continue
-        if ((command.color >> 24) & 0xFFu32) == 0xFFu32:
+        # The exact bounds below lie inside this rectangle, so a command beside
+        # the target covers none of it. Plain numbers: the bounds are structs,
+        # and one per later command of every command was 31 MB for a frame of
+        # 120 commands where nothing frees them.
+        val left_x = offset_x.to_i64() + commands[at].x.to_i64()
+        val top_y = offset_y.to_i64() + commands[at].y.to_i64()
+        if (left_x >= target.x.to_i64() + target.width.to_i64() or
+            top_y >= target.y.to_i64() + target.height.to_i64() or
+            left_x + commands[at].width.to_i64() <= target.x.to_i64() or
+            top_y + commands[at].height.to_i64() <= target.y.to_i64()):
+            index += 1
+            continue
+        if ((commands[at].color >> 24) & 0xFFu32) == 0xFFu32:
             val occluder = _engine2d_draw_ir_exact_plain_bounds(
-                command, offset_x, offset_y, active_clip,
+                commands[at], offset_x, offset_y, active_clip,
                 viewport_w, viewport_h)
             if occluder.present:
                 val intersection = draw_ir_rect_intersection(target, occluder)
@@ -2983,8 +2996,8 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
         covered: false, remaining: budget, overflowed: false)
 
 fn _engine2d_draw_ir_prove_rect_covered(
-    commands: [DrawIrCommand], start_index: i64, target: DrawIrRect,
-    offset_x: i32, offset_y: i32, active_clip: DrawIrRect,
+    commands: [DrawIrCommand], start_index: i64, mut target: DrawIrRect,
+    offset_x: i32, offset_y: i32, mut active_clip: DrawIrRect,
     viewport_w: i32, viewport_h: i32, budget: i32
 ) -> Engine2dOcclusionProof:
     _engine2d_draw_ir_prove_rect_covered_slice(
@@ -3485,7 +3498,8 @@ class _Engine2dDrawIrLoopState:
             text_clip_owners: []
         )
 
-    me skip_if_invalid(command: DrawIrCommand, command_weight: i32) -> bool:
+    # `mut`: see `_engine2d_draw_ir_plain_fill`.
+    me skip_if_invalid(mut command: DrawIrCommand, command_weight: i32) -> bool:
         # A nil display-list element must be skipped before any field access.
         # Keep the explicit comparison: freestanding codegen has miscompiled
         # `not` in this condition position.

@@ -1,0 +1,53 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 1%
+# @tag: perf, gui, engine2d, cpu, rss
+"""A frame of many commands keeps no copy of the commands per pair.
+
+The covered check looks at every later command for each command. It copied the
+later command several times, so 120 commands kept 31 MB per frame; the SimpleOS
+desktop, whose kernel heap frees no struct, lost its memory to redraws.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/draw_ir_command_frame_memory_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use common.ui.draw_ir.{DrawIrCommand, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.nogc_sync_mut.io_runtime.{file_read}
+fn rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+fn draws(eng0: Engine2D, count: i32, frames: i64) -> i64:
+    var eng = eng0
+    var cmds: [DrawIrCommand] = []
+    var i = 0
+    while i < count:
+        cmds.push(draw_ir_rect("r", (i * 5) % 60, (i * 7) % 44, 4, 4, 0xff102030u32))
+        i = i + 1
+    val scene = draw_ir_composition("s", "s", "cpu", [
+        draw_ir_batch("root", "cpu", draw_ir_embedding_config("s", "root", 0, 0, 64, 48, 0, 1000, true), cmds)])
+    var start: i64 = 0
+    var n: i64 = 0
+    while n < frames + 5:
+        if n == 5:
+            start = rss_kb()
+        val r = engine2d_draw_ir_adv_composition_with_images(eng, scene, false, [])
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(r.pixels)
+        n = n + 1
+    (rss_kb() - start) / frames
+extern fn rt_is_jit_runtime() -> bool
+
+describe "a frame of many commands on the software lane":
+    it "keeps less than 40 KB per command":
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val eng = Engine2D.create_with_backend(64, 48, "software")
+        val few = draws(eng, 30, 60)
+        val many = draws(eng, 120, 40)
+        print "[command-memory] kept_kb_per_frame commands_30={few} commands_120={many}"
+        expect(few < 30 * 40).to_equal(true)
+        expect(many < 120 * 40).to_equal(true)
