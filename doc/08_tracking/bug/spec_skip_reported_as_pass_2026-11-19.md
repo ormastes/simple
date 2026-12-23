@@ -295,7 +295,7 @@ import path, on a host without TRACE32 and without a board. The change is on the
 
 - "No TRACE32" means that nothing answers at `T32_HW_HOST` and the port. When `T32_HW_HOST` is set, a board is expected:
   nothing skips and a missing board is red.
-- 27 cases in 40, 50, the backends and the modes are red only because the helper calls `rt_tcp_connect`, and no runtime has
+- 30 cases in 40, 50, the backends and the modes are red only because the helper calls `rt_tcp_connect`, and no runtime has
   that function. With a working connection test and no other change they would pass on `expect("skipped").to_contain("skip")`.
 - Not proposed: five checks that accept both answers of the board ("error accepted" and "accepted ok") in 13, 15 and 26, and
   one in 40. What the board must answer has to be read from its manual.
