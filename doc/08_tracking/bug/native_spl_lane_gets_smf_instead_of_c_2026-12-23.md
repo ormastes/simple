@@ -21,3 +21,8 @@ Done when the first command builds the program and the program exits with 42.
 Not known: whether the lane should be repaired or removed. No product script calls `native.spl` today.
 
 This blocks `native_spl_lane_runtime_c_legacy_value_representation_divergence`.
+
+## Investigation update (2026-12-23, lane-b28)
+
+- **Fault 2 fixed** in `src/app/compile/native.spl` (`native_cli_arg_start`): only skip `args[1]` when it equals `native.spl` or ends with `/native.spl` / `\native.spl`, with unit test `test/01_unit/app/compile/native_arg_start_spec.spl`.
+- **Fault 1 root cause corrected:** `src/compiler/80.driver/driver_api_codegen_backends.spl:24` is not writing SMF (`driver_core_compile_options_default()` sets `OutputFormat.Native` and `driver_aot_pipeline.spl:472` dispatches `backend == "c"` to `compile_to_c` before inspecting `output_format`). Instead, `native.spl` imports `compiler.driver.driver.{aot_c_file}` -> `driver_public_compile_backends.aot_c_file`, which spawns `<simple_bin> compile <path> --backend=c -o <out>`. The Rust seed (`src/compiler_rust/driver/src/cli/commands/compile_commands.rs:80-94,195-199`) has no C backend emitter (no `compile_file_to_c` in `compile.rs`) and falls through to `compile_file` (SMF, rc 0). `test/03_system/compiler/driver_api_external_facade_spec.spl:83` asserts `rt_file_read_text(out_path) ?? "" == ""`, which only passes on binary SMF bytes. Calling in-process `driver_api_codegen_backends.aot_c_file` on the tip seed also hits a pre-existing `text_to_bytes` ambiguity in `src/compiler/10.frontend/frontend_advisory_preprocess_port_v1.spl`. Status remains `OPEN` pending Fault 1 resolution (or lane retirement decision).

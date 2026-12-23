@@ -39,6 +39,10 @@ pub struct LlvmBackend {
     pub(super) cpu: TargetCpu,
     /// Enable coverage instrumentation
     pub(super) coverage_enabled: bool,
+    /// Set by the in-process JIT (`LlvmJitCompiler`) only, like Cranelift's
+    /// `CodegenBackend::jit_runtime_errors`: `a[i] = v` outside the array is a
+    /// runtime error. Objects keep the writer's false.
+    pub(in crate::codegen) jit_runtime_errors: bool,
     /// Memory-order mode of the function currently being compiled, set from
     /// its `@volatile` / `@no_reorder` attributes at the top of
     /// `compile_function` (design A.2, `asm_embedded_hal_and_dual_run.md`):
@@ -366,6 +370,7 @@ impl LlvmBackend {
                 opt_level,
                 cpu,
                 coverage_enabled: false,
+                jit_runtime_errors: false,
                 mem_order_mode: std::cell::Cell::new(0),
                 module: RefCell::new(None),
                 builder: RefCell::new(None),

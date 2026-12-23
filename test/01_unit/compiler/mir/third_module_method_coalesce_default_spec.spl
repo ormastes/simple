@@ -1,0 +1,85 @@
+"""
+## Purpose and audience
+Purpose: pin that `self.a(x) ?? self.b(x)` lowers when the methods sit in an
+`impl` block outside both the consumer and the type's own module, and that a
+default of another record owner is still rejected there.
+Audience: compiler engineers maintaining MIR null-coalesce lowering.
+"""
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+# Bug: doc/08_tracking/bug/mir_null_coalesce_third_module_method_default_2026-12-24.md
+#
+# Tier: HIR + MIR lowering run on the interpreter, on every host. It checks
+# diagnostics; it does not execute native code.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+val TMC_TYPES = "pub struct Ty:\n    span: i64\n\npub struct Other:\n    span: i64\n\npub class Low:\n    k: i64\n\nexport Ty, Other, Low\n"
+val TMC_IMPL = "impl Low:\n    me a(x: i64) -> Ty?:\n        if x == 1: return Some(Ty(span: 1))\n        None\n\n    me b(x: i64) -> Ty?:\n        if x == 2: return Some(Ty(span: 2))\n        None\n\n    me other(x: i64) -> Other?:\n        if x == 3: return Some(Other(span: 3))\n        None\n"
+val TMC_IMPORT = "use lib.q.ty.\{Ty, Other, Low\}\n"
+val TMC_MISMATCH = "null coalesce fallback does not match declared record owner"
+
+# Diagnostics of the consumer `body`. The impl block is in the types' own
+# module, or in a third one (`apart`).
+fn tmc_errors(apart: bool, body: text) -> text:
+    val logger = Logger(level: 0)
+    val names = ["lib.q.ty", "lib.q.meth", "app.q"]
+    val paths = ["lib/q/ty.spl", "lib/q/meth.spl", "app/q.spl"]
+    val third = if apart: TMC_IMPORT + "\n" + TMC_IMPL else: "pub fn unused() -> i64:\n    1\n"
+    val types = if apart: TMC_TYPES else: TMC_TYPES + "\n" + TMC_IMPL
+    val srcs = [types, third, TMC_IMPORT + "use lib.q.meth\n\n" + body]
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    var asts: [ParserModule] = []
+    for i in 0..names.len():
+        val ast = parse_full_frontend(srcs[i], paths[i], names[i], logger)
+        modules[names[i]] = ast
+        asts.push(ast)
+        sources.push(SourceFile(path: paths[i], content: srcs[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var deps: [HirModule] = []
+    var joined = ""
+    for i in 0..2:
+        var dep_lowering = hirlowering_for_module(paths[i], surfaces)
+        deps.push(dep_lowering.lower_module(asts[i]))
+        for e in dep_lowering.errors: joined = joined + "DEPHIR:" + e.message + "|"
+    var consumer_lowering = hirlowering_for_module(paths[2], surfaces)
+    val consumer_hir = consumer_lowering.lower_module(asts[2])
+    for e in consumer_lowering.errors: joined = joined + "HIR:" + e.message + "|"
+    var lowering = MirLowering.new(consumer_hir.symbols)
+    val mir = lowering.lower_module(consumer_hir, deps)
+    for e in lowering.errors: joined = joined + "MIR:" + e.message + "|"
+    if mir.functions.len() == 0: joined = joined + "no lowered functions|"
+    joined
+
+val TMC_PARAM = "pub fn pick(l: Low, x: i64) -> Ty?:\n    l.a(x) ?? l.b(x)\n"
+val TMC_SELF_CHAIN = "impl Low:\n    me three(x: i64) -> Ty?:\n        self.a(x) ?? self.b(x) ?? self.a(x + 1)\n"
+val TMC_OTHER_OWNER = "pub fn pick(l: Low, x: i64) -> i64:\n    val found = l.a(x) ?? l.other(x)\n    found.span\n"
+
+describe "optional method default whose impl is in a third module":
+    it "lowers when the impl sits beside the type":
+        expect(tmc_errors(false, TMC_PARAM)).to_equal("")
+
+    it "lowers for a parameter receiver when the impl sits in a third module":
+        expect(tmc_errors(true, TMC_PARAM)).to_equal("")
+
+    it "lowers a chain on self when the impl sits in a third module":
+        expect(tmc_errors(true, TMC_SELF_CHAIN)).to_equal("")
+
+    it "still rejects a default of another record owner":
+        expect(tmc_errors(false, TMC_OTHER_OWNER)).to_contain(TMC_MISMATCH)
+        expect(tmc_errors(true, TMC_OTHER_OWNER)).to_contain(TMC_MISMATCH)

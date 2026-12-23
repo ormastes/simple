@@ -1,0 +1,90 @@
+#!/bin/sh
+# Executes slot_cases.spl on a 64-bit host and on 32-bit QEMU (ARMv7-A and
+# RISC-V 32); the 32-bit runs once with a raw and once with a tagging allocator.
+# The v- lanes do the same with value_cases.spl (arrays, enums, optionals, closures).
+#
+#   SIMPLE_BIN=<self-hosted simple with LLVM> sh test/fixtures/compiler/llvm_32bit_slots/run.shs
+#
+# Env: OUT (default build/verify/llvm-32bit-slots), CLANG, LLD, QEMU_ARM,
+#      QEMU_RISCV32, SIMPLE_LLVM_PATH, LANES (default: all six).
+# A run counts only with every check of its case file: 58 (slot_cases), 21 (value_cases).
+# Last stdout line:
+#   PASS - <n> run(s) executed, 0 failed     exit 0
+#   FAIL - ...                               exit 1
+#   ERROR - nothing was checked (<reason>)   exit 2
+set -u
+err() { echo "ERROR - nothing was checked ($*)"; exit 2; }
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$HERE/../../../.." && pwd)
+cd "$ROOT" || err "no repository root"
+[ -x "${SIMPLE_BIN:-}" ] || err "SIMPLE_BIN is not an executable"
+CLANG=${CLANG:-$(command -v clang-23 || command -v clang)}
+LLD=${LLD:-$(command -v ld.lld-23 || command -v ld.lld)}
+QEMU_ARM=${QEMU_ARM:-$(command -v qemu-system-arm)}
+QEMU_RISCV32=${QEMU_RISCV32:-$(command -v qemu-system-riscv32)}
+LANES=${LANES:-host arm rv32 v-host v-arm v-rv32}
+OUT=${OUT:-$ROOT/build/verify/llvm-32bit-slots}
+SRC=${HERE#"$ROOT"/}
+for tool in "$CLANG" "$LLD" "$QEMU_ARM" "$QEMU_RISCV32"; do
+    [ -x "$tool" ] || err "clang, ld.lld, qemu-system-arm or qemu-system-riscv32 is missing"
+done
+mkdir -p "$OUT" || err "cannot create $OUT"
+cat > "$OUT/link.ld" <<'LD'
+ENTRY(_start)
+SECTIONS { . = BASE; .text : { KEEP(*(.text.start)) *(.text*) } .rodata : { *(.rodata*) } .data : { *(.data*) } .bss : { *(.bss*) *(COMMON) } }
+LD
+runs=0; bad=""
+
+for lane in $LANES; do
+    entry=$SRC/slot_cases.spl; harness=$SRC/slot_harness.c; sources="--source $SRC"; kind=${lane#v-}
+    checks=58
+    [ "$kind" = "$lane" ] || { entry=$SRC/value_cases.spl; harness=$SRC/value_runtime.c; checks=21; }
+    expected=$(printf 'SLOT checks=%016x failures=%016x' $checks 0)
+    case $kind in
+        host)  triple=$(uname -m)-unknown-none; cflags=""; ld=""; base="" ;;
+        arm)  triple=armv7-unknown-none-eabi; cflags="--target=armv7-none-eabi -marm -mfloat-abi=soft"; base=0x40010000
+               qemu="$QEMU_ARM -machine virt -cpu cortex-a15" ;;
+        rv32)  triple=riscv32-unknown-none; cflags="--target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32"; base=0x80000000
+               qemu="$QEMU_RISCV32 -machine virt -bios none" ;;
+        *) err "unknown lane $lane" ;;
+    esac
+    obj=$OUT/$lane.o
+    rm -f "$obj"
+    SIMPLE_LIB="$ROOT/src" "$SIMPLE_BIN" native-build --backend llvm $sources --entry-closure \
+        --entry "$entry" --target "$triple" --emit-object --no-mangle --threads 3 \
+        --cache-dir "$OUT/cache-$lane" -o "$obj" >"$OUT/$lane.build.log" 2>&1
+    if [ ! -s "$obj" ]; then
+        echo "$lane: compile FAILED: $(grep -iE 'error:' "$OUT/$lane.build.log" | head -1 | cut -c1-240)"
+        bad="$bad $lane-compile"; continue
+    fi
+    # The hosted allocator never tags; 64-bit constructors store through its result as is.
+    tags="0 1"; [ "$kind" = host ] && tags=0
+    for tag in $tags; do
+        name=$lane-tag$tag; exe=$OUT/$name.elf; log=$OUT/$name.log; rm -f "$exe"
+        if [ "$kind" = host ]; then
+            "$CLANG" -O1 -DSLOT_TAG=$tag "$harness" "$obj" -o "$exe" >"$log" 2>&1
+        else
+            "$CLANG" $cflags -O1 -ffreestanding -fno-builtin -nostdlib -DSLOT_TAG=$tag \
+                -c "$harness" -o "$OUT/$name.h.o" >"$log" 2>&1 &&
+            "$LLD" --gc-sections -T "$OUT/link.ld" --defsym=BASE=$base "$OUT/$name.h.o" "$obj" -o "$exe" >>"$log" 2>&1
+        fi
+        if [ ! -s "$exe" ]; then
+            echo "$name: link FAILED: $(head -3 "$log" | tr '\n' ' ')"; bad="$bad $name-link"; continue
+        fi
+        if [ "$kind" = host ]; then
+            timeout 20 "$exe" >"$log" 2>&1; rc=$?
+        else
+            timeout 20 $qemu -m 128M -nographic -monitor none -serial none -semihosting-config enable=on,target=native \
+                -kernel "$exe" >"$log" 2>&1 </dev/null; rc=$?
+        fi
+        runs=$((runs + 1))
+        summary=$(grep '^SLOT checks=' "$log" || echo "no summary line")
+        echo "$name: rc=$rc $summary"
+        if [ "$rc" -ne 0 ] || ! grep -qxF "$expected" "$log"; then
+            grep '^SLOT FAIL' "$log" | head -40; bad="$bad $name"
+        fi
+    done
+done
+[ -z "$bad" ] || { echo "FAIL - $runs run(s) executed, failed:$bad"; exit 1; }
+[ "$runs" -gt 0 ] || err "no lane ran"
+echo "PASS - $runs run(s) executed, 0 failed"

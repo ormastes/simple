@@ -14,7 +14,7 @@ use std.common.crypto.sha256.{sha256_text}
 use nogc_sync_mut.database.pure_sql.schema.{
     PureColumnTypeV1, PureColumnSchemaV1, PureTableSchemaV1, _pure_column_type_v1_from_sql_name
 }
-use nogc_sync_mut.db.dbfs_engine.sql_parser.{
+use nogc_sync_mut.db.dbfs_engine.sql_parser.{sql_parameter_count, 
     sql_parse, sql_split_statements, SqlStmtKind, SqlExpr, SqlColumnType, SqlColumnDef,
     SqlInsert, SqlUpdate, SqlDelete, SqlCreateTable, SqlDdl, SqlStatement
 }
@@ -28,6 +28,7 @@ use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
 use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.*
 use nogc_sync_mut.database.pure_sql._PureDatabase.expression.*
 use nogc_sync_mut.database.pure_sql._PureDatabase.select_plan.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.parameter_types.{_parameter_types}
 use nogc_sync_mut.database.pure_sql._PureDatabase.disk_format.*
 use nogc_sync_mut.database.pure_sql._PureDatabase.bitmap_filter.{
     PureDatabaseBitmapReducerV1, PureDatabaseBitmapReduceOwnedV1,
@@ -690,7 +691,7 @@ class PureDatabase:
             return Err(_refused(sql, "query() requires SELECT"))
         val sel = prepared.stmt.select!
         val at = _store_find(self._store, sel.from_table)
-        val run = _PureSelectRun(plan: "unavailable", examined: -1, bitmap: bitmap, columns: [])
+        val run = _PureSelectRun(plan: "unavailable", examined: -1, bitmap: bitmap, columns: [], column_types: [])
         # The last parameterless result per table, until anything is written.
         if params.len() == 0 and at >= 0:
             val table = self._store.tables[at]
@@ -699,6 +700,7 @@ class PureDatabase:
                 run.examined = 0
                 if val Some(filter) = bitmap: filter.reason = "select-result-cache-hit"
                 run.columns = table.cached_columns
+                run.column_types = table.cached_types
                 self._observed = Some(run)
                 return Ok(table.cached_rows)
         val rows = _run_select(self._store, sel, params, run)?
@@ -709,11 +711,24 @@ class PureDatabase:
             table.cached_version = self._store.version
             table.cached_rows = rows
             table.cached_columns = run.columns
+            table.cached_types = run.column_types
         Ok(rows)
+
+    # Type of each `$n` as the columns it meets declare it; None if nothing does.
+    me parameter_types(sql: text) -> [PureColumnTypeV1?]:
+        val count = sql_parameter_count(sql)
+        if count == 0 or count > 65535: return []
+        match self._prepare(sql):
+            Ok(prepared): _parameter_types(self._store, prepared.stmt, count)
+            Err(_): []
 
     # Output column names of the last successful query, also when it had no rows.
     fn last_columns() -> [text]:
         if val Some(run) = self._observed: run.columns else: []
+
+    # Their declared types; None for a computed column.
+    fn last_column_types() -> [PureColumnTypeV1?]:
+        if val Some(run) = self._observed: run.column_types else: []
 
     # Rows, how they were found, whether from the result cache, and how many
     # base rows were examined (-1 for joins, which have several inputs).

@@ -1,6 +1,6 @@
 # A compiled compiler stores garbage in omitted struct fields that have a default
 
-- **Status:** open (fixed in source; see Evidence)
+- **Status:** VERIFICATION PENDING (fixed in source at `switch_operators_calls.spl:8373-8376`; awaiting rebuilt Stage-2 run of `check-simple-core-runtime-smoke.shs`)
 - **Severity:** P1 (silent wrong code)
 - **Component:** `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`
 

@@ -1023,6 +1023,7 @@ pub(crate) fn try_exec_fast_fn(
     // parameters) before evaluating entry arguments, matching `bind_args` and
     // preventing the `!all_scalar` fallback to `exec_function_with_values`
     // (which has no AST `arg_exprs`) from silently coercing literal non-bools.
+    super::reject_accessor_args(&func.name, &func.params, args, env, classes, enums)?;
     super::reject_typed_literal_args_for_slice(&func.params, args)
         .map_err(|e| super::name_callee(e, func))?;
 

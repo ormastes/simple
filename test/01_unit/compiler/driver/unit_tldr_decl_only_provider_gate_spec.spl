@@ -1,0 +1,55 @@
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23`.
+
+A TLDR summary-bound provider with only `const`, `enum`, `trait`, or `impl`
+declarations has no `class`/`struct`/`unit` entry in
+`unit_tldr_required_nominals_v1`, yet its summary surface still has non-zero
+declaration counts (`impls`, `composite_values`, `constant_values`,
+`enum_values`, `trait_values`). `driver_hir_pipeline_lowering.spl` must treat
+those providers identically across the fpt2 skip guard, the vanished-entry
+fallback, and the final `unit_tldr_required_hir_error_v1` gate.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_nominals_v1, unit_tldr_required_hir_error_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1}
+use compiler.hir.hir_types.{HirModule}
+use test.helpers.lowering_harness.{lower_hir_checked}
+
+describe "unit TLDR decl-only provider gate":
+    it "fails closed when a decl-only provider (const/enum/trait) has no HIR module":
+        step("Build summary rows for a provider with only const, enum, and trait declarations")
+        val source = "pub val ANSWER: i64 = 42\npub enum Kind:\n    A\n    B\npub trait Marker:\n    fn tag() -> i64\n"
+        val rows = tldr_summary_entries_v1("pkg.decls", source)
+        val required_nominals = unit_tldr_required_nominals_v1(rows)
+        expect(required_nominals.len()).to_equal(0)
+        val surface = module_surface_from_tldr_v1("pkg.decls", rows).unwrap()
+        expect(surface.constant_values.len() > 0 or surface.enum_values.len() > 0 or surface.trait_values.len() > 0).to_equal(true)
+        step("Final gate rejects the path even when its required nominal list is empty")
+        val owner_path = "src/pkg/decls.spl"
+        var req: Dict<text, [text]> = {}
+        req[owner_path] = []
+        val empty_mods: Dict<text, HirModule> = {}
+        val err = unit_tldr_required_hir_error_v1(req, empty_mods)
+        expect(err.contains("E-UNIT-TLDR-PROVIDER-METADATA")).to_equal(true)
+        expect(err.contains(owner_path)).to_equal(true)
+        step("Final gate accepts the path once real provider HIR is present")
+        var lowered = lower_hir_checked(source, owner_path, 0)
+        lowered.path = owner_path
+        var present: Dict<text, HirModule> = {}
+        present["pkg.decls"] = lowered
+        expect(unit_tldr_required_hir_error_v1(req, present)).to_equal("")
+
+    it "uses one predicate across fpt2 skip, vanished-entry fallback, and final gate":
+        step("Check driver_hir_pipeline_lowering.spl wires _unit_tldr_decl_counts_need_hir_v1 to all three sites")
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(src.contains("fn _unit_tldr_decl_counts_need_hir_v1(")).to_equal(true)
+        expect(src.contains("if ir_shm_fpt2_active and not surf_needs_hir and")).to_equal(true)
+        expect(src.contains("val provider_needs_hir = self.unit_tldr_required_nominals_v1.contains_key(source.path) or surf_needs_hir")).to_equal(true)
+        expect(src.contains("unit_tldr_decl_required_paths[source.path] = []")).to_equal(true)
+        expect(src.contains("hir_unit_entry_vanished = provider_needs_hir and")).to_equal(true)
+        expect(src.contains("for decl_path in unit_tldr_decl_required_paths.keys():")).to_equal(true)

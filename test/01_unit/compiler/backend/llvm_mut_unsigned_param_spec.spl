@@ -1,0 +1,179 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/class_def.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl
+# @req REQ-SSPEC-UNIT
+"""
+# LLVM `mut` unsigned pointer parameters zero-extend on load
+
+A `mut u8`, `mut u16`, `mut u32`, or `mut u64` parameter arrives as an opaque
+`ptr` whose pointee unsignedness was previously dropped by `translate_load`
+(which only consulted `alloca_elem_unsigned`, populated by `Alloc`). This
+spec verifies that `MirToLlvm` records the pointee unsigned bit beside
+`gep_element_types_by_name`, propagates it across Copy/Move/GEP/cast, clears
+it between functions, and emits `zext`/`udiv` for unsigned pointees while
+keeping `sext`/`sdiv` for signed pointees.
+"""
+use std.spec.{describe, it, expect}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+
+fn mut_param_load_cast_ir(elem_type: MirType, target: CodegenTarget = CodegenTarget.X86_64, alias: bool = false, move_alias: bool = false, gep_step: bool = false) -> text:
+    var instructions: [MirInst] = []
+    var ptr_local = LocalId(id: 1)
+    if alias:
+        ptr_local = LocalId(id: 4)
+        if move_alias:
+            instructions.push(MirInst(kind: MirInstKind.Move(ptr_local, LocalId(id: 1)), span: nil))
+        else:
+            instructions.push(MirInst(kind: MirInstKind.Copy(ptr_local, LocalId(id: 1)), span: nil))
+    if gep_step:
+        val next_ptr = LocalId(id: 5)
+        instructions.push(MirInst(kind: MirInstKind.GetElementPtr(next_ptr,
+            MirOperand(kind: MirOperandKind.Copy(ptr_local)),
+            [MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))]), span: nil))
+        ptr_local = next_ptr
+    instructions.push(MirInst(kind: MirInstKind.Load(LocalId(id: 2),
+        MirOperand(kind: MirOperandKind.Copy(ptr_local))), span: nil))
+    instructions.push(MirInst(kind: MirInstKind.Cast(LocalId(id: 3),
+        MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2))), MirType.i64()), span: nil))
+    var locals = [
+        MirLocal(id: LocalId(id: 0), name: Some("ret"), type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false),
+        MirLocal(id: LocalId(id: 1), name: Some("x"), type_: MirType.ptr(elem_type, true), kind: LocalKind.Arg(0), is_ghost: false),
+        MirLocal(id: LocalId(id: 2), name: Some("val"), type_: elem_type, kind: LocalKind.Temp, is_ghost: false),
+        MirLocal(id: LocalId(id: 3), name: Some("wide"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+    ]
+    if alias:
+        locals.push(MirLocal(id: LocalId(id: 4), name: Some("p_alias"), type_: MirType.ptr(elem_type, true), kind: LocalKind.Temp, is_ghost: false))
+    if gep_step:
+        locals.push(MirLocal(id: LocalId(id: 5), name: Some("p_gep"), type_: MirType.ptr(elem_type, true), kind: LocalKind.Temp, is_ghost: false))
+    val body = MirBody(
+        name: "read_mut_param",
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: instructions,
+            terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 3))))))],
+        locals: locals,
+        arg_count: 1,
+        return_ty: MirType.i64()
+    )
+    var translator = MirToLlvm.create("test.mut_unsigned_param", target, nil)
+    translator.translate_function("read_mut_param", body, Span.empty())
+    expect(translator.codegen_errors.len()).to_equal(0)
+    translator.builder.build()
+
+fn mut_param_div_ir(elem_type: MirType) -> text:
+    val body = MirBody(
+        name: "div_mut_param",
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: [
+                MirInst(kind: MirInstKind.Load(LocalId(id: 2),
+                    MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1)))), span: nil),
+                MirInst(kind: MirInstKind.BinOp(LocalId(id: 3), MirBinOp.Div,
+                    MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2))),
+                    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(2), elem_type))), span: nil)
+            ],
+            terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 3))))))],
+        locals: [
+            MirLocal(id: LocalId(id: 0), name: Some("ret"), type_: elem_type, kind: LocalKind.Return, is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("x"), type_: MirType.ptr(elem_type, true), kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: LocalId(id: 2), name: Some("val"), type_: elem_type, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 3), name: Some("q"), type_: elem_type, kind: LocalKind.Temp, is_ghost: false)
+        ],
+        arg_count: 1,
+        return_ty: elem_type
+    )
+    var translator = MirToLlvm.create("test.mut_unsigned_div", CodegenTarget.X86_64, nil)
+    translator.translate_function("div_mut_param", body, Span.empty())
+    expect(translator.codegen_errors.len()).to_equal(0)
+    translator.builder.build()
+
+describe "LLVM mut unsigned pointer parameters":
+    it "zero-extends mut u8, mut u16, and mut u32 loads widened to i64":
+        val types = [MirType(kind: MirTypeKind.U8), MirType(kind: MirTypeKind.U16), MirType(kind: MirTypeKind.U32)]
+        val widths = ["i8", "i16", "i32"]
+        var i = 0
+        while i < types.len():
+            val ir = mut_param_load_cast_ir(types[i])
+            val w = widths[i]
+            expect(ir).to_contain("load {w}, ptr %l1")
+            expect(ir).to_contain("zext {w} %l2 to i64")
+            expect(ir.contains("sext {w} %l2 to i64")).to_equal(false)
+            i = i + 1
+
+    it "keeps sign-extension for mut i8, mut i16, and mut i32 parameters":
+        val types = [MirType(kind: MirTypeKind.I8), MirType(kind: MirTypeKind.I16), MirType(kind: MirTypeKind.I32)]
+        val widths = ["i8", "i16", "i32"]
+        var i = 0
+        while i < types.len():
+            val ir = mut_param_load_cast_ir(types[i])
+            val w = widths[i]
+            expect(ir).to_contain("load {w}, ptr %l1")
+            expect(ir).to_contain("sext {w} %l2 to i64")
+            expect(ir.contains("zext {w} %l2 to i64")).to_equal(false)
+            i = i + 1
+
+    it "emits unsigned division for mut u8, u16, u32, and u64 parameters":
+        val types = [MirType(kind: MirTypeKind.U8), MirType(kind: MirTypeKind.U16),
+            MirType(kind: MirTypeKind.U32), MirType(kind: MirTypeKind.U64)]
+        val widths = ["i8", "i16", "i32", "i64"]
+        var i = 0
+        while i < types.len():
+            val ir = mut_param_div_ir(types[i])
+            val w = widths[i]
+            expect(ir).to_contain("udiv {w}")
+            expect(ir.contains("sdiv {w}")).to_equal(false)
+            i = i + 1
+
+    it "emits signed division for mut i8 and mut i64 parameters":
+        val ir8 = mut_param_div_ir(MirType(kind: MirTypeKind.I8))
+        expect(ir8).to_contain("sdiv i8")
+        expect(ir8.contains("udiv i8")).to_equal(false)
+        val ir64 = mut_param_div_ir(MirType.i64())
+        expect(ir64).to_contain("sdiv i64")
+        expect(ir64.contains("udiv i64")).to_equal(false)
+
+    it "preserves unsigned pointee bit across Copy, Move, and single-index GEP":
+        val u8_ty = MirType(kind: MirTypeKind.U8)
+        for ir in [
+            mut_param_load_cast_ir(u8_ty, CodegenTarget.X86_64, true, false, false),
+            mut_param_load_cast_ir(u8_ty, CodegenTarget.X86_64, true, true, false),
+            mut_param_load_cast_ir(u8_ty, CodegenTarget.X86_64, false, false, true)
+        ]:
+            expect(ir).to_contain("zext i8 %l2 to i64")
+            expect(ir.contains("sext i8 %l2 to i64")).to_equal(false)
+
+    it "clears unsigned pointee metadata between functions":
+        var translator = MirToLlvm.create("test.mut_unsigned_reset", CodegenTarget.X86_64, nil)
+        val u8_ty = MirType(kind: MirTypeKind.U8)
+        val body_u8 = MirBody(
+            name: "first",
+            blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+                instructions: [MirInst(kind: MirInstKind.Load(LocalId(id: 2),
+                    MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1)))), span: nil)],
+                terminator: MirTerminator.Ret(nil))],
+            locals: [
+                MirLocal(id: LocalId(id: 1), name: Some("x"), type_: MirType.ptr(u8_ty, true), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("v"), type_: u8_ty, kind: LocalKind.Temp, is_ghost: false)
+            ],
+            arg_count: 1,
+            return_ty: MirType.unit()
+        )
+        translator.translate_function("first", body_u8, Span.empty())
+        expect(translator.gep_element_unsigned_for_value("%l1")).to_equal(true)
+        translator.begin_function_translation("second")
+        expect(translator.gep_element_unsigned_for_value("%l1")).to_equal(false)
+
+    it "updates unsigned pointee bit on pointer bitcast and cast":
+        var translator = MirToLlvm.create("test.mut_unsigned_cast", CodegenTarget.X86_64, nil)
+        translator.remember_gep_pointer_type(1, MirType.ptr(MirType(kind: MirTypeKind.U8), true))
+        expect(translator.gep_element_unsigned_for_value("%l1")).to_equal(true)
+        translator.llvm_bitcast_impl(LocalId(id: 1),
+            MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))),
+            MirType.ptr(MirType(kind: MirTypeKind.I8), true))
+        expect(translator.gep_element_unsigned_for_value("%l1")).to_equal(false)
+        translator.llvm_cast_impl(LocalId(id: 2),
+            MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))),
+            MirType.ptr(MirType(kind: MirTypeKind.U16), true))
+        expect(translator.gep_element_unsigned_for_value("%l2")).to_equal(true)

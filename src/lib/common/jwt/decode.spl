@@ -1,9 +1,11 @@
 # JWT Decode — split a JWT token and decode its JSON payload.
 #
-# Provides: split_token, json_decode, json_parse_object, json_parse_unique_object, json_value_plain_text.
+# Provides: split_token, json_check_no_crit, json_audience_has, json_check_text_members, json_decode, json_parse_claims, json_parse_object,
+# json_parse_unique_object, json_value_plain_text, jwt_require_header_alg.
+use std.common.base_encoding.base64.{base64url_decode_strict}
 use std.common.json.parser.{json_parse_limits_default}
 use std.common.json.tokenizer.{json_tokenize}
-use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_serialize, json_value_text_or, json_value_type}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_field, json_value_has, json_value_items, json_value_serialize, json_value_text_or, json_value_type}
 
 # Split a JWT token string into its three dot-separated parts.
 # Returns [header_b64, payload_b64, signature_b64].
@@ -28,20 +30,102 @@ pub fn json_parse_unique_object(json: text) -> Result<JsonValue, text>:
 pub fn json_value_plain_text(value: JsonValue) -> text:
     json_value_text_or(value, json_value_serialize(value))
 
+# Refuses a member of `value` in `names` that is there but is no string, or
+# holds a NUL character (a program in C would see another, shorter name).
+pub fn json_check_text_members(value: JsonValue, names: [text]) -> Result<(), text>:
+    for name in names:
+        if json_value_has(value, name):
+            val member = json_value_field(value, name)
+            if json_value_type(member) != "string":
+                return Err("{name} is not a string")
+            if json_value_text_or(member, "").contains("\0"):
+                return Err("{name} has a NUL character")
+    Ok(())
+
+# Refuses a token header with a `crit` member of any value: the reader must know
+# every extension that it names (RFC 7515, section 4.1.11), and we know none.
+pub fn json_check_no_crit(header_json: text) -> Result<(), text>:
+    if json_value_has(json_parse_unique_object(header_json)?, "crit"):
+        return Err("JWT header has crit, and no critical extension is known")
+    Ok(())
+
 # The members of a JSON object as (name, value) text pairs; empty when
 # json_parse_unique_object refuses it. The members of nested values are not in the list.
 pub fn json_parse_object(json: text) -> [(text, text)]:
-    var pairs: [(text, text)] = []
     val parsed = json_parse_unique_object(json)
     if parsed.is_err():
-        return pairs
-    match parsed.unwrap():
+        return []
+    _object_pairs(parsed.unwrap())
+
+fn _object_pairs(value: JsonValue) -> [(text, text)]:
+    var pairs: [(text, text)] = []
+    match value:
         case Object(keys, values):
             for i in 0..keys.len():
                 pairs.push((keys[i], json_value_plain_text(values[i])))
         case _: pass_do_nothing
     pairs
 
+# The claims of a token, as json_parse_object gives them. Refused: a registered
+# claim of another JSON type than RFC 7519 section 4.1 says (iss, sub, jti:
+# string; exp, nbf, iat: number; aud: string or list of strings). The pairs
+# hold only text, so a null or a quoted number must be found here.
+pub fn json_parse_claims(json: text) -> Result<[(text, text)], text>:
+    val parsed = json_parse_unique_object(json)
+    if parsed.is_err():
+        return Err("claims are not a JSON object with unique names")
+    val value = parsed.unwrap()
+    match json_check_text_members(value, ["iss", "sub", "jti"]):
+        Ok(_): pass_do_nothing
+        Err(reason): return Err("claim " + reason)
+    for name in ["exp", "nbf", "iat"]:
+        if json_value_has(value, name) and json_value_type(json_value_field(value, name)) != "number":
+            return Err("claim {name} is not a number of seconds")
+    if json_value_has(value, "aud") and not _is_audience(json_value_field(value, "aud")):
+        return Err("claim aud is not a string or a list of strings")
+    Ok(_object_pairs(value))
+
+# True when the aud claim is `expected` or a list that holds it (RFC 7519, section 4.1.3).
+@allow(primitive_api)  # reason: a yes/no answer about a JSON text
+pub fn json_audience_has(json: text, expected: text) -> bool:
+    match json_parse_unique_object(json):
+        Ok(value):
+            val audience = json_value_field(value, "aud")
+            if json_value_type(audience) == "string":
+                return json_value_text_or(audience, "") == expected
+            for entry in json_value_items(audience):
+                if json_value_type(entry) == "string" and json_value_text_or(entry, "") == expected:
+                    return true
+            false
+        Err(_): false
+
+fn _is_audience(value: JsonValue) -> bool:
+    if json_value_type(value) == "string":
+        return true
+    for item in json_value_items(value):
+        if json_value_type(item) != "string":
+            return false
+    json_value_type(value) == "array"
+
 # Alias for json_parse_object — used by auth_middleware.
 fn json_decode(json: text) -> [(text, text)]:
     json_parse_object(json)
+
+# Refuse a JWT header whose JSON is invalid, has duplicate or \u-escaped names,
+# lacks a string `alg`, or names any algorithm other than `expected_alg`
+# (including "none"), or has `crit`.
+pub fn jwt_require_header_alg(header_b64: text, expected_alg: text) -> Result<(), text>:
+    val header_json = base64url_decode_strict(header_b64).unwrap_or("")
+    val header = json_parse_unique_object(header_json)
+    if header.is_err():
+        return Err("invalid JWT header: " + header.unwrap_err())
+    val obj = header.unwrap()
+    if not json_value_has(obj, "alg"):
+        return Err("invalid JWT header: missing alg")
+    val alg_val = json_value_field(obj, "alg")
+    if json_value_type(alg_val) != "string":
+        return Err("invalid JWT header: alg is not a string")
+    val alg = json_value_text_or(alg_val, "")
+    if alg != expected_alg:
+        return Err("JWT alg mismatch: expected {expected_alg}, got {alg}")
+    json_check_no_crit(header_json)
