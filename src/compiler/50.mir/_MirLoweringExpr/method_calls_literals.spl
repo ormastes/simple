@@ -44,7 +44,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.blocks.value.BlockValue
 use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirMutRefArgWriteback, MirMutRefArgPrepared, MirMethodCallOperands}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_scalar_trait_owner_key_v1, mir_trait_dispatch_identity}
-use compiler.mir.mir_lowering_stmts.{mir_expr_kind_is_place, mir_mut_ref_primitive_inner_v1}
+use compiler.mir.mir_lowering_stmts.{list_element_needs_type_v1, mir_expr_kind_is_place, mir_mut_ref_primitive_inner_v1}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.mir_instruction_support.{GpuBarrierScope, GpuMemoryScope}
 use std.io_runtime.{env_get_opt}
@@ -8270,6 +8270,7 @@ impl MirLowering:
         var inferred_element_hir = HirType(kind: HirTypeKind.Error, span: Span.empty())
         var complete_element_hir = true
         var observed_element_hir = false
+        var shaped_element = false
         # Bug (array-of-structs field misread): `pts[i].y` on
         # `[Point(x:1,y:2), Point(x:3,y:4)]` always read field 0 (x) no
         # matter which field name was requested, because reading an array
@@ -8381,6 +8382,7 @@ impl MirLowering:
                                     if self.symbols.symbol_name_scalar_raw(nv_sym.id) == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
                                 case _: ()
                         case _: ()
+                    if list_element_needs_type_v1(current_hir): shaped_element = true
                     match current_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                             complete_element_hir = false
@@ -8433,8 +8435,9 @@ impl MirLowering:
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
-            elif slot.kind == HirTypeKind.Any:
+            elif slot.kind == HirTypeKind.Any and elements.len() > 0 and not complete_element_hir and not shaped_element:
                 # `[true, 1, "x"]` in a `list`: elements of any kind, not of the first one's.
+                # Elements of one kind keep it: a tuple or option is read by its type.
                 # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
                 elem_type = MirType.i64()
                 inferred_element_hir = slot
