@@ -64,11 +64,31 @@ if [ "$host" = linux ] || [ "$host" = freebsd ]; then
             runtime_wire_hex:rt_wire_to_hex runtime_wire_hex:rt_hex_to_wire; do
         source=${pair%%:*}; symbol=${pair#*:}
         [ -f "$TMP_DIR/$source.o" ] ||
-            "$HOST_CC" -c -w -I"$ROOT_DIR/src/runtime" -I"$ROOT_DIR/src/runtime/platform" \
+            "$HOST_CC" "$@" -c -w -I"$ROOT_DIR/src/runtime/platform" \
                 "$ROOT_DIR/src/runtime/$source.c" -o "$TMP_DIR/$source.o"
         "$HOST_NM" "$TMP_DIR/$source.o" | grep -q " W $symbol\$" || {
             echo "FAIL: $symbol in $source.c is not weak; it would replace the one of the hosted TLS provider" >&2
             exit 1
+        }
+    done
+    # Link as the web server build does: runtime objects, the program, then the
+    # provider object and libcrypto, with muldefs. The self check needs the real
+    # decryption, so it fails when a copy of the runtime wins. With the provider
+    # only in an archive the answer differs per linker; see
+    # doc/08_tracking/bug/weak_runtime_twins_not_in_every_link_2026-12-23.md.
+    "$HOST_CC" "$@" -c -w "$ROOT_DIR/src/runtime/runtime_memtrack.c" -o "$TMP_DIR/runtime_memtrack.o"
+    linkers=lld
+    ! command -v mold >/dev/null 2>&1 || linkers="lld mold"
+    for linker in $linkers; do
+        "$HOST_CC" "$@" -fuse-ld="$linker" -Wl,-z,muldefs -Wl,--gc-sections \
+            "$TMP_DIR/runtime.o" "$TMP_DIR/runtime_wire_hex.o" "$TMP_DIR/runtime_memtrack.o" \
+            "$ROOT_DIR/test/01_unit/runtime/runtime_tls_hosted_selfcheck.c" \
+            "$TMP_DIR/provider.o" "$CRYPTO_PROVIDER" -lm -lpthread \
+            -Wl,-rpath,"$(dirname -- "$CRYPTO_PROVIDER")" -o "$TMP_DIR/selfcheck-$linker" || {
+            echo "FAIL: the form of the web server link does not link with $linker" >&2; exit 1;
+        }
+        "$TMP_DIR/selfcheck-$linker" 2>/dev/null || {
+            echo "FAIL: with $linker a copy of the runtime replaces the hosted TLS provider" >&2; exit 1;
         }
     done
 fi
