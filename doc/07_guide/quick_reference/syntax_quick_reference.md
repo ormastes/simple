@@ -1258,6 +1258,17 @@ _.items.any(_ > 3)                   # outer: \__p0: __p0.items.any(INNER)
                                      # inner: \__p0: __p0 > 3
 ```
 
+A bare `_` or `_1` argument belongs to the call around it, and without one to
+the `val` or `var`; an expression with a placeholder is a callback at its own
+argument. Parameter types never decide. `apply(_1, 4)` passes no callback:
+write `apply(\x: x, 4)`.
+
+```text
+show(dbl(_1), 5)                     # show(\__p0: dbl(__p0), 5)
+show(dbl(_1 + 1), 5)                 # show(dbl(\__p0: __p0 + 1), 5)
+val f = _1 * 2                       # val f = \__p0: __p0 * 2
+```
+
 ### Method Reference
 
 ```text
