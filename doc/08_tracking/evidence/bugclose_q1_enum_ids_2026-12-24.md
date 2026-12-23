@@ -36,7 +36,8 @@ Five neighbouring backend specs pass with the fix (2/2, 6/6, 1/1, 1/1, 15/15). T
 
 ## Limits
 
-- No Stage 2 with the fix exists yet: no compiler binary and no SimpleOS kernel was used.
+- No Stage 2 with the fix exists yet: no compiler binary and no SimpleOS kernel was used. The row stays
+  `verification_pending` until one passes.
 - These guests are bare programs in QEMU, not real-firmware or board evidence.
 - The IR of the probe is one module without optimization passes of the driver.
 - The boot runtimes lack functions this probe needs; that is the simple-os row
