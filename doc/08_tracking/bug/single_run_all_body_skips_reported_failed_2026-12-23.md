@@ -21,10 +21,18 @@ The test daemon has a copy of both rules (`single_spec_parse.spl`, `single_spec_
 The marker is counted. A file is skipped when nothing passed, failed or was dropped, and the number of executed examples
 is 0 or equal to the number of skipped ones. A file with a skipped and a failed example now also shows "1 skipped".
 
+The verdict line of the child must be there. Without it a file is never skipped: a skip followed by a top-level `exit(0)`
+used to hide the examples behind it. A passed example followed by `exit(0)` still hides them, see
+`test_file_without_verdict_line_reads_as_pass_2026-12-23`.
+
 ## Checked
 
 Rust seed, linux aarch64. `body_skipped_single_run_spec.spl` 3/3 and `body_skipped_daemon_result_spec.spl` 3/3; on the
 code before the fix 1/3 and 2/3. Both include a file with nothing executed and nothing skipped: it still fails.
+
+With the cases for the missing verdict line: 5/5 and 7/7. With the first version of the fix, which accepted a missing
+line, 4/5 and 4/7. Of 14 other specs of the runner 8 are green; the other 6 fail the
+same cases with both versions.
 
 ## Seen next to it, not repaired
 
