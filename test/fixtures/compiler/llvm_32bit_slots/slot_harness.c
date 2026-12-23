@@ -88,6 +88,7 @@ void *rt_alloc_ptrmap(int64_t size, int64_t map) { (void)map; return rt_alloc(si
 int64_t rt_object_unscoped(int64_t v) { (void)v; return 0; }
 int64_t rt_object_release_ok(int64_t token) { (void)token; return 0; }
 void rt_free(void *p) { (void)p; }
+_Bool rt_is_none(int64_t v) { return v == 0 || v == 3; }
 
 int64_t slot_in(int64_t v) { __asm__ volatile("" : : : "memory"); return v; }
 int64_t slot_last_alloc(void) { return last_alloc; }
