@@ -102,6 +102,15 @@ public class WmFrame {
         }
         return n;
     }
+    // width from the first to the last column that holds dark pixels
+    public int InkWidth(int x, int y, int w, int h) {
+        int first = -1, last = -1;
+        for (int c = Math.Max(0, x); c < Math.Min(W, x + w); c++) for (int r = Math.Max(0, y); r < Math.Min(H, y + h); r++) {
+            int i = (r * W + c) * 3;
+            if (Math.Max(Rgb[i], Math.Max(Rgb[i+1], Rgb[i+2])) < 160) { if (first < 0) first = c; last = c; break; }
+        }
+        return first < 0 ? 0 : last - first + 1;
+    }
     public int Colors() { var s = new HashSet<int>(); for (int i = 0; i < Rgb.Length; i += 3) s.Add((Rgb[i] << 16) | (Rgb[i+1] << 8) | Rgb[i+2]); return s.Count; }
     public void SavePng(string path) {
         using (var bmp = new Bitmap(W, H, PixelFormat.Format24bppRgb)) {
@@ -213,6 +222,12 @@ function Test-ThemeContent($Frame, [int]$PageX, [int]$PageY, [string]$ThemeId) {
     $c = Get-ThemeColors $ThemeId
     $accent = $Frame.Count($PageX + 344, $PageY + 96, 40, 36, $c.accent); $fg = $Frame.Count($PageX + 344, $PageY + 144, 40, 36, $c.fg)
     @{ ok = ($accent -ge 1300 -and $fg -ge 1300); detail = ('accent=#{0:x6} pixels={1} fg=#{2:x6} pixels={3} of 1440' -f $c.accent, $accent, $c.fg, $fg) }
+}
+# "Quilt Mom" at 28 px and weight 500: 130 px of ink in Nunito by the advances in
+# the font file, 126 or less and 136 or more in every other bundled font.
+function Test-ThemeFont($Frame, [int]$PageX, [int]$PageY) {
+    $ink = $Frame.InkWidth($PageX + 200, $PageY + 168, 190, 44)
+    @{ ok = ($ink -ge 128 -and $ink -le 132); detail = "ink_width=$ink wanted=128..132" }
 }
 # Why a look at the real window is not possible now; empty when it is.
 function Get-NoScreenReason([string]$Locked, [string]$Display) {
@@ -387,7 +402,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
     }
     function Rect($W, [int]$X, [int]$Y, [int]$Width, [int]$Height) {
         # A page rectangle on the desktop, widened because themes add padding.
-        , @(($W.x + 4 + $X - 12), ($W.y + 32 + $Y - 12), ($Width + 24), ($Height + 24))
+        , @(($W.content_x + $X - 12), ($W.content_y + $Y - 12), ($Width + 24), ($Height + 24))
     }
     # Samples a region until it is still; returns how often it changed.
     function Watch-Region([int[]]$Rect, $Before, [int]$TimeoutSec) {
@@ -401,7 +416,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         @{ changes = $changes; settled = ($still -ge 8) }
     }
     # Every check that looks at the captured frame. An older build captures an unused buffer for a Vulkan window.
-    $pixelChecks = @('first-frame', 'theme-content', 'wrong-theme-detected', 'repaint-stable', 'control-no-input', 'button-hover', 'button-press', 'button-click-text',
+    $pixelChecks = @('first-frame', 'theme-content', 'theme-font', 'theme-switch', 'theme-switch-back', 'wrong-theme-detected', 'repaint-stable', 'control-no-input', 'button-hover', 'button-press', 'button-click-text',
         'button-hover-end', 'textbox-focus', 'textbox-typing', 'backspace', 'caret-move', 'keyboard-focus', 'list-click', 'scroll', 'click-after-scroll', 'scroll-end',
         'css-animation', 'css-animation-end', 'js-animation', 'js-animation-end', 'page-pointermove', 'window-move', 'focus-titlebar', 'minimize', 'restore')
     function Record-Region([string]$Label, $Before, $After, [int[]]$Rect, [int]$Min) {
@@ -438,9 +453,9 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         Write-Host "[$Name $ThemeId] VISIBLE EFFECT first paint kept until a repaint: $(if ($script:noPixels) { 'unknown, frames are not read back' } elseif ($kept.Count) { ($kept | ForEach-Object { "$($_.window) pixels=$($_.changed) max_level=$($_.max_level)" }) -join ', ' } else { 'none' })"
         Record 'first-frame' ($idle.frame.Colors() -gt 8) "framebuffer_colors=$($idle.frame.Colors())"
         Record-Screen 'window-capture' ($idle.windowColors -gt 8) "window_colors=$($idle.windowColors)"
-        $page = Win $idle 'form'; $themed = Test-ThemeContent $idle.frame ($page.x + 4) ($page.y + 32) $ThemeId
+        $page = Win $idle 'form'; $themed = Test-ThemeContent $idle.frame $page.content_x $page.content_y $ThemeId
         if ($WrongContentTheme) {
-            $other = Test-ThemeContent $idle.frame ($page.x + 4) ($page.y + 32) $WrongContentTheme
+            $other = Test-ThemeContent $idle.frame $page.content_x $page.content_y $WrongContentTheme
             Record 'wrong-theme-detected' (!$themed.ok -and $other.ok) "requested $ThemeId $($themed.detail); painted $WrongContentTheme $($other.detail)"
             if (!$themed.ok -and $other.ok) { $result.status = 'pass'; $result.reason = 'negative run: the wrong page theme was detected' } else { $result.reason = 'negative run: the wrong page theme was not detected' }
             $result.checks = $checks; $result.captures = $dir; $result.negative = $WrongContentTheme
@@ -448,6 +463,8 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
             return [pscustomobject]$result
         }
         Record 'theme-content' $themed.ok $themed.detail
+        $font = Test-ThemeFont $idle.frame $page.content_x $page.content_y
+        Record 'theme-font' $font.ok $font.detail
         if (!$FirstFrameOnly) {
         # Without this, animation could make every later "changed" vacuous.
         $control = Shot '01-control'
@@ -456,7 +473,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
 
         # Each step names the change it must cause; a frame that did not change fails.
         $w = Win $control 'form'; $go = Rect $w 24 24 160 44; $box = Rect $w 24 96 300 44; $nextRect = Rect $w 24 168 160 44
-        $goX = $w.x + 108; $goY = $w.y + 78; $boxY = $w.y + 150
+        $goX = $w.content_x + 104; $goY = $w.content_y + 46; $boxY = $w.content_y + 118
         $null = Send "move $goX $goY"; $script:watchLabel = '02-hover-over-time'
         $watch = Watch-Region $go $control 20
         $result.hover_frames_changed = $watch.changes
@@ -475,7 +492,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         Record 'hover-mark-removed' ((Win $away 'form').content -notmatch 'data-ui-hover') 'pointer on the desktop'
         Record-Region 'button-hover-end' $clicked $away $go 100
 
-        $null = Click ($w.x + 240) $boxY; $null = Send 'move 10 700'; $focusBox = Shot '06-textbox-focused'
+        $null = Click ($w.content_x + 236) $boxY; $null = Send 'move 10 700'; $focusBox = Shot '06-textbox-focused'
         Record-Region 'textbox-focus' $away $focusBox $box 10
         $hex = -join ([Text.Encoding]::UTF8.GetBytes('hello wm') | ForEach-Object { $_.ToString('x2') })
         $null = Send "text $hex"; $typed = Shot '07-typed'
@@ -495,10 +512,10 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         Record-Region 'keyboard-focus' $inserted $tabbed $nextRect 50
 
         # The same desktop point must hit the row that is painted there.
-        $l = Win $tabbed 'list'; $lx = $l.x + 100; $ly = $l.y + 32 + 75
+        $l = Win $tabbed 'list'; $lx = $l.content_x + 96; $ly = $l.content_y + 75
         $firstRow = (Click $lx $ly).json.input.receipt.semantic_target_id
         $null = Send 'move 10 700'; $row = Shot '12-list-click'
-        $content = @(($l.x + 4), ($l.y + 32), ($l.width - 8), ($l.height - 36))
+        $content = @($l.content_x, $l.content_y, $l.content_width, $l.content_height)
         Record 'list-click' ($firstRow -match '^r\d+$' -and $row.frame.Count($content[0], $ly - 10, $content[2], 20, 0x2563eb) -gt 500) "row=$firstRow"
         $null = Send "move $lx $ly"; $null = Send 'wheel 0 -2000'; $null = Send 'move 10 700'; $scrolled = Shot '13-scrolled'
         Record-Region 'scroll' $row $scrolled $content 1000
@@ -511,7 +528,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         $null = Send "move $lx $ly"; $null = Send 'wheel 0 -100000'; $null = Send 'move 10 700'; $end = Shot '14b-scroll-end'
         $null = Send "move $lx $ly"; $null = Send 'wheel 0 -1000'; $null = Send 'move 10 700'; $past = Shot '14c-scroll-past-end'
         $d = [WmFrame]::Diff($end.frame, $past.frame, $content[0], $content[1], $content[2], $content[3])
-        $lastRow = (Click $lx ($l.y + $l.height - 4 - 45)).json.input.receipt.semantic_target_id
+        $lastRow = (Click $lx ($l.content_y + $l.content_height - 45)).json.input.receipt.semantic_target_id
         Record 'scroll-end' ($d[0] -eq 0 -and $lastRow -eq 'r39') "last_row=$lastRow changed_past_end=$($d[0])"
         $null = Send "move $lx $ly"; $null = Send 'wheel 0 100000'
         $topRow = (Click $lx $ly).json.input.receipt.semantic_target_id
@@ -520,14 +537,14 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
 
         foreach ($kind in 'css', 'js') {
             $a = Win $rowAfter $kind; $track = Rect $a 10 90 200 40; $before = Shot "15-$kind-before"
-            $null = Click ($a.x + 108) ($a.y + 74); $null = Send 'move 10 700'
+            $null = Click ($a.content_x + 104) ($a.content_y + 42); $null = Send 'move 10 700'
             $script:watchLabel = "16-$kind"
             $watch = Watch-Region $track $before 60; $after = Shot "17-$kind-after"
             Record "$kind-animation" ($watch.changes -ge 3 -and $watch.settled) "frames_changed=$($watch.changes) settled=$($watch.settled)"
-            Record "$kind-animation-end" ($after.frame.Count($a.x + 4 + 150, $a.y + 32 + 78, 80, 64, 0x16a34a) -gt 800) 'the box is at the right end'
+            Record "$kind-animation-end" ($after.frame.Count($a.content_x + 150, $a.content_y + 78, 80, 64, 0x16a34a) -gt 800) 'the box is at the right end'
         }
-        $null = Send "move $($a.x + 4 + 190) $($a.y + 32 + 110)"; $moveSeen = Shot '18-page-pointermove'
-        Record 'page-pointermove' ($moveSeen.frame.Count($a.x + 4 + 150, $a.y + 32 + 78, 80, 64, 0x2563eb) -gt 800) 'page handler recoloured the box'
+        $null = Send "move $($a.content_x + 190) $($a.content_y + 110)"; $moveSeen = Shot '18-page-pointermove'
+        Record 'page-pointermove' ($moveSeen.frame.Count($a.content_x + 150, $a.content_y + 78, 80, 64, 0x2563eb) -gt 800) 'page handler recoloured the box'
 
         $f = Win $moveSeen 'js'
         $null = Send "move $($f.x + 60) $($f.y + 12)"; $null = Send 'button left down'
@@ -549,6 +566,21 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         Record 'restore-state' (-not (Win $restored 'list').minimized) 'list restored by key R'
         Record-Region 'restore' $min $restored @($t.x, $t.y, $t.width, $t.height) 1000
 
+        # F9 steps through the four themes in the running window; the fourth press
+        # must bring back the first picture, page state included.
+        $order = 'liquid_light', 'liquid_dark', 'glass_light', 'glass_dark'; $at = [array]::IndexOf($order, $ThemeId); $wrong = @(); $shotNow = $restored
+        if ($at -ge 0) {
+            foreach ($n in 1..4) {
+                $want = $order[($at + $n) % 4]
+                $null = Send 'key 120 down'; $null = Send 'key 120 up'; $shotNow = Shot "22-theme-$n-$want"
+                $p = Win $shotNow 'form'; $is = Test-ThemeContent $shotNow.frame $p.content_x $p.content_y $want; $word = Test-ThemeFont $shotNow.frame $p.content_x $p.content_y
+                if (!$is.ok -or !$word.ok) { $wrong += "${want}: $($is.detail) $($word.detail)" }
+            }
+            Record 'theme-switch' ($wrong.Count -eq 0) "F9 four times $($wrong -join '; ')"
+            $same = @(Compare-Windows $restored $shotNow)
+            Record 'theme-switch-back' (@($same | Where-Object changed -ne 0).Count -eq 0) (($same | ForEach-Object { "$($_.window)=$($_.changed)" }) -join ' ')
+        }
+
         # The host window itself, without activating it over the user's work.
         $r = [WmWin+RECT]::new(); $null = [WmWin]::GetWindowRect($hwnd, [ref]$r)
         $null = [WmWin]::SetWindowPos($hwnd, [IntPtr]::Zero, $r.L + 24, $r.T + 24, 0, 0, 0x0015); Start-Sleep -Milliseconds 400
@@ -562,7 +594,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         # that the receipt times from handler entry to completed present.
         $w = Win $back 'form'
         for ($i = 0; $i -lt $LatencyEvents; $i++) {
-            $a = Click ($w.x + 60 + 4 * $i) $boxY
+            $a = Click ($w.content_x + 56 + 4 * $i) $boxY
             $rc = $a.json.input.receipt
             if ($rc.event_id -gt 0 -and $rc.present_completed_us -gt 0) { $latency.Add([long]$rc.input_to_present_us) }
         }
