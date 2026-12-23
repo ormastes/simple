@@ -202,6 +202,14 @@ the same rule:
 | test file | **allowed** (owner decision 2026-11-13: "test is special, can access") | allowed |
 | any other file (`src/**`, `scripts/**`, `examples/**`, outside a `/test/` component) | error `private fn ... is not visible to ...`, unless `<path>\|<name>` is frozen in `scripts/check/private_import_baseline.txt` (then a `[visibility-warning]`) | same |
 
+### Files in one directory
+
+Files in one directory see each other's public names without an import
+(`resolve_package_sibling_symbols` in
+`src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl`). This is
+a compatibility exception, kept for 1.0.0. Write the import in new code: the
+exception gets a warning after 1.0.0, and then becomes an error.
+
 A **test file** is a path that starts with `test/` or contains a `/test/`
 component (after `\` -> `/`, leading `./` stripped) — the seed's
 `is_test_caller`, shared by both rules. Note this also matches any product
