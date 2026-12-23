@@ -1,0 +1,63 @@
+"""Focused validation spec for `src/app/bug_add/main.spl` CLI flag parsing.
+
+Bug: bug_add_rc78_ignores_flags_2026-12-23
+Verifies that documented flags are accepted and write the bug row, while
+unknown flags, missing flag values, and missing --id fail cleanly with exit 1.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use app.io.mod.{dir_create_all, file_read, file_exists}
+use app.io.process_ops.{shell}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+extern fn rt_getpid() -> i64
+
+fn _tmp_db_dir() -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val dir = "{base}/bug_add_flag_val_{rt_getpid()}"
+    dir_create_all(dir)
+    dir
+
+fn _run_bug_add(args: text) -> (i64, text):
+    val cmd = "simple_bin=\"${SIMPLE_BINARY:-$PWD/bin/simple}\"; SIMPLE_LIB=\"$PWD/src\" \"$simple_bin\" run src/app/bug_add/main.spl " + args
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + "\n" + res.stderr)
+
+describe "bug-add CLI flag validation":
+    it "rejects unknown options with exit 1 without writing a database":
+        val dir = _tmp_db_dir()
+        val db = "{dir}/unknown.sdn"
+        val (rc, out) = _run_bug_add("--id=u1 --title=t --bogus --db={db}")
+        expect(rc).to_equal(1)
+        expect(out).to_contain("Error: unknown option: --bogus")
+        expect(file_exists(db)).to_equal(false)
+        shell("rm -rf {dir}")
+
+    it "rejects value flags missing their value with exit 1":
+        val (rc_end, out_end) = _run_bug_add("--id")
+        expect(rc_end).to_equal(1)
+        expect(out_end).to_contain("Error: --id requires a value")
+
+        val (rc_next, out_next) = _run_bug_add("--id --title=t")
+        expect(rc_next).to_equal(1)
+        expect(out_next).to_contain("Error: --id requires a value")
+
+        val (rc_log, out_log) = _run_bug_add("--log-mode")
+        expect(rc_log).to_equal(1)
+        expect(out_log).to_contain("invalid --log-mode:")
+
+    it "rejects missing --id with exit 1":
+        val (rc, out) = _run_bug_add("--title=t")
+        expect(rc).to_equal(1)
+        expect(out).to_contain("Error: --id is required")
+
+    it "accepts documented flags (including leading bug-add token) and writes the row":
+        val dir = _tmp_db_dir()
+        val db = "{dir}/ok.sdn"
+        val (rc, out) = _run_bug_add("bug-add --id=ok_b9 --severity=p1 --title='ok title' --file=src/app/bug_add/main.spl --date=2026-12-23 --db={db}")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("Added bug ok_b9 to {db}")
+        val body = file_read(db)
+        expect(body).to_contain("ok_b9, P1, open, ok title, src/app/bug_add/main.spl")
+        shell("rm -rf {dir}")
