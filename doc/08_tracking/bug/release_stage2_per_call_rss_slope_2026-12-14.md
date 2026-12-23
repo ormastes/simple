@@ -2,7 +2,7 @@
 
 **Filed:** 2026-12-14 (lane sub4-s2-push-own)
 **Re-investigated:** 2026-12-14 (lane sub4-call-rss, branch `work/sub4-call-rss-20261214`)
-**Status:** open. The release per-call regression (478 → 440 allocations per call against release a38e299) is fixed on `work/sub4-call-rss-20261214`. The ≤ 2 KB/call target is not reached: about 40 KB/call remains, and it needs escape-aware site-J entry copies in the seed (todo 1468).
+**Status:** verification_pending (synced with bug shard; `blk_stage2_per_call_rss_rebuild_20261218` + `stage2_per_call_rss_slope_target` fail). The release per-call regression (478 → 440 allocations per call against release a38e299) is fixed on `work/sub4-call-rss-20261214`. The ≤ 2 KB/call target is not reached: about 40 KB/call remains, and it needs escape-aware site-J entry copies in the seed (todo 1468).
 
 ## Original report (kept for reference)
 

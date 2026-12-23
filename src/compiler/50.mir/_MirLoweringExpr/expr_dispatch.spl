@@ -3526,7 +3526,12 @@ impl MirLowering:
         var helper = ""
         var ordered = false
         match op:
-            case Add: helper = "rt_any_add"
+            # `rt_tagged_add` keeps the full 64 bits: `rt_any_add` adds the two
+            # words, which is wrong for a wide box and past the 61 bit payload.
+            # A method of a generic class holds its `T` values as raw words
+            # (the class-erased ABI), which `rt_tagged_add` refuses: there
+            # the sum of the two words is the old, right answer for integers.
+            case Add: helper = if self.current_fn_is_class_erased_container_method_v1(): "rt_any_add" else: "rt_tagged_add"
             case Sub: helper = "rt_any_sub"
             case Mul: helper = "rt_any_mul"
             case Div: helper = "rt_any_div"
@@ -5844,6 +5849,27 @@ impl MirLowering:
                     return has_raw_t and not has_boxed_container_t
         false
 
+    me tag_param_field_value_v1(value: LocalId) -> LocalId:
+        """The tagged word of `value` for a bare `T` field of a generic
+        struct; a value that is already a tagged word goes in as it is.
+        Bug: native_generic_struct_getter_int_field_zero_2026-12-23"""
+        if self.is_runtime_value_local(value.id):
+            return value
+        if val value_hir = self.find_local_hir_type(value.id):
+            if self.local_needs_erased_decode(value.id, value_hir):
+                return value
+        self.box_runtime_value(value)
+
+    me field_holds_tagged_param_word_v1(base: HirExpr, receiver: LocalId, field_index: i64) -> bool:
+        """True for a field declared as a bare `T` on a generic struct (not a
+        class-erased owner, whose `T` fields are raw words)."""
+        if val owner_name = self.resolve_base_struct_name(base, receiver):
+            if self.struct_field_hir_type.contains(owner_name):
+                val field_types: [HirType] = self.struct_field_hir_type[owner_name]
+                if field_index >= 0 and field_index < field_types.len():
+                    return self.hir_type_is_bare_type_param(field_types[field_index]) and not self.is_class_erased_container_owner_v1(owner_name)
+        false
+
     fn is_class_erased_container_fn_v1(is_method: bool, fn_sym: SymbolId) -> bool:
         if not is_method or not fn_sym.is_valid():
             return false
@@ -7855,7 +7881,7 @@ impl MirLowering:
 
     me lower_cast_or_convert(operand: HirExpr, target: HirType, span: Span, conversion_call: bool) -> LocalId:
         """Lower casts, extracting a runtime enum's resolved discriminant."""
-        val operand_local = self.lower_expr(operand)
+        var operand_local = self.lower_expr(operand)
         self.emit_unit_range_check_v1(operand_local, target)
         # `e as Trait`: a trait object is two words (data, vtable); a raw
         # scalar cast of it drops the trait type and the next method call
@@ -8783,6 +8809,14 @@ impl MirLowering:
                     # scalar: decode the tagged word to the scalar's MIR type
                     # first. `ident(5) + 1` otherwise computes on `5 << 3`
                     # (the x8 class of PR #5661 in expression position).
+                    # `a ** b` on a bare `T`: integer and float power differ and
+                    # the one erased body cannot tell which `T` it runs for.
+                    val erased_pow = match op:
+                        case Pow: self.local_is_unbound_type_param_word(left_local) or self.local_is_unbound_type_param_word(right_local)
+                        case _: false
+                    if erased_pow:
+                        self.error_fatal("E-MIR-GENERIC-POW: `**` on a value of a bare type parameter has no single meaning in a generic body; take a concrete type (`fn pw(a: i64, b: i64)`) or pass the operation in", Some(expr_value.span))
+                        return left_local
                     if val dynamic_result = self.lower_erased_dynamic_binop_v1(op, left_local, right_local):
                         return dynamic_result
                     val erased_pair = self.decode_erased_binop_operands(left_local, right_local)
@@ -10319,8 +10353,25 @@ impl MirLowering:
                                     field_type = sub_type
                                     generic_field_nested_name = sub_nested
                     var read_field_type = field_type
-                    if bare_param != "" and generic_field_resolved and self.is_class_erased_container_owner_v1(generic_owner):
-                        read_field_type = MirType.i64()
+                    # A bare `T` field of a generic struct holds the tagged word
+                    # (see the constructor): a read through a known instance
+                    # decodes it to the instance's type.
+                    # Bug: native_generic_struct_getter_int_field_zero_2026-12-23
+                    var tagged_field_decode = false
+                    if bare_param != "" and generic_field_resolved:
+                        if self.is_class_erased_container_owner_v1(generic_owner):
+                            read_field_type = MirType.i64()
+                        else:
+                            var instance_is_bare = false
+                            if val instance_hir = generic_field_hir:
+                                instance_is_bare = self.hir_type_is_bare_type_param(instance_hir)
+                            # A struct value is its pointer in either form.
+                            val instance_scalar = match field_type.kind:
+                                case MirTypeKind.Struct(_) | MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _): false
+                                case _: true
+                            if not instance_is_bare and instance_scalar:
+                                read_field_type = MirType.i64()
+                                tagged_field_decode = true
                     var field_builder = self.builder
                     val field_result = field_builder.emit_get_field(mir_operand_copy(base_local), field_idx, read_field_type)
                     self.builder = field_builder
@@ -10331,6 +10382,9 @@ impl MirLowering:
                         eprint("[nominal-owner] field base={base_local.id} owner={field_owner_receipt} field={field_name} index={field_idx} local={field_result.id} declared={declared_receipt} mir_text={field_text_receipt}\n")
                     if generic_field_resolved:
                         var final_field_result = field_result
+                        if tagged_field_decode:
+                            self.mark_runtime_value_local(field_result.id)
+                            final_field_result = self.decode_runtime_value(field_result, field_type)
                         if generic_field_nested_name != "":
                             self.struct_value_syms[field_result.id] = generic_field_nested_name
                         if val present_gf_hir = generic_field_hir:
@@ -10881,6 +10935,18 @@ impl MirLowering:
                         if val negated_hir = self.find_local_hir_type(operand_local.id):
                             self.remember_local_hir_type(negated.id, negated_hir, 0, 0)
                         return negated
+                    # `~a` on a bare `T` is an integer operator, as `& | ^` are:
+                    # the word is decoded, complemented and boxed back.
+                    if op_disc == _sffi_enum_discriminant<HirUnaryOp>(HirUnaryOp.BitNot) and self.local_is_unbound_type_param_word(operand_local):
+                        val plain_operand = self.decode_runtime_value(operand_local, MirType.i64())
+                        var invert_builder = self.builder
+                        val inverted = invert_builder.emit_unary(self.lower_unaryop(op), mir_operand_copy(plain_operand), MirType.i64())
+                        self.builder = invert_builder
+                        val inverted_word = self.box_runtime_value(inverted)
+                        self.mark_runtime_value_local(inverted_word.id)
+                        if val inverted_hir = self.find_local_hir_type(operand_local.id):
+                            self.remember_local_hir_type(inverted_word.id, inverted_hir, 0, 0)
+                        return inverted_word
                     var b = self.builder
                     val operand_type = self.local_mir_type_of(operand_local) ?? MirType.i64()
                     var unary_result: LocalId = 0

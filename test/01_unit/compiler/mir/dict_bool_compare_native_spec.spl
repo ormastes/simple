@@ -1,0 +1,80 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A bool from Dict.get compares by its value in a native program
+
+Prevention for `dict_get_bool_option_compares_its_tagged_word_2026-12-23`: a
+stored false equalled `Some(true)`, because the comparison cast the tagged word
+(true 11, false 19) to bool. The reproducer spec reads the MIR text. This one
+builds the program with clang and runs it; the C entry stands in for
+`rt_dict_get`, returning the runtime's words, and for the Option calls.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn db_native(source: text, name: text, count: i64) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/dict_bool_compare_native"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    # Key 1 holds true (word 11), key 2 false (word 19), any other key misses (3).
+    val entry = "#include <stdio.h>\nlong long rt_dict_get(long long d, long long k) \{ return k == 8 ? 11 : k == 16 ? 19 : 3; \}\nlong long rt_value_int(long long v) \{ return v * 8; \}\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nstatic long long held[64];\nstatic int used;\nlong long rt_enum_new(int id, int tag, long long v) \{ held[used] = v; return 4096 + used++; \}\nlong long rt_unwrap_or_self(long long v) \{ return v >= 4096 ? held[v - 4096] : v; \}\n_Bool rt_is_none(long long v) \{ return v == 3; \}\nextern long long answer(long long, long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", (used = 0, answer(64, i))); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn db_run(name: text, conditions: [text]) -> text:
+    """1 or 0 for each condition on `t` (true), `f` (false) and `m` (missing)."""
+    var program = "pub fn answer(d: Dict<i64, bool>, k: i64) -> i64:\n    val t = d.get(1)\n    val f = d.get(2)\n    val m = d.get(5)\n"
+    for i in 0..conditions.len():
+        program = program + "    if k == {i}:\n        return (if " + conditions[i] + ": 1 else: 0)\n"
+    db_native(program + "    0 - 1\n", name, conditions.len())
+
+describe "a bool read from a Dict, compared in a native program":
+    it "equals Some of the stored value only":
+        expect(db_run("db_some", ["t == Some(true)", "t == Some(false)", "f == Some(true)", "f == Some(false)"])).to_equal("1 0 0 1")
+
+    it "differs from Some of the other value":
+        expect(db_run("db_not", ["t != Some(true)", "t != Some(false)", "f != Some(true)", "f != Some(false)"])).to_equal("0 1 1 0")
+
+    it "compares two reads by value":
+        expect(db_run("db_pair", ["t == f", "t == d.get(1)", "f == d.get(2)", "f != t"])).to_equal("0 1 1 1")
+
+    it "never equals a missing key":
+        expect(db_run("db_miss", ["m == Some(true)", "m == Some(false)", "m == t", "m == f"])).to_equal("0 0 0 0")

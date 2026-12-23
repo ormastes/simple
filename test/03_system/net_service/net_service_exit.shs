@@ -1,0 +1,179 @@
+#!/bin/sh
+# Exit tests of the shared service base (plan section 6.1), peer: OpenBSD nc.
+#
+#   net_service_exit.shs <pump_echo binary> <audit_verify binary> [iodriver_defects binary]
+#
+# Prints one ok/FAIL line per item and a final verdict; exit 0 only when every
+# item passed.
+set -u
+echo_bin=$1; verify_bin=$2; io_bin=${3:-}
+work=$(mktemp -d) || exit 2
+server=""; pids=""; checked=0; failed=0; run=0
+cleanup() { kill $server $pids 2>/dev/null; rm -rf "$work"; }
+trap cleanup EXIT
+now_ms() { date +%s%3N; }
+item() { # item <ok?0:1> <name> <detail>
+    checked=$((checked + 1))
+    if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi
+}
+between() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+start() { # start <limits block lines...>; sets port, dir, server
+    run=$((run + 1)); dir="$work/$run"; mkdir "$dir"
+    { echo 'listen: ["0.0.0.0:0"]'; echo "audit:"; echo "  path: \"$dir/audit.log\""
+      echo "limits:"; for l in "$@"; do echo "  $l"; done; } >"$dir/c.sdn"
+    # exec: $! must be the server itself, also under a ulimit prefix.
+    sh -c "${start_cmd:-} exec \"\$0\" \"\$1\" \"\$2\"" "$echo_bin" "$dir/c.sdn" "$dir/stop" >"$dir/log" 2>&1 &
+    server=$!; n=0
+    until grep -q '^listening' "$dir/log"; do
+        n=$((n + 1)); [ $n -gt 100 ] && { echo "ERROR — no server"; cat "$dir/log"; exit 2; }; sleep 0.1
+    done
+    port=$(sed -n 's/^listening .*://p' "$dir/log")
+}
+stop() { touch "$dir/stop"; wait $server; server_rc=$?; server=""; }
+hold() { sleep "$1" | nc ${3:-} 127.0.0.1 "$port" >"$dir/$2" 2>/dev/null & pids="$pids $!"; }
+rss() { awk '/VmRSS/{print $2}' "/proc/$server/status"; }
+
+# 1. Two clients beside an idle one and one that never reads.
+start "preauth_deadline_ms: 30000" "max_send_queue_bytes: 1048576"
+hold 6 idle
+echo FLOOD | nc 127.0.0.1 "$port" 2>/dev/null | sleep 6 & pids="$pids $!"
+sleep 1
+(echo a1; sleep 1; echo a2; sleep 1) | nc -N 127.0.0.1 "$port" >"$dir/one" & p1=$!
+(echo b1; sleep 1; echo b2; sleep 1) | nc -N 127.0.0.1 "$port" >"$dir/two" & p2=$!
+t0=$(now_ms); echo ping | nc -N 127.0.0.1 "$port" >"$dir/ping"; t1=$(( $(now_ms) - t0 ))
+wait $p1 $p2
+[ "$(cat "$dir/one")" = "1: a1
+2: a2" ] && [ "$(cat "$dir/two")" = "1: b1
+2: b2" ]; item $? "two concurrent clients served" "one=$(tr '\n' ' ' <"$dir/one")two=$(tr '\n' ' ' <"$dir/two")"
+grep -q '1: ping' "$dir/ping" && [ $t1 -lt 1000 ]; item $? "idle and non-reading peers do not delay others" "${t1} ms"
+stop
+
+# 2. Per-peer cap and total cap, both audited.
+start "max_connections_per_peer: 2" "max_connections: 3"
+hold 4 h1; hold 4 h2; sleep 0.5
+t0=$(now_ms); sleep 3 | nc 127.0.0.1 "$port" >/dev/null & p1=$!
+sleep 0.5; grep -c 'max_connections_per_peer' "$dir/audit.log" >"$dir/n"
+[ "$(cat "$dir/n")" -eq 1 ]; item $? "connection 3 of one address refused and audited" "entries=$(cat "$dir/n")"
+hold 3 h3 "-s 127.0.0.2"; sleep 0.3
+echo x | nc -s 127.0.0.3 127.0.0.1 "$port" >"$dir/over" 2>/dev/null
+n=$(grep -c 'max_connections ' "$dir/audit.log"); n2=$(grep -c 'reason=max_connections"' "$dir/audit.log")
+[ ! -s "$dir/over" ] && [ $((n + n2)) -ge 1 ]; item $? "connection N+1 refused and audited" "entries=$((n + n2))"
+stop
+
+# 3. Deadlines.
+start "preauth_deadline_ms: 2000" "idle_timeout_ms: 4000"
+t0=$(now_ms); nc -d 127.0.0.1 "$port" >"$dir/silent"; t1=$(( $(now_ms) - t0 ))
+between $t1 1000 3000; item $? "silent client closed at preauth_deadline_ms" "${t1} ms of 2000"
+t0=$(now_ms); { echo AUTH; sleep 20; } | nc 127.0.0.1 "$port" >"$dir/idle" & p1=$!
+n=0; while ! grep -q TIMEOUT "$dir/idle" 2>/dev/null && [ $n -lt 80 ]; do n=$((n + 1)); sleep 0.1; done
+t1=$(( $(now_ms) - t0 )); kill $p1 2>/dev/null
+between $t1 3000 5000; item $? "authenticated idle client closed at idle_timeout_ms" "${t1} ms of 4000"
+stop
+
+# 4. Oversized frames: closed, and memory does not grow.
+start "max_frame_bytes: 65536" "max_connections_per_peer: 200"
+head -c 300000 /dev/zero | tr '\0' z >"$dir/frame"
+burst() { i=0; while [ $i -lt "$1" ]; do nc -N -w 5 127.0.0.1 "$port" <"$dir/frame" >/dev/null 2>&1; i=$((i + 1)); done; }
+burst 50; before=$(rss); burst 1000; after=$(rss)
+n=$(grep -c 'max_frame_bytes' "$dir/log")
+[ "$n" -eq 1050 ]; item $? "frame over max_frame_bytes closes the connection" "closed=$n of 1050"
+[ $((after * 10)) -le $((before * 11)) ]; item $? "RSS after 1000 oversized frames within 10 %" "before=${before}kB after=${after}kB"
+stop
+
+# 5. Send queue bounds.
+start "max_send_queue_bytes: 1048576" "idle_timeout_ms: 3000"
+base=$(rss)
+{ echo AUTH; echo FLOOD; sleep 8; } | nc 127.0.0.1 "$port" 2>/dev/null | sleep 8 & pids="$pids $!"
+sleep 2; held=$(rss)
+[ $((held - base)) -lt 8192 ]; item $? "non-reading peer: memory stays bounded" "+$((held - base)) kB"
+echo BIG | nc -w 3 127.0.0.1 "$port" >"$dir/big" 2>/dev/null; sleep 4
+grep -q 'send_queue_full' "$dir/log" && [ ! -s "$dir/big" ]; item $? "queue over max_send_queue_bytes closes" "$(grep -c send_queue_full "$dir/log") closed"
+grep -q 'idle_timeout' "$dir/log"; item $? "non-reading peer closed at idle_timeout_ms" "$(grep idle_timeout "$dir/log" | head -1)"
+stop
+
+# 6. Drain.
+start "idle_timeout_ms: 60000"
+echo FLOOD | nc 127.0.0.1 "$port" | { sleep 1; wc -c >"$dir/bytes"; } & p1=$!
+sleep 0.5; t0=$(now_ms); touch "$dir/stop"; sleep 0.4
+nc -z -w 1 127.0.0.1 "$port"; refused=$?
+wait $server; server_rc=$?; server=""; t1=$(( $(now_ms) - t0 )); wait $p1
+[ $refused -ne 0 ]; item $? "drain stops accepting" "nc rc=$refused"
+[ "$(cat "$dir/bytes")" -eq 67108864 ]; item $? "drain lets an open transfer finish" "bytes=$(cat "$dir/bytes")"
+[ $server_rc -eq 0 ] && [ $t1 -lt 6000 ] && grep -q 'receipt state=Closed active=0' "$dir/log"
+item $? "drain ends inside drain_timeout_ms with a Closed receipt" "${t1} ms, $(tail -1 "$dir/log")"
+start "preauth_deadline_ms: 60000"
+hold 20 held; sleep 0.5; t0=$(now_ms); stop; t1=$(( $(now_ms) - t0 ))
+between $t1 4000 6500 && grep -q drain_timeout "$dir/log" && grep -q 'state=Closed' "$dir/log"
+item $? "a client that stays is cut at drain_timeout_ms" "${t1} ms of 5000"
+
+# 7. Audit chain, including what login failures wrote.
+start "max_auth_attempts: 3"
+printf 'FAIL\nFAIL\nFAIL\n' | nc -w 3 127.0.0.1 "$port" >/dev/null; sleep 0.3
+grep -q 'close 1 max_auth_attempts' "$dir/log"; item $? "closed after max_auth_attempts" "$(grep close "$dir/log" | head -1)"
+stop
+out=$("$verify_bin" "$dir/audit.log"); [ "$out" = "entries=3" ]; item $? "audit chain verifies" "$out"
+size=$(wc -c <"$dir/audit.log"); at=$((size / 2))
+byte=$(dd if="$dir/audit.log" bs=1 skip=$at count=1 2>/dev/null); flip=A; [ "$byte" = A ] && flip=B
+printf %s $flip | dd of="$dir/audit.log" bs=1 seek=$at conv=notrunc 2>/dev/null
+out=$("$verify_bin" "$dir/audit.log"); [ "$out" = damaged ]; item $? "flipped byte detected" "$out"
+
+# 8. A connection that reuses the descriptor of an ended one gets nothing of it.
+start "preauth_deadline_ms: 2000" "max_connections_per_peer: 200"
+bad=0; i=0; got=""
+while [ $i -lt 50 ]; do
+    i=$((i + 1))
+    { printf SECRET; sleep 0.05; } | timeout -s KILL 0.03 nc 127.0.0.1 "$port" >/dev/null 2>&1
+    echo FLOOD | timeout -s KILL 0.05 nc 127.0.0.1 "$port" 2>/dev/null | head -c 1000 >/dev/null
+    got=$(echo "hi$i" | nc -N -w 5 127.0.0.1 "$port" | head -c 200)
+    [ "$got" = "1: hi$i" ] || { bad=$((bad + 1)); echo "     round $i got: $got"; }
+done
+top=$(ls "/proc/$server/fd" | sort -n | tail -1)
+[ $bad -eq 0 ] && [ "$top" -lt 64 ]; item $? "reused descriptor carries no bytes of the last client" "$bad of $i wrong, highest descriptor $top"
+{ echo AUTH; sleep 1.5; } | nc -N 127.0.0.1 "$port" >/dev/null
+t0=$(now_ms); got=$(nc -d 127.0.0.1 "$port"); t1=$(( $(now_ms) - t0 ))
+[ "$got" = TIMEOUT ] && between $t1 1800 3000; item $? "reused descriptor carries no deadline or login of the last client" "${t1} ms of 2000, got $got"
+stop
+
+# 9. Configuration.
+printf 'listen: ["127.0.0.1:0"]\nlisten_on: "x"\n' >"$work/bad.sdn"
+out=$("$echo_bin" "$work/bad.sdn" "$work/none"); rc=$?
+[ $rc -eq 3 ] && echo "$out" | grep -q 'unknown key listen_on'; item $? "unknown config key rejected by name" "$out"
+
+# 11. Child listeners: an accept that completes in the batch in which its
+# parent ends must not leave its descriptor open. Needs the client program.
+if [ -n "$io_bin" ]; then
+    start "idle_timeout_ms: 60000" "max_connections_per_peer: 200"
+    "$io_bin" pasvleak "127.0.0.1:$port" 3 >/dev/null; sleep 0.5; f0=$(ls "/proc/$server/fd" | wc -l)
+    out=$("$io_bin" pasvleak "127.0.0.1:$port" 400); sleep 1; f1=$(ls "/proc/$server/fd" | wc -l)
+    [ "$f1" -le "$f0" ]; item $? "no descriptor left by children accepted while their parent ends" "$out; descriptors $f0 -> $f1"
+    stop
+fi
+
+# 12. No free descriptor: accepting must pause, not spin. `ulimit -n` in a
+# subshell limits the server alone; 40 clients stay connected or queued.
+# nc needs -N to leave after its 6 s: without it no descriptor gets free.
+start_cmd='ulimit -n 24;'
+start "idle_timeout_ms: 60000" "max_connections_per_peer: 200" "preauth_deadline_ms: 60000"
+start_cmd=''
+i=0; while [ $i -lt 40 ]; do hold 6 "h$i" -N; i=$((i + 1)); done
+sleep 1; c0=$(awk '{print $14 + $15}' "/proc/$server/stat"); sleep 3
+c1=$(awk '{print $14 + $15}' "/proc/$server/stat"); tick=$(getconf CLK_TCK)
+[ $(( (c1 - c0) * 100 / tick )) -le 30 ]; item $? "no spin while accept fails for lack of descriptors" "$(( (c1 - c0) * 1000 / tick )) ms CPU in 3 s"
+sleep 3; got=$(printf 'after\n' | nc -N -w 3 127.0.0.1 "$port")
+[ "$got" = "1: after" ]; item $? "accepting resumes when descriptors are free again" "$got"
+stop
+
+# 10. The pump is the only root of its event scope, by construction: a
+# generic root has no identity that event_end could compare natively, so no
+# code but ServicePump itself may end or checkpoint the pump's scope, and it
+# passes itself (no other file hands a `.reclaim` field to event_end or
+# event_checkpoint). Sessions never see the pump or its meter.
+src="$(cd "$(dirname "$0")/../../.." && pwd)/src"
+calls=$(grep -cE 'event_(end|end_start|checkpoint)\(' "$src/lib/nogc_async_mut/net_service/pump.spl")
+own=$(grep -cE 'event_end_start\(self\.reclaim, self\.batch_began, self\)' "$src/lib/nogc_async_mut/net_service/pump.spl")
+others=$(grep -rlE --include='*.spl' 'event_(end|end_start|end_keep|end_finish|checkpoint)\([^,)]*\.reclaim[,)]' "$src" | grep -vE 'net_service/pump\.spl$' | tr '\n' ' ')
+[ "$calls" -eq 1 ] && [ "$own" -eq 1 ] && [ -z "$others" ]
+item $? "only ServicePump ends its event scope, in one place, with itself as root" "$own of $calls calls pass self; other users: ${others:-none}"
+
+[ $failed -eq 0 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

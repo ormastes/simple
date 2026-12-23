@@ -41,14 +41,34 @@ x86-64 bare-exec, still open after the third change:
   open: the TSS had its I/O map offset inside its own limit. The syscall entry
   now also clears DF, TF, NT and AC, not only IF.
   `check-simpleos-x86_64-user-port-io.shs` tries all 65536 ports.
-- **The gate still does not stop a hostile program: it can replace kernel code.**
-  Both loaders accept a segment at any address from 0x1000 up
-  (`_admit_raw_elf64`, `process_image.spl`), and `vmm_map_user_low_page` puts it
-  over the kernel's own pages in the program's page table. That table stays
-  active during a system call, so a program linked over the kernel's syscall
-  entry, fault handler or data runs its own code in ring 0. Found by reading,
-  not yet run. Refusing the kernel's range needs care: programs are linked at
-  0x400000 and 0x10000000, which a large kernel covers too.
+- FIXED: a program could replace kernel code. Both loaders took a segment at any
+  address from 0x1000 up and mapped it over the kernel's own pages. A program's
+  pages may now lie only at 0x40000000-0x4FFFFFFF or from 0x8000000000 up, not
+  at 0xC000000000-0xFFFFFFFFFF where OVMF puts the NVMe registers
+  (`memory_types.spl`), enforced in both loaders and in every mapper. The PMM
+  keeps the low range's physical frames unused, and the mappers refuse that
+  range if the kernel, firmware or the end of RAM lies in it. Not covered: a
+  boot path without a memory map cannot see an initrd elsewhere in the range.
+  mmap and munmap no longer replace, remove or free a kernel page above 4 GiB.
+  Also fixed, all found by
+  running the probe: a program's low pages went into the kernel's shared page
+  directory, so every other program saw them; ending a program freed the
+  kernel's tables and identity frames; mmap, munmap and mprotect wrote through
+  2 MiB kernel pages; 6 MiB of the 8 MiB stack lay below 0x8000000000.
+  `check-simpleos-x86_64-user-range.shs` covers these.
+- mmap, munmap, mprotect and BAR mapping in the Simple handlers still edit the
+  kernel's page table, not the caller's. On x86-64 the mapped memory is
+  therefore not visible to the program. They cannot reach the kernel's pages any
+  more. Programs under an exec token are served by the C handlers instead.
+  Mapping a user page there sets the user bit on the kernel root's own tables
+  above 0x8000000000. That is safe only while a new address space copies slot 0
+  and the kernel half, never slots 1 to 255: per-process code reads that bit as
+  "private table".
+- `destroy_user_address_space` frees a program's page tables but not the pages
+  they map (image, 8 MiB stack, 512 MiB optional heap), although the loader's
+  comment says it does. Each launch loses that memory until reboot.
+- `x86_64_fs_exec_ring3.spl` installs no exec token, so a program's exit is
+  refused with -1 there and never returns to the kernel.
 - The bring-up launcher gives its program the full file record and says so on
   serial. Only example kernels call it. `hello_world_ovmf_entry.spl` creates no
   task, so its program's file calls are refused.

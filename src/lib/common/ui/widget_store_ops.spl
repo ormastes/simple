@@ -53,6 +53,7 @@ var _widget_site_buckets: [[WidgetProp]] = []
 var _widget_registry_ready: bool = false
 var _widget_props_ready: bool = false
 var _widget_store_revision: i64 = 0
+var _widget_layout_revision: i64 = 0
 var _widget_dup_diagnostics: [WidgetDupDiagnostic] = []
 var _widget_dup_ready: bool = false
 var _widget_store_strict: bool = false
@@ -62,15 +63,14 @@ fn _widget_bucket_for(id: text) -> i64:
     val n = id.byte_len()
     if n == 0:
         return 0
-    var h: i64 = n * 31
-    h = (h * 131 + id.byte_at(0)) & 0x7FFFFFFF
-    h = (h * 131 + id.byte_at(n - 1)) & 0x7FFFFFFF
-    if n > 2:
-        h = (h * 131 + id.byte_at(n / 2)) & 0x7FFFFFFF
+    # Every store read hashes, so this is one expression per length class. No
+    # intermediate mask: 31 * 131^5 * n stays far inside i64 for any real id.
+    val ends = (n * 4061 + id.byte_at(0)) * 131 + id.byte_at(n - 1)
     if n > 5:
-        h = (h * 131 + id.byte_at(5)) & 0x7FFFFFFF
-        h = (h * 131 + id.byte_at(n - 2)) & 0x7FFFFFFF
-    h % _WIDGET_BUCKET_COUNT
+        return (((ends * 131 + id.byte_at(n / 2)) * 131 + id.byte_at(5)) * 131 + id.byte_at(n - 2)) % _WIDGET_BUCKET_COUNT
+    if n > 2:
+        return (ends * 131 + id.byte_at(n / 2)) % _WIDGET_BUCKET_COUNT
+    ends % _WIDGET_BUCKET_COUNT
 
 fn _ensure_reg_buckets():
     if not _widget_registry_ready or _widget_reg_buckets.len() != _WIDGET_BUCKET_COUNT:
@@ -173,8 +173,37 @@ fn _set_widget_site(id: text, site: text):
 pub fn widget_store_revision() -> i64:
     _widget_store_revision
 
+# @allow(primitive_api): opaque monotonic counter, same shape as widget_store_revision
+pub fn widget_layout_revision() -> i64:
+    """Revision of the store contents that pixel layout can read. Equal values
+    mean `compute_pixel_layout` of the same root and viewport is unchanged."""
+    _widget_layout_revision
+
 fn bump_widget_store_revision():
     _widget_store_revision = _widget_store_revision + 1
+    _widget_layout_revision = _widget_layout_revision + 1
+
+# Pointer-interaction props that `common/ui/layout.spl` never reads. Writing
+# one repaints but moves no widget, so it leaves the layout revision alone.
+# Fail-safe: any key not listed here bumps it. When layout starts reading one
+# of these, remove it here (`pointer_layout_revision_spec` checks the list).
+val WIDGET_LAYOUT_NEUTRAL_PROPS: [text] = [
+    "ui_hover", "ui_pressed", "ui_focus", "ui_captured_id", "ui_drag_node_id",
+    "ui_drag_offset_x", "ui_drag_offset_y", "ui_action_pending",
+    "click_count", "last_clicked", "ui_scrollbar_dragging",
+    "ui_scrollbar_drag_origin_y", "ui_scrollbar_drag_origin_offset",
+    "scroll_offset"
+]
+
+pub fn widget_layout_neutral_props() -> [text]:
+    WIDGET_LAYOUT_NEUTRAL_PROPS
+
+fn _bump_revision_for_prop(key: text):
+    for neutral in WIDGET_LAYOUT_NEUTRAL_PROPS:
+        if neutral == key:
+            _widget_store_revision = _widget_store_revision + 1
+            return
+    bump_widget_store_revision()
 
 fn parse_widget_kind(name: text) -> WidgetKind:
     return WidgetKind.from_wire(name)
@@ -184,6 +213,9 @@ fn parse_layout_kind(name: text) -> LayoutKind:
 
 fn parse_semantic_prop(name: text) -> text:
     val key = name.to_lower()
+    # Every alias below is hyphenated; almost every prop read is not.
+    if not key.contains("-"):
+        return key
     match key:
         "app-background" => return "app_background"
         "app-surface" => return "app_surface"
@@ -365,12 +397,9 @@ fn get_internal_prop(node_id: text, key: text) -> text:
                 if not entry.has_children_prop:
                     return ""
                 return encode_child_ids(entry.child_ids)
-            var pi = 0
-            while pi < entry.props.len():
-                val prop = entry.props[pi]
+            for prop in entry.props:
                 if prop.key == key:
                     return prop.value
-                pi = pi + 1
             return ""
         ni = ni + 1
     return ""
@@ -395,13 +424,10 @@ fn get_internal_props(node_id: text, keys: [text]) -> [text]:
                     if entry.has_children_prop:
                         out[ki] = encode_child_ids(entry.child_ids)
                 else:
-                    var pi = 0
-                    while pi < entry.props.len():
-                        if entry.props[pi].key == key:
-                            out[ki] = entry.props[pi].value
-                            pi = entry.props.len()
-                        else:
-                            pi = pi + 1
+                    for prop in entry.props:
+                        if prop.key == key:
+                            out[ki] = prop.value
+                            break
                 ki = ki + 1
             return out
         ni = ni + 1
@@ -423,7 +449,6 @@ fn set_internal_prop(node_id: text, key: text, value: text):
                 _widget_prop_buckets[b] = bucket
                 bump_widget_store_revision()
                 return
-            val new_prop = WidgetProp(node_id: node_id, key: key, value: value)
             var pi = 0
             while pi < entry.props.len():
                 if entry.props[pi].key == key:
@@ -431,16 +456,16 @@ fn set_internal_prop(node_id: text, key: text, value: text):
                     # and keep the revision (pointer-move layout reuse keys on it).
                     if entry.props[pi].value == value:
                         return
-                    entry.props[pi] = new_prop
+                    entry.props[pi] = WidgetProp(node_id: node_id, key: key, value: value)
                     bucket[ni] = entry
                     _widget_prop_buckets[b] = bucket
-                    bump_widget_store_revision()
+                    _bump_revision_for_prop(key)
                     return
                 pi = pi + 1
-            entry.props.push(new_prop)
+            entry.props.push(WidgetProp(node_id: node_id, key: key, value: value))
             bucket[ni] = entry
             _widget_prop_buckets[b] = bucket
-            bump_widget_store_revision()
+            _bump_revision_for_prop(key)
             return
         ni = ni + 1
     if key == "ui_children":
