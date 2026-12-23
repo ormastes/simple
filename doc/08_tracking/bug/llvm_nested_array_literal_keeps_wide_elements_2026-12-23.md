@@ -1,13 +1,29 @@
-# Native: a nested array literal keeps a wide element in a narrow slot
+# Native: a container keeps a wide integer in a narrow slot
 
 **Status:** OPEN (P2)
 **Date:** 2026-12-23
 
-```
-fn nest(n: i64) -> i64:
-    val xs: [[u8]] = [[n]]
-    xs[0][0] as i64
-```
+The id names the first case that was found, `val xs: [[u8]] = [[n]]`. The defect is wider: LLVM native code narrows a
+value on its way into a container only for the packed storage of `[u8]` and for an enum payload. An indexed read with a
+known element type narrows again, so `xs[0] as i64` often looks right while a print, `==` and a copy show the wide value.
 
-An rc.78 `native-build` gives 300 for `n = 300`. A `u8` cannot hold that; the one-level literal `[n]` gives 44, and so
-does the self-hosted interpreter for both since 2026-12-23. The cause was not looked for.
+Measured with an rc.78 `native-build`, `n: i64 = 4294967297` in `i32` slots, `n = 300` and `200` in `u8` and `i8` slots:
+
+| Program | Native | Right |
+| --- | --- | --- |
+| `val xs: [i32] = [n]`, printed; the same as argument, result, field, default and `[i32]?` | 4294967297 | 1 |
+| `push`, `append`, `insert`, `extend`, `xs[0] = n`, `xs = [n]`, `[1] + [n]` on `[i32]` | 4294967297 | 1 |
+| `b.concat([n])` on `[i32]`, `E.L([n])` with `L([i32])` | 1 | 1 |
+| `val xs: [[u8]] = [[n]]`, `xs[0][0]` and printed | 300 | 44 |
+| `xs.push([n])`, `xs[0] = [n]` on `[[u8]]`, printed | 300 | 44 |
+| `[[n]; 2]`, `[v for v in [n]]`, `[n].map(..)` bound to a narrow array | wide | narrow |
+| `val t: (u8, i8) = (300, 200)` from variables | 300, 200 | 44, -56 |
+| `Dict<text, i32>` value | 4294967297 | 1 |
+| a module variable `[[u8]]` or `[i32]` | wide | narrow |
+
+The tuple gives 300, 200 in rc.78 `run` and on the seed interpreter, and 44, -56 on the seed JIT. Since the repair of
+`selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22` the self-hosted interpreter gives 44, -56 as well, so the
+two self-hosted lanes differ there now. The interpreter is right.
+
+Earlier text of this record and of that row called the native result 44 for the one-level cases. That was measured
+with an indexed read.

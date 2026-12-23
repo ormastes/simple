@@ -86,8 +86,9 @@ The dictionary rule is confirmed: `d[1] = 257` and `d[1] += 258` on a `Dict<i64,
 ## Repair of the residual, 2026-12-23
 
 - The seven places above narrow now, as do an array element of an array literal, a named or generic enum payload, and
-  a push onto a field. The expected values are those of rc.78 native, with one exception: native keeps 300 in
-  `val xs: [[u8]] = [[n]]` (`llvm_nested_array_literal_keeps_wide_elements_2026-12-23`).
+  a push onto a field. The expected values are those of an indexed read in rc.78 native code.
+  Native itself keeps the wide value in most containers, a tuple slot included
+  (`llvm_nested_array_literal_keeps_wide_elements_2026-12-23`).
 - HIR lowering, so every lane, refuses a literal that does not fit in `push`, `append`, `insert`, `extend`, a tuple slot,
   an enum payload and a parameter default. rc.78 native accepted `insert`, `push`, tuple and enum payload literals and
   stored 0, and accepted the parameter default.
@@ -95,3 +96,5 @@ The dictionary rule is confirmed: `d[1] = 257` and `d[1] += 258` on a `Dict<i64,
 - Not refused: a literal in the payload of a generic enum (`G.V("a", 256)`).
 - An optional slot keeps the wide value, as native does.
 - Not narrowed: `xs.push([n])` on a variable declared `[[u8]]`.
+- Not narrowed: an `f32` array. `xs.push(0.1 + 0.2)` on `[f32]` reads back 0.300000000 on the interpreter and
+  0.300000011 in native code. The rows here speak of integers only.
