@@ -17,7 +17,7 @@ Three operators on a value of a bare type parameter were wrong in native code an
 
 - **`match`.** The join slot of the arms had no record that it holds a `T` word, so the return boxed the tagged word a second time. The three match dispatchers call `remember_join_of_type_param_words_v1`, which the `if` join already used.
 - **`~`.** The complement ran on the tagged word. Now it is an integer operator on a `T`, as `& | ^ << >>` are: decode, complement, box.
-- **`**`.** Integer power ran on the tagged words. Integer and float power differ and one erased body cannot tell which it runs for; no run-time helper exists for it. It is refused: `E-MIR-GENERIC-POW`. A text scan of `src/compiler`, `src/lib`, `src/app` and `src/os` finds no `**` inside a generic function.
+- **`**`.** Integer power ran on the tagged words. Integer and float power differ and one erased body cannot tell which it runs for; no run-time helper exists for it. It is refused (decision 14): `E-HIR-GENERIC-POW` in HIR lowering, so the HIR interpreter refuses too; `E-MIR-GENERIC-POW` stays behind it for a `T` word that HIR lowering does not see. A text scan of `src/compiler`, `src/lib`, `src/app` and `src/os` finds no `**` inside a generic function.
 
 ## Results
 
@@ -25,7 +25,8 @@ Three operators on a value of a bare type parameter were wrong in native code an
 
 ## Not fixed
 
-- The HIR interpreter and the seed still run `pw(2, 10)` and give 1024; only native lowering refuses it.
+- The Rust seed still runs `pw(2, 10)` and gives 1024; it follows with its next change.
+- HIR interpreter: `~` on a `T` bound to `u8` or `u64` gives -201 and -1; native gives 55 and 15 (review 26, D4). The interpreter has no type for the result of a generic call; narrow results there belong to the interpreter-store lane.
 - `~` on a `T` bound to `f64` or text complements the bits of the box, as the other bit operators do.
 
 ## Verification
