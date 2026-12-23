@@ -3654,13 +3654,26 @@ impl MirLowering:
         if state == 1:
             self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Error, span: Span.empty()), None), span: Span.empty()), 0, 0)
 
+    fn hir_is_untyped_list_v1(t: HirType) -> bool:
+        """`list` or `[Any]`: every element is a tagged word of any kind."""
+        match t.kind:
+            case HirTypeKind.Array(element, _): element.kind == HirTypeKind.Any
+            case _: false
+
     fn local_is_untyped_list_v1(local_id: i64) -> bool:
-        if val known = self.find_local_hir_type(local_id): mir_let_type_is_untyped_list_v1(known) else: false
+        if val known = self.find_local_hir_type(local_id): self.hir_is_untyped_list_v1(known) else: false
+
+    fn list_element_needs_type_v1(t: HirType) -> bool:
+        """A tagged word tells its kind, but not the parts of a tuple or an option:
+        a list that holds one is read by the type of its elements."""
+        match t.kind:
+            case HirTypeKind.Tuple(_) | HirTypeKind.Optional(_): true
+            case _: false
 
     me note_declared_list_literal_v1(local: LocalId, init: HirExpr, declared: HirType):
         """`var d: list = [1, 2]` has the type its elements show until a store of
         another kind (state 3 of `inferred_array_elem_state`, 4 when it starts empty)."""
-        if mir_let_type_is_untyped_list_v1(declared):
+        if self.hir_is_untyped_list_v1(declared):
             match init.kind:
                 case HirExprKind.ArrayLit(elements, _): 
                     self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
@@ -3708,14 +3721,14 @@ impl MirLowering:
         if val list_type = self.find_local_hir_type(container.id):
             match list_type.kind:
                 case HirTypeKind.Array(current, _):
-                    val first = mir_let_type_is_any(current)
+                    val first = current.kind == HirTypeKind.Any
                     if first and known:
                         self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(stored, None), span: stored.span), 0, 0)
                         return
                     if known and hir_types_equal(current, stored):
                         return
                     # The tuples of the literal stay readable, the new element does not.
-                    if self.inferred_array_elem_state[container.id] == 3 and list_element_needs_type_v1(current):
+                    if self.inferred_array_elem_state[container.id] == 3 and self.list_element_needs_type_v1(current):
                         return
                     if not first:
                         self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
