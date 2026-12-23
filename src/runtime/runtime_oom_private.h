@@ -54,6 +54,19 @@ RT_OOM_NORETURN RT_OOM_COLD void rt_oom_panic(const char* what, uint64_t bytes) 
                                   (unsigned long long)bytes));
 }
 
+/* exit(1) for a panic, whose message is already out. exit() closes every stream
+ * and waits for a thread that is blocked reading stdin; then stop without exit
+ * handlers instead. The lock is kept, so no reader can start in between. */
+static inline RT_OOM_NORETURN void rt_panic_exit(void) {
+#if !defined(_WIN32)
+    if (ftrylockfile(stdin) != 0) {
+        if (ftrylockfile(stdout) == 0) fflush(stdout);
+        _Exit(1);
+    }
+#endif
+    exit(1);
+}
+
 /* A size that is negative or does not fit: no allocator can serve it. */
 RT_OOM_NORETURN RT_OOM_COLD void rt_oom_panic_size(const char* what, int64_t count, uint64_t each) {
     char message[160];
