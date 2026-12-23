@@ -245,7 +245,7 @@ impl MirLowering:
                 self.array_element_struct_syms[result.id] = source_struct ?? ""
         result
 
-    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false) -> LocalId:
+    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None) -> LocalId:
         """Convert an array of RUNTIME tuples into an array of NATIVE tuples.
 
         The runtime builds a pair with rt_tuple_new: a heap object with a
@@ -300,6 +300,9 @@ impl MirLowering:
             if rebuild_struct_slot0 and field_index == 0:
                 # A dict entry's struct key is stored as its canonical word.
                 field_value = self.rebuild_struct_dict_key_v1(slot_word, field_type)
+            elif optional_slot1.is_some() and field_index == 1:
+                if val element = optional_slot1:
+                    field_value = self.optional_slot_value_v1(slot_word, element)
             elif self.builtin_elem_mir_is_primitive(field_type):
                 field_value = self.decode_runtime_value(slot_word, field_type)
             field_operands = field_operands.push(mir_operand_copy(field_value))
@@ -707,6 +710,11 @@ impl MirLowering:
         # needle is boxed to the same tagged word the elements are stored as.
         if method == "index_of":
             val needle_raw = self.lower_expr(args[0].value)
+            if val element = elem_hir:
+                if self.element_needs_typed_eq_v1(element) and self.value_has_element_type_v1(args[0].value, needle_raw, element):
+                    val found_at = self.lower_first_element_match_v1(arr, needle_raw, element, false)
+                    self.remember_local_hir_type(found_at.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 0, 0)
+                    return Some(found_at)
             val needle_boxed = self.box_runtime_value(needle_raw)
             var b_index = self.builder
             val index_local = b_index.emit_call_value(
@@ -745,7 +753,7 @@ impl MirLowering:
             # `(i64, text)` gives text its fat-pointer form, which is not the
             # field type the native tuples below are built with. The result's
             # own MIR type is the authority for the loop.
-            return Some(self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type]))
+            return Some(self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type], false, self.scalar_optional_element_type(arr)))
 
         if not self.builtin_elem_mir_is_primitive(elem_type):
             return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a non-primitive element type (only integer, float, bool and text elements are lowered); write the loop", Some(receiver.span)))
@@ -2190,12 +2198,17 @@ impl MirLowering:
                 val decode_type = if has_struct_name: MirType(kind: MirTypeKind.Opaque(elem_struct_name)) else: elem_type
                 if has_struct_name:
                     self.mark_runtime_value_local(elem_tagged.id)
-                val decoded = self.decode_runtime_value(elem_tagged, decode_type)
+                val optional_element = self.scalar_optional_element_type(collection_local)
+                val decoded = if val element = optional_element: self.optional_slot_value_v1(elem_tagged, element) else: self.decode_runtime_value(elem_tagged, decode_type)
                 var b_var = self.builder
                 val elem_var = b_var.new_local(None, elem_type, LocalKind.Var)
                 b_var.emit_copy(elem_var, decoded)
                 self.builder = b_var
                 self.bind_local(loop_symbol, elem_var)
+                if val element = optional_element:
+                    self.option_value_locals[elem_var.id] = true
+                    self.mark_runtime_value_local(elem_var.id)
+                    self.remember_local_hir_type(elem_var.id, element, 2, 0)
                 if has_struct_name:
                     self.struct_value_syms[elem_var.id] = elem_struct_name
 

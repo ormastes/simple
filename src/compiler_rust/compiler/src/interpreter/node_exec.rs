@@ -86,6 +86,10 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
         Some(Type::Simple(name)) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
             coerce_to_declared_signed(value, name)
         }
+        Some(Type::Optional(inner)) if is_signed_int_type(inner) => {
+            coerce_to_declared_signed_optional(value, inner)
+        }
+        Some(Type::Optional(inner)) if is_unsigned_int_type(inner) => coerce_to_declared_unsigned(value, ty),
         Some(Type::Simple(_)) => coerce_to_declared_unsigned(value, ty),
         Some(Type::Array { element, size: None }) if matches!(element.as_ref(), Type::Simple(name) if name == "u8") => {
             pack_u8_array(value)
@@ -257,9 +261,54 @@ fn is_float_type(ty: &Type) -> bool {
     matches!(ty, Type::Simple(name) if name == "f64" || name == "f32")
 }
 
-pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
-    let Some(Type::Simple(type_name)) = ty else {
+fn is_unsigned_int_type(ty: &Type) -> bool {
+    matches!(ty, Type::Simple(name) if matches!(name.as_str(), "u8" | "u16" | "u32" | "u64"))
+}
+
+fn is_signed_int_type(ty: &Type) -> bool {
+    matches!(ty, Type::Simple(name) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64"))
+}
+
+fn coerce_to_declared_signed_optional(value: Value, inner: &Type) -> Value {
+    let Type::Simple(type_name) = inner else {
         return value;
+    };
+    match value {
+        Value::Nil => Value::Nil,
+        Value::Enum {
+            enum_name,
+            variant,
+            payload: Some(payload),
+        } if enum_name == "Option" => Value::Enum {
+            enum_name,
+            variant,
+            payload: Some(Box::new(coerce_to_declared_signed(*payload, type_name))),
+        },
+        Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
+        other => coerce_to_declared_signed(other, type_name),
+    }
+}
+
+pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
+    let type_name = match ty {
+        Some(Type::Optional(inner)) if is_unsigned_int_type(inner) => {
+            return match value {
+                Value::Nil => Value::Nil,
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(payload),
+                } if enum_name == "Option" => Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(Box::new(coerce_to_declared_unsigned(*payload, Some(inner)))),
+                },
+                Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
+                other => coerce_to_declared_unsigned(other, Some(inner)),
+            };
+        }
+        Some(Type::Simple(type_name)) => type_name,
+        _ => return value,
     };
     let width: u8 = match type_name.as_str() {
         "u8" => 8,
