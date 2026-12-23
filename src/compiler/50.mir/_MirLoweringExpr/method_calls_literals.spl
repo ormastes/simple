@@ -1027,14 +1027,17 @@ impl MirLowering:
         None
 
     me option_text_value(value_local: LocalId, result_type: MirType) -> LocalId:
-        val text_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_interp_cstr"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: result_type, is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
+        # Preserve a tagged RuntimeValue text handle instead of stripping it to
+        # a raw char* via rt_interp_cstr. Unwrapping text? through rt_interp_cstr
+        # left struct fields holding s->data, which untyped/generic consumers
+        # (rt_value_to_string, rt_native_eq, std.spec expect/to_equal) then read
+        # as raw integer addresses (native_summary_store_text_fields_print_as_numbers_2026-12-23).
+        # LLVM copy lowering emits `inttoptr i64 ... to ptr` for i64->ptr handles.
         var b_text = self.builder
-        val text_res = b_text.emit_call(text_op, [mir_operand_copy(value_local)], result_type)
+        val dest = b_text.new_temp(result_type)
+        b_text.emit_copy(dest, value_local)
         self.builder = b_text
-        text_res ?? value_local
+        dest
 
     me narrow_optional_text_receiver(receiver: HirExpr, local: LocalId) -> LocalId?:
         """Narrow a `text?` receiver of a primitive text method to its text payload.
