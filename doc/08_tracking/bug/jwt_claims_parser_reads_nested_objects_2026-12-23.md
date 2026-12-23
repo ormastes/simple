@@ -50,11 +50,16 @@ Read in the tags, not run:
   same checks as `validate_strict` now, so it also honours `nbf` and accepts a list of audiences.
 - `OidcDiscovery.discover` refuses a document whose `issuer` is missing or not identical to the issuer asked for (OpenID Connect
   Discovery 1.0, section 4.3). A last `/` of the issuer is left out of the address, as section 4.1 says.
+- `nonce`, `azp`, `email` and `name` of an ID token must be strings too, and so must `alg` and `kid` of a token header. A key of a key set
+  with a member of another type is left out. A NUL character in one of these texts is refused.
+- `exp`, `nbf` and `iat` may have a fraction (RFC 7519, section 2). One function reads them all, `numeric_date_seconds`: `exp` is rounded
+  down and `nbf` up, a sign, an exponent and more than 15 digits are refused. Before, 20 digits wrapped in the ID token check and in DPoP.
+- The middleware accepts a list of audiences that holds the expected one (RFC 7519, section 4.1.3).
 - `parse_i64_safe` of the ID token module skipped every character that is no digit (`-5` was 5). It had no caller left and is deleted.
 
 ## Open
 
-- A time with a fraction is refused, although RFC 7519 allows it.
+- A negative `nbf` is refused.
 - `IdTokenValidator.validate_claims` takes claims built by hand; there an expiry of 0 still means no expiry.
 - `src/app/llm_caret/claude_full/bridge/jwtUtils.spl` has its own search for `exp`. It only plans when to refresh a token.
 
@@ -64,7 +69,7 @@ Rust seed 21c05364c248, interpreter.
 
 - `top_level_members_spec`: 1 of 10 cases passed on the old code, 11 of 11 now (one case added).
 - `nested_claims_spec` (signed tokens, all callers): 0 of 5 on the old code, 5 of 5 now.
-- `required_claims_spec`: 2 of 10 cases passed before the second repair, 11 of 11 now (the case for the address needs a new function).
+- `required_claims_spec`: 2 of 10 cases passed before the second repair, 9 of 18 before the third (review 73), 18 of 18 now.
   `discover` itself was not run against a server; its check is the function `OidcConfig.from_issuer_json`.
 - The existing JWT, OIDC, middleware, sign-on server and end-to-end security specs pass.
 

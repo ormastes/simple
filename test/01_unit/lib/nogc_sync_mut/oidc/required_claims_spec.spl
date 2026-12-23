@@ -1,4 +1,8 @@
 # @cover src/lib/common/jwt/decode.spl
+# @cover src/lib/common/jwt/claims.spl
+# @cover src/lib/common/jwt/jwks.spl
+# @cover src/lib/common/jwt/utilities.spl
+# @cover src/lib/common/jwt/verify_policy_v1.spl
 # @cover src/lib/nogc_sync_mut/oidc/id_token.spl
 # @cover src/lib/nogc_sync_mut/oidc/discovery.spl
 # @cover src/lib/nogc_sync_mut/security/sso/dpop_v1.spl
@@ -7,7 +11,8 @@
 
 OpenID Connect Core 1.0, section 2: an ID token has iss, sub, aud, exp and iat.
 RFC 7519, section 4.1: iss, sub and jti are strings, exp, nbf and iat are
-numbers, aud is a string or a list of strings. OpenID Connect Discovery 1.0,
+numbers, with a fraction or without, aud is a string or a list of strings that
+holds the expected audience. OpenID Connect Discovery 1.0,
 section 4.3: the issuer of the document is identical to the issuer asked for.
 Every token here has a right signature.
 """
@@ -15,7 +20,10 @@ use std.spec.{describe, it, expect}
 use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
 use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.jwt.jwks.{parse_jwks_json}
 use std.common.jwt.sign.{jwt_sign_eddsa}
+use std.common.jwt.utilities.{is_token_expired}
+use std.common.jwt.verify.{verify_jwt_with_jwks}
 use std.nogc_sync_mut.oidc.discovery.{OidcConfig, oidc_configuration_url}
 use std.nogc_sync_mut.oidc.id_token.{IdTokenClaims, IdTokenValidator}
 use std.nogc_sync_mut.security.sso.dpop_v1.{verify_dpop_proof}
@@ -59,12 +67,15 @@ fn strict(members: text) -> text:
         Ok(found): "accepted " + found.subject
         Err(reason): reason
 
-fn middleware(members: text) -> text:
+fn middleware_for(audience: text, members: text) -> text:
     val input = base64url_encode(obj("\"alg\":\"HS256\"")) + "." + base64url_encode(obj(members))
-    val config = JwtAuthConfig(secret: "s3cret", algorithm: "HS256", required_claims: [], issuer: nil, audience: nil)
+    val config = JwtAuthConfig(secret: "s3cret", algorithm: "HS256", required_claims: [], issuer: nil, audience: audience)
     match verify_and_decode_jwt(input + "." + compute_jwt_signature(input, "s3cret"), config):
         Ok(found): "accepted " + found.user_id
         Err(reason): reason
+
+fn middleware(members: text) -> text:
+    middleware_for("", members)
 
 # (claim, value of the wrong JSON type)
 val WRONG = [
@@ -103,9 +114,23 @@ describe "IdTokenValidator":
         expect(lenient(claims("", "") + ",\"nbf\":\"1\"")).to_equal("claim nbf is not a number of seconds")
 
     it "refuses a time that is no whole number of seconds":
-        for bad in ["-5", "0", "1.5", "9999999999999999999999999"]:
+        for bad in ["-5", "0", "9999999999999999", "9999999999999999999999999", "1E400"]:
             expect(parsed(claims("exp", bad)).starts_with("accepted")).to_equal(false)
             expect(parsed(claims("iat", bad)).starts_with("accepted")).to_equal(false)
+
+    it "accepts a time with a fraction":
+        expect(strict(claims("exp", "1999.5"))).to_equal("accepted alice")
+        expect(strict(claims("iat", "1000.25") + ",\"nbf\":2060.0")).to_equal("accepted alice")
+        expect(strict(claims("exp", "1939.5"))).to_start_with("ID token expired")
+        expect(strict(claims("", "") + ",\"nbf\":2060.5")).to_start_with("ID token not valid before")
+
+    it "refuses nonce, azp, email and name that are no strings":
+        for name in ["nonce", "azp", "email", "name"]:
+            expect(parsed(claims("", "") + ",\"" + name + "\":7")).to_equal("claim " + name + " is not a string")
+
+    it "refuses a NUL character in a claim":
+        for name in ["iss", "sub"]:
+            expect(parsed(claims(name, "\"ali\\u0000ce\""))).to_equal("claim " + name + " has a NUL character")
 
     it "refuses an expired token, and one that is not valid yet":
         expect(lenient(claims("exp", "1000"))).to_start_with("ID token expired")
@@ -120,6 +145,45 @@ describe "JWT middleware":
         for entry in WRONG:
             expect(middleware(claims(entry.0, entry.1))).to_equal("JWT " + wrong_type(entry.0))
         expect(middleware(claims("", "") + ",\"nbf\":\"1\"")).to_equal("JWT claim nbf is not a number of seconds")
+        expect(middleware(claims("sub", "\"ali\\u0000ce\""))).to_equal("JWT claim sub has a NUL character")
+
+    it "accepts a time with a fraction and refuses one that is out of range":
+        expect(middleware(claims("exp", "9999999999.5") + ",\"nbf\":1000.5")).to_equal("accepted alice")
+        expect(middleware(claims("exp", "1000.5"))).to_equal("JWT has expired")
+        expect(middleware(claims("", "") + ",\"nbf\":9999999999.5")).to_equal("JWT is not valid yet")
+        for bad in ["1E400", "9999999999999999", "-1.5"]:
+            expect(middleware(claims("exp", bad))).to_equal("JWT claim exp is not a number of seconds")
+
+    it "accepts a list of audiences that holds the expected one":
+        expect(middleware_for("api", claims("aud", "\"api\""))).to_equal("accepted alice")
+        expect(middleware_for("api", claims("aud", "[\"other\",\"api\"]"))).to_equal("accepted alice")
+        for other in ["[\"other\"]", "[]", "[\"api2\"]", "\"[\\\"api\\\"]\"", ""]:
+            expect(middleware_for("api", claims("aud", other))).to_start_with("JWT audience mismatch")
+
+describe "verify_jwt_with_jwks":
+    it "refuses a key name that is no string, in the token and in the key set":
+        val x = base64url_encode_bytes(ed25519_pubkey(seed(3)))
+        val key = "\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + x + "\",\"kid\":"
+        val keys = "\"keys\":[" + obj(key + "7") + "," + obj(key + "\"7\"") + "]"
+        expect(parse_jwks_json(obj(keys)).unwrap().len()).to_equal(1)
+        val input = base64url_encode(obj("\"alg\":\"EdDSA\",\"kid\":7")) + "." + base64url_encode(obj(claims("", "")))
+        val sig = pure_ed25519_sign(seed(3), ed25519_pubkey(seed(3)), crypto_text_to_bytes(input))
+        match verify_jwt_with_jwks(input + "." + base64url_encode_bytes(sig), obj(keys), ["EdDSA"]):
+            Ok(_): expect("accepted").to_equal("refused")
+            Err(reason): expect(reason).to_equal("malformed JWT header: kid is not a string")
+
+fn expired(members: text) -> bool:
+    is_token_expired("e30." + base64url_encode(obj(members)) + ".sig")
+
+describe "is_token_expired":
+    it "reads exp, and calls a token it cannot read expired":
+        expect(expired("\"exp\":1000")).to_equal(true)
+        expect(expired("\"exp\":9999999999")).to_equal(false)
+        expect(expired("\"exp\":9999999999.5")).to_equal(false)
+        expect(expired("\"sub\":\"alice\"")).to_equal(false)
+        for bad in ["null", "\"9999999999\"", "1E400"]:
+            expect(expired("\"exp\":" + bad)).to_equal(true)
+        expect(is_token_expired("no token")).to_equal(true)
 
 fn proof(members: text) -> text:
     val key = seed(7)
@@ -136,6 +200,8 @@ describe "verify_dpop_proof":
         expect(proof(",\"jti\":null,\"iat\":50")).to_equal("DPoP claim jti is not a string")
         expect(proof(",\"jti\":\"1\",\"iat\":\"50\"")).to_equal("DPoP claim iat is not a number of seconds")
         expect(proof(",\"jti\":\"1\"")).to_equal("DPoP malformed iat")
+        expect(proof(",\"jti\":\"1\",\"iat\":50.5")).to_equal("accepted")
+        expect(proof(",\"jti\":\"1\",\"iat\":18446744073709551666")).to_equal("DPoP malformed iat")
 
 fn provider(asked: text, members: text) -> text:
     match OidcConfig.from_issuer_json(asked, obj(members + "\"jwks_uri\":\"https://idp/k\"")):

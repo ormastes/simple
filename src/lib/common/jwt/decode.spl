@@ -1,6 +1,7 @@
 # JWT Decode — split a JWT token and decode its JSON payload.
 #
-# Provides: split_token, json_decode, json_parse_claims, json_parse_object, json_parse_unique_object, json_value_plain_text.
+# Provides: split_token, json_audience_has, json_check_text_members, json_decode, json_parse_claims, json_parse_object,
+# json_parse_unique_object, json_value_plain_text.
 use std.common.json.parser.{json_parse_limits_default}
 use std.common.json.tokenizer.{json_tokenize}
 use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_field, json_value_has, json_value_items, json_value_serialize, json_value_text_or, json_value_type}
@@ -28,14 +29,29 @@ pub fn json_parse_unique_object(json: text) -> Result<JsonValue, text>:
 pub fn json_value_plain_text(value: JsonValue) -> text:
     json_value_text_or(value, json_value_serialize(value))
 
+# Refuses a member of `value` in `names` that is there but is no string, or
+# holds a NUL character (a program in C would see another, shorter name).
+pub fn json_check_text_members(value: JsonValue, names: [text]) -> Result<(), text>:
+    for name in names:
+        if json_value_has(value, name):
+            val member = json_value_field(value, name)
+            if json_value_type(member) != "string":
+                return Err("{name} is not a string")
+            if json_value_text_or(member, "").contains("\0"):
+                return Err("{name} has a NUL character")
+    Ok(())
+
 # The members of a JSON object as (name, value) text pairs; empty when
 # json_parse_unique_object refuses it. The members of nested values are not in the list.
 pub fn json_parse_object(json: text) -> [(text, text)]:
-    var pairs: [(text, text)] = []
     val parsed = json_parse_unique_object(json)
     if parsed.is_err():
-        return pairs
-    match parsed.unwrap():
+        return []
+    _object_pairs(parsed.unwrap())
+
+fn _object_pairs(value: JsonValue) -> [(text, text)]:
+    var pairs: [(text, text)] = []
+    match value:
         case Object(keys, values):
             for i in 0..keys.len():
                 pairs.push((keys[i], json_value_plain_text(values[i])))
@@ -47,19 +63,33 @@ pub fn json_parse_object(json: text) -> [(text, text)]:
 # string; exp, nbf, iat: number; aud: string or list of strings). The pairs
 # hold only text, so a null or a quoted number must be found here.
 pub fn json_parse_claims(json: text) -> Result<[(text, text)], text>:
-    val pairs = json_parse_object(json)
-    if pairs.len() == 0:
+    val parsed = json_parse_unique_object(json)
+    if parsed.is_err():
         return Err("claims are not a JSON object with unique names")
-    val value = json_parse_unique_object(json)?
-    for name in ["iss", "sub", "jti"]:
-        if json_value_has(value, name) and json_value_type(json_value_field(value, name)) != "string":
-            return Err("claim {name} is not a string")
+    val value = parsed.unwrap()
+    match json_check_text_members(value, ["iss", "sub", "jti"]):
+        Ok(_): pass_do_nothing
+        Err(reason): return Err("claim " + reason)
     for name in ["exp", "nbf", "iat"]:
         if json_value_has(value, name) and json_value_type(json_value_field(value, name)) != "number":
             return Err("claim {name} is not a number of seconds")
     if json_value_has(value, "aud") and not _is_audience(json_value_field(value, "aud")):
         return Err("claim aud is not a string or a list of strings")
-    Ok(pairs)
+    Ok(_object_pairs(value))
+
+# True when the aud claim is `expected` or a list that holds it (RFC 7519, section 4.1.3).
+@allow(primitive_api)  # reason: a yes/no answer about a JSON text
+pub fn json_audience_has(json: text, expected: text) -> bool:
+    match json_parse_unique_object(json):
+        Ok(value):
+            val audience = json_value_field(value, "aud")
+            if json_value_type(audience) == "string":
+                return json_value_text_or(audience, "") == expected
+            for entry in json_value_items(audience):
+                if json_value_type(entry) == "string" and json_value_text_or(entry, "") == expected:
+                    return true
+            false
+        Err(_): false
 
 fn _is_audience(value: JsonValue) -> bool:
     if json_value_type(value) == "string":
