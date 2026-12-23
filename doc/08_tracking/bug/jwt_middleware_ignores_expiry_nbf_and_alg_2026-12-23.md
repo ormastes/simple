@@ -39,4 +39,9 @@ does not call it. They are public API of three tiers.
 
 ## Runs
 
-@@RUNS@@
+Rust seed 21c05364c248, interpreter.
+
+- `auth_token_strict_base64url_spec`: 14 of 19 cases passed on the old code, the 5 failures are the rows of the table above; 19 of 19 now.
+- `jwt_time_and_alg_spec` (the same checks through the gc_async_mut tier): 2 of 2.
+
+Not run: a compiled program. A native build of a small probe was stopped after 12 minutes, before it was linked.
