@@ -6,3 +6,5 @@
 val lam = \a, b: a * 10 + b; lam(b: 1, a: 2) gives 12 in the HIR interpreter and in native code (LLVM); 21 is what the names say. Nothing is reported. Expected (coordinator): refused at compile time when the callee is a value whose function type carries no names; decision 35 asked.
 
 - 2026-12-24: found with the named-argument repair of the interpreter; probe ~/.cache/c21f/values4-keep/argorder/e_lam.spl. No stop built.
+
+- Same class: a nested `fn` called by name gives 12 on both lanes; a function value called by name (`val fv = total; fv(k: 3, xs: [1, 2])`) answers 23 in the interpreter and prints 211670806086305 in native code.
