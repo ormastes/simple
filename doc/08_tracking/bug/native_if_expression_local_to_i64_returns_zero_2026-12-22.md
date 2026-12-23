@@ -1,6 +1,6 @@
 # Native `.to_i64()` returns 0 on a local bound to an untyped if-expression
 
-Status: OPEN (compiler). Rendering call sites worked around with `: i32`.
+Status: CLOSED (2026-12-23, fixed in MIR lowering). Rendering call sites keep their `: i32`.
 Severity: P0, silent wrong result. Date: 2026-12-22.
 
 ## Reproduction
