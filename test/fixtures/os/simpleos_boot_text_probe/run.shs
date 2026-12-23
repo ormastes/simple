@@ -1,0 +1,129 @@
+#!/bin/sh
+# Build one guest probe with a self-hosted compiler, boot it in QEMU and compare
+# the serial lines. arm64 boots through AAVMF and limine, x86_64 through OVMF and
+# limine. arm32 and x86_32 have no firmware lane: they boot with -kernel, which is
+# not real-firmware evidence. No boot here is board evidence.
+#
+# Usage: SIMPLE_BIN=<compiler> run.shs <arm64|x86_64|x86_32|arm32> <literal|text|codepoint|enums|flat|search>
+#   Optional: OUT_DIR, BOOT_SECONDS (600). Needs clang, ld.lld, llvm-objcopy, qemu, and
+#   the firmware tools of scripts/os/build-simpleos-aarch64-efi-esp.shs.
+# Last line: PASS (exit 0), FAIL (exit 1) or ERROR - nothing was checked (exit 2).
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../../../.." && pwd)
+arch=${1:?architecture} probe=${2:?probe}
+out=${OUT_DIR:-$root/build/os/boot_text_probe}
+boot=examples/09_embedded/simple_os/arch/$arch/boot
+script=examples/09_embedded/simple_os/arch/$arch/linker.ld
+elf=$out/$arch-$probe.elf obj=$out/$arch-$probe.o
+log=$out/$arch-$probe.build.log serial=$out/$arch-$probe.serial
+error() { echo "ERROR - nothing was checked ($*)"; exit 2; }
+[ -x "${SIMPLE_BIN:-}" ] || error 'set SIMPLE_BIN to a self-hosted compiler'
+[ -f "$here/$probe.expected" ] || error "unknown probe $probe"
+cd "$root"
+mkdir -p "$out"
+mkdir -p build/os
+rm -f "$elf" "$obj" "$serial"
+
+# PROBE_SEED=1: SIMPLE_BIN is the Rust seed. Only the seed links the x86_64 rt_extras.c, and
+# only for an entry in the directory of the architecture, so the probe is copied there.
+simple() { # TARGET OUTPUT [arguments]
+    target=$1 output=$2 entry=$here/$probe.spl; shift 2
+    # A clean environment: the test runner exports SIMPLE_BINARY, and the workers
+    # of the compiler under test would run that compiler instead.
+    if [ -n "${PROBE_SEED:-}" ]; then
+        set -- --backend cranelift --cpu x86-64-v1 --source examples/09_embedded/simple_os --source src/os --source src/lib --linker-script "$script" "$@"
+        entry=${script%/*}/boot_text_probe_entry.spl
+        trap 'rm -f "$root/$entry"' EXIT
+        cp "$here/$probe.spl" "$entry"
+        seed="SIMPLE_BOOTSTRAP=1 SIMPLE_ALLOW_FREESTANDING_STUBS=1"
+    else
+        set -- --backend llvm "$@"
+        seed=
+    fi
+    # shellcheck disable=SC2086
+    env -i HOME="$HOME" PATH="$PATH" SIMPLE_LIB=src SIMPLE_LINKER=lld $seed "$SIMPLE_BIN" native-build --entry-closure \
+        --timeout 1800 --entry "$entry" --target "$target" "$@" -o "$output" >"$log" 2>&1 ||
+        error "compiler failed, see $log"
+}
+# The self-hosted compiler links 32-bit targets with its own small runtime, so
+# the SimpleOS boot files are linked here.
+link32() { # CLANG_TARGET EMULATION "FLAGS" SOURCE...
+    target=$1 emulation=$2 flags=$3; shift 3
+    start=$(llvm-nm --defined-only "$obj" | awk '$3 ~ /[.]spl_start$/ { print $3 }')
+    set -- "$@" --
+    while [ "$1" != -- ]; do
+        part=$out/$arch-$(basename "$1").o
+        # shellcheck disable=SC2086
+        clang --target="$target" $flags -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-pic -O2 -c "$boot/$1" -o "$part" >>"$log" 2>&1 || error "clang failed on $1, see $log"
+        shift
+        set -- "$@" "$part"
+    done
+    shift
+    ld.lld -m "$emulation" -static --gc-sections -T "$script" --defsym="spl_start=$start" \
+        "$@" "$obj" -o "$elf" >>"$log" 2>&1 || error "link failed, see $log"
+}
+case $arch in
+    arm64)
+        simple aarch64-unknown-none "$elf"
+        llvm-objcopy -O binary "$elf" "$elf.image" || error "llvm-objcopy failed"
+        esp=$out/$arch-$probe.esp
+        # limine needs room for the whole kernel in memory (840 MB) besides the loaded file.
+        BOOT_PROTOCOL=linux KERNEL_ELF=$elf.image OUT_DIR=$esp \
+            sh "$root/scripts/os/build-simpleos-aarch64-efi-esp.shs" >>"$log" 2>&1 || error "no boot disk, see $log"
+        set -- qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 3072M \
+            -drive "if=pflash,format=raw,readonly=on,file=$esp/AAVMF_CODE.fd" \
+            -drive "if=pflash,format=raw,file=$esp/AAVMF_VARS.fd" \
+            -drive "if=none,file=$esp/esp.img,format=raw,id=esp" -device virtio-blk-pci,drive=esp,bootindex=0 ;;
+    x86_64)
+        simple x86_64-unknown-none "$elf"
+        esp=$out/$arch-$probe.esp
+        # limine, not GRUB: a host that is not x86 has no x86_64-efi GRUB modules.
+        ovmf=/usr/share/OVMF
+        [ -f "$ovmf/OVMF_CODE_4M.fd" ] || ovmf=$HOME/.cache/simple/storage/toolchains/qemu/root/usr/share/OVMF
+        rm -rf "$esp"
+        mkdir -p "$esp/disk/EFI/BOOT" "$esp/disk/boot"
+        cp "$ovmf/OVMF_CODE_4M.fd" "$ovmf/OVMF_VARS_4M.fd" "$esp/" || error "no OVMF firmware"
+        chmod u+w "$esp/OVMF_VARS_4M.fd"
+        cp "$root/vendor/limine/BOOTX64.EFI" "$esp/disk/EFI/BOOT/" || error "no limine"
+        cp "$elf" "$esp/disk/boot/kernel.elf"
+        printf 'timeout: 0\nserial: yes\n\n/probe\n    protocol: multiboot1\n    path: boot():/boot/kernel.elf\n' >"$esp/disk/limine.conf"
+        set -- qemu-system-x86_64 -machine q35 -m 3072M -vga std \
+            -drive "if=pflash,format=raw,readonly=on,file=$esp/OVMF_CODE_4M.fd" \
+            -drive "if=pflash,format=raw,file=$esp/OVMF_VARS_4M.fd" \
+            -drive "file=fat:rw:$esp/disk,format=raw,id=esp,if=none" -device virtio-blk-pci,drive=esp,bootindex=0 ;;
+    x86_32)
+        simple i686-unknown-none "$obj" --emit-object
+        link32 i686-unknown-none-elf elf_i386 '-march=i686 -mno-sse -mno-mmx -DSIMPLEOS_ARCH_X86_32=1' \
+            crt0.s enter_user_first.s baremetal_stubs.c
+        set -- qemu-system-i386 -m 128M -kernel "$elf" ;;
+    arm32)
+        simple armv7-unknown-none-eabihf "$obj" --emit-object
+        link32 armv7-unknown-none-eabihf armelf '-DSIMPLEOS_ARCH_ARM32=1' \
+            crt0.s baremetal_interrupt_control.S \
+            baremetal_stubs.c
+        set -- qemu-system-arm -machine virt -cpu cortex-a15 -m 128M -kernel "$elf" ;;
+    *) error "unknown architecture $arch" ;;
+esac
+# Stop when the guest is done: it would only hold the machine.
+timeout "${BOOT_SECONDS:-600}" "$@" -nodefaults -display none -monitor none -no-reboot \
+    -serial "file:$serial" </dev/null >"$serial.qemu" 2>&1 &
+guest=$!
+while kill -0 "$guest" 2>/dev/null; do
+    if grep -qF -e "spl_start() returned" -e "[probe] end" "$serial" 2>/dev/null; then kill "$guest" 2>/dev/null || :; break; fi
+    sleep 1
+done
+rc=0
+wait "$guest" || rc=$?
+[ -s "$serial" ] || error "no serial output, QEMU exit $rc, see $serial.qemu"
+# The probe lines are those between the boot banner and the end marker.
+want=$(wc -l <"$here/$probe.expected")
+tr -d '\r' <"$serial" | grep -B$((want - 1)) -xF '[probe] end' >"$serial.lines" || :
+if cmp -s "$serial.lines" "$here/$probe.expected"; then
+    echo "PASS - $arch $probe: $want serial lines match"
+else
+    diff "$here/$probe.expected" "$serial.lines" || :
+    echo "FAIL - $arch $probe: serial lines differ, see $serial"
+    exit 1
+fi
