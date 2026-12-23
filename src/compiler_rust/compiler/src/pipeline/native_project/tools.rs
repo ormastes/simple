@@ -5606,7 +5606,32 @@ mod llvm_tool_policy_tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    fn coff_absent_weak_references_never_include_definitions() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("mixed.c");
+        let object = directory.path().join("mixed.o");
+        std::fs::write(
+            &source,
+            "extern int absent(void) __attribute__((weak));\n\
+             __attribute__((weak)) int owner(void) { return 1; }\n\
+             int root(void) { return owner() + (absent ? absent() : 0); }\n",
+        )
+        .unwrap();
+        let compile = std::process::Command::new("clang")
+            .args(["--target=x86_64-w64-windows-gnu", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+        let absent = super::coff_absent_weak_references(&object).unwrap();
+        let defined = super::coff_defined_weak_symbols(&object).unwrap();
+        assert!(absent.contains("absent") && !absent.contains("owner"), "{absent:?}");
+        assert!(defined.contains("owner") && !defined.contains("absent"), "{defined:?}");
+    }
+
+    #[test]
     fn coff_weak_fallback_repair_distinguishes_defined_and_unresolved_aliases() {
         use object::read::coff::{CoffFile, CoffHeader, ImageSymbol};
 
