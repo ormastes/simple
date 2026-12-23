@@ -70,7 +70,8 @@ describe "mutable text literal module initialization":
                     expect(storage.name).to_equal(mir_global_storage_name("literal_provider.spl", name))
                     expect(storage.is_mutable).to_be(true)
                     expect(storage.visibility).to_equal(constant.visibility)
-                    expect(storage.type_.kind).to_equal(MirTypeKind.Opaque("str"))
+                    val expected_storage_type = if name == "nul_text": MirTypeKind.I64 else: MirTypeKind.Opaque("str")
+                    expect(storage.type_.kind).to_equal(expected_storage_type)
                     expect(storage.init).to_be_nil()
                     expect(cranelift_static_init_supported(storage)).to_be(true)
             expect(found).to_equal(1)
@@ -85,6 +86,7 @@ describe "mutable text literal module initialization":
         var guarded_done = false
         var guard_start = false
         var literals = 0
+        var nul_string_new_calls = 0
         val literal_values = ["framed", "", "한🙂", "a\0b"]
         for function in fixture.mir.functions.values():
             if function.name.starts_with("__module_init_"):
@@ -99,14 +101,25 @@ describe "mutable text literal module initialization":
                         match instruction.kind:
                             case MirInstKind.Const(_, MirConstValue.Str(value), type_):
                                 if literal_values.contains(value):
-                                    expect(type_.kind).to_equal(MirTypeKind.Opaque("str"))
+                                    # Embedded-NUL literals emit raw bytes for
+                                    # counted rt_string_new; ordinary literals
+                                    # emit boxed Opaque("str").
+                                    val expected_const_type = if value == "a\0b": MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false) else: MirTypeKind.Opaque("str")
+                                    expect(type_.kind).to_equal(expected_const_type)
                                     literals = literals + 1
+                            case MirInstKind.Call(_, callee, _):
+                                match callee.kind:
+                                    case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                        if name == "rt_string_new":
+                                            nul_string_new_calls = nul_string_new_calls + 1
+                                    case _: ()
                             case MirInstKind.StoreGlobal(symbol, _):
                                 if expected.contains(symbol.id): writes.push(symbol.id)
                             case _: ()
         expect(initializers).to_equal(1)
         expect(writes).to_equal(expected)
         expect(literals).to_equal(4)
+        expect(nul_string_new_calls).to_equal(1)
         expect(guarded_done and guard_start).to_be(true)
 
     it "keeps ordinary getters as global loads instead of replaying the literal":
