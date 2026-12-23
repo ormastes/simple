@@ -75,3 +75,10 @@ Implemented deterministic abnormal-exit stderr capture, module/batch attribution
 - Dec-5 seed specs (`--mode=interpreter`): `build_outcome_classification_spec.spl` (`18/18`), `native_codegen_pool_v1_spec.spl` (`30/30`), `native_codegen_pool_determinism_spec.spl` (`1/1`)
 - Stage-3 live staged-codegen abort diagnostic verified during `p_combined` probe development (prior to fixing the probe): `[ERROR] [staged-codegen] batch-abort batch=1 EXIT_1 modules=[...] diag=.simple/build/diagnostics/staged-batch-abort-8119ec1773277976.log`.
 - Remaining (`wait-verify`): live aarch64 Stage-2 Cranelift `native-build` repro (`--threads 2` and `--threads 1` parity) of `src/app/test_runner_new/main.spl`.
+
+## 2026-12-24: forced abort on the default route
+
+Stage 2 `e5941fe64de1` accepts Cranelift with `--runtime-bundle core-c-bootstrap`. A unit child was aborted from outside while
+it compiled a module. The output named the module and the signal, and the stderr of the child goes to the output of the
+build. The route of the original fault (`SIMPLE_FILE_WORKERS=0`), `--threads 1` and units with several modules are still
+open. Details and method: `doc/08_tracking/evidence/vpclean_l1_checkclose_2026-12-24.md`.
