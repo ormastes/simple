@@ -2270,6 +2270,38 @@ impl Lowerer {
                         }
                         return self.lower_static_member_call_with_sugar(&type_name, method, args, ctx);
                     }
+                    // `alias.Type.static_fn(...)` through a module import
+                    // (`use a.b as alias`). Lowering `alias.Type` as a value
+                    // made it the receiver of a `MethodCallStatic`, so a
+                    // static function received it as its first argument
+                    // (LLVM: `make(n)` read the receiver word as `n`).
+                    // Resolve the type as `alias.Type(...)` does and call the
+                    // static member as `use a.b.{Type}` would.
+                    // seed_llvm_module_alias_static_call_wrong_value_2026-12-23
+                    let qualified = format!("{ns}.{inner_field}");
+                    let target = self
+                        .qualified_import_functions
+                        .as_ref()
+                        .and_then(|functions| functions.get(&qualified))
+                        .cloned();
+                    if let Some(target) = target {
+                        // A refusal (bare name bound to another class) keeps the old path.
+                        if let Ok(Some(struct_ty)) = self.qualified_import_constructor_type(ns, &target, inner_field) {
+                            let type_name = if self.module.types.lookup(inner_field) == Some(struct_ty) {
+                                Some(inner_field.clone())
+                            } else {
+                                match self.module.types.get(struct_ty) {
+                                    Some(HirType::Struct { name, .. }) => Some(name.clone()),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(type_name) = type_name {
+                                if self.static_member_return_type(&type_name, method).is_some() {
+                                    return self.lower_static_member_call_with_sugar(&type_name, method, args, ctx);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
