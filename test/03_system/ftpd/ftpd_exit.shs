@@ -203,17 +203,23 @@ done
 item $? "a client killed during STOR leaves the old file" "$lost of $seen replaced"; stop
 
 # ---- the same while the server is too busy to read the end of the control
-# connection before the publish timer is due: stopped for longer than that
-config; start; lost=0; seen=0
-for i in 1 2 3 4 5; do
-    echo "good old content" >"$home/keep"; hold; passive; printf 'STOR keep\r\n' >&3; await '^150'
+# connection before the publish timer (PUBLISH_WAIT_MS, 100 ms) is due: stopped
+# for longer than that. When this script is slower than the timer, the server has
+# published before it stands still, for a client that was still there: that is
+# right, and the turn proves nothing. It is counted as early and repeated.
+config; start; lost=0; seen=0; early=0; missed=0; turns=0
+while [ $seen -lt 5 ] && [ $turns -lt 25 ]; do
+    turns=$((turns + 1)); echo "good old content" >"$home/keep"; hold; passive; printf 'STOR keep\r\n' >&3; await '^150'
     { head -c 100000 "$work/f64"; sleep 6; } | nc 127.0.0.1 "$dport" >/dev/null & put=$!
     n=0; until [ "$(cat "$home"/.ftpd-*.part 2>/dev/null | wc -c)" -eq 100000 ] || [ $n -gt 60 ]; do n=$((n + 1)); sleep 0.1; done
-    [ $n -le 60 ] && seen=$((seen + 1))
-    kill -9 $put; sleep 0.03; kill -STOP "$server"; kill -9 $held; sleep 0.3; kill -CONT "$server"; sleep 0.4; release
-    [ "$(cat "$home/keep")" = "good old content" ] || lost=$((lost + 1))
+    kill -9 $put; sleep 0.03; kill -STOP "$server"
+    s=0; until sed 's/.*) //' "/proc/$server/stat" | grep -q '^T' || [ $s -gt 200 ]; do s=$((s + 1)); sleep 0.05; done
+    before=$(cat "$home/keep"); kill -9 $held; sleep 0.3; kill -CONT "$server"; sleep 0.4; release
+    if [ $n -gt 60 ] || [ $s -gt 200 ]; then missed=$((missed + 1)); continue; fi
+    if [ "$before" != "good old content" ]; then early=$((early + 1)); continue; fi
+    seen=$((seen + 1)); [ "$(cat "$home/keep")" = "good old content" ] || lost=$((lost + 1))
 done
-[ $lost -eq 0 ] && [ $seen -eq 5 ]; item $? "also when the server is busy at that moment" "$lost of $seen replaced"; stop
+[ $lost -eq 0 ] && [ $seen -eq 5 ]; item $? "also when the server is busy at that moment" "$lost of $seen replaced; no result: $early published before the stop, $missed not under way or not stopped"; stop
 
 # ---- a careful client: upload under another name, then rename over the file
 config; start; hold; echo "version 0" >"$home/real"; bad=0; rm -f "$work/done" "$work/torn"
