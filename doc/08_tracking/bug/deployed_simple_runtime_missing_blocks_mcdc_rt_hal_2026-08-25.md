@@ -1,7 +1,7 @@
 # Deployed Simple Runtime Missing Blocks MC/DC/RT-HAL Implementation
 
 Date: 2026-08-25
-Status: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
+Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). Missing: a Stage 4 full CLI; see blk_vpl2_mcdc_stage4_check. Earlier: VERIFICATION_PENDING (2026-12-19; w2b-reconcile) — Removed non-HW blocked state; implementation exists and awaits Stage-4/cross-host verification matching linked verification_pending TODO.
 Owner: bootstrap/runtime deployment
 
 ## Reproduction

@@ -38,6 +38,36 @@ pub fn checked_language_probe(path: text, mode: text) -> text:
     if rc != 0: fail("{path} {mode} probe failed ({rc}): {payload}")
     return payload
 
+# A Rust seed prints no marker. Its own diagnostic confirms a refusal instead:
+# seed banner, exit code exactly 1 (a crash or a timeout is -1), empty stdout,
+# and one error line of the requested engine. The seed gives no error code here.
+# Limit: "error: semantic: " also starts run-time faults, so in the interpreter
+# a type mismatch raised at run time before any output counts as a refusal too.
+# Limit: in the JIT any "SIMPLE_JIT_STRICT: HIR lowering error" counts, also for an
+# unrelated reason such as an unsupported feature. A caller must check its own
+# message text, not only the exit code.
+fn seed_refusal_confirmed(out: text, err: text, rc: i64, mode: text) -> bool:
+    if rc != 1 or out != "": return false
+    var banner = false
+    var refusals = 0
+    for line in err.replace("\r\n", "\n").split("\n"):
+        if line == "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool.":
+            banner = true
+        elif line.starts_with("error"):
+            if mode == "jit":
+                if not (line.starts_with("error: SIMPLE_JIT_STRICT: HIR lowering error: ") and line.ends_with("; refusing to fall back to the interpreter")):
+                    return false
+            elif mode == "interpreter":
+                val prefix = "error: semantic: "
+                if not line.starts_with(prefix): return false
+                val message = line.substring(prefix.len())
+                if not (message.contains("type mismatch: ") or message.starts_with("duplicate method `")):
+                    return false
+            else:
+                return false
+            refusals = refusals + 1
+    banner and refusals == 1
+
 # Compile failures precede main. Require evidence from the rejecting CLI route.
 # An unconfirmed rejection must fail even a caller checking only rc != 0.
 pub fn diagnostic_probe_payload(out: text, err: text, rc: i64, mode: text) -> (text, i64):
@@ -51,7 +81,7 @@ pub fn diagnostic_probe_payload(out: text, err: text, rc: i64, mode: text) -> (t
         elif line.starts_with("E-EXECUTION-JIT-REQUIRED: "):
             if confirmed or mode != "jit": return ("", 0)
             confirmed = true
-    if not confirmed: return ("", 0)
+    if not confirmed and not seed_refusal_confirmed(out, err, rc, mode): return ("", 0)
     (err + out, rc)
 
 pub fn run_backend_diagnostic_probe(binary: text, name: text, source: text, mode: text) -> (text, i64):

@@ -1282,7 +1282,18 @@ impl MirLowering:
                 dict_key_hir = self.runtime_dict_key_hir_type(declared_dict)
         if val expected_key = dict_key_hir:
             match expected_key.kind:
-                case HirTypeKind.Named(_, _):
+                case HirTypeKind.Named(key_owner, _):
+                    # An absent key has no field to key by: it stops here, as for `d.set(k, v)`.
+                    val key_name = self.mir_struct_symbol_name(key_owner)
+                    if self.dict_key_struct_is_word_v1(key_name):
+                        if val inner = self.option_inner_hir_type_for_local(key_expr, local):
+                            match inner.kind:
+                                case HirTypeKind.Named(payload_owner, _):
+                                    if payload_owner.id == key_owner.id:
+                                        val payload = self.dict_key_some_payload_v1(local, key_name)
+                                        self.remember_local_hir_type(payload.id, inner, 0, 0)
+                                        return payload
+                                case _: ()
                     return self.option_record_argument_payload_v1(key_expr, local, expected_key)
                 case HirTypeKind.Str:
                     if val inner = self.option_inner_hir_type_for_local(key_expr, local):
@@ -2242,6 +2253,25 @@ impl MirLowering:
         var push_val_raw = self.option_record_element_payload_v1(actual_recv, push_value, self.lower_expr(push_value))
         if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
+        # A bare integer literal carries no local HIR type, and `i64` MIR type
+        # is the erased default (ignored by infer_empty_array_elem_hir_type).
+        # Record `Int(64, true)` when the pushed expression is a literal `i64`
+        # (or negated literal `i64`) so `var c = []; c.push(1); c.get(0)` knows
+        # the element type without guessing on untyped variables.
+        if self.find_local_hir_type(push_val_raw.id) == None:
+            var push_int_lit = false
+            match push_value.kind:
+                case HirExprKind.IntLit(_, suffix):
+                    push_int_lit = suffix == None
+                case HirExprKind.Unary(op, inner):
+                    if op == HirUnaryOp.Neg:
+                        match inner.kind:
+                            case HirExprKind.IntLit(_, suffix):
+                                push_int_lit = suffix == None
+                            case _: ()
+                case _: ()
+            if push_int_lit:
+                self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Int(64, true), span: push_value.span), 0, 0)
         self.note_container_elem_type(actual_recv, push_val_raw)
         if push_u8_receiver:
             val u8_type = MirType(kind: MirTypeKind.U8)
@@ -3694,6 +3724,39 @@ impl MirLowering:
                 # `h.d[k].m()`: the element type comes from the declared field.
                 if val element = self.declared_container_read_type(receiver):
                     return self.native_trait_owner_for_kind(element.kind)
+            case HirExprKind.NullCoalesce(left, right):
+                # `(xs.get(1) ?? p).m()` over `[Trait]`: keep the trait owner
+                # when the fallback is non-optional.
+                val right_is_opt = match right.kind:
+                    case HirExprKind.NilLit: true
+                    case _:
+                        var opt_r = self.option_inner_hir_type(right) != None
+                        if not opt_r:
+                            if val right_decl = self.receiver_declared_type(right):
+                                match right_decl.kind:
+                                    case HirTypeKind.Optional(_): opt_r = true
+                                    case _: ()
+                        if not opt_r:
+                            if val right_cont = self.declared_container_read_type(right):
+                                match right_cont.kind:
+                                    case HirTypeKind.Optional(_): opt_r = true
+                                    case _: ()
+                        opt_r
+                if not right_is_opt:
+                    if val left_opt = self.option_inner_hir_type(left):
+                        val owner = self.native_trait_owner_for_kind(left_opt.kind)
+                        if owner != "":
+                            return owner
+                    if val left_decl = self.declared_container_read_type(left):
+                        match left_decl.kind:
+                            case HirTypeKind.Optional(inner):
+                                val owner = self.native_trait_owner_for_kind(inner.kind)
+                                if owner != "":
+                                    return owner
+                            case _:
+                                val owner = self.native_trait_owner_for_kind(left_decl.kind)
+                                if owner != "":
+                                    return owner
             case _: ()
         ""
 
@@ -8193,12 +8256,16 @@ impl MirLowering:
             # guard-only fix (still a clean loud build failure, never a crash).
             val errors_before = self.errors.len()
             var local: LocalId = 0
+            var trait_elem_owned = false
             if val expected = element_context:
                 local = self.lower_payload_element_v1(expected, elem, "enum payload array element type mismatch")
             else:
                 local = self.lower_expr(elem)
                 if val slot = slot_element:
+                    val before_slot = local
                     local = self.option_payload_for_slot_v1(elem, local, slot)
+                    if self.native_trait_value_type(slot) and local.id != before_slot.id and (mir_expr_kind_is_place(elem.kind) or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.rsf_object_literal_symbol_v1(elem) >= 0):
+                        trait_elem_owned = true
             if self.errors.len() != errors_before:
                 return self.builder.emit_const_int(0)
             if local == None:
@@ -8214,7 +8281,7 @@ impl MirLowering:
                 local = self.copy_array_literal_place_element_v1(elem, local, elem_moves_entry, elem_is_dup)
                 # The array alone holds the block when it is a snapshot, a moved entry copy, a struct literal or a
                 # plain fresh-struct call result (`array_lit_owned`, read by the fresh-array release).
-                if not (elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
+                if not (trait_elem_owned or elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
                     all_elements_owned = false
                 if operands.len() == 0:
                     # Bug (array_index_rw native-build failure): `local_mir_type_of`
