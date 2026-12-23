@@ -69,7 +69,7 @@ fn gb_native(source: text, name: text, count: i64, level: OptLevel) -> text:
     val dir = cwd_process() + "/build/test/generic_body_operators"
     expect(dir_create_all(dir)).to_equal(true)
     val base = dir + "/" + name
-    val entry = "#include <stdio.h>\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nlong long rt_any_cast_int(long long v) \{ return v >> 3; \}\nlong long rt_tagged_add(long long a, long long b) \{ return a + b; \}\nlong long rt_any_sub(long long a, long long b) \{ return a - b; \}\nlong long rt_any_mul(long long a, long long b) \{ return ((a >> 3) * (b >> 3)) * 8; \}\nlong long rt_any_div(long long a, long long b) \{ return ((a >> 3) / (b >> 3)) * 8; \}\nlong long rt_any_mod(long long a, long long b) \{ return ((a >> 3) % (b >> 3)) * 8; \}\nlong long rt_any_lt(long long a, long long b) \{ return a < b; \}\nlong long rt_any_gt(long long a, long long b) \{ return a > b; \}\nlong long rt_any_le(long long a, long long b) \{ return a <= b; \}\nlong long rt_any_ge(long long a, long long b) \{ return a >= b; \}\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+    val entry = "#include <stdio.h>\n#include <stdlib.h>\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nlong long rt_any_cast_int(long long v) \{ return v >> 3; \}\nlong long rt_tagged_add(long long a, long long b) \{ return a + b; \}\nlong long rt_any_add(long long a, long long b) \{ return a + b; \}\nvoid *rt_alloc(long long size) \{ return calloc(1, (size_t)size); \}\nlong long rt_native_eq(long long a, long long b) \{ return a == b; \}\nlong long rt_any_sub(long long a, long long b) \{ return a - b; \}\nlong long rt_any_mul(long long a, long long b) \{ return ((a >> 3) * (b >> 3)) * 8; \}\nlong long rt_any_div(long long a, long long b) \{ return ((a >> 3) / (b >> 3)) * 8; \}\nlong long rt_any_mod(long long a, long long b) \{ return ((a >> 3) % (b >> 3)) * 8; \}\nlong long rt_any_lt(long long a, long long b) \{ return a < b; \}\nlong long rt_any_gt(long long a, long long b) \{ return a > b; \}\nlong long rt_any_le(long long a, long long b) \{ return a <= b; \}\nlong long rt_any_ge(long long a, long long b) \{ return a >= b; \}\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
         "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
     expect(file_write(base + ".ll", ir)).to_equal(true)
     expect(file_write(base + ".c", entry)).to_equal(true)
@@ -201,12 +201,28 @@ describe "an operator inside a generic body":
         val functions = GB_OPS +
             "fn add8(a: u8, b: u8) -> i64:\n    sum(a, b) as i64\n\n" +
             "fn lit8() -> i64:\n    sum(200u8, 100u8) as i64\n\n" +
-            "fn neg8() -> i64:\n    sum(100i8, 100i8) as i64\n\n"
-        expect(gb_both("gb_narrow", functions, ["add8(200u8, 100u8)", "lit8()", "neg8()"]).ends_with(" | 44 44 -56")).to_equal(true)
+            "fn neg8() -> i64:\n    sum(100i8, 100i8) as i64\n\n" +
+            "fn eq8() -> i64:\n    if sum(200u8, 100u8) == 44u8:\n        return 1\n    0\n\n" +
+            "fn later8() -> i64:\n    val s = sum(200u8, 100u8)\n    (s as i64) + 1\n\n"
+        # The wrap is where the call produces the result, so `==` reads 44 too.
+        expect(gb_both("gb_narrow", functions, ["add8(200u8, 100u8)", "lit8()", "neg8()", "eq8()", "later8()"]).split(" | ")[1]).to_equal("44 44 -56 1 45")
 
-    it "refuses ** on a T in native code":
+    it "adds the raw words in a method of a generic class":
+        # A generic class holds its `T` fields as raw words; `rt_tagged_add`
+        # aborts on them (review 26, D1).
+        val functions = "class CBox<T>:\n    v: T\n\nimpl<T> CBox<T>:\n    fn twice() -> T:\n        self.v + self.v\n\n" +
+            "fn twice_i(a: i64) -> i64:\n    CBox(v: a).twice()\n\n"
+        expect(gb_both("gb_class", functions, ["twice_i(3)", "twice_i(5)", "twice_i(8)"])).to_equal(gb_twice("6 10 16"))
+        val ir = gb_ir(functions + "pub fn answer(k: i64) -> i64:\n    twice_i(k)\n", "gb_class_ir")
+        expect(ir.contains("call i64 @rt_any_add(")).to_equal(true)
+        expect(ir.contains("@rt_tagged_add(")).to_equal(false)
+
+    it "refuses ** on a T on every lane":
+        # Decision 14: HIR lowering refuses, so the interpreter refuses too.
         val functions = "fn pw<T>(a: T, b: T) -> T:\n    a ** b\n\n"
-        expect(gb_both("gb_pow", functions, ["pw(2, 10)"]).contains("E-MIR-GENERIC-POW")).to_equal(true)
+        expect(gb_both("gb_pow", functions, ["pw(2, 10)"]).split("E-HIR-GENERIC-POW").len()).to_equal(3)
+        val concrete = "fn pw(a: i64, b: i64) -> i64:\n    a ** b\n\n"
+        expect(gb_both("gb_pow_ok", concrete, ["pw(2, 10)"]).contains("GENERIC-POW")).to_equal(false)
 
     it "is the same in optimised native code":
         expect(gb_both_at("gb_speed", GB_OPS, ["sum(5, 7)", "mul(5, 7)", gb_flag("less(7, 5)")], OptLevel.Speed)).to_equal(gb_twice("12 35 0"))
