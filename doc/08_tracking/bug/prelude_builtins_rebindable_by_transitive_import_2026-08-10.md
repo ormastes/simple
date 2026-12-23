@@ -1,7 +1,7 @@
 # Prelude builtins (`exit`, `eprint`, `dprint`) are silently rebindable by a transitively imported top-level `fn`
 
 - **Date:** 2026-08-10
-- **Status:** wait-verify (PARTIALLY FIXED 2026-08-10, commit `d21332ede1f`; `exit`/`dprint`/`panic` fenced in Rust seed, native HIR fence & Rust rebuild pending) — `exit` is
+- **Status:** open (reopened 2026-12-23: fenced in the Rust seed only; a program compiled by Stage 2 still takes `exit` from a transitively loaded module; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`) — `exit` is
   fenced in both lanes and every shadow now warns. The general hazard (the other
   50 user-facing prelude names remain shadowable, by an explicit and now-stated
   policy) is still OPEN. The one live instance (`eprint`) is

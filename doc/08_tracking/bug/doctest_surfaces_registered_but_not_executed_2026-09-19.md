@@ -1,7 +1,7 @@
 # BUG: the markdown and comment doctest surfaces are wired but effectively execute nothing
 
 - **id:** doctest_surfaces_registered_but_not_executed_2026-09-19
-- **status:** fix-implemented-verification-pending (2026-11-09: config/sdoctest.sdn `sdoctest: path_runs: include|exclude`; include widens an implicit path-scoped run to the configured sources, default exclude; explicit --sdoctest and .md targets stay narrow)
+- **status:** fix-implemented-verification-pending (2026-12-23: `SIMPLE_SDOCTEST_SPL=1 simple test <file.spl>` now runs that file's comment doctests; still needed: a recorded choice for `path_runs` in config/sdoctest.sdn, now `exclude`, and a doctest run on a self-hosted full CLI; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
 - **severity:** P2 — a whole declared test surface is inert; no wrong answers, but 1,632 markdown examples and 89 comment examples are unverified while appearing to be "part of the maintained test surface"
 - **found:** 2026-09-19, while running the four test surfaces end to end
 
