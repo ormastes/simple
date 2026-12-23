@@ -1,5 +1,7 @@
 # Provider HIR cache entry removed during a build: fix status (2026-12-23)
 
+**Status:** OPEN (P2)
+
 Bug id: `native_build_shared_hir_cache_provider_entry_vanishes_2026-12-23`
 (shard: `db/native_build_shared_hir_cache_provider_entry_vanishes_2026-12-23.sdn`, not edited here).
 
