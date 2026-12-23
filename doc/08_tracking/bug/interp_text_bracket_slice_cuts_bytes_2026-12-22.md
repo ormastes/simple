@@ -1,6 +1,6 @@
 # The self-hosted interpreter cuts `text[a:b]` by byte and ignores negative bounds
 
-**Status:** source fixed; open until a self-hosted binary with the fix has run the program below
+**Status:** CLOSED (P2) 2026-12-23: verified on a Stage 2 that has the fix, see [the evidence](../evidence/bugclose_c2_2026-12-23.md)
 **Date:** 2026-12-22
 
 `s[a:b]` on text is code points and `s.slice(a, b)` is bytes (owner decision 2026-11-13). Both reach the
