@@ -365,10 +365,39 @@ impl HmInferContext:
                     case _:
                         self._subsume_fallback(expr, expected)
 
+            # A plain float literal in an f32 slot is the f32 value (decision
+            # 13): `val x: f32 = 0.1`, `fn l() -> [f32]: [0.5, 1.5]`. Without
+            # this arm it was synthesized as f64 and refused by an explicit check.
+            case FloatLit(_, None) | FloatLexeme(_, None):
+                if self.float_literal_takes_declared(expr, expected): Ok(()) else: self._subsume_fallback(expr, expected)
+
+            # `val d: {text: f32} = {"k": 0.5}`: the same for the values of a
+            # dict literal. Any other dict literal goes the old way.
+            case DictLit(entries, _, _):
+                match self.resolve(expected).kind:
+                    case Dict(key_ty, val_ty):
+                        var all_literal = entries.len() > 0
+                        for entry in entries:
+                            val (_, entry_value) = entry
+                            if not self.float_literal_takes_declared(entry_value, val_ty):
+                                all_literal = false
+                        if all_literal:
+                            for entry in entries:
+                                val (entry_key, _) = entry
+                                match self.check_expr(entry_key, key_ty):
+                                    case Err(e): return Err(e)
+                                    case _: pass
+                            return Ok(())
+                    case _: pass
+                self._subsume_fallback(expr, expected)
+
             # Negated integer literal (`-1` arm body or `-> i32` tail): judge
             # the negated value against the expected width so i32::MIN fits.
             case Unary(HirUnaryOp.Neg, operand):
                 match operand.kind:
+                    case FloatLit(_, None) | FloatLexeme(_, None):
+                        if self.float_literal_takes_declared(expr, expected):
+                            return Ok(())
                     case IntLit(magnitude, None):
                         if not operand.has_type_ and magnitude != -9223372036854775808:
                             match self.resolve(expected).kind:
@@ -385,6 +414,27 @@ impl HmInferContext:
             # For all other expressions, synthesize and subsume
             case _:
                 self._subsume_fallback(expr, expected)
+
+    me float_literal_takes_declared(e: HirExpr, declared: HirType) -> bool:
+        """A plain float literal (also negated) where a float, or an optional
+        float, is declared: the literal is that float (decision 13)."""
+        val inner_kind = match e.kind:
+            case Unary(HirUnaryOp.Neg, operand): operand.kind
+            case _: e.kind
+        val plain = match inner_kind:
+            case FloatLit(_, None): true
+            case FloatLexeme(_, None): true
+            case _: false
+        if not plain:
+            return false
+        val slot: HirType = self.resolve(declared)
+        match slot.kind:
+            case HirTypeKind.Float(_): true
+            case Optional(payload):
+                match self.resolve(payload).kind:
+                    case HirTypeKind.Float(_): true
+                    case _: false
+            case _: false
 
     fn array_elem_scalar_name(ty: HirType) -> text:
         """Spelling of a primitive element type, "" for anything else."""
@@ -954,7 +1004,7 @@ impl HmInferContext:
                                         # subsume stays silent after this
                                         # diagnostic.
                                         Ok(declared)
-                                    elif self.array_literal_takes_declared(v, declared, true):
+                                    elif self.float_literal_takes_declared(v, declared) or self.array_literal_takes_declared(v, declared, true):
                                         Ok(declared)
                                     elif self.report_array_elem_crossing("return", v.span, value_ty, declared):
                                         Ok(declared)

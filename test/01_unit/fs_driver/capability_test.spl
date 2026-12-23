@@ -15,12 +15,13 @@ Tests for the Capability enum and FsCapabilitySet bitmask:
   - with(cap) sets the correct bit
   - has(cap) returns correct value
   - union(other) merges two sets
-  - 22-capability roster sanity (bit positions 0..21)
+  - 26-capability roster sanity (bit positions 0..25)
+  - Scrub has a bit of its own and survives the mask round trip
   - of(cap) produces single-bit mask
 """
 
 use std.spipe.*
-use std.fs_driver.capability.{Capability, FsCapabilitySet}
+use std.fs_driver.capability.{Capability, FsCapabilitySet, FsCapabilityVocabulary}
 
 
 # ============================================================================
@@ -145,18 +146,18 @@ describe "FsCapabilitySet — union()":
 
 
 # ============================================================================
-# 23-capability roster sanity
+# 26-capability roster sanity
 # ============================================================================
 
-describe "FsCapabilitySet — 23-capability roster":
+describe "FsCapabilitySet — 26-capability roster":
     """
     ## Bit-index roster sanity
 
-    Verifies that bit positions are distinct and span [0, 22].
-    A fully-loaded set must have exactly the 22 low bits set.
+    Verifies that bit positions are distinct and span [0, 25].
+    A fully-loaded set must have exactly the 26 low bits set.
     """
 
-    it "all 23 capabilities produce distinct bits":
+    it "all 26 capabilities produce distinct bits":
         val full = FsCapabilitySet.empty()
             .with(Capability.COW)
             .with(Capability.Snapshot)
@@ -181,8 +182,29 @@ describe "FsCapabilitySet — 23-capability roster":
             .with(Capability.PosixCompat)
             .with(Capability.AsyncIo)
             .with(Capability.DirectIo)
-        # 23 bits set -> mask is (1<<23)-1 = 8388607
-        expect(full.bits).to_equal(8388607)
+            .with(Capability.Execute)
+            .with(Capability.DurableSync)
+            .with(Capability.Scrub)
+        # 26 bits set -> mask is (1<<26)-1 = 67108863
+        expect(full.bits).to_equal(67108863)
+        expect(full.count()).to_equal(26)
+
+    it "Scrub has bit 25, which no other capability uses":
+        val scrub = FsCapabilitySet.of(Capability.Scrub)
+        expect(scrub.bits).to_equal(1 << 25)
+        expect(scrub.has(Capability.Scrub)).to_equal(true)
+        expect(scrub.has(Capability.DurableSync)).to_equal(false)
+        expect(FsCapabilitySet.of(Capability.DurableSync).bits).to_equal(1 << 24)
+        val others = FsCapabilitySet(bits: 67108863 - (1 << 25))
+        expect(others.has(Capability.Scrub)).to_equal(false)
+        expect(others.intersect(scrub).is_empty()).to_equal(true)
+
+    it "a mask with Scrub round-trips through the versioned vocabulary":
+        val set = FsCapabilitySet.of(Capability.Checksum).with(Capability.Scrub)
+        val sent = FsCapabilityVocabulary.v1(set)
+        expect(sent.supports(Capability.Scrub)).to_equal(true)
+        expect(sent.supports(Capability.SelfHeal)).to_equal(false)
+        expect(FsCapabilitySet(bits: sent.bits).union(FsCapabilitySet.empty()).bits).to_equal(set.bits)
 
     it "full set is not empty":
         val full = FsCapabilitySet.empty().with(Capability.COW).with(Capability.AsyncIo)

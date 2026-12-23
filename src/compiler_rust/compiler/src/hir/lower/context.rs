@@ -166,14 +166,6 @@ pub(super) struct FunctionContext {
 }
 
 impl FunctionContext {
-    /// A local may be read as another type than its own: a guarded or narrowed
-    /// optional, or a tested accessor binding.
-    pub fn reads_optional_locals(&self) -> bool {
-        !self.presence_guarded.is_empty()
-            || !self.narrowed_view_payloads.is_empty()
-            || !self.tested_accessor_locals.is_empty()
-    }
-
     pub fn new(return_type: TypeId) -> Self {
         Self {
             locals: Vec::new(),

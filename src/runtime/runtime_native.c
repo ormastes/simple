@@ -6375,7 +6375,9 @@ int64_t rt_len(int64_t value) {
      * byte length is rt_string_len / byte_len(). */
     if (s) return spl_core_string_cp_len(s);
     RtCoreArray* a = rt_core_as_array(value);
-    return a ? a->len : 0;
+    if (a) return a->len;
+    RtCoreDict* d = rt_core_as_dict(value);
+    return d ? d->len : 0;
 }
 
 /* Defined further below in this file; declared here so rt_to_string's float
@@ -28203,10 +28205,7 @@ SPL_GPU_TRAP3(rt_gpu_atomic_cmpxchg_i64)
 
 /* collections.rs:4770 -- first element, or nil on an empty/non-array. */
 int64_t rt_array_first(int64_t array) {
-    SplArray* a = (SplArray*)(intptr_t)array;
-    if (a == NULL) return 0;
-    if (rt_array_len(a) <= 0) return 0;
-    return spl_core_array_value_at(a, 0);
+    return spl_core_array_value_at((SplArray*)(intptr_t)array, 0);
 }
 
 /* collections.rs:5963 -- [(i, elem), ...]: one 2-TUPLE per entry, with the
