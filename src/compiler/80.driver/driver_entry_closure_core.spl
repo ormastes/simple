@@ -9,6 +9,9 @@ use compiler.common.source_root_resolution.{SourceRootResolutionV1,
     source_root_numbered_candidate_v1, source_root_numbered_match_v1,
     SOURCE_ROOT_STD_FAMILY_ORDER_V1, SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
 use compiler.common.cache.visibility_manifest_read_v1.{visibility_manifest_path_valid_v1}
+use compiler.driver.driver_build.package_stdlib_authority_v1.{
+    package_stdlib_prepare_v1, package_stdlib_request_pinned_v1, package_stdlib_request_release_v1,
+    package_stdlib_root_v1, package_stdlib_epoch_v1}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
@@ -187,6 +190,7 @@ var _g_last_resolver_cwd: text = ""
 # Root (with "/") of the installed package that ships the stdlib, or "" inside a
 # checkout. Set once per scan: the env getter retains ~31 KiB per call.
 var _g_installed_library_prefix: text = ""
+var _g_last_package_stdlib_epoch: i64 = 0
 # Set once sha256_text has run outside any scratch scope in this process.
 var _g_scratch_sha256_warm: bool = false
 # Scalar diagnostics only; no source or scratch object escapes the worker.
@@ -312,11 +316,25 @@ fn _driver_installed_library_prefix_v1(snapshot: text) -> text:
     # directory or in its SCV snapshot always wins over the packaged one.
     if _driver_has_stdlib_v1("") or (snapshot != "" and _driver_has_stdlib_v1(snapshot + "/")):
         return ""
+    # A worker uses the package its closure request names, never its own choice.
+    if package_stdlib_request_pinned_v1():
+        val pinned = package_stdlib_root_v1()
+        return if pinned == "": "" else: pinned + "/"
     val asset_root = sosix_env_get_nullable("SIMPLE_ASSET_ROOT") ?? ""
     val installed = if asset_root == "": "" else: (unsafe(capabilities: [ffi]): rt_path_absolute(asset_root)) ?? ""
     if installed == "" or not _driver_has_stdlib_v1(installed + "/"):
         return ""
     installed.replace("\\", "/") + "/"
+
+pub fn driver_package_stdlib_prepare_v1():
+    """Choose and load the packaged stdlib for a native build. Call outside scratch scopes."""
+    # With a published request the package is the request's, not a local choice.
+    if (sosix_env_get_nullable("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "") != "":
+        return
+    package_stdlib_request_release_v1()
+    val prefix = _driver_installed_library_prefix_v1(
+        sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
+    package_stdlib_prepare_v1(if prefix == "": "" else: prefix.substring(0, prefix.byte_len() - 1))
 
 # reason: yes/no source-origin predicate over existing driver paths
 @allow(primitive_api)
@@ -338,7 +356,7 @@ fn _driver_sync_scv_snapshot_cache_v1() -> text:
     # keep only a changed root. A caller's own scope is kept.
     val scratch = _driver_resolver_scratch_begin_v1()
     val snap = (sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") + ""
-    if snap == _g_last_scv_snapshot_root:
+    if snap == _g_last_scv_snapshot_root and package_stdlib_epoch_v1() == _g_last_package_stdlib_epoch:
         if scratch:
             _driver_resolver_scratch_pause_v1()
             _driver_resolver_scratch_finish_v1()
@@ -346,6 +364,7 @@ fn _driver_sync_scv_snapshot_cache_v1() -> text:
     _driver_resolver_scratch_end_text_v1(scratch, snap)
     driver_entry_resolver_cache_release_v1()
     _g_last_scv_snapshot_root = snap
+    _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
     _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
     snap
 
@@ -354,10 +373,11 @@ pub fn driver_entry_sync_resolver_cwd_v1():
     """Sync working-directory and SCV-snapshot epoch once per scan/closure entrypoint."""
     val snap = (sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") + ""
     val cur_cwd = ((unsafe(capabilities: [ffi]): rt_path_absolute(".")) ?? "") + ""
-    if snap != _g_last_scv_snapshot_root or (cur_cwd != "" and cur_cwd != _g_last_resolver_cwd):
+    if snap != _g_last_scv_snapshot_root or package_stdlib_epoch_v1() != _g_last_package_stdlib_epoch or (cur_cwd != "" and cur_cwd != _g_last_resolver_cwd):
         driver_entry_resolver_cache_release_v1()
         _g_last_scv_snapshot_root = snap
         _g_last_resolver_cwd = cur_cwd
+        _g_last_package_stdlib_epoch = package_stdlib_epoch_v1()
         _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
 
 pub fn driver_entry_scan_cache_release():

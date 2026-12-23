@@ -1,7 +1,8 @@
 # A released compiler cannot use the stdlib in a user's own Git project
 
-Status: OPEN for `native-build`; `run` has a source fix, not yet verified on a
-rebuilt compiler. Found 2026-12-23.
+Status: OPEN. `run` is fixed and verified on a rebuilt Stage 2 compiler.
+`native-build` has a source fix with seed-run specs only; it needs a rebuilt
+compiler and a newly assembled SDK to verify. Found 2026-12-23.
 
 Project: a Git repository holding only `src/p.spl` (prints a line) and
 `src/s.spl` (`use std.common.string_core.{*}`), both committed. Measured with
@@ -26,12 +27,34 @@ from the executable.
   project nor its snapshot has a stdlib.
 - With a frozen snapshot (the default), `native-build` accepts only sources in it
   (`visibility-manifest-source-binding-invalid`), so a packaged stdlib file is
-  refused even when resolved. Admitting the package as a second root changes the
-  SCV trust boundary and needs an owner decision.
+  refused even when resolved. The owner approved using the packaged stdlib with
+  its checksums recorded in the build record (2026-12-23); see below.
 - `--entry-closure` without `--source` hands off default roots (`src/app`, ...)
   that a user project does not have.
 - The SDK assembler shipped `src/lib` and `src/app` but not `src/runtime`, so an
   SDK is expected to fail native links (not measured). Fixed with this record.
+
+## `native-build` fix
+
+The package is a second source authority with the same checks, not an exemption
+(`src/compiler/80.driver/driver_build/package_stdlib_authority_v1.spl`):
+
+- The SDK ships `STDLIB_INVENTORY`: sha256 and size of every `.spl` and
+  `simple.sdn` below `src/lib`. Its own sha256 is the package identity.
+- Only listed files below `<package>/src/lib/` are admitted, with content and
+  `__init__.spl` policy checks. Symlinks, `..`, `src/app` and `src/compiler`
+  are refused. A project with its own stdlib never consults the package.
+- The coordinator pins package root and digest in the closure request (wire v3);
+  workers verify the pin and never choose a package from the environment. A
+  build without a package writes the same request bytes as before.
+- The digest is part of the source identities in the closure receipt, of the
+  unit action keys and of the warm-receipt key. The warm receipt lists the
+  inventory file with its sha256.
+- An SDK without the inventory is still refused, now with the reason.
+
+Limit: 31 of 9,566 stdlib modules import `compiler.*` or `app.*`. In a Git
+project a native build that reaches one of those imports is refused, because
+only `src/lib` is admitted.
 
 ## Workaround
 

@@ -1,3 +1,5 @@
+use compiler.driver.driver_build.package_stdlib_authority_v1.{package_stdlib_identity_v1,
+    package_stdlib_is_identity_v1, package_stdlib_path_v1, package_stdlib_active_v1, package_stdlib_digest_v1}
 use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error, focused_native_build_arg_value}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
 use app.io.time_ops.{sleep_ms}
@@ -3326,6 +3328,10 @@ pub fn native_build_pool_refusal_message_v1(refusal: text, hir_disabled_by: text
 
 pub fn native_build_canonical_rel_path_v1(source_root: text, snapshot_root: text, path: text) -> text:
     var rel = unit_action_normalize_path_v1(path)
+    # Packaged stdlib: the receipt identity, so action keys bind the package.
+    val package_identity = package_stdlib_identity_v1(rel)
+    if package_identity != "":
+        return package_identity
     val norm_snap = unit_action_normalize_path_v1(snapshot_root)
     if norm_snap != "" and rel.starts_with(norm_snap + "/"):
         return rel.substring(norm_snap.byte_len() + 1)
@@ -3336,6 +3342,8 @@ pub fn native_build_canonical_rel_path_v1(source_root: text, snapshot_root: text
 
 pub fn native_build_unit_id_from_path_v1(source_root: text, snapshot_root: text, path: text) -> text:
     var rel = native_build_canonical_rel_path_v1(source_root, snapshot_root, path)
+    if package_stdlib_is_identity_v1(rel):
+        rel = rel.substring(rel.index_of("/") + 1)
     if rel.starts_with("src/lib/"):
         rel = "std." + rel.substring(8)
     elif rel.starts_with("src/app/"):
@@ -3564,8 +3572,28 @@ pub fn native_build_narrow_scope_for_closure_v1(
     val closure_identities = native_build_inventory_closure_identities_v1(selection)
     if closure_identities.len() == 0:
         return selected_scope_paths
-    unit_inventory_closure_resolve_paths_v1(
+    var resolved = unit_inventory_closure_resolve_paths_v1(
         selected_scope_paths, selected_source_digests, source_root, snapshot_root, closure_identities)
+    # The project inventory never lists the packaged stdlib; its admitted
+    # closure files are compiled units like any other.
+    for identity in closure_identities:
+        if package_stdlib_is_identity_v1(identity):
+            resolved = resolved.push(package_stdlib_path_v1(snapshot_root, identity))
+    resolved
+
+# Adds the package's pinned digests to the scope maps of a build that uses it.
+# Other builds get their own maps back untouched.
+fn native_build_scope_with_package_v1(paths: [text], digests: Dict<text, text>,
+        scope_digest: text) -> (Dict<text, text>, text):
+    var with_package: Dict<text, text> = {}
+    for path in paths:
+        if package_stdlib_identity_v1(path) != "":
+            with_package[path] = package_stdlib_active_v1()[0].digests[path]
+    if with_package.len() == 0 or scope_digest == "":
+        return (digests, scope_digest)
+    for path, digest in digests:
+        with_package[path] = digest
+    (with_package, sha256_text(scope_digest + "\n" + package_stdlib_digest_v1()))
 
 pub fn native_build_build_unit_inventory_and_dispatch_v1(
         args: [text],
@@ -3838,12 +3866,14 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     # the original argv.
     val source_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
     val authority = compiler_source_authority_open_published_v1(source_root)
-    val (raw_scope_paths, selected_source_digests,
-            selected_scope_digest, selected_inventory_digest) =
+    val (raw_scope_paths, project_source_digests,
+            project_scope_digest, selected_inventory_digest) =
         native_build_resolve_scope_paths_v1(args, source_root, authority)
     val snapshot_root = if authority.valid: authority.snapshot.snapshot_root else: ""
     val selected_scope_paths = native_build_narrow_scope_for_closure_v1(args, source_root, snapshot_root,
-        raw_scope_paths, selected_source_digests)
+        raw_scope_paths, project_source_digests)
+    val (selected_source_digests, selected_scope_digest) = native_build_scope_with_package_v1(
+        selected_scope_paths, project_source_digests, project_scope_digest)
     _native_build_unified_scope_count_v1 = selected_scope_paths.len()
     var admit_args = args
     val pool_hir_kb = native_build_hir_worker_budget_kb_v1()

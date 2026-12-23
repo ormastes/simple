@@ -1,0 +1,313 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A native build may use the standard library its package ships
+
+A user's Git project has no `src/lib`, so its frozen snapshot cannot vouch for
+stdlib files. The package ships `STDLIB_INVENTORY` (sha256 and size of every
+module below `src/lib`); that inventory is a second authority with the same
+checks, and its own SHA-256 is recorded in the closure receipt and request.
+"""
+
+# @tag: unit, compiler, driver, native-build
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.io_runtime.{dir_create_all, file_write, file_read, getpid}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
+use compiler.driver.scv.compile_source_inventory.*
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_receipt_path_v1,
+    scv_compile_snapshot_provenance_for_revision_v1, scv_compile_snapshot_receipt_v1}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
+use app.compiler_entrypoint.entry_closure_selection.{compiler_entry_closure_prepare_v1, compiler_entry_closure_select_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.*
+use compiler.driver.driver_build.native_entry_closure_owner.*
+use compiler.driver.driver_build.package_stdlib_authority_v1.*
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_preclosed_source_aliases.{driver_preclosed_source_aliases_v1}
+use compiler.driver.driver_entry_closure_core.{_driver_resolve_entry_import, driver_entry_scan_cache_release,
+    driver_entry_sync_resolver_cwd_v1, driver_package_stdlib_prepare_v1}
+
+val MODULE = "/src/lib/common/string_core.spl"
+val POLICY = "/src/lib/common/__init__.spl"
+
+fn inventory_row(root: text, identity: text) -> text:
+    val content = file_read(root + "/" + identity)
+    "{identity}|sha256_{sha256_text(content)}|{content.byte_len()}"
+
+fn write_inventory(root: text, rows: [text]):
+    expect(file_write(root + "/STDLIB_INVENTORY",
+        "simple-stdlib-inventory/1\n" + rows.join("\n") + "\n")).to_equal(true)
+
+fn package_fixture(label: text) -> text:
+    package_stdlib_request_release_v1()
+    package_stdlib_prepare_v1("")
+    val root = path_absolute(".") + "/build/test-artifacts/package-stdlib-{label}-{getpid()}"
+    dir_create_all(root + "/src/lib/common")
+    dir_create_all(root + "/src/app")
+    file_write(root + MODULE, "pub fn len2() -> i64:\n    2\n")
+    file_write(root + POLICY, "pub mod string_core\n")
+    file_write(root + "/src/app/tool.spl", "fn tool() -> i64:\n    1\n")
+    write_inventory(root, [inventory_row(root, "src/lib/common/__init__.spl"),
+        inventory_row(root, "src/lib/common/string_core.spl")])
+    root
+
+fn source_error(path: text) -> text:
+    package_stdlib_source_error_v1(path, path_absolute(path))
+
+describe "the packaged stdlib inventory":
+    it "admits a listed module and names it by the inventory digest":
+        val root = package_fixture("ok")
+        package_stdlib_prepare_v1(root)
+        val digest = sha256_text(file_read(root + "/STDLIB_INVENTORY"))
+        expect(package_stdlib_digest_v1()).to_equal(digest)
+        expect(source_error(root + MODULE)).to_equal("")
+        val identity = package_stdlib_identity_v1(root + MODULE)
+        expect(identity).to_equal("package-std-{digest}{MODULE}")
+        expect(package_stdlib_path_v1("/snapshot", identity)).to_equal(root + MODULE)
+        expect(package_stdlib_path_v1("/snapshot", "src/main.spl")).to_equal("/snapshot/src/main.spl")
+
+    it "refuses a tampered module, even at the same size":
+        val root = package_fixture("tampered")
+        package_stdlib_prepare_v1(root)
+        file_write(root + MODULE, "pub fn len2() -> i64:\n    3\n")
+        expect(source_error(root + MODULE)).to_start_with("package-source-changed: ")
+
+    it "refuses a module the inventory does not list":
+        val root = package_fixture("unlisted")
+        package_stdlib_prepare_v1(root)
+        file_write(root + "/src/lib/common/extra.spl", "val x = 1\n")
+        expect(source_error(root + "/src/lib/common/extra.spl")).to_start_with("package-source-not-listed: ")
+        expect(package_stdlib_identity_v1(root + "/src/lib/common/extra.spl")).to_equal("")
+
+    it "refuses package files outside src/lib":
+        val root = package_fixture("outside")
+        package_stdlib_prepare_v1(root)
+        expect(package_stdlib_judges_v1(root + "/src/app/tool.spl", true)).to_equal(true)
+        expect(package_stdlib_judges_v1(root + "/work/src/main.spl", true)).to_equal(false)
+        expect(source_error(root + "/src/app/tool.spl")).to_start_with("package-source-outside-stdlib: ")
+        write_inventory(root, [inventory_row(root, "src/app/tool.spl")])
+        expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-inventory-row-invalid: ")
+        write_inventory(root, ["src/lib/../app/tool.spl|sha256_{sha256_text("x")}|1"])
+        expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-inventory-row-invalid: ")
+
+    it "refuses symlinked modules and directories":
+        val root = package_fixture("symlink")
+        val twin = package_fixture("symlink-twin")
+        package_stdlib_prepare_v1(root)
+        process_run("rm", ["-r", root + "/src/lib/common"])
+        process_run("ln", ["-s", twin + "/src/lib/common", root + "/src/lib/common"])
+        expect(source_error(root + MODULE)).to_start_with("package-source-symlink: ")
+
+    it "says why an older package without an inventory cannot be used":
+        val root = package_fixture("old")
+        process_run("rm", [root + "/STDLIB_INVENTORY"])
+        package_stdlib_prepare_v1(root)
+        expect(package_stdlib_judges_v1(root + MODULE, true)).to_equal(true)
+        expect(package_stdlib_judges_v1(root + MODULE, false)).to_equal(false)
+        expect(source_error(root + MODULE)).to_contain("no readable STDLIB_INVENTORY")
+        expect(package_stdlib_identity_v1(root + MODULE)).to_equal("")
+
+    it "rejects duplicate, malformed and truncated rows":
+        val root = package_fixture("rows")
+        val row = inventory_row(root, "src/lib/common/string_core.spl")
+        for rows in [[row, row], [row + "|x"], [row.replace("sha256_", "")], [row, ""]]:
+            write_inventory(root, rows)
+            expect(package_stdlib_load_v1(root).is_err()).to_equal(true)
+        file_write(root + "/STDLIB_INVENTORY", "simple-stdlib-inventory/1\n" + row)
+        expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-inventory-invalid: ")
+
+describe "package visibility policies":
+    it "are read from the package inventory, with absence proven":
+        val root = package_fixture("policy")
+        package_stdlib_prepare_v1(root)
+        val evidence = package_stdlib_visibility_reads_v1(root + MODULE).unwrap()
+        expect(evidence.complete).to_equal(true)
+        expect(evidence.reads.map(\r: "{r.manifest_path}={r.exists}")).to_equal([
+            root + POLICY + "=true", root + "/src/lib/__init__.spl=false", root + "/src/__init__.spl=false"])
+        expect(evidence.reads[0].content_sha256).to_equal(sha256_text("pub mod string_core\n"))
+
+    it "cannot be bypassed by a policy above src/lib":
+        val root = package_fixture("ancestor")
+        file_write(root + "/src/__init__.spl", "pub mod lib\n")
+        expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-ancestor-policy-unlisted: ")
+
+fn choose_from(dir: text, asset_root: text, request: text = "") -> text:
+    val home = env_cwd_raw()
+    val saved = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    env_set("SIMPLE_ASSET_ROOT", asset_root)
+    env_set("SIMPLE_PARSE_CLOSURE_REQUEST", request)
+    val moved = env_set_cwd_raw(dir)
+    driver_package_stdlib_prepare_v1()
+    driver_entry_sync_resolver_cwd_v1()
+    val found = if moved: _driver_resolve_entry_import("std.common.string_core", "/tmp") else: "chdir failed"
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_ASSET_ROOT", saved)
+    env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
+    driver_entry_scan_cache_release()
+    found
+
+describe "choosing the package":
+    it "never happens for a project with its own stdlib":
+        val root = package_fixture("own")
+        expect(choose_from(env_cwd_raw(), root)).to_equal("src/lib/common/string_core.spl")
+        expect(package_stdlib_root_v1()).to_equal("")
+        expect(package_stdlib_digest_v1()).to_equal("")
+        # An unchanged choice must not flush the resolver caches.
+        val epoch = package_stdlib_epoch_v1()
+        driver_package_stdlib_prepare_v1()
+        expect(package_stdlib_epoch_v1()).to_equal(epoch)
+
+    it "follows SIMPLE_ASSET_ROOT in the coordinator of a project without one":
+        val root = package_fixture("choose")
+        expect(choose_from("/", root + "/src/..")).to_equal(root + MODULE)
+        expect(package_stdlib_root_v1()).to_equal(root)
+
+    it "is left to the request in a worker, whatever the environment says":
+        val root = package_fixture("worker")
+        val other = package_fixture("worker-other")
+        val digest = package_stdlib_load_v1(root).unwrap().digest
+        expect(package_stdlib_pin_request_v1(root, digest)).to_equal("")
+        expect(choose_from("/", other, "/request.v1")).to_equal(root + MODULE)
+        expect(package_stdlib_root_v1()).to_equal(root)
+        expect(package_stdlib_pin_request_v1("", "")).to_equal("")
+        expect(choose_from("/", other, "/request.v1")).to_equal("")
+        package_stdlib_request_release_v1()
+
+fn project_fixture(label: text) -> (text, CompilerSourceAuthorityV1, NativeEntryClosureBindingV1):
+    val root = path_absolute(".") + "/build/test-artifacts/package-project-{label}-{getpid()}"
+    val cache = root + "/build/scv"
+    val event = compile_source_inventory_git_event_v1("create", "src/main.spl", "fn main() -> i64: 42")
+    val inventory = CompileSourceInventoryV1(1, 1, [CompileSourceInventoryEntryV1(
+        event.source_identity, event.content_digest, event.semantic_digest,
+        event.export_digest, event.initializer_digest, event.provider_digest, event.byte_count)])
+    val digest = compile_source_inventory_publish_v1(cache, inventory)
+    val revision = "scv-revision-v1-" + sha256_text(label)
+    val frozen = cache + "/snapshots/" + revision
+    val manifest = "src/main.spl|sha256_{event.content_digest}|{event.byte_count}"
+    dir_create_all(frozen + "/src")
+    file_write(frozen + "/src/main.spl", "fn main() -> i64: 42")
+    file_write(frozen + "/SCV_COMPILE_INVENTORY", manifest)
+    val provenance = scv_compile_snapshot_provenance_for_revision_v1(revision, "commit", "tree", sha256_text(manifest), 1)
+    file_write(frozen + "/SCV_COMPILE_SNAPSHOT", provenance)
+    file_write(scv_compile_snapshot_receipt_path_v1(cache, frozen, revision),
+        scv_compile_snapshot_receipt_v1(provenance, revision))
+    val snapshot = ScvCompileSnapshotV1(true, "ok", revision, "commit", "tree",
+        sha256_text(manifest), 1, frozen, "", "", false)
+    (root, CompilerSourceAuthorityV1(true, "ok", snapshot, digest, 1),
+        NativeEntryClosureBindingV1(revision, "commit", "tree", snapshot.inventory_digest,
+            "src/main.spl", ["src"], sha256_text("policy"), sha256_text("producer")))
+
+describe "a closure with packaged modules":
+    it "is selected and admitted by both authorities, in walk order":
+        val package = package_fixture("select")
+        package_stdlib_prepare_v1(package)
+        val (root, authority, binding) = project_fixture("select")
+        val main = authority.snapshot.snapshot_root + "/src/main.spl"
+        val selected = compiler_entry_closure_select_v1(root, authority, binding, [main, package + MODULE]).unwrap()
+        expect(selected.identities).to_equal(["src/main.spl", package_stdlib_identity_v1(package + MODULE)])
+        expect(selected.digests[1]).to_equal(sha256_text(file_read(package + MODULE)))
+        val receipt = native_entry_closure_publish_records_v1(root + "/selection-{getpid()}.v1", selected).unwrap()
+        val proof = native_post_mir_source_admission_from_loaded_v1(authority.snapshot.snapshot_root,
+            authority.source_inventory_digest, 1, selected, receipt, [main, package + MODULE],
+            selected.digests, selected.byte_counts)
+        expect(proof.is_ok()).to_equal(true)
+
+    it "is refused when a package row was altered, repeated or has no pinned package":
+        val package = package_fixture("alter")
+        package_stdlib_prepare_v1(package)
+        val (root, authority, binding) = project_fixture("alter")
+        val main = authority.snapshot.snapshot_root + "/src/main.spl"
+        val good = compiler_entry_closure_prepare_v1(root, authority, binding, [main, package + MODULE]).unwrap()
+        val admit = \s: native_entry_closure_admit_v1(root, authority.snapshot,
+            authority.source_inventory_digest, 1, binding, s)
+        expect(admit(good).is_ok()).to_equal(true)
+        val forged = NativeEntryClosureSelectionV1(good.binding_digest, good.identities,
+            [good.digests[0], sha256_text("other")], good.byte_counts)
+        expect(admit(forged).unwrap_err()).to_start_with("entry-closure-package-source-invalid: ")
+        val twice = NativeEntryClosureSelectionV1(good.binding_digest, good.identities + [good.identities[1]],
+            good.digests + [good.digests[1]], good.byte_counts + [good.byte_counts[1]])
+        expect(admit(twice).unwrap_err()).to_start_with("entry-closure-package-source-invalid: ")
+        val project_forged = NativeEntryClosureSelectionV1(good.binding_digest, good.identities,
+            [sha256_text("other"), good.digests[1]], good.byte_counts)
+        expect(admit(project_forged).unwrap_err()).to_equal("entry-closure-selected-source-not-in-snapshot")
+        package_stdlib_prepare_v1("")
+        expect(admit(good).unwrap_err()).to_start_with("entry-closure-package-source-invalid: ")
+
+fn alias_walk(root: text, snapshot: text, sources: [SourceFile]) -> text:
+    val home = env_cwd_raw()
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snapshot)
+    env_set_cwd_raw(root)
+    val walked = driver_preclosed_source_aliases_v1(sources, [snapshot + "/src"], snapshot)
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", "")
+    driver_entry_scan_cache_release()
+    match walked:
+        case Ok(rows): "ok {rows.len() >= sources.len()}"
+        case Err(reason): reason
+
+describe "the preclosed alias walk":
+    it "binds project imports to admitted package modules only":
+        val package = package_fixture("alias")
+        val digest = package_stdlib_load_v1(package).unwrap().digest
+        val (root, authority, _binding) = project_fixture("alias")
+        val snapshot = authority.snapshot.snapshot_root
+        val code = "use std.common.string_core.*\nfn main() -> i64:\n    len2()\n"
+        file_write(snapshot + "/src/main.spl", code)
+        val main = SourceFile(path: snapshot + "/src/main.spl", content: code, module_name: "main")
+        val module = SourceFile(path: package + MODULE, content: file_read(package + MODULE),
+            module_name: "std.common.string_core")
+        expect(package_stdlib_pin_request_v1(package, digest)).to_equal("")
+        expect(alias_walk(root, snapshot, [main, module])).to_equal("ok true")
+        expect(alias_walk(root, snapshot, [main])).to_start_with("PRECLOSED_ALIAS_PROVIDER_NOT_ADMITTED: ")
+        val tool = SourceFile(path: package + "/src/app/tool.spl", content: "", module_name: "app.tool")
+        expect(alias_walk(root, snapshot, [main, module, tool])).to_start_with("PRECLOSED_ALIAS_SOURCE_OUTSIDE_SNAPSHOT: ")
+        package_stdlib_request_release_v1()
+
+fn request_for(root: text, authority: CompilerSourceAuthorityV1, binding: NativeEntryClosureBindingV1,
+        package_root: text, package_digest: text) -> NativeEntryClosureRequestV1:
+    NativeEntryClosureRequestV1(root, authority.snapshot, authority.source_inventory_digest, 1, binding,
+        root + "/selection.v1", sha256_text("receipt"), "", "", 0, 0, 0, package_root, package_digest)
+
+fn reread(path: text, digest: text, root: text) -> Result<NativeEntryClosureRequestV1, text>:
+    native_entry_closure_request_read_v1(path, digest, root, "src/main.spl", ["src"], sha256_text("producer"))
+
+describe "the worker request":
+    it "round-trips the package pin and verifies the package":
+        val package = package_fixture("wire")
+        val digest = package_stdlib_load_v1(package).unwrap().digest
+        val (root, authority, binding) = project_fixture("wire")
+        val path = root + "/request-{getpid()}.v3"
+        val published = native_entry_closure_request_publish_v1(path,
+            request_for(root, authority, binding, package, digest)).unwrap()
+        expect(file_read(path)).to_start_with("native-entry-closure-request-v3\n{package}\n{digest}\nnative-entry-closure-request-v1\n")
+        val request = reread(path, published, root).unwrap()
+        expect(request.package_root).to_equal(package)
+        expect(request.package_digest).to_equal(digest)
+        expect(package_stdlib_digest_v1()).to_equal(digest)
+        expect(reread(path, sha256_text("other"), root).unwrap_err()).to_equal("entry-closure-request-digest-invalid")
+        package_stdlib_request_release_v1()
+        file_write(package + "/src/lib/common/extra.spl", "val x = 1\n")
+        write_inventory(package, [inventory_row(package, "src/lib/common/extra.spl")])
+        expect(reread(path, published, root).unwrap_err()).to_contain("package-stdlib-digest-mismatch")
+        expect(package_stdlib_digest_v1()).to_equal("")
+        package_stdlib_request_release_v1()
+
+    it "is byte-identical to v1 without a package and pins that choice":
+        val package = package_fixture("plain")
+        val (root, authority, binding) = project_fixture("plain")
+        val path = root + "/request-{getpid()}.v1"
+        val published = native_entry_closure_request_publish_v1(path,
+            request_for(root, authority, binding, "", "")).unwrap()
+        val snapshot = authority.snapshot
+        expect(file_read(path)).to_equal(["native-entry-closure-request-v1", root, snapshot.snapshot_root,
+            binding.revision, "commit", "tree", binding.inventory_digest, authority.source_inventory_digest, "1",
+            "src/main.spl", binding.policy_digest, binding.producer_digest, root + "/selection.v1",
+            sha256_text("receipt"), "src", ""].join("\n"))
+        package_stdlib_prepare_v1(package)
+        expect(reread(path, published, root).unwrap().package_root).to_equal("")
+        expect(package_stdlib_request_pinned_v1()).to_equal(true)
+        expect(package_stdlib_digest_v1()).to_equal("")
+        package_stdlib_request_release_v1()
