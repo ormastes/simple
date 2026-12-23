@@ -252,8 +252,10 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$out" ] || exit 2
 mkdir -p "$(dirname -- "$out")"
-printf 'CC=%s\nSIMPLE_CC=%s\nPATH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nLLVM_PREFIX=%s\nSIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=%s\n' \
-  "${CC:-}" "${SIMPLE_CC:-}" "${PATH:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${LLVM_PREFIX:-}" "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" > "${out}.env"
+printf 'CC=%s\nSIMPLE_CC=%s\nPATH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nLLVM_PREFIX=%s\nSIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=%s\nSIMPLE_BOOTSTRAP_SESSION_ID=%s\nSIMPLE_BOOTSTRAP_SESSION_EXEC=%s\nSIMPLE_BOOTSTRAP_RSS_CAP_MODE=%s\nSIMPLE_BOOTSTRAP_PROCESS_OBSERVER=%s\nSIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=%s\n' \
+  "${CC:-}" "${SIMPLE_CC:-}" "${PATH:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${LLVM_PREFIX:-}" "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" \
+  "${SIMPLE_BOOTSTRAP_SESSION_ID-__UNSET__}" "${SIMPLE_BOOTSTRAP_SESSION_EXEC-__UNSET__}" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE-__UNSET__}" \
+  "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER-__UNSET__}" "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256-__UNSET__}" > "${out}.env"
 printf '%s\n' "$args_line" > "${out}.args"
 printf 'mock-binary\n' > "$out"
 EOF
@@ -273,6 +275,11 @@ EOF
   grep -Fq "PATH=$_mock_llvm_abs/bin:" "$_mac_prefix_env" || { echo "SELFTEST FAIL: PATH missing LLVM_PREFIX/bin prefix" >&2; exit 1; }
   grep -Eq '^MACOSX_DEPLOYMENT_TARGET=.+' "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
   grep -Fqx "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=" "$_mac_prefix_env" || { echo "SELFTEST FAIL: expected empty SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_ID when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_EXEC when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_RSS_CAP_MODE when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256 when unset" >&2; exit 1; }
   _mac_override_rc=0
   env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
     LLVM_PREFIX="$_mock_llvm_abs" SIMPLE_CC="$_mock_llvm_abs/bin/clang-override" SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 sh "$0" \
@@ -286,6 +293,27 @@ EOF
   grep -Fqx "CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected CC override" >&2; exit 1; }
   grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected SIMPLE_CC override" >&2; exit 1; }
   grep -Fqx "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912" "$_mac_override_env" || { echo "SELFTEST FAIL: expected SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 to be forwarded" >&2; exit 1; }
+  _mac_sess_rc=0
+  env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+    LLVM_PREFIX="$_mock_llvm_abs" \
+    SIMPLE_BOOTSTRAP_SESSION_ID=4242 \
+    SIMPLE_BOOTSTRAP_SESSION_EXEC="/tmp/test session/bootstrap-session-exec" \
+    SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
+    SIMPLE_BOOTSTRAP_PROCESS_OBSERVER="/tmp/test session/observer" \
+    SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=deadbeef \
+    sh "$0" \
+    --platform darwin-arm64 \
+    --compiler "$_st_tmp/mock-darwin-compiler" \
+    --out "$_st_tmp/mac-session" \
+    --variant release \
+    --backends none >/dev/null || _mac_sess_rc=$?
+  [ "$_mac_sess_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin session env mock build failed rc=$_mac_sess_rc" >&2; exit 1; }
+  _mac_sess_env="$_st_tmp/mac-session/bin/simple.env"
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=4242" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_SESSION_ID" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=/tmp/test session/bootstrap-session-exec" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_SESSION_EXEC" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_RSS_CAP_MODE" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=/tmp/test session/observer" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_PROCESS_OBSERVER" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=deadbeef" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256" >&2; exit 1; }
   _mac_dynlib_rc=0
   env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
     LLVM_PREFIX="$_mock_llvm_abs" sh "$0" \
@@ -612,6 +640,11 @@ run_native_build() {
         SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
         ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+        ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+        ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+        ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
         SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
         $_stage_env $_msvc_mode_env $_single_low_mem \
@@ -669,6 +702,11 @@ run_native_build() {
         SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
         SIMPLE_SHARD_MEM_CLAMP="1" \
         ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+        ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+        ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+        ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+        ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-536870912}" \
         SIMPLE_STAGE3_STREAMING_SURFACES="1" \
         SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
