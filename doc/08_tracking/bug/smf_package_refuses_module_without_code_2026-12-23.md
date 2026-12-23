@@ -27,3 +27,27 @@ and no object.
 
 Skip a part without code, and keep the error for the case that all parts together have no code. Add an example to
 `smf_multipart_packaging_spec.spl`. Let `native-build` print the reason.
+
+## Two-module program
+
+These two files show the fault. They were not committed as a fixture. Put both in `test/fixtures/repro/vpclean_ci/`.
+
+`zz_types.spl`:
+
+```
+pub struct ZzP:
+    a: i64
+```
+
+`zz_types_main.spl`:
+
+```
+use test.fixtures.repro.vpclean_ci.zz_types.{ZzP}
+
+fn main():
+    val p = ZzP(a: 3)
+    print("t {p.a}")
+```
+
+`simple compile test/fixtures/repro/vpclean_ci/zz_types_main.spl --format=smf -o out.smf` exits 1 on Stage 2 `12300caf1aed`:
+`error: SMF part test.fixtures.repro.vpclean_ci.zz_types: extracted empty code section`.

@@ -1,6 +1,6 @@
 # Native: `xs.remove(i)` returns the tagged word instead of the element
 
-**Status:** OPEN (P1), repaired in the source, not proven with a self-hosted binary
+**Status:** VERIFICATION PENDING (P1), repaired in the source (`eb7b6cc9e8e`), awaiting rebuilt Stage 2 / RC verification
 **Date:** 2026-12-23
 
 | Program | rc.78 `native-build` | Seed |
@@ -34,3 +34,8 @@ Not covered: an index out of range (`native_array_remove_out_of_range_gives_zero
 Joined with `native_array_remove_result_is_raw_word_2026-12-23` (PR #19855), which measured the same fault on another tree: 1600 for an
 i64 and for a u8 of 200, an address for a text and an f64. Its program is
 `test/fixtures/repro/rel100_p3p4_sdk/native_array_remove_result.spl`. `remove(i)` has the type `T`, like an index read, not `T?` like `pop`.
+
+## Re-verification (2026-12-23, `ae4c42548b5`, Linux `aarch64`)
+
+- `test/01_unit/compiler/mir/native_array_remove_result_spec.spl`: 1/1 PASS (`i64 200 201`, `text a`, `f64 1.5`, `u8 200` via LLVM + clang).
+- `test/01_unit/compiler/mir/array_element_native_reads_spec.spl`: 10/11 PASS (`remove.spl`, `bytes.spl`, `chars.spl`, and all 7 bounds-check stop cases PASS). The 1 failure is unrelated to `remove`: in `other_types.spl`, `[u64]` reads/pops `20` instead of `160` and `insert` stores `1280` instead of `160` (suspect recent `u64` PR #20052).
