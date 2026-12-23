@@ -1,0 +1,503 @@
+#!/bin/sh
+# Offline inventory validator and diff-driven example selector for the
+# reviewed language-reference examples (`config/traceability/language-reference-examples.sdn`).
+#
+# Modes:
+#   --check-all             Validate every inventory row against live guide fences
+#   --range <BASE..HEAD>    Emit affected pages/IDs for changed files and validate them
+#   --github-event          Resolve range from BASE_SHA/QUEUE_BASE_SHA and run --range
+#   --selftest              Run self-contained offline positive & negative fixtures
+#
+# Options:
+#   --inventory <path>      Override inventory path (default: config/traceability/language-reference-examples.sdn)
+#   --repo <dir>            Override repo root (default: current directory)
+#   --format sdn|paths|ids  Output format for --range / --github-event (default: sdn)
+#
+# Strictly POSIX sh + mawk-safe awk (no {n} quantifiers, no \[ inside [...], no `local`).
+set -eu
+
+INVENTORY_DEFAULT="config/traceability/language-reference-examples.sdn"
+
+sha256_file() {
+  _sf_file=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$_sf_file" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$_sf_file" | awk '{ print $1 }'
+  else
+    echo "select-language-reference-examples: neither sha256sum nor shasum found" >&2
+    return 2
+  fi
+}
+
+is_hex64() {
+  case "$1" in
+    *[!0-9a-f]*|'') return 1 ;;
+    *) [ "${#1}" -eq 64 ] ;;
+  esac
+}
+
+# Parse and strictly validate the inventory SDN (same rules as
+# verify_reference_examples in scripts/check/run-whole-test-lanes.shs).
+# Outputs TAB-separated rows: path\tid\tpayload_sha256
+parse_inventory() {
+  _pi_file=$1
+  [ -r "$_pi_file" ] || {
+    echo "ERROR — missing or unreadable inventory: $_pi_file" >&2
+    return 1
+  }
+  LC_ALL=C awk -F '"' '
+    function is_digest(v) { return length(v) == 64 && v ~ /^[0-9a-f]+$/ }
+    { sub(/\r$/, "") }
+    /^#/ || /^$/ { next }
+    $0 == "examples |path, id, payload_sha256|" {
+      if (++headers != 1) {
+        printf "ERROR — duplicate inventory header at line %d\n", NR > "/dev/stderr"
+        bad = 1
+      }
+      next
+    }
+    {
+      if (headers != 1 || NF != 7 || $1 != "  " || $3 != ", " || $5 != ", " || $7 != "") {
+        printf "ERROR — malformed inventory row at line %d: %s\n", NR, $0 > "/dev/stderr"
+        bad = 1
+        next
+      }
+      p = $2; id = $4; d = $6
+      if (p == "" || id !~ /^example-[a-z0-9][a-z0-9-]*$/ || !is_digest(d)) {
+        printf "ERROR — invalid inventory entry at line %d (path=%s id=%s)\n", NR, p, id > "/dev/stderr"
+        bad = 1
+        next
+      }
+      if (seen[p SUBSEP id]++) {
+        printf "ERROR — duplicate inventory entry for %s %s at line %d\n", p, id, NR > "/dev/stderr"
+        bad = 1
+        next
+      }
+      printf "%s\t%s\t%s\n", p, id, d
+    }
+    END {
+      if (headers != 1) {
+        print "ERROR — missing inventory header: examples |path, id, payload_sha256|" > "/dev/stderr"
+        bad = 1
+      }
+      if (bad) exit 1
+    }
+  ' "$_pi_file"
+}
+
+# Extract all fenced blocks with `:tag=example-...` from a guide file.
+# Writes one raw LF-normalized payload file (no trailing newline) per tag under out_dir,
+# and prints TAB-separated rows: id\tpayload_file to stdout.
+# Detects duplicate tags and unclosed tagged fences.
+extract_tagged_fences() {
+  _etf_md=$1
+  _etf_out=$2
+  mkdir -p "$_etf_out"
+  LC_ALL=C awk -v outdir="$_etf_out" '
+    { sub(/\r$/, "") }
+    !in_fence {
+      # Count leading backticks (CommonMark 3+ backtick fence)
+      if ($0 ~ /^```/) {
+        bt = 0
+        line = $0
+        while (substr(line, bt + 1, 1) == "`") bt++
+        info = substr(line, bt + 1)
+        in_fence = 1
+        fence_len = bt
+        tag = ""
+        # Match :tag=example-... (optional trailing whitespace)
+        if (match(info, /:tag=example-[a-z0-9-]+/)) {
+          tag = substr(info, RSTART + 5, RLENGTH - 5)
+          if (seen[tag]++) {
+            printf "ERROR — duplicate fence tag %s at line %d\n", tag, NR > "/dev/stderr"
+            bad = 1
+            tag = ""
+          } else {
+            out_file = outdir "/" tag ".payload"
+            first_line = 1
+            has_body = 0
+          }
+        }
+      }
+      next
+    }
+    in_fence {
+      # Closing fence: >= fence_len backticks with optional spaces only
+      if ($0 ~ /^```/) {
+        bt = 0
+        while (substr($0, bt + 1, 1) == "`") bt++
+        rest = substr($0, bt + 1)
+        if (bt >= fence_len && rest ~ /^[[:space:]]*$/) {
+          if (tag != "") {
+            close(out_file)
+            if (!has_body) {
+              printf "" > out_file
+              close(out_file)
+            }
+            printf "%s\t%s\n", tag, out_file
+          }
+          in_fence = 0
+          fence_len = 0
+          tag = ""
+          next
+        }
+      }
+      if (tag != "") {
+        if (first_line) {
+          printf "%s", $0 > out_file
+          first_line = 0
+        } else {
+          printf "\n%s", $0 >> out_file
+        }
+        has_body = 1
+      }
+    }
+    END {
+      if (in_fence && tag != "") {
+        printf "ERROR — unclosed tagged fence %s\n", tag > "/dev/stderr"
+        bad = 1
+      }
+      if (bad) exit 1
+    }
+  ' "$_etf_md"
+}
+
+validate_rows() {
+  _vr_repo=$1
+  _vr_rows=$2
+  _vr_filter_paths=$3
+  _vr_tmp=$(mktemp -d "${TMPDIR:-/tmp}/sel-langref.XXXXXX")
+  _vr_fail=0
+  _vr_checked=0
+  _vr_tab=$(printf '\t')
+
+  _vr_paths=$(cut -f1 "$_vr_rows" | sort -u)
+  for _vr_path in $_vr_paths; do
+    if [ -n "$_vr_filter_paths" ]; then
+      if ! printf '%s\n' "$_vr_filter_paths" | grep -Fxq "$_vr_path"; then
+        continue
+      fi
+    fi
+    _vr_full="$_vr_repo/$_vr_path"
+    if [ ! -f "$_vr_full" ]; then
+      echo "ERROR — inventory guide missing: $_vr_path" >&2
+      _vr_fail=1
+      continue
+    fi
+    _vr_slug=$(printf '%s' "$_vr_path" | tr '/' '_')
+    _vr_idx="$_vr_tmp/${_vr_slug}.idx"
+    if ! extract_tagged_fences "$_vr_full" "$_vr_tmp/$_vr_slug" > "$_vr_idx"; then
+      _vr_fail=1
+      continue
+    fi
+
+    _vr_path_rows="$_vr_tmp/${_vr_slug}.rows"
+    awk -F "$_vr_tab" -v p="$_vr_path" '$1 == p { print }' "$_vr_rows" > "$_vr_path_rows"
+    while IFS="$_vr_tab" read -r _vr_rpath _vr_id _vr_expected; do
+      [ -n "$_vr_id" ] || continue
+      _vr_checked=$((_vr_checked + 1))
+      _vr_pfile=$(awk -F "$_vr_tab" -v id="$_vr_id" '$1 == id { print $2; exit }' "$_vr_idx")
+      if [ -z "$_vr_pfile" ] || [ ! -f "$_vr_pfile" ]; then
+        echo "ERROR — missing tagged fence in $_vr_rpath: $_vr_id" >&2
+        _vr_fail=1
+        continue
+      fi
+      _vr_actual=$(sha256_file "$_vr_pfile")
+      if [ "$_vr_actual" != "$_vr_expected" ]; then
+        echo "ERROR — digest mismatch for $_vr_rpath $_vr_id: expected $_vr_expected, got $_vr_actual" >&2
+        _vr_fail=1
+      fi
+    done < "$_vr_path_rows"
+  done
+
+  rm -rf "$_vr_tmp"
+  if [ "$_vr_fail" -ne 0 ]; then
+    return 1
+  fi
+  VAL_CHECKED=$_vr_checked
+  return 0
+}
+
+emit_selection() {
+  _es_format=$1
+  _es_pages=$2
+  _es_ids=$3
+  _es_n_pages=0
+  _es_n_ids=0
+  if [ -n "$_es_pages" ]; then
+    _es_n_pages=$(printf '%s\n' "$_es_pages" | wc -l | awk '{ print $1 }')
+  fi
+  if [ -n "$_es_ids" ]; then
+    _es_n_ids=$(printf '%s\n' "$_es_ids" | wc -l | awk '{ print $1 }')
+  fi
+  case "$_es_format" in
+    paths)
+      if [ -n "$_es_pages" ]; then
+        printf '%s\n' "$_es_pages"
+      fi
+      ;;
+    ids)
+      if [ -n "$_es_ids" ]; then
+        printf '%s\n' "$_es_ids"
+      fi
+      ;;
+    sdn)
+      echo "schema: simple-langref-selection-v1"
+      echo "affected_pages: $_es_n_pages"
+      echo "affected_examples: $_es_n_ids"
+      if [ "$_es_n_pages" -gt 0 ]; then
+        echo "pages:"
+        printf '%s\n' "$_es_pages" | sed 's/^/  - /'
+      fi
+      if [ "$_es_n_ids" -gt 0 ]; then
+        echo "examples:"
+        printf '%s\n' "$_es_ids" | sed 's/^/  - /'
+      fi
+      ;;
+    *)
+      echo "select-language-reference-examples: invalid --format: $_es_format" >&2
+      return 2
+      ;;
+  esac
+}
+
+run_check_all() {
+  _rca_repo=$1
+  _rca_inv=$2
+  _rca_tmp=$(mktemp -d "${TMPDIR:-/tmp}/sel-lr-all.XXXXXX")
+  _rca_rows="$_rca_tmp/rows.tsv"
+  if ! parse_inventory "$_rca_repo/$_rca_inv" > "$_rca_rows"; then
+    rm -rf "$_rca_tmp"
+    return 1
+  fi
+  if ! validate_rows "$_rca_repo" "$_rca_rows" ""; then
+    rm -rf "$_rca_tmp"
+    return 1
+  fi
+  _rca_pages=$(cut -f1 "$_rca_rows" | sort -u | wc -l | awk '{ print $1 }')
+  rm -rf "$_rca_tmp"
+  echo "PASS — select-language-reference-examples: ${VAL_CHECKED} example(s) across ${_rca_pages} guide(s) match $_rca_inv"
+}
+
+run_range() {
+  _rr_repo=$1
+  _rr_inv=$2
+  _rr_range=$3
+  _rr_format=$4
+  _rr_tmp=$(mktemp -d "${TMPDIR:-/tmp}/sel-lr-rng.XXXXXX")
+  _rr_rows="$_rr_tmp/rows.tsv"
+  _rr_tab=$(printf '\t')
+
+  _rr_base=${_rr_range%%..*}
+  _rr_head=${_rr_range#*..}
+  if [ -z "$_rr_base" ] || [ -z "$_rr_head" ] || [ "$_rr_base" = "$_rr_range" ]; then
+    rm -rf "$_rr_tmp"
+    echo "ERROR — invalid --range (expected BASE..HEAD): $_rr_range" >&2
+    return 2
+  fi
+
+  _rr_changed=$(git -C "$_rr_repo" diff --name-only "$_rr_base" "$_rr_head" 2>/dev/null || true)
+  if ! git -C "$_rr_repo" cat-file -e "${_rr_base}^{commit}" 2>/dev/null || \
+     ! git -C "$_rr_repo" cat-file -e "${_rr_head}^{commit}" 2>/dev/null; then
+    rm -rf "$_rr_tmp"
+    echo "ERROR — unresolved commit in range: $_rr_range" >&2
+    return 2
+  fi
+
+  if ! parse_inventory "$_rr_repo/$_rr_inv" > "$_rr_rows"; then
+    rm -rf "$_rr_tmp"
+    return 1
+  fi
+
+  _rr_inv_paths=$(cut -f1 "$_rr_rows" | sort -u)
+  _rr_inv_touched=0
+  if printf '%s\n' "$_rr_changed" | grep -Fxq "$_rr_inv"; then
+    _rr_inv_touched=1
+  fi
+
+  _rr_affected_pages=""
+  if [ "$_rr_inv_touched" -eq 1 ]; then
+    _rr_affected_pages=$_rr_inv_paths
+  else
+    for _rr_p in $_rr_inv_paths; do
+      if printf '%s\n' "$_rr_changed" | grep -Fxq "$_rr_p"; then
+        if [ -z "$_rr_affected_pages" ]; then
+          _rr_affected_pages=$_rr_p
+        else
+          _rr_affected_pages=$(printf '%s\n%s' "$_rr_affected_pages" "$_rr_p")
+        fi
+      fi
+    done
+  fi
+
+  if [ -z "$_rr_affected_pages" ]; then
+    rm -rf "$_rr_tmp"
+    emit_selection "$_rr_format" "" ""
+    return 0
+  fi
+
+  if ! validate_rows "$_rr_repo" "$_rr_rows" "$_rr_affected_pages"; then
+    rm -rf "$_rr_tmp"
+    return 1
+  fi
+
+  _rr_affected_ids=""
+  for _rr_p in $_rr_affected_pages; do
+    _rr_pids=$(awk -F "$_rr_tab" -v p="$_rr_p" '$1 == p { print $2 }' "$_rr_rows")
+    if [ -n "$_rr_pids" ]; then
+      if [ -z "$_rr_affected_ids" ]; then
+        _rr_affected_ids=$_rr_pids
+      else
+        _rr_affected_ids=$(printf '%s\n%s' "$_rr_affected_ids" "$_rr_pids")
+      fi
+    fi
+  done
+
+  rm -rf "$_rr_tmp"
+  emit_selection "$_rr_format" "$_rr_affected_pages" "$_rr_affected_ids"
+}
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/sel-lr-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+  _st_inv="config/traceability/language-reference-examples.sdn"
+  _st_guide="doc/07_guide/test/guide.md"
+  _st_script=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+  _st_pass=0
+
+  _st_init_repo() {
+    _sir_dir=$1
+    rm -rf "$_sir_dir"
+    mkdir -p "$_sir_dir/config/traceability" "$_sir_dir/doc/07_guide/test"
+    git -C "$_sir_dir" init -q
+    git -C "$_sir_dir" config user.email "test@example.invalid"
+    git -C "$_sir_dir" config user.name "Test"
+    cat > "$_sir_dir/$_st_guide" <<'EOF'
+# Guide
+
+```sdoctest:tag=example-one
+>>> print 1 + 1
+2
+```
+EOF
+    printf '>>> print 1 + 1\n2' > "$_sir_dir/.p1"
+    _sir_d1=$(sha256_file "$_sir_dir/.p1")
+    rm -f "$_sir_dir/.p1"
+    cat > "$_sir_dir/$_st_inv" <<EOF
+# header comment
+examples |path, id, payload_sha256|
+  "$_st_guide", "example-one", "$_sir_d1"
+EOF
+    git -C "$_sir_dir" add -A
+    git -C "$_sir_dir" commit -q -m "base"
+  }
+
+  # 1. Clean positive control (--check-all)
+  _st_init_repo "$_st_tmp/r1"
+  sh "$_st_script" --repo "$_st_tmp/r1" --check-all >/dev/null || { echo "SELFTEST FAIL 1: clean check-all" >&2; exit 1; }
+  _st_pass=$((_st_pass + 1))
+
+  # 2. Drifted fence payload rejected
+  _st_init_repo "$_st_tmp/r2"
+  sed -i 's/1 + 1/1 + 2/' "$_st_tmp/r2/$_st_guide"
+  if sh "$_st_script" --repo "$_st_tmp/r2" --check-all >/dev/null 2>&1; then
+    echo "SELFTEST FAIL 2: drifted fence payload accepted" >&2; exit 1
+  fi
+  _st_pass=$((_st_pass + 1))
+
+  # 3. Deleted/renamed guide rejected
+  _st_init_repo "$_st_tmp/r3"
+  rm -f "$_st_tmp/r3/$_st_guide"
+  if sh "$_st_script" --repo "$_st_tmp/r3" --check-all >/dev/null 2>&1; then
+    echo "SELFTEST FAIL 3: deleted guide accepted" >&2; exit 1
+  fi
+  _st_pass=$((_st_pass + 1))
+
+  # 4. Duplicate (path, id) rejected
+  _st_init_repo "$_st_tmp/r4"
+  _st_line=$(tail -n 1 "$_st_tmp/r4/$_st_inv")
+  printf '%s\n' "$_st_line" >> "$_st_tmp/r4/$_st_inv"
+  if sh "$_st_script" --repo "$_st_tmp/r4" --check-all >/dev/null 2>&1; then
+    echo "SELFTEST FAIL 4: duplicate inventory row accepted" >&2; exit 1
+  fi
+  _st_pass=$((_st_pass + 1))
+
+  # 5. CRLF fence matches LF digest
+  _st_init_repo "$_st_tmp/r5"
+  awk '{ printf "%s\r\n", $0 }' "$_st_tmp/r5/$_st_guide" > "$_st_tmp/r5/crlf.md"
+  mv "$_st_tmp/r5/crlf.md" "$_st_tmp/r5/$_st_guide"
+  sh "$_st_script" --repo "$_st_tmp/r5" --check-all >/dev/null || { echo "SELFTEST FAIL 5: CRLF normalization failed" >&2; exit 1; }
+  _st_pass=$((_st_pass + 1))
+
+  # 6. Missing inventory file rejected
+  _st_init_repo "$_st_tmp/r6"
+  rm -f "$_st_tmp/r6/$_st_inv"
+  if sh "$_st_script" --repo "$_st_tmp/r6" --check-all >/dev/null 2>&1; then
+    echo "SELFTEST FAIL 6: missing inventory accepted" >&2; exit 1
+  fi
+  _st_pass=$((_st_pass + 1))
+
+  # 7. Unrelated-file diff fast-path skip
+  _st_init_repo "$_st_tmp/r7"
+  _st_base=$(git -C "$_st_tmp/r7" rev-parse HEAD)
+  echo "unrelated" > "$_st_tmp/r7/README.txt"
+  git -C "$_st_tmp/r7" add README.txt
+  git -C "$_st_tmp/r7" commit -q -m "unrelated"
+  _st_head=$(git -C "$_st_tmp/r7" rev-parse HEAD)
+  _st_out=$(sh "$_st_script" --repo "$_st_tmp/r7" --range "${_st_base}..${_st_head}")
+  printf '%s\n' "$_st_out" | grep -Fxq 'affected_examples: 0' || { echo "SELFTEST FAIL 7: expected affected_examples: 0" >&2; exit 1; }
+  _st_pass=$((_st_pass + 1))
+
+  # 8. Touched guide emits affected ID and passes when inventory updated
+  _st_init_repo "$_st_tmp/r8"
+  _st_base=$(git -C "$_st_tmp/r8" rev-parse HEAD)
+  printf '\nNote.\n' >> "$_st_tmp/r8/$_st_guide"
+  git -C "$_st_tmp/r8" add "$_st_guide"
+  git -C "$_st_tmp/r8" commit -q -m "touch guide"
+  _st_head=$(git -C "$_st_tmp/r8" rev-parse HEAD)
+  _st_out=$(sh "$_st_script" --repo "$_st_tmp/r8" --range "${_st_base}..${_st_head}")
+  printf '%s\n' "$_st_out" | grep -Fxq 'affected_examples: 1' || { echo "SELFTEST FAIL 8: expected affected_examples: 1" >&2; exit 1; }
+  printf '%s\n' "$_st_out" | grep -Fxq '  - example-one' || { echo "SELFTEST FAIL 8: expected example-one" >&2; exit 1; }
+  _st_pass=$((_st_pass + 1))
+
+  echo "PASS — select-language-reference-examples selftest: ${_st_pass} fixture(s) checked, 0 failures"
+  exit 0
+}
+
+mode=""
+repo="."
+inventory="$INVENTORY_DEFAULT"
+range=""
+format="sdn"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --selftest) mode="selftest"; shift ;;
+    --check-all) mode="check-all"; shift ;;
+    --github-event) mode="github-event"; shift ;;
+    --range) mode="range"; range=$2; shift 2 ;;
+    --repo) repo=$2; shift 2 ;;
+    --inventory) inventory=$2; shift 2 ;;
+    --format) format=$2; shift 2 ;;
+    *) echo "select-language-reference-examples: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+case "$mode" in
+  selftest) run_selftest ;;
+  check-all) run_check_all "$repo" "$inventory" ;;
+  range) run_range "$repo" "$inventory" "$range" "$format" ;;
+  github-event)
+    base_sha=${QUEUE_BASE_SHA:-${BASE_SHA:-}}
+    if [ -z "$base_sha" ]; then
+      emit_selection "$format" "" ""
+      exit 0
+    fi
+    run_range "$repo" "$inventory" "${base_sha}..HEAD" "$format"
+    ;;
+  *)
+    echo "usage: $0 (--selftest | --check-all | --range BASE..HEAD | --github-event) [--repo DIR] [--inventory PATH] [--format sdn|paths|ids]" >&2
+    exit 2
+    ;;
+esac
