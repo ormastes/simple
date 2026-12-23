@@ -7,10 +7,10 @@
 # other store write invalidates it. Both halves are checked here.
 
 use std.spec
-use common.ui.builder.{column, button, scroll, build_tree_with_title}
+use common.ui.builder.{column, button, dialog, scroll, build_tree_with_title}
 use common.ui.widget.{UIEvent, WidgetNode, WidgetRect}
 use common.ui.layout.{compute_pixel_layout}
-use common.ui.widget_hit.{_hit_scan_tree}
+use common.ui.widget_hit.{_hit_scan_tree, _hit_sort_floating_asc}
 use common.ui.widget_store_ops.{widget_store_revision, widget_layout_revision, widget_layout_neutral_props}
 use nogc_sync_mut.ui.session.{UISession, new_session}
 
@@ -23,18 +23,41 @@ fn _session() -> UISession:
         node.set_prop("click_count", "0")
     new_session(build_tree_with_title(column("pr_root", [button("pr_a", "A", "a"), button("pr_b", "B", "b")]), "pr", "glass_dark"))
 
-fn _layout_text() -> text:
+fn _layout_text(root_id: text) -> text:
     var out = ""
-    for r in compute_pixel_layout(WidgetNode(id: "pr_root"), 0, 0, 640, 480):
+    for r in compute_pixel_layout(WidgetNode(id: root_id), 0, 0, 640, 480):
         out = out + "{r.id}:{r.x},{r.y},{r.w},{r.h};"
     out
 
-fn _scan_text() -> text:
+# The scan without its cache: which nodes float, bottom to top, and what the
+# main scan skips.
+fn _scan_text(root_id: text) -> text:
     var floating: [WidgetNode] = []
     var excluded: [text] = []
     var scrolls: [text] = []
-    val popup = _hit_scan_tree(WidgetNode(id: "pr_root"), true, false, floating, excluded, scrolls)
-    "{popup};{floating.len()};{excluded.len()};{scrolls.len()}"
+    val popup = _hit_scan_tree(WidgetNode(id: root_id), true, false, floating, excluded, scrolls)
+    _hit_sort_floating_asc(floating)
+    var out = "{popup};"
+    for node in floating:
+        out = out + node.id + ","
+    "{out};{excluded};{scrolls}"
+
+# Every way a prop can change the scan is one write away: pf_low and pf_high
+# float (z order), pf_still lacks only `draggable`, pf_unplaced only `x`, and
+# pf_dialog only `internal_window`.
+fn _candidate_tree() -> [text]:
+    val low = button("pf_low", "L", "l")
+    val high = button("pf_high", "H", "h")
+    val still = button("pf_still", "S", "s")
+    val unplaced = button("pf_unplaced", "U", "u")
+    for node in [low, high, still]:
+        node.set_prop("x", "50")
+    for node in [low, high, unplaced]:
+        node.set_prop("draggable", "true")
+    low.set_prop("z_order", "1")
+    high.set_prop("z_order", "2")
+    val _root = column("pf_root", [low, high, still, unplaced, dialog("pf_dialog", "D", [])])
+    ["pf_root", "pf_low", "pf_high", "pf_still", "pf_unplaced", "pf_dialog"]
 
 fn _rect(id: text) -> WidgetRect:
     var found = WidgetRect(id: "", x: 0, y: 0, w: 0, h: 0)
@@ -48,6 +71,12 @@ fn _send(session: UISession, r: WidgetRect, kind: text):
 
 fn _at(session: UISession, x: i32, y: i32, kind: text):
     session.dispatch(UIEvent.MouseEvent(x: x as f64, y: y as f64, button: "left", kind: kind))
+
+fn _press_surface(session: UISession, id: text):
+    session.dispatch_to_surface(id, UIEvent.MouseEvent(x: 100.0, y: 100.0, button: "left", kind: "down"))
+
+fn _release_surface(session: UISession, id: text):
+    session.dispatch_to_surface(id, UIEvent.MouseEvent(x: 100.0, y: 100.0, button: "left", kind: "up"))
 
 fn _down_up(session: UISession, x: i32, y: i32):
     _at(session, x, y, "down")
@@ -88,18 +117,17 @@ describe "UISession pointer press reuse":
         expect(widget_store_revision() > store_revision).to_equal(true)
 
     it "lists only props that leave the computed layout and the tree scan unchanged":
-        val _s = _session()
-        val before = _layout_text()
-        val scan = _scan_text()
+        val ids = _candidate_tree()
+        val before = _layout_text("pf_root")
+        val scan = _scan_text("pf_root")
+        expect(scan).to_start_with("false;pf_low,pf_high,;")
         for key in widget_layout_neutral_props():
-            for id in ["pr_root", "pr_a", "pr_b"]:
+            for id in ids:
                 val old = _prop(id, key)
-                WidgetNode(id: id).set_prop(key, "37")
-                expect(_layout_text()).to_equal(before)
-                expect(_scan_text()).to_equal(scan)
-                WidgetNode(id: id).set_prop(key, "true")
-                expect(_layout_text()).to_equal(before)
-                expect(_scan_text()).to_equal(scan)
+                for value in ["37", "true"]:
+                    WidgetNode(id: id).set_prop(key, value)
+                    expect("{key} {id} " + _layout_text("pf_root")).to_equal("{key} {id} " + before)
+                    expect("{key} {id} " + _scan_text("pf_root")).to_equal("{key} {id} " + scan)
                 WidgetNode(id: id).set_prop(key, old)
 
     it "presses what is under the pointer after padding moves the tree between events":
@@ -112,6 +140,11 @@ describe "UISession pointer press reuse":
         _down_up(session, 60, 300)
         expect(_prop("pr_b", "click_count")).to_equal(clicks)
         expect(session.state.focused_id).to_equal("pr_root")
+        val b = _rect("pr_b")
+        _send(session, b, "down")
+        expect(_prop("pr_b", "click_count")).to_equal("2")
+        expect(session.state.focused_id).to_equal("pr_b")
+        _send(session, b, "up")
 
     it "presses what is under the pointer after a height changed during a press":
         var session = _session()
@@ -122,6 +155,9 @@ describe "UISession pointer press reuse":
         WidgetNode(id: "pr_a").set_prop("height", "200")
         expect(widget_layout_revision() > before).to_equal(true)
         expect(_rect("pr_a").h).to_equal(200)
+        # A held move inside the pressed widget keeps it pressed.
+        session.dispatch(UIEvent.MouseEvent(x: 6.0, y: 190.0, button: "", kind: "move"))
+        expect(_prop("pr_a", "ui_pressed")).to_equal("true")
         _at(session, 6, 220, "up")
         expect(_prop("pr_a", "ui_pressed")).to_equal("false")
         _down_up(session, 6, 220)
@@ -187,3 +223,24 @@ describe "UISession pointer press reuse":
         WidgetNode(id: "pz_a").set_prop("z_order", "50")
         _down_up(session, 100, 100)
         expect(session.state.focused_id).to_equal("pz_a")
+
+    it "keeps two windows apart when they are pressed in turn without a layout write":
+        for entry in [("draggable", "true"), ("x", "50"), ("y", "50"), ("width", "200"), ("height", "100"), ("z_order", "1"), ("click_count", "0")]:
+            WidgetNode(id: "pw_card").set_prop(entry.0, entry.1)
+        WidgetNode(id: "pw_plain").set_prop("click_count", "0")
+        var session = new_session(build_tree_with_title(column("pw_main", []), "pw", "glass_dark"))
+        val _one = session.open_surface("pw_one", build_tree_with_title(column("pw_one_root", [button("pw_card", "C", "c")]), "one", "glass_dark"))
+        val _two = session.open_surface("pw_two", build_tree_with_title(column("pw_two_root", [button("pw_plain", "P", "p")]), "two", "glass_dark"))
+        val revision = widget_layout_revision()
+        for round in 1..3:
+            _press_surface(session, "pw_one")
+            expect(_prop("pw_one_root", "ui_drag_node_id")).to_equal("pw_card")
+            expect(_prop("pw_card", "click_count")).to_equal("0")
+            _release_surface(session, "pw_one")
+            _press_surface(session, "pw_two")
+            expect(_prop("pw_two_root", "ui_captured_id")).to_equal("pw_plain")
+            expect(_prop("pw_two_root", "ui_drag_node_id")).to_equal("")
+            expect(_prop("pw_plain", "click_count")).to_equal("{round}")
+            _release_surface(session, "pw_two")
+        # Both roots were scanned at one revision, so only the root id separates them.
+        expect(widget_layout_revision()).to_equal(revision)
