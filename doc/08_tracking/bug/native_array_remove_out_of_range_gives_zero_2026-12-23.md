@@ -20,6 +20,11 @@ is 3". A negative index is out of range too; it does not count from the end. Low
 gives the same text. `Table.delete_row(index)` in `src/lib/nogc_sync_mut/src/db.spl` checks the index itself and changes nothing when
 no row has it, as before.
 
+#19952 put the check of `remove` on release first; its form is kept. Without the check in `delete_row`, release stops there: at
+3a60feda174 a native program with the method's source and two rows exits 1 on `delete_row(5)` with "array index out of bounds: index
+is 5 but length is 2". With this change the same program runs on and keeps both rows. `remove` has one check, in lowering; the runtime
+function does not stop.
+
 `insert(i, v)` has the same rule: at the length it appends, a negative index or one behind the length stops with the same text. Native code
 took a negative index for 0 and ignored one behind the length; the interpreter had the text "insert index out of bounds". Writes
 `xs[i] = v` and reads in the self-hosted interpreter give the same text now.
