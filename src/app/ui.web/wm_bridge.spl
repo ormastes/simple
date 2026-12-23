@@ -11,7 +11,7 @@ use common.ui.capability.{Capability}
 use common.ui.capability_policy.{require_for_window}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_SIMPLE_WEB, ui_surface_kind_is_native_host, ui_surface_kind_supports_embedded_surface}
 use common.ui.window.{WindowManager, WindowInfo}
-use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome, shared_wm_dispatch_pointer, shared_wm_dispatch_translation}
+use common.ui.window_scene.{SharedWmScene, SharedWmRect, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome, shared_wm_dispatch_pointer_on_chrome, shared_wm_dispatch_translation}
 use common.ui.wm_runtime_dispatch.{WmRuntimeDispatchCommand, WmRuntimeShellState, wm_runtime_shell_state_empty, wm_runtime_apply_command, wm_runtime_command_from_shared_dispatch}
 use common.ui.access.{ui_access_canonical_id, ui_access_resolve_action_name}
 use common.ui.builder.{column, label, button, build_tree_with_title, with_width, with_height}
@@ -389,7 +389,8 @@ impl WmBridge:
         val taskbar = host_taskbar_runtime_taskbar_model(self.session)
         # One chrome dispatch per event, shared by the command, the translation
         # and the shell-state update (each used to recompute it).
-        val dispatch = shared_wm_dispatch_pointer(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2)
+        val chrome = shared_wm_scene_chrome(scene, 1000, "host", 2, taskbar.pinned.len() + taskbar.running.len())
+        val dispatch = shared_wm_dispatch_pointer_on_chrome(scene, chrome, taskbar, x, y, normalized_button, normalized_kind)
         val command = wm_runtime_command_from_shared_dispatch(dispatch)
         val translation = shared_wm_dispatch_translation(scene, x, y, "cpu", dispatch)
         self.runtime_state = wm_runtime_apply_command(self.runtime_state, command)
@@ -410,11 +411,11 @@ impl WmBridge:
         elif normalized_kind == "up":
             self.pointer_lane.press_origin = ""
         val release_origin = if press_origin == "": "none" else: press_origin
-        val content = if normalized_kind == "up" and press_origin != "content": "content=none press={release_origin}" else: self.deliver_host_wm_content_pointer(scene, taskbar.pinned.len() + taskbar.running.len(), x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
+        val content = if normalized_kind == "up" and press_origin != "content": "content=none press={release_origin}" else: self.deliver_host_wm_content_pointer(scene, chrome.content_area, x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
         self.last_loop_marker = "[host-wm] loop-step command={command.kind} target={command.target_id} app={command.app_id} window={command.window_id} handled={command.handled} component={translation.component_kind} local={translation.local_x},{translation.local_y} backend={translation.backend_target} {content}"
         Ok(self.last_loop_marker)
 
-    fn deliver_host_wm_content_pointer(self, scene: SharedWmScene, taskbar_count: i32, x: i32, y: i32, button: text, kind: text, command_kind: text, delta_x: i32, delta_y: i32) -> text:
+    fn deliver_host_wm_content_pointer(self, scene: SharedWmScene, content_area: SharedWmRect, x: i32, y: i32, button: text, kind: text, command_kind: text, delta_x: i32, delta_y: i32) -> text:
         """Route a pointer event into the content of the window under it.
 
         A button-down reaches content only when the chrome dispatcher treated
@@ -430,7 +431,6 @@ impl WmBridge:
             return none
         if kind != "down" and kind != "up" and kind != "move" and kind != "wheel":
             return none
-        val content_area = shared_wm_scene_chrome(scene, 1000, "host", 2, taskbar_count).content_area
         val route = shared_wm_route_content_pointer(scene, content_area, x, y, 1000)
         if not route.routed:
             return none
