@@ -19,6 +19,7 @@ use std.database.sql.escape.{validate_ident, is_safe_identifier, is_dangerous_sq
 use std.database.sql.query_builder.{SelectQuery, InsertQuery, UpdateQuery, DeleteQuery,
     sql_raw, sql_raw_safe, sql_eq, compile_expr, SqlExpr, SqlOrder}
 use std.database.sql.types.{DbValue, DbError}
+use std.database.sql.pool.{SqlitePool, SqlitePoolConfig}
 
 # =============================================================================
 # Identifier Validation
@@ -38,32 +39,32 @@ describe "validate_ident — identifier safety":
     it "rejects empty identifier":
         val result = validate_ident("")
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(msg): expect(msg).to_equal("SQL identifier must not be empty")
             Ok(_): expect(false).to_equal(true)
 
     it "rejects identifier exceeding max length":
         val long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         val result = validate_ident(long_name)
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(msg): expect(msg.contains("SQL identifier too long (max 64 chars):")).to_equal(true)
             Ok(_): expect(false).to_equal(true)
 
     it "rejects identifier with semicolon":
         val result = validate_ident("users;drop table users")
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(msg): expect(msg).to_equal("SQL identifier contains invalid character ';' in: users;drop table users")
             Ok(_): expect(false).to_equal(true)
 
     it "rejects identifier with space":
         val result = validate_ident("user name")
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(msg): expect(msg).to_equal("SQL identifier contains invalid character ' ' in: user name")
             Ok(_): expect(false).to_equal(true)
 
     it "rejects identifier with single quote":
         val result = validate_ident("user'")
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(msg): expect(msg).to_equal("SQL identifier contains invalid character ''' in: user'")
             Ok(_): expect(false).to_equal(true)
 
 describe "is_safe_identifier":
@@ -185,39 +186,63 @@ describe "sql_raw_safe — injection prevention on raw fragments":
     it "accepts a safe fragment":
         val result = sql_raw_safe("status = 'active'")
         match result:
-            Ok(_): expect(true).to_equal(true)
+            Ok(SqlExpr.Raw(sql)): expect(sql).to_equal("status = 'active'")
             Err(_): expect(false).to_equal(true)
 
     it "rejects fragment with -- comment":
         val result = sql_raw_safe("1 -- bypass")
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(e): expect(e.message()).to_equal("sql_raw_safe: dangerous SQL pattern detected in fragment: 1 -- bypass")
             Ok(_): expect(false).to_equal(true)
 
     it "rejects fragment with DROP keyword":
         val result = sql_raw_safe("1; DROP TABLE users")
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(e): expect(e.message()).to_equal("sql_raw_safe: dangerous SQL pattern detected in fragment: 1; DROP TABLE users")
             Ok(_): expect(false).to_equal(true)
 
     it "rejects fragment with semicolon":
         val result = sql_raw_safe("x; SELECT 1")
         match result:
-            Err(_): expect(true).to_equal(true)
+            Err(e): expect(e.message()).to_equal("sql_raw_safe: dangerous SQL pattern detected in fragment: x; SELECT 1")
             Ok(_): expect(false).to_equal(true)
 
 # =============================================================================
 # Connection Pool Safety Guards
 # =============================================================================
 
+fn spec_config(readers: i64) -> SqlitePoolConfig:
+    SqlitePoolConfig(
+        max_readers: readers,
+        idle_timeout_ms: 30000,
+        acquire_timeout_ms: 5000,
+    )
+
 describe "SqlitePool — double-release guard":
     """Pool tracks anomalous double-releases without panicking."""
 
     it "starts with zero leaked connections":
-        # Use an in-memory pool stub test: just check the initial field value
-        # via stats. We can't open a real SQLite here without FFI, so we
-        # validate the logic by checking that has_leaked_connections = false
-        # on a fresh pool (tested indirectly via PoolStats zero state).
-        # Direct pool construction requires FFI; this describe block documents
-        # the expected contract for integration-level tests.
-        expect(true).to_equal(true)
+        val opened = SqlitePool.open(":memory:", spec_config(2))
+        match opened:
+            Err(_): expect(false).to_equal(true)
+            Ok(pool):
+                expect(pool.has_leaked_connections()).to_equal(false)
+                expect(pool.leaked_count()).to_equal(0)
+
+    it "counts a double release as a leaked connection anomaly":
+        val opened = SqlitePool.open(":memory:", spec_config(2))
+        match opened:
+            Err(_): expect(false).to_equal(true)
+            Ok(pool):
+                match pool.acquire_reader():
+                    Err(_): expect(false).to_equal(true)
+                    Ok(idx):
+                        # First release is normal: no anomaly recorded.
+                        pool.release_reader(idx)
+                        expect(pool.leaked_count()).to_equal(0)
+                        expect(pool.has_leaked_connections()).to_equal(false)
+                        # Releasing the same slot again is a double-release:
+                        # the guard counts it instead of corrupting pool state.
+                        pool.release_reader(idx)
+                        expect(pool.leaked_count()).to_equal(1)
+                        expect(pool.has_leaked_connections()).to_equal(true)

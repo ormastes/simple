@@ -1,0 +1,59 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A function that declares a scalar result returns only that kind
+
+An element of a `list` has no static kind. `fn whole(d: list) -> i64: d[0]` gave
+the element itself back in the HIR interpreter: nil, true, 4.5, a list or a
+struct went on as an `i64`. Native code stops, and a float in an integer place is
+an error by the owner's decision of 2026-11-24.
+
+Row: `interpreter_list_element_unchecked_at_typed_place_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn sr_run(source: text) -> text:
+    """What `main` returns as text, or the message of the error that stopped it."""
+    val ast = parse_full_frontend(source, "sr.spl", "sr", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("sr.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+val SR_SOURCE = "struct Pt:\n    x: i64\nfn whole(d: list) -> i64:\n    d[0]\nfn early(d: list) -> i64:\n    if d.len() > 0:\n        return d[0]\n    0\nfn flag(d: list) -> bool:\n    d[0]\nfn real(d: list) -> f64:\n    d[0]\nfn maybe(d: list) -> i64?:\n    d[0]\nfn same<T>(x: T) -> T: x\n"
+
+fn sr_show(call: text) -> text:
+    sr_run(SR_SOURCE + "fn main() -> text:\n    \"\{" + call + "\}\"\n")
+
+describe "The kind of a scalar result, interpreter":
+    it "stops when the result of an i64 function is no integer":
+        step("Each element comes back through the tail, then through an early return")
+        for element in ["nil", "true", "4.5", "\"ab\"", "[1, 2]", "Pt(x: 7)"]:
+            for name in ["whole", "early"]:
+                expect(sr_run(SR_SOURCE + "fn main() -> text:\n    val r = " + name + "([" + element + "])\n    \"\{r\}\"\n")).to_contain("'" + name + "' is declared to return i64")
+    it "stops when the result of a bool or f64 function is of another kind":
+        step("An integer is no bool, a text is no float")
+        expect(sr_show("flag([5])")).to_contain("'flag' is declared to return bool")
+        expect(sr_show("flag([nil])")).to_contain("'flag' is declared to return bool")
+        expect(sr_show("real([true])")).to_contain("'real' is declared to return f64")
+    it "keeps every result of the declared kind":
+        step("Integers, bools, floats, an absent option, a generic result")
+        expect(sr_show("whole([7])")).to_equal("7")
+        expect(sr_show("early([4611686018427387905])")).to_equal("4611686018427387905")
+        expect(sr_show("flag([false])")).to_equal("false")
+        expect(sr_show("real([4.5])")).to_equal("4.5")
+        expect(sr_show("maybe([nil]).is_none()")).to_equal("true")
+        expect(sr_show("same(true)")).to_equal("true")

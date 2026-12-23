@@ -11,7 +11,8 @@ use os.kernel.types.task_types.{TaskId}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.security.execution_context.{kernel_call_context_from_task, kernel_call_context_translate_filesystem_path}
 use os.kernel.ipc.ipc.{IpcManager}
-use os.kernel.memory.user_copy.{user_copyout_bytes, user_copyin_bytes_validated}
+use os.kernel.memory.user_copy.{user_copyout_bytes, user_copyin_bytes_validated, caller_range_readable, caller_range_writable}
+use os.kernel.memory.vmm_copy.{USER_COPYIN_MAX_BYTES}
 use os.kernel.text_checked.{kernel_text_checked, kernel_utf8_valid}
 # TEMP DIAG (lane-C1 bring-up): stage markers in _handle_file_stat.
 extern fn serial_println(msg: text)
@@ -28,7 +29,8 @@ use os.kernel.fs.fat32.{
 }
 use os.kernel.fs.fat32_atomic_replace.{fat32_atomic_replace_path_allowed}
 use os.kernel.fs.fat32_fd_table.{
-    fat32_fd_register, fat32_fd_clear, fat32_fd_read_into, fat32_fd_write_from, fat32_fd_sync
+    fat32_fd_register, fat32_fd_clear, fat32_fd_read_into, fat32_fd_write_from, fat32_fd_sync,
+    fat32_fd_unread_bytes
 }
 use os.kernel.scheduler.server_data_namespace_owner.{
     ServerDataNamespaceOperationV1,
@@ -562,6 +564,19 @@ fn _fs_authorize_unmanaged_v1(
         return Err(_FS_EPERM)
     Ok(resolved_path)
 
+pub fn file_transfer_bytes_v1(count: u64, available: u64) -> u64:
+    """The bytes one read or write moves; more is a short count, not an error.
+
+    The kernel allocates this many bytes, so `count` alone, which is a number
+    of the user program, never decides it.
+    """
+    var bytes = count
+    if bytes > USER_COPYIN_MAX_BYTES:
+        bytes = USER_COPYIN_MAX_BYTES
+    if bytes > available:
+        bytes = available
+    bytes
+
 fn _finish_transfer(result: i64, fd: i32, events: i16, scheduler: Scheduler) -> SyscallResult:
     """Wake the tasks this transfer made ready; block the caller if it must wait."""
     notification_unblock_woken(scheduler)
@@ -575,7 +590,7 @@ fn _handle_file_read(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     Args:
       arg0: file descriptor
       arg1: buffer pointer (userspace)
-      arg2: byte count to read
+      arg2: byte count to read; at most 1 MiB is read in one call
 
     UPDATE 2026-08-06 (this lane): a FD_TYPE_FAT32 fd (allocated by
     _handle_file_open above) is routed to
@@ -594,9 +609,10 @@ fn _handle_file_read(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     if fd_get_type(fd) == FD_TYPE_FAT32:
         var sched = scheduler
         val current = sched.get_current()
+        val wanted = file_transfer_bytes_v1(count, fat32_fd_unread_bytes(current.id, fd))
         var buf: [u8] = []
         var i: u64 = 0
-        while i < count:
+        while i < wanted:
             buf.push(0u8)
             i = i + 1
         val read_r = fat32_fd_read_into(current.id, fd, buf)
@@ -611,6 +627,8 @@ fn _handle_file_read(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
         if not _fs_copyout_exact(buf_ptr, output):
             return SyscallResult(value: _FS_EFAULT)
         return SyscallResult(value: n as i64)
+    if not caller_range_writable(buf_ptr, count):
+        return SyscallResult(value: _FS_EFAULT)
     _finish_transfer(posix_read(fd, buf_ptr, count), fd, 1, scheduler)  # POLLIN
 
 fn _handle_file_write(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
@@ -619,7 +637,7 @@ fn _handle_file_write(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     Args:
       arg0: file descriptor
       arg1: buffer pointer (userspace)
-      arg2: byte count to write
+      arg2: byte count to write; at most 1 MiB is written in one call
 
     UPDATE 2026-08-06 (this lane): a FD_TYPE_FAT32 fd is routed to
     `os.kernel.fs.fat32_fd_table.fat32_fd_write_from` — see
@@ -638,7 +656,7 @@ fn _handle_file_write(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
             return SyscallResult(value: -14)
         var sched = scheduler
         val current = sched.get_current()
-        val copied = _fs_copy_user_bytes(buf_ptr, count)
+        val copied = _fs_copy_user_bytes(buf_ptr, file_transfer_bytes_v1(count, count))
         if copied == nil:
             return SyscallResult(value: _FS_EFAULT)
         val bytes = copied.unwrap()
@@ -648,6 +666,8 @@ fn _handle_file_write(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
         return SyscallResult(value: write_r.unwrap() as i64)
     if not _is_userspace_range(buf_ptr, count):
         return SyscallResult(value: -14)
+    if not caller_range_readable(buf_ptr, count):
+        return SyscallResult(value: _FS_EFAULT)
     var sched = scheduler
     val current = sched.get_current()
     _finish_transfer(posix_write_for_task_observation_v1(fd, buf_ptr, count, current.id), fd, 4, scheduler)  # POLLOUT

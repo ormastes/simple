@@ -1,0 +1,126 @@
+# @tag: unit, ui, draw_ir, engine2d
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 1%
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl 1%
+"""
+Purpose: A box with `backdrop-filter` paints the same pixels in every frame
+after its working pictures are given back.
+
+`_engine2d_draw_ir_render_box` reads the box region, blurs it, applies the
+colour functions and clips the result. Each step may be a new array or the one
+it was given. A wrong release shows as a changed pixel in a later frame.
+The expected fingerprints were taken before the arrays were released.
+Audience: Engine2D / Draw IR maintainers.
+"""
+use std.spec.*
+use common.ui.draw_ir.{DrawIrStyleProp, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_draw_ir_shadow_knockout_pixels}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{Engine2dDrawIrCornerRadii}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val W: i32 = 48
+val H: i32 = 36
+
+fn prop(key: text, value: text) -> DrawIrStyleProp:
+    DrawIrStyleProp(key: key, value: value)
+
+# Stripes under one filtered box. `paper` 0 leaves the surface transparent, so
+# the box takes the path of a transparent group.
+fn frame(engine: Engine2D, paper: u32, blur_milli: text, functions: text, x: i32, w: i32, radius: text = "5") -> [u32]:
+    var eng = engine
+    eng.clear(paper)
+    var box = draw_ir_rect("glass", x, 6, w, 24, 0x30ffffffu32)
+    box.computed_style = [
+        prop("backdrop-filter-blur-milli", blur_milli), prop("backdrop-filter", functions),
+        prop("border-radius", radius), prop("border-top-left-radius", radius),
+        prop("border-top-right-radius", radius), prop("border-bottom-right-radius", radius),
+        prop("border-bottom-left-radius", radius)]
+    val scene = draw_ir_composition("backdrop", "backdrop-scene", "cpu", [
+        draw_ir_batch("root", "cpu", draw_ir_embedding_config("s", "root", 0, 0, W, H, 0, 1000, true), [
+            draw_ir_rect("red", 8, 0, 7, H, 0xffd02040u32),
+            draw_ir_rect("blue", 22, 4, 9, 20, 0xff2040d0u32), box])])
+    val result = engine2d_draw_ir_adv_composition_with_images(eng, scene, false, [])
+    expect(result.skipped_command_count).to_equal(0)
+    result.pixels
+
+fn fingerprint(pixels: [u32]) -> i64:
+    var acc: i64 = pixels.len()
+    for p in pixels:
+        acc = (acc * 131 + p as i64) % 2147483647
+    acc
+
+# Three frames on one surface with a frame of another shape between them, so
+# that a released array is handed out again before it would be read.
+fn three_frames(backend: text, paper: u32, blur_milli: text, functions: text, x: i32, w: i32) -> [i64]:
+    var engine = Engine2D.create_with_backend(W, H, backend)
+    val first = frame(engine, paper, blur_milli, functions, x, w)
+    var out: [i64] = [fingerprint(first)]
+    val _other = frame(engine, 0xff808080u32, "2500", "invert(1)", 3, 40)
+    out.push(fingerprint(frame(engine, paper, blur_milli, functions, x, w)))
+    # The frame handed to the caller first is still the caller's.
+    out.push(fingerprint(first))
+    out
+
+# A translucent rounded box over the stripes, with an outer shadow.
+fn shadow_frame(engine: Engine2D, paper: u32, x: i32, y: i32, w: i32) -> [u32]:
+    var eng = engine
+    eng.clear(paper)
+    var box = draw_ir_rect("shadowed", x, y, w, 18, 0x50ffffffu32)
+    box.computed_style = [
+        prop("box-shadow", "3 4 4278190080"), prop("box-shadow-blur-radius", "5"),
+        prop("border-radius", "6"), prop("border-top-left-radius", "6"),
+        prop("border-top-right-radius", "6"), prop("border-bottom-right-radius", "6"),
+        prop("border-bottom-left-radius", "6")]
+    val scene = draw_ir_composition("shadow", "shadow-scene", "cpu", [
+        draw_ir_batch("root", "cpu", draw_ir_embedding_config("s", "root", 0, 0, W, H, 0, 1000, true), [
+            draw_ir_rect("red", 8, 0, 7, H, 0xffd02041u32), box])])
+    val result = engine2d_draw_ir_adv_composition_with_images(eng, scene, false, [])
+    expect(result.skipped_command_count).to_equal(0)
+    result.pixels
+
+fn shadow_frames(backend: text, paper: u32, x: i32, y: i32, w: i32) -> [i64]:
+    var engine = Engine2D.create_with_backend(W, H, backend)
+    val first = shadow_frame(engine, paper, x, y, w)
+    var out: [i64] = [fingerprint(first)]
+    val _other = shadow_frame(engine, 0xff808080u32, 2, 2, 41)
+    out.push(fingerprint(shadow_frame(engine, paper, x, y, w)))
+    out.push(fingerprint(first))
+    out
+
+describe "backdrop-filter gives its working pictures back":
+    it "paints an opaque backdrop the same in every frame":
+        expect(three_frames("software", 0xfff4f6fbu32, "3000", "", 6, 34)).to_equal([2109225525, 2109225525, 2109225525])
+        expect(three_frames("software", 0xfff4f6fbu32, "1000", "saturate(1.8)", 6, 34)).to_equal([648472597, 648472597, 648472597])
+        expect(three_frames("cpu_simd", 0xfff4f6fbu32, "3000", "", 6, 34)).to_equal([2109225525, 2109225525, 2109225525])
+
+    it "paints without a blur, where the blur hands back its input":
+        expect(three_frames("software", 0xfff4f6fbu32, "0", "invert(1)", 6, 34)).to_equal([357454058, 357454058, 357454058])
+
+    it "paints inside a transparent group":
+        expect(three_frames("software", 0u32, "3000", "", 6, 34)).to_equal([2084710379, 2084710379, 2084710379])
+        expect(three_frames("software", 0u32, "0", "saturate(1.8)", 6, 34)).to_equal([1599853990, 1599853990, 1599853990])
+
+    it "mixes the round corners of a transparent group from exact colours":
+        val engine = Engine2D.create_with_backend(W, H, "software")
+        expect(fingerprint(frame(engine, 0xc0204163u32, "0", "saturate(1.8)", 1, 46, "12"))).to_equal(1317163584)
+        expect(fingerprint(frame(engine, 0xc0204163u32, "1000", "", 1, 46, "12"))).to_equal(1910137485)
+
+    it "paints a box that leaves the surface":
+        expect(three_frames("software", 0xfff4f6fbu32, "3000", "saturate(1.8)", -9, 70)).to_equal([641946385, 641946385, 641946385])
+
+    it "clips into a new array and leaves both inputs alone":
+        val pre: [u32] = [0xff000001u32; 16]
+        val post: [u32] = [0xff0000ffu32; 16]
+        val square = Engine2dDrawIrCornerRadii(schema_present: true, valid: true, top_left: 0, top_right: 0, bottom_right: 0, bottom_left: 0)
+        val out = engine2d_draw_ir_shadow_knockout_pixels(pre, post, 0, 0, 4, 4, 0, 0, 4, 4, square)
+        expect(fingerprint(out)).to_equal(fingerprint(pre))
+        expect(fingerprint(post)).to_equal(fingerprint([0xff0000ffu32; 16]))
+
+describe "a translucent box with an outer shadow gives its working pictures back":
+    it "paints the same in every frame":
+        expect(shadow_frames("software", 0xfff4f6fbu32, 6, 8, 30)).to_equal([1427340850, 1427340850, 1427340850])
+        expect(shadow_frames("cpu_simd", 0xfff4f6fbu32, 6, 8, 30)).to_equal([1427340850, 1427340850, 1427340850])
+        expect(shadow_frames("software", 0u32, 6, 8, 30)).to_equal([1285064599, 1285064599, 1285064599])
+
+    it "paints a box that leaves the surface":
+        expect(shadow_frames("software", 0xfff4f6fbu32, -7, 25, 70)).to_equal([605077587, 605077587, 605077587])
