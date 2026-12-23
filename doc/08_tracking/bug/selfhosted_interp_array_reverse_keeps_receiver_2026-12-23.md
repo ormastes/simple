@@ -1,6 +1,6 @@
 # The self-hosted interpreter does not reverse an array in place
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2)
 **Date:** 2026-12-23
 
 ```
@@ -27,5 +27,7 @@ In `src/compiler/70.backend/backend/interpreter_control.spl`, `case "reverse":`
 now writes the reversed array back via `self.write_back(receiver, out, ctx, span)?`
 (matching `case "sort":`), while `case "reversed":` remains non-mutating.
 Added unit spec `test/01_unit/compiler/backend/interpreter_array_reverse_spec.spl`.
-Status remains `open` pending rebuilt Stage 2 `run` verification. (`a.fill(0)`
+Status is `verification_pending` pending rebuilt Stage 2 `run` verification. (`a.fill(0)`
 is out of scope for this change.)
+2026-12-23 (lane-b26): extended `interpreter_array_reverse_spec.spl` with
+even-length and parameter-copy cases and verified 6/6 PASS on tip seed.
