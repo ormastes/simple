@@ -63,13 +63,13 @@ REQ-AOP-MIRINJ-002 (advice call to static placement), REQ-AOP-MIRINJ-003
 # @manual_section: MIR advice injection
 
 use std.spec.*
-use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo,
+use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, AdviceDenial,
     JoinPointKind, AdviceForm, WeavingConfig, WeavingRule, WeavingDiagnostic}
 use compiler.mir.mir_aop_injection.{extract_mir_block_info, classify_mir_inst_kind, make_advice_call_inst,
     aop_weave_accounting_reset, aop_weave_accounting_add, aop_advices_requested, aop_weave_count,
     aspect_static_placement_v1, apply_weaving_result_checked_v1, apply_weaving_result,
     AspectPlacementKindV1, StaticAspectPlacementV1, inject_before_advice, inject_around_advice,
-    mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1}
+    mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, aop_denials_v1, AopFunctionFactsV1}
 use compiler.mir.mir_instructions.{MirModule, MirBlock, MirInst, MirInstKind, MirTerminator, MirOperand,
     MirOperandKind, MirFunction, MirSignature, BlockId, LocalId}
 use compiler.mir.mir_types.{MirType, MirTypeKind, MirConstValue}
@@ -125,9 +125,21 @@ fn placement(kind: AspectPlacementKindV1, advice: text, block_id: i64, index: i6
 fn one(c: AdviceCallInfo) -> WeavingResult:
     WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [c], diagnostics: [])
 
-fn site(kind: HirAttrAccessKindV1, function: text) -> HirAttrAccessV1:
-    HirAttrAccessV1(site_id: "m:{function}@1", kind: kind, tree: "compiler.ast", class_name: "BinaryExprView",
-        attr: "op", function: function, span: Span.empty())
+fn site(kind: HirAttrAccessKindV1, function: text, symbol: i64 = 1, span: Span = Span.empty()) -> HirAttrAccessV1:
+    HirAttrAccessV1(site_id: "m:{function}@{symbol}#1", kind: kind, tree: "compiler.ast", class_name: "BinaryExprView",
+        attr: "op", function: function, span: span)
+
+fn at(start: i64) -> Span:
+    Span(start: start, end: start + 4, line: 1, col: start, file: "m.spl", length: 4)
+
+fn read_rules(predicates: [text]) -> WeavingConfig:
+    var rules: [WeavingRule] = []
+    for predicate in predicates:
+        rules.push(WeavingRule(predicate_text: predicate, advice_function: predicate, form: AdviceForm.Before, priority: 1))
+    WeavingConfig.from_rules(rules)
+
+fn advised(calls: [AdviceCallInfo]) -> [text]:
+    calls.map(\c: c.advice_function)
 
 fn field_rules() -> WeavingConfig:
     WeavingConfig.from_rules([
@@ -342,7 +354,7 @@ describe "MIR advice injection: field-access attribute sites":
         step("Observe nothing is collected except the first-instruction fallback")
         expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", read, WeavingConfig.disabled()).len()).to_equal(0)  # oracle: weaving is off
         expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", [], field_rules()).len()).to_equal(0)  # oracle: no sites
-        expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", [site(HirAttrAccessKindV1.Read, "other")], field_rules()).len()).to_equal(0)  # oracle: the site belongs to another function
+        expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", [site(HirAttrAccessKindV1.Read, "other", 2)], field_rules()).len()).to_equal(0)  # oracle: the site belongs to another function
         expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", [site(HirAttrAccessKindV1.Init, "run_eval")], field_rules()).len()).to_equal(0)  # oracle: init is not a field join point
         expect(mir_collect_attr_site_calls_v1(bare, "compiler.ast", read, field_rules()).len()).to_equal(0)  # oracle: no instruction to anchor on
         expect(fallback.len()).to_equal(1)  # oracle: only the get rule matches the read
@@ -368,6 +380,90 @@ describe "MIR advice injection: field-access attribute sites":
         expect(names(refused.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
         expect(off.1.len()).to_equal(0)  # oracle: disabled weaving reports nothing
         expect(names(off.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
+
+    it "matches a site by symbol id, so a qualified name matches and a same-named method does not":
+        # @req REQ-AOP-MIRINJ-004
+        step("Collect for two functions whose MIR names end in the same short name, with a site only in the first")
+        val sites = [site(HirAttrAccessKindV1.Read, "open", 13)]
+        val owner = mir_fn("app.vault.Vault.open", 13, [block(0, [get_field()], MirTerminator.Ret(None))], 0)
+        val other = mir_fn("app.vault.Door.open", 1, [block(0, [get_field()], MirTerminator.Ret(None))], 0)
+        # @capture(exec): advice of each function
+        step("Observe only the function that holds the access is advised")
+        expect(advised(mir_collect_attr_site_calls_v1(owner, "app.vault", sites, field_rules()))).to_equal(["on_get"])
+        expect(mir_collect_attr_site_calls_v1(other, "app.vault", sites, field_rules()).len()).to_equal(0)  # oracle: symbol 1 holds no site
+
+    it "anchors on the access at the site's own span, and on the entry when that access is gone":
+        # @req REQ-AOP-MIRINJ-004
+        step("Collect for the second of two reads, and for a read that no instruction carries any more")
+        val reads = [MirInst(kind: MirInstKind.GetField(LocalId(0), local(1), 0), span: Some(at(10))),
+            MirInst(kind: MirInstKind.GetField(LocalId(2), local(1), 1), span: Some(at(30)))]
+        val f = mir_fn("run_eval", 1, [block(9, reads, MirTerminator.Ret(None)), block(4, [nop()], MirTerminator.Ret(None))], 4)
+        val second = mir_collect_attr_site_calls_v1(f, "m", [site(HirAttrAccessKindV1.Read, "run_eval", 1, at(30))], field_rules())
+        val gone = mir_collect_attr_site_calls_v1(f, "m", [site(HirAttrAccessKindV1.Read, "run_eval", 1, at(50))], field_rules())
+        # @capture(exec): anchor coordinates
+        step("Observe the second read, then the entry block")
+        expect(second[0].block_id).to_equal(9)
+        expect(second[0].instruction_index).to_equal(1)  # oracle: the read at span 30 is the second instruction
+        expect(gone[0].block_id).to_equal(4)  # oracle: the entry block runs on every path
+        expect(gone[0].instruction_index).to_equal(0)
+
+    it "selects field advice by the function's attributes and leaves execution rules out":
+        # @req REQ-AOP-MIRINJ-004
+        step("Collect for a guarded and for a plain function with attr, !attr and an execution rule that names a getter")
+        val guarded = "get(BinaryExprView.op) & attr(guarded)"
+        val plain = "get(BinaryExprView.op) & !attr(guarded)"
+        val rules = read_rules([guarded, plain, "get(BinaryExprView.op) & attr(absent)", "execution(* get_x(..))"])
+        val f = mir_fn("get_x", 1, [block(0, [get_field()], MirTerminator.Ret(None))], 0)
+        val sites = [site(HirAttrAccessKindV1.Read, "get_x")]
+        # @capture(exec): advice per attribute list
+        step("Observe one rule each, never the absent attribute and never the execution rule")
+        expect(advised(mir_collect_attr_site_calls_v1(f, "m", sites, rules, ["guarded"]))).to_equal([guarded])
+        expect(advised(mir_collect_attr_site_calls_v1(f, "m", sites, rules, []))).to_equal([plain])
+
+describe "MIR advice injection: a before advice that returns Err":
+    it "returns the Err when both error types are text, else stops, and ignores advice without a Result":
+        # @req REQ-AOP-MIRINJ-003
+        step("Decide the denial for three advices on a function that returns Result<_, text> and on one that returns none")
+        val calls = [call(JoinPointKind.Execution, "m.deny", AdviceForm.Before, 0, 0),
+            call(JoinPointKind.Execution, "m.other", AdviceForm.Before, 0, 0),
+            call(JoinPointKind.Execution, "m.log", AdviceForm.Before, 0, 0)]
+        val errors: Dict<text, text> = {"m.deny": "text", "m.other": "other"}
+        val rows: Dict<i64, AopFunctionFactsV1> = {1: AopFunctionFactsV1(attributes: [], error_type: "text")}
+        val facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {"m": rows}
+        val with_result = aop_denials_v1(calls, mir_fn("m.f", 1, [], 0), "m", errors, facts)
+        val without = aop_denials_v1(calls, mir_fn("m.g", 2, [], 0), "m", errors, facts)
+        # @capture(exec): what an Err does per call
+        step("Observe a denial is never ignored")
+        expect(with_result[0].on_error == AdviceDenial.ReturnErr).to_equal(true)
+        expect(with_result[1].on_error == AdviceDenial.Stop).to_equal(true)
+        expect(with_result[2].on_error == AdviceDenial.Ignored).to_equal(true)
+        expect(without[0].on_error == AdviceDenial.Stop).to_equal(true)
+        expect(without[2].on_error == AdviceDenial.Ignored).to_equal(true)
+
+    it "runs the rest of the block only when the advice did not deny":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave a denying advice at the second instruction, once returning the Err and once stopping")
+        val f = mir_fn("target", 1, [block(4, [nop(), get_field()], MirTerminator.Ret(None))], 4)
+        val deny = AdviceCallInfo(join_point_kind: JoinPointKind.FieldGet, advice_function: "deny", form: AdviceForm.Before,
+            block_id: 4, instruction_index: 1, on_error: AdviceDenial.ReturnErr)
+        val returned = apply_weaving_result_checked_v1(f, one(deny)).unwrap()
+        val stopped = apply_weaving_result_checked_v1(f, one(AdviceCallInfo(..deny, on_error: AdviceDenial.Stop))).unwrap()
+        # @capture(exec): blocks and terminators
+        step("Observe the field read moved behind the check and the denied block leaves the function")
+        expect(returned.blocks.len()).to_equal(3)
+        expect(names(returned.blocks[0])[1]).to_equal("deny")
+        match returned.blocks[0].terminator:
+            case MirTerminator.If(_, denied, allowed):
+                expect(denied.id).to_equal(returned.blocks[2].id.id)
+                expect(allowed.id).to_equal(returned.blocks[1].id.id)
+            case _: fail("the advised block must branch on the denial")
+        expect(names(returned.blocks[1])).to_equal(["original"])  # oracle: only the field read is left
+        match returned.blocks[2].terminator:
+            case MirTerminator.Ret(value): expect(value.is_some()).to_equal(true)
+            case _: fail("the denied block must return the Err")
+        match stopped.blocks[2].terminator:
+            case MirTerminator.Abort(message): expect(message).to_equal("advice deny denied target")
+            case _: fail("the denied block must stop the program")
 
 describe "MIR advice injection: placement order and attribute-site edge cases":
     it "orders instruction advice by block and coordinate whatever order the requests arrive in":
