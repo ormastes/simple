@@ -1,0 +1,71 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
+# @req REQ-COMPILER-HIR-001
+"""
+# Selective import warns with W-IMPORT-UNLISTED on unlisted fallback resolution
+
+Step 1 of Fable decision 10 for `selective_import_makes_all_functions_callable_2026-12-23`:
+when a module writes `use sub.helper.{open_helper}` and calls an unlisted function
+from `sub.helper` that falls through to `try_register_bootstrap_global_symbol`,
+HIR lowering emits `[W-IMPORT-UNLISTED]` as a warning (recovered diagnostic)
+naming the symbol and owning module, while explicitly imported calls produce
+zero such warnings and nonexistent names still error with `unresolved name`.
+"""
+
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.statements.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn _lower_with_helper(main_text: text) -> (bool, [text], [text]):
+    val helper_path = "sub/helper.spl"
+    val main_path = "app/main.spl"
+    val helper_text = "pub fn open_helper() -> i64:\n    1\n\npub fn other_helper() -> i64:\n    42\n"
+    val helper = parse_and_build_module(helper_text, helper_path)
+    val main_mod = parse_and_build_module(main_text, main_path)
+    val surfaces = module_surfaces_from_modules(
+        {"sub.helper": helper, "app.main": main_mod},
+        [SourceFile(path: helper_path, content: helper_text, module_name: "sub.helper"),
+         SourceFile(path: main_path, content: main_text, module_name: "app.main")])
+    val lowering = HirLowering.with_filename(main_path)
+    lowering.module_surfaces = surfaces.unwrap()
+    val _ = lowering.lower_module(main_mod)
+    var errs: [text] = []
+    var warns: [text] = []
+    var i = 0
+    while i < lowering.diagnostic_messages.len():
+        if i < lowering.diagnostic_recovered.len() and lowering.diagnostic_recovered[i]:
+            warns.push(lowering.diagnostic_messages[i])
+        else:
+            errs.push(lowering.diagnostic_messages[i])
+        i = i + 1
+    (surfaces.is_ok(), errs, warns)
+
+fn _has_substr(items: [text], needle: text) -> bool:
+    for item in items:
+        if item.contains(needle):
+            return true
+    false
+
+describe "selective import W-IMPORT-UNLISTED warning":
+    it "warns when calling an unlisted pub fn from a selectively imported module":
+        val (ok, errs, warns) = _lower_with_helper("use sub.helper.\{open_helper\}\n\nfn main() -> i64:\n    other_helper()\n")
+        expect(ok).to_equal(true)
+        expect(errs.len()).to_equal(0)
+        expect(_has_substr(warns, "[W-IMPORT-UNLISTED]")).to_equal(true)
+        expect(_has_substr(warns, "other_helper")).to_equal(true)
+        expect(_has_substr(warns, "sub.helper")).to_equal(true)
+
+    it "does not warn for an explicitly imported function":
+        val (ok, errs, warns) = _lower_with_helper("use sub.helper.\{open_helper\}\n\nfn main() -> i64:\n    open_helper()\n")
+        expect(ok).to_equal(true)
+        expect(errs.len()).to_equal(0)
+        expect(_has_substr(warns, "[W-IMPORT-UNLISTED]")).to_equal(false)
+
+    it "still errors with unresolved name for a nonexistent function":
+        val (ok, errs, warns) = _lower_with_helper("use sub.helper.\{open_helper\}\n\nfn main() -> i64:\n    no_such_fn()\n")
+        expect(ok).to_equal(true)
+        expect(_has_substr(errs, "unresolved name")).to_equal(true)
+        expect(_has_substr(warns, "[W-IMPORT-UNLISTED]")).to_equal(false)
