@@ -295,7 +295,18 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           SOURCE_REVISION: ${{ steps.policy.outputs.source_revision }}
         run: |
-          gh release create "$TAG" --prerelease --target "$SOURCE_REVISION" \
-            --title "$TAG (phase ladder)" \
-            --notes "Phase-ladder RC from $SOURCE_REVISION. See the attached source-bound platform manifest and run summary $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." \
-            simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 build/ladder/phase-ladder-release.sdn
+          set -euo pipefail
+          create_rc_release() {
+            gh release create "$TAG" --prerelease --target "$SOURCE_REVISION" \
+              --title "$TAG (phase ladder)" \
+              --notes "Phase-ladder RC from $SOURCE_REVISION. See the attached source-bound platform manifest and run summary $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." \
+              simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 build/ladder/phase-ladder-release.sdn
+          }
+          if ! create_rc_release; then
+            echo "::warning::Initial gh release create failed for $TAG; collecting non-secret API diagnostics and retrying once with GH_DEBUG=api"
+            echo "diag: TAG=$TAG SOURCE_REVISION=$SOURCE_REVISION EVENT=${{ github.event_name }}"
+            gh api "repos/$GITHUB_REPOSITORY" --jq '{permissions, allow_forking, private}' || true
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '{ref, object}' || echo "diag: tag $TAG does not exist yet"
+            sleep 5
+            GH_DEBUG=api create_rc_release
+          fi
