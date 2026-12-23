@@ -1,0 +1,251 @@
+# One transfer of the FTP server: the state a control connection shares with
+# its data connection, and what the data connection does with it.
+#
+# A channel belongs to the slot of the control connection, is created once and
+# is reset in place. `key` names one use of it; the pump hands the key to the
+# data connection as its kind, so a late connection of an earlier transfer
+# finds another key and is closed.
+
+use std.common.ftp.data_addr.{ftp_data_addr_admitted}
+use std.common.ftp.listing.{FtpListEntry, FtpEntryKind, ftp_list_line_render, ftp_mlsd_line_render}
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.nogc_async_mut.ftp.server_files.{FtpFiles}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+
+pub val FTP_JOB_NONE: i64 = 0
+pub val FTP_JOB_RETR: i64 = 1
+pub val FTP_JOB_STOR: i64 = 2
+pub val FTP_JOB_LIST: i64 = 3
+pub val FTP_JOB_NLST: i64 = 4
+pub val FTP_JOB_MLSD: i64 = 5
+
+pub val FTP_DATA_OK: i64 = 0
+pub val FTP_DATA_BROKEN: i64 = 1                            # the connection ended early
+pub val FTP_DATA_LOCAL: i64 = 2                             # reading or writing the file failed
+pub val FTP_DATA_FULL: i64 = 3
+pub val FTP_DATA_TOO_BIG: i64 = 4
+
+pub val FTP_PATH_BYTES: i64 = 4096
+val CHUNK_BYTES: i64 = 65536
+val DATA_READ_BYTES: i64 = 65536
+# Names in an NLST carry the directory (4096 bytes): 8 lines stay below
+# CHUNK_BYTES as well.
+val LIST_BATCH: i64 = 8
+# How long a passive port waits for its connection, and a connection for its
+# command.
+pub val FTP_DATA_WAIT_MS: i64 = 30000
+
+# @allow(primitive_api) reason: plain success flag of a bounded copy.
+pub fn fifo_set(target: ByteFifo, value: text) -> bool:
+    target.clear()
+    target.append(text_to_bytes(value))
+
+pub fn fifo_text(source: ByteFifo) -> text:
+    bytes_to_text(source.peek(source.len()))
+
+# Overwrites the whole buffer, not only the bytes still queued.
+pub fn fifo_wipe(target: ByteFifo):
+    var i = 0
+    val n = target.capacity()
+    while i < n:
+        target.buf[i] = 0u8
+        i = i + 1
+    target.clear()
+
+# @allow(primitive_api) reason: ids, clock values and byte counts as the service pump delivers them.
+pub class FtpChannel:
+    files: FtpFiles
+    path: ByteFifo                                          # target of the job, below the home
+    control_peer: ByteFifo
+    key: i64                                                # 0 = no channel
+    serial: i64
+    listener_id: i64
+    port: i64                                               # passive port, or the client's port
+    active: bool
+    connected: bool
+    conn_id: i64                                            # the data connection, once connected
+    opened_ms: i64                                          # 0 once the transfer runs
+    active_ms: i64                                          # when bytes last moved
+    stall_ms: i64                                           # the longest pause of a running transfer
+    max_file_bytes: i64                                     # largest uploaded file; 0 = any size
+    min_free_bytes: i64                                     # space an upload must leave on the disk
+    already: i64                                            # bytes the file had before this upload
+    cancel: bool
+    job: i64
+    done: bool
+    error: i64
+    bytes: i64
+
+    static fn new(files: FtpFiles, stall_ms: i64, max_file_bytes: i64, min_free_bytes: i64) -> FtpChannel:
+        FtpChannel(files: files, path: ByteFifo.with_capacity(FTP_PATH_BYTES), control_peer: ByteFifo.with_capacity(128),
+            key: 0, serial: 0, listener_id: -1, port: 0, active: false, connected: false,
+            conn_id: 0, opened_ms: 0, active_ms: 0, stall_ms: stall_ms, max_file_bytes: max_file_bytes,
+            min_free_bytes: min_free_bytes, already: 0, cancel: false, job: FTP_JOB_NONE, done: false, error: FTP_DATA_OK, bytes: 0)
+
+    # Ends the present use: the data connection, if any, closes itself.
+    me reset():
+        self.files_abandon()
+        self.path.clear()
+        self.key = 0
+        self.listener_id = -1
+        self.port = 0
+        self.active = false
+        self.connected = false
+        self.conn_id = 0
+        self.opened_ms = 0
+        self.cancel = false
+        self.job = FTP_JOB_NONE
+        self.done = false
+        self.error = FTP_DATA_OK
+        self.bytes = 0
+
+    me files_abandon():
+        val abandon = self.files.abandon
+        abandon()
+
+    me close_home():
+        val close = self.files.close_home
+        close()
+
+    # A new key for a data connection of the control slot `slot`.
+    me renew(slot: i64) -> i64:
+        self.reset()
+        self.serial = self.serial + 1
+        self.key = self.serial * 65536 + slot + 1
+        self.key
+
+    me begin_job(job: i64, path: text, already: i64):
+        self.already = already
+        self.job = job
+        self.done = false
+        self.error = FTP_DATA_OK
+        self.bytes = 0
+        fifo_set(self.path, path)
+
+    # ---- data connection ----
+
+    # A connection from another address changes nothing: the port stays open
+    # for the client until its deadline, else any stranger could stop transfers.
+    me opened(conn_id: i64, peer_addr: text, now_ms: i64) -> [SvcAction]:
+        if self.connected:
+            return [SvcAction.Close("data port already used")]
+        if not self.active and not ftp_data_addr_admitted(fifo_text(self.control_peer), peer_addr):
+            return [SvcAction.Close("data connection from another address")]
+        self.connected = true
+        self.conn_id = conn_id
+        self.opened_ms = now_ms
+        # The limits here decide, not a shorter idle timeout of the service.
+        var out = [SvcAction.ReceiveSize(DATA_READ_BYTES), SvcAction.IdleTimeout(self.stall_ms + FTP_DATA_WAIT_MS)]
+        if self.job == FTP_JOB_NONE:
+            out.push(SvcAction.PauseRead(true))
+            out.push(SvcAction.SetDeadline(now_ms + FTP_DATA_WAIT_MS))
+            return out
+        for action in self.start(now_ms):
+            out.push(action)
+        out
+
+    # Input stays paused while sending: a client that shuts its sending side
+    # must not look like one that left.
+    me start(now_ms: i64) -> [SvcAction]:
+        self.opened_ms = 0
+        self.active_ms = now_ms
+        if self.job == FTP_JOB_STOR:
+            return [SvcAction.SetDeadline(now_ms + self.stall_ms), SvcAction.PauseRead(false)]
+        [SvcAction.SetDeadline(now_ms + self.stall_ms), SvcAction.PauseRead(true), self.next_action()]
+
+    # The control connection woke this one, no command came in time, or the
+    # transfer has to show that bytes still move.
+    me woken(now_ms: i64) -> [SvcAction]:
+        if self.cancel:
+            return [SvcAction.Close("aborted")]
+        if self.opened_ms > 0 and self.job != FTP_JOB_NONE:
+            return self.start(now_ms)
+        if self.opened_ms > 0 and now_ms >= self.opened_ms + FTP_DATA_WAIT_MS:
+            return [SvcAction.Close("no transfer command")]
+        if self.opened_ms > 0:
+            return []
+        if now_ms >= self.active_ms + self.stall_ms:
+            # The client took nothing for the whole time, so no grace for it.
+            return [SvcAction.Abort("transfer stalled")]
+        [SvcAction.SetDeadline(self.active_ms + self.stall_ms)]
+
+    me flushed_to(queued: i64, now_ms: i64) -> [SvcAction]:
+        self.active_ms = now_ms
+        if self.cancel:
+            return [SvcAction.Close("aborted")]
+        if queued == 0: [self.next_action()] else: []
+
+    # The next block, or the end of the connection once the peer's system took
+    # everything. Closing earlier would leave the rest to the pump's grace time.
+    me next_action() -> SvcAction:
+        match self.next_block():
+            case Ok(block):
+                if block.len() == 0:
+                    self.done = true
+                    return SvcAction.Close("transfer complete")
+                self.bytes = self.bytes + block.len()
+                SvcAction.Send(block)
+            case Err(_):
+                self.error = FTP_DATA_LOCAL
+                SvcAction.Close("local read error")
+
+    me next_block() -> Result<[u8], FsError>:
+        if self.job == FTP_JOB_RETR:
+            val read = self.files.read
+            return read(CHUNK_BYTES)
+        val list_next = self.files.list_next
+        val entries = list_next(LIST_BATCH)?
+        var lines = ""
+        for entry in entries:
+            lines = lines + self.line(entry) + "\r\n"
+        Ok(text_to_bytes(lines))
+
+    fn line(entry: FtpListEntry) -> text:
+        if self.job == FTP_JOB_MLSD:
+            return ftp_mlsd_line_render(entry)
+        if self.job == FTP_JOB_LIST:
+            val rendered = ftp_list_line_render(entry, current_time_ms() * 1000)
+            return match entry.kind:
+                case FtpEntryKind.Link: "l" + rendered.slice(1, rendered.byte_len())
+                case _: rendered
+        val prefix = fifo_text(self.path)
+        if prefix == "": entry.name else: prefix + "/" + entry.name
+
+    me received(data: [u8], now_ms: i64) -> [SvcAction]:
+        self.active_ms = now_ms
+        if self.job != FTP_JOB_STOR or self.error != FTP_DATA_OK or self.cancel:
+            return [SvcAction.Close("unexpected data")]
+        self.error = self.keep(data)
+        if self.error != FTP_DATA_OK:
+            return [SvcAction.Close("local write error")]
+        self.bytes = self.bytes + data.len()
+        []
+
+    # Writes one block if the limits allow it.
+    me keep(data: [u8]) -> i64:
+        if self.max_file_bytes > 0 and self.already + self.bytes + data.len() > self.max_file_bytes:
+            return FTP_DATA_TOO_BIG
+        val free_bytes = self.files.free_bytes
+        if self.min_free_bytes > 0 and free_bytes() - data.len() < self.min_free_bytes:
+            return FTP_DATA_FULL
+        val write = self.files.write
+        match write(data):
+            case Ok(_): FTP_DATA_OK
+            case Err(FsError.NoSpace): FTP_DATA_FULL
+            case Err(_): FTP_DATA_LOCAL
+
+    # An upload ends when the client closes; nothing tells a finished upload
+    # from a client that died but still closed its socket (RFC 959 stream mode).
+    me closed(reason: text):
+        if self.job == FTP_JOB_STOR and self.opened_ms == 0 and self.error == FTP_DATA_OK and not self.cancel and
+            reason == "peer_closed":
+            self.done = true
+        if not self.done and self.error == FTP_DATA_OK:
+            self.error = FTP_DATA_BROKEN
+
+export FtpChannel, fifo_set, fifo_text, fifo_wipe
+export FTP_JOB_NONE, FTP_JOB_RETR, FTP_JOB_STOR, FTP_JOB_LIST, FTP_JOB_NLST, FTP_JOB_MLSD
+export FTP_DATA_OK, FTP_DATA_BROKEN, FTP_DATA_LOCAL, FTP_DATA_FULL, FTP_DATA_TOO_BIG, FTP_DATA_WAIT_MS, FTP_PATH_BYTES

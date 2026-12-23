@@ -1,0 +1,240 @@
+"""
+## Purpose and audience
+Purpose: Prove that a login whose password check is answered later reaches the right connection, or nobody, and always counts.
+Audience: authors and reviewers of the FTP server.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-FTPD-001 — FTP server on the shared service base.
+
+use std.spec.*
+use std.nogc_async_mut.ftp.server_shared.{FtpVerdict}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use .ftpd_fixture.{FakeWorld, FakeClient, fake_shared, fake_client, shared_conn}
+
+fn code(reply: text) -> text:
+    reply.slice(0, 3)
+
+fn slow_world() -> FakeWorld:
+    val world = FakeWorld.new()
+    world.later = true
+    world
+
+describe "ftpd login answered later":
+    it "says nothing until the answer, then what it was":
+        val shared = fake_shared(slow_world(), false)
+        val good = fake_client(shared, 0, "127.0.0.1")
+        good.say("USER alice")
+        expect(good.say("PASS pw-alice")).to_equal("")
+        expect(good.did("auth")).to_equal(false)
+        expect(code(good.verdict(1, FtpVerdict.Match))).to_equal("230")
+        expect(good.did("auth alice")).to_equal(true)
+        val bad = fake_client(shared, 2, "127.0.0.2")
+        bad.say("USER bob")
+        bad.say("PASS nope")
+        expect(code(bad.verdict(2, FtpVerdict.NoMatch))).to_equal("530")
+        expect(bad.conn.failures).to_equal(1)
+        expect(shared.throttle.delay_ms("127.0.0.2:1", "bob", bad.now) > 0).to_equal(true)
+
+    it "keeps commands sent meanwhile, in their order":
+        val client = fake_client(fake_shared(slow_world(), false), 0, "127.0.0.1")
+        client.say("USER alice")
+        expect(client.raw("PASS pw-alice\r\nPWD\r\nABOR\r\nQUIT\r\n")).to_equal("")
+        val answer = client.verdict(1, FtpVerdict.Match)
+        expect(code(answer)).to_equal("230")
+        val pwd = answer.index_of("257 ") ?? -1
+        val abor = answer.index_of("226 ") ?? -1
+        val quit = answer.index_of("221 ") ?? -1
+        expect(pwd > 0 and pwd < abor and abor < quit).to_equal(true)
+        expect(client.did("close quit")).to_equal(true)
+
+    it "does not run commands sent meanwhile as a user when the password was wrong":
+        val world = slow_world()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.say("USER alice")
+        client.raw("PASS nope\r\nDELE a.txt\r\n")
+        val answer = client.verdict(1, FtpVerdict.NoMatch)
+        expect(code(answer)).to_equal("530")
+        expect(answer).to_contain("Please log in")
+        expect(world.find("/a.txt")).to_equal(1)
+
+    it "takes the answer to its own job only, and once":
+        val world = slow_world()
+        val shared = fake_shared(world, false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS pw-alice")
+        client.close("peer_closed")
+        client.reopen("127.0.0.2")
+        client.say("USER bob")
+        client.say("PASS nope")
+        expect(client.verdict(1, FtpVerdict.Match)).to_equal("")
+        expect(client.did("auth")).to_equal(false)
+        expect(code(client.verdict(2, FtpVerdict.NoMatch))).to_equal("530")
+        expect(client.verdict(2, FtpVerdict.Match)).to_equal("")
+        expect(code(client.say("PWD"))).to_equal("530")
+
+    it "counts a wrong password when the client has left, once the answer is there":
+        val world = slow_world()
+        val shared = fake_shared(world, false)
+        shared.throttle = AuthThrottle.new(5, 600000, 900000)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        for n in 0..5:
+            client.say("USER name{n}")
+            client.say("PASS nope")
+            client.close("peer_closed")
+            expect(world.saves).to_equal(n)
+            shared.late(n + 1, FtpVerdict.NoMatch, client.now)
+            shared.late(n + 1, FtpVerdict.NoMatch, client.now)
+            expect(world.saves).to_equal(n + 1)
+            client.now = client.now + 20000
+            client.reopen("127.0.0.1")
+        expect(shared.throttle.delay_ms("127.0.0.1:1", "other", client.now)).to_equal(-1)
+        expect(world.audited("auth name4  denied client left")).to_equal(true)
+
+    it "counts nothing when the client has left and the password was right":
+        val world = slow_world()
+        val shared = fake_shared(world, false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        for n in 0..5:
+            client.say("USER alice")
+            client.say("PASS pw-alice")
+            client.close("peer_closed")
+            shared.late(n + 1, FtpVerdict.Match, client.now)
+            client.reopen("127.0.0.1")
+        expect(world.verify_calls).to_equal(5)
+        expect(shared.throttle.count()).to_equal(0)
+        expect(world.audited("login alice")).to_equal(false)
+        expect(world.audited("auth alice  error client left")).to_equal(true)
+
+    it "counts nothing when the client has left and its check never started":
+        val shared = fake_shared(slow_world(), false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS nope")
+        client.close("peer_closed")
+        shared.late(1, FtpVerdict.Busy, client.now)
+        expect(shared.throttle.count()).to_equal(0)
+
+    it "runs one check at a time for a name and for an address":
+        val world = slow_world()
+        val shared = fake_shared(world, false)
+        val first = fake_client(shared, 0, "127.0.0.1")
+        first.say("USER alice")
+        first.say("PASS a")
+        val same_name = fake_client(shared, 2, "127.0.0.2")
+        same_name.say("USER alice")
+        same_name.say("PASS b")
+        val same_host = fake_client(shared, 4, "127.0.0.1")
+        same_host.say("USER bob")
+        same_host.say("PASS c")
+        expect(world.verify_calls).to_equal(1)
+        val other = fake_client(shared, 6, "127.0.0.3")
+        other.say("USER bob")
+        other.say("PASS d")
+        expect(world.verify_calls).to_equal(2)
+        # hanging up does not make room for more guesses, the answer does
+        first.close("peer_closed")
+        same_name.tick(100)
+        expect(world.verify_calls).to_equal(2)
+        shared.late(1, FtpVerdict.Match, first.now)
+        same_name.tick(100)
+        expect(world.verify_calls).to_equal(3)
+
+    it "asks a busy checker again, then says try again, and counts no failure":
+        val world = slow_world()
+        val shared = fake_shared(world, false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS pw-alice")
+        expect(client.verdict(1, FtpVerdict.Busy)).to_equal("")
+        expect(world.verify_calls).to_equal(1)
+        expect(client.tick(100)).to_equal("")
+        expect(world.verify_calls).to_equal(2)
+        expect(client.verdict(2, FtpVerdict.Busy)).to_equal("")
+        client.tick(19800)
+        expect(client.verdict(3, FtpVerdict.Busy)).to_equal("")
+        client.tick(100)
+        expect(client.verdict(4, FtpVerdict.Busy)).to_contain("421 Too many logins")
+        expect(world.audited("auth alice  denied too many logins")).to_equal(true)
+        expect(client.conn.failures).to_equal(0)
+        expect(shared.throttle.count()).to_equal(0)
+        expect(shared.waiting).to_equal(0)
+
+    it "audits a flood of refused logins in 20 entries a second and counts the rest":
+        val world = slow_world()
+        val shared = fake_shared(world, false)
+        for n in 0..50:
+            shared.turned_away("127.0.0.1:1", "n{n}", "denied", "too many logins", 5000)
+        expect(world.audit_lines.len()).to_equal(20)
+        shared.turned_away("127.0.0.1:1", "last", "denied", "too many logins", 6000)
+        expect(world.audited("auth last  denied too many logins suppressed:30")).to_equal(true)
+
+    it "says try again when there is no checker, and counts nothing":
+        val shared = fake_shared(slow_world(), false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS pw-alice")
+        expect(client.verdict(1, FtpVerdict.Unavailable)).to_contain("421 ")
+        expect(client.conn.failures).to_equal(0)
+        expect(shared.throttle.count()).to_equal(0)
+
+    it "counts nothing for a check without result":
+        val world = slow_world()
+        val shared = fake_shared(world, false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS pw-alice")
+        expect(client.verdict(1, FtpVerdict.NoResult)).to_contain("421 ")
+        expect(client.conn.failures).to_equal(0)
+        client.reopen("127.0.0.1")
+        client.say("USER alice")
+        client.say("PASS pw-alice")
+        client.close("peer_closed")
+        shared.late(2, FtpVerdict.NoResult, client.now)
+        expect(shared.throttle.count()).to_equal(0)
+        expect(world.saves).to_equal(0)
+
+    # After a failure at a name the throttle allows one check per delay for it.
+    # `third` is what another address then has to wait.
+    it "gives an attempt back when its check never started, and only then":
+        for answer in [FtpVerdict.Busy, FtpVerdict.Unavailable, FtpVerdict.NoResult]:
+            for left in [false, true]:
+                val shared = fake_shared(slow_world(), false)
+                shared.throttle.record("127.0.0.9:1", "alice", false, 1000000 - 1000)
+                val client = fake_client(shared, 0, "127.0.0.1")
+                client.say("USER alice")
+                client.say("PASS pw-alice")
+                expect(client.did("deadline")).to_equal(false)
+                expect(shared.throttle.delay_ms("127.0.0.3:1", "alice", client.now)).to_equal(1000)
+                if left:
+                    client.close("peer_closed")
+                    shared.late(1, answer, client.now)
+                else:
+                    client.verdict(1, answer)
+                val third = shared.throttle.delay_ms("127.0.0.3:1", "alice", client.now)
+                expect(third).to_equal(if answer == FtpVerdict.NoResult: 1000 else: 0)
+                expect(shared.throttle.count()).to_equal(2)
+
+    it "gives nothing back for a connection that only waited":
+        val shared = fake_shared(slow_world(), false)
+        shared.throttle.record("127.0.0.9:1", "alice", false, 1000000 - 1000)
+        val first = fake_client(shared, 0, "127.0.0.1")
+        first.say("USER alice")
+        first.say("PASS pw-alice")
+        val waiter = fake_client(shared, 2, "127.0.0.2")
+        waiter.say("USER alice")
+        waiter.say("PASS nope")
+        expect(waiter.did("deadline 1001000")).to_equal(true)
+        waiter.close("peer_closed")
+        expect(shared.throttle.delay_ms("127.0.0.3:1", "alice", first.now)).to_equal(1000)
+
+    it "wipes the password with the answer and when the client leaves":
+        val conn = shared_conn(fake_shared(slow_world(), false))
+        val on_bytes = conn.session.on_bytes
+        on_bytes("USER alice\r\nPASS secret\r\n".bytes(), 1000000)
+        conn.conn.on_password(1, FtpVerdict.NoMatch, 1000000)
+        expect(conn.dirty()).to_equal(false)
+        on_bytes("USER bob\r\nPASS secret\r\n".bytes(), 1010000)
+        val on_close = conn.session.on_close
+        on_close("peer_closed", 1010000)
+        expect(conn.dirty()).to_equal(false)

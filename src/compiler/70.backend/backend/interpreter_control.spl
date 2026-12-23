@@ -23,7 +23,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope,
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -581,61 +581,150 @@ fn _fast_extract_str_append_chunk(rhs: HirExpr, target_var: text, ctx: EvalConte
             None
         case _: None
 
-# `E.V(args)` over a GENERIC enum `E`, built as a user `Value.Enum`. HIR
-# lowers that call into an EnumLit only for a non-generic owner
-# (`declared_enum_constructor_owner` must not instantiate a generic enum
-# without its type arguments), so a generic one reaches the interpreter as an
-# Unresolved method call over the enum's NamedVar. `values` are the already
-# evaluated arguments (never re-evaluated). Named arguments must spell the
-# declared slots in declaration order, like the non-generic route; the payload
-# is positional (`EnumPayloadValue.Tuple`) even for a struct variant, because
-# the non-generic `E.V(a: .., b: ..)` lowers to `HirEnumPayload.Tuple` too
-# (declared_enum_constructor_expr). Only the parser's struct-literal enum form
-# builds `EnumPayloadValue.Struct`. Unlike the EnumLit arm there is no construct_wrapper step: a
-# user `Opt<T>.Some(3)` / `Out<T, E>.Ok(3)` stays the user's variant and prints
-# `Opt::Some(3)` (owner rule 2026-12-07). The enum is matched by NAME only:
-# SymbolIds restart per module, so an id hit can name an unrelated enum. None
-# (the caller keeps its error) for any other receiver, an unknown variant, a
-# wrong arity or a misnamed slot.
-fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCallArg], values: [Value], ctx: EvalContext) -> Value?:
+# `E.V(args)` over an enum `E` (generic, or non-generic when named payload
+# arguments are reordered/mixed or omitted from HirLowering's declared-order
+# EnumLit fast path), built as a user `Value.Enum`. `values` are the already
+# evaluated arguments (never re-evaluated). For struct variants, named/mixed/
+# reordered arguments are planned by `interp_plan_enum_payload_slots` while
+# preserving written evaluation order, and stored positionally in declaration
+# order (`EnumPayloadValue.Tuple`) so equality (`==`), `rt_enum_payload`, and
+# `value_to_string` match `HirExprKind.EnumLit`. Unlike the EnumLit arm there
+# is no construct_wrapper step: a user `Opt<T>.Some(3)` / `Out<T, E>.Ok(3)`
+# stays the user's variant and prints `Opt::Some(3)` (owner rule 2026-12-07).
+# The receiver symbol must resolve to `SymbolKind.Enum` when present, and
+# cross-module enums resolve through `defining_module` in `modules_by_name`.
+# Returns `Ok(None)` (caller keeps its error) for any other receiver, an
+# unknown variant, or a tuple-variant mismatch.
+# Plan argument-index -> declared-slot-index mapping for enum payload
+# constructors, preserving written evaluation order while binding named
+# arguments by field name. Positional arguments must precede named arguments,
+# and unknown/duplicate names or arity mismatches are rejected.
+fn interp_plan_enum_payload_slots(slot_names: [text], args: [HirCallArg]) -> Result<[i64], text>:
+    val n = slot_names.len()
+    var arg_for_slot: [i64] = []
+    for _ in 0..n:
+        arg_for_slot.push(-1)
+    var saw_named = false
+    var next_pos = 0
+    for arg_idx in 0..args.len():
+        val arg: HirCallArg = args[arg_idx]
+        if arg.has_name:
+            saw_named = true
+            var found = -1
+            for s in 0..n:
+                if slot_names[s] == arg.name:
+                    found = s
+                    break
+            if found < 0:
+                return Err("unknown enum payload field: {arg.name}")
+            if arg_for_slot[found] >= 0:
+                return Err("duplicate enum payload field: {arg.name}")
+            arg_for_slot[found] = arg_idx
+        else:
+            if saw_named:
+                return Err("positional argument cannot follow named enum payload argument")
+            if next_pos >= n:
+                return Err("too many enum payload arguments")
+            arg_for_slot[next_pos] = arg_idx
+            next_pos = next_pos + 1
+    for s in 0..n:
+        if arg_for_slot[s] < 0:
+            return Err("missing enum payload field: {slot_names[s]}")
+    Ok(arg_for_slot)
+
+fn interp_find_enum_in_module(mod_: HirModule, enum_name: text) -> HirEnum?:
+    for e_ in mod_.enums.values():
+        val e: HirEnum = e_
+        if e.name == enum_name:
+            return Some(e)
+    None
+
+fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCallArg], values: [Value], ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+    if values.len() != args.len():
+        return Ok(None)
+    var recv_sym_id = -1
     var enum_name = ""
     match receiver.kind:
-        case HirExprKind.NamedVar(_, name):
+        case HirExprKind.NamedVar(id, name):
+            recv_sym_id = id.id
             enum_name = name
-        case _: return None
-    for e_ in ctx.module.enums.values():
-        val e: HirEnum = e_
-        if e.type_params.len() > 0 and e.name == enum_name:
-            for v_ in e.variants:
-                val v: HirVariant = v_
-                if v.name == variant:
-                    var slot_names: [text] = []
-                    match v.kind:
-                        case HirVariantKind.Unit:
-                            if values.len() != 0: return None
-                        case HirVariantKind.Tuple(types):
-                            val tuple_types: [HirType] = types
-                            if values.len() != tuple_types.len(): return None
-                        case HirVariantKind.Struct(fields):
-                            val struct_fields: [HirField] = fields
-                            if values.len() != struct_fields.len(): return None
-                            for f_ in struct_fields:
-                                val f: HirField = f_
-                                slot_names.push(f.name)
-                    var index = 0
-                    for a_ in args:
-                        val arg: HirCallArg = a_
-                        if arg.has_name and (index >= slot_names.len() or arg.name != slot_names[index]):
-                            return None
-                        index = index + 1
-                    if values.len() == 0:
-                        val no_payload: EnumPayloadValue? = None
-                        return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, no_payload))
-                    val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
-                    val ep_opt: EnumPayloadValue? = Some(ep)
-                    return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, ep_opt))
-            return None
-    None
+        case HirExprKind.Var(sym):
+            recv_sym_id = sym.id
+            enum_name = resolve_sym_name(sym, ctx)
+        case _: return Ok(None)
+    var owner_mod_name = ""
+    if recv_sym_id >= 0:
+        if val sym = ctx.module.symbols.get_symbol_raw(recv_sym_id):
+            if sym.kind != SymbolKind.Enum:
+                return Ok(None)
+            if sym.name != "":
+                enum_name = sym.name
+            owner_mod_name = sym.defining_module ?? ""
+    if enum_name == "" or enum_name == "Option" or enum_name == "Result":
+        return Ok(None)
+    val local_owner = hir_symbol_owner_module(ctx.module.name)
+    val target_owner = hir_symbol_owner_module(owner_mod_name)
+    var found_enum: HirEnum? = None
+    var found_owner = local_owner
+    if target_owner != "" and target_owner != local_owner:
+        if val owner_mod = ctx.env.modules_by_name.get(target_owner):
+            found_enum = interp_find_enum_in_module(owner_mod, enum_name)
+            found_owner = target_owner
+    else:
+        found_enum = interp_find_enum_in_module(ctx.module, enum_name)
+        found_owner = local_owner
+    if not found_enum.?:
+        return Ok(None)
+    val e = found_enum.unwrap()
+    val enum_identity = if found_owner != "": e.name + "\u001f" + found_owner else: interp_guest_enum_identity(e.name, e.symbol, ctx)
+    for v_ in e.variants:
+        val v: HirVariant = v_
+        if v.name == variant:
+            var slot_names: [text] = []
+            var slot_types: [HirType] = []
+            var is_struct_variant = false
+            match v.kind:
+                case HirVariantKind.Unit:
+                    if values.len() != 0: return Ok(None)
+                case HirVariantKind.Tuple(types):
+                    val tuple_types: [HirType] = types
+                    if values.len() != tuple_types.len(): return Ok(None)
+                    for arg_ in args:
+                        val a_t: HirCallArg = arg_
+                        if a_t.has_name:
+                            return Ok(None)
+                    slot_types = tuple_types
+                case HirVariantKind.Struct(fields):
+                    is_struct_variant = true
+                    val struct_fields: [HirField] = fields
+                    for f_ in struct_fields:
+                        val f: HirField = f_
+                        slot_names.push(f.name)
+                        slot_types.push(f.type_)
+            if values.len() == 0 and slot_types.len() == 0:
+                val no_payload: EnumPayloadValue? = None
+                return Ok(Some(Value.Enum(enum_identity, variant, no_payload)))
+            if is_struct_variant:
+                val arg_for_slot = match interp_plan_enum_payload_slots(slot_names, args):
+                    case Ok(plan): plan
+                    case Err(msg): return Err(BackendError.runtime_error(msg, Some(span)))
+                var stored_named: [Value] = []
+                for s in 0..slot_names.len():
+                    val arg_idx = arg_for_slot[s]
+                    val arg_at: HirCallArg = args[arg_idx]
+                    stored_named.push(interp_narrow_init(arg_at.value, values[arg_idx], slot_types[s]))
+                val ep: EnumPayloadValue = EnumPayloadValue.Tuple(stored_named)
+                val ep_opt: EnumPayloadValue? = Some(ep)
+                return Ok(Some(Value.Enum(enum_identity, variant, ep_opt)))
+            var stored: [Value] = []
+            for value in values:
+                val at = stored.len()
+                val arg_at: HirCallArg = args[at]
+                stored.push(interp_narrow_init(arg_at.value, value, slot_types[at]))
+            val ep: EnumPayloadValue = EnumPayloadValue.Tuple(stored)
+            val ep_opt: EnumPayloadValue? = Some(ep)
+            return Ok(Some(Value.Enum(enum_identity, variant, ep_opt)))
+    Ok(None)
 
 # An impl in another module may publish a method of the same type
 # declaration by binding that type in its own scope.
@@ -1555,7 +1644,9 @@ impl InterpreterBackendImpl:
                         while ri >= 0:
                             rev = rev.push(elements[ri])
                             ri = ri - 1
-                        return Ok(backend_value_array_v1(rev))
+                        val out = backend_value_array_v1(rev)
+                        self.write_back(receiver, out, ctx, span)?
+                        return Ok(out)
                     case "sorted" | "sort":
                         val out = backend_value_array_v1(_interp_sorted_values(elements))
                         if method_name == "sort":
@@ -1606,7 +1697,8 @@ impl InterpreterBackendImpl:
                     case "push" | "append":
                         if a.len() != 1:
                             return Err(BackendError.runtime_error("{method_name} takes one argument", Some(span)))
-                        val grown = backend_value_array_v1(_interp_push_value(elements, a[0], false))
+                        val pushed_item = self.narrow_for_receiver(receiver, args[0].value, a[0], ctx)
+                        val grown = backend_value_array_v1(_interp_push_value(elements, pushed_item, false))
                         self.write_back(receiver, grown, ctx, span)?
                         # `xs = xs.push(v)` is the common idiom: return the
                         # grown array, not Nil, or the assignment erases xs.
@@ -1616,9 +1708,10 @@ impl InterpreterBackendImpl:
                             return Err(BackendError.runtime_error("{method_name} takes one array argument", Some(span)))
                         match a[0]:
                             case Value.Array(other):
-                                val out = backend_value_array_v1(elements + other)
-                                if method_name == "extend":
-                                    self.write_back(receiver, out, ctx, span)?
+                                if method_name == "concat":
+                                    return Ok(backend_value_array_v1(elements + other))
+                                val out = backend_value_array_v1(elements + self.narrow_all_for_receiver(receiver, other, ctx))
+                                self.write_back(receiver, out, ctx, span)?
                                 return Ok(out)
                             case _:
                                 return Err(BackendError.type_error("{method_name} expects an array argument", Some(span)))
@@ -1628,13 +1721,13 @@ impl InterpreterBackendImpl:
                         match a[0]:
                             case Value.Int(idx):
                                 if idx < 0 or idx > elements.len():
-                                    return Err(BackendError.runtime_error("insert index out of bounds", Some(span)))
+                                    return Err(BackendError.runtime_error("array index out of bounds: index is {idx} but length is {elements.len()}", Some(span)))
                                 var inserted: [Value] = []
                                 var ii = 0
                                 while ii < idx:
                                     inserted = inserted.push(elements[ii])
                                     ii = ii + 1
-                                inserted = inserted.push(a[1])
+                                inserted = inserted.push(self.narrow_for_receiver(receiver, args[1].value, a[1], ctx))
                                 while ii < elements.len():
                                     inserted = inserted.push(elements[ii])
                                     ii = ii + 1
@@ -1649,7 +1742,7 @@ impl InterpreterBackendImpl:
                         match a[0]:
                             case Value.Int(idx):
                                 if idx < 0 or idx >= elements.len():
-                                    return Ok(Value.Nil)
+                                    return Err(BackendError.runtime_error("array index out of bounds: index is {idx} but length is {elements.len()}", Some(span)))
                                 val removed = elements[idx]
                                 var remaining: [Value] = []
                                 var ri = 0
@@ -2120,7 +2213,7 @@ impl InterpreterBackendImpl:
                                 return Ok(backend_value_string_v1(ch))
                             case _:
                                 return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
-                if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx):
+                if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx, span)?:
                     return Ok(built)
                 if val imported_pair = self.imported_static_method(receiver, method_name, ctx):
                     val (method_any, owner) = imported_pair
@@ -2369,6 +2462,29 @@ impl InterpreterBackendImpl:
                 case _:
                     return 0
         0
+
+    fn narrow_for_receiver(receiver: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Value:
+        """`value` as an element of the array type `receiver` is declared with."""
+        if not interp_may_need_narrowing(init, value):
+            return value
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    return interp_narrow_init(init, value, element)
+                case _: ()
+        value
+
+    fn narrow_all_for_receiver(receiver: HirExpr, values: [Value], ctx: EvalContext) -> [Value]:
+        if val declared = self.resolve_assign_slot_type(receiver, ctx):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    if hir_narrow_int_code(element) != 0:
+                        var narrowed: [Value] = []
+                        for value in values:
+                            narrowed.push(interp_narrow_to_slot(value, element))
+                        return narrowed
+                case _: ()
+        values
 
     fn eval_named_array_push(name: text, item_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
         """`name.push(v)` on a plain variable holding an array, with value

@@ -120,8 +120,12 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_atomic_bool_fetch_not", "see rt_atomic_bool_fetch_and"),
     ("rt_atomic_bool_fetch_or", "see rt_atomic_bool_fetch_and"),
     ("rt_bdd_clear_state", "BDD runner externs; the interpreter runs the pure-Simple spec runner instead"),
+    ("rt_bdd_describe_end", "declared and called only in the helper text the test runner prepends to a spec it compiles natively (spipe_inline_helpers); see rt_bdd_clear_state"),
+    ("rt_bdd_describe_start_rv", "see rt_bdd_describe_end"),
     ("rt_bdd_expect_truthy", "see rt_bdd_clear_state"),
     ("rt_bdd_format_results", "see rt_bdd_clear_state"),
+    ("rt_bdd_it_end", "see rt_bdd_describe_end"),
+    ("rt_bdd_it_start_rv", "see rt_bdd_describe_end"),
     ("rt_cli_run_brief", "cli.rs registers many rt_cli_run_* subcommand bridges, but not brief/fix/lex"),
     ("rt_cli_run_fix", "see rt_cli_run_brief"),
     ("rt_cli_run_lex", "see rt_cli_run_brief"),
@@ -436,10 +440,13 @@ fn posix_abi_serves_path_identity_externs() {
         assert!(super::posix_abi::is_supported_name(name), "{name} not served by posix_abi");
     }
     // retained_file_abi.spl's Linux branch declares statx/openat/geteuid;
-    // linux_machine_policy_abi_v1.spl's Linux branch declares the rest.
+    // linux_machine_policy_abi_v1.spl's Linux branch declares the id/fs/ioctl
+    // externs; host_identity_store_abi_v1.spl and
+    // linux_protected_storage_abi_v1.spl declare mkdirat/fchmod/linkat/
+    // renameat/unlinkat/flock.
     for name in [
         "statx", "openat", "geteuid", "getuid", "getgid", "getegid", "setuid", "setgid", "gettid", "getpid", "readlinkat", "fstatfs",
-        "ioctl", "sysconf",
+        "ioctl", "sysconf", "mkdirat", "fchmod", "linkat", "renameat", "unlinkat", "flock",
     ] {
         assert_eq!(
             super::posix_abi::is_supported_name(name),

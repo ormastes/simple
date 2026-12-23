@@ -1,0 +1,111 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+# MIR lowering: `list` parameter elements stay tagged until consumed
+
+`fn at0(d: list)` lowered `d[0]` and `for x in d` through `rt_index_get`
+(which returns a tagged RuntimeValue), then immediately called
+`decode_runtime_value(..., MirType.i64())` while leaving the local's HIR type
+as `Any`. Consumers (`d[0] as i64`, `"{d[0]}"`, `d[0] == 200`) then untagged
+the integer a second time (200 -> 25).
+
+Genuinely erased `[Any]` (`list`) elements now follow the same
+`erased_element_hir` rule as `[T]`, leaving the word tagged for a single
+decode at the consumer.
+"""
+
+# @tag: unit, compiler, mir, array, list
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct ListReadInfo:
+    fatal: [text]
+    callees: [text]
+
+fn count_name(items: [text], needle: text) -> i64:
+    var count = 0
+    for item in items:
+        if item == needle:
+            count = count + 1
+    count
+
+fn list_read_info(src: text, target: text) -> ListReadInfo:
+    val file = "testdata/fixture_list_erased.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_list_erased", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var fatal: [text] = []
+    for e in hir_lowering.errors:
+        fatal = fatal.push("hir: " + e.message)
+    for e in lowering.errors:
+        if e.fatal:
+            fatal = fatal.push("mir: " + e.message)
+    var callees: [text] = []
+    for function in mir.functions.values():
+        if not (function.name == target or function.name.ends_with("." + target)):
+            continue
+        for block in function.blocks:
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees = callees.push(name)
+                            case _: pass
+                    case _: pass
+    ListReadInfo(fatal: fatal, callees: callees)
+
+describe "erased list parameter elements are decoded at most once":
+    it "d[0] as i64 reads via rt_index_get and decodes once, not twice":
+        val info = list_read_info("fn at0(d: list) -> i64:\n    d[0] as i64\n", "at0")
+        expect(info.fatal.len()).to_equal(0)
+        expect(count_name(info.callees, "rt_index_get")).to_equal(1)
+        expect(count_name(info.callees, "rt_value_as_int_wide")).to_equal(0)
+        expect(count_name(info.callees, "rt_any_cast_int")).to_equal(1)
+
+    it "for x in d with x as i64 reads via rt_index_get and decodes once":
+        val info = list_read_info("fn sum_list(d: list) -> i64:\n    var total = 0\n    for x in d:\n        total = total + (x as i64)\n    total\n", "sum_list")
+        expect(info.fatal.len()).to_equal(0)
+        expect(count_name(info.callees, "rt_index_get")).to_equal(1)
+        expect(count_name(info.callees, "rt_value_as_int_wide")).to_equal(0)
+        expect(count_name(info.callees, "rt_any_cast_int")).to_equal(1)
+
+    it "val v: i64 = d[0] decodes once":
+        val info = list_read_info("fn bind_val(d: list) -> i64:\n    val v: i64 = d[0]\n    v\n", "bind_val")
+        expect(info.fatal.len()).to_equal(0)
+        expect(count_name(info.callees, "rt_index_get")).to_equal(1)
+        val decodes = count_name(info.callees, "rt_value_as_int_wide") + count_name(info.callees, "rt_value_as_int") + count_name(info.callees, "rt_any_cast_int")
+        expect(decodes).to_equal(1)
+
+    it "d[0] == 200 and string interpolation keep the word tagged without premature int decode":
+        val eq_info = list_read_info("fn eq_list(d: list) -> bool:\n    d[0] == 200\n", "eq_list")
+        expect(eq_info.fatal.len()).to_equal(0)
+        expect(count_name(eq_info.callees, "rt_index_get")).to_equal(1)
+        expect(count_name(eq_info.callees, "rt_value_as_int_wide")).to_equal(0)
+        expect(count_name(eq_info.callees, "rt_any_cast_int")).to_equal(0)
+        expect(count_name(eq_info.callees, "rt_native_eq")).to_equal(1)
+        val fmt_info = list_read_info("fn fmt_list(d: list) -> text:\n    \"{{d[0]}}\"\n", "fmt_list")
+        expect(fmt_info.fatal.len()).to_equal(0)
+        expect(count_name(fmt_info.callees, "rt_index_get")).to_equal(1)
+        expect(count_name(fmt_info.callees, "rt_value_as_int_wide")).to_equal(0)
+        expect(count_name(fmt_info.callees, "rt_any_cast_int")).to_equal(0)
+        expect(count_name(fmt_info.callees, "rt_value_to_string")).to_equal(1)
+
+    it "preserves typed [i64], untyped string array, and untyped int literal lowering":
+        val typed = list_read_info("fn typed_at0(d: [i64]) -> i64:\n    d[0]\n", "typed_at0")
+        expect(typed.fatal.len()).to_equal(0)
+        expect(count_name(typed.callees, "rt_array_get")).to_equal(1)
+        val words = list_read_info("fn word_lens() -> i64:\n    val words = [\"alpha\", \"beta\"]\n    var total = 0\n    for w in words:\n        total = total + w.len()\n    total\n", "word_lens")
+        expect(words.fatal.len()).to_equal(0)
+        val nums = list_read_info("fn num_add() -> i64:\n    val nums = [200, 100, 8]\n    nums[0] + 1\n", "num_add")
+        expect(nums.fatal.len()).to_equal(0)

@@ -245,7 +245,7 @@ impl MirLowering:
                 self.array_element_struct_syms[result.id] = source_struct ?? ""
         result
 
-    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false) -> LocalId:
+    me builtin_runtime_tuples_to_native(rt_tuples: LocalId, field_types: [MirType], rebuild_struct_slot0: bool = false, optional_slot1: HirType? = None) -> LocalId:
         """Convert an array of RUNTIME tuples into an array of NATIVE tuples.
 
         The runtime builds a pair with rt_tuple_new: a heap object with a
@@ -300,6 +300,9 @@ impl MirLowering:
             if rebuild_struct_slot0 and field_index == 0:
                 # A dict entry's struct key is stored as its canonical word.
                 field_value = self.rebuild_struct_dict_key_v1(slot_word, field_type)
+            elif optional_slot1.is_some() and field_index == 1:
+                if val element = optional_slot1:
+                    field_value = self.optional_slot_value_v1(slot_word, element)
             elif self.builtin_elem_mir_is_primitive(field_type):
                 field_value = self.decode_runtime_value(slot_word, field_type)
             field_operands = field_operands.push(mir_operand_copy(field_value))
@@ -745,7 +748,7 @@ impl MirLowering:
             # `(i64, text)` gives text its fat-pointer form, which is not the
             # field type the native tuples below are built with. The result's
             # own MIR type is the authority for the loop.
-            return Some(self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type]))
+            return Some(self.builtin_runtime_tuples_to_native(enum_raw, [MirType.i64(), pair_element_type], false, self.scalar_optional_element_type(arr)))
 
         if not self.builtin_elem_mir_is_primitive(elem_type):
             return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a non-primitive element type (only integer, float, bool and text elements are lowered); write the loop", Some(receiver.span)))
@@ -1321,6 +1324,20 @@ impl MirLowering:
                                             numeric_kind = self.builtin_numeric_kind_of_hir(declared_ret)
                                     case None: ()
                         case _: ()
+            case If(_, if_then, if_else):
+                if val else_block = if_else:
+                    numeric_kind = self.numeric_arms_kind_v1([if_then, else_block])
+            case IfChain(chain_arms, chain_else):
+                if val chain_else_block = chain_else:
+                    var chain_bodies: [HirBlock] = [chain_else_block]
+                    for chain_arm in chain_arms:
+                        chain_bodies.push(chain_arm.then_)
+                    numeric_kind = self.numeric_arms_kind_v1(chain_bodies)
+            case MatchCase(_, match_arms):
+                var arm_bodies: [HirBlock] = []
+                for match_arm in match_arms:
+                    arm_bodies.push(match_arm.body)
+                numeric_kind = self.numeric_arms_kind_v1(arm_bodies)
             case MethodCall(inner_receiver, inner_method, inner_args, inner_resolution):
                 # `len()` of a DECLARED text / array / dict is the builtin
                 # length: a signed integer.
@@ -1363,6 +1380,18 @@ impl MirLowering:
                             numeric_kind = inner_kind
             case _: ()
         numeric_kind
+
+    me numeric_arms_kind_v1(arms: [HirBlock]) -> i64:
+        """Numeric kind of an `if` or `match` whose arms all end in a proven
+        number; 0 as soon as one does not. Signed wins over unsigned, as in
+        arithmetic; an integer arm beside a float arm is not proven."""
+        var kind = 0
+        for arm in arms:
+            val arm_kind = if arm.has: self.builtin_numeric_expr_kind(arm.value) else: 0
+            if arm_kind == 0 or (kind != 0 and (kind == 3) != (arm_kind == 3)):
+                return 0
+            kind = if kind == 0 or arm_kind == 1: arm_kind else: kind
+        kind
 
     me builtin_remember_numeric_init(init: HirExpr, local: LocalId):
         """Give an UNTYPED `val`/`var` whose initialiser is positively numeric
@@ -2164,12 +2193,17 @@ impl MirLowering:
                 val decode_type = if has_struct_name: MirType(kind: MirTypeKind.Opaque(elem_struct_name)) else: elem_type
                 if has_struct_name:
                     self.mark_runtime_value_local(elem_tagged.id)
-                val decoded = self.decode_runtime_value(elem_tagged, decode_type)
+                val optional_element = self.scalar_optional_element_type(collection_local)
+                val decoded = if val element = optional_element: self.optional_slot_value_v1(elem_tagged, element) else: self.decode_runtime_value(elem_tagged, decode_type)
                 var b_var = self.builder
                 val elem_var = b_var.new_local(None, elem_type, LocalKind.Var)
                 b_var.emit_copy(elem_var, decoded)
                 self.builder = b_var
                 self.bind_local(loop_symbol, elem_var)
+                if val element = optional_element:
+                    self.option_value_locals[elem_var.id] = true
+                    self.mark_runtime_value_local(elem_var.id)
+                    self.remember_local_hir_type(elem_var.id, element, 2, 0)
                 if has_struct_name:
                     self.struct_value_syms[elem_var.id] = elem_struct_name
 

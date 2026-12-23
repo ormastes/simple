@@ -116,7 +116,7 @@ use compiler.driver.driver_build.memory_qualification_receipt_v1.{
     carbon_memory_qual_thresholds_default_v1, adjudicate_carbon_memory_qual_v1,
     carbon_memory_qual_to_peer_v2_sdn_v1}
 
-fn _spipe_provider(provider_id: text, gen: i64, body_dig: text, inline_body: text) -> FrozenProviderArtifactV1:
+fn _spipe_provider(provider_id: text, generation: i64, body_dig: text, inline_body: text) -> FrozenProviderArtifactV1:
     var b = frozen_provider_builder_new_v1(provider_id, "x86_64-linux")
     b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
         name: "read", kind: FPT_DECL_FN, is_public: true, is_inline: false,
@@ -129,7 +129,7 @@ fn _spipe_provider(provider_id: text, gen: i64, body_dig: text, inline_body: tex
         body_digest: "dig-" + inline_body,
         inline_body_bytes: text_to_utf8_bytes(inline_body)
     )).unwrap()
-    frozen_provider_seal_v1(b, gen).unwrap()
+    frozen_provider_seal_v1(b, generation).unwrap()
 
 fn _spipe_elf(seed: i64, n: i64) -> [u8]:
     var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
@@ -187,6 +187,10 @@ fn _spipe_share(id: i64) -> bool:
 fn _spipe_release(id: i64) -> bool:
     _spipe_released.push(id)
     true
+
+# The pool that the port's closures read and write.
+class ParsePoolStub:
+    blob: text
 
 describe "BuildRunner shared memory & compiler efficiency SPipe specification":
     context "shared provider deduplication across workers and BuildRunner sessions":
@@ -347,22 +351,23 @@ describe "BuildRunner shared memory & compiler efficiency SPipe specification":
     context "parse-session task owner, driver HirModule bridge, and persistent MAP_SHARED view":
         it "isolates interleaved flat-AST tasks, deduplicates HirModule imports, and maps FPT1 RO":
             # @req REQ-MEM-009 REQ-MEM-010 REQ-MEM-011
-            var sp_pool: text = "CLEAN"
+            val sp_pool = ParsePoolStub(blob: "CLEAN")
             val pport = parse_session_pool_port_v1(
-                fn() -> text: sp_pool,
+                fn() -> text: sp_pool.blob,
                 fn(b: text) -> bool:
-                    sp_pool = b
+                    sp_pool.blob = b
                     true,
-                fn(): sp_pool = "CLEAN"
+                fn():
+                    sp_pool.blob = "CLEAN"
             )
             var reg = parse_session_registry_new_v1(pport)
             reg = parse_session_begin_task_v1(reg, pport, "t1", "a.spl").registry
-            sp_pool = "AST:a=1"
+            sp_pool.blob = "AST:a=1"
             assert_false(parse_session_reset_guard_v1(reg, pport, "t2").ok)
             reg = parse_session_begin_task_v1(reg, pport, "t2", "b.spl").registry
-            assert_equal(sp_pool, "CLEAN")
+            assert_equal(sp_pool.blob, "CLEAN")
             reg = parse_session_resume_task_v1(reg, pport, "t1").registry
-            assert_equal(sp_pool, "AST:a=1")
+            assert_equal(sp_pool.blob, "AST:a=1")
             assert_equal(reg.sessions["t1"].blob_bytes, 0)
             reg = parse_session_retire_task_v1(reg, pport, "t1").registry
             assert_true(parse_session_stats_sdn_v1(reg).contains("parse_session_owner:"))

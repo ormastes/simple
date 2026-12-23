@@ -6,6 +6,7 @@
 use compiler.hir.hir_types.*
 use compiler.hir.primitive_method_identity.{hir_primitive_impl_method_name}
 use compiler.hir.hir_definitions.*
+use compiler.hir.module_initialization_order.{initializer_is_assignment, initializer_is_statement}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserFunction, ImportItem, Param}
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
@@ -52,6 +53,15 @@ fn hir_impl_self_type_kind_desc(kind: HirTypeKind) -> text:
         case Named(sym, _): "Named(id={sym.id})"
         case TypeParam(name, _): "TypeParam({name})"
         case _: "other"
+
+fn hir_impl_type_param_names_desc(type_params: [HirTypeParam]) -> text:
+    # An impl whose binder list names its own owner lowers `self` to
+    # TypeParam(owner): the trace must show the binders beside the owner.
+    var names = ""
+    for raw_param in type_params:
+        val param: HirTypeParam = raw_param
+        names = if names == "": param.name else: names + "," + param.name
+    names
 
 fn clone_trait_default_for_impl(default_fn: HirFunction, concrete_symbol: SymbolId, impl_type: HirType) -> HirFunction:
     """Build an independent concrete HirFunction for an omitted trait default.
@@ -404,7 +414,7 @@ impl HirLowering:
         else:
             lowered_impl_type
         if hir_impl_self_type_trace_enabled(self.module_filename):
-            eprint("[impl-self-trace] lower_impl module={self.module_filename} owner={impl_owner_name} local_impl_owner={local_impl_owner} lowered={hir_impl_self_type_kind_desc(lowered_impl_type.kind)} final={hir_impl_self_type_kind_desc(type_.kind)}")
+            eprint("[impl-self-trace] lower_impl module={self.module_filename} owner={impl_owner_name} local_impl_owner={local_impl_owner} lowered={hir_impl_self_type_kind_desc(lowered_impl_type.kind)} final={hir_impl_self_type_kind_desc(type_.kind)} type_params=[{hir_impl_type_param_names_desc(type_params)}]")
         # `HirImpl.trait_` is a DESUGARED optional slot (has_trait_/trait_
         # pair) -- same pattern as `ftype` in `lower_bitfield_field` above.
         # Declare with the type annotation on the same line as the `nil`
@@ -785,14 +795,20 @@ impl HirLowering:
                 val concat_op: HirBinOp = cat_op
                 val concat_left: HirExpr = cat_left
                 val concat_right: HirExpr = cat_right
-                match concat_op:
-                    case HirBinOp.Add:
-                        val lt = self.lowered_const_value_type(concat_left, span)
-                        val rt = self.lowered_const_value_type(concat_right, span)
-                        match lt.kind:
-                            case HirTypeKind.Array(_, _):
-                                if hir_types_equal(lt, rt): lt else: infer
-                            case _: infer
+                val lt = self.lowered_const_value_type(concat_left, span)
+                val rt = self.lowered_const_value_type(concat_right, span)
+                # `SLOTS * BYTES` over two i64 constants is i64, for the integer
+                # operators `unannotated_const_type` accepts on literals. A narrow
+                # or mixed operand still needs the author's annotation.
+                val integer_op = match concat_op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: true
+                    case HirBinOp.Shl | HirBinOp.Shr | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor: true
+                    case _: false
+                match lt.kind:
+                    case HirTypeKind.Int(64, true):
+                        if integer_op and hir_types_equal(lt, rt): lt else: infer
+                    case HirTypeKind.Array(_, _):
+                        if concat_op == HirBinOp.Add and hir_types_equal(lt, rt): lt else: infer
                     case _: infer
             case HirExprKind.StructLit(struct_type, _):
                 val struct_lit_type: HirType = struct_type
@@ -939,10 +955,17 @@ impl HirLowering:
             symbol = self.symbols.define(const_.name, SymbolKind.Const, None, const_.span, effective_visibility, false, mod_name)
         val shape_type = if const_.has_type_:
             self.lower_type(const_.type_)
+        elif initializer_is_statement(const_.name):
+            # A top-level statement runs for its effect; its value is dropped.
+            HirType(kind: HirTypeKind.Unit, span: const_.span)
         else:
             self.unannotated_const_type(const_.value, const_.span)
         val value = if const_.has_type_:
             self.lower_hir_contextual_integer_initializer(const_.value, shape_type)
+        elif initializer_is_statement(const_.name) and initializer_is_assignment(const_.value):
+            # Only a statement can assign, so it goes in a block of its own.
+            val assignment = Stmt(kind: StmtKind.Expr(const_.value), span: const_.span)
+            self.lower_hir_expr(Expr(kind: ExprKind.Block(Block(stmts: [assignment], span: const_.span)), span: const_.span))
         else:
             self.lower_hir_expr(const_.value)
         val type_ = match shape_type.kind:

@@ -202,6 +202,14 @@ the same rule:
 | test file | **allowed** (owner decision 2026-11-13: "test is special, can access") | allowed |
 | any other file (`src/**`, `scripts/**`, `examples/**`, outside a `/test/` component) | error `private fn ... is not visible to ...`, unless `<path>\|<name>` is frozen in `scripts/check/private_import_baseline.txt` (then a `[visibility-warning]`) | same |
 
+### Files in one directory
+
+Files in one directory see each other's public names without an import
+(`resolve_package_sibling_symbols` in
+`src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl`). This is
+a compatibility exception, kept for 1.0.0. Write the import in new code: the
+exception gets a warning after 1.0.0, and then becomes an error.
+
 A **test file** is a path that starts with `test/` or contains a `/test/`
 component (after `\` -> `/`, leading `./` stripped) — the seed's
 `is_test_caller`, shared by both rules. Note this also matches any product
@@ -212,6 +220,12 @@ seed sees absolute paths - every file of a checkout that itself lives under a
 rules and the HIR mirror) is an open owner question. A directory whose name merely contains `test` (for example
 `contest/`) is not a test directory. Only the importer is exempt: the
 module's fn stays private, and product code importing it is still rejected.
+The baseline counts at the root of the repository (the first ancestor with a
+`.git` entry). An installed package has no `.git`: there the baseline shipped
+at `<package>/scripts/check/private_import_baseline.txt` counts, but only when
+the importing file is itself in the package's `src/` or `examples/`. A program
+of your own gets no exemption from it.
+
 In the self-hosted compiler the non-baselined case is the staged warning
 `W-HIR-PRIVATE-IMPORT-001` (error `E-HIR-PRIVATE-IMPORT-001` under
 `SIMPLE_STRICT_PRIVATE_IMPORTS=1`).

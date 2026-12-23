@@ -139,7 +139,7 @@ fn find_max_numbered(expr: &Expr) -> usize {
             .fold(0, |acc, (k, v)| acc.max(find_max_numbered(k)).max(find_max_numbered(v))),
         Expr::FString { parts, .. } => parts.iter().fold(0, |acc, part| {
             acc.max(match part {
-                FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) => find_max_numbered(expr),
+                FStringPart::Expr(expr) => find_max_numbered(expr),
                 FStringPart::Literal(_) => 0,
             })
         }),
@@ -332,7 +332,7 @@ fn count_placeholders(expr: &Expr) -> usize {
         // already collapses via `find_max_numbered`/`replace_numbered_placeholders`.
         Expr::FString { parts, .. } => {
             if parts.iter().any(|part| match part {
-                FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) => count_placeholders(expr) > 0,
+                FStringPart::Expr(expr) => count_placeholders(expr) > 0,
                 FStringPart::Literal(_) => false,
             }) {
                 1
@@ -448,7 +448,7 @@ fn replace_placeholders(expr: Expr, counter: &mut usize) -> Expr {
             // (reserved once from the outer counter), instead of each
             // occurrence grabbing its own incrementing slot.
             let has_bare_placeholder = parts.iter().any(|part| match part {
-                FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) => count_placeholders(expr) > 0,
+                FStringPart::Expr(expr) => count_placeholders(expr) > 0,
                 FStringPart::Literal(_) => false,
             });
             let parts = if has_bare_placeholder {
@@ -510,9 +510,6 @@ fn replace_fstring_parts_shared_slot(parts: Vec<FStringPart>, slot: usize) -> Ve
         .into_iter()
         .map(|part| match part {
             FStringPart::Expr(expr) => FStringPart::Expr(replace_bare_placeholder_fixed(expr, slot)),
-            FStringPart::ExprWithFormat(expr, format_spec) => {
-                FStringPart::ExprWithFormat(replace_bare_placeholder_fixed(expr, slot), format_spec)
-            }
             FStringPart::Literal(text) => FStringPart::Literal(text),
         })
         .collect()
@@ -643,9 +640,6 @@ fn replace_numbered_fstring_parts(parts: Vec<FStringPart>) -> Vec<FStringPart> {
         .into_iter()
         .map(|part| match part {
             FStringPart::Expr(expr) => FStringPart::Expr(replace_numbered_placeholders(expr)),
-            FStringPart::ExprWithFormat(expr, format_spec) => {
-                FStringPart::ExprWithFormat(replace_numbered_placeholders(expr), format_spec)
-            }
             FStringPart::Literal(text) => FStringPart::Literal(text),
         })
         .collect()
@@ -710,35 +704,6 @@ mod tests {
                         assert_eq!(type_meta.const_keys(), Some(&vec!["__p0".to_string()]));
                         assert_eq!(parts[0], FStringPart::Literal("item:".to_string()));
                         assert_eq!(parts[1], FStringPart::Expr(Expr::Identifier("__p0".to_string())));
-                    }
-                    other => panic!("expected f-string body, got {other:?}"),
-                }
-            }
-            other => panic!("expected lambda, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn transforms_bare_placeholders_inside_formatted_fstring_interpolation() {
-        let parts = vec![FStringPart::ExprWithFormat(
-            Expr::Identifier("_".to_string()),
-            ">8".to_string(),
-        )];
-        let transformed = force_transform_placeholder_lambda(Expr::FString {
-            type_meta: TypeMeta::with_const_keys(extract_fstring_keys(&parts)),
-            parts,
-        });
-
-        match transformed {
-            Expr::Lambda { params, body, .. } => {
-                assert_eq!(params.len(), 1);
-                assert_eq!(params[0].name, "__p0");
-                match *body {
-                    Expr::FString { parts, .. } => {
-                        assert_eq!(
-                            parts[0],
-                            FStringPart::ExprWithFormat(Expr::Identifier("__p0".to_string()), ">8".to_string())
-                        );
                     }
                     other => panic!("expected f-string body, got {other:?}"),
                 }
@@ -855,6 +820,128 @@ mod tests {
                 assert_eq!(params[0].name, "__p0");
             }
             other => panic!("expected lambda, got {other:?}"),
+        }
+    }
+
+    fn parse_call_first_arg(source: &str) -> Expr {
+        let mut parser = crate::Parser::new(source);
+        let module = parser.parse().expect("source should parse");
+        assert_eq!(module.items.len(), 1, "expected one item");
+        match &module.items[0] {
+            crate::ast::Node::Expression(Expr::MethodCall { args, .. }) => {
+                assert_eq!(args.len(), 1, "expected one argument");
+                args[0].value.clone()
+            }
+            other => panic!("expected method call expression, got {other:?}"),
+        }
+    }
+
+    fn contains_lambda(expr: &Expr) -> bool {
+        match expr {
+            Expr::Lambda { .. } => true,
+            Expr::Call { callee, args } => {
+                contains_lambda(callee) || args.iter().any(|a| contains_lambda(&a.value))
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                contains_lambda(receiver) || args.iter().any(|a| contains_lambda(&a.value))
+            }
+            Expr::Binary { left, right, .. } => contains_lambda(left) || contains_lambda(right),
+            Expr::Unary { operand, .. } => contains_lambda(operand),
+            Expr::FString { parts, .. } => parts.iter().any(|p| match p {
+                FStringPart::Expr(e) => contains_lambda(e),
+                FStringPart::Literal(_) => false,
+            }),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn fstring_nested_call_with_placeholder_in_map_produces_single_outer_lambda() {
+        let arg = parse_call_first_arg(r#"[7].map("b:{pad3(str(_1), 5)}")"#);
+        match arg {
+            Expr::Lambda { params, body, .. } => {
+                assert_eq!(params.len(), 1);
+                assert_eq!(params[0].name, "__p0");
+                match *body {
+                    Expr::FString { parts, .. } => {
+                        assert_eq!(parts[0], FStringPart::Literal("b:".to_string()));
+                        match &parts[1] {
+                            FStringPart::Expr(Expr::Call { callee, args }) => {
+                                assert_eq!(**callee, Expr::Identifier("pad3".to_string()));
+                                assert_eq!(args.len(), 2);
+                                assert!(!contains_lambda(&args[0].value), "inner call must not become a lambda");
+                                match &args[0].value {
+                                    Expr::Call {
+                                        callee: inner_callee,
+                                        args: inner_args,
+                                    } => {
+                                        assert_eq!(**inner_callee, Expr::Identifier("str".to_string()));
+                                        assert_eq!(inner_args.len(), 1);
+                                        assert_eq!(inner_args[0].value, Expr::Identifier("__p0".to_string()));
+                                    }
+                                    other => panic!("expected str(__p0), got {other:?}"),
+                                }
+                                assert_eq!(args[1].value, Expr::Integer(5));
+                            }
+                            other => panic!("expected call expression in interpolation, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected f-string body, got {other:?}"),
+                }
+            }
+            other => panic!("expected single outer lambda, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fstring_placeholder_variants_in_map_lift_under_outer_lambda() {
+        for source in [
+            r#"[7].map("count:{format_zero_pad(str(_1), 5)}")"#,
+            r#"[7].map("x:{f(g(_1), h(_1 + 1))}")"#,
+            r#"[7].map("a:{one(_1)}")"#,
+            r#"[7].map("b:{_1 + 1}")"#,
+        ] {
+            let arg = parse_call_first_arg(source);
+            match arg {
+                Expr::Lambda { params, body, .. } => {
+                    assert_eq!(params.len(), 1, "expected 1 param for {source}");
+                    assert_eq!(params[0].name, "__p0", "expected __p0 for {source}");
+                    assert!(
+                        matches!(*body, Expr::FString { .. }),
+                        "expected f-string body for {source}, got {body:?}"
+                    );
+                    assert!(
+                        !contains_lambda(&body),
+                        "expected no nested lambda in body for {source}: {body:?}"
+                    );
+                }
+                other => panic!("expected single outer lambda for {source}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fstring_outside_higher_order_call_still_transforms_inner_map_placeholder() {
+        let mut parser = crate::Parser::new(r#"val s = "x:{xs.map(_1 * 2)}""#);
+        let module = parser.parse().expect("source should parse");
+        assert_eq!(module.items.len(), 1);
+        match &module.items[0] {
+            crate::ast::Node::Let(let_stmt) => match let_stmt.value.as_ref().unwrap() {
+                Expr::FString { parts, .. } => match &parts[1] {
+                    FStringPart::Expr(Expr::MethodCall { method, args, .. }) => {
+                        assert_eq!(method, "map");
+                        assert_eq!(args.len(), 1);
+                        assert!(
+                            matches!(args[0].value, Expr::Lambda { .. }),
+                            "inner .map(_1 * 2) outside HO call must remain a lambda, got {:?}",
+                            args[0].value
+                        );
+                    }
+                    other => panic!("expected interpolated xs.map(...), got {other:?}"),
+                },
+                other => panic!("expected f-string initializer, got {other:?}"),
+            },
+            other => panic!("expected let statement, got {other:?}"),
         }
     }
 }

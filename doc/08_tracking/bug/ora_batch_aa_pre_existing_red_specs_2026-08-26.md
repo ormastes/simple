@@ -11,7 +11,8 @@ specs' owning lanes.
 
 - Date: 2026-08-26
 - Discovered during: sspec-maintain modernization of `/tmp/sspec_census/ora_batch_aa`
-- Status: OPEN (one entry per spec; baseline proven by restoring the pre-edit
+- Status: OPEN (reopened 2026-12-23, vpclean-l1). Five of the six remaining specs fail; os_network gives no result. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+- Previous status: OPEN (one entry per spec; baseline proven by restoring the pre-edit
   working-copy content and re-running `bin/simple test <spec>`)
 
 Each spec below failed at its pre-edit baseline BEFORE any modernization edit.

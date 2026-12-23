@@ -3981,6 +3981,11 @@ fn returns_c_string(func_name: &str) -> bool {
 ///
 pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
     match func_name {
+        // Privilege-dropping spawn (runtime_privdrop_v1.c). Twin: 50.mir/text_extern_abi.spl.
+        "rt_privspawn_new_v1" | "rt_privcred_from_user_v1" => Some(&[0]),
+        "rt_privspawn_arg_v1" | "rt_privspawn_env_v1" => Some(&[1]),
+        "rt_privspawn_join_procs_v1" => Some(&[2]),
+
         // Cache authority text crosses the native ABI as pointer/length pairs.
         // Keep in sync with runtime_sffi.rs and 50.mir/text_extern_abi.spl.
         "rt_cache_host_open_root_v1" => Some(&[0]),

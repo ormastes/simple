@@ -1,7 +1,7 @@
 # `os.*` module JIT unresolved-symbol gate — root cause (2026-07-30)
 ## Closed for the seed 2026-11-05 (mirp2-E3 re-scope) — re-verified 2026-11-25
 
-- **Status:** wait-verify (2026-12-08 ARM64 audit; PR #8345 verified on rebuilt seed `f900ca27a82` with `SIMPLE_JIT_STRICT=1`; pure-Simple self-hosted binary verification remains pending).
+- **Status:** closed 2026-12-23: a native rc.78 build resolves the os.crypto symbols and gives the known BLAKE3 answers. Proof: `doc/08_tracking/evidence/rel100_c21f_stage4_rows_2026-12-23.md`. The pending notes below are history.
 
 Assignment: root-cause why every standalone probe against `os.crypto.*`
 triggers a module-wide "unresolved external symbol" JIT fallback,

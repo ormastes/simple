@@ -714,6 +714,22 @@ impl HirLowering:
             if method_msg != "":
                 self.warning(method_msg, span)
 
+    # Refuses a literal that `push`, `append`, `insert` or `extend` adds to an
+    # array whose element type cannot hold it.
+    me validate_added_element_literals(recv: HirExpr, method_name: text, args: [HirCallArg], span: Span):
+        val at = match method_name:
+            case "push" | "append" | "extend": 0
+            case "insert": 1
+            case _: return
+        if args.len() != at + 1:
+            return
+        val element = self.binding_receiver_element_type(recv.kind, span)
+        val slot = if method_name == "extend":
+            HirType(kind: HirTypeKind.Array(element, None), span: span)
+        else:
+            element
+        self.validate_contextual_integer_slot(args[at].value, slot)
+
     me flag_immutable_view_method_call(recv: HirExpr, method_name: text, resolution: MethodResolution, span: Span):
         if self.immutable_view_symbols.len() == 0:
             return
@@ -1711,7 +1727,9 @@ impl HirLowering:
                                         ()
                     self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t), hir_args, e.span, true)
                     self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
+                    self.validate_added_element_literals(mc_lowered_receiver, method_name_t, hir_args, e.span)
                     self.flag_immutable_receiver_method_call(mc_lowered_receiver, method_name_t, mc_resolution, hir_args, e.span)
+                    self.flag_captured_method_write(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
                     # Type `Dict<K,V>.keys()` as `[K]` and `.values()` as `[V]`
                     # while the freshly lowered receiver is still local. The
                     # pure-Simple layer had NO per-method result-type table at
@@ -2209,7 +2227,13 @@ impl HirLowering:
                         HirExprKind.Index(lowered_base, lowered_index)
 
             case ExprKind.NullCoalesce(left, right):
-                HirExprKind.NullCoalesce(self.lower_hir_expr(left), self.lower_hir_expr(right))
+                val coalesce_kind = HirExprKind.NullCoalesce(self.lower_hir_expr(left), self.lower_hir_expr(right))
+                # A narrow or u64 result carries its type: MIR sizes the merge
+                # slot by it, and the interpreter wraps and shifts by it.
+                val coalesce_type: HirType = self.binding_kind_type(coalesce_kind, e.span)
+                if hir_narrow_int_code(coalesce_type) != 0 or hir_type_is_u64(coalesce_type):
+                    return HirExpr(kind: coalesce_kind, has_type_: true, type_: coalesce_type, span: e.span)
+                coalesce_kind
 
             case ExprKind.ExistsCheck(base):
                 val checked = self.lower_hir_expr(base)
@@ -2325,6 +2349,20 @@ impl HirLowering:
                             self.check_char_condition(lowered_left)
                             self.check_char_condition(lowered_right)
                         case _: pass
+                    # `a ** b` on a bare `T`: integer and float power differ and
+                    # one generic body cannot tell which `T` it runs for
+                    # (decision 14). Refused here so every lane refuses.
+                    match hir_op:
+                        case HirBinOp.Pow:
+                            val pow_left_param = match self.binding_source_type(lowered_left).kind:
+                                case HirTypeKind.TypeParam(_, _): true
+                                case _: false
+                            val pow_right_param = match self.binding_source_type(lowered_right).kind:
+                                case HirTypeKind.TypeParam(_, _): true
+                                case _: false
+                            if pow_left_param or pow_right_param:
+                                self.error("E-HIR-GENERIC-POW: `**` on a value of a bare type parameter has no single meaning in a generic body; take a concrete type (`fn pw(a: i64, b: i64)`) or pass the operation in", e.span)
+                        case _: pass
                     self.check_char_int_binary(hir_op, lowered_left, lowered_right, e.span)
                     # A narrow result keeps its type, so the interpreter wraps
                     # it and a `val` bound to it has that type.
@@ -2374,11 +2412,15 @@ impl HirLowering:
                                 val is_div_mod = match hir_op:
                                     case HirBinOp.Div | HirBinOp.Mod: true
                                     case _: false
+                                # Kept as a backstop beside E-TYPE-MIXED-SIGN (type inference sees
+                                # inferred types too): inference does not run on every path. The
+                                # semantic check runs it only when lowering is clean, and callers
+                                # that lower to MIR directly never reach the typecheck gate.
                                 if is_div_mod:
                                     val signed_left = hir_type_is_signed_int(order_left_type) and not hir_is_plain_int_literal(lowered_left.kind)
                                     val signed_right = hir_type_is_signed_int(order_right_type) and not hir_is_plain_int_literal(lowered_right.kind)
                                     if signed_left or signed_right:
-                                        self.error("E-HIR-MIXED-SIGN-DIV: `/` and `%` between a signed integer and a u64 have no sound result for a negative value; cast one side (`x as u64` or `y as i64`)", e.span)
+                                        self.error("E-HIR-MIXED-SIGN-DIV: `/` and `%` between a signed integer and a u64 have no sound result for a negative value; cast one side (`len() as u64`, or `y as i64`)", e.span)
                                 # A plain literal beside a u64 is a u64.
                                 order_left = self.int_typed_operand_v1(lowered_left, if hir_is_plain_int_literal(lowered_left.kind): order_right_type else: order_left_type)
                                 order_right = self.int_typed_operand_v1(lowered_right, if hir_is_plain_int_literal(lowered_right.kind): order_left_type else: order_right_type)
@@ -2445,7 +2487,9 @@ impl HirLowering:
                     return enum_constructor
                 self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t), hir_args, e.span, true)
                 self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
+                self.validate_added_element_literals(lowered_method_receiver, method_name_t, hir_args, e.span)
                 self.flag_immutable_receiver_method_call(lowered_method_receiver, method_name_t, fallback_resolution, hir_args, e.span)
+                self.flag_captured_method_write(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
                 # Same Dict<K,V>.keys()/.values() typing as the pre-dispatch
                 # MethodCall arm above -- see the full rationale there. Both
                 # arms are patched because the discriminant-gated pre-dispatch
@@ -2562,6 +2606,11 @@ impl HirLowering:
                     case HirTypeKind.Error: ()
                     case _: lam_has_hint = lam_params_t.len() == 1
                 self.symbols.push_scope(ScopeKind.Function)
+                val enclosing_first_symbol_id = self.closure_first_symbol_id
+                val enclosing_strict_first_symbol_id = self.strict_closure_first_symbol_id
+                self.closure_first_symbol_id = self.symbols.next_symbol_id
+                if not e.colon_block:
+                    self.strict_closure_first_symbol_id = self.symbols.next_symbol_id
                 var hir_params: [HirParam] = []
                 # Cycle-161 (v22, 2026-10-18): NO for-in element rebind --
                 # the `val p: Param = raw_p` bind drew erased and the
@@ -2599,6 +2648,8 @@ impl HirLowering:
                 if val declared = lambda_return_type:
                     self.validate_contextual_integer_slot(hir_body, declared)
                 self.contextual_integer_return_type = enclosing_return_type
+                self.closure_first_symbol_id = enclosing_first_symbol_id
+                self.strict_closure_first_symbol_id = enclosing_strict_first_symbol_id
                 self.symbols.pop_scope()
                 self.written_any_unsafe_depth = enclosing_any_unsafe_depth
                 HirExprKind.Lambda(hir_params, hir_body, [])

@@ -1,0 +1,92 @@
+# @cover src/app/lsp/nogc_sync_mut/handlers/references.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/completion.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/verification.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/diagnostics.spl
+# @req REQ-SSPEC-UNIT
+"""
+# The LSP tree handlers return what they find
+
+Reproducer and prevention for
+`lsp_tree_handlers_drop_nodes_found_in_closure_2026-12-23`. Each handler
+collected nodes with a nested function that pushed into an array of the
+enclosing one. A closure captures by value, so the array stayed empty.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.lsp.nogc_sync_mut.handlers.references.{find_all_references}
+use app.lsp.nogc_sync_mut.handlers.completion.{collect_symbols}
+use app.lsp.nogc_sync_mut.handlers.verification.{VerifiedSymbol, find_io_calls_in_symbol, find_verified_symbols}
+use app.lsp.nogc_sync_mut.handlers.diagnostics.{find_error_nodes}
+
+struct Span:
+    start_line: i64
+    start_column: i64
+    end_line: i64
+    end_column: i64
+
+struct Node:
+    kind: text
+    text: text
+    span: Span
+    children: [i64]
+    fields: Dict<text, i64>
+    has_error: bool
+
+struct Tree:
+    arena: Dict<i64, Node>
+    root_node: i64
+
+fn tw_node(line: i64, kind: text, name: text, children: [i64], fields: Dict<text, i64>) -> Node:
+    Node(kind: kind, text: name, span: Span(start_line: line, start_column: 0, end_line: line, end_column: 9), children: children, fields: fields, has_error: false)
+
+fn tw_tree() -> Tree:
+    """fn area(...) calls `side` and `print`; `var side`; `@verify class Shape`; one ERROR."""
+    var arena: Dict<i64, Node> = {}
+    arena[0] = tw_node(0, "module", "", [1, 5, 8, 10], {})
+    arena[1] = tw_node(1, "function_def", "", [2, 3], {"name": 2})
+    arena[2] = tw_node(1, "identifier", "area", [], {})
+    arena[3] = tw_node(2, "call", "", [4, 11], {"function": 4})
+    arena[4] = tw_node(2, "identifier", "print", [], {})
+    arena[5] = tw_node(4, "let_stmt", "", [6, 7], {"pattern": 6})
+    arena[6] = tw_node(4, "identifier", "side", [], {})
+    arena[7] = tw_node(5, "ERROR", "", [], {})
+    arena[8] = tw_node(6, "class_def", "", [9, 12], {"name": 9})
+    arena[9] = tw_node(6, "identifier", "Shape", [], {})
+    arena[10] = tw_node(7, "identifier", "side", [], {})
+    arena[11] = tw_node(3, "identifier", "side", [], {})
+    arena[12] = tw_node(6, "decorator", "@verify", [], {})
+    Tree(arena: arena, root_node: 0)
+
+describe "LSP tree handlers":
+    it "finds every reference in source order":
+        step("Find `side`, used on lines 3, 4 and 7")
+        var lines = ""
+        for reference in find_all_references(tw_tree(), "side", true):
+            lines = lines + "{reference.span.start_line} "
+        expect(lines).to_equal("3 4 7 ")
+
+    it "offers the functions, variables and classes of the file":
+        step("Collect completion symbols")
+        var labels = ""
+        for item in collect_symbols(tw_tree()):
+            labels = labels + item.label + " "
+        expect(labels).to_equal("area side Shape ")
+
+    it "reports the error nodes":
+        step("Find ERROR nodes")
+        val errors = find_error_nodes(tw_tree())
+        expect(errors.len()).to_equal(1)
+        expect(errors[0].span.start_line).to_equal(5)
+
+    it "finds the IO calls":
+        step("Look for a call of an IO function")
+        val symbol = VerifiedSymbol.new("area", "function", Span(start_line: 1, start_column: 0, end_line: 3, end_column: 9))
+        val calls = find_io_calls_in_symbol(tw_tree(), symbol)
+        expect(calls.len()).to_equal(1)
+        expect(calls[0].span.start_line).to_equal(2)
+
+    it "finds the verified symbols":
+        step("Collect symbols that carry @verify")
+        val symbols = find_verified_symbols(tw_tree())
+        expect(symbols.len()).to_equal(1)
+        expect(symbols[0].name).to_equal("Shape")

@@ -20032,7 +20032,12 @@ static int rt_http_append(char** dst, size_t* len, size_t* cap,
     return 1;
 }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#define rt_http_strncasecmp _strnicmp
+#else
+#define rt_http_strncasecmp strncasecmp
+#endif
+
 static const char* rt_http_header_end(const uint8_t* data, size_t len) {
     if (!data || len < 4) return NULL;
     for (size_t i = 0; i + 4 <= len; i++) {
@@ -20049,7 +20054,7 @@ static int rt_http_has_header(const char* headers, size_t len, const char* name)
         const char* next = strstr(line, "\r\n");
         if (!next || next > end) next = end;
         if ((size_t)(next - line) > name_len &&
-            strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') return 1;
+            rt_http_strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') return 1;
         line = next < end ? next + 2 : end;
     }
     return 0;
@@ -20068,7 +20073,7 @@ static int simple_http_response_transfer_coding(const char* headers, size_t len)
         const char* next = strstr(line, "\r\n");
         if (!next || next > end) next = end;
         if ((size_t)(next - line) > name_len &&
-            strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
+            rt_http_strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
             present = 1;
             const char* value = line + name_len + 1;
             while (value < next) {
@@ -20080,7 +20085,7 @@ static int simple_http_response_transfer_coding(const char* headers, size_t len)
                 /* RFC 9110 5.6.1.2 permits empty list elements. */
                 if (value < token_end) {
                     if ((size_t)(token_end - value) != 7 ||
-                        strncasecmp(value, "chunked", 7) != 0) return -2;
+                        rt_http_strncasecmp(value, "chunked", 7) != 0) return -2;
                     if (++chunked > 1) return -1;
                 }
                 value = separator < next ? separator + 1 : next;
@@ -20098,7 +20103,7 @@ static int64_t rt_http_content_length(const char* headers, size_t len) {
     while (line < end) {
         const char* next = strstr(line, "\r\n");
         if (!next || next > end) next = end;
-        if ((size_t)(next - line) >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
+        if ((size_t)(next - line) >= 15 && rt_http_strncasecmp(line, "Content-Length:", 15) == 0) {
             const char* value = line + 15;
             while (value < next && (*value == ' ' || *value == '\t')) value++;
             if (value == next || *value < '0' || *value > '9') return -2;
@@ -20173,7 +20178,6 @@ static int rt_http_decode_chunked(const uint8_t* src, size_t src_len,
     /* Exhausting the input after a data chunk is not a last-chunk. */
     free(result); return 0;
 }
-#endif /* !_WIN32 response parsing helpers */
 
 static int rt_http_token_char(unsigned char value) {
     return ('0' <= value && value <= '9') || ('A' <= value && value <= 'Z') ||
@@ -20269,7 +20273,13 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     int fd = -1;
     for (struct addrinfo* item = results; item; item = item->ai_next) {
         if (deadline_ms != 0 && rt_http_remaining_ms(deadline_ms) == 0) break;
+        /* Close-on-exec: a child started during the request must not hold it. */
+#if defined(SOCK_CLOEXEC)
+        fd = socket(item->ai_family, item->ai_socktype | SOCK_CLOEXEC, item->ai_protocol);
+#else
         fd = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+        if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
         if (fd < 0) continue;
         if (deadline_ms != 0) {
             int flags = fcntl(fd, F_GETFL, 0);
@@ -20484,6 +20494,438 @@ static int rt_http_win_timeout(int64_t deadline_ms) {
 
 #include "platform/runtime_http_win_async_private.h"
 
+/* WinHttpOpenRequest always canonicalizes dot-segments in the request-target
+ * (even with WINHTTP_FLAG_ESCAPE_DISABLE). Detect dot-segments in the path
+ * component of an http:// URL so they can be sent verbatim over Winsock2. */
+static int rt_http_win_path_has_dot_segment(const char* url) {
+    const char* authority = url + 7; /* caller verified strncmp(url, "http://", 7) == 0 */
+    const char* target = strpbrk(authority, "/?#");
+    if (!target || *target != '/') return 0;
+    const char* path_end = strpbrk(target, "?#");
+    if (!path_end) path_end = target + strlen(target);
+    for (const char* p = target; p < path_end; p++) {
+        if (*p != '/') continue;
+        size_t rem = (size_t)(path_end - p);
+        if (rem >= 4 && memcmp(p, "/../", 4) == 0) return 1;
+        if (rem >= 3 && memcmp(p, "/./", 3) == 0) return 1;
+        if (rem == 3 && memcmp(p, "/..", 3) == 0) return 1;
+        if (rem == 2 && memcmp(p, "/.", 2) == 0) return 1;
+    }
+    return 0;
+}
+
+static int rt_http_win_sock_remaining_ms(int64_t deadline_ms) {
+    if (deadline_ms == 0) return -1;
+    int64_t left = deadline_ms - rt_time_now_monotonic_ms();
+    if (left <= 0) return 0;
+    return left > INT_MAX ? INT_MAX : (int)left;
+}
+
+static int rt_http_win_sock_wait(SOCKET sock, int for_write, int64_t deadline_ms) {
+    int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (rem == 0) return 0;
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(sock, &set);
+    struct timeval tv;
+    struct timeval* tvp = NULL;
+    if (rem > 0) {
+        tv.tv_sec = rem / 1000;
+        tv.tv_usec = (rem % 1000) * 1000;
+        tvp = &tv;
+    }
+    int r = for_write ? select(0, NULL, &set, NULL, tvp)
+                      : select(0, &set, NULL, NULL, tvp);
+    return r > 0;
+}
+
+/* On Winsock2, a failed nonblocking connect() reports via exceptfds, not writefds. */
+static int rt_http_win_sock_wait_connect(SOCKET sock, int64_t deadline_ms) {
+    int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (rem == 0) return 0;
+    fd_set wset, errset;
+    FD_ZERO(&wset);
+    FD_ZERO(&errset);
+    FD_SET(sock, &wset);
+    FD_SET(sock, &errset);
+    struct timeval tv;
+    struct timeval* tvp = NULL;
+    if (rem > 0) {
+        tv.tv_sec = rem / 1000;
+        tv.tv_usec = (rem % 1000) * 1000;
+        tvp = &tv;
+    }
+    int r = select(0, NULL, &wset, &errset, tvp);
+    return r > 0 && (FD_ISSET(sock, &wset) || FD_ISSET(sock, &errset));
+}
+
+static int rt_http_win_sock_set_timeout(SOCKET sock, int64_t deadline_ms) {
+    int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (deadline_ms != 0 && rem == 0) return 0;
+    DWORD tv = rem > 0 ? (DWORD)rem : 0;
+    (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, (int)sizeof(tv));
+    (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, (int)sizeof(tv));
+    return 1;
+}
+
+static int rt_http_win_sock_send_all(SOCKET sock, const void* data, size_t len,
+                                     int64_t deadline_ms, int* timed_out) {
+    const char* ptr = (const char*)data;
+    while (len > 0) {
+        if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 1, deadline_ms)) {
+            *timed_out = 1;
+            return 0;
+        }
+        if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+            *timed_out = 1;
+            return 0;
+        }
+        int chunk = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
+        int sent = send(sock, ptr, chunk, 0);
+        if (sent == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAETIMEDOUT) *timed_out = 1;
+            return 0;
+        }
+        if (sent <= 0) return 0;
+        ptr += (size_t)sent;
+        len -= (size_t)sent;
+    }
+    return 1;
+}
+
+/* Verbatim request-target HTTP/1.1 client over Winsock2 for plain http:// URLs
+ * whose path contains dot-segments, reusing the shared framing parser above. */
+static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCoreArray* headers,
+                           const uint8_t* body, size_t body_len, int64_t deadline_ms,
+                           size_t max_response_body, DWORD max_raw_header_bytes,
+                           const char* connect_address,
+                           int64_t* status_out,
+                           uint8_t** body_out, size_t* body_len_out,
+                           uint8_t** reason_out, size_t* reason_len_out,
+                           uint8_t** headers_out, size_t* headers_len_out,
+                           char* error, size_t error_cap) {
+    int ok = 0, wsa_started = 0;
+    SOCKET sock = INVALID_SOCKET;
+    struct addrinfo* results = NULL;
+    char* host_port = NULL;
+    char* host = NULL;
+    char* req_target = NULL;
+    char* header_block = NULL; size_t header_block_len = 0, header_block_cap = 0;
+    char* request = NULL; size_t request_len = 0, request_cap = 0;
+    uint8_t* response = NULL;
+    uint8_t* reason_copy = NULL; size_t status_reason_len = 0;
+    uint8_t* headers_copy = NULL; size_t header_len = 0;
+
+    const char* authority = url + 7;
+    const char* target = strpbrk(authority, "/?#");
+    const char* authority_end = target ? target : authority + strlen(authority);
+    if (authority_end == authority) { snprintf(error, error_cap, "HTTP URL has no host"); goto done; }
+    size_t authority_len = (size_t)(authority_end - authority);
+    host_port = (char*)rt_observed_malloc_v1(authority_len + 1);
+    host = (char*)rt_observed_malloc_v1(authority_len + 1);
+    if (!host_port || !host) { snprintf(error, error_cap, "out of memory"); goto done; }
+    memcpy(host_port, authority, authority_len); host_port[authority_len] = '\0';
+    memcpy(host, authority, authority_len); host[authority_len] = '\0';
+    int port = 80;
+    if (host[0] == '[') {
+        char* rbr = strchr(host, ']');
+        if (!rbr || (rbr[1] != '\0' && rbr[1] != ':')) {
+            snprintf(error, error_cap, "invalid HTTP host"); goto done;
+        }
+        if (rbr[1] == ':') {
+            if (rbr[2] == '\0') { snprintf(error, error_cap, "invalid HTTP port"); goto done; }
+            char* endp = NULL; long parsed = strtol(rbr + 2, &endp, 10);
+            if (*endp != '\0' || parsed < 1 || parsed > 65535) {
+                snprintf(error, error_cap, "invalid HTTP port"); goto done;
+            }
+            port = (int)parsed;
+        }
+        *rbr = '\0';
+        memmove(host, host + 1, strlen(host + 1) + 1);
+    } else {
+        char* colon = strrchr(host, ':');
+        if (colon && colon[1] != '\0') {
+            char* endp = NULL; long parsed = strtol(colon + 1, &endp, 10);
+            if (*endp != '\0' || parsed < 1 || parsed > 65535) {
+                snprintf(error, error_cap, "invalid HTTP port"); goto done;
+            }
+            *colon = '\0';
+            port = (int)parsed;
+        }
+    }
+    if (!host[0]) { snprintf(error, error_cap, "HTTP URL has no host"); goto done; }
+
+    /* Strip URL fragment (#...) while preserving path and query verbatim. */
+    if (!target || target[0] == '#') {
+        req_target = (char*)rt_observed_malloc_v1(2);
+        if (!req_target) { snprintf(error, error_cap, "out of memory"); goto done; }
+        req_target[0] = '/'; req_target[1] = '\0';
+    } else {
+        const char* frag = strchr(target, '#');
+        size_t tlen = frag ? (size_t)(frag - target) : strlen(target);
+        size_t prefix = (target[0] == '?') ? 1 : 0;
+        req_target = (char*)rt_observed_malloc_v1(prefix + tlen + 1);
+        if (!req_target) { snprintf(error, error_cap, "out of memory"); goto done; }
+        if (prefix) req_target[0] = '/';
+        memcpy(req_target + prefix, target, tlen);
+        req_target[prefix + tlen] = '\0';
+    }
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        snprintf(error, error_cap, "HTTP socket init failed"); goto done;
+    }
+    wsa_started = 1;
+
+    char port_text[8];
+    snprintf(port_text, sizeof(port_text), "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    const char* resolve_host = (connect_address && connect_address[0]) ? connect_address : host;
+    if (getaddrinfo(resolve_host, port_text, &hints, &results) != 0) {
+        snprintf(error, error_cap, "HTTP host lookup failed"); goto done;
+    }
+    int timed_out = 0;
+    for (struct addrinfo* item = results; item; item = item->ai_next) {
+        if (deadline_ms != 0 && rt_http_win_sock_remaining_ms(deadline_ms) == 0) {
+            timed_out = 1; break;
+        }
+        sock = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+        if (sock == INVALID_SOCKET) continue;
+        if (deadline_ms != 0) {
+            u_long nb = 1;
+            if (ioctlsocket(sock, FIONBIO, &nb) != 0) {
+                closesocket(sock); sock = INVALID_SOCKET; continue;
+            }
+        }
+        int connected = connect(sock, item->ai_addr, (int)item->ai_addrlen) == 0;
+        if (!connected && deadline_ms != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (rt_http_win_sock_wait_connect(sock, deadline_ms)) {
+                int so_err = 0; int so_len = (int)sizeof(so_err);
+                connected = getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) == 0 && so_err == 0;
+                if (!connected && so_err == WSAETIMEDOUT) timed_out = 1;
+            } else {
+                timed_out = 1;
+            }
+        }
+        if (connected) {
+            if (deadline_ms != 0) {
+                u_long nb = 0;
+                (void)ioctlsocket(sock, FIONBIO, &nb);
+            }
+            break;
+        }
+        closesocket(sock); sock = INVALID_SOCKET;
+    }
+    freeaddrinfo(results); results = NULL;
+    if (sock == INVALID_SOCKET) {
+        snprintf(error, error_cap, timed_out ? "HTTP request timed out" : "HTTP connection failed");
+        goto done;
+    }
+    if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+        snprintf(error, error_cap, "HTTP request timed out");
+        goto done;
+    }
+
+    if (headers) {
+        for (int64_t i = 0; i < headers->len; i++) {
+            RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
+            if (!header || memchr(header->data, '\r', header->len) || memchr(header->data, '\n', header->len)) continue;
+            if (!rt_http_append(&header_block, &header_block_len, &header_block_cap, header->data, header->len) ||
+                !rt_http_append(&header_block, &header_block_len, &header_block_cap, "\r\n", 2)) {
+                snprintf(error, error_cap, "out of memory"); goto done;
+            }
+        }
+    }
+    if (!rt_http_append(&request, &request_len, &request_cap, method, strlen(method)) ||
+        !rt_http_append(&request, &request_len, &request_cap, " ", 1) ||
+        !rt_http_append(&request, &request_len, &request_cap, req_target, strlen(req_target)) ||
+        !rt_http_append(&request, &request_len, &request_cap, " HTTP/1.1\r\n", 11)) {
+        snprintf(error, error_cap, "out of memory"); goto done;
+    }
+    if (!header_block || !rt_http_has_header(header_block, header_block_len, "Host")) {
+        if (!rt_http_append(&request, &request_len, &request_cap, "Host: ", 6) ||
+            !rt_http_append(&request, &request_len, &request_cap, host_port, strlen(host_port)) ||
+            !rt_http_append(&request, &request_len, &request_cap, "\r\n", 2)) {
+            snprintf(error, error_cap, "out of memory"); goto done;
+        }
+    }
+    if (!header_block || !rt_http_has_header(header_block, header_block_len, "Connection")) {
+        if (!rt_http_append(&request, &request_len, &request_cap, "Connection: close\r\n", 19)) {
+            snprintf(error, error_cap, "out of memory"); goto done;
+        }
+    }
+    if (header_block_len > 0 &&
+        !rt_http_append(&request, &request_len, &request_cap, header_block, header_block_len)) {
+        snprintf(error, error_cap, "out of memory"); goto done;
+    }
+    if (!rt_http_has_header(request, request_len, "Content-Length")) {
+        char cl_line[64];
+        int cl_len = snprintf(cl_line, sizeof(cl_line), "Content-Length: %zu\r\n", body_len);
+        if (cl_len <= 0 || (size_t)cl_len >= sizeof(cl_line) ||
+            !rt_http_append(&request, &request_len, &request_cap, cl_line, (size_t)cl_len)) {
+            snprintf(error, error_cap, "out of memory"); goto done;
+        }
+    }
+    if (!rt_http_append(&request, &request_len, &request_cap, "\r\n", 2)) {
+        snprintf(error, error_cap, "out of memory"); goto done;
+    }
+    timed_out = 0;
+    if (!rt_http_win_sock_send_all(sock, request, request_len, deadline_ms, &timed_out) ||
+        (body_len > 0 && !rt_http_win_sock_send_all(sock, body, body_len, deadline_ms, &timed_out))) {
+        snprintf(error, error_cap, timed_out ? "HTTP request timed out" : "HTTP request write failed");
+        goto done;
+    }
+
+    size_t max_total = ((size_t)max_raw_header_bytes <= SIZE_MAX - 4 &&
+                        max_response_body <= SIZE_MAX - (size_t)max_raw_header_bytes - 4)
+        ? (max_response_body + (size_t)max_raw_header_bytes + 4) : SIZE_MAX - 1;
+    size_t received = 0, capacity = max_total < 8192 ? max_total : 8192;
+    if (capacity < 1) capacity = 1;
+    response = (uint8_t*)rt_observed_malloc_v1(capacity + 1);
+    if (!response) { snprintf(error, error_cap, "out of memory"); goto done; }
+    for (;;) {
+        if (received == capacity) {
+            if (capacity >= max_total) {
+                if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 0, deadline_ms)) {
+                    snprintf(error, error_cap, "HTTP request timed out"); goto done;
+                }
+                if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+                    snprintf(error, error_cap, "HTTP request timed out"); goto done;
+                }
+                char extra = 0;
+                int probe = recv(sock, &extra, 1, 0);
+                if (probe == SOCKET_ERROR) {
+                    int werr = WSAGetLastError();
+                    snprintf(error, error_cap, werr == WSAETIMEDOUT ? "HTTP request timed out" : "HTTP response read failed");
+                    goto done;
+                }
+                if (probe == 0) break;
+                snprintf(error, error_cap, "HTTP response too large"); goto done;
+            }
+            size_t next = capacity > max_total / 2 ? max_total : capacity * 2;
+            uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(response, next + 1);
+            if (!grown) { snprintf(error, error_cap, "out of memory"); goto done; }
+            response = grown; capacity = next;
+        }
+        if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 0, deadline_ms)) {
+            snprintf(error, error_cap, "HTTP request timed out"); goto done;
+        }
+        if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+            snprintf(error, error_cap, "HTTP request timed out"); goto done;
+        }
+        size_t avail = capacity - received;
+        int want = avail > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)avail;
+        int n = recv(sock, (char*)response + received, want, 0);
+        if (n == SOCKET_ERROR) {
+            int werr = WSAGetLastError();
+            snprintf(error, error_cap, werr == WSAETIMEDOUT ? "HTTP request timed out" : "HTTP response read failed");
+            goto done;
+        }
+        if (n == 0) break;
+        received += (size_t)n;
+    }
+    closesocket(sock); sock = INVALID_SOCKET;
+    response[received] = '\0';
+
+    const char* header_end = rt_http_header_end(response, received);
+    if (!header_end) { snprintf(error, error_cap, "invalid HTTP response"); goto done; }
+    int status = 0;
+    if (sscanf((const char*)response, "HTTP/%*s %d", &status) != 1 || status < 100 || status > 999) {
+        snprintf(error, error_cap, "invalid HTTP status"); goto done;
+    }
+    const char* header_start = strchr((const char*)response, '\n');
+    if (!header_start || header_start >= header_end) {
+        snprintf(error, error_cap, "invalid HTTP headers"); goto done;
+    }
+    header_start++;
+    header_len = (size_t)(header_end - header_start);
+    const char* status_line_end = header_start - 1;
+    if ((reason_out && (size_t)(status_line_end - (const char*)response) > 8192) ||
+        (headers_out && header_len > (size_t)max_raw_header_bytes)) {
+        snprintf(error, error_cap, "HTTP response metadata too large"); goto done;
+    }
+    if (headers_out) {
+        size_t count = header_len > 0 ? 1 : 0;
+        for (size_t i = 0; i < header_len; i++) {
+            if (header_start[i] == '\n' && ++count > 1024) {
+                snprintf(error, error_cap, "too many HTTP response headers"); goto done;
+            }
+        }
+    }
+    if (reason_out) {
+        const char* sp1 = (const char*)memchr(response, ' ', (size_t)(status_line_end - (const char*)response));
+        const char* sp2 = sp1 ? (const char*)memchr(sp1 + 1, ' ', (size_t)(status_line_end - sp1 - 1)) : NULL;
+        if (sp2) {
+            const char* reason_start = sp2 + 1;
+            const char* reason_end = status_line_end;
+            if (reason_end > reason_start && reason_end[-1] == '\r') reason_end--;
+            status_reason_len = (size_t)(reason_end - reason_start);
+            if (status_reason_len > 0) {
+                reason_copy = (uint8_t*)rt_observed_malloc_v1(status_reason_len + 1);
+                if (!reason_copy) { snprintf(error, error_cap, "out of memory"); goto done; }
+                memcpy(reason_copy, reason_start, status_reason_len);
+                reason_copy[status_reason_len] = '\0';
+            }
+        }
+    }
+    if (headers_out && header_len > 0) {
+        headers_copy = (uint8_t*)rt_observed_malloc_v1(header_len + 1);
+        if (!headers_copy) { snprintf(error, error_cap, "out of memory"); goto done; }
+        memcpy(headers_copy, header_start, header_len);
+        headers_copy[header_len] = '\0';
+    }
+    const uint8_t* payload = (const uint8_t*)header_end + 4;
+    size_t payload_len = received - (size_t)(payload - response);
+    int transfer_coding = simple_http_response_transfer_coding(header_start, header_len);
+    if (transfer_coding != 0 && rt_http_has_header(header_start, header_len, "Content-Length")) {
+        snprintf(error, error_cap, "conflicting HTTP response framing"); goto done;
+    }
+    if (transfer_coding < 0) {
+        snprintf(error, error_cap, transfer_coding == -2 ?
+                 "unsupported HTTP transfer coding" : "invalid HTTP Transfer-Encoding"); goto done;
+    }
+    if (transfer_coding == 1) {
+        uint8_t* decoded = NULL; size_t decoded_len = 0;
+        if (!rt_http_decode_chunked(payload, payload_len, &decoded, &decoded_len)) {
+            snprintf(error, error_cap, "invalid chunked HTTP response"); goto done;
+        }
+        if (decoded_len > max_response_body) {
+            free(decoded); snprintf(error, error_cap, "HTTP response too large"); goto done;
+        }
+        free(response); response = decoded; payload_len = decoded_len;
+    } else {
+        int64_t declared = rt_http_content_length(header_start, header_len);
+        if (declared == -2) {
+            snprintf(error, error_cap, "invalid HTTP Content-Length"); goto done;
+        }
+        if (declared >= 0 && (uint64_t)declared > payload_len) {
+            snprintf(error, error_cap, "truncated HTTP response body"); goto done;
+        }
+        if (declared >= 0 && (uint64_t)declared < payload_len) payload_len = (size_t)declared;
+        if (payload_len > max_response_body) {
+            snprintf(error, error_cap, "HTTP response too large"); goto done;
+        }
+        memmove(response, payload, payload_len);
+        response[payload_len] = '\0';
+    }
+    *status_out = status;
+    *body_out = response; *body_len_out = payload_len; response = NULL;
+    if (reason_out) { *reason_out = reason_copy; reason_copy = NULL; }
+    if (reason_len_out) *reason_len_out = status_reason_len;
+    if (headers_out) { *headers_out = headers_copy; headers_copy = NULL; }
+    if (headers_len_out) *headers_len_out = header_len;
+    ok = 1;
+done:
+    if (results) freeaddrinfo(results);
+    if (sock != INVALID_SOCKET) closesocket(sock);
+    if (wsa_started) WSACleanup();
+    free(response); free(reason_copy); free(headers_copy);
+    free(request); free(header_block); free(req_target); free(host); free(host_port);
+    return ok;
+}
+
 /* Same contract as the POSIX rt_http_perform: http:// (and https:// with
  * WinHTTP's default certificate validation, never relaxed), no redirect
  * following, caller-supplied limits, exact binary bodies, overall deadline. */
@@ -20524,6 +20966,11 @@ static int rt_http_win_perform_internal_v1(const char* method, const char* url, 
         snprintf(error, error_cap, "native HTTP supports http:// and https:// only"); return 0;
     }
     if (body_len > (size_t)0xFFFFFFFFu) { snprintf(error, error_cap, "HTTP request body too large"); return 0; }
+    if (!secure && !retained && rt_http_win_path_has_dot_segment(url)) {
+        return rt_http_win_perform_raw_v1(method, url, headers, body, body_len, deadline_ms,
+            max_response_body, max_raw_header_bytes, connect_address, status_out, body_out, body_len_out,
+            reason_out, reason_len_out, headers_out, headers_len_out, error, error_cap);
+    }
 
     int ok = 0;
     HINTERNET session = NULL, connect = NULL, request = NULL;
@@ -23343,6 +23790,13 @@ static char* rt_core_write_shell_quoted(char* dst, const char* s) {
     return dst;
 }
 
+/* Most bytes rt_process_run takes from one stream of a child. More is an
+ * error: memory that runs out stops the whole program. */
+#ifndef RT_PROCESS_RUN_OUTPUT_LIMIT
+#define RT_PROCESS_RUN_OUTPUT_LIMIT ((size_t)256 * 1024 * 1024)
+#endif
+
+/* NULL with *out_len == SIZE_MAX when the stream holds more than the limit. */
 static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
     *out_len = 0;
     if (!stream) return NULL;
@@ -23352,14 +23806,19 @@ static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
     for (;;) {
         size_t avail = cap - len;
         if (avail <= 1) {
-            if (cap > SIZE_MAX / 2) rt_oom_panic("process output", SIZE_MAX);
-            cap *= 2;
+            /* One byte over the limit has to fit, and the closing NUL. */
+            cap = cap > RT_PROCESS_RUN_OUTPUT_LIMIT / 2 ? RT_PROCESS_RUN_OUTPUT_LIMIT + 2 : cap * 2;
             buf = (char*)rt_oom_realloc("process output", buf, cap);
             avail = cap - len;
         }
         size_t got = fread(buf + len, 1, avail - 1, stream);
         if (got == 0) break;
         len += got;
+        if (len > RT_PROCESS_RUN_OUTPUT_LIMIT) {
+            free(buf);
+            *out_len = SIZE_MAX;
+            return NULL;
+        }
     }
     buf[len] = '\0';
     *out_len = len;
@@ -23488,17 +23947,31 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
     *w = '\0';
 
     FILE* pipe = popen(full_command, "r");
+    int saved_errno = pipe ? 0 : errno;
     free(full_command);
     if (!pipe) {
         if (err_fd >= 0) unlink(err_path);
+        char err_msg[256];
+        int err_n = snprintf(err_msg, sizeof(err_msg), "process spawn failed: %s (errno=%d)", strerror(saved_errno), saved_errno);
+        size_t msg_len = (err_n > 0)
+            ? ((size_t)err_n < sizeof(err_msg) ? (size_t)err_n : sizeof(err_msg) - 1)
+            : 0;
         rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
-        rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
+        if (msg_len > 0) {
+            rt_array_push(result, rt_string_new((const uint8_t*)err_msg, msg_len));
+        } else {
+            rt_array_push(result, rt_string_new((const uint8_t*)"process spawn failed", 20));
+        }
         rt_array_push(result, rt_value_int(-1));
         return result;
     }
 
     size_t stdout_len = 0;
     char* stdout_buf = rt_slurp_stream_bytes(pipe, &stdout_len);
+    /* Past the limit the pipe closes here with output unread, and the child
+     * ends with SIGPIPE at its next write. ponytail: a child that ignores
+     * SIGPIPE or writes no more is waited for until it ends by itself; popen
+     * gives no pid to kill. rt_process_run_bounded has one. */
     int status = pclose(pipe);
     int exit_code = status == -1 ? -1 : (status >> 8);
 
@@ -23511,6 +23984,16 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
             fclose(err_file);
         }
         unlink(err_path);
+    }
+
+    if (stdout_len == SIZE_MAX || stderr_len == SIZE_MAX) {
+        static const char message[] = "process output is larger than the limit";
+        free(stdout_buf);
+        free(stderr_buf);
+        rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
+        rt_array_push(result, rt_string_new((const uint8_t*)message, sizeof(message) - 1));
+        rt_array_push(result, rt_value_int(-1));
+        return result;
     }
 
     rt_array_push(result, rt_string_new((const uint8_t*)(stdout_buf ? stdout_buf : ""), (uint64_t)stdout_len));
@@ -25962,6 +26445,36 @@ static int ws_compat_fcntl(SOCKET s, int command, int argument) {
 #define MSG_NOSIGNAL 0
 #endif /* _WIN32 */
 
+/* Bug child_process_inherits_http_server_sockets_2026-12-23: every socket this
+ * section makes or accepts is close-on-exec from creation, so a child started
+ * while a server runs holds neither its listener nor its connections. Atomic
+ * where the OS can (SOCK_CLOEXEC, accept4). Where it cannot (macOS) a fork
+ * between the call and fcntl can still copy the descriptor. Windows socket
+ * handles are not changed here. */
+static int rt_io_socket_cloexec(int af, int type) {
+#if !defined(_WIN32) && defined(SOCK_CLOEXEC)
+    return socket(af, type | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(af, type, 0);
+#if !defined(_WIN32)
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+#endif
+}
+
+static int rt_io_accept_cloexec(int listener, struct sockaddr* peer, socklen_t* length) {
+#if !defined(_WIN32) && defined(SOCK_CLOEXEC)
+    return accept4(listener, peer, length, SOCK_CLOEXEC);
+#else
+    int fd = (int)accept(listener, peer, length);
+#if !defined(_WIN32)
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+#endif
+}
+
 /* Socket address operands arrive in BOTH text conventions: a tagged
  * RtCoreString (seed, interpreter, and the compiler's boxed-text externs such
  * as rt_io_tcp_bind) or the bare char* the compiler's default extern text
@@ -26005,7 +26518,7 @@ static int rt_io_addr_arg(int64_t addr_val, struct sockaddr_in* sa) {
 
 /* socket(AF_INET, type) with SO_REUSEADDR bound to `sa`; -1 on any failure. */
 static int rt_io_socket_bind_reuse(int type, const struct sockaddr_in* sa) {
-    int fd = socket(AF_INET, type, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, type);
     if (fd < 0) return -1;
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -26044,18 +26557,30 @@ static void rt_io_recv_buffer_fit(RtCoreArray* ca, int64_t n) {
     ca->cap = fit;
 }
 
-static int64_t rt_make_addr_string(struct sockaddr_in* sa) {
-    char ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
+/* "1.2.3.4:80" or "[::1]:80", as the Rust runtime writes it. A socket that the
+ * program inherits or is handed can be an IPv6 one. nil for other families. */
+static int64_t rt_make_addr_string(const struct sockaddr_storage* sa) {
+    char ip[INET6_ADDRSTRLEN];
     char buf[80];
-    int n = snprintf(buf, sizeof(buf), "%s:%d", ip, ntohs(sa->sin_port));
+    int n;
+    if (sa->ss_family == AF_INET6) {
+        const struct sockaddr_in6* six = (const struct sockaddr_in6*)sa;
+        inet_ntop(AF_INET6, &six->sin6_addr, ip, sizeof(ip));
+        n = snprintf(buf, sizeof(buf), "[%s]:%d", ip, ntohs(six->sin6_port));
+    } else if (sa->ss_family == AF_INET) {
+        const struct sockaddr_in* four = (const struct sockaddr_in*)sa;
+        inet_ntop(AF_INET, &four->sin_addr, ip, sizeof(ip));
+        n = snprintf(buf, sizeof(buf), "%s:%d", ip, ntohs(four->sin_port));
+    } else {
+        return rt_core_nil();
+    }
     return rt_string_new((const uint8_t*)buf, (uint64_t)n);
 }
 
 int64_t rt_io_tcp_socket_create(int64_t family) {
     if (family != 0 && family != 1) return -1;
     int af = family == 1 ? AF_INET6 : AF_INET;
-    return (int64_t)socket(af, SOCK_STREAM, 0);
+    return (int64_t)rt_io_socket_cloexec(af, SOCK_STREAM);
 }
 
 int64_t rt_io_tcp_bind(int64_t addr_val) {
@@ -26083,7 +26608,7 @@ bool rt_io_tcp_listen(int64_t fd, int64_t backlog) {
 int64_t rt_io_tcp_accept(int64_t fd) {
     struct sockaddr_in cl;
     socklen_t len = sizeof(cl);
-    return (int64_t)accept((int)fd, (struct sockaddr*)&cl, &len);
+    return (int64_t)rt_io_accept_cloexec((int)fd, (struct sockaddr*)&cl, &len);
 }
 
 int64_t rt_io_tcp_accept_timeout(int64_t fd, int64_t ms) {
@@ -26098,7 +26623,7 @@ int64_t rt_io_tcp_accept_timeout(int64_t fd, int64_t ms) {
 int64_t rt_io_tcp_connect(int64_t addr_val) {
     struct sockaddr_in sa;
     if (rt_io_addr_arg(addr_val, &sa) < 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) return -1;
     if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
     return (int64_t)fd;
@@ -26108,7 +26633,7 @@ int64_t rt_io_tcp_connect_timeout(int64_t addr_val, int64_t ms) {
     if (ms <= 0) return -1;
     struct sockaddr_in socket_address;
     if (rt_io_addr_arg(addr_val, &socket_address) < 0) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) return -1;
     int original_flags = fcntl(fd, F_GETFL, 0);
     if (original_flags < 0 || fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
@@ -26447,14 +26972,14 @@ bool rt_io_tcp_close(int64_t fd) {
 }
 
 int64_t rt_io_tcp_local_addr(int64_t fd) {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
     socklen_t len = sizeof(sa);
     if (getsockname((int)fd, (struct sockaddr*)&sa, &len) < 0) return rt_core_nil();
     return rt_make_addr_string(&sa);
 }
 
 int64_t rt_io_tcp_peer_addr(int64_t fd) {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
     socklen_t len = sizeof(sa);
     if (getpeername((int)fd, (struct sockaddr*)&sa, &len) < 0) return rt_core_nil();
     return rt_make_addr_string(&sa);
@@ -26638,7 +27163,7 @@ int64_t rt_io_udp_recv_from(int64_t fd, int64_t size) {
     RtCoreArray* ca;
     SplArray* arr = rt_io_recv_buffer_new(size, &ca);
     if (!arr) return rt_core_nil();
-    struct sockaddr_in from;
+    struct sockaddr_storage from;
     socklen_t fromlen = sizeof(from);
     ssize_t n = recvfrom((int)fd, ca->data, (size_t)size, 0, (struct sockaddr*)&from, &fromlen);
     if (n < 0) {
@@ -27793,8 +28318,15 @@ int64_t rt_write_u32s_to_raw(int64_t ptr, int64_t values) {
     len = rt_array_len(a);
     if (len <= 0) return 0;
     dst = (uint32_t*)(uintptr_t)ptr;
-    for (i = 0; i < len; i++) {
-        dst[i] = (uint32_t)spl_core_array_elem_as_int(ca, rt_array_get(a, i));
+    if (!ca->data) return 0;
+    /* `ca` is validated once above; rt_array_get would re-validate the header
+     * for every element (17 ns/px, 145 ms for one 3840x2160 upload). */
+    if (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        const uint8_t* bytes = (const uint8_t*)ca->data;
+        for (i = 0; i < len; i++) dst[i] = bytes[i];
+    } else {
+        const int64_t* slots = (const int64_t*)ca->data;
+        for (i = 0; i < len; i++) dst[i] = (uint32_t)spl_core_array_elem_as_int(ca, slots[i]);
     }
     return len;
 }

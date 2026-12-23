@@ -947,6 +947,34 @@ impl Lowerer {
         module_path.segments.is_empty() && matches!(target, ImportTarget::Group(_) | ImportTarget::Glob)
     }
 
+    /// The file of the module that module import `recv` names, when that
+    /// module declares a struct or class called `member`.
+    pub(super) fn module_import_type_file(&mut self, recv: &str, member: &str) -> Option<PathBuf> {
+        if !self.module_import_type_names.contains_key(recv) {
+            let found = (|| {
+                let module = self.module_import_paths.get(recv)?;
+                let (resolver, current_file) = (self.module_resolver.as_ref()?, self.current_file.as_ref()?);
+                let resolved = self
+                    .resolve_imported_module_path(resolver, current_file, module, &ImportTarget::Glob)
+                    .ok()?;
+                let ast = parsed_imported_module(&resolved.path)?;
+                let names: HashSet<String> = ast
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Node::Class(c) => Some(c.name.clone()),
+                        Node::Struct(s) => Some(s.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                Some((resolved.path, names))
+            })();
+            self.module_import_type_names.insert(recv.to_string(), found);
+        }
+        let (file, names) = self.module_import_type_names.get(recv)?.as_ref()?;
+        names.contains(member).then(|| file.clone())
+    }
+
     fn resolve_imported_module_path(
         &self,
         resolver: &crate::module_resolver::ModuleResolver,
@@ -1437,7 +1465,7 @@ impl Lowerer {
             let found = self
                 .enum_loads
                 .get(import_key)
-                .and_then(|loads| loads.iter().rev().find(|(loaded, _, _)| *loaded == name))
+                .and_then(|loads| loads.iter().rev().find(|(loaded, ..)| *loaded == name))
                 .map(|(_, ty, file)| (ty.clone(), file.clone()));
             if let Some((ty, file)) = found {
                 self.module.types.update_named(name.clone(), ty);
@@ -1510,6 +1538,7 @@ impl Lowerer {
                 Node::Enum(enum_def) => {
                     if self.should_import_symbol(&enum_def.name, target) && self.claim_imported_enum_name(&enum_def.name, declaration_file) {
                         self.record_imported_method_names(&enum_def.name, &enum_def.methods, items, &own_consts, Some(declaration_file));
+                        self.record_enum_payload_field_names(enum_def);
                         let variants = enum_def
                             .variants
                             .iter()
@@ -2034,6 +2063,7 @@ impl Lowerer {
                             }
                         }
                         Node::Enum(enum_def) if enum_def.name == *name => {
+                            self.record_enum_payload_field_names(enum_def);
                             let variants = enum_def
                                 .variants
                                 .iter()
@@ -2353,6 +2383,15 @@ impl Lowerer {
         for item in items {
             match item {
                 Node::UseStmt(use_stmt) => {
+                    if let ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } = &use_stmt.target {
+                        let exposed = match &use_stmt.target {
+                            ImportTarget::Aliased { alias, .. } => alias,
+                            _ => name,
+                        };
+                        if let Some(module) = Self::resolve_import_target_module_path(&use_stmt.path, &use_stmt.target) {
+                            self.module_import_paths.insert(exposed.clone(), module);
+                        }
+                    }
                     let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
                 }
                 Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {

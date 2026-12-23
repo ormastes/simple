@@ -1,16 +1,17 @@
 use std.spec.{describe, it, expect}
 use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
 use compiler.mir._MirLowering.module_lowering.*
 
-fn copy_function_mir(source: text, target: text) -> text:
+fn copy_function_mir(source: text, target: text, triple: text = "x86_64-unknown-linux-gnu") -> text:
     val ast = parse_full_frontend(source, "typed_array_copy.spl", "typed_array_copy.spl", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename("typed_array_copy.spl")
     val hir = hir_lowering.lower_module(ast)
-    var mir_lowering = MirLowering.new(hir.symbols)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from(triple, "x86_64", "linux", "llvm", -1))
     val mir = mir_lowering.lower_module(hir)
     var serialized = ""
     for error in hir_lowering.errors:
@@ -23,9 +24,18 @@ fn copy_function_mir(source: text, target: text) -> text:
     serialized
 
 describe "typed byte-array value copy lowering":
-    it "normalizes packed byte reads before storing them in the copied generic array":
+    it "copies packed bytes as bytes on a hosted target":
+        for source in ["val copied = data", "val copied: [u8] = data"]:
+            val mir = copy_function_mir("fn copy_bytes(data: [u8]) -> [u8]:\n    {source}\n    copied\n", "copy_bytes")
+            expect(mir.contains("HIR_ERROR:")).to_equal(false)
+            expect(mir.contains("MIR_ERROR:")).to_equal(false)
+            expect(mir).to_contain("rt_array_copy")
+            expect(mir.contains("rt_value_int_wide")).to_equal(false)
+            expect(mir.contains("rt_array_push")).to_equal(false)
+
+    it "normalizes packed byte reads before storing them in the copied generic array, freestanding":
         val mir = copy_function_mir(
-            "fn copy_bytes(data: [u8]) -> [u8]:\n    val copied = data\n    copied\n", "copy_bytes")
+            "fn copy_bytes(data: [u8]) -> [u8]:\n    val copied = data\n    copied\n", "copy_bytes", "x86_64-unknown-none")
         expect(mir.contains("HIR_ERROR:")).to_equal(false)
         expect(mir.contains("MIR_ERROR:")).to_equal(false)
         expect(mir).to_contain("rt_bytes_u8_at")
@@ -33,10 +43,10 @@ describe "typed byte-array value copy lowering":
         expect(mir).to_contain("rt_array_push")
         expect(mir.contains("rt_array_get")).to_equal(false)
 
-    it "keeps the typed U8 read when binding to a typed destination":
+    it "keeps the typed U8 read when binding to a typed destination, freestanding":
         val mir = copy_function_mir(
             "fn copy_bytes_typed(data: [u8]) -> [u8]:\n    val source: [u8] = data\n    source\n",
-            "copy_bytes_typed")
+            "copy_bytes_typed", "x86_64-unknown-none")
         expect(mir.contains("HIR_ERROR:")).to_equal(false)
         expect(mir.contains("MIR_ERROR:")).to_equal(false)
         expect(mir).to_contain("rt_bytes_u8_at")

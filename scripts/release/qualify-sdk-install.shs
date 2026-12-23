@@ -366,6 +366,8 @@ fn main() -> i64:
     print "ok:{x}"
     0
 EOF
+      printf 'pub fn answer() -> i64:\n    42\n' > "$_tmp_work/work/g1/src/helper.spl"
+      printf 'use helper.{answer}\nuse std.common.string_core.{char_from_code_raw}\nfn main() -> i64:\n    print char_from_code_raw(answer())\n    0\n' > "$_tmp_work/work/g1/src/imports.spl"
       cat > "$_tmp_work/work/g1/fmt_sample.spl" <<'EOF'
 fn add(a: i64, b: i64) -> i64:
     a + b
@@ -378,12 +380,20 @@ EOF
 
       # 1b. check
       git_project_fixture "$_tmp_work/work/g1"
-      if (cd "$_tmp_work/work/g1" && "$_simple_cmd" check src/valid.spl) 2>&1; then
+      if (cd "$_tmp_work/work/g1" && "$_simple_cmd" check src/valid.spl && "$_simple_cmd" check src/imports.spl) 2>&1; then
         _g1_count=$((_g1_count + 1))
       else
         echo "FAIL: simple check failed on valid.spl"
         _g1_ok=0
       fi
+
+      printf 'use helper.{absent_name}\nfn main() -> i64:\n    absent_name()\n' > "$_tmp_work/work/g1/src/bad_import.spl"
+      _bad_out=$(cd "$_tmp_work/work/g1" && "$_simple_cmd" check src/bad_import.spl 2>&1) && {
+        echo "FAIL: simple check accepted an import that does not exist"; echo "$_bad_out"; _g1_ok=0
+      }
+      printf '%s\n' "$_bad_out" | grep -Fq absent_name || {
+        echo "FAIL: simple check did not name the missing import"; echo "$_bad_out"; _g1_ok=0
+      }
 
       # 1c. fmt idempotence
       if "$_simple_cmd" fmt "$_tmp_work/work/g1/fmt_sample.spl" 2>&1; then
@@ -407,15 +417,11 @@ EOF
       if text_has_seed_banner "$_lint_out"; then
         echo "FAIL: lint emitted seed banner"
         _g1_ok=0
-      elif [ -z "$_lint_out" ]; then
-        if "$_simple_cmd" lint --help >/dev/null 2>&1; then
-          _g1_count=$((_g1_count + 1))
-        else
-          echo "FAIL: simple lint produced no output and --help failed"
-          _g1_ok=0
-        fi
-      else
+      elif printf '%s\n' "$_lint_out" | grep -Eq 'Lint passed|(warning|error|info|note|hint)\['; then
         _g1_count=$((_g1_count + 1))
+      else
+        echo "FAIL: simple lint gave no lint verdict or finding"
+        _g1_ok=0
       fi
 
       # 1e. doc smoke
@@ -427,7 +433,7 @@ EOF
       fi
 
       # 1f. doctor smoke
-      if "$_simple_cmd" spm doctor --dir "$_prefix" 2>&1 || "$_simple_cmd" doctor --help 2>&1; then
+      if "$_simple_cmd" spm doctor --dir "$_prefix" 2>&1; then
         _g1_count=$((_g1_count + 1))
       else
         echo "FAIL: simple doctor smoke failed"
@@ -712,7 +718,10 @@ EOF
         --scv-session "$_tmp_work/work/g3/scv-plan.sdn" 2>&1; then
         _out_sha2=""
         [ -f "$_tmp_work/work/g3/out2/out/main.out" ] && _out_sha2=$(host_sha256_file "$_tmp_work/work/g3/out2/out/main.out")
-        if [ -n "$_out_sha1" ] && [ -n "$_out_sha2" ] && [ "$_out_sha1" = "$_out_sha2" ]; then
+        if [ -z "$_out_sha1" ] || [ -z "$_out_sha2" ]; then
+          echo "FAIL: build runner left no main.out to compare"
+          _g3_ok=0
+        elif [ "$_out_sha1" = "$_out_sha2" ]; then
           echo "FAIL: edited input produced identical stale output"
           _g3_ok=0
         fi
@@ -837,7 +846,7 @@ EOF
       fi
 
       # 4b. Interpreter route explicitly
-      _int_out=$(in_g4 "$_simple_cmd" run "$_tmp_work/work/g4/src/hello.spl" 2>&1 || in_g4 "$_simple_cmd" -c 'print "hello-sdk"' 2>&1) || {
+      _int_out=$(in_g4 "$_simple_cmd" run "$_tmp_work/work/g4/src/hello.spl" 2>&1) || {
         echo "FAIL: interpreter execution failed"
         _g4_ok=0
       }
@@ -902,6 +911,10 @@ EOF
         _g5_ok=0
       }
       echo "$_tp_out"
+      printf '%s\n' "$_tp_out" | grep -Eq 'SPEC FILE VERDICT:.*pass_spec\.spl .*executed=1 passed=1 failed=0' || {
+        echo "FAIL: passing spec did not report 1 executed, 1 passed"
+        _g5_ok=0
+      }
       if text_has_seed_banner "$_tp_out"; then
         echo "FAIL: test runner emitted seed banner"
         _g5_ok=0
@@ -915,8 +928,8 @@ EOF
       if [ "$_tf_rc" -eq 0 ]; then
         echo "FAIL: intentionally failing spec exited 0"
         _g5_ok=0
-      elif [ -z "$_tf_out" ]; then
-        echo "FAIL: failing spec produced empty output"
+      elif ! printf '%s\n' "$_tf_out" | grep -Eq 'SPEC FILE VERDICT:.*fail_spec\.spl .*executed=1 passed=0 failed=1'; then
+        echo "FAIL: failing spec did not report 1 executed, 1 failed"
         _g5_ok=0
       else
         _g5_count=$((_g5_count + 1))
@@ -952,7 +965,7 @@ EOF
       _g6_count=$((_g6_count + 1))
 
       # Verify non-embedded component paths in SDK_INVENTORY.sdn exist in prefix
-      for _cf in cap_compiler cap_runtime_stdlib cap_build_runner cap_test_runner cap_spm; do
+      for _cf in cap_compiler cap_runtime_stdlib cap_build_runner cap_test_runner cap_spm cap_check_fmt_lint_doc; do
         _cv=$(sdn_field "$_inv" "$_cf")
         case "$_cv" in
           embedded:*) ;;
@@ -1057,9 +1070,9 @@ cmd=${1:-}
 case "$cmd" in
   --version) echo "Simple Language v1.0.0-rc.77"; exit 0 ;;
   --help) echo "Simple CLI"; exit 0 ;;
-  check) [ -f "${2:-}" ] && exit 0 || exit 1 ;;
+  check) [ "${2:-}" != src/bad_import.spl ] || { echo "error[E1002]: unresolved name: absent_name"; exit 1; }; [ -f "${2:-}" ] ;;
   fmt) exit 0 ;;
-  lint) echo "lint: note on ${2:-file}: unused binding"; exit 0 ;;
+  lint) echo "${2:-file}:1:1: warning[STUB001] unused binding"; exit 0 ;;
   doc|doc-coverage) echo "doc help"; exit 0 ;;
   doctor) echo "doctor ok"; exit 0 ;;
   spm)
@@ -1148,10 +1161,10 @@ fi
 spec=${1:-}
 [ -f "$spec" ] || { echo "missing spec"; exit 2; }
 if grep -Fq "fails intentionally" "$spec"; then
-  echo "FAIL: expected 2, got 3 (1 failed)" >&2
+  echo "SPEC FILE VERDICT: $spec outcome=ERROR declared>=1 executed=1 passed=0 failed=1" >&2
   exit 1
 fi
-echo "PASS: 1 passed, 0 failed"
+echo "SPEC FILE VERDICT: $spec outcome=OK declared>=1 executed=1 passed=1 failed=0"
 exit 0
 EOF
 

@@ -1,6 +1,6 @@
 # The self-hosted interpreter cuts `text[a:b]` by byte and ignores negative bounds
 
-**Status:** source fixed; open until a self-hosted binary with the fix has run the program below
+**Status:** VERIFICATION PENDING (P2). Fixed in source. The closure of 2026-12-23 is withdrawn: its Stage 2 receipt came from `run` of a compiler built by a stale seed. See the log of the row.
 **Date:** 2026-12-22
 
 `s[a:b]` on text is code points and `s.slice(a, b)` is bytes (owner decision 2026-11-13). Both reach the

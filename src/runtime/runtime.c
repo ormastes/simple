@@ -38,8 +38,6 @@
 #include "runtime_oom_private.h"
 #include "runtime_os_random_private.h"
 #include "runtime.h"
-/* The privilege drop provider belongs to this unity translation unit. */
-#include "runtime_privdrop_v1.c"
 #include "runtime_nonnull.h"
 #if defined(__APPLE__)
 #include <sys/stdio.h>
@@ -170,8 +168,6 @@ typedef long long ssize_t;
  * Runtime Configuration
  * ================================================================ */
 
-static bool spl_macro_trace_enabled = false;
-static bool spl_debug_mode_enabled = false;
 
 /* Failed-existence-probe counter: one body shared with runtime_native.c. */
 #include "runtime_file_exists_probe_impl.h"
@@ -194,22 +190,6 @@ int64_t rt_file_exists_probe_test_seed_counters(int64_t total, int64_t failed) {
     return rt_file_exists_probe_test_seed_counters_impl(total, failed);
 }
 #endif
-
-void rt_set_macro_trace(bool enabled) {
-    spl_macro_trace_enabled = enabled;
-}
-
-bool rt_is_macro_trace_enabled(void) {
-    return spl_macro_trace_enabled;
-}
-
-void rt_set_debug_mode(bool enabled) {
-    spl_debug_mode_enabled = enabled;
-}
-
-bool rt_is_debug_mode_enabled(void) {
-    return spl_debug_mode_enabled;
-}
 
 SPL_RUNTIME_NATIVE_TWIN bool rt_is_interpreter_runtime(void) {
     return false;
@@ -2405,16 +2385,10 @@ static int64_t rt_process_status_kib(const char* key) {
 int64_t rt_process_rss_kib(void) { return rt_process_status_kib("VmRSS:"); }
 int64_t rt_process_hwm_kib(void) { return rt_process_status_kib("VmHWM:"); }
 
-int64_t rt_file_stat(const uint8_t* path_ptr, uint64_t path_len) {
-    char path[RT_TEXT_PATH_MAX];
-    if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return 0;
-    struct stat st;
-    if (stat(path, &st) == 0) {
-        return (int64_t)st.st_mtime;
-    }
-    return 0;
-}
-
+/* rt_file_stat, rt_hostname, rt_unix_socket_connect and the debug mode flag:
+ * runtime_core_host_services.c, which both link lists take. The macro trace flag
+ * and rt_base64url_encode are there too, rt_wire_to_hex and rt_hex_to_wire in
+ * runtime_wire_hex.c. */
 typedef struct { struct stat st; } rt_stat_handle;
 
 int64_t rt_stat_open(const char* path) {
@@ -2968,7 +2942,7 @@ void spl_panic(const char* msg) {
         }
     }
 
-    exit(1);
+    rt_panic_exit();
 }
 
 /* ================================================================
@@ -3069,41 +3043,6 @@ int64_t rt_random_i64(void) {
     int64_t val = 0;
     if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;
-}
-
-/* ---- Base64url (RFC 4648 section 5) ---- */
-
-static const char b64url_enc_table[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/* Returns NULL for malformed arguments, size overflow, or allocation failure. */
-const char* rt_base64url_encode(const char* input, int64_t len) {
-    if (len < 0 || (!input && len != 0)) return NULL;
-    if (len == 0) return SPL_STRDUP("", "str");
-    size_t in_len = (size_t)len;
-    if (in_len > SIZE_MAX - 2) return NULL;
-    size_t groups = (in_len + 2) / 3;
-    if (groups > (SIZE_MAX - 1) / 4) return NULL;
-    size_t out_len = groups * 4;
-    char* out = (char*)SPL_MALLOC(out_len + 1, "str");
-    if (!out) return NULL;
-    size_t j = 0;
-    for (size_t i = 0; i < in_len; ) {
-        uint32_t a = (unsigned char)input[i++];
-        uint32_t b = (i < in_len) ? (unsigned char)input[i++] : 0;
-        uint32_t c = (i < in_len) ? (unsigned char)input[i++] : 0;
-        uint32_t triple = (a << 16) | (b << 8) | c;
-        out[j++] = b64url_enc_table[(triple >> 18) & 0x3F];
-        out[j++] = b64url_enc_table[(triple >> 12) & 0x3F];
-        out[j++] = b64url_enc_table[(triple >>  6) & 0x3F];
-        out[j++] = b64url_enc_table[(triple      ) & 0x3F];
-    }
-    /* Strip padding: no '=' in base64url (RFC 4648 section 5) */
-    size_t rem = in_len % 3;
-    if (rem == 1) j -= 2;
-    else if (rem == 2) j -= 1;
-    out[j] = '\0';
-    return out;
 }
 
 static int b64url_decode_char(char c) {
@@ -3712,8 +3651,10 @@ static int aes_gcm_decrypt_impl(const uint8_t* key, size_t key_len,
     return 0;
 }
 
-/* ---- rt_rsa_decrypt: stub without OpenSSL ---- */
-const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
+/* ---- rt_rsa_decrypt: stub without OpenSSL ----
+ * Weak, because this object comes before runtime_tls_hosted.o on the link line
+ * of the web server and the stub must not win over the real function. */
+SPL_RUNTIME_OWNER_TWIN const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
                                      const char* private_key_pem, int64_t pk_len,
                                      int64_t* out_len) {
     (void)ciphertext; (void)ct_len;
@@ -3723,7 +3664,7 @@ const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
     return SPL_STRDUP("", "str");
 }
 
-const char* rt_rsa_decrypt(const char* ciphertext, const char* private_key_pem) {
+SPL_RUNTIME_OWNER_TWIN const char* rt_rsa_decrypt(const char* ciphertext, const char* private_key_pem) {
     (void)ciphertext; (void)private_key_pem;
     fprintf(stderr, "rt_rsa_decrypt: OpenSSL not available, RSA decryption unsupported\n");
     return SPL_STRDUP("", "str");
@@ -3828,29 +3769,7 @@ const char* rt_aes_gcm_decrypt(const char* key, const char* iv,
  * ========================================================================= */
 
 
-/* Decode hex string to binary buffer.  Caller must free().  Sets *out_len. */
-static uint8_t* hex_decode(const char* hex, int64_t* out_len) {
-    if (!hex) { *out_len = 0; return NULL; }
-    size_t slen = strlen(hex);
-    if (slen % 2 != 0) { *out_len = 0; return NULL; }
-    size_t blen = slen / 2;
-    uint8_t* buf = (uint8_t*)rt_oom_malloc("hex", blen);
-    if (rt__shared_hex_decode_into(hex, blen, buf) != 0) { free(buf); *out_len = 0; return NULL; }
-    *out_len = (int64_t)blen;
-    return buf;
-}
-
-/* Encode binary buffer to hex string.  Caller must free(). */
-static char* hex_encode(const uint8_t* data, int64_t len) {
-    if (!data || len <= 0) {
-        char* empty = (char*)rt_oom_malloc("hex", 1);
-        empty[0] = '\0';
-        return empty;
-    }
-    char* hex = (char*)rt_oom_malloc("hex", (size_t)(len * 2 + 1));
-    rt__shared_hex_encode_into(data, (size_t)len, hex);
-    return hex;
-}
+#include "runtime_hex_alloc_private.h"
 
 const char* rt_aes_gcm_encrypt_hex(const char* key_hex, const char* iv_hex,
                                     const char* plaintext_hex, const char* aad_hex) {
@@ -3896,33 +3815,6 @@ const char* rt_aes_gcm_decrypt_hex(const char* key_hex, const char* iv_hex,
     if (!pt_raw) return NULL;
     char* result = hex_encode((const uint8_t*)pt_raw, pt_len);
     return result;
-}
-
-/* Convert wire text (may contain NUL) to hex string, given explicit length. */
-const char* rt_wire_to_hex(const char* wire, int64_t wire_len) {
-    if (!wire || wire_len <= 0) {
-        char* empty = (char*)rt_oom_malloc("hex", 1);
-        empty[0] = '\0';
-        return SIMPLE_RT_NONNULL("rt_wire_to_hex", empty);
-    }
-    return SIMPLE_RT_NONNULL("rt_wire_to_hex", hex_encode((const uint8_t*)wire, wire_len));
-}
-
-/* Convert hex string back to wire text (binary, may contain NUL).
- * Returns a NUL-terminated buffer but the logical length is strlen(hex)/2.
- * The caller can pass the result to _with_len functions using that length. */
-const char* rt_hex_to_wire(const char* hex_str) {
-    int64_t len;
-    uint8_t* buf = hex_decode(hex_str, &len);
-    if (!buf) {
-        char* empty = (char*)rt_oom_malloc("hex", 1);
-        empty[0] = '\0';
-        return SIMPLE_RT_NONNULL("rt_hex_to_wire", empty);
-    }
-    /* Ensure NUL termination for C string safety */
-    uint8_t* result = SIMPLE_RT_NONNULL("rt_hex_to_wire", realloc(buf, (size_t)(len + 1)));
-    result[len] = 0;
-    return (const char*)SIMPLE_RT_NONNULL("rt_hex_to_wire", result);
 }
 
 #include "runtime_utf8_strict_private.h"

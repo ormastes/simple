@@ -32,7 +32,6 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,7 +102,13 @@ int64_t rt_unix_socket_connect(const uint8_t* path_ptr, uint64_t path_len) {
     if (path_len >= sizeof(address.sun_path) || memchr(path_ptr, '\0', (size_t)path_len) != NULL) {
         return -1;
     }
+    /* Close-on-exec: a child must not hold the connection. */
+#if defined(SOCK_CLOEXEC)
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     if (fd < 0) return -1;
     memcpy(address.sun_path, path_ptr, (size_t)path_len);
     address.sun_path[path_len] = '\0';
@@ -120,31 +125,41 @@ int64_t rt_metal_is_available(void) {
     return 0;
 }
 
+static bool spl_macro_trace_enabled = false;
+
+void rt_set_macro_trace(bool enabled) {
+    spl_macro_trace_enabled = enabled;
+}
+
+bool rt_is_macro_trace_enabled(void) {
+    return spl_macro_trace_enabled;
+}
+
+static bool core_host_debug_mode = false;
+
+void rt_set_debug_mode(bool enabled) {
+    core_host_debug_mode = enabled;
+}
+
 bool rt_is_debug_mode_enabled(void) {
-    return false;
+    return core_host_debug_mode;
 }
 
 int64_t rt_file_stat(const uint8_t* path, uint64_t path_len) {
     if (!path || path_len == 0 || path_len >= 4096) return 0;
     char buffer[4096];
-    memcpy(buffer, path, (size_t)path_len);
-    buffer[path_len] = '\0';
+#if defined(_WIN32)
+    /* "/tmp/..." names the Windows temporary directory. */
+    int mapped = rt_win_map_tmp((const char*)path, (size_t)path_len, buffer, sizeof(buffer));
+    if (mapped < 0) return 0;
+    if (mapped == 0)
+#endif
+    {
+        memcpy(buffer, path, (size_t)path_len);
+        buffer[path_len] = '\0';
+    }
     struct stat metadata;
     return stat(buffer, &metadata) == 0 ? (int64_t)metadata.st_mtime : 0;
-}
-
-bool rt_process_exists(int64_t pid) {
-    if (pid <= 0) return false;
-#if defined(_WIN32)
-    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
-    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
-    /* Not the exit code: exit 259 would read as STILL_ACTIVE forever. */
-    DWORD status = WaitForSingleObject(process, 0);
-    CloseHandle(process);
-    return status == WAIT_TIMEOUT;
-#else
-    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
-#endif
 }
 
 /* ELF spellings emitted by the self-hosted method fallback. Keep these as
@@ -1703,3 +1718,38 @@ void rt_port_io_wait(void) {}
  * frozen bootstrap producers) resolves spl_rdma_* without duplicating a
  * separate platform/rdma_verbs object. */
 #include "platform/rdma_verbs_impl.h"
+
+/* ---- Base64url (RFC 4648 section 5) ---- */
+
+static const char b64url_enc_table[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/* Returns NULL for malformed arguments, size overflow, or allocation failure. */
+const char* rt_base64url_encode(const char* input, int64_t len) {
+    if (len < 0 || (!input && len != 0)) return NULL;
+    if (len == 0) return SPL_STRDUP("", "str");
+    size_t in_len = (size_t)len;
+    if (in_len > SIZE_MAX - 2) return NULL;
+    size_t groups = (in_len + 2) / 3;
+    if (groups > (SIZE_MAX - 1) / 4) return NULL;
+    size_t out_len = groups * 4;
+    char* out = (char*)SPL_MALLOC(out_len + 1, "str");
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < in_len; ) {
+        uint32_t a = (unsigned char)input[i++];
+        uint32_t b = (i < in_len) ? (unsigned char)input[i++] : 0;
+        uint32_t c = (i < in_len) ? (unsigned char)input[i++] : 0;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+        out[j++] = b64url_enc_table[(triple >> 18) & 0x3F];
+        out[j++] = b64url_enc_table[(triple >> 12) & 0x3F];
+        out[j++] = b64url_enc_table[(triple >>  6) & 0x3F];
+        out[j++] = b64url_enc_table[(triple      ) & 0x3F];
+    }
+    /* Strip padding: no '=' in base64url (RFC 4648 section 5) */
+    size_t rem = in_len % 3;
+    if (rem == 1) j -= 2;
+    else if (rem == 2) j -= 1;
+    out[j] = '\0';
+    return out;
+}

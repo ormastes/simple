@@ -11,6 +11,8 @@
 //! semantics EXACTLY — the discriminant is the owning enum's declaration
 //! index, the same constant codegen bakes in for that owner (#6953).
 
+use std::sync::Arc;
+
 use crate::codegen::shared::enum_runtime_type_id;
 use crate::error::CompileError;
 use crate::value::Value;
@@ -43,6 +45,33 @@ pub(crate) fn interpreter_enum_discriminant(enum_name: &str, variant: &str) -> u
         .unwrap_or_else(|| crate::hir::name_only_variant_discriminant("interpreter enum value", variant) as u32)
 }
 
+/// The declaration of the enum `enum_name`, from the same tables and in the
+/// same order as `interpreter_enum_discriminant`.
+pub(crate) fn enum_definition(enum_name: &str) -> Option<Arc<EnumDef>> {
+    let tail = enum_name.rsplit(['.', ':']).next().unwrap_or(enum_name);
+    [enum_name, tail].into_iter().find_map(|name| {
+        crate::interpreter::BLOCK_SCOPED_ENUMS
+            .with(|enums| enums.borrow().get(name).cloned())
+            .or_else(|| crate::interpreter_sffi::interp_enum_definition(name))
+            .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|enums| enums.borrow().get(name).cloned()))
+    })
+}
+
+/// The user enum with this runtime identity, and the name it is known by.
+pub(crate) fn enum_by_runtime_id(enum_id: u32) -> Option<(String, Arc<EnumDef>)> {
+    let find = |enums: &std::collections::HashMap<String, Arc<EnumDef>>| {
+        enums
+            .iter()
+            .filter(|(name, _)| enum_runtime_type_id(name) == enum_id)
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(name, def)| (name.clone(), def.clone()))
+    };
+    crate::interpreter::BLOCK_SCOPED_ENUMS
+        .with(|enums| find(&enums.borrow()))
+        .or_else(|| crate::interpreter_sffi::interp_enum_by_runtime_id(enum_id))
+        .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|enums| find(&enums.borrow())))
+}
+
 /// Get the discriminant (declaration index) of an enum value.
 ///
 /// Mirrors `simple_runtime::value::objects::rt_enum_discriminant`: returns
@@ -67,6 +96,21 @@ pub fn rt_enum_payload_fn(args: &[Value]) -> Result<Value, CompileError> {
         _ => Value::Nil,
     };
     Ok(payload)
+}
+
+/// The payload of the builtin `Option`, any other value unchanged.
+///
+/// Mirrors `rt_unwrap_or_self` of both native runtimes: the canonical Option
+/// yields its payload, which for `None` is nil. A user enum (even one with a
+/// `Some` variant) and a non-enum value are returned as they are.
+pub fn rt_unwrap_or_self_fn(args: &[Value]) -> Result<Value, CompileError> {
+    Ok(match args.first() {
+        Some(Value::Enum { enum_name, payload, .. }) if enum_name == "Option" => {
+            payload.as_deref().cloned().unwrap_or(Value::Nil)
+        }
+        Some(other) => other.clone(),
+        None => Value::Nil,
+    })
 }
 
 /// Get the runtime enum-family identity of an enum value.
@@ -114,17 +158,7 @@ pub fn rt_enum_new_fn(args: &[Value]) -> Result<Value, CompileError> {
         let payload = if *variant == "None" { None } else { Some(Box::new(payload)) };
         return Ok(Value::Enum { enum_name: name.to_string(), variant: variant.to_string(), payload });
     }
-    let find = |enums: &std::collections::HashMap<String, std::sync::Arc<EnumDef>>| {
-        enums
-            .iter()
-            .filter(|(name, _)| enum_runtime_type_id(name) == enum_id)
-            .min_by(|a, b| a.0.cmp(b.0))
-            .map(|(name, def)| (name.clone(), def.clone()))
-    };
-    let found = crate::interpreter::BLOCK_SCOPED_ENUMS
-        .with(|enums| find(&enums.borrow()))
-        .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|enums| find(&enums.borrow())));
-    let Some((enum_name, def)) = found else {
+    let Some((enum_name, def)) = enum_by_runtime_id(enum_id) else {
         return Err(CompileError::semantic(format!("rt_enum_new: no enum with runtime id {enum_id}")));
     };
     let Some(variant) = def.variants.get(disc as usize) else {
@@ -155,6 +189,17 @@ mod rt_enum_new_tests {
             let args = [Value::Int(enum_id), Value::Int(disc), Value::Nil];
             assert!(rt_enum_new_fn(&args).is_err(), "accepted enum {enum_id}, variant {disc}");
         }
+    }
+
+    #[test]
+    fn unwrap_or_self_yields_the_payload_of_the_builtin_option_only() {
+        let some = rt_enum_new_fn(&[Value::Int(1), Value::Int(0), Value::Int(7)]).unwrap();
+        assert_eq!(rt_unwrap_or_self_fn(&[some]).unwrap(), Value::Int(7));
+        let none = Value::Enum { enum_name: "Option".into(), variant: "None".into(), payload: None };
+        assert_eq!(rt_unwrap_or_self_fn(&[none]).unwrap(), Value::Nil);
+        let user = Value::Enum { enum_name: "Maybe".into(), variant: "Some".into(), payload: Some(Box::new(Value::Int(7))) };
+        assert_eq!(rt_unwrap_or_self_fn(&[user.clone()]).unwrap(), user);
+        assert_eq!(rt_unwrap_or_self_fn(&[Value::Int(9)]).unwrap(), Value::Int(9));
     }
 
     #[test]

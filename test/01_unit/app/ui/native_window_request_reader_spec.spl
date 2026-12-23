@@ -1,0 +1,108 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.string_core.{text_to_bytes}
+use app.ui.native_gui_control.{NativeWindowRequest, NativeWindowRequestReader,
+    NativeWindowAccessLane, NativeWindowAccessTurn}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream, tcp_listener_accept_fd_timeout,
+    tcp_fd_write_text, tcp_fd_close}
+use std.io_runtime.{thread_sleep}
+
+describe "Native window access framing":
+    it "waits across a split header terminator and a split UTF-8 scalar":
+        var reader = NativeWindowRequestReader.empty()
+        val first = reader.feed(text_to_bytes("POST /api/test/ui/type HTTP/1.1\r\nContent-Length: 3\r\n\r"))
+        match first:
+            case NativeWindowRequest.Pending: expect(reader.body_start).to_equal(0)
+            case _: fail("partial header dispatched")
+        val second: [u8] = [10, 237]
+        match reader.feed(second):
+            case NativeWindowRequest.Pending: expect(reader.body_start > 0).to_be(true)
+            case _: fail("partial body dispatched")
+        val tail: [u8] = [149, 156]
+        match reader.feed(tail):
+            case NativeWindowRequest.Ready(request):
+                expect(request.path).to_equal("/api/test/ui/type")
+                expect(request.body).to_equal("한")
+            case _: fail("complete UTF-8 request refused")
+
+    it "refuses ambiguous lengths and bytes beyond one request":
+        var duplicate = NativeWindowRequestReader.empty()
+        match duplicate.feed(text_to_bytes("POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\nx")):
+            case NativeWindowRequest.Refused: expect(duplicate.body_start).to_equal(0)
+            case _: fail("ambiguous lengths accepted")
+        var trailing = NativeWindowRequestReader.empty()
+        match trailing.feed(text_to_bytes("GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n")):
+            case NativeWindowRequest.Refused: expect(trailing.body_start > 0).to_be(true)
+            case _: fail("bytes beyond the request accepted")
+
+
+    it "dispatches a second complete request while the first connection stays incomplete":
+        var listener = match TcpListener.bind("127.0.0.1:0"):
+            case Ok(value): value
+            case Err(_):
+                fail("could not bind the fixture listener")
+                return
+        val address = match listener.local_addr():
+            case Ok(value): value
+            case Err(_):
+                _ = listener.close()
+                fail("could not read the fixture listener address")
+                return
+        var lane = NativeWindowAccessLane.empty()
+        val partial = TcpStream.connect_fd_timeout(address, 100)
+        val complete = TcpStream.connect_fd_timeout(address, 100)
+        lane.start(tcp_listener_accept_fd_timeout(listener.fd, 100))
+        lane.start(tcp_listener_accept_fd_timeout(listener.fd, 100))
+        expect(tcp_fd_write_text(partial, "GET /first HTTP/1.1\r\nHost: localhost\r\n")).to_be(true)
+        expect(tcp_fd_write_text(complete, "GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_be(true)
+        var path = ""
+        var attempt = 0
+        while attempt < 32 and path == "":
+            match lane.poll():
+                case NativeWindowAccessTurn.Ready(slot, reader, request):
+                    path = request.path
+                    lane.store(slot, reader)
+                case _: thread_sleep(1)
+            attempt = attempt + 1
+        lane.close()
+        _ = tcp_fd_close(partial)
+        _ = tcp_fd_close(complete)
+        _ = listener.close()
+        expect(path).to_equal("/second")
+        expect(lane.has_active()).to_be(false)
+
+    it "takes a full-size body that is already queued within one frame budget":
+        # 65536 body bytes need 17 reads of 4096. Twelve polls, one per 16 ms
+        # frame, stay inside the 250 ms deadline; one read per poll cannot
+        # finish there, so the request has to arrive with the queued chunks.
+        var body = "0123456789abcdef"
+        while body.byte_len() < 65536:
+            body = body + body
+        var listener = match TcpListener.bind("127.0.0.1:0"):
+            case Ok(value): value
+            case Err(_):
+                fail("could not bind the fixture listener")
+                return
+        val address = match listener.local_addr():
+            case Ok(value): value
+            case Err(_):
+                _ = listener.close()
+                fail("could not read the fixture listener address")
+                return
+        var lane = NativeWindowAccessLane.empty()
+        val client = TcpStream.connect_fd_timeout(address, 100)
+        val accepted = tcp_listener_accept_fd_timeout(listener.fd, 100)
+        expect(tcp_fd_write_text(client, "POST /api/test/ui/type HTTP/1.1\r\nContent-Length: 65536\r\n\r\n" + body)).to_be(true)
+        lane.start(accepted)
+        var received: i64 = -1
+        var polls = 0
+        while polls < 12 and received < 0 and lane.has_active():
+            polls = polls + 1
+            match lane.poll():
+                case NativeWindowAccessTurn.Ready(slot, reader, request):
+                    received = request.body.byte_len()
+                    lane.store(slot, reader)
+                case _: thread_sleep(16)
+        lane.close()
+        _ = tcp_fd_close(client)
+        _ = listener.close()
+        expect(received).to_equal(65536)

@@ -72,6 +72,8 @@ use std.common.contracts.execution.simpleos_server_protocol_capabilities.{simple
 # TLS 1.2 Server Handshake
 # ============================================================================
 
+val PRE_MASTER_SECRET_LEN: i64 = 48
+
 fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Result<TlsHandshakeState, IoError>:
     """Full TLS 1.2 server-side handshake."""
     # --- 1. Receive ClientHello record ---
@@ -202,12 +204,9 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
 
     # RSA key exchange: decrypt the pre-master secret
     val encrypted_pms_wire = extract_encrypted_pms(cke_data)
+    val substitute_pms = generate_random(PRE_MASTER_SECRET_LEN)
     val pms_wire = tls_rsa_decrypt(encrypted_pms_wire, config.private_key.raw_der)
-    if pms_wire == nil:
-        send_fatal_alert(driver, fd, ALERT_DESC_HANDSHAKE_FAILURE)
-        return Err(IoError(kind: IoErrorKind.Other, message: "RSA decryption of pre-master secret failed"))
-
-    val pre_master_secret = wire_to_bytes(pms_wire)
+    val pre_master_secret = usable_pre_master_secret(wire_to_bytes(pms_wire), substitute_pms)
 
     # --- 8. Compute master secret and derive keys ---
     val master_secret = compute_master_secret(pre_master_secret, ch_random, server_random)
@@ -417,6 +416,19 @@ fn build_certificate_body(chain: TlsCertificateChain) -> text:
 
     val total_len = len(wire_to_bytes(certs_wire))
     encode_u24_be(total_len) + certs_wire
+
+fn usable_pre_master_secret(decrypted: [i64], substitute: [i64]) -> [i64]:
+    """The decrypted pre-master secret, or the random substitute if it is unusable.
+
+    Decryption answers "" when it fails and also when this build has no RSA
+    decryption. Keys made from "" are known to everybody. An alert at this
+    point would tell a client whether its padding was right (Bleichenbacher),
+    so the handshake goes on with random keys and fails at the client's
+    Finished message (RFC 5246, 7.4.7.1).
+    """
+    if decrypted.len() == PRE_MASTER_SECRET_LEN and decrypted[0] == 3 and decrypted[1] == 3:
+        return decrypted
+    substitute
 
 fn extract_encrypted_pms(cke_data: [i64]) -> text:
     """Extract the encrypted pre-master secret from ClientKeyExchange.

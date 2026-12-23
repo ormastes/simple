@@ -1,0 +1,50 @@
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+"""
+## Purpose and audience
+`lower_retained_in_open_scope_v1` is entered while its caller's transient
+scope is open, and it ends that scope itself. A by-value struct parameter is
+copied on entry in native code, so a `SourceFile` parameter there was a copy
+owned by the scope: the reads after the scope end saw freed memory (bug
+stage4_debug_cli_native_build_objectless_module_name_segv_2026-12-22). The
+function now takes the three source texts. Readers are driver authors.
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/driver/retained_open_scope_source_texts_spec.spl
+## Compatibility and limitations
+Interpreter lane: it cannot free a parameter copy, so the first example pins
+the signature in the source text and the second the behaviour of the
+text-taking capture. The freed read itself needs a native build.
+## Verification guidance and troubleshooting
+If the signature example fails, a struct parameter came back to the function:
+pass its fields, or read it before the scope begins.
+"""
+
+use std.spec.*
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{driver_native_parsed_objectless_proof_stored_v1}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.common.driver_source_file.{SourceFile}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+describe "retained HIR lowering in an open transient scope":
+    it "takes no SourceFile parameter":
+        val source = rt_file_read_text("src/compiler/80.driver/driver_hir_pipeline_lowering.spl") ?? ""
+        val parts = source.split("    me lower_retained_in_open_scope_v1(")
+        expect(parts.len()).to_equal(2)
+        val signature = parts[1].split("-> Result<HirModule, text>:")[0]
+        expect(signature).to_contain("source_module_name: text")
+        expect(signature).to_not_contain("SourceFile")
+        # No call site hands the record itself over either.
+        expect(source).to_not_contain("is_entry, source, reverse_token")
+
+    it "records the same proof from the three texts as from the record":
+        val record = SourceFile(path: "sites/facade.spl", content: "export use sites.impl.*\n", module_name: "sites.facade")
+        var by_record = CompilerDriver.create(driver_core_compile_options_default())
+        by_record.capture_native_parsed_objectless_v1(true, record)
+        var by_texts = CompilerDriver.create(driver_core_compile_options_default())
+        by_texts.capture_native_parsed_objectless_texts_v1(true, record.module_name, record.path, record.content)
+        val expected = driver_native_parsed_objectless_proof_stored_v1(by_record.ctx, "sites.facade") ?? ""
+        val observed = driver_native_parsed_objectless_proof_stored_v1(by_texts.ctx, "sites.facade") ?? ""
+        expect(expected.len()).to_equal(64)
+        expect(observed).to_equal(expected)

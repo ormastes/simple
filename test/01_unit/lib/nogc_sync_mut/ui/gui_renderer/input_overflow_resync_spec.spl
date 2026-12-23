@@ -1,0 +1,123 @@
+"""GUI_EVT_INPUT_OVERFLOW resynchronises held input in GuiRenderer.poll_event.
+
+The provider drops input while its queue is full, so a release can be lost.
+After an overflow the renderer hands back one release for every button and
+key it saw go down, before it asks the provider again.
+
+libc stands in for the provider, as in session_lease_spec: `labs` answers the
+window handle as the event handle, the event type and every integer accessor,
+and `isascii` answers 1 for "pressed". The window handle therefore picks the
+event: 10 is a key, 20 a mouse button, 23 the overflow notice.
+"""
+use std.sffi.dynamic.{DynLib}
+use std.nogc_sync_mut.gpu.native_session_owner_v1.{native_session_owner_new_v1,
+    native_session_owner_register_v1}
+use nogc_sync_mut.ui.gui_renderer.{GuiRenderer, GuiWindowEvent, GUI_EVT_KEYBOARD, GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_MOUSE_BUTTON, GUI_EVT_INPUT_OVERFLOW}
+
+fn load_libc() -> DynLib?:
+    for name in ["libc.so.6", "libc.so.7", "libSystem.B.dylib"]:
+        val attempt = unsafe(capabilities: [ffi]):
+            DynLib.load_checked(name)
+        match attempt:
+            case Ok(lib): return Some(lib)
+            case Err(_): ()
+    None
+
+fn libc_address(lib: DynLib, name: text) -> i64:
+    val found = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.sym_checked(name)
+    match found:
+        case Ok(address): address
+        case Err(_): 0
+
+fn fake_renderer() -> GuiRenderer:
+    val libc = load_libc()
+    expect(libc.is_some()).to_equal(true)
+    val lib = libc.unwrap()
+    val labs = libc_address(lib, "labs")
+    val one = libc_address(lib, "isascii")
+    expect(labs != 0 and one != 0).to_equal(true)
+    var g = GuiRenderer.empty()
+    g.library = Some(lib)
+    g.el = 1
+    g.fp_loop_window_count = labs
+    g.fp_poll = labs
+    g.fp_type = labs
+    g.fp_key_scancode = labs
+    g.fp_key_keycode = labs
+    g.fp_key_pressed = one
+    g.fp_mouse_button = labs
+    g.fp_mouse_pressed = one
+    g.fp_mouse_x = labs
+    g.fp_mouse_y = labs
+    g.fp_event_free = one
+    g
+
+# The next provider event is `kind`, pressed when `pressed`.
+fn next_event(g: GuiRenderer, kind: i64, pressed: bool):
+    val lib = g.library.unwrap()
+    val owner = native_session_owner_new_v1()
+    g.session_ticket = native_session_owner_register_v1(owner, kind)
+    g.session_owner = Some(owner)
+    g.win = kind
+    val answer = libc_address(lib, if pressed: "isascii" else: "labs")
+    g.fp_key_pressed = answer
+    g.fp_mouse_pressed = answer
+
+# Hosts hand the renderer to helpers as a plain parameter.
+fn poll_as_parameter(g: GuiRenderer) -> GuiWindowEvent:
+    g.poll_event()
+
+describe "GuiRenderer input overflow":
+    it "delivers the overflow, then each release once, then newer provider events":
+        val g = fake_renderer()
+        next_event(g, GUI_EVT_KEYBOARD, true)
+        val key_down = poll_as_parameter(g)
+        expect(key_down.kind).to_equal(GUI_EVT_KEYBOARD)
+        expect(key_down.pressed).to_equal(true)
+        next_event(g, GUI_EVT_MOUSE_BUTTON, true)
+        val button_down = poll_as_parameter(g)
+        expect(button_down.kind).to_equal(GUI_EVT_MOUSE_BUTTON)
+        expect(button_down.pressed).to_equal(true)
+        expect(button_down.x >= 0.0).to_equal(true)
+        next_event(g, GUI_EVT_INPUT_OVERFLOW, true)
+        expect(g.poll_event().kind).to_equal(GUI_EVT_INPUT_OVERFLOW)
+        # The provider already has a newer event; the releases come first.
+        next_event(g, GUI_EVT_MOUSE_MOVED, true)
+        val button_up = g.poll_event()
+        expect(button_up.kind).to_equal(GUI_EVT_MOUSE_BUTTON)
+        expect(button_up.pressed).to_equal(false)
+        expect(button_up.btn).to_equal(button_down.btn)
+        expect(button_up.x).to_equal(-1.0)
+        expect(button_up.y).to_equal(-1.0)
+        val key_up = poll_as_parameter(g)
+        expect(key_up.kind).to_equal(GUI_EVT_KEYBOARD)
+        expect(key_up.pressed).to_equal(false)
+        expect(key_up.keycode).to_equal(key_down.keycode)
+        expect(key_up.mods).to_equal(0)
+        expect(g.poll_event().kind).to_equal(GUI_EVT_MOUSE_MOVED)
+        expect(g.poll_event().kind).to_equal(GUI_EVT_MOUSE_MOVED)
+        # Nothing is held now: a second overflow owes no release.
+        next_event(g, GUI_EVT_INPUT_OVERFLOW, true)
+        expect(g.poll_event().kind).to_equal(GUI_EVT_INPUT_OVERFLOW)
+        expect(g.poll_event().kind).to_equal(GUI_EVT_INPUT_OVERFLOW)
+
+    it "owes nothing for input that was already released":
+        val g = fake_renderer()
+        next_event(g, GUI_EVT_KEYBOARD, true)
+        expect(g.poll_event().pressed).to_equal(true)
+        next_event(g, GUI_EVT_KEYBOARD, false)
+        expect(g.poll_event().pressed).to_equal(false)
+        next_event(g, GUI_EVT_INPUT_OVERFLOW, true)
+        expect(g.poll_event().kind).to_equal(GUI_EVT_INPUT_OVERFLOW)
+        expect(g.poll_event().kind).to_equal(GUI_EVT_INPUT_OVERFLOW)
+
+    it "keeps one record per renderer":
+        val first = fake_renderer()
+        val second = fake_renderer()
+        next_event(first, GUI_EVT_KEYBOARD, true)
+        expect(first.poll_event().pressed).to_equal(true)
+        next_event(second, GUI_EVT_INPUT_OVERFLOW, true)
+        expect(second.poll_event().kind).to_equal(GUI_EVT_INPUT_OVERFLOW)
+        expect(second.poll_event().kind).to_equal(GUI_EVT_INPUT_OVERFLOW)

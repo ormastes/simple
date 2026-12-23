@@ -544,6 +544,7 @@ impl Lowerer {
     /// every call site whose parameter types are resolved.
     pub(crate) fn reject_float_for_int_slot(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
         self.reject_array_element_mismatch(expected, value, slot)?;
+        self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
         if !is_float_into_int(expected, value.ty) || self.guessed_float_in_function.get() {
             return Ok(());
         }
@@ -1265,7 +1266,6 @@ fn fstring_parts_any(parts: &[ast::FStringPart], p: &AstProbe) -> bool {
     parts.iter().any(|part| match part {
         ast::FStringPart::Literal(_) => false,
         ast::FStringPart::Expr(expr) => expr_any(expr, p),
-        ast::FStringPart::ExprWithFormat(expr, _) => expr_any(expr, p),
     })
 }
 

@@ -1,0 +1,302 @@
+#![allow(primitive_api)] # rows hold the driver's raw numbers (operation ids, descriptors, sizes, clock values); no unit types exist at this layer
+# The waiting operations of IoDriver: one row per submitted operation that has
+# not completed. The driver reads and writes rows only through these
+# functions and never computes a position itself.
+#
+# Rows are numbers in one byte table, changed in place; a row keeps its
+# number until it is removed and is then used again. An operation that waits
+# for its descriptor is chained from that descriptor, every other one
+# (timers, files, connects) is in the "always" chain, both in the order of
+# submission. So a poll looks only at the rows of the ready descriptors and
+# at the always chain, never at every waiting connection; and a server that
+# keeps its reachable memory per event (event_reclaim) has nothing to walk
+# here, whatever the number of rows. The id of an operation is never used
+# twice, so a late completion cannot meet another operation in a reused row.
+#
+# Still a search over all rows: `row_of_id` (cancel of one operation by id).
+
+val ROW: i64 = 80
+val F_ID: i64 = 0
+val F_TYPE: i64 = 8
+val F_FD: i64 = 16
+val F_FD2: i64 = 24
+val F_SIZE: i64 = 32
+val F_OFFSET: i64 = 40
+val F_LENGTH: i64 = 48
+val F_TIME: i64 = 56
+val F_NEXT: i64 = 64
+val F_LIST: i64 = 72
+val LIST_FREE: i64 = 0
+val LIST_FD: i64 = 1
+val LIST_ALWAYS: i64 = 2
+# Per descriptor: first row of its chain + 1, then the registered mode + 1.
+val PER_FD: i64 = 16
+# Numbers are stored with this added, so that -1 is a plain byte pattern.
+val BIAS: i64 = 4611686018427387904
+
+class WaitRows:
+    rows: [u8]
+    per_fd: [u8]
+    # Text and path of the few rows that have one.
+    text_rows: [i64]
+    text_datas: [text]
+    text_paths: [text]
+    live: i64
+    high: i64
+    free_head: i64
+    always_head: i64
+    always_tail: i64
+
+    static fn new() -> WaitRows:
+        WaitRows(rows: [], per_fd: [], text_rows: [], text_datas: [], text_paths: [],
+            live: 0, high: 0, free_head: -1, always_head: -1, always_tail: -1)
+
+    fn _get(row: i64, field: i64) -> i64:
+        val base = row * ROW + field
+        var value = 0
+        var k = 7
+        while k >= 0:
+            value = value * 256 + self.rows[base + k].to_i64()
+            k = k - 1
+        value - BIAS
+
+    me _put(row: i64, field: i64, number: i64):
+        val base = row * ROW + field
+        var rest = number + BIAS
+        var k = 0
+        while k < 8:
+            self.rows[base + k] = (rest % 256).to_u8()
+            rest = rest / 256
+            k = k + 1
+
+    fn _fd_get(fd: i64, field: i64) -> i64:
+        val base = fd * PER_FD + field
+        if fd < 0 or base + 8 > self.per_fd.len():
+            return 0
+        var value = 0
+        var k = 7
+        while k >= 0:
+            value = value * 256 + self.per_fd[base + k].to_i64()
+            k = k - 1
+        value
+
+    me _fd_put(fd: i64, field: i64, number: i64):
+        while self.per_fd.len() < (fd + 1) * PER_FD:
+            self.per_fd.push(0u8)
+        val base = fd * PER_FD + field
+        var rest = number
+        var k = 0
+        while k < 8:
+            self.per_fd[base + k] = (rest % 256).to_u8()
+            rest = rest / 256
+            k = k + 1
+
+    # ---- rows ----
+
+    # Operations that wait.
+    fn count() -> i64:
+        self.live
+
+    # Row numbers are below this; a row may be free (is_live).
+    fn row_limit() -> i64:
+        self.high
+
+    fn is_live(row: i64) -> bool:
+        row >= 0 and row < self.high and self._get(row, F_LIST) != LIST_FREE
+
+    fn id_of(row: i64) -> i64:
+        self._get(row, F_ID)
+
+    fn type_of(row: i64) -> i64:
+        self._get(row, F_TYPE)
+
+    fn fd_of(row: i64) -> i64:
+        self._get(row, F_FD)
+
+    fn fd2_of(row: i64) -> i64:
+        self._get(row, F_FD2)
+
+    fn size_of(row: i64) -> i64:
+        self._get(row, F_SIZE)
+
+    fn offset_of(row: i64) -> i64:
+        self._get(row, F_OFFSET)
+
+    fn length_of(row: i64) -> i64:
+        self._get(row, F_LENGTH)
+
+    fn time_of(row: i64) -> i64:
+        self._get(row, F_TIME)
+
+    fn _text_at(row: i64) -> i64:
+        var i = 0
+        while i < self.text_rows.len():
+            if self.text_rows[i] == row:
+                return i
+            i = i + 1
+        -1
+
+    fn data_of(row: i64) -> text:
+        val i = self._text_at(row)
+        if i < 0: "" else: self.text_datas[i]
+
+    fn path_of(row: i64) -> text:
+        val i = self._text_at(row)
+        if i < 0: "" else: self.text_paths[i]
+
+    me set_type(row: i64, op_type: i64):
+        self._put(row, F_TYPE, op_type)
+
+    # A new row at the end of its chain: of descriptor `fd` when `by_fd` and
+    # the descriptor is valid, else of the always chain. Returns the row.
+    me add(id: i64, op_type: i64, fd: i64, fd2: i64, data: text, size: i64, offset: i64, length: i64, path: text, time_ms: i64, by_fd: bool) -> i64:
+        var row = self.free_head
+        if row >= 0:
+            self.free_head = self._get(row, F_NEXT)
+        else:
+            row = self.high
+            self.high = row + 1
+            var k = 0
+            while k < ROW:
+                self.rows.push(0u8)
+                k = k + 1
+        self._put(row, F_ID, id)
+        self._put(row, F_TYPE, op_type)
+        self._put(row, F_FD, fd)
+        self._put(row, F_FD2, fd2)
+        self._put(row, F_SIZE, size)
+        self._put(row, F_OFFSET, offset)
+        self._put(row, F_LENGTH, length)
+        self._put(row, F_TIME, time_ms)
+        self._put(row, F_NEXT, -1)
+        if data != "" or path != "":
+            self.text_rows.push(row)
+            self.text_datas.push(data)
+            self.text_paths.push(path)
+        if by_fd and fd >= 0:
+            self._put(row, F_LIST, LIST_FD)
+            val first = self._fd_get(fd, 0) - 1
+            if first < 0:
+                self._fd_put(fd, 0, row + 1)
+            else:
+                var last = first
+                while self._get(last, F_NEXT) >= 0:
+                    last = self._get(last, F_NEXT)
+                self._put(last, F_NEXT, row)
+        else:
+            self._put(row, F_LIST, LIST_ALWAYS)
+            if self.always_tail < 0:
+                self.always_head = row
+            else:
+                self._put(self.always_tail, F_NEXT, row)
+            self.always_tail = row
+        self.live = self.live + 1
+        row
+
+    me remove(row: i64):
+        val list = self._get(row, F_LIST)
+        if list == LIST_FREE:
+            return
+        val next = self._get(row, F_NEXT)
+        if list == LIST_FD:
+            val fd = self._get(row, F_FD)
+            val first = self._fd_get(fd, 0) - 1
+            if first == row:
+                self._fd_put(fd, 0, next + 1)
+            else:
+                var before = first
+                while before >= 0 and self._get(before, F_NEXT) != row:
+                    before = self._get(before, F_NEXT)
+                if before >= 0:
+                    self._put(before, F_NEXT, next)
+        else:
+            if self.always_head == row:
+                self.always_head = next
+                if next < 0:
+                    self.always_tail = -1
+            else:
+                var before = self.always_head
+                while before >= 0 and self._get(before, F_NEXT) != row:
+                    before = self._get(before, F_NEXT)
+                if before >= 0:
+                    self._put(before, F_NEXT, next)
+                    if self.always_tail == row:
+                        self.always_tail = before
+        val t = self._text_at(row)
+        if t >= 0:
+            val last = self.text_rows.len() - 1
+            self.text_rows[t] = self.text_rows[last]
+            self.text_datas[t] = self.text_datas[last]
+            self.text_paths[t] = self.text_paths[last]
+            self.text_rows.pop()
+            self.text_datas.pop()
+            self.text_paths.pop()
+        self._put(row, F_LIST, LIST_FREE)
+        self._put(row, F_TYPE, 0)
+        self._put(row, F_NEXT, self.free_head)
+        self.free_head = row
+        self.live = self.live - 1
+
+    me clear():
+        self.rows.clear()
+        self.per_fd.clear()
+        self.text_rows.clear()
+        self.text_datas.clear()
+        self.text_paths.clear()
+        self.live = 0
+        self.high = 0
+        self.free_head = -1
+        self.always_head = -1
+        self.always_tail = -1
+
+    # ---- chains ----
+
+    # First row that waits for descriptor `fd`, or -1.
+    fn first_of_fd(fd: i64) -> i64:
+        self._fd_get(fd, 0) - 1
+
+    fn first_always() -> i64:
+        self.always_head
+
+    # The row after `row` in its chain, or -1.
+    fn next_of(row: i64) -> i64:
+        self._get(row, F_NEXT)
+
+    # Rows that wait for a descriptor.
+    fn fd_rows() -> i64:
+        var always = 0
+        var row = self.always_head
+        while row >= 0:
+            always = always + 1
+            row = self._get(row, F_NEXT)
+        self.live - always
+
+    # The row of operation `id`, or -1. Looks at every row.
+    fn row_of_id(id: i64) -> i64:
+        var row = 0
+        while row < self.high:
+            if self._get(row, F_LIST) != LIST_FREE and self._get(row, F_ID) == id:
+                return row
+            row = row + 1
+        -1
+
+    # ---- the event loop's view of a descriptor ----
+
+    # Mode in which `fd` is registered, or -1.
+    fn registered_mode(fd: i64) -> i64:
+        self._fd_get(fd, 8) - 1
+
+    me set_registered_mode(fd: i64, mode: i64):
+        if fd >= 0:
+            self._fd_put(fd, 8, mode + 1)
+
+    fn registered_fds() -> [i64]:
+        var out: [i64] = []
+        var fd = 0
+        while fd * PER_FD < self.per_fd.len():
+            if self._fd_get(fd, 8) > 0:
+                out.push(fd)
+            fd = fd + 1
+        out
+
+export WaitRows

@@ -107,6 +107,7 @@ impl<'a> Parser<'a> {
                     // Parse the expression string using expression parser
                     // (does not treat leading whitespace as indentation)
                     let mut sub_parser = Parser::new_expression(expr_str);
+                    sub_parser.ho_arg_depth = self.ho_arg_depth;
                     match sub_parser.parse_expression() {
                         Ok(expr) => {
                             // Verify the entire expression was consumed
@@ -123,20 +124,9 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                // The i18n lexer makes no such token; a spec is text, as in a plain string.
                 FStringToken::ExprWithFormat(expr_str, format_spec) => {
-                    let mut sub_parser = Parser::new_expression(expr_str);
-                    match sub_parser.parse_expression() {
-                        Ok(expr) => {
-                            if sub_parser.is_at_end() || matches!(sub_parser.current.kind, TokenKind::Eof) {
-                                result_parts.push(FStringPart::ExprWithFormat(expr, format_spec.clone()));
-                            } else {
-                                result_parts.push(FStringPart::Literal(format!("{{{}:{}}}", expr_str, format_spec)));
-                            }
-                        }
-                        Err(_) => {
-                            result_parts.push(FStringPart::Literal(format!("{{{}:{}}}", expr_str, format_spec)));
-                        }
-                    }
+                    result_parts.push(FStringPart::Literal(format!("{{{}:{}}}", expr_str, format_spec)));
                 }
             }
         }

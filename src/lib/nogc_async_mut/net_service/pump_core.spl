@@ -1,0 +1,692 @@
+# Service pump core: connection slots, limits, deadlines and session dispatch
+# without I/O.
+#
+# The I/O shell (pump.spl) feeds it events with an explicit clock and performs
+# the PumpOps it returns. Specs drive the core directly.
+#
+# Memory: a connection lives in a slot that is created once and reused. All
+# state of a connection that outlives one event is in the slot's fixed buffers
+# and is cleared when the connection ends, so nothing of one client reaches
+# the next and nothing is allocated per connection (the event scope of
+# std.nogc_async_mut.service.event_reclaim frees the rest).
+#
+# Touched slots: at the end of a batch the shell keeps only the slots whose
+# state or session may have changed, so idle connections cost nothing. Every
+# method here that changes a slot or calls its session gets the slot from
+# `slot_of`, which marks it; `find` is for reading only. `grew` tells the
+# shell that a slot was created (the slot array itself changed).
+
+use std.common.text_ascii.{text_from_bytes_pure}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_peer_host}
+use std.nogc_async_mut.net_service.pump_types.{
+    SvcAction, SvcPeer, SvcSocket, SvcChildEvent, SvcChildPhase, SvcSession, SvcDeadline, PumpOp
+}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+
+val PUMP_WRITE_CHUNK_BYTES: i64 = 65536
+# Receive size until the session asks for another, and the largest it may ask for.
+val PUMP_RECV_DEFAULT_BYTES: i64 = 4096
+val PUMP_RECV_MAX_BYTES: i64 = 65536
+# How long a closing connection may take to accept its last queued bytes.
+val PUMP_CLOSE_GRACE_MS: i64 = 5000
+# Refusals and limit closes a stranger can cause at will: an entry each would
+# let a flood spend one disk sync per connection.
+val PUMP_DENIALS_PER_SECOND: i64 = 20
+# IoDriver connects synchronously, so an unanswered connect stops every client
+# of the service for this long. Remove the cap when the driver stops blocking.
+val PUMP_MAX_CONNECT_MS: i64 = 1000
+# conn_id = serial * PUMP_SLOT_SPAN + slot. The serial is never reused, so an
+# id of an ended connection matches nothing.
+val PUMP_SLOT_SPAN: i64 = 65536
+
+# One per slot, reused by every connection that gets the slot.
+class PumpConn:
+    active: bool
+    conn_id: i64
+    parent_id: i64
+    listener_id: i64
+    kind: i64
+    children: i64
+    peer: [u8]
+    host_len: i64
+    principal: [u8]
+    reason: [u8]
+    opened_ms: i64
+    activity_ms: i64
+    deadline_ms: i64
+    close_by_ms: i64
+    established: bool
+    auth_failures: i64
+    out: ByteFifo
+    held: ByteFifo
+    recv_bytes: i64
+    writing: i64
+    reading: bool
+    paused: bool
+    closing: bool
+    wake: bool
+    # One per slot, changed in place; see SvcSocket.
+    socket: SvcSocket
+    # The pump's socket of this slot (numbers, changed in place): the
+    # connection it belongs to (0 = none), descriptor, waiting receive and
+    # write. Then the next free slot (-1 = none) while this one is free.
+    sock_conn: i64
+    sock_fd: i64
+    sock_recv: i64
+    sock_write: i64
+    next_free: i64
+    # Own idle timeout; 0 = the service's.
+    idle_ms: i64
+    # Declared login delays (the throttle), added to the login deadline.
+    login_extra_ms: i64
+    # Marked for the end of the batch, see PumpCore.slot_of.
+    touched: bool
+    # Created once with the slot. Inside the slot object, so that keeping the
+    # slot keeps what the session's closures capture.
+    session: SvcSession
+
+    fn peer_addr() -> text:
+        text_from_bytes_pure(self.peer)
+
+    fn principal_text() -> text:
+        text_from_bytes_pure(self.principal)
+
+    fn reason_text() -> text:
+        text_from_bytes_pure(self.reason)
+
+    # The three texts are kept as bytes in buffers that are overwritten in
+    # place: a text field would leave its old value allocated on every change.
+    me set_peer(value: text):
+        self._wipe_peer()
+        for byte in value.bytes():
+            self.peer.push(byte)
+
+    me set_principal(value: text):
+        self._wipe_principal()
+        for byte in value.bytes():
+            self.principal.push(byte)
+
+    me set_reason(value: text):
+        self._wipe_reason()
+        for byte in value.bytes():
+            self.reason.push(byte)
+
+    me _wipe_peer():
+        if self.peer.len() > 0:
+            self.peer.fill_span(0, self.peer.len(), 0u8)
+            self.peer.clear()
+
+    me _wipe_principal():
+        if self.principal.len() > 0:
+            self.principal.fill_span(0, self.principal.len(), 0u8)
+            self.principal.clear()
+
+    me _wipe_reason():
+        if self.reason.len() > 0:
+            self.reason.fill_span(0, self.reason.len(), 0u8)
+            self.reason.clear()
+
+    # Bytes the shell can send in one piece: up to the end of the queue's buffer.
+    fn sendable() -> i64:
+        val run = self.out.buf.len() - self.out.head
+        if self.out.count < run: self.out.count else: run
+
+    fn same_host(host: [u8]) -> bool:
+        if self.host_len != host.len():
+            return false
+        var i = 0
+        while i < self.host_len:
+            if self.peer[i] != host[i]:
+                return false
+            i = i + 1
+        true
+
+    # Everything a client could leave behind. Queues are overwritten with zero.
+    me release():
+        self.active = false
+        self.socket.fd = -1
+        self.conn_id = 0
+        self.parent_id = 0
+        self.listener_id = 0
+        self.kind = 0
+        self.children = 0
+        self._wipe_peer()
+        self.host_len = 0
+        self._wipe_principal()
+        self._wipe_reason()
+        self.opened_ms = 0
+        self.activity_ms = 0
+        self.deadline_ms = 0
+        self.close_by_ms = 0
+        self.established = false
+        self.auth_failures = 0
+        self.out.clear()
+        self.held.clear()
+        self.recv_bytes = PUMP_RECV_DEFAULT_BYTES
+        self.writing = 0
+        self.reading = false
+        self.paused = false
+        self.closing = false
+        self.wake = false
+        self.idle_ms = 0
+        self.login_extra_ms = 0
+
+class PumpCore:
+    service_id: text
+    limits: SvcLimits
+    new_session: fn(i64) -> SvcSession
+    conns: [PumpConn]
+    # First free slot; the chain goes through PumpConn.next_free.
+    free_head: i64
+    touched: [i64]
+    grew: bool
+    # Descriptor of the socket the next `accepted` is for (-1: none).
+    accept_fd: i64
+    # A time before which no connection is due (0 = none is due at all), so
+    # tick and next_deadline need not look at every connection in every
+    # event. It is never later than the truth: a touched slot folds its time
+    # in when that is EARLIER. A time that moved later leaves the floor too
+    # early, which costs one look at all connections when the floor is
+    # reached; that look takes the true earliest. So a busy connection, also
+    # one with the shortest limit, causes a full look once per its limit,
+    # not per message.
+    due_floor: i64
+    due_known: bool
+    # Full looks so far (full_looks).
+    looks: i64
+    active: i64
+    next_serial: i64
+    ops: [PumpOp]
+    draining: bool
+    denial_second: i64
+    denials: i64
+    suppressed: i64
+
+    static fn new(service_id: text, limits: SvcLimits, new_session: fn(i64) -> SvcSession) -> PumpCore:
+        PumpCore(service_id: service_id, limits: limits, new_session: new_session,
+            conns: [], free_head: -1, touched: [], grew: false, accept_fd: -1, due_floor: 0, due_known: false, looks: 0, active: 0, next_serial: 1, ops: [], draining: false,
+            denial_second: 0, denials: 0, suppressed: 0)
+
+    # Slot of a live connection, or -1: the id is unknown, ended, or older
+    # than the connection that has the slot now.
+    fn find(conn_id: i64) -> i64:
+        if conn_id <= 0:
+            return -1
+        val slot = conn_id % PUMP_SLOT_SPAN
+        if slot >= self.conns.len():
+            return -1
+        if not self.conns[slot].active or self.conns[slot].conn_id != conn_id:
+            return -1
+        slot
+
+    # `find` for a method that changes the slot or calls its session.
+    me slot_of(conn_id: i64) -> i64:
+        val slot = self.find(conn_id)
+        if slot >= 0:
+            self._touch(slot)
+        slot
+
+    me _touch(slot: i64):
+        if not self.conns[slot].touched:
+            self.conns[slot].touched = true
+            self.touched.push(slot)
+
+    me _fold_touched():
+        var k = 0
+        while k < self.touched.len():
+            val i = self.touched[k]
+            val at = if self.conns[i].active: self._due_ms(i) else: 0
+            if at > 0 and (self.due_floor == 0 or at < self.due_floor):
+                self.due_floor = at
+            k = k + 1
+
+    me _rescan_due():
+        var next = 0
+        var i = 0
+        while i < self.conns.len():
+            if self.conns[i].active:
+                val at = self._due_ms(i)
+                if at > 0 and (next == 0 or at < next):
+                    next = at
+            i = i + 1
+        self.due_floor = next
+        self.due_known = true
+
+    # After the shell has kept the touched slots.
+    me clear_touched():
+        self._fold_touched()
+        var i = 0
+        while i < self.touched.len():
+            self.conns[self.touched[i]].touched = false
+            i = i + 1
+        self.touched.clear()
+        self.grew = false
+
+    fn count_host(host: [u8]) -> i64:
+        var n = 0
+        var i = 0
+        while i < self.conns.len():
+            if self.conns[i].active and self.conns[i].same_host(host):
+                n = n + 1
+            i = i + 1
+        n
+
+    me take_ops() -> [PumpOp]:
+        val out = self.ops[0:self.ops.len()]
+        self.ops.clear()
+        out
+
+    # A free slot, or a new one with its session: the factory runs once per slot.
+    me _take_slot() -> i64:
+        if self.free_head >= 0:
+            val reused = self.free_head
+            self.free_head = self.conns[reused].next_free
+            self._touch(reused)
+            return reused
+        val slot = self.conns.len()
+        val factory = self.new_session
+        self.grew = true
+        self.conns.push(PumpConn(active: false, conn_id: 0, parent_id: 0, listener_id: 0, kind: 0,
+            children: 0, peer: [], host_len: 0, principal: [], reason: [],
+            opened_ms: 0, activity_ms: 0, deadline_ms: 0, close_by_ms: 0,
+            established: false, auth_failures: 0,
+            out: ByteFifo.with_capacity(self.limits.max_send_queue_bytes),
+            held: ByteFifo.with_capacity(PUMP_RECV_MAX_BYTES),
+            recv_bytes: PUMP_RECV_DEFAULT_BYTES, writing: 0,
+            reading: false, paused: false, closing: false, wake: false, idle_ms: 0, login_extra_ms: 0,
+            sock_conn: 0, sock_fd: -1, sock_recv: 0, sock_write: 0, next_free: -1,
+            touched: false, socket: SvcSocket(fd: -1), session: factory(slot)))
+        self._touch(slot)
+        slot
+
+    # ---- events from the shell ----
+
+    # Returns the connection id, or 0 when a limit refuses the connection; the
+    # shell then closes the socket. Children (parent_id > 0) count too.
+    me accepted(listener_id: i64, parent_id: i64, kind: i64, peer_addr: text, local_addr: text, now_ms: i64) -> i64:
+        val host = svc_peer_host(peer_addr).bytes()
+        var refusal = ""
+        if parent_id == 0 and self.draining:
+            refusal = "draining"
+        elif self.active >= self.limits.max_connections or self.active >= PUMP_SLOT_SPAN - 1:
+            refusal = "max_connections"
+        elif self.count_host(host) >= self.limits.max_connections_per_peer:
+            refusal = "max_connections_per_peer"
+        if refusal != "":
+            self._deny(peer_addr, "", "open", refusal, now_ms)
+            self.child_event(parent_id, SvcChildPhase.Refused, kind, listener_id, -1, local_addr, peer_addr, refusal, now_ms)
+            return 0
+        val slot = self._take_slot()
+        val conn_id = self.next_serial * PUMP_SLOT_SPAN + slot
+        self.next_serial = self.next_serial + 1
+        self.active = self.active + 1
+        var conn = self.conns[slot]
+        conn.release()
+        conn.active = true
+        conn.conn_id = conn_id
+        conn.parent_id = parent_id
+        conn.listener_id = listener_id
+        conn.kind = kind
+        conn.set_peer(peer_addr)
+        conn.host_len = host.len()
+        conn.opened_ms = now_ms
+        conn.activity_ms = now_ms
+        val parent = self.slot_of(parent_id)
+        if parent >= 0:
+            # A child is as authenticated as its parent, under the same name.
+            conn.established = self.conns[parent].established
+            conn.set_principal(self.conns[parent].principal_text())
+            self.conns[parent].children = self.conns[parent].children + 1
+        conn.socket.fd = self.accept_fd
+        val peer = SvcPeer(conn_id: conn_id, parent_id: parent_id, listener_id: listener_id, kind: kind,
+            peer_addr: peer_addr, local_addr: local_addr, opened_ms: now_ms, socket: conn.socket)
+        val on_open = self.conns[slot].session.on_open
+        val actions = on_open(peer, now_ms)
+        self.apply(conn_id, actions, now_ms)
+        self.settle(conn_id, now_ms)
+        if self.slot_of(conn_id) >= 0:
+            self.child_event(parent_id, SvcChildPhase.Opened, kind, listener_id, conn_id, local_addr, peer_addr, "", now_ms)
+        conn_id
+
+    me received(conn_id: i64, data: [u8], now_ms: i64):
+        val i = self.slot_of(conn_id)
+        if i < 0:
+            return
+        var conn = self.conns[i]
+        conn.reading = false
+        conn.activity_ms = now_ms
+        if conn.closing:
+            self.settle(conn_id, now_ms)
+            return
+        if conn.paused or conn.held.len() > 0:
+            # One receive is in flight at most, so this fits.
+            if not conn.held.append(data):
+                self.finish(conn_id, "receive_overflow", now_ms)
+                return
+        else:
+            self._deliver(conn_id, data, now_ms)
+        self.settle(conn_id, now_ms)
+
+    me sent(conn_id: i64, bytes: i64, now_ms: i64):
+        val i = self.slot_of(conn_id)
+        if i < 0:
+            return
+        var conn = self.conns[i]
+        conn.writing = 0
+        conn.activity_ms = now_ms
+        conn.out.discard(bytes)
+        if not conn.closing:
+            val on_sent = self.conns[i].session.on_sent
+            val actions = on_sent(bytes, conn.out.len(), now_ms)
+            self.apply(conn_id, actions, now_ms)
+        self.settle(conn_id, now_ms)
+
+    # The peer finished sending; what is queued for it is still delivered.
+    me peer_eof(conn_id: i64, now_ms: i64):
+        val i = self.slot_of(conn_id)
+        if i < 0:
+            return
+        self.conns[i].reading = false
+        if not self.conns[i].closing:
+            val on_deadline = self.conns[i].session.on_deadline
+            val actions = on_deadline(SvcDeadline.InputEnd, now_ms)
+            self.apply(conn_id, actions, now_ms)
+        self._close_soon(conn_id, "peer_closed", now_ms)
+        self.settle(conn_id, now_ms)
+
+    # Reports a child listener or a failed Listen/Connect to its session.
+    me child_event(parent_id: i64, phase: SvcChildPhase, kind: i64, listener_id: i64, conn_id: i64, local_addr: text, peer_addr: text, error: text, now_ms: i64):
+        val i = self.slot_of(parent_id)
+        if i < 0 or self.conns[i].closing:
+            return
+        val on_child = self.conns[i].session.on_child
+        val actions = on_child(SvcChildEvent(phase: phase, kind: kind,
+            listener_id: listener_id, conn_id: conn_id, local_addr: local_addr, peer_addr: peer_addr, error: error), now_ms)
+        self.apply(parent_id, actions, now_ms)
+        self.settle(parent_id, now_ms)
+
+    # Ends a connection now, with its listeners and child connections, and
+    # clears its slot.
+    me finish(conn_id: i64, reason: text, now_ms: i64):
+        val i = self.slot_of(conn_id)
+        if i < 0:
+            return
+        val parent_id = self.conns[i].parent_id
+        val kind = self.conns[i].kind
+        val listener_id = self.conns[i].listener_id
+        val peer_addr = self.conns[i].peer_addr()
+        # Inactive first: nothing the session does in on_close reaches it again.
+        self.conns[i].active = false
+        self.active = self.active - 1
+        self.ops.push(PumpOp.Drop(conn_id))
+        self.ops.push(PumpOp.DropListenersOf(conn_id))
+        val on_close = self.conns[i].session.on_close
+        on_close(reason, now_ms)
+        var c = 0
+        while c < self.conns.len():
+            if self.conns[c].active and self.conns[c].parent_id == conn_id:
+                self.finish(self.conns[c].conn_id, "parent_closed", now_ms)
+            c = c + 1
+        self.conns[i].release()
+        self.conns[i].next_free = self.free_head
+        self.free_head = i
+        val parent = self.slot_of(parent_id)
+        if parent >= 0:
+            self.conns[parent].children = self.conns[parent].children - 1
+            # The idle period of a parent starts when its last transfer ends.
+            self.conns[parent].activity_ms = now_ms
+        self.child_event(parent_id, SvcChildPhase.Closed, kind, listener_id, conn_id, "", peer_addr, reason, now_ms)
+
+    # `now_ms` 0: only stop accepting (a core driven without a clock).
+    me begin_drain():
+        self.draining = true
+        self.ops.push(PumpOp.DropListenersOf(0))
+
+    # Tells every session once that the service drains.
+    me announce_drain(now_ms: i64):
+        for conn_id in self._ids():
+            val i = self.slot_of(conn_id)
+            if i < 0 or self.conns[i].closing:
+                continue
+            val on_deadline = self.conns[i].session.on_deadline
+            val actions = on_deadline(SvcDeadline.Drain, now_ms)
+            self.apply(conn_id, actions, now_ms)
+            self.settle(conn_id, now_ms)
+
+    me finish_all(reason: text, now_ms: i64):
+        for conn_id in self._ids():
+            self.finish(conn_id, reason, now_ms)
+
+    # ---- clock ----
+
+    # When the connection in slot `i` is due; 0 = never. A connection with an
+    # open child (a control connection during a transfer) is not idle: the
+    # child's own timeout bounds the transfer.
+    fn _due_ms(i: i64) -> i64:
+        val conn = self.conns[i]
+        if conn.closing:
+            return conn.close_by_ms
+        if conn.wake:
+            return 1
+        var at = 0
+        if not conn.established:
+            at = conn.opened_ms + self.limits.preauth_deadline_ms + conn.login_extra_ms
+        elif conn.children == 0:
+            at = conn.activity_ms + self._idle_ms(i)
+        if conn.deadline_ms > 0 and (at == 0 or conn.deadline_ms < at):
+            at = conn.deadline_ms
+        at
+
+    fn _idle_ms(i: i64) -> i64:
+        if self.conns[i].idle_ms > 0: self.conns[i].idle_ms else: self.limits.idle_timeout_ms
+
+    me tick(now_ms: i64):
+        self._fold_touched()
+        # Nothing is due before the floor. This holds because every method
+        # that changes a time takes its slot from slot_of or _touch.
+        if self.due_known and (self.due_floor == 0 or now_ms < self.due_floor):
+            return
+        self._tick_all(now_ms)
+        self._rescan_due()
+
+    # How often all connections were looked at (tests and the cost of a tick).
+    fn full_looks() -> i64:
+        self.looks
+
+    me _tick_all(now_ms: i64):
+        self.looks = self.looks + 1
+        for conn_id in self._ids():
+            val i = self.find(conn_id)
+            if i < 0:
+                continue
+            val due = self._due_ms(i)
+            if due == 0 or now_ms < due:
+                continue
+            # Only a connection that is due is touched.
+            self._touch(i)
+            if self.conns[i].closing:
+                self.finish(conn_id, self.conns[i].reason_text(), now_ms)
+            elif not self.conns[i].established and now_ms >= self.conns[i].opened_ms + self.limits.preauth_deadline_ms + self.conns[i].login_extra_ms:
+                self._expire(conn_id, SvcDeadline.Login, "preauth_deadline", now_ms)
+            elif self.conns[i].established and self.conns[i].children == 0 and now_ms >= self.conns[i].activity_ms + self._idle_ms(i):
+                self._expire(conn_id, SvcDeadline.Idle, "idle_timeout", now_ms)
+            else:
+                # A wake leaves the session's own deadline in place.
+                var why = SvcDeadline.Own
+                if self.conns[i].wake:
+                    self.conns[i].wake = false
+                    why = SvcDeadline.Wake
+                else:
+                    self.conns[i].deadline_ms = 0
+                val on_deadline = self.conns[i].session.on_deadline
+                val actions = on_deadline(why, now_ms)
+                self.apply(conn_id, actions, now_ms)
+                self.settle(conn_id, now_ms)
+
+    # A clock value at which tick() must be called; 0 when there is none. It
+    # can be earlier than the earliest deadline (see due_floor), never later.
+    me next_deadline() -> i64:
+        self._fold_touched()
+        if not self.due_known:
+            self._rescan_due()
+        self.due_floor
+
+    # The session may still send a goodbye, but a peer that already left bytes
+    # unread for the whole period gets no further grace.
+    me _expire(conn_id: i64, why: SvcDeadline, reason: text, now_ms: i64):
+        val i = self.slot_of(conn_id)
+        val stuck = self.conns[i].out.len() > 0
+        self._deny(self.conns[i].peer_addr(), self.conns[i].principal_text(), "close", reason, now_ms)
+        val on_deadline = self.conns[i].session.on_deadline
+        val actions = on_deadline(why, now_ms)
+        self.apply(conn_id, actions, now_ms)
+        if stuck:
+            self.finish(conn_id, reason, now_ms)
+            return
+        self._close_soon(conn_id, reason, now_ms)
+        self.settle(conn_id, now_ms)
+
+    # ---- actions ----
+
+    me apply(conn_id: i64, actions: [SvcAction], now_ms: i64):
+        for action in actions:
+            val i = self.slot_of(conn_id)
+            if i < 0 or self.conns[i].closing:
+                return
+            var conn = self.conns[i]
+            match action:
+                case SvcAction.Send(data):
+                    if not conn.out.append(data):
+                        self._deny(conn.peer_addr(), conn.principal_text(), "close", "send_queue_full", now_ms)
+                        self.finish(conn_id, "send_queue_full", now_ms)
+                        return
+                case SvcAction.Close(reason):
+                    self._close_soon(conn_id, reason, now_ms)
+                case SvcAction.Abort(reason):
+                    self.finish(conn_id, reason, now_ms)
+                    return
+                case SvcAction.Listen(addr, kind):
+                    self.ops.push(PumpOp.OpenListener(conn_id, addr, kind))
+                case SvcAction.Connect(addr, kind, timeout_ms):
+                    val capped = if timeout_ms <= 0 or timeout_ms > PUMP_MAX_CONNECT_MS: PUMP_MAX_CONNECT_MS else: timeout_ms
+                    self.ops.push(PumpOp.Dial(conn_id, addr, kind, capped))
+                case SvcAction.CloseListener(listener_id):
+                    self.ops.push(PumpOp.DropListener(conn_id, listener_id))
+                case SvcAction.SetDeadline(at_ms):
+                    conn.deadline_ms = at_ms
+                case SvcAction.PauseRead(paused):
+                    conn.paused = paused
+                case SvcAction.Wake(target_id):
+                    # Only the own parent or an own child: one client can
+                    # never make another client's session run.
+                    val t = self.slot_of(target_id)
+                    if t >= 0 and (self.conns[t].parent_id == conn_id or conn.parent_id == target_id):
+                        self.conns[t].wake = true
+                case SvcAction.LoginDelay(ms):
+                    # At most a minute each and max_auth_attempts minutes in all.
+                    val step = if ms < 0: 0 elif ms > 60000: 60000 else: ms
+                    val bound = self.limits.max_auth_attempts * 60000
+                    conn.login_extra_ms = if conn.login_extra_ms + step > bound: bound else: conn.login_extra_ms + step
+                case SvcAction.IdleTimeout(ms):
+                    conn.idle_ms = if ms > 0: ms else: 0
+                case SvcAction.ReceiveSize(bytes):
+                    conn.recv_bytes = if bytes < 1: 1 elif bytes > PUMP_RECV_MAX_BYTES: PUMP_RECV_MAX_BYTES else: bytes
+                case SvcAction.Authenticated(principal):
+                    conn.established = true
+                    conn.set_principal(principal)
+                    conn.activity_ms = now_ms
+                    self._audit(conn.peer_addr(), principal, "auth", "ok", "")
+                case SvcAction.AuthFailed(principal):
+                    conn.auth_failures = conn.auth_failures + 1
+                    self._audit(conn.peer_addr(), principal, "auth", "denied", "attempt {conn.auth_failures}")
+                    if conn.auth_failures >= self.limits.max_auth_attempts:
+                        self._close_soon(conn_id, "max_auth_attempts", now_ms)
+
+    me _close_soon(conn_id: i64, reason: text, now_ms: i64):
+        val i = self.slot_of(conn_id)
+        if i < 0 or self.conns[i].closing:
+            return
+        var conn = self.conns[i]
+        conn.closing = true
+        conn.set_reason(reason)
+        conn.close_by_ms = now_ms + PUMP_CLOSE_GRACE_MS
+
+    # Hands input to the session and enforces the frame bound.
+    me _deliver(conn_id: i64, data: [u8], now_ms: i64):
+        var i = self.slot_of(conn_id)
+        if i < 0:
+            return
+        val on_bytes = self.conns[i].session.on_bytes
+        val actions = on_bytes(data, now_ms)
+        self.apply(conn_id, actions, now_ms)
+        i = self.slot_of(conn_id)
+        if i < 0 or self.conns[i].closing:
+            return
+        val pending_frame_bytes = self.conns[i].session.pending_frame_bytes
+        if pending_frame_bytes() > self.limits.max_frame_bytes:
+            self._deny(self.conns[i].peer_addr(), self.conns[i].principal_text(), "close", "max_frame_bytes", now_ms)
+            self._close_soon(conn_id, "max_frame_bytes", now_ms)
+
+    # Delivers held input and arms the next write and read. Runs after every
+    # event that touched the connection.
+    me settle(conn_id: i64, now_ms: i64):
+        var i = self.slot_of(conn_id)
+        if i < 0:
+            return
+        if self.conns[i].held.len() > 0 and not self.conns[i].paused and not self.conns[i].closing:
+            self._deliver(conn_id, self.conns[i].held.take(self.conns[i].held.len()), now_ms)
+            i = self.slot_of(conn_id)
+            if i < 0:
+                return
+        var conn = self.conns[i]
+        if conn.writing == 0 and conn.out.len() > 0:
+            # The shell sends straight from the queue: the part up to the end
+            # of its buffer, at most one chunk.
+            var size = conn.sendable()
+            if size > PUMP_WRITE_CHUNK_BYTES:
+                size = PUMP_WRITE_CHUNK_BYTES
+            conn.writing = size
+            self.ops.push(PumpOp.Write(conn_id, size))
+        if conn.closing:
+            if conn.out.len() == 0:
+                self.finish(conn_id, conn.reason_text(), now_ms)
+            return
+        # Backpressure: a peer that does not read its replies is not read from.
+        val room = conn.out.len() * 2 <= self.limits.max_send_queue_bytes
+        if not conn.reading and not conn.paused and conn.held.len() == 0 and room:
+            conn.reading = true
+            self.ops.push(PumpOp.Recv(conn_id, conn.recv_bytes))
+
+    # ---- audit ----
+
+    me _audit(peer_addr: text, principal: text, action: text, outcome: text, reason: text):
+        self.ops.push(PumpOp.Audit(SvcAuditEvent(service: self.service_id, peer_addr: peer_addr,
+            principal: principal, action: action, target: "", outcome: outcome, reason: reason)))
+
+    me _deny(peer_addr: text, principal: text, action: text, reason: text, now_ms: i64):
+        val second = now_ms / 1000
+        if second != self.denial_second:
+            self.denial_second = second
+            self.denials = 0
+        self.denials = self.denials + 1
+        if self.denials > PUMP_DENIALS_PER_SECOND:
+            self.suppressed = self.suppressed + 1
+            return
+        var detail = reason
+        if self.suppressed > 0:
+            detail = "{reason} suppressed:{self.suppressed}"
+            self.suppressed = 0
+        self._audit(peer_addr, principal, action, "denied", detail)
+
+    fn _ids() -> [i64]:
+        var out: [i64] = []
+        var i = 0
+        while i < self.conns.len():
+            if self.conns[i].active:
+                out.push(self.conns[i].conn_id)
+            i = i + 1
+        out
+
+export PumpCore, PumpConn, PUMP_WRITE_CHUNK_BYTES, PUMP_CLOSE_GRACE_MS, PUMP_DENIALS_PER_SECOND
+export PUMP_SLOT_SPAN, PUMP_RECV_DEFAULT_BYTES, PUMP_RECV_MAX_BYTES

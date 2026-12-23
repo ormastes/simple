@@ -367,11 +367,32 @@ fn private_import_baseline_load(root: text) -> ():
     _priv_import_baseline_scope_id = new_scope_id
     _priv_import_baseline_session_id = new_sess_id
 
-fn private_import_is_baselined(module_path: text, name: text) -> bool:
+fn private_import_package_root(module_path: text, importer_path: text) -> text:
+    """Root of the installed package that holds both files, or "". A package
+    has no `.git`; its root is the first ancestor of `module_path` that carries
+    the baseline file. The baseline excuses only the package's own sources
+    (`src/`, `examples/`): the key does not name the importer, so a program
+    outside them must not profit from it."""
+    val module_abs = module_surface_canonical_path(private_import_norm_path(module_path))
+    val importer_abs = module_surface_canonical_path(private_import_norm_path(importer_path))
+    if module_abs == "" or importer_abs == "":
+        return ""
+    var dir = private_import_dir_of(module_abs)
+    while dir != "":
+        if file_exists(dir + "/" + PRIV_IMPORT_BASELINE_REL):
+            if importer_abs.starts_with(dir + "/src/") or importer_abs.starts_with(dir + "/examples/"):
+                return dir
+            return ""
+        dir = private_import_dir_of(dir)
+    ""
+
+fn private_import_is_baselined(module_path: text, name: text, importer_path: text = "") -> bool:
     """`rel|name` is frozen in the baseline at the repository root that
-    contains `module_path`. Only that root's baseline counts; a module outside
-    any repository (a scratch fixture) has none, so every pair is new."""
-    val norm_path = private_import_norm_path(module_path)
+    contains `module_path`. Only that root's baseline counts. Outside any
+    repository the baseline of an installed package counts for imports between
+    the package's own files (`private_import_package_root`); every other pair
+    there is new."""
+    var norm_path = private_import_norm_path(module_path)
     val (scv_checkout, scv_snapshot, scv_rel) = module_surface_scv_snapshot_split_v1(norm_path)
     # Try `module_path` first so `_priv_import_dir_cache` keys match Windows
     # `get_temp_dir() + "/..."` strings in memo tests; fall back to `norm_path` for UNC `//?/`.
@@ -380,6 +401,10 @@ fn private_import_is_baselined(module_path: text, name: text) -> bool:
         root = private_import_repo_root(norm_path)
     if root == "" and scv_checkout != "":
         root = private_import_repo_root(scv_checkout + "/_probe")
+    if root == "" and importer_path != "":
+        root = private_import_package_root(module_path, importer_path)
+        if root != "":
+            norm_path = module_surface_canonical_path(norm_path)
     if root == "":
         return false
     private_import_baseline_load(root)
@@ -1146,6 +1171,21 @@ impl HirLowering:
         self.registering_lexical_import = saved_lexical
         self.registering_import_symbols = saved_registering
 
+    me note_initialization_import(surface_index: i64, written: text, lexical_position: i64):
+        """`lexical_position` is -1 for a module-level `use`."""
+        val name = if surface_index >= 0: self.module_surfaces.surfaces[surface_index].canonical_name else: written
+        if lexical_position < 0:
+            self.initialization_imports.push(name)
+            return
+        # Bodies are not lowered in source order, and some twice.
+        var at = self.lexical_initialization_imports.len()
+        while at > 0 and self.lexical_initialization_positions[at - 1] > lexical_position:
+            at = at - 1
+        if at > 0 and self.lexical_initialization_positions[at - 1] == lexical_position and self.lexical_initialization_imports[at - 1] == name:
+            return
+        self.lexical_initialization_imports.insert(at, name)
+        self.lexical_initialization_positions.insert(at, lexical_position)
+
     me resolve_import_list(imports: [ParserImport], importer_name: text, lexical: bool, module_exports: [text] = []):
         # A module with NO imports has nothing to resolve, so it must not need a
         # registered surface of its own. Requiring one made
@@ -1293,6 +1333,9 @@ impl HirLowering:
                             else:
                                 parent_key
                             fallback_item_name = member_name
+            self.note_initialization_import(
+                if imported_key != "": self.surface_index_for_name(imported_key) else: -1,
+                imp.module, if lexical: imp.span.start else: -1)
             if imported_key != "":
                 val imported_index = self.surface_index_for_name(imported_key)
                 if imported_index < 0:
@@ -1493,10 +1536,18 @@ impl HirLowering:
                         self.reject_explicit_private_import_v1(local_name, imp.span)
                         item_idx = item_idx + 1
             else:
-                # Do not change unresolved module-only/glob behavior. Named
-                # imports name a required source item and therefore diagnose
-                # an absent target module at this boundary.
-                if imp.items.len() > 0:
+                # Named imports require a target module surface. With module
+                # surfaces loaded, a bare dotted import (`use path.mod.item`)
+                # that resolved neither to a module nor to a parent module is
+                # diagnosed the same way. Strip leading dots first so `mod x`
+                # declarations (lowered to `.x` with empty items) and
+                # single-segment relative imports stay untouched, and keep
+                # empty-surface single-module embedders quiet for itemless
+                # imports.
+                var module_without_leading_dots = imp.module
+                while module_without_leading_dots.starts_with("."):
+                    module_without_leading_dots = module_without_leading_dots.substring(1)
+                if imp.items.len() > 0 or (self.module_surfaces.ordered_names.len() > 0 and module_without_leading_dots.contains(".")):
                     self.error("missing module surface for {imp.module}", imp.span)
             import_idx = import_idx + 1
 
@@ -1536,7 +1587,9 @@ impl HirLowering:
         a textual census finds about 136 (module, fn) pairs in total in that closure. Flip the
         default only after a full-CLI build is warning-free. A `rel|name` pair frozen in
         scripts/check/private_import_baseline.txt at the repository root (with
-        SCV snapshot prefix normalization) is the seed's `[visibility-warning]`.
+        SCV snapshot prefix normalization) is the seed's `[visibility-warning]`;
+        in an installed package without `.git` that holds only for importers
+        among the package's own files (`private_import_package_root`).
         Exemptions matching seed & HIR visibility rules:
         - test/** callers (`private_import_is_test_importer`)
         - same-directory sibling files (with Windows backslash normalization)
@@ -1585,8 +1638,8 @@ impl HirLowering:
         # binds every callable eagerly, so diagnosing unused names would be
         # noise; a hidden name fails at its use site instead.
         if from_glob:
-            return not private_import_is_baselined(imported.canonical_path, name)
-        if private_import_is_baselined(imported.canonical_path, name):
+            return not private_import_is_baselined(imported.canonical_path, name, importer_path)
+        if private_import_is_baselined(imported.canonical_path, name, importer_path):
             self.warning("[visibility-warning] '{name}' is a private fn of module '{module_label}' ({imported.canonical_path}); mark it `pub` or `export` it (imported from {importer_path})", span)
             return false
         val message = "private fn `{name}` of module `{module_label}` ({imported.canonical_path}) is not visible to {importer_path}; mark it `pub` or `export` it"

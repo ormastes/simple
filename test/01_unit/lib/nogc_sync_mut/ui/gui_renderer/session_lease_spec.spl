@@ -1,0 +1,131 @@
+"""Renderer calls take a session lease, and give it back on every path.
+
+Without a provider library `_gui_begin_call` answers None: no lease exists, so
+nothing may be unwrapped, called or released.
+
+With one, each return has to end the lease. libc's `labs` stands in for the
+provider's integer accessors, so no window and no winit build is needed. A
+lease that is still held makes the session owner refuse the destroy claim, and
+that refusal is what the last group looks for.
+"""
+use std.sffi.dynamic.{DynLib}
+use std.nogc_sync_mut.gpu.native_session_owner_v1.{native_session_owner_new_v1,
+    native_session_owner_register_v1, native_session_owner_claim_destroy_v1}
+use nogc_sync_mut.ui.gui_renderer.{GuiRenderer, GUI_SURFACE_UNKNOWN, GUI_EVT_NONE}
+
+fn unpinned_renderer() -> GuiRenderer:
+    var g = GuiRenderer.empty()
+    g.win = 1
+    g.fp_surface_kind = 1
+    g.fp_surface_window = 1
+    g.fp_surface_display = 1
+    g.fp_has_softbuffer = 1
+    g.fp_inner_width = 1
+    g.fp_inner_height = 1
+    g.fp_scale_milli = 1
+    g.fp_stage_clear = 1
+    g
+
+describe "GuiRenderer without a pinned session":
+    it "refuses the DirectX swapchain calls":
+        var g = unpinned_renderer()
+        expect(g.attach_directx_swapchain("", 1, 64, 64)).to_equal(false)
+        g.dx_library = Some(DynLib(handle: 0, path: "", lifetime_identity: 0u64))
+        g.dx_sc = 1
+        g.dx_fp_resize_sc = 1
+        g.dx_fp_present_dirty = 1
+        expect(g.resize_directx_swapchain(64, 64)).to_equal(false)
+        expect(g.present_directx_buffer_dirty(1, 64, 64, 0, 0, 0)).to_equal(0)
+
+    it "answers the window queries with their failure values":
+        val g = unpinned_renderer()
+        expect(g.inner_size()).to_equal([-1, -1])
+        expect(g.scale_factor_milli()).to_equal(-1)
+        expect(g.native_view_handle()).to_equal(0)
+        expect(g.native_surface_kind()).to_equal(GUI_SURFACE_UNKNOWN)
+        expect(g.native_display_handle()).to_equal(0)
+        expect(g.has_softbuffer()).to_equal(false)
+
+    it "does not poll, stage or close":
+        var g = unpinned_renderer()
+        expect(g.poll_event().kind).to_equal(GUI_EVT_NONE)
+        expect(g.stage_clear(8, 8, 0u32)).to_equal(false)
+        expect(g.present_staged(8, 8)).to_equal(false)
+        expect(g.close()).to_equal(false)
+
+fn load_libc() -> DynLib?:
+    for name in ["libc.so.6", "libc.so.7", "libSystem.B.dylib"]:
+        val attempt = unsafe(capabilities: [ffi]):
+            DynLib.load_checked(name)
+        match attempt:
+            case Ok(lib): return Some(lib)
+            case Err(_): ()
+    None
+
+fn labs_address(lib: DynLib) -> i64:
+    val found = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.sym_checked("labs")
+    match found:
+        case Ok(address): address
+        case Err(_): 0
+
+# `win` is also what labs answers for the surface kind and the window handle.
+fn leased_renderer(win: i64) -> GuiRenderer:
+    val libc = load_libc()
+    expect(libc.is_some()).to_equal(true)
+    val lib = libc.unwrap()
+    val labs = labs_address(lib)
+    expect(labs != 0).to_equal(true)
+    val owner = native_session_owner_new_v1()
+    var g = GuiRenderer.empty()
+    g.session_ticket = native_session_owner_register_v1(owner, win)
+    g.session_owner = Some(owner)
+    g.library = Some(lib)
+    g.win = win
+    g.el = 1
+    g.fp_loop_window_count = labs
+    g.fp_surface_kind = labs
+    g.fp_surface_window = labs
+    g
+
+fn lease_was_released(g: GuiRenderer) -> bool:
+    val raw = unsafe(capabilities: [raw_ptr]):
+        native_session_owner_claim_destroy_v1(g.session_owner.unwrap(), g.session_ticket)
+    raw == g.win
+
+describe "GuiRenderer session lease":
+    it "is released after a query":
+        val g = leased_renderer(4)
+        expect(g.native_surface_kind()).to_equal(4)
+        expect(lease_was_released(g)).to_equal(true)
+
+    it "is released when the surface is not Win32":
+        var g = leased_renderer(4)
+        expect(g.attach_directx_swapchain("", 1, 64, 64)).to_equal(false)
+        expect(lease_was_released(g)).to_equal(true)
+
+    it "is released when spl_directx cannot be loaded":
+        var g = leased_renderer(3)
+        expect(g.attach_directx_swapchain("/nonexistent/spl_directx.dll", 1, 64, 64)).to_equal(false)
+        expect(lease_was_released(g)).to_equal(true)
+
+    it "is released when the DirectX library cannot be pinned":
+        var g = leased_renderer(4)
+        g.dx_library = Some(DynLib(handle: 0, path: "", lifetime_identity: 0u64))
+        g.dx_sc = 5
+        g.dx_fp_resize_sc = 1
+        g.dx_fp_present_dirty = 1
+        expect(g.resize_directx_swapchain(64, 64)).to_equal(false)
+        expect(g.present_directx_buffer_dirty(1, 64, 64, 0, 0, 0)).to_equal(0)
+        expect(lease_was_released(g)).to_equal(true)
+
+    it "is released after a resize and a present that reach the library":
+        var g = leased_renderer(4)
+        val lib = g.library.unwrap()
+        g.dx_library = Some(lib)
+        g.dx_sc = 5
+        g.dx_fp_resize_sc = labs_address(lib)
+        g.dx_fp_present_dirty = labs_address(lib)
+        expect(g.resize_directx_swapchain(64, 64)).to_equal(true)
+        expect(g.present_directx_buffer_dirty(1, 64, 64, 0, 0, 0)).to_equal(5)
+        expect(lease_was_released(g)).to_equal(true)

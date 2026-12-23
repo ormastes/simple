@@ -167,8 +167,8 @@ Details are in `doc/00_llm_process/feature_expert/nvme_firmware/skill.md`.
 | riscv64gc-unknown-none-elf | [V] (lp64 workaround) | 0x1, pinned 0x5: RED [V] | virt `-bios <elf>` M-mode, serial PASS [V] |
 
 Open: Simple bare-metal RISC-V objects are base ISA (`rv32i`/`rv64i`, soft-float),
-tracked as bug `baremetal_riscv_target_contract_not_applied_2026_11_16`. thumbv7em needs the
-TODO env workaround from bug `native_build_target_flag_not_propagated_to_env_target_2026_11_16`. No board run.
+tracked as bug `baremetal_riscv_target_contract_not_applied_2026_11_16`. thumbv7em no
+longer needs an env workaround (2026-12-23, bug `native_build_target_flag_not_propagated_to_env_target_2026_11_16`). No board run.
 
 ## Landed fixes (all verification-pending [U])
 

@@ -20,6 +20,7 @@ use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resol
     driver_library_mode_native_owner_v1}
 use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_snapshot_source_roots_v1,
+    native_build_snapshot_filter_present_default_roots_v1,
     native_build_scv_inherited_snapshot_action_v1, native_build_mcdc_owner_admission_files_v1}
 use std.nogc_async_mut.io.file_meta.{file_exists, file_size_raw}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -119,13 +120,16 @@ pub fn native_build_closure_source_roots_v1(entry: text, source_dirs: [text]) ->
         return Ok([])
     if _nb_scv_snapshot_root_v1 == "":
         return Err("SOURCE_ROOT_SNAPSHOT_MISSING")
-    val selected = native_build_snapshot_source_roots_v1(
+    var selected = native_build_snapshot_source_roots_v1(
         _nb_scv_relative_path_v1(entry), source_dirs)
-    if selected.len() == 0:
-        return Err("SOURCE_ROOT_SELECTORS_MISSING")
     # The admitted MC/DC owner files are part of the handed-off roots too
     # (already-listed ones are not repeated).
     val checkout_for_roots = _nb_path_absolute_raw(".")
+    if source_dirs.len() == 0 and checkout_for_roots.is_some():
+        val checkout_root = compile_source_inventory_plain_checkout_v1(checkout_for_roots.unwrap())
+        selected = native_build_snapshot_filter_present_default_roots_v1(checkout_root, selected, false)
+    if selected.len() == 0:
+        return Err("SOURCE_ROOT_SELECTORS_MISSING")
     val effective = if checkout_for_roots.is_some():
         selected + native_build_mcdc_owner_admission_files_v1(
             _nb_trim_trailing_slashes(checkout_for_roots.unwrap().replace("\\", "/")), selected)
@@ -211,8 +215,16 @@ fn _nb_scv_key_v1(entry: text, source_dirs: [text], revision: text) -> text:
 
 fn _nb_scv_freeze_v1(entry: text, source_dirs: [text], owner_files: [text] = []) -> (bool, text, [text]):
     val entry_relative = _nb_scv_relative_path_v1(entry)
-    val effective_roots = native_build_snapshot_source_roots_v1(
+    var effective_roots = native_build_snapshot_source_roots_v1(
         entry_relative, source_dirs)
+    if source_dirs.len() == 0:
+        val freeze_checkout_abs = _nb_path_absolute_raw(".")
+        if freeze_checkout_abs.is_some():
+            val emit_missing_warning = (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == ""
+            effective_roots = native_build_snapshot_filter_present_default_roots_v1(
+                compile_source_inventory_plain_checkout_v1(freeze_checkout_abs.unwrap()),
+                effective_roots,
+                emit_missing_warning)
     # Hidden-ABI owner files (MC/DC probe) the explicit roots do not cover are
     # admitted one by one; their root (src/lib) is never admitted.
     var root_rels: [text] = []

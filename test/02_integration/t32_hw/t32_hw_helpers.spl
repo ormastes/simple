@@ -8,11 +8,11 @@
 
 @unsafe(reason: "raw env-read ABI; contract: nil means the variable is unset", capabilities: [ffi])
 extern fn rt_env_get(key: text) -> text?
-extern fn rt_tcp_connect(host: text, port: i64) -> bool
 extern fn rt_file_exists(path: text) -> bool
 
 use app.debug.nogc_async_mut.remote.protocol.trace32.{Trace32Client}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
 
 # ============================================================================
 # Constants
@@ -60,7 +60,22 @@ fn t32_hw_probe_available() -> bool:
         if output.len() > 0:
             return true
     # TCP fallback for newer T32 with NETTCP RCL
-    rt_tcp_connect(t32_hw_host(), t32_hw_port())
+    # The seed's connect takes an address only, not the name localhost.
+    val address = t32_hw_host().replace("localhost", "127.0.0.1")
+    match TcpStream.connect_timeout("{address}:{t32_hw_port()}", 1000):
+        case Ok(stream):
+            stream.close()
+            true
+        case Err(_): false
+
+fn t32_hw_missing() -> text:
+    """What a case needs and this machine does not have; empty when it can run.
+    Who names a host with T32_HW_HOST expects a board, so nothing is skipped then."""
+    val named_host = unsafe(capabilities: [ffi]):
+        rt_env_get("T32_HW_HOST") ?? ""
+    if named_host != "" or t32_hw_probe_available():
+        return ""
+    "no TRACE32 at {t32_hw_host()}:{t32_hw_port()}; start it or set T32_HW_HOST"
 
 fn t32_hw_t32rem_available() -> bool:
     """Check if t32rem binary is findable."""
@@ -179,6 +194,17 @@ fn t32_hw_connect() -> Result<Trace32Client, text>:
     """Connect to T32 hardware using env-configured host:port."""
     val config = DebugConfig.for_trace32(t32_hw_host(), t32_hw_port() as i32)
     Trace32Client.connect(config)
+
+# The connection a suite opens in `before_all` and shares with its examples: a
+# hook only reads the locals around it, so it stores the client in this object.
+class T32HwSession:
+    client: Option<Trace32Client>
+
+    fn connected() -> Trace32Client:
+        self.client.unwrap()
+
+fn t32_hw_session() -> T32HwSession:
+    T32HwSession(client: None)
 
 fn t32_hw_run_cmd(client: Trace32Client, cmd: text) -> Result<text, text>:
     """Run a PRACTICE command on the connected client."""

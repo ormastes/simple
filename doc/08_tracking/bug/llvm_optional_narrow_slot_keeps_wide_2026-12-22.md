@@ -1,6 +1,6 @@
 # Native LLVM: an optional narrow integer slot keeps the wide value
 
-**Status:** OPEN (P2)
+**Status:** CLOSED (P2, 2026-12-23, fixed in MIR lowering)
 **Date:** 2026-12-22
 
 ```simple
@@ -24,4 +24,4 @@ fn main():
 
 A plain `u8` slot is narrowed in both. The seed interpreter and the self-hosted HIR interpreter keep the wide value, like LLVM.
 
-Found while fixing `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. The cause has not been located.
+Found while fixing `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. The payload was boxed at 64 bits; the slot now casts it first. The two interpreters still keep the wide value.

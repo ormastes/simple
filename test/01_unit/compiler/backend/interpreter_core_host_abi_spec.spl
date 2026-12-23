@@ -9,6 +9,8 @@ use std.spec.{describe, it, expect, fail, step}
 use compiler.backend.backend_types.{Value, BackendError}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
 use std.io.{file_read}
+use std.io_runtime.{process_run_timeout}
+use std.spec.engine_probe.{simple_binary}
 
 fn core_abi_error(result: Result<Value, BackendError>?) -> text:
     match result:
@@ -57,6 +59,18 @@ describe "Interpreter core host externs (spl_thread_current_id, rt_string_len, r
     it "raises a type error for a non-text rt_stderr_write argument":
         val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.log", true, [Value.Int(1)], [])
         expect(core_abi_error(r)).to_contain("must be text")
+
+    it "binds rt_print and print_raw as text output without a newline":
+        for (name, owner) in [("rt_print", "lib.nogc_sync_mut.sffi.diag"), ("print_raw", "app.spipe_mcp.main")]:
+            expect(interpreter_run_abi(name, owner, true, [Value.String("")], [])).to_equal(Some(Ok(Value.Nil)))
+            expect(core_abi_error(interpreter_run_abi(name, owner, true, [Value.Int(1)], []))).to_contain("must be text")
+            expect(core_abi_error(interpreter_run_abi(name, owner, true, [], []))).to_contain("one argument")
+
+    it "writes the text of rt_print and print_raw to stdout as it is":
+        val (out, _, code) = process_run_timeout(simple_binary(),
+            ["run", "test/fixtures/compiler/interpreter_print_raw_abi.spl"], 300000)
+        expect(code).to_equal(0)
+        expect(out).to_equal("abcé|end\n")
 
     it "refuses stdin reads with arguments":
         expect(core_abi_error(interpreter_run_abi("stdin_read_char", "app.spipe_mcp.main", true, [Value.Int(1)], []))).to_contain("no arguments")

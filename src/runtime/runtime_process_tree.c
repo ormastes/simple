@@ -160,7 +160,7 @@ static int64_t ptree_enumerate(ptree_entry** out, size_t* out_count) {
         pid_t* pids = (pid_t*)calloc(cap, sizeof(pid_t));
         if (!pids) return -ENOMEM;
         int filled = proc_listallpids(pids, (int)(cap * sizeof(pid_t)));
-        if (filled < 0) {
+        if (filled <= 0) { /* libproc answers 0, not -1, on failure */
             int saved = errno;
             free(pids);
             return ptree_errno_result(saved);

@@ -1,0 +1,131 @@
+use std.spec
+use std.io_runtime.{env_get_nullable, env_set}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_types.{MirTypeKind}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+
+fn lower_extern_hir_and_mir(source: text, bootstrap_mode: bool) -> (HirModule, MirModule, text):
+    val filename = "bootstrap_extern_i32_return.spl"
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    val prev = env_get_nullable("SIMPLE_BOOTSTRAP")
+    if bootstrap_mode:
+        env_set("SIMPLE_BOOTSTRAP", "1")
+    else:
+        env_set("SIMPLE_BOOTSTRAP", "")
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.allow_ambient_bootstrap_policy = false
+    val mir = lowering.lower_module(hir)
+    if val old = prev:
+        env_set("SIMPLE_BOOTSTRAP", old)
+    else:
+        env_set("SIMPLE_BOOTSTRAP", "")
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors = errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors = errors.push("MIR: " + error.message)
+    (hir, mir, errors.join("\n"))
+
+fn hir_int_kind(ty: HirType) -> text:
+    match ty.kind:
+        case HirTypeKind.Int(8, true): "i8"
+        case HirTypeKind.Int(8, false): "u8"
+        case HirTypeKind.Int(16, true): "i16"
+        case HirTypeKind.Int(16, false): "u16"
+        case HirTypeKind.Int(32, true): "i32"
+        case HirTypeKind.Int(32, false): "u32"
+        case HirTypeKind.Int(64, true): "i64"
+        case HirTypeKind.Int(64, false): "u64"
+        case _: "other"
+
+fn find_hir_fn_ret_kind(hir: HirModule, fn_name: text) -> text:
+    for func in hir.functions.values():
+        if func.name == fn_name or func.name.ends_with("__" + fn_name) or func.name.ends_with("." + fn_name):
+            return hir_int_kind(func.return_type)
+    "missing"
+
+fn find_hir_fn_param0_kind(hir: HirModule, fn_name: text) -> text:
+    for func in hir.functions.values():
+        if func.name == fn_name or func.name.ends_with("__" + fn_name) or func.name.ends_with("." + fn_name):
+            if func.params.len() > 0:
+                return hir_int_kind(func.params[0].type_)
+            return "no-param"
+    "missing"
+
+fn find_call_ret_kind(mir: MirModule, caller: text, callee_name: text) -> text:
+    var seen_fns: [text] = []
+    for func in mir.functions.values():
+        seen_fns = seen_fns.push(func.name)
+        if func.name == caller or func.name.ends_with("__" + caller) or func.name.ends_with("." + caller):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(dest, callee, _):
+                            var matched = false
+                            var sig_ret = ""
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), ty):
+                                    if name == callee_name or name.ends_with("__" + callee_name) or name.ends_with("." + callee_name):
+                                        matched = true
+                                        match ty.kind:
+                                            case MirTypeKind.FuncPtr(sig):
+                                                sig_ret = match sig.return_type.kind:
+                                                    case MirTypeKind.I32: "i32"
+                                                    case MirTypeKind.U32: "u32"
+                                                    case MirTypeKind.I64: "i64"
+                                                    case _: "other"
+                                            case _: sig_ret = "no-fnptr"
+                                case _: ()
+                            if matched:
+                                if val d = dest:
+                                    for loc in func.locals:
+                                        if loc.id.id == d.id:
+                                            val loc_kind = match loc.type_.kind:
+                                                case MirTypeKind.I32: "i32"
+                                                case MirTypeKind.U32: "u32"
+                                                case MirTypeKind.I64: "i64"
+                                                case _: "other"
+                                            return "{sig_ret}/{loc_kind}"
+                                return sig_ret
+                        case _: ()
+    "missing(fns={seen_fns.join(\",\")})"
+
+fn check_extern_widths(bootstrap_mode: bool) -> bool:
+    val source = "extern fn rt_x86_32_tss_init() -> i32\nextern fn rt_x86_32_probe_u32(x: u32) -> u32\nextern fn rt_x86_32_probe_i64(x: i64) -> i64\nfn probe() -> i64:\n    val a = rt_x86_32_tss_init()\n    val b = rt_x86_32_probe_u32(1u32)\n    val c = rt_x86_32_probe_i64(2)\n    (a as i64) + (b as i64) + c\n"
+    val (hir, mir, errs) = lower_extern_hir_and_mir(source, bootstrap_mode)
+    expect(errs).to_equal("")
+    expect(find_hir_fn_ret_kind(hir, "rt_x86_32_tss_init")).to_equal("i32")
+    expect(find_hir_fn_ret_kind(hir, "rt_x86_32_probe_u32")).to_equal("u32")
+    expect(find_hir_fn_param0_kind(hir, "rt_x86_32_probe_u32")).to_equal("u32")
+    expect(find_hir_fn_ret_kind(hir, "rt_x86_32_probe_i64")).to_equal("i64")
+    expect(find_call_ret_kind(mir, "probe", "rt_x86_32_tss_init")).to_equal("i32/i32")
+    expect(find_call_ret_kind(mir, "probe", "rt_x86_32_probe_u32")).to_equal("u32/u32")
+    expect(find_call_ret_kind(mir, "probe", "rt_x86_32_probe_i64")).to_equal("i64/i64")
+    true
+
+describe "bootstrap extern return width":
+    it "preserves i32, u32, and i64 extern return types when SIMPLE_BOOTSTRAP=1 during HIR and MIR lowering":
+        expect(check_extern_widths(true)).to_equal(true)
+
+    it "preserves i32, u32, and i64 extern return types without SIMPLE_BOOTSTRAP":
+        expect(check_extern_widths(false)).to_equal(true)
+
+    it "preserves narrow extern integer widths while leaving non-extern bootstrap fallback unchanged":
+        val source = "extern fn rt_x86_32_probe_i16(x: i16) -> i16\nextern fn rt_x86_32_probe_u8(x: u8) -> u8\nfn helper_i32() -> i32:\n    1i32\n"
+        val (hir, _, errs) = lower_extern_hir_and_mir(source, true)
+        expect(errs).to_equal("")
+        expect(find_hir_fn_ret_kind(hir, "rt_x86_32_probe_i16")).to_equal("i16")
+        expect(find_hir_fn_param0_kind(hir, "rt_x86_32_probe_i16")).to_equal("i16")
+        expect(find_hir_fn_ret_kind(hir, "rt_x86_32_probe_u8")).to_equal("u8")
+        expect(find_hir_fn_ret_kind(hir, "helper_i32")).to_equal("i64")

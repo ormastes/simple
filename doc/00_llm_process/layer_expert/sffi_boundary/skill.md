@@ -263,7 +263,7 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   - Bucket 7 (15 reconciled, Bucket 7 exhausted 15 -> 0): registered all 13
     `rt_tls13_hkdf_*` and 2 `rt_tls13_x25519_*` baremetal-backed (`Core` tier,
     all `I64` `RuntimeValue` / `i64` params & returns) contracts verified across
-    `src/os/tls13/`, `src/lib/nogc_async_mut_noalloc/tls/hkdf.spl`,
+    `src/os/tls13/`,
     `src/os/apps/sshd/`, `examples/09_embedded/simple_os/arch/{x86_64,riscv64}/boot/`,
     and `interpreter_extern/tls13.rs`.
   - Skipped remaining 63 genuine multi-way conflicts / interpreter-only /

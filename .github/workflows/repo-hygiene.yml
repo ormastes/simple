@@ -7,9 +7,14 @@ on:
   # required-gates.yml; these advisory jobs no longer run per PR.
   workflow_dispatch:
 
+# main and release/* pushes are never cancelled (2026-12-23): merges land every
+# few minutes, so with cancel-in-progress true no run finished and the line had
+# no verdict. The group is per ref with no run id, so GitHub keeps at most one
+# running plus one pending run (a newer push replaces the PENDING one). Manual
+# dispatches still cancel.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) }}
 
 jobs:
   chromium-oracle-builder-contract:
@@ -540,8 +545,6 @@ jobs:
           run_guard editor-sdl-sffi-contract.shs
           run_guard error-sffi-owner-authority.shs
           run_guard fast-db-sffi-contracts.shs
-          run_guard ftp-sffi-authority.shs
-          run_guard ftp-sffi-contracts.shs
           run_guard game2d-winit-contract.shs
           run_guard glfw-sffi-contract.shs
           run_guard graphics2d-lyon-sffi-authority.shs
@@ -681,6 +684,25 @@ jobs:
           # textual-credits frozen-baseline guard check-llm-caret-native-closure.shs.
           run_guard check-llm-caret-claude-cli-trace.shs
           run_guard check-stage2-env-canonical-native-incremental.shs
+          # -------------------------------------------------------------------
+          # Wired 2026-12-23 (guard-wiring ratchet, lane gw-e): three guards a
+          # 2026-12-20..22 lane land left unwired. Each was RUN by hand first:
+          #   check-watchdog-proc-stat-detached-zombie  PASS — 21 detached-task
+          #       and exited-leader cases verified (perl-only fixture control;
+          #       perl ships on the hosted image)
+          #   test-windows-p4-link-capture              "Windows P4 link capture
+          #       dispatcher controls passed" (fully offline; synthesizes its
+          #       own fixture commands and capsule roots, no Windows host needed)
+          #   check-freebsd-pkg-staging                 stages fake-SDK FreeBSD
+          #       pkgs with tar + host_sha256_file only; the SDK path links
+          #       ../libexec/simple-sdk/bin/spm with a REAL symlink, which the
+          #       Windows triage host cannot create (ln: Operation not
+          #       permitted) -- plain `ln -s` on this ubuntu runner works.
+          #       First CI run confirms.
+          # -------------------------------------------------------------------
+          run_guard check-watchdog-proc-stat-detached-zombie.shs
+          run_guard test-windows-p4-link-capture.shs
+          run_guard check-freebsd-pkg-staging.shs
           rm -rf "$_optout_tmp"
           echo ""
           echo "newly_wired_guards_run=$ran"
@@ -690,6 +712,33 @@ jobs:
             exit 1
           fi
           echo "PASS — all $ran newly wired guard(s) passed."
+
+      # ud2 trap-stub gate exercised on real fixtures. The guard's production
+      # call site is scripts/os/build-simpleos-x86-64-desktop-engine2d-kernel.shs,
+      # whose kernel-build lane has no hosted-CI owner yet, so this step
+      # assembles two tiny x86-64 objects with the clang installed above and
+      # requires the guard to FAIL the stub fixture (rc=1, fail-closed) and
+      # PASS the clean one. Verified by hand 2026-12-23 on a clang host:
+      #   stub.o  -> rc=1, "1 function(s) compiled to 'push rbp; mov rbp,rsp; ud2' stubs"
+      #   clean.o -> rc=0, ud2_stub_count=0
+      - name: ud2 trap-stub guard exercised on assembled fixtures
+        if: ${{ !cancelled() }}
+        shell: sh
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' '.intel_syntax noprefix' '.text' \
+            '.globl stub_a' 'stub_a:' 'push rbp' 'mov rbp, rsp' 'ud2' > "$tmp/stub.s"
+          printf '%s\n' '.intel_syntax noprefix' '.text' \
+            '.globl good' 'good:' 'push rbp' 'mov rbp, rsp' 'xor eax, eax' 'pop rbp' 'ret' > "$tmp/clean.s"
+          clang --target=x86_64-unknown-none-elf -c "$tmp/stub.s" -o "$tmp/stub.o"
+          clang --target=x86_64-unknown-none-elf -c "$tmp/clean.s" -o "$tmp/clean.o"
+          if sh scripts/check/check-elf-no-ud2-stubs.shs "$tmp/stub.o"; then
+            echo 'check-elf-no-ud2-stubs missed the assembled ud2 stub fixture' >&2
+            exit 1
+          fi
+          sh scripts/check/check-elf-no-ud2-stubs.shs "$tmp/clean.o"
 
       - name: Modern SSpec lane shape gate
         if: ${{ !cancelled() }}

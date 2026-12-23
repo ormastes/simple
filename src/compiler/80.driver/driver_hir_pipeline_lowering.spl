@@ -518,8 +518,8 @@ impl CompilerDriver:
             not compatibility_markers_present
         if not cold_init:
             return true
-        # `check` emits no object, so nothing consumes receipts, and it reads the
-        # working-tree file the user named, which has no frozen-snapshot row.
+        # `check` emits no object, so nothing consumes its receipts; its input is
+        # a working-tree file and would fail the same way.
         if not full_inventory_cold and self.ctx.options.mode == CompileMode.Check:
             return true
         # A user entry compiled from the working tree (no frozen copy; see the
@@ -668,23 +668,30 @@ impl CompilerDriver:
         kind + binding
 
     me capture_native_parsed_objectless_v1(parsed_code_less: bool, source: SourceFile):
+        self.capture_native_parsed_objectless_texts_v1(parsed_code_less, source.module_name, source.path, source.content)
+
+    # Same capture from the three texts, for a caller that must not hold a
+    # SourceFile across a transient scope end (lower_retained_in_open_scope_v1).
+    # reason: the three texts are the SourceFile fields; a struct parameter here is the freed copy this avoids
+    @allow(primitive_api)
+    me capture_native_parsed_objectless_texts_v1(parsed_code_less: bool, module_name: text, path: text, content: text):
         val proofs_alt = self.ctx.native_parsed_objectless_proofs_alt
         if proofs_alt < 0:
-            self.ctx.native_parsed_objectless_proofs.remove(source.module_name)
+            self.ctx.native_parsed_objectless_proofs.remove(module_name)
         else:
-            site_alt_text_text_remove_v1(proofs_alt, source.module_name)
+            site_alt_text_text_remove_v1(proofs_alt, module_name)
         if self.ctx.native_parsed_classifications_alt < 0:
-            self.ctx.native_parsed_classifications[source.module_name] = parsed_code_less
+            self.ctx.native_parsed_classifications[module_name] = parsed_code_less
         else:
-            site_alt_text_bool_set_v1(self.ctx.native_parsed_classifications_alt, source.module_name, parsed_code_less)
+            site_alt_text_bool_set_v1(self.ctx.native_parsed_classifications_alt, module_name, parsed_code_less)
         if not parsed_code_less: return
         val proof = driver_native_parsed_objectless_proof_v1(
-            source.module_name, source.path, sha256_text(source.content))
+            module_name, path, sha256_text(content))
         if proof != "":
             if proofs_alt < 0:
-                self.ctx.native_parsed_objectless_proofs[source.module_name] = proof
+                self.ctx.native_parsed_objectless_proofs[module_name] = proof
             else:
-                site_alt_text_text_set_v1(proofs_alt, source.module_name, proof)
+                site_alt_text_text_set_v1(proofs_alt, module_name, proof)
 
     me lower_retained_surface_module(lowering: HirLowering, module: ParserModule, source_path: text, is_entry: bool, source: SourceFile) -> Result<HirModule, text>:
         self.ctx.directory_aspect_semantics_v2.remove(source.path)
@@ -694,7 +701,8 @@ impl CompilerDriver:
         if reverse_token < 0:
             val _ended = driver_end_transient_parse_scope()
             return Err("transient HIR scope reverse-reference owner unavailable for {source_path}")
-        self.lower_retained_in_open_scope_v1(lowering, module, source_path, is_entry, source, reverse_token, -1)
+        self.lower_retained_in_open_scope_v1(lowering, module, source_path, is_entry,
+            source.path, source.content, source.module_name, reverse_token, -1)
 
     # Retained-route reparse (`unstub_reparse`, every non-entry module of a
     # `run`). The source is parsed INSIDE the per-file HIR scope, as the
@@ -727,20 +735,27 @@ impl CompilerDriver:
                 return Err("transient HIR scope parse-error ownership failed for {source_path}")
             return Err(selected.unwrap_err())
         val module: ParserModule = selected.unwrap()
-        self.lower_retained_in_open_scope_v1(lowering, module, source_path, is_entry, source, reverse_token, parser_generation)
+        self.lower_retained_in_open_scope_v1(lowering, module, source_path, is_entry,
+            source.path, source.content, source.module_name, reverse_token, parser_generation)
 
     # Shared tail of the two retained-route lowerings. The caller has begun
     # the per-file transient scope and its reverse-reference owner.
     # `parser_generation` < 0: the ParserModule lives outside the scope;
     # otherwise it was parsed inside it, so the frontend parse owners and the
     # target-cfg receipt are promoted here as the scoped parse would have.
-    me lower_retained_in_open_scope_v1(lowering: HirLowering, module: ParserModule, source_path: text, is_entry: bool, source: SourceFile,
+    # The source record arrives as its three texts, never as a SourceFile: a
+    # by-value struct parameter is copied on entry, and a copy made while the
+    # caller's scope is open is freed when this function ends that scope, so
+    # the reads after the publish below would see freed memory (bug
+    # stage4_debug_cli_native_build_objectless_module_name_segv_2026-12-22).
+    me lower_retained_in_open_scope_v1(lowering: HirLowering, module: ParserModule, source_path: text, is_entry: bool,
+            source_file_path: text, source_content: text, source_module_name: text,
             reverse_token: i64, parser_generation: i64) -> Result<HirModule, text>:
         val flat_row_count_before = bootstrap_hir_module_count()
         val parsed_code_less = driver_native_parsed_module_has_no_runtime_body_v1(module)
         val hir_module: HirModule = lowering.lower_parser_module_unstub(module, is_entry)
         val aspect_semantic = driver_directory_aspect_semantic_v2(self.ctx, hir_module,
-            source.path, source.content, lowering.lowering_error_count())
+            source_file_path, source_content, lowering.lowering_error_count())
         if not rt_transient_array_scope_pause():
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
@@ -749,7 +764,7 @@ impl CompilerDriver:
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             if not driver_abort_reverse_reference_parse_scope_v1(reverse_token):
                 panic("aspect semantic scope close failed")
-            return Err("aspect semantic ownership promotion failed for {source.path}")
+            return Err("aspect semantic ownership promotion failed for {source_file_path}")
         if not rt_transient_heap_promote(hir_module):
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
@@ -795,8 +810,8 @@ impl CompilerDriver:
         # The transient owner has ended successfully; the scalar classification
         # survives and all digest/map allocations now belong to the context.
         if val observed = aspect_semantic:
-            self.ctx.directory_aspect_semantics_v2[source.path] = observed
-        self.capture_native_parsed_objectless_v1(parsed_code_less, source)
+            self.ctx.directory_aspect_semantics_v2[source_file_path] = observed
+        self.capture_native_parsed_objectless_texts_v1(parsed_code_less, source_module_name, source_file_path, source_content)
         Ok(hir_module)
 
     me lower_streaming_surface_source(

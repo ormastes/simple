@@ -1,0 +1,57 @@
+use std.spec.*
+use app.io._CliCompile.native_build_snapshot_roots.{
+    native_build_snapshot_filter_present_default_roots_v1,
+    native_build_selected_snapshot_source_roots_v1,
+}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn _make_fixture_root_without_plugins() -> text:
+    val parent = host_path_canonical(get_temp_dir())
+    val root = secure_temp_dir(parent, "simple-missing-default-roots").unwrap()
+    expect(dir_create_all(root + "/src/app")).to_equal(true)
+    expect(dir_create_all(root + "/src/lib")).to_equal(true)
+    expect(dir_create_all(root + "/src/compiler")).to_equal(true)
+    expect(dir_create_all(root + "/src/os")).to_equal(true)
+    expect(file_write(root + "/src/app/x.spl", "fn main(): pass\n")).to_equal(true)
+    root
+
+describe "native-build missing default source roots":
+    it "drops absent default roots and keeps present roots plus mandatory tools_full":
+        val root = _make_fixture_root_without_plugins()
+        val raw = ["src/compositions/tools_full", "src/app", "src/lib", "src/compiler", "src/os", "src/plugins"]
+        val kept = native_build_snapshot_filter_present_default_roots_v1(root, raw, false)
+        dir_remove_all(root)
+        expect(kept).to_equal(["src/compositions/tools_full", "src/app", "src/lib", "src/compiler", "src/os"])
+
+    it "omits missing src/plugins for default selection but keeps explicit --source roots":
+        val root = _make_fixture_root_without_plugins()
+        val default_roots = native_build_selected_snapshot_source_roots_v1(root, "src/app/x.spl", [])
+        val explicit_roots = native_build_selected_snapshot_source_roots_v1(root, "src/app/x.spl", ["src/plugins"])
+        dir_remove_all(root)
+        expect(default_roots.contains("src/plugins")).to_equal(false)
+        expect(default_roots.contains("src/app")).to_equal(true)
+        expect(default_roots.contains("src/lib")).to_equal(true)
+        expect(default_roots.contains("src/compiler")).to_equal(true)
+        expect(default_roots.contains("src/os")).to_equal(true)
+        expect(explicit_roots.contains("src/plugins")).to_equal(true)
+
+    it "wires default-root filtering into both closure sites and clarifies symlink diagnostic":
+        val closure_src = file_read("src/app/io/_CliCompile/native_build_closure.spl")
+        val handoff_start = closure_src.index_of("pub fn native_build_closure_source_roots_v1(") ?? -1
+        expect(handoff_start).to_be_greater_than(-1)
+        val handoff_body = closure_src.substring(handoff_start)
+        val handoff_end = handoff_body.index_of("pub fn native_build_closure_release_snapshot_memo_v1(") ?? -1
+        expect(handoff_end).to_be_greater_than(-1)
+        expect(handoff_body.substring(0, handoff_end)).to_contain("native_build_snapshot_filter_present_default_roots_v1")
+        val freeze_start = closure_src.index_of("fn _nb_scv_freeze_v1(") ?? -1
+        expect(freeze_start).to_be_greater_than(-1)
+        val freeze_body = closure_src.substring(freeze_start)
+        expect(freeze_body).to_contain("native_build_snapshot_filter_present_default_roots_v1")
+        expect(freeze_body).to_contain("emit_missing_warning")
+        val authority_src = file_read("src/app/compiler_entrypoint/source_authority.spl")
+        expect(authority_src).to_contain("source-inventory-root-empty: requested --source root '")
+        expect(authority_src).to_contain("symlinked directories below a root are not followed")

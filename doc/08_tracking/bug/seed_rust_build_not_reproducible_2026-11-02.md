@@ -1,7 +1,7 @@
 # seed_rust_build_not_reproducible_2026-11-02
 
 **Severity:** P3 (perf and reproducibility. Blocks the fixpoint/reproducible-bootstrap story.)
-**Status: wait-verify
+**Status: open** (2026-12-23: fixed and proven for builds started in `src/compiler_rust`; eight workflow calls do not get the setting)
 
 ## Observation
 I built `cargo build --profile bootstrap -p simple-driver --features llvm` twice from identical
@@ -53,3 +53,23 @@ probe for this lane. No in-lane change.
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `/Brepro` and `/DEBUG:NONE` verified in source and `seed_rust_build_reproducible_spec.spl` 3/3 PASS; awaits full two-build digest compare and stage3 verification.
+
+## 2026-12-23: second cause found and fixed (linux_aarch64)
+
+The vendored mimalloc compiles `__DATE__` and `__TIME__` into its banner, so two builds of one commit differed in that
+string and in the build ID. `SOURCE_DATE_EPOCH = "0"` under `[env]` in `src/compiler_rust/.cargo/config.toml` fixes it:
+two clean builds of `fe4c5656b3438f52eafa26ecd4afc735981e8332` are byte-identical.
+
+Limits:
+
+- Cargo finds `.cargo/config.toml` by working directory. Eight calls build a seed with `--manifest-path` from the
+  repository root and do not get the setting: `live-kms-security.yml` (4), `pure-simple-cross-host-qualification.yml` (3),
+  `simple-strict-lints.yml` (1). They use the seed to run specs or lints. Release builds, `build-seed.shs` and the
+  bootstrap do get it.
+- Library builds from the repository root miss it too: `simple-runtime` in `rust-bootstrap-multiplatform.yml` (uploaded),
+  `build-coherent-frozen-provider.shs`, `check-native-all-atomic-write-provider.shs`, `check-simpleos-qemu-host-gpu-2d.shs`.
+- A `SOURCE_DATE_EPOCH` set by the caller wins.
+- An existing target directory keeps the old time until a clean build.
+- MSVC `cl.exe` ignores the variable. `clang-cl` was not tested.
+
+Remaining: these eight calls and the library builds, the same two builds on Windows, and the Stage 3 check. Details: `doc/08_tracking/evidence/vpclean_l3b_2026-12-23.md`.

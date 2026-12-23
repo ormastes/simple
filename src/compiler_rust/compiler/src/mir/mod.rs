@@ -39,7 +39,9 @@ pub use ghost_erasure::{
 };
 pub use extern_alias::{apply_extern_alias_call_renames, take_extern_alias_call_renames};
 pub(crate) use extern_alias::apply_native_abi_symbol_overrides;
-pub use hybrid::{apply_hybrid_transform, referenced_function_names, HybridStats};
+pub use hybrid::{
+    apply_hybrid_transform, first_unconvertible_crossing, referenced_function_names, BridgeCrossing, HybridStats,
+};
 pub use ast_reachability::{
     retain_reachable_ast_functions, retain_reachable_ast_functions_matching, retain_reachable_ast_functions_naming,
 };

@@ -59,6 +59,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
 use std.common.gpu.font_atlas_composite.{font_atlas_subrect_pixels, font_destination_origin}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_backdrop_blur_pixels, engine2d_blur_coverage}
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{
+    engine2d_draw_ir_box_is_plain_colour,
     Engine2dDrawIrCornerRadii,
     engine2d_draw_ir_has_inset_shadow,
     engine2d_draw_ir_has_outer_shadow,
@@ -1075,8 +1076,8 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
     # reject every correctly-sized full-surface material rect and silently
     # zeroed cpu_composited_material_count. Fall back to the engine reads only
     # when a caller did not supply dimensions.
-    val framebuffer_width = if fb_w > 0: fb_w else: eng.width()
-    val framebuffer_height = if fb_h > 0: fb_h else: eng.height()
+    val framebuffer_width: i32 = if fb_w > 0: fb_w else: eng.width()
+    val framebuffer_height: i32 = if fb_h > 0: fb_h else: eng.height()
     if (w <= 0 or h <= 0 or framebuffer_width <= 0 or framebuffer_height <= 0 or
         x.to_i64() + w.to_i64() <= 0 or y.to_i64() + h.to_i64() <= 0 or
         x >= framebuffer_width or y >= framebuffer_height):
@@ -3516,6 +3517,11 @@ class _Engine2dDrawIrLoopState:
             if _engine2d_draw_ir_has_visible_alpha(command.color):
                 self.engine.draw_rect_filled(x, y, command.width, command.height, command.color)
             self.rendered = self.rendered + command_weight
+        elif command_kind == DRAW_IR_COMMAND_RECT and engine2d_draw_ir_box_is_plain_colour(command.computed_style):
+            if (command.width > 0 and command.height > 0 and
+                _engine2d_draw_ir_has_visible_alpha(command.color)):
+                self.engine.draw_rect_filled(x, y, command.width, command.height, command.color)
+            self.rendered = self.rendered + command_weight
         elif command_kind == DRAW_IR_COMMAND_RECT and _engine2d_draw_ir_style_value(command.computed_style, "dash-runs") != "":
             # One dashed border side: "<vertical 0|1>,<offset>,<length>,<colour>..."
             # device px along the side; each run is a full-thickness fill,
@@ -5223,10 +5229,18 @@ fn _engine2d_draw_ir_adv_composition_owner_with_images(engine: Engine2D, composi
         # returns a fresh copy from `read_pixels` (`_sw_snapshot_buffer`), and
         # its `draw_image` copies the rows into the surface without keeping
         # the array. The seed JIT never frees it: one frame per web frame.
-        val writeback_px = eng.read_pixels()
-        engine.draw_image(0, 0, eng.width(), eng.height(), writeback_px)
-        unsafe(capabilities: [ffi]):
-            heap_release_sole_u32_array(writeback_px)
+        # The frame's own readback is that same snapshot (nothing draws between
+        # the two), so it is the source when the caller asked for one: a second
+        # whole-surface allocation and copy per frame otherwise. The result
+        # keeps the readback, so only a snapshot taken here is released.
+        val surface_pixels = eng.width().to_i64() * eng.height().to_i64()
+        if readback_frame and readback.pixels.len() == surface_pixels:
+            engine.draw_image(0, 0, eng.width(), eng.height(), readback.pixels)
+        else:
+            val writeback_px = eng.read_pixels()
+            engine.draw_image(0, 0, eng.width(), eng.height(), writeback_px)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(writeback_px)
     if present_frame:
         if host_memory_writeback:
             engine.present()
