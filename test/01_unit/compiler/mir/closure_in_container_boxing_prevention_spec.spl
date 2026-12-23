@@ -1,0 +1,65 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A closure handle is never boxed as an integer
+
+Prevention for `native_fn_array_element_call_crashes_rc78_2026-12-23`. Each
+program has exactly one capturing closure and stores it in one kind of
+container; none may call the integer boxer. An integer that a closure returns
+is still boxed when it is stored, so the rule cannot pass by dropping boxing.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn cb_int_boxes(body: text) -> text:
+    """`<closures made>/<integer boxes>` in the IR of `probe`, or the first error."""
+    val source = "fn probe(n: i64, hooks: [fn(i64) -> i64], table: Dict<text, fn(i64) -> i64>, ints: [i64]):\n" + body
+    val ast = parse_full_frontend(source, "cb.spl", "cb", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("cb.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create("cb", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val made = ir.split("= call i64 @rt_closure_new(").len() - 1
+    val boxed = ir.split("= call i64 @rt_value_int_wide(").len() - 1
+    "{made}/{boxed}"
+
+describe "Closure handles in container stores":
+    it "keeps the handle when it is pushed":
+        expect(cb_int_boxes("    hooks.push(\\x: x + n)\n")).to_equal("1/0")
+
+    it "keeps the handle when a named closure is pushed":
+        expect(cb_int_boxes("    val named = \\x: x + n\n    hooks.push(named)\n")).to_equal("1/0")
+
+    it "keeps the handle when it is stored by index":
+        expect(cb_int_boxes("    hooks[0] = \\x: x + n\n")).to_equal("1/0")
+
+    it "keeps the handle in an array literal":
+        expect(cb_int_boxes("    val made: [fn(i64) -> i64] = [\\x: x + n]\n    print made.len()\n")).to_equal("1/0")
+
+    it "keeps the handle as a dict value":
+        expect(cb_int_boxes("    table[\"k\"] = \\x: x + n\n")).to_equal("1/0")
+
+    it "still boxes the integer a closure returns":
+        expect(cb_int_boxes("    hooks.push(\\x: x + n)\n    ints.push(hooks[0](1))\n")).to_equal("1/1")
