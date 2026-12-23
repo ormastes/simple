@@ -55,7 +55,8 @@ use std.http_server.shared.{
 use std.http_server.types.{
     ConnectionAction, HttpRequestData, HttpResponseData, default_response_data
 }
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_size}
+use std.nogc_async_mut.io.file_ops.{file_size}
+use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.http_server.static_file.{static_file_real_path}
 
 extern fn rt_io_tcp_accept(fd: i64) -> i64
@@ -435,8 +436,8 @@ class EmbeddedHttpServer:
 
         Resolution priority:
         1. Registered routes (method + path match)
-        2. Memory-backed files (exact path match, GET only)
-        3. Static root filesystem (path → file on disk, GET only)
+        2. Memory-backed files (exact path match, GET and HEAD)
+        3. Static root filesystem (path → file on disk, GET and HEAD)
         4. 404 Not Found
         """
         var path_matched = false
@@ -449,28 +450,24 @@ class EmbeddedHttpServer:
         if path_matched:
             return self._response_with_type(405, "Method Not Allowed", "text/plain")
 
-        if request.method == "GET":
+        # HEAD is answered like GET; the connection leaves the body out.
+        val reads = request.method == "GET" or request.method == "HEAD"
+        if reads:
             for mf in self.memory_files:
                 if mf.path == request.path:
                     return self._response_with_type(200, mf.content, mf.content_type)
 
-        if request.method == "GET" and self.static_root.len() > 0:
+        if reads and self.static_root.len() > 0:
             var file_path = request.path
             if file_path == "/":
                 file_path = "/index.html"
             val full_path = static_file_real_path(self.static_root, self.static_root + file_path)
-            if full_path != "":
-                val content = file_read_text(full_path)
-                val ctype = embedded_mime_type(file_path)
-                var resp = self._response_with_type(200, content, ctype)
-                val size = file_size(full_path)
-                if content.byte_len() != size:
-                    # Not text (the text read yields ""): send the file's own bytes.
-                    val raw = file_read_bytes_at(full_path, 0, size)
-                    if raw.is_none():
-                        return build_error(500, "file could not be read")
-                    resp.body = ""
-                    resp.body_bytes = raw ?? []
+            if full_path != "" and not is_dir(full_path):
+                val raw = file_read_bytes_at(full_path, 0, file_size(full_path))
+                if raw.is_none():
+                    return build_error(500, "file could not be read")
+                var resp = self._response_with_type(200, "", embedded_mime_type(file_path))
+                resp.body_bytes = raw ?? []
                 return resp
 
         self._response_with_type(404, "Not Found", "text/plain")

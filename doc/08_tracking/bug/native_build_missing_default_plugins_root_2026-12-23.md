@@ -43,3 +43,18 @@ run is that step, in a checkout of simple-browser: both messages above are from 
 ## Workaround
 
 Link the whole roots and add `src/plugins`, as simple-browser PR 23 does.
+
+## Later step: refuse a missing `src/app` or `src/compiler` too
+
+After the fix for defect 1 only a missing `src/lib` is refused; the other four
+default roots give a warning that names the root. A compiler checkout that lost
+`src/compiler` or `src/app` therefore still goes on. Being stricter now would
+break split repositories that build their CI probe with the default roots:
+
+- simple-erp, simple-payment, simple-restaurant: no `src/app`, no `src/compiler`
+- simple-caret-suite, simple-ide: no `src/compiler`
+
+Order: first give `native-build` explicit `--source` arguments in those five
+workflows, as simple-os does; then shorten `OPTIONAL_DEFAULT_ROOTS` in
+`native_build_snapshot_roots.spl` to `src/os` and `src/plugins`. The list was
+read from the workflows on 2026-12-23; check it again before that step.
