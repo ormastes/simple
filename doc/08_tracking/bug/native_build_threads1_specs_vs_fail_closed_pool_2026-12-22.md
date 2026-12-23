@@ -1,6 +1,6 @@
 # `native-build --threads 1` in specs vs the fail-closed per-file worker pool (2026-12-22)
 
-- **Status:** verification_pending (spec-side fix applied across all 36 matched specs; fail-closed pool policy preserved). **Severity:** P2.
+- **Status:** CLOSED (2026-12-23): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
 - **Host:** aarch64-linux. **Tree:** `release/1.0.0` @ `d1e6b8052f9`.
 - **Binary:** s2tip Rust seed `bootstrap/simple`, 225253920 B, built 2026-12-20 12:17.
 
