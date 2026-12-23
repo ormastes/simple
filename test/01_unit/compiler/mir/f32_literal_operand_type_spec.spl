@@ -1,0 +1,169 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A plain literal beside an f32 is f32
+
+Decision 13 (2026-12-23) for `llvm_f32_plus_f64_literal_in_f32_2026-12-10`:
+
+- A plain literal has no type of its own beside a typed operand: `g + 1.0` and
+  `g + 1` are f32 arithmetic for an f32 `g`, with the literal on either side,
+  negated or in parentheses, for `+ - * / % **` and the six comparisons.
+- An expression of two literals (`0.5 + 0.5`), an untyped `val K = 1.0` and a
+  suffixed literal (`1.0f64`) are f64; f32 beside f64 widens to f64.
+- An integer literal that f32 cannot hold exactly is a compile error.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. An answer is the value as an i64, so 16777216 is the f32 sum of
+16777216.0 and 1.0, and 16777217 the f64 sum.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn fl_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "fl.spl", "fl", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("fl.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn fl_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/f32_literal_operand_type"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn fl_both(name: text, functions: text, answers: [text]) -> text:
+    fl_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn fl_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    fl_interpret(program + line + "\"\n") + " | " + fl_native(program, name, answers.len(), level)
+
+
+fn fl_twice(expected: text) -> text:
+    expected + " | " + expected
+
+val US_TOP = "9223372036854775807"
+
+val UO_BIG = "16000000000000000000u64"
+
+fn fl_flag(call: text) -> text:
+    "(if " + call + ": 1 else: 0)"
+
+val UO_FNS = "fn quo(a: u64, b: u64) -> i64:\n    (a / b) as i64\n\n" +
+    "fn rem(a: u64, b: u64) -> i64:\n    (a % b) as i64\n\n" +
+    "fn lt(a: u64, b: u64) -> bool:\n    a < b\n\n" +
+    "fn le(a: u64, b: u64) -> bool:\n    a <= b\n\n" +
+    "fn gt(a: u64, b: u64) -> bool:\n    a > b\n\n" +
+    "fn ge(a: u64, b: u64) -> bool:\n    a >= b\n\n"
+
+val FL_PRE = "fn ev() -> i32:\n    0 - 2000000000\n\nfn gv() -> f32:\n    16777216.0\n\nfn dv() -> f64:\n    1.0\n\nfn tenth() -> f32:\n    0.1 as f32\n\nfn yes(c: bool) -> i64:\n    if c:\n        return 1\n    0\n\n"
+
+fn fl_run(name: text, answers: [text]) -> text:
+    fl_both(name, FL_PRE, answers)
+
+fn fl_hir_error(expr: text) -> text:
+    val source = FL_PRE + "pub fn answer(k: i64) -> i64:\n    val g: f32 = 16777216.0\n    (" + expr + ") as i64\n"
+    var lowering = HirLowering.with_filename("fl.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, "fl.spl", "fl", Logger(level: 0)))
+    for error in lowering.errors:
+        return error.message
+    ""
+
+describe "a plain float literal beside an f32":
+    it "is f32 on the right and on the left":
+        # e = -2000000000 is exact in f32; the f64 sum would be -1999999999.
+        expect(fl_run("fl_side", ["((ev() as f32) + 1.0) as i64", "(1.0 + (ev() as f32)) as i64", "(gv() + 1.0) as i64", "(1.0 + gv()) as i64"])).to_equal("-2000000000 -2000000000 16777216 16777216 | -2000000000 -2000000000 16777216 16777216")
+
+    it "is rounded to f32 before the operation":
+        # 1.0000001 is 1 + 2^-23 in f32: the product is 16777218 exactly.
+        expect(fl_run("fl_round", ["(gv() * 1.0000001) as i64"])).to_equal("16777218 | 16777218")
+
+    it "counts when negated or in parentheses":
+        expect(fl_run("fl_neg", ["(gv() - -1.0) as i64", "(gv() + (1.0)) as i64", "(-1.0 + gv() + 2.0) as i64"])).to_equal("16777216 16777216 16777216 | 16777216 16777216 16777216")
+
+    it "holds for - * / % and **":
+        expect(fl_run("fl_ops", ["(gv() + 3.0 - 1.0) as i64", "((gv() / 24.0) as f64 * 16.0) as i64", "(gv() % 16777217.0) as i64", "((gv() + 1.0) ** 1.0) as i64"])).to_equal("16777220 11184811 0 16777216 | 16777220 11184811 0 16777216")
+
+    it "compares as f32":
+        expect(fl_run("fl_cmp", ["yes(tenth() == 0.1)", "yes(0.1 == tenth())", "yes(tenth() != 0.1)", "yes(tenth() < 0.1)", "yes(tenth() <= 0.1)", "yes(tenth() > 0.1)", "yes(tenth() >= 0.1)"])).to_equal("1 1 0 0 1 0 1 | 1 1 0 0 1 0 1")
+
+describe "an integer literal beside an f32":
+    it "is f32":
+        expect(fl_run("fl_int", ["(gv() + 1) as i64", "((gv() / 24) as f64 * 16.0) as i64"])).to_equal("16777216 11184811 | 16777216 11184811")
+
+    it "is refused when f32 cannot hold it exactly":
+        expect(fl_hir_error("g + 16777217")).to_contain("E-HIR-F32-LITERAL")
+        expect(fl_hir_error("16777217 + g")).to_contain("E-HIR-F32-LITERAL")
+        expect(fl_hir_error("g + 16777218")).to_equal("")
+        expect(fl_hir_error("g + 16777216")).to_equal("")
+
+describe "what is not a plain literal stays f64":
+    it "widens f32 beside an f64 value":
+        val both = "fn kk() -> i64:\n    val K = 1.0\n    (gv() + K) as i64\n\n"
+        expect(fl_both("fl_wide", FL_PRE + both, ["(gv() + dv()) as i64", "(dv() + gv()) as i64", "kk()", "(gv() + 1.0f64) as i64", "(gv() + (0.5 + 0.5)) as i64"])).to_equal("16777217 16777217 16777217 16777217 16777217 | 16777217 16777217 16777217 16777217 16777217")
+
+    it "compares f32 with f64 by value":
+        expect(fl_run("fl_cmpw", ["yes(tenth() == (0.1 as f64))", "yes(tenth() > (0.1 as f64))"])).to_equal("0 1 | 0 1")
+
+    it "keeps a literal alone at f64":
+        val alone = "fn pi8() -> i64:\n    val pi = 3.14\n    (pi * 100000000.0) as i64\n\n"
+        expect(fl_both("fl_alone", FL_PRE + alone, ["pi8()", "(16777216.0 + 1.0) as i64"])).to_equal("314000000 16777217 | 314000000 16777217")

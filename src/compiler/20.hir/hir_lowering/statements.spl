@@ -94,6 +94,53 @@ impl HirLowering:
             case HirTypeKind.Int(_, _): HirExpr(kind: operand.kind, has_type_: true, type_: source_type, span: operand.span)
             case _: operand
 
+    fn plain_number_literal_class_v1(kind: HirExprKind) -> i64:
+        """0 not a plain literal, 1 a float literal, 2 an integer literal that
+        f32 holds exactly, 3 an integer literal that it does not. A negated
+        literal counts; an expression of two literals does not."""
+        match kind:
+            case HirExprKind.FloatLit(_, suffix): (if suffix.is_none(): 1 else: 0)
+            case HirExprKind.FloatLexeme(_, suffix): (if suffix.is_none(): 1 else: 0)
+            case HirExprKind.IntLit(value, suffix):
+                if suffix.?:
+                    return 0
+                # Exact in f32: at most 24 significant bits.
+                var magnitude = if value < 0: 0 - value else: value
+                while magnitude > 0 and magnitude % 2 == 0:
+                    magnitude = magnitude / 2
+                if magnitude < 16777216: 2 else: 3
+            case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+                if inner.has_type_: 0 else: self.plain_number_literal_class_v1(inner.kind)
+            case _: 0
+
+    me f32_literal_operand_v1(op: HirBinOp, operand: HirExpr, other: HirExpr, span: Span) -> HirExpr:
+        """Decision 13: a plain literal has no type of its own beside a typed
+        operand. Beside an f32 it is an f32 (`g + 1.0`, `1.0 + g`, `g == 0.1`,
+        `g / 24`), written here as a cast of the literal so that every lane
+        below reads one type and rounds the literal once. An integer literal
+        that f32 cannot hold exactly is an error. Two literals, an untyped
+        `val K = 1.0` and a suffixed literal keep f64.
+        Bug: llvm_f32_plus_f64_literal_in_f32_2026-12-10"""
+        match op:
+            case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: ()
+            case _: return operand
+        if operand.has_type_:
+            return operand
+        val literal_class = self.plain_number_literal_class_v1(operand.kind)
+        if literal_class == 0 or self.plain_number_literal_class_v1(other.kind) != 0:
+            return operand
+        val other_type: HirType = self.binding_source_type(other)
+        match other_type.kind:
+            case HirTypeKind.Float(bits):
+                if bits != 32:
+                    return operand
+            case _: return operand
+        if literal_class == 3:
+            self.error("E-HIR-F32-LITERAL: this integer literal has no exact f32 value (f32 holds 24 significant bits); write the f32 value, or widen the other side (`x as f64`)", span)
+            return operand
+        val f32_type = HirType(kind: HirTypeKind.Float(32), span: operand.span)
+        HirExpr(kind: HirExprKind.Cast(operand, f32_type), has_type_: true, type_: f32_type, span: operand.span)
+
     me binding_source_type(source: HirExpr, bind_optional_payload: bool = false) -> HirType:
         val resolved: HirType = if source.has_type_:
             source.type_

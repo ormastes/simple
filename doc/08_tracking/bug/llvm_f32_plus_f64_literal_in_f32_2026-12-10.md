@@ -61,3 +61,20 @@ no LLVM 23 import library (`aya-llvm-sys` build.rs: `missing LLVM 23 C API
 import library: C:/llvm/install\lib\libLLVM-23.dll.a`). No end-to-end LLVM
 native-build of the repro program was run either. Run it on Linux with
 `cargo test -p simple-compiler --features llvm --lib -- llvm_binop_result_type_mixed_float_width_is_f64`.
+
+## Decision 13 (2026-12-23): a plain literal beside an f32 is f32
+
+This reverses, for a literal only, the rule of 2026-12-11 above. A plain literal has no type of its own beside a typed operand: `g + 1.0`, `1.0 + g`, `g == 0.1` and `g / 24` are f32 for an f32 `g`, for `+ - * / % **` and the six comparisons, with the literal negated or in parentheses. An expression of two literals, an untyped `val K = 1.0` and a suffixed literal are f64, and f32 beside f64 still widens to f64. An integer literal that f32 cannot hold exactly is a compile error (`E-HIR-F32-LITERAL`).
+
+Self-hosted lanes (done, `rel100-value-gaps4-c21f`):
+
+- HIR lowering (`20.hir/hir_lowering/statements.spl`, `f32_literal_operand_v1`, called from the binary arm of `expression_core.spl`) writes the literal as a cast to f32, so MIR and both backends read one type and the widening cast of `50.mir/_MirLoweringExpr/expr_dispatch.spl` has nothing to widen. Arithmetic of two f32 operands carries the f32 type, so a literal beside the result is f32 too.
+- HIR interpreter: an f32 result is rounded to f32 (`interp_round_f32_result`); before, `16777216.0f32 + 1.0f32` was 16777217. Float `%` was missing there (`invalid operands for %`) and is added.
+
+Spec `test/01_unit/compiler/mir/f32_literal_operand_type_spec.spl`, each program on the HIR interpreter and as LLVM IR built with clang, on the Rust seed (sha256 471f3e4839dc) running `src/compiler` as source: 3 of 10 before, 10 of 10 after. Before, both lanes gave the f64 answers (-1999999999, 16777217), also for `g + 1` and `g / 24` with `g` a call result.
+
+Rust seed (source and tests written, **not built and not run**; the seed follows with its next redeploy): `hir/lower/expr/operators.rs` casts the literal in `lower_binary`, so `binop_result_type` and the Cranelift promote path see f32 beside f32 and need no change; `interpreter/expr/ops.rs` takes a left literal as f32 when the right side turns out f32. `test_lower_f32_plus_f64_literal_is_f64` is now `test_lower_f32_plus_f64_literal_is_f32`; `test_lower_mixed_float_width_binop_result_types` keeps f64 for typed operands and expects f32 for the literal.
+
+Not decided and not changed: the implicit f64 to f32 store (`val y: f32 = <f64 expression>`).
+
+Open until the twelve examples agree on LLVM and Cranelift native binaries of a self-hosted compiler and on the redeployed seed.

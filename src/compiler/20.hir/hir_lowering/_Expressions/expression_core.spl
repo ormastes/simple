@@ -2338,8 +2338,11 @@ impl HirLowering:
                         case BinOp.IsNot: HirExprKind.Unary(HirUnaryOp.Not, tested)
                         case _: HirExprKind.TypeTest(self.lower_hir_expr(bin_left_t), is_type_name)
                 else:
-                    val lowered_left: HirExpr = self.lower_hir_expr(bin_left_t)
-                    val lowered_right: HirExpr = self.lower_hir_expr(bin_right_t)
+                    val plain_left: HirExpr = self.lower_hir_expr(bin_left_t)
+                    val plain_right: HirExpr = self.lower_hir_expr(bin_right_t)
+                    # A plain literal beside an f32 is f32 (decision 13).
+                    val lowered_left: HirExpr = self.f32_literal_operand_v1(hir_op, plain_left, plain_right, e.span)
+                    val lowered_right: HirExpr = self.f32_literal_operand_v1(hir_op, plain_right, plain_left, e.span)
                     match hir_op:
                         case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow:
                             # The direct HIR path can reach codegen without HM inference.
@@ -2364,6 +2367,20 @@ impl HirLowering:
                                 self.error("E-HIR-GENERIC-POW: `**` on a value of a bare type parameter has no single meaning in a generic body; take a concrete type (`fn pw(a: i64, b: i64)`) or pass the operation in", e.span)
                         case _: pass
                     self.check_char_int_binary(hir_op, lowered_left, lowered_right, e.span)
+                    # f32 arithmetic keeps its type, so a literal beside the
+                    # result is f32 as well (`g + 3.0 - 1.0`) and the
+                    # interpreter rounds the result to f32.
+                    match hir_op:
+                        case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow:
+                            val f32_left = match self.binding_source_type(lowered_left).kind:
+                                case HirTypeKind.Float(bits): bits == 32
+                                case _: false
+                            val f32_right = match self.binding_source_type(lowered_right).kind:
+                                case HirTypeKind.Float(bits): bits == 32
+                                case _: false
+                            if f32_left and f32_right:
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: HirType(kind: HirTypeKind.Float(32), span: e.span), span: e.span)
+                        case _: ()
                     # A narrow result keeps its type, so the interpreter wraps
                     # it and a `val` bound to it has that type.
                     val narrow_type: HirType = self.narrow_int_result_type(hir_op, lowered_left, lowered_right)
