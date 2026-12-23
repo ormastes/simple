@@ -33,18 +33,35 @@ use std.nogc_sync_mut.sosix.network.{
     sosix_tcp_write,
     sosix_tcp_write_text
 }
-fn tcp_packed_window(data: [u8], start: i64, end: i64) -> Result<[u8], IoError>:
-    # Plain element array: the hosted interpreter marshals generic [u8]
-    # arrays across rt_io_tcp_write, while runtime-packed byte buffers
-    # (rt_byte_array_new carriers) are not admitted by that boundary.
-    var result: [u8] = []
-    for index in start..end:
-        val byte = data[index]
-        val value = byte as i64
+# A word-backed [u8] can hold a value that is no byte. The compiled runtime
+# refuses it, the interpreter sends its low eight bits; so it is checked here.
+fn tcp_check_bytes(data: [u8]) -> Result<(), IoError>:
+    for b in data:
+        val value = b as i64
         if value < 0 or value > 255:
             return Err(IoError(kind: IoErrorKind.InvalidInput, message: "TCP byte value outside octet range", source: None))
-        result.push(byte)
-    Ok(result)
+    Ok(())
+
+# The runtime takes a packed and a word-backed [u8] alike, so nothing is copied
+# here: compiled code never gives such a copy back, and a long upload would
+# keep every byte it sent.
+fn tcp_send_all(fd: i64, data: [u8]) -> bool:
+    if data.len() == 0:
+        return true
+    var offset = unsafe(capabilities: [ffi]):
+        sosix_tcp_write(fd, data)
+    if offset <= 0 or offset > data.len():
+        return false
+    # Only after a partial send: bounded windows, never the whole remainder.
+    while offset < data.len():
+        val remaining = data.len() - offset
+        val count = if remaining > 8192: 8192 else: remaining
+        val written = unsafe(capabilities: [ffi]):
+            sosix_tcp_write(fd, data[offset:offset + count])
+        if written <= 0 or written > count:
+            return false
+        offset = offset + written
+    true
 
 # ============================================================================
 # TcpListener - TCP Server Socket
@@ -447,11 +464,9 @@ class TcpStream with Read, Write, Close:
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
         if data.len() == 0: return Ok(0)
-        # [u8] may be generic word storage. Retain an actual packed carrier
-        # for this one synchronous call; preserve partial-write semantics.
-        val packed = tcp_packed_window(data, 0, data.len())?
+        tcp_check_bytes(data)?
         val written = unsafe(capabilities: [ffi]):
-            sosix_tcp_write(self.fd, packed)
+            sosix_tcp_write(self.fd, data)
         if written < 0 or written > data.len():
             return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "write failed", source: None))
         Ok(written)
@@ -467,19 +482,9 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
-        var offset = 0
-        while offset < data.len():
-            # Bounded packed windows: generic [u8] has word-backed storage.
-            # No raw pointer/view API exists here; partial progress repacks at
-            # most 8192 bytes, never the whole remaining payload.
-            val remaining = data.len() - offset
-            val count = if remaining > 8192: 8192 else: remaining
-            val window = tcp_packed_window(data, offset, offset + count)?
-            val written = unsafe(capabilities: [ffi]):
-                sosix_tcp_write(self.fd, window)
-            if written <= 0 or written > count:
-                return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "write_all failed", source: None))
-            offset = offset + written
+        tcp_check_bytes(data)?
+        if not tcp_send_all(self.fd, data):
+            return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "write_all failed", source: None))
         Ok(())
 
     pub fn write_text(s: text) -> Result<(), IoError>:
@@ -616,7 +621,8 @@ class TcpStream with Read, Write, Close:
         Returns:
             Result or error
         """
-        val raw_ms = if ms.?: ms.unwrap() else: -1
+        # Not `ms.?`: compiled code reads a present 3 as absent.
+        val raw_ms = if ms.is_some(): ms.unwrap() else: -1
         val ok = unsafe(capabilities: [ffi]):
             sosix_tcp_set_read_timeout(self.fd, raw_ms)
         if not ok:
@@ -646,7 +652,8 @@ class TcpStream with Read, Write, Close:
         Returns:
             Result or error
         """
-        val raw_ms = if ms.?: ms.unwrap() else: -1
+        # Not `ms.?`: compiled code reads a present 3 as absent.
+        val raw_ms = if ms.is_some(): ms.unwrap() else: -1
         val ok = unsafe(capabilities: [ffi]):
             sosix_tcp_set_write_timeout(self.fd, raw_ms)
         if not ok:
@@ -805,18 +812,7 @@ fn tcp_fd_write_text(fd: i64, data: text) -> bool:
     val bytes = match io_external_bytes(external):
         case Ok(value): value
         case Err(_): return false
-    var offset = 0
-    while offset < bytes.len():
-        val remaining = bytes.len() - offset
-        val count = if remaining > 8192: 8192 else: remaining
-        val window = match tcp_packed_window(bytes, offset, offset + count):
-            case Ok(value): value
-            case Err(_): return false
-        val written = unsafe(capabilities: [ffi]):
-            sosix_tcp_write(fd, window)
-        if written <= 0 or written > count: return false
-        offset = offset + written
-    true
+    tcp_send_all(fd, bytes)
 
 fn tcp_fd_read_line_or_empty(fd: i64) -> text:
     if fd < 0: return ""

@@ -1,0 +1,150 @@
+#![allow(primitive_api)] # wire codec: three-digit reply code, and byte by byte input
+# FTP replies: bounded parsing and rendering (RFC 959 section 4.2).
+
+use std.common.text_bytes.{text_to_bytes}
+use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, FtpLineBuffer, ftp_decimal, ftp_text_slice}
+
+# Bounds on one whole reply; FEAT and STAT replies stay far below them.
+val _MAX_REPLY_BYTES: i64 = 65536
+val _MAX_REPLY_LINES: i64 = 1024
+
+pub struct FtpReply:
+    """One complete reply. `lines` hold the text without code and separator."""
+    code: i64
+    lines: [text]
+
+pub fn ftp_reply_text(reply: FtpReply) -> text:
+    """The last line, which carries the human-readable outcome."""
+    if reply.lines.len() == 0:
+        return ""
+    reply.lines[reply.lines.len() - 1]
+
+# Code of the line bytes[start, end), or -1.
+fn _reply_code(bytes: [u8], start: i64, end: i64) -> i64:
+    if end - start < 3:
+        return -1
+    val code = ftp_decimal(bytes, start, start + 3, 599)
+    if code < 100: -1 else: code
+
+# Separator after the code: 32 also stands for a bare code; -1 is malformed.
+fn _reply_separator(bytes: [u8], start: i64, end: i64) -> i64:
+    if end - start == 3:
+        return 32
+    val c = bytes[start + 3] as i64
+    if c == 32 or c == 45: c else: -1
+
+fn _has_nul(bytes: [u8], start: i64, end: i64) -> bool:
+    var i = start
+    while i < end:
+        if (bytes[i] as i64) == 0:
+            return true
+        i = i + 1
+    false
+
+pub class FtpReplyReader:
+    """Assembles one reply from bytes as they arrive. Every byte is looked at
+    once, so a sender that splits a reply into many pieces gains nothing.
+
+    push() is true when the reply is over: failure() tells why it cannot be
+    used (the peer broke the protocol or a bound; drop the connection), else
+    take() returns it and makes the reader ready for the next one.
+    """
+    _line: FtpLineBuffer
+    _lines: [text]
+    _code: i64
+    _size: i64
+    _why: text
+
+    static fn new() -> FtpReplyReader:
+        FtpReplyReader(_line: FtpLineBuffer.new(), _lines: [], _code: 0, _size: 0, _why: "")
+
+    fn failure() -> text:
+        self._why
+
+    me take() -> FtpReply:
+        val reply = FtpReply(code: self._code, lines: self._lines)
+        self._lines = []
+        self._size = 0
+        reply
+
+    me _refuse(why: text) -> bool:
+        self._why = why
+        true
+
+    me push(b: u8) -> bool:
+        self._size = self._size + 1
+        val ended = self._line.push(b)
+        if self._line.too_long:
+            return self._refuse("reply line is longer than {FTP_MAX_LINE_BYTES} bytes")
+        if self._size > _MAX_REPLY_BYTES:
+            return self._refuse("reply is longer than {_MAX_REPLY_BYTES} bytes")
+        if ended: self._end_line() else: false
+
+    me _end_line() -> bool:
+        val end = self._line.used
+        self._line.clear()
+        if self._lines.len() >= _MAX_REPLY_LINES:
+            return self._refuse("reply has too many lines")
+        # self._line.bytes is passed on, never bound to a name: compiled code
+        # copies an array field that is, and keeps the copy.
+        if _has_nul(self._line.bytes, 0, end):
+            return self._refuse("reply holds a NUL byte")
+        val line_code = _reply_code(self._line.bytes, 0, end)
+        val separator = if line_code < 0: -1 else: _reply_separator(self._line.bytes, 0, end)
+        if self._lines.len() == 0:
+            if separator < 0:
+                return self._refuse("reply does not start with a code")
+            self._code = line_code
+            self._lines.push(ftp_text_slice(self._line.bytes, 4, end))
+            return separator == 32
+        val last = line_code == self._code and separator == 32
+        self._lines.push(ftp_text_slice(self._line.bytes, if last: 4 else: 0, end))
+        last
+
+pub fn ftp_reply_parse(buffer: [u8]) -> Result<(FtpReply, i64)?, text>:
+    """Parse the first reply in `buffer`.
+
+    Ok(None) means more bytes are needed; otherwise the reply and the number
+    of bytes it used. For bytes that arrive in pieces use FtpReplyReader: this
+    function starts from the first byte on every call.
+    """
+    var reader = FtpReplyReader.new()
+    var used = 0
+    for b in buffer:
+        used = used + 1
+        if reader.push(b):
+            if reader.failure() != "":
+                return Err(reader.failure())
+            return Ok(Some((reader.take(), used)))
+    Ok(None)
+
+# A line break inside a reply line would forge the next reply.
+fn _push_line_text(out: [u8], value: text) -> [u8]:
+    var bytes = out
+    for b in text_to_bytes(value):
+        val c = b as i64
+        bytes.push(if c == 0 or c == 10 or c == 13: 32.to_u8() else: b)
+    bytes.push(13.to_u8())
+    bytes.push(10.to_u8())
+    bytes
+
+pub fn ftp_reply_render(reply: FtpReply) -> [u8]:
+    """Wire bytes of a reply; an empty line list renders as a bare text-less reply."""
+    var out: [u8] = []
+    val count = reply.lines.len()
+    if count == 0:
+        return _push_line_text(out, "{reply.code} ")
+    var i = 0
+    while i < count:
+        val line = reply.lines[i]
+        if i == count - 1:
+            out = _push_line_text(out, "{reply.code} {line}")
+        elif i == 0:
+            out = _push_line_text(out, "{reply.code}-{line}")
+        elif line != "" and (line.byte_at(0) as i64) >= 48 and (line.byte_at(0) as i64) <= 57:
+            # A continuation starting with digits could read as the end line.
+            out = _push_line_text(out, " {line}")
+        else:
+            out = _push_line_text(out, line)
+        i = i + 1
+    out
