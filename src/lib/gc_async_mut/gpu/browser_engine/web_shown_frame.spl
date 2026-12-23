@@ -1,0 +1,75 @@
+# Is the frame asked for the picture a surface already shows?
+#
+# Decides whether an unchanged page may be read again instead of painted
+# again; simple_web_layout_engine2d_fast.spl keeps one record per engine. No
+# renderer import, so the rules can be compiled and tested alone.
+use common.ui.draw_ir.{DrawIrComposition, draw_ir_composition_content_equal}
+
+# What a frame depends on besides its display list. Texts and counts, not the
+# renderer's own types.
+struct WebFrameConditions:
+    width: i32
+    height: i32
+    device_scale: i32
+    scroll_y: i32
+    animation_time_ms: i64
+    running_animations: i64
+    image_resources: i64
+    # "" = no text input overlay.
+    text_overlay_target: text
+    caret_visible: bool
+    # Switches of the painter: LCD text and the effect engine.
+    lcd_text: text
+    effect_engine: text
+
+# reason: predicate over one frame record
+# @allow(primitive_api)
+pub fn web_frame_may_repeat(frame: WebFrameConditions) -> bool:
+    """False for a frame that must be painted whatever the surface shows.
+
+    Running animations, a scrolled page, a text input overlay or its caret, and
+    image resources: a caller may redraw an image in place, which only a
+    compare of all its pixels would notice."""
+    (frame.running_animations == 0 and frame.scroll_y == 0 and
+        frame.image_resources == 0 and frame.text_overlay_target == "" and
+        not frame.caret_visible)
+
+fn _web_same_conditions(a: WebFrameConditions, b: WebFrameConditions) -> bool:
+    (a.width == b.width and a.height == b.height and
+        a.device_scale == b.device_scale and
+        a.animation_time_ms == b.animation_time_ms and
+        a.lcd_text == b.lcd_text and a.effect_engine == b.effect_engine)
+
+class WebShownFrame:
+    """What one surface shows: nothing known, or one completely painted frame."""
+    # Both empty or both one entry.
+    frame: [WebFrameConditions]
+    composition: [DrawIrComposition]
+
+    static fn unknown() -> WebShownFrame:
+        WebShownFrame(frame: [], composition: [])
+
+    me painted(frame: WebFrameConditions, composition: DrawIrComposition):
+        """The surface now shows `composition`, painted completely."""
+        self.touched()
+        if web_frame_may_repeat(frame):
+            self.frame = [frame]
+            self.composition = [composition]
+
+    me touched():
+        """Somebody uses the engine: what it shows is unknown from here on."""
+        self.frame = []
+        self.composition = []
+
+    # reason: predicate over one frame record
+    # @allow(primitive_api)
+    fn shows(frame: WebFrameConditions, composition: DrawIrComposition) -> bool:
+        """Is the surface already the picture of this frame?
+
+        Compares the display list itself: no hash, and not its `generation`,
+        which is new for every rebuilt list."""
+        if self.frame.len() != 1 or self.composition.len() != 1:
+            return false
+        if not web_frame_may_repeat(frame) or not _web_same_conditions(self.frame[0], frame):
+            return false
+        draw_ir_composition_content_equal(self.composition[0], composition)
