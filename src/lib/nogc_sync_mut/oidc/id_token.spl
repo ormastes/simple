@@ -7,8 +7,8 @@ issuer, audience, authorized party (`azp`), required timestamps (`exp`, `iat`, `
 and transaction `nonce`.
 """
 
-use std.common.json.value.{json_value_field, json_value_items}
-use std.common.jwt.decode.{json_audience_has, json_check_text_members, json_parse_claims, json_parse_unique_object}
+use std.common.json.value.{json_value_field, json_value_has, json_value_items}
+use std.common.jwt.decode.{json_audience_has, json_check_text_members, json_parse_claims, json_parse_unique_object, json_value_plain_text}
 use std.common.jwt.claims.{get_claim, numeric_date_seconds}
 use std.common.jwt.encode.{base64url_decode}
 use std.common.jwt.verify.{verify_jwt_with_jwks}
@@ -80,6 +80,8 @@ pub class IdTokenValidator:
     """Validates OIDC ID tokens against expected issuer/audience."""
     expected_issuer: text
     expected_audience: text
+    # Audiences that may stand beside the client in a token; empty: none.
+    trusted_audiences: [text]
     clock_skew_seconds: i64
 
     pub static fn new(issuer: text, audience: text) -> IdTokenValidator:
@@ -87,6 +89,7 @@ pub class IdTokenValidator:
         IdTokenValidator(
             expected_issuer: issuer,
             expected_audience: audience,
+            trusted_audiences: [],
             clock_skew_seconds: 60
         )
 
@@ -112,19 +115,25 @@ impl IdTokenValidator:
         val claims = IdTokenClaims.from_jwt_claims(payload_json)?
         val pairs = json_parse_claims(payload_json)?
         val azp = get_claim(pairs, "azp")
+        val payload = json_parse_unique_object(payload_json)?
         val nbf_raw = get_claim(pairs, "nbf")
 
         if claims.issuer != self.expected_issuer:
             return Err("issuer mismatch: expected {self.expected_issuer}, got {claims.issuer}")
-        val audience = json_value_field(json_parse_unique_object(payload_json)?, "aud")
         if self.expected_audience == "" or not json_audience_has(payload_json, self.expected_audience):
             return Err("audience mismatch: expected {self.expected_audience}, got {claims.audience}")
-        if json_value_items(audience).len() > 1 and azp != self.expected_audience:
-            return Err("authorized party (azp) mismatch for multi-audience ID token")
+        # OpenID Connect Core, 3.1.3.7 steps 3 to 5.
+        val entries = json_value_items(json_value_field(payload, "aud"))
+        if (entries.len() > 1 or json_value_has(payload, "azp")) and azp != self.expected_audience:
+            return Err("authorized party (azp) mismatch: expected {self.expected_audience}, got '{azp}'")
+        for entry in entries:
+            val name = json_value_plain_text(entry)
+            if name != self.expected_audience and not self.trusted_audiences.contains(name):
+                return Err("audience {name} is not trusted")
         if expected_nonce != "" and claims.nonce != expected_nonce:
             return Err("OIDC nonce mismatch")
 
-        if now_seconds > claims.expiry + self.clock_skew_seconds:
+        if now_seconds >= claims.expiry + self.clock_skew_seconds:
             return Err("ID token expired at {claims.expiry}, current time {now_seconds}")
         if claims.issued_at > now_seconds + self.clock_skew_seconds:
             return Err("ID token issued_at {claims.issued_at} is in the future")
@@ -136,21 +145,18 @@ impl IdTokenValidator:
         Ok(claims)
 
     pub fn validate_claims(claims: IdTokenClaims) -> Result<(), text>:
-        """Check issuer, audience, and expiration of claims built by hand.
-
-        An expiry of 0 means no expiry here; from_jwt_claims never gives it.
-        """
+        """Check issuer, audience, and expiration of claims built by hand."""
         if claims.issuer != self.expected_issuer:
             return Err("issuer mismatch: expected {self.expected_issuer}, got {claims.issuer}")
 
         if claims.audience != self.expected_audience:
             return Err("audience mismatch: expected {self.expected_audience}, got {claims.audience}")
 
-        if claims.expiry > 0:
-            val now = _now_seconds()?
-            val deadline = claims.expiry + self.clock_skew_seconds
-            if now > deadline:
-                return Err("token expired at {claims.expiry}, current time {now}")
+        if claims.expiry <= 0:
+            return Err("token has no expiry")
+        val now = _now_seconds()?
+        if now >= claims.expiry + self.clock_skew_seconds:
+            return Err("token expired at {claims.expiry}, current time {now}")
 
         Ok(())
 

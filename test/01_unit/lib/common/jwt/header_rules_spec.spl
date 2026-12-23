@@ -1,0 +1,100 @@
+# @cover src/lib/common/jwt/verify_policy_v1.spl
+# @cover src/lib/common/jwt/sign.spl
+# @cover src/lib/common/jwt/eddsa.spl
+# @cover src/lib/nogc_sync_mut/security/sso/dpop_v1.spl
+# @cover src/lib/nogc_sync_mut/web_framework/auth_middleware.spl
+"""
+# The header of a signed token
+
+RFC 7515, section 4.1.11: a token with `crit` in its header is refused by a
+reader that does not know each extension in it; we know none. RFC 8725,
+section 3.1: the caller says which algorithm is right, not the token. Every
+token here has a right signature.
+"""
+use std.spec.{describe, it, expect}
+use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.jwt.sign.{jwt_verify_signature_hs256, jwt_verify_signature_rs256, jwt_verify_signature_es256, jwt_verify_signature_eddsa}
+use std.common.jwt.verify.{verify_jwt_with_jwks}
+use std.nogc_sync_mut.security.sso.dpop_v1.{verify_dpop_proof}
+use std.web_framework.auth_middleware.{JwtAuthConfig, verify_and_decode_jwt, compute_jwt_signature}
+
+fn obj(members: text) -> text:
+    "{" + members + "}"
+
+fn key() -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push((i * 7 % 256).to_u8())
+    out
+
+fn public_x() -> text:
+    base64url_encode_bytes(ed25519_pubkey(key()))
+
+fn eddsa(header: text, claims: text) -> text:
+    val input = base64url_encode(obj(header)) + "." + base64url_encode(obj(claims))
+    input + "." + base64url_encode_bytes(pure_ed25519_sign(key(), ed25519_pubkey(key()), crypto_text_to_bytes(input)))
+
+fn hs256(header: text) -> text:
+    val input = base64url_encode(obj(header)) + "." + base64url_encode(obj("\"sub\":\"alice\""))
+    input + "." + compute_jwt_signature(input, "s3cret")
+
+fn answer(result: Result<text, text>) -> text:
+    match result:
+        Ok(payload): "accepted " + payload
+        Err(reason): reason
+
+fn with_jwks(header: text) -> text:
+    val jwks = obj("\"keys\":[" + obj("\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + public_x() + "\"") + "]")
+    answer(verify_jwt_with_jwks(eddsa(header, "\"sub\":\"alice\""), jwks, ["EdDSA"]))
+
+fn middleware(header: text) -> text:
+    val config = JwtAuthConfig(secret: "s3cret", algorithm: "HS256", required_claims: [], issuer: None, audience: None)
+    match verify_and_decode_jwt(hs256(header), config):
+        Ok(found): "accepted " + found.user_id
+        Err(reason): reason
+
+fn dpop(extra: text) -> text:
+    val jwk = obj("\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + public_x() + "\"")
+    val proof = eddsa("\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":" + jwk + extra, "\"htm\":\"GET\",\"htu\":\"u\",\"jti\":\"1\",\"iat\":50")
+    match verify_dpop_proof(proof, "GET", "u", "", "", 50, 60):
+        Ok(_): "accepted"
+        Err(reason): reason
+
+fn signature_hs256(header: text) -> text:
+    answer(jwt_verify_signature_hs256(hs256(header), crypto_text_to_bytes("s3cret")))
+
+fn signature_eddsa(header: text) -> text:
+    answer(jwt_verify_signature_eddsa(eddsa(header, "\"sub\":\"alice\""), ed25519_pubkey(key())))
+
+val ALICE = "accepted " + "{" + "\"sub\":\"alice\"}"
+val CRIT = "JWT header has crit, and no critical extension is known"
+
+describe "A critical header extension":
+    it "is refused by every verifier, whatever its value":
+        expect(with_jwks("\"alg\":\"EdDSA\"")).to_equal(ALICE)
+        expect(middleware("\"alg\":\"HS256\"")).to_equal("accepted alice")
+        expect(dpop("")).to_equal("accepted")
+        for value in ["[\"b64\"]", "[\"exp\"]", "[]", "\"\"", "null", "false"]:
+            val crit = ",\"b64\":false,\"crit\":" + value
+            expect(with_jwks("\"alg\":\"EdDSA\"" + crit)).to_equal(CRIT)
+            expect(middleware("\"alg\":\"HS256\"" + crit)).to_equal(CRIT)
+            expect(dpop(crit)).to_equal(CRIT)
+            expect(signature_hs256("\"alg\":\"HS256\"" + crit)).to_equal(CRIT)
+            expect(signature_eddsa("\"alg\":\"EdDSA\"" + crit)).to_equal(CRIT)
+
+    it "does not count inside another member":
+        expect(with_jwks("\"alg\":\"EdDSA\",\"x\":" + obj("\"crit\":[\"b64\"]"))).to_equal(ALICE)
+
+describe "jwt_verify_signature_*":
+    it "refuses a token whose alg is not the one of the function":
+        expect(signature_hs256("\"alg\":\"HS256\"")).to_equal(ALICE)
+        expect(signature_eddsa("\"alg\":\"EdDSA\"")).to_equal(ALICE)
+        for alg in ["\"none\"", "\"hs256\"", "\"RS256\"", "[\"HS256\"]", "null"]:
+            expect(signature_hs256("\"alg\":" + alg)).to_equal("JWT algorithm is not HS256")
+            expect(signature_eddsa("\"alg\":" + alg)).to_equal("JWT algorithm is not EdDSA")
+        expect(signature_hs256("\"typ\":\"JWT\"")).to_equal("JWT algorithm is not HS256")
+        # Refused before the key is read.
+        expect(answer(jwt_verify_signature_rs256(hs256("\"alg\":\"HS256\""), []))).to_equal("JWT algorithm is not RS256")
+        expect(answer(jwt_verify_signature_es256(hs256("\"alg\":\"HS256\""), []))).to_equal("JWT algorithm is not ES256")

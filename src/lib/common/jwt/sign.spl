@@ -3,13 +3,14 @@
 #
 # Implements JWT signing and verification for HS256, RS256, ES256.
 # Primary public API: jwt_sign_hs256, jwt_sign_rs256, jwt_sign_es256,
-#                     jwt_verify_hs256, jwt_verify_rs256, jwt_verify_es256.
+#                     jwt_verify_signature_hs256, jwt_verify_signature_rs256, jwt_verify_signature_es256.
 
 use std.common.jwt.encode.{base64url_encode, base64url_decode, base64url_encode_bytes, base64url_decode_to_bytes, jwt_signing_input_bytes_v1}
 use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.crypto.hmac.{hmac_sha256_bytes}
 use std.common.crypto.types.{bytes_to_hex}
-use std.common.jwt.eddsa.{jwt_sign_eddsa_v1, jwt_verify_eddsa_v1}
+use std.common.jwt.eddsa.{jwt_sign_eddsa_v1, jwt_verify_signature_eddsa_v1}
+use std.common.jwt.verify_policy_v1.{jwt_check_header_alg}
 use os.crypto.rsa.{rsa_sha256_sign, rsa_sha256_verify}
 use os.crypto.ecdsa_p256.{ecdsa_p256_sign_fixed, ecdsa_p256_verify_fixed}
 
@@ -66,15 +67,17 @@ fn jwt_sign_hs256(payload_json: text, key: [u8]) -> text:
     signing_input + "." + _hs256_signature(signing_input, key)
 
 # Verify HS256 compact JWT.
-# Checks the signature only: expiry (`exp`), issuer and other claims are the caller's work.
+# The jwt_verify_signature_* functions check the signature and the header (alg, crit), and no claim:
+# an expired token passes. verify_jwt_with_jwks plus IdTokenValidator, or verify_and_decode_jwt, check the claims.
 # Returns Ok(payload_json) on success, Err(reason) on failure.
-fn jwt_verify_hs256(compact: text, key: [u8]) -> Result<text, text>:
+pub fn jwt_verify_signature_hs256(compact: text, key: [u8]) -> Result<text, text>:
     var parts = compact.split(".")
     if parts.len() != 3:
         return Err("invalid JWT: expected 3 segments")
     val header_b64 = parts[0]
     val payload_b64 = parts[1]
     val sig_b64 = parts[2]
+    jwt_check_header_alg(header_b64, "HS256")?
 
     val expected_b64 = _hs256_signature(header_b64 + "." + payload_b64, key)
 
@@ -99,13 +102,14 @@ fn jwt_sign_rs256(payload_json: text, pkcs8: [u8]) -> Result<text, text>:
 # Verify RS256 compact JWT.
 # spki: SPKI DER-encoded RSA public key bytes.
 # Returns Ok(payload_json) or Err(reason).
-fn jwt_verify_rs256(compact: text, spki: [u8]) -> Result<text, text>:
+pub fn jwt_verify_signature_rs256(compact: text, spki: [u8]) -> Result<text, text>:
     var parts = compact.split(".")
     if parts.len() != 3:
         return Err("invalid JWT: expected 3 segments")
     val header_b64 = parts[0]
     val payload_b64 = parts[1]
     val sig_b64 = parts[2]
+    jwt_check_header_alg(header_b64, "RS256")?
     val signing_input = jwt_signing_input_bytes_v1(header_b64 + "." + payload_b64)
     val sig = base64url_decode_to_bytes(sig_b64)
     val valid = rsa_sha256_verify(spki, signing_input, sig)?
@@ -131,13 +135,14 @@ fn jwt_sign_es256(payload_json: text, pkcs8: [u8]) -> Result<text, text>:
 # Verify ES256 compact JWT.
 # spki: SPKI DER-encoded ECDSA P-256 public key bytes.
 # Returns Ok(payload_json) or Err(reason).
-fn jwt_verify_es256(compact: text, spki: [u8]) -> Result<text, text>:
+pub fn jwt_verify_signature_es256(compact: text, spki: [u8]) -> Result<text, text>:
     var parts = compact.split(".")
     if parts.len() != 3:
         return Err("invalid JWT: expected 3 segments")
     val header_b64 = parts[0]
     val payload_b64 = parts[1]
     val sig_b64 = parts[2]
+    jwt_check_header_alg(header_b64, "ES256")?
     val signing_input = jwt_signing_input_bytes_v1(header_b64 + "." + payload_b64)
     val sig = base64url_decode_to_bytes(sig_b64)
     val valid = ecdsa_p256_verify_fixed(spki, signing_input, sig)
@@ -150,5 +155,5 @@ fn jwt_verify_es256(compact: text, spki: [u8]) -> Result<text, text>:
 pub fn jwt_sign_eddsa(payload_json: text, seed_32: [u8], kid: text) -> Result<text, text>:
     jwt_sign_eddsa_v1(payload_json, seed_32, kid)
 
-pub fn jwt_verify_eddsa(compact: text, pubkey_32: [u8]) -> Result<text, text>:
-    jwt_verify_eddsa_v1(compact, pubkey_32)
+pub fn jwt_verify_signature_eddsa(compact: text, pubkey_32: [u8]) -> Result<text, text>:
+    jwt_verify_signature_eddsa_v1(compact, pubkey_32)
