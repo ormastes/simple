@@ -125,6 +125,17 @@ int main(void) {
     CHECK(!ok && st == -1, "connection refused is an error");
     if (ok) free(out);
 
+    t0 = GetTickCount();
+    ok = run("GET", "http://127.0.0.1:1/dir/../refused", NULL, 0, 8000, &st, &out, &out_len, NULL, NULL, NULL, NULL, err);
+    dt = GetTickCount() - t0;
+    /* Windows TCP loopback RST takes ~2000 ms; ensure we fail well before the 8000 ms deadline. */
+    if (!(!ok && st == -1 && dt < 4500 && strcmp(err, "HTTP connection failed") == 0)) {
+        printf("dot-seg refused: ok=%d st=%lld dt=%lu err=%s\n", ok, (long long)st, (unsigned long)dt, err);
+    }
+    CHECK(!ok && st == -1 && dt < 4500 && strcmp(err, "HTTP connection failed") == 0,
+          "dot-segment refused port fails fast without timing out");
+    if (ok) free(out);
+
     ok = run("GET", "ftp://127.0.0.1/", NULL, 0, 0, &st, &out, &out_len, NULL, NULL, NULL, NULL, err);
     CHECK(!ok, "non-http scheme rejected");
 

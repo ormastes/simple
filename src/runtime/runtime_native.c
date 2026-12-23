@@ -20533,11 +20533,33 @@ static int rt_http_win_sock_wait(SOCKET sock, int for_write, int64_t deadline_ms
     return r > 0;
 }
 
-static void rt_http_win_sock_set_timeout(SOCKET sock, int64_t deadline_ms) {
+/* On Winsock2, a failed nonblocking connect() reports via exceptfds, not writefds. */
+static int rt_http_win_sock_wait_connect(SOCKET sock, int64_t deadline_ms) {
     int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (rem == 0) return 0;
+    fd_set wset, errset;
+    FD_ZERO(&wset);
+    FD_ZERO(&errset);
+    FD_SET(sock, &wset);
+    FD_SET(sock, &errset);
+    struct timeval tv;
+    struct timeval* tvp = NULL;
+    if (rem > 0) {
+        tv.tv_sec = rem / 1000;
+        tv.tv_usec = (rem % 1000) * 1000;
+        tvp = &tv;
+    }
+    int r = select(0, NULL, &wset, &errset, tvp);
+    return r > 0 && (FD_ISSET(sock, &wset) || FD_ISSET(sock, &errset));
+}
+
+static int rt_http_win_sock_set_timeout(SOCKET sock, int64_t deadline_ms) {
+    int rem = rt_http_win_sock_remaining_ms(deadline_ms);
+    if (deadline_ms != 0 && rem == 0) return 0;
     DWORD tv = rem > 0 ? (DWORD)rem : 0;
     (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, (int)sizeof(tv));
     (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, (int)sizeof(tv));
+    return 1;
 }
 
 static int rt_http_win_sock_send_all(SOCKET sock, const void* data, size_t len,
@@ -20545,6 +20567,10 @@ static int rt_http_win_sock_send_all(SOCKET sock, const void* data, size_t len,
     const char* ptr = (const char*)data;
     while (len > 0) {
         if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 1, deadline_ms)) {
+            *timed_out = 1;
+            return 0;
+        }
+        if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
             *timed_out = 1;
             return 0;
         }
@@ -20597,8 +20623,11 @@ static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCor
     int port = 80;
     if (host[0] == '[') {
         char* rbr = strchr(host, ']');
-        if (!rbr) { snprintf(error, error_cap, "invalid HTTP host"); goto done; }
-        if (rbr[1] == ':' && rbr[2] != '\0') {
+        if (!rbr || (rbr[1] != '\0' && rbr[1] != ':')) {
+            snprintf(error, error_cap, "invalid HTTP host"); goto done;
+        }
+        if (rbr[1] == ':') {
+            if (rbr[2] == '\0') { snprintf(error, error_cap, "invalid HTTP port"); goto done; }
             char* endp = NULL; long parsed = strtol(rbr + 2, &endp, 10);
             if (*endp != '\0' || parsed < 1 || parsed > 65535) {
                 snprintf(error, error_cap, "invalid HTTP port"); goto done;
@@ -20666,7 +20695,7 @@ static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCor
         }
         int connected = connect(sock, item->ai_addr, (int)item->ai_addrlen) == 0;
         if (!connected && deadline_ms != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
-            if (rt_http_win_sock_wait(sock, 1, deadline_ms)) {
+            if (rt_http_win_sock_wait_connect(sock, deadline_ms)) {
                 int so_err = 0; int so_len = (int)sizeof(so_err);
                 connected = getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) == 0 && so_err == 0;
                 if (!connected && so_err == WSAETIMEDOUT) timed_out = 1;
@@ -20688,7 +20717,10 @@ static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCor
         snprintf(error, error_cap, timed_out ? "HTTP request timed out" : "HTTP connection failed");
         goto done;
     }
-    rt_http_win_sock_set_timeout(sock, deadline_ms);
+    if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+        snprintf(error, error_cap, "HTTP request timed out");
+        goto done;
+    }
 
     if (headers) {
         for (int64_t i = 0; i < headers->len; i++) {
@@ -20740,7 +20772,8 @@ static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCor
         goto done;
     }
 
-    size_t max_total = (max_response_body <= SIZE_MAX - (size_t)max_raw_header_bytes - 4)
+    size_t max_total = ((size_t)max_raw_header_bytes <= SIZE_MAX - 4 &&
+                        max_response_body <= SIZE_MAX - (size_t)max_raw_header_bytes - 4)
         ? (max_response_body + (size_t)max_raw_header_bytes + 4) : SIZE_MAX - 1;
     size_t received = 0, capacity = max_total < 8192 ? max_total : 8192;
     if (capacity < 1) capacity = 1;
@@ -20749,6 +20782,20 @@ static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCor
     for (;;) {
         if (received == capacity) {
             if (capacity >= max_total) {
+                if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 0, deadline_ms)) {
+                    snprintf(error, error_cap, "HTTP request timed out"); goto done;
+                }
+                if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
+                    snprintf(error, error_cap, "HTTP request timed out"); goto done;
+                }
+                char extra = 0;
+                int probe = recv(sock, &extra, 1, 0);
+                if (probe == SOCKET_ERROR) {
+                    int werr = WSAGetLastError();
+                    snprintf(error, error_cap, werr == WSAETIMEDOUT ? "HTTP request timed out" : "HTTP response read failed");
+                    goto done;
+                }
+                if (probe == 0) break;
                 snprintf(error, error_cap, "HTTP response too large"); goto done;
             }
             size_t next = capacity > max_total / 2 ? max_total : capacity * 2;
@@ -20757,6 +20804,9 @@ static int rt_http_win_perform_raw_v1(const char* method, const char* url, RtCor
             response = grown; capacity = next;
         }
         if (deadline_ms != 0 && !rt_http_win_sock_wait(sock, 0, deadline_ms)) {
+            snprintf(error, error_cap, "HTTP request timed out"); goto done;
+        }
+        if (!rt_http_win_sock_set_timeout(sock, deadline_ms)) {
             snprintf(error, error_cap, "HTTP request timed out"); goto done;
         }
         size_t avail = capacity - received;
