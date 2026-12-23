@@ -1408,16 +1408,30 @@ impl MirLowering:
             return copied
         None
 
+    fn record_read_shares_v1(kind: HirExprKind, read: LocalId, struct_sym: text?) -> bool:
+        match kind:
+            case HirExprKind.Index(_, _): struct_sym != None or self.optional_record_type_v1(read)
+            case HirExprKind.Field(_, _, _) | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): self.optional_record_type_v1(read)
+            case _: false
+
     me note_element_alias_v1(symbol_id: i64, init: HirExpr, init_local: LocalId, struct_sym: text?, copied: bool, span: Span):
-        """Remember a binding that shares a record with the array or dictionary it was read from."""
-        if copied or struct_sym == None:
+        """Remember a binding that shares a record with the place it was read from. A plain field and a
+        plain variable are copied; an optional record is shared from any place."""
+        if copied or self.class_type_names.contains(struct_sym ?? ""):
             return
-        val record: text = struct_sym ?? ""
-        if self.class_type_names.contains(record):
-            return
+        # The place is copied into the map, so only a binding that shares pays for it.
         match init.kind:
-            case HirExprKind.Index(_, _): self.element_alias_lines[symbol_id] = init.span.line
-            case _: ()
+            case HirExprKind.Unwrap(inner):
+                if not self.record_read_shares_v1(inner.kind, init_local, struct_sym):
+                    return
+                self.element_alias_places[symbol_id] = inner
+            case _:
+                if not self.record_read_shares_v1(init.kind, init_local, struct_sym):
+                    return
+                self.element_alias_places[symbol_id] = init
+        self.element_alias_lines[symbol_id] = init.span.line
+        if self.element_alias_changed.contains(symbol_id):
+            self.element_alias_changed.remove(symbol_id)
 
     fn struct_symbol_for_layout_key(layout_key: text) -> SymbolId?:
         """Resolve a module-qualified record layout key (`mod::Name`) back to
@@ -3058,6 +3072,8 @@ impl MirLowering:
         (shared by the `Var` and `NamedVar` lvalue cases)."""
         if op.is_none() and self.element_alias_lines.contains(symbol_id):
             self.element_alias_lines[symbol_id] = -1
+            if self.element_alias_changed.contains(symbol_id):
+                self.element_alias_changed.remove(symbol_id)
         if symbol_id < 0:
             self.error_fatal("assignment target has no resolved symbol", Some(span))
         elif self.global_symbol_ids.contains(symbol_id) and self.find_global_static(symbol_id).?:
@@ -3553,6 +3569,7 @@ impl MirLowering:
                 # the place is resolved exactly once, so a receiver expression
                 # with side effects still runs exactly once.
                 self.warn_element_alias_write_v1(target)
+                self.note_container_write_v1(target, target.span.line)
                 # A `T?` record receiver stores into the record, not its Option box.
                 val receiver: LocalId = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
                 var rhs_value = value_local
