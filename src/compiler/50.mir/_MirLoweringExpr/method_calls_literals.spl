@@ -8023,8 +8023,10 @@ impl MirLowering:
             )))
         ), call_origin: self.provider_callable_call_origin_v1(symbol)))
 
-    me lower_array_lit(elements: [HirExpr], element_context: HirType? = None) -> LocalId:
-        """Lower array literal."""
+    me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
+        """Lower array literal. `slot_element` is the element type of the
+        slot it fills: `[7, nil]` in a `[i64?]` is an array of options, or a read
+        took the tagged word of 7 for the value."""
         if val expected_ctx = element_context:
             val ctx_mir = self.lower_type(expected_ctx)
             match ctx_mir.kind:
@@ -8144,6 +8146,12 @@ impl MirLowering:
         var elem_type = lowered_elem_type
         if val expected = element_context:
             elem_type = self.lower_type(expected)
+        if val slot = slot_element:
+            if self.is_scalar_optional_type(slot):
+                elem_type = MirType.i64()
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
         val array_type = MirType(kind: MirTypeKind.Array(elem_type, elements.len()))
 
         val arr_local = self.builder.emit_aggregate(
@@ -8367,7 +8375,7 @@ impl MirLowering:
         self.builder = b_fb
         fb
 
-    me lower_array_repeat(value: HirExpr, count: HirExpr) -> LocalId:
+    me lower_array_repeat(value: HirExpr, count: HirExpr, slot_element: HirType? = None) -> LocalId:
         """Lower array-repeat `[value; count]` to `rt_array_repeat(value, count)`.
 
         The runtime stores `count` raw i64 copies of `value` and returns a tagged
@@ -8412,6 +8420,11 @@ impl MirLowering:
         if not is_f64_elem and self.local_is_raw_f64_v1(value_local):
             elem_type = MirType.f64()
             is_f64_elem = true
+        if val slot = slot_element:
+            if self.is_scalar_optional_type(slot):
+                # `[1.5; n]` in a `[f64?]` keeps tagged words, not packed doubles.
+                elem_type = MirType.i64()
+                is_f64_elem = false
         val array_type = MirType(kind: MirTypeKind.Array(elem_type, static_size))
         if is_f64_elem and self.packed_f64_lane_target_v1() and self.local_is_raw_f64_v1(value_local):
             # Lower `[f64; count]` onto the existing packed f64 allocation +
@@ -8649,6 +8662,8 @@ impl MirLowering:
     me hof_element_value_v1(arr: LocalId, word: LocalId, wanted: MirType) -> LocalId:
         """An array element as a lambda takes it. A class or struct element is a
         plain pointer in its slot; decoding it as an integer shifted it."""
+        if val element = self.scalar_optional_element_type(arr):
+            return self.optional_slot_value_v1(word, element)
         if self.array_hof_element_record_owner(arr) != "":
             return word
         self.decode_runtime_value(word, wanted)
@@ -8752,7 +8767,7 @@ impl MirLowering:
             self.emit_typed_f64_at_v1(arr, counter)
         else:
             val elem_tagged = self.emit_array_slot_word_v1(arr, counter, None)
-            self.decode_runtime_value(elem_tagged, elem_type)
+            if val optional_element = self.scalar_optional_element_type(arr): self.optional_slot_value_v1(elem_tagged, optional_element) else: self.decode_runtime_value(elem_tagged, elem_type)
         # The untyped lambda parameter is bound to this element: give it the
         # element record, as the for-loop binding does, or `\f: f.c` reads
         # field 0 (stage2_array_hof_lambda_record_param_field0_2026-11-12).
@@ -9430,7 +9445,14 @@ impl MirLowering:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error: hir_elements_complete = false
                         case _: hir_elements = hir_elements.push(elem_hir)
                 else:
-                    hir_elements_complete = false
+                    # A bare literal registers no type.
+                    match elem.kind:
+                        case HirExprKind.IntLit(_, suffix):
+                            if suffix.is_none(): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Int(64, true), span: elem.span)) else: hir_elements_complete = false
+                        case HirExprKind.FloatLit(_, suffix):
+                            if suffix.is_none(): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Float(64), span: elem.span)) else: hir_elements_complete = false
+                        case HirExprKind.BoolLit(_): hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Bool, span: elem.span))
+                        case _: hir_elements_complete = false
             var elem_ty = MirType.i64()
             if val local_ty = self.local_mir_type_of(local):
                 elem_ty = local_ty

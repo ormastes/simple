@@ -1,6 +1,6 @@
 # P4 source admission and compiler imports block ABI regression execution
 
-Status: verification_pending (PR #17787 memo fix landed in `ae6b78f3`, Stage 4 native re-measure pending for `5C-4b`).
+Status: open (reopened 2026-12-23: the memory half is not fixed). Earlier: verification_pending (PR #17787 memo fix landed in `ae6b78f3`, Stage 4 native re-measure pending for `5C-4b`).
 
 ## Reproduction and immutable evidence
 
@@ -39,3 +39,13 @@ This bug records both phase costs with a clear boundary. It does not mark the AB
 - `P3A` (`66a954badd2d8256bacdff5fa3aaa0f88faa0ef755561601dfdc71dbcb9f24cd`) exited `2` with `CORE-E-OPTIONAL-TOOL` (slim-core).
 - `SEED` (`f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`) `--mode=interpreter` (`stage=seed`) passed `compile_source_inventory_decode_once_spec.spl` (`4/4`) and `inventory_cold_init_zero_dict_copy_spec.spl` (`3/3`). No full compiler-closure import attempted.
 - Normalized `w4_p4_cold_scv_remeasure` `route_ref=primary`; kept `verification_pending` for `5C-4b`. Evidence: `doc/08_tracking/evidence/wave5a_lane3_2026-12-23.md`.
+
+## 2026-12-23 vpclean-ci
+
+Reopened. PR #17787 fixed the repeated inventory decode. The memory of the
+compiler import is not fixed: on 2026-12-19 a Windows Stage 2 that contains the
+fix (source `2c324509efa`) grew to 56,349 MiB while it ran
+`native_build_worker_exit_receipt_spec.spl`. The report was more than 6 GiB.
+See also `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13`.
+
+Evidence: `doc/08_tracking/evidence/vpclean_ci_2026-12-23.md`.

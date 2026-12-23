@@ -1,6 +1,6 @@
 # Directory alias provider omitted from admitted compiler snapshot
 
-- **Status:** open — regression spec now executes; blocked on a POSIX host
+- **Status:** verification_pending (2026-12-23: the POSIX regression spec passes; a native build through the alias is not verified)
 - **Issue:** https://github.com/ormastes/simple/issues/3319
 - **Code:** `src/app/compiler_entrypoint/inventory_events.spl`, `src/app/compiler_entrypoint/source_authority.spl`
 - **Spec:** `test/02_integration/app/compiler_inventory_directory_alias_spec.spl`
@@ -36,3 +36,12 @@ cache-root comparison at `source_authority.spl:189` is the defect.
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `scv_directory_alias_snapshot.spl` fails on `rc.71` (`rt_mutex_new`); `@tag:unix` `compiler_inventory_directory_alias_spec.spl` requires POSIX host. Remains `verification_pending`.
+
+## 2026-12-23 vpclean-ci
+
+The POSIX regression spec `compiler_inventory_directory_alias_spec.spl` passes on
+Linux aarch64 (seed, 1/1). What is left is a native build that imports a module
+through `src/app/t32_cli`, with the fixture
+`test/fixtures/repro/vpclean_ci/directory_alias_import.spl`.
+
+Evidence: `doc/08_tracking/evidence/vpclean_ci_2026-12-23.md`.
