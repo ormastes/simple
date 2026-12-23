@@ -61,4 +61,5 @@ link on windows x86_64 MSVC, the host of the report. The blocker has the command
 
 ## New row: selfhosted_run_for_in_text_yields_empty_elements_2026-12-23
 
-`for ch in text` in `run` of the self-hosted compiler gives empty texts. `for_in_text_elements_spec` 1/2 on `S2A`, 2/2 on the seed. See its `.md`.
+`for ch in text` in `run` of the self-hosted compiler gives empty texts. `for_in_text_elements_spec` 1/2 on `S2A`, which was built before the fix
+`96a9f450df2`, and 2/2 on the seed. See its `.md`.

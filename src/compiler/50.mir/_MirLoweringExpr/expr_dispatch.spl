@@ -11433,6 +11433,27 @@ impl MirLowering:
                         match bare_left_type.kind:
                             case HirTypeKind.Named(_, _): nc_inner_opt = Some(bare_left_type)
                             case _: ()
+                var coalesce_erased_type_param: HirType? = None
+                if not coalesce_keep_optional_handle and coalesce_optional_fallback == None and not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local):
+                    if val nc_tp = nc_inner_opt:
+                        val nc_tp_name = self.erased_type_param_name_v1(nc_tp)
+                        var expr_allows_erased_tp = coalesce_missing_type
+                        if not coalesce_missing_type:
+                            if val expr_ann = expr_value.type_:
+                                if self.hir_type_is_bare_type_param(expr_ann):
+                                    expr_allows_erased_tp = true
+                        var right_is_concrete_scalar_or_text_lit = false
+                        match right.kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _):
+                                right_is_concrete_scalar_or_text_lit = true
+                            case HirExprKind.Unary(_, inner_u):
+                                match inner_u.kind:
+                                    case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _):
+                                        right_is_concrete_scalar_or_text_lit = true
+                                    case _: ()
+                            case _: ()
+                        if nc_tp_name != "" and self.current_rti_consumer_params.contains(nc_tp_name) and expr_allows_erased_tp and not right_is_concrete_scalar_or_text_lit:
+                            coalesce_erased_type_param = Some(nc_tp)
                 if val nc_inner_type = nc_inner_opt:
                     if not coalesce_keep_optional_handle:
                         # Bug (native_typed_array_text_element_destroyed_at_store,
@@ -11611,7 +11632,12 @@ impl MirLowering:
                             left_value = left_local
                 elif nc_presence_bit < 0:
                     left_value = self.option_payload_or_self(left_local)
-                    if self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
+                    if coalesce_erased_type_param != None:
+                        # Erased `T? ?? other` inside a generic body: the Some payload
+                        # is already a tagged RuntimeValue (`T` ABI), so keep it tagged
+                        # instead of decoding as i64 (bug native_generic_array_option_of_text_reads_handle_2026-12-23).
+                        ()
+                    elif self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                         left_value = self.decode_runtime_value(left_local, result_type)
                     elif self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
@@ -11717,9 +11743,12 @@ impl MirLowering:
                             else:
                                 right_value = right_local
                     else:
-                        val right_runtime = self.is_runtime_value_local(right_local.id)
-                        if right_runtime:
-                            right_value = self.decode_runtime_value(right_local, result_type)
+                        if coalesce_erased_type_param != None:
+                            right_value = self.box_runtime_value(right_local)
+                        else:
+                            val right_runtime = self.is_runtime_value_local(right_local.id)
+                            if right_runtime:
+                                right_value = self.decode_runtime_value(right_local, result_type)
                     b_right = self.builder
                     b_right.emit_copy(result_local, right_value)
                     b_right.terminate_goto(merge_block)
@@ -11782,6 +11811,9 @@ impl MirLowering:
                         # payload owner. Materialize it on the merged temp so
                         # field/match access keeps its owner.
                         self.remember_local_hir_type(result_local.id, default_owner, 0, 0)
+                if val erased_tp = coalesce_erased_type_param:
+                    self.mark_runtime_value_local(result_local.id)
+                    self.remember_local_hir_type(result_local.id, erased_tp, 0, 0)
                 if result_struct_name != "":
                     self.struct_value_syms[result_local.id] = result_struct_name
 
