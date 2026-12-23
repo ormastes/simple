@@ -81,3 +81,10 @@ Add `"rfind" | "last_index_of"` to the chained `Value::Str` arm, matching
 - Direct chained `entry.replace("\\", "/").rfind("/")` and `.last_index_of("/")` probe: `2/2 PASS` (`rc=0`).
 - **Reason kept `verification_pending`:** active `# @workaround bug=seed_nested_call_rfind_missing_2026-11-15` remains at `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481-483` pending supersession of pre-fix frozen Stage-1 seed binaries (`wa_src_lane3_workarounds_spec.spl` item 5 names the hoisted `norm` binding in its title/comment and tests `check_star_import_text_with_lines` functionally rather than asserting AST source text directly).
 - Evidence report: [doc/08_tracking/evidence/wave_f2_core_seed_vp_2026-12-21.md](../evidence/wave_f2_core_seed_vp_2026-12-21.md).
+
+## 2026-12-23: workaround removed
+
+- The seed fix is 270aab461f0 (2026-11-26). 8e96296d9e6, which this file and c4ad9ddd17f name, only added the failing spec.
+- `lint_star_import.spl` has the chained call again since c4ad9ddd17f. `star_import_fix_edit_spec.spl` 8/8 and `wa_src_lane3_workarounds_spec.spl` 7/7 on seed 21c05364c248.
+- The condition "frozen Stage 1 seeds are superseded" holds. `bootstrap-from-scratch.sh` builds the seed from `src/compiler_rust` of the same tree and refuses one whose input fingerprint differs. It runs the seed with `SIMPLE_NATIVE_BUILD_RUST=1`, so the seed interprets no Simple lint code during the build.
+- A seed older than 270aab461f0 can only come in by hand, with `SIMPLE_ALLOW_STALE_RUST_SEED=1` or `phase1.sh --seed-bundle`. It would fail in `simple lint`, not in the build.
