@@ -188,8 +188,10 @@ impl Lowerer {
 
     /// `f(a.pop())` into a parameter of the plain type `T`: refused, also for a
     /// full array (decision 21, amendment 1). The text is the one of the
-    /// self-hosted MIR (`call_arg_optional_into_non_optional_message`).
+    /// self-hosted MIR (`call_arg_optional_into_non_optional_message`). A join
+    /// with a nil arm is refused here too: a plain `bool` read it as "present".
     pub(super) fn reject_accessor_argument(&self, param: TypeId, arg: &HirExpr, index: usize, callee: &str) -> LowerResult<()> {
+        self.reject_nil_join_for_scalar_slot(param, arg, &format!("argument {} of `{callee}`", index + 1))?;
         let HirExprKind::MethodCall { method, args, .. } = &arg.kind else { return Ok(()) };
         let element = self.option_payload(arg.ty).unwrap_or(arg.ty);
         if !args.is_empty() || param == TypeId::ANY || param != element || !self.is_slot_yielding_array_accessor(arg) {

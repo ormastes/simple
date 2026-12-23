@@ -4347,9 +4347,25 @@ impl<'a> MirLowerer<'a> {
         value_ty: TypeId,
         value: VReg,
     ) -> MirLowerResult<VReg> {
-        if !self.slot_holds_tagged_value(value_ty) {
+        // `if x != nil: x` of an `Option<bool>`: the box of a present false is a
+        // true word, its payload is not.
+        let is_option = matches!(self.type_registry.and_then(|tr| tr.get(value_ty)),
+            Some(crate::hir::HirType::Enum { name, .. }) if name == "Option");
+        let value = if declared_ty == TypeId::BOOL && is_option {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![value],
+                });
+                dest
+            })?
+        } else if !self.slot_holds_tagged_value(value_ty) {
             return Ok(value);
-        }
+        } else {
+            value
+        };
         match declared_ty {
             // Bool is tagged through `rt_value_bool`, not `BoxInt`, so
             // `UnboxInt` is not its inverse. Without this arm a tagged FALSE

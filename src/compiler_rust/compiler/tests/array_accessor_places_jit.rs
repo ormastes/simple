@@ -304,7 +304,7 @@ fn every_argument_shape_fits_an_optional_parameter_of_every_callee() {
         let body = format!("(x ?? {other}){read}");
         for (shape, present) in shapes {
             // `.?` in a value place is defined for a bool here; `[].last() ?? false`
-            // is seed_jit_bool_optional_unwrap_or_false_is_true_2026-12-24.
+            // is seed_jit_empty_bool_accessor_coalesce_is_true_2026-12-24.
             if (shape.ends_with(".?") && ty != "bool") || (shape == "e.last() ?? V" && ty == "bool") {
                 continue;
             }
@@ -339,6 +339,122 @@ fn every_argument_shape_fits_an_optional_parameter_of_every_callee() {
             for (i, call) in calls.iter().enumerate() {
                 if bad >> i & 1 == 1 {
                     wrong.push(format!("{ty}, {shape}: {call}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// A join with a nil arm into a plain slot: a static, named or trait object call
+/// took it, and a plain `bool` got true for a present false.
+#[test]
+fn a_join_with_a_nil_arm_is_refused_for_a_plain_parameter_of_every_callee() {
+    let mut taken = Vec::new();
+    for (ty, value) in [("i64", "3"), ("bool", "false"), ("f64", "3.5")] {
+        for arm in ["if n == 0: V else: nil", "if n == 0: nil else: V", "if n == 0: a.last() else: nil"] {
+            for call in [
+                "keep(@)", "keep(x: @)", "S.pick(@)", "S.pick(x: @)", "s.at(@)", "s.at(x: @)", "s.two(1.5, @)", "s.two(x: @, y: 1.5)",
+                "s.read(@)", "s.read(x: @)", "r.read(@)", "r.read(x: @)", "later(@)", "later(x: @)", "SF(v: @).v",
+            ] {
+                let call = call.replace('@', &arm.replace('V', value));
+                let source = format!(
+                    "trait Rd:\n    fn read(x: {ty}) -> {ty}\nstruct S:\n    k: i64\n    fn at(x: {ty}) -> {ty}: x\n    fn two(y: f64, x: {ty}) -> {ty}: x\n    static fn pick(x: {ty}) -> {ty}: x\nimpl Rd for S:\n    fn read(x: {ty}) -> {ty}: x\nstruct SF:\n    v: {ty}\nfn keep(x: {ty}) -> {ty}: x\nfn run(r: Rd, n: i64) -> {ty}:\n    val a: [{ty}] = [{value}]\n    val s = S(k: 1)\n    {call}\nfn later(x: {ty}) -> {ty}: x\n"
+                );
+                let ast = Parser::new(&source).parse().expect("parse");
+                match hir::lower(&ast) {
+                    Err(error) if error.to_string().contains("one arm of its value is `nil`") => {}
+                    other => taken.push(format!("{ty}, {call}: {:?}", other.err().map(|e| e.to_string()))),
+                }
+            }
+        }
+    }
+    assert!(taken.is_empty(), "{} not refused: {taken:#?}", taken.len());
+}
+
+/// Every way to read a `T?` parameter, in its three spellings, from an accessor.
+#[test]
+fn every_reader_of_an_optional_parameter_takes_an_accessor() {
+    let mut wrong = Vec::new();
+    for (ty, value, other) in [("i64", "3", "9"), ("bool", "false", "true"), ("f64", "3.5", "9.5"), ("text", "\"v\"", "\"d\"")] {
+        for spelling in [format!("{ty}?"), format!("Option<{ty}>"), "Al?".to_string()] {
+            let mut readers = vec![
+                (format!("if val v = x: v else: {other}"), true),
+                (format!("match x:\n        case Some(v): v\n        case None: {other}"), true),
+                (format!("x.unwrap_or({other})"), true),
+            ];
+            // Left out, wrong before too: `unwrap`, `expect` of a bool
+            // (seed_jit_bool_optional_unwrap_false_is_true_2026-12-24) and `map` of
+            // anything but an integer (seed_jit_optional_map_of_present_value_2026-12-24).
+            if ty == "bool" {
+                readers.push((format!("if x != nil: x else: {other}"), true));
+            } else {
+                readers.push(("x.unwrap()".to_string(), false));
+                readers.push(("x.expect(\"m\")".to_string(), false));
+                readers.push((format!("if x.is_some(): x.unwrap() else: {other}"), true));
+            }
+            if ty == "i64" {
+                readers.push((format!("x.map(\\y: y) ?? {other}"), true));
+            }
+            for (reader, takes_absent) in readers {
+                let calls = [
+                    ("keep(a.last())", value, true),
+                    ("S.pick(if n == 0: a.last() else: nil)", value, true),
+                    ("s.at(if n == 0: a.last() else: nil)", value, true),
+                    // seed_jit_accessor_into_option_method_parameter_2026-12-24
+                    ("s.at(a.last())", value, !spelling.starts_with("Option")),
+                    ("keep(e.last())", other, takes_absent),
+                    ("s.at(e.last())", other, takes_absent),
+                    ("S.pick(e.last())", other, takes_absent),
+                ];
+                let method = reader.replace('\n', "\n    ");
+                let mut source = format!(
+                    "type Al = {ty}\nstruct S:\n    k: i64\n    fn at(x: {spelling}) -> {ty}:\n        {method}\n    static fn pick(x: {spelling}) -> {ty}:\n        {method}\nfn keep(x: {spelling}) -> {ty}:\n    {reader}\nfn table() -> i64:\n    val n = 0\n    val s = S(k: 1)\n    val a: [{ty}] = [{value}]\n    val e: [{ty}] = []\n    var bad = 0\n"
+                );
+                for (i, (call, want, _)) in calls.iter().enumerate().filter(|(_, c)| c.2) {
+                    source += &format!("    if {call} != {want}: bad = bad + {}\n", 1u64 << i);
+                }
+                source += "    bad\n";
+                let bad = run_jit_function(&source, "table");
+                for (i, (call, ..)) in calls.iter().enumerate() {
+                    if bad >> i & 1 == 1 {
+                        wrong.push(format!("{spelling} of {ty}, {reader}: {call}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// An empty list's accessor in an `Option<T>` place was a `None` object, which
+/// `x != nil` took for present.
+#[test]
+fn every_presence_test_of_an_optional_parameter_agrees_for_an_accessor() {
+    let mut wrong = Vec::new();
+    for (ty, value) in [("i64", "3"), ("bool", "false"), ("f64", "3.5"), ("text", "\"v\"")] {
+        for spelling in [format!("{ty}?"), format!("Option<{ty}>")] {
+            for test in ["x != nil", "not (x == nil)", "x != None", "x.is_some()", "not x.is_none()"] {
+                let mut source = format!(
+                    "fn there(x: {spelling}) -> i64:\n    if {test}: 1 else: 0\nfn table() -> i64:\n    val a: [{ty}] = [{value}]\n    val e: [{ty}] = []\n    val n = 0\n    val p: {spelling} = a.last()\n    val q: {spelling} = e.last()\n    var bad = 0\n"
+                );
+                let calls = [
+                    ("there(a.last())", 1),
+                    ("there(e.last())", 0),
+                    ("there(if n == 0: a.last() else: nil)", 1),
+                    ("there(if n == 0: e.last() else: nil)", 0),
+                    ("there(p)", 1),
+                    ("there(q)", 0),
+                ];
+                for (i, (call, want)) in calls.iter().enumerate() {
+                    source += &format!("    if {call} != {want}: bad = bad + {}\n", 1u64 << i);
+                }
+                source += "    bad\n";
+                let bad = run_jit_function(&source, "table");
+                for (i, (call, _)) in calls.iter().enumerate() {
+                    if bad >> i & 1 == 1 {
+                        wrong.push(format!("{spelling}, {test}: {call}"));
+                    }
                 }
             }
         }

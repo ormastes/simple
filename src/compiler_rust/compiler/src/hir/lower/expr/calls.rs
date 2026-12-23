@@ -1169,6 +1169,7 @@ impl Lowerer {
     pub(super) fn arg_needs_presence_narrowing(&self, arg: &HirExpr, ctx: &FunctionContext) -> bool {
         self.is_slot_yielding_array_accessor(arg)
             || self.yields_array_accessor(arg)
+            || self.is_scalar_join_with_nil(arg)
             || matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
             || Self::tested_accessor_subject(arg, ctx).is_some()
             || self.guarded_sequence_inner(arg, ctx).is_some()
@@ -1193,19 +1194,13 @@ impl Lowerer {
                 .and_then(|slots| slots.get(i))
                 .copied()
                 .unwrap_or(false);
+            let name = self.method_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
+            let inner = name.and_then(|n| self.module.types.lookup(n));
             if is_opt {
-                let name = self.method_param_type_names.get(key).and_then(|names| names.get(i)?.as_deref());
-                let inner = name.and_then(|n| self.module.types.lookup(n));
                 *arg = self.optional_slot_value(arg.clone(), inner, ctx);
             } else if self.is_non_optional_trait_method_param(key, i) {
                 *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
-            } else if let Some(slot_ty) = self
-                .method_param_type_names
-                .get(key)
-                .and_then(|names| names.get(i))
-                .and_then(|n| n.as_deref())
-                .and_then(|n| self.module.types.lookup(n))
-            {
+            } else if let Some(slot_ty) = inner {
                 self.reject_accessor_argument(slot_ty, arg, i, key)?;
                 *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
             }

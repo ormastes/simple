@@ -2574,7 +2574,9 @@ impl<'a> MirLowerer<'a> {
                         });
                         (stored, present)
                     })?;
-                    return self.lower_present_option(present, element_ty, |_| Ok(stored));
+                    // Absent, the slot is the nil word, as `None` is: `x != nil` of
+                    // an `Option<T>` compares the word.
+                    return self.lower_present_option(present, element_ty, Some(stored), |_| Ok(stored));
                 }
                 if needs_int_unbox || needs_float_unbox {
                     // `remove` passes its index through; the others are nullary.
@@ -3876,7 +3878,7 @@ impl<'a> MirLowerer<'a> {
             });
             present
         })?;
-        self.lower_present_option(present, value_ty, |this| {
+        self.lower_present_option(present, value_ty, None, |this| {
             this.with_func(|func, current_block| {
                 let stored = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -3891,11 +3893,13 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// `Some(<collection slot>)` when `present`, else `None`. `read` gives the
-    /// tagged slot word and runs only on the present side.
+    /// tagged slot word and runs only on the present side. `absent` is the word
+    /// to give in place of a `None` object.
     fn lower_present_option(
         &mut self,
         present: VReg,
         value_ty: TypeId,
+        absent: Option<VReg>,
         read: impl FnOnce(&mut Self) -> MirLowerResult<VReg>,
     ) -> MirLowerResult<VReg> {
         use crate::mir::effects::LocalKind;
@@ -3991,9 +3995,11 @@ impl<'a> MirLowerer<'a> {
 
         self.set_current_block(miss_id)?;
         self.with_func(|func, current_block| {
-            let none = func.new_vreg();
+            let none = absent.unwrap_or_else(|| func.new_vreg());
             let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::OptionNone { dest: none });
+            if absent.is_none() {
+                block.instructions.push(MirInst::OptionNone { dest: none });
+            }
             block.instructions.push(MirInst::Store {
                 addr: slot_addr,
                 value: none,

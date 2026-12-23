@@ -1327,6 +1327,10 @@ impl Lowerer {
         Ok(())
     }
 
+    pub(super) fn is_scalar_join_with_nil(&self, value: &HirExpr) -> bool {
+        self.optional_scalar_payload(value.ty).is_some() && hir_has_nil_path(value)
+    }
+
     /// `if c: 3 else: nil` is an optional. In a slot declared as the plain
     /// number or bool its nil would be read as 0 or false.
     pub(in crate::hir::lower) fn reject_nil_join_for_scalar_slot(
@@ -1336,8 +1340,7 @@ impl Lowerer {
         slot: &str,
     ) -> LowerResult<()> {
         if !self.is_join_scalar(expected)
-            || self.optional_scalar_payload(value.ty).is_none()
-            || !hir_has_nil_path(value)
+            || !self.is_scalar_join_with_nil(value)
             || (expected == TypeId::BOOL && hir_is_existence_test(value))
         {
             return Ok(());
