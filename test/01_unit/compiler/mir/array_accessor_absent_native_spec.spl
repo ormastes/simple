@@ -1,0 +1,144 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/20.hir/presence_tested_symbols_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `pop`, `first`, `last` and `get` where the array may be empty, native
+
+Decision 21. The accessors have the type `T?`. A binding that some line tests
+for absence is a `T?`; every other place takes the element itself, and an
+empty array stops the program there. Native code went on with the word of nil:
+`a.pop() + 5` gave 8, `x += a.pop()` gave an address even for a full array.
+
+The programs are lowered with this tree's compiler, linked with this tree's C
+runtime and run. `seed_group2/empty_accessor` holds the programs that every
+lane shares. The link line uses Linux linker flags, so other hosts skip.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable, host_arch, host_os, file_read, file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+val AA_DIR = "test/fixtures/compiler/array_accessor_absent/"
+val AA_SHARED = "test/fixtures/compiler/seed_group2/empty_accessor/"
+val AA_UNITS = ["runtime_native", "runtime_any_ops", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]
+val AA_TESTED = "i64 3 8\ni64 none 9 true\nu8 3\nu8 none 9\nf64 0.1 1.1\nf64 none 9.5\ntext q\ntext none\nmatch 0\nif val 0\nmatch none\nclosure 4\nclosure 9\nannotated some 4\nannotated none 9\nreturn 9 9 4 4\nargument none some\nfield 9\ncall 9 false true true true\nexpect 3\n"
+val AA_SHARED_STOPS = [("pop_i64", "pop"), ("pop_u8", "pop"), ("pop_field", "pop"), ("pop_argument", "pop"), ("first_f64", "first"), ("first_annotated", "first"), ("last_text", "last"), ("last_closure", "last")]
+
+# A place, the statements that follow `val a: [i64] = []`, the message.
+val AA_PLACES = [
+    ("a typed binding", "    val p: i64 = a.last()\n    print \"bad\"\n", "last on empty array"),
+    ("get into a typed binding", "    val p: i64 = a.get(0)\n    print \"bad\"\n", "get out of range"),
+    ("get into an untested binding", "    val p = a.get(0)\n    print \"bad\"\n", "get out of range"),
+    ("a left operand", "    print \"bad \{a.first() + 5\}\"\n", "first on empty array"),
+    ("a right operand", "    print \"bad \{5 * a.last()\}\"\n", "last on empty array"),
+    ("a comparison", "    print \"bad \{a.last() > 2\}\"\n", "last on empty array"),
+    ("an assignment", "    var x = 0\n    x = a.last()\n    print \"bad\"\n", "last on empty array"),
+    ("a compound assignment", "    var x = 1\n    x += a.last()\n    print \"bad\"\n", "last on empty array"),
+    ("an index", "    val b = [1, 2]\n    print \"bad \{b[a.last()]\}\"\n", "last on empty array"),
+    ("a literal element beside a number", "    val b = [a.last(), 1]\n    print \"bad\"\n", "last on empty array"),
+    ("a pushed value", "    var b: [i64] = [1]\n    b.push(a.last())\n    print \"bad\"\n", "last on empty array"),
+    ("a tested binding used as a number", "    val p = a.last()\n    if p.is_some(): print \"bad\"\n    print \"bad \{p + 5\}\"\n", "called on None")]
+
+fn aa_lower(source: text) -> text:
+    val ast = parse_full_frontend(source, "aa.spl", "aa", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("aa.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    # The driver registers defaults and declared types in this pass.
+    mir_lowering.prescan_module_struct_names({"aa": hir}, "aa")
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create("aa", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+fn aa_ir(source: text) -> text:
+    """Lowered for the runtime bundle that native-build links."""
+    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
+    val ir = aa_lower(source)
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
+    ir
+
+fn aa_work_dir() -> text:
+    cwd_process() + "/build/test/array_accessor_absent"
+
+fn aa_build_runtime() -> text:
+    """Compile the C runtime once; "" or the compiler's error."""
+    val root = cwd_process()
+    expect(dir_create_all(aa_work_dir())).to_equal(true)
+    for unit in AA_UNITS:
+        val (_, err, code) = process_run_timeout(find_clang_portable(), ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+            "-ffunction-sections", "-fdata-sections", "-c", root + "/src/runtime/" + unit + ".c", "-o", aa_work_dir() + "/" + unit + ".o"], 150000)
+        if code != 0:
+            return "clang: " + err
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ return (int)__simple_main(); \}\n"
+    expect(file_write(aa_work_dir() + "/shim.c", shim)).to_equal(true)
+    ""
+
+fn aa_run(source: text) -> text:
+    """Exit-checked stdout of the native program."""
+    val ir = aa_ir(source)
+    if not ir.contains("define "):
+        return ir
+    val base = aa_work_dir() + "/program"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    var args = ["-O1", "-w", base + ".ll", aa_work_dir() + "/shim.c"]
+    for unit in AA_UNITS:
+        args.push(aa_work_dir() + "/" + unit + ".o")
+    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
+    val (_, link_error, link_code) = process_run_timeout(find_clang_portable(), args, 150000)
+    if link_code != 0:
+        return "clang: " + link_error
+    val (out, err, code) = process_run_timeout(base + ".exe", [], 60000)
+    if code != 0: "exit {code} after: {out}{err}" else: out
+
+fn aa_expect_stop(source: text, message: text):
+    val stopped = aa_run(source)
+    expect(stopped).to_start_with("exit ")
+    expect(stopped).to_contain(message)
+    expect(stopped.contains("bad")).to_equal(false)
+
+describe "An array accessor and an empty array, native":
+    if host_os() != "linux":
+        skip("stops or is absent like the interpreter", "the link line uses Linux linker flags")
+    else:
+        it "compiles the C runtime":
+            expect(aa_build_runtime()).to_equal("")
+        it "gives the element in every place of the element's type":
+            step("Run the program of full arrays")
+            expect(aa_run(file_read(AA_DIR + "full.spl"))).to_equal(file_read(AA_DIR + "full.txt"))
+        it "is absent where a binding is tested or a place is optional":
+            step("Run the program that every lane shares")
+            expect(aa_run(file_read(AA_SHARED + "tested.spl"))).to_equal(AA_TESTED)
+        for (name, method) in AA_SHARED_STOPS:
+            it "stops the shared program {name}":
+                step("Nothing tests the binding: the empty {method} stops the program")
+                aa_expect_stop(file_read(AA_SHARED + "stop_" + name + ".spl"), method + " on empty array")
+        for (place, body, message) in AA_PLACES:
+            it "stops at {place}":
+                step("The empty array stops the program with: {message}")
+                aa_expect_stop("fn main():\n    val a: [i64] = []\n" + body, message)
