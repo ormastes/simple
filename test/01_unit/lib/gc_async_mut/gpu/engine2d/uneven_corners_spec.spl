@@ -1,0 +1,180 @@
+# Purpose and audience: executable specification evidence for the Engine2D maintainers.
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl 20%
+# @tag: unit, engine2d, border-radius, regression
+#
+# Filled boxes whose four corner radii differ (tabs, sheets, window bodies).
+# They were painted with a pixel-centre test: a pixel was inside or outside,
+# so these corners had hard steps where a box with one radius is smooth.
+#
+# The pictures are Chromium 148 (Electron 42.5.0, software raster): a black box
+# at 30,25 on white, 160x120. Each text holds the blue levels of the four
+# corner blocks TL, TR, BR, BL, row by row, two hex digits per pixel. Every
+# pixel outside the blocks is checked against the flat colour or white.
+
+use std.spec.*
+use std.common.ui.draw_ir.{draw_ir_box_with_style, draw_ir_no_rect, draw_ir_style_prop}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{Engine2dDrawIrCornerRadii, engine2d_draw_ir_render_typed_background}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+fn _hex_digit(c: text) -> i32:
+    val code: i64 = c.char_code_at(0)
+    val digit: i64 = if code >= 97: code - 87 else: code - 48
+    digit as i32
+
+# [pixels off by more than 1 level, largest difference, pixels compared]
+fn _uneven_off(w: i32, h: i32, r: [i32], color: u32, gradient: bool, want: text) -> [i32]:
+    var engine = Engine2D.create_with_backend(160, 120, "cpu")
+    engine.clear(0xffffffffu32)
+    var style = [draw_ir_style_prop("border-radius", "0")]
+    if gradient:
+        style.push(draw_ir_style_prop("background-image", "linear-gradient(4278190080,4278190080)"))
+    val command = draw_ir_box_with_style("uneven", 30, 25, w, h, color,
+        draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), style)
+    val corners = Engine2dDrawIrCornerRadii(schema_present: true, valid: true,
+        top_left: r[0], top_right: r[1], bottom_right: r[2], bottom_left: r[3])
+    engine = engine2d_draw_ir_render_typed_background(engine, command, 30, 25, w, h, corners)
+    val got = engine.read_pixels()
+    engine.shutdown()
+    val alpha = ((color >> 24) & 0xFFu32) as i32
+    var expected: [i32] = [255; 19200]
+    var y = 25
+    while y < 25 + h:
+        var x = 30
+        while x < 30 + w:
+            expected[y * 160 + x] = 255 - alpha
+            x = x + 1
+        y = y + 1
+    var at = 0
+    var i = 0
+    while i < 4:
+        val left: i32 = if i == 1 or i == 2: 30 + w - r[i] else: 30
+        val top: i32 = if i >= 2: 25 + h - r[i] else: 25
+        var k = 0
+        while k < r[i] * r[i]:
+            expected[(top + k / r[i]) * 160 + left + k % r[i]] = _hex_digit(want.slice(at, at + 1)) * 16 + _hex_digit(want.slice(at + 1, at + 2))
+            at = at + 2
+            k = k + 1
+        i = i + 1
+    var off = 0
+    var largest = 0
+    var n = 0
+    while n < 19200:
+        val level = (got[n] & 0xFFu32) as i32
+        val d: i32 = if level > expected[n]: level - expected[n] else: expected[n] - level
+        if d > largest:
+            largest = d
+        if d > 1:
+            off = off + 1
+        n = n + 1
+    print "[uneven] off={off} largest={largest} levels={at}"
+    [off, largest, got.len() as i32]
+
+describe "Boxes with different corner radii":
+    it "a tab: 6px above, square below":
+        step("a tab: 6px above, square below")
+        var want = ""
+        want = want + "ffffffa2521affe046000000ff3b000000009e00000000004700000000001700000000001a52a2ffffff00000046e0ff0000"
+        want = want + "00003cff00000000009e000000000047000000000017"
+        val off = _uneven_off(96, 30, [6, 6, 0, 0], 0xff000000u32, false, want)
+        expect(off[2]).to_equal(19200)
+        expect(off[0]).to_equal(0)
+
+    it "a translucent tab":
+        step("a translucent tab")
+        var want = ""
+        want = want + "ffffffd0a88cffefa27f7f7fff9d7f7f7f7fce7f7f7f7f7fa37f7f7f7f7f8b7f7f7f7f7f8ca8d0ffffff7f7f7fa2efff7f7f"
+        want = want + "7f7f9dff7f7f7f7f7fce7f7f7f7f7fa37f7f7f7f7f8b"
+        val off = _uneven_off(96, 30, [6, 6, 0, 0], 0x80000000u32, false, want)
+        expect(off[2]).to_equal(19200)
+        expect(off[0]).to_equal(0)
+
+    it "a window body: square above, 11px below":
+        step("a window body: square above, 11px below")
+        var want = ""
+        want = want + "0000000000000000000007000000000000000000001f000000000000000000004f0000000000000000000097000000000000"
+        want = want + "00000016f10000000000000000008fff00000000000000003cfaff000000000000001deaffff0000000000002be3ffffff00"
+        want = want + "000000006ef1ffffffff0d2a5391e2ffffffffffff07000000000000000000001f000000000000000000004f000000000000"
+        want = want + "000000009700000000000000000000f00f000000000000000000ff87000000000000000000fffa3e0000000000000000ffff"
+        want = want + "e91e00000000000000ffffffe32b000000000000ffffffffef6f0000000000ffffffffffffe092532a0d"
+        val off = _uneven_off(100, 70, [0, 0, 11, 11], 0xff000000u32, false, want)
+        expect(off[2]).to_equal(19200)
+        expect(off[0]).to_equal(0)
+
+    it "a translucent window body":
+        step("a translucent window body")
+        var want = ""
+        want = want + "7f7f7f7f7f7f7f7f7f7f837f7f7f7f7f7f7f7f7f7f8f7f7f7f7f7f7f7f7f7f7fa77f7f7f7f7f7f7f7f7f7fcb7f7f7f7f7f7f"
+        want = want + "7f7f7f8af87f7f7f7f7f7f7f7f7fc7ff7f7f7f7f7f7f7f7f9dfcff7f7f7f7f7f7f7f8ef4ffff7f7f7f7f7f7f95f1ffffff7f"
+        want = want + "7f7f7f7fb6f8ffffffff8694a9c8f0ffffffffffff837f7f7f7f7f7f7f7f7f7f8f7f7f7f7f7f7f7f7f7f7fa77f7f7f7f7f7f"
+        want = want + "7f7f7f7fcb7f7f7f7f7f7f7f7f7f7ff7877f7f7f7f7f7f7f7f7fffc37f7f7f7f7f7f7f7f7ffffc9e7f7f7f7f7f7f7f7fffff"
+        want = want + "f48e7f7f7f7f7f7f7ffffffff1957f7f7f7f7f7ffffffffff7b77f7f7f7f7fffffffffffffefc8a99486"
+        val off = _uneven_off(100, 70, [0, 0, 11, 11], 0x80000000u32, false, want)
+        expect(off[2]).to_equal(19200)
+        expect(off[0]).to_equal(0)
+
+    it "four different radii":
+        step("four different radii")
+        var want = ""
+        want = want + "ffb33b10af000000380000000f0000000d2850a2f0ffffffffffffff00000000086fe8ffffffffff0000000000000eb0ffff"
+        want = want + "ffff000000000000000183feffff0000000000000000009effff00000000000000000005baff000000000000000000004fff"
+        want = want + "0000000000000000000001e600000000000000000000009700000000000000000000003f00000000000000000000000f0000"
+        want = want + "0000000000000000000700000000000000000000000000000000000000000000000f00000000000000000000000000000000"
+        want = want + "000000000000002700000000000000000000000000000000000000000000003f000000000000000000000000000000000000"
+        want = want + "00000000005700000000000000000000000000000000000000000000006f0000000000000000000000000000000000000000"
+        want = want + "000000a70000000000000000000000000000000000000000000006f200000000000000000000000000000000000000000000"
+        want = want + "47ff0000000000000000000000000000000000000000000097ff00000000000000000000000000000000000000000001e7ff"
+        want = want + "0000000000000000000000000000000000000000007fffff000000000000000000000000000000000000000016f1ffff0000"
+        want = want + "0000000000000000000000000000000000008fffffff000000000000000000000000000000000000003cfaffffff00000000"
+        want = want + "00000000000000000000000000001deaffffffff000000000000000000000000000000000009ceffffffffff000000000000"
+        want = want + "0000000000000000000000a8ffffffffffff000000000000000000000000000000069bffffffffffffff0000000000000000"
+        want = want + "00000000000019c7ffffffffffffffff000000000000000000000000002fe6ffffffffffffffffff00000000000000000000"
+        want = want + "00118af9ffffffffffffffffffff0000000000000000000979eeffffffffffffffffffffffff00000000000008468de4ffff"
+        want = want + "ffffffffffffffffffffffff0c27435e7db8f7ffffffffffffffffffffffffffffffffff"
+        val off = _uneven_off(100, 70, [4, 12, 24, 0], 0xff000000u32, false, want)
+        expect(off[2]).to_equal(19200)
+        expect(off[0]).to_equal(0)
+
+    it "four different radii, translucent":
+        step("four different radii, translucent")
+        var want = ""
+        want = want + "ffd99d87d77f7f7f9b7f7f7f877f7f7f8693a7d0f7ffffffffffffff7f7f7f7f83b7f3ffffffffff7f7f7f7f7f7f86d7ffff"
+        want = want + "ffff7f7f7f7f7f7f7f80c1feffff7f7f7f7f7f7f7f7f7fceffff7f7f7f7f7f7f7f7f7f82dcff7f7f7f7f7f7f7f7f7f7fa7ff"
+        want = want + "7f7f7f7f7f7f7f7f7f7f7ff27f7f7f7f7f7f7f7f7f7f7fcb7f7f7f7f7f7f7f7f7f7f7f9f7f7f7f7f7f7f7f7f7f7f7f877f7f"
+        want = want + "7f7f7f7f7f7f7f7f7f837f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f877f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+        want = want + "7f7f7f7f7f7f7f937f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f9f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+        want = want + "7f7f7f7f7fab7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7fb77f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+        want = want + "7f7f7fd37f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f82f87f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+        want = want + "a3ff7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7fcbff7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7ff3ff"
+        want = want + "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7fbfffff7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f8af8ffff7f7f"
+        want = want + "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7fc7ffffff7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f9dfcffffff7f7f7f7f"
+        want = want + "7f7f7f7f7f7f7f7f7f7f7f7f7f7f8ef4ffffffff7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f84e6ffffffffff7f7f7f7f7f7f"
+        want = want + "7f7f7f7f7f7f7f7f7f7f7fd3ffffffffffff7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f82cdffffffffffffff7f7f7f7f7f7f7f7f"
+        want = want + "7f7f7f7f7f7f8ce3ffffffffffffffff7f7f7f7f7f7f7f7f7f7f7f7f7f97f2ffffffffffffffffff7f7f7f7f7f7f7f7f7f7f"
+        want = want + "7f88c4fcffffffffffffffffffff7f7f7f7f7f7f7f7f7f84bcf6ffffffffffffffffffffffff7f7f7f7f7f7f83a2c6f1ffff"
+        want = want + "ffffffffffffffffffffffff8593a1aebedbfbffffffffffffffffffffffffffffffffff"
+        val off = _uneven_off(100, 70, [4, 12, 24, 0], 0x80000000u32, false, want)
+        expect(off[2]).to_equal(19200)
+        expect(off[0]).to_equal(0)
+
+    it "four different radii under a gradient":
+        step("four different radii under a gradient")
+        var want = ""
+        want = want + "ffb33b10af000000380000000f0000000d2850a2f0ffffffffffffff00000000086fe8ffffffffff0000000000000eb0ffff"
+        want = want + "ffff000000000000000183feffff0000000000000000009effff00000000000000000005baff000000000000000000004fff"
+        want = want + "0000000000000000000001e600000000000000000000009700000000000000000000003f00000000000000000000000f0000"
+        want = want + "0000000000000000000700000000000000000000000000000000000000000000000f00000000000000000000000000000000"
+        want = want + "000000000000002700000000000000000000000000000000000000000000003f000000000000000000000000000000000000"
+        want = want + "00000000005700000000000000000000000000000000000000000000006f0000000000000000000000000000000000000000"
+        want = want + "000000a70000000000000000000000000000000000000000000006f200000000000000000000000000000000000000000000"
+        want = want + "47ff0000000000000000000000000000000000000000000097ff00000000000000000000000000000000000000000001e7ff"
+        want = want + "0000000000000000000000000000000000000000007fffff000000000000000000000000000000000000000016f1ffff0000"
+        want = want + "0000000000000000000000000000000000008fffffff000000000000000000000000000000000000003cfaffffff00000000"
+        want = want + "00000000000000000000000000001deaffffffff000000000000000000000000000000000009ceffffffffff000000000000"
+        want = want + "0000000000000000000000a8ffffffffffff000000000000000000000000000000069bffffffffffffff0000000000000000"
+        want = want + "00000000000019c7ffffffffffffffff000000000000000000000000002fe6ffffffffffffffffff00000000000000000000"
+        want = want + "00118af9ffffffffffffffffffff0000000000000000000979eeffffffffffffffffffffffff00000000000008468de4ffff"
+        want = want + "ffffffffffffffffffffffff0c27435e7db8f7ffffffffffffffffffffffffffffffffff"
+        val off = _uneven_off(100, 70, [4, 12, 24, 0], 0xff000000u32, true, want)
+        expect(off[2]).to_equal(19200)
+        expect(off[0]).to_equal(0)
