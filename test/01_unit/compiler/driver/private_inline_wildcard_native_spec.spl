@@ -1,0 +1,52 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+"""
+# Private always-inline helpers cross an exported module boundary in a native build
+
+Regression for phase2_private_sffi_cross_owner_export_unresolved_2026-10-27.
+The owner has private `@always_inline` helpers whose names start with `_sffi_`
+and lists them in an explicit `export`; the program imports them with
+`use owner.*`. The affected compiler lowered each helper to an undeclared global
+and the link failed.
+
+Run it with `SIMPLE_BINARY` set to the compiler under test. Without one it
+fails: a skip would read as a pass. A Rust seed uses its own native build, the
+route of the original report, when `SIMPLE_NATIVE_BUILD_RUST=1` is set.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, file_exists, file_read, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+val FIXTURE = "test/fixtures/repro/vpclean_l2/private_original"
+
+describe "private always-inline helpers behind an explicit export":
+    it "a wildcard import of them builds natively, links and runs":
+        val producer = env_get("SIMPLE_BINARY") ?? ""
+        step("SIMPLE_BINARY names the compiler under test")
+        expect(producer).to_not_equal("")
+        expect(file_exists(producer)).to_equal(true)
+
+        step("Copy the program out of test/: importers there are exempt from the private import rule")
+        val root = "build/tmp/private_inline_wildcard_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        for name in ["main.spl", "owner.spl"]:
+            expect(file_write(root + "/" + name, file_read(FIXTURE + "/" + name))).to_equal(true)
+
+        step("Build it natively")
+        val output = root + "/probe"
+        val (out, err, code) = process_run_timeout(producer, ["native-build", "--source", root,
+            "--entry-closure", "--entry", root + "/main.spl", "--cache-dir", root + "/cache",
+            "-o", output], 900000)
+        val log = out + err
+        expect(log.contains("reached the linker undeclared")).to_equal(false)
+        expect(log.contains("resolved to nothing")).to_equal(false)
+        if code != 0:
+            print log
+        expect(code).to_equal(0)
+
+        step("Run it")
+        val (run_out, _run_err, run_code) = process_run_timeout(output, [], 30000)
+        expect(run_out.replace("\r\n", "\n").trim()).to_equal(
+            "stored=true value=forty-one\nPASS private inline helpers through a wildcard import")
+        expect(run_code).to_equal(0)

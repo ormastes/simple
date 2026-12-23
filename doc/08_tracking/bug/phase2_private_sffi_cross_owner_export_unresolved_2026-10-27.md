@@ -1,7 +1,7 @@
 # Phase 2: private SFFI helper imports reach the linker undeclared
 
 Canonical ID: `phase2_private_sffi_cross_owner_export_unresolved_2026-10-27`.
-Status: VERIFICATION PENDING (2026-12-23: the original form builds and runs on an admitted Stage 2; a regression spec for it is missing, see the last section). The consumers use public owner facades (driver_parse_*_v1) with explicit imports, and that design stays.
+Status: VERIFICATION PENDING (2026-12-24: the regression spec passes on both routes; it was never seen failing on an affected compiler, see the last section). The consumers use public owner facades (driver_parse_*_v1) with explicit imports, and that design stays.
 Severity: build-blocking. DB reconciliation pending: no admitted full CLI is
 available to update the authoritative bug DB in this lane.
 
@@ -82,3 +82,15 @@ producer fails or the owner accepts the passing run alone.
 
 This record cited an "owner decision 7" for the rule that cross-module private access is an error. No owner document with
 that decision was found, so the citation is removed here. Four comments in `driver_source_parse_*.spl` still have it.
+
+## 2026-12-24: regression spec
+
+`test/01_unit/compiler/driver/private_inline_wildcard_native_spec.spl` builds the original form outside `test/` and runs it. It passes
+with the admitted Stage 2 S2C and with the own native build of a current Rust seed.
+
+The affected compiler was a Rust seed: its role above is `rust_seed_bootstrap_only`, and the quoted message comes from
+`src/compiler_rust/compiler/src/hir/lower/lenient_global_diag.rs`. No affected build is left on the test host. The oldest seed there
+(2026-12-05) already builds the form right. The source of the affected one, `bd7ce676d81`, can still be fetched from GitHub.
+
+Open question: is a green run enough without ever seeing the spec fail on an affected compiler?
+Results: `doc/08_tracking/evidence/vpclean_l3g_2026-12-24.md`.
