@@ -85,6 +85,12 @@ fn _pg_type_oid(declared: PureColumnTypeV1?) -> i64:
         PureColumnTypeV1.Boolean: 16
         PureColumnTypeV1.Blob: 17
 
+# A loop: native lowering cannot resolve `.map` on another class's result.
+fn _pg_type_oids(declared: [PureColumnTypeV1?]) -> [i64]:
+    var out: [i64] = []
+    for one in declared: out.push(_pg_type_oid(one))
+    out
+
 fn pg_new_counters() -> Dict<text, i64>:
     var out: Dict<text, i64> = {}
     for name in ["connections_accepted", "connections_refused", "logins", "login_failures", "protocol_errors",
@@ -193,7 +199,7 @@ class PostgresMimicServer:
         self._statement(session_id, sql, params)
 
     # Type OID of each `$n`, 0 where the statement does not tell.
-    me parameter_types(sql: text) -> [i64]: self.db.parameter_types(sql).map(_pg_type_oid)
+    me parameter_types(sql: text) -> [i64]: _pg_type_oids(self.db.parameter_types(sql))
 
     fn returns_rows(sql: text) -> bool:
         val keyword = pg_first_keyword(sql)
@@ -243,7 +249,7 @@ class PostgresMimicServer:
             val queried = if self.bitmap.is_some() and params.len() == 0: self._bitmap_query_v1(sql) else: self.db.query(sql, params)
             if queried.is_err(): return self._statement_failed(session_id, queried.unwrap_err())
             val rows = queried.unwrap()
-            self.row_types = self.db.last_column_types().map(_pg_type_oid)
+            self.row_types = _pg_type_oids(self.db.last_column_types())
             val columns = if rows.len() > 0: rows[0].columns else: self.db.last_columns()
             return PgResponse(kind: PgResponseKind.RowSet, tag: "SELECT {rows.len()}", columns: columns,
                 rows: rows, sqlstate: "", message: "", transaction_status: self.status_byte(session.state))
