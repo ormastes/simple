@@ -1,0 +1,46 @@
+# @cover src/compiler/80.driver/driver_api_project_build.spl
+"""
+# The C runtime inside a shared library of a project build
+
+`aot_shared_library` compiled `runtime.c` alone for the library, a second list
+beside the one of the native link. No program could load such a library:
+`runtime.c` needs a variable of `runtime_memtrack.c`. Five functions that moved
+out of `runtime.c` were missing as well
+(native_default_link_misses_core_c_functions_2026-12-23). The C++ file stands for what the C
+backend writes; that backend is a plugin and is not needed here.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, file_exists, process_run, dir_create_all, dir_remove_all, getpid}
+use compiler.driver.driver_api_project_build.{link_shared_library_v1}
+use compiler.backend.runtime_compiler.{find_c_compiler}
+
+val LIBRARY = r"""
+#include <cstdint>
+extern "C" void rt_set_debug_mode(bool);
+extern "C" bool rt_is_debug_mode_enabled(void);
+extern "C" int64_t rt_file_stat(const uint8_t*, uint64_t);
+extern "C" int64_t probe(void) {
+    rt_set_debug_mode(true);
+    int64_t missing = rt_file_stat((const uint8_t*)"/no/such/file", 13);
+    return rt_is_debug_mode_enabled() ? 41 + missing : -1;
+}
+"""
+val PROGRAM = "#include <stdio.h>\n#include <stdint.h>\nint64_t probe(void);\nint main(void) \{ printf(\"%d\\n\", (int)probe()); return 0; }\n"
+
+describe "A shared library of a project build":
+    it "has the runtime functions that a native program has":
+        val directory = "build/test/shared_library_runtime_{getpid()}"
+        expect(dir_create_all(directory)).to_equal(true)
+        val library = directory + "/libprobe.so"
+        expect(file_write(directory + "/probe.cpp", LIBRARY)).to_equal(true)
+        val result = link_shared_library_v1(directory + "/probe.cpp", library)
+        expect("{result}").to_equal("CompileResult::Success({library})")
+        expect(file_exists(directory + "/probe.cpp")).to_equal(false)
+
+        expect(file_write(directory + "/main.c", PROGRAM)).to_equal(true)
+        val program = directory + "/main"
+        val (_, build_err, build_code) = process_run(find_c_compiler(), [directory + "/main.c", library, "-o", program])
+        expect("{build_code} {build_err}").to_equal("0 ")
+        val (out, run_err, _) = process_run("./" + program, [])
+        dir_remove_all(directory)
+        expect(out + run_err).to_equal("41\n")
