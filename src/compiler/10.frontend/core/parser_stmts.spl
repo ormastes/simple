@@ -16,6 +16,7 @@ use compiler.core.tokens.{TOK_IDENT}
 use compiler.core.tokens.{TOK_FLOAT_LIT, TOK_SUFFIXED_INT, TOK_SUFFIXED_FLOAT, TOK_BOOL_LIT, TOK_NIL_LIT, TOK_KW_TRUE, TOK_KW_FALSE, TOK_KW_AWAIT}
 use compiler.core.tokens.{TOK_LT, TOK_GT, TOK_LEQ, TOK_GEQ}
 use compiler.core.ast.{expr_get_right, expr_unary, EXPR_INDEX}
+use compiler.core.ast.{EXPR_NULL_COALESCE, EXPR_CAST, EXPR_EXISTS_CHECK, EXPR_FORCE_UNWRAP, EXPR_TRY}
 use compiler.core.tokens.{TOK_KW_DYN}
 use compiler.core.tokens.{TOK_KW_VAL, TOK_KW_VAR, TOK_KW_FN}
 use compiler.core.tokens.{TOK_KW_ME, TOK_KW_EXTERN}
@@ -545,7 +546,16 @@ fn bare_expect_is_buried(eid: i64) -> bool:
         val spine_tag = expr_get_tag(spine)
         if spine_tag == EXPR_METHOD_CALL and expr_is_contains_of_bare_expect(spine):
             return true
+        # `expect(a) |> f` is the call `f(expect(a))`: the statement began with
+        # the word `expect`, so a call of another name can only be a pipe.
+        if spine_tag == EXPR_CALL:
+            val piped = expr_get_args(spine)
+            if piped.len() > 0 and expr_is_bare_expect_call(piped[0]):
+                return true
         if spine_tag == EXPR_BINARY or spine_tag == EXPR_UNARY or spine_tag == EXPR_METHOD_CALL or spine_tag == EXPR_FIELD_ACCESS or spine_tag == EXPR_INDEX or spine_tag == EXPR_CALL:
+            spine = expr_get_left(spine)
+        elif spine_tag == EXPR_NULL_COALESCE or spine_tag == EXPR_CAST or spine_tag == EXPR_EXISTS_CHECK or spine_tag == EXPR_FORCE_UNWRAP or spine_tag == EXPR_TRY:
+            # `expect(a) ?? b`, `expect(a) as T`, `expect(a).?`, `expect(a)!`, `expect(a)?`
             spine = expr_get_left(spine)
         else:
             return false
@@ -581,9 +591,18 @@ fn parse_bare_expect_tail(parsed: i64) -> i64:
         if mk != TOK_NEWLINE and mk != TOK_DEDENT and mk != TOK_EOF and mk != TOK_SEMICOLON and mk != TOK_COLON:
             matcher_args.push(parse_expr())
         e = expr_method_call(e, matcher_name, matcher_args, expr_get_span(e))
-    while par_kind_get() == TOK_IDENT and (par_text_get() == "to" or par_text_get() == "not_to"):
-        val infix_name = par_text_get()
-        parser_advance()
+    # `expect(x).to eq(1)`: the same infix step written after a dot. The
+    # expression parser stopped at the matcher, with `.to` as a field read.
+    var dotted_infix = ""
+    if expr_get_tag(e) == EXPR_FIELD_ACCESS and (expr_get_str(e) == "to" or expr_get_str(e) == "not_to") and par_kind_get() == TOK_IDENT:
+        dotted_infix = expr_get_str(e)
+        e = expr_get_left(e)
+    while dotted_infix != "" or (par_kind_get() == TOK_IDENT and (par_text_get() == "to" or par_text_get() == "not_to")):
+        var infix_name = dotted_infix
+        if dotted_infix == "":
+            infix_name = par_text_get()
+            parser_advance()
+        dotted_infix = ""
         var infix_args: [i64] = []
         # The matcher itself may be written without parentheses (`to eq 1`).
         var infix_arg = parse_expr()
