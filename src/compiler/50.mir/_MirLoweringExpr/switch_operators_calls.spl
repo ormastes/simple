@@ -1206,20 +1206,26 @@ impl MirLowering:
             # Bitcast explicitly here -- mirroring box_runtime_value's F64/F32
             # arms (expr_dispatch.spl) -- so the payload word always carries
             # an untouched bit pattern the decode side can recover exactly.
-            val payload_ty = self.local_mir_type_of(payload_local)
-            if val pt = payload_ty:
-                match pt.kind:
-                    case MirTypeKind.U64:
-                        self.builder = b
-                        payload_local = self.box_u64_runtime_value(payload_local)
-                        b = self.builder
-                    case MirTypeKind.F64:
-                        payload_local = b.emit_bitcast(mir_operand_copy(payload_local), MirType.i64())
-                    case MirTypeKind.F32:
-                        val promoted = b.emit_cast(mir_operand_copy(payload_local), MirType.f64())
-                        payload_local = b.emit_bitcast(mir_operand_copy(promoted), MirType.i64())
-                    case _:
-                        ()
+            val expected_u64 = self.expected_enum_u64_payload_target(Some(option_type), "Option", "Some")
+            if expected_u64 and not self.is_runtime_value_local(payload_local.id):
+                self.builder = b
+                payload_local = self.box_enum_u64_payload_if_needed(payload_local, true)
+                b = self.builder
+            else:
+                val payload_ty = self.local_mir_type_of(payload_local)
+                if val pt = payload_ty:
+                    match pt.kind:
+                        case MirTypeKind.U64:
+                            self.builder = b
+                            payload_local = self.box_u64_runtime_value(payload_local)
+                            b = self.builder
+                        case MirTypeKind.F64:
+                            payload_local = b.emit_bitcast(mir_operand_copy(payload_local), MirType.i64())
+                        case MirTypeKind.F32:
+                            val promoted = b.emit_cast(mir_operand_copy(payload_local), MirType.f64())
+                            payload_local = b.emit_bitcast(mir_operand_copy(promoted), MirType.i64())
+                        case _:
+                            ()
         val ctor = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -7200,11 +7206,16 @@ impl MirLowering:
                     # terminator.
                     var b_none = self.builder
                     b_none.switch_to_block(none_block)
-                    val nil_result = b_none.new_temp(MirType.i64())
-                    b_none.emit_const(nil_result, MirConstValue.Int(3), MirType.i64())
-                    self.nil_locals[nil_result.id] = true
-                    self.builder = b_none
-                    val none_handle = self.ensure_option_handle(nil_result, base_type)
+                    val unit_return = self.current_mir_signature_returns_unit()
+                    var none_handle = LocalId(id: 0)
+                    if not unit_return:
+                        val nil_result = b_none.new_temp(MirType.i64())
+                        b_none.emit_const(nil_result, MirConstValue.Int(3), MirType.i64())
+                        self.nil_locals[nil_result.id] = true
+                        self.builder = b_none
+                        none_handle = self.ensure_option_handle(nil_result, base_type)
+                    else:
+                        self.builder = b_none
                     # WP-E: `x.?` propagating None is a real early-return
                     # exit -- drop every still-owned resource local on this
                     # path (the None handle itself is never a resource).
@@ -7212,7 +7223,10 @@ impl MirLowering:
                     self.emit_pending_struct_releases_for_return_v1()
                     self.emit_mcdc_abort_if_active()
                     var b_none2 = self.builder
-                    b_none2.terminate_return(Some(mir_operand_copy(none_handle)))
+                    if unit_return:
+                        b_none2.terminate_return(None)
+                    else:
+                        b_none2.terminate_return(Some(mir_operand_copy(none_handle)))
                     self.builder = b_none2
 
                     var b_pm = self.builder
@@ -7262,7 +7276,10 @@ impl MirLowering:
         self.emit_pending_struct_releases_for_return_v1()
         self.emit_mcdc_abort_if_active()
         var b_err2 = self.builder
-        b_err2.terminate_return(Some(mir_operand_copy(res_local)))
+        if self.current_mir_signature_returns_unit():
+            b_err2.terminate_return(None)
+        else:
+            b_err2.terminate_return(Some(mir_operand_copy(res_local)))
         self.builder = b_err2
         var b_ok = self.builder
         b_ok.switch_to_block(ok_block)
