@@ -180,6 +180,15 @@ mktempdir() {
     mktemp -d "${TMPDIR:-/tmp}/carbon-lib-packs.XXXXXX"
 }
 
+# Removes the directory at the end. A signal must end the script: a trap that
+# only removes the directory lets it go on without its plan and print PASS.
+cleanup_on_exit() {
+    trap "rm -rf '$1'" EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
 parse_packs_sdn() {
     # Emits: pack<TAB>domain<TAB>kind<TAB>semver<TAB>abi_major<TAB>abi_minor<TAB>roots<TAB>deps
     awk -F, '
@@ -795,7 +804,7 @@ parse_and_order_or_fail() {
 run_explain() {
     resolve_root_and_cfg
     _w=$(mktempdir) || error_verdict "cannot create temp dir"
-    trap "rm -rf '$_w'" EXIT INT TERM
+    cleanup_on_exit "$_w"
     parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
     printf 'schema: simple-carbon-lib-packs-explain-v1\n'
     printf 'config: "%s"\n' "$CONFIG_REL"
@@ -1053,7 +1062,7 @@ emit_plan_sdn() {
 run_plan() {
     resolve_root_and_cfg
     _w=$(mktempdir) || error_verdict "cannot create temp dir"
-    trap "rm -rf '$_w'" EXIT INT TERM
+    cleanup_on_exit "$_w"
     parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
     compute_plan_table
     emit_plan_sdn "$_w/plan.tsv"
@@ -1062,12 +1071,13 @@ run_plan() {
 run_check_versions() {
     resolve_root_and_cfg
     _w=$(mktempdir) || error_verdict "cannot create temp dir"
-    trap "rm -rf '$_w'" EXIT INT TERM
+    cleanup_on_exit "$_w"
     parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
     compute_plan_table
     emit_plan_sdn "$_w/plan.tsv"
     _bad=$(awk -F'\t' '$11=="VERSION_BUMP_REQUIRED"{printf "%s ", $2}' "$_w/plan.tsv" | sed 's/ *$//')
     _tot=$(awk 'END{print NR+0}' "$_w/plan.tsv")
+    valid_uint "$_tot" && [ "$_tot" -gt 0 ] || error_verdict "the plan has no packs, nothing was checked"
     _rb=$(awk -F'\t' '$11=="REBUILD_LIB" || $11=="REBUILD_AND_RELINK"{c++} END{print c+0}' "$_w/plan.tsv")
     _rl=$(awk -F'\t' '$11=="RELINK_ONLY"{c++} END{print c+0}' "$_w/plan.tsv")
     if [ -n "$_bad" ]; then
@@ -1234,7 +1244,7 @@ run_build_shared() {
     fi
     resolve_root_and_cfg
     _w=$(mktempdir) || error_verdict "cannot create temp dir"
-    trap "rm -rf '$_w'" EXIT INT TERM
+    cleanup_on_exit "$_w"
     parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
     compute_plan_table
 
@@ -1434,7 +1444,7 @@ run_build() {
     fi
     resolve_root_and_cfg
     _w=$(mktempdir) || error_verdict "cannot create temp dir"
-    trap "rm -rf '$_w'" EXIT INT TERM
+    cleanup_on_exit "$_w"
     parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
     compute_plan_table
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -1547,7 +1557,7 @@ SDN
 run_selftest() {
     command -v git >/dev/null 2>&1 || error_verdict "git is required for selftest"
     _t=$(mktempdir) || error_verdict "cannot create selftest temp dir"
-    trap "rm -rf '$_t'" EXIT INT TERM
+    cleanup_on_exit "$_t"
 
     _r="$_t/repo"
     mkdir -p "$_r/config/build" "$_r/src/lib/common" "$_r/src/lib/nogc_sync_mut" "$_r/src/app/cli"
@@ -1655,6 +1665,21 @@ EOF
     [ "$_vrc5" -eq 0 ] || fail_verdict "selftest(5) bumped iface change should PASS: $_v5"
     printf '%s\n' "$_v5" | grep -q 'simple_app_cli, .*REBUILD_AND_RELINK, dep-iface-changed' || fail_verdict "selftest(5) app should REBUILD_AND_RELINK on dep iface change: $_v5"
 
+    # 5b. TERM during --check-versions ends it without a PASS. The awk in front of
+    # the real one sends the signal as soon as the plan is counted.
+    _awk=$(command -v awk)
+    mkdir -p "$_t/term_bin"
+    cat > "$_t/term_bin/awk" <<EOF
+#!/bin/sh
+case "\$*" in *VERSION_BUMP_REQUIRED*) kill -TERM "\$(cat "$_t/term.pid")" ;; esac
+exec "$_awk" "\$@"
+EOF
+    chmod +x "$_t/term_bin/awk"
+    _vt=$(PATH="$_t/term_bin:$PATH" sh -c 'echo $$ > "$1"; exec sh "$2" --check-versions --root "$3" --base HEAD' sh "$_t/term.pid" "$0" "$_r" 2>&1)
+    _vtrc=$?
+    [ "$_vtrc" -eq 143 ] || fail_verdict "selftest(5b) TERM must end --check-versions with rc=143 (got rc=$_vtrc): $_vt"
+    case "$_vt" in *PASS*) fail_verdict "selftest(5b) TERM during --check-versions printed PASS: $_vt" ;; esac
+
     # 6. Planted cycle detection -> MUST FAIL
     sed 's/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, none/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, simple_nogc_sync_mut/' "$_r/config/build/carbon_lib_packs.sdn" > "$_r/config/build/carbon_lib_packs.sdn.cyc"
     mv "$_r/config/build/carbon_lib_packs.sdn.cyc" "$_r/config/build/carbon_lib_packs.sdn"
@@ -1752,7 +1777,7 @@ EOF
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-v1.dll' || fail_verdict "selftest(10c) missing Windows DLL name: $_swin"
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-1.0.0-x86_64-pc-windows-msvc-generic.lib' || fail_verdict "selftest(10c) missing Windows .lib import_lib: $_swin"
 
-    pass_verdict "all 10 carbon lib pack selftests passed (static 1..6 + shared dry-run, cold, warm/body-edit, --lib refusal & 3-OS naming)"
+    pass_verdict "all 11 carbon lib pack selftests passed (static 1..6 with TERM + shared dry-run, cold, warm/body-edit, --lib refusal & 3-OS naming)"
 }
 
 while [ $# -gt 0 ]; do

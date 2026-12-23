@@ -66,6 +66,11 @@ pub(super) fn eval_control_expr(
             // For move closures, we capture by value (clone the environment)
             // For regular closures, we share the environment reference
             // In the interpreter, both behave the same since we clone env anyway
+            // Publish any dirty module global writes in this frame before capturing:
+            // selective capture marks projected globals in `refreshed_globals`, so
+            // builtin lambda invokers (filter/map/etc.) that skip `publish_and_repoint`
+            // read the live owned store instead of the capture overlay.
+            crate::interpreter::interpreter_call::publish_before_block_clone(env);
             let mut captured = if *capture_all {
                 let mut captured = env.clone();
                 // A capture must not pin the store version at capture time;
