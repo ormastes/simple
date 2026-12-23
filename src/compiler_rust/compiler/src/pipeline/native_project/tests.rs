@@ -3173,6 +3173,40 @@ fn test_runtime_inputs_fingerprint_tracks_names_and_content() {
     assert_ne!(changed_content, changed_names);
 }
 
+/// A listed source includes files that the list does not name. A change in one
+/// of them, in a subdirectory too, must not leave the old archive in the cache.
+#[test]
+fn test_runtime_inputs_fingerprint_tracks_unlisted_runtime_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src").join("runtime");
+    let abi = temp.path().join("src/compiler/70.backend/backend_plugin/abi");
+    std::fs::create_dir_all(root.join("platform")).unwrap();
+    std::fs::create_dir_all(&abi).unwrap();
+    std::fs::write(root.join("a.c"), b"#include \"b.h\"\n").unwrap();
+    let unlisted = [
+        root.join("b.h"),
+        root.join("included.c"),
+        root.join("platform").join("p.h"),
+        abi.join("simple_backend_plugin_v1.h"),
+    ];
+    for path in &unlisted {
+        std::fs::write(path, b"one").unwrap();
+    }
+    std::fs::write(root.join("notes.md"), b"one").unwrap();
+
+    let mut last = runtime_inputs_fingerprint(&root, &["a.c"]).unwrap();
+    for path in &unlisted {
+        std::fs::write(path, b"two").unwrap();
+        let next = runtime_inputs_fingerprint(&root, &["a.c"]).unwrap();
+        assert_ne!(last, next, "a change in {} was not seen", path.display());
+        last = next;
+    }
+    std::fs::write(root.join("notes.md"), b"two").unwrap();
+    assert_eq!(last, runtime_inputs_fingerprint(&root, &["a.c"]).unwrap());
+    std::fs::remove_file(&unlisted[3]).unwrap();
+    assert_ne!(last, runtime_inputs_fingerprint(&root, &["a.c"]).unwrap());
+}
+
 #[test]
 fn test_core_c_runtime_target_flags_cover_aarch64_atomics_and_riscv_vectors() {
     use simple_common::target::{Target, TargetArch, TargetOS};

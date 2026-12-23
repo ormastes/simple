@@ -98,6 +98,68 @@ pub(crate) fn runtime_inputs_fingerprint(runtime_root: &Path, inputs: &[&str]) -
             hash = hash.wrapping_mul(0x100000001b3);
         }
     }
+    Some(format!("{hash:016x}-{}", runtime_tree_fingerprint(runtime_root)?))
+}
+
+/// Headers outside the runtime directory that core-C sources include by a
+/// relative path (`runtime_backend_plugin.c`).
+const CORE_C_OUTSIDE_HEADERS: [&str; 2] = [
+    "../compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h",
+    "../compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h",
+];
+
+/// Digest of every `.c` and `.h` file below `runtime_root`, plus the headers
+/// outside it. The listed inputs name what is compiled; what those sources
+/// include is not listed, so this is part of `runtime_inputs_fingerprint`.
+fn runtime_tree_fingerprint(runtime_root: &Path) -> Option<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut pending = vec![(String::new(), runtime_root.to_path_buf())];
+    while let Some((prefix, dir)) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| eprintln!("native-build: core-C runtime directory {} unreadable: {e}", dir.display()))
+            .ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if path.is_dir() {
+                pending.push((format!("{name}/"), path));
+            } else if name.ends_with(".c") || name.ends_with(".h") {
+                files.push((name, path));
+            }
+        }
+    }
+    files.extend(CORE_C_OUTSIDE_HEADERS.iter().map(|header| (header.to_string(), runtime_root.join(header))));
+    files.sort();
+
+    // FNV-1a over eight bytes at a time: every step is still a bijection of the
+    // state, and the tree is 14 MB, hashed on each build.
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut add = |bytes: &[u8]| {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words {
+            hash ^= u64::from_le_bytes(word.try_into().unwrap());
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for byte in words.remainder() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (name, path) in &files {
+        add(name.as_bytes());
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                add(&(bytes.len() as u64).to_le_bytes());
+                add(&bytes);
+            }
+            // A runtime tree shipped without the compiler sources has no outside header.
+            Err(_) if name.starts_with("../") => add(&u64::MAX.to_le_bytes()),
+            Err(e) => {
+                eprintln!("native-build: core-C runtime file {} unreadable: {e}", path.display());
+                return None;
+            }
+        }
+    }
     Some(format!("{hash:016x}"))
 }
 
