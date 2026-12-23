@@ -202,7 +202,9 @@ impl MirToLlvm:
         self.emit_runtime_declaration(provider_symbols, "declare i64 @rt_bytes_u32_le_at(ptr, i64) nounwind willreturn memory(read)")
         self.emit_runtime_declaration(provider_symbols, "declare i64 @rt_typed_bytes_u8_unchecked(ptr, i64) nounwind willreturn memory(read)")
         self.emit_runtime_declaration(provider_symbols, "declare i64 @rt_typed_words_u32_at(ptr, i64) nounwind willreturn")
+        self.emit_runtime_declaration(provider_symbols, "declare ptr @rt_array_new_with_cap_u64(i64) nounwind willreturn")
         self.emit_runtime_declaration(provider_symbols, "declare i64 @rt_typed_words_u64_at(ptr, i64) nounwind willreturn")
+        self.emit_runtime_declaration(provider_symbols, "declare i8 @rt_typed_words_u64_set(ptr, i64, i64) nounwind willreturn")
         self.emit_runtime_declaration(provider_symbols, "declare i8 @rt_typed_words_u64_push(ptr, i64) nounwind willreturn")
         # Packed f64 array lane: raw double element in / out, no boxing.
         self.emit_runtime_declaration(provider_symbols, "declare ptr @rt_array_new_with_cap_f64(i64) nounwind willreturn")
@@ -416,6 +418,46 @@ impl MirToLlvm:
                 self.builder.emit("slow:")
                 self.builder.emit("  %fb = call i64 @rt_typed_words_u64_at(ptr %arr, i64 %idx) cold")
                 self.builder.emit("  ret i64 %fb")
+                self.builder.emit("}")
+                self.builder.emit("define private i8 @simple.dense.u64_set(ptr %arr, i64 %idx, i64 %val) alwaysinline nounwind willreturn {")
+                self.builder.emit("entry:")
+                self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                self.builder.emit("  %tag = and i64 %raw, 7")
+                self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("hdr:")
+                self.builder.emit("  %untagged = and i64 %raw, -8")
+                self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                self.builder.emit("  %flp = getelementptr inbounds i8, ptr %hp, i64 1")
+                self.builder.emit("  %fl = load i8, ptr %flp, align 1")
+                self.builder.emit("  %fl_mask = and i8 %fl, -104")
+                self.builder.emit("  %is_u64 = icmp eq i8 %fl_mask, 16")
+                self.builder.emit("  %packed_ok = and i1 %isarr, %is_u64")
+                self.builder.emit("  br i1 %packed_ok, label %bounds, label %slow")
+                self.builder.emit("bounds:")
+                self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                self.builder.emit("  %neg = icmp slt i64 %idx, 0")
+                self.builder.emit("  %nidx0 = add i64 %len, %idx")
+                self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
+                self.builder.emit("  %inb = icmp ult i64 %nidx, %len")
+                self.builder.emit("  br i1 %inb, label %fast, label %slow")
+                self.builder.emit("fast:")
+                self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
+                self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
+                self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
+                self.builder.emit("  br i1 %dp_ok, label %store_elem, label %slow")
+                self.builder.emit("store_elem:")
+                self.builder.emit("  %ep = getelementptr inbounds i64, ptr %dp, i64 %nidx")
+                self.builder.emit("  store i64 %val, ptr %ep, align 8")
+                self.builder.emit("  ret i8 1")
+                self.builder.emit("slow:")
+                self.builder.emit("  %fb = call i8 @rt_typed_words_u64_set(ptr %arr, i64 %idx, i64 %val) cold")
+                self.builder.emit("  ret i8 %fb")
                 self.builder.emit("}")
                 self.builder.emit("define private i64 @simple.dense.u32_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
                 self.builder.emit("entry:")
@@ -781,7 +823,11 @@ impl MirToLlvm:
         self.remember_function_param_types("rt_typed_bytes_u8_unchecked", ["ptr", "i64"])
         self.remember_function_return_type("rt_typed_bytes_u8_unchecked", "i64")
         self.remember_function_param_types("rt_typed_words_u32_at", ["ptr", "i64"])
+        self.remember_function_param_types("rt_array_new_with_cap_u64", ["i64"])
+        self.remember_function_return_type("rt_array_new_with_cap_u64", "ptr")
         self.remember_function_param_types("rt_typed_words_u64_at", ["ptr", "i64"])
+        self.remember_function_param_types("rt_typed_words_u64_set", ["ptr", "i64", "i64"])
+        self.remember_function_return_type("rt_typed_words_u64_set", "i8")
         self.remember_function_param_types("rt_typed_words_u64_push", ["ptr", "i64"])
         self.remember_function_param_types("rt_array_new_with_cap_f64", ["i64"])
         self.remember_function_return_type("rt_array_new_with_cap_f64", "ptr")
@@ -851,7 +897,9 @@ impl MirToLlvm:
         self.defined_func_names["rt_bytes_u32_le_at"] = true
         self.defined_func_names["rt_typed_bytes_u8_unchecked"] = true
         self.defined_func_names["rt_typed_words_u32_at"] = true
+        self.defined_func_names["rt_array_new_with_cap_u64"] = true
         self.defined_func_names["rt_typed_words_u64_at"] = true
+        self.defined_func_names["rt_typed_words_u64_set"] = true
         self.defined_func_names["rt_typed_words_u64_push"] = true
         self.defined_func_names["rt_array_new_with_cap_f64"] = true
         self.defined_func_names["rt_typed_f64_at"] = true
@@ -1181,7 +1229,7 @@ impl MirToLlvm:
             case Reg: "r"
             case Mem: "m"
             case Imm: "i"
-            case RegSpec(name): "{{name}}"
+            case RegSpec(name): r"{" + name + r"}"
 
     me emit_comparison(dest_name: text, dest_ty: text, cmp_pred: text, cmp_ty: text, left_val: text, right_val: text):
         """Emit comparison with proper type handling.

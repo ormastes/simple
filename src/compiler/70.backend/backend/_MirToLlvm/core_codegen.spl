@@ -1077,42 +1077,44 @@ impl MirTextCodegen for MirToLlvm:
         self.translate_function_with_ir_handle_impl(name, body, span, module_index, ir_handle)
         llvm_emit_trace_record(trace_path, "translate", name, body.blocks.len(), llvm_emit_trace_inst_count(body.blocks), t0)
 
-    me remember_float_slot_temps(blocks: [MirBlock]):
-        """Type the temporaries `ssa_alloca_transform_blocks` adds for float slots.
+    me remember_slot_temps(blocks: [MirBlock]):
+        """Type the temporaries `ssa_alloca_transform_blocks` adds for slots.
 
         That transform renames the definition of a slotted local to a fresh id
         that is not in `body.locals`. Untyped, its arithmetic was emitted on
-        i64 and lost the fraction. Integers need no entry: i64 arithmetic
-        truncated into the slot gives the same bits. A constant keeps its own
+        i64 and lost the fraction. Where the native integer is i64, integers need
+        no entry: i64 arithmetic truncated into the slot gives the same bits. A
+        32-bit target would compute an untyped i64 temporary on i32 and lose the
+        upper half, so i64 slots are recorded there. A constant keeps its own
         type: a float slot is seeded with integer 0, converted at the store."""
-        var float_slots: Dict<i64, text> = {}
+        var slot_types: Dict<i64, text> = {}
         var constants: Dict<i64, bool> = {}
         for block in blocks:
             for inst in block.instructions:
                 match inst.kind:
                     case Alloc(slot, elem_type):
                         val elem_ty: text = self.llvm_type_text(elem_type)
-                        if is_float_type(elem_ty):
-                            float_slots[self.local_id_value(slot)] = elem_ty
+                        if is_float_type(elem_ty) or (elem_ty == "i64" and self.native_int() != "i64"):
+                            slot_types[self.local_id_value(slot)] = elem_ty
                     case Const(dest, _, _):
                         constants[self.local_id_value(dest)] = true
                     case _:
                         ()
-        if float_slots.len() == 0:
+        if slot_types.len() == 0:
             return
         for block in blocks:
             for inst in block.instructions:
                 match inst.kind:
                     case Store(ptr, value):
-                        val slot_id = self.float_slot_copy_local(ptr)
-                        val temp_id = self.float_slot_copy_local(value)
-                        if temp_id >= 0 and float_slots.contains_key(slot_id) and not constants.contains_key(temp_id):
+                        val slot_id = self.slot_copy_local(ptr)
+                        val temp_id = self.slot_copy_local(value)
+                        if temp_id >= 0 and slot_types.contains_key(slot_id) and not constants.contains_key(temp_id):
                             if not self.local_types.contains_key(temp_id):
-                                self.local_types[temp_id] = float_slots[slot_id]
+                                self.local_types[temp_id] = slot_types[slot_id]
                     case _:
                         ()
 
-    fn float_slot_copy_local(operand: MirOperand) -> i64:
+    fn slot_copy_local(operand: MirOperand) -> i64:
         match operand.kind:
             case Copy(local): self.local_id_value(local)
             case _: -1
@@ -1173,7 +1175,7 @@ impl MirTextCodegen for MirToLlvm:
                 case _:
                     ()
             local_i = local_i + 1
-        self.remember_float_slot_temps(body.blocks)
+        self.remember_slot_temps(body.blocks)
         if bootstrap_debug:
             print "[mir-to-llvm] function:locals {name}"
 
@@ -3401,6 +3403,8 @@ impl MirTextCodegen for MirToLlvm:
                 call_func_name = "@simple.dense.u8_at"
             elif call_func_name == "@rt_typed_words_u64_at" and args.len() == 2:
                 call_func_name = "@simple.dense.u64_at"
+            elif call_func_name == "@rt_typed_words_u64_set" and args.len() == 3:
+                call_func_name = "@simple.dense.u64_set"
             elif call_func_name == "@rt_typed_words_u32_at" and args.len() == 2:
                 call_func_name = "@simple.dense.u32_at"
             elif call_func_name == "@rt_array_len" and args.len() == 1:
@@ -3941,8 +3945,10 @@ impl MirTextCodegen for MirToLlvm:
         # Same fact, keyed by the emitted name -- the lookup that actually
         # round-trips. See alloca_elem_type_for_value.
         self.alloca_elem_types_by_name[dest_name] = llvm_ty
+        val elem_unsigned = self.is_unsigned_mir_kind(ty.kind)
         self.remember_gep_element_type(dest_name, llvm_ty)
-        self.alloca_elem_unsigned[dest_id] = self.is_unsigned_mir_kind(ty.kind)
+        self.remember_gep_element_unsigned(dest_name, elem_unsigned)
+        self.alloca_elem_unsigned[dest_id] = elem_unsigned
         self.builder.emit_alloca(dest_name, llvm_ty)
 
     me operand_alloca_elem_type(ptr: MirOperand) -> text:
@@ -3999,7 +4005,14 @@ impl MirTextCodegen for MirToLlvm:
         # kept as a fallback), dest's declared type last.
         val named_elem = self.alloca_elem_type_for_value(ptr_val)
         val slot_elem = if named_elem != "": named_elem else: self.operand_alloca_elem_type(ptr)
-        val load_ty_raw = if slot_elem != "": slot_elem else: self.valid_llvm_type(self.get_local_type(dest_id))
+        var load_ty_raw = if slot_elem != "": slot_elem else: self.valid_llvm_type(self.get_local_type(dest_id))
+        # An untracked dest defaults to the native integer. On a 32-bit target
+        # that drops the upper half of a 64-bit pointee (a `mut i64` parameter),
+        # so the pointer's recorded element type decides there.
+        if slot_elem == "" and self.native_int() != "i64" and not self.local_types.contains_key(dest_id):
+            val pointee = self.gep_element_type_for_value(ptr_val)
+            if pointee != "":
+                load_ty_raw = pointee
         # See translate_alloc: void spill slots are materialized as i64.
         val load_ty = if load_ty_raw == "void": "i64" else: load_ty_raw
         if load_ty == "ptr":
@@ -4011,7 +4024,7 @@ impl MirTextCodegen for MirToLlvm:
         # (`ret i64 0`). Mirrors translate_const's dest-type registration.
         self.local_types[dest_id] = load_ty
         self.value_types[dest_name] = load_ty
-        self.unsigned_locals[dest_id] = self.operand_alloca_elem_unsigned(ptr)
+        self.unsigned_locals[dest_id] = self.operand_alloca_elem_unsigned(ptr) or self.gep_element_unsigned_for_value(ptr_val)
         self.builder.emit_load(dest_name, load_ty, ptr_val)
 
     me translate_store(ptr: MirOperand, value: MirOperand):

@@ -1676,6 +1676,20 @@ impl HirLowering:
             return false
         val matching_index: i64 = owner_indices[0]
         val owner = self.module_surfaces.surfaces[matching_index]
+        # interp_private_names_selfhost_check_2026-11-09: under
+        # SIMPLE_STRICT_PRIVATE_IMPORTS=1, lazy unique-owner resolution must not
+        # re-admit a private callable that strict glob/braced import denied.
+        if (hir_module_env_get("SIMPLE_STRICT_PRIVATE_IMPORTS") ?? "") == "1":
+            val cached_idx = if self.glob_reachable_importer_owner == self.module_filename:
+                self.glob_reachable_importer_index
+            else: -1
+            val importer_path = if cached_idx >= 0 and cached_idx < self.module_surfaces.surfaces.len() and self.module_surfaces.surfaces[cached_idx].canonical_path != "":
+                self.module_surfaces.surfaces[cached_idx].canonical_path
+            else:
+                self.module_filename
+            if importer_path != "" and self.private_fn_import_denied(
+                    owner, owner.module_name, name, importer_path, span, false, true):
+                return false
         val callable_pos = module_surface_name_position(owner.callable_names, name)
         if callable_pos >= 0 and callable_pos < owner.callable_values.len():
             if (self._hir_sibling_has_direct_named_placeholder_v1(owner) and
@@ -2068,6 +2082,20 @@ impl HirLowering:
         self.reexport_root_memo_item[key] = item_name
 
 impl HirLowering:
+    me lowered_surface_index() -> i64:
+        """Position of the module being lowered in the surface registry, or -1."""
+        if self.glob_reachable_importer_owner != self.module_filename:
+            var derived_index = self.surface_index_for_name(
+                module_logical_name_from_path(self.module_filename))
+            if derived_index < 0:
+                # Keep the legacy parser-alias fallback aligned with import
+                # resolution. The primary path-derived key is unchanged.
+                derived_index = self.surface_index_for_name(
+                    hir_pkg_canonical_module_name(self.module_filename))
+            self.glob_reachable_importer_index = derived_index
+            self.glob_reachable_importer_owner = self.module_filename
+        self.glob_reachable_importer_index
+
     me try_register_glob_reachable_symbol(name: text, span: Span) -> bool:
         """GLB2-RESIDUAL (2026-08-22): name-directed second-level glob resolution.
 
@@ -2105,17 +2133,7 @@ impl HirLowering:
         # and re-resolve it. Use the same owner rule as source discovery and
         # native symbol naming (`module_logical_name_from_path`), so absolute
         # positional paths with host punctuation resolve too.
-        if self.glob_reachable_importer_owner != self.module_filename:
-            var derived_index = self.surface_index_for_name(
-                module_logical_name_from_path(self.module_filename))
-            if derived_index < 0:
-                # Keep the legacy parser-alias fallback aligned with import
-                # resolution. The primary path-derived key is unchanged.
-                derived_index = self.surface_index_for_name(
-                    hir_pkg_canonical_module_name(self.module_filename))
-            self.glob_reachable_importer_index = derived_index
-            self.glob_reachable_importer_owner = self.module_filename
-        val importer_index = self.glob_reachable_importer_index
+        val importer_index = self.lowered_surface_index()
         if importer_index < 0 or importer_index >= self.module_surfaces.surfaces.len():
             return false
         # A completed sweep that found NO route is memoized per (frozen
@@ -2133,6 +2151,7 @@ impl HirLowering:
             return false
         self.glob_reachable_scan_count = self.glob_reachable_scan_count + 1
         val importer: ModuleSurface = self.module_surfaces.surfaces[importer_index]
+        var denied_private = false
         var import_idx = 0
         while import_idx < importer.imports.len() and import_idx < importer.import_target_indices.len():
             val item_start = importer.import_item_offsets[import_idx]
@@ -2156,6 +2175,18 @@ impl HirLowering:
                             owner_index = hop.module_index
                             owner_item = hop.item_name
                     if owner_index >= 0 and owner_index < self.module_surfaces.surfaces.len():
+                        if (hir_module_env_get("SIMPLE_STRICT_PRIVATE_IMPORTS") ?? "") == "1":
+                            val owner_surface = self.module_surfaces.surfaces[owner_index]
+                            val importer_path = if importer.canonical_path != "":
+                                importer.canonical_path
+                            else:
+                                self.module_filename
+                            if importer_path != "" and self.private_fn_import_denied(
+                                    owner_surface, owner_surface.module_name,
+                                    owner_item, importer_path, span, false, true):
+                                denied_private = true
+                                import_idx = import_idx + 1
+                                continue
                         # Same save/restore discipline as the bootstrap path
                         # below: Pass 0 may already be registering.
                         val saved_registering = self.registering_import_symbols
@@ -2167,7 +2198,8 @@ impl HirLowering:
                         if self.symbols.lookup_or_invalid(name).is_valid():
                             return true
             import_idx = import_idx + 1
-        self.glob_reachable_miss_memo_record(miss_key)
+        if not denied_private:
+            self.glob_reachable_miss_memo_record(miss_key)
         false
 
     me glob_reachable_miss_memo_lookup(key: text) -> bool:

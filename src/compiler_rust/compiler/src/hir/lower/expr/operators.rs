@@ -426,6 +426,20 @@ impl Lowerer {
                 right_hir = self.guarded_sequence_read(right_hir, ctx);
             }
         }
+        // `a.last() == nil` tests the Option; a tested binding of an accessor
+        // is compared as `T?` only with an optional.
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) && right_hir.ty == TypeId::NIL {
+            left_hir = self.scalar_accessor_as_optional(left_hir);
+        } else if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) && left_hir.ty == TypeId::NIL {
+            right_hir = self.scalar_accessor_as_optional(right_hir);
+        } else if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
+            if self.is_option_type(right_hir.ty) {
+                left_hir = Self::narrowed_view_retarget(left_hir, true, ctx);
+            }
+            if self.is_option_type(left_hir.ty) {
+                right_hir = Self::narrowed_view_retarget(right_hir, true, ctx);
+            }
+        }
         let left_hir = Box::new(left_hir);
         let right_hir = Box::new(right_hir);
         let (left_hir, right_hir) = if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
@@ -492,7 +506,9 @@ impl Lowerer {
                 | ast::BinOp::LtEq
                 | ast::BinOp::GtEq
         ) && (self.optional_boxint_scalar_inner(left_hir.ty).is_some()
-            || self.optional_boxint_scalar_inner(right_hir.ty).is_some())
+            || self.optional_boxint_scalar_inner(right_hir.ty).is_some()
+            || self.is_optional_float(left_hir.ty)
+            || self.is_optional_float(right_hir.ty))
         {
             return Err(LowerError::Unsupported(format!(
                 "cannot apply `{:?}` to an optional value that has not been unwrapped; \
@@ -980,6 +996,11 @@ impl Lowerer {
         )
     }
 
+    /// `f64?` or `f32?`: arithmetic on it read the Option word as a number.
+    fn is_optional_float(&self, ty: TypeId) -> bool {
+        matches!(self.module.types.optional_inner(ty), Some(TypeId::F32 | TypeId::F64))
+    }
+
     /// `T?` in either of its two HIR spellings: the registry's optional id
     /// (`register_optional`, from `T?`) or the builtin `Option<T>` enum.
     pub(in crate::hir::lower) fn is_optional_source_type(&self, ty: TypeId) -> bool {
@@ -989,7 +1010,7 @@ impl Lowerer {
         matches!(self.module.types.get(ty), Some(HirType::Enum { name, .. }) if name == "Option")
     }
 
-    fn type_display_name(&self, ty: TypeId) -> String {
+    pub(super) fn type_display_name(&self, ty: TypeId) -> String {
         match self.module.types.get(ty) {
             Some(HirType::Int { bits, signedness }) => {
                 format!("{}{bits}", if matches!(signedness, Signedness::Signed) { "i" } else { "u" })

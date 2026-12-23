@@ -1,0 +1,43 @@
+# Regression & prevention spec for
+# selfhosted_optional_chain_method_result_untyped_2026-12-23.
+#
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn oc_u64_lower(src: text) -> HirModule:
+    val module = parse_full_frontend(src, "oc_u64.spl", "oc_u64", Logger(level: 0))
+    var lowering = HirLowering.with_filename("oc_u64.spl")
+    lowering.lower_module(module)
+
+fn oc_u64_run(src: text) -> text:
+    val entry = oc_u64_lower(src)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(entry):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+val OC_U64_SCORE = "struct Rec:\n    big: u64\n\nclass Maker:\n    n: i64\n\nimpl Maker:\n    fn rec() -> Rec:\n        Rec(big: 18446744073709551615u64)\n    fn big_val() -> u64:\n        18446744073709551615u64\n\nfn main() -> i64:\n    val t: Maker? = Some(Maker(n: 1))\n    val r = t?.rec()\n    var a: i64 = -99\n    if val x = r:\n        a = (x.big >> 60u64) as i64\n    val direct = t?.big_val()\n    var b: i64 = -99\n    if val y = direct:\n        b = (y >> 60u64) as i64\n    val absent: Maker? = None\n    var c: i64 = 1\n    if val z = absent?.rec():\n        c = 999\n    a * 10000 + b * 100 + c\n"
+
+val OC_U64_FIELD = "struct Rec:\n    big: u64\n\nfn main() -> i64:\n    val t: Rec? = Some(Rec(big: 18446744073709551615u64))\n    val f = t?.big\n    if val x = f:\n        return (x >> 60u64) as i64\n    -1\n"
+
+describe "HIR lowering types optional chain results":
+    it "runs the optional_chain_method_u64 fixture cleanly":
+        expect(oc_u64_run(file_read("test/fixtures/repro/bugclose_r1/optional_chain_method_u64.spl"))).to_equal("int:0")
+
+    it "keeps u64 unsignedness across val r = t?.rec() and t?.big_val()":
+        expect(oc_u64_run(OC_U64_SCORE)).to_equal("int:151501")
+
+    it "keeps u64 unsignedness across field optional chain t?.big":
+        expect(oc_u64_run(OC_U64_FIELD)).to_equal("int:15")

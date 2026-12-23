@@ -1,6 +1,8 @@
 // Verify the Simple WM browser bridge routes real Chromium DOM events into
 // window_cmd and input_event frames. This runs the repo's actual wm.js in an
 // Electron/Chromium page and uses electron-ipc mode so no server is required.
+// Window geometry comes from Simple: SIMPLE_BIN answers the forwarded gesture
+// frames (wm_gesture_reply.spl) and wm.js paints the replies.
 //
 // Prints: WM_EVENT_CHECK {json}
 const { app, BrowserWindow } = require('electron');
@@ -8,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 
 const FONT_TEXT = 'WEB';
 const FONT_COMPOSITION_ID = 'html-layout';
@@ -173,7 +176,8 @@ function makeHtml(root, receipt, envelope) {
     window.simpleUI = {
       sendFrame(frame) { window.__wmFrames.push(frame); },
       notifyWmReady() { window.__wmReady = true; },
-      onNativeWindowEvent() {}
+      onNativeWindowEvent() {},
+      onFrame(callback) { window.__wmDeliver = callback; }
     };
   </script>
   <script>${escapeScriptEnd(wmJs)}</script>
@@ -184,6 +188,44 @@ function makeHtml(root, receipt, envelope) {
     });
   </script>`;
   return html.replace(/<\/body\s*>/i, injected + '\n</body>');
+}
+
+// Run the page's gesture frames through the real Simple /ui handler.
+function simpleGestureReplies(root, dir, frames) {
+  const framesPath = path.join(dir, 'gesture-frames.jsonl');
+  fs.writeFileSync(framesPath, frames.map(frame => JSON.stringify(frame)).join('\n') + '\n');
+  const script = path.join(root, 'tools/web-render-backend/wm_gesture_reply.spl');
+  return new Promise((resolve, reject) => {
+    execFile(process.env.SIMPLE_BIN || '', ['run', script, framesPath], {
+      cwd: root,
+      // The JIT loses widget properties here:
+      // bug jit_ui_session_widget_props_read_back_empty_2026-12-23.
+      env: { ...process.env, SIMPLE_LIB: path.join(root, 'src'), SIMPLE_EXECUTION_MODE: 'interpret' },
+      timeout: 120000,
+      maxBuffer: 16 * 1024 * 1024
+    }, (error, stdout) => {
+      if (error) return reject(new Error('Simple gesture replies failed: ' + error.message));
+      const lines = String(stdout).split(/\r?\n/);
+      const session = lines.find(line => line.startsWith('SESSION '));
+      if (!session) return reject(new Error('Simple gesture replies lack the session geometry'));
+      resolve({
+        frames: lines.filter(line => line.startsWith('FRAME ')).map(line => JSON.parse(line.slice(6))),
+        session: session.split(' ').slice(1).map(Number)
+      });
+    });
+  });
+}
+
+// Wait for the page to publish its gesture frames, then hand it Simple's replies.
+async function answerGestureFrames(win, root, dir) {
+  let frames = null;
+  while (!frames) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    if (win.isDestroyed()) return;
+    frames = await win.webContents.executeJavaScript('window.__wmGestureFrames || null');
+  }
+  const reply = await simpleGestureReplies(root, dir, frames);
+  await win.webContents.executeJavaScript('window.__wmAnswer(' + serializeForRenderer(reply) + '); true');
 }
 
 async function main() {
@@ -219,6 +261,10 @@ async function main() {
     poll();
   })`);
 
+  answerGestureFrames(win, root, tmpDir).catch(err => {
+    console.error('WM_EVENT_CHECK_ERROR ' + (err && err.stack ? err.stack : err));
+    app.exit(1);
+  });
   const result = await win.webContents.executeJavaScript(`(async function(){
     const productionEnvelope = Object.freeze(${serializeForRenderer(rendererEnvelope)});
     const out = {
@@ -390,9 +436,24 @@ async function main() {
     let inputToPaintMs = 0;
     const interactionStart = performanceNowAvailable ? window.performance.now() : 0;
     const beforeRect = eventWindow.getBoundingClientRect();
-    dispatch(titlebar, 'mousedown', { clientX: 90, clientY: 72 });
-    dispatch(document, 'mousemove', { clientX: 126, clientY: 98 });
-    dispatch(document, 'mouseup', { clientX: 126, clientY: 98 });
+    dispatch(titlebar, 'mousedown', { clientX: 90, clientY: 72, buttons: 1 });
+    dispatch(document, 'mousemove', { clientX: 126, clientY: 98, buttons: 1 });
+    dispatch(document, 'mouseup', { clientX: 126, clientY: 98, buttons: 0 });
+    // Nothing has moved yet: only Simple's replies place the window.
+    const unansweredRect = eventWindow.getBoundingClientRect();
+    if (unansweredRect.x !== beforeRect.x || unansweredRect.y !== beforeRect.y) {
+      throw new Error('window moved before Simple answered');
+    }
+    const simpleStart = performanceNowAvailable ? window.performance.now() : 0;
+    const simpleReply = await new Promise(resolve => {
+      window.__wmAnswer = resolve;
+      window.__wmGestureFrames = frames('window_gesture');
+    });
+    // Starting a Simple process is proof overhead, not input latency.
+    const simpleWaitMs = performanceNowAvailable ? window.performance.now() - simpleStart : 0;
+    for (const frame of simpleReply.frames) window.__wmDeliver(frame);
+    const movedRect = eventWindow.getBoundingClientRect();
+    const paintedInDesktop = [eventWindow.offsetLeft, eventWindow.offsetTop, eventWindow.offsetWidth, eventWindow.offsetHeight].join(',');
     const expectedMoveX = Math.round(beforeRect.x + 36);
     const expectedMoveY = Math.round(beforeRect.y + 26);
 
@@ -423,13 +484,13 @@ async function main() {
     out.scroll_panel_event_count = scrollEventCount;
     if (performanceNowAvailable && animationFrameAvailable) {
       await new Promise(resolve => requestAnimationFrame(resolve));
-      inputToPaintMs = Math.max(0, window.performance.now() - interactionStart);
+      inputToPaintMs = Math.max(0, window.performance.now() - interactionStart - simpleWaitMs);
     }
 
     out.window_cmd_count = frames('window_cmd').length;
     out.input_event_count = frames('input_event').length;
     out.focus_count = frames('window_cmd', 'focus').length;
-    out.move_count = frames('window_cmd', 'move').length;
+    out.move_count = frames('window_gesture', 'pointer_move').length;
     out.maximize_count = frames('window_cmd', 'maximize').length;
     out.title_command_count = frames('window_cmd', 'title_command').length;
     out.text_input_count = frames('input_event', 'text_input').length;
@@ -437,7 +498,18 @@ async function main() {
     out.pointer_up_count = frames('input_event', 'pointer_up').length;
     out.input_to_paint_ms = inputToPaintMs;
     out.event_sequence = window.__wmFrames.map(frameName);
-    out.move_payload = frames('window_cmd', 'move')[0]?.payload || null;
+    // The painted window after Simple's replies, which must also be the
+    // geometry the Simple session committed.
+    const gestureBegin = frames('window_gesture', 'drag_begin')[0]?.payload || {};
+    out.move_payload = {
+      window_id_hint: gestureBegin.window_id_hint,
+      source: gestureBegin.source,
+      x: Math.round(movedRect.x),
+      y: Math.round(movedRect.y)
+    };
+    if (simpleReply.session.join(',') !== paintedInDesktop) {
+      throw new Error('painted window ' + paintedInDesktop + ' differs from the Simple session ' + simpleReply.session.join(','));
+    }
     out.title_payload = frames('window_cmd', 'title_command')[0]?.payload || null;
     out.text_payload = frames('input_event', 'text_input')[0]?.payload || null;
     out.expected_move_x = expectedMoveX;
@@ -512,7 +584,7 @@ async function main() {
       out.move_payload.window_id_hint === 'win1' &&
       out.move_payload.source === 'native_event' &&
       Array.isArray(out.event_sequence) &&
-      out.event_sequence.join(',') === 'host_wm_pointer:down,window_cmd:focus,host_wm_pointer:move,window_cmd:move,host_wm_pointer:up,window_cmd:title_command,window_cmd:maximize,input_event:text_input,input_event:pointer_down,input_event:pointer_up' &&
+      out.event_sequence.join(',') === 'host_wm_pointer:down,window_cmd:focus,window_gesture:drag_begin,window_gesture:pointer_move,host_wm_pointer:move,window_gesture:pointer_up,host_wm_pointer:up,window_cmd:title_command,window_cmd:maximize,input_event:text_input,input_event:pointer_down,input_event:pointer_up' &&
       out.move_payload.x === expectedMoveX &&
       out.move_payload.y === expectedMoveY &&
       out.title_text === 'Terminal' &&
