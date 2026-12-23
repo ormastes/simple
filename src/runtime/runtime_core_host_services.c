@@ -119,15 +119,29 @@ int64_t rt_metal_is_available(void) {
     return 0;
 }
 
+static bool core_host_debug_mode = false;
+
+void rt_set_debug_mode(bool enabled) {
+    core_host_debug_mode = enabled;
+}
+
 bool rt_is_debug_mode_enabled(void) {
-    return false;
+    return core_host_debug_mode;
 }
 
 int64_t rt_file_stat(const uint8_t* path, uint64_t path_len) {
     if (!path || path_len == 0 || path_len >= 4096) return 0;
     char buffer[4096];
-    memcpy(buffer, path, (size_t)path_len);
-    buffer[path_len] = '\0';
+#if defined(_WIN32)
+    /* "/tmp/..." names the Windows temporary directory. */
+    int mapped = rt_win_map_tmp((const char*)path, (size_t)path_len, buffer, sizeof(buffer));
+    if (mapped < 0) return 0;
+    if (mapped == 0)
+#endif
+    {
+        memcpy(buffer, path, (size_t)path_len);
+        buffer[path_len] = '\0';
+    }
     struct stat metadata;
     return stat(buffer, &metadata) == 0 ? (int64_t)metadata.st_mtime : 0;
 }

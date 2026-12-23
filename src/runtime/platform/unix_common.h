@@ -534,15 +534,6 @@ int64_t rt_getpid(void) {
     return (int64_t)getpid();
 }
 
-char* rt_hostname(void) {
-    char buf[256];
-    if (gethostname(buf, sizeof(buf)) == 0) {
-        buf[sizeof(buf) - 1] = '\0';
-        return rt_oom_strdup("text", buf);
-    }
-    return rt_oom_strdup("text", "localhost");
-}
-
 int64_t rt_thread_available_parallelism(void) {
     long count = sysconf(_SC_NPROCESSORS_ONLN);
     return count > 0 ? (int64_t)count : 1;
@@ -820,30 +811,6 @@ SPL_RUNTIME_NATIVE_TWIN bool rt_process_kill(int64_t pid) {
 
 #include <sys/socket.h>
 #include <sys/un.h>
-
-/* Connect to a Unix-domain stream socket. Returns fd >= 0 on success, -1 on error. */
-int64_t rt_unix_socket_connect(const uint8_t* path_ptr, uint64_t path_len) {
-    if (!path_ptr || path_len == 0) return -1;
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (path_len >= sizeof(addr.sun_path) || memchr(path_ptr, '\0', (size_t)path_len) != NULL) {
-        return -1;
-    }
-
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-
-    memcpy(addr.sun_path, path_ptr, (size_t)path_len);
-    addr.sun_path[path_len] = '\0';
-
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return (int64_t)fd;
-}
 
 /* Write all of data to an open fd. Returns bytes written or -1. */
 SPL_RUNTIME_NATIVE_TWIN int64_t rt_fd_write(int64_t fd, const char* data, int64_t len) {

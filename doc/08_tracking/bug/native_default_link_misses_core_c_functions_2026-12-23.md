@@ -1,6 +1,7 @@
 # A default native build has no `rt_time_now`, `rt_uuid_v4` and about 180 other runtime functions
 
-**Status:** OPEN (P2). `rt_process_exists` is repaired; the others are not.
+**Status:** OPEN (P2). The default link has the 105 functions that were missing without a reason. Open: two groups that
+the new check found (section Open).
 **Date:** 2026-12-23
 
 `native-build` without `--runtime-bundle` links the C files of the ordinary list in `runtime_compiler.spl`. The bundle
@@ -54,11 +55,42 @@ Not checked: Windows, macOS, FreeBSD, and a link with the two clash-free files a
 
 ## Done
 
-`rt_process_exists` is now in `runtime_process.c`, which both links take. The gate also checks `io/process_ops.spl` by
-default. `process_exists_native_spec.spl` builds without `--runtime-bundle`: with rc.78 it fails before the move and
-passes after it.
+`rt_process_exists` is in `runtime_process.c`, which both links take (`process_exists_native_spec.spl`).
 
-## Missing
+The default list now also takes `runtime_core_io_exports.c`, `runtime_cache_host_authority_v1.c` and
+`runtime_core_host_services.c`. The four names that clashed have one owner, `runtime_core_host_services.c`; the copies in
+`runtime.c` and the two platform headers are gone. The copies were not all equal:
 
-The choice between one list for both links and moving functions one by one is a design question. Until then a program
-that needs one of them must be built with `--runtime-bundle core-c-bootstrap`.
+| function | difference | kept |
+|---|---|---|
+| `rt_hostname`, `rt_unix_socket_connect` | none | - |
+| `rt_file_stat` | the `runtime.c` copy maps `/tmp` on Windows | with the mapping, so core-C has it now too |
+| `rt_is_debug_mode_enabled` | the core-C copy always said false | the one with the flag, together with `rt_set_debug_mode`; core-C has both now |
+
+When a function is only in the core-C link, the message now names the file and the option:
+`extern fn X is not in the runtime of this link; FILE.c has it, build with --runtime-bundle core-c-bootstrap`.
+
+`default_runtime_functions_native_spec.spl` builds one program per file without `--runtime-bundle`, and one for the moved
+functions. rc.78 reads the list from the checkout, so it can show both sides: before, the first three stop at the link
+(`rt_time_now`, `rt_shell`, `rt_cache_host_open_root_v1`); now all four build and print the right values.
+
+`check-link-profile-externs.shs` compiles both lists and compares the functions that `src/` declares. A function in one
+list only needs a line with a reason in `link_profile_externs_baseline.txt`: 1833 functions checked, 125 lines. 75 are the
+Cranelift traps, 1 is in `runtime_legacy_core.c`, 49 are open (next section). It runs in the extended job.
+
+Hello world with rc.78, linux aarch64: 25128 bytes before and after; 932 to 1076 KB resident in both. The three files have
+no constructors. The key of the object cache contains the source list.
+
+Compiled for Windows with the llvm-mingw headers: every file of the list compiles, without a new clash. Not compiled:
+macOS, FreeBSD and Linux x86_64, because their headers are not on this host. The core-C link takes the same files there.
+
+## Open
+
+The check found two groups that the first count had missed. Neither was decided.
+
+- The default link lacks the 25 `rt_driver_*` functions of `platform/async_driver.c`.
+- The core-C link lacks 24 functions of `runtime.c`: `rt_privcred_*`, `rt_privspawn_*`, `rt_rsa_decrypt`,
+  `rt_hex_to_wire`, `rt_wire_to_hex`, `rt_base64url_encode`, `rt_set_macro_trace`, `rt_is_macro_trace_enabled`.
+
+The TLS functions of `runtime_https_openssl_core.c` need OpenSSL and are not in the check.
+`runtime.c` and `runtime_native.c` still define about 70 functions twice; this change adds none.

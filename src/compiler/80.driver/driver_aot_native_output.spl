@@ -63,7 +63,7 @@ use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient
 use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}
 use compiler.backend.backend.backend_types.{CompiledModule, CompileError}
 use compiler.backend.llvm_backend_tools.{llvm_bootstrap_last_object_path}
-use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
+use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc, runtime_core_c_only_owner_v1}
 use std.nogc_async_mut.io.env_ops.{host_os, host_arch}
 use compiler.driver.driver_log_helpers.{log_phase, log_error, build_trace_enabled,
     log_build_trace, build_trace_list, build_trace_detail, phase_elapsed_ms_v1,
@@ -1989,16 +1989,20 @@ fn driver_native_link_failure_result(ctx: CompileContext, kind: text, err: text)
     text is ALWAYS preserved verbatim at the end -- never swallowed."""
     val names = driver_native_link_undefined_symbols(err)
     var sites: [text] = []
+    var owners: [text] = []
     for name in names:
-        sites = sites.push(driver_native_extern_decl_site(ctx, name))
-    CompileResult.CodegenError(driver_native_link_failure_message(kind, err, names, sites))
+        val site = driver_native_extern_decl_site(ctx, name)
+        sites = sites.push(site)
+        owners = owners.push(if site == "": "" else: runtime_core_c_only_owner_v1(name))
+    CompileResult.CodegenError(driver_native_link_failure_message(kind, err, names, sites, owners))
 
-pub fn driver_native_link_failure_message(kind: text, err: text, names: [text], sites: [text]) -> text:
+pub fn driver_native_link_failure_message(kind: text, err: text, names: [text], sites: [text], owners: [text]) -> text:
     """Assemble the link-failure diagnostic text. Pure.
 
     `names[i]` is an undefined symbol from the linker output and `sites[i]` its
     `extern fn` declaration site, or "" when the symbol is not a declared
-    extern. When NO name resolves to a declaration the raw linker text is
+    extern. `owners[i]` is the C file that has the symbol when only another
+    runtime bundle links it, or "". When NO name resolves to a declaration the raw linker text is
     passed through unrewritten -- an unrelated link failure (`cannot find
     -lfoo`) must never be reported as an extern problem. Otherwise the raw text
     is still appended verbatim at the end, never swallowed."""
@@ -2006,8 +2010,11 @@ pub fn driver_native_link_failure_message(kind: text, err: text, names: [text], 
     var i = 0
     for name in names:
         val site = if i < sites.len(): sites[i] else: ""
+        val owner = if i < owners.len(): owners[i] else: ""
         i = i + 1
-        if site != "":
+        if site != "" and owner != "":
+            found = found.push("  error: extern fn {name} is not in the runtime of this link; {owner} has it, build with --runtime-bundle core-c-bootstrap -- declared at {site}")
+        elif site != "":
             # Keep the literal "error:" on THIS line: native_build_main's
             # eprint_bounded preserves only diagnostic-looking LINES through
             # stderr truncation, so a bare continuation line would be the
