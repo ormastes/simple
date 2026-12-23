@@ -27,7 +27,8 @@ Measured with seed 63c7adbec804 (`run --mode=jit`) on `[1, 2, 3]`. The interpret
 
 - Objects that the seed compiles (Cranelift and LLVM, Stage 2 too) still drop the write, as their reads still give nil. The same
   holds for `insert` and `remove` in them: `rt_array_insert` answers false and `rt_array_remove` nil unless the JIT flag
-  (`rt_is_jit_runtime`) is set. Decided exception (2026-12-23); one later step ends all three together.
+  (`rt_is_jit_runtime`) is set. This exception is temporary: session 1857306 makes compiled programs stop with the index
+  message for all three, in its own pull request after this one lands.
   `tests/field_array_insert_jit.rs` runs without the flag and pins the unchanged array.
 - A receiver that is not an array (nil) still drops the write.
 
@@ -44,3 +45,11 @@ Text search, read by hand; `src/compiler_rust/lib` was not read.
   size at the start, or use `push` when the counter reaches the length. Not read: most of `src/os`, `src/app`, and the crypto and
   Vulkan files.
 - An array that starts as `[]` and is written by index first: 27 matches; the 6 that were read are behind a search or a length check, the others by their line only.
+- Byte arrays: the interpreter used to fill the gap with zeros and append. Census of all index stores into a local `[u8]` in `src`
+  (1,056 lines, frozen folders included): 114 arrays do not start with a repeat literal of their size. 100 of them have a `push`,
+  an append or a new value between the declaration and the first store (10 of these functions were read, the others by the
+  presence of that line only). The other 14 get their value from a call or a literal; their declaration and first store were
+  read. No caller was found that fills a byte array by a store behind its end.
+- Every other element type, `src`: 10 stores into an array that starts as `[]` and is never filled by name in its function. All 10
+  are coverage counters (`x[i] = x[i] + 1`, filled by a helper that gets the arrays); the read before the store already stopped.
+- Not covered by the census: a store into an array parameter or a field.
