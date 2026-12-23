@@ -17,13 +17,12 @@
 
 The erased body adds two words and has no width. The call site knows the type: it records the scalar the call bound `T` to (`erased_scalar_result_types`). Two gaps in `src/compiler/50.mir`:
 
-- a cast of such a result (`.. as i64`) decoded the word as the target type; it now decodes by the bound narrow type first (`lower_cast_or_convert`);
+- the result word was never cut to the bound type. `remember_erased_scalar_call_result` now wraps it where the call produces it (decode, cast to the narrow type, widen, box), so every consumer reads 44: a cast, `==`, a later operator, interpolation. The first version wrapped only in `lower_cast_or_convert`, which left `"{sum(200u8, 100u8)}"` at 300 and `sum(200u8, 100u8) == 44u8` false (review 26, D3);
 - a suffixed literal argument (`200u8`) reaches MIR as a cast of a literal and bound nothing; `remember_erased_scalar_call_result` takes the type from it.
 
 ## Not fixed
 
 - The HIR interpreter still gives 300 for the two forms without a narrow binding (`.. as i64` and an inferred binding). Column 4 is measured on release at e8fe34b6523, where the narrow stores of another lane are in; before that every row was unwrapped (300, 200, 66000). Narrow stores and casts in the interpreter belong to that lane; this record is the note for it.
-- A narrow result that is used without a cast, a typed binding or an operator (for example passed straight to `print`) keeps the unwrapped word.
 
 ## Verification
 
