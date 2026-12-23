@@ -106,28 +106,55 @@ fn _bce_inst_may_mutate_collection_len(inst: MirInst) -> bool:
             false
 
 fn _bce_drop_resized_arrays(func: MirFunction, sizes: Dict<i64, i64>) -> Dict<i64, i64>:
-    """The type of an array literal names its first size. It is no proof for a
-    local whose array a runtime call can make shorter (`remove`, `pop`), nor
-    for a local that shares this array through a copy."""
+    """The type of an array literal names its first size. That is a proof only
+    while nothing can make the array shorter. A local keeps its size if each
+    use of it, and of every local that shares the array through a copy, is an
+    element read or write, a length read, a bounds check, or a push or insert
+    into it. Any other call may shorten it. So may a holder: an array that is
+    stored in a field, a global, an aggregate or another array."""
     var resized: Dict<i64, bool> = {}
     var copies: [(i64, i64)] = []
+    # A store through an address inside an aggregate gives the array a holder.
+    var inner_addresses: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.GetElementPtr(dest, _, _): inner_addresses[dest.id] = true
+                case _: pass_do_nothing
     for block in func.blocks:
         for inst in block.instructions:
             match inst.kind:
                 case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
                     copies.push((dest.id, src.id))
+                case MirInstKind.Cast(dest, source, _) | MirInstKind.Bitcast(dest, source, _):
+                    copies.push((dest.id, _bce_operand_local_id(source)))
                 case MirInstKind.Load(dest, slot):
                     copies.push((dest.id, _bce_operand_local_id(slot)))
                 case MirInstKind.Store(slot, value):
-                    copies.push((_bce_operand_local_id(slot), _bce_operand_local_id(value)))
+                    val slot_id = _bce_operand_local_id(slot)
+                    if inner_addresses.has(slot_id):
+                        resized[_bce_operand_local_id(value)] = true
+                    else:
+                        copies.push((slot_id, _bce_operand_local_id(value)))
+                case MirInstKind.GetElementPtr(_, _, _) | MirInstKind.GetField(_, _, _): pass_do_nothing
+                # A verification witness: no run-time effect.
+                case MirInstKind.ResultMatchSemantic(_, _, _, _, _, _, _): pass_do_nothing
                 case MirInstKind.Call(_, callee, args):
                     val name = _bce_runtime_call_name(callee)
-                    # A push or insert only adds elements: the first size stays a lower limit.
-                    val only_grows = name.starts_with("rt_array_push") or name == "rt_array_insert"
-                    if name.starts_with("rt_") and not only_grows and not _bce_is_length_preserving_runtime_name(name):
-                        for arg in args:
-                            resized[_bce_operand_local_id(arg)] = true
-                case _: pass_do_nothing
+                    # Only the receiver, args[0], is known to keep its length:
+                    # an array that is pushed or set as an element gets a holder.
+                    val keeps_receiver = name.starts_with("rt_array_push") or name == "rt_array_insert" or _bce_is_length_preserving_runtime_name(name)
+                    if not _bce_is_bounds_check_name(name):
+                        for k in 0..args.len():
+                            if k > 0 or not keeps_receiver:
+                                resized[_bce_operand_local_id(args[k])] = true
+                case _:
+                    if not _bce_extract_bounds_check_args(inst).?:
+                        val access = perf_instruction_access(inst)
+                        if not access.covered:
+                            return {}
+                        for used in access.uses:
+                            resized[used.id] = true
     var changed = true
     while changed:
         changed = false
