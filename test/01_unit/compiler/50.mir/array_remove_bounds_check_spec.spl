@@ -1,0 +1,91 @@
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+
+fn lower_remove_mir(source: text) -> (MirModule, text):
+    val filename = "array_remove_bounds_check.spl"
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors = errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors = errors.push("MIR: " + error.message)
+    (mir, errors.join("\n"))
+
+fn find_fn(mir: MirModule, name: text) -> MirFunction?:
+    for func in mir.functions.values():
+        if func.name == name or func.name.ends_with("__" + name) or func.name.ends_with("." + name):
+            return Some(func)
+    None
+
+fn fn_event_positions(func: MirFunction) -> [text]:
+    var events: [text] = []
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == "rt_array_len" or name == "rt_array_remove" or name == "rt_dict_remove":
+                                events = events.push(name)
+                        case _: ()
+                case MirInstKind.Intrinsic(_, name, _):
+                    if name == "bounds_check":
+                        events = events.push("bounds_check")
+                case _: ()
+    events
+
+fn index_of(items: [text], target: text) -> i64:
+    var i = 0
+    while i < items.len():
+        if items[i] == target:
+            return i
+        i = i + 1
+    -1
+
+describe "array remove bounds check":
+    it "emits rt_array_len and bounds_check before rt_array_remove on [i64] and [text]":
+        val source = "fn rm_int(i: i64) -> i64:\n    var xs: [i64] = [10, 20, 30]\n    xs.remove(i)\nfn rm_str(i: i64) -> text:\n    var ys: [text] = [\"a\", \"b\"]\n    ys.remove(i)\n"
+        val (mir, errs) = lower_remove_mir(source)
+        expect(errs).to_equal("")
+        for fname in ["rm_int", "rm_str"]:
+            val events = fn_event_positions(find_fn(mir, fname).unwrap())
+            val len_idx = index_of(events, "rt_array_len")
+            val chk_idx = index_of(events, "bounds_check")
+            val rm_idx = index_of(events, "rt_array_remove")
+            expect(len_idx).to_be_greater_than(-1)
+            expect(chk_idx).to_be_greater_than(len_idx)
+            expect(rm_idx).to_be_greater_than(chk_idx)
+
+    it "emits bounds_check before rt_array_remove for array parameter and struct field":
+        val source = "struct Box:\n    items: [i64]\nfn rm_param(mut xs: [i64], i: i64) -> i64:\n    xs.remove(i)\nfn rm_field(mut b: Box, i: i64) -> i64:\n    b.items.remove(i)\n"
+        val (mir, errs) = lower_remove_mir(source)
+        expect(errs).to_equal("")
+        for fname in ["rm_param", "rm_field"]:
+            val events = fn_event_positions(find_fn(mir, fname).unwrap())
+            val len_idx = index_of(events, "rt_array_len")
+            val chk_idx = index_of(events, "bounds_check")
+            val rm_idx = index_of(events, "rt_array_remove")
+            expect(len_idx).to_be_greater_than(-1)
+            expect(chk_idx).to_be_greater_than(len_idx)
+            expect(rm_idx).to_be_greater_than(chk_idx)
+
+    it "does not emit bounds_check for Dict.remove":
+        val source = "fn rm_dict(mut d: Dict<text, i64>, k: text):\n    d.remove(k)\n"
+        val (mir, errs) = lower_remove_mir(source)
+        expect(errs).to_equal("")
+        val events = fn_event_positions(find_fn(mir, "rm_dict").unwrap())
+        expect(index_of(events, "rt_dict_remove")).to_be_greater_than(-1)
+        expect(index_of(events, "bounds_check")).to_equal(-1)
+        expect(index_of(events, "rt_array_remove")).to_equal(-1)
