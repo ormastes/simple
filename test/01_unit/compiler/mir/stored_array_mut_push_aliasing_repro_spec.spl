@@ -6,6 +6,8 @@ Verifies the language semantics across all 4 bug shapes:
 2. `h.absorb(h.items)` where `me` receiver and by-value arg alias -> 231
 3. Reassigned `mut` parameter (`mut v: Box` and `mut xs: [i64]`) reaching caller -> 7
 4. Pushing a value struct with an array field (`xs.push(v)`) then mutating source or slot -> 12 / 21
+The defect is in the seed JIT; the interpreter was never wrong. The last case
+runs the same shapes on the strict JIT and is the one that reproduces it.
 """
 # @bug stored_array_copy_preexisting_mut_and_push_aliasing_2026-12-17
 # @req REQ-COMPILER-MIR
@@ -14,6 +16,11 @@ Verifies the language semantics across all 4 bug shapes:
 
 use std.spec.{describe, it, expect}
 use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
 
 struct Box:
     data: [i64]
@@ -60,6 +67,9 @@ fn rebind_early(mut xs: [i64], flag: bool) -> i64:
         return tmp[0] * 100 + xs[0] * 10 + xs.len()
     xs = xs
     tmp[0]
+
+fn seed_bin_cmd_prefix() -> text:
+    "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/local/simple ]; then S=bin/local/simple; else S=bin/simple; fi; "
 
 describe "Stored-array mut-param and struct-push aliasing":
     it "isolates by-value ys from overwritten mut xs in g(b, b)":
@@ -126,3 +136,55 @@ describe "Stored-array mut-param and struct-push aliasing":
         xs2.push(v2)
         xs2[0].data[0] = 2
         expect(xs2[0].data[0] * 10 + v2.data[0]).to_equal(21)
+
+    it "gives the same answers on the strict JIT, where the defect was":
+        step("Run the four shapes in a child process with --mode=jit and no fallback")
+        val base = env_get("TMPDIR")
+        val root = if base != "": base else: "/tmp"
+        val dir = "{root}/stored_array_alias_{getpid()}"
+        dir_create_all(dir)
+        val probe = """struct Box:
+    data: [i64]
+
+class Holder:
+    items: [i64]
+
+impl Holder:
+    me absorb(xs: [i64]) -> i64:
+        self.items[0] = 3
+        xs[0] * 100 + self.items[0] * 10 + self.items.len()
+
+fn g(mut xs: [i64], ys: [i64]) -> i64:
+    xs[0] = 3
+    val seen = ys[0]
+    xs = [9]
+    seen * 100 + xs[0] * 10 + ys[0]
+
+fn reset_arr(mut xs: [i64]):
+    xs = [7]
+
+fn main() -> i64:
+    var b = [2]
+    print "overwritten"
+    print g(b, b)
+    var h = Holder(items: [2])
+    print "receiver"
+    print h.absorb(h.items)
+    var r = [1]
+    reset_arr(r)
+    print "writeback"
+    print r[0]
+    var xs: [Box] = []
+    var v = Box(data: [1, 2])
+    xs.push(v)
+    v.data[0] = 2
+    print "pushed"
+    print xs[0].data[0] * 10 + v.data[0]
+    0
+"""
+        file_write("{dir}/probe.spl", probe)
+        val res = shell(seed_bin_cmd_prefix() + "SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(res.stdout).to_contain("overwritten\n292\nreceiver\n231\nwriteback\n7\npushed\n12\n")
+        expect(res.exit_code).to_equal(0)
