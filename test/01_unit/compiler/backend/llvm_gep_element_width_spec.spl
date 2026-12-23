@@ -31,8 +31,8 @@ fn gep_width_body(base_type: MirType, alias: bool = false, move_alias: bool = fa
                 kind: LocalKind.Temp, is_ghost: false)],
         arg_count: if erased_zero: 0 else: 1, return_ty: MirType.unit())
 
-fn gep_width_ir(base_type: MirType, alias: bool = false, move_alias: bool = false) -> text:
-    var translator = MirToLlvm.create("test.gep_width", CodegenTarget.X86_64, nil)
+fn gep_width_ir(base_type: MirType, alias: bool = false, move_alias: bool = false, target: CodegenTarget = CodegenTarget.X86_64) -> text:
+    var translator = MirToLlvm.create("test.gep_width", target, nil)
     translator.translate_function("gep_width", gep_width_body(base_type, alias, move_alias), Span.empty())
     expect(translator.codegen_errors.len()).to_equal(0)
     translator.builder.build()
@@ -56,6 +56,15 @@ describe "LLVM raw pointer GEP element widths":
     it "keeps pointer sized stride for pointers to pointers":
         val ir = gep_width_ir(MirType.ptr(MirType.ptr(MirType(kind: MirTypeKind.U8), false), false))
         expect(ir).to_contain("%l2 = getelementptr ptr, ptr %l1, i64 1")
+
+    it "indexes a tuple block by 64-bit slots on a 32-bit target":
+        val tuple_type = MirType(kind: MirTypeKind.Tuple([MirType.i64(), MirType(kind: MirTypeKind.U8)]))
+        expect(gep_width_ir(tuple_type, target: CodegenTarget.Riscv32)).to_contain("%l2 = getelementptr i64, ptr %l1, i32 ")
+        expect(gep_width_ir(tuple_type)).to_contain("%l2 = getelementptr ptr, ptr %l1, i64 1")
+
+    it "keeps a declared pointer element at pointer stride on a 32-bit target":
+        val ir = gep_width_ir(MirType.ptr(MirType.ptr(MirType(kind: MirTypeKind.U8), false), false), target: CodegenTarget.Riscv32)
+        expect(ir).to_contain("%l2 = getelementptr ptr, ptr %l1, i32 ")
 
     it "uses the referenced element width for references":
         val ir = gep_width_ir(MirType(kind: MirTypeKind.Ref(MirType(kind: MirTypeKind.U16), false)))

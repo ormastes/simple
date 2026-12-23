@@ -33,7 +33,261 @@ fn hir_block_tail_value(expr: HirExpr, type_ok: bool, span: Span) -> HirExpr:
             case _: ()
     HirExpr(kind: expr.kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span, bracket_slice: expr.bracket_slice)
 
+# ===== Decision 21: empty-array accessor guard =====
+# Pure-Simple twin of Rust HIR `accessor_binding` / `presence_tests`
+# (src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs:1034-1155).
+# `pop`, `first`, and `last` on an array return Option<T> (Some/None). A binding
+# `val x = a.pop()` (no T?/any/Option annotation, and no presence test of `x`
+# later in its block) must stop at the binding when the array is empty.
+
+fn _ea_is_plain_place(e: Expr) -> bool:
+    match e.kind:
+        case ExprKind.Ident(_): true
+        case ExprKind.Field(recv, _): _ea_is_plain_place(recv)
+        case ExprKind.Index(recv, idx):
+            if not _ea_is_plain_place(recv):
+                return false
+            match idx.kind:
+                case ExprKind.IntLit(_): true
+                case _: _ea_is_plain_place(idx)
+        case _: false
+
+fn _ea_is_nil_or_none(e: Expr) -> bool:
+    match e.kind:
+        case ExprKind.NilLit: true
+        case ExprKind.Ident(n): n == "None"
+        case _: false
+
+fn _ea_is_ident_named(e: Expr, target: text) -> bool:
+    match e.kind:
+        case ExprKind.Ident(n): n == target
+        case _: false
+
+fn _ea_is_presence_pattern(p: Pattern) -> bool:
+    match p.kind:
+        case PatternKind.Enum(_, variant, _): variant == "Some" or variant == "None"
+        case PatternKind.Binding(n, _): n == "None"
+        case PatternKind.Literal(lit_e): _ea_is_nil_or_none(lit_e)
+        case PatternKind.Or(ps):
+            for sub in ps:
+                if _ea_is_presence_pattern(sub):
+                    return true
+            false
+        case PatternKind.Guard(inner, _): _ea_is_presence_pattern(inner)
+        case PatternKind.As(inner, _): _ea_is_presence_pattern(inner)
+        case _: false
+
+fn _ea_is_presence_method(method: text) -> bool:
+    method == "is_some" or method == "is_none" or method == "unwrap" or
+        method == "expect" or method == "unwrap_or" or method == "unwrap_or_else" or
+        method == "unwrap_or_default" or method == "and_then" or method == "or_else"
+
+fn _ea_is_optional_annotation(ty_opt: Type?) -> bool:
+    if val ty = ty_opt:
+        match ty.kind:
+            case TypeKind.Optional(_): return true
+            case TypeKind.Named(name, _):
+                return name == "any" or name == "Any" or name == "Option"
+            case _: return false
+    false
+
+fn _ea_has_presence_arm(arms: [MatchArm]) -> bool:
+    for arm in arms:
+        if _ea_is_presence_pattern(arm.pattern):
+            return true
+    false
+
+fn _ea_expr_tests(e: Expr, name: text) -> bool:
+    match e.kind:
+        case ExprKind.MethodCall(recv, method, args):
+            if _ea_is_presence_method(method) and _ea_is_ident_named(recv, name):
+                return true
+            if _ea_expr_tests(recv, name):
+                return true
+            for arg in args:
+                if _ea_expr_tests(arg.value, name):
+                    return true
+            false
+        case ExprKind.OptionalChain(inner, _):
+            _ea_is_ident_named(inner, name) or _ea_expr_tests(inner, name)
+        case ExprKind.NullCoalesce(lhs, rhs):
+            _ea_is_ident_named(lhs, name) or _ea_expr_tests(lhs, name) or _ea_expr_tests(rhs, name)
+        case ExprKind.ExistsCheck(inner) | ExprKind.Try(inner) | ExprKind.ForceUnwrap(inner):
+            _ea_is_ident_named(inner, name) or _ea_expr_tests(inner, name)
+        case ExprKind.Binary(op, lhs, rhs):
+            val is_cmp = match op:
+                case BinOp.Eq | BinOp.NotEq: true
+                case _: false
+            if is_cmp:
+                if _ea_is_nil_or_none(rhs) and _ea_is_ident_named(lhs, name):
+                    return true
+                if _ea_is_nil_or_none(lhs) and _ea_is_ident_named(rhs, name):
+                    return true
+            _ea_expr_tests(lhs, name) or _ea_expr_tests(rhs, name)
+        case ExprKind.Unary(_, inner) | ExprKind.Cast(inner, _):
+            _ea_expr_tests(inner, name)
+        case ExprKind.Field(recv, _):
+            _ea_expr_tests(recv, name)
+        case ExprKind.Index(recv, idx):
+            _ea_expr_tests(recv, name) or _ea_expr_tests(idx, name)
+        case ExprKind.Assign(lhs, _, rhs):
+            _ea_expr_tests(lhs, name) or _ea_expr_tests(rhs, name)
+        case ExprKind.Call(callee, args):
+            if _ea_expr_tests(callee, name):
+                return true
+            for arg in args:
+                if _ea_expr_tests(arg.value, name):
+                    return true
+            false
+        case ExprKind.If(cond, then_b, else_opt):
+            if _ea_expr_tests(cond, name) or _ea_stmts_test(then_b.stmts, 0, name):
+                return true
+            if val eb = else_opt:
+                return _ea_stmts_test(eb.stmts, 0, name)
+            false
+        case ExprKind.IfChain(arms, else_opt):
+            for arm in arms:
+                if _ea_expr_tests(arm.cond, name) or _ea_stmts_test(arm.then_.stmts, 0, name):
+                    return true
+            if val eb = else_opt:
+                return _ea_stmts_test(eb.stmts, 0, name)
+            false
+        case ExprKind.MatchCase(subj, arms):
+            if _ea_has_presence_arm(arms) and _ea_is_ident_named(subj, name):
+                return true
+            if _ea_expr_tests(subj, name):
+                return true
+            for arm in arms:
+                if arm.has_guard and _ea_expr_tests(arm.guard, name):
+                    return true
+                if _ea_stmts_test(arm.body.stmts, 0, name):
+                    return true
+            false
+        case ExprKind.Lambda(_, body):
+            _ea_expr_tests(body, name)
+        case ExprKind.Block(blk) | ExprKind.LossBlock(blk) | ExprKind.NogradBlock(blk) | ExprKind.UnsafeBlock(blk, _):
+            _ea_stmts_test(blk.stmts, 0, name)
+        case ExprKind.StringLit(_, interps_opt):
+            if val interps = interps_opt:
+                for interp in interps:
+                    if _ea_expr_tests(interp.expr, name):
+                        return true
+            false
+        case ExprKind.ArrayLit(els) | ExprKind.TupleLit(els) | ExprKind.SetLit(els):
+            for el in els:
+                if _ea_expr_tests(el, name):
+                    return true
+            false
+        case ExprKind.DictLit(pairs):
+            for pair in pairs:
+                if _ea_expr_tests(pair.0, name) or _ea_expr_tests(pair.1, name):
+                    return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for field in fields:
+                if _ea_expr_tests(field.1, name):
+                    return true
+            false
+        case ExprKind.Return(val_opt):
+            if val rv = val_opt:
+                return _ea_expr_tests(rv, name)
+            false
+        case _: false
+
+fn _ea_stmt_tests(s: Stmt, name: text) -> bool:
+    match s.kind:
+        case StmtKind.Expr(e): _ea_expr_tests(e, name)
+        case StmtKind.Val(_, _, init):
+            (s.bind_optional_payload and _ea_is_ident_named(init, name)) or _ea_expr_tests(init, name)
+        case StmtKind.Var(_, _, init_opt):
+            if val init = init_opt:
+                return (s.bind_optional_payload and _ea_is_ident_named(init, name)) or _ea_expr_tests(init, name)
+            false
+        case StmtKind.Assign(lhs, _, rhs):
+            _ea_expr_tests(lhs, name) or _ea_expr_tests(rhs, name)
+        case StmtKind.For(_, iter, body):
+            _ea_expr_tests(iter, name) or _ea_stmts_test(body.stmts, 0, name)
+        case StmtKind.While(cond, body):
+            _ea_expr_tests(cond, name) or _ea_stmts_test(body.stmts, 0, name)
+        case StmtKind.Loop(body):
+            _ea_stmts_test(body.stmts, 0, name)
+        case StmtKind.Return(val_opt):
+            if val rv = val_opt:
+                return _ea_expr_tests(rv, name)
+            false
+        case StmtKind.With(items, body):
+            for item in items:
+                if _ea_expr_tests(item.context_expr, name):
+                    return true
+            _ea_stmts_test(body.stmts, 0, name)
+        case _: false
+
+fn _ea_stmts_test(stmts: [Stmt], start_idx: i64, name: text) -> bool:
+    var i = start_idx
+    while i < stmts.len():
+        if _ea_stmt_tests(stmts[i], name):
+            return true
+        i = i + 1
+    false
+
 impl HirLowering:
+    me _maybe_emit_empty_accessor_guard(s: Stmt, tail_stmts: [Stmt], start_idx: i64) -> Stmt?:
+        var bind_name = ""
+        var bind_ty: Type? = None
+        var bind_init_opt: Expr? = None
+        match s.kind:
+            case StmtKind.Val(n, ty_opt, init):
+                bind_name = n
+                bind_ty = ty_opt
+                bind_init_opt = Some(init)
+            case StmtKind.Var(n, ty_opt, init_opt):
+                bind_name = n
+                bind_ty = ty_opt
+                bind_init_opt = init_opt
+            case _: return None
+        if bind_name == "" or _ea_is_optional_annotation(bind_ty):
+            return None
+        val init = match bind_init_opt:
+            case Some(e): e
+            case None: return None
+        var recv_opt: Expr? = None
+        var method_name = ""
+        match init.kind:
+            case ExprKind.MethodCall(recv, method, args):
+                if args.len() == 0 and (method == "pop" or method == "first" or method == "last"):
+                    recv_opt = Some(recv)
+                    method_name = method
+            case _: return None
+        val recv = match recv_opt:
+            case Some(r): r
+            case None: return None
+        if not _ea_is_plain_place(recv):
+            return None
+        val has_explicit_ty = if val ty = bind_ty:
+            match ty.kind:
+                case TypeKind.Infer: false
+                case _: true
+        else:
+            false
+        if not has_explicit_ty and _ea_stmts_test(tail_stmts, start_idx, bind_name):
+            return None
+        val lowered_recv = self.lower_hir_expr(recv)
+        val recv_ty = if lowered_recv.has_type_: lowered_recv.type_ else: self.binding_kind_type(lowered_recv.kind, s.span)
+        val is_array = match recv_ty.kind:
+            case HirTypeKind.Array(_, _): true
+            case _: false
+        if not is_array:
+            return None
+        val sp = s.span
+        val len_expr = Expr(kind: ExprKind.MethodCall(recv, "len", []), span: sp)
+        val zero_expr = Expr(kind: ExprKind.IntLit(0), span: sp)
+        val cond_expr = Expr(kind: ExprKind.Binary(BinOp.Eq, len_expr, zero_expr), span: sp)
+        val msg_expr = Expr(kind: ExprKind.StringLit("{method_name} on empty array", None), span: sp)
+        val panic_arg = CallArg(has_name: false, name: "", value: msg_expr, span: sp)
+        val panic_call = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("panic"), span: sp), [panic_arg]), span: sp)
+        val then_block = Block(stmts: [Stmt(kind: StmtKind.Expr(panic_call), span: sp)], span: sp)
+        Some(Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.If(cond_expr, then_block, None), span: sp)), span: sp))
+
     me strip_discarded_string_interps(s: Stmt) -> Stmt:
         """Docstring guard: a bare string-literal expression STATEMENT whose
         value is DISCARDED (non-tail position in a value block, any position
@@ -99,6 +353,8 @@ impl HirLowering:
                 self.strip_discarded_string_interps(b.stmts[stmt_idx])
             else:
                 b.stmts[stmt_idx]
+            if val ea_guard = self._maybe_emit_empty_accessor_guard(src_stmt, b.stmts, stmt_idx + 1):
+                stmts = stmts.push(self.lower_hir_stmt(ea_guard))
             # Preserve the typed, fresh return for the common value-tail path.
             # lower_hir_stmt_multi returns [HirStmt]; re-indexing its sole
             # element erases the enum payload to ANY in the Stage-3 compiler,
@@ -314,6 +570,8 @@ impl HirLowering:
             # string statement at ANY position is a docstring — strip its
             # interpolations (see strip_discarded_string_interps).
             val unit_stmt = self.strip_discarded_string_interps(b.stmts[stmt_idx])
+            if val ea_guard = self._maybe_emit_empty_accessor_guard(unit_stmt, b.stmts, stmt_idx + 1):
+                stmts = stmts.push(self.lower_hir_stmt(ea_guard))
             if self.hir_stmt_requires_multi_lowering(unit_stmt):
                 val lowered_list: [HirStmt] = self.lower_hir_stmt_multi(unit_stmt)
                 var li = 0
