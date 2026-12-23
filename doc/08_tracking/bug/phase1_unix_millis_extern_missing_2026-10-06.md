@@ -10,11 +10,15 @@ Canonical source d271c43add70ec11858433412d57fe73dadc4a65 passed all five prefli
 
 ## 2026-12-23: missing in the native link of Stage 2
 
-A program compiled by the admitted Stage 2 (source eefba6a212f, Cranelift) fails to link with `undefined symbol: rt_time_now_unix_millis`. The function is defined only in `src/runtime/runtime_core_host_services.c`, which that link does not include. `src/lib/nogc_async_mut/async_host/future.spl` was changed to use the microsecond clock. Remaining users in source:
+A program compiled by the admitted Stage 2 (source eefba6a212f, Cranelift) failed to link with `undefined symbol: rt_time_now_unix_millis`. The function, like `rt_time_millis`, is defined only in `src/runtime/runtime_core_host_services.c`, which the default list of C files lacked. 7db7a342452 added the file to that list later the same day, so the callers stay as they are.
 
-- `src/lib/nogc_sync_mut/sffi/system.spl:360` `time_now_unix_millis`, re-exported by `nogc_sync_mut/ffi`, `nogc_sync_mut/sffi` and `nogc_async_mut/sffi`; no caller in `src` or `examples` was found
-- `src/lib/gc_async_mut/gpu/browser_engine/script/js_compat.spl:511` (`Date.now`)
-- `src/compiler/70.backend/build_native_pipeline.spl:409`
-- `src/plugins/backend_llvm_lib/llvm_lib_translate.spl:398` only declares it
+| caller | use | unit wanted |
+|---|---|---|
+| `sffi/system.spl` `time_now_unix_millis`, `time_millis` | wrappers, no caller found in `src` or `examples` | ms |
+| `js_compat.spl` `js_date_now` | `Date.now` | Unix ms |
+| `build_native_pipeline.spl` `current_time_ms` | `compile_time_ms`, `link_time_ms`, texts that end in `ms` | ms |
+| `build_log.spl` `time_millis` | step duration | ms |
+| `incremental.spl` | `mtime_ms` | ms |
+| `layout_recorder.spl` | difference times 1000 | ms in, microseconds out |
 
-These three calls were found by reading and were not linked. Next: define the symbol beside `rt_time_now_unix_micros` in `runtime_native.c`, or make these callers divide the microsecond clock.
+The C function divides the Unix microsecond clock by 1000. No timeout, log stamp or file name is built from these functions. `clock_units.spl` compares the clocks in a native program, `js_compat_spec` in the interpreter.
