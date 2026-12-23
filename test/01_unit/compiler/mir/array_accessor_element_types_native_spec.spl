@@ -1,0 +1,61 @@
+# @req REQ-SSPEC-COMPILER
+"""
+`first`, `last`, `pop` and `remove` for every element type, in native code.
+
+A value of `u64?` holds its number in a box. `val k: u64 = xs.pop()` opened the
+option but not the box, so the program went on with an address.
+Row: native_u64_optional_payload_read_as_box_2026-12-24.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+struct ElementCase:
+    type_name: text
+    literals: [text]
+    zero: text
+    next: text
+    shown: [text]
+    shown_next: [text]
+
+fn numbers(type_name: text, suffix: text, shown: [text], shown_next: [text]) -> ElementCase:
+    ElementCase(type_name: type_name, literals: shown.map(\s: s + suffix), zero: "0" + suffix, next: "X + 1" + suffix,
+        shown: shown, shown_next: shown_next)
+
+fn output_of(c: ElementCase) -> text:
+    var source = file_read("test/fixtures/compiler/array_accessor_types/main.spl")
+    for x in ["n.first()", "n.last()", "n.pop()", "t3"]:
+        source = source.replace("NEXT({x})", c.next.replace("X", x))
+    source = source.replace("TYPE", c.type_name).replace("ONE", c.literals[0]).replace("TWO", c.literals[1])
+    native_program_output(source.replace("THREE", c.literals[2]).replace("ZERO", c.zero), "array_accessor_" + c.type_name)
+
+fn expected_of(c: ElementCase) -> text:
+    val a = c.shown[0]
+    val b = c.shown[1]
+    val z = c.shown[2]
+    val n = c.shown_next
+    "print {a} {z} {z} {a} 1\nbound {a} {z} {z} {a}\ntyped {a} {z} {z} {a} {z}\nnext {n[0]} {n[2]} {n[2]} {n[2]}\n" +
+        "default {a} {z} {z} {b}\noption {a} {a} {z} {b}\nif val {b}\nequal\nafter {a} {b} {a} 3\n"
+
+val CASES: [ElementCase] = [
+    numbers("i8", "i8", ["5", "-6", "-7"], ["6", "-5", "-6"]),
+    numbers("u8", "u8", ["5", "200", "250"], ["6", "201", "251"]),
+    numbers("i16", "i16", ["5", "-600", "-700"], ["6", "-599", "-699"]),
+    numbers("u16", "u16", ["5", "60000", "65000"], ["6", "60001", "65001"]),
+    numbers("i32", "i32", ["5", "-6", "-7"], ["6", "-5", "-6"]),
+    numbers("u32", "u32", ["5", "4000000000", "4100000000"], ["6", "4000000001", "4100000001"]),
+    numbers("i64", "", ["3", "-6", "4611686018427387904"], ["4", "-5", "4611686018427387905"]),
+    numbers("u64", "u64", ["3", "18446744073709551000", "9223372036854775809"], ["4", "18446744073709551001", "9223372036854775810"]),
+    ElementCase(type_name: "f32", literals: ["1.5f32", "2.5f32", "3.5f32"], zero: "0.0f32", next: "X + 1.0f32", shown: ["1.5", "2.5", "3.5"], shown_next: ["2.5", "3.5", "4.5"]),
+    ElementCase(type_name: "f64", literals: ["1.5", "2.5", "3.5"], zero: "0.0", next: "X + 1.0", shown: ["1.5", "2.5", "3.5"], shown_next: ["2.5", "3.5", "4.5"]),
+    ElementCase(type_name: "bool", literals: ["true", "false", "true"], zero: "false", next: "not X", shown: ["true", "false", "true"], shown_next: ["false", "true", "false"]),
+    ElementCase(type_name: "char", literals: ["'x'", "'y'", "'z'"], zero: "'0'", next: "X", shown: ["x", "y", "z"], shown_next: ["x", "y", "z"]),
+    ElementCase(type_name: "text", literals: ["\"x\"", "\"yy\"", "\"zzz\""], zero: "\"\"", next: "X + \"!\"", shown: ["x", "yy", "zzz"], shown_next: ["x!", "yy!", "zzz!"])
+]
+
+describe "native array accessors by element type":
+    if host_os() == "linux":
+        for c in CASES:
+            it "reads the value of a [{c.type_name}]":
+                expect(output_of(c)).to_equal(expected_of(c))
