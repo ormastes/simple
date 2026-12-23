@@ -142,8 +142,38 @@ function gradient(layer) {
 }
 function gradients(v) { if (v == null) return null; if (v.trim() === "none") return []; return splitTop(v, ",").map(gradient); }
 
+// ---- light layers: sheen, glint and caustic of a surface as flat integer records ----
+// The record is described at ThemeChromeSurface in src/lib/common/ui/theme_render_snapshot.spl. `strip` is the box the
+// image is painted in: { edge: 0 whole surface | 1 top | 2 bottom, left, right, height, opacity }.
+const LIGHT_WHOLE = { edge: 0, left: 0, right: 0, height: 0, opacity: 1000 };
+function lightLayers(value, sizes, positions, strip, say) {
+  const out = []; if (value == null || value.trim() === "none") return out;
+  const sz = splitTop(sizes || "auto", ",").map(s => s.trim()), ps = splitTop(positions || "0px 0px", ",").map(s => s.trim());
+  gradients(value).forEach((g, n) => {
+    const drop = why => say(`layer ${n}: ${why}; layer left out`);
+    if (g.error) return drop(g.error);
+    if (g.stops.some(s => s.rgba == null)) return drop("a stop colour is not resolved");
+    if (g.stops.every(s => s.rgba >>> 24 === 0)) return;                       // nothing to see
+    const inPx = g.stops.some(s => s.px >= 0);
+    if (g.stops.some(s => (inPx ? s.px : s.permille) < 0)) return drop("a stop without a position, or px and % mixed");
+    let rx = 0, ry = 0;
+    if (g.size && g.size !== "farthest-corner") { const m = /^(\d+)% (\d+)%$/.exec(g.size); if (!m) return drop(`radial size "${g.size}"`); rx = m[1] * 10; ry = m[2] * 10; }
+    if (g.cx_permille < 0 || g.cy_permille < 0) return drop("centre outside the box");
+    // The tile: full width, and in a strip either the full height or some px at the edge the strip lies on.
+    let height = strip.height; const size = sz[n % sz.length], pos = ps[n % ps.length];
+    if (size !== "auto" && size !== "100% 100%") {
+      const m = /^100% (\d+)px$/.exec(size); if (!m || strip.edge === 0) return drop(`background-size ${size}`);
+      height = Number(m[1]);
+      if (height !== strip.height && !(strip.edge === 1 ? /^0(px|%) 0(px|%)$/ : /^0(px|%) 100%$/).test(pos)) return drop(`background-position ${pos}`);
+    }
+    out.push(g.kind === "linear" ? 0 : g.shape === "circle" ? 1 : 2, g.kind === "linear" ? ((g.angle_deg % 360) + 360) % 360 : 0, g.cx_permille, g.cy_permille, rx, ry,
+      strip.edge, strip.left, strip.right, height, strip.opacity, inPx ? 1 : 0, g.stops.length, ...g.stops.flatMap(s => [s.rgba, inPx ? s.px : s.permille]));
+  });
+  return out;
+}
+
 // ---- the block: field names of ThemeDesktopChrome in src/lib/common/ui/theme_render_snapshot.spl ----
-const DEFAULT_SURFACE = () => ({ fill_rgba: 0, solid_rgba: 0, border_width_px: 0, border_rgba: 0, radius_px: 0, blur_px: 0, saturation_milli: 1000, shadows: [] });
+const DEFAULT_SURFACE = () => ({ fill_rgba: 0, solid_rgba: 0, border_width_px: 0, border_rgba: 0, radius_px: 0, blur_px: 0, saturation_milli: 1000, shadows: [], sheen: [], glint: [], caustic: [] });
 function chrome(id) {
   const pkg = loadPackage(id); pkg.rules = rules(pkg.composed);
   const notes = [];                                   // what the block cannot say or could not resolve
@@ -165,10 +195,24 @@ function chrome(id) {
   const sh = (field, v) => { const l = shadows(v == null ? "none" : v);   // no declaration is no shadow
    if (l == null) { notes.push(`${field}: shadow list not resolved, default kept`); return []; } return l.map(x => ({ offset_x_px: x.x, offset_y_px: x.y, blur_radius_px: x.blur, spread_radius_px: x.spread, rgba: x.rgba, inset: x.inset })); };
   const filt = (field, v) => { const f = backdrop(v); if (f == null) { notes.push(`${field}: backdrop filter not resolved, default kept`); return { blur: 0, saturation_milli: 1000 }; } if (f.other.length) notes.push(`${field}: ${f.other.join(" ")} has no field`); return f; };
+  // `state` is the selector of a state of the surface (focused, idle); what it declares wins over the plain selector.
+  const lights3 = (field, sel, state) => {
+    const of = suffix => ({ ...D(sel + suffix), ...(state ? D(state + suffix) : {}) });
+    const say = m => notes.push(`${field} ${m}`);
+    const strip = d => {
+      const top = px(R(d, "top")), bottom = px(R(d, "bottom")), o = R(d, "opacity");
+      const r = { edge: top === 0 ? 1 : bottom === 0 ? 2 : 0, left: px(R(d, "left")), right: px(R(d, "right")), height: px(R(d, "height")), opacity: o == null ? 1000 : Math.round(parseFloat(o) * 1000) };
+      return r.edge && r.left >= 0 && r.right >= 0 && r.left != null && r.right != null && r.height > 0 ? r : null; };
+    const line = (name, suffix) => { const d = of(suffix), v = R(d, "background-image"); if (v == null || v === "none") return [];
+      const st = strip(d); if (!st) { say(`${name}: not a strip at the top or bottom edge; left out`); return []; }
+      return lightLayers(v, R(d, "background-size"), R(d, "background-position"), st, m => say(`${name} ${m}`)); };
+    const own = of("");
+    return { sheen: lightLayers(R(own, "background-image"), R(own, "background-size"), R(own, "background-position"), LIGHT_WHOLE, m => say(`sheen ${m}`)),
+      glint: line("glint", "::before"), caustic: line("caustic", "::after") }; };
   const surface = (field, d, solid, over) => { const f = filt(field + " backdrop filter", (over && over.filter) || R(d, "backdrop-filter") || "none"); return {
     fill_rgba: col(field + " fill", R(d, "background-color")), solid_rgba: solid,
     border_width_px: num(field + " border width", px(R(d, "border-width"))), border_rgba: col(field + " border colour", (over && over.border) || R(d, "border-color")),
-    radius_px: num(field + " radius", px(R(d, "border-radius"))), blur_px: f.blur, saturation_milli: f.saturation_milli, shadows: sh(field + " shadows", (over && over.shadow) || R(d, "box-shadow")) }; };
+    radius_px: num(field + " radius", px(R(d, "border-radius"))), blur_px: f.blur, saturation_milli: f.saturation_milli, shadows: sh(field + " shadows", (over && over.shadow) || R(d, "box-shadow")), sheen: [], glint: [], caustic: [] }; };
 
   // wallpaper, topmost first
   for (const name of ["--ui-desktop-backdrop-after", "--app-background-image"]) {
@@ -190,7 +234,9 @@ function chrome(id) {
   const win = D(".wm-window"), winF = D(".wm-window.focused");
   block.window_idle = surface("window idle", win, solid);
   block.window_focused = surface("window focused", win, solid, { border: R(winF, "border-color"), shadow: R(winF, "box-shadow") });
-  const img = R(win, "background-image"); if (img && img !== "none") notes.push("window sheen (background-image of .wm-window) is a gradient image and has no field");
+  const IDLE = ".wm-window:not(.focused):not(.focus-acquired)";
+  Object.assign(block.window_idle, lights3("window idle", ".wm-window", IDLE));
+  Object.assign(block.window_focused, lights3("window focused", ".wm-window", ".wm-window.focused"));
 
   const tb = D(".wm-titlebar");
   block.title_height_px = num("title height", px(R(tb, "min-height")));
@@ -198,6 +244,9 @@ function chrome(id) {
   block.title_pad_right_px = num("title padding right", px(R(tb, "padding-right")));
   block.title_gap_px = num("title gap", px(R(tb, "gap")));
   block.title_separator_rgba = tb["border-bottom-color"] ? col("title separator", R(tb, "border-bottom-color")) : 0;
+  // A family may light the title strip of the focused window instead of the whole window: the padding box of the strip.
+  if (!block.window_focused.sheen.length) { const d = D(".wm-window.focused > .wm-titlebar"); const height = block.title_height_px - (px(R(tb, "border-bottom-width")) || 0);
+    block.window_focused.sheen = lightLayers(R(d, "background-image"), R(d, "background-size"), R(d, "background-position"), { edge: 1, left: 0, right: 0, height, opacity: 1000 }, m => notes.push("title strip sheen " + m)); }
   block.title_icon_px = num("title icon size", px(R(D(".wm-titlebar-icon"), "width")));
   block.title_icon_fill_rgba = col("title icon fill", R(D(".wm-round-icon"), "background-color"));
   block.icon_radius_px = num("icon radius", px(R(D(".wm-round-icon"), "border-radius")));
@@ -207,8 +256,8 @@ function chrome(id) {
   block.button_height_px = num("button height", px(R(btn, "height")));
   block.button_gap_px = num("button gap", px(R(lights, "gap")));
   block.button = surface("button", btn, 0);
-  const bimg = R(btn, "background-image"); if (bimg && bimg !== "none") notes.push("button highlight (background-image of the window buttons) is a gradient image and has no field");
-  if (lights["background-color"] || lights["border-width"] || lights["border-radius"]) block.button_group = surface("button group", lights, 0);
+  Object.assign(block.button, lights3("button", ".wm-traffic-lights button"));
+  if (lights["background-color"] || lights["border-width"] || lights["border-radius"]) block.button_group = { ...surface("button group", lights, 0), ...lights3("button group", ".wm-traffic-lights") };
   block.button_glyph_rgba = col("button glyph colour", R(glyph, "color"));
   { const o = R(D(".wm-window:not(.focused):not(.focus-acquired) .wm-traffic-lights button::after"), "opacity"); block.button_glyph_idle_opacity_milli = o != null && /^\d*\.?\d+$/.test(o) ? Math.round(parseFloat(o) * 1000) : num("button glyph idle opacity", null, 1000); }
 
@@ -222,7 +271,7 @@ function chrome(id) {
   if (new Set(["padding-top", "padding-right", "padding-bottom", "padding-left"].map(k => R(body, k))).size > 1) notes.push("content padding differs per side; the left one is used");
 
   const top = D(".wm-top-menu-bar"), topItem = D(".wm-top-menu-item");
-  block.bar = surface("bar", top, solid);
+  block.bar = { ...surface("bar", top, solid), ...lights3("bar", ".wm-top-menu-bar") };
   block.bar_left_px = num("bar left", px(T("--ui-top-menu-left")));
   block.bar_right_px = num("bar right", px(T("--ui-top-menu-right")));
   block.bar_top_px = num("bar top", px(T("--ui-top-menu-top")));
@@ -233,7 +282,7 @@ function chrome(id) {
   block.bar_font_size_px = num("bar font size", px(R(topItem, "font-size")));
 
   const dock = D("#wm-taskbar"), item = D(".wm-taskbar-item"), dotA = D(".wm-taskbar-item.running::after"), dotR = D(".wm-taskbar-item.running:not(.active)::after");
-  block.dock = surface("dock", dock, solid);
+  block.dock = { ...surface("dock", dock, solid), ...lights3("dock", "#wm-taskbar") };
   block.dock_bottom_px = num("dock bottom", px(T("--ui-taskbar-bottom")));
   block.dock_padding_x_px = num("dock padding x", px(R(dock, "padding-left")));
   block.dock_padding_y_px = num("dock padding y", px(R(dock, "padding-top")));

@@ -1639,3 +1639,22 @@ the need.
 5. Contrast sweep over all pages, then the comparison lane's pass.
 
 Not touched: `material`, the snapshots' hashes and the chrome block. The window manager draws no such buttons.
+
+### 17.22 Sheen, glint and caustic in the chrome block (2026-12-23)
+
+`ThemeChromeSurface` gets three lists: `sheen` (the image on the surface), `glint` (the line at the top edge) and
+`caustic` (the line at the bottom edge). They are read from the rules, not from the tokens by name:
+
+- `sheen` from `background-image` of the surface; for glass, which lights only the title strip of the focused window,
+  from `.wm-window.focused > .wm-titlebar`, as a strip without its separator line;
+- `glint` from `::before` and `caustic` from `::after`, with their insets, height, `background-size` and opacity;
+- the state rules count: an idle window has no sheen and half the glint, bars have the line without the glow.
+- `button.sheen` carries the highlight of the window buttons by the same rule.
+
+Each list is flat, `[i64]`, one record per layer, topmost first; the record is described at the class. A layer whose
+stops are all transparent (the glow of glass) is left out, and so is one the record cannot say;
+`snapshot_chrome.js --notes` names those. `theme_light_layers_count` checks a list and gives its number of layers, or
+-1; a reader draws nothing for -1. Wire version 2 carries one line per list and refuses a broken one. Version 2 is not
+in a release yet, so it grows in place; version 1 is unchanged.
+
+Not touched: the package CSS, `material`, both hashes, and the five themes without a chrome block.

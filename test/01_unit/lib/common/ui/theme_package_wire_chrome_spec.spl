@@ -1,5 +1,6 @@
 use std.spec.*
 use nogc_sync_mut.ui.theme_package.{theme_package_render_snapshot}
+use common.ui.theme_render_snapshot.{theme_light_layers_count}
 use common.ui.theme_package_wire.{
     theme_render_snapshot_wire_v1_encode,
     theme_render_snapshot_wire_v1_decode,
@@ -87,6 +88,85 @@ describe "Theme snapshot wire v2: semantic colours and desktop chrome":
         expect(theme_package_render_snapshot("glass_light").chrome.button_group.radius_px).to_equal(999)
         expect(theme_package_render_snapshot("liquid_light").chrome.button_group.radius_px).to_equal(0)
         expect(theme_package_render_snapshot("liquid_light").chrome.button.radius_px).to_equal(999)
+
+    it "carries sheen, glint and caustic of the liquid window from its own rules":
+        val liquid = theme_package_render_snapshot("liquid_light").chrome
+        # --ui-sheen: circle at 0% 0% with px stops, then an ellipse at 18% 0%
+        expect(theme_light_layers_count(liquid.window_focused.sheen)).to_equal(2)
+        expect(liquid.window_focused.sheen[0]).to_equal(1)
+        expect(liquid.window_focused.sheen[11]).to_equal(1)
+        expect(liquid.window_focused.sheen[16]).to_equal(110)
+        expect(liquid.window_focused.sheen[17]).to_equal(2)
+        expect(liquid.window_focused.sheen[19]).to_equal(180)
+        # the glint: a 1 px line 26 px from both sides at the top, and a 9 px glow
+        expect(theme_light_layers_count(liquid.window_focused.glint)).to_equal(2)
+        expect(liquid.window_focused.glint[1]).to_equal(90)
+        expect(liquid.window_focused.glint[6]).to_equal(1)
+        expect(liquid.window_focused.glint[7]).to_equal(26)
+        expect(liquid.window_focused.glint[9]).to_equal(1)
+        expect(liquid.window_focused.glint[12]).to_equal(4)
+        expect(liquid.window_focused.glint[25]).to_equal(260)
+        expect(liquid.window_focused.glint[30]).to_equal(9)
+        # the caustic: at the bottom edge, 12 px glow
+        expect(theme_light_layers_count(liquid.window_focused.caustic)).to_equal(2)
+        expect(liquid.window_focused.caustic[6]).to_equal(2)
+        expect(liquid.window_focused.caustic[15]).to_equal(2567596774)
+        expect(liquid.window_focused.caustic[28]).to_equal(12)
+
+    it "takes the sheen from an idle window and halves its glint":
+        val liquid = theme_package_render_snapshot("liquid_dark").chrome
+        expect(liquid.window_idle.sheen.len()).to_equal(0)
+        expect(liquid.window_focused.glint[10]).to_equal(1000)
+        expect(liquid.window_idle.glint[10]).to_equal(500)
+        expect(liquid.window_idle.caustic[10]).to_equal(1000)
+
+    it "gives bars the line only, without the glow":
+        val liquid = theme_package_render_snapshot("liquid_dark").chrome
+        expect(theme_light_layers_count(liquid.bar.glint)).to_equal(1)
+        expect(liquid.bar.glint[7]).to_equal(18)
+        expect(theme_light_layers_count(liquid.dock.caustic)).to_equal(1)
+        expect(theme_light_layers_count(liquid.dock.sheen)).to_equal(2)
+
+    it "lights the focused title strip of glass and gives glass no caustic":
+        val glass = theme_package_render_snapshot("glass_light").chrome
+        # 36 px strip without its 1 px separator
+        expect(theme_light_layers_count(glass.window_focused.sheen)).to_equal(1)
+        expect(glass.window_focused.sheen[6]).to_equal(1)
+        expect(glass.window_focused.sheen[9]).to_equal(35)
+        expect(glass.window_idle.sheen.len()).to_equal(0)
+        expect(glass.dock.sheen.len()).to_equal(0)
+        expect(theme_light_layers_count(glass.window_focused.glint)).to_equal(1)
+        expect(glass.window_focused.glint[7]).to_equal(12)
+        expect(glass.window_focused.caustic.len()).to_equal(0)
+        expect(glass.bar.caustic.len()).to_equal(0)
+        expect(theme_package_render_snapshot("aqua_dark").chrome.window_focused.sheen.len()).to_equal(0)
+
+    it "counts light layers and refuses a list that breaks the record":
+        val none: [i64] = []
+        val good: [i64] = [0, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 2, 4294967295, 0, 0, 1000]
+        val cut: [i64] = [0, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 2, 4294967295, 0, 0]
+        val kind: [i64] = [3, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 1, 0, 0]
+        val stopless: [i64] = [0, 90, 500, 500, 0, 0, 1, 12, 12, 1, 1000, 0, 0]
+        val negative: [i64] = [0, 90, 500, 500, 0, 0, 1, -1, 12, 1, 1000, 0, 1, 0, 0]
+        expect(theme_light_layers_count(none)).to_equal(0)
+        expect(theme_light_layers_count(good)).to_equal(1)
+        expect(theme_light_layers_count(cut)).to_equal(-1)
+        expect(theme_light_layers_count(kind)).to_equal(-1)
+        expect(theme_light_layers_count(stopless)).to_equal(-1)
+        expect(theme_light_layers_count(negative)).to_equal(-1)
+
+    it "round-trips the light layers and refuses a broken list on the wire":
+        val before = theme_package_render_snapshot("liquid_light")
+        val wire = theme_render_snapshot_wire_v2_encode(before).unwrap()
+        val after = theme_render_snapshot_wire_v2_decode(wire).unwrap()
+        expect(after.chrome.window_focused.sheen.len()).to_equal(before.chrome.window_focused.sheen.len())
+        expect(after.chrome.window_focused.glint[15]).to_equal(before.chrome.window_focused.glint[15])
+        expect(after.chrome.dock.caustic[15]).to_equal(before.chrome.dock.caustic[15])
+        expect(after.chrome.window_idle.sheen.len()).to_equal(0)
+        expect(theme_render_snapshot_wire_v2_encode(after).unwrap()).to_equal(wire)
+        val broken = wire.replace("chrome.window_focused.caustic=0,", "chrome.window_focused.caustic=9,")
+        expect(broken == wire).to_equal(false)
+        expect(theme_render_snapshot_wire_v2_decode(broken).is_err()).to_equal(true)
 
     it "leaves the material and its hash as they were":
         val snapshot = theme_package_render_snapshot("liquid_light")

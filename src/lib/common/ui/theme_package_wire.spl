@@ -5,7 +5,7 @@
 # or Unicode without becoming a framing delimiter. This module is common UI
 # code: it owns no cache, I/O, mutex, transaction candidate, or runtime extern.
 
-use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors, ThemeRenderSnapshot, ThemeGradientLayer, ThemeChromeSurface, ThemeDesktopChrome, theme_material_sha256}
+use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors, ThemeRenderSnapshot, ThemeGradientLayer, ThemeChromeSurface, ThemeDesktopChrome, theme_material_sha256, theme_light_layers_count}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.text_bytes.{bytes_to_text}
 use common.string_builder.{StringBuilder}
@@ -497,6 +497,27 @@ fn _theme_wire_parse_bounded_count(value: text, limit: i64, what: text) -> Resul
         return Err("theme wire: {what} count exceeds limit")
     Ok(count)
 
+fn _theme_wire_encode_lights(builder: StringBuilder, key: text, lights: [i64]) -> Result<(), text>:
+    # One line per list: the numbers with commas between them, "" for none.
+    if theme_light_layers_count(lights) < 0:
+        return Err("theme wire: light layers of {key} are malformed")
+    var items: [text] = []
+    for value in lights:
+        items.push("{value}")
+    builder.push(_theme_wire_field(key, items.join(",")))
+    Ok(())
+
+fn _theme_wire_decode_lights(lines: [text], index: i64, key: text) -> Result<[i64], text>:
+    val value = _theme_wire_required(lines, index, key)?
+    var lights: [i64] = []
+    if value != "":
+        for item in value.split(","):
+            val number = _theme_wire_parse_u32(item)?
+            lights.push(number.to_i64())
+    if theme_light_layers_count(lights) < 0:
+        return Err("theme wire: light layers of {key} are malformed")
+    Ok(lights)
+
 fn _theme_wire_encode_surface(builder: StringBuilder, prefix: text, surface: ThemeChromeSurface) -> Result<(), text>:
     if surface.shadows.len() > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_SHADOWS:
         return Err("theme wire: shadow count exceeds limit")
@@ -512,10 +533,13 @@ fn _theme_wire_encode_surface(builder: StringBuilder, prefix: text, surface: The
     for shadow in surface.shadows:
         _theme_wire_encode_shadow(builder, "{prefix}.shadow.{shadow_index}", shadow)
         shadow_index = shadow_index + 1
+    _theme_wire_encode_lights(builder, "{prefix}.sheen", surface.sheen)?
+    _theme_wire_encode_lights(builder, "{prefix}.glint", surface.glint)?
+    _theme_wire_encode_lights(builder, "{prefix}.caustic", surface.caustic)?
     Ok(())
 
 fn _theme_wire_surface_line_count(surface: ThemeChromeSurface) -> i64:
-    8 + 6 * surface.shadows.len()
+    11 + 6 * surface.shadows.len()
 
 fn _theme_wire_decode_surface(lines: [text], index: i64, prefix: text) -> Result<ThemeChromeSurface, text>:
     val fill_rgba = _theme_wire_parse_u32(_theme_wire_required(lines, index, "{prefix}.fill_rgba")?)?
@@ -533,7 +557,10 @@ fn _theme_wire_decode_surface(lines: [text], index: i64, prefix: text) -> Result
         shadows.push(_theme_wire_decode_shadow(lines, at, "{prefix}.shadow.{shadow_index}")?)
         at = at + 6
         shadow_index = shadow_index + 1
-    Ok(ThemeChromeSurface(fill_rgba: fill_rgba, solid_rgba: solid_rgba, border_width_px: border_width_px, border_rgba: border_rgba, radius_px: radius_px, blur_px: blur_px, saturation_milli: saturation_milli, shadows: shadows))
+    val sheen = _theme_wire_decode_lights(lines, at, "{prefix}.sheen")?
+    val glint = _theme_wire_decode_lights(lines, at + 1, "{prefix}.glint")?
+    val caustic = _theme_wire_decode_lights(lines, at + 2, "{prefix}.caustic")?
+    Ok(ThemeChromeSurface(fill_rgba: fill_rgba, solid_rgba: solid_rgba, border_width_px: border_width_px, border_rgba: border_rgba, radius_px: radius_px, blur_px: blur_px, saturation_milli: saturation_milli, shadows: shadows, sheen: sheen, glint: glint, caustic: caustic))
 
 fn _theme_wire_encode_gradient(builder: StringBuilder, prefix: text, layer: ThemeGradientLayer) -> Result<(), text>:
     if layer.colors.len() != layer.positions_permille.len():
