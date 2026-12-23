@@ -80,7 +80,7 @@ function renderTree(root, app) {
         const tag = { 1: "h1", 3: "h3" }[p("level")] || "h2";
         return `<${tag} class="widget-heading" id="${id}">${p("content") || p("label")}</${tag}>`;
       }
-      case "list": return `<ul class="widget-list" id="${id}">${items(n, "selected_index", -1, (c, i, on) => `<li class="list-item${on ? " selected" : ""}" id="ui_action_select_${id}_${i}" data-index="${i}" data-action="select_${id}_${i}">${on ? "\u25b8 " : ""}${prop(c, "label")}</li>`)}</ul>`;
+      case "list": return `<ul class="widget-list" id="${id}">${items(n, "selected_index", -1, (c, i, on) => `<li class="list-item${on ? " selected" : ""}" id="ui_action_select_${id}_${i}" data-index="${i}" data-action="select_${id}_${i}">${on ? '<span class="list-marker" aria-hidden="true">\u25b8 </span>' : ""}${prop(c, "label")}</li>`)}</ul>`;
       case "table": {
         const head = p("headers").split("|").map((h, i) => `<th id="ui_action_sort_col_${i}" data-action="sort_col_${i}">${h}</th>`).join("");
         const body = map(n, c => `<tr>${prop(c, "label").split("|").map(v => `<td>${v}</td>`).join("")}</tr>`);

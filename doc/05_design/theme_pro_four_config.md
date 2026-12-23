@@ -1640,7 +1640,140 @@ the need.
 
 Not touched: `material`, the snapshots' hashes and the chrome block. The window manager draws no such buttons.
 
-### 17.22 Sheen, glint and caustic in the chrome block (2026-12-23)
+### 17.22 Beauty review of 2026-12-23: what changed and why
+
+17.21 is built. Three of its rows changed against the design, each because a measured row failed:
+`--ui-button-outline-border` and `--ui-button-quiet-hover` have own values instead of aliases (edge on the bare
+shell was 2.4 to 2.8:1, text-button hover below 45 of 765), and pressed uses `--ui-button-quiet-pressed`, because
+in glass light the common pressed tint equals the hover tint. A pressed outline button takes the label colour on
+its edge; a pressed text-only button shows the outline edge.
+
+| Topic | Rule now | Check |
+|---|---|---|
+| Switch | "off" is never the stronger picture: thumb against track is at most 1.25 times that of "on"; light off tracks are light with a 3:1 edge and an edged thumb | `theme_beauty_check.js` |
+| Disabled | no box around a disabled toggle and its label; field and button keep an edge of 1.4 to 3:1 | same |
+| Pressed | every control names `:hover:active`; pressed differs from hover by at least 30 of 765 with the real pointer over the theme's own wallpaper (`--ui-chrome-pressed`, `--ui-selected-pressed`, `--ui-row-pressed`, `--ui-tab-pressed`) | same |
+| Selected tab | workspace tabs and bar tabs show their selected fill (a later rule of equal weight had reset it) | same, pressed rows |
+| Focus ring | complete in its first frame (`--ui-focus-transition` leaves box-shadow out) | same |
+| Press | liquid answers in 80 ms (was a 200 ms spring); the spring stays on release | same |
+| Exits | `--motion-exit` is 46 % opaque after 60 % of its time (was 77 % liquid, 84 % glass) | same |
+| Openings | window, dialog and liquid toast: opacity has its own keyframe (30 % liquid, 60 % glass), the transform runs the whole time | same |
+| Open card | a card on the wallpaper outside any shell has `--ui-card-open-rim` and `--ui-card-open-well`; they differ in glass dark only (edge 2.5:1 against the gallery wallpaper) | same |
+| Liquid material | button highlight without the 1 px top line; no accent line on context menu and toast; calmer `--ui-caustic` | pictures |
+| Toast | status bar and timer inset from the corner; the timer is neutral | pictures |
+| Tab pill | liquid: leading edge 220 ms ease-out, trailing edge the 450 ms spring; glass unchanged | `electron_bridge_dom_motion_test.js` |
+
+`motion_runtime.js` holds the same curves and durations as the CSS (driven mode); its test pins them.
+
+Round 4 took back two steps of round 1 after the motion judgement: the toggle halo is 5 px on hover and 7 px pressed again
+(the 3 px halo read as feedback that vanishes), and a hovered off switch keeps its own edge, so the edge changes only with the
+track. A pressed tab in the dark configs darkens like a pressed button. Items on a bar (menu bar, top menu, dock, rail) have
+`--ui-bar-hover-background`, the hover fill from before the plain button got a stronger one in the light configs.
+
+**A capture fault that looked like a design fault.** In the judging of rounds 2 and 3 the switch lost points for a hover halo that
+"pops off" 33 ms after the click. It never did. The comparison harness takes its motion strips in a shown window; while it
+plays the page in slow motion, the machine's real pointer can end the hover, and the halo is then missing from the later
+frames. Measured: strips of round 1 (3 px halo) show the halo at 33 and 150 ms, strips of round 4 (5 px halo) taken the same
+way show none, and a replay of the harness's own steps in a hidden window gives a hovered switch and a 5 px halo at every
+time, for the old and the new CSS. Motion strips for judging are therefore taken in a hidden window (same steps, same clock),
+and the tab indicator is frozen at the click: it runs in real time and can be over before the first frame on a busy machine.
+The smaller halo of round 1 was a weaker cue, but it was not the cause of that criticism.
+
+Not changed, by decision: the dark thumb of the liquid dark "on" switch (a variant picture exists), the glass light
+shell, pill fields beside the 14 px textarea, the side of the switch label.
+
+New CSS forms for the renderers: a keyframe at a percentage that names only some properties; two state
+pseudo-classes on one compound (`:hover:active`), also before `::before`; `justify-self: start`.
+
+### 17.23 Round 5: the faults of the first scoring on the locked sheet
+
+Both scorers' fault lists were merged and every claim checked against pixels before a change. Rows L1, L12, L18 and L19 of
+section 10 and four rows of 17.22 (openings, tab pill, pressed tab, toast timer) are replaced by this table.
+
+| Topic | Before | Now | Check |
+|---|---|---|---|
+| Pressed tab, dark configs | `rgba(0,0,0,0.30)` / `rgba(0,0,0,0.34)`: darker than the tray, read as "at rest" | a weaker tint than hover (`rgba(132,144,168,0.11)`, `rgba(255,255,255,0.045)`) with the control edge (`--ui-tab-pressed-border`); never darker than rest | `theme_beauty_check.js`, state check (pressed against hover at least 30 of 765) |
+| Tab hover and press, light configs | neutral grey | the accent as a tint: liquid light `rgba(8,88,200,0.10)` / `0.22`, glass light `rgba(68,80,208,0.14)` / `0.31` | contrast rows, state check |
+| Window and dialog opening | opacity 0 to 1 with an own keyframe; text behind showed through the text at 16 to 33 ms | no opacity: opaque from the first frame, only the transform moves (two-frame keyframes again) | `theme_beauty_check.js`, runtime test |
+| Tab pill, liquid | leading edge 220 ms ease-out, trailing edge the 450 ms spring; the trailing edge stood in the old label up to 150 ms | leading edge 150 ms ease-out, trailing edge the 200 ms press spring; the pill is up to 31 px wider at 16 to 33 ms and past the old label at 67 ms | runtime test |
+| Switch colours, liquid | 220 ms | 120 ms, so knob and track are not grey on grey for several frames | pictures |
+| Toast time bar | `width` 100 % to 0 %, left end inset, right end in the corner | inset alike at both ends, `transform: scaleX()` from the left end | `theme_beauty_check.js`, runtime test |
+| Command bar inside a surface | own side padding and transparent border: first control 4 to 5 px right of the content beside it | no side padding or border; a tray in a bar is centred on the line of the buttons | `theme_beauty_check.js` |
+| Button label | plain 700, outline and text 600 | 600; the primary button alone 700 | same |
+| Segmented control | 36 / 34 px beside buttons of 34 / 32 px | 34 / 32 px (segment 26 / 24 px high) | same |
+| Select arrow | two filled triangles | two strokes of a 5 px box each, the weight of the other icons | pictures |
+| Minimise and close | font glyphs, centre 3 px (liquid) and 2 px (glass) under the centre of the button | drawn like maximise (`--ui-minimize-glyph`, `--ui-close-glyph`, `--ui-close-glyph-on-error`), centred by their own size: offsets 0 and 0.5 px | `theme_beauty_check.js`; measured at 4x |
+| Inactive window | title as strong as the active one, selections in the accent | title weight 500 (glass also the dim colour; liquid keeps the full colour, the dim one fails 4.5:1 on its clear shell), selection in the neutral row tint | same |
+| Liquid dark well | `rgba(4,8,18,0.60)` | `rgba(4,8,18,0.46)`: the drop shows through; all contrast rows hold | `contrast.js` |
+| Glass dark floating surfaces | `rgba(34,37,46,0.92)`, the tone of a window | `rgba(41,45,56,0.94)`; lighter failed "body text on selected item" (7:1) | `contrast.js` |
+| Glass light active window | shadow level 3 | a 1 px ring `rgba(17,19,24,0.30)` and `0 18px 40px rgba(17,19,24,0.24)` | pictures; frame intervals unchanged |
+| Glass window content | 6 px under the title bar | 10 px | pictures |
+| Pressed plain button, dark configs | strong neutral edge on a dark fill, read as a text field | selection edge (`--ui-control-pressed-border`) | `theme_beauty_check.js` |
+
+Rule written down instead of a change, glass dark: lines and marks (focus ring, selected-row bar, checked radio, links) use
+the light accent `#9ba8ff` (`--ui-accent`); fills that carry a white symbol (primary button, checked box, switch track) use the deep accent
+`#4f5bd5` (`--ui-accent-cta`). A white symbol on the light accent would be 2.1:1 and the deep accent as a thin line on the dark shell 2.9:1.
+
+**Glass does not move under the pointer, on purpose.** Liquid is a soft body: a held title button shrinks to 94 %, a button
+to 96 %, a toggle mark to 92 %, a dock item rises 2 px on hover and settles when held. Glass is a rigid pane with a cut
+edge, and a pane neither dents nor lifts: no control of the glass family has a transform on hover or on press (plain,
+primary, outline and text buttons, title buttons, dock items, tabs, segments, toggles; the generated glass file holds no
+such declaration). Glass answers with fill and edge in the first frame instead, and the state check holds every pressed
+state at least 30 of 765 from its hover state over the real wallpaper. What moves in glass is only what changes place: the
+switch knob and the tab indicator slide rigidly in 160 ms, and a window, dialog or toast arrives by 6 to 8 px. A 1 px
+"push" of a pressed button was considered and left out: it would be the one deformation in a family whose identity is that
+it has none, and at 1 px it reads as a rendering jitter more than as an answer.
+
+Frame intervals of the desktop scene, three runs each, before and after (software raster on the measuring host, so an upper
+bound): idle, window drag and dialog opening have a median of 17.6 to 17.8 ms and a 95th percentile of 18.1 to 18.8 ms in all
+four configs on both sides; the dialog opening misses 0 to 1 display interval before and after.
+
+After the second scoring (both scorers at 94.5 or more for each config) the small faults that pixels confirmed were fixed:
+
+| Topic | Before | Now |
+|---|---|---|
+| Inactive window, document name | full text colour, stronger than the muted title (glass) | the title's muted colour |
+| Secondary text on the liquid shell | the text colour itself | `--ui-dim-on-shell` `#dde4f1` / `#1c2740`: the strongest step the clear shell carries at 4.5:1 over white, black and wallpaper |
+| Tool row under a title bar | 3 to 4 px to the first control, 9 to 10 px below it | 6 px body padding: 9 to 10 px above and below |
+| Outline and text button, glass light | neutral hover and press | accent tint `rgba(68,80,208,0.21)` / `0.36` |
+| Pressed plain button, dark configs | the common dark pressed fill, read as a text field | `--ui-button-pressed-background`, between rest and hover, with the selection edge; bar items and toggles keep the common fill |
+| Liquid menu | opacity 0 to 1 in 200 ms: its text over the page's lines at 33 ms | no opacity, scale only; glass keeps its 90 ms fade |
+| Liquid dark | well 0.46, floating surfaces `rgba(10,15,30,0.82)` | well 0.40, floating surfaces `rgba(20,27,48,0.84)` |
+
+Tabs and view switch are two controls, on purpose. `.widget-tabs` names sections of a page and is underlined in glass;
+`.widget-segmented-control` switches the view of one content and is a tray in both families. In liquid both are trays,
+because a pill is that family's selection mark everywhere.
+
+Struck after a check: "the tray sits lower than Share and Publish" (tray and both buttons measure the same top and bottom
+in all four configs); "a file name is cut at the pane edge without ellipsis" (the cell is as wide as its text, the name runs
+under the window in front); "no focus mark on the selected tab" (the picture page had set a class the themes do not use; a
+row of `theme_beauty_check.js` now holds the ring).
+
+**Gate G5: scales, a loud wallpaper, long strings, the opaque fallback.** Text contrast measured on the pictures, lowest run
+per config (liquid dark, liquid light, glass dark, glass light; need 4.5): loud generated wallpaper 6.38, 5.01, 5.54, 5.26;
+long strings over the worst backdrop 4.97, 4.69, 5.54, 4.84; opaque fallback 9.93, 5.68, 5.54, 6.36. Three faults were fixed:
+a long toast wraps at 480 px, a long context-menu entry ends with an ellipsis in a menu of at most 360 px, and in the opaque
+fallback a bar inside a surface has no fill of its own.
+
+Thin edges at fractional scales. A rounded 1 px edge is drawn anti-aliased, and above 1 and below 1.5 device pixels per px the
+sides that fall between device pixels are spread over two of them. Measured in a real window on every side of an unchecked box
+and a text field, weakest side against the surface outside it: 1.80 to 2.06:1 at 1.1, 1.25 and 1.33, against 2.90 to 3.23:1 at
+1, 1.5, 1.75, 1.9 and 2. The four configs therefore have a second edge value, `--ui-border-control-fractional`
+(`rgba(255,255,255,0.57)`, `rgba(10,20,40,0.77)`, `rgba(255,255,255,0.60)`, `rgba(17,19,24,0.85)`: the weakest that holds
+3:1 on every side, 3.03 to 3.13 at 1.25), taken by `--ui-border-control` inside
+`@media (min-resolution: 1.01dppx) and (max-resolution: 1.49dppx)`. At 1, 1.5 and 2 the query does not match and the pictures of
+the desktop scene are the same pixel for pixel. A renderer that does not know the resolution feature drops the block; the
+chrome model for the snapshots skips rules inside `@media`. `theme_edge_scale_check.js <scale>` holds both sides. An offscreen
+Electron page reports a device pixel ratio of 1 at every scale, so this check uses a real hidden window.
+Rendered glyph strokes do not lose at these scales: the strongest stroke level of each text run against its background rises
+from 1 to 1.25 to 1.5 in all four configs (small text, weakest run: 3.19, 4.13, 4.38 in liquid dark; 3.02, 3.36, 3.33 in glass
+dark; light configs 3.86 to 6.48).
+
+New CSS forms for the renderers in round 5: `transform: scaleX()` with `transform-origin: 0% 50%` in a keyframe; a
+`@media` with `min-resolution` and `max-resolution` in dppx (may be dropped whole); `linear-gradient` with four colour stops at 45deg and 135deg as a drawn stroke (select arrow, close glyph); `align-self:
+center` on a child of a bar. The keyframe with a property subset is now used by the liquid toast only.
+
+### 17.24 Sheen, glint and caustic in the chrome block (2026-12-23)
 
 `ThemeChromeSurface` gets three lists: `sheen` (the image on the surface), `glint` (the line at the top edge) and
 `caustic` (the line at the bottom edge). They are read from the rules, not from the tokens by name:
@@ -1659,7 +1792,7 @@ in a release yet, so it grows in place; version 1 is unchanged.
 
 Not touched: the package CSS, `material`, both hashes, and the five themes without a chrome block.
 
-### 17.23 Pointer states in the chrome block (2026-12-23)
+### 17.25 Pointer states in the chrome block (2026-12-23)
 
 `ThemeDesktopChrome` gets 28 fields for a hovered and a pressed window button and dock item: overlay colours of the
 buttons, the glyph colour of a hovered close button, fill and border of dock items (normal and active), scale and lift,
@@ -1675,4 +1808,5 @@ the shadow of a hovered active dock item, and duration and curve of the change, 
 - `snapshot_chrome.js --notes` names what the fields cannot say: other transforms, or a part whose duration or curve
   differs from the recorded one.
 
-The four generated snapshots do not have these fields yet; they are written once, from the frozen package CSS.
+The generated snapshots carry these fields, written once from the frozen package CSS. The glyph of a title button may be
+drawn as gradients instead of a letter; its colour is then the first stop that is not transparent.
