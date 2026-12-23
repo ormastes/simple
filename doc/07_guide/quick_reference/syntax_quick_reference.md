@@ -913,6 +913,14 @@ This excerpt illustrates a fallback across application fields.
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
 ```
 
+### `pop`, `first`, `last` and `get` on an Array
+
+They return `T?`. `val x = a.pop()` is `T?` when a test form (`??`, `.?`,
+`is_some`, `is_none`, `unwrap`, `if val`, `match Some`/`None`, `== nil`) names
+`x` anywhere in its scope, closures included; otherwise `x` is a `T`, and an
+empty array stops the program there with `pop on empty array`. An annotation
+always wins.
+
 ### Optional Equality — `T? == T` Is a Type Error (2026-12-09)
 
 An Optional is not its payload. Comparing a `T?` value with a bare `T`, with

@@ -1,0 +1,196 @@
+# Tracks: doc/08_tracking/bug/db/selfhosted_parser_bare_expect_statement_rejected_2026-12-23.sdn
+"""
+# The statement form `expect <expr>` parses in the pure-Simple frontend
+
+**Category:** Syntax / Self-hosted frontend parity
+
+`expect n > 2`, with no parentheses, was a parse error in the pure-Simple
+parser ("expected newline or ';' after statement, got Ident 'n'"), so a spec
+file that used it did not load on a self-hosted compiler. The seed accepts it
+(src/compiler_rust/parser/src/expressions/no_paren.rs) with these meanings:
+
+| written                    | means                        |
+|----------------------------|------------------------------|
+| `expect a == b`            | `expect(a == b)`             |
+| `expect not x`             | `expect(not x)`              |
+| `expect (a and b) == c`    | `expect((a and b) == c)`     |
+| `expect x to_equal y`      | `expect(x).to_equal(y)`      |
+| `expect(x) to_equal y`     | `expect(x).to_equal(y)`      |
+| `expect x to_be_true`      | `expect(x).to_be_true()`     |
+| `expect x to eq(1)`        | `expect(x).to(eq(1))`        |
+
+This spec drives the pure-Simple parser source directly (`parser_init` +
+`parse_statement`) and compares the tree of each bare form with the tree of
+its parenthesised form, so it does not depend on which binary hosts it.
+"""
+use std.spec.*
+use compiler.core.parser.{parser_init, parser_error_count, par_kind_get, parse_module, parser_has_errors}
+use compiler.core.parser_stmts.{parse_statement}
+use compiler.core.ast.{stmt_get_expr, expr_get_tag, expr_get_left, expr_get_right, expr_get_str, expr_get_int, expr_get_args}
+
+const TAG_BINARY = 7
+const TAG_UNARY = 8
+const TAG_CALL = 9
+const TAG_METHOD_CALL = 12
+const TOK_NEWLINE_KIND = 180
+
+fn shape(eid: i64) -> text:
+    if eid < 0:
+        return "_"
+    val tag = expr_get_tag(eid)
+    var out = "t" + str(tag) + ":" + expr_get_str(eid)
+    if tag == TAG_BINARY or tag == TAG_UNARY:
+        out = out + ":op" + str(expr_get_int(eid))
+    if tag >= TAG_BINARY and tag <= TAG_METHOD_CALL:
+        out = out + "<" + shape(expr_get_left(eid)) + "," + shape(expr_get_right(eid)) + ">"
+    val args = expr_get_args(eid)
+    if args.len() > 0:
+        out = out + "("
+        for a in args:
+            out = out + shape(a) + ";"
+        out = out + ")"
+    out
+
+fn tree_of(src: text) -> text:
+    parser_init(src + "\n")
+    val stmt = parse_statement()
+    if parser_error_count() > 0:
+        return "<parse error>"
+    # The statement must take the whole line: a parse that stops early
+    # would leave the rest of the assertion unread.
+    if par_kind_get() != TOK_NEWLINE_KIND:
+        return "<stops before the line end>"
+    shape(stmt_get_expr(stmt))
+
+fn refused(src: text) -> bool:
+    parser_init(src + "\n")
+    parse_statement()
+    parser_error_count() > 0
+
+fn module_parses(src: text) -> bool:
+    parse_module(src, "bare_expect_module_level.spl")
+    not parser_has_errors()
+
+fn stops_at_line_end(src: text) -> bool:
+    parser_init(src)
+    parse_statement()
+    parser_error_count() == 0 and par_kind_get() == TOK_NEWLINE_KIND
+
+describe "bare expect statement: the subject is one whole expression":
+    it "takes a comparison":
+        expect(tree_of("expect n > 2")).to_equal(tree_of("expect(n > 2)"))
+        expect(tree_of("expect a == b")).to_equal(tree_of("expect(a == b)"))
+        expect(tree_of("expect a != b + 1")).to_equal(tree_of("expect(a != b + 1)"))
+
+    it "takes a negation, and / or, a literal and a call chain":
+        expect(tree_of("expect not x")).to_equal(tree_of("expect(not x)"))
+        expect(tree_of("expect a and b or c")).to_equal(tree_of("expect(a and b or c)"))
+        expect(tree_of("expect true")).to_equal(tree_of("expect(true)"))
+        expect(tree_of("expect 1 + 1 == 2")).to_equal(tree_of("expect(1 + 1 == 2)"))
+        expect(tree_of("expect f(x).y == z")).to_equal(tree_of("expect(f(x).y == z)"))
+        expect(tree_of("expect r.is_ok()")).to_equal(tree_of("expect(r.is_ok())"))
+
+    it "is a call of expect with one argument":
+        expect(tree_of("expect n > 2")).to_start_with("t9:<t6:expect")
+
+    it "ends at the line end":
+        expect(stops_at_line_end("expect n > 2\nval y = 1\n")).to_equal(true)
+
+describe "bare expect statement: a comparison after a parenthesised subject":
+    it "belongs to the argument":
+        expect(tree_of("expect (a and b) == c")).to_equal(tree_of("expect((a and b) == c)"))
+        expect(tree_of("expect (n) >= 2")).to_equal(tree_of("expect((n) >= 2)"))
+
+    it "leaves a matcher chain on the call alone":
+        expect(tree_of("expect (s).to_contain(t)")).to_equal(tree_of("expect(s).to_contain(t)"))
+
+describe "bare expect statement: matcher words":
+    it "folds a matcher word and its argument into a method call":
+        expect(tree_of("expect x to_equal 3")).to_equal(tree_of("expect(x).to_equal(3)"))
+        expect(tree_of("expect f(x).y to_contain \"s\"")).to_equal(tree_of("expect(f(x).y).to_contain(\"s\")"))
+        expect(tree_of("expect x to_equal a + 1")).to_equal(tree_of("expect(x).to_equal(a + 1)"))
+
+    it "folds a matcher word after a parenthesised subject":
+        expect(tree_of("expect(x) to_equal 3")).to_equal(tree_of("expect(x).to_equal(3)"))
+
+    it "folds a matcher word that takes no argument":
+        expect(tree_of("expect x to_be_true")).to_equal(tree_of("expect(x).to_be_true()"))
+
+    it "folds to and not_to":
+        expect(tree_of("expect x to eq(42)")).to_equal(tree_of("expect(x).to(eq(42))"))
+        expect(tree_of("expect x not_to eq(42)")).to_equal(tree_of("expect(x).not_to(eq(42))"))
+        expect(tree_of("expect x to eq 42")).to_equal(tree_of("expect(x).to(eq(42))"))
+        expect(tree_of("expect x to eq \"s\"")).to_equal(tree_of("expect(x).to(eq(\"s\"))"))
+
+describe "bare expect statement: forms that keep their meaning":
+    it "keeps the parenthesised chain":
+        expect(tree_of("expect(x).to_equal(3)")).to_start_with("t12:to_equal")
+
+    it "keeps a name that only starts with expect":
+        expect(tree_of("expected(n)")).to_start_with("t9:<t6:expected")
+
+describe "bare expect statement: at module level":
+    it "parses outside a block too":
+        expect(module_parses("val n = 3\nexpect n > 2\nexpect n to_equal 3\nexpect (n) and true\n")).to_equal(true)
+
+describe "bare expect statement: a space before ( or [ makes the whole line the subject":
+    it "takes and / or / in after a parenthesised operand":
+        expect(tree_of("expect (a) and b")).to_equal(tree_of("expect((a) and b)"))
+        expect(tree_of("expect (a) or b")).to_equal(tree_of("expect((a) or b)"))
+        expect(tree_of("expect (a) in b")).to_equal(tree_of("expect((a) in b)"))
+        expect(tree_of("expect (a) == b and c == d")).to_equal(tree_of("expect((a) == b and c == d)"))
+
+    it "takes arithmetic, a method, an index and a call on the parenthesised operand":
+        expect(tree_of("expect (a + b) * 2 == c")).to_equal(tree_of("expect((a + b) * 2 == c)"))
+        expect(tree_of("expect (x).len() == 3")).to_equal(tree_of("expect((x).len() == 3)"))
+        expect(tree_of("expect (a)[0] == 1")).to_equal(tree_of("expect((a)[0] == 1)"))
+        expect(tree_of("expect (s).contains(\"z\")")).to_equal(tree_of("expect((s).contains(\"z\"))"))
+        expect(tree_of("expect (d.cb)(5) == 10")).to_equal(tree_of("expect((d.cb)(5) == 10)"))
+
+    it "takes a list literal":
+        expect(tree_of("expect [1, 2] == xs")).to_equal(tree_of("expect([1, 2] == xs)"))
+
+    it "keeps a matcher call that ends the subject as the assertion":
+        expect(tree_of("expect (x).to_equal(y)")).to_equal(tree_of("expect((x)).to_equal(y)"))
+        expect(tree_of("expect (s).to_contain(\"z\")")).to_equal(tree_of("expect((s)).to_contain(\"z\")"))
+        expect(tree_of("expect f(x).to_equal(3)")).to_equal(tree_of("expect(f(x)).to_equal(3)"))
+        expect(tree_of("expect (x) to_equal y")).to_equal(tree_of("expect((x)).to_equal(y)"))
+
+    it "does not take a method that only looks like a matcher":
+        expect(tree_of("expect t.to_string() == \"T\"")).to_equal(tree_of("expect(t.to_string() == \"T\")"))
+
+describe "bare expect statement: no space, the call comes first":
+    it "moves a comparison or in into the argument":
+        expect(tree_of("expect(a) == b")).to_equal(tree_of("expect(a == b)"))
+        expect(tree_of("expect(a) in xs")).to_equal(tree_of("expect(a in xs)"))
+        expect(tree_of("expect(a) not in xs")).to_equal(tree_of("expect(a not in xs)"))
+
+    it "refuses any other expression around the call":
+        expect(refused("expect(a) and b")).to_equal(true)
+        expect(refused("expect(a) or b")).to_equal(true)
+        expect(refused("expect(a) == b and c == d")).to_equal(true)
+        expect(refused("expect(a + b) * 2 == c")).to_equal(true)
+        expect(refused("expect(xs)[0] == 1")).to_equal(true)
+        expect(refused("expect(x).len() == 3")).to_equal(true)
+
+    it "accepts the call alone and a chain on it":
+        expect(refused("expect(a and b)")).to_equal(false)
+        expect(refused("expect(x).not.to_equal(3)")).to_equal(false)
+        expect(refused("expect(x).to_equal(a and b)")).to_equal(false)
+
+describe "bare expect statement: other places of the word":
+    it "reads a one-line body after a colon":
+        expect(module_parses("fn f(n: i64):\n    if n > 0: expect n > 2\n")).to_equal(true)
+        expect(module_parses("fn g(n: i64):\n    if n > 0: expect (n) and true\n")).to_equal(true)
+
+    it "leaves expect as an import name and inside another call alone":
+        expect(module_parses("use std.spec.{{expect}}\n")).to_equal(true)
+        expect(tree_of("check(expect(a) and b)")).to_start_with("t9:<t6:check")
+        expect(refused("val r = expect(a)")).to_equal(false)
+
+    it "refuses a line it cannot read to the end":
+        # The pure-Simple parser has no `a if b else c` expression (the seed
+        # has). The subject then ends at `if`; the line must be an error, not
+        # an assertion on `a` alone.
+        expect(tree_of("expect a if b else c")).to_equal("<stops before the line end>")
+        expect(module_parses("fn f(a: bool, b: bool, c: bool):\n    expect a if b else c\n")).to_equal(false)

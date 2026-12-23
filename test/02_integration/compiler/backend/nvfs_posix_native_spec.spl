@@ -1,0 +1,36 @@
+# @cover src/lib/nogc_sync_mut/fs_driver/nvfs_posix_driver.spl
+# @timeout_secs 1800
+"""
+# The NVFS driver works in native code
+
+Native part of stage2_nvfs_posix_driver_dbfs_namespace_and_lambda_slot_mir_2026-12-17:
+the module did not pass MIR lowering in Stage 2. The fixture does what
+nvfs_posix_driver_mir_repro_spec.spl does. The build takes about 10 minutes (rc.78, no cache, a busy host).
+The compiler is SIMPLE_NATIVE_COMPILER, else SIMPLE_TEST_BINARY, else the binary that runs the spec.
+The Rust bootstrap seed is not a native builder: with it the case fails and says so.
+"""
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+use std.io_runtime.{env_get_or, process_run_timeout, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+describe "The NVFS driver works in native code":
+    it "gives the right values in a native program":
+        val compiler = env_get_or("SIMPLE_NATIVE_COMPILER", env_get_or("SIMPLE_TEST_BINARY", self_exe_path() ?? ""))
+        val (_, version_err, version_code) = process_run_timeout("env", ["SIMPLE_RUST_SEED_WARNING=1", compiler, "--version"], 20000)
+        if version_code != 0 or version_err.contains("bootstrap seed"):
+            fail("no self-hosted compiler: '{compiler}' is the bootstrap seed or does not start; name one in SIMPLE_NATIVE_COMPILER")
+            return
+        val directory = "build/test/native_nvfs_posix_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        # The test runner exports itself as SIMPLE_BINARY; a build refuses another producer.
+        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_BINARY=" + compiler, compiler, "native-build", "--backend", "llvm", "--threads", "2", "--entry-closure", "--runtime-bundle", "core-c-bootstrap", "--entry", "test/fixtures/compiler/native_nvfs_posix/main.spl", "-o", output], 1700000)
+        if build_code != 0:
+            dir_remove_all(directory)
+            fail("build rc={build_code}\n{build_out}\n{build_err}")
+        val (out, _, code) = process_run_timeout("./" + output, [], 60000)
+        expect(dir_remove_all(directory)).to_equal(true)
+        expect(code).to_equal(0)
+        expect(out.contains("BAD")).to_equal(false)
+        expect(out.contains("ok 20\n")).to_equal(true)
+        expect(out.ends_with("NVFS bad=0\n")).to_equal(true)

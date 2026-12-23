@@ -1,0 +1,80 @@
+# Prevention spec for wm_drag_enlarges_window_below_minimum_size_2026-12-23.
+# Verifies that titlebar dragging clamps only the window's position to the
+# desktop work area without enlarging small windows to 160x120 or rewriting
+# dormant restore geometry.
+
+use std.spec.{describe, it, expect}
+use os.compositor.wm_action_applier.{
+    WmLifecycleWindowState,
+    WmPointerInteractionState,
+    wm_lifecycle_pointer_move,
+}
+
+fn _drag_state(window_id: i64, off_x: i32, off_y: i32) -> WmPointerInteractionState:
+    WmPointerInteractionState(
+        dragging: true, drag_window_id: window_id, drag_offset_x: off_x, drag_offset_y: off_y,
+        resizing: false, resize_window_id: 0, resize_start_x: 0, resize_start_y: 0,
+        resize_start_w: 0, resize_start_h: 0
+    )
+
+describe "WM titlebar drag preserves window size":
+    it "moves a 140x100 window without enlarging it to 160x120":
+        val win = WmLifecycleWindowState(
+            id: 1, owner_port: 1, title: "Small",
+            x: 100, y: 100, w: 140, h: 100,
+            content: "", process_id: 1, app_id: "/small",
+            minimized: false, focused: true
+        )
+        val res = wm_lifecycle_pointer_move([win], 2, 1024, 768, _drag_state(1, 20, 10), 220, 160)
+        expect(res.windows[0].x).to_equal(200)
+        expect(res.windows[0].y).to_equal(150)
+        expect(res.windows[0].w).to_equal(140)
+        expect(res.windows[0].h).to_equal(100)
+
+    it "clamps a 140x100 window inside work-area edges without resizing":
+        val win = WmLifecycleWindowState(
+            id: 2, owner_port: 1, title: "Small",
+            x: 100, y: 100, w: 140, h: 100,
+            content: "", process_id: 2, app_id: "/small",
+            minimized: false, focused: true
+        )
+        val drag = _drag_state(2, 20, 10)
+        val br = wm_lifecycle_pointer_move([win], 3, 1024, 768, drag, 1200, 900)
+        expect(br.windows[0].x).to_equal(884)
+        expect(br.windows[0].y).to_equal(612)
+        expect(br.windows[0].w).to_equal(140)
+        expect(br.windows[0].h).to_equal(100)
+        val tl = wm_lifecycle_pointer_move(br.windows, 3, 1024, 768, drag, -50, -50)
+        expect(tl.windows[0].x).to_equal(0)
+        expect(tl.windows[0].y).to_equal(48)
+        expect(tl.windows[0].w).to_equal(140)
+        expect(tl.windows[0].h).to_equal(100)
+
+    it "leaves dormant restore geometry untouched during a drag":
+        val win = WmLifecycleWindowState(
+            id: 3, owner_port: 1, title: "Restorable",
+            x: 120, y: 90, w: 140, h: 100,
+            content: "", process_id: 3, app_id: "/small",
+            minimized: false, focused: true,
+            maximized: false, restore_x: 12, restore_y: 20, restore_w: 130, restore_h: 90
+        )
+        val res = wm_lifecycle_pointer_move([win], 4, 1024, 768, _drag_state(3, 10, 10), 210, 150)
+        expect(res.windows[0].x).to_equal(200)
+        expect(res.windows[0].y).to_equal(140)
+        expect(res.windows[0].restore_x).to_equal(12)
+        expect(res.windows[0].restore_y).to_equal(20)
+        expect(res.windows[0].restore_w).to_equal(130)
+        expect(res.windows[0].restore_h).to_equal(90)
+
+    it "pins an oversized window to the top-left origin without mutating its size":
+        val win = WmLifecycleWindowState(
+            id: 4, owner_port: 1, title: "Wide",
+            x: 0, y: 48, w: 1200, h: 900,
+            content: "", process_id: 4, app_id: "/wide",
+            minimized: false, focused: true
+        )
+        val res = wm_lifecycle_pointer_move([win], 5, 1024, 768, _drag_state(4, 10, 10), 500, 400)
+        expect(res.windows[0].x).to_equal(0)
+        expect(res.windows[0].y).to_equal(48)
+        expect(res.windows[0].w).to_equal(1200)
+        expect(res.windows[0].h).to_equal(900)
