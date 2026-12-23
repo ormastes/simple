@@ -16,8 +16,11 @@
 # 8-byte header (it carries a manifest, or there is no object); otherwise
 # adoption re-encodes it from the object and checks the digest.
 #
-# Key (unit_action_key_v1 encoding): producer (compiler/runtime/bundle/lane +
-# the native-build arguments, i.e. target and options), module path, its full
+# Key (unit_action_key_v1 encoding): producer (unit_resume_producer_v1:
+# compiler/frontend identity, lane, the native-build arguments without the
+# thread-count flags, the object cache's producer identity, and the module
+# environment fingerprint, so SIMPLE_NATIVE_CPU and the other codegen
+# variables move it), module path, its full
 # source digest, the full-content stamp of every loaded source, and the
 # interface fingerprint of the closure (the MIR ledger identity). Any edit in
 # the closure is therefore a miss; narrowing that to a module's own imports
@@ -28,9 +31,10 @@
 # still is the bytes its capsule receipt names
 # (native_mir_shard_sidecar_reason_v1, the check the ledger resume uses); an
 # object published without a capsule must hash to the digest the record took
-# when it was filed (the P-E manifest rule). MIR
-# row first, HIR row second: a sweep that dies between them leaves a row a
-# later unit picks normally and then finds already claimed in the MIR ledger.
+# when it was filed (the P-E manifest rule). The
+# sweep takes each row's `.pick` lease before it claims anything, so a row
+# another unit already picked is left to that unit
+# (unit_resume_adopt_row_v1 states the order and the crash case).
 # Anything else is not adopted and the unit builds it as before. When every
 # row is adoptable the last one in pick order is left to a normal unit, which
 # publishes the MIR inventory the link needs.
@@ -48,7 +52,11 @@ use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_deps_
     native_file_worker_hirkey_publish_v1, native_file_worker_source_path_record_v1}
 use compiler.driver.driver_unit_order_index_v1.{unit_order_index_stamp_v1, unit_order_row_sha256_v1}
 use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_sidecar_reason_v1,
-    native_mir_shard_adopt_row_v1}
+    native_mir_shard_adopt_row_v1, native_mir_shard_run_key_args_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_producer_v1}
+use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_snapshot_fingerprint_v1}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_take_v1, worker_unit_pick_release_v1}
+use std.env.variables.{env_list_checked}
 
 pub const UNIT_RESUME_ENV_V1: text = "SIMPLE_UNIT_RESUME"
 pub const UNIT_RESUME_DIR_ENV_V1: text = "SIMPLE_UNIT_RESUME_DIR"
@@ -71,6 +79,48 @@ pub struct UnitResumeRecordV1:
 
 # "" = off: explicit SIMPLE_UNIT_RESUME=0/false/off, no ledger root, or no
 # producer identity (an uncacheable compiler has none).
+# The unit-resume producer: everything outside the sources that can change an
+# object. `scope` + argv is the P-E incremental producer (compiler and
+# frontend identity, lane, flags) with the thread-count flags dropped as the
+# MIR run key drops them; `object_producer` is the object cache's producer
+# identity; `environment` is unit_resume_environment_v1. "" (resume off) when
+# any part is missing or not cacheable -- never a weaker key.
+pub fn unit_resume_producer_v1(scope: text, args: [text], object_producer: text, environment: text) -> text:
+    if scope == "" or environment == "" or object_producer == "":
+        return ""
+    if object_producer.starts_with("uncacheable") or object_producer.contains("unavailable"):
+        return ""
+    sha256_text("unit-resume-producer-v1\n" +
+        file_worker_inc_producer_v1(scope, native_mir_shard_run_key_args_v1(args)) + "\n" +
+        sha256_text(object_producer) + "\n" + environment)
+
+# Environment rows left out of the unit-resume key. Each either cannot change
+# an object or is covered by another key part:
+# - SIMPLE_SCV_INVENTORY_GENERATION, SIMPLE_SCV_SOURCE_INVENTORY_DIGEST: the
+#   snapshot generation counter and source inventory. The key holds every
+#   closure source's digest itself; the object witness drops the same two
+#   (native_build_ordinary_scv_environment_pair_from_snapshot_v1).
+# - SIMPLE_NATIVE_BUILD_THREADS: process count, as --threads.
+val UNIT_RESUME_ENVIRONMENT_DROPPED_V1: [text] = ["SIMPLE_SCV_INVENTORY_GENERATION",
+    "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_NATIVE_BUILD_THREADS"]
+
+# The module environment fingerprint (the allowlist the object cache and the
+# MIR run key use) of `snapshot` without the rows above. "" = unavailable.
+pub fn unit_resume_environment_v1(snapshot: [(text, text)]) -> text:
+    var kept: [(text, text)] = []
+    for pair in snapshot:
+        if not UNIT_RESUME_ENVIRONMENT_DROPPED_V1.contains(pair.0):
+            kept.push(pair)
+    val fingerprint = native_build_module_environment_snapshot_fingerprint_v1(kept)
+    if not fingerprint.valid:
+        return ""
+    fingerprint.digest
+
+pub fn unit_resume_environment_from_env_v1() -> text:
+    match env_list_checked():
+        case Err(_): ""
+        case Ok(snapshot): unit_resume_environment_v1(snapshot)
+
 pub fn unit_resume_dir_v1(switch_raw: text, ledger_root: text, producer: text) -> text:
     val switch = switch_raw.trim()
     if switch == "0" or switch == "false" or switch == "off":
@@ -265,13 +315,20 @@ fn _unit_resume_smf_source_v1(dir: text, record: UnitResumeRecordV1, mir_queue: 
         return ""
     source
 
-# 1 = adopted, 0 = left to a normal unit (its HIR row is already claimed, or
-# the SMF part cannot be reproduced; nothing was written), -1 = a ledger
-# refused a record after the claim (the build must fail). The HIR row is
-# claimed first: a unit claims a MIR row only for a module whose HIR row it
-# owns, so no other unit can be working on the row once that claim holds.
+# 1 = adopted, 0 = left to a normal unit (nothing was written), -1 = a ledger
+# refused a record after the HIR claim, or a lease could not be given back
+# (the build must fail).
+# Order: the row's `.pick` lease is taken first, under `owner` (the sweeping
+# unit), exactly as a unit pick takes it; a row another unit holds is skipped.
+# Then the HIR claim, the MIR row, and the HIR terminal last. A row left
+# unadopted has its lease released, so any unit can pick it. A unit that dies
+# between the claims exits non-zero and fails the build like any unit crash:
+# the HIR row has no terminal, so nothing can link it, and the per-pid ledger
+# is not reused; the completion record itself is untouched.
 pub fn unit_resume_adopt_row_v1(dir: text, record: UnitResumeRecordV1, hir_queue: text, mir_queue: text,
-        identity: text) -> i64:
+        identity: text, owner: text) -> i64:
+    if worker_unit_pick_take_v1(hir_queue, owner, record.path) != 1:
+        return 0
     var smf_source = ""
     if record.smf_digest != "":
         smf_source = _unit_resume_smf_source_v1(dir, record, mir_queue)
@@ -285,7 +342,11 @@ pub fn unit_resume_adopt_row_v1(dir: text, record: UnitResumeRecordV1, hir_queue
     if smf_source.ends_with(".smfpart.resume"):
         val _staged_dropped = file_delete(smf_source)
     if hir != 1:
-        return hir
+        # No usable SMF part, or the HIR claim was not taken: nothing is
+        # claimed, so give the lease back and leave the row to a unit.
+        if not worker_unit_pick_release_v1(hir_queue, owner, record.path):
+            return -1
+        return 0
     if mir != 1:
         return -1
     if not native_file_worker_deps_publish_v1(hir_queue, record.path, record.deps):
@@ -311,7 +372,7 @@ pub fn unit_resume_sweep_due_v1(dir: text, hir_queue: text, mir_queue: text, ide
 # `row_keys` are row-aligned, in pick order, one row per distinct path. Ok =
 # rows adopted. Err = a ledger refused a record after its claim.
 pub fn unit_resume_sweep_v1(dir: text, hir_queue: text, mir_queue: text, identity: text,
-        row_paths: [text], row_keys: [text], need_smf: bool) -> Result<i64, text>:
+        row_paths: [text], row_keys: [text], need_smf: bool, owner: text) -> Result<i64, text>:
     if row_paths.len() != row_keys.len():
         return Ok(0)
     var records: [UnitResumeRecordV1] = []
@@ -327,7 +388,7 @@ pub fn unit_resume_sweep_v1(dir: text, hir_queue: text, mir_queue: text, identit
     var adopted: i64 = 0
     at = 0
     while at < take:
-        val status = unit_resume_adopt_row_v1(dir, records[at], hir_queue, mir_queue, identity)
+        val status = unit_resume_adopt_row_v1(dir, records[at], hir_queue, mir_queue, identity, owner)
         if status < 0:
             return Err("unit resume: ledger refused the adopted row of {records[at].path}")
         adopted = adopted + status
@@ -340,7 +401,7 @@ pub fn unit_resume_sweep_v1(dir: text, hir_queue: text, mir_queue: text, identit
 # when a ledger refused a record after its claim.
 pub fn unit_order_resume_adopt_v1(dir: text, hir_queue: text, mir_queue: text, identity: text,
         paths: [text], contents: [text], roots: [text], library_mode: text, order: [i64],
-        need_smf: bool, precomputed_hashes: [text] = []) -> Result<i64, text>:
+        need_smf: bool, owner: text, precomputed_hashes: [text] = []) -> Result<i64, text>:
     if contents.len() != paths.len() or not unit_resume_sweep_due_v1(dir, hir_queue, mir_queue, identity):
         return Ok(0)
     val stamp = unit_order_index_stamp_v1(contents, roots, library_mode, precomputed_hashes)
@@ -353,7 +414,7 @@ pub fn unit_order_resume_adopt_v1(dir: text, hir_queue: text, mir_queue: text, i
             row_paths.push(paths[at])
             row_keys.push(unit_resume_key_v1(dir, paths[at],
                 unit_order_row_sha256_v1(contents, precomputed_hashes, at), stamp, identity))
-    unit_resume_sweep_v1(dir, hir_queue, mir_queue, identity, row_paths, row_keys, need_smf)
+    unit_resume_sweep_v1(dir, hir_queue, mir_queue, identity, row_paths, row_keys, need_smf, owner)
 
 # After the pick: note each picked row's key beside its HIR ledger row, for
 # the worker to file the completion record once the unit has passed.

@@ -43,7 +43,8 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_inputs_
 use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_dir_v1, unit_resume_key_v1,
     unit_resume_record_path_v1, unit_resume_record_parse_v1, unit_resume_record_publish_v1,
     unit_resume_record_load_v1, unit_resume_sweep_due_v1, unit_order_resume_adopt_v1,
-    unit_order_resume_note_picks_v1}
+    unit_order_resume_note_picks_v1,
+    unit_resume_producer_v1, unit_resume_environment_v1}
 
 fn ur_identity() -> text:
     "iface-fingerprint-a"
@@ -133,7 +134,7 @@ fn ur_job_one(root: text, dir: text, finished: [i64], kinds: [text], with_part: 
 fn ur_adopt(dir: text, hir_queue: text, mir_queue: text, identity: text, contents: [text],
         need_smf: bool) -> i64:
     val adopted = unit_order_resume_adopt_v1(dir, hir_queue, mir_queue, identity, ur_paths(), contents,
-        ["src"], "", [0, 1, 2], need_smf)
+        ["src"], "", [0, 1, 2], need_smf, "9/1~h9")
     if adopted.is_err():
         return -1
     adopted.unwrap()
@@ -331,3 +332,78 @@ describe "cross-job unit resume":
         assert_equal(ur_job_one(root_plain, dir_plain, [0, 1], ["capsule", "capsule"], false), 2)
         assert_equal(ur_adopt(dir_plain, ur_queue(root_plain, "queue-2"), ur_queue(root_plain, "mir-queue-2"),
             ur_identity(), ur_contents(), true), 0)
+
+    it "leaves a row another unit holds a pick lease on":
+        # @req REQ-SSPEC-COMPILER
+        step("job one finishes a and b; in job two unit B picks a before unit A sweeps")
+        val root = ur_root("lease")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1], ["capsule", "capsule"], false), 2)
+        val hir_queue = ur_queue(root, "queue-2")
+        val mir_queue = ur_queue(root, "mir-queue-2")
+        val b_pick = worker_unit_pick_v1(hir_queue, "1/2~h1", ur_paths(), [0], 1)
+        assert_equal(b_pick.unwrap(), ["src/ur/a.spl"])
+        step("A adopts b only; a keeps B's lease and has no claim in either ledger")
+        assert_equal(ur_adopt(dir, hir_queue, mir_queue, ur_identity(), ur_contents(), false), 1)
+        val a_base = "{hir_queue}/{sha256_text("src/ur/a.spl")}"
+        assert_false(file_exists("{a_base}.claim"))
+        assert_false(file_exists("{mir_queue}/{sha256_text("src.ur.a")}.claim"))
+        assert_equal(file_read("{a_base}.pick").split("\n")[0], "1/2~h1")
+        assert_true(file_exists("{hir_queue}/{sha256_text("src/ur/b.spl")}.terminal"))
+        step("B's unit completes its row; the last unit picks only c")
+        assert_true(ur_finish(dir, root, hir_queue, mir_queue, ur_identity(), ur_contents(), 0, "capsule", "PASS", false))
+        assert_equal(ur_pick(hir_queue), ["src/ur/c.spl"])
+
+    it "keys the record directory on the build environment":
+        # @req REQ-SSPEC-COMPILER
+        step("SIMPLE_NATIVE_CPU and SIMPLE_BOOTSTRAP_SKIP_MIR_OPT each move the producer")
+        val plain = unit_resume_environment_v1([("PATH", "/usr/bin")])
+        val v3 = unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_NATIVE_CPU", "x86-64-v3")])
+        val skip_opt = unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_BOOTSTRAP_SKIP_MIR_OPT", "1")])
+        assert_true(plain != "" and v3 != "" and skip_opt != "")
+        val args = ["native-build", "--entry", "main.spl", "-o", "out"]
+        val producer_plain = unit_resume_producer_v1("scope", args, "object-producer", plain)
+        val producer_v3 = unit_resume_producer_v1("scope", args, "object-producer", v3)
+        val producer_skip = unit_resume_producer_v1("scope", args, "object-producer", skip_opt)
+        assert_true(producer_plain != producer_v3)
+        assert_true(producer_plain != producer_skip)
+        assert_true(producer_v3 != producer_skip)
+        assert_true(producer_plain != unit_resume_producer_v1("scope", args, "object-producer-2", plain))
+        step("records filed under x86-64-v3 are not adopted by a build without it, or with MIR opt skipped")
+        val root = ur_root("env")
+        val dir_v3 = unit_resume_dir_v1("", root, producer_v3)
+        assert_equal(ur_job_one(root, dir_v3, [0, 1], ["capsule", "capsule"], false), 2)
+        assert_equal(ur_adopt(unit_resume_dir_v1("", root, producer_plain), ur_queue(root, "queue-2"),
+            ur_queue(root, "mir-queue-2"), ur_identity(), ur_contents(), false), 0)
+        assert_equal(ur_adopt(unit_resume_dir_v1("", root, producer_skip), ur_queue(root, "queue-3"),
+            ur_queue(root, "mir-queue-3"), ur_identity(), ur_contents(), false), 0)
+        assert_equal(ur_adopt(dir_v3, ur_queue(root, "queue-4"), ur_queue(root, "mir-queue-4"),
+            ur_identity(), ur_contents(), false), 2)
+
+    it "keeps the key across thread counts and snapshot generations":
+        # @req REQ-SSPEC-COMPILER
+        val env = unit_resume_environment_v1([("PATH", "/usr/bin")])
+        val base = unit_resume_producer_v1("scope", ["native-build", "--threads", "4", "-o", "out"], "object-producer", env)
+        assert_equal(unit_resume_producer_v1("scope", ["native-build", "--threads=2", "-o", "out"], "object-producer", env), base)
+        assert_equal(unit_resume_producer_v1("scope", ["native-build", "-j", "8", "-o", "out"], "object-producer", env), base)
+        assert_equal(unit_resume_producer_v1("scope", ["native-build", "-o", "out"], "object-producer", env), base)
+        assert_true(unit_resume_producer_v1("scope", ["native-build", "-o", "other"], "object-producer", env) != base)
+        assert_equal(unit_resume_environment_v1([("PATH", "/usr/bin"), ("SIMPLE_NATIVE_BUILD_THREADS", "4"),
+            ("SIMPLE_SCV_INVENTORY_GENERATION", "7"), ("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "abc")]), env)
+
+    it "turns resume off when the environment fingerprint is unavailable":
+        # @req REQ-SSPEC-COMPILER
+        step("a snapshot the fingerprint refuses gives no environment, no producer and no directory")
+        val refused = unit_resume_environment_v1([("PATH", "/usr/bin"), ("PATH", "/bin")])
+        assert_equal(refused, "")
+        val producer = unit_resume_producer_v1("scope", ["native-build"], "object-producer", refused)
+        assert_equal(producer, "")
+        assert_equal(unit_resume_producer_v1("scope", ["native-build"], "uncacheable:x", "env"), "")
+        assert_equal(unit_resume_producer_v1("", ["native-build"], "object-producer", "env"), "")
+        val root = ur_root("noenv")
+        assert_equal(unit_resume_dir_v1("", root, producer), "")
+        step("with no directory nothing is filed and nothing is adopted")
+        assert_equal(ur_job_one(root, "", [0, 1], ["capsule", "capsule"], false), 0)
+        assert_equal(ur_adopt("", ur_queue(root, "queue-2"), ur_queue(root, "mir-queue-2"),
+            ur_identity(), ur_contents(), false), 0)
+
