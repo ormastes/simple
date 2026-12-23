@@ -463,6 +463,9 @@ pub fn transform_placeholder_call_args_after_interpolation_known_present() -> ()
     one placeholder identifier exists. This avoids immediately rescanning the
     entire expression arena solely to rediscover the same boolean.
     """
+    placeholder_bind_all_calls(0)
+
+fn placeholder_bind_all_calls(start: i64) -> ():
     # Snapshot from this module's authoritative arena owner. A caller-facing
     # expr_count() can be a re-export/private copy under staged self-hosting and
     # is not a safe bound for indexing this module's expr_tag arrays.
@@ -488,30 +491,72 @@ pub fn transform_placeholder_call_args_after_interpolation_known_present() -> ()
         mark_placeholder_pattern_tree(arm_pattern_at(arm_index), initial_expr_count)
         arm_index = arm_index + 1
 
-    var eid = 0
-    while eid < initial_expr_count:
+    # Higher-order callees first: their one lambda captures the placeholders of
+    # nested ordinary calls. Then the rest, innermost first, although a call
+    # inside a template has a higher id than the call around the template.
+    placeholder_bind_calls_of(start, initial_expr_count, true)
+    placeholder_bind_calls_of(start, initial_expr_count, false)
+
+fn placeholder_bind_calls_of(start: i64, limit: i64, higher_order: bool) -> ():
+    var eid = start
+    while eid < limit:
         val tag = expr_owner_tag(eid)
         if not _ph_pattern_node_marks[eid] and (tag == EXPR_CALL or tag == EXPR_METHOD_CALL):
-            val old_args = expr_owner_args(eid)
-            val old_names = expr_get_arg_names(eid)
-            var new_args: [i64] = []
-            var changed = false
-            var arg_index = 0
-            while arg_index < old_args.len():
-                val old_arg = old_args[arg_index]
-                var new_arg = old_arg
-                if old_arg >= 0 and old_arg < initial_expr_count:
-                    # Existing shorthand already produced a lambda during
-                    # parsing. Do not traverse or wrap it a second time.
-                    if expr_owner_tag(old_arg) != EXPR_LAMBDA:
-                        new_arg = transform_placeholder_lambda(old_arg)
-                new_args.push(new_arg)
-                if new_arg != old_arg:
-                    changed = true
-                arg_index = arg_index + 1
-            if changed:
-                expr_call_args_set(eid, new_args, old_names)
+            if placeholder_call_is_higher_order(eid) == higher_order:
+                placeholder_bind_call_args(eid, false)
         eid = eid + 1
+
+fn placeholder_call_is_higher_order(eid: i64) -> bool:
+    if expr_owner_tag(eid) == EXPR_METHOD_CALL:
+        return placeholder_callee_name_is_higher_order(expr_owner_str(eid))
+    placeholder_callee_expr_is_higher_order(expr_owner_left(eid))
+
+fn placeholder_bind_call_args(eid: i64, in_higher_order_arg: bool) -> ():
+    """Turn the placeholder arguments of call `eid` into lambdas, nested calls
+    first (the rule of transform_placeholder_call_arg, for calls that were
+    parsed inside a template)."""
+    val higher_order = placeholder_call_is_higher_order(eid)
+    val old_args = expr_owner_args(eid)
+    var new_args: [i64] = []
+    var changed = false
+    for old_arg in old_args:
+        var new_arg = old_arg
+        # Existing shorthand already produced a lambda during parsing.
+        if old_arg >= 0 and expr_owner_tag(old_arg) != EXPR_LAMBDA and expr_has_placeholder(old_arg):
+            placeholder_bind_nested_calls(old_arg, in_higher_order_arg or higher_order)
+            if higher_order or not in_higher_order_arg:
+                new_arg = transform_placeholder_lambda(old_arg)
+        new_args.push(new_arg)
+        if new_arg != old_arg:
+            changed = true
+    if changed:
+        expr_call_args_set(eid, new_args, expr_get_arg_names(eid))
+
+fn placeholder_bind_nested_calls(eid: i64, in_higher_order_arg: bool) -> ():
+    """Bind the calls below `eid`; visits what detect_placeholder_mode visits."""
+    if eid < 0 or eid >= expr_owner_len():
+        return
+    val tag = expr_owner_tag(eid)
+    if tag == EXPR_IDENT or tag == EXPR_LAMBDA:
+        return
+    if tag == EXPR_CALL or tag == EXPR_METHOD_CALL:
+        placeholder_bind_nested_calls(expr_owner_left(eid), in_higher_order_arg)
+        placeholder_bind_call_args(eid, in_higher_order_arg)
+        return
+    if (tag == EXPR_BINARY or tag == EXPR_UNARY or tag == EXPR_FIELD_ACCESS or tag == EXPR_INDEX or
+            tag == EXPR_SLICE or tag == EXPR_IF or tag == EXPR_NULL_COALESCE or tag == EXPR_CAST or
+            tag == EXPR_SPREAD or tag == EXPR_MATCH):
+        placeholder_bind_nested_calls(expr_owner_left(eid), in_higher_order_arg)
+    if tag == EXPR_BINARY or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or tag == EXPR_NULL_COALESCE:
+        placeholder_bind_nested_calls(expr_owner_right(eid), in_higher_order_arg)
+    if tag == EXPR_SLICE or tag == EXPR_IF:
+        placeholder_bind_nested_calls(expr_owner_extra(eid), in_higher_order_arg)
+    if tag == EXPR_ARRAY_LIT or tag == EXPR_TUPLE or tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT:
+        for part in expr_owner_args(eid):
+            placeholder_bind_nested_calls(part, in_higher_order_arg)
+    if tag == EXPR_DICT_LIT:
+        for value in expr_owner_stmts(eid):
+            placeholder_bind_nested_calls(value, in_higher_order_arg)
 
 # ===== Count Placeholders (unnumbered mode) =====
 
@@ -945,11 +990,10 @@ fn replace_placeholders_fixed_slot(eid: i64, slot: i64) -> i64:
 # builds the FString parts inline, before its own transform runs.
 #
 # This second pass restores parity: run immediately after interpolation
-# expansion and transform exactly those call/method-call arguments that are
-# EXPR_INTERPOLATED_STRING and do contain placeholders. Arguments of calls
-# nested INSIDE an interpolation region (e.g. `self.map_type(_1.1)`) are not
-# interpolated strings, so they are left alone -- preserving the deliberate
-# suppression documented at the top of this file.
+# expansion with the same binding rule as the driver path. An argument of a call
+# nested INSIDE an interpolation region belongs to an enclosing higher-order
+# argument (`params.map("{self.map_type(_1.1)}")`); without one it becomes a
+# lambda itself (`print("{apply(_1 + 1, 4)}")`).
 
 fn expr_has_placeholder(eid: i64) -> bool:
     """True when `eid`'s subtree contains an unnumbered `_` or numbered `_N`
@@ -977,32 +1021,7 @@ fn transform_interpolated_placeholder_args(start_expr: i64) -> ():
     if not module_has_placeholder_ident(limit):
         return
     val prev = set_placeholder_transform_suppressed(false)
-    var idx = start_expr
-    while idx < limit:
-        val tag = expr_owner_tag(idx)
-        if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL):
-            val args = expr_owner_args(idx)
-            var new_args: [i64] = []
-            var changed = false
-            var i = 0
-            while i < args.len():
-                val a = args[i]
-                var out = a
-                if (a >= 0 and a < expr_owner_len() and
-                        expr_owner_tag(a) == EXPR_INTERPOLATED_STRING):
-                    _ph_has_unnumbered = false
-                    _ph_has_numbered = false
-                    _ph_max_number = 0
-                    detect_placeholder_mode(a)
-                    if (_ph_has_unnumbered or _ph_has_numbered):
-                        out = transform_placeholder_lambda(a)
-                        if out != a:
-                            changed = true
-                new_args.push(out)
-                i = i + 1
-            if changed:
-                expr_call_args_set(idx, new_args, expr_get_arg_names(idx))
-        idx = idx + 1
+    placeholder_bind_all_calls(start_expr)
     val _ = set_placeholder_transform_suppressed(prev)
 
 # ===== PlaceholderLambdaState snapshot (ParseContext stage 1) =====
