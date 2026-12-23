@@ -16,7 +16,7 @@
 
 use app.ui.web.wm_bridge.{WmBridge}
 use common.ui.window_scene.{SharedWmRect}
-use common.ui.wm_gesture.{WmGestureState, WmGestureStep, wm_gesture_idle, wm_gesture_begin, wm_gesture_step, wm_gesture_readout, wm_snap_zone_rect, wm_snap_zone_label, wm_snap_zone_hint}
+use common.ui.wm_gesture.{WmGestureState, WmGestureStep, wm_gesture_idle, wm_gesture_begin, wm_gesture_drag_rect, wm_gesture_step, wm_gesture_readout, wm_snap_zone_rect, wm_snap_zone_label, wm_snap_zone_hint}
 
 # One parsed `window_gesture` payload. Text fields are the JSON string bodies as
 # received (still escaped), so they can be echoed into reply JSON unchanged.
@@ -71,25 +71,103 @@ pub fn wm_gesture_held_rect(origin: SharedWmRect, target: SharedWmRect, outcome:
         WmCommitOutcome.SizeOnly: SharedWmRect(x: origin.x, y: origin.y, width: target.width, height: target.height)
         WmCommitOutcome.Refused: origin
 
+fn _gesture_surface_id(bridge: WmBridge, window_id: text) -> text:
+    if window_id == "":
+        return ""
+    if val Some(binding) = bridge.session.window_surfaces.for_surface(window_id):
+        return binding.surface_id
+    if val Some(binding) = bridge.session.window_surfaces.for_window(window_id):
+        return binding.surface_id
+    ""
+
+fn _gesture_window_known(bridge: WmBridge, window_id: text) -> bool:
+    _gesture_surface_id(bridge, window_id) != ""
+
+fn _gesture_prop(bridge: WmBridge, surface_id: text, key: text) -> text:
+    if surface_id == "":
+        return ""
+    match bridge.session.get_surface(surface_id):
+        case Some(tree): tree.root_node().get_prop(key)
+        case None: ""
+
+fn _gesture_set_prop(bridge: WmBridge, surface_id: text, key: text, value: text):
+    if surface_id == "":
+        return
+    match bridge.session.get_surface(surface_id):
+        case Some(tree):
+            val root_id = tree.root_node().id
+            val _ = bridge.session.set_surface_widget_prop(surface_id, root_id, key, value)
+        case None: ()
+
+fn _gesture_is_maximized(bridge: WmBridge, surface_id: text) -> bool:
+    _gesture_prop(bridge, surface_id, "maximized") == "true"
+
+fn _gesture_read_restore_rect(bridge: WmBridge, surface_id: text) -> SharedWmRect?:
+    if surface_id == "":
+        return None
+    match bridge.session.get_surface(surface_id):
+        case Some(tree):
+            val vals = tree.root_node().get_props(["restore_x", "restore_y", "restore_width", "restore_height"])
+            val rw = vals[2].parse_i32() ?? 0
+            val rh = vals[3].parse_i32() ?? 0
+            if rw <= 0 or rh <= 0:
+                return None
+            val rx = vals[0].parse_i32() ?? 0
+            val ry = vals[1].parse_i32() ?? 0
+            Some(SharedWmRect(x: rx, y: ry, width: rw, height: rh))
+        case None: None
+
+fn _gesture_save_restore_rect(bridge: WmBridge, surface_id: text, rect: SharedWmRect):
+    if rect.width <= 0 or rect.height <= 0:
+        return
+    _gesture_set_prop(bridge, surface_id, "restore_x", "{rect.x}")
+    _gesture_set_prop(bridge, surface_id, "restore_y", "{rect.y}")
+    _gesture_set_prop(bridge, surface_id, "restore_width", "{rect.width}")
+    _gesture_set_prop(bridge, surface_id, "restore_height", "{rect.height}")
+
+fn _gesture_clear_restore_rect(bridge: WmBridge, surface_id: text):
+    _gesture_set_prop(bridge, surface_id, "restore_x", "")
+    _gesture_set_prop(bridge, surface_id, "restore_y", "")
+    _gesture_set_prop(bridge, surface_id, "restore_width", "")
+    _gesture_set_prop(bridge, surface_id, "restore_height", "")
+
+fn _gesture_drag_restored_rect(bridge: WmBridge, surface_id: text, state: WmGestureState, x: i32, y: i32, desktop_w: i32, desktop_h: i32, fallback: SharedWmRect, zone: text) -> SharedWmRect:
+    if zone != "":
+        return fallback
+    if val Some(restore) = _gesture_read_restore_rect(bridge, surface_id):
+        val sized = SharedWmRect(x: state.origin.x, y: state.origin.y, width: restore.width, height: restore.height)
+        return wm_gesture_drag_rect(sized, x - state.start_x, y - state.start_y, desktop_w, desktop_h)
+    fallback
+
 # Commit the final rect and reply. Resize goes first: it carries the stricter
 # capability check, so a refusal normally leaves the window where it was. When
 # only one command is accepted, the client is told the rect the session holds.
-fn _gesture_commit(bridge: WmBridge, gesture: i32, state: WmGestureState, rect: SharedWmRect, zone: text, snap_rect: SharedWmRect) -> WmGestureReply:
+fn _gesture_commit(bridge: WmBridge, gesture: i32, state: WmGestureState, rect: SharedWmRect, zone: text, snap_rect: SharedWmRect, restore_drag: bool = false) -> WmGestureReply:
+    val surface_id = _gesture_surface_id(bridge, state.surface_id)
+    val was_maximized = _gesture_is_maximized(bridge, surface_id)
+    val saved_restore = _gesture_read_restore_rect(bridge, surface_id)
+    val restoring = restore_drag and state.kind == "drag" and zone == "" and saved_restore.is_some()
+    val commit_rect = rect
     val target = "\"window_id_hint\":\"{state.surface_id}\",\"source\":\"{state.source}\",\"snap_zone\":\"{zone}\""
-    val sizes = state.kind != "drag" or zone != ""
+    val sizes = state.kind != "drag" or zone != "" or restoring
     val places = state.kind != "resize" or state.direction.contains("w") or state.direction.contains("n")
-    val resized = sizes and bridge.handle_window_cmd("resize", "{{{target},\"w\":{rect.width},\"h\":{rect.height}}}").is_ok()
+    val resized = sizes and bridge.handle_window_cmd("resize", "{{{target},\"w\":{commit_rect.width},\"h\":{commit_rect.height}}}").is_ok()
     val refused = sizes and not resized
-    val moved = places and not refused and bridge.handle_window_cmd("move", "{{{target},\"x\":{rect.x},\"y\":{rect.y}}}").is_ok()
+    val moved = places and not refused and bridge.handle_window_cmd("move", "{{{target},\"x\":{commit_rect.x},\"y\":{commit_rect.y}}}").is_ok()
     if refused or (places and not moved):
         val outcome = if resized: WmCommitOutcome.SizeOnly else: WmCommitOutcome.Refused
-        return _gesture_cancel(gesture, state, wm_gesture_held_rect(state.origin, rect, outcome), true, "CAP_DENIED", resized)
-    WmGestureReply(payload: _gesture_payload("end", gesture, state, rect, true, zone, snap_rect), error: "", committed: true)
-
-fn _gesture_window_known(bridge: WmBridge, window_id: text) -> bool:
-    if window_id == "":
-        return false
-    bridge.session.window_surfaces.for_surface(window_id).is_some() or bridge.session.window_surfaces.for_window(window_id).is_some()
+        return _gesture_cancel(gesture, state, wm_gesture_held_rect(state.origin, commit_rect, outcome), true, "CAP_DENIED", resized)
+    if zone != "":
+        if saved_restore.is_none():
+            _gesture_save_restore_rect(bridge, surface_id, state.origin)
+        if was_maximized:
+            _gesture_set_prop(bridge, surface_id, "maximized", "false")
+    elif state.kind == "drag":
+        if was_maximized:
+            _gesture_set_prop(bridge, surface_id, "maximized", "false")
+        if restoring:
+            _gesture_clear_restore_rect(bridge, surface_id)
+    WmGestureReply(payload: _gesture_payload("end", gesture, state, commit_rect, true, zone, snap_rect), error: "", committed: true)
 
 pub fn wm_gesture_handle_event(bridge: WmBridge, mut lane: WmGestureLane, event: WmGestureEvent) -> WmGestureReply:
     """Handle one raw `window_gesture` payload."""
@@ -113,9 +191,13 @@ pub fn wm_gesture_handle_event(bridge: WmBridge, mut lane: WmGestureLane, event:
         val y = if lost: before.last_y else: event.y
         val step = wm_gesture_step(before, x, y, desktop_w, desktop_h, lost or kind == "pointer_up")
         lane.state = step.state
+        val effective_rect = if step.changed and before.kind == "drag":
+            _gesture_drag_restored_rect(bridge, _gesture_surface_id(bridge, before.surface_id), before, x, y, desktop_w, desktop_h, step.rect, step.snap_zone)
+        else:
+            step.rect
         if step.phase == "end" and step.changed:
-            return _gesture_commit(bridge, gesture, before, step.rect, step.snap_zone, step.snap_rect)
-        return WmGestureReply(payload: _gesture_payload(step.phase, gesture, before, step.rect, step.changed, step.snap_zone, step.snap_rect), error: "", committed: false)
+            return _gesture_commit(bridge, gesture, before, effective_rect, step.snap_zone, step.snap_rect, true)
+        return WmGestureReply(payload: _gesture_payload(step.phase, gesture, before, effective_rect, step.changed, step.snap_zone, step.snap_rect), error: "", committed: false)
 
     val window_id = event.window_id
     val placed = sized and event.window.width > 0 and event.window.height > 0
