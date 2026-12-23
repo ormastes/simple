@@ -3663,6 +3663,17 @@ impl MirLowering:
     fn local_is_untyped_list_v1(local_id: i64) -> bool:
         if val known = self.find_local_hir_type(local_id): self.hir_is_untyped_list_v1(known) else: false
 
+    fn literal_element_word_v1(local: LocalId) -> text:
+        """What a lowered element is, as far as its local tells."""
+        if self.local_is_str(local): return "text"
+        if self.local_is_runtime_array(local): return "array"
+        if val known = self.local_mir_type_of(local):
+            match known.kind:
+                case MirTypeKind.F64 | MirTypeKind.F32: return "float"
+                case MirTypeKind.Bool: return "bool"
+                case _: ()
+        "word"
+
     fn list_element_needs_type_v1(t: HirType) -> bool:
         """A tagged word tells its kind, but not the parts of a tuple or an option:
         a list that holds one is read by the type of its elements."""
@@ -3677,17 +3688,6 @@ impl MirLowering:
             match init.kind:
                 case HirExprKind.ArrayLit(elements, _): 
                     self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
-                    self.note_boxed_float_elements_v1(local.id)
-                case _: ()
-
-    me note_boxed_float_elements_v1(local_id: i64):
-        """`[1.5, 2.5]` in a `list` holds tagged words, not packed floats."""
-        if val known = self.find_local_hir_type(local_id):
-            match known.kind:
-                case HirTypeKind.Array(element, _):
-                    match element.kind:
-                        case HirTypeKind.Float(_): self.runtime_elem_value_type[local_id] = MirType.f64()
-                        case _: ()
                 case _: ()
 
     fn declared_list_target_v1(target: HirExpr) -> LocalId?:
@@ -3727,12 +3727,20 @@ impl MirLowering:
                         return
                     if known and hir_types_equal(current, stored):
                         return
-                    # The tuples of the literal stay readable, the new element does not.
-                    if self.inferred_array_elem_state[container.id] == 3 and self.list_element_needs_type_v1(current):
-                        return
+                    # The tuples or floats of the literal stay readable, the new element does not.
+                    if self.inferred_array_elem_state[container.id] == 3:
+                        match current.kind:
+                            case HirTypeKind.Float(_): return
+                            case _: ()
+                        if self.list_element_needs_type_v1(current):
+                            return
                     if not first:
                         self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
                         self.runtime_elem_value_type.remove(container.id)
+                        # Every element is a tagged word: the handle is the same, the read is not.
+                        var builder = self.builder
+                        builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
+                        self.builder = builder
                     self.inferred_array_elem_state[container.id] = 2
                 case _: ()
 

@@ -8272,6 +8272,8 @@ impl MirLowering:
         var complete_element_hir = true
         var observed_element_hir = false
         var shaped_element = false
+        var mixes_kinds = false
+        var first_word = ""
         # Bug (array-of-structs field misread): `pts[i].y` on
         # `[Point(x:1,y:2), Point(x:3,y:4)]` always read field 0 (x) no
         # matter which field name was requested, because reading an array
@@ -8383,14 +8385,19 @@ impl MirLowering:
                                     if self.symbols.symbol_name_scalar_raw(nv_sym.id) == "None": current_hir = HirType(kind: HirTypeKind.Nil, span: elem.span)
                                 case _: ()
                         case _: ()
+                    if self.list_element_needs_type_v1(current_hir): shaped_element = true
+                    # `-5` or a call has no type of its own; the lowered local shows its kind.
+                    val word = self.literal_element_word_v1(local)
                     if val slot = slot_element:
-                        # `-5` and `n + 1` carry no type, and are integers all the same.
                         match current_hir.kind:
                             case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
-                                if slot.kind == HirTypeKind.Any and self.builtin_numeric_expr_kind(elem) == 1:
-                                    current_hir = HirType(kind: HirTypeKind.Int(64, true), span: elem.span)
+                                if slot.kind == HirTypeKind.Any and word == "bool":
+                                    current_hir = HirType(kind: HirTypeKind.Bool, span: elem.span)
                             case _: ()
-                    if self.list_element_needs_type_v1(current_hir): shaped_element = true
+                    if operands.len() == 0:
+                        first_word = word
+                    elif word != first_word:
+                        mixes_kinds = true
                     match current_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                             complete_element_hir = false
@@ -8429,6 +8436,10 @@ impl MirLowering:
                                     inferred_element_hir = current_hir
                                 else:
                                     complete_element_hir = false
+                                    match (inferred_element_hir.kind, current_hir.kind):
+                                        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): ()
+                                        case (HirTypeKind.Named(_, _), HirTypeKind.Named(_, _)): ()
+                                        case _: mixes_kinds = true
                 val boxed = self.box_runtime_value(local)
                 operands = operands.push(self.aggregate_literal_operand(elem, local, boxed))
 
@@ -8443,20 +8454,14 @@ impl MirLowering:
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
-            elif slot.kind == HirTypeKind.Any and elements.len() > 0:
+            elif slot.kind == HirTypeKind.Any and mixes_kinds and not shaped_element:
                 # `[true, 1, "x"]` in a `list`: elements of any kind, not of the first one's.
-                # Elements of one kind keep it: a tuple or option is read by its type.
+                # Elements of one kind keep it, and a tuple or option is read by its type.
                 # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
-                if not complete_element_hir and not shaped_element:
-                    elem_type = MirType.i64()
-                    inferred_element_hir = slot
-                    observed_element_hir = true
-                    complete_element_hir = true
-                else:
-                    # A later store may be of another kind: the slot is a tagged word.
-                    match inferred_element_hir.kind:
-                        case HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Float(_) | HirTypeKind.Array(_, _): elem_type = MirType.i64()
-                        case _: ()
+                elem_type = MirType.i64()
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
             elif elements.len() > 0 and self.has_narrow_integer_elements(slot):
                 # `var a: [i32] = [1]` is an `[i32]`: a later `a = a + [wide]` wraps.
                 # An empty literal carries only the parser's placeholder type.

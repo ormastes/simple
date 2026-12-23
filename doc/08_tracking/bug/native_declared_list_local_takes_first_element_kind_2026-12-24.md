@@ -48,9 +48,12 @@ Spec: `test/01_unit/compiler/mir/list_declared_native_spec.spl`.
 **Still open (as on release):**
 
 - a tuple or option beside another kind in one list: `[(1, "a"), 5]` reads the tuple, `[5, (1, "a")]` prints an address for it.
+- a literal of another kind assigned in one branch only: after the `if` the list is read as the kind that stands last in the text.
+- a literal of mixed kinds inside another list, `[[1, "a"], [true, 2]]`, is still typed by its first element.
 - the kind changes later in the text than a read in the same loop (`while ..: print e[0]; e = ["w", i]`): the second round prints an address.
 - `var d: list = ints` (a typed array, also `[bool]`, `[u8]`), then `d.push("x")`: the elements are read as those of the source. A `[f64]` source refuses the push.
 - `val d: list = [1]`, then `val a: bool = d[0]` gives true; with a literal of several kinds it stops.
+- a store of another kind into, or another literal for, a list that began as `[1.5, 2.5]`: the elements are read as floats.
 - `val d: list = [1.5, 2]` gives 2 for `d[1]`; the interpreter makes a float array of it, 2.0.
 - a literal as a branch value (`val d: list = if c: [true, 1] else: ..`) and in an enum payload is typed by its first element.
 - an unannotated `val d = [1, "x", true]` has a row of its own, `native_unannotated_mixed_literal_takes_first_element_kind_2026-12-24`.
