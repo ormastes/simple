@@ -1,7 +1,9 @@
 # LLVM backend: aggregate slot layout on 32-bit targets
 
-- Status: **implemented, 2026-12-23,** with a boundary conversion for the ARM32
-  and x86_32 context code (section 11). The Cosmos image (section 6, step 6)
+- Status: **backend implemented, 2026-12-23.** The boundary conversion for the
+  ARM32 and x86_32 context code (section 11) belongs to `ormastes/simple-os`.
+  The frozen copy in `src/os` still has the old context files; section 12 says
+  why the backend does not wait for them. The Cosmos image (section 6, step 6)
   stays blocked and is tracked separately. Sections 1 to 9 are the design as
   written before the work; section 11 lists where the result differs.
 - Bug: [64-bit struct fields do not fit on 32-bit targets](../../../08_tracking/bug/llvm_32bit_target_i64_struct_field_one_word_2026-12-23.md).
@@ -460,9 +462,8 @@ Option 1 was taken. The agent coordinating this work chose it as an
 
 ## 11. Boundary conversion and remaining boundaries (2026-12-23)
 
-The boundary change and the backend change must land in the same release
-branch. The context files are changed in simple-os first and copied here
-byte for byte.
+The context files are changed in simple-os. This section describes them as they
+are there, not the frozen copy in `src/os`.
 
 **ARM32** (`K/arm32/context.spl`). A context crosses as 18 explicit 32-bit words
 in one 72-byte raw area. `switch` saves, reads the area back into `from_ctx`,
@@ -518,7 +519,9 @@ attribute. They are outside this change.
 - The harness is `test/fixtures/compiler/llvm_32bit_slots/run.shs`, not the
   script section 7 named as a candidate.
 
-**Evidence** (self-hosted compiler SHA-256 `20251b0064eb...`, LLVM 23.1.0)
+**Evidence** (self-hosted compiler SHA-256 `20251b0064eb...`, LLVM 23.1.0), as
+recorded by the session that made the change. Section 13 says what a second
+session repeated.
 
 | Check | Result |
 |---|---|
@@ -532,7 +535,7 @@ attribute. They are outside this change.
 
 x86_32 `context.spl` did not build with the kernel lane's flags before the change:
 its 526-file closure stops on unresolved names in unrelated files
-(`kernel/ipc/syscall_file.spl:167`, `syscall_ipc.spl:55`). KLX86
+(`kernel/ipc/syscall_file.spl:167`, `syscall_ipc.spl:55`).
 
 **Found and not changed.** A struct method named `create` is compiled without a
 receiver parameter, but a call through an instance still passes the receiver, so
@@ -544,3 +547,50 @@ order of the suspended mark against a real transfer on x86_32.
 
 **Still not verified:** products outside this repository; the `[S]` citations
 not listed above; hosted 32-bit targets and `Wasm32`, whose runtime was not read.
+
+## 12. Who reaches the old context files (2026-12-23)
+
+Searched: `ormastes/simple` at `3b44dd8cf2f` (`src/os`, `examples/09_embedded`,
+`src/runtime`, `src/lib/nogc_async_mut_noalloc`, `src/app`, `src/compiler`,
+`test`; Simple, C and assembly) and `ormastes/simple-os` main at `0cbe745`. This
+is a search of the text, not a run.
+
+| Code | Reached from |
+|---|---|
+| `Arm32ContextSwitch.switch`, `save_current`, `restore` | nothing. The type is a field of `Arm32Hal`; nothing calls `create_arm32_hal` |
+| `X86_32ContextSwitch.switch`, `save_fpu`, `restore_fpu` | `arch_adapt/x86_32/context.spl`, which nothing imports, and the hosted case in `x86_32_context_spec.spl`, where `switch` does nothing. `x86_32/user_entry.spl` imports the type and does not use it |
+| `rt_x86_32_context_switch` | besides the above, `rt_x86_32_context_roundtrip_probe` in C, which `initrd_fs_exec_probe_entry.spl` calls. It passes its own C structs |
+| `rt_arm32_context_roundtrip_probe` | `arm32/fs_exec_entry.spl`. It passes its own C struct |
+| `Rv32ContextSwitch` | nothing, and its three providers do not exist |
+| Struct or tuple by value in an `extern` | only functions written in Simple, or with no provider on a 32-bit target (`rt_rv32_sbi_call`) |
+
+So no kernel in either repository gives C or assembly a Simple context struct
+today, and the slot width changes no running kernel. A kernel that starts to use
+the frozen `context.spl` files with this backend would be wrong: SP and PC would
+be read from the upper halves of other fields.
+
+## 13. Repeated by a second session (2026-12-23)
+
+Host: linux_aarch64. "Without" is Stage 2 `c977f89e6f12...`, which lacks the
+change. "With" is `20251b0064eb...`. Neither compiler was admitted. The second one
+was built with the Rust seed from `76dfb979703` plus the then uncommitted edits;
+its compiler sources are taken to be those of `24f59a03b31`, because none of them
+is newer than the link. The commit that lands has not been built as a compiler.
+The two differ in more than this change.
+
+| Check | Without | With |
+|---|---|---|
+| Value test (`run.shs`), host | 51/51 | 51/51 |
+| Value test, ARM32 and RISC-V 32, raw and tagging allocator | does not compile | 51/51 in each of 4 runs |
+| LLVM IR for `aarch64`, `x86_64`, `riscv64`, 7 modules each | | 21 of 21 identical, with hashes and snapshot names replaced |
+| SimpleOS text and code point kernels, ARM32 and x86_32, `-kernel` boot | 4/4 | 4/4 |
+| `llvm_gep_element_width_spec.spl`, seed | 12/13 | 13/13 |
+| `llvm_struct_word_store_width_spec.spl`, seed | 4/5 | 5/5 |
+| `llvm_tagged_aggregate_field_spec.spl`, seed | 1/2 | 2/2 |
+
+For the specs, "without" is the merged branch with the two backend files of
+release/1.0.0. The case that fails in each is the one for a 32-bit target.
+
+The kernels show no regression; they also pass without the change, so they do not
+prove it. Not repeated: the ARM32 and x86_32 context cases, the kernel lane build
+of `context.spl` and the Cosmos build.
