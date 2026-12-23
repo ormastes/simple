@@ -143,3 +143,51 @@ inside the module. That is a redesign here, not a mechanical narrowing:
   at 2^24 entries, and about 0.4 GB with doubling slack.
 - All of the module's lowering scratch is held until the scope ends.
 - Not fatal since PR #10530.
+
+## 2026-12-23: the same scope is the worker's peak RSS (13-16 GiB), measured in bytes
+
+Release tool builds, compiler `f5572d77d16b…`, 64-unit batch workers. A
+passive 1 s sample of `/proc/PID/status` (VmRSS, VmHWM) for every
+`native_build_worker` process, matched against the build logs:
+
+| time | VmRSS | log |
+|---|---|---|
+| 18:21:29 | 5.6 GiB | `[mir] 950/1626 rss_mib=5489 ... module=...provider_metadata` (last progress line) |
+| 18:22:41 | 9.6 GiB | lowering `compiler.mir._MirLoweringExpr.expr_dispatch` |
+| 18:23:01 | 11.5 GiB | same module |
+| 18:23:23 | 13.9 GiB | same module |
+| 18:24:16 | 14.9 GiB (VmHWM 16.1 GiB) | same module |
+| 18:25:07 | 6.1 GiB | `[mir-slow] dt_ms=169453 module=compiler.mir._MirLoweringExpr.expr_dispatch` |
+
+- The peak belongs to MIR lowering of ONE module: +9.3 GiB over the 169 s that
+  `expr_dispatch` (12,849 lines; `lower_expr_impl` 2,226 lines,
+  `lower_binary_expr` 1,317 lines) takes, and all of it is returned within 8 s
+  of the module's end. That is the per-module scope opened at
+  `src/compiler/50.mir/_MirLowering/module_lowering.spl:3056`
+  (`lower_module_transient_scoped`): every allocation of every function in the
+  module is held until the module's scope ends.
+- The growth comes in bursts (2 GiB in 20 s, twice), which fits the two giant
+  functions rather than a per-function constant.
+- The log's own `rss_mib` cannot show it: `[mir] n/N rss_mib=` and
+  `[codegen] ... rss_mib=` are printed between modules, after the scope has
+  ended, which is why they read 2.6-5.5 GiB for a process whose VmHWM is
+  14-16 GiB.
+- The other long modules in the same logs are the same class:
+  `hir.generated.hir_codec` 175 s and 131 s, `switch_operators_calls` 145 s,
+  `method_calls_literals` 91 s, `returned_struct_free_v1` 71 s. The baseline
+  build_runner worker that reached VmHWM 14.0 GiB was at 4.5 GiB again by the
+  time staged codegen started.
+- Every other worker phase stayed below 5.6 GiB in these samples
+  (`mir_setup:struct_prescan` saws between 2.1 and 4.4 GiB).
+
+Consequence for scheduling: a worker is admitted against 4 GiB
+(`SIMPLE_MIR_SHARD_WORKER_KB=4194304`) and peaks at 3-4x that for a few
+minutes, only while one of about five modules is lowered. Two such modules in
+the same batch do not add up (the scope is per module), but two workers
+lowering them at once do.
+
+No code change was made for this: the reasons in "Why no code fix landed"
+still hold, and a mid-module cut could not be compiled or run (workers are
+compiled code and no compiler rebuild was available). What the measurement
+adds is the size and the place: the fix has to bound the scratch of a single
+very large function, not the module count.
