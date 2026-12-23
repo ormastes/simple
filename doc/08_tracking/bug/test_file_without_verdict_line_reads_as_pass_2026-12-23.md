@@ -1,6 +1,6 @@
 # A test file that ends early after a passed example reads as passed
 
-**Status:** open. Needs a completion marker from the self-hosted driver first.
+**Status:** open. Step 1 of 2 is done: the self-hosted driver prints the verdict line. Step 2 waits for a binary that has it.
 **Date:** 2026-12-23
 
 `test/fixtures/test_runner_single/passed_then_exit_spec.spl` has a passing example, then a top-level `exit(0)`, then a
@@ -14,12 +14,30 @@ so it exists and is clean when the file ends early. The driver prints `SPEC FILE
 and the runner does not ask for it when there is an evidence file (`has_evidence == 1` in `test_runner_single.spl` and
 `single_spec_exec.spl`).
 
-## Why it is not repaired by asking for the line
+## Step 1, done: the driver prints the line
+
+The self-hosted driver prints the verdict line after a spec file has run to its end, also when every example was skipped
+or one failed (`_cli_spec_run_verdict`, `src/app/io/_CliCommands/run_commands.spl`). An ordinary program prints none, and
+a file that stopped with an error prints none.
+
+`test/01_unit/app/io/cli_run_spec_verdict_line_spec.spl` runs the driver source with the Rust seed (21c05364c248, linux
+aarch64): 5 of 5, and 2 of 5 without the change. No self-hosted binary has shown the line yet.
+
+## Step 2, held: the runner asks for the line
+
+Commit 711caf09c5b, kept on `work/rel100-verdict-required-c21f`. Both copies of the rules (`test_runner_single.spl`,
+`single_spec_exec.spl`) fail a file with a clean evidence file and no line. With rc.78, or any binary without step 1, that
+fails every green file, so it must not land before such a binary is in use.
+
+**Condition for landing:** the next Phase 3 binary prints exactly one line on a green, on a red and on an all-skipped
+file. Until then a file that ends early stays a false pass.
+
+## Why the line was not required before
 
 The self-hosted interpreter prints no verdict line. rc.78 (sha256 737153014fed), `run` of the fixture above: the evidence
 file says 1 passed, 0 failed, and the output has no `SPEC FILE VERDICT:`. The text is not in the binary either; only the
 driver of the Rust seed prints it (`src/compiler_rust/driver/src/cli/basic.rs`). With the line required next to an
-evidence file, every green file with a self-hosted child would fail.
+evidence file, every green file with such a child fails.
 
 A consequence of the repair of `single_run_all_body_skips_reported_failed_2026-12-23`, which asks for the line before it
 calls a file skipped: a file whose examples are all skipped is reported as failed when the child is self-hosted
@@ -27,13 +45,3 @@ calls a file skipped: a file whose examples are all skipped is reported as faile
 
 In rc.78 the fixture itself stops with "unbound extern function: rt_exit", so the early end with code 0 was not seen
 there.
-
-## Done
-
-Without an evidence file and without the line, a file is neither skipped nor passed, in both copies of the rules.
-`body_skipped_daemon_result_spec.spl` holds the cases.
-
-## Next
-
-1. The self-hosted driver prints the verdict line after the file has run to its end.
-2. Both copies ask for the line when they use the evidence file. The fixture is the reproducer.
