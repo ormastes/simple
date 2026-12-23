@@ -71,7 +71,7 @@ shards and in `doc/07_guide/infra/tracking/platform_verification_checklist_1.0.0
 | `windows_production_dynamic_backend_provider_incomplete_2026-10-05` | Windows x86_64, Stage 4 (MSVC) |
 | `cross_target_link_no_runtime_2026_10_26` | Windows x86_64, Stage 4 (MSVC) |
 | `os_crypto_native_failures_2026_10_31` | Windows x86_64, Stage 4 (MSVC) |
-| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | Windows x86_64, no Simple build needed; macOS arm64, Stage 4 |
+| `compatibility_aliases_retained_unreachable_targets_2026-07-19` | Windows x86_64, Rust seed of Phase 1 (MSVC); macOS arm64, Stage 4 |
 | `phase2_candidate_native_smokes_access_violation_2026_11_02` | Windows x86_64, Stage 2 (mingw) |
 | `win32_process_observation_v4_unimplemented_hir_warmup_pool_refused_stage2_timeout_2026-12-16` | Windows x86_64, Stage 2 (mingw) |
 | `stage2_matrix_compiler_cli_build_exceeds_campaign_serial_nm_codegen_2026-12-14` | Windows x86_64, Stage 2 (mingw) |
@@ -136,5 +136,30 @@ Tree `39cc3f9b0eb`, debug build of `simple-compiler`. "Without the fix" means th
 - The first version of the reproducer named the tests wrongly, matched no test and failed on its own count check. The
   results above are from the corrected version, run after the source was restored.
 - The fault is only in Rust tests, and the close gate accepts only `_spec.spl` files, so the specs run `cargo test`.
+- Both specs ran uncommitted on `39cc3f9b0eb` and arrived unchanged in `864d946c5e9`. The copies made at 21:28:38, before
+  the runs in this table (21:33 to 21:40), and the committed files have the same sha256: `a67a6800b926fbb4` (reproducer) and
+  `1546afaca5b04a3f` (prevention).
 - Only the condition variable flake was shown to fail without its fix. The snapshot and ordinal tests pass in the
   prevention spec; their fixes were not reverted.
+
+### Corrections after review
+
+Tree `864d946c5e9` plus the two new fixture files.
+
+- `t32_directory_alias_snapshot_provider_missing_2026_10_12`: the native build log has `phase=smf_package state=failure
+  failed=1`. This phase writes a `.smf` copy to the build cache after the link. It does not touch the closure, which rests on
+  the source snapshot and on the built program. `compile --format=smf` of the same file gives the reason: `SMF part
+  lib.common.types: extracted empty code section`. Filed as `smf_package_refuses_module_without_code_2026-12-23`.
+- `windows_production_dynamic_backend_provider_incomplete_2026-10-05`: `native-build` accepts `--backend-plugin`; Stage 2 opens
+  the named file with `dlopen`. The Cranelift DLL also needs `--backend cranelift --runtime-bundle core-c-bootstrap`; without
+  the bundle the answer is `BUILD-MODE-E-CAPABILITY`. The condition now has one command for each DLL. No real DLL was loaded.
+- `compatibility_aliases_retained_unreachable_targets_2026-07-19`, Windows half:
+
+| Run on this host | Result |
+|---|---|
+| seed `native-build` of `compat_alias_main.spl`, `SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NO_STUB_FALLBACK=1` | `Generating 2 compatibility aliases`; prints `alias 42`; `nm` lists the live alias and target, not the dead ones |
+| Stage 2 `native-build` of the same file | refused: the `extern fn` is `declared but not implemented anywhere`. Only the Rust seed generates aliases |
+| the seed's two `x86_64-pc-windows-msvc` module objects, two aliases written as `stubs.rs` writes them, `lld-link -opt:ref` on Linux, no runtime | the dead alias and its target stay in the image |
+
+The last row predicts a failure on Windows; it is not a Windows run. The function sections of the seed objects are not
+COMDAT, so `lld-link` keeps the dead caller, and the caller pulls the alias out of its archive.
