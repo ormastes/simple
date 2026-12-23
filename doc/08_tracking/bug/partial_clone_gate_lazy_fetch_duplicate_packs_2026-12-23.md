@@ -59,3 +59,11 @@ missing commit starts a lazy fetch of it. It succeeds, so `published_line_fetch`
 ## Side finding
 `.git/objects/maintenance.lock` (0 bytes, dated the 29th of an earlier month)
 blocks automatic maintenance in the shared clone. Not removed.
+
+## Observed on one named fetch (2026-12-23 15:45)
+Pack list compared before and after `git fetch origin release/1.0.0` (haves sent):
+a 3.3 MB pack (798 objects, `.promisor` "<sha> refs/heads/release/1.0.0") and,
+2 s later, a 7.9 MB pack with an EMPTY `.promisor` (10670 objects).
+So a fetch does add a second, repacked pack (`index-pack --promisor`). The 200 MB
+size was not reproduced: it has been seen only after fetches by object id.
+That the gate line starts those is still not proven.
