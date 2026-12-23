@@ -1,5 +1,7 @@
 # A vanished provider with only consts, enums, traits or impls is not gated (2026-12-23)
 
+**Status:** VERIFICATION PENDING (P2)
+
 Bug id: `unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23` (shard: `db/unit_tldr_vanished_decl_only_provider_not_gated_2026-12-23.sdn`). Status: VERIFICATION PENDING.
 
 ## Fix (2026-12-23, `lane-a23`)
