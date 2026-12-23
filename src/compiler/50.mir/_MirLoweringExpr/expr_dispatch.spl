@@ -206,6 +206,11 @@ fn hir_expr_static_unsigned(e: HirExpr) -> bool:
         case _:
             false
 
+fn mir_type_is_narrow_unsigned_v1(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32: true
+        case _: false
+
 fn mir_narrow_unsigned_integer_common_type(left: MirType, right: MirType) -> MirType?:
     # Every narrow unsigned value fits in i64, as does every signed integer
     # type here. Promote without truncating the other operand. U64 is kept
@@ -9128,6 +9133,15 @@ impl MirLowering:
                             if val right_type = self.nil_compare_operand_hir_type(right, right_local):
                                 if self.binop_optional_text_depth_v1(right_type) == left_depth:
                                     return self.lower_optional_text_eq_v1(left_local, right_local, left_depth, eq_negate)
+                    # Optional records, arrays, tuples, and nested optionals
+                    # require presence check plus structural payload equality;
+                    # raw pointer comparison fails for equal Some(...) values.
+                    if val left_inner = self.optional_inner_eq_type_v1(left, left_local):
+                        if val right_inner = self.optional_inner_eq_type_v1(right, right_local):
+                            if hir_types_equal(left_inner, right_inner) and self.element_needs_typed_eq_v1(left_inner):
+                                return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
+                        elif right.kind == HirExprKind.NilLit and self.element_needs_typed_eq_v1(left_inner):
+                            return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
                 # Custom enum values are tagged runtime handles, so a
                 # raw backend Eq compares allocation addresses. Route
                 # only operands proven to share one declared enum type
@@ -10058,11 +10072,15 @@ impl MirLowering:
                     match op:
                         case Shl | Shr: result_type = left_binop_type
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor:
-                            if (right_binop_type_known and right_binop_type.kind == MirTypeKind.U64) or hir_is_plain_int_literal(right.kind):
+                            # A narrower unsigned value beside a u64 leaves it a
+                            # u64 (decision 22).
+                            # Bug: selfhosted_u64_beside_narrow_unsigned_signed_2026-12-23
+                            if (right_binop_type_known and (right_binop_type.kind == MirTypeKind.U64 or mir_type_is_narrow_unsigned_v1(right_binop_type))) or hir_is_plain_int_literal(right.kind):
                                 result_type = left_binop_type
                         case _: ()
-                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and hir_is_plain_int_literal(left.kind):
-                    # `1 + a`: a plain literal takes the type of the u64 beside it.
+                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and (hir_is_plain_int_literal(left.kind) or (left_binop_type_known and mir_type_is_narrow_unsigned_v1(left_binop_type))):
+                    # `1 + a`: a plain literal takes the type of the u64 beside
+                    # it, and so does a narrower unsigned value (`b + a`).
                     match op:
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor: result_type = right_binop_type
                         case _: ()
@@ -11433,6 +11451,27 @@ impl MirLowering:
                         match bare_left_type.kind:
                             case HirTypeKind.Named(_, _): nc_inner_opt = Some(bare_left_type)
                             case _: ()
+                var coalesce_erased_type_param: HirType? = None
+                if not coalesce_keep_optional_handle and coalesce_optional_fallback == None and not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local):
+                    if val nc_tp = nc_inner_opt:
+                        val nc_tp_name = self.erased_type_param_name_v1(nc_tp)
+                        var expr_allows_erased_tp = coalesce_missing_type
+                        if not coalesce_missing_type:
+                            if val expr_ann = expr_value.type_:
+                                if self.hir_type_is_bare_type_param(expr_ann):
+                                    expr_allows_erased_tp = true
+                        var right_is_concrete_scalar_or_text_lit = false
+                        match right.kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _):
+                                right_is_concrete_scalar_or_text_lit = true
+                            case HirExprKind.Unary(_, inner_u):
+                                match inner_u.kind:
+                                    case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _):
+                                        right_is_concrete_scalar_or_text_lit = true
+                                    case _: ()
+                            case _: ()
+                        if nc_tp_name != "" and self.current_rti_consumer_params.contains(nc_tp_name) and expr_allows_erased_tp and not right_is_concrete_scalar_or_text_lit:
+                            coalesce_erased_type_param = Some(nc_tp)
                 if val nc_inner_type = nc_inner_opt:
                     if not coalesce_keep_optional_handle:
                         # Bug (native_typed_array_text_element_destroyed_at_store,
@@ -11611,7 +11650,12 @@ impl MirLowering:
                             left_value = left_local
                 elif nc_presence_bit < 0:
                     left_value = self.option_payload_or_self(left_local)
-                    if self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
+                    if coalesce_erased_type_param != None:
+                        # Erased `T? ?? other` inside a generic body: the Some payload
+                        # is already a tagged RuntimeValue (`T` ABI), so keep it tagged
+                        # instead of decoding as i64 (bug native_generic_array_option_of_text_reads_handle_2026-12-23).
+                        ()
+                    elif self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                         left_value = self.decode_runtime_value(left_local, result_type)
                     elif self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
@@ -11717,9 +11761,12 @@ impl MirLowering:
                             else:
                                 right_value = right_local
                     else:
-                        val right_runtime = self.is_runtime_value_local(right_local.id)
-                        if right_runtime:
-                            right_value = self.decode_runtime_value(right_local, result_type)
+                        if coalesce_erased_type_param != None:
+                            right_value = self.box_runtime_value(right_local)
+                        else:
+                            val right_runtime = self.is_runtime_value_local(right_local.id)
+                            if right_runtime:
+                                right_value = self.decode_runtime_value(right_local, result_type)
                     b_right = self.builder
                     b_right.emit_copy(result_local, right_value)
                     b_right.terminate_goto(merge_block)
@@ -11782,6 +11829,9 @@ impl MirLowering:
                         # payload owner. Materialize it on the merged temp so
                         # field/match access keeps its owner.
                         self.remember_local_hir_type(result_local.id, default_owner, 0, 0)
+                if val erased_tp = coalesce_erased_type_param:
+                    self.mark_runtime_value_local(result_local.id)
+                    self.remember_local_hir_type(result_local.id, erased_tp, 0, 0)
                 if result_struct_name != "":
                     self.struct_value_syms[result_local.id] = result_struct_name
 

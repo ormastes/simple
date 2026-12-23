@@ -166,9 +166,10 @@ fn main() -> i64:
     val sv = s.pop()
     if sv != 7: return 4
 
-    var e2: [u8] = []
+    # An empty e2 stops here (decision 21): stop_pop_annotated.spl.
+    var e2: [u8] = [7u8]
     val o_expl: u8 = e2.pop()
-    val _ignore = o_expl
+    if o_expl != 7u8: return 5
     0
 "#;
     assert_eq!(run_jit(src), 0);

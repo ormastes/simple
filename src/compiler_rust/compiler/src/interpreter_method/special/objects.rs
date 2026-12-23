@@ -281,6 +281,7 @@ fn exec_static_method_candidates(
         return Ok(None);
     };
 
+    crate::interpreter::interpreter_call::reject_accessor_args(&method_def.name, &method_def.params, args, env, classes, enums)?;
     crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(&method_def.params, args)
         .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, method_def))?;
 
@@ -413,6 +414,7 @@ pub fn handle_constructor_methods(
                     method,
                     positional_values.len(),
                 )?;
+                crate::interpreter::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, classes, enums)?;
                 let has_fields = variant.fields.as_ref().is_some_and(|f| !f.is_empty());
                 let payload = if !has_fields && positional_values.is_empty() {
                     None
@@ -510,6 +512,7 @@ pub fn handle_constructor_methods(
     if let Some(enum_def) = enum_def {
         if let Some(variant) = enum_def.variants.iter().find(|v| v.name == method) {
             crate::interpreter::interpreter_call::validate_enum_variant_arity(&enum_def, method, args.len())?;
+            crate::interpreter::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, classes, enums)?;
             // Args are still unevaluated on this no-class path.
             let mut variant_values: Vec<Value> = Vec::with_capacity(args.len());
             for arg in args {
