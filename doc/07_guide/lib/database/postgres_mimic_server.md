@@ -4,7 +4,7 @@ Use `std.database.postgres_mimic.PostgresMimicServer` for PostgreSQL-like
 session and simple-query behavior backed by pure-Simple `PureDatabase`.
 
 Compatibility currently covers startup metadata, authentication-ok semantics,
-simple queries, row sets, command completion, SQLSTATE errors, transaction
+simple and prepared queries, row sets, command completion, SQLSTATE errors, transaction
 status, and termination. It is not a
 drop-in PostgreSQL server: see "Network server" for what clients can use.
 
@@ -32,9 +32,19 @@ simple run $MAIN --pgwire 127.0.0.1:5432 --db data/company.pdb --auth-file users
 - Without `--auth-file` every user is accepted and only loopback may be bound.
 - There is no TLS. Passwords are never sent, but statements and results are
   readable on the network: stay on loopback or use an SSH/VPN tunnel.
-- Every authenticated user has full access to the database.
-- Clients must use the simple query protocol. Drivers that prepare statements
-  get SQLSTATE 0A000.
+- Every authenticated user has full access to the database, unless its line in
+  the users file ends with ` read-only`: such a user can only run queries
+  (anything else gets 42501).
+- Statements may have parameters (`$1`, `$2`), as text or binary. Their values
+  never become SQL text. Tried on 2026-12-23: Node `pg` 8.23, Go `lib/pq` 1.12
+  and `pgx` 5.13. Not tried: psql, psycopg, JDBC, pgbench.
+- A parameter without a declared type takes the type of the column it is stored
+  in or compared with. An integer is reported as `bigint`, a real as `float8`.
+- A computed column without a value is reported as `text` when a driver asks
+  for the types before it binds values.
+- `SHOW server_stats` returns the counters since the start: connections, logins,
+  refusals, protocol errors, timeouts, statements, errors, commits, rollbacks.
+  Other `SHOW` and all `SET` commands are refused.
 - A result over 8 MiB is refused (54000), a statement over 1 MiB closes the
   connection, and there are at most 128 connections.
 - Run one server per database file. Nothing prevents a second one; its writes

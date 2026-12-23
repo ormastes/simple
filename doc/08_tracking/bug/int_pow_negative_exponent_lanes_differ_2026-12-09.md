@@ -54,3 +54,8 @@ the seed lanes need new runs. Results: `doc/08_tracking/evidence/vpclean_l3d_202
 
 Both specs pass on a seed with `da275f1d48e`. Held until `fe4a45ca310` is on release: it rewrites the JIT power that the parity spec
 runs with unsigned exponents. Results: `doc/08_tracking/evidence/vpclean_l3e_2026-12-24.md`.
+
+## Closed (2026-12-24)
+
+The commit named above is `44c981374c2` on release. The parity spec, the value spec and the adapter spec pass on a seed with that change
+and `da275f1d48e`; the self-hosted results of 2026-12-23 stand. Results: `doc/08_tracking/evidence/vpclean_l3f_2026-12-24.md`.

@@ -9963,6 +9963,26 @@ impl MirLowering:
                         case _:
                             return array_eq_local
 
+                var bin_is_dict_eq = false
+                match op:
+                    case Eq | NotEq:
+                        if not bin_is_array_eq and (self.local_is_runtime_dict(left_local) or self.local_is_runtime_dict(right_local)):
+                            bin_is_dict_eq = true
+                            match left.kind:
+                                case IntLit(_, _) | NilLit: bin_is_dict_eq = false
+                                case _: ()
+                            match right.kind:
+                                case IntLit(_, _) | NilLit: bin_is_dict_eq = false
+                                case _: ()
+                    case _:
+                        ()
+                if bin_is_dict_eq:
+                    if val pair = self.common_dict_types_v1(left, left_local, right, right_local):
+                        val negate_dicts = match op:
+                            case NotEq: true
+                            case _: false
+                        return self.lower_typed_dict_eq_v1(left_local, right_local, pair.0, pair.1, negate_dicts)
+
                 # Any values use the tagged RuntimeValue ABI. Once either
                 # operand carries that provenance, normalize its peer and use
                 # tag-aware equality; raw word equality is incorrect for
@@ -12236,6 +12256,14 @@ impl MirLowering:
                             if self.native_trait_owner_for_type(exists_payload_type) != "":
                                 self.remember_local_hir_type(result_local.id, exists_payload_type, 2, 0)
                         case _: ()
+                elif self.local_is_str(base_local) and base_presence_bit < 0:
+                    # A non-optional `text` tested with `.?` (e.g. `val held = word.?`)
+                    # produces a payload-or-nil text word carrying its own presence bit;
+                    # record `text?` so binding it to a name still routes interpolation
+                    # through render_option_by_presence instead of printing the address.
+                    self.exists_collection_locals[result_local.id] = true
+                    val optional_text = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Str, span: base.span)), span: base.span)
+                    self.remember_local_hir_type(result_local.id, optional_text, 0, 0)
 
                 var b_merge = self.builder
                 b_merge.switch_to_block(merge_block)
