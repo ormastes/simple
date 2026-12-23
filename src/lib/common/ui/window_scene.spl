@@ -12,6 +12,22 @@ use common.ui.wm_chrome_theme.{
     active_wm_theme_snapshot_present,
     active_wm_theme_snapshot_unchecked
 }
+use common.ui.wm_theme_chrome_layout.{
+    WmChromeBox,
+    WmChromeInsets,
+    wm_theme_button_box,
+    wm_theme_chrome_present,
+    wm_theme_chrome_unchecked,
+    wm_theme_content_insets,
+    wm_theme_window_shadow_insets,
+    wm_theme_dock_height,
+    wm_theme_dock_inset_x,
+    wm_theme_dock_item_widths,
+    wm_theme_min_hit_box,
+    wm_theme_reserved_bottom,
+    wm_theme_reserved_top,
+    wm_theme_title_height
+}
 use common.ui.draw_ir.{
     DrawIrBatch,
     DrawIrComposition,
@@ -749,17 +765,23 @@ fn _shared_wm_is_carbon_studio(dpi_scale_milli: i32) -> bool:
         return true
     if active_wm_theme_snapshot_present():
         val snap = active_wm_theme_snapshot_unchecked()
+        if snap.chrome.present:
+            return true
         return snap.family_id == "liquid" or snap.id.contains("liquid")
     false
 
 @allow(primitive_api)  # reason: shared WM titlebar height consumed by SimpleOS Engine2dWmFrameExecutor
 pub fn _shared_wm_titlebar_height(dpi_scale_milli: i32) -> i32:
+    if wm_theme_chrome_present():
+        return wm_theme_title_height(wm_theme_chrome_unchecked(), _shared_wm_scale_factor(dpi_scale_milli))
     if _shared_wm_is_carbon_studio(dpi_scale_milli):
         return 28 * _shared_wm_scale_factor(dpi_scale_milli)
     28
 
 fn _shared_wm_csd_button_rect(win_width: i32, kind: text, dpi_scale_milli: i32) -> SharedWmRect:
     val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    if wm_theme_chrome_present():
+        return _shared_wm_rect_of(wm_theme_button_box(wm_theme_chrome_unchecked(), win_width, kind, scale))
     val title_h = _shared_wm_titlebar_height(dpi_scale_milli)
     val btn_w = 20 * scale
     val btn_h = 15 * scale
@@ -775,6 +797,51 @@ fn _shared_wm_csd_button_rect(win_width: i32, kind: text, dpi_scale_milli: i32) 
         return SharedWmRect(x: max_x, y: btn_y, width: btn_w, height: btn_h)
     SharedWmRect(x: min_x, y: btn_y, width: btn_w, height: btn_h)
 
+fn _shared_wm_rect_of(box: WmChromeBox) -> SharedWmRect:
+    SharedWmRect(x: box.x, y: box.y, width: box.width, height: box.height)
+
+# Click target of a window button. A theme's own buttons are at least 24 CSS px
+# in both directions.
+fn _shared_wm_csd_button_hit_rect(win_width: i32, kind: text, dpi_scale_milli: i32) -> SharedWmRect:
+    if wm_theme_chrome_present():
+        val scale = _shared_wm_scale_factor(dpi_scale_milli)
+        return _shared_wm_rect_of(wm_theme_min_hit_box(wm_theme_button_box(wm_theme_chrome_unchecked(), win_width, kind, scale), scale))
+    _shared_wm_csd_button_rect(win_width, kind, dpi_scale_milli)
+
+@allow(primitive_api)  # reason: window-local pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
+pub fn shared_wm_theme_button_at(win_width: i32, local_x: i32, local_y: i32, dpi_scale_milli: i32) -> text:
+    """Button of the theme's own window chrome under a window-local point:
+    "close", "maximize", "minimize" or "". Only for a theme that has one."""
+    if _shared_wm_rect_contains(_shared_wm_csd_button_hit_rect(win_width, "close", dpi_scale_milli), local_x, local_y):
+        return "close"
+    if _shared_wm_rect_contains(_shared_wm_csd_button_hit_rect(win_width, "maximize", dpi_scale_milli), local_x, local_y):
+        return "maximize"
+    if _shared_wm_rect_contains(_shared_wm_csd_button_hit_rect(win_width, "minimize", dpi_scale_milli), local_x, local_y):
+        return "minimize"
+    ""
+
+@allow(primitive_api)  # reason: title height in px, matching shared_wm_scene_window_content_rect_with_titlebar
+pub fn shared_wm_content_insets(titlebar_height: i32) -> WmChromeInsets:
+    """Distance from the edges of a titled window to its content.
+
+    A theme with its own chrome has its own title height; the caller's height
+    then only tells the device scale."""
+    if wm_theme_chrome_present():
+        val chrome = wm_theme_chrome_unchecked()
+        val one = wm_theme_title_height(chrome, 1)
+        val scale = if one > 0 and titlebar_height >= one * 2: titlebar_height / one else: 1
+        return wm_theme_content_insets(chrome, scale)
+    val title_h = if titlebar_height > 0: titlebar_height else: 28
+    WmChromeInsets(left: 4, top: title_h + 4, right: 4, bottom: 4)
+
+@allow(primitive_api)  # reason: whole-number device scale
+pub fn shared_wm_window_paint_insets(scale: i32) -> WmChromeInsets:
+    """How far a titled window paints past its own edges: the theme's soft
+    shadow, else the built-in hard one. For damage and occlusion."""
+    if wm_theme_chrome_present():
+        return wm_theme_window_shadow_insets(wm_theme_chrome_unchecked(), scale)
+    WmChromeInsets(left: 0, top: 0, right: 5, bottom: 6)
+
 struct SharedWmDockSlotLayout:
     slot_index: i32
     kind: text
@@ -789,6 +856,8 @@ struct SharedWmDockSlotLayout:
     running: bool
     minimized: bool
     focused: bool
+    # The label stands beside the icon.
+    show_label: bool = false
 
 fn _shared_wm_norm_app_key(raw: text) -> text:
     var s = raw.trim().lower()
@@ -807,12 +876,20 @@ fn _shared_wm_norm_app_key(raw: text) -> text:
 
 fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_scale_milli: i32) -> [SharedWmDockSlotLayout]:
     val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    val themed = wm_theme_chrome_present()
     val slot_w = 36 * scale
-    val slot_h = 36 * scale
-    val gap = 6 * scale
-    val pad_x = 10 * scale
-    val dock_h = 40 * scale
-    val dock_y = scene.height - 44 * scale
+    var slot_h = 36 * scale
+    var gap = 6 * scale
+    var pad_x = 10 * scale
+    var dock_h = 40 * scale
+    var dock_y = scene.height - 44 * scale
+    if themed:
+        val chrome = wm_theme_chrome_unchecked()
+        slot_h = chrome.dock_item_px * scale
+        gap = chrome.dock_gap_px * scale
+        pad_x = wm_theme_dock_inset_x(chrome, scale)
+        dock_h = wm_theme_dock_height(chrome, scale)
+        dock_y = scene.height - wm_theme_reserved_bottom(chrome, scale)
     val slot_y = dock_y + (dock_h - slot_h) / 2
 
     var entries_kind: [text] = []
@@ -881,11 +958,19 @@ fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_
     var out: [SharedWmDockSlotLayout] = []
     if count <= 0:
         return out
-    val dock_w = count * slot_w + (count - 1) * gap + pad_x * 2
-    val dock_x = (scene.width - dock_w) / 2
+    var widths: [i32] = []
+    if themed:
+        widths = wm_theme_dock_item_widths(wm_theme_chrome_unchecked(), entries_label, entries_focus, scene.width, scale)
+    var dock_w = (count - 1) * gap + pad_x * 2
     var i: i32 = 0
     while i < count:
-        val sx = dock_x + pad_x + i * (slot_w + gap)
+        dock_w = dock_w + (if themed: widths[i] else: slot_w)
+        i = i + 1
+    val dock_x = (scene.width - dock_w) / 2
+    var sx = dock_x + pad_x
+    i = 0
+    while i < count:
+        val width = if themed: widths[i] else: slot_w
         out.push(SharedWmDockSlotLayout(
             slot_index: i,
             kind: entries_kind[i],
@@ -895,18 +980,40 @@ fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_
             label: entries_label[i],
             x: sx,
             y: slot_y,
-            width: slot_w,
+            width: width,
             height: slot_h,
             running: entries_run[i],
             minimized: entries_min[i],
-            focused: entries_focus[i]
+            focused: entries_focus[i],
+            show_label: themed and width > slot_h
         ))
+        sx = sx + width + gap
         i = i + 1
     out
 
+@allow(primitive_api)  # reason: screen pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
+pub fn shared_wm_theme_dock_app_at(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, dpi_scale_milli: i32) -> text:
+    """App id of the dock slot drawn under a screen point, or ""."""
+    for slot in shared_wm_dock_slots_layout(scene, taskbar, dpi_scale_milli):
+        if x >= slot.x and x < slot.x + slot.width and y >= slot.y and y < slot.y + slot.height:
+            return slot.app_id
+    ""
+
+@allow(primitive_api)  # reason: screen pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
+pub fn shared_wm_theme_dock_window_at(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, dpi_scale_milli: i32) -> text:
+    """Window id of the dock slot drawn under a screen point, or ""."""
+    for slot in shared_wm_dock_slots_layout(scene, taskbar, dpi_scale_milli):
+        if x >= slot.x and x < slot.x + slot.width and y >= slot.y and y < slot.y + slot.height:
+            return slot.window_id
+    ""
+
 fn shared_wm_scene_chrome(scene: SharedWmScene, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, taskbar_icon_count: i32) -> SharedWmChrome:
-    val command_h = _shared_wm_scale_px(32, dpi_scale_milli)
-    val taskbar_h = _shared_wm_scale_px(48, dpi_scale_milli)
+    var command_h = _shared_wm_scale_px(32, dpi_scale_milli)
+    var taskbar_h = _shared_wm_scale_px(48, dpi_scale_milli)
+    if wm_theme_chrome_present():
+        val scale = _shared_wm_scale_factor(dpi_scale_milli)
+        command_h = wm_theme_reserved_top(wm_theme_chrome_unchecked(), scale)
+        taskbar_h = wm_theme_reserved_bottom(wm_theme_chrome_unchecked(), scale)
     val content_h = _shared_wm_nonnegative(scene.height - command_h - taskbar_h)
     SharedWmChrome(
         background_color: wm_chrome_theme().background_hex,
@@ -1359,9 +1466,9 @@ fn _wm_content_hit_window(scene: SharedWmScene, x: i32, y: i32, dpi_scale_milli:
     body_ids[draw_ir_node_id(body_cid)] = i
     if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
         if use_carbon:
-            val min_r = _shared_wm_csd_button_rect(window.width, "minimize", dpi_scale_milli)
-            val max_r = _shared_wm_csd_button_rect(window.width, "maximize", dpi_scale_milli)
-            val close_r = _shared_wm_csd_button_rect(window.width, "close", dpi_scale_milli)
+            val min_r = _shared_wm_csd_button_hit_rect(window.width, "minimize", dpi_scale_milli)
+            val max_r = _shared_wm_csd_button_hit_rect(window.width, "maximize", dpi_scale_milli)
+            val close_r = _shared_wm_csd_button_hit_rect(window.width, "close", dpi_scale_milli)
             val minimize_cid = "wm-content-{i}-minimize"
             val maximize_cid = "wm-content-{i}-maximize"
             val close_btn_cid = "wm-content-{i}-close-btn"
@@ -1453,6 +1560,17 @@ pub struct SharedWmContentPointerRoute:
 fn _shared_wm_content_route_none() -> SharedWmContentPointerRoute:
     SharedWmContentPointerRoute(routed: false, window_id: "", surface_id: "", app_id: "", local_x: 0, local_y: 0, surface_kind: "")
 
+# The content of a theme's own window chrome lies inside its border and margin;
+# local coordinates start at the content's own corner.
+fn _shared_wm_theme_content_route(window: SharedWmWindow, lx: i32, ly: i32, dpi_scale_milli: i32) -> SharedWmContentPointerRoute:
+    val insets = shared_wm_content_insets(_shared_wm_titlebar_height(dpi_scale_milli))
+    val edge = if window.maximized: 0 else: 4 * _shared_wm_scale_factor(dpi_scale_milli)
+    val side = if insets.left > edge: insets.left else: edge
+    val below = if insets.bottom > edge: insets.bottom else: edge
+    if lx < side or lx >= window.width - side or ly < insets.top or ly >= window.height - below:
+        return _shared_wm_content_route_none()
+    SharedWmContentPointerRoute(routed: true, window_id: window.window_id, surface_id: window.surface_id, app_id: window.app_id, local_x: lx - insets.left, local_y: ly - insets.top, surface_kind: window.surface_kind)
+
 @allow(primitive_api)  # reason: host pointer pixel coords and dpi milli-scale, same i32 convention as shared_wm_dispatch_pointer
 pub fn shared_wm_route_content_pointer(scene: SharedWmScene, content_area: SharedWmRect, x: i32, y: i32, dpi_scale_milli: i32) -> SharedWmContentPointerRoute:
     # Taskbar / command lane own their pixels even where a window extends under them.
@@ -1466,6 +1584,8 @@ pub fn shared_wm_route_content_pointer(scene: SharedWmScene, content_area: Share
     var top = 0
     if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
         top = _shared_wm_titlebar_height(dpi_scale_milli)
+        if wm_theme_chrome_present():
+            return _shared_wm_theme_content_route(window, lx, y - window.y, dpi_scale_milli)
         if not window.maximized:
             val edge = 4 * _shared_wm_scale_factor(dpi_scale_milli)
             val ly_window = y - window.y

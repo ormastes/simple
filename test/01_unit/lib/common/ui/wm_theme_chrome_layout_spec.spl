@@ -1,0 +1,211 @@
+# @cover src/lib/common/ui/wm_theme_chrome_layout.spl 80%
+"""Window, bar and dock geometry of a theme that brings its own chrome.
+
+The numbers are the box model of the package CSS at 1440x900, measured in the
+Chromium picture of the same theme. Drawing, hit tests and content size read
+the same functions, so each case checks the drawn rectangle and the answer of
+the hit test together. A theme without the block keeps the built-in layout.
+"""
+
+use std.spec.{describe, it, expect}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.glass_light_theme_snapshot.{glass_light_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.taskbar_model.{AppRef, TaskbarModel, WindowRef}
+use common.ui.window_scene.{SharedWmScene, SharedWmWindow, WM_CHROME_KIND_TITLED, shared_wm_background_color, shared_wm_content_insets, shared_wm_dispatch_pointer, shared_wm_dock_slots_layout, shared_wm_theme_button_at, shared_wm_theme_dock_app_at, shared_wm_window_paint_insets}
+use common.ui.window_scene_draw_ir.{shared_wm_scene_draw_ir_composition}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+use common.ui.wm_theme_chrome_draw_ir.{wm_theme_content_image_commands, wm_theme_shadow_commands, wm_theme_shadow_picture}
+use common.ui.wm_chrome_theme.{apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme}
+use common.ui.wm_theme_chrome_layout.{WmChromeBox, wm_theme_bar_box, wm_theme_button_box, wm_theme_button_group_box, wm_theme_content_row_cuts, wm_theme_min_hit_box, wm_theme_reserved_bottom, wm_theme_reserved_top, wm_theme_shadow_insets, wm_theme_title_icon_box}
+
+fn _window(id: text, app: text, x: i32, focused: bool, z: i32) -> SharedWmWindow:
+    SharedWmWindow(surface_id: "s{id}", window_id: id, surface_kind: UI_SURFACE_KIND_SIMPLE_WEB, process_id: 1u64, app_id: app, title: app, language: "und", x: x, y: 100, width: 600, height: 400, tree: nil, html: "", minimized: false, focused: focused, maximized: false, z_index: z, chrome_kind: WM_CHROME_KIND_TITLED)
+
+fn _scene() -> SharedWmScene:
+    SharedWmScene(width: 1440, height: 900, backend: "test", windows: [_window("1", "terminal", 100, false, 1), _window("2", "browser", 740, true, 2)], background: shared_wm_background_color("#101010"))
+
+fn _taskbar() -> TaskbarModel:
+    TaskbarModel(
+        pinned: [AppRef(app_id: "terminal", display_name: "Terminal", icon: "term"), AppRef(app_id: "browser", display_name: "Browser", icon: "browser")],
+        running: [WindowRef(window_id: "1", app_id: "terminal", title: "terminal", minimized: false), WindowRef(window_id: "2", app_id: "browser", title: "browser", minimized: false)],
+        tray: [])
+
+fn _box(box: WmChromeBox) -> [i32]:
+    [box.x, box.y, box.width, box.height]
+
+# x, y, width, height of the drawn command `id` of window 2, window-local.
+fn _drawn(id: text) -> [i32]:
+    val composition = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 0)
+    for batch in composition.batches:
+        for command in batch.commands:
+            if command.component_id == id:
+                return [command.x, command.y, command.width, command.height]
+    []
+
+# Centre of a button's drawn symbol, from the one command that starts at a
+# known distance from it.
+fn _symbol_centre(kind: text) -> [i32]:
+    val part = if kind == "minimize": "-bar" elif kind == "maximize": "-top" else: "-a4"
+    val drawn = _drawn("2-csd-" + kind + part)
+    if drawn.len() != 4:
+        return []
+    if kind == "minimize":
+        return [drawn[0] + 4, drawn[1]]
+    if kind == "maximize":
+        return [drawn[0] + 5, drawn[1] + 4]
+    [drawn[0], drawn[1]]
+
+describe "window manager chrome from the theme":
+    it "places the liquid buttons, icon and content as the CSS does":
+        val snapshot = liquid_light_theme_render_snapshot()
+        apply_theme_render_snapshot_to_wm_chrome(snapshot)
+        expect(_box(wm_theme_button_box(snapshot.chrome, 600, "close", 1))).to_equal([557, 8, 34, 24])
+        expect(_box(wm_theme_button_box(snapshot.chrome, 600, "maximize", 1))).to_equal([517, 8, 34, 24])
+        expect(_box(wm_theme_button_box(snapshot.chrome, 600, "minimize", 1))).to_equal([477, 8, 34, 24])
+        expect(_box(wm_theme_title_icon_box(snapshot.chrome, 1))).to_equal([15, 10, 20, 20])
+        val insets = shared_wm_content_insets(28)
+        expect(insets.top).to_equal(41)
+        expect(insets.left).to_equal(1 + snapshot.chrome.content_margin_x_px)
+        reset_wm_chrome_theme()
+
+    it "places the glass buttons in one capsule":
+        val snapshot = glass_light_theme_render_snapshot()
+        apply_theme_render_snapshot_to_wm_chrome(snapshot)
+        expect(_box(wm_theme_button_box(snapshot.chrome, 600, "close", 1))).to_equal([560, 6, 32, 24])
+        expect(_box(wm_theme_button_box(snapshot.chrome, 600, "minimize", 1))).to_equal([496, 6, 32, 24])
+        expect(_box(wm_theme_button_group_box(snapshot.chrome, 600, 1))).to_equal([495, 5, 98, 26])
+        val insets = shared_wm_content_insets(28)
+        expect([insets.left, insets.top, insets.right, insets.bottom]).to_equal([1, 37, 1, 1])
+        reset_wm_chrome_theme()
+
+    it "draws each button where a click finds it":
+        for snapshot in [liquid_light_theme_render_snapshot(), glass_light_theme_render_snapshot()]:
+            apply_theme_render_snapshot_to_wm_chrome(snapshot)
+            for kind in ["close", "maximize", "minimize"]:
+                val box = wm_theme_button_box(snapshot.chrome, 600, kind, 1)
+                expect(_symbol_centre(kind)).to_equal([box.x + box.width / 2, box.y + box.height / 2])
+                # The glass buttons share one capsule and have no box of their own.
+                if snapshot.chrome.button.border_width_px > 0:
+                    expect(_drawn("2-csd-{kind}")).to_equal(_box(box))
+                expect(shared_wm_theme_button_at(600, box.x, box.y, 1000)).to_equal(kind)
+                expect(shared_wm_theme_button_at(600, box.x + box.width - 1, box.y + box.height - 1, 1000)).to_equal(kind)
+            expect(shared_wm_theme_button_at(600, 200, 15, 1000)).to_equal("")
+            val close = wm_theme_button_box(snapshot.chrome, 600, "close", 1)
+            val hit = shared_wm_dispatch_pointer(_scene(), _taskbar(), 740 + close.x + 5, 100 + close.y + 5, "left", "down", 1000, "09:41", 0)
+            expect(hit.action.contains("close")).to_be(true)
+        reset_wm_chrome_theme()
+
+    it "keeps every click target at least 24 px":
+        expect(_box(wm_theme_min_hit_box(WmChromeBox(x: 100, y: 10, width: 12, height: 20), 1))).to_equal([94, 8, 24, 24])
+        expect(_box(wm_theme_min_hit_box(WmChromeBox(x: 100, y: 10, width: 34, height: 24), 1))).to_equal([100, 10, 34, 24])
+        expect(_box(wm_theme_min_hit_box(WmChromeBox(x: 100, y: 10, width: 24, height: 40), 2))).to_equal([88, 6, 48, 48])
+
+    it "draws the dock items where a click finds them":
+        for snapshot in [liquid_light_theme_render_snapshot(), glass_light_theme_render_snapshot()]:
+            apply_theme_render_snapshot_to_wm_chrome(snapshot)
+            val _first = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 0)
+            val slots = shared_wm_dock_slots_layout(_scene(), _taskbar(), 1000)
+            expect(slots.len()).to_equal(2)
+            var left = slots[0].x
+            for slot in slots:
+                expect(slot.height).to_equal(snapshot.chrome.dock_item_px)
+                expect(slot.width >= 24).to_be(true)
+                expect(shared_wm_theme_dock_app_at(_scene(), _taskbar(), slot.x + slot.width / 2, slot.y + 3, 1000)).to_equal(slot.app_id)
+                expect(slot.x >= left).to_be(true)
+                left = slot.x + slot.width
+            val drawn = _drawn("taskbar")
+            expect(drawn[0] < slots[0].x).to_be(true)
+            expect(drawn[0] + drawn[2] > left).to_be(true)
+            expect(drawn[1] + drawn[3]).to_equal(900 - snapshot.chrome.dock_bottom_px)
+            expect(900 - drawn[1]).to_equal(wm_theme_reserved_bottom(snapshot.chrome, 1))
+        reset_wm_chrome_theme()
+
+    it "centres the app's glyph in title and dock icon":
+        for snapshot in [liquid_light_theme_render_snapshot(), glass_light_theme_render_snapshot()]:
+            apply_theme_render_snapshot_to_wm_chrome(snapshot)
+            for id in ["2-app-dot", "dock-slot-icon-0"]:
+                val tile = _drawn(id)
+                val glyph = _drawn(id + "-glyph")
+                expect(glyph.len()).to_equal(4)
+                if glyph.len() == 4 and tile.len() == 4:
+                    expect(glyph).to_equal([tile[0] + (tile[2] - 16) / 2, tile[1] + (tile[3] - 16) / 2, 16, 16])
+                expect(_drawn(id + "-letter").len()).to_equal(0)
+        reset_wm_chrome_theme()
+
+    it "leaves the bar's margin free on both sides":
+        val glass = glass_light_theme_render_snapshot().chrome
+        expect(_box(wm_theme_bar_box(glass, 1440, 1))).to_equal([12, 8, 1416, 36])
+        expect(_box(wm_theme_bar_box(glass, 2880, 2))).to_equal([24, 16, 2832, 72])
+        expect(wm_theme_reserved_top(glass, 1)).to_equal(44)
+
+    it "keeps the content off the window's rounded border":
+        # A square lower corner of the content covered the border's arc.
+        expect(wm_theme_content_row_cuts(glass_light_theme_render_snapshot().chrome, 1)).to_equal([11, 7, 5, 4, 3, 2, 2, 1, 1, 1, 1])
+        val liquid = liquid_light_theme_render_snapshot()
+        expect(wm_theme_content_row_cuts(liquid.chrome, 1)).to_equal([3, 2, 1])
+        val drawn = wm_theme_content_image_commands(liquid, "2", 400, 300, 1, "content")
+        expect(drawn.len()).to_equal(4)
+        expect(drawn[0].clip_rect.height).to_equal(297)
+        expect([drawn[1].clip_rect.x, drawn[1].clip_rect.y, drawn[1].clip_rect.width, drawn[1].clip_rect.height]).to_equal([3, 299, 394, 1])
+        expect([drawn[3].clip_rect.x, drawn[3].clip_rect.y, drawn[3].clip_rect.width, drawn[3].clip_rect.height]).to_equal([1, 297, 398, 1])
+        # Without the block it stays one command without a clip.
+        val plain = wm_theme_content_image_commands(fluid_light_theme_render_snapshot(), "2", 400, 300, 1, "content")
+        expect(plain.len()).to_equal(1)
+        expect(plain[0].clip_rect.present).to_equal(false)
+
+    it "keeps the built-in layout of a theme without the block":
+        apply_theme_render_snapshot_to_wm_chrome(fluid_light_theme_render_snapshot())
+        val insets = shared_wm_content_insets(28)
+        expect([insets.left, insets.top, insets.right, insets.bottom]).to_equal([4, 32, 4, 4])
+        reset_wm_chrome_theme()
+
+    it "gives every window its shadow directly below it":
+        apply_theme_render_snapshot_to_wm_chrome(liquid_light_theme_render_snapshot())
+        val composition = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 0)
+        var order: [text] = []
+        for batch in composition.batches:
+            if batch.batch_id.starts_with("shadow-") or batch.batch_id.starts_with("window-"):
+                order.push(batch.batch_id)
+        expect(order).to_equal(["shadow-1", "window-1", "shadow-2", "window-2"])
+        reset_wm_chrome_theme()
+
+    it "covers all of a shadow outside the window exactly once":
+        val snapshot = liquid_light_theme_render_snapshot()
+        # Longer than two corners, and too short for them in one direction.
+        for height in [400, 60]:
+            val room = wm_theme_shadow_insets(snapshot.chrome.window_focused.shadows, 1)
+            val pieces = wm_theme_shadow_commands(snapshot, "s", "focused", WmChromeBox(x: 100, y: 100, width: 600, height: height), 1)
+            val radius = if height == 60: 26 else: snapshot.chrome.window_focused.radius_px
+            var area = 0
+            for piece in pieces:
+                area = area + piece.clip_rect.width * piece.clip_rect.height
+                expect(piece.clip_rect.x).to_be_greater_than(99 - room.left)
+                expect(piece.clip_rect.y).to_be_greater_than(99 - room.top)
+            val whole = (600 + room.left + room.right) * (height + room.top + room.bottom)
+            expect(area).to_equal(whole - 600 * (height - radius * 2))
+
+    it "shows one picture pixel along a stretched edge":
+        val snapshot = liquid_light_theme_render_snapshot()
+        val shot = wm_theme_shadow_picture(snapshot.chrome.window_focused, 600, 400, 1)
+        var seen = 0
+        for piece in wm_theme_shadow_commands(snapshot, "s", "focused", WmChromeBox(x: 100, y: 100, width: 600, height: 400), 1):
+            if piece.component_id == "s-top":
+                seen = seen + 1
+                val first = (piece.clip_rect.x - piece.x) / (piece.width / shot.width)
+                val last = (piece.clip_rect.x + piece.clip_rect.width - 1 - piece.x) / (piece.width / shot.width)
+                expect(first).to_equal(shot.insets.left + shot.box_width / 2)
+                expect(last).to_equal(first)
+        expect(seen).to_equal(1)
+
+    it "reports the room a shadow needs, for both states of a window":
+        apply_theme_render_snapshot_to_wm_chrome(liquid_light_theme_render_snapshot())
+        # 0 20px 48px: 72 px around, moved 20 px down.
+        val soft = shared_wm_window_paint_insets(1)
+        expect([soft.left, soft.top, soft.right, soft.bottom]).to_equal([72, 52, 72, 92])
+        reset_wm_chrome_theme()
+        apply_theme_render_snapshot_to_wm_chrome(fluid_light_theme_render_snapshot())
+        val hard = shared_wm_window_paint_insets(1)
+        expect([hard.left, hard.top, hard.right, hard.bottom]).to_equal([0, 0, 5, 6])
+        reset_wm_chrome_theme()
