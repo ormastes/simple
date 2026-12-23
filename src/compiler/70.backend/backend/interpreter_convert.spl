@@ -9,7 +9,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value}
 use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
 
 impl InterpreterBackendImpl:
     fn eval_convert_call(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -23,9 +23,19 @@ impl InterpreterBackendImpl:
                             case Some(n): Ok(backend_value_int_v1(n))
                             case None: Err(BackendError.runtime_error("cannot convert text to an integer", Some(span)))
                     case _: self.eval_cast_value(v, target, span)
-            case HirTypeKind.Float(_):
+            case HirTypeKind.Float(bits):
                 match v:
                     case Value.String(s): self.eval_cast_value(backend_value_float_v1(s.to_float()), target, span)
+                    case Value.Int(n):
+                        if interp_hir_expr_unsigned_ctx(inner, ctx):
+                            if bits == 32:
+                                if n < 0:
+                                    val half = ((n >> 1) & 0x7FFFFFFFFFFFFFFF) | (n & 1)
+                                    val f32h = half as f32
+                                    return Ok(backend_value_float_v1((f32h + f32h) as f64))
+                                return Ok(backend_value_float_v1((n as f32) as f64))
+                            return Ok(backend_value_float_v1(interp_int_to_f64(n, true)))
+                        self.eval_cast_value(v, target, span)
                     case _: self.eval_cast_value(v, target, span)
             case _: Ok(v)
 
