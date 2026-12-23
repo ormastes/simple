@@ -21,6 +21,7 @@
 use std.common.math.special.{sqrt_f64}
 use std.skia.entity.path.{SkPath, SkPathSegment, SkPathVerb, sk_path_new}
 use std.skia.entity.geometry.{SkPoint}
+use std.skia.entity.enums.{SkPathFillType}
 
 # ============================================================================
 # Public types
@@ -342,28 +343,45 @@ fn _build_edges(chords: [(f64, f64, f64, f64)], half_w: f64) -> [_OffsetEdge]:
     edges
 
 # ============================================================================
+# Outline under construction
+# ============================================================================
+
+class _Outline:
+    """Grows in place. `SkPath.line_to` returns a new path with a copy of all
+    segments, which made a stroke cost the square of its points."""
+    segments: [SkPathSegment]
+
+    me move_to(x: f64, y: f64):
+        self.segments.push(SkPathSegment(verb: SkPathVerb.Move, pts: [SkPoint(x: x, y: y)], weight: 0.0))
+
+    me line_to(x: f64, y: f64):
+        self.segments.push(SkPathSegment(verb: SkPathVerb.Line, pts: [SkPoint(x: x, y: y)], weight: 0.0))
+
+    me close():
+        self.segments.push(SkPathSegment(verb: SkPathVerb.Close, pts: [], weight: 0.0))
+
+# ============================================================================
 # Join construction
 # ============================================================================
 #
 # Given the "outgoing" end of edge i and the "incoming" start of edge i+1,
 # emit the polyline that connects them on one side (left or right).
 
-fn _emit_join(path: SkPath, join_kind: StrokeJoin, miter_limit: f64,
+fn _emit_join(out: _Outline, join_kind: StrokeJoin, miter_limit: f64,
               ax: f64, ay: f64,      # end of previous offset edge
               bx: f64, by: f64,      # start of next offset edge
               pivot_x: f64, pivot_y: f64,  # the shared corner vertex on the centerline
-              half_w: f64) -> SkPath:
-    var out = path
+              half_w: f64):
     val dx = bx - ax
     val dy = by - ay
     val gap = _length(dx, dy)
     if gap < 1.0e-9:
         # Collinear — no join needed.
-        return out
+        return
 
     match join_kind:
         StrokeJoin.Bevel:
-            out = out.line_to(bx, by)
+            out.line_to(bx, by)
         StrokeJoin.Round:
             # 8-segment arc between a and b, centered at pivot, radius = half_w.
             val steps = 8
@@ -382,9 +400,9 @@ fn _emit_join(path: SkPath, join_kind: StrokeJoin, miter_limit: f64,
                 if ilen > 1.0e-12:
                     val px = pivot_x + (ix / ilen) * half_w
                     val py = pivot_y + (iy / ilen) * half_w
-                    out = out.line_to(px, py)
+                    out.line_to(px, py)
                 k = k + 1
-            out = out.line_to(bx, by)
+            out.line_to(bx, by)
         StrokeJoin.Miter:
             # Solve for intersection of line through a with direction (pivot->a rotated 90deg)
             # and line through b with direction (pivot->b rotated 90deg). In practice, each
@@ -405,7 +423,7 @@ fn _emit_join(path: SkPath, join_kind: StrokeJoin, miter_limit: f64,
             val denom = ta_x * tb_y - ta_y * tb_x
             if _abs(denom) < 1.0e-9:
                 # Degenerate — fall back to Bevel.
-                out = out.line_to(bx, by)
+                out.line_to(bx, by)
             else:
                 val dex = bx - ax
                 val dey = by - ay
@@ -419,34 +437,32 @@ fn _emit_join(path: SkPath, join_kind: StrokeJoin, miter_limit: f64,
                 val limit_px = half_w * miter_limit
                 if mlen > limit_px:
                     # Fall back to Bevel.
-                    out = out.line_to(bx, by)
+                    out.line_to(bx, by)
                 else:
-                    out = out.line_to(mx, my)
-                    out = out.line_to(bx, by)
-    out
+                    out.line_to(mx, my)
+                    out.line_to(bx, by)
 
 # ============================================================================
 # Cap construction
 # ============================================================================
 
-fn _emit_cap(path: SkPath, cap: StrokeCap,
+fn _emit_cap(out: _Outline, cap: StrokeCap,
              lx: f64, ly: f64,   # current side point (where we are)
              rx: f64, ry: f64,   # opposite-side point (destination)
              tx: f64, ty: f64,   # unit tangent in the direction AWAY from the stroke (outward)
-             half_w: f64) -> SkPath:
-    var out = path
+             half_w: f64):
     match cap:
         StrokeCap.Butt:
-            out = out.line_to(rx, ry)
+            out.line_to(rx, ry)
         StrokeCap.Square:
             # Extend outward by half_w on both sides, then close.
             val ex1 = lx + tx * half_w
             val ey1 = ly + ty * half_w
             val ex2 = rx + tx * half_w
             val ey2 = ry + ty * half_w
-            out = out.line_to(ex1, ey1)
-            out = out.line_to(ex2, ey2)
-            out = out.line_to(rx, ry)
+            out.line_to(ex1, ey1)
+            out.line_to(ex2, ey2)
+            out.line_to(rx, ry)
         StrokeCap.Round:
             # 8 segments of a semicircle around the midpoint of (l, r).
             val cx = (lx + rx) * 0.5
@@ -477,22 +493,20 @@ fn _emit_cap(path: SkPath, cap: StrokeCap,
                 if blen > 1.0e-12:
                     val px = cx + (bx / blen) * half_w
                     val py = cy + (by / blen) * half_w
-                    out = out.line_to(px, py)
+                    out.line_to(px, py)
                 k = k + 1
-            out = out.line_to(rx, ry)
-    out
+            out.line_to(rx, ry)
 
 # ============================================================================
 # Expand a single contour
 # ============================================================================
 
-fn _expand_open_contour(path: SkPath, edges: [_OffsetEdge],
+fn _expand_open_contour(out: _Outline, edges: [_OffsetEdge],
                          chords: [(f64, f64, f64, f64)],
-                         params: StrokeParams) -> SkPath:
-    var out = path
+                         params: StrokeParams):
     val n = edges.length()
     if n == 0:
-        return out
+        return
     val half_w = params.width * 0.5
 
     # First edge — start cap.
@@ -517,9 +531,9 @@ fn _expand_open_contour(path: SkPath, edges: [_OffsetEdge],
                         tsy = 0.0 - (dys / lens)
 
                     # Open path at the left-start.
-                    out = out.move_to(e0.lsx, e0.lsy)
+                    out.move_to(e0.lsx, e0.lsy)
                     # Walk left polyline forward.
-                    out = out.line_to(e0.lex, e0.ley)
+                    out.line_to(e0.lex, e0.ley)
                     var i = 1
                     while i < n:
                         val prev_opt = edges.at(i - 1)
@@ -533,11 +547,11 @@ fn _expand_open_contour(path: SkPath, edges: [_OffsetEdge],
                                             Some(cc):
                                                 val pivot_x = cc.0
                                                 val pivot_y = cc.1
-                                                out = _emit_join(out, params.join, params.miter_limit,
+                                                _emit_join(out, params.join, params.miter_limit,
                                                                  ep.lex, ep.ley,
                                                                  ec.lsx, ec.lsy,
                                                                  pivot_x, pivot_y, half_w)
-                                                out = out.line_to(ec.lex, ec.ley)
+                                                out.line_to(ec.lex, ec.ley)
                                             None:
                                                 pass_do_nothing
                                     None:
@@ -565,14 +579,14 @@ fn _expand_open_contour(path: SkPath, edges: [_OffsetEdge],
                                     if lene > 1.0e-12:
                                         tex = dxe / lene
                                         tey = dye / lene
-                                    out = _emit_cap(out, params.cap,
+                                    _emit_cap(out, params.cap,
                                                     el.lex, el.ley,
                                                     el.rex, el.rey,
                                                     tex, tey, half_w)
 
                                     # Walk right polyline reversed.
                                     var j = n - 1
-                                    out = out.line_to(el.rsx, el.rsy)
+                                    out.line_to(el.rsx, el.rsy)
                                     j = j - 1
                                     while j >= 0:
                                         val next_opt = edges.at(j + 1)
@@ -586,11 +600,11 @@ fn _expand_open_contour(path: SkPath, edges: [_OffsetEdge],
                                                             Some(cj):
                                                                 val pivot_x = cj.0
                                                                 val pivot_y = cj.1
-                                                                out = _emit_join(out, params.join, params.miter_limit,
+                                                                _emit_join(out, params.join, params.miter_limit,
                                                                                  en.rsx, en.rsy,
                                                                                  ec2.rex, ec2.rey,
                                                                                  pivot_x, pivot_y, half_w)
-                                                                out = out.line_to(ec2.rsx, ec2.rsy)
+                                                                out.line_to(ec2.rsx, ec2.rsy)
                                                             None:
                                                                 pass_do_nothing
                                                     None:
@@ -600,11 +614,11 @@ fn _expand_open_contour(path: SkPath, edges: [_OffsetEdge],
                                         j = j - 1
 
                                     # Start cap — close back to e0.lsx, e0.lsy.
-                                    out = _emit_cap(out, params.cap,
+                                    _emit_cap(out, params.cap,
                                                     e0.rsx, e0.rsy,
                                                     e0.lsx, e0.lsy,
                                                     tsx, tsy, half_w)
-                                    out = out.close()
+                                    out.close()
                                 None:
                                     pass_do_nothing
                         None:
@@ -613,15 +627,13 @@ fn _expand_open_contour(path: SkPath, edges: [_OffsetEdge],
                     pass_do_nothing
         None:
             pass_do_nothing
-    out
 
-fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
+fn _expand_closed_contour(out: _Outline, edges: [_OffsetEdge],
                            chords: [(f64, f64, f64, f64)],
-                           params: StrokeParams) -> SkPath:
-    var out = path
+                           params: StrokeParams):
     val n = edges.length()
     if n == 0:
-        return out
+        return
     val half_w = params.width * 0.5
 
     # Outer loop (left side): move_to first left-start, walk forward with joins,
@@ -629,8 +641,8 @@ fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
     val e0_opt = edges.at(0)
     match e0_opt:
         Some(e0):
-            out = out.move_to(e0.lsx, e0.lsy)
-            out = out.line_to(e0.lex, e0.ley)
+            out.move_to(e0.lsx, e0.lsy)
+            out.line_to(e0.lex, e0.ley)
             var i = 1
             while i < n:
                 val prev_opt = edges.at(i - 1)
@@ -644,11 +656,11 @@ fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
                                     Some(cc):
                                         val pivot_x = cc.0
                                         val pivot_y = cc.1
-                                        out = _emit_join(out, params.join, params.miter_limit,
+                                        _emit_join(out, params.join, params.miter_limit,
                                                          ep.lex, ep.ley,
                                                          ec.lsx, ec.lsy,
                                                          pivot_x, pivot_y, half_w)
-                                        out = out.line_to(ec.lex, ec.ley)
+                                        out.line_to(ec.lex, ec.ley)
                                     None:
                                         pass_do_nothing
                             None:
@@ -665,7 +677,7 @@ fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
                         Some(fc):
                             val pivot_x = fc.0
                             val pivot_y = fc.1
-                            out = _emit_join(out, params.join, params.miter_limit,
+                            _emit_join(out, params.join, params.miter_limit,
                                              el.lex, el.ley,
                                              e0.lsx, e0.lsy,
                                              pivot_x, pivot_y, half_w)
@@ -673,7 +685,7 @@ fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
                             pass_do_nothing
                 None:
                     pass_do_nothing
-            out = out.close()
+            out.close()
         None:
             pass_do_nothing
 
@@ -683,8 +695,8 @@ fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
             val last_opt = edges.at(n - 1)
             match last_opt:
                 Some(el):
-                    out = out.move_to(el.rex, el.rey)
-                    out = out.line_to(el.rsx, el.rsy)
+                    out.move_to(el.rex, el.rey)
+                    out.line_to(el.rsx, el.rsy)
                     var j = n - 2
                     while j >= 0:
                         val next_opt = edges.at(j + 1)
@@ -698,11 +710,11 @@ fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
                                             Some(cj):
                                                 val pivot_x = cj.0
                                                 val pivot_y = cj.1
-                                                out = _emit_join(out, params.join, params.miter_limit,
+                                                _emit_join(out, params.join, params.miter_limit,
                                                                  en.rsx, en.rsy,
                                                                  ec.rex, ec.rey,
                                                                  pivot_x, pivot_y, half_w)
-                                                out = out.line_to(ec.rsx, ec.rsy)
+                                                out.line_to(ec.rsx, ec.rsy)
                                             None:
                                                 pass_do_nothing
                                     None:
@@ -716,36 +728,34 @@ fn _expand_closed_contour(path: SkPath, edges: [_OffsetEdge],
                         Some(fc):
                             val pivot_x = fc.0
                             val pivot_y = fc.1
-                            out = _emit_join(out, params.join, params.miter_limit,
+                            _emit_join(out, params.join, params.miter_limit,
                                              e0.rsx, e0.rsy,
                                              el.rex, el.rey,
                                              pivot_x, pivot_y, half_w)
                         None:
                             pass_do_nothing
-                    out = out.close()
+                    out.close()
                 None:
                     pass_do_nothing
         None:
             pass_do_nothing
-    out
 
 # ============================================================================
 # Public entry point
 # ============================================================================
 
 fn expand_stroke(input: SkPath, params: StrokeParams) -> SkPath:
-    val out0 = sk_path_new()
     if input.is_empty():
-        return out0
+        return sk_path_new()
     if params.width <= 0.0:
-        return out0
+        return sk_path_new()
 
     val flat = _flatten_segments(input)
     if flat.length() == 0:
-        return out0
+        return sk_path_new()
 
     val contours = _split_contours(flat)
-    var out = out0
+    val out = _Outline(segments: [])
     val half_w = params.width * 0.5
     var ci = 0
     while ci < contours.length():
@@ -755,10 +765,10 @@ fn expand_stroke(input: SkPath, params: StrokeParams) -> SkPath:
                 val edges = _build_edges(con.chords, half_w)
                 if edges.length() > 0:
                     if con.closed:
-                        out = _expand_closed_contour(out, edges, con.chords, params)
+                        _expand_closed_contour(out, edges, con.chords, params)
                     else:
-                        out = _expand_open_contour(out, edges, con.chords, params)
+                        _expand_open_contour(out, edges, con.chords, params)
             None:
                 pass_do_nothing
         ci = ci + 1
-    out
+    SkPath(fill_type: SkPathFillType.Winding, segments: out.segments)
