@@ -49,6 +49,7 @@ const BODY = `<div id="app">
 <div class="widget-checkbox" id="p_cb"><div class="check-box"></div><span>Box</span></div><div class="widget-checkbox checked" id="p_cb_on"><div class="check-box"></div><span>Box</span></div><div class="widget-radio" id="p_ra"><div class="radio-mark"></div><span>R</span></div><div class="widget-switch" id="p_sw"><span class="switch-label">S</span><div class="switch-track"><div class="switch-thumb"></div></div></div><div class="widget-switch switch-on" id="p_sw_on"><span class="switch-label">S</span><div class="switch-track"><div class="switch-thumb"></div></div></div></div>
 <div class="widget-card" style="width:300px"><ul class="widget-list"><li class="list-item" id="p_row">Row</li><li class="list-item selected" id="p_row_sel">Selected</li></ul></div>
 <div class="widget-context-menu" style="position:relative;width:200px"><div class="context-item" id="p_ctx">Open</div></div>
+<div class="layout-hbox" id="grp" style="gap:10px;width:700px"><div class="widget-switch switch-on" id="g1"><span class="switch-label" id="g1l">On</span><div class="switch-track" id="g1t"><div class="switch-thumb"></div></div></div><div class="widget-switch" id="g2"><span class="switch-label">Off</span><div class="switch-track"><div class="switch-thumb"></div></div></div><div class="widget-checkbox" id="g3"><div class="check-box"></div><span>Box</span></div><button class="widget-button" id="g4">Next</button></div>
 <div class="widget-toast success" id="toast" style="position:relative;width:300px">Saved</div>
 </div>`;
 const lin = v => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
@@ -116,6 +117,9 @@ async function main() {
       if (process.env.BEAUTY_VERBOSE) console.log(`     ${theme} ${id} ${max}`);
     }
     await js(`(() => { document.getElementById("backdrop").disabled = false; scrollTo(0, 0); return true; })()`);
+    // Toggles in a row: label and mark are one group (inner gap at most 10 px), and the next control is clearly further away (at least 20 px).
+    const grp = await js(`(() => { const r = id => document.getElementById(id).getBoundingClientRect(); return { inner: r("g1t").left - r("g1l").right, a: r("g2").left - r("g1").right, b: r("g3").left - r("g2").right, c: r("g4").left - r("g3").right }; })()`);
+    check(grp.inner <= 10 && grp.inner >= 6 && grp.a >= 20 && grp.b >= 20 && grp.c >= 20, `${theme}: toggles in a row: inner gap ${grp.inner} px, to the next control ${grp.a}, ${grp.b}, ${grp.c} px (need at most 10, at least 20)`, "");
     // Motion, from the style sheet's own timing.
     const m = await js(`(async () => { document.getElementById("still").disabled = true; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))); const o = {};
       const dur = (e, prop) => { const c = getComputedStyle(e); const props = c.transitionProperty.split(",").map(s => s.trim()), ds = c.transitionDuration.split(",").map(s => parseFloat(s) * (s.trim().endsWith("ms") ? 1 : 1000)); let best = 0; props.forEach((p, i) => { if (p === prop || p === "all") best = Math.max(best, ds[i % ds.length]); }); return best; };
