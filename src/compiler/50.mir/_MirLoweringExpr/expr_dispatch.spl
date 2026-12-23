@@ -11561,6 +11561,7 @@ impl MirLowering:
                 var result_struct_name = ""
                 var coalesce_record_type: HirType? = None
                 var coalesce_enum_type: HirType? = None
+                var coalesce_trait_type: HirType? = None
                 var coalesce_tuple_type: HirType? = None
                 var coalesce_record_fallback_valid = true
                 # `opt ?? other_opt`: the merge stays `T?` (see
@@ -11694,6 +11695,26 @@ impl MirLowering:
                                             case SymbolKind.Enum:
                                                 if coalesce_missing_type:
                                                     coalesce_enum_type = Some(nc_inner_type)
+                                            case SymbolKind.Trait:
+                                                val right_is_opt_nc = match right.kind:
+                                                    case HirExprKind.NilLit: true
+                                                    case _:
+                                                        var opt_r_nc = self.option_inner_hir_type(right) != None
+                                                        if not opt_r_nc:
+                                                            if val rd_nc = self.receiver_declared_type(right):
+                                                                match rd_nc.kind:
+                                                                    case HirTypeKind.Optional(_): opt_r_nc = true
+                                                                    case _: ()
+                                                        if not opt_r_nc:
+                                                            if val rc_nc = self.declared_container_read_type(right):
+                                                                match rc_nc.kind:
+                                                                    case HirTypeKind.Optional(_): opt_r_nc = true
+                                                                    case _: ()
+                                                        opt_r_nc
+                                                if coalesce_optional_fallback == None and not right_is_opt_nc and self.native_trait_owner_for_type(nc_inner_type) != "":
+                                                    coalesce_trait_type = Some(nc_inner_type)
+                                                    result_type = self.lower_type(nc_inner_type)
+                                                    coalesce_missing_type = false
                                             case SymbolKind.Struct:
                                                 result_struct_name = self.declared_struct_layout_key(self.composite_layout_key(nc_type_symbol))
                                                 # Preserve the declared record owner, not only its
@@ -11806,7 +11827,11 @@ impl MirLowering:
                             left_value = left_local
                 elif nc_presence_bit < 0:
                     left_value = self.option_payload_or_self(left_local)
-                    if coalesce_erased_type_param != None:
+                    if coalesce_trait_type != None:
+                        var bt_left = self.builder
+                        left_value = bt_left.emit_bitcast(mir_operand_copy(left_value), result_type)
+                        self.builder = bt_left
+                    elif coalesce_erased_type_param != None:
                         # Erased `T? ?? other` inside a generic body: the Some payload
                         # is already a tagged RuntimeValue (`T` ABI), so keep it tagged
                         # instead of decoding as i64 (bug native_generic_array_option_of_text_reads_handle_2026-12-23).
@@ -11819,6 +11844,16 @@ impl MirLowering:
                         left_value = self.enum_payload_value(left_value, result_type)
                 if val tuple_payload = coalesce_tuple_type:
                     left_value = self.recover_optional_tuple_payload(left_value, tuple_payload)
+                if coalesce_trait_type != None and nc_presence_bit >= 0:
+                    var left_is_trait_pair = false
+                    if val lm = self.local_mir_type_of(left_value):
+                        match lm.kind:
+                            case MirTypeKind.Tuple(_): left_is_trait_pair = true
+                            case _: ()
+                    if not left_is_trait_pair:
+                        var bt_lp = self.builder
+                        left_value = bt_lp.emit_bitcast(mir_operand_copy(left_value), result_type)
+                        self.builder = bt_lp
                 b_left = self.builder
                 b_left.emit_copy(result_local, left_value)
                 b_left.terminate_goto(merge_block)
@@ -11917,7 +11952,9 @@ impl MirLowering:
                             else:
                                 right_value = right_local
                     else:
-                        if coalesce_erased_type_param != None:
+                        if val trait_type = coalesce_trait_type:
+                            right_value = self.coerce_native_trait_object(right_local, right, trait_type)
+                        elif coalesce_erased_type_param != None:
                             right_value = self.box_runtime_value(right_local)
                         else:
                             val right_runtime = self.is_runtime_value_local(right_local.id)
@@ -11927,7 +11964,7 @@ impl MirLowering:
                     b_right.emit_copy(result_local, right_value)
                     b_right.terminate_goto(merge_block)
                     self.builder = b_right
-                if not right_terminated and result_struct_name == "" and coalesce_optional_fallback == None:
+                if not right_terminated and result_struct_name == "" and coalesce_optional_fallback == None and coalesce_trait_type == None:
                     # The right (default) operand is a fresh, non-Option
                     # expression -- its own construction registers
                     # struct_value_syms on right_local directly, independent
@@ -11959,6 +11996,8 @@ impl MirLowering:
                         self.remember_local_hir_type(result_local.id, tuple_payload, 0, 0)
                     if val record_type = coalesce_record_type:
                         self.remember_local_hir_type(result_local.id, record_type, 0, 0)
+                    if val trait_type = coalesce_trait_type:
+                        self.remember_local_hir_type(result_local.id, trait_type, 2, 0)
                 if val optional_merge = coalesce_optional_fallback:
                     if not right_terminated:
                         self.remember_local_hir_type(result_local.id, optional_merge, 0, 0)
@@ -11970,7 +12009,7 @@ impl MirLowering:
                     # enum owner without consulting the terminating expression.
                     if val enum_owner = coalesce_enum_type:
                         self.remember_local_hir_type(result_local.id, enum_owner, 0, 0)
-                elif coalesce_record_type == None and coalesce_array_type == None and coalesce_dict_type == None:
+                elif coalesce_record_type == None and coalesce_trait_type == None and coalesce_array_type == None and coalesce_dict_type == None:
                     # `opt ?? E.Zero` / `d[k] ?? MirType.i64()`: the merged value
                     # has the left side's declared nominal payload type. Without
                     # it a `match` on the result saw an untyped subject (bare
