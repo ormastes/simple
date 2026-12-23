@@ -148,35 +148,42 @@ inside the module. That is a redesign here, not a mechanical narrowing:
 
 Release tool builds, compiler `f5572d77d16b…`, 64-unit batch workers. A
 passive 1 s sample of `/proc/PID/status` (VmRSS, VmHWM) for every
-`native_build_worker` process, matched against the build logs:
+`native_build_worker` process, set against the build log. The log has no
+timestamps and `[mir-slow]` lines were not timestamped on arrival, so the
+module is matched by duration and order (the only module over 12 s after the
+last progress line took 169 s; the hump lasts about 170-210 s), not by clock:
 
 | time | VmRSS | log |
 |---|---|---|
-| 18:21:29 | 5.6 GiB | `[mir] 950/1626 rss_mib=5489 ... module=...provider_metadata` (last progress line) |
-| 18:22:41 | 9.6 GiB | lowering `compiler.mir._MirLoweringExpr.expr_dispatch` |
-| 18:23:01 | 11.5 GiB | same module |
-| 18:23:23 | 13.9 GiB | same module |
-| 18:24:16 | 14.9 GiB (VmHWM 16.1 GiB) | same module |
-| 18:25:07 | 6.1 GiB | `[mir-slow] dt_ms=169453 module=compiler.mir._MirLoweringExpr.expr_dispatch` |
+| 18:21:29 | 5.6 GiB | after `[mir] 950/1626 rss_mib=5489 ... module=...provider_metadata` (last progress line) |
+| 18:22:41 | 9.6 GiB | |
+| 18:23:01 | 11.5 GiB | |
+| 18:23:23 | 13.9 GiB | |
+| 18:24:16 | 14.9 GiB (VmHWM 16.1 GiB) | |
+| 18:25:07 | 6.1 GiB | next log line: `[mir-slow] dt_ms=169453 module=compiler.mir._MirLoweringExpr.expr_dispatch` |
 
-- The peak belongs to MIR lowering of ONE module: +9.3 GiB over the 169 s that
+- The peak belongs to MIR lowering of ONE module: +9.3 GiB while
   `expr_dispatch` (12,849 lines; `lower_expr_impl` 2,226 lines,
-  `lower_binary_expr` 1,317 lines) takes, and all of it is returned within 8 s
-  of the module's end. That is the per-module scope opened at
+  `lower_binary_expr` 1,317 lines) is lowered, and all of it is returned within
+  8 s. That is the per-module scope opened at
   `src/compiler/50.mir/_MirLowering/module_lowering.spl:3056`
   (`lower_module_transient_scoped`): every allocation of every function in the
   module is held until the module's scope ends.
 - The growth comes in bursts (2 GiB in 20 s, twice), which fits the two giant
-  functions rather than a per-function constant.
-- The log's own `rss_mib` cannot show it: `[mir] n/N rss_mib=` and
-  `[codegen] ... rss_mib=` are printed between modules, after the scope has
-  ended, which is why they read 2.6-5.5 GiB for a process whose VmHWM is
-  14-16 GiB.
+  functions rather than a per-function constant (not verified per function).
+- The log's own `rss_mib` cannot show it: `[mir] n/N rss_mib=`
+  (`driver_log_helpers.spl:611`, called from `driver_pipeline_lowering.spl:2391`
+  every 50 modules) and `[mir-slow]` (line 2287) are both emitted after
+  `lower_module_transient_scoped` (line 2272) has returned, i.e. after the
+  scope has ended; `[codegen] ... rss_mib=` is later still. That is why they
+  read 2.6-5.5 GiB for a process whose VmHWM is 14-16 GiB.
 - The other long modules in the same logs are the same class:
   `hir.generated.hir_codec` 175 s and 131 s, `switch_operators_calls` 145 s,
   `method_calls_literals` 91 s, `returned_struct_free_v1` 71 s. The baseline
-  build_runner worker that reached VmHWM 14.0 GiB was at 4.5 GiB again by the
-  time staged codegen started.
+  build_runner worker with VmHWM 14.0 GiB was not sampled at its peak; its
+  batch contains `hir_codec` at 175 s and no other module over 9 s, and it was
+  back at 4.5 GiB when staged codegen started, so the same cause is inferred
+  for it, not measured.
 - Every other worker phase stayed below 5.6 GiB in these samples
   (`mir_setup:struct_prescan` saws between 2.1 and 4.4 GiB).
 

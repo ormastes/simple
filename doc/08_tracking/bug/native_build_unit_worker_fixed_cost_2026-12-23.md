@@ -52,29 +52,37 @@ baseline workers 807 files were parsed for 576 picked units; the other 231
 320 `class/decl-without-interface-hir` (provider `.hirkey` not published yet),
 92 `summary-rejected:untyped-fn`, 59 `summary-fallback-rows`, 88 conditional
 `@when/@else/@end`, 11 `init-module`, 10 `unsupported:internal_export`,
-9 `stub-parse-error`. `parses` also counts one stub parse per kept summary
-surface (`module_surface_from_tldr_stub_with_reason_v1`), which is why it is
-far above the file count.
+9 `stub-parse-error`. `parses` is the count of `flat_parse_module_body` calls
+(`10.frontend/_FlatAstBridge/module_assembly.spl:1982`); the 159 calls beyond
+the 88 files were not attributed (stub parses of summary surfaces and HIR
+skeleton parses both go through it, but 457 summaries do not give 159).
 
 Re-hashing is not the cost: the plan loop hashes each import source again
 (`tldr_summary_ensure_v1`, and `unit_tldr_lookup_in_packs_v1` before it) although
 `ctx.source_identities_owner` already holds that sha256
 (`driver_source_pipeline_loading.spl:1594`), but a native probe measured
 `sha256_text` at 25 MB/s (11.3 MB in 456 ms), so the two extra passes over
-about 16 MB cost roughly 1.3 s per worker.
+about 16 MB cost roughly 1.3 s per worker. The load-time pass itself hashes
+the whole inventory in every worker (1666-1840 files, about 55-60 MB by the
+32 KB mean of the probe's sample): about 2.3 s per worker at that rate.
 
 ## 3. `mir_setup:struct_prescan` grows with the build
 
 Timed on four workers, all of the 31-50 s falls before the
-`[mir-setup] surface-call-origins` line, i.e. inside the module loop and its
-scope ends (`driver_pipeline_lowering.spl:1772-1790`); surface rows and the
-FPT2 prescan together take 0.13 s. It is CPU-bound (100 % of one core) and its
-RSS saws between 2.1 and 4.4 GiB, dropping at each
-`mir_prescan_scope_cut_v1` cut.
+`[mir-setup] surface-call-origins` line, i.e. inside the module loop,
+`prescan_literal_lend_closure_v1` and the scope ends
+(`driver_pipeline_lowering.spl:1772-1790`); surface rows and the FPT2 prescan
+together take 0.13 s. It is CPU-bound (100 % of one core). In the two windows
+sampled at 1 s, RSS rose by 1.5-1.8 GiB and fell back twice: after 18 s and
+36 s for 716 modules, after 19 s and 32 s for 583 modules. That is one drop
+fewer than the three scope ends a 256-module cut gives for those counts, and
+the drops do not sit at 256/N of the window, so how the time divides between
+the per-module work and the scope-end promotion is NOT known.
 
-The loop visits every module in `ctx.hir_modules`, which is the transitive
-import closure that already has interface HIR, so it grows as the build
-publishes units (baseline log, one row per worker):
+The loop visits every module in `ctx.hir_modules`
+(`log_build_progress(... self.ctx.hir_modules.len() ...)`, line 1026), which
+grows as the build publishes units (baseline log, one row per worker, in
+build order):
 
 | hir_modules | prescan | ms/module | HIR cache hits / misses |
 |---|---|---|---|
@@ -89,19 +97,19 @@ publishes units (baseline log, one row per worker):
 | 716 | 36.8 s | 51 | 446 / 64 |
 | 769 | 44.8 s | 58 | 476 / 54 |
 
-Cost per module doubles while the module count grows 4x, and there is no step
-at the 256-module cut, so the extra term is inside the per-module work
-(`prescan_module_struct_names`, `prescan_module_functions_v1`,
-`rti.register_rows`, the `_bootstrap_fn_*` delta journal), not in the
-promotion walk. About 8 MiB of transient memory is allocated per module.
+The time rises from 4.8 s to 44.8 s over the build (210 s summed over these
+ten workers) and is more than proportional to the module count overall, but
+the module count alone does not order the rows (437 modules cost more than
+494, 580 more than 598), and neither do hits or misses. The driver of the
+per-module cost is unknown.
 
 ## Why no code fix landed
 
 - Workers run as compiled code inside the compiler, no compiler rebuild was
-  available, and attaching a profiler is blocked on this host. The superlinear
-  term in section 3 could not be narrowed to a statement by reading alone, and
+  available, and attaching a profiler is blocked on this host. The cost in
+  section 3 could not be narrowed to a statement by reading alone, and
   the candidates that could be measured with a native probe (sha256) turned
-  out to be about 1 s.
+  out to be 1-2 s.
 - Restricting the prescan to the modules a unit can reference would change
   which module wins a bare-name collision in the name-keyed layout maps
   (first module wins), so it is not a no-behaviour-change edit.
@@ -116,10 +124,9 @@ promotion walk. About 8 MiB of transient memory is allocated per module.
    (`.hirkey`, `.tldr`, `.tldrs`, frontend `.spab.seal`) need fsync. Every
    reader already verifies a digest or a format; what a host crash may leave
    behind, and what cross-job resume then reads, is the part to check.
-2. With a rebuildable compiler, time the five calls in
+2. With a rebuildable compiler, time the scope ends and the five calls in
    `prescan_module_struct_names` separately (phase marks per call, summed over
-   the loop) and fix the term that grows with the number
-   of modules already registered.
+   the loop) to find what the per-module cost depends on.
 3. Cut the 320 `*-without-interface-hir` fallbacks by picking providers before
    their importers across batches; each fallback is a second parse and often a
    second HIR lowering of a module another unit owns.
