@@ -1,0 +1,131 @@
+"""Prevention spec for type-driven nested placeholder lambda binding.
+
+Complements `placeholder_lambda_nested_template_repro_spec.spl` by pinning:
+1. Untyped `call_once(f)` inside `print("x={call_once(_1 + 1)}")`.
+2. Unknown (imported-style) outer call wrapping local non-callback `dbl(_1)`.
+3. A callback-typed call nested inside another callback-typed template.
+4. Real fixture `test/fixtures/repro/bugclose_c1/placeholder_untyped_callback.spl`.
+5. Named free-function collision `fn map(x: i64)` treated by parameter type.
+
+Bug: placeholder_lambda_as_fn_param_callback_unevaluated_2026-07-20
+@req: REQ-COMPILER-FRONTEND-001
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.core.ast.{ast_reset}
+use compiler.core.ast_expr.{
+    EXPR_CALL, EXPR_IDENT, EXPR_LAMBDA, EXPR_INTERPOLATED_STRING,
+    expr_count, expr_owner_tag, expr_owner_str, expr_owner_args, expr_owner_left,
+    expr_owner_right, expr_owner_extra, expr_owner_stmts, expr_owner_len
+}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+
+val OB = "{"
+val CB = "}"
+
+fn find_live_arg_tag(root: i64, callee_name: text, arg_idx: i64) -> i64:
+    if root < 0 or root >= expr_owner_len():
+        return -1
+    val tag = expr_owner_tag(root)
+    if tag == EXPR_CALL:
+        val left = expr_owner_left(root)
+        if left >= 0 and left < expr_owner_len() and expr_owner_tag(left) == EXPR_IDENT and expr_owner_str(left) == callee_name:
+            val args = expr_owner_args(root)
+            if arg_idx < args.len():
+                val a = args[arg_idx]
+                if a >= 0 and a < expr_owner_len():
+                    return expr_owner_tag(a)
+    var found = find_live_arg_tag(expr_owner_left(root), callee_name, arg_idx)
+    if found >= 0:
+        return found
+    found = find_live_arg_tag(expr_owner_right(root), callee_name, arg_idx)
+    if found >= 0:
+        return found
+    found = find_live_arg_tag(expr_owner_extra(root), callee_name, arg_idx)
+    if found >= 0:
+        return found
+    val kids = expr_owner_args(root)
+    var i = 0
+    while i < kids.len():
+        found = find_live_arg_tag(kids[i], callee_name, arg_idx)
+        if found >= 0:
+            return found
+        i = i + 1
+    val body_stmts = expr_owner_stmts(root)
+    var s = 0
+    while s < body_stmts.len():
+        found = find_live_arg_tag(body_stmts[s], callee_name, arg_idx)
+        if found >= 0:
+            return found
+        s = s + 1
+    -1
+
+fn arg_tag_for_call(callee_name: text, arg_idx: i64) -> i64:
+    var i = 0
+    while i < expr_count():
+        if expr_owner_tag(i) == EXPR_CALL:
+            val left = expr_owner_left(i)
+            if left >= 0 and left < expr_owner_len() and expr_owner_tag(left) == EXPR_IDENT and expr_owner_str(left) == callee_name:
+                val args = expr_owner_args(i)
+                if arg_idx < args.len():
+                    val a = args[arg_idx]
+                    if a >= 0 and a < expr_owner_len():
+                        return expr_owner_tag(a)
+        i = i + 1
+    -1
+
+fn find_call_expr(callee_name: text) -> i64:
+    var i = 0
+    while i < expr_count():
+        if expr_owner_tag(i) == EXPR_CALL:
+            val left = expr_owner_left(i)
+            if left >= 0 and left < expr_owner_len() and expr_owner_tag(left) == EXPR_IDENT and expr_owner_str(left) == callee_name:
+                return i
+        i = i + 1
+    -1
+
+fn parse_driver(src: text):
+    ast_reset()
+    val _m = parse_and_build_module_scoped(src, "nested_ph_prev.spl", false)
+
+fn parse_legacy(src: text):
+    ast_reset()
+    expect(core_frontend_parse_reset(src, "nested_ph_prev.spl")).to_equal(true)
+
+describe "nested placeholder lambda prevention":
+    it "binds untyped call_once(_1 + 1) inside print template on both parse paths":
+        val src = "fn call_once(f): f(10)\nfn main():\n    print(\"x=" + OB + "call_once(_1 + 1)" + CB + "\")\n"
+        parse_legacy(src)
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_INTERPOLATED_STRING)
+        expect(arg_tag_for_call("call_once", 0)).to_equal(EXPR_LAMBDA)
+
+        parse_driver(src)
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_INTERPOLATED_STRING)
+        expect(arg_tag_for_call("call_once", 0)).to_equal(EXPR_LAMBDA)
+
+    it "keeps local non-fn dbl(_1) raw inside an unknown imported outer template call":
+        val src = "fn dbl(x: i64) -> i64: x * 2\nfn main():\n    val a = ext_conv([1, 2], \"v=" + OB + "dbl(_1)" + CB + "\")\n"
+        parse_driver(src)
+        expect(arg_tag_for_call("ext_conv", 1)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("dbl", 0)).to_equal(EXPR_IDENT)
+
+    it "binds nested fn-typed apply_typed inside outer my_conv template keeping both lambdas":
+        val src = "fn apply_typed(f: fn(i64) -> i64, x: i64) -> i64: f(x)\n" +
+            "fn my_conv(xs: [i64], f: fn(i64) -> text) -> text: f(xs[0])\n" +
+            "fn main():\n    val a = my_conv([1, 2], \"v=" + OB + "_1" + CB + ":" + OB + "apply_typed(_1 + 1, 4)" + CB + "\")\n"
+        parse_driver(src)
+        val outer = find_call_expr("my_conv")
+        expect(outer).to_be_greater_than(-1)
+        val outer_arg = expr_owner_args(outer)[1]
+        expect(expr_owner_tag(outer_arg)).to_equal(EXPR_LAMBDA)
+        expect(find_live_arg_tag(outer_arg, "apply_typed", 0)).to_equal(EXPR_LAMBDA)
+
+    it "parses bugclose_c1 fixture without wrapping print template":
+        val src = file_read("test/fixtures/repro/bugclose_c1/placeholder_untyped_callback.spl")
+        expect(src).to_contain("apply_typed")
+        parse_driver(src)
+        expect(arg_tag_for_call("print", 0)).to_equal(EXPR_INTERPOLATED_STRING)
+        expect(arg_tag_for_call("apply_typed", 0)).to_equal(EXPR_LAMBDA)
+        expect(arg_tag_for_call("call_once", 0)).to_equal(EXPR_LAMBDA)

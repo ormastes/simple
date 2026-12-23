@@ -92,6 +92,21 @@ struct MirNamedCallPlanV1:
     matched_key: text
     default_params: [HirParam]
 
+fn assigned_expression_v1(kind: HirExprKind, span: Span) -> HirExpr:
+    HirExpr(kind: kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false)
+
+fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
+    """An array literal in a slot declared `[T]` stores its elements as `T`."""
+    match declared.kind:
+        case HirTypeKind.Array(slot, _):
+            match value.kind:
+                case HirExprKind.ArrayLit(elements, _):
+                    if elements.len() > 0:
+                        return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: ()
+        case _: ()
+    value
+
 impl MirLowering:
     fn mir_hir_expr_is_admitted_literal_default_v1(expr: HirExpr) -> bool:
         """Return true when a bootstrap-lane default expression needs no resident relocation."""
@@ -2018,7 +2033,9 @@ impl MirLowering:
                                             # here.
                                             if not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id):
                                                 init_local = self.box_runtime_value(init_local)
-                                        case HirTypeKind.Named(_, _):
+                                        case HirTypeKind.Named(declared_owner, _):
+                                            if enum_payload_nominal_kind(declared_owner, self.symbols) == 3 and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
+                                                init_local = self.option_record_receiver_payload_v1(let_init, init_local)
                                             # `val p: Pt = ident(Pt(..))`: the erased
                                             # `T` result carries the record handle
                                             # through untouched but no struct
@@ -3531,8 +3548,12 @@ impl MirLowering:
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
                                     if not self.is_class_erased_container_owner_v1(owner_name):
                                         assigned_field_value = self.tag_param_field_value_v1(assigned_field_value)
+                                case HirTypeKind.Named(_, _):
+                                    if not op.?:
+                                        assigned_field_value = self.option_record_receiver_payload_v1(assigned_expression_v1(value_kind, target.span), assigned_field_value)
                                 case _:
-                                    ()
+                                    if not op.?:
+                                        assigned_field_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), assigned_field_value, declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -3573,6 +3594,11 @@ impl MirLowering:
                     # runs exactly once (same rule as the array arm below).
                     val dict_key = self.lower_dict_key(index, Some(base))
                     var dict_value = value_local
+                    if not op.?:
+                        if val dict_type = self.receiver_declared_or_result_type(base, receiver):
+                            match dict_type.kind:
+                                case HirTypeKind.Dict(_, slot): dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), value_local, slot)
+                                case _: ()
                     if op.?:
                         # Bug jit_struct_field_compound_assign_loads_zero: the
                         # read side was missing here too, so `d[k] += v` stored
@@ -4168,6 +4194,7 @@ impl MirLowering:
         if source_value != None and declared != None:
             value = hir_float_collection_literal(source_value, declared)
             value = self.int_slot_value_v1(value, declared)
+            value = array_literal_for_slot_v1(value, declared)
         if value != None and declared != None:
             if val float_literal = self.lower_literal_for_typed_slot(value, declared):
                 return float_literal
