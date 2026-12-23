@@ -40,8 +40,13 @@ compares cascaded styles, without animations and transitions.
   `_move_ui_state` also sets the hover, press and focus marks without
   `begin_style_state_change` and `finish_style_state_change`, so by reading no
   transition starts there. The fix for both is not on this branch.
-- `right` and `bottom` are missing in `LAYOUT_TRANSITION_PROPERTIES`
-  (`src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl`). The switch thumb
-  of the glass and liquid themes moves by `left` and `right` together, so its right edge
-  jumps to the end while the left edge still moves. Found by comparing the list with the
-  transitions Chromium runs on the controls pages; not yet fixed, no test yet.
+- `right` and `bottom` were missing in `LAYOUT_TRANSITION_PROPERTIES`
+  (`src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl`), so the right edge
+  of the theme's switch thumb jumped to the end while its left edge still moved. Added on
+  this branch with cases in `css_transition_session_spec.spl`, whose values were measured in
+  Chromium 148; neither the code nor the spec has been compiled yet.
+- No transition runs on `::before` and `::after`: detection knows DOM elements only. The
+  themes use this for the title bar buttons (`.wm-traffic-lights button::before`
+  background-color, `::after` opacity) and `.wm-resize-handle::after` (opacity). Found by
+  reading; not fixed.
+- A length and a percentage do not interpolate (Chromium does). No theme does this.
