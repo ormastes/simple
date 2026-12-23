@@ -50,10 +50,19 @@ Limit: 8,388,608 pixels, 64 MB natively. With 4,194,304 the two liquid pages dro
 next use and gain only 6 %; 16 and 32 million pixels gain nothing more. Peak memory of the pages did not
 grow. A target with a small heap calls `gradient_image_cache_limit_set`.
 
-Native specs: 12 of 12 cases pass. In the first run 10 of 12 passed: dropped images were not released
-(`val gone = self.entries[i].pixels` is a copy natively), which is corrected, and one limit in the spec did
-not allow for the evaluators' tables. There is no failing run against the old code, because the modules
-under test are new; the old tile copy shows only in the profile. Interpreter and seed: not run.
+In the "before" column the atlas fix is the object compiled from source, in the "after" column its IR-edited
+twin; both gave the same times and pictures before. The effects of keeping images and of dropping the tile
+copy were not separated.
+
+Native specs: 13 of 13 cases pass. Linked with the old `gradient_tiles` object, the case "stacks a layer and
+clips the corners in the array it is given" fails (864,000 bytes in ten calls each, one image per call; now 0)
+and the other 12 pass. The kept images are new code, so they have no failing run against the old code; their
+first version did fail the release case, because `val gone = self.entries[i].pixels` is a copy natively.
+Interpreter and seed: not run.
+
+Releasing a dropped image is safe as long as no backend keeps the array after `draw_image_blend`. Read in the
+source: the software backend only reads it, and Vulkan's upload memo keeps its own copy and compares contents.
+Other device backends were not examined.
 
 ## Remaining
 
