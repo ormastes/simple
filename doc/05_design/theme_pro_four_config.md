@@ -1670,6 +1670,15 @@ Round 4 took back two steps of round 1 after the motion judgement: the toggle ha
 track. A pressed tab in the dark configs darkens like a pressed button. Items on a bar (menu bar, top menu, dock, rail) have
 `--ui-bar-hover-background`, the hover fill from before the plain button got a stronger one in the light configs.
 
+**A capture fault that looked like a design fault.** In the judging of rounds 2 and 3 the switch lost points for a hover halo that
+"pops off" 33 ms after the click. It never did. The comparison harness takes its motion strips in a shown window; while it
+plays the page in slow motion, the machine's real pointer can end the hover, and the halo is then missing from the later
+frames. Measured: strips of round 1 (3 px halo) show the halo at 33 and 150 ms, strips of round 4 (5 px halo) taken the same
+way show none, and a replay of the harness's own steps in a hidden window gives a hovered switch and a 5 px halo at every
+time, for the old and the new CSS. Motion strips for judging are therefore taken in a hidden window (same steps, same clock),
+and the tab indicator is frozen at the click: it runs in real time and can be over before the first frame on a busy machine.
+The smaller halo of round 1 was a weaker cue, but it was not the cause of that criticism.
+
 Not changed, by decision: the dark thumb of the liquid dark "on" switch (a variant picture exists), the glass light
 shell, pill fields beside the 14 px textarea, the side of the switch label.
 
