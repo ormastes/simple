@@ -19,7 +19,7 @@ use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, MirInst,
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name, module_canonical_lexical_path}
+use compiler.common.module_path_naming.{module_path_without_scv_snapshot_v1, module_logical_name_from_path, module_canonical_fold_name, module_canonical_lexical_path}
 use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.mir.mir_lowering.{bootstrap_mir_function_count, bootstrap_mir_function_at, bootstrap_mir_function_name_at,
     bootstrap_mir_function_module_at, bootstrap_mir_function_return_type_tag_at,
@@ -144,7 +144,7 @@ fn _sffi_string_builder_push(handle: i64, value: text):
 # Separators are normalized to '/'; the root match ignores ASCII case on a
 # drive-letter path (Windows).
 pub fn debug_info_prefix_map_path(path: text, root: text) -> text:
-    val p = path.replace("\\", "/")
+    val p = module_path_without_scv_snapshot_v1(path).replace("\\", "/")
     var r = root.replace("\\", "/")
     while r.byte_len() > 1 and r.ends_with("/"):
         r = r.substring(0, r.byte_len() - 1)
@@ -1208,7 +1208,12 @@ impl MirTextCodegen for MirToLlvm:
                     val param_ty = self.valid_llvm_type(maybe_param_ty)
                     self.defined_locals[local_id] = true
                     param_types = param_types.push(param_ty)
-                    params = params.push("{param_ty} {self.get_local(local_id)}")
+                    # Erase Unit/Never parameters from the native LLVM signature
+                    # while keeping un-erased param_types index-aligned with MIR
+                    # args so call sites can distinguish a declared Unit param
+                    # from a corrupted void operand passed to a non-Unit param.
+                    if param_ty != "void":
+                        params = params.push("{param_ty} {self.get_local(local_id)}")
                     bi = bi + 1
             arg_i = arg_i + 1
         if bootstrap_debug:
@@ -2467,7 +2472,11 @@ impl MirTextCodegen for MirToLlvm:
             # Keep the element type at the flat-Option boundary. The bootstrap
             # compiler otherwise erases this local's array receiver and can
             # resolve `join` to the unrelated ThreadHandle.join method.
-            val param_tys: [text] = self.function_param_types[name]
+            val raw_param_tys: [text] = self.function_param_types[name]
+            var param_tys: [text] = []
+            for pty in raw_param_tys:
+                if pty != "void":
+                    param_tys = param_tys.push(pty)
             return "declare {ret_ty} @{name}({param_tys.join(\", \")}){decl_attrs}"
         "declare {ret_ty} @{name}(...){decl_attrs}"
 
@@ -3430,6 +3439,12 @@ impl MirTextCodegen for MirToLlvm:
         while arg_i < args.len():
             if bootstrap_debug:
                 print "[mir-to-llvm] call:arg-before index={index} arg={arg_i}"
+            val param_ty = self.lookup_function_param_type(call_func_name, arg_i)
+            if param_ty == "void":
+                # Genuine declared Unit/Never parameter: erased at the callee
+                # definition and declaration, so omit it from the call too.
+                arg_i = arg_i + 1
+                continue
             val arg: MirOperand = self.operand_at(args, arg_i)
             var arg_val = self.translate_operand_at(args, arg_i)
             val maybe_arg_ty = self.get_operand_type_at(args, arg_i)
@@ -3442,7 +3457,6 @@ impl MirTextCodegen for MirToLlvm:
                         arg_ty = "ptr"
                 case _:
                     ()
-            val param_ty = self.lookup_function_param_type(call_func_name, arg_i)
             if param_ty != "":
                 # print()'s raw-format runtime helpers (lower_bootstrap_print_call
                 # in switch_operators_calls.spl) route every numeric type --
@@ -3499,21 +3513,34 @@ impl MirTextCodegen for MirToLlvm:
         # KNOWN mismatch, so every matching call is emitted exactly as before.
         var call_sig = ""
         val declared_param_count = self.lookup_function_param_count(call_func_name)
-        if declared_param_count >= 0 and declared_param_count != args.len():
+        var erased_param_count = declared_param_count
+        if declared_param_count >= 0:
+            erased_param_count = 0
+            var ep_i = 0
+            while ep_i < declared_param_count:
+                if self.lookup_function_param_type(call_func_name, ep_i) != "void":
+                    erased_param_count = erased_param_count + 1
+                ep_i = ep_i + 1
+        if erased_param_count >= 0 and erased_param_count != arg_tys.len():
             call_sig = "({arg_tys.join(\", \")}) "
-        elif declared_param_count >= 0:
+        elif erased_param_count >= 0:
             # Same reconciliation for a TYPE mismatch, not just an arity one:
             # now that an external callee gets a real (non-varargs) `declare`,
             # a call whose argument types differ from it would be rejected by
             # llc. The explicit function-type form keeps such a call valid.
             var sig_i = 0
-            while sig_i < arg_tys.len():
+            var arg_pos = 0
+            while sig_i < declared_param_count and arg_pos < arg_tys.len():
                 val declared_ty = self.lookup_function_param_type(call_func_name, sig_i)
-                if declared_ty != "" and declared_ty != arg_tys[sig_i]:
+                if declared_ty == "void":
+                    sig_i = sig_i + 1
+                    continue
+                if declared_ty != "" and declared_ty != arg_tys[arg_pos]:
                     call_sig = "({arg_tys.join(\", \")}) "
-                    sig_i = arg_tys.len()
+                    arg_pos = arg_tys.len()
                 else:
                     sig_i = sig_i + 1
+                    arg_pos = arg_pos + 1
         if has_dest:
                 val name = dest_name
                 var ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))

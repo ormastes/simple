@@ -34,3 +34,5 @@ no `test` command (`error: unknown command 'test'`). No Rust seed, stub fallback
 shared cache, or second verification attempt was used; executable confirmation
 therefore remains pending an admitted test-capable self-host.
 
+
+- 2026-12-24: `test/01_unit/compiler/mir/optional_float_nil_compare_lowering_spec.spl` is 1 of 2 on release: its second case looks for three source lines in `cranelift_codegen_adapter.spl` (`operand_is_float(left_operand, func) or ...`, `if operand_is_float(cond, func):`, `cranelift_fcmp(ctx, CL_FCMP_NE, raw_cond_val, cond_zero)`) that are no longer anywhere under `src/`; the comparison now reads `if is_float: cranelift_fcmp(ctx, CL_FCMP_NE, a, b)`. Whether the float condition path was dropped or rewritten is not checked.

@@ -1,0 +1,416 @@
+#!/bin/sh
+# check-package-sibling-import-ratchet.shs -- ratchet for Fable decision 19
+# (`package_sibling_names_visible_without_import_2026-12-23`).
+#
+# Files in one directory currently share public names without an explicit `use`
+# (`resolve_package_sibling_symbols` in
+# src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl).
+# That compatibility exception is kept for 1.0.0 and may NOT grow.
+#
+# Scans every `.spl` file under --root (default: src) and emits sorted
+# `file|name` pairs where `file` references a non-underscore public top-level
+# symbol defined by a sibling file in the SAME directory without defining it
+# locally or importing it via `use` (explicit brace list or sibling/dir glob).
+#
+# Usage:
+#   sh scripts/check/check-package-sibling-import-ratchet.shs [--root DIR]
+#        [--baseline FILE] [--generate-baseline] [--selftest]
+#
+# Verdict (last stdout line): PASS / FAIL / ERROR, exit 0 / 1 / 2.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT_DIR="src"
+BASELINE="$HERE/package_sibling_import_baseline.txt"
+GEN=0
+SELFTEST_ONLY=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) ROOT_DIR=$2; shift 2 ;;
+    --baseline) BASELINE=$2; shift 2 ;;
+    --generate-baseline) GEN=1; shift ;;
+    --selftest) SELFTEST_ONLY=1; shift ;;
+    *) echo "ERROR — unknown argument $1"; exit 2 ;;
+  esac
+done
+
+TMPD=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$TMPD"' EXIT INT TERM HUP
+
+scan_dir() {
+  dir=$1
+  [ -d "$dir" ] || return 2
+  find "$dir" -name '*.spl' -type f | LC_ALL=C sort > "$TMPD/files.txt"
+  [ -s "$TMPD/files.txt" ] || return 0
+  # Group files by parent directory; only directories with >= 2 .spl files can
+  # have sibling references. Invoking awk per directory avoids ARG_MAX and
+  # keeps memory tiny across the full src/ tree.
+  awk '
+    {
+      p = $0
+      i = length(p)
+      while (i > 0 && substr(p, i, 1) != "/") i--
+      d = (i <= 1) ? "." : substr(p, 1, i - 1)
+      cnt[d]++
+      files[d, cnt[d]] = p
+    }
+    END {
+      for (d in cnt) {
+        if (cnt[d] < 2) continue
+        print d
+      }
+    }
+  ' "$TMPD/files.txt" | LC_ALL=C sort > "$TMPD/dirs.txt"
+  [ -s "$TMPD/dirs.txt" ] || return 0
+  while IFS= read -r d; do
+    awk -v dir="$d" '
+    function dirname_of(p,    i) {
+      i = length(p)
+      while (i > 0 && substr(p, i, 1) != "/") i--
+      if (i <= 1) return "."
+      return substr(p, 1, i - 1)
+    }
+    function stem_of(p,    b, i) {
+      b = p
+      i = length(b)
+      while (i > 0 && substr(b, i, 1) != "/") i--
+      b = substr(b, i + 1)
+      sub(/\.spl$/, "", b)
+      return b
+    }
+    function strip_line(s) {
+      # Fast regex stripping of escaped quotes, string literals, and comments.
+      gsub(/\\./, " ", s)
+      gsub(/"[^"]*"/, " ", s)
+      gsub(/\047[^\047]*\047/, " ", s)
+      sub(/#.*/, "", s)
+      return s
+    }
+    function add_import_list(file, list,    n, i, item, alias_pos, name) {
+      gsub(/[ \t\r\n]/, "", list)
+      n = split(list, arr, ",")
+      for (i = 1; i <= n; i++) {
+        item = arr[i]
+        if (item == "") continue
+        if (item == "*") { glob_all[file] = 1; continue }
+        alias_pos = index(item, "as")
+        # Handle "foo as bar" only when "as" was separated in original text
+        name = item
+        imp[file SUBSEP name] = 1
+      }
+    }
+    function record_use_line(file, raw,    line, brace_l, brace_r, mod_part, list, n, i, item, m, parts, last, as_idx, orig_name, alias_name) {
+      line = raw
+      sub(/^[ \t]*((export|pub(\([A-Za-z_]+\))?)[ \t]+)?use[ \t]+/, "", line)
+      sub(/[ \t]*#.*$/, "", line)
+      sub(/[ \t]+$/, "", line)
+      brace_l = index(line, "{")
+      brace_r = index(line, "}")
+      if (brace_l > 0 && brace_r > brace_l) {
+        mod_part = substr(line, 1, brace_l - 1)
+        sub(/\.[ \t]*$/, "", mod_part)
+        list = substr(line, brace_l + 1, brace_r - brace_l - 1)
+        n = split(list, arr, ",")
+        for (i = 1; i <= n; i++) {
+          item = arr[i]
+          sub(/^[ \t]+/, "", item); sub(/[ \t]+$/, "", item)
+          if (item == "") continue
+          if (item == "*") { glob_mod[file SUBSEP mod_part] = 1; continue }
+          if (match(item, /[ \t]+as[ \t]+/)) {
+            orig_name = substr(item, 1, RSTART - 1)
+            alias_name = substr(item, RSTART + RLENGTH)
+            sub(/[ \t]+$/, "", orig_name)
+            sub(/^[ \t]+/, "", alias_name)
+            imp[file SUBSEP orig_name] = 1
+            imp[file SUBSEP alias_name] = 1
+          } else {
+            imp[file SUBSEP item] = 1
+          }
+        }
+        return
+      }
+      if (line ~ /\.\*$/) {
+        mod_part = line
+        sub(/\.\*$/, "", mod_part)
+        sub(/^\.+/, "", mod_part)
+        n = split(mod_part, parts, ".")
+        if (n > 0) glob_stem[file SUBSEP parts[n]] = 1
+        glob_mod[file SUBSEP mod_part] = 1
+        return
+      }
+      if (line == "*") {
+        glob_all[file] = 1
+        return
+      }
+      if (match(line, /[ \t]+as[ \t]+/)) {
+        orig_name = substr(line, 1, RSTART - 1)
+        alias_name = substr(line, RSTART + RLENGTH)
+        sub(/[ \t]+$/, "", orig_name)
+        sub(/^[ \t]+/, "", alias_name)
+        n = split(orig_name, parts, ".")
+        if (n > 0) imp[file SUBSEP parts[n]] = 1
+        imp[file SUBSEP alias_name] = 1
+        return
+      }
+      n = split(line, parts, ".")
+      if (n > 0) {
+        last = parts[n]
+        if (last ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+          imp[file SUBSEP last] = 1
+          glob_stem[file SUBSEP last] = 1
+        }
+      }
+    }
+    FNR == 1 {
+      f = FILENAME
+      d = dirname_of(f)
+      st = stem_of(f)
+      file_dir[f] = d
+      file_stem[f] = st
+      in_doc = 0
+      files[++nfiles] = f
+      if (!(d in dir_seen)) { dir_seen[d] = 1; dirs[++ndirs] = d }
+      dir_files[d, ++dir_nfiles[d]] = f
+      pending_use = ""
+    }
+    {
+      raw = $0
+      # Track triple-quoted docstrings/multiline strings coarsely.
+      tq = gsub(/"""/, "\"\"\"", raw)
+      if (in_doc) {
+        if (tq % 2 == 1) in_doc = 0
+        next
+      }
+      if (tq % 2 == 1) {
+        in_doc = 1
+        # Still check leading code before opening """
+        pos = index(raw, "\"\"\"")
+        raw = substr(raw, 1, pos - 1)
+      }
+      # Accumulate multi-line braced use statements.
+      if (pending_use != "") {
+        u_line = raw
+        sub(/[ \t]*#.*$/, "", u_line)
+        pending_use = pending_use " " u_line
+        if (index(u_line, "}") > 0) {
+          record_use_line(f, pending_use)
+          pending_use = ""
+        }
+        next
+      }
+      if (raw ~ /^[ \t]*((export|pub(\([A-Za-z_]+\))?)[ \t]+)?use[ \t]+/) {
+        u_line = raw
+        sub(/[ \t]*#.*$/, "", u_line)
+        if (index(u_line, "{") > 0 && index(u_line, "}") == 0) {
+          pending_use = u_line
+        } else {
+          record_use_line(f, u_line)
+        }
+        next
+      }
+      if (raw ~ /^[ \t]*export[ \t]+/) {
+        # Treat explicit export names as used locally, not unimported sibling refs
+        next
+      }
+      # Record top-level public symbols exported to siblings.
+      if (raw ~ /^pub(\([A-Za-z_]+\))?[ \t]+(async[ \t]+)?(static[ \t]+)?(fn|extern[ \t]+fn|struct|class|enum|trait|actor|type|bitfield|val|var|const)[ \t]+[A-Za-z_]/) {
+        line = raw
+        sub(/^pub(\([A-Za-z_]+\))?[ \t]+(async[ \t]+)?(static[ \t]+)?(fn|extern[ \t]+fn|struct|class|enum|trait|actor|type|bitfield|val|var|const)[ \t]+/, "", line)
+        sub(/[^A-Za-z0-9_].*$/, "", line)
+        if (length(line) >= 2 && substr(line, 1, 1) != "_") {
+          pub_def[d, line] = 1
+          pub_owner[d, line, f] = 1
+          if (!(d SUBSEP line in sym_seen)) {
+            sym_seen[d SUBSEP line] = 1
+            dir_syms[d, ++dir_nsyms[d]] = line
+          }
+          local_def[f, line] = 1
+        }
+      } else if (raw ~ /^[^ \t#]/) {
+        # Any other top-level definition defines it locally in this file.
+        if (raw ~ /^(async[ \t]+)?(fn|me|extern[ \t]+fn|struct|class|enum|trait|actor|type|bitfield|val|var|const)[ \t]+[A-Za-z_]/) {
+          line = raw
+          sub(/^(async[ \t]+)?(fn|me|extern[ \t]+fn|struct|class|enum|trait|actor|type|bitfield|val|var|const)[ \t]+/, "", line)
+          sub(/[^A-Za-z0-9_].*$/, "", line)
+          if (line != "") local_def[f, line] = 1
+        }
+      }
+      # Record indented local bindings/functions/params so shadowing is ignored.
+      if (raw ~ /^[ \t]+(val|var|const|fn|me)[ \t]+[A-Za-z_]/) {
+        line = raw
+        sub(/^[ \t]+(val|var|const|fn|me)[ \t]+/, "", line)
+        sub(/[^A-Za-z0-9_].*$/, "", line)
+        if (line != "") local_def[f, line] = 1
+      }
+      if (raw ~ /^[ \t]*(pub(\([A-Za-z_]+\))?[ \t]+)?(async[ \t]+)?(static[ \t]+)?(fn|me)[ \t]+[A-Za-z0-9_]+\(/) {
+        p = raw
+        sub(/^[^(]*\(/, "", p)
+        sub(/\).*$/, "", p)
+        np = split(p, pa, ",")
+        for (pi = 1; pi <= np; pi++) {
+          pn = pa[pi]
+          sub(/^[ \t]+/, "", pn)
+          sub(/[^A-Za-z0-9_].*$/, "", pn)
+          if (pn != "" && pn != "self") local_def[f, pn] = 1
+        }
+      }
+      # Record cleaned identifier tokens once per file (skipping `.name` and `name:`).
+      clean = strip_line(raw)
+      if (clean ~ /[A-Za-z_][A-Za-z0-9_]*/) {
+        # Remove dot-accessed member/method names (e.g. obj.foo -> obj)
+        gsub(/\.[A-Za-z_][A-Za-z0-9_]*/, " ", clean)
+        # Remove named-arg / struct-field labels (`foo: ` or trailing `foo:`)
+        gsub(/[A-Za-z_][A-Za-z0-9_]*[ \t]*:([ \t]|$)/, " ", clean)
+        gsub(/[^A-Za-z0-9_]+/, " ", clean)
+        nt = split(clean, ta, " ")
+        for (ti = 1; ti <= nt; ti++) {
+          tk = ta[ti]
+          if (length(tk) >= 2 && substr(tk, 1, 1) != "_" && tk ~ /^[A-Za-z]/) {
+            file_tok[f SUBSEP tk] = 1
+          }
+        }
+      }
+    }
+    END {
+      for (fi = 1; fi <= nfiles; fi++) {
+        f = files[fi]
+        d = file_dir[f]
+        if (glob_all[f]) continue
+        if (dir_nsyms[d] == 0) continue
+        if (dir_nfiles[d] < 2) continue
+        for (si = 1; si <= dir_nsyms[d]; si++) {
+          sym = dir_syms[d, si]
+          if (!((f SUBSEP sym) in file_tok)) continue
+          if (local_def[f, sym]) continue
+          if (imp[f SUBSEP sym]) continue
+          covered = 0
+          has_other_owner = 0
+          for (oi = 1; oi <= dir_nfiles[d]; oi++) {
+            other = dir_files[d, oi]
+            if (other == f) continue
+            if (!((d, sym, other) in pub_owner)) continue
+            has_other_owner = 1
+            ostem = file_stem[other]
+            if (glob_stem[f SUBSEP ostem] || glob_mod[f SUBSEP "." ostem] || glob_mod[f SUBSEP ostem]) {
+              covered = 1
+              break
+            }
+          }
+          if (has_other_owner && !covered) {
+            print f "|" sym
+          }
+        }
+      }
+    }
+  ' "$d"/*.spl
+  done < "$TMPD/dirs.txt" | LC_ALL=C sort -u
+}
+
+run_check() {
+  root=$1
+  base=$2
+  scan_dir "$root" > "$TMPD/current.txt" || { echo "ERROR — scan failed on $root"; return 2; }
+  if [ "$GEN" -eq 1 ]; then
+    cp "$TMPD/current.txt" "$base" || { echo "ERROR — failed to write baseline $base"; return 2; }
+    cnt=$(wc -l < "$base" | tr -d ' ')
+    echo "PASS — generated baseline with $cnt package-sibling pair(s) at $base"
+    return 0
+  fi
+  [ -f "$base" ] || { echo "ERROR — baseline not found: $base"; return 2; }
+  LC_ALL=C sort -u "$base" | awk 'NF && $0 !~ /^#/' > "$TMPD/base.txt"
+  LC_ALL=C comm -13 "$TMPD/base.txt" "$TMPD/current.txt" > "$TMPD/added.txt"
+  LC_ALL=C comm -23 "$TMPD/base.txt" "$TMPD/current.txt" > "$TMPD/removed.txt"
+  cur_n=$(wc -l < "$TMPD/current.txt" | tr -d ' ')
+  base_n=$(wc -l < "$TMPD/base.txt" | tr -d ' ')
+  add_n=$(wc -l < "$TMPD/added.txt" | tr -d ' ')
+  rem_n=$(wc -l < "$TMPD/removed.txt" | tr -d ' ')
+  if [ "$add_n" -gt 0 ]; then
+    echo "NEW package-sibling implicit uses (add explicit use imports instead):"
+    head -n 40 "$TMPD/added.txt" | sed 's/^/  /'
+    if [ "$add_n" -gt 40 ]; then echo "  ... and $((add_n - 40)) more"; fi
+    echo "FAIL — $add_n new package-sibling pair(s) added (current=$cur_n baseline=$base_n removed=$rem_n)"
+    return 1
+  fi
+  echo "PASS — $cur_n package-sibling pair(s) checked, 0 added vs baseline $base_n ($rem_n removable)"
+  return 0
+}
+
+run_selftest() {
+  st="$TMPD/selftest"
+  mkdir -p "$st/pkg" "$st/other"
+  cat > "$st/pkg/defs.spl" <<'EOF'
+pub fn shared_helper() -> i64:
+    42
+pub fn _private_helper() -> i64:
+    7
+pub struct SharedType:
+    value: i64
+EOF
+  cat > "$st/pkg/explicit_ok.spl" <<'EOF'
+use pkg.defs.{shared_helper, SharedType}
+fn run() -> i64:
+    shared_helper()
+EOF
+  cat > "$st/pkg/glob_ok.spl" <<'EOF'
+use .defs.*
+fn run() -> i64:
+    shared_helper()
+EOF
+  cat > "$st/pkg/pub_use_ok.spl" <<'EOF'
+pub use pkg.defs.{
+    shared_helper, # comment
+    SharedType
+}
+EOF
+  cat > "$st/pkg/comment_ok.spl" <<'EOF'
+# shared_helper in a comment is not a use
+fn run() -> text:
+    "shared_helper"
+EOF
+  cat > "$st/pkg/local_ok.spl" <<'EOF'
+fn shared_helper() -> i64:
+    1
+fn run() -> i64:
+    shared_helper() + _private_helper()
+EOF
+  cat > "$st/pkg/implicit_bad.spl" <<'EOF'
+fn run() -> i64:
+    shared_helper()
+EOF
+  cat > "$st/other/unrelated.spl" <<'EOF'
+fn run() -> i64:
+    shared_helper()
+EOF
+  scan_dir "$st" > "$TMPD/st_out.txt" || { echo "FAIL — selftest scan failed"; return 1; }
+  expected="$st/pkg/implicit_bad.spl|shared_helper"
+  actual=$(cat "$TMPD/st_out.txt")
+  if [ "$actual" != "$expected" ]; then
+    echo "FAIL — selftest expected '$expected', got '$actual'"
+    return 1
+  fi
+  # Baseline with implicit_bad passes; adding a second bad file fails.
+  cp "$TMPD/st_out.txt" "$TMPD/st_base.txt"
+  run_check "$st" "$TMPD/st_base.txt" > /dev/null || { echo "FAIL — selftest baselined PASS failed"; return 1; }
+  cat > "$st/pkg/implicit_bad2.spl" <<'EOF'
+fn run() -> SharedType:
+    SharedType(value: 1)
+EOF
+  if run_check "$st" "$TMPD/st_base.txt" > /dev/null; then
+    echo "FAIL — selftest new pair should have failed"
+    return 1
+  fi
+  rm -f "$st/pkg/implicit_bad2.spl"
+  rm -f "$st/pkg/implicit_bad.spl"
+  run_check "$st" "$TMPD/st_base.txt" > /dev/null || { echo "FAIL — selftest shrunk PASS failed"; return 1; }
+  echo "PASS — selftest 6 fixtures passed"
+  return 0
+}
+
+if [ "$SELFTEST_ONLY" -eq 1 ]; then
+  run_selftest
+  exit $?
+fi
+
+run_check "$ROOT_DIR" "$BASELINE"
+exit $?
