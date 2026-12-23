@@ -1,6 +1,6 @@
 # Core-C archive failure loses its actionable cause
 
-Status: OPEN — diagnostic repair candidate; original CI cause not conclusively identified.
+**Status:** CLOSED (2026-12-23): fixed and verified. The cause of the original CI failure stays unknown. Evidence: `doc/08_tracking/evidence/vpclean_l4_batch3_2026-12-23.md`
 
 ## Observed failure
 
