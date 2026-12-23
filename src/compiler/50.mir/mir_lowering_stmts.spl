@@ -2063,6 +2063,8 @@ impl MirLowering:
                                 # same flat optional. Never read `.kind` until
                                 # the payload itself is proven non-nil.
                                 if declared_type != None:
+                                    if self.binds_exists_payload_v1(let_init, declared_type, init_local):
+                                        self.forget_local_hir_type(init_local.id)
                                     # `val x: i64 = v` with `v: i64?` binds the
                                     # payload, not the Option handle.
                                     if hir_type_is_plain_scalar(declared_type):
@@ -2076,7 +2078,10 @@ impl MirLowering:
                                                 init_local = self.decode_runtime_value(init_local, self.lower_type(declared_type))
                                     match declared_type.kind:
                                         case HirTypeKind.Optional(_):
+                                            val keeps_exists_int = self.kept_exists_int_locals.contains(init_local.id)
                                             init_local = self.ensure_option_handle(init_local, declared_type)
+                                            if keeps_exists_int:
+                                                self.kept_exists_int_locals[init_local.id] = true
                                         case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                                             # any_slot_holds_untagged_scalar_2026-08-05
                                             # (pure-Simple parity gap): a scalar
@@ -2547,6 +2552,8 @@ impl MirLowering:
                                     self.static_scalar_locals[local.id] = true
                                 if self.exists_scalar_word_locals.contains(init_local.id):
                                     self.exists_scalar_word_locals[local.id] = true
+                                if self.kept_exists_int_locals.contains(init_local.id):
+                                    self.kept_exists_int_locals[local.id] = true
                                 # The binding gets its OWN bool slot holding a
                                 # copy of the bit: a `var`'s slot is rewritten
                                 # by every assignment (lower_assign_var), and a
@@ -3479,6 +3486,27 @@ impl MirLowering:
                     case _: ()
             self.lower_assign(target_element, None, field_local, target_element.kind)
             element_index = element_index + 1
+
+    fn binds_exists_payload_v1(initializer: HirExpr, declared: HirType, value: LocalId) -> bool:
+        """`if val v = x.?` (and `val v: i64 = x.?`) binds the integer itself:
+        the word of `x.?`, whose presence the `v != nil` test reads. It is not
+        unwrapped here, before that test."""
+        val is_payload_binder = match initializer.kind:
+            case HirExprKind.ExistsCheck(_):
+                match declared.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Infer(_, 1): true
+                    case _: false
+            case _: false
+        if not is_payload_binder or self.presence_scalar_word_bit(value) < 0:
+            return false
+        if val kept = self.find_local_hir_type(value.id):
+            match kept.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Int(_, _): return true
+                        case _: ()
+                case _: ()
+        false
 
     me assign_presence_word_var(local: LocalId, slot: LocalId, value_local: LocalId):
         """`x = v` where the `var x` holds a decoded payload-or-nil word plus
@@ -4554,7 +4582,7 @@ impl MirLowering:
         if param_index < 0 or param_index >= param_types.len():
             return self.lower_expr(arg.value)
         val declared_param_type: HirType = param_types[param_index]
-        var arg_local: LocalId = self.lower_expr_for_slot(arg.value, declared_param_type)
+        var arg_local: LocalId = self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(arg.value, declared_param_type), declared_param_type)
         arg_local = self.coerce_native_trait_object(arg_local, arg.value, declared_param_type)
         match declared_param_type.kind:
             case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
@@ -5814,8 +5842,8 @@ impl MirLowering:
                 val exists_bit = self.presence_word_bit(exists_local.id)
                 if exists_bit >= 0:
                     return LocalId(id: exists_bit)
+                val predicate = self.exists_check_predicate_v1(cond.implicit_option_binding, exists_base, exists_local)
                 var b_cond = self.builder
-                val predicate = if cond.implicit_option_binding: "rt_is_some" else: "rt_is_present"
                 val is_some_func = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str(predicate),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -5912,7 +5940,11 @@ impl MirLowering:
                                         case _: ()
                         case _:
                             ()
-                if cond_is_optional and self.presence_word_bit(cond_local.id) >= 0:
+                if self.kept_exists_int_locals.contains(cond_local.id) or (self.exists_scalar_word_locals.contains(cond_local.id) and self.presence_scalar_word_bit(cond_local) >= 0):
+                    # The kept value of `x.?`: its payload decides, and an
+                    # absent one is false.
+                    self.kept_exists_truth_v1(cond_local)
+                elif cond_is_optional and self.presence_word_bit(cond_local.id) >= 0:
                     # A bare presence-bit word (`if d.get(k):`) branches on
                     # its bit; rt_is_some read a present 3 as nil.
                     LocalId(id: self.presence_word_bit(cond_local.id))
