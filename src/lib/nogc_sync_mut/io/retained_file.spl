@@ -699,6 +699,30 @@ fn retained_file_open(path: text, maximum: u64, create: bool = false) -> Result<
             file.identity = identity
     Ok(file)
 
+# A descriptor for an existing regular file, for FileHandle: one open that never
+# follows a final link and never creates. The caller owns and closes it.
+@unsafe(reason: "opens one existing no-follow regular file and transfers its descriptor", capabilities: [ffi, raw_ptr])
+@allow(primitive_api) # a FileHandle holds the same raw descriptor
+fn retained_existing_file_fd_v1(path: text, writable: bool) -> Result<i64, text>:
+    @when(os="linux"):
+    val base = _retained_linux_file_flags_v1()
+    if base == 0: return Err("this Linux architecture has no no-follow open")
+    if path.ends_with("/") or path.contains("\0"): return Err("not a regular file: {path}")
+    val ptr = _retained_path(path)
+    if ptr == 0: return Err("not a usable path: {path}")
+    # O_RDWR is O_RDONLY + 2 on every Linux ABI.
+    val fd = openat(-100, ptr, if writable: base + 2 else: base, 0u32) as i64
+    _retained_free(ptr)
+    if fd < 0: return Err("failed to open: {path}")
+    match _retained_metadata(fd):
+        case Err(_):
+            val _ = retained_native_close(fd as i32)
+            Err("not a regular file: {path}")
+        case Ok(_): Ok(fd)
+    @else:
+    Err("no-follow open is not supported on this system: {path}")
+    @end
+
 # Snapshot of the final directory entry only; ancestors must be trusted against
 # replacement, just as for retained_file_open. Strip terminal separators so a
 # final symlink cannot become an intermediate component through a trailing '/'.
@@ -839,7 +863,7 @@ export RetainedFile, RetainedFileSecurityMetadataV1, retained_file_open
 export RetainedDirectoryOwnerV1, retained_directory_open_trusted_v1
 export retained_file_unchanged, retained_file_sync
 export retained_file_read_at, retained_file_read_exact_at, retained_file_identity_unchanged
-export retained_directory_is_real_no_follow
+export retained_directory_is_real_no_follow, retained_existing_file_fd_v1
 
 # Credential lifecycle is native-authoritative even when this value is copied.
 @unsafe(reason: "queries opaque native credential token, never a descriptor", capabilities: [ffi])
