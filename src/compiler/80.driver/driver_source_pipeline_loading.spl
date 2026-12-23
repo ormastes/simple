@@ -35,6 +35,7 @@ use std.common.crypto.sha256.{sha256_text}
 use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_stage4_streaming}
 use compiler.driver.driver_entry_closure_core.{_driver_collect_requested_entry_source}
 use compiler.driver.driver_source_loading.{
+    driver_overlay_select_rows_v1,
     driver_set_spec_prelude_entry,
     _driver_module_name_from_path,
     _driver_collect_sources,
@@ -1106,7 +1107,14 @@ impl CompilerDriver:
                 var open_execution = self.ctx.demand_compile_execution!
                 demand_compile_source_open_v1(&mut open_execution)
                 self.ctx.demand_compile_execution = Some(open_execution)
-            for s in loaded:
+            var named_rows: [SourceFile] = []
+            match driver_overlay_select_rows_v1(loaded, closure_source_roots):
+                case Ok(overlay): named_rows = overlay.rows
+                case Err(reason):
+                    self.ctx.add_error(reason)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+            for s in named_rows:
                 if full_inventory_mode and s.path != input_path:
                     self.ctx.add_error(
                         "frozen full inventory source alias changed path: {input_path}")
@@ -1407,6 +1415,12 @@ impl CompilerDriver:
                         log_phase(
                             "phase1:load_sources:closure:excluded module={closure_mp} used_in={closure_src.path} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         continue
+                    match driver_overlay_select_rows_v1(closure_loaded, closure_source_roots):
+                        case Ok(overlay): closure_loaded = overlay.rows
+                        case Err(reason):
+                            self.ctx.add_error(reason)
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
                     var closure_has_exact = false
                     for cs in closure_loaded:
                         if cs.module_name == closure_mp:

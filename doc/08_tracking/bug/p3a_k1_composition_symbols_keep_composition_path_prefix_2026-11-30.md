@@ -60,3 +60,15 @@ Related: `build_phase3_phase4_p4_commands_bind_no_k1_composition_2026-11-30.md`.
 - `SEED_TIP` (`59dced1d...`): `k1_composition_overlay_symbol_prefix_repro_spec.spl` `2/2 PASS`, `frontend_overlay_module_name_binding_spec.spl` `4/4 PASS`.
 - `STAGE2_TIP` (`7c977372...`): live native reproduction still FAILS — `nm -C` on `STAGE2_TIP` retains `T compositions__kernel_llvm_cranelift__compiler__driver__bootstrap_k1_selected__*`, and `STAGE2_TIP native-build --emit-object --entry-closure --source src/compositions/cuda_disabled --entry src/compositions/cuda_disabled/plugins/backend_registry/selected_cuda_backend.spl --backend llvm` emits `T compositions.cuda_disabled.plugins.backend_registry.selected_cuda_backend.*` instead of canonical `plugins.backend_registry.*`.
 - **Remaining:** Ensure `native-build` driver/module naming emits canonical overlaid module prefixes (`plugins.backend_registry.*`, `compiler.driver.bootstrap_k1_selected.*`) in emitted objects and rebuilt Stage 2/3 binaries.
+
+## Second half 2026-12-23 (lane C, on top of PR #20026)
+
+#20026 is needed but not enough. With it, a native build run from the driver source at `3481a3434dd` still named the selected overlay `compositions.<x>.*`:
+
+- `_driver_physical_module_identity` accepts only files below `<cwd>/src` or `<cwd>/examples`. Native-build compiles `build/scv/snapshots/<rev>/src/...`, so the overlay rule was skipped.
+- Where the rule did apply, it named every overlay M, selected or not.
+- HIR stamps the source path as owner. For an overlay that path folds to `compositions.<x>.M`, so once the module is M its own globals and methods look foreign (`missing provider declaration for imported global`).
+
+Fix: `driver_overlay_select_rows_v1` gives the name M to the one overlay that the ordered `--source` roots select; the coordinator walk and the worker loader both call it. `driver_module_owner_filename_v1` makes M the owner HIR stamps.
+Specs: `composition_overlay_selection_spec.spl`, `composition_overlay_entry_closure_aliases_spec.spl`.
+Open: the same check on a self-hosted binary built from this fix.
