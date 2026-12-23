@@ -43,3 +43,8 @@ bases still allow negative exponents):
 Tests: `src/compiler_rust/compiler/tests/int_pow_lane_parity.rs` (including a
 subprocess JIT trap check) and
 `test/01_unit/compiler/95.interp/interpreter/int_pow_semantics_parity_spec.spl`.
+
+## Self-hosted native lanes (2026-12-23, closed)
+
+The admitted Stage 2 S2C (sha256 `e5941fe64de1041f7e8070d40f3bbbfde77055a9f533905aca379902f0840e6b`, source `52511d7e419`) reports the error and exits 1 for a negative
+exponent with Cranelift, with LLVM and in `run`. Programs and results: `doc/08_tracking/evidence/vpclean_l3d_2026-12-23.md`.
