@@ -4,7 +4,8 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: wait-verify (2026-12-08: interpreter `dict_struct_key_structural_identity_spec.spl` 6/6 + `dict_native_shape_differential_spec.spl` 6/6 PASS, `ClassInstance` arm verified in `value_impl.rs`; native/JIT layout registration decision pending)
+- Status: open (2026-12-23: a copied struct key still misses in the C runtime; native `compile` now refuses a multi-field struct key; see the shard)
+- Status before 2026-12-23: wait-verify (2026-12-08: interpreter `dict_struct_key_structural_identity_spec.spl` 6/6 + `dict_native_shape_differential_spec.spl` 6/6 PASS, `ClassInstance` arm verified in `value_impl.rs`; native/JIT layout registration decision pending)
 - Found: bootstrap lane BOOT-8 while measuring site 8
   (`stage2_stage3_route_segv_mir_json_shadow_witness_2026-09-13.md`), which this defect caused.
 - Severity: silent wrong answer. A lookup with a structurally-identical key returns nil, and
