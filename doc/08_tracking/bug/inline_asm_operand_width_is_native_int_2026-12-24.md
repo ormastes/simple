@@ -17,8 +17,12 @@ only the package's own `mod.spl` and `__init__.spl` name `volatile_mmio.spl`, an
 ## Repair and runs
 
 `llvm_inline_asm_impl` takes the type of the operand and of the result variable. Seed 21c05364c248, interpreter:
-`inline_asm_operand_width_spec` 1 of 3 before, 3 of 3 now. The LLVM text of the whole of `msr.spl`, `volatile_mmio.spl` and `barrier.spl` passes
+`inline_asm_operand_width_spec` 1 of 3 before, 3 of 3 now (5 of 5 with the two cases below). The LLVM text of the whole of `msr.spl`, `volatile_mmio.spl` and `barrier.spl` passes
 llc 23 for x86_64-unknown-none; `rdmsr` is `call { i32, i32 } asm sideeffect "rdmsr", "={eax},={edx},{ecx}"(i32 %l1)`.
+
+`inout(reg) a => o` with `a` narrower than `o` was refused before the repair and was then accepted with undefined upper bits: -5 of type i32 gave
+4294967291 in an i64 (review 84). The tied input is now extended to the type of the output, after the sign of `a`. The LLVM text built with
+clang 23 on aarch64 at -O0 and -O2 gives -5, 4294967291, -5 and 251 for i32, u32, i8 and u8. A wider `a` keeps its type.
 
 On AArch64 a `u32` in a general register is printed as the x register, and its upper half is not defined, as with the seed and with clang.
 

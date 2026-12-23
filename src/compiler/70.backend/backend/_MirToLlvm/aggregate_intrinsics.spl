@@ -19,6 +19,14 @@ use std.common.math.ieee754_bits.{math_f64_round_to_f32_bits}
 
 extern fn rt_env_get(key: text) -> text?
 
+fn asm_tied_input_needs_extension(input_type: text, output_type: text) -> bool:
+    """True when the output of an `inout` operand is a wider number of the same
+    kind (integer or float) than its input."""
+    if input_type == "i1":
+        return is_integer_type(output_type)
+    val same_kind = (is_integer_type(input_type) and is_integer_type(output_type)) or (is_float_type(input_type) and is_float_type(output_type))
+    same_kind and natural_alignment(output_type) > natural_alignment(input_type)
+
 fn llvm_inline_asm_rewrite_template(
     asm_template: text, outputs: [MirAsmOperand], inputs: [MirAsmOperand]
 ) -> text:
@@ -1137,18 +1145,24 @@ impl MirToLlvm:
 
         for input in inputs:
             var constraint = self.build_input_constraint(input)
+            # The operand keeps its own type: a `u32` in EAX is an i32.
+            val operand_type = self.valid_llvm_type(self.get_operand_type(input.operand))
+            var argument_type = operand_type
             if input.kind == AsmConstraintKind.InOut:
                 var output_index = 0
                 for output in outputs:
                     if output.constraint_index == input.constraint_index:
                         constraint = output_index.to_string()
+                        # `inout(reg) a => o` with a wider `o` shares one register.
+                        # LLVM leaves the bits above `a` undefined, so extend `a`.
+                        val output_type = self.valid_llvm_type(self.get_operand_type(output.operand))
+                        if asm_tied_input_needs_extension(operand_type, output_type):
+                            argument_type = output_type
                     output_index = output_index + 1
             constraint_parts.push(constraint)
-            # The operand keeps its own type: a `u32` in EAX is an i32.
-            val operand_type = self.valid_llvm_type(self.get_operand_type(input.operand))
-            val operand_value = self.value_as_type_signed(self.translate_operand(input.operand), operand_type, operand_type, self.get_operand_unsigned(input.operand))
+            val operand_value = self.value_as_type_signed(self.translate_operand(input.operand), operand_type, argument_type, self.get_operand_unsigned(input.operand))
             arg_values.push(operand_value)
-            arg_types.push(operand_type)
+            arg_types.push(argument_type)
 
         val no_memory = options.contains("nomem")
         val preserves_flags = options.contains("preserves_flags")

@@ -53,3 +53,17 @@ describe "An inline assembly operand":
     it "stays an i64 for an i64 variable":
         val source = "fn test(input: i64):\n    var output = 0\n    asm volatile(\"nop\", in(reg) input, out(reg) output)\n"
         expect(asm_lines(source, CodegenTarget.AArch64)).to_contain("= call i64 asm sideeffect \"nop\", \"=r,r\"(i64 %")
+
+    it "is extended after its own sign when the tied output is wider":
+        val body = "):\n    var output: i64 = 0\n    asm volatile(\"nop\", inout(reg) input => output)\n"
+        val rows = [["i32", "sext i32"], ["i8", "sext i8"], ["u32", "zext i32"], ["u8", "zext i8"], ["bool", "zext i1"]]
+        for row in rows:
+            val module = llvm("fn test(input: " + row[0] + body, CodegenTarget.AArch64)
+            expect(module).to_contain("= " + row[1] + " %")
+            expect(module).to_contain("= call i64 asm sideeffect \"nop\", \"=r,0\"(i64 %")
+
+    it "keeps its type when the tied output has the same width":
+        val source = "fn test(input: i32):\n    var output: i32 = 0\n    asm volatile(\"nop\", inout(reg) input => output)\n"
+        val module = llvm(source, CodegenTarget.AArch64)
+        expect(module).to_contain("= call i32 asm sideeffect \"nop\", \"=r,0\"(i32 %")
+        expect(module.contains("sext i32")).to_equal(false)
