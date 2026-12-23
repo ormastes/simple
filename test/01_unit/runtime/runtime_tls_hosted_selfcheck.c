@@ -267,6 +267,63 @@ int main(void) {
                                            "not a PEM private key");
         if (!decrypted || decrypted[0] != '\0') { rc = 21; goto rsa_done; }
         if (check_bad_padding(right_key, right_pem) != 0) { rc = 22; goto rsa_done; }
+
+        /* Binary DER keys (PKCS#1 via i2d_PrivateKey and PKCS#8 via i2d_PKCS8_PRIV_KEY_INFO). */
+        {
+            unsigned char *der_buf = NULL;
+            unsigned char *der_bad = NULL;
+            int der_len = i2d_PrivateKey(right_key, &der_buf);
+            if (der_len <= 0 || !der_buf) { OPENSSL_free(der_buf); rc = 23; goto rsa_done; }
+            decrypted_len = -1;
+            decrypted = (char *)rt_rsa_decrypt_with_len(
+                (const char *)binary_ciphertext, (int64_t)binary_ciphertext_len,
+                (const char *)der_buf, (int64_t)der_len, &decrypted_len);
+            if (!decrypted || decrypted_len != (int64_t)(sizeof(plaintext) - 1) ||
+                memcmp(decrypted, plaintext, sizeof(plaintext) - 1) != 0) {
+                OPENSSL_free(der_buf);
+                rc = 24;
+                goto rsa_done;
+            }
+            free(decrypted);
+            decrypted = NULL;
+
+            /* Trailing garbage after a valid DER key must be rejected. */
+            der_bad = (unsigned char *)malloc((size_t)der_len + 1);
+            if (!der_bad) { OPENSSL_free(der_buf); rc = 25; goto rsa_done; }
+            memcpy(der_bad, der_buf, (size_t)der_len);
+            der_bad[der_len] = 0x55;
+            decrypted_len = -1;
+            decrypted = (char *)rt_rsa_decrypt_with_len(
+                (const char *)binary_ciphertext, (int64_t)binary_ciphertext_len,
+                (const char *)der_bad, (int64_t)der_len + 1, &decrypted_len);
+            free(der_bad);
+            OPENSSL_free(der_buf);
+            if (!decrypted || decrypted[0] != '\0' || decrypted_len != 0) {
+                rc = 26;
+                goto rsa_done;
+            }
+            free(decrypted);
+            decrypted = NULL;
+
+            /* PKCS#8 DER key must decrypt too. */
+            PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(right_key);
+            unsigned char *p8_buf = NULL;
+            int p8_len = p8 ? i2d_PKCS8_PRIV_KEY_INFO(p8, &p8_buf) : -1;
+            PKCS8_PRIV_KEY_INFO_free(p8);
+            if (p8_len <= 0 || !p8_buf) { OPENSSL_free(p8_buf); rc = 27; goto rsa_done; }
+            decrypted_len = -1;
+            decrypted = (char *)rt_rsa_decrypt_with_len(
+                (const char *)binary_ciphertext, (int64_t)binary_ciphertext_len,
+                (const char *)p8_buf, (int64_t)p8_len, &decrypted_len);
+            OPENSSL_free(p8_buf);
+            if (!decrypted || decrypted_len != (int64_t)(sizeof(plaintext) - 1) ||
+                memcmp(decrypted, plaintext, sizeof(plaintext) - 1) != 0) {
+                rc = 28;
+                goto rsa_done;
+            }
+            free(decrypted);
+            decrypted = NULL;
+        }
         rc = 0;
 
 rsa_done:
