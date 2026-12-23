@@ -16,6 +16,9 @@
 # --budget-p95-us the run is a BASELINE: it reports and passes. With one, p95
 # above it FAILs.
 #
+# TCG timings show correctness only, so a budget is judged only for exactly
+# --accel kvm, hvf or whpx. With tcg or any other name it is ERROR (blocked).
+#
 # Verdict (last line of stdout):
 #   PASS  — <n> frame(s) checked ... p50_us=.. p95_us=..        exit 0
 #   FAIL  — ... p95_us=<n> over budget_p95_us=<m>               exit 1
@@ -35,6 +38,15 @@ scan() {
     if [ "$_samples" -le 0 ]; then
         echo "ERROR — nothing was checked (sample count must be positive, got $_samples)"
         return 2
+    fi
+    if [ -n "$_budget" ]; then
+        case "$_accel" in
+            kvm|hvf|whpx) ;;
+            *)
+                echo "ERROR — nothing was checked (blocked: budget_p95_us=$_budget needs accel kvm, hvf or whpx, got accel=$_accel; TCG timings are correctness only)"
+                return 2
+                ;;
+        esac
     fi
     if [ ! -f "$_serial" ]; then
         echo "ERROR — nothing was checked (serial log not found: $_serial)"
@@ -114,10 +126,20 @@ selftest() {
     done
     _out="$(scan "$_st/ok.log" 20 "" "" tcg 1024x768)"; _rc=$?
     _expect baseline 0 "p50_us=10000 p95_us=19000" "$_rc" "$_out"
-    _out="$(scan "$_st/ok.log" 20 19000 "" tcg 1024x768)"; _rc=$?
-    _expect within-budget 0 "PASS" "$_rc" "$_out"
-    _out="$(scan "$_st/ok.log" 20 18999 "" tcg 1024x768)"; _rc=$?
-    _expect over-budget 1 "over budget_p95_us=18999" "$_rc" "$_out"
+    for _acc in kvm hvf whpx; do
+        _out="$(scan "$_st/ok.log" 20 19000 "" "$_acc" 1024x768)"; _rc=$?
+        _expect "within-budget-$_acc" 0 "PASS" "$_rc" "$_out"
+        _out="$(scan "$_st/ok.log" 20 18999 "" "$_acc" 1024x768)"; _rc=$?
+        _expect "over-budget-$_acc" 1 "over budget_p95_us=18999" "$_rc" "$_out"
+    done
+    # A budget is never judged without a hardware accelerator, whether the
+    # frames are within it or over it, and however the name is spelled.
+    for _acc in tcg TCG tcg,thread=multi unknown; do
+        for _bud in 19000 18999; do
+            _out="$(main --serial "$_st/ok.log" --accel "$_acc" --resolution 1024x768 --budget-p95-us "$_bud")"; _rc=$?
+            _expect "budget-$_acc-$_bud" 2 "blocked: budget_p95_us=$_bud" "$_rc" "$_out"
+        done
+    done
     # Only the LAST n frames count.
     _out="$(scan "$_st/ok.log" 10 "" "" tcg 1024x768)"; _rc=$?
     _expect last-n 0 "p50_us=15000 p95_us=20000" "$_rc" "$_out"
