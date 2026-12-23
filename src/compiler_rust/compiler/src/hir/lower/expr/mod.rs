@@ -127,7 +127,7 @@ impl Lowerer {
         }
     }
 
-    fn is_slot_yielding_array_accessor(&self, expr: &HirExpr) -> bool {
+    pub(super) fn is_slot_yielding_array_accessor(&self, expr: &HirExpr) -> bool {
         if let HirExprKind::MethodCall {
             receiver: collection,
             method: accessor,
@@ -162,6 +162,72 @@ impl Lowerer {
                 && matches!(accessor.as_str(), "min" | "max");
         }
         false
+    }
+
+    /// `a.pop()`, `a.first()` or `a.last()` whose element is a plain number or
+    /// bool. Such a word has no absent value, so an optional reader must take
+    /// the call as `T?` (decision 21).
+    fn is_scalar_array_accessor(&self, expr: &HirExpr) -> bool {
+        self.is_slot_yielding_array_accessor(expr)
+            && matches!(&expr.kind, HirExprKind::MethodCall { args, .. } if args.is_empty())
+            && matches!(
+                expr.ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::F32
+                    | TypeId::F64
+                    | TypeId::BOOL
+            )
+    }
+
+    /// `f(a.pop())` into a parameter of the plain type `T`: refused, also for a
+    /// full array (decision 21, amendment 1). The text is the one of the
+    /// self-hosted MIR (`call_arg_optional_into_non_optional_message`).
+    pub(super) fn reject_accessor_argument(&self, param: TypeId, arg: &HirExpr, index: usize, callee: &str) -> LowerResult<()> {
+        let HirExprKind::MethodCall { method, args, .. } = &arg.kind else { return Ok(()) };
+        let element = self.option_payload(arg.ty).unwrap_or(arg.ty);
+        if !args.is_empty() || param == TypeId::ANY || param != element || !self.is_slot_yielding_array_accessor(arg) {
+            return Ok(());
+        }
+        let name = self.type_display_name(param);
+        self.locate_in_function(Err(LowerError::Unsupported(format!(
+            "{} call '{callee}': argument type mismatch at {index}: optional '{name}?' value from `.{method}()` into non-optional \
+             parameter (declared '{name}'); unwrap it first (`if val`, or `.unwrap()` under a length guard)",
+            crate::hir::LOWERING_TYPE_ERROR_TAG,
+        ))))
+    }
+
+    /// [`Self::is_scalar_array_accessor`] typed `T?`; any other value as it is.
+    /// MIR builds the Option for a call with that type.
+    pub(in crate::hir::lower) fn scalar_accessor_as_optional(&mut self, mut expr: HirExpr) -> HirExpr {
+        if self.is_scalar_array_accessor(&expr) {
+            expr.ty = self.module.types.register_optional(expr.ty);
+        }
+        expr
+    }
+
+    /// A binding of an accessor that is tested somewhere, read outside a test:
+    /// the value is a `T`, checked here. A `T?` place takes the Option back
+    /// (`narrowed_view_retarget`).
+    fn tested_accessor_payload(&self, expr: HirExpr, ctx: &FunctionContext) -> HirExpr {
+        let HirExprKind::Local(index) = expr.kind else { return expr };
+        if !ctx.tested_accessor_locals.contains(&index) {
+            return expr;
+        }
+        let Some(inner) = self.module.types.optional_inner(expr.ty) else { return expr };
+        HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_unwrap_or_trap".to_string(),
+                args: vec![expr],
+            },
+            ty: inner,
+        }
     }
 
     fn has_declared_user_method(&self, ty: TypeId, method: &str) -> bool {
@@ -600,7 +666,13 @@ impl Lowerer {
             Expr::I18nRef(name) => self.lower_i18n_ref(name),
             Expr::Identifier(name) => {
                 let lowered = self.lower_identifier(name, ctx)?;
-                Ok(Self::narrowed_value_use(lowered, ctx))
+                let lowered = Self::narrowed_value_use(lowered, ctx);
+                if ctx.tested_accessor_locals.is_empty()
+                    || ctx.tested_accessor_reads.contains(&(expr as *const Expr as usize))
+                {
+                    return Ok(lowered);
+                }
+                Ok(self.tested_accessor_payload(lowered, ctx))
             }
             Expr::GenericInst { expr, .. } => {
                 // `a<b>` on a local is never a generic instantiation: the
@@ -802,7 +874,26 @@ impl Lowerer {
         }
     }
 
-    fn narrowed_view_retarget(expr: HirExpr, to_subject: bool, ctx: &mut FunctionContext) -> HirExpr {
+    /// The tested accessor binding behind the checked read `expr`.
+    fn tested_accessor_subject(expr: &HirExpr, ctx: &FunctionContext) -> Option<usize> {
+        match &expr.kind {
+            HirExprKind::BuiltinCall { name, args } if name == "rt_unwrap_or_trap" => match args.as_slice() {
+                [HirExpr { kind: HirExprKind::Local(index), .. }] if ctx.tested_accessor_locals.contains(index) => Some(*index),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn narrowed_view_retarget(expr: HirExpr, to_subject: bool, ctx: &mut FunctionContext) -> HirExpr {
+        if to_subject {
+            if let Some(subject) = Self::tested_accessor_subject(&expr, ctx) {
+                return HirExpr {
+                    kind: HirExprKind::Local(subject),
+                    ty: ctx.locals[subject].ty,
+                };
+            }
+        }
         let HirExprKind::Local(view) = expr.kind else { return expr };
         let Some(&narrowed) = ctx.narrowed_view_payloads.get(&view) else { return expr };
         let Some(&(_, subject)) = ctx.narrowed_option_views.get(&narrowed) else { return expr };
@@ -867,7 +958,12 @@ impl Lowerer {
     /// the `T?` view when the slot has no type of its own.
     pub(in crate::hir::lower) fn narrowed_value_for_slot(&self, expr: HirExpr, slot: TypeId, ctx: &mut FunctionContext) -> HirExpr {
         if self.is_optional_source_type(slot) {
-            Self::narrowed_view_retarget(expr, true, ctx)
+            let mut expr = Self::narrowed_view_retarget(expr, true, ctx);
+            // `a.pop()` into a `T?` place: absent stays absent.
+            if self.is_scalar_array_accessor(&expr) && self.option_payload(slot) == Some(expr.ty) {
+                expr.ty = slot;
+            }
+            expr
         } else if matches!(
             self.module.types.get(slot),
             None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
@@ -1560,6 +1656,21 @@ impl Lowerer {
                 args_hir = self.bind_named_call_args(&callee, &names, &[], args, args_hir, ctx)?;
             }
         }
+        // `Shape.Dot(a.last())` is refused like an argument.
+        let slots = match self.module.types.get(type_id) {
+            Some(HirType::Enum { variants, .. }) => variants
+                .iter()
+                .find(|(name, _)| name == member)
+                .and_then(|(_, fields)| fields.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for (i, (arg, slot)) in args_hir.iter_mut().zip(slots).enumerate() {
+            self.reject_accessor_argument(slot, arg, i, &format!("{type_name}.{member}"))?;
+            if self.is_optional_source_type(slot) {
+                *arg = Self::narrowed_view_retarget(arg.clone(), true, ctx);
+            }
+        }
         Ok(HirExpr {
             kind: HirExprKind::Call {
                 func: Box::new(HirExpr {
@@ -1978,7 +2089,7 @@ impl Lowerer {
                         self.module.imported_method_param_types.entry(target.clone()).or_insert(params);
                     }
                     let mut args_hir = self.lower_call_args(args, ctx)?;
-                    if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+                    if ctx.reads_optional_locals()
                         && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
                         && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
                     {
@@ -2032,7 +2143,7 @@ impl Lowerer {
                 if let Some(target) = self.resolve_flatten_namespace_callable(recv_name, method) {
                     self.gate_private_namespace_ref(recv_name, method);
                     let mut args_hir = self.lower_call_args(args, ctx)?;
-                    if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+                    if ctx.reads_optional_locals()
                         && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
                         && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
                     {
@@ -2375,7 +2486,7 @@ impl Lowerer {
             }
         }
 
-        if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+        if ctx.reads_optional_locals()
             && !args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
             && hir_args.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
         {
@@ -2479,6 +2590,7 @@ impl Lowerer {
             // The `[u8]`-into-word-array check can only reject a `[u8]` argument.
             let has_range_arg = hir_args.iter().any(|arg| Self::value_int_literals(arg).is_some());
             let has_array_arg = hir_args.iter().any(|a| self.array_argument_needs_slot_check(a));
+            let has_accessor_arg = positional && hir_args.iter().any(|a| self.is_slot_yielding_array_accessor(a));
             if let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver_hir.ty) {
                 let bare_owner = owner.rsplit('.').next().unwrap_or(owner).to_string();
                 let declared_here = positional
@@ -2491,7 +2603,7 @@ impl Lowerer {
                         self.reject_u8_arrays_in_row(row, row_args, &hir_args, &format!("{bare_owner}.{method}"))?;
                     }
                 }
-                if declared_here || has_float_arg || (has_range_arg && (positional || row_args.is_none())) {
+                if declared_here || has_float_arg || has_accessor_arg || (has_range_arg && (positional || row_args.is_none())) {
                     let slot_types: Vec<Option<TypeId>> = self
                         .method_param_type_names
                         .get(&format!("{bare_owner}.{method}"))
@@ -2502,6 +2614,9 @@ impl Lowerer {
                             let slot = format!("argument {} of `{bare_owner}.{method}`", i + 1);
                             if declared_here {
                                 self.reject_callable_for_enum_slot(*pty, arg, &slot)?;
+                            }
+                            if has_accessor_arg {
+                                self.reject_accessor_argument(*pty, arg, i, &format!("{bare_owner}.{method}"))?;
                             }
                             if positional || row_args.is_none() {
                                 self.reject_out_of_range_literal(*pty, arg, &slot)?;
@@ -2515,13 +2630,14 @@ impl Lowerer {
                     }
                 }
             }
-            if has_float_arg || has_array_arg || has_range_arg {
+            if has_float_arg || has_array_arg || has_range_arg || has_accessor_arg {
                 if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
                     self.reject_u8_arrays_in_row(&array_row, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
                     self.reject_trait_literal_ranges(&names, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
-                    if positional && has_float_arg {
+                    if positional && (has_float_arg || has_accessor_arg) {
                         for (i, (arg, param)) in hir_args.iter().zip(&names).enumerate() {
                             if let Some(pty) = param.type_name.as_deref().and_then(|n| self.module.types.lookup(n)) {
+                                self.reject_accessor_argument(pty, arg, i, &format!("{trait_name}.{method}"))?;
                                 self.reject_float_for_int_slot(pty, arg, &format!("argument {} of `{trait_name}.{method}`", i + 1))?;
                             }
                         }
@@ -3556,6 +3672,11 @@ impl Lowerer {
 
         if method == "is_nil" {
             self.locate_in_function(self.validate_is_nil_method_receiver(&receiver))?;
+        }
+
+        // `a.last().is_some()`: the test needs the Option, not the plain word.
+        if matches!(method, "expect" | "is_some" | "is_none") {
+            receiver = self.scalar_accessor_as_optional(receiver);
         }
 
         if matches!(method, "unwrap" | "unwrap_or" | "expect" | "is_some" | "is_none") {
