@@ -442,6 +442,7 @@ jobs:
           timeout 30 sh test/01_unit/scripts/seal_committed_inventory_test.shs
           timeout 30 sh test/01_unit/scripts/seal_hash_verdict_test.shs
           timeout 30 sh test/01_unit/scripts/release_merge_seal_tree_test.shs
+          timeout 90 sh test/01_unit/scripts/merge_tree_size_base_test.shs
           timeout 30 sh test/01_unit/scripts/gh_pr_sdn_inventory_test.shs
           timeout 30 sh test/01_unit/scripts/gh_pr_sdn_sync_seals_test.shs
           timeout 30 sh test/01_unit/scripts/gh_pr_sdn_race_test.shs
@@ -513,6 +514,40 @@ jobs:
           # so a PR cannot weaken its own gate.
           git show "$_base:scripts/check/check-todo-seal-sidecar-count.shs" > "$_seal/check-todo-seal-sidecar-count.shs"
           sh "$_seal/check-todo-seal-sidecar-count.shs" --rev "$_merge"
+
+      # The range gates compare each commit with its closest parent, so a PR
+      # whose own head lost files merges to a tree equal to that head and
+      # passes. Compare the merge commit under test with the base it replaces.
+      # A legitimate large change states its new count in its last commit
+      # (Expected-Tree-Files: <n>). A release promotion moves the whole
+      # release line onto main and is checked by the gate step below instead.
+      - name: Check the size of the merged tree against the base
+        if: github.event_name == 'pull_request'
+        shell: sh
+        env:
+          BASE_SHA: ${{ steps.pr_base.outputs.sha }}
+        run: |
+          set -eu
+          if [ -s "$RUNNER_TEMP/release-promotion-admitted" ]; then
+            echo "merge-tree-size: not run for an admitted release promotion"
+            exit 0
+          fi
+          _merge=$(git rev-parse HEAD)
+          _head=$(git cat-file -p "$_merge" | sed -n '/^$/q; s/^parent //p' | sed -n '2p')
+          [ -n "$BASE_SHA" ] && [ -n "$_head" ] || { echo "merge-tree-size: $_merge is not a PR merge"; exit 2; }
+          for _commit in "$BASE_SHA" "$_head"; do
+            git cat-file -e "$_commit^{commit}" 2>/dev/null ||
+              git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_commit"
+          done
+          # Run the base's copy, so a PR cannot weaken its own check. While the
+          # base predates --merge-result the checked-out copy runs, and says so.
+          _guard="$RUNNER_TEMP/check-tree-size-push.base.shs"
+          git show "$BASE_SHA:scripts/check/check-tree-size-push.shs" > "$_guard"
+          if ! grep -q '^evaluate_merge_result()' "$_guard"; then
+            echo "merge-tree-size: NOTE - base $BASE_SHA has no --merge-result; using the checked-out copy"
+            _guard=scripts/check/check-tree-size-push.shs
+          fi
+          sh "$_guard" --merge-result "$BASE_SHA" "$_merge"
 
       # Only the gate's diagnostic and control-flow fixtures run here.
       # The full native compiler probe needs a separately built compiler.
