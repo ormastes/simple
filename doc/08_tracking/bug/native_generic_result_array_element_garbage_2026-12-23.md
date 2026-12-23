@@ -1,6 +1,6 @@
 # Native: an element of an array that a generic function returns is garbage
 
-**Status:** OPEN (P1)
+**Status:** CLOSED (2026-12-23, fixed)
 **Date:** 2026-12-23
 
 ```
