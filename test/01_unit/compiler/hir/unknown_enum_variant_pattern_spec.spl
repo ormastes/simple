@@ -1,0 +1,113 @@
+"""
+# A `case` name the enum does not have is an error
+
+`case Slow:` over an enum without `Slow` bound the value, so the first such
+arm took every value. `case Level.Slow:` and `case Slow(x):` never matched.
+Neither said anything. The compiler now names the enum and its variants, as
+the seed does.
+"""
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# Row: enum_case_unknown_variant_matches_every_value_2026-12-23
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+val DATA = "pub enum Level:\n    Off\n    Fast\n    Num(n: i64)\n\npub enum Other:\n    Slow\n    Field(i: i64)\n\npub enum Own:\n    Some(n: i64)\n    None\n    Ok\n    Err\n\npub enum Slot<T>:\n    Has(v: T)\n    Empty\n\npub enum Outer:\n    Wrap(l: Level)\n    Pair(a: Level, b: Level)\n    Bare\n\npub val LIMIT: i64 = 3\n\npub val LABEL: text = \"x\"\n\npub type Code = i64\n"
+
+fn errors_of(arms: text, subject: text) -> text:
+    errors_matching(arms, "l: {subject}", "l")
+
+fn errors_matching(arms: text, param: text, matched: text) -> text:
+    val use_ = "use lib.data.\{Level, Other, Own, Slot, Outer, LIMIT, LABEL, Code, Level as Speed\}\n"
+    val source = use_ + "enum Mode:\n    On\n    Idle(n: i64)\n\nfn pick({param}) -> i64:\n    match {matched}:\n{arms}        case _: 3\n"
+    val log = Logger(level: 0)
+    val data_ast = parse_full_frontend(DATA, "lib/data.spl", "lib.data", log)
+    val main_ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.data"] = data_ast
+    val surfaces = module_surfaces_from_modules(modules, [SourceFile(path: "lib/data.spl", content: DATA, module_name: "lib.data")]).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val _ = lowering.lower_module(main_ast)
+    var out = ""
+    for e in lowering.errors:
+        out = out + e.message + "\n"
+    out
+
+fn arm(pattern: text) -> text:
+    "        case {pattern}: 1\n"
+
+describe "a case name that is no variant of the enum":
+    it "is refused when bare, with the enum and its variants named":
+        val found = errors_of(arm("Slow"), "Level")
+        expect(found).to_contain("`case Slow` is not a variant of enum `Level`")
+        expect(found).to_contain("Off, Fast, Num")
+
+    it "is refused for None, for an unknown name and in an or-pattern":
+        expect(errors_of(arm("None"), "Level")).to_contain("`case None` is not a variant")
+        expect(errors_of(arm("Missing"), "Level")).to_contain("`case Missing` is not a variant")
+        expect(errors_of(arm("Off | Missing"), "Level")).to_contain("`case Missing` is not a variant")
+
+    it "is refused when qualified or with a payload":
+        expect(errors_of(arm("Level.Slow"), "Level")).to_contain("`case Slow` is not a variant")
+        expect(errors_of(arm("Field(i)"), "Level")).to_contain("`case Field` is not a variant")
+        expect(errors_of(arm("Level.Field(i)"), "Level")).to_contain("`case Field` is not a variant")
+
+    it "is refused for an enum of the same module":
+        expect(errors_of(arm("Off"), "Mode")).to_contain("not a variant of enum `Mode` (variants: On, Idle)")
+
+describe "a case name that stays valid":
+    it "is a variant, with or without its payload":
+        expect(errors_of(arm("Off") + arm("Level.Fast") + arm("Num"), "Level")).to_equal("")
+        expect(errors_of(arm("Level.Num") + arm("Num(n)"), "Level")).to_equal("")
+        expect(errors_of(arm("On | Idle"), "Mode")).to_equal("")
+
+    it "is a lowercase or underscore binding":
+        expect(errors_of(arm("Off") + arm("rest"), "Level")).to_equal("")
+        expect(errors_of(arm("_rest"), "Level")).to_equal("")
+
+    it "is a constant or a binding over a number":
+        expect(errors_of(arm("LIMIT"), "i64")).to_equal("")
+        expect(errors_of(arm("Slow"), "i64")).to_equal("")
+
+    it "is a constant over a text, an alias, an enum's number or an unknown type":
+        expect(errors_of(arm("LABEL"), "text")).to_equal("")
+        expect(errors_of(arm("LIMIT"), "Code")).to_equal("")
+        expect(errors_matching(arm("LIMIT"), "l: Level", "l as i64")).to_equal("")
+        expect(errors_matching(arm("LIMIT"), "l", "l")).to_equal("")
+
+    it "is a variant of an enum imported under an alias":
+        expect(errors_of(arm("Off") + arm("Speed.Fast") + arm("Speed.Num(n)"), "Speed")).to_equal("")
+        expect(errors_of(arm("Level.Fast"), "Speed")).to_equal("")
+
+    it "is an own variant named like one of Option or Result":
+        expect(errors_of(arm("None") + arm("Ok") + arm("Err") + arm("Some(n)"), "Own")).to_equal("")
+        expect(errors_of(arm("Own.None") + arm("Own.Ok") + arm("Own.Some(n)"), "Own")).to_equal("")
+
+    it "is a variant of a generic enum":
+        expect(errors_of(arm("Empty") + arm("Has(v)"), "Slot<i64>")).to_equal("")
+        expect(errors_of(arm("Slot.Empty") + arm("Slot.Has(_)"), "Slot<i64>")).to_equal("")
+
+    it "is nested in a payload or in an or-pattern":
+        expect(errors_of(arm("Wrap(Off)") + arm("Wrap(Num(n))") + arm("Pair(Fast, Off | Fast)") + arm("Bare"), "Outer")).to_equal("")
+        expect(errors_of(arm("Outer.Wrap(Level.Off | Level.Fast)") + arm("Wrap(inner)"), "Outer")).to_equal("")
+
+    it "is None, Some, Ok or Err over an Option or a Result":
+        expect(errors_of(arm("None") + arm("Some(Off)") + arm("Some(l2)"), "Level?")).to_equal("")
+        expect(errors_of(arm("Ok(Fast)") + arm("Ok(l2)") + arm("Err(e)"), "Result<Level, text>")).to_equal("")
+
+describe "an unknown case name in a compound pattern":
+    it "is refused when nested, generic, aliased or under an Option":
+        expect(errors_of(arm("Wrap(Slow)"), "Outer")).to_contain("`case Slow` is not a variant of enum `Level`")
+        expect(errors_of(arm("Pair(Off, Fast | Slow)"), "Outer")).to_contain("`case Slow` is not a variant of enum `Level`")
+        expect(errors_of(arm("Full"), "Slot<i64>")).to_contain("`case Full` is not a variant of enum `Slot`")
+        expect(errors_of(arm("Slow"), "Speed")).to_contain("`case Slow` is not a variant")
+        expect(errors_of(arm("Some(Slow)"), "Level?")).to_contain("`case Slow` is not a variant of enum `Level`")
+
+    it "is refused when it names a constant, as in the seed":
+        expect(errors_of(arm("LIMIT"), "Level")).to_contain("`case LIMIT` is not a variant of enum `Level`")

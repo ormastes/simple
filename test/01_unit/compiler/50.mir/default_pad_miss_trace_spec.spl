@@ -1,0 +1,68 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLowering/declaration_providers_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Default-argument pad miss tracing
+
+Regression coverage for `mir_default_pad_miss_emits_short_call_silently_2026-12-23`:
+under `SIMPLE_MIR_DEFAULT_PAD_TRACE=1`, every silent miss path in
+`pad_trailing_default_args` and `pad_declaration_default_call_args_v1` emits a
+machine-greppable `[mir-default-pad-miss]` diagnostic while leaving the returned
+argument list unchanged (zero bootstrap behavior change).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLowering.declaration_providers_v1.*
+
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn make_callee(name: text) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(mir_signature([], MirType.i64(), false)))
+        ),
+        call_origin: MirCallOrigin.Source
+    )
+
+describe "MIR default-argument pad miss tracing":
+    it "preserves argument lists on lookup_none and no_default misses":
+        step("Call pad_trailing_default_args on an unregistered and a short-default callee")
+        val prev = rt_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? ""
+        val _on = rt_env_set("SIMPLE_MIR_DEFAULT_PAD_TRACE", "1")
+        var ml = MirLowering.new(SymbolTable.new())
+        val given: [MirOperand] = [mir_operand_const_int(1)]
+
+        val miss_lookup = ml.pad_trailing_default_args(make_callee("mod.unregistered_pad_miss_fn"), given)
+        expect(miss_lookup.len()).to_equal(1)
+
+        val dummy_span = Span.empty()
+        val dummy_ty = HirType(kind: HirTypeKind.Int(64, true), span: dummy_span)
+        val dummy_default = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: true, type_: dummy_ty, span: dummy_span)
+        val params: [HirParam] = [
+            HirParam(symbol: SymbolId(id: 1), name: "a", type_: dummy_ty, has_default: false, default: dummy_default, span: dummy_span),
+            HirParam(symbol: SymbolId(id: 2), name: "b", type_: dummy_ty, has_default: false, default: dummy_default, span: dummy_span)
+        ]
+        bootstrap_fn_param_defaults_register("mod.no_default_pad_miss_fn", params)
+        val miss_default = ml.pad_trailing_default_args(make_callee("mod.no_default_pad_miss_fn"), given)
+        expect(miss_default.len()).to_equal(1)
+
+        val miss_decl = ml.pad_declaration_default_call_args_v1("mod.missing_decl_pad_fn", given)
+        expect(miss_decl.len()).to_equal(1)
+        val _restore = rt_env_set("SIMPLE_MIR_DEFAULT_PAD_TRACE", prev)
+
+    it "gates all four miss diagnostics behind SIMPLE_MIR_DEFAULT_PAD_TRACE=1":
+        step("Confirm switch_operators_calls.spl and declaration_providers_v1.spl emit structured miss markers")
+        val soc = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl")
+        expect(soc).to_contain(r"[mir-default-pad-miss] case=lookup_none callee={callee_name} given={args_in.len()}")
+        expect(soc).to_contain(r"[mir-default-pad-miss] case=no_default callee={callee_name} given={args_in.len()} arity={params.len()} missing_slot={probe}")
+        val dp = file_read("src/compiler/50.mir/_MirLowering/declaration_providers_v1.spl")
+        expect(dp).to_contain(r"[mir-default-pad-miss] case=decl_none callee={callee_name} given={args.len()}")
+        expect(dp).to_contain(r"[mir-default-pad-miss] case=decl_err callee={callee_name} given={args.len()} arity={decl_arity} reason={reason}")

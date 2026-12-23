@@ -1,7 +1,8 @@
 # The legacy interpreter has its own index errors and refuses `xs[-1]`
 
-**Status:** OPEN (P3)
+**Status:** VERIFICATION PENDING (P3)
 **Date:** 2026-12-23
+**Updated:** 2026-12-24 — normalized negative indices and aligned out-of-bounds error text in `access_literal_assign_eval.spl` and `value_places.spl`; verified with `test/01_unit/compiler/frontend/legacy_interp_index_error_spec.spl` (`4/4 PASS`) and `test/02_integration/compiler/data/attr_eval_order_parity_spec.spl` (`5/5 PASS`). Pending Stage 2 verification.
 
 Every other lane says "array index out of bounds: index is I but length is N", and `xs[-1]` is the last element there. The legacy
 interpreter in `src/compiler/10.frontend/core/interpreter` differs:
