@@ -6,7 +6,8 @@
 
 Reproducer for `selfhosted_int_pow_negative_exponent_answers_zero_2026-12-22`:
 the backend called `__simple_pow`, which answers 0 for a negative exponent. Each
-example lowers one MIR instruction, compiles the C++ text with clang and runs it.
+example lowers one MIR instruction, compiles the C++ text with clang, links the
+runtime's own `__simple_pow` and runs it.
 """
 use std.spec.{describe, it, expect, step}
 use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
@@ -22,6 +23,14 @@ fn local_operand(id: i64) -> MirOperand:
 fn const_operand(value: i64, kind: MirTypeKind) -> MirOperand:
     MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType(kind: kind)))
 
+fn runtime_power_object(dir: text) -> text:
+    """The runtime's own `__simple_pow`; a signed overflow in it traps."""
+    val object = dir + "/runtime_core_intrinsics.o"
+    val (_, err, code) = process_run_timeout(find_clang_portable(),
+        ["-c", "-Isrc/runtime", "-fsanitize=signed-integer-overflow", "-fsanitize-trap=all", "src/runtime/runtime_core_intrinsics.c", "-o", object], 120000)
+    expect(err + "code {code}").to_equal("code 0")
+    object
+
 fn power_run(name: text, c_type: text, exponent: MirOperand, call_args: text) -> (text, text, i64):
     """Builds `f(_l1, _l2) = _l1 ** exponent` over `c_type` and prints one call."""
     val translator = MirToC.create("power_" + name)
@@ -30,8 +39,7 @@ fn power_run(name: text, c_type: text, exponent: MirOperand, call_args: text) ->
     translator.translate_instruction(MirInst(
         kind: MirInstKind.BinOp(LocalId(id: 0), MirBinOp.Pow, local_operand(1), exponent), span: nil))
     var source = "#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n"
-    # Same answers as src/runtime/runtime_core_intrinsics_impl.h.
-    source = source + "static int64_t __simple_pow(int64_t b, int64_t e) \{ uint64_t r = 1; if (e < 0) return 0; uint64_t x = (uint64_t)b; for (; e > 0; e >>= 1) \{ if (e & 1) r *= x; x *= x; \} return (int64_t)r; \}\n"
+    source = source + "extern \"C\" int64_t __simple_pow(int64_t, int64_t);\n"
     source = source + "static {c_type} f({c_type} _l1, {c_type} _l2) \{\n  {c_type} _l0;\n" + translator.builder.build() + "\n  return _l0;\n\}\n"
     source = source + "int main() \{ printf(\"%g\\n\", (double)f({call_args})); return 0; \}\n"
     val dir = cwd_process() + "/build/test/c_backend_power"
@@ -39,7 +47,7 @@ fn power_run(name: text, c_type: text, exponent: MirOperand, call_args: text) ->
     expect(file_write(dir + "/" + name + ".cpp", source)).to_equal(true)
     val exe = dir + "/" + name + ".exe"
     val (_, build_err, build_code) = process_run_timeout(find_clang_portable(),
-        ["-x", "c++", "-std=c++20", dir + "/" + name + ".cpp", "-o", exe, "-lm"], 120000)
+        ["-x", "c++", "-std=c++20", dir + "/" + name + ".cpp", "-x", "none", runtime_power_object(dir), "-o", exe, "-lm"], 120000)
     if build_code != 0:
         return ("clang", build_err, build_code)
     process_run_timeout(exe, [], 60000)
@@ -70,6 +78,11 @@ describe "C backend integer power":
         expect_value(power_run("u64_top", "uint64_t", local_operand(2), "1, 1ull << 63"), "1")
         expect_value(power_run("u64_top_odd", "uint64_t", local_operand(2), "3, (1ull << 63) + 1"), "3")
         expect_value(power_run("u8_wrap", "uint8_t", local_operand(2), "3, 6"), "217")
+
+    it "wraps an answer that does not fit":
+        expect_value(power_run("i64_wrap", "int64_t", local_operand(2), "2, 64"), "0")
+        expect_value(power_run("i64_min", "int64_t", local_operand(2), "-2, 63"), "-9.22337e+18")
+        expect_value(power_run("i32_wrap", "int32_t", local_operand(2), "3, 41"), "2.06987e+09")
 
     it "computes a float power, also for a negative exponent":
         expect_value(power_run("f64_neg", "double", local_operand(2), "2.0, -1.0"), "0.5")

@@ -102,7 +102,13 @@ int64_t rt_unix_socket_connect(const uint8_t* path_ptr, uint64_t path_len) {
     if (path_len >= sizeof(address.sun_path) || memchr(path_ptr, '\0', (size_t)path_len) != NULL) {
         return -1;
     }
+    /* Close-on-exec: a child must not hold the connection. */
+#if defined(SOCK_CLOEXEC)
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     if (fd < 0) return -1;
     memcpy(address.sun_path, path_ptr, (size_t)path_len);
     address.sun_path[path_len] = '\0';

@@ -1,0 +1,152 @@
+# @req REQ-SSPEC-UNIT
+"""
+# E-TYPE-MIXED-SIGN: a signed integer beside a u64
+
+Neither of i64 and u64 holds every value of the other. Both seed lanes read
+the signed side as a u64, so `-10 / 5u64` is 3689348814741910321.
+
+- `/` and `%`: error `[E-TYPE-MIXED-SIGN]` in `simple check`; in a build it is
+  a warning until the census of the tree is done, an error under a deny profile.
+- `+ - * & | ^`: warning `[W-TYPE-MIXED-SIGN]`.
+- A negative literal beside a u64: error.
+- Comparisons go by value and shifts take the type of the left side: no diagnostic.
+
+The check is in type inference (`30.types/type_infer/inference_expr.spl`), so
+it sees inferred locals, loop variables and arithmetic.
+Bug: doc/08_tracking/bug/selfhosted_u64_divide_and_order_signed_2026-12-23.md
+"""
+
+# @tag: unit, compiler, type_infer, u64
+
+use std.spec.*
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source, SimpleSemanticCheckResult}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val MS_PRE = "fn si() -> i64:\n    0 - 10\n\nfn un() -> u64:\n    5\n\n"
+
+fn ms_source(body: text) -> text:
+    MS_PRE + "fn f(u: u64, n: i64, xs: [i64]) -> u64:\n" + body + "\n"
+
+fn ms_count(lines: [text], code: text) -> i64:
+    var count = 0
+    for d in lines:
+        if d.contains(code):
+            count = count + 1
+    count
+
+fn ms_errors(body: text) -> i64:
+    # "MIXED-SIGN" also matches E-HIR-MIXED-SIGN-DIV: HIR lowering still
+    # refuses a typed operand first, and inference does not run after that.
+    ms_count(simple_semantic_check_source(ms_source(body), "ms.spl").diagnostics, "MIXED-SIGN")
+
+fn ms_warnings(body: text) -> i64:
+    ms_count(simple_semantic_check_source(ms_source(body), "ms.spl").warnings, "[W-TYPE-MIXED-SIGN]")
+
+fn ms_any(body: text) -> i64:
+    val r = simple_semantic_check_source(ms_source(body), "ms.spl")
+    ms_count(r.diagnostics, "MIXED-SIGN") + ms_count(r.warnings, "MIXED-SIGN")
+
+fn ms_first(body: text) -> text:
+    for d in simple_semantic_check_source(ms_source(body), "ms.spl").diagnostics:
+        if d.contains("[E-TYPE-MIXED-SIGN]"):
+            return d
+    ""
+
+fn ms_option_errors(body: text) -> i64:
+    ms_count(ms_receipt(body).errors, "E-OPTION-UNGUARDED-ASSIGN")
+
+fn ms_receipt(body: text) -> HirTypecheckReceiptV1:
+    """What a default build (no typecheck profile) gets."""
+    var lowering = HirLowering.with_filename("ms.spl")
+    val hir = lowering.lower_module(parse_and_build_module(ms_source(body), "ms.spl"))
+    collect_module_fn_value_receipt_v1("ms", hir)
+
+describe "E-TYPE-MIXED-SIGN refuses / and % of a signed value and a u64":
+    it "refuses a parameter on either side":
+        expect(ms_errors("    u / n")).to_equal(1)
+        expect(ms_errors("    n / u")).to_equal(1)
+        expect(ms_errors("    u % n")).to_equal(1)
+
+    it "refuses an inferred local, arithmetic and a loop variable":
+        expect(ms_errors("    val x = -10\n    x / un()")).to_equal(1)
+        expect(ms_errors("    val x = si() + 1\n    x / un()")).to_equal(1)
+        expect(ms_errors("    (si() + 1) / un()")).to_equal(1)
+        expect(ms_errors("    var r = u\n    for i in 1..4:\n        r = r / i\n    r")).to_equal(1)
+
+    it "refuses a compound assignment":
+        expect(ms_errors("    var r = u\n    r /= n\n    r")).to_equal(1)
+        expect(ms_errors("    var r = n\n    r %= u\n    u")).to_equal(1)
+
+    it "refuses a negative literal beside a u64":
+        expect(ms_errors("    u / -2")).to_equal(1)
+        expect(ms_errors("    if u == -1:\n        return 1\n    u")).to_equal(1)
+        expect(ms_errors("    u + -1")).to_equal(1)
+
+    it "names the cast, the operator, the function and the line":
+        val d = ms_first("    (si() + 1) / un()")
+        expect(d).to_contain("`/`")
+        expect(d).to_contain("len() as u64")
+        expect(d).to_contain("function 'f'")
+        expect(d).to_contain("ms.spl:8:")
+
+    it "is reported in a default build":
+        val r = ms_receipt("    (si() + 1) / un()")
+        expect(ms_count(r.warnings, "[E-TYPE-MIXED-SIGN]")).to_equal(1)
+        expect(ms_count(ms_receipt("    u / un()").warnings, "MIXED-SIGN")).to_equal(0)
+
+describe "W-TYPE-MIXED-SIGN warns for + - * & | ^":
+    it "warns and does not refuse":
+        expect(ms_warnings("    u + n")).to_equal(1)
+        expect(ms_warnings("    u - n")).to_equal(1)
+        expect(ms_warnings("    n * u")).to_equal(1)
+        expect(ms_warnings("    u & n")).to_equal(1)
+        expect(ms_warnings("    u | n")).to_equal(1)
+        expect(ms_warnings("    u ^ n")).to_equal(1)
+        expect(ms_errors("    u + n")).to_equal(0)
+        expect(ms_warnings("    var r = u\n    r += n\n    r")).to_equal(1)
+
+    it "warns in a default build":
+        val r = ms_receipt("    u + n")
+        expect(ms_count(r.warnings, "[W-TYPE-MIXED-SIGN]")).to_equal(1)
+        expect(ms_count(r.errors, "MIXED-SIGN")).to_equal(0)
+
+describe "E-TYPE-MIXED-SIGN stays silent":
+    it "for a plain literal, a cast and two u64 values":
+        expect(ms_any("    u / 2")).to_equal(0)
+        expect(ms_any("    u + 1")).to_equal(0)
+        expect(ms_any("    u / (n as u64)")).to_equal(0)
+        expect(ms_any("    (xs.len() as u64) / u")).to_equal(0)
+        expect(ms_any("    u / un()")).to_equal(0)
+        # The u64 maximum is a u64 literal, not a negative one.
+        expect(ms_any("    if u == 18446744073709551615:\n        return 1\n    u - 18446744073709551615")).to_equal(0)
+        expect(ms_any("    var r = u\n    r /= 2\n    r")).to_equal(0)
+
+    it "for an expression made of plain literals":
+        expect(ms_any("    var r = u\n    r += 1 + 1\n    r")).to_equal(0)
+        expect(ms_any("    var r = u\n    r -= 2 * 3\n    r")).to_equal(0)
+        expect(ms_any("    var r = u\n    r += (if n > 0: 1 else: 2)\n    r")).to_equal(0)
+        expect(ms_any("    u + (1 + 1)")).to_equal(0)
+        expect(ms_any("    var r = u\n    r += match n:\n        case 0: 1\n        case _: 2\n    r")).to_equal(0)
+        # A subtraction of literals can be negative, and a value is not a literal.
+        expect(ms_any("    var r = u\n    r += 1 - 2\n    r")).to_equal(1)
+        expect(ms_any("    var r = u\n    r += 1 + n\n    r")).to_equal(1)
+
+    it "and leaves the option check of a compound assignment in place":
+        # `i += o` with `o: i64?` is E-OPTION-UNGUARDED-ASSIGN in a default
+        # build; the sign check ran first and returned before it (review 62).
+        val tail = "\n    u\n\nfn oi() -> i64?:\n    nil\n\nfn ou() -> u64?:\n    nil"
+        expect(ms_option_errors("    var i = n\n    val o = oi()\n    i += o" + tail)).to_equal(1)
+        expect(ms_option_errors("    var i = n\n    val o = oi()\n    i -= o" + tail)).to_equal(1)
+        expect(ms_option_errors("    var i = n\n    val o = oi()\n    i *= o" + tail)).to_equal(1)
+        expect(ms_option_errors("    var i = n\n    val o = ou()\n    i += o" + tail)).to_equal(1)
+        expect(ms_option_errors("    var r = u\n    val o = oi()\n    r += o" + tail)).to_equal(1)
+        expect(ms_option_errors("    var i = n\n    i += n" + tail)).to_equal(0)
+
+    it "for comparisons, shifts and two signed values":
+        expect(ms_any("    if n < u:\n        return 1\n    u")).to_equal(0)
+        expect(ms_any("    if n == u:\n        return 1\n    u")).to_equal(0)
+        expect(ms_any("    u >> n")).to_equal(0)
+        expect(ms_any("    val q = n / -2\n    u")).to_equal(0)

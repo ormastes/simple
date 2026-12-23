@@ -1,0 +1,52 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR: a generic struct field read inside a closure
+
+`struct Lookup<T>: value: T?` read as `find(7).unwrap().value?.size` lowered in
+a function body but not in a closure. The lowering of a closure body did not
+receive the tables that say which fields use a type parameter, so `value` was
+typed `T?` instead of `Stat?` and `.size` was refused as a field of an erased
+generic value. Every SSpec body is a closure.
+
+Bug: doc/08_tracking/bug/closure_generic_field_reads_erased_template_type_2026-12-23.md
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val DECLS = "struct Stat:\n    tag: text\n    size: i64\n\nstruct Lookup<T>:\n    status: i64\n    value: T?\n\nfn find(n: i64) -> Result<Lookup<Stat>, text>:\n    Ok(Lookup(status: 1, value: Some(Stat(tag: \"t\", size: n))))\n\nfn take(n: i64):\n    pass\n\nfn block(body: fn()):\n    body()\n\n"
+
+fn fatal_errors(body: text) -> [text]:
+    val parsed = parse_full_frontend(DECLS + body, "opt_try.spl", "opt_try", Logger(level: 0))
+    var hl = HirLowering.with_filename("opt_try.spl")
+    val hir = hl.lower_module(parsed)
+    expect(hl.errors.len()).to_equal(0)
+    var ml = MirLowering.new(hir.symbols)
+    ml.lower_module(hir)
+    var errors: [text] = []
+    for e in ml.errors:
+        if e.fatal:
+            errors = errors.push(e.message)
+    errors
+
+describe "generic struct field in a closure":
+    it "lowers in a function body":
+        step("read the field through ? in main")
+        expect(fatal_errors("fn main():\n    take(find(7).unwrap().value?.size)\n")).to_equal([])
+
+    it "lowers in a closure":
+        step("read the field through ? in a closure body")
+        expect(fatal_errors("fn main():\n    block(\\:\n        take(find(7).unwrap().value?.size)\n    )\n")).to_equal([])
+
+    it "lowers in a trailing block with the lookup bound first":
+        step("bind the lookup, then read the field through ?")
+        expect(fatal_errors("fn main():\n    block:\n        val r = find(7).unwrap()\n        take(r.value?.size)\n")).to_equal([])
+
+    it "still refuses a field the instance does not have":
+        step("name a field that Stat does not declare")
+        expect(fatal_errors("fn main():\n    block:\n        val r = find(7).unwrap()\n        take(r.value?.absent)\n").len()).to_be_greater_than(0)

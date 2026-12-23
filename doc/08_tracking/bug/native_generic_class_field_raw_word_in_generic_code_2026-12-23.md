@@ -29,4 +29,6 @@ The other ten answers are right. With `struct` in place of `class` all fourteen 
 
 ## Not fixed
 
+Place: the raw-word ABI of a generic class is in `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`, the `adapt_class_erased_*` and `decode_class_erased_raw_value_v1` family with `is_class_erased_container_owner_v1` as its test (`adapt_class_erased_raw_operands_v1`, `adapt_class_erased_field_store_v1`), and their callers in `switch_operators_calls.spl`, `method_calls_literals.spl` and `mir_lowering_stmts.spl`. The four answers are silent wrong values, so the row is P1. Review 26 (D1): `+` in a method of a generic class keeps `rt_any_add`, which is right for integers (answer 11) and wrong for f64 and text (answer 12).
+
 Two ways out: give generic classes the tagged field of generic structs (it changes the raw-word method ABI in about twenty places of `50.mir`), or refuse a bare `T` field read, a constructor and an operator on a raw `T` in generic code with a compile error. A text scan of `src/compiler`, `src/lib`, `src/app` and `src/os` finds 13 generic classes and 16 generic structs with a bare `T` field, 28 field reads of such a field in free generic functions (iterator, persistent sorted map) and 2 constructors there, so the error would refuse code that builds today.
