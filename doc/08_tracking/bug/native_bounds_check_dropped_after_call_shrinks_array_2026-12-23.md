@@ -1,6 +1,6 @@
 # Native: a read past the end of an array that a function made shorter gives 0
 
-**Status:** RESOLVED (P1)
+**Status:** VERIFICATION PENDING (P1; repaired in source, closes when a Phase 3 binary built from it stops)
 **Date:** 2026-12-23
 
 ```
