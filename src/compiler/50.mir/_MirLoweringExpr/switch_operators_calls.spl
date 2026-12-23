@@ -1186,7 +1186,7 @@ impl MirLowering:
         val from_any = self.option_payload_is_any_v1(source_inner)
         if from_any:
             self.mark_any_word_v1(tagged_res.unwrap())
-        var decoded = if from_any: self.decode_erased_word_v1(tagged_res.unwrap(), decode_type) elif is_bool: self.enum_payload_value(tagged_res.unwrap(), decode_type) else: self.decode_runtime_value(tagged_res.unwrap(), decode_type)
+        var decoded = if from_any: self.decode_erased_word_v1(tagged_res.unwrap(), decode_type, true) elif is_bool: self.enum_payload_value(tagged_res.unwrap(), decode_type) else: self.decode_runtime_value(tagged_res.unwrap(), decode_type)
         var d = self.builder
         if is_float:
             decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
@@ -1510,16 +1510,17 @@ impl MirLowering:
                     return self.decode_declared_enum_payload_slot(extracted, declared)
         local
 
-    me decode_erased_word_v1(local: LocalId, target: MirType) -> LocalId:
+    me decode_erased_word_v1(local: LocalId, target: MirType, declared: bool = false) -> LocalId:
         """The scalar in the tagged word of a bare `T` or of a `list` element;
         any other local is returned unchanged. A `list` element says at run
         time what it is: an integer goes into a float place as a float, and a
-        float or a text in an integer place stops the program."""
+        float or a text in an integer place stops the program. `declared`: the
+        program names the type of the place, so any other non-integer stops too."""
         if val word_hir = self.find_local_hir_type(local.id):
             if self.local_needs_erased_decode(local.id, word_hir):
                 val from_list = word_hir.kind == HirTypeKind.Any
                 if from_list and self.mir_type_is_integer(target):
-                    self.emit_integer_element_check_v1(local)
+                    self.emit_integer_element_check_v1(local, declared)
                 if from_list and (target.kind == MirTypeKind.F64 or target.kind == MirTypeKind.F32):
                     val wide = self.emit_runtime_any_float_decode(local, "rt_any_cast_int", false, false, true, "f64")
                     if target.kind == MirTypeKind.F64:
@@ -1547,7 +1548,7 @@ impl MirLowering:
             # The join has the declared type: a `list` element is decoded for it,
             # or the tagged word of `false` is stored as a true bool.
             if hir_type_is_plain_scalar(declared) and self.local_is_list_element_word_v1(arm):
-                return self.decode_erased_word_v1(arm, self.lower_type(declared))
+                return self.decode_erased_word_v1(arm, self.lower_type(declared), true)
             return arm
         if earlier.len() == 0:
             return arm
@@ -1580,7 +1581,7 @@ impl MirLowering:
         if not hir_type_is_plain_scalar(sink_type):
             return self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
         val sink_mir_type = self.lower_type(sink_type)
-        val decoded_word = self.decode_erased_word_v1(local, sink_mir_type)
+        val decoded_word = self.decode_erased_word_v1(local, sink_mir_type, true)
         if decoded_word.id != local.id:
             return decoded_word
         val scalar_payload = self.option_scalar_payload_via(local, "rt_unwrap_or_trap")
@@ -1602,7 +1603,7 @@ impl MirLowering:
         self.builder = b
         if val word = unwrapped:
             self.mark_any_word_v1(word)
-            val payload = self.decode_erased_word_v1(word, sink_mir_type)
+            val payload = self.decode_erased_word_v1(word, sink_mir_type, true)
             # A plain word: the following local_needs_erased_decode check
             # does not decode it a second time.
             self.remember_local_hir_type(payload.id, sink_type, 0, 0)
@@ -1786,7 +1787,7 @@ impl MirLowering:
 
         b.switch_to_block(present_block)
         self.builder = b
-        var decoded = if self.local_is_list_element_word_v1(local): self.decode_erased_word_v1(local, inner_mir) else: self.decode_runtime_value(local, inner_mir)
+        var decoded = if self.local_is_list_element_word_v1(local): self.decode_erased_word_v1(local, inner_mir, true) else: self.decode_runtime_value(local, inner_mir)
         var b2 = self.builder
         var payload_word = decoded
         match inner_mir.kind:
@@ -7885,7 +7886,7 @@ impl MirLowering:
                     case _: ()
             if val slot_type = scalar_slot:
                 if hir_type_is_plain_scalar(slot_type) and self.local_is_list_element_word_v1(payload_local):
-                    payload_local = self.decode_erased_word_v1(payload_local, self.lower_type(slot_type))
+                    payload_local = self.decode_erased_word_v1(payload_local, self.lower_type(slot_type), true)
             if enum_name == "Option" and variant == "Some":
                 option_payload_type = self.explicit_some_payload_hir_type(payload_local, arg0_value)
                 if self.option_payload_is_any_v1(option_payload_type) and not self.local_is_list_element_word_v1(payload_local):
@@ -11781,7 +11782,7 @@ impl MirLowering:
                                         if hir_type_is_erased_opt_scalar_v1(det_tail):
                                             result = lw.encode_erased_scalar_opt_arg_v1(result, body, [], Some(det_tail))
                         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
-                            result = lw.decode_erased_word_v1(lw.option_scalar_payload_of(result), return_type)
+                            result = lw.decode_erased_word_v1(lw.option_scalar_payload_of(result), return_type, true)
                         case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                             # A lambda lifted for `fn(.., C) -> C` (walker
                             # callbacks) returns into a tagged slot: box the
@@ -12847,7 +12848,7 @@ impl MirLowering:
                         # Tagged `T`/Any word into a declared scalar slot:
                         # decode (the x8 class of PR #5661).
                         if self.local_needs_erased_decode(arg_local.id, argument_hir):
-                            arg_local = self.decode_erased_word_v1(arg_local, self.lower_type(declared_param_type))
+                            arg_local = self.decode_erased_word_v1(arg_local, self.lower_type(declared_param_type), true)
                 else:
                     # A nil-checked `T?` text/collection/tuple into a declared
                     # plain `T` parameter hands over the unwrapped payload

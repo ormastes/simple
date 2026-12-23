@@ -3838,10 +3838,12 @@ impl MirLowering:
             self.remember_local_hir_type(raw.id, word_hir, 0, 0)
         Some(raw)
 
-    me emit_integer_element_check_v1(word: LocalId):
+    me emit_integer_element_check_v1(word: LocalId, declared: bool):
         """Stop when the element of a `list` in an integer place is a float or
-        a text: its word is not a number. An immediate integer (tag 0) passes
-        on one test."""
+        a text: its word is not a number. In a place that is `declared` an
+        integer only an integer passes: nil, a bool and an object stop too.
+        An undeclared i64 may hold a handle, so there they go on.
+        An immediate integer (tag 0) passes on one test."""
         var b = self.builder
         val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_const_int(7), MirType.i64())
         val tagged = b.emit_binop(MirBinOp.Ne, mir_operand_copy(tag), mir_operand_const_int(0), MirType.bool())
@@ -3851,14 +3853,30 @@ impl MirLowering:
         b.terminate_if(mir_operand_copy(tagged), check_block, go_block)
         b.switch_to_block(check_block)
         self.builder = b
-        val is_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", word)
-        val is_text = self.emit_rt_is_tagged_string_cond(word)
+        var wrong = word
+        if declared:
+            # rt_value_as_u64 gives the number of a wide-integer box, signed or
+            # unsigned, and the word shifted by 3 for everything else.
+            val number_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_value_as_u64"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_number = self.builder
+            val number = b_number.emit_call_value(number_fn, [mir_operand_copy(word)], MirType.i64())
+            val shifted = b_number.emit_binop(MirBinOp.Shr, mir_operand_copy(word), mir_operand_const_int(3), MirType.i64())
+            wrong = b_number.emit_binop(MirBinOp.Eq, mir_operand_copy(number), mir_operand_copy(shifted), MirType.bool())
+            self.builder = b_number
+        else:
+            val is_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", word)
+            val is_text = self.emit_rt_is_tagged_string_cond(word)
+            var b_either = self.builder
+            wrong = b_either.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_float), mir_operand_copy(is_text), MirType.bool())
+            self.builder = b_either
         var b_check = self.builder
-        val wrong = b_check.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_float), mir_operand_copy(is_text), MirType.bool())
         b_check.terminate_if(mir_operand_copy(wrong), stop_block, go_block)
         b_check.switch_to_block(stop_block)
         self.builder = b_check
-        self.emit_runtime_panic_unreachable("list element is not an integer: convert it first (`as i64`, `as f64`)")
+        self.emit_runtime_panic_unreachable("list element is not an integer, but an integer is needed here (a float converts with `as i64`)")
         var b_go = self.builder
         b_go.switch_to_block(go_block)
         self.builder = b_go
