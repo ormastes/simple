@@ -1,24 +1,32 @@
 #!/bin/sh
 # The ARM64 filesystem-exec probe must print through syscall 60, which writes
-# ONE byte (arg0) on every architecture (_handle_debug_write), then exit 37.
+# ONE byte (arg0), then exit 37. EL0 syscalls reach the C dispatcher.
 set -eu
 
 builder=scripts/os/build_simpleos_fs_exec_probe.shs
-owner=src/os/kernel/ipc/syscall_security_debug.spl
-arm=$(awk '/^ arm64\)/{inside=1} inside{print} /^ ;;/{if(inside)exit}' "$builder")
+owner=examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
 
-require() {
-    printf '%s\n' "$arm" | grep -Fq "$1" || { echo "FAIL: ARM64 probe $2" >&2; exit 1; }
-}
-require '1: ldrb w0,[x19],#1; mov x8,#60; svc #0; cmp x19,x20; b.ne 1b' 'lacks the prefix byte loop'
-require '2: ldrb w0,[x19],#1; cbz w0,3f; mov x8,#60; svc #0; cmp x19,x20; b.ne 2b' 'lacks the bounded nonce byte loop'
-require '3: mov x0,#10; mov x8,#60; svc #0' 'lacks the final newline'
-require 'mov x0,#37; mov x8,#0; svc #0' 'lacks exit37 SVC'
-require 'nonce: .ascii "$placeholder"' 'lacks the payload identity nonce slot'
-[ "$(printf '%s\n' "$arm" | grep -c 'svc #0')" -eq 4 ] || { echo 'FAIL: ARM64 probe must contain four SVC sites' >&2; exit 1; }
+# Compared as a whole, so a changed start, bound, terminator or slot size fails.
+actual=$(awk '/^ arm64\)/{inside=1} inside && /^_start:/{body=1} inside && /^EOF$/{exit} body{print}' "$builder")
+expected=$(cat <<'ASM'
+_start:
+ adrp x19,prefix; add x19,x19,:lo12:prefix; adrp x20,nonce; add x20,x20,:lo12:nonce
+1: ldrb w0,[x19],#1; mov x8,#60; svc #0; cmp x19,x20; b.ne 1b
+ add x20,x20,#96
+2: ldrb w0,[x19],#1; cbz w0,3f; mov x8,#60; svc #0; cmp x19,x20; b.ne 2b
+3: mov x0,#10; mov x8,#60; svc #0
+ mov x0,#37; mov x8,#0; svc #0
+4: wfe; b 4b
+.section .rodata
+prefix: .ascii "SIMPLEOS_FS_EXEC_OK arch=arm64 nonce="
+nonce: .ascii "$placeholder"; .zero 96-(.-nonce)
+ASM
+)
+[ "$actual" = "$expected" ] || { echo 'FAIL: ARM64 probe body differs from the reviewed byte loop' >&2; exit 1; }
 
-awk '/^@cfg\(arm64\)$/ {arm=1; next} arm && /^fn _handle_debug_write\(/ {inside=1} inside {print} inside && /SyscallResult\(value: 0\)/ {exit} {arm=0}' "$owner" |
-    grep -Fq 'args.arg0 & 0xFF' || { echo 'FAIL: ARM64 syscall 60 no longer writes one byte from arg0' >&2; exit 1; }
+write=$(grep -F -A2 'case 60: /* DebugWrite */' "$owner" | tr -d ' \n')
+[ "$write" = 'case60:/*DebugWrite*/serial_putchar((char)(a0&0xFF));return0;' ] || {
+    echo 'FAIL: ARM64 syscall 60 no longer writes one byte from arg0' >&2; exit 1; }
 
 if [ "$#" -gt 0 ]; then
     code=$(llvm-objdump -d "$1" | awk '/<_start>:/ {inside=1} inside{print} inside && /wfe/{exit}')

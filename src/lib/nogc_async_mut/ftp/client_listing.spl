@@ -1,0 +1,76 @@
+#![allow(primitive_api)] # counts of lines and bytes, and "is there room" answers
+# Reads a directory listing line by line as it arrives; keeps the entries only.
+
+use std.common.ftp.listing.{FtpEntryKind, FtpListEntry, ftp_list_bytes_parse, ftp_mlsd_bytes_parse}
+use std.common.ftp.path.{ftp_entry_name_admitted}
+use std.common.ftp.wire_text.{FtpLineBuffer}
+
+# Bounds on one listing; both are errors, never a shortened listing. Lines
+# count whatever they hold, so unusable ones do not cost memory without end.
+# An entry takes some 300 to 400 bytes besides its name in compiled code.
+pub val FTP_MAX_LISTING_BYTES: i64 = 8388608
+pub val FTP_MAX_LISTING_LINES: i64 = 65536
+
+pub class FtpListingReader:
+    """Entries of a directory without `.` and `..`. `skipped` counts lines that
+    could not be read or that named something outside the directory."""
+    _machine: bool                             # MLSD lines, else LIST lines
+    _now_us: i64
+    _line: FtpLineBuffer
+    _size: i64
+    _lines: i64
+    entries: [FtpListEntry]
+    skipped: i64
+
+    static fn new(machine: bool, now_us: i64) -> FtpListingReader:
+        FtpListingReader(
+            _machine: machine, _now_us: now_us, _line: FtpLineBuffer.new(), _size: 0, _lines: 0, entries: [], skipped: 0
+        )
+
+    me add(part: [u8]) -> bool:
+        """False when the listing is over a bound."""
+        self._size = self._size + part.len()
+        if self._size > FTP_MAX_LISTING_BYTES:
+            return false
+        for b in part:
+            if self._line.push(b):
+                self._lines = self._lines + 1
+                if self._lines > FTP_MAX_LISTING_LINES:
+                    return false
+                self._end_line()
+        true
+
+    me finish():
+        """Take a last line that had no terminator."""
+        if self._line.used > 0:
+            self._end_line()
+
+    me _end_line():
+        val end = self._line.used
+        val too_long = self._line.too_long
+        self._line.clear()
+        if too_long:
+            self.skipped = self.skipped + 1
+        elif self._machine:
+            if end > 0:
+                match ftp_mlsd_bytes_parse(self._line.bytes, end):
+                    case Ok(entry): self._keep(entry)
+                    case Err(_): self.skipped = self.skipped + 1
+        else:
+            match ftp_list_bytes_parse(self._line.bytes, end, self._now_us):
+                case Err(_): self.skipped = self.skipped + 1
+                case Ok(found):
+                    if val entry = found:
+                        self._keep(entry)
+
+    me _keep(entry: FtpListEntry):
+        val itself = match entry.kind:
+            case FtpEntryKind.Current: true
+            case FtpEntryKind.Parent: true
+            case _: entry.name == "." or entry.name == ".."
+        if itself:
+            return
+        if ftp_entry_name_admitted(entry.name):
+            self.entries.push(entry)
+        else:
+            self.skipped = self.skipped + 1

@@ -1,0 +1,41 @@
+"""A module constant computed from named constants has their type.
+
+`pub val TOTAL = SLOTS * BYTES` stayed `Infer`: only a literal operand or an
+array `+` settled a binary initializer, so native builds refused the module
+with `cold-hir-abi-unresolved ... declaration=constant:TOTAL`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+
+fn const_type(source: text, name: text) -> text:
+    val parsed = parse_and_build_module(source, "named_consts.spl")
+    var lowering = HirLowering.with_filename("named_consts.spl")
+    for const_ in lowering.lower_module(parsed).constants.values():
+        if const_.name == name:
+            return match const_.type_.kind:
+                case HirTypeKind.Int(bits, signed): "int{bits}{signed}"
+                case HirTypeKind.Float(bits): "float{bits}"
+                case HirTypeKind.Infer(_, _): "infer"
+                case _: "other"
+    "missing"
+
+val INTS = "val A = 1024\nval B = 16\n"
+
+describe "constant computed from named constants":
+    it "is i64 for every integer operator over i64 constants":
+        for op in ["+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^"]:
+            expect(op + const_type(INTS + "pub val C = A " + op + " B\n", "C")).to_equal(op + "int64true")
+
+    it "settles nested, mixed-literal and out-of-order operands":
+        expect(const_type(INTS + "pub val C = (A >> 4) + B - 1\n", "C")).to_equal("int64true")
+        expect(const_type("pub val C = A * B\n" + INTS, "C")).to_equal("int64true")
+
+    it "stays unsettled where the operands do not say one type":
+        expect(const_type("val A = 1024\nval F = 1.5\npub val C = A * F\n", "C")).to_equal("infer")
+        expect(const_type("val A: i32 = 4\nval B = 16\npub val C = A * B\n", "C")).to_equal("infer")
+        expect(const_type(INTS + "pub val C = A < B\n", "C")).to_equal("infer")
