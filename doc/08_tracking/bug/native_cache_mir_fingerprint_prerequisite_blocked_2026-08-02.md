@@ -1,7 +1,7 @@
 # Native-cache MIR fingerprint prerequisite is not yet representable
 
 - **ID:** `native_cache_mir_fingerprint_prerequisite_blocked_2026-08-02`
-- **Status:** fix-implemented-verification-pending (canonical MIR fingerprint implemented 2026-11-11; native-build prelower store verification pending)
+- **Status:** open (reopened 2026-12-23: a Stage 2 native build with SIMPLE_NATIVE_PRELOWER_CACHE=1 writes no prelower entry, so no `mir_fingerprint=` line; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
 - **Severity:** High (cache correctness prerequisite)
 
 ## Finding

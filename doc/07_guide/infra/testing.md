@@ -1316,6 +1316,9 @@ sdoctest:
 - `exclude` (default): only markdown under `<path>` is discovered.
 - `include`: files under `<path>` plus every configured source, deduplicated.
 - An explicit `--sdoctest` run or a `.md` target always stays narrow.
+- `SIMPLE_SDOCTEST_SPL=1 bin/simple test <file.spl>` runs the comment doctests of
+  that one source file, like `--spl-doctest`. A file without a doctest fence still
+  runs as a spec.
 - Per-file `ignore:` paths/tags in the same config still apply.
 
 ## Best Practices

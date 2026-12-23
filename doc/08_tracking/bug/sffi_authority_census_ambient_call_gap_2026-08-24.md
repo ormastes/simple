@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** wait-verify
+**Status:** wait-verify (2026-12-23: one contract id across the five inventories is in the tree and tested, 5/5; still needed: the three call-row specs on a native binary and a whole-tree census)
 **Observed:** 2026-08-24
 
 ## Evidence
