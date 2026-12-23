@@ -27,6 +27,7 @@ impl MirLowering:
         match element.kind:
             case HirTypeKind.Tuple(members): members.len() > 0
             case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.element_needs_typed_eq_v1(inner)
+            case HirTypeKind.Optional(inner): self.element_needs_typed_eq_v1(inner)
             case HirTypeKind.Named(_, _): self.enum_eq_slot_needs_structural_v1(element, [])
             case _: false
     me common_element_type_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> HirType?:
@@ -46,9 +47,17 @@ impl MirLowering:
             if val type_ = known:
                 match type_.kind:
                     case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                    case HirTypeKind.Nil:
+                        match element.kind:
+                            case HirTypeKind.Optional(_): return true
+                            case _: return false
                     case _: return hir_types_equal(type_, element)
         match element.kind:
             case HirTypeKind.Tuple(members): self.tuple_eq_arity_v1(expression, local, None) == members.len()
+            case HirTypeKind.Optional(_):
+                match expression.kind:
+                    case HirExprKind.NilLit: true
+                    case _: false
             case HirTypeKind.Named(symbol, _):
                 val held = self.struct_value_syms.get(local.id) ?? ""
                 held != "" and self.declared_struct_layout_key(held) == self.declared_struct_layout_key(self.enum_eq_resolve_struct_key_v1(symbol))
@@ -165,4 +174,72 @@ impl MirLowering:
         b.switch_to_block(done)
         val result = if negate: b.emit_unary(MirUnaryOp.Not, mir_operand_copy(equal), MirType.bool()) else: equal
         self.builder = b
+        result
+
+    me optional_inner_eq_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """Element type inside a proven Optional operand (handles `Some(x)`,
+        declared `T?`, and indexed `[T?]` reads)."""
+        for known in [self.nil_compare_operand_hir_type(expression, local), self.enum_match_expr_type(expression)]:
+            if val type_ = known:
+                match type_.kind:
+                    case HirTypeKind.Optional(inner): return Some(inner)
+                    case _: ()
+        None
+
+    me lower_optional_eq_v1(left: LocalId, right: LocalId, inner: HirType, negate: bool, span: Span) -> LocalId:
+        """`==` / `!=` of two proven `Optional<inner>` values: both absent, or
+        both present with structurally equal payloads."""
+        val is_none_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var pb = self.builder
+        val result_slot = pb.emit_entry_alloc(MirType.bool())
+        val left_none = pb.emit_call(is_none_fn, [mir_operand_copy(left)], MirType.bool()) ?? LocalId(id: 0)
+        val right_none = pb.emit_call(is_none_fn, [mir_operand_copy(right)], MirType.bool()) ?? LocalId(id: 0)
+        val same_presence = pb.emit_binop(MirBinOp.Eq, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
+        val same_block = pb.new_block(Some("opt_eq_same"))
+        val diff_block = pb.new_block(Some("opt_eq_diff"))
+        val absent_block = pb.new_block(Some("opt_eq_absent"))
+        val present_block = pb.new_block(Some("opt_eq_present"))
+        val merge_block = pb.new_block(Some("opt_eq_merge"))
+        pb.terminate_if(mir_operand_copy(same_presence), same_block, diff_block)
+        pb.switch_to_block(diff_block)
+        val opt_false = pb.new_temp(MirType.bool())
+        pb.emit_const(opt_false, MirConstValue.Bool(false), MirType.bool())
+        pb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(opt_false))
+        pb.terminate_goto(merge_block)
+        pb.switch_to_block(same_block)
+        pb.terminate_if(mir_operand_copy(left_none), absent_block, present_block)
+        pb.switch_to_block(absent_block)
+        val opt_true = pb.new_temp(MirType.bool())
+        pb.emit_const(opt_true, MirConstValue.Bool(true), MirType.bool())
+        pb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(opt_true))
+        pb.terminate_goto(merge_block)
+        pb.switch_to_block(present_block)
+        self.builder = pb
+        val ul = self.option_payload_or_self(left)
+        val ur = self.option_payload_or_self(right)
+        val inner_eq = match inner.kind:
+            case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                if self.element_needs_typed_eq_v1(elem):
+                    self.lower_typed_array_eq_v1(ul, ur, elem, false)
+                else:
+                    self.emit_runtime_word_eq(ul, ur)
+            case HirTypeKind.Tuple(members):
+                val tl = self.recover_optional_tuple_payload(ul, inner)
+                val tr = self.recover_optional_tuple_payload(ur, inner)
+                self.lower_tuple_eq_v1(tl, tr, None, None, members.len(), false, span)
+            case HirTypeKind.Optional(nested):
+                self.lower_optional_eq_v1(ul, ur, nested, false, span)
+            case _:
+                self.enum_eq_slot_compare_v1(ul, ur, inner, false)
+        var mb = self.builder
+        mb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(inner_eq))
+        mb.terminate_goto(merge_block)
+        mb.switch_to_block(merge_block)
+        var result = mb.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        if negate:
+            result = mb.emit_unary(MirUnaryOp.Not, mir_operand_copy(result), MirType.bool())
+        self.builder = mb
         result

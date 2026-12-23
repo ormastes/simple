@@ -364,6 +364,36 @@ fn exec_block_statements(
     finish_block_scope_with_defers(body_res, env, functions, classes, enums, impl_methods)
 }
 
+/// `val x = a.pop()` (also `first`, `last`) on an empty array, where nothing
+/// tests `x` for presence: the program stops at the binding (decision 21).
+/// The scope is searched only when the array is empty.
+fn reject_empty_accessor_binding(
+    stmt: &simple_parser::ast::Node,
+    tail: &[simple_parser::ast::Node],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(), CompileError> {
+    use crate::hir::lower::{accessor_binding, AccessorBinding};
+    // Without its tail every such binding must exist: this finds the receiver.
+    let Some(AccessorBinding::MustExist { receiver, method }) = accessor_binding(stmt, &[]) else {
+        return Ok(());
+    };
+    // A receiver that is no value (a type or module name) is the binding's own
+    // business, and so is its error.
+    let empty = match evaluate_expr(receiver, env, functions, classes, enums, impl_methods) {
+        Ok(Value::Array(items) | Value::FrozenArray(items)) => items.len() == 0,
+        Ok(Value::ByteArray(bytes) | Value::FrozenByteArray(bytes)) => bytes.is_empty(),
+        _ => false,
+    };
+    if empty && matches!(accessor_binding(stmt, tail), Some(AccessorBinding::MustExist { .. })) {
+        return Err(CompileError::semantic(format!("{method} on empty array")));
+    }
+    Ok(())
+}
+
 fn exec_block_statements_body(
     block: &Block,
     env: &mut Env,
@@ -372,8 +402,9 @@ fn exec_block_statements_body(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
-    for stmt in &block.statements {
+    for (i, stmt) in block.statements.iter().enumerate() {
         super::interpreter_state::set_current_node_span(stmt.span().map(Into::into));
+        reject_empty_accessor_binding(stmt, &block.statements[i + 1..], env, functions, classes, enums, impl_methods)?;
         match exec_node(stmt, env, functions, classes, enums, impl_methods)? {
             Control::Next => {}
             flow @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
@@ -668,6 +699,7 @@ fn exec_block_fn_statements_body(
 
         let node_ctrl = {
             let _non_tail_expected = super::push_expected_target_type(None);
+            reject_empty_accessor_binding(stmt, &block.statements[i + 1..], env, functions, classes, enums, impl_methods)?;
             exec_node(stmt, env, functions, classes, enums, impl_methods)?
         };
         match node_ctrl {

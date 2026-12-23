@@ -78,8 +78,10 @@ function row(key, value) {
 const expectedEventSequence = [
   'host_wm_pointer:down',
   'window_cmd:focus',
+  'window_gesture:drag_begin',
+  'window_gesture:pointer_move',
   'host_wm_pointer:move',
-  'window_cmd:move',
+  'window_gesture:pointer_up',
   'host_wm_pointer:up',
   'window_cmd:title_command',
   'window_cmd:maximize',
@@ -548,7 +550,7 @@ if (!boolTrue(proof.pass)) {
 } else if (!boolTrue(proof.ready) || !boolTrue(proof.wm_found)) {
   reason = 'event-routing-ready-missing';
 } else if (
-  !sameJsonInteger(proof.window_cmd_count, 4) ||
+  !sameJsonInteger(proof.window_cmd_count, 3) ||
   !sameJsonInteger(proof.input_event_count, 3) ||
   !jsonIntegerAtLeast(proof.focus_count, 1) ||
   !jsonIntegerAtLeast(proof.move_count, 1) ||

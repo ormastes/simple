@@ -1,0 +1,47 @@
+# One per-file unit child, driven through the real phase 2 and phase 3 of the unit
+# lane. unit_vanished_provider_hir_spec.spl runs it once per unit, as the
+# coordinator does: base, then owner (the provider), then its two importers.
+# After the unit has planned its imports and before it loads them, PROBE_ACTION
+# removes the provider's cache entry ("remove"), damages it ("damage"), or
+# removes it and edits the source it came from ("edit").
+use std.io_runtime.{file_delete, file_exists, file_read, file_write, env_get}
+use compiler.common.driver_core_types.{CompileMode, driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_hir_cache.{hir_cache_path, hir_shard_key_sidecar_read_v1}
+use compiler.hir.abi_interface.{hir_abi_interface_digest_v1}
+
+fn main() -> i64:
+    val root = env_get("PROBE_ROOT") ?? ""
+    val owner = root + "/src/pkg/owner.spl"
+    var options = driver_core_compile_options_default()
+    # The first file is the entry; the provider must not be.
+    options.input_files = [root + "/src/pkg/user.spl", root + "/src/pkg/base.spl", owner, root + "/src/pkg/late.spl"]
+    options.mode = CompileMode.Check
+    options.bootstrap_input_count = 0
+    options.native_source_roots = ["src"]
+    options.native_source_snapshot_root = root
+    val driver = compiler_driver_create(options)
+    val (_ctx, loaded) = driver.load_sources_impl()
+    if not loaded:
+        print "PROBE load failed"
+        return 1
+    if not driver.parse_all_streaming_surfaces_in_place_impl():
+        print "PROBE phase2 errors={driver.ctx.errors}"
+        return 2
+    val action = env_get("PROBE_ACTION") ?? ""
+    if action != "":
+        val (key, _binding) = hir_shard_key_sidecar_read_v1(env_get("SIMPLE_HIR_SHARD_QUEUE") ?? "", owner)
+        val entry = hir_cache_path(key, true)
+        if not file_exists(entry):
+            print "PROBE no provider entry to act on"
+            return 3
+        if action == "damage": file_write(entry, "damaged")
+        else: file_delete(entry)
+        if action == "edit": file_write(owner, file_read(owner).replace("x + 1", "x + 2"))
+    val lowered = driver.lower_and_check_streaming_surfaces_impl()
+    print "PROBE lowered={lowered}"
+    if lowered and driver.ctx.hir_modules.contains_key("pkg.owner"):
+        print "PROBE provider={hir_abi_interface_digest_v1(driver.ctx.hir_modules["pkg.owner"]).unwrap()}"
+    for message in driver.ctx.errors:
+        print "PROBE error={message}"
+    if lowered: 0 else: 4
