@@ -353,7 +353,7 @@ impl MirInst {
                 for part in parts {
                     match part {
                         FStringPart::Literal(_) => {}
-                        FStringPart::Expr(reg) | FStringPart::ExprWithFormat(reg, _) => v.push(*reg),
+                        FStringPart::Expr(reg) => v.push(*reg),
                     }
                 }
                 v
@@ -696,7 +696,7 @@ impl MirInst {
                 for part in parts {
                     match part {
                         FStringPart::Literal(_) => {}
-                        FStringPart::Expr(reg) | FStringPart::ExprWithFormat(reg, _) => f(*reg),
+                        FStringPart::Expr(reg) => f(*reg),
                     }
                 }
             }
