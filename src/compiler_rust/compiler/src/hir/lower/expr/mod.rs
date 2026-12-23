@@ -3704,7 +3704,7 @@ impl Lowerer {
         };
         if self.enforce_val_array_immutability
             && element_ty.is_some()
-            && matches!(method, "push" | "append")
+            && crate::interpreter::ARRAY_MUTATING_METHODS.contains(&method)
             && !self.body_diagnostic_file().replace('\\', "/").contains("src/compiler/")
         {
             if let HirExprKind::Local(local_idx) = receiver.kind {
