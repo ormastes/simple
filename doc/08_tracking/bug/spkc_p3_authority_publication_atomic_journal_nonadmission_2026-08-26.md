@@ -1,6 +1,6 @@
 # SPKC P3 authority-publication atomic journal is non-admitted
 
-Status: OPEN (P1)
+Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). The four faults are repaired and the 28 Node tests pass; missing: two _spec.spl files and a decision on the scope stage3; see blk_vpl2_spkc_close_form.
 
 ## Defect
 
