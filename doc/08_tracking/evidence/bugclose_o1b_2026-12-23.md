@@ -1,4 +1,4 @@
-# Lane O1, second branch: integer width and placeholder rows, 23 December 2026
+# Lane O1, second branch: integer width rows, 23 December 2026
 
 Host: thor, Linux aarch64. No Stage 2 holds these fixes, so no row is closed.
 
@@ -11,12 +11,15 @@ Host: thor, Linux aarch64. No Stage 2 holds these fixes, so no row is closed.
 |---|---|---|---|
 | `selfhosted_signed_narrow_int_no_wrap_2026-12-22`, `selfhosted_u64_shift_right_sign_fills_2026-12-22` (operand from a tuple, a branch or `??`) | `untyped_operand_width_spec.spl` | 0 of 6 | 6 of 6 |
 | `phase2_crc32_i64_width_spill_2026_10_27` (`u8 << 4` returned as `u8`) | `cranelift_shift_width_spec.spl` | 9 of 10 (4080) | 10 of 10 (240) |
-| `placeholder_lambda_as_fn_param_callback_unevaluated_2026-07-20` (call in a template) | `placeholder_lambda_nested_template_call_spec.spl` | 0 of 6 | 6 of 6 |
 
 ## Fixed by other lanes, cause confirmed here
 
 - `native_generic_integer_equality_false_2026-12-23`: `fd65cd80c30`. IR route right with it, wrong with only that commit backed out. The text half of the row (`sorted_map_get.spl`) was not run on current source.
 - `native_generic_body_operator_on_tagged_words_2026-12-23`, the open item for wide values: right on the IR route (`2163bfca152`).
+
+## Still open
+
+- `placeholder_lambda_as_fn_param_callback_unevaluated_2026-07-20`: a fix that went by the name of the callee broke a user function with a callback parameter. It was removed after review; the row holds the counter-example.
 
 ## New, not fixed
 
@@ -36,7 +39,7 @@ Host: thor, Linux aarch64. No Stage 2 holds these fixes, so no row is closed.
 
 ```sh
 export SIMPLE_LIB=src SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
-for f in bugclose_c1/narrow_untyped_operand bugclose_c1/u64_shift_untyped_operand bugclose_c1/placeholder_untyped_callback bugclose_c2/generic_integer_equality bugclose_c2/sorted_map_get rel100_c21f_b/narrow_width_ops; do
+for f in bugclose_c1/narrow_untyped_operand bugclose_c1/u64_shift_untyped_operand bugclose_c2/generic_integer_equality bugclose_c2/sorted_map_get rel100_c21f_b/narrow_width_ops; do
   $S compile test/fixtures/repro/$f.spl --format=native --backend=cranelift -o /tmp/p && /tmp/p
 done
 ```
