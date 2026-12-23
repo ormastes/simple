@@ -1,6 +1,6 @@
 # no-direct-rt: standalone src/ count exceeds the frozen baseline (owner decision)
 
-Status: VERIFICATION PENDING (P3) — synced with bug shard (`wave3-lane10` 2026-12-22 hit FAIL on `check-no-direct-rt.shs --roots src --rev HEAD`); previously read FIXED on 2026-12-11 / OPEN (P3). Filed 2026-11-30 (lane p3-x4). Split out of
+Status: OPEN (reopened 2026-12-23 by vpclean-l2: count 6537 over baseline 6290 at bb43da844e1). Earlier: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3). Filed 2026-11-30 (lane p3-x4). Split out of
 `rt_gate_never_existed_on_origin_hook_requires_it_2026-08-18.md`, whose
 structural finding (gate not on origin, not run) is resolved.
 

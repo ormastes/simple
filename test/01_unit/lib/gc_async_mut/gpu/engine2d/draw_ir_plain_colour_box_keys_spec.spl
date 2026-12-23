@@ -1,0 +1,157 @@
+"""
+Purpose: Fail when the box paint path reads a style key that the plain colour
+check does not know.
+
+A box that check accepts is filled directly and never reaches the general
+path. A key added to the general path but not to the check would be ignored
+without any error. This spec reads the source: it follows the calls from the
+box renderer, collects every style key looked up on the way, and asks the
+check about each one.
+Audience: Engine2D / Draw IR maintainers.
+
+If it fails on your new key: refuse the key in
+`engine2d_draw_ir_box_is_plain_colour`, or, when no value of it can paint
+anything by itself, add it to HARMLESS below with the reason.
+"""
+
+"""
+Traceability: REQ-ENGINE2D-PLAIN-COLOUR-BOX-002 — every style key the general box path reads is refused by the plain colour check, or named here as harmless.
+"""
+# @tag: unit, ui, draw_ir, engine2d
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl 1%
+use std.spec.*
+use common.ui.draw_ir.{DrawIrStyleProp}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_draw_ir_box_is_plain_colour}
+use std.io_runtime.{file_read}
+
+val ADV = "src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl"
+val EFFECTS = "src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl"
+val ROOT = "_engine2d_draw_ir_render_box"
+
+# Read by the general path, but unable to paint alone: colours and offsets need
+# a width, the angle needs gradient stops, padding needs a content-box clip.
+val HARMLESS = ["background-color", "background-gradient-angle-deg",
+    "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+    "outline-color", "outline-offset",
+    "padding-top", "padding-right", "padding-bottom", "padding-left"]
+
+# One entry per top-level function: its name, then its code without comments.
+fn functions_of(source: text) -> [[text]]:
+    var out: [[text]] = []
+    var name = ""
+    var body: [text] = []
+    for line in source.split("\n"):
+        val head = if line.starts_with("pub fn "): line.substring(4) else: line
+        val top = line != "" and not line.starts_with(" ") and not line.starts_with(")") and not line.starts_with("#")
+        if top:
+            if name != "":
+                out.push([name, body.join("\n")])
+            name = if head.starts_with("fn "): head.substring(3).split("(")[0] else: ""
+            body = []
+        elif name != "" and not line.trim().starts_with("#"):
+            body.push(line)
+    if name != "":
+        out.push([name, body.join("\n")])
+    out
+
+# The styled-rect branches of the command loop, which look up keys themselves.
+fn dispatch_code(source: text) -> text:
+    val parts = source.split("elif command_kind == DRAW_IR_COMMAND_RECT")
+    var out = ""
+    var i = 1
+    while i < parts.len():
+        out = out + parts[i].split("elif command_kind == DRAW_IR_COMMAND_TEXT")[0] + "\n"
+        i = i + 1
+    out
+
+fn add_unique(list: [text], item: text) -> [text]:
+    for x in list:
+        if x == item:
+            return list
+    list + [item]
+
+# Style keys looked up in one piece of code. A lookup whose key is not a
+# literal is reported as "computed:<code>", so it cannot hide a key.
+fn keys_in(code: text, found: [text]) -> [text]:
+    var out = found
+    for call in ["style_value(", "style_key_count("]:
+        val parts = code.split(call)
+        var i = 1
+        while i < parts.len():
+            val args = parts[i].split(")")[0]
+            val quoted = args.split("\"")
+            if args.contains("_e2d_box_shadow_layer_key(") and quoted.len() >= 3:
+                # Composed: one property of one shadow layer.
+                out = add_unique(out, "box-shadow-layer-0-" + quoted[1])
+            elif quoted.len() >= 3:
+                out = add_unique(out, quoted[1])
+            else:
+                out = add_unique(out, "computed:" + args.trim())
+            i = i + 1
+    for test in ["key == \"", "key.starts_with(\""]:
+        val parts = code.split(test)
+        var i = 1
+        while i < parts.len():
+            out = add_unique(out, parts[i].split("\"")[0])
+            i = i + 1
+    out
+
+fn keys_read_by_box_path(adv: text, effects: text) -> [text]:
+    val functions = functions_of(adv) + functions_of(effects)
+    var reached: [text] = [ROOT]
+    var keys = keys_in(dispatch_code(adv), [])
+    var next = 0
+    while next < reached.len():
+        for f in functions:
+            if f[0] == reached[next]:
+                # The lookup helpers take the key as a parameter.
+                if not f[0].ends_with("style_value") and not f[0].ends_with("style_key_count"):
+                    keys = keys_in(f[1], keys)
+                for g in functions:
+                    if f[1].contains(g[0] + "("):
+                        reached = add_unique(reached, g[0])
+        next = next + 1
+    keys
+
+fn unknown_keys(keys: [text]) -> text:
+    var out = ""
+    for key in keys:
+        var harmless = false
+        for h in HARMLESS:
+            if h == key:
+                harmless = true
+        if not harmless and engine2d_draw_ir_box_is_plain_colour([DrawIrStyleProp(key: key, value: "7")]):
+            out = out + key + " "
+        elif key.starts_with("computed:"):
+            out = out + key + " "
+    out.trim()
+
+fn has(keys: [text], key: text) -> bool:
+    for k in keys:
+        if k == key:
+            return true
+    false
+
+describe "The plain colour check":
+    it "knows every style key the general box path reads":
+        val keys = keys_read_by_box_path(file_read(ADV), file_read(EFFECTS))
+        expect(unknown_keys(keys)).to_equal("")
+
+        step("the scan reached the dispatcher, the renderer, its helpers and the effects file")
+        for key in ["dash-runs", "text-clip-key", "wm-material-request", "background-image",
+                    "background-clip", "border-top-width", "outline-width", "backdrop-filter-capability",
+                    "background-gradient-layer-clip-radii", "box-shadow", "border-radius",
+                    "box-shadow-layer-schema", "box-shadow-layer-0-kind"]:
+            expect(key + "=" + has(keys, key).to_string()).to_equal(key + "=true")
+
+    it "fails on a key added to the path without the check":
+        val adv = file_read(ADV)
+        val effects = file_read(EFFECTS)
+        val anchor = "    val paint_decor = paint_mode"
+        expect(adv.split(anchor).len()).to_equal(2)
+        val in_renderer = adv.replace(anchor, "    val fit = _engine2d_draw_ir_style_value(style, \"object-fit\")\n" + anchor)
+        expect(unknown_keys(keys_read_by_box_path(in_renderer, effects))).to_equal("object-fit")
+        val deep = "    val radius = _e2d_box_nth_int("
+        expect(effects.split(deep).len()).to_equal(2)
+        val in_helper = effects.replace(deep, "    val v = _e2d_box_style_value(\n        style, \"visibility\")\n" + deep)
+        expect(unknown_keys(keys_read_by_box_path(adv, in_helper))).to_equal("visibility")

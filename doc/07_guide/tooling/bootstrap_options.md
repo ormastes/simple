@@ -72,6 +72,20 @@ for new invocations:
 | `--produce-stage3-receipt=<r>` / `--produce-managed-receipt=<r>` | `--produce-receipt=<r>` |
 | `--invalidate-cache=<phase>` | `--invalidate=<N>` |
 
+### Required check on a new Stage 2: `run` and old scopes
+
+The bootstrap scripts do not run this check yet. Run it by hand on every new Stage 2,
+before the compiler is shared or used for `run`:
+
+```bash
+sh scripts/check/check-stage2-interp-scope-reuse.shs --stage2 <output>/stage2/<triple>/simple
+```
+
+The last line must be `PASS` (exit 0). `FAIL` (exit 1) means that `run` can give wrong
+numbers and still exit with code 0: do not accept that Stage 2. A seed older than
+`b5432743bec` built such compilers, because it compiled `Dict.clear()` to nothing.
+`ERROR` (exit 2) means that nothing was checked.
+
 ### Deferring the Stage 2 compiler-test matrix
 
 `--defer-stage2-compiler-tests` is opt-in and valid only with

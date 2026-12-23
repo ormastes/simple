@@ -180,3 +180,7 @@ Cross-platform: no source change was made for this defect, so there is no
 Unix/Windows impact. All measurement was on Windows; the code paths named are
 platform-neutral `.spl`.
 
+
+## Addendum 2026-12-23 (rel100-value-gaps4-c21f): the default build drops inference findings without a line
+
+Read in `src/compiler/80.driver/hir_typecheck_consumer_v1.spl`: with `SIMPLE_TYPECHECK_PROFILE` unset, `run`, `compile` and `native-build` take the streaming gate `collect_module_fn_value_receipt_v1`. It runs type inference and keeps only the classes it names (the option-shape findings, and since this lane `E-TYPE-MIXED-SIGN`); every other `TypeInferError`, the generic E1003 mismatch included, is dropped with no warning and no log line. The profiles `robust` (warn) and `critical` / `verified` (deny) report them. `simple_semantic_check_source` (`90.tools/lint/semantic_check.spl`) runs inference only when HIR lowering reported nothing. Behaviour not changed here.
