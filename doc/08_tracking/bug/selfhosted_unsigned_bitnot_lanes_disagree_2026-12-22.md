@@ -30,7 +30,7 @@ HIR (`expression_core.spl`): `-` and `~` of a narrow integer, signed or unsigned
 
 ## Not fixed
 
-- The Rust seed: both lanes still give -1 for `(~a) as i64`, and they disagree on `(~a) >> n` and on the returned value. A seed change needs a seed build and redeploy.
+- The Rust seed: both lanes still give -1 for `(~a) as i64`, and they disagree on `(~a) >> n` and on the returned value. A seed change needs a seed build and redeploy. Tracked as [`seed_unsigned_bitnot_width_wrong_in_both_lanes_2026-12-23`](seed_unsigned_bitnot_width_wrong_in_both_lanes_2026-12-23.md).
 
 ## Verification
 
