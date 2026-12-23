@@ -1,6 +1,7 @@
 # Typed HIR ownership facts: the existing MIR OwnershipFlow is the sole solver.
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirFunction, HirStruct, HirClass, HirConst, HirIfArm}
+use compiler.hir.hir_function_lookup.{hir_functions_by_symbol_number_v1}
 use compiler.hir.hir_types.{HirType, HirTypeKind, HirModule, SymbolId}
 use compiler.hir.hir_operators.{HirBinOp}
 use compiler.semantics.param_effects.imported_effect_receipts.{ownership_contract_type_identity_v1}
@@ -9,6 +10,30 @@ use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_
 use compiler.borrow.borrow_check.borrow_graph.{Place, PlaceBase, PlaceElem, place_local, place_field, place_index, place_conflicts_with}
 use compiler.borrow.borrow_check.ownership_flow.{OwnershipFlow, OwnershipEvent}
 
+# Module declarations by symbol number: seed-built code misses a lookup by a
+# copied SymbolId. Built once per module and shared by its functions.
+pub class HirOwnershipDeclarationsV1:
+    constants: Dict<i64, HirConst>
+    structs: Dict<i64, HirStruct>
+    classes: Dict<i64, HirClass>
+    functions: Dict<i64, HirFunction>
+
+    static fn of_module(module: HirModule) -> HirOwnershipDeclarationsV1:
+        var constants: Dict<i64, HirConst> = {}
+        val constant_keys: [SymbolId] = module.constants.keys()
+        for index in 0..constant_keys.len():
+            constants[constant_keys[index].id] = module.constants[constant_keys[index]]
+        var structs: Dict<i64, HirStruct> = {}
+        val struct_keys: [SymbolId] = module.structs.keys()
+        for index in 0..struct_keys.len():
+            structs[struct_keys[index].id] = module.structs[struct_keys[index]]
+        var classes: Dict<i64, HirClass> = {}
+        val class_keys: [SymbolId] = module.classes.keys()
+        for index in 0..class_keys.len():
+            classes[class_keys[index].id] = module.classes[class_keys[index]]
+        HirOwnershipDeclarationsV1(constants: constants, structs: structs, classes: classes,
+            functions: hir_functions_by_symbol_number_v1(module))
+
 pub struct HirOwnershipLoopV1:
     label: text
     header: i64
@@ -16,6 +41,7 @@ pub struct HirOwnershipLoopV1:
 
 pub class HirOwnershipFactsV1:
     module: HirModule
+    declarations: HirOwnershipDeclarationsV1
     type_budget: OwnershipContractBudgetV1
     flow: OwnershipFlow
     points: Dict<i64, [i64]>
@@ -38,8 +64,9 @@ pub class HirOwnershipFactsV1:
     effects: Dict<i64, [text]>
     parameter_names: Dict<i64, [text]>
 
-    static fn create(limit: i64, effects: Dict<i64, [text]>, names: Dict<i64, [text]>, module: HirModule) -> HirOwnershipFactsV1:
-        HirOwnershipFactsV1(module: module, type_budget: OwnershipContractBudgetV1(remaining: limit, exhausted: false), flow: OwnershipFlow.create(), points: {0: []}, edges: {0: []},
+    static fn create(limit: i64, effects: Dict<i64, [text]>, names: Dict<i64, [text]>, module: HirModule,
+            declarations: HirOwnershipDeclarationsV1) -> HirOwnershipFactsV1:
+        HirOwnershipFactsV1(module: module, declarations: declarations, type_budget: OwnershipContractBudgetV1(remaining: limit, exhausted: false), flow: OwnershipFlow.create(), points: {0: []}, edges: {0: []},
             spans: {}, errors: [], current: 0, next_block: 1, next_point: 0,
             work: 0, limit: limit, depth: 0, loops: [], fields: {}, locals: {}, local_types: {}, short_params: {}, active_loans: [], exclusive_loans: [],
             effects: effects, parameter_names: names)
@@ -191,8 +218,8 @@ fn _hir_ownership_resolve_expr_type_impl_v1(mut facts: HirOwnershipFactsV1, expr
         case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
             if facts.local_types.contains_key(symbol.id):
                 return Some(facts.local_types[symbol.id])
-            if facts.module.constants.contains_key(symbol):
-                val constant: HirConst = facts.module.constants[symbol]
+            if facts.declarations.constants.has(symbol.id):
+                val constant: HirConst = facts.declarations.constants[symbol.id]
                 if hir_type_ownership_is_known(constant.type_):
                     return Some(constant.type_)
                 if val cv = _hir_ownership_resolve_expr_type_impl_v1(facts, constant.value, depth + 1):
@@ -263,12 +290,12 @@ fn _hir_ownership_resolve_expr_type_impl_v1(mut facts: HirOwnershipFactsV1, expr
                 match _hir_ownership_unwrap_ref_type_v1(base_ty).kind:
                     case HirTypeKind.Named(owner_sym, args):
                         if args.len() == 0:
-                            if facts.module.structs.contains_key(owner_sym):
-                                val st: HirStruct = facts.module.structs[owner_sym]
+                            if facts.declarations.structs.has(owner_sym.id):
+                                val st: HirStruct = facts.declarations.structs[owner_sym.id]
                                 for f in st.fields:
                                     if f.name == field_name: return Some(f.type_)
-                            if facts.module.classes.contains_key(owner_sym):
-                                val cl: HirClass = facts.module.classes[owner_sym]
+                            if facts.declarations.classes.has(owner_sym.id):
+                                val cl: HirClass = facts.declarations.classes[owner_sym.id]
                                 for f in cl.fields:
                                     if f.name == field_name: return Some(f.type_)
                     case _: pass
@@ -277,8 +304,8 @@ fn _hir_ownership_resolve_expr_type_impl_v1(mut facts: HirOwnershipFactsV1, expr
             if type_args.len() == 0:
                 match callee.kind:
                     case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
-                        if facts.module.functions.contains_key(sym):
-                            val fn_decl: HirFunction = facts.module.functions[sym]
+                        if facts.declarations.functions.has(sym.id):
+                            val fn_decl: HirFunction = facts.declarations.functions[sym.id]
                             if hir_type_ownership_is_known(fn_decl.return_type):
                                 return Some(fn_decl.return_type)
                         if facts.module.symbols.symbols.contains_key(sym.id):

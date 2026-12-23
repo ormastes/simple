@@ -1,0 +1,60 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 1%
+# @tag: perf, gui, engine2d, cpu, rss
+"""A box with `backdrop-filter: blur()` keeps no picture per frame.
+
+A window of the SimpleOS desktop is such a box. Each one kept five pictures of
+its own size after the first frame, which left 1.1 MB of a 512 MB kernel heap.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/backdrop_filter_frame_memory_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use common.ui.draw_ir.{DrawIrStyleProp, draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val W: i32 = 400
+val H: i32 = 300
+val FRAMES: i64 = 10
+
+fn draw(engine: Engine2D, paper: u32, functions: text):
+    var eng = engine
+    eng.clear(paper)
+    var box = draw_ir_rect("glass", 0, 0, W, H, 0x30ffffffu32)
+    box.computed_style = [
+        DrawIrStyleProp(key: "backdrop-filter-blur-milli", value: "3000"),
+        DrawIrStyleProp(key: "backdrop-filter", value: functions)]
+    val scene = draw_ir_composition("backdrop", "backdrop-scene", "cpu", [
+        draw_ir_batch("root", "cpu", draw_ir_embedding_config("s", "root", 0, 0, W, H, 0, 1000, true), [
+            draw_ir_rect("stripe", 40, 0, 60, H, 0xffd02040u32), box])])
+    val result = engine2d_draw_ir_adv_composition_with_images(eng, scene, false, [])
+    expect(result.pixels.len()).to_equal((W * H).to_i64())
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(result.pixels)
+
+fn kept_kb_per_frame(paper: u32, functions: text) -> i64:
+    var engine = Engine2D.create_with_backend(W, H, "software")
+    draw(engine, paper, functions)
+    draw(engine, paper, functions)
+    val before = heap_array_capacity_bytes()
+    var n: i64 = 0
+    while n < FRAMES:
+        draw(engine, paper, functions)
+        n = n + 1
+    (heap_array_capacity_bytes() - before) / 1024 / FRAMES
+
+describe "backdrop-filter on the software lane":
+    it "keeps less than one picture per frame":
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val picture_kb = (W * H).to_i64() * 4 / 1024
+        val opaque = kept_kb_per_frame(0xfff4f6fbu32, "")
+        val coloured = kept_kb_per_frame(0xfff4f6fbu32, "saturate(1.8)")
+        val group = kept_kb_per_frame(0u32, "saturate(1.8)")
+        print "[backdrop-memory] picture_kb={picture_kb} kept_kb_per_frame opaque={opaque} coloured={coloured} group={group}"
+        expect(opaque < picture_kb).to_equal(true)
+        expect(coloured < picture_kb).to_equal(true)
+        expect(group < picture_kb).to_equal(true)

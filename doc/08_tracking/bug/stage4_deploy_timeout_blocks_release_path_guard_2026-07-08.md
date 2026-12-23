@@ -1,7 +1,7 @@
 # stage4 deploy timeout blocks direct release-path guard
 
 Date: 2026-07-08
-Status: open
+Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). Missing: a finished Linux x86_64 Stage 4 deploy; see blk_vpl2_stage4_deploy_probe. Earlier: open
 Owner: bootstrap/deploy lane
 
 ## Summary

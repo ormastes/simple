@@ -1,0 +1,59 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# W-RECORD-ALIAS: a write through a record that is shared with its container
+
+`val p = xs[0]; p.a = 9` changes `xs[0]` in native code and not in the
+interpreter (native_record_element_binding_shares_2026-12-23). Until such a
+binding gets its own copy, lowering warns at the first write. It must stay
+silent where nothing is shared, and it must never be an error.
+"""
+
+# @tag: unit, compiler, mir, verify
+
+use std.spec
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use compiler.mir.mir_verify_levels.{mir_verify_warning_cap}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val TYPES = "struct P:\n    a: i64\n\nclass C:\n    a: i64\n\n"
+
+fn warned_lines(body: text) -> text:
+    """Lines of `body` (from 1) that got the warning, plus the error count if any."""
+    val ast = parse_full_frontend(TYPES + "fn main() -> i64:\n" + body + "    0\n", "m.spl", "m", Logger(level: 0))
+    var hl = HirLowering.with_filename("m.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    var out = ""
+    for advisory in ml.mir_advisories:
+        if advisory.message.starts_with("W-RECORD-ALIAS: "):
+            if val span = advisory.span:
+                out = out + "{span.line - 7} "
+    if ml.errors.len() > 0: "errors {ml.errors.len()}" else: out.trim()
+
+describe "W-RECORD-ALIAS":
+    it "warns once at the first write through an array element":
+        expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    p.a = 2\n    p.a = 3\n")).to_equal("3")
+
+    it "warns for a dictionary element and a compound write":
+        expect(warned_lines("    var d: Dict<text, P> = \{\"k\": P(a: 1)\}\n    var p = d[\"k\"]\n    p.a += 2\n")).to_equal("3")
+
+    it "is silent for a read, a fresh record, a copy and a write to the element":
+        expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    var q = p\n    q.a = 2\n    var f = P(a: 1)\n    f.a = 3\n    xs[0].a = p.a\n")).to_equal("")
+
+    it "is silent once the binding holds another record":
+        expect(warned_lines("    var xs = [P(a: 1)]\n    var p = xs[0]\n    p = P(a: 1)\n    p.a = 2\n")).to_equal("")
+
+    it "prints more than ten lines when asked to":
+        expect(mir_verify_warning_cap()).to_equal(10)
+        env_set("SIMPLE_MIR_VERIFY_WARNING_CAP", "500")
+        expect(mir_verify_warning_cap()).to_equal(500)
+        env_set("SIMPLE_MIR_VERIFY_WARNING_CAP", "")
+
+    it "is silent for a class, which is shared on purpose":
+        expect(warned_lines("    var cs = [C(a: 1)]\n    val c = cs[0]\n    c.a = 2\n")).to_equal("")
