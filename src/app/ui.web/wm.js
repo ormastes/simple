@@ -983,7 +983,7 @@ class SimpleWindowManager {
 
   _updateDesktopBackdropPointer(event) {
     if (!this._desktopBackdropPointerEnabled()) return false;
-    const rect = this.desktop.getBoundingClientRect();
+    const rect = this._desktopRect();
     if (!rect.width || !rect.height) return false;
     const x = Math.max(0, Math.min(100, ((event.clientX - rect.left) / rect.width) * 100));
     const y = Math.max(0, Math.min(100, ((event.clientY - rect.top) / rect.height) * 100));
