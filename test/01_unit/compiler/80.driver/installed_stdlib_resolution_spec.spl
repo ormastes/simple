@@ -11,8 +11,9 @@ everywhere except inside a checkout. A checkout's own `src/lib` still wins.
 
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.io_runtime.{dir_create_all, file_write}
 use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
-use compiler.driver.driver_entry_closure_core.{_driver_resolve_entry_import, driver_entry_scan_cache_release, driver_entry_sync_resolver_cwd_v1}
+use compiler.driver.driver_entry_closure_core.{_driver_resolve_entry_import, driver_entry_scan_cache_release, driver_entry_sync_resolver_cwd_v1, driver_installed_library_used_v1}
 
 fn resolve_from(dir: text, asset_root: text, module_path: text, importer_dir: text) -> text:
     val home = env_cwd_raw()
@@ -45,3 +46,58 @@ describe "std imports outside a checkout":
 
     it "keep the checkout's own library first":
         expect(resolve_from(env_cwd_raw(), env_cwd_raw(), "std.common.string_core", "src/app")).to_equal("src/lib/common/string_core.spl")
+
+fn resolve_with_snapshot(snapshot: text, asset_root: text, module_path: text, importer_dir: text) -> text:
+    val saved = env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snapshot)
+    val found = resolve_from("/", asset_root, module_path, importer_dir)
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", saved)
+    driver_entry_scan_cache_release()
+    found
+
+fn user_snapshot() -> text:
+    # A user's own Git project: a library of its own, but no standard library.
+    val snapshot = env_cwd_raw() + "/build/test/installed_stdlib_resolution_snapshot"
+    dir_create_all(snapshot + "/src/lib/common")
+    file_write(snapshot + "/src/lib/mine.spl", "fn mine() -> i64:\n    1\n")
+    file_write(snapshot + "/src/lib/common/own.spl", "fn own() -> i64:\n    1\n")
+    snapshot
+
+describe "std imports in a user's Git project":
+    it "resolve in the installed package when the snapshot has no stdlib":
+        val root = env_cwd_raw()
+        val snapshot = user_snapshot()
+        expect(resolve_with_snapshot(snapshot, root, "std.common.string_core", snapshot + "/src")).to_equal(root + "/src/lib/common/string_core.spl")
+
+    it "resolve between installed library modules":
+        val root = env_cwd_raw()
+        expect(resolve_with_snapshot(user_snapshot(), root, "lib.common.string_core", root + "/src/lib/common")).to_equal(root + "/src/lib/common/string_core.spl")
+
+    it "keep the project's own library first":
+        val snapshot = user_snapshot()
+        expect(resolve_with_snapshot(snapshot, env_cwd_raw(), "std.mine", snapshot + "/src")).to_equal(snapshot + "/src/lib/mine.spl")
+
+    it "stay unresolved without an installed package":
+        val snapshot = user_snapshot()
+        expect(resolve_with_snapshot(snapshot, "", "std.common.string_core", snapshot + "/src")).to_equal("")
+
+fn library_used_from(dir: text, asset_root: text, source: text) -> bool:
+    val home = env_cwd_raw()
+    val saved = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    env_set("SIMPLE_ASSET_ROOT", asset_root)
+    val moved = env_set_cwd_raw(dir)
+    val used = moved and driver_installed_library_used_v1([source], "")
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_ASSET_ROOT", saved)
+    used
+
+describe "frozen-build receipts":
+    it "are skipped only when a source comes from the packaged stdlib":
+        val root = env_cwd_raw()
+        val packaged = root + "/src/lib/common/string_core.spl"
+        expect(library_used_from("/", root, packaged)).to_equal(true)
+        expect(library_used_from("/", root, "/tmp/mine.spl")).to_equal(false)
+
+    it "stay on inside a checkout":
+        val root = env_cwd_raw()
+        expect(library_used_from(root, root, root + "/src/lib/common/string_core.spl")).to_equal(false)

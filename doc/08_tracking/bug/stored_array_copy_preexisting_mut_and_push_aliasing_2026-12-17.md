@@ -1,7 +1,7 @@
 # Stored-array copy: pre-existing mut-param and struct-push aliasing cases
 
 - **Date:** 2026-12-17
-- **Status:** OPEN (P2)
+- **Status:** CLOSED (P2), fixed in the seed JIT on 2026-12-18; red and green in `doc/08_tracking/evidence/rel100_c21f_stage4_rows_2026-12-23.md`
 - **PR:** #17960 (`work/rel100-copy-planner-fixfwd-20261216`) review finding
 - **Component:** `src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs`
 

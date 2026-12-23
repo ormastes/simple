@@ -6,15 +6,19 @@ use std.spec.step
 
 use std.spec
 use app.portal.server.{PortalServer}
-use app.portal.services.auth_service.{sign_session_cookie}
+use app.portal.services.login_session.{PortalLogins}
+use std.io_runtime.{time_now_unix_micros}
 
 extern fn rt_env_set(key: text, value: text) -> bool
 extern fn rt_env_remove(key: text) -> bool
 
-val _SECRET = "portal-auth-gate-spec-secret"
+val _SECRET = "portal-auth-gate-spec-secret-32-bytes"
 
 fn _server() -> PortalServer:
     PortalServer.with_repo_root("127.0.0.1", "0", ".")
+
+fn _begin(logins: PortalLogins) -> text:
+    logins.begin(time_now_unix_micros() / 1000000).unwrap()
 
 fn _cookie_header(value: text) -> text:
     "Cookie: portal_session={value}\n"
@@ -68,8 +72,9 @@ describe "portal auth gate (PORTAL_AUTH)":
         step("grants access with a valid signed session cookie")
         val _ = rt_env_set("PORTAL_AUTH", "1")
         val _ = rt_env_set("PORTAL_AUTH_SECRET", _SECRET)
-        val cookie_value = sign_session_cookie("admin", _SECRET)
-        val resp = _server().route_request("GET", "/", "", _cookie_header(cookie_value))
+        val server = _server()
+        val cookie_value = _begin(server.logins)
+        val resp = server.route_request("GET", "/", "", _cookie_header(cookie_value))
         expect(resp).to_start_with("HTTP/1.1 200 OK")
         val _c1 = rt_env_remove("PORTAL_AUTH")
         val _c2 = rt_env_remove("PORTAL_AUTH_SECRET")
@@ -79,9 +84,9 @@ describe "portal auth gate (PORTAL_AUTH)":
         step("rejects a tampered session cookie and redirects to login")
         val _ = rt_env_set("PORTAL_AUTH", "1")
         val _ = rt_env_set("PORTAL_AUTH_SECRET", _SECRET)
-        val cookie_value = sign_session_cookie("admin", _SECRET)
-        val forged = cookie_value + "0"
-        val resp = _server().route_request("GET", "/", "", _cookie_header(forged))
+        val server = _server()
+        val forged = _begin(server.logins) + "0"
+        val resp = server.route_request("GET", "/", "", _cookie_header(forged))
         expect(resp).to_start_with("HTTP/1.1 302 Found")
         expect(resp).to_contain("Location: /login")
         val _c1 = rt_env_remove("PORTAL_AUTH")
@@ -92,7 +97,7 @@ describe "portal auth gate (PORTAL_AUTH)":
         step("rejects a session cookie signed with a different secret")
         val _ = rt_env_set("PORTAL_AUTH", "1")
         val _ = rt_env_set("PORTAL_AUTH_SECRET", _SECRET)
-        val cookie_value = sign_session_cookie("admin", "wrong-secret")
+        val cookie_value = _begin(PortalLogins.new("", "", "another-secret-of-more-than-32-bytes"))
         val resp = _server().route_request("GET", "/", "", _cookie_header(cookie_value))
         expect(resp).to_start_with("HTTP/1.1 302 Found")
         val _c1 = rt_env_remove("PORTAL_AUTH")

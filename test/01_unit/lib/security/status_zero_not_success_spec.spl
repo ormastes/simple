@@ -1,0 +1,59 @@
+# @req REQ-SSPEC-LIB
+#
+# A function that is missing at link time can be replaced by a body that
+# returns 0. These callers must not read that 0 (or an empty array) as success.
+# Each case hands the caller's own decision function the values a missing
+# provider would give, plus the real success and failure values.
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_mode_applied_v1}
+use std.nogc_sync_mut.terminal.credential.store.{_credential_mode_to_keep}
+use std.nogc_sync_mut.jit.sandboxed_jit.{jit_ir_admission_error, jit_call_result}
+use std.nogc_async_mut_noalloc.tls.aes128_gcm.{_aes_accessor_reads}
+use std.hardware.riscv_common.core.riscv_formal.{verify_rv32_default_vhdl_constraints, verify_rv32_ghdl_return_zero_contract}
+
+describe "file mode after chmod":
+    it "accepts only a zero status with the wanted mode read back":
+        expect(secret_mode_applied_v1(0, 0o600, 0o600)).to_equal(true)
+        expect(secret_mode_applied_v1(0, 0o2700, 0o700)).to_equal(true)
+
+    it "refuses a zero status without proof, and a failed chmod":
+        expect(secret_mode_applied_v1(0, 0, 0o600)).to_equal(false)
+        expect(secret_mode_applied_v1(0, 0o644, 0o600)).to_equal(false)
+        expect(secret_mode_applied_v1(0, -1, 0o600)).to_equal(false)
+        expect(secret_mode_applied_v1(-1, 0o600, 0o600)).to_equal(false)
+
+describe "credential store: mode to keep on rewrite":
+    it "keeps a real mode":
+        expect(_credential_mode_to_keep(0o640)).to_equal(0o640)
+
+    it "falls back to owner-only when the mode is unknown or 0":
+        expect(_credential_mode_to_keep(-1)).to_equal(0o600)
+        expect(_credential_mode_to_keep(0)).to_equal(0o600)
+
+describe "sandboxed JIT admission":
+    it "admits a module only when the budget is set and functions exist":
+        expect(jit_ir_admission_error(0, "", 1)).to_equal("")
+
+    it "refuses an empty compile error without a compiled function":
+        expect(jit_ir_admission_error(0, "", 0) != "").to_equal(true)
+        expect(jit_ir_admission_error(0, "", -1) != "").to_equal(true)
+
+    it "refuses when the budget was not accepted, and keeps the compile error":
+        expect(jit_ir_admission_error(-1, "", 1) != "").to_equal(true)
+        expect(jit_ir_admission_error(0, "E-JIR-001: x", 0)).to_equal("E-JIR-001: x")
+
+    it "turns a call result that is not a status and a value into a refusal":
+        expect(jit_call_result([])).to_equal([-1, 0])
+        expect(jit_call_result([0])).to_equal([-1, 0])
+        expect(jit_call_result([0, 55])).to_equal([0, 55])
+
+describe "no-alloc AES-128-GCM":
+    it "proves that the byte accessor returns bytes":
+        expect(_aes_accessor_reads()).to_equal(true)
+
+describe "RV32 GHDL contract":
+    it "does not report constraints as passed without a checker":
+        expect(verify_rv32_default_vhdl_constraints().is_err()).to_equal(true)
+
+    it "decides the exit code itself":
+        expect(verify_rv32_ghdl_return_zero_contract(0, 0).is_ok()).to_equal(true)
+        expect(verify_rv32_ghdl_return_zero_contract(0, 1).is_err()).to_equal(true)

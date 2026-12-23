@@ -1,0 +1,40 @@
+"""A `bool?` is not a condition.
+
+Compiled code tests such a value for presence, so a present `Some(false)` was
+true, while the interpreter used the value after a `Dict.get`. The type check
+names the three forms that are right in every lane.
+Bug: optional_bool_condition_is_presence_when_compiled_2026-12-23
+@req: REQ-SSPEC-COMPILER
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+val PRELUDE = "fn pick(b: bool) -> bool?: Some(b)\nfn num() -> i64?: Some(1)\nstruct S:\n    f: bool?\n\n"
+
+fn reports(body: text) -> i64:
+    val source = PRELUDE + "fn probe(d: Dict<text, bool>, s: S, p: bool?) -> i64:\n    val flag = d.get(\"a\")\n    " + body.replace("|", "\n    ") + "\n    0\n"
+    var lowering = HirLowering.with_filename("obc.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, "obc.spl", "obc.spl", Logger(level: 0)))
+    val receipt = collect_module_typecheck_receipt_v1("obc", hir, TypecheckPassSeverity.Advisory)
+    var count = 0
+    for line in receipt.warnings + receipt.errors:
+        if line.contains("E-OPTION-BOOL-COND"): count = count + 1
+    count
+
+describe "bool? as a condition":
+    it "is reported in every condition position":
+        for body in ["if flag: return 1", "if pick(false): return 1", "if p: return 1", "if s.f: return 1", "if not p: return 1", "while p: return 1", "if d.get(\"b\"): return 1", "val r = p and true", "val r = true or p", "if num() == None: return 2|elif p: return 1"]:
+            expect(body + " " + reports(body).to_text()).to_equal(body + " 1")
+
+    it "is reported after a presence guard, which does not change the stored value":
+        for body in ["if flag != None and flag: return 1", "if p != None:|    if p: return 1", "if p == None: return 2|if p: return 1"]:
+            expect(body + " " + reports(body).to_text()).to_equal(body + " 1")
+
+    it "leaves the forms that are right in every lane":
+        for body in ["if flag ?? false: return 1", "if val v = flag:|    if v: return 1", "if p.?: return 1", "if p != None: return 1", "if p.is_some(): return 1", "if p.unwrap_or(false): return 1", "val b: bool = true|if b and not b: return 1", "if num().?: return 1"]:
+            expect(body + " " + reports(body).to_text()).to_equal(body + " 0")

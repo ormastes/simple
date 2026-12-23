@@ -99,11 +99,12 @@ fn aot_interpolation_drops_scalar_conversion_and_inner_concat() {
 }
 
 #[test]
-fn aot_interpolation_with_format_spec_drops_conversion() {
+fn aot_python_format_spec_is_literal_text_without_a_conversion() {
     let mir = lower("fn f(x: f64) -> i64:\n    val t = \"v={x:.2}!\"\n    t.len()\n", false);
     let drops = string_drops(&mir, "f");
     assert_only_temporaries(&drops);
-    assert_eq!(count(&drops, "rt_value_format_string"), 1, "drops = {drops:?}");
+    assert_eq!(count(&drops, "rt_value_format_string"), 0, "drops = {drops:?}");
+    assert_eq!(conversions(&drops), 0, "drops = {drops:?}");
 }
 
 #[test]

@@ -307,6 +307,40 @@ fn infer_expr_type_from_parse(expr_id: i64) -> i64:
 
 # ===== Block and Statement Parsing =====
 
+# `assert COND[, MSG]` / `assert(COND[, MSG])` with the current token at `assert`,
+# as a call of the raising builtin. Shared by function bodies and module level.
+fn parse_assert_call() -> i64:
+    parser_advance()
+    val assert_parenthesized = par_kind_get() == TOK_LPAREN
+    val assert_cond = parse_expr()
+    # Desugar to the raising builtin `__assert(cond[, msg])`. Returning
+    # the bare condition here made every `assert` a no-op: the value was
+    # evaluated and discarded, never checked.
+    var assert_args: [i64] = []
+    # A parenthesized assertion's comma separates builtin arguments,
+    # not fields of a truthy tuple. Parse the complete expression first
+    # so grouped conditions such as `(left) or right` keep working.
+    if assert_parenthesized and expr_get_tag(assert_cond) == EXPR_TUPLE:
+        val parenthesized_args = expr_get_args(assert_cond)
+        if parenthesized_args.len() == 0 or parenthesized_args.len() > 2:
+            parser_error("assert requires a condition and at most one message")
+        for assert_arg in parenthesized_args:
+            assert_args.push(assert_arg)
+    else:
+        assert_args.push(assert_cond)
+    if par_kind_get() == 160:
+        parser_advance()
+        assert_args.push(parse_expr())
+        if par_kind_get() == TOK_COMMA:
+            parser_error("assert accepts at most one message")
+    if assert_args.len() > 2:
+        parser_error("assert accepts at most one message")
+    if assert_args.len() > 0:
+        val condition_tag = expr_get_tag(assert_args[0])
+        if condition_tag == EXPR_UNIT or condition_tag == EXPR_TUPLE:
+            parser_error("assert requires a condition, not a unit or tuple value")
+    expr_call(expr_ident("__assert", 0), assert_args, 0)
+
 # Trailing colon-block sugar: `callee(args):` / `recv.method(args):` in
 # statement position, with the indented body becoming an implicit zero-arg
 # lambda appended as the call's last argument (`describe("x"): ...` desugars
@@ -1350,37 +1384,7 @@ fn parse_statement() -> i64:
             return stmt_expr_stmt(call1, 0)
 
         if ident_text == "assert":
-            parser_advance()
-            val assert_parenthesized = par_kind_get() == TOK_LPAREN
-            val assert_cond = parse_expr()
-            # Desugar to the raising builtin `__assert(cond[, msg])`. Returning
-            # the bare condition here made every `assert` a no-op: the value was
-            # evaluated and discarded, never checked.
-            var assert_args: [i64] = []
-            # A parenthesized assertion's comma separates builtin arguments,
-            # not fields of a truthy tuple. Parse the complete expression first
-            # so grouped conditions such as `(left) or right` keep working.
-            if assert_parenthesized and expr_get_tag(assert_cond) == EXPR_TUPLE:
-                val parenthesized_args = expr_get_args(assert_cond)
-                if parenthesized_args.len() == 0 or parenthesized_args.len() > 2:
-                    parser_error("assert requires a condition and at most one message")
-                for assert_arg in parenthesized_args:
-                    assert_args.push(assert_arg)
-            else:
-                assert_args.push(assert_cond)
-            if par_kind_get() == 160:
-                parser_advance()
-                assert_args.push(parse_expr())
-                if par_kind_get() == TOK_COMMA:
-                    parser_error("assert accepts at most one message")
-            if assert_args.len() > 2:
-                parser_error("assert accepts at most one message")
-            if assert_args.len() > 0:
-                val condition_tag = expr_get_tag(assert_args[0])
-                if condition_tag == EXPR_UNIT or condition_tag == EXPR_TUPLE:
-                    parser_error("assert requires a condition, not a unit or tuple value")
-            val assert_call = expr_call(expr_ident("__assert", 0), assert_args, 0)
-            return stmt_expr_stmt(assert_call, 0)
+            return stmt_expr_stmt(parse_assert_call(), 0)
 
         # WP-K (resource ownership, doc/03_plan/language/resource/
         # resource_parallel_agent_plan_2026-08-06.md): `with ACQUIRE as NAME:
@@ -3231,7 +3235,7 @@ fn parse_gpu_launch_stmt() -> i64:
 
 # ===== Exports =====
 export parse_block, parse_statement, parse_trailing_colon_block_arg
-export try_parse_bare_ident_string_call, try_parse_ident_colon_block_call
+export try_parse_bare_ident_string_call, try_parse_ident_colon_block_call, parse_assert_call
 export parse_val_decl_stmt, parse_lazy_val_decl_stmt, parse_var_decl_stmt
 export var_no_init_default_expr, fixed_array_no_init_default_expr
 export struct_zero_expr_v1

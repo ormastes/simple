@@ -40,7 +40,7 @@ The rule follows the seed, with the exceptions listed below. `narrow_int_result_
 
 - `u8` and `u16` `<<` (see `interp_uint_mixed_int_arith_diverges_from_jit_2026-11-06`).
 - A negated or suffixed literal: `x + -1`, `x + 1i64`.
-- A negative signed value compared with a `u64`. Both operands compare as `i64`, as before for values that fit. A `u64` of 2^63 or more is still compared as negative.
+- A negative signed value compared with a `u64`. Both operands compare as `i64`, as before for values that fit. A `u64` of 2^63 or more is still compared as negative. Fixed for `< <= > >=` under `selfhosted_u64_divide_and_order_signed_2026-12-23`.
 
 A literal that does not fit stays wide by decision. The seed wraps some of these: `100i8 + 200` is 44 and `5i32 + 5000000000` is 705032709.
 
@@ -70,9 +70,9 @@ The HIR interpreter's `i64` path is unchanged: 600 calls of a small `i64` functi
 
 The seed rejects the literal `xs[0] = 256` with E1003, so its rows assign a variable holding 256.
 
-## Still open: the HIR interpreter does not narrow on `as` or on a plain store
+## Casts and plain stores in the HIR interpreter
 
-`256 as u8` and `n as u8` (n = 300) keep 256 and 300, and a plain store of 256 in an inferred `[u8]` keeps 256. This fix covers arithmetic results and compound assignment only. The same gap shows in a typed local and in a return: `var y: i32 = x * -1` at the minimum gives 2147483648, `var y: i32 = x + 3000000000` gives 3000000001 for `x = 1`, and so does a `-> i32` function that returns that sum. Both seed lanes and native code wrap. The work continues on `work/rel100-interp-narrow-store-c21f`.
+Fixed separately: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. There `xs[0] = 256`, `declared_xs[0] += 258` and `x -= 200` on an `i8` became E1003, so the program in the table above is no longer accepted.
 
 ## Still open: operands whose type HIR does not know
 

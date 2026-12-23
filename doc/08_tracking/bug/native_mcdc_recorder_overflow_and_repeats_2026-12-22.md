@@ -20,8 +20,7 @@ evidence reports `counters|25976|0`: 25,976 of 32,484 evaluations were dropped.
   With the default 1 MiB it now drops nothing, keeps 709 distinct evaluations and
   covers 241 of 844 conditions instead of 78.
 
-Coverage measured with a nonzero first `counters` field is too low. The table
-below was measured before the last fix; check that field before using it.
+Coverage measured with a nonzero first `counters` field is too low.
 
 **Related, not fixed:** the shared native test cache key
 (`native_compile_contract.spl`) omits `SIMPLE_MCDC_INCLUDE`,
@@ -32,21 +31,32 @@ binary. Clear cached test binaries when changing it.
 
 ## Measured FAT32 coverage
 
-Native LLVM, aarch64 Linux, `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`,
-`SIMPLE_MCDC_MODE=on`, `SIMPLE_MCDC_INCLUDE=src/os/kernel/fs/`. The available test
-runner predates a fix that keeps the evidence, so the kept spec binary was run
-directly and its output given to `test_mcdc_lane_main.spl`.
+2026-12-23, driver at fa5d69ef7e8. Native LLVM, aarch64 Linux,
+`SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`, `SIMPLE_MCDC_MODE=on`,
+`SIMPLE_MCDC_INCLUDE=src/os/kernel/fs/`. Every spec reported `counters|0|0`. The
+available test runner predates a fix that keeps the evidence, so each kept spec
+binary was run directly and its output given to `test_mcdc_lane_main.spl`.
 
-| Spec | Passed | Conditions covered |
+| Spec | Passed | Conditions covered alone |
 |---|---|---|
-| `fat32_alloc_spec.spl` | 19 of 19 | 16 of 812 |
-| `fat32_atomic_replace_recovery_spec.spl` | 19 of 19 | 42 of 812 |
-| Both | 38 of 38 | at least 58 of 812 |
+| `fat32_alloc_spec.spl` | 19 of 19 | 48 |
+| `fat32_atomic_replace_recovery_spec.spl` | 24 of 24 | 93 |
+| `fat32_atomic_replace_transaction_spec.spl` | 66 of 66 | 466 |
+| `fat32_chain_walk_spec.spl` | 11 of 11 | 5 |
+| `fat32_dirent_spec.spl` | 7 of 7 | 13 |
+| `fat32_faults_spec.spl` | 26 of 26 | 399 |
+| `fat32_mount_and_dir_ops_spec.spl` | 11 of 11 | 122 |
+| `fat32_names_spec.spl` | 11 of 11 | 170 |
+| `fat32_positioned_io_spec.spl` | 6 of 6 | 34 |
+| `fat32_raw_lfn_validator_spec.spl` | 14 of 14 | 82 |
+| `fat32_read_spec.spl` | 10 of 10 | 16 |
+| `fat32_rename_spec.spl` | 6 of 6 | 77 |
+| `fat32_subdir_spec.spl` | 17 of 17 | 45 |
+| `fat32_write_path_spec.spl` | 25 of 25 | 136 |
+| All together | 253 of 253 | 843 of 844, no exclusions |
 
-These figures are too low. The manifest used the wrong offsets after non-ASCII
-text, so many recorded evaluations were not counted. See
-`mcdc_manifest_character_offsets_2026-12-22.md`.
+The last condition was a redundant `or i == 0` in `fat32_name_needs_lfn`. It
+could never change the result and was removed after the measurement.
 
-The combined figure is a lower bound: it excludes only conditions missing from
-both reports. The report tool could not merge the two runs directly, because they
-came from different snapshots and their decision IDs differ.
+`fat32_fd_table_spec.spl` does not build natively, so it is not included. It
+passes in the interpreter (14 of 14).

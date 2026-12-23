@@ -32,12 +32,12 @@ use app.portal.git_views.{
     render_blob, render_commits, render_commit_diff
 }
 use app.portal.template.{render_layout, render_home_page, render_error_page, render_login_page}
-use app.portal.services.auth_service.{hash_password, verify_password, sign_session_cookie, verify_session_cookie}
+use app.portal.services.login_session.{PortalLogins, PORTAL_SECRET_MIN_BYTES, PORTAL_COOKIE_SECONDS}
 use std.web_framework.form_parser.{parse_url_encoded}
 
 use std.io_runtime.{file_exists}
 use std.io_runtime.{read_file_text_result}
-use std.io_runtime.{env_get}
+use std.io_runtime.{env_get, time_now_unix_micros}
 
 val PUBLIC_ROOT = "src/app/portal/public"
 val COMMITS_PAGE_SIZE: i64 = 30
@@ -60,6 +60,19 @@ fn _env_or(key: text, fallback: text) -> text:
 fn _auth_enabled_from_env() -> bool:
     _env_or("PORTAL_AUTH", "") == "1"
 
+fn portal_auth_config_error(enabled: bool, user: text, password: text, secret: text) -> text:
+    """What is missing for a login, or "". There is no default for any of the
+    three: a value that stands in the source is known to everybody."""
+    if not enabled:
+        return ""
+    if user == "":
+        return "PORTAL_AUTH=1 needs PORTAL_AUTH_USER"
+    if password == "":
+        return "PORTAL_AUTH=1 needs PORTAL_AUTH_PASSWORD"
+    if secret.byte_len() < PORTAL_SECRET_MIN_BYTES:
+        return "PORTAL_AUTH=1 needs PORTAL_AUTH_SECRET with at least {PORTAL_SECRET_MIN_BYTES} bytes"
+    ""
+
 # ============================================================================
 # PortalServer
 # ============================================================================
@@ -72,26 +85,40 @@ class PortalServer:
     auth_user: text
     auth_pass: text
     auth_secret: text
+    logins: PortalLogins
 
 impl PortalServer:
     static fn new(host: text, port: text) -> PortalServer:
         PortalServer.with_repo_root(host, port, default_repo_root())
 
     static fn with_repo_root(host: text, port: text, repo_root: text) -> PortalServer:
-        PortalServer(
-            host: host, port: port, repo_root: repo_root,
-            auth_enabled: _auth_enabled_from_env(),
-            auth_user: _env_or("PORTAL_AUTH_USER", "admin"),
-            auth_pass: _env_or("PORTAL_AUTH_PASSWORD", "admin"),
-            auth_secret: _env_or("PORTAL_AUTH_SECRET", "portal-session-default-secret")
+        PortalServer.with_login(
+            host, port, repo_root,
+            _auth_enabled_from_env(),
+            _env_or("PORTAL_AUTH_USER", ""),
+            _env_or("PORTAL_AUTH_PASSWORD", ""),
+            _env_or("PORTAL_AUTH_SECRET", "")
         )
 
-    fn start():
+    static fn with_login(host: text, port: text, repo_root: text, enabled: bool, user: text, password: text, secret: text) -> PortalServer:
+        PortalServer(
+            host: host, port: port, repo_root: repo_root,
+            auth_enabled: enabled, auth_user: user, auth_pass: password, auth_secret: secret,
+            logins: PortalLogins.new(user, password, secret)
+        )
+
+    fn _config_error() -> text:
+        portal_auth_config_error(self.auth_enabled, self.auth_user, self.auth_pass, self.auth_secret)
+
+    fn start() -> Result<(), text>:
+        val config_error = self._config_error()
+        if config_error != "":
+            return Err(config_error)
         print "Starting Simple Portal on http://{self.host}:{self.port}"
         print "Git repo root: {self.repo_root}"
         match TcpListener.bind("{self.host}:{self.port}"):
             Err(e):
-                print "Failed to bind portal on {self.host}:{self.port}: {e}"
+                Err("Failed to bind portal on {self.host}:{self.port}: {e}")
             Ok(listener):
                 loop:
                     match listener.accept():
@@ -129,11 +156,17 @@ impl PortalServer:
                             body = data
                         Err(_):
                             body = ""
-                val response = self.route_request(method, raw_path, body, headers_raw)
+                val peer = match stream.peer_addr():
+                    case Ok(address): address
+                    case Err(_): ""
+                val response = self.route_request_from(peer, method, raw_path, body, headers_raw)
                 val _ = stream.write_text(response)
                 val _ = stream.close()
 
     fn route_request(method: text, raw_path: text, body: text, headers: text) -> text:
+        self.route_request_from("", method, raw_path, body, headers)
+
+    fn route_request_from(peer: text, method: text, raw_path: text, body: text, headers: text) -> text:
         val normalized = _normalize_path(raw_path)
         if normalized.2 != "":
             return _finalize(_error_response(400, "Bad Request", normalized.2))
@@ -141,8 +174,9 @@ impl PortalServer:
         val query = normalized.1
 
         if method == "POST" and clean_path == "/login":
-            return _finalize(self._handle_login(body))
+            return _finalize(self._handle_login(peer, _extract_cookie(headers, SESSION_COOKIE_NAME) ?? "", body))
         if method == "POST" and clean_path == "/logout":
+            self.logins.end(_extract_cookie(headers, SESSION_COOKIE_NAME) ?? "", _now_seconds())
             return _finalize(_logout_response())
 
         if method != "GET" and method != "HEAD":
@@ -150,7 +184,7 @@ impl PortalServer:
 
         val is_public_asset = clean_path.starts_with("/css/") or clean_path.starts_with("/js/")
         if self.auth_enabled and clean_path != "/login" and not is_public_asset:
-            if self._session_user(headers).is_none():
+            if not self.logins.valid(_extract_cookie(headers, SESSION_COOKIE_NAME) ?? "", _now_seconds()):
                 return _finalize(_redirect_response("/login"))
 
         if is_public_asset:
@@ -174,43 +208,27 @@ impl PortalServer:
 
         _finalize(_error_response(404, "Not Found", "No such page: {clean_path}"))
 
-    fn _session_user(headers_raw: text) -> text?:
-        val cookie = _extract_cookie(headers_raw, SESSION_COOKIE_NAME)
-        if cookie.is_none():
-            return nil
-        verify_session_cookie(cookie ?? "", self.auth_secret)
-
-    fn _handle_login(body: text) -> HttpResponseData:
-        """Verify the configured admin credential (bcrypt, via
-        `app.portal.services.auth_service`) and, on success, set a
-        stateless HMAC-signed session cookie.
-
-        NOTE: this repo's pure-Simple bcrypt (src/lib/common/bcrypt) is
-        extremely slow under the interpreted seed binary used for
-        `bin/simple test` today (bcrypt_hash at cost 12 did not finish
-        within 120s in local probing, and even MIN_COST=4 exceeded 90s) —
-        see the TODO below. This handler is therefore implemented but not
-        exercised by an automated POST /login spec; the auth GATE and the
-        signed-cookie verify/forge-rejection path ARE covered (see
-        portal_auth_gate_spec.spl), since those only use hmac_sha256
-        (confirmed fast) and never touch bcrypt.
-        """
+    fn _handle_login(peer: text, cookie: text, body: text) -> HttpResponseData:
+        """Compare with the configured user and password and set a session
+        cookie. `peer` is slowed down after repeated failures; a browser whose
+        `cookie` shows that it was logged in before is counted by itself."""
+        if portal_auth_config_error(true, self.auth_user, self.auth_pass, self.auth_secret) != "":
+            return _error_response(503, "Service Unavailable", "Login is not configured.")
+        val now = _now_seconds()
+        if not self.logins.attempt_allowed(peer, cookie, now):
+            return _error_response(429, "Too Many Requests", "Too many failed logins. Try again in a minute.")
         val params = parse_url_encoded(body)
         val username = if params.contains_key("username"): params["username"] else: ""
         val password = if params.contains_key("password"): params["password"] else: ""
-        # TODO(portal-bcrypt-perf): pure-Simple bcrypt (std.bcrypt) is unusably
-        # slow under the current interpreter/seed binary for any interactive
-        # use (cost=12 >120s, cost=4 MIN_COST >90s in local probing). File/fix
-        # before relying on this path in a live deployment; do not raise the
-        # cost further until that is resolved.
-        val pass_hash = hash_password(self.auth_pass)
-        if username == self.auth_user and username != "" and verify_password(password, pass_hash):
-            _redirect_with_cookie("/", sign_session_cookie(username, self.auth_secret))
-        else:
-            _html_ok(
+        if not self.logins.password_matches(username, password):
+            self.logins.failed(peer, cookie, now)
+            return _html_ok(
                 render_login_page("Invalid username or password.", username),
                 "text/html; charset=utf-8"
             )
+        match self.logins.begin(now):
+            case Ok(cookie): _redirect_with_cookie("/", cookie)
+            case Err(_): _error_response(503, "Service Unavailable", "Login is not possible now.")
 
     fn _serve_static(clean_path: text) -> HttpResponseData:
         val full_path = "{PUBLIC_ROOT}{clean_path}"
@@ -396,6 +414,9 @@ fn _slice_from(segments: [text], start: i64) -> [text]:
         i = i + 1
     out
 
+fn _now_seconds() -> i64:
+    time_now_unix_micros() / 1000000
+
 fn _resolve_repo_ref_path(repo: RepoInfo, segments: [text]) -> Result<(text, text), text>:
     """Shared ref/path resolution for the tree view: with no ref segment at
     all, use the repo's default ref at its root; otherwise greedily match
@@ -538,7 +559,7 @@ fn _redirect_with_cookie(location: text, cookie_value: text) -> HttpResponseData
         reason: "Found",
         headers: [
             ("Location", location),
-            ("Set-Cookie", "{SESSION_COOKIE_NAME}={cookie_value}; Path=/; HttpOnly; SameSite=Strict"),
+            ("Set-Cookie", "{SESSION_COOKIE_NAME}={cookie_value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={PORTAL_COOKIE_SECONDS}"),
             ("Server", "SimplePortal")
         ],
         body: "",
@@ -549,13 +570,14 @@ fn _redirect_with_cookie(location: text, cookie_value: text) -> HttpResponseData
         chunked: false
     )
 
+# The browser keeps the cookie: the session has ended on the server, and the
+# signature still lets this browser log in again while others are throttled.
 fn _logout_response() -> HttpResponseData:
     HttpResponseData(
         status: 302,
         reason: "Found",
         headers: [
             ("Location", "/login"),
-            ("Set-Cookie", "{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
             ("Server", "SimplePortal")
         ],
         body: "",

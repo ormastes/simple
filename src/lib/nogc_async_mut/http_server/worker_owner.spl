@@ -67,12 +67,12 @@ use std.http_server.security_context.{dispatch_with_task_remote_security_context
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
 use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
-use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_exists, file_size}
+use std.nogc_async_mut.io.file_ops.{file_size}
+use std.nogc_async_mut.io.dir_ops.{is_dir}
+use std.http_server.static_file.{static_file_real_path}
 use std.http_server.range.{
     find_header, parse_range_header,
-    build_range_response, build_multipart_range_response,
-    generate_boundary
+    build_range_response
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
@@ -103,6 +103,9 @@ pub(package) val OP_CLOSE_SENDFILE = 5
 # ============================================================================
 # Worker
 # ============================================================================
+
+# The TLS 1.2 handshake never completes, so every client would be cut off.
+pub(package) val TLS_NOT_AVAILABLE: text = "TLS is not available in this server; put a proxy that terminates TLS in front of it (doc/08_tracking/bug/async_http_tls_listener_incomplete_2026-12-22.md)"
 
 pub struct WorkerResourceSnapshot:
     """Read-only ownership counters exposed for lifecycle verification."""
@@ -180,6 +183,8 @@ pub class Worker:
         Returns:
             Initialized Worker or BindFailed error
         """
+        if config.tls_enabled:
+            return Err(HttpServerError.TlsError(TLS_NOT_AVAILABLE))
         val driver = IoDriver.new()
         val caps = driver.net_capabilities()
         val backend_summary = net_backend_summary(caps)
@@ -191,29 +196,6 @@ pub class Worker:
             ))
 
         tcp_backend_set_nonblocking(listen_fd, true)
-
-        # Build TLS config when TLS is enabled (no separate bind — reuse TCP listener fd)
-        var tls_cfg: TlsConfig? = None
-        if config.tls_enabled:
-            val chain_result = TlsCertificateChain.from_pem_file(config.tls_cert_path)
-            var chain: TlsCertificateChain
-            match chain_result:
-                Ok(c):
-                    chain = c
-                Err(msg):
-                    tcp_backend_close(listen_fd)
-                    driver.close()
-                    return Err(HttpServerError.TlsError("Worker {worker_id}: certificate load failed: {msg}"))
-            val key_result = TlsPrivateKey.from_pem_file(config.tls_key_path)
-            var key: TlsPrivateKey
-            match key_result:
-                Ok(k):
-                    key = k
-                Err(msg):
-                    tcp_backend_close(listen_fd)
-                    driver.close()
-                    return Err(HttpServerError.TlsError("Worker {worker_id}: private key load failed: {msg}"))
-            tls_cfg = TlsConfig.server(chain, key)
 
         Ok(Worker(
             worker_id: worker_id,
@@ -239,7 +221,7 @@ pub class Worker:
             accept_op_id: 0,
             static_file_sendfile_count: 0,
             static_file_fallback_count: 0,
-            tls_config: tls_cfg,
+            tls_config: None,
             tls_sessions: {},
             tls_rx_streams: {},
             async_job_by_fd: {},
@@ -493,8 +475,8 @@ pub class Worker:
             var bad = default_response_data(400, "Bad Request", "unsafe path")
             bad.headers = [("Content-Type", "text/plain"), ("Server", "SimpleServer")]
             return bad
-        val full_path = root + path
-        if not file_exists(full_path):
+        val full_path = static_file_real_path(root, root + path)
+        if full_path == "" or is_dir(full_path):
             return build_not_found()
 
         val size = file_size(full_path)
@@ -521,7 +503,9 @@ pub class Worker:
         val range_hdr = find_header(request.headers, "Range")
         if range_hdr.?:
             # If-Range: only honor Range when ETag matches
-            var honor_range = true
+            # Several ranges are answered with the whole file (RFC 9110, 14.2):
+            # a list of overlapping ones would multiply the bytes sent.
+            var honor_range = not ("" + range_hdr).contains(",")
             val if_range_val = find_header(request.headers, "If-Range")
             if if_range_val.?:
                 val ir = "" + if_range_val
@@ -532,11 +516,7 @@ pub class Worker:
                 val parsed = parse_range_header(range_hdr, size)
                 match parsed:
                     Ok(ranges):
-                        if ranges.len() == 1:
-                            return build_range_response(ranges, size, ctype, full_path, etag)
-                        else:
-                            val boundary = generate_boundary()
-                            return build_multipart_range_response(ranges, size, ctype, boundary, full_path, etag)
+                        return build_range_response(ranges, size, ctype, full_path, etag)
                     Err(e):
                         # 416 Range Not Satisfiable
                         return HttpResponseData(
@@ -556,8 +536,11 @@ pub class Worker:
                         )
 
         # Full 200 response with Accept-Ranges and ETag
-        val content = file_read_text(full_path)
-        var resp = default_response_data(200, "OK", content)
+        # Never through text: a file that is not UTF-8 would lose its body.
+        var resp = default_response_data(200, "OK", "")
+        if size > 0:
+            resp.body_file = full_path
+            resp.body_length = size
         resp.headers = [
             ("Content-Type", ctype),
             ("Content-Length", "{size}"),

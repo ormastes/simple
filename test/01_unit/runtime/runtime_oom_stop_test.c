@@ -25,7 +25,11 @@ static volatile int oom_tripped;
  * must stop or return the whole content. Set too where several threads run out. */
 static volatile int may_recover;
 
+/* Only the n-th call fails: a large block does not fit, small ones still do. */
+static volatile int fail_once;
+
 static int oom_should_fail(void) {
+    if (oom_tripped && fail_once) return 0;
     if (oom_tripped) { if (!may_recover) _exit(66); errno = ENOMEM; return 1; }
     if (oom_countdown < 0) return 0;
     if (--oom_countdown > 0) return 0;
@@ -208,6 +212,14 @@ static int case_db_table(void) {
 }
 
 typedef struct { const char* name; int (*run)(void); } OomCase;
+/* 20000 bytes come back whole, or the run is reported as failed. */
+static int case_run_output(void) {
+    SplArray* args = rt_array_new(2);
+    rt_array_push(args, text_of("-c"));
+    rt_array_push(args, text_of("yes aaaaaaaaa | head -c 20000"));
+    SplArray* r = rt_process_run_array("sh", 2, args);
+    return rt_value_as_int(rt_array_get(r, 2)) != 0 || rt_string_len(rt_array_get(r, 0)) == 20000;
+}
 #define C(n) { #n, case_##n }
 static const OomCase cases[] = {
     C(array_new), C(array_with_cap_u64), C(array_with_cap_f64), C(array_uninit), C(array_repeat),
@@ -220,7 +232,7 @@ static const OomCase cases[] = {
     C(text_title), C(text_pad_left), C(text_pad_right), C(text_center), C(text_zfill),
     C(text_reverse), C(text_sorted), C(text_chars), C(text_bytes), C(text_to_bytes),
     C(bytes_to_text), C(array_to_text), C(builder_new), C(builder_push),
-    C(dict_new), C(dict_grow), C(dict_keys), C(dict_entries), C(dict_copy),
+    C(run_output), C(dict_new), C(dict_grow), C(dict_keys), C(dict_entries), C(dict_copy),
     C(closure), C(enum_payload), C(enum_unit), C(box_int), C(box_u64), C(box_float),
     C(mutex), C(rwlock), C(atomic_int), C(atomic_bool), C(channel_new), C(channel_grow),
     C(raw_alloc), C(raw_alloc_ptrmap), C(struct_alloc), C(struct_alloc_typed),
@@ -296,7 +308,8 @@ static const OomCase stop_cases[] = {
 };
 static const char* expected_message = "panic: out of memory: ";
 
-/* 0 = stopped with the message, 1 = completed untripped, 2 = wrong */
+/* 0 = stopped with the message, 1 = completed untripped, 2 = wrong,
+ * 3 = memory ran out and the result was still right (may_recover) */
 static int run_child(const OomCase* c, int64_t nth, char* why, size_t why_cap) {
     int fds[2];
     if (pipe(fds) != 0) return 2;
@@ -307,12 +320,14 @@ static int run_child(const OomCase* c, int64_t nth, char* why, size_t why_cap) {
         close(fds[0]);
         close(fds[1]);
         alarm(20);
-        may_recover = strncmp(c->name, "file_", 5) == 0 || strncmp(c->name, "stop_", 5) == 0 || strcmp(c->name, "fd_all") == 0;
+        may_recover = strncmp(c->name, "file_", 5) == 0 || strncmp(c->name, "stop_", 5) == 0 || strcmp(c->name, "fd_all") == 0 ||
+                      strcmp(c->name, "run_output") == 0;
+        fail_once = strcmp(c->name, "run_output") == 0;
         lseek((int)file_fd, 0, SEEK_SET);
         if (nth > 0) oom_arm(nth);
         int ok = c->run();
         if (oom_tripped && !(may_recover && ok)) _exit(65);      /* memory ran out and the call returned */
-        _exit(ok ? 64 : 67);
+        _exit(!ok ? 67 : oom_tripped ? 68 : 64);
     }
     close(fds[1]);
     char out[4096];
@@ -329,6 +344,7 @@ static int run_child(const OomCase* c, int64_t nth, char* why, size_t why_cap) {
     if (WIFSIGNALED(st)) { snprintf(why, why_cap, "killed by signal %d", WTERMSIG(st)); return 2; }
     int rc = WEXITSTATUS(st);
     if (rc == 64) return 1;
+    if (rc == 68) return 3;
     if (rc == 65) { snprintf(why, why_cap, "memory ran out and the call returned"); return 2; }
     if (rc == 66) { snprintf(why, why_cap, "allocated again after the failure"); return 2; }
     if (rc == 67) { snprintf(why, why_cap, "wrong result without a failure"); return 2; }
@@ -386,7 +402,7 @@ int main(int argc, char** argv) {
                 bad++;
                 break;
             }
-            stopped++;
+            if (r == 0) stopped++;
         }
         stops += stopped;
         if (stopped == 0 && bad == 0) printf("note %s made no allocation\n", cases[i].name);

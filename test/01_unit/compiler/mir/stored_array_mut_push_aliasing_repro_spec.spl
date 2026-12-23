@@ -6,6 +6,8 @@ Verifies the language semantics across all 4 bug shapes:
 2. `h.absorb(h.items)` where `me` receiver and by-value arg alias -> 231
 3. Reassigned `mut` parameter (`mut v: Box` and `mut xs: [i64]`) reaching caller -> 7
 4. Pushing a value struct with an array field (`xs.push(v)`) then mutating source or slot -> 12 / 21
+The defect is in the seed JIT; the interpreter was never wrong. The last case
+runs the same shapes on the strict JIT and is the one that reproduces it.
 """
 # @bug stored_array_copy_preexisting_mut_and_push_aliasing_2026-12-17
 # @req REQ-COMPILER-MIR
@@ -14,6 +16,12 @@ Verifies the language semantics across all 4 bug shapes:
 
 use std.spec.{describe, it, expect}
 use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
 
 struct Box:
     data: [i64]
@@ -126,3 +134,59 @@ describe "Stored-array mut-param and struct-push aliasing":
         xs2.push(v2)
         xs2[0].data[0] = 2
         expect(xs2[0].data[0] * 10 + v2.data[0]).to_equal(21)
+
+    it "gives the same answers on the strict JIT, where the defect was":
+        step("Run the four shapes in a child process of the binary that runs this spec")
+        val runner = self_exe_path() ?? ""
+        expect(runner).to_not_equal("")
+        val base = env_get("TMPDIR")
+        val root = if base != "": base else: "/tmp"
+        val dir = "{root}/stored_array_alias_{getpid()}"
+        dir_create_all(dir)
+        val probe = """struct Box:
+    data: [i64]
+
+class Holder:
+    items: [i64]
+
+impl Holder:
+    me absorb(xs: [i64]) -> i64:
+        self.items[0] = 3
+        xs[0] * 100 + self.items[0] * 10 + self.items.len()
+
+fn g(mut xs: [i64], ys: [i64]) -> i64:
+    xs[0] = 3
+    val seen = ys[0]
+    xs = [9]
+    seen * 100 + xs[0] * 10 + ys[0]
+
+fn reset_arr(mut xs: [i64]):
+    xs = [7]
+
+fn main() -> i64:
+    var b = [2]
+    print "overwritten"
+    print g(b, b)
+    var h = Holder(items: [2])
+    print "receiver"
+    print h.absorb(h.items)
+    var r = [1]
+    reset_arr(r)
+    print "writeback"
+    print r[0]
+    var xs: [Box] = []
+    var v = Box(data: [1, 2])
+    xs.push(v)
+    v.data[0] = 2
+    print "pushed"
+    print xs[0].data[0] * 10 + v.data[0]
+    0
+"""
+        file_write("{dir}/probe.spl", probe)
+        val res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(res.stdout).to_contain("overwritten\n292\nreceiver\n231\nwriteback\n7\npushed\n12\n")
+        # The engine that ran writes this line; a fallback says demoted=yes.
+        expect(res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+        expect(res.exit_code).to_equal(0)
