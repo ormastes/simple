@@ -162,14 +162,59 @@ snapshot() {
 # (status=closed + effective bug_disposition=superseded + immutable 40-hex
 # ormastes/simple-* blob URL matching <bug_id>.sdn) emit kind=superseded;
 # all other transitions (including status=fixed) require close_evidence specs.
-collect_closed_evidence() { # <old_sdn> <new_sdn>
-    OLD_SDN="$1" "$AWK_BIN" '
+# When POLICY_OUT is set, also write "<bug_id>\t<reason>" lines for v2
+# tracking-policy violations detectable without a Simple binary:
+#   - bug_classification.component_id outside the 18-family canonical taxonomy
+#     or with invalid child segments (mirrors tracking_taxonomy.spl)
+#   - bug_acceptance.route_ref naming a group with no bug_scope_selectors row
+#   - bug_scope_selectors having conflicting distinct values for one
+#     (bug_id, group_id, dimension) tuple
+collect_closed_evidence() { # <old_sdn> <new_sdn> [<policy_out>]
+    OLD_SDN="$1" POLICY_OUT="${3:-}" "$AWK_BIN" '
     function trim_q(s) {
         sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
         if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
             s = substr(s, 2, length(s) - 2)
         }
         return s
+    }
+    function split_csv(line, out,    n, i, len, ch, inq, cur) {
+        delete out
+        n = 0; inq = 0; cur = ""
+        len = length(line)
+        for (i = 1; i <= len; i++) {
+            ch = substr(line, i, 1)
+            if (ch == "\"") {
+                inq = !inq
+                cur = cur ch
+            } else if (ch == "," && !inq) {
+                n++; out[n] = trim_q(cur); cur = ""
+            } else {
+                cur = cur ch
+            }
+        }
+        n++; out[n] = trim_q(cur)
+        return n
+    }
+    function is_canonical_family(fam) {
+        return (fam == "language" || fam == "compiler" || fam == "interpreter" ||
+                fam == "jit" || fam == "loader" || fam == "linker" ||
+                fam == "runtime" || fam == "core_lib" || fam == "platform" ||
+                fam == "simpleos" || fam == "toolchain" || fam == "testing" ||
+                fam == "developer_tools" || fam == "app_lib" || fam == "apps" ||
+                fam == "infrastructure" || fam == "docs" || fam == "unknown")
+    }
+    function valid_component_id(raw,    s, parts, np, i) {
+        if (raw == "" || raw ~ /\//) return 0
+        s = tolower(raw)
+        if (index(s, ".") == 0) return is_canonical_family(s)
+        np = split(s, parts, ".")
+        if (np < 2 || np > 3) return 0
+        if (!is_canonical_family(parts[1]) || parts[1] == "unknown") return 0
+        for (i = 2; i <= np; i++) {
+            if (parts[i] == "" || parts[i] !~ /^[a-z0-9_]+$/) return 0
+        }
+        return 1
     }
     function valid_superseded_ref(id, ref,    rest, sha, tail, p) {
         if (ref !~ /^https:\/\/github\.com\/ormastes\/simple-[A-Za-z0-9._-]+\/blob\/[0-9a-f]+\/doc\/08_tracking\/bug\/db\/[^\/]+\.sdn$/) return 0
@@ -183,6 +228,7 @@ collect_closed_evidence() { # <old_sdn> <new_sdn>
     }
     BEGIN {
         oldf = ENVIRON["OLD_SDN"]
+        polf = ENVIRON["POLICY_OUT"]
         insec = 0
         while ((rc = (getline line < oldf)) > 0) {
             if (line ~ /^[A-Za-z_]+ \|/) {
@@ -222,6 +268,36 @@ collect_closed_evidence() { # <old_sdn> <new_sdn>
         eff_dref[id] = trim_q(df[4])
         next
     }
+    sec == "bug_classification" && /^[ \t]+[^ \t#]/ {
+        nf = split_csv($0, cf)
+        id = cf[1]
+        if (nf >= 3) cls_comp[id] = cf[3]
+        next
+    }
+    sec == "bug_acceptance" && /^[ \t]+[^ \t#]/ {
+        nf = split_csv($0, af)
+        id = af[1]
+        if (nf >= 4 && af[4] != "") {
+            ac_n[id]++
+            ac_route[id, ac_n[id]] = af[4]
+        }
+        next
+    }
+    sec == "bug_scope_selectors" && /^[ \t]+[^ \t#]/ {
+        nf = split_csv($0, sf)
+        id = sf[1]
+        if (nf >= 4) {
+            grp = sf[2]; dim = sf[3]; val = sf[4]
+            sel_grp[id, grp] = 1
+            k = id SUBSEP grp SUBSEP dim
+            if ((k in sel_dim_val) && sel_dim_val[k] != val) {
+                sel_conflict[id] = grp "/" dim " has conflicting values: " sel_dim_val[k] " vs " val
+            } else {
+                sel_dim_val[k] = val
+            }
+        }
+        next
+    }
     sec == "bug_investigation_logs" && /^[ \t]+[^ \t#]/ {
         p = index($0, ","); id = substr($0, 1, p - 1)
         sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
@@ -240,8 +316,25 @@ collect_closed_evidence() { # <old_sdn> <new_sdn>
                 printf "%s\tsuperseded\t%s\n", id, eff_dref[id]
             } else {
                 printf "%s\tspec\t%s\n", id, (id in ev ? ev[id] : "")
+                if (polf != "") {
+                    if ((id in cls_comp) && !valid_component_id(cls_comp[id])) {
+                        printf "%s\tnon-canonical component_id: %s\n", id, cls_comp[id] >> polf
+                    }
+                    if (id in ac_n) {
+                        for (j = 1; j <= ac_n[id]; j++) {
+                            rt = ac_route[id, j]
+                            if (!((id, rt) in sel_grp)) {
+                                printf "%s\tacceptance route_ref has no bug_scope_selectors group: %s\n", id, rt >> polf
+                            }
+                        }
+                    }
+                    if (id in sel_conflict) {
+                        printf "%s\tbug_scope_selectors conflict: %s\n", id, sel_conflict[id] >> polf
+                    }
+                }
             }
         }
+        if (polf != "") close(polf)
     }' "$2"
 }
 
@@ -298,11 +391,19 @@ run_scan() {
         _scan_end 2; return $?
     fi
     _new_sdn=$_SNAP_OUT
-    if ! collect_closed_evidence "$_old_sdn" "$_new_sdn" > "$_tmp/closed_ev"; then
+    : > "$_tmp/policy_bad"
+    if ! collect_closed_evidence "$_old_sdn" "$_new_sdn" "$_tmp/policy_bad" > "$_tmp/closed_ev"; then
         echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
         _scan_end 2; return $?
     fi
     _checked=0; _superseded=0; _bad=""
+    while IFS= read -r _pline; do
+        [ -n "$_pline" ] || continue
+        _pid=${_pline%%"$_TAB"*}
+        _preason=${_pline#*"$_TAB"}
+        _bad="$_bad
+  $_pid: $_preason"
+    done < "$_tmp/policy_bad"
     : > "$_tmp/need_cat"
     : > "$_tmp/cat.in"
     while IFS= read -r _line; do
@@ -503,11 +604,41 @@ selftest() (
     _commit_tracked sup-non-sha; _expect "superseded URL with non-40-hex ref fails" 1
     _shard_disp b1 closed wontfix "https://github.com/ormastes/simple-os/blob/$_sha40/doc/08_tracking/bug/db/b1.sdn"
     _commit_tracked sup-wontfix; _expect "closed with wontfix disposition fails" 1
+    _shard_pol() { # <id> <status> <component_id> <route_ref> <extra_selectors>
+        { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+          _row "$1" "$2"; echo
+          echo "bug_investigation_logs |bug_id, line_num, content|"
+          printf '    %s, 1, "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"\n' "$1"; echo
+          echo "bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|"
+          printf '    %s, common, %s, implementation, reviewed, f.spl, doc.md, 2026-12-24, t\n' "$1" "$3"; echo
+          echo "bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|"
+          printf '    %s, crit_1, t/a_spec.spl, %s, one_eligible, doc.md\n' "$1" "$4"
+          if [ -n "$5" ]; then
+              echo
+              echo "bug_scope_selectors |bug_id, group_id, dimension, value|"
+              printf '%s\n' "$5"
+          fi; } > "$SHARDS/$1.sdn"
+    }
+    _shard b1 open ""; _commit_tracked shard-reopen-pol; _head_sha || return 2
+    _shard_pol b1 closed "mir" "" ""
+    _commit_tracked pol-bad-fam; _expect "non-canonical component family fails" 1
+    _shard_pol b1 closed "app.lsp" "" ""
+    _commit_tracked pol-bad-app; _expect "non-canonical app.lsp component fails" 1
+    _shard_pol b1 closed "compiler.Bad-Child" "" ""
+    _commit_tracked pol-bad-child; _expect "invalid component child segment fails" 1
+    _shard_pol b1 closed "compiler.mir" "" ""
+    _commit_tracked pol-good-comp; _expect "canonical compiler.mir component passes" 0
+    _shard_pol b1 closed "infrastructure.ci" "primary" ""
+    _commit_tracked pol-missing-sel; _expect "route_ref without selector group fails" 1
+    _shard_pol b1 closed "infrastructure.ci" "primary" "$(printf '    b1, primary, os, linux\n    b1, primary, os, macos')"
+    _commit_tracked pol-conflict-sel; _expect "conflicting selector values on one dimension fail" 1
+    _shard_pol b1 closed "infrastructure.ci" "primary" "    b1, primary, os, linux"
+    _commit_tracked pol-good-all; _expect "valid classification, route_ref, and selector pass" 0
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (24 fixtures)"; return 0
+    echo "selftest ok (31 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 24 fixtures.
+# Cache only a successful implicit run of the hermetic 31 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -561,7 +692,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (24 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (31 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"
