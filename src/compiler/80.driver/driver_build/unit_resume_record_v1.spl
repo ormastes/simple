@@ -1,0 +1,383 @@
+# Cross-job unit resume: content-keyed completion records for the per-file
+# unit lane (bug unit_rerun_refronts_cached_units_2026-12-23).
+#
+# A unit whose objects were all cached still ran the whole frontend before the
+# object cache was consulted, and the only earlier skip
+# (SIMPLE_UNIT_ORDER_SKIP_FRESH) read the per-pid `queue-*` ledger that the CI
+# cache step deletes. So a rerun over a restored cache re-walked every unit.
+#
+# Record: `<ledger root>/unit-resume-v1/<producer>/<key>.done`, one per module,
+# written by the worker after a unit exits 0 and the module's HIR and MIR rows
+# are both PASS (file_atomic_write: temp file + rename, no lock). It carries
+# the ledger rows a fresh queue needs for that module: HIR claim key, deps and
+# hirkey records, the MIR `.object` sidecar ("" object = objectless), and for
+# an OutputFormat.Both build the digest of the module's SMF part. The part
+# itself is stored only when it is more than the cached object behind its
+# 8-byte header (it carries a manifest, or there is no object); otherwise
+# adoption re-encodes it from the object and checks the digest.
+#
+# Key (unit_action_key_v1 encoding): producer (compiler/runtime/bundle/lane +
+# the native-build arguments, i.e. target and options), module path, its full
+# source digest, the full-content stamp of every loaded source, and the
+# interface fingerprint of the closure (the MIR ledger identity). Any edit in
+# the closure is therefore a miss; narrowing that to a module's own imports
+# needs per-module dependency facts the pick does not have.
+#
+# Adoption: the first unit child of a build sweeps once, before its pick. A
+# row is adopted only when its record parses, repeats the key, and its object
+# still is the bytes its capsule receipt names
+# (native_mir_shard_sidecar_reason_v1, the check the ledger resume uses); an
+# object published without a capsule must hash to the digest the record took
+# when it was filed (the P-E manifest rule). MIR
+# row first, HIR row second: a sweep that dies between them leaves a row a
+# later unit picks normally and then finds already claimed in the MIR ledger.
+# Anything else is not adopted and the unit builds it as before. When every
+# row is adoptable the last one in pick order is left to a normal unit, which
+# publishes the MIR inventory the link needs.
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_async_mut.io.env_ops.{env_get_nullable}
+use std.io_runtime.{file_exists, file_read, file_delete, dir_exists, dir_create_all,
+    file_hash_sha256_or_empty, file_size_raw, file_read_bytes_result}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_bytes}
+use compiler.driver.driver_build.smf_staged_parts_v1.{smf_part_encode_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal}
+use compiler.driver.driver_build.unit_action_key_v1.{UnitActionDepV1, unit_action_key_new_v1,
+    unit_action_key_digest_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_deps_read_v1,
+    native_file_worker_deps_publish_v1, native_file_worker_hirkey_path_v1,
+    native_file_worker_hirkey_publish_v1, native_file_worker_source_path_record_v1}
+use compiler.driver.driver_unit_order_index_v1.{unit_order_index_stamp_v1, unit_order_row_sha256_v1}
+use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_sidecar_reason_v1,
+    native_mir_shard_adopt_row_v1}
+
+pub const UNIT_RESUME_ENV_V1: text = "SIMPLE_UNIT_RESUME"
+pub const UNIT_RESUME_DIR_ENV_V1: text = "SIMPLE_UNIT_RESUME_DIR"
+const UNIT_RESUME_RECORD_MAGIC_V1: text = "unit-resume-record/v1"
+
+pub struct UnitResumeRecordV1:
+    key: text
+    path: text
+    name: text              # MIR ledger row name
+    hir_claim_key: text
+    hir_key: text           # owner-hirkey record ("" = none published)
+    hir_cache_flag: text    # CACHE_STORED | UNCACHED
+    object: text            # "" = objectless module
+    functions: i64
+    statics: i64
+    capsule: text
+    object_digest: text     # sha256 of the object, only when it has no capsule
+    smf_digest: text        # sha256 of the SMF part ("" = the build wrote none)
+    deps: [text]
+
+# "" = off: explicit SIMPLE_UNIT_RESUME=0/false/off, no ledger root, or no
+# producer identity (an uncacheable compiler has none).
+pub fn unit_resume_dir_v1(switch_raw: text, ledger_root: text, producer: text) -> text:
+    val switch = switch_raw.trim()
+    if switch == "0" or switch == "false" or switch == "off":
+        return ""
+    if ledger_root == "" or producer == "" or producer.contains("/") or producer.contains("\n"):
+        return ""
+    "{ledger_root}/unit-resume-v1/{producer}"
+
+pub fn unit_resume_dir_from_env_v1() -> text:
+    env_get_nullable(UNIT_RESUME_DIR_ENV_V1) ?? ""
+
+fn _unit_resume_producer_v1(dir: text) -> text:
+    val parts = dir.split("/")
+    parts[parts.len() - 1]
+
+pub fn unit_resume_key_v1(dir: text, path: text, source_digest: text, content_stamp: text,
+        identity: text) -> text:
+    if dir == "" or path == "" or source_digest == "" or content_stamp == "" or identity == "":
+        return ""
+    unit_action_key_digest_v1(unit_action_key_new_v1(path, path, source_digest,
+        _unit_resume_producer_v1(dir), "", "", "", "", "", content_stamp,
+        [UnitActionDepV1(module_id: "closure-interfaces", iface_digest: identity, spec_facts_digest: "")]))
+
+pub fn unit_resume_record_path_v1(dir: text, key: text) -> text:
+    "{dir}/{key}.done"
+
+fn _unit_resume_field_ok_v1(value: text) -> bool:
+    not value.contains("\n") and not value.contains("\r")
+
+pub fn unit_resume_record_encode_v1(r: UnitResumeRecordV1) -> text:
+    var rows: [text] = [UNIT_RESUME_RECORD_MAGIC_V1, r.key, r.path, r.name, r.hir_claim_key, r.hir_key,
+        r.hir_cache_flag, r.object, "{r.functions}", "{r.statics}", r.capsule, r.object_digest,
+        r.smf_digest, "{r.deps.len()}"]
+    for dep in r.deps:
+        rows.push(dep)
+    rows.push("end")
+    rows.join("\n") + "\n"
+
+# None on any defect: wrong magic, a missing or extra row, a non-numeric
+# count, an inconsistent object row, or a truncated file (no "end" row).
+pub fn unit_resume_record_parse_v1(content: text) -> UnitResumeRecordV1?:
+    val rows = content.split("\n")
+    if rows.len() < 16 or rows[0] != UNIT_RESUME_RECORD_MAGIC_V1:
+        return None
+    val dep_count = rows[13].to_int() ?? -1
+    if dep_count < 0 or rows.len() != dep_count + 16:
+        return None
+    if rows[dep_count + 14] != "end" or rows[dep_count + 15] != "":
+        return None
+    val functions = rows[8].to_int() ?? -1
+    val statics = rows[9].to_int() ?? -1
+    if rows[1] == "" or rows[2] == "" or rows[3] == "" or rows[4] == "" or functions < 0 or statics < 0:
+        return None
+    if rows[6] != "CACHE_STORED" and rows[6] != "UNCACHED":
+        return None
+    # An object is bound by exactly one of capsule or digest; no object, neither.
+    if rows[7] == "" and (rows[10] != "" or rows[11] != ""):
+        return None
+    if rows[7] != "" and (rows[10] == "") == (rows[11] == ""):
+        return None
+    var deps: [text] = []
+    var at = 0
+    while at < dep_count:
+        if rows[14 + at] == "":
+            return None
+        deps.push(rows[14 + at])
+        at = at + 1
+    Some(UnitResumeRecordV1(key: rows[1], path: rows[2], name: rows[3], hir_claim_key: rows[4],
+        hir_key: rows[5], hir_cache_flag: rows[6], object: rows[7], functions: functions,
+        statics: statics, capsule: rows[10], object_digest: rows[11],
+        smf_digest: rows[12], deps: deps))
+
+fn _unit_resume_sidecar_v1(r: UnitResumeRecordV1) -> text:
+    "{r.object}\n{r.functions}\n{r.statics}\n{r.capsule}\n"
+
+fn _unit_resume_note_path_v1(hir_queue: text, path: text) -> text:
+    "{hir_queue}/{sha256_text(path)}.resume-key"
+
+# Unit child, after its pick: remember the key of each picked row so the
+# worker can file the completion record without the sources.
+pub fn unit_resume_note_key_v1(hir_queue: text, path: text, key: text) -> bool:
+    if hir_queue == "" or key == "" or not _unit_resume_field_ok_v1(path):
+        return false
+    file_atomic_write(_unit_resume_note_path_v1(hir_queue, path), "{path}\n{key}\n")
+
+# Worker, after a unit exited 0: file the completion record of MIR row `name`
+# from the two ledgers. False (no record) unless every row is a whole PASS.
+pub fn unit_resume_record_publish_v1(dir: text, hir_queue: text, mir_queue: text, name: text) -> bool:
+    if dir == "" or hir_queue == "" or mir_queue == "" or name == "":
+        return false
+    val mir_base = "{mir_queue}/{sha256_text(name)}"
+    val source_record = native_file_worker_source_path_record_v1(mir_queue, name)
+    if not file_exists(source_record):
+        return false
+    val path = file_read(source_record)
+    if path == "" or not _unit_resume_field_ok_v1(path) or not _unit_resume_field_ok_v1(name):
+        return false
+    val note_path = _unit_resume_note_path_v1(hir_queue, path)
+    if not file_exists(note_path) or not file_exists("{mir_base}.terminal") or not file_exists("{mir_base}.object"):
+        return false
+    val note = file_read(note_path).split("\n")
+    if note.len() != 3 or note[0] != path or note[1] == "" or note[2] != "":
+        return false
+    val hir_base = "{hir_queue}/{sha256_text(path)}"
+    if not file_exists("{hir_base}.terminal"):
+        return false
+    val hir_terminal = file_read("{hir_base}.terminal").split("\n")
+    if hir_terminal.len() != 6 or hir_terminal[0] != "PASS" or hir_terminal[2] != path or hir_terminal[3] == "":
+        return false
+    val mir_terminal = file_read("{mir_base}.terminal").split("\n")
+    if mir_terminal.len() != 6 or mir_terminal[0] != "PASS" or mir_terminal[2] != name:
+        return false
+    val sidecar = file_read("{mir_base}.object").split("\n")
+    if sidecar.len() != 5 or sidecar[4] != "":
+        return false
+    val object_flag = if sidecar[0] == "": "UNCACHED" else: "CACHE_STORED"
+    if mir_terminal[4] != object_flag:
+        return false
+    val deps = native_file_worker_deps_read_v1(hir_queue, path)
+    if deps.is_err():
+        return false
+    val hirkey_path = native_file_worker_hirkey_path_v1(hir_queue, path)
+    var hir_key = ""
+    if file_exists(hirkey_path):
+        val hirkey_rows = file_read(hirkey_path).split("\n")
+        if hirkey_rows.len() != 3 or hirkey_rows[0] != path or hirkey_rows[1] == "":
+            return false
+        hir_key = hirkey_rows[1]
+    val object_digest = if sidecar[0] != "" and sidecar[3] == "": file_hash_sha256_or_empty(sidecar[0]) else: ""
+    val part_path = "{mir_base}.smfpart"
+    var smf_digest = ""
+    if file_exists(part_path):
+        smf_digest = file_hash_sha256_or_empty(part_path)
+        if smf_digest == "" or not dir_create_all(dir):
+            return false
+        if sidecar[0] == "" or file_size_raw(part_path) != file_size_raw(sidecar[0]) + 8:
+            val part = file_read_bytes_result(part_path)
+            if part.is_err() or not file_atomic_write_bytes(_unit_resume_smf_part_path_v1(dir, note[1]), part.unwrap()):
+                return false
+    val record = UnitResumeRecordV1(key: note[1], path: path, name: name, hir_claim_key: hir_terminal[3],
+        hir_key: hir_key, hir_cache_flag: hir_terminal[4], object: sidecar[0],
+        functions: sidecar[1].to_int() ?? -1, statics: sidecar[2].to_int() ?? -1, capsule: sidecar[3],
+        object_digest: object_digest, smf_digest: smf_digest, deps: deps.unwrap())
+    val encoded = unit_resume_record_encode_v1(record)
+    # Only a record that reads back whole is published.
+    if unit_resume_record_parse_v1(encoded).is_none() or not dir_create_all(dir):
+        return false
+    file_atomic_write(unit_resume_record_path_v1(dir, record.key), encoded)
+
+# The record of `key` when it is whole, names exactly this key and path, its
+# object passes the ledger-resume object check, and it has an SMF part exactly
+# when this build needs one (`need_smf`). None = build normally.
+pub fn unit_resume_record_load_v1(dir: text, key: text, path: text, need_smf: bool) -> UnitResumeRecordV1?:
+    if dir == "" or key == "":
+        return None
+    val record_path = unit_resume_record_path_v1(dir, key)
+    if not file_exists(record_path):
+        return None
+    val parsed = unit_resume_record_parse_v1(file_read(record_path))
+    if parsed.is_none():
+        return None
+    val record = parsed.unwrap()
+    if record.key != key or record.path != path or (record.smf_digest != "") != need_smf:
+        return None
+    if record.object_digest != "":
+        if file_hash_sha256_or_empty(record.object) != record.object_digest:
+            return None
+        return Some(record)
+    val object_flag = if record.object == "": "UNCACHED" else: "CACHE_STORED"
+    if native_mir_shard_sidecar_reason_v1(_unit_resume_sidecar_v1(record).split("\n"), object_flag) != "":
+        return None
+    Some(record)
+
+fn _unit_resume_smf_part_path_v1(dir: text, key: text) -> text:
+    "{dir}/{key}.smfpart"
+
+# The file to copy the SMF part from, verified against the record's digest:
+# the stored part, else the cached object re-encoded beside the MIR ledger
+# row. "" = no usable part (the row is then built normally).
+fn _unit_resume_smf_source_v1(dir: text, record: UnitResumeRecordV1, mir_queue: text) -> text:
+    var source = _unit_resume_smf_part_path_v1(dir, record.key)
+    if not file_exists(source):
+        if record.object == "":
+            return ""
+        val object_bytes = file_read_bytes_result(record.object)
+        source = "{mir_queue}/{sha256_text(record.name)}.smfpart.resume"
+        if object_bytes.is_err() or not file_atomic_write_bytes(source, smf_part_encode_v1(object_bytes.unwrap(), [])):
+            return ""
+    if file_hash_sha256_or_empty(source) != record.smf_digest:
+        if source.ends_with(".smfpart.resume"):
+            val _staged_dropped = file_delete(source)
+        return ""
+    source
+
+# 1 = adopted, 0 = left to a normal unit (its HIR row is already claimed, or
+# the SMF part cannot be reproduced; nothing was written), -1 = a ledger
+# refused a record after the claim (the build must fail). The HIR row is
+# claimed first: a unit claims a MIR row only for a module whose HIR row it
+# owns, so no other unit can be working on the row once that claim holds.
+pub fn unit_resume_adopt_row_v1(dir: text, record: UnitResumeRecordV1, hir_queue: text, mir_queue: text,
+        identity: text) -> i64:
+    var smf_source = ""
+    if record.smf_digest != "":
+        smf_source = _unit_resume_smf_source_v1(dir, record, mir_queue)
+    var hir = 0
+    if record.smf_digest == "" or smf_source != "":
+        hir = hir_shard_recovery_claim(hir_queue, "resume", record.path, record.hir_claim_key)
+    var mir = hir
+    if hir == 1:
+        mir = native_mir_shard_adopt_row_v1(mir_queue, record.name, identity, record.path,
+            _unit_resume_sidecar_v1(record), smf_source)
+    if smf_source.ends_with(".smfpart.resume"):
+        val _staged_dropped = file_delete(smf_source)
+    if hir != 1:
+        return hir
+    if mir != 1:
+        return -1
+    if not native_file_worker_deps_publish_v1(hir_queue, record.path, record.deps):
+        return -1
+    if record.hir_key != "" and not native_file_worker_hirkey_publish_v1(hir_queue, record.path, record.hir_key):
+        return -1
+    if not hir_shard_recovery_terminal(hir_queue, "resume", record.path, "PASS",
+            record.hir_cache_flag == "CACHE_STORED"):
+        return -1
+    1
+
+# True once per HIR ledger, and only when a record directory exists: a cold
+# cache costs every unit child one dir_exists.
+pub fn unit_resume_sweep_due_v1(dir: text, hir_queue: text, mir_queue: text, identity: text) -> bool:
+    if dir == "" or hir_queue == "" or mir_queue == "" or identity == "" or not dir_exists(dir):
+        return false
+    val marker = "{hir_queue}/unit-resume.swept"
+    if file_exists(marker):
+        return false
+    file_atomic_write(marker, "swept\n")
+
+# Adopt every row of the pick order that has a usable record. `row_paths` and
+# `row_keys` are row-aligned, in pick order, one row per distinct path. Ok =
+# rows adopted. Err = a ledger refused a record after its claim.
+pub fn unit_resume_sweep_v1(dir: text, hir_queue: text, mir_queue: text, identity: text,
+        row_paths: [text], row_keys: [text], need_smf: bool) -> Result<i64, text>:
+    if row_paths.len() != row_keys.len():
+        return Ok(0)
+    var records: [UnitResumeRecordV1] = []
+    var at = 0
+    while at < row_paths.len():
+        if val record = unit_resume_record_load_v1(dir, row_keys[at], row_paths[at], need_smf):
+            records.push(record)
+        at = at + 1
+    # Every row complete: the last one stays with a normal unit (MIR inventory).
+    var take = records.len()
+    if take == row_paths.len() and take > 0:
+        take = take - 1
+    var adopted: i64 = 0
+    at = 0
+    while at < take:
+        val status = unit_resume_adopt_row_v1(dir, records[at], hir_queue, mir_queue, identity)
+        if status < 0:
+            return Err("unit resume: ledger refused the adopted row of {records[at].path}")
+        adopted = adopted + status
+        at = at + 1
+    Ok(adopted)
+
+# Before the pick: the first unit child of a build adopts every row of `order`
+# whose completion record is usable, so no later pick sees it. `need_smf`:
+# this build links SMF parts (OutputFormat.Both). Ok = rows adopted; Err only
+# when a ledger refused a record after its claim.
+pub fn unit_order_resume_adopt_v1(dir: text, hir_queue: text, mir_queue: text, identity: text,
+        paths: [text], contents: [text], roots: [text], library_mode: text, order: [i64],
+        need_smf: bool, precomputed_hashes: [text] = []) -> Result<i64, text>:
+    if contents.len() != paths.len() or not unit_resume_sweep_due_v1(dir, hir_queue, mir_queue, identity):
+        return Ok(0)
+    val stamp = unit_order_index_stamp_v1(contents, roots, library_mode, precomputed_hashes)
+    var row_paths: [text] = []
+    var row_keys: [text] = []
+    var seen: Dict<text, bool> = {}
+    for at in order:
+        if at >= 0 and at < paths.len() and not seen.contains_key(paths[at]):
+            seen[paths[at]] = true
+            row_paths.push(paths[at])
+            row_keys.push(unit_resume_key_v1(dir, paths[at],
+                unit_order_row_sha256_v1(contents, precomputed_hashes, at), stamp, identity))
+    unit_resume_sweep_v1(dir, hir_queue, mir_queue, identity, row_paths, row_keys, need_smf)
+
+# After the pick: note each picked row's key beside its HIR ledger row, for
+# the worker to file the completion record once the unit has passed.
+pub fn unit_order_resume_note_picks_v1(dir: text, hir_queue: text, identity: text, paths: [text],
+        contents: [text], roots: [text], library_mode: text, picked: [text],
+        precomputed_hashes: [text] = []) -> i64:
+    if dir == "" or hir_queue == "" or identity == "" or picked.len() == 0 or contents.len() != paths.len():
+        return 0
+    val stamp = unit_order_index_stamp_v1(contents, roots, library_mode, precomputed_hashes)
+    var noted: i64 = 0
+    for pick in picked:
+        var at = 0
+        while at < paths.len():
+            if paths[at] == pick:
+                if unit_resume_note_key_v1(hir_queue, pick, unit_resume_key_v1(dir, pick,
+                        unit_order_row_sha256_v1(contents, precomputed_hashes, at), stamp, identity)):
+                    noted = noted + 1
+                at = paths.len()
+            at = at + 1
+    noted
+
+export UNIT_RESUME_ENV_V1, UNIT_RESUME_DIR_ENV_V1, UnitResumeRecordV1
+export unit_resume_dir_v1, unit_resume_dir_from_env_v1, unit_resume_key_v1, unit_resume_record_path_v1
+export unit_resume_record_encode_v1, unit_resume_record_parse_v1, unit_resume_note_key_v1
+export unit_resume_record_publish_v1, unit_resume_record_load_v1, unit_resume_adopt_row_v1
+export unit_resume_sweep_due_v1, unit_resume_sweep_v1
+export unit_order_resume_adopt_v1, unit_order_resume_note_picks_v1

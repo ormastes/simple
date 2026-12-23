@@ -1,0 +1,333 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/unit_resume_record_v1.spl 0%
+"""
+# A rerun over a restored cache skips finished units before the frontend
+
+**Category:** Compiler / driver
+
+## Purpose and Audience
+
+A per-file build that is stopped (CI job deadline) keeps its object and HIR
+caches, but its ledgers live in per-pid `queue-*` directories that the cache
+step deletes. The rerun used to run the whole frontend again for every unit
+whose objects were already cached, so chained jobs did not converge
+(bug unit_rerun_refronts_cached_units_2026-12-23).
+
+## Expected Outcome
+
+Each module a unit finished gets a content-keyed completion record beside the
+ledger directories. The first unit child of the next build adopts every
+module whose record still matches (key, object bytes) into the new ledgers
+before it picks, so no unit picks it. Anything else is picked and built as
+before: an edit, another interface fingerprint, another producer, a missing or
+changed object, a damaged record.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all, file_write, file_delete, getpid,
+    file_hash_sha256_or_empty}
+use std.io_runtime.{file_size_raw, file_read, file_exists, file_read_bytes_result}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes}
+use compiler.driver.driver_build.smf_staged_parts_v1.{smf_part_encode_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal,
+    hir_shard_recovery_inventory}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_v1}
+use compiler.driver.driver_unit_order_index_v1.{unit_order_fresh_flags_v1, unit_order_index_stamp_v1,
+    unit_order_row_sha256_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_hir_records_publish_v1,
+    native_file_worker_record_source_v1, native_file_worker_terminal_state_v1,
+    native_file_worker_object_path_v1, native_file_worker_deps_read_v1}
+use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_inputs_v1}
+use compiler.driver.driver_build.unit_resume_record_v1.{unit_resume_dir_v1, unit_resume_key_v1,
+    unit_resume_record_path_v1, unit_resume_record_parse_v1, unit_resume_record_publish_v1,
+    unit_resume_record_load_v1, unit_resume_sweep_due_v1, unit_order_resume_adopt_v1,
+    unit_order_resume_note_picks_v1}
+
+fn ur_identity() -> text:
+    "iface-fingerprint-a"
+
+fn ur_producer() -> text:
+    "producer-a"
+
+fn ur_root(tag: text) -> text:
+    val root = "build/test_tmp/unit_resume_{tag}_{getpid()}"
+    val _removed = dir_remove_all(root)
+    val _created = dir_create_all(root)
+    root
+
+fn ur_queue(root: text, name: text) -> text:
+    val queue = "{root}/{name}"
+    val _removed = dir_remove_all(queue)
+    val _created = dir_create_all(queue)
+    queue
+
+fn ur_paths() -> [text]:
+    ["src/ur/a.spl", "src/ur/b.spl", "src/ur/c.spl"]
+
+fn ur_names() -> [text]:
+    ["src.ur.a", "src.ur.b", "src.ur.c"]
+
+fn ur_contents() -> [text]:
+    ["fn a() -> i64: 1\n", "use ur.a\nfn b() -> i64: 2\n", "use ur.b\nfn c() -> i64: 3\n"]
+
+# One module's object in the "native cache" of `root`. kind: "capsule" binds it
+# with a capsule receipt, "digest" leaves it without one, "none" = objectless.
+fn ur_object(root: text, index: i64, kind: text) -> text:
+    if kind == "none":
+        return ""
+    val _dir = dir_create_all("{root}/objects")
+    val object_path = "{root}/objects/m{index}.o"
+    val _written = file_write(object_path, "object-bytes-{index}")
+    if kind == "capsule":
+        val _receipt = file_write(object_path + ".capsule-receipt",
+            "native-capsule-result-v1\ncapsule-{index}\n{object_path}\n{file_size_raw(object_path)}\n{file_hash_sha256_or_empty(object_path)}\n")
+    object_path
+
+# What a passed unit leaves in its two ledgers for row `index`, then the
+# worker's completion record. Returns whether a record was filed.
+fn ur_finish(dir: text, root: text, hir_queue: text, mir_queue: text, identity: text,
+        contents: [text], index: i64, kind: text, mir_state: text, with_part: bool) -> bool:
+    val paths = ur_paths()
+    val path = paths[index]
+    val name = ur_names()[index]
+    val _noted = unit_order_resume_note_picks_v1(dir, hir_queue, identity, paths, contents, ["src"], "", [path])
+    val _hc = hir_shard_recovery_claim(hir_queue, "0/1~h0", path, "hir-claim-{index}")
+    val deps: [text] = if index == 0: [] else: [paths[index - 1]]
+    val _hr = native_file_worker_hir_records_publish_v1(hir_queue, path, "hir-key-{index}", deps)
+    val _ht = hir_shard_recovery_terminal(hir_queue, "0/1~h0", path, "PASS", true)
+    val object_path = ur_object(root, index, kind)
+    val capsule = if kind == "capsule": "capsule-{index}" else: ""
+    val _mc = hir_shard_recovery_claim(mir_queue, "0/1+fork-m0", name, identity)
+    val _ms = native_file_worker_record_source_v1(mir_queue, name, path)
+    val _mo = file_write("{mir_queue}/{sha256_text(name)}.object", "{object_path}\n{index + 1}\n0\n{capsule}\n")
+    if with_part:
+        # OutputFormat.Both: the object behind its header; an objectless
+        # module's part is a manifest only.
+        var object_bytes: [u8] = []
+        var manifest: [u8] = [7u8, 7u8]
+        if object_path != "":
+            object_bytes = file_read_bytes_result(object_path).unwrap()
+            manifest = []
+        val _mp = file_atomic_write_bytes("{mir_queue}/{sha256_text(name)}.smfpart",
+            smf_part_encode_v1(object_bytes, manifest))
+    val _mt = hir_shard_recovery_terminal(mir_queue, "0/1+fork-m0", name, mir_state, object_path != "")
+    unit_resume_record_publish_v1(dir, hir_queue, mir_queue, name)
+
+# Job 1: rows `finished` pass (object kind per row); the job then stops and
+# the CI cache step deletes its ledger directories.
+fn ur_job_one(root: text, dir: text, finished: [i64], kinds: [text], with_part: bool) -> i64:
+    val hir_queue = ur_queue(root, "queue-1")
+    val mir_queue = ur_queue(root, "mir-queue-1")
+    var filed: i64 = 0
+    var at = 0
+    while at < finished.len():
+        if ur_finish(dir, root, hir_queue, mir_queue, ur_identity(), ur_contents(), finished[at], kinds[at], "PASS", with_part):
+            filed = filed + 1
+        at = at + 1
+    val _rm_hir = dir_remove_all(hir_queue)
+    val _rm_mir = dir_remove_all(mir_queue)
+    filed
+
+fn ur_adopt(dir: text, hir_queue: text, mir_queue: text, identity: text, contents: [text],
+        need_smf: bool) -> i64:
+    val adopted = unit_order_resume_adopt_v1(dir, hir_queue, mir_queue, identity, ur_paths(), contents,
+        ["src"], "", [0, 1, 2], need_smf)
+    if adopted.is_err():
+        return -1
+    adopted.unwrap()
+
+fn ur_pick(hir_queue: text) -> [text]:
+    val picked = worker_unit_pick_v1(hir_queue, "0/1~h0", ur_paths(), [0, 1, 2], 4)
+    if picked.is_err():
+        return ["pick failed"]
+    picked.unwrap()
+
+fn ur_record_file(dir: text, contents: [text], index: i64, identity: text) -> text:
+    val stamp = unit_order_index_stamp_v1(contents, ["src"], "")
+    unit_resume_record_path_v1(dir, unit_resume_key_v1(dir, ur_paths()[index],
+        unit_order_row_sha256_v1(contents, [], index), stamp, identity))
+
+describe "cross-job unit resume":
+    it "leaves the per-queue skip-fresh blind after the cache step (the defect)":
+        # @req REQ-SSPEC-COMPILER
+        step("a new job's queue is empty, so the queue-based skip marks nothing fresh")
+        val root = ur_root("defect")
+        val fresh = unit_order_fresh_flags_v1(true, ur_queue(root, "queue-2"), ur_paths(), ur_contents())
+        assert_equal(fresh, [false, false, false])
+
+    it "skips a finished unit before the pick and keeps its rows linkable":
+        # @req REQ-SSPEC-COMPILER
+        step("job 1 finishes a and b, then stops; its queues are deleted")
+        val root = ur_root("skip")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1], ["capsule", "capsule"], false), 2)
+        step("job 2 adopts both before its pick: only c is picked")
+        val hir_queue = ur_queue(root, "queue-2")
+        val mir_queue = ur_queue(root, "mir-queue-2")
+        assert_equal(ur_adopt(dir, hir_queue, mir_queue, ur_identity(), ur_contents(), false), 2)
+        assert_equal(ur_pick(hir_queue), ["src/ur/c.spl"])
+        assert_equal(native_file_worker_terminal_state_v1(hir_queue, "src/ur/a.spl"), "PASS")
+        assert_equal(native_file_worker_terminal_state_v1(mir_queue, "src.ur.b"), "PASS")
+        assert_equal(native_file_worker_object_path_v1(mir_queue, "src.ur.b"), "{root}/objects/m1.o")
+        val deps = native_file_worker_deps_read_v1(hir_queue, "src/ur/b.spl")
+        assert_true(deps.is_ok())
+        assert_equal(deps.unwrap(), ["src/ur/a.spl"])
+        step("c is then built normally and the ledger links with the adopted objects")
+        assert_true(hir_shard_recovery_inventory(mir_queue, ur_identity(), ur_names()))
+        val _c = ur_finish(dir, root, hir_queue, mir_queue, ur_identity(), ur_contents(), 2, "capsule", "PASS", false)
+        val inputs = native_mir_shard_link_inputs_v1(mir_queue, ur_identity())
+        assert_true(inputs.is_ok())
+        assert_equal(inputs.unwrap().object_files.len(), 3)
+        step("the sweep runs once per ledger")
+        assert_false(unit_resume_sweep_due_v1(dir, hir_queue, mir_queue, ur_identity()))
+
+    it "does not skip after a source edit":
+        # @req REQ-SSPEC-COMPILER
+        step("an edited module, and every module built against the old sources, is rebuilt")
+        val root = ur_root("edit")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1], ["capsule", "capsule"], false), 2)
+        var edited = ur_contents()
+        edited[0] = "fn a() -> i64: 99\n"
+        val hir_queue = ur_queue(root, "queue-2")
+        assert_equal(ur_adopt(dir, hir_queue, ur_queue(root, "mir-queue-2"), ur_identity(), edited, false), 0)
+        assert_equal(ur_pick(hir_queue), ur_paths())
+
+    it "does not skip when a dependency interface changed":
+        # @req REQ-SSPEC-COMPILER
+        step("another closure interface fingerprint is another key")
+        val root = ur_root("iface")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1], ["capsule", "capsule"], false), 2)
+        val hir_queue = ur_queue(root, "queue-2")
+        assert_equal(ur_adopt(dir, hir_queue, ur_queue(root, "mir-queue-2"), "iface-fingerprint-b", ur_contents(), false), 0)
+        assert_equal(ur_pick(hir_queue), ur_paths())
+
+    it "does not skip for another producer or option set":
+        # @req REQ-SSPEC-COMPILER
+        step("the producer names the record directory and is part of the key")
+        val root = ur_root("producer")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1], ["capsule", "capsule"], false), 2)
+        val other = unit_resume_dir_v1("", root, "producer-b")
+        val hir_queue = ur_queue(root, "queue-2")
+        assert_equal(ur_adopt(other, hir_queue, ur_queue(root, "mir-queue-2"), ur_identity(), ur_contents(), false), 0)
+        step("a record copied into the other producer's directory still does not match")
+        val _made = dir_create_all(other)
+        val foreign = ur_record_file(other, ur_contents(), 0, ur_identity())
+        assert_true(file_write(foreign, file_read(ur_record_file(dir, ur_contents(), 0, ur_identity()))))
+        val hir_queue_b = ur_queue(root, "queue-3")
+        assert_equal(ur_adopt(other, hir_queue_b, ur_queue(root, "mir-queue-3"), ur_identity(), ur_contents(), false), 0)
+        assert_equal(ur_pick(hir_queue_b), ur_paths())
+        step("off switch and missing identity give no directory")
+        assert_equal(unit_resume_dir_v1("0", root, ur_producer()), "")
+        assert_equal(unit_resume_dir_v1("", root, ""), "")
+        assert_equal(unit_resume_dir_v1("", "", ur_producer()), "")
+
+    it "does not skip a module whose object is missing or changed":
+        # @req REQ-SSPEC-COMPILER
+        step("a's object is deleted, b's is overwritten: both are picked again")
+        val root = ur_root("object")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1, 2], ["capsule", "capsule", "digest"], false), 3)
+        assert_true(file_delete("{root}/objects/m0.o"))
+        assert_true(file_write("{root}/objects/m1.o", "other-bytes"))
+        val hir_queue = ur_queue(root, "queue-2")
+        assert_equal(ur_adopt(dir, hir_queue, ur_queue(root, "mir-queue-2"), ur_identity(), ur_contents(), false), 1)
+        assert_equal(ur_pick(hir_queue), ["src/ur/a.spl", "src/ur/b.spl"])
+        step("an object bound by digest only is checked against that digest")
+        assert_true(file_write("{root}/objects/m2.o", "other-bytes"))
+        val hir_queue_b = ur_queue(root, "queue-3")
+        assert_equal(ur_adopt(dir, hir_queue_b, ur_queue(root, "mir-queue-3"), ur_identity(), ur_contents(), false), 0)
+        assert_equal(ur_pick(hir_queue_b), ur_paths())
+
+    it "does not skip on a damaged record":
+        # @req REQ-SSPEC-COMPILER
+        step("truncated, garbage, and a whole record filed under another module's key")
+        val root = ur_root("record")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1, 2], ["capsule", "capsule", "capsule"], false), 3)
+        val record_a = ur_record_file(dir, ur_contents(), 0, ur_identity())
+        val record_b = ur_record_file(dir, ur_contents(), 1, ur_identity())
+        val record_c = ur_record_file(dir, ur_contents(), 2, ur_identity())
+        val whole_c = file_read(record_c)
+        assert_true(unit_resume_record_parse_v1(whole_c).is_some())
+        assert_true(unit_resume_record_parse_v1(whole_c.substring(0, whole_c.byte_len() - 5)).is_none())
+        assert_true(file_write(record_a, whole_c.substring(0, whole_c.byte_len() - 5)))
+        assert_true(file_write(record_b, "garbage"))
+        val hir_queue = ur_queue(root, "queue-2")
+        assert_equal(ur_adopt(dir, hir_queue, ur_queue(root, "mir-queue-2"), ur_identity(), ur_contents(), false), 1)
+        assert_equal(ur_pick(hir_queue), ["src/ur/a.spl", "src/ur/b.spl"])
+        assert_true(file_write(record_a, whole_c))
+        val stamp = unit_order_index_stamp_v1(ur_contents(), ["src"], "")
+        val key_a = unit_resume_key_v1(dir, "src/ur/a.spl", unit_order_row_sha256_v1(ur_contents(), [], 0), stamp, ur_identity())
+        assert_true(unit_resume_record_load_v1(dir, key_a, "src/ur/a.spl", false).is_none())
+
+    it "counts a module that emits no object as complete":
+        # @req REQ-SSPEC-COMPILER
+        step("an objectless row is adopted and the ledger links it as objectless")
+        val root = ur_root("objectless")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1], ["none", "digest"], false), 2)
+        val hir_queue = ur_queue(root, "queue-2")
+        val mir_queue = ur_queue(root, "mir-queue-2")
+        assert_equal(ur_adopt(dir, hir_queue, mir_queue, ur_identity(), ur_contents(), false), 2)
+        assert_equal(ur_pick(hir_queue), ["src/ur/c.spl"])
+        assert_true(hir_shard_recovery_inventory(mir_queue, ur_identity(), ur_names()))
+        val _c = ur_finish(dir, root, hir_queue, mir_queue, ur_identity(), ur_contents(), 2, "capsule", "PASS", false)
+        val inputs = native_mir_shard_link_inputs_v1(mir_queue, ur_identity())
+        assert_true(inputs.is_ok())
+        assert_equal(inputs.unwrap().objectless_modules, ["src.ur.a"])
+        assert_equal(inputs.unwrap().object_files.len(), 2)
+
+    it "leaves the last row to a normal unit when every row is complete":
+        # @req REQ-SSPEC-COMPILER
+        step("a unit must still publish the MIR inventory the link reads")
+        val root = ur_root("all")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1, 2], ["capsule", "none", "capsule"], false), 3)
+        val hir_queue = ur_queue(root, "queue-2")
+        assert_equal(ur_adopt(dir, hir_queue, ur_queue(root, "mir-queue-2"), ur_identity(), ur_contents(), false), 2)
+        assert_equal(ur_pick(hir_queue), ["src/ur/c.spl"])
+
+    it "files no record for a row that did not pass":
+        # @req REQ-SSPEC-COMPILER
+        step("a FAILED MIR row and a cold cache leave nothing to adopt")
+        val root = ur_root("failed")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        val hir_queue = ur_queue(root, "queue-1")
+        val mir_queue = ur_queue(root, "mir-queue-1")
+        assert_false(unit_resume_sweep_due_v1(dir, hir_queue, mir_queue, ur_identity()))
+        assert_false(ur_finish(dir, root, hir_queue, mir_queue, ur_identity(), ur_contents(), 0, "capsule", "FAILED", false))
+        assert_false(file_exists(ur_record_file(dir, ur_contents(), 0, ur_identity())))
+        assert_equal(ur_adopt(dir, ur_queue(root, "queue-2"), ur_queue(root, "mir-queue-2"), ur_identity(), ur_contents(), false), 0)
+
+    it "carries the SMF part of an OutputFormat.Both build":
+        # @req REQ-SSPEC-COMPILER
+        step("a's part is its object behind the header and is not stored; objectless b's part is stored")
+        val root = ur_root("smf")
+        val dir = unit_resume_dir_v1("", root, ur_producer())
+        assert_equal(ur_job_one(root, dir, [0, 1], ["capsule", "none"], true), 2)
+        val part_a = ur_record_file(dir, ur_contents(), 0, ur_identity()).replace(".done", ".smfpart")
+        val part_b = ur_record_file(dir, ur_contents(), 1, ur_identity()).replace(".done", ".smfpart")
+        assert_false(file_exists(part_a))
+        assert_true(file_exists(part_b))
+        step("a build that links no SMF parts does not adopt these records")
+        val hir_plain = ur_queue(root, "queue-2")
+        assert_equal(ur_adopt(dir, hir_plain, ur_queue(root, "mir-queue-2"), ur_identity(), ur_contents(), false), 0)
+        step("a Both build adopts both and finds each part beside its ledger row")
+        val hir_queue = ur_queue(root, "queue-3")
+        val mir_queue = ur_queue(root, "mir-queue-3")
+        assert_equal(ur_adopt(dir, hir_queue, mir_queue, ur_identity(), ur_contents(), true), 2)
+        assert_equal(ur_pick(hir_queue), ["src/ur/c.spl"])
+        assert_equal(file_size_raw("{mir_queue}/{sha256_text("src.ur.a")}.smfpart"),
+            file_size_raw("{root}/objects/m0.o") + 8)
+        assert_equal(file_size_raw("{mir_queue}/{sha256_text("src.ur.b")}.smfpart"), 10)
+        step("records without a part are not adopted by a Both build")
+        val root_plain = ur_root("smf_plain")
+        val dir_plain = unit_resume_dir_v1("", root_plain, ur_producer())
+        assert_equal(ur_job_one(root_plain, dir_plain, [0, 1], ["capsule", "capsule"], false), 2)
+        assert_equal(ur_adopt(dir_plain, ur_queue(root_plain, "queue-2"), ur_queue(root_plain, "mir-queue-2"),
+            ur_identity(), ur_contents(), true), 0)
