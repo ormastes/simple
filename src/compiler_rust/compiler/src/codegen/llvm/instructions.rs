@@ -435,6 +435,8 @@ impl LlvmBackend {
                         Some(TypeId::I32) | Some(TypeId::CHAR) => {
                             self.normalize_integer_width(result, 32, true, builder)?
                         }
+                        // HIR types `u8 << n` and `u16 << n` as i64.
+                        Some(TypeId::U8 | TypeId::U16) if matches!(op, BinOp::ShiftLeft) => result,
                         Some(TypeId::U8) => self.normalize_integer_width(result, 8, false, builder)?,
                         Some(TypeId::U16) => self.normalize_integer_width(result, 16, false, builder)?,
                         Some(TypeId::U32) => self.normalize_integer_width(result, 32, false, builder)?,

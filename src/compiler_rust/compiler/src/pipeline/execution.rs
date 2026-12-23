@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use simple_common::gc::GcAllocator;
 use simple_common::target::{Target, TargetArch};
-use simple_parser::ast::{Expr, Module, Node};
+use simple_parser::ast::{Expr, ImportTarget, Module, Node, Type};
 use simple_type::check as type_check;
 use tracing::instrument;
 
@@ -432,6 +432,76 @@ fn standalone_smf_fallback_error(
             "cannot compile to standalone SMF: {} function(s) contain constructs that require the interpreter:\n{}",
             non_compilable.len(),
             flagged.join("\n")
+        ),
+        ctx,
+    )
+}
+
+/// Names through which a library built from `source_path` is entered: what the
+/// file declares and what it re-exports. `None` when they cannot be listed.
+fn library_entry_names(source_path: &Path) -> Option<HashSet<String>> {
+    fn add_target(target: &ImportTarget, names: &mut HashSet<String>) -> bool {
+        match target {
+            ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } => {
+                names.insert(name.clone());
+                true
+            }
+            ImportTarget::Group(targets) => targets.iter().all(|target| add_target(target, names)),
+            ImportTarget::Glob => false,
+        }
+    }
+    let source = fs::read_to_string(source_path).ok()?;
+    let module = simple_parser::Parser::new(&source).parse().ok()?;
+    let mut names = HashSet::new();
+    for item in &module.items {
+        match item {
+            Node::Function(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Class(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Struct(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Enum(def) => {
+                names.insert(def.name.clone());
+            }
+            Node::Impl(block) => match &block.target_type {
+                Type::Simple(name) | Type::Generic { name, .. } => {
+                    names.insert(name.clone());
+                }
+                _ => return None,
+            },
+            Node::ExportUseStmt(stmt) if !add_target(&stmt.target, &mut names) => return None,
+            Node::StructuredExportStmt(_) => return None,
+            _ => {}
+        }
+    }
+    Some(names)
+}
+
+fn crossing_error(
+    compilability: &HashMap<String, CompilabilityStatus>,
+    crossing: &mir::BridgeCrossing,
+) -> CompileError {
+    let mir::BridgeCrossing {
+        caller,
+        callee,
+        type_name,
+        bug,
+    } = crossing;
+    let reasons = compilability
+        .get(callee)
+        .map_or_else(|| "[unknown]".to_string(), |status| format!("{:?}", status.reasons()));
+    let ctx = ErrorContext::new()
+        .with_code(codes::UNSUPPORTED_FEATURE)
+        .with_help("Rewrite the constructs that need the interpreter, or run the source file instead of an .smf file.");
+    CompileError::semantic_with_context(
+        format!(
+            "cannot compile to standalone SMF: compiled function `{caller}` calls `{callee}`, which needs the \
+             interpreter ({reasons}), and its signature holds the type `{type_name}`; such a value cannot cross \
+             this boundary yet (bug {bug})"
         ),
         ctx,
     )
@@ -999,6 +1069,11 @@ impl CompilerPipeline {
         let payload = interp_snapshot_payload(source_path)?;
         let boxed_returns = boxed_return_functions(items);
         mir::apply_hybrid_transform(mir_module, non_compilable, &boxed_returns);
+        if let Some(crossing) =
+            mir::first_unconvertible_crossing(mir_module, items, library_entry_names(source_path).as_ref())
+        {
+            return Err(crossing_error(compilability, &crossing));
+        }
         tracing::debug!(
             "Hybrid execution (standalone SMF): {} function(s) routed to the embedded interp snapshot",
             non_compilable.len()

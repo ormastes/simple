@@ -886,7 +886,13 @@ fn narrow_arith_width<M: Module>(
             (None, None) => return None,
         },
         // A shift has the type of its left operand; the count is any int.
-        BinOp::ShiftLeft => return width_of(left_vreg).map(|(ty, signed, _)| (ty, signed)),
+        // HIR types `u8 << n` and `u16 << n` as i64 (`b0 << 8 | b1`), so those
+        // keep the i64 result.
+        BinOp::ShiftLeft => {
+            return width_of(left_vreg)
+                .filter(|&(_, signed, bits)| signed || bits == 32)
+                .map(|(ty, signed, _)| (ty, signed))
+        }
         _ => return None,
     };
     let (ty, signed, bits) = narrow;
@@ -1121,7 +1127,10 @@ pub(crate) fn compile_interp_call<M: Module>(
             Some(TypeId::I64 | TypeId::U64) => {
                 arg_val = call_runtime_1(ctx, builder, "rt_value_int", arg_val);
             }
-            Some(TypeId::F64) => {
+            Some(TypeId::F32 | TypeId::F64) => {
+                if builder.func.dfg.value_type(arg_val) == types::F32 {
+                    arg_val = builder.ins().fpromote(types::F64, arg_val);
+                }
                 arg_val = call_runtime_1(ctx, builder, "rt_value_float", arg_val);
             }
             _ => {}
@@ -1166,6 +1175,9 @@ pub(crate) fn compile_interp_call<M: Module>(
             && (ctx.vreg_types.get(d).copied() == Some(TypeId::F64) || interp_call_returns_f64(func_name))
         {
             call_runtime_1(ctx, builder, "rt_value_as_float", result)
+        } else if !keep_boxed_result && ctx.vreg_types.get(d).copied() == Some(TypeId::F32) {
+            let wide = call_runtime_1(ctx, builder, "rt_value_as_float", result);
+            builder.ins().fdemote(types::F32, wide)
         } else if !keep_boxed_result && (is_extern_bridge || vreg_is_native_equality_scalar(ctx, *d)) {
             call_runtime_1(ctx, builder, "rt_value_raw_i64", result)
         } else {

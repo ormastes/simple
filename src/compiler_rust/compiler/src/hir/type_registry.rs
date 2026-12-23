@@ -259,6 +259,26 @@ impl TypeRegistry {
         }
     }
 
+    /// Are `a` and `b` the same declared struct or enum?
+    ///
+    /// Lowering can register one declaration under several ids: in a large
+    /// import closure the type reached through a field annotation and the type
+    /// returned by a constructor carry different ids. Two ids count as the
+    /// same declaration when the name and the ordered member names agree.
+    /// Member types and generic bindings are not compared, so two same-named
+    /// types with the same member names are taken for one declaration.
+    pub fn same_declared_type(&self, a: TypeId, b: TypeId) -> bool {
+        match (self.types.get(&a), self.types.get(&b)) {
+            (Some(HirType::Struct { name: x, fields: xs, .. }), Some(HirType::Struct { name: y, fields: ys, .. })) => {
+                a == b || (x == y && xs.iter().map(|(n, _)| n).eq(ys.iter().map(|(n, _)| n)))
+            }
+            (Some(HirType::Enum { name: x, variants: xs, .. }), Some(HirType::Enum { name: y, variants: ys, .. })) => {
+                a == b || (x == y && xs.iter().map(|(n, _)| n).eq(ys.iter().map(|(n, _)| n)))
+            }
+            _ => false,
+        }
+    }
+
     /// Get the allocator for inspection (useful for verification).
     pub fn allocator(&self) -> &TypeIdAllocator {
         &self.allocator

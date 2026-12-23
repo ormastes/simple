@@ -33,6 +33,7 @@ use super::{
     TraitImpls, Traits, UnitArithmeticRules, UnitFamilies, UnitFamilyInfo, Units, BASE_UNIT_DIMENSIONS, BDD_AFTER_EACH,
     BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_INDENT, BDD_LAZY_VALUES, BDD_SHARED_EXAMPLES,
     BLANKET_IMPL_METHODS, CLASS_OVERLOADS, COMPOUND_UNIT_DIMENSIONS, CONST_NAMES, IMMUTABLE_VARS, EXTERN_FUNCTIONS, FUNCTION_OVERLOADS,
+    FLATTENED_OWNERS, is_flattened_owner,
     FUNCTION_MODULE_OWNER, tag_function_module_owner, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX,
     FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX, FLATTEN_MODULE_OWNER_ATTR_PREFIX, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS,
     MACRO_DEFINITION_ORDER, MIXINS, TRAIT_IMPLS, MODULE_GLOBALS, MODULE_GLOBAL_BINDINGS_BY_OWNER,
@@ -97,7 +98,6 @@ impl Drop for ExecModuleGuard {
 
 fn live_flattened_export(
     source_owner: Option<&Arc<str>>,
-    flattened_owners: &std::collections::HashSet<Arc<str>>,
     source_name: &str,
     export_value: Value,
 ) -> Value {
@@ -107,7 +107,7 @@ fn live_flattened_export(
     let Some(owner) = source_owner else {
         return export_value;
     };
-    if !flattened_owners.contains(owner) {
+    if !is_flattened_owner(owner) {
         return export_value;
     }
     crate::interpreter::owned_global(owner, source_name).unwrap_or(export_value)
@@ -908,8 +908,6 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     let mut global_views = FlattenedGlobalViews::default();
     // Owner of the next imported top-level statement (statement-owner marker).
     let mut pending_statement_owner: Option<Arc<str>> = None;
-    // Every imported module whose globals or top-level statements were flattened into this unit.
-    let mut flattened_owners: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
     let mut units: Units = HashMap::new();
     let mut unit_families: UnitFamilies = HashMap::new();
     let mut traits: Traits = HashMap::new();
@@ -1849,7 +1847,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 let owner: Arc<str> = Arc::from(
                     normalize_path_key(Path::new(raw_owner)).to_string_lossy().as_ref(),
                 );
-                flattened_owners.insert(Arc::clone(&owner));
+                FLATTENED_OWNERS.with(|cell| cell.borrow_mut().insert(Arc::clone(&owner)));
                 pending_flattened_global_owner = Some(owner);
             }
             Node::Const(marker) if marker.name.starts_with(FLATTEN_IMPORT_BINDING_MARKER_PREFIX) => {
@@ -1868,7 +1866,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 let owner: Arc<str> = Arc::from(
                     normalize_path_key(Path::new(raw_owner)).to_string_lossy().as_ref(),
                 );
-                flattened_owners.insert(Arc::clone(&owner));
+                FLATTENED_OWNERS.with(|cell| cell.borrow_mut().insert(Arc::clone(&owner)));
                 pending_statement_owner = Some(owner);
             }
             // HIR-lowering metadata only; the interpreter resolves namespaces itself.
@@ -2196,10 +2194,13 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 let saved_flattened_owned: Vec<(Arc<str>, Arc<HashMap<String, Value>>)> =
                     MODULE_GLOBALS_BY_OWNER.with(|cell| {
                         let by_owner = cell.borrow();
-                        flattened_owners
-                            .iter()
-                            .filter_map(|owner| by_owner.get(owner).map(|m| (Arc::clone(owner), Arc::clone(m))))
-                            .collect()
+                        FLATTENED_OWNERS.with(|owners| {
+                            owners
+                                .borrow()
+                                .iter()
+                                .filter_map(|owner| by_owner.get(owner).map(|m| (Arc::clone(owner), Arc::clone(m))))
+                                .collect()
+                        })
                     });
                 let saved_flattened_flat: Vec<(String, Value)> = MODULE_GLOBALS.with(|cell| {
                     let globals = cell.borrow();
@@ -2314,7 +2315,6 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                                 if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
                                                     let export_value = live_flattened_export(
                                                         source_owner.as_ref(),
-                                                        &flattened_owners,
                                                         name,
                                                         export_value,
                                                     );
@@ -2336,7 +2336,6 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         if let Some(export_value) = crate::interpreter::module_dict_get(exports, &item_name) {
                                             let export_value = live_flattened_export(
                                                 source_owner.as_ref(),
-                                                &flattened_owners,
                                                 &item_name,
                                                 export_value,
                                             );
@@ -2403,7 +2402,6 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         bind_trait(name, export_value);
                                         let export_value = live_flattened_export(
                                             source_owner.as_ref(),
-                                            &flattened_owners,
                                             name,
                                             export_value.clone(),
                                         );

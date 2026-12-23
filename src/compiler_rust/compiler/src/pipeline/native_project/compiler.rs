@@ -797,7 +797,7 @@ pub(crate) fn compile_file_to_object(
     // Same rule as the module loader: a nested fn / lambda must not assign a
     // captured enclosing local (closures are read-only by value).
     if let Some(write) = simple_parser::capture_write_check::find_captured_local_writes(&ast).into_iter().next() {
-        return Err(format!("{}: semantic: {}", file_path.display(), write.message()));
+        return Err(format!("semantic: {}", write.located_message(&file_path.display().to_string())));
     }
     simple_parser::nil_outside_unsafe::report_nil_outside_unsafe(file_path, None);
     for m in simple_parser::capture_write_check::find_captured_local_mutations(&ast) {
