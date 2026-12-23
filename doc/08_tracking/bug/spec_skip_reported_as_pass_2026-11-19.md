@@ -170,3 +170,10 @@ the 73 files above still rely on their `SKIPPED:` stopgap lines until then.
 Option 1 is done in `src/lib/nogc_sync_mut/spec.spl`: `skip()` called while an example runs records it, and `_execute_it` returns "skip" and counts `test_skipped` (skip wins over a later pass or fail). Pinned by `test/01_unit/lib/nogc_sync_mut/spec_skip_in_body_spec.spl`, which drives `_execute_it` directly: on the old code 2 of 3 examples fail ("expected pass to equal skip"), on the new code 3 of 3 pass.
 
 The seed's native `it` (bdd.rs, section above) never goes through `_execute_it`, so this test drives it directly.
+
+## 2026-12-23: the same with `return "skip: <reason>"`
+
+`test/fixtures/test_runner_single/all_skipped_spec.spl` returns such a text and prints a check mark: passed=1, skipped=0
+(Rust seed 21c05364c248, linux aarch64, interpreter). The spec that guards this form,
+`single_structured_evidence_precedence_spec.spl`, is red for that reason. 45 spec files under `test/` use the form.
+`skip()` called in the body is counted correctly by this seed.
