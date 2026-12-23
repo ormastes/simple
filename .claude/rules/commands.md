@@ -74,10 +74,7 @@ path containing a `build/` component, and `git add` on it is a silent no-op.)
 - The caches that DO run are content-keyed. `SmfManifestEntry` now carries both
   `source_hash` and `iface_digest`. The manifest ROW is verified on interpret —
   `driver_api_interpret.spl:55` calls `smf_manifest_entry_matches_source` and
-  fails closed to a full interpret on mismatch. What is unwired is the
-  whole-entry wrapper `smf_manifest_entry_verifies`
-  (`watcher/smf_manifest.spl:134`), which re-reads `entry.source_path` itself:
-  it is exported from `watcher/__init__.spl:33` and has zero callers.
+  fails closed to a full interpret on mismatch.
 
 **Partly superseded 2026-08-17 — "content-keyed" was never the whole story, and
 is now less of it.** `object_cache_key` (`native_project/mod.rs`) already folded
@@ -94,8 +91,8 @@ entry; unset ⇒ `default`, identical to previous behaviour. Bootstrap stages ge
 `build/bootstrap/native_cache/<lane>/` plus a fail-closed ownership guard
 (`scripts/check/check-cache-scope-ownership.shs`, `.cache_scope` marker).
 What is NOT superseded: dependency-aware / partial rebuild. That still needs
-`interface_digest_of`, `simple.sdn` traversal, and `smf_manifest_entry_verifies`
-— all still uncalled. (Row-level manifest verification is NOT in that list: it
+`interface_digest_of` and `simple.sdn` traversal
+— both still uncalled. (Row-level manifest verification is NOT in that list: it
 already runs on the interpret path, see above.) Design:
 `doc/05_design/compiler/incremental_build/per_lane_private_caches.md`.
 
