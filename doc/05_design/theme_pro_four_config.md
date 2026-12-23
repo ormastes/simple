@@ -1405,3 +1405,47 @@ With the renderer's tab stops, a focused switch, checkbox or radio showed two ma
 and the browser's own outline around the whole row. The row now has a transparent outline (still painted under forced
 colours); the ring on the mark is the one focus mark. State check: with page focus emulated, switch, checkbox, radio and
 tab are focused as the keyboard does; each must show the ring and no second outline (12 failures before the rule).
+
+### 17.14 Group items disabled by aria-disabled (2026-12-22, follow-up)
+
+The renderer disables a segment, pill, rail icon, list row, context, palette, menu and submenu item and a radio option
+with `aria-disabled="true"` and writes no class. They are dimmed to 45 % like the `.disabled` class rules and take no
+pointer, so no hover or pressed state can show. An option of a disabled radio group and anything inside a disabled item
+is dimmed once. A disabled menu item keeps its submenu closed. Difference to the class rules: those show the
+`not-allowed` cursor; an item that takes no pointer shows the cursor of what is behind it.
+
+### 17.15 After the state pass on the merge with the keyboard markup (2026-12-23, follow-up)
+
+| Item | Before | Now |
+|---|---|---|
+| Disabled controls | each kind had its own rule; a disabled checkbox and switch still reacted to the pointer | one rule for every control marked by `.disabled`, `[disabled]` or `aria-disabled="true"`: no pointer, 45 % once. No hover or pressed state can show. |
+| Pressed tab, segment, pill | `--ui-state-pressed`, which equalled the new hover tint in the light themes | `--ui-tab-pressed`: `rgba(0,0,0,0.30)`, `rgba(10,20,40,0.22)`, `rgba(0,0,0,0.34)`, `rgba(17,19,24,0.24)` |
+| Focused field | accent border, a gap line and a second accent ring | one ring: the border in the ring colour and one more pixel of it outside (`--ui-field-focus-shadow`). In liquid dark the ring has a dark edge outside, because a bright desktop can make the thin shell light and the ring would fall to 2:1 against it. |
+
+State check rows, all failing before: a disabled checkbox, switch, button, field, segment and row do not change under a
+real pointer (moved on, then pressed); a pressed tab and segment differ from the hovered one by at least 45; a focused
+field has exactly one accent line. Contrast table and spec: label of a pressed tab; the field ring against its fill, the
+well and the shell.
+
+### 17.16 Window-title typography in the snapshots (2026-12-23, follow-up)
+
+The window manager and SimpleOS draw window titles from the font fields of the snapshot's material. The generator took
+them from the base tokens (`--font-weight-normal`, `--font-size-base`), so the snapshots said weight 400 while the
+package CSS makes `.wm-title` bold.
+
+| Value | Package CSS, `.wm-title` (all four) | Snapshot before | Snapshot now |
+|---|---|---|---|
+| weight | 700 | 400 | 700 |
+| size | 14 px | 14 | 14 |
+| colour | `var(--ui-fg)` | `text_rgba` = `--ui-fg` | same |
+| family | inherited `--font-main` (Nunito) | `--font-main` | same |
+| line height | 20 px | no field | no field |
+| letter spacing | normal | no field | no field |
+
+The generator (`_material_from_css`) now reads weight and size from the last exact `.wm-title` rule of the composed
+package CSS and falls back to the base tokens. It accepts a plain number only. The composed CSS is unchanged.
+`verify_snapshots.js` and `snapshot_title_font.js` compare both and fail on the old files.
+
+Not changed: aetheric, fluid and aqua declare `font-weight: var(--font-weight-bold)` (650 or 600) on `.wm-title`, and
+their snapshots say 400 too. An existing assertion pins 400 for the default theme and other lanes hold baselines of those
+themes, so they keep the base weight until that is decided.

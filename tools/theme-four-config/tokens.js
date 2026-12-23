@@ -52,6 +52,11 @@ q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rg
 q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.16)", "rgba(255,255,255,0.85)");
 // Hover of an unselected tab, segment or pill: a neutral tint, clearly seen on the tray and unlike the accent fill of the selected one.
 q("--ui-tab-hover", "rgba(255,255,255,0.14)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.18)", "rgba(17,19,24,0.11)");
+// A pressed tab, segment or pill: clearly stronger than its hover tint.
+// Focus of a field: one accent ring (the border plus one pixel outside). Liquid dark stands on a thin shell that a bright
+// desktop can make light, so its ring has a dark edge outside; the others reach 3:1 against every surface without it.
+q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring), 0 0 0 3px var(--ui-focus-gap)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)");
+q("--ui-tab-pressed", "rgba(0,0,0,0.30)", "rgba(10,20,40,0.22)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.24)");
 q("--ui-row-hover", "rgba(255,255,255,0.07)", "rgba(8,88,200,0.08)", "rgba(255,255,255,0.12)", "rgba(17,19,24,0.08)");
 q("--ui-state-pressed", "rgba(0,0,0,0.18)", "rgba(10,20,40,0.10)", "rgba(0,0,0,0.20)", "rgba(17,19,24,0.08)");
 q("--app-border", "rgba(255,255,255,0.10)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.11)", "rgba(17,19,24,0.10)");

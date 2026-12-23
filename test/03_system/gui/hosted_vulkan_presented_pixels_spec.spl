@@ -1,0 +1,56 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/os/compositor/compositor_engine2d.spl 5%
+# @tag: system, gui, engine2d, vulkan, hosted_wm
+"""The hosted window manager's evidence picture of a device frame.
+
+A Vulkan window presents from the device and leaves the CPU pixel buffer
+untouched, so its evidence picture has to be read back from the device. A
+colour drawn only on the device must appear in that picture, and the picture
+must say where its pixels came from. A host without a viable Vulkan device
+prints `not exercised` for the lane; it never passes silently.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+
+val PRESENTED_W: i32 = 32
+val PRESENTED_H: i32 = 16
+val DEVICE_ONLY_COLOR: u32 = 0xFF2F9E44u32
+val LATER_COLOR: u32 = 0xFFB0302Cu32
+
+fn color_count(pixels: [u32], color: u32) -> i64:
+    var found: i64 = 0
+    for pixel in pixels:
+        if pixel == color:
+            found = found + 1
+    found
+
+describe "hosted WM picture of a presented device frame":
+    it "holds a colour that was drawn only on the device":
+        val probe = Engine2D.probe_backend_viable("vulkan")
+        if backend_probe_initialized_or_note(probe):
+            var raster = Engine2dCompositorBackend.create_named(PRESENTED_W, PRESENTED_H, "vulkan")
+            expect(raster.selected_backend()).to_equal("vulkan")
+            raster.fill_rect(0, 0, PRESENTED_W, PRESENTED_H, DEVICE_ONLY_COLOR)
+            val first = raster.presented_pixels()
+            expect(first.source).to_equal("device_readback")
+            expect(first.backend_handle > 0).to_equal(true)
+            expect(color_count(first.pixels, DEVICE_ONLY_COLOR)).to_equal(512)
+
+            # A second frame proves the picture is not a kept copy of the first.
+            raster.fill_rect(8, 4, 10, 6, LATER_COLOR)
+            val second = raster.presented_pixels()
+            expect(second.source).to_equal("device_readback")
+            expect(color_count(second.pixels, LATER_COLOR)).to_equal(60)
+            expect(color_count(second.pixels, DEVICE_ONLY_COLOR)).to_equal(452)
+            raster.shutdown()
+
+    it "does not call software pixels a device frame":
+        var raster = Engine2dCompositorBackend.create_named(PRESENTED_W, PRESENTED_H, "software")
+        raster.fill_rect(0, 0, PRESENTED_W, PRESENTED_H, DEVICE_ONLY_COLOR)
+        val picture = raster.presented_pixels()
+        expect(color_count(picture.pixels, DEVICE_ONLY_COLOR)).to_equal(512)
+        expect(picture.source == "device_readback").to_equal(false)
+        raster.shutdown()

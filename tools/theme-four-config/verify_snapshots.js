@@ -40,7 +40,12 @@ for (const id of process.argv.slice(2).length ? process.argv.slice(2) : ["liquid
   chk("backdrop_blur_px", parseInt(tok(shape, "--blur-surface"), 10));
   chk("border_width_px", parseInt(tok(shape, "--border-width-hairline"), 10));
   chk("corner_radius_px", parseInt(tok(shape, "--radius-lg"), 10));
-  chk("font_size_px", parseInt(tok(base, "--font-size-base"), 10));
+  // The material font is the window title's: the last exact .wm-title rule of the package CSS, else the base tokens.
+  const titleDecl = prop => { let value = null; for (const block of head.split("}")) { const i = block.indexOf("{"); if (i < 0) continue; if (!block.slice(0, i).split(",").some(s => s.trim() === ".wm-title")) continue; for (const d of block.slice(i + 1).split(";")) { const t = d.trim(); if (t.startsWith(prop + ":")) value = t.slice(prop.length + 1).trim(); } } return value; };
+  // Like the generator, only a plain number or pixel length counts; a var() in the title rule keeps the base token.
+  const plain = (val, re) => (val && re.test(val) ? val : null);
+  chk("font_size_px", parseInt(plain(titleDecl("font-size"), /^\d+px$/) || tok(base, "--font-size-base"), 10));
+  chk("font_weight", parseInt(plain(titleDecl("font-weight"), /^\d+$/) || tok(base, "--font-weight-normal") || "400", 10));
   say(new RegExp(`id: "${id}", family_id: "${famId}"`).test(gen), `${id}: id and family ${famId}`);
   say(gen.includes(`source_reference: "${sdnRoot(theme, "source_raw_reference")}"`), `${id}: source reference`);
 }
