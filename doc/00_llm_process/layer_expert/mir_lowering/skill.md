@@ -2211,6 +2211,16 @@ Spec: `test/01_unit/compiler/mir/script_module_var_one_copy_spec.spl` runs the
 emitted LLVM IR through clang. Its C stand-ins must define `rt_alloc`, and the
 emitted entry is `__simple_main`.
 
+## An element that leaves an array (2026-12-23)
+
+- An array slot holds a tagged word, a `[u8]` slot holds the raw byte. `rt_array_get` gives the slot as it is stored;
+  `rt_array_remove` and `rt_array_pop` give a tagged word for every storage. Decode a tagged word where it leaves the array
+  (`decode_runtime_value` with the element type, `struct_value_syms` for a record); `mark_runtime_value_local` alone let
+  `xs.remove(0)` read as eight times the value (`native_array_remove_returns_tagged_word_2026-12-23`).
+- Test with a multiple of eight and with a number that is not one: `rt_array_set` untags only words whose low three bits are
+  zero, so 100 and 7 stay right by luck. An own native harness must call `prescan_module_struct_names`, or every
+  omitted default argument reads 0. Spec: `array_element_native_reads_spec`.
+
 ## A new field of `MirLowering` or `MirBuilder` (2026-12-23)
 
 - Add it to `promote_transient_owner` (`_MirLowering/transient_owner.spl`), also when it is a per-function table. `transient_owner_promotes_every_field_spec` checks the list.

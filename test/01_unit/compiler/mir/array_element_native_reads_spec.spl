@@ -1,0 +1,92 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# An element that leaves an array keeps its value in native code
+
+Reproducer for `native_array_remove_returns_tagged_word_2026-12-23` and
+`native_u8_array_insert_stores_an_eighth_2026-12-23`. An array slot holds a
+tagged word, except in a `[u8]`, which holds raw bytes. A read that forgets
+the untagging gives eight times the value; a read that untags a raw byte
+gives an eighth of it. Both were silent.
+
+The fixtures are lowered with this tree's compiler, linked with this tree's C
+runtime and run. The expected text is what the interpreter prints. The link
+line uses Linux linker flags, so other hosts skip the cases.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read, file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+val AE_DIR = "test/fixtures/compiler/array_element_reads/"
+val AE_OTHER = "u64 160 160 160 [160, 160]\nu64 insert [160, 160, 160] pop 160\ni8 -96 -96 -96 [-96, -96]\ni8 insert [-96, -96, -96] pop -96\nu16 160 160 160 [160, 160]\nu16 insert [160, 160, 160] pop 160\ni32 160 160 160 [160, 160]\ni32 insert [160, 160, 160] pop 160\nu32 160 160 160 [160, 160]\nu32 insert [160, 160, 160] pop 160\nf64 2.5 2.5 2.5 [2.5, 2.5]\nf64 insert [2.5, 2.5, 2.5] pop 2.5\nf32 2.5 2.5 2.5 [2.5, 2.5]\nf32 insert [2.5, 2.5, 2.5] pop 2.5\nbool true true true [true, true]\nbool insert [true, true, true] pop true\ntext ab ab ab [ab, ab]\ntext insert [ab, ab, ab] pop ab\n"
+val AE_REMOVE = "remove u8 200 200 7 [100, 8]\nremove i64 200 201 100 [3]\nremove i32 -200 true\nremove text ab true 2 [cd]\nremove f64 1.5 3.0 [2.5]\nremove bool false [true]\nremove struct x 40 1 y\nremove class 49 48 0\nremove optional 56 1\nremove array [8, 9] 8 [[10]]\nremove argument 41 arithmetic 82\nremove dropped []\n"
+
+fn ae_native_ir(source: text) -> text:
+    val ast = parse_full_frontend(source, "ae.spl", "ae", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("ae.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    # The driver registers defaults and declared types in this pass.
+    mir_lowering.prescan_module_struct_names({"ae": hir}, "ae")
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create("ae", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+fn ae_run(source: text, name: text) -> text:
+    """Exit-checked stdout of the program linked with the C runtime."""
+    val ir = ae_native_ir(source)
+    if not ir.contains("define "):
+        return ir
+    val root = cwd_process()
+    val dir = root + "/build/test/array_element_reads"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\nint main(void) \{ return (int)__simple_main(); \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(dir + "/shim.c", shim)).to_equal(true)
+    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+        "-ffunction-sections", "-fdata-sections", base + ".ll", dir + "/shim.c"]
+    for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
+        args.push(root + "/src/runtime/" + unit + ".c")
+    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, args, 150000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+
+describe "Elements read from an array, native":
+    if host_os() != "linux":
+        skip("reads elements like the interpreter does", "the link line uses Linux linker flags")
+    else:
+        it "gives the removed element for every element type":
+            step("Run the remove fixture and compare with the interpreter's text")
+            expect(ae_run(file_read(AE_DIR + "remove.spl"), "remove")).to_equal(AE_REMOVE)
+        it "keeps the element types that are not bytes right":
+            step("Run the fixture of nine element types")
+            expect(ae_run(file_read(AE_DIR + "other_types.spl"), "other_types")).to_equal(AE_OTHER)

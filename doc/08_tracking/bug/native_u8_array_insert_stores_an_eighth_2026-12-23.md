@@ -16,9 +16,14 @@ print "{xs[0]}"
 | seed 471f3e4839dc, interpreter and JIT | 200 | 144 |
 | rc.78 `run` | 200 | 400 |
 
-25 is 200 / 8 and 18 is 144 / 8, without a message. `push` and `xs[0] = a + a` give 144 in native code, and `insert` on
-`[i32]` is right. The 400 is the repaired
+25 is 200 / 8 and 18 is 144 / 8, without a message. Only a multiple of eight, from 8 up, is damaged, and only at or after
+the insert position: `insert(0, 8)` into [200, 100, 7] gives [1, 25, 100, 7]. `push` and `xs[0] = a + a` give 144 in native
+code, and `insert` is right on every other element type. The 400 is the repaired
 `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`.
 
-Where to look: `lower_unresolved_array_insert_v1` boxes the value and passes it to `rt_array_set`, whatever the storage of
-the receiver is; `lower_unresolved_array_push` has its own path for `[u8]`. The cause is read from the source, not proven.
+`lower_unresolved_array_insert_v1` moves the slots with `rt_array_get` and `rt_array_set`. For a `[u8]` the first returns
+the raw byte and the second untags any word whose low three bits are zero.
+
+The same raw byte is untagged by `pop`, `first`, `last`, `get`, `map`, `filter`, `any` and `all`: `pop()` of [160, 168] gives 21,
+`filter(\x: x > 160)` gives an empty array. A `[u8]` that arrives as a bare `list` or as a generic `[T]` is also wrong for `d[0]`,
+and as a `list` for `for x in d`.
