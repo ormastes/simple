@@ -541,7 +541,7 @@ fn mark_pattern_locals(pattern: &Pattern, env: &mut Env) {
     visit_pattern_binding_names(pattern, &mut |name| env.mark_local(name.to_owned()));
 }
 
-pub(super) fn mark_nodes_locals(nodes: &[Node], env: &mut Env) {
+pub(crate) fn mark_nodes_locals(nodes: &[Node], env: &mut Env) {
     for node in nodes {
         match node {
             Node::Let(stmt) => mark_pattern_locals(&stmt.pattern, env),
@@ -2635,7 +2635,7 @@ fn plain_method_self_container_fields(body: &Block) -> Option<Vec<String>> {
                 Expr::Tuple(items) | Expr::Array(items) => items.iter().all(|i| self.read(i)),
                 Expr::FString { parts, .. } => parts.iter().all(|p| match p {
                     FStringPart::Literal(_) => true,
-                    FStringPart::Expr(x) | FStringPart::ExprWithFormat(x, _) => self.read(x),
+                    FStringPart::Expr(x) => self.read(x),
                     #[allow(unreachable_patterns)]
                     _ => false,
                 }),

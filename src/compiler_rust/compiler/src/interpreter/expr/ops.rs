@@ -2044,7 +2044,25 @@ pub(super) fn eval_op_expr(
                     }
                 }
                 UnaryOp::Not => Value::Bool(!is_condition_present(operand, &val)),
-                UnaryOp::BitNot => Value::Int(!val.as_int()?),
+                UnaryOp::BitNot => match &val {
+                    Value::UInt { value, width } => Value::UInt {
+                        value: match *width {
+                            8 => (!(*value as u8)) as u64,
+                            16 => (!(*value as u16)) as u64,
+                            32 => (!(*value as u32)) as u64,
+                            64 => !*value,
+                            _ => !*value,
+                        },
+                        width: *width,
+                    },
+                    _ => {
+                        let inverted = !val.as_int()?;
+                        Value::Int(match static_int_width(operand, env) {
+                            StaticIntWidth::Narrow(width) => wrap_signed(inverted, width),
+                            _ => inverted,
+                        })
+                    }
+                },
                 UnaryOp::Ref => Value::Borrow(BorrowValue::new(val)),
                 UnaryOp::RefMut => Value::BorrowMut(BorrowMutValue::new(val)),
                 UnaryOp::Deref => val.deref_pointer(),

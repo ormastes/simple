@@ -1,0 +1,62 @@
+"""
+Purpose: Pin the exact pixels drawn across font face switches.
+
+Both faces are registered from their pinned bytes first. Registered bytes are
+rasterized in pure Simple and win over the optional native font provider, so
+the frame is the same on a host that has the provider and on one that has not.
+Audience: text-layout / Engine2D font maintainers.
+"""
+
+"""
+Traceability: REQ-TEXT-LAYOUT-FACE-SWITCH-PIXELS-001 — two faces drawn in turn give one exact frame on every host.
+"""
+# @tag: unit, text_layout, font, engine2d
+# @cover src/lib/nogc_sync_mut/sffi/spl_fonts.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_identity_for_path}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.nogc_sync_mut.text_layout.font_renderer.{font_renderer_register_selected_bytes}
+
+val SANS = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val MONO = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+val WIDTH: i32 = 200
+val HEIGHT: i32 = 60
+val INK = 0xff1d4ed8u32
+val PAPER = 0xffffffffu32
+
+fn draw_two_faces(eng: Engine2D) -> [u32]:
+    var e = eng
+    e.clear(PAPER)
+    assert_true(e.select_font_identity(selected_font_asset_identity_for_path(SANS)))
+    e.draw_text(4, 6, "Section 7", INK, 20)
+    assert_true(e.select_font_identity(selected_font_asset_identity_for_path(MONO)))
+    e.draw_text(4, 34, "lazy dog 42", INK, 16)
+    e.read_pixels()
+
+fn position_hash(px: [u32]) -> i64:
+    var h: i64 = 7
+    var i: i64 = 0
+    while i < px.len():
+        h = (h * 1000003 + (px[i] as i64) + i) % 2147483629
+        i = i + 1
+    h
+
+fn ink_count(px: [u32]) -> i64:
+    var n: i64 = 0
+    for p in px:
+        if p != PAPER:
+            n = n + 1
+    n
+
+describe "Two registered faces drawn in turn":
+    it "give the frame drawn before absent providers were remembered":
+        expect(font_renderer_register_selected_bytes(SANS, file_read_bytes(SANS))).to_equal(true)
+        expect(font_renderer_register_selected_bytes(MONO, file_read_bytes(MONO))).to_equal(true)
+        var eng = Engine2D.create_with_backend(WIDTH, HEIGHT, "software")
+        var round = 0
+        while round < 2:
+            val frame = draw_two_faces(eng)
+            expect(ink_count(frame)).to_equal(770)
+            expect(position_hash(frame)).to_equal(830427238)
+            round = round + 1

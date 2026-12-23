@@ -714,6 +714,22 @@ impl HirLowering:
             if method_msg != "":
                 self.warning(method_msg, span)
 
+    # Refuses a literal that `push`, `append`, `insert` or `extend` adds to an
+    # array whose element type cannot hold it.
+    me validate_added_element_literals(recv: HirExpr, method_name: text, args: [HirCallArg], span: Span):
+        val at = match method_name:
+            case "push" | "append" | "extend": 0
+            case "insert": 1
+            case _: return
+        if args.len() != at + 1:
+            return
+        val element = self.binding_receiver_element_type(recv.kind, span)
+        val slot = if method_name == "extend":
+            HirType(kind: HirTypeKind.Array(element, None), span: span)
+        else:
+            element
+        self.validate_contextual_integer_slot(args[at].value, slot)
+
     me flag_immutable_view_method_call(recv: HirExpr, method_name: text, resolution: MethodResolution, span: Span):
         if self.immutable_view_symbols.len() == 0:
             return
@@ -1711,7 +1727,9 @@ impl HirLowering:
                                         ()
                     self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t), hir_args, e.span, true)
                     self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
+                    self.validate_added_element_literals(mc_lowered_receiver, method_name_t, hir_args, e.span)
                     self.flag_immutable_receiver_method_call(mc_lowered_receiver, method_name_t, mc_resolution, hir_args, e.span)
+                    self.flag_captured_method_write(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
                     # Type `Dict<K,V>.keys()` as `[K]` and `.values()` as `[V]`
                     # while the freshly lowered receiver is still local. The
                     # pure-Simple layer had NO per-method result-type table at
@@ -2459,7 +2477,9 @@ impl HirLowering:
                     return enum_constructor
                 self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t), hir_args, e.span, true)
                 self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
+                self.validate_added_element_literals(lowered_method_receiver, method_name_t, hir_args, e.span)
                 self.flag_immutable_receiver_method_call(lowered_method_receiver, method_name_t, fallback_resolution, hir_args, e.span)
+                self.flag_captured_method_write(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
                 # Same Dict<K,V>.keys()/.values() typing as the pre-dispatch
                 # MethodCall arm above -- see the full rationale there. Both
                 # arms are patched because the discriminant-gated pre-dispatch
@@ -2576,6 +2596,11 @@ impl HirLowering:
                     case HirTypeKind.Error: ()
                     case _: lam_has_hint = lam_params_t.len() == 1
                 self.symbols.push_scope(ScopeKind.Function)
+                val enclosing_first_symbol_id = self.closure_first_symbol_id
+                val enclosing_strict_first_symbol_id = self.strict_closure_first_symbol_id
+                self.closure_first_symbol_id = self.symbols.next_symbol_id
+                if not e.colon_block:
+                    self.strict_closure_first_symbol_id = self.symbols.next_symbol_id
                 var hir_params: [HirParam] = []
                 # Cycle-161 (v22, 2026-10-18): NO for-in element rebind --
                 # the `val p: Param = raw_p` bind drew erased and the
@@ -2613,6 +2638,8 @@ impl HirLowering:
                 if val declared = lambda_return_type:
                     self.validate_contextual_integer_slot(hir_body, declared)
                 self.contextual_integer_return_type = enclosing_return_type
+                self.closure_first_symbol_id = enclosing_first_symbol_id
+                self.strict_closure_first_symbol_id = enclosing_strict_first_symbol_id
                 self.symbols.pop_scope()
                 self.written_any_unsafe_depth = enclosing_any_unsafe_depth
                 HirExprKind.Lambda(hir_params, hir_body, [])

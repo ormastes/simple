@@ -859,8 +859,10 @@ done
 printf 'link input\n' > "${TMPDIR:?}/mock-link-input.o"
 case "$out" in */mac-failed/*) exit 1 ;; esac
 mkdir -p "$(dirname -- "$out")"
-printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\nCC=%s\nSIMPLE_CC=%s\n' \
-  "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" "${CC:-}" "${SIMPLE_CC:-}" > "${out}.env"
+printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\nCC=%s\nSIMPLE_CC=%s\nSIMPLE_BOOTSTRAP_SESSION_ID=%s\nSIMPLE_BOOTSTRAP_SESSION_EXEC=%s\nSIMPLE_BOOTSTRAP_RSS_CAP_MODE=%s\nSIMPLE_BOOTSTRAP_PROCESS_OBSERVER=%s\nSIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=%s\n' \
+  "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" "${CC:-}" "${SIMPLE_CC:-}" \
+  "${SIMPLE_BOOTSTRAP_SESSION_ID-__UNSET__}" "${SIMPLE_BOOTSTRAP_SESSION_EXEC-__UNSET__}" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE-__UNSET__}" \
+  "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER-__UNSET__}" "${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256-__UNSET__}" > "${out}.env"
 printf 'mock-binary\n' > "$out"
 cp "$(dirname -- "$out")/../receipt.sdn" "${out}.receipt-during-build" 2>/dev/null || :
 EOF
@@ -894,6 +896,8 @@ EOF
   (
     cd "$_st_tmp" && \
     env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+      -u SIMPLE_BOOTSTRAP_SESSION_ID -u SIMPLE_BOOTSTRAP_SESSION_EXEC -u SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+      -u SIMPLE_BOOTSTRAP_PROCESS_OBSERVER -u SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256 \
       LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
       --platform darwin-arm64 \
       --compiler "$_st_tmp/mock-darwin-compiler" \
@@ -905,6 +909,32 @@ EOF
   grep -Fqx "SIMPLE_LLVM_BIN=$_mock_llvm_abs/bin" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_LLVM_BIN from LLVM_PREFIX" >&2; exit 1; }
   grep -Fqx "CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
   grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_ID when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_EXEC when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_RSS_CAP_MODE when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER when unset" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256 when unset" >&2; exit 1; }
+  _mac_sess_rc=0
+  (
+    cd "$_st_tmp" && \
+    SIMPLE_BOOTSTRAP_SESSION_ID=4242 \
+    SIMPLE_BOOTSTRAP_SESSION_EXEC="/tmp/test session/bootstrap-session-exec" \
+    SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
+    SIMPLE_BOOTSTRAP_PROCESS_OBSERVER="/tmp/test session/observer" \
+    SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=deadbeef \
+    LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
+      --platform darwin-arm64 \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/mac-session" \
+      --tools macos_sandbox >/dev/null
+  ) || _mac_sess_rc=$?
+  [ "$_mac_sess_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin session env mock compiler failed rc=$_mac_sess_rc" >&2; exit 1; }
+  _mac_sess_env="$_st_tmp/mac-session/bin/macos_sandbox_worker.env"
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=4242" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_SESSION_ID" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=/tmp/test session/bootstrap-session-exec" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_SESSION_EXEC" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_RSS_CAP_MODE" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=/tmp/test session/observer" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_PROCESS_OBSERVER" >&2; exit 1; }
+  grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=deadbeef" "$_mac_sess_env" || { echo "SELFTEST FAIL: missing SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256" >&2; exit 1; }
   if [ "$(host_os 2>/dev/null || echo unknown)" = "macos" ]; then
     grep -Eq '^SDKROOT=.+' "$_mac_env" || { echo "SELFTEST FAIL: missing SDKROOT on macOS host" >&2; exit 1; }
   fi
@@ -1229,6 +1259,11 @@ run_tool_build() {
           SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
           ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+          ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+          ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+          ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
           SIMPLE_FRONTEND_CACHE="1" \
           SIMPLE_FRONTEND_CACHE_DIR="$_np_fe" \
           SIMPLE_HIR_CACHE="1" \
@@ -1294,6 +1329,11 @@ run_tool_build() {
             SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
             ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
             ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+            ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+            ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+            ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+            ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+            ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
             SIMPLE_FRONTEND_CACHE="1" \
             SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
             SIMPLE_HIR_CACHE="1" \
@@ -1328,6 +1368,11 @@ run_tool_build() {
           SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \
           ${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:+SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB} \
+          ${SIMPLE_BOOTSTRAP_SESSION_ID:+"SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID"} \
+          ${SIMPLE_BOOTSTRAP_SESSION_EXEC:+"SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC"} \
+          ${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:+"SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER"} \
+          ${SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256:+"SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=$SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256"} \
           SIMPLE_FRONTEND_CACHE="1" \
           SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
           SIMPLE_HIR_CACHE="1" \

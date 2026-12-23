@@ -221,3 +221,14 @@ allocation and removes none, so a material change in either is a regression to c
 
 - `test/01_unit/compiler/mir/bootstrap_fn_registry_delta_promote_spec.spl` is 4/5, not a passing gate. Its "journals every registry write" example reports 20 pre-existing offenders: the `= {}` writes in `bootstrap_fn_registries_reset_after_session_v1` (`mir_data.spl` ~2942-2960, from 5965c032f385, 2026-10-26). That red predates this fix and is identical on the base.
 - The native 16/16 → 0/16 proof used a `Dict<i64, Row>` probe. The text-keyed probe SEGV'd in all variants, and the real registry is text-keyed. Compiler-side proof still requires a rebuilt Stage 2 via the sanctioned bootstrap.
+
+### `erased_scalar_result_types` (2026-12-23)
+
+The field was added on 2026-12-22 (`5797bcc6610`) without its root. By reading the code, the loss had no effect: each
+body that is lowered resets the field (`reset_function_local_tracking`) before it is read. The transient module path
+also resets it once more just before the promotion. It is a root now, like the other tables that this reset empties:
+the gate keeps its rule without an exception, and no freed handle stays in a live object. The cost is one empty
+dictionary for each module. Not measured on a native compiler.
+
+`transient_owner_promotes_every_field_spec` also read no `MirBuilder` fields since `4b5a7648ae2` made it a class. It
+finds them again, and every one is a root. 10 of 10 on seed 471f3e4839dc, 7 of 10 before.

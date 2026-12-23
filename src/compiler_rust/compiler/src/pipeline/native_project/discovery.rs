@@ -266,7 +266,7 @@ pub(crate) fn walk_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut i
             Expr::FString { parts, .. } | Expr::I18nTemplate { parts, .. } => {
                 for part in parts {
                     match part {
-                        FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) => visit_expr(expr, visitor),
+                        FStringPart::Expr(expr) => visit_expr(expr, visitor),
                         FStringPart::Literal(_) => {}
                     }
                 }

@@ -1,0 +1,118 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A closure stored in an array can be called
+
+Reproducer and prevention for
+`native_fn_array_element_call_crashes_rc78_2026-12-23`: the handle of a lambda
+that captures a variable was typed `i64`, so storing it in an array tagged it
+as an integer (handle * 8) and calling the element jumped to that word.
+
+The program is compiled to LLVM IR, built with clang and run. Each case runs
+in its own process, so a crash names its case. The runtime calls are small
+stand-ins with the same encoding.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+
+val FA_RUNTIME: text = "#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\n#include <sys/wait.h>\ntypedef struct \{ int64_t len; int64_t v[16]; \} A;\ntypedef struct \{ int64_t magic, fn, n; int64_t c[8]; \} C;\nstatic C* made[64]; static int nmade;\nvoid* rt_array_new(int64_t n) \{ return calloc(1, sizeof(A)); \}\nvoid* rt_alloc(int64_t n) \{ return calloc(1, n); \}\nint8_t rt_array_push(A* a, int64_t v) \{ a->v[a->len++] = v; return 1; \}\nint64_t rt_array_get(A* a, int64_t i) \{ return a->v[i]; \}\nint8_t rt_array_set(A* a, int64_t i, int64_t v) \{ a->v[i] = v; return 1; \}\nint64_t rt_array_len(A* a) \{ return a->len; \}\nvoid __simple_intrinsic_bounds_check(int64_t i, int64_t n) \{ if (i < 0 || i >= n) _exit(9); \}\nint64_t rt_value_int_wide(int64_t v) \{ return v * 8; \}\nint64_t rt_value_as_int_wide(int64_t v) \{ return v >> 3; \}\nint64_t rt_closure_new(int64_t fn, int64_t n) \{ C* c = calloc(1, sizeof(C)); c->fn = fn; c->n = n; made[nmade++] = c; return (int64_t)c; \}\nint64_t rt_closure_set_capture(int64_t c, int64_t i, int64_t v) \{ ((C*)c)->c[i] = v; return 1; \}\nint64_t rt_closure_get_capture(int64_t c, int64_t i) \{ return ((C*)c)->c[i]; \}\nint64_t rt_closure_func_ptr(int64_t c) \{ for (int i = 0; i < nmade; i++) if ((int64_t)made[i] == c) return made[i]->fn; return 0; \}\n"
+
+val FA_PROGRAM: text = "class Hooks:\n    hooks: [fn(i64) -> i64]\n\nfn plus3(x: i64) -> i64:\n    x + 3\n\nfn reg(hooks: [fn(i64) -> i64], f: fn(i64) -> i64) -> [fn(i64) -> i64]:\n    var out = hooks\n    out.push(f)\n    out\n\nfn make(n: i64) -> fn(i64) -> i64:\n    \\x: x + n\n\npub fn answer0(n: i64) -> i64:\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(\\x: x + n)\n    hooks[0](1)\n\npub fn answer1(n: i64) -> i64:\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(\\x: x + n)\n    val h = hooks[0]\n    h(1)\n\npub fn answer2(n: i64) -> i64:\n    val hooks: [fn(i64) -> i64] = [\\x: x + n, \\x: x + n + 1]\n    hooks[1](1)\n\npub fn answer3(n: i64) -> i64:\n    var hooks: [fn(i64) -> i64] = [\\x: x + 1]\n    hooks[0] = \\x: x * n\n    hooks[0](2)\n\npub fn answer4(n: i64) -> i64:\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(\\x: x + n)\n    val h = Hooks(hooks: hooks)\n    h.hooks[0](1)\n\npub fn answer5(n: i64) -> i64:\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(\\x: x + n)\n    hooks.push(plus3)\n    var sum = 0\n    for h in hooks:\n        sum = sum + h(1)\n    sum\n\npub fn answer6(n: i64) -> i64:\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(if n > 0: (\\x: x + n) else: (\\x: x - n))\n    hooks[0](1)\n\npub fn answer7(n: i64) -> i64:\n    val f = \\x: x + n\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(f)\n    hooks[0](1)\n\npub fn answer8(n: i64) -> i64:\n    val f: fn(i64) -> i64 = \\x: x + n\n    val g = f\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(g)\n    hooks[0](1)\n\npub fn answer9(n: i64) -> i64:\n    val hooks = reg([], \\x: x + n)\n    hooks[0](1)\n\npub fn answer10(n: i64) -> i64:\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(make(n))\n    hooks[0](1)\n\npub fn answer11(n: i64) -> i64:\n    val f = \\x: x + n\n    val g = f\n    var hooks: [fn(i64) -> i64] = []\n    hooks.push(g)\n    hooks[0](1)\n"
+
+fn fa_run(source: text, name: text, count: i64) -> text:
+    """One word per case: its answer, or `crash`. Else the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), OptLevel.NoOpt)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/closure_array_element_call"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    var entry = FA_RUNTIME
+    var table = ""
+    var i = 0
+    while i < count:
+        val n = i.to_text()
+        entry = entry + "extern int64_t a" + n + "(int64_t) __asm__(\"" + name + ".answer" + n + "\");\n"
+        table = table + (if i > 0: ", " else: "") + "a" + n
+        i = i + 1
+    entry = entry + "int main(void) \{ int64_t (*t[])(int64_t) = \{" + table + "\}; for (int i = 0; i < " + count.to_text() + "; i++) \{ if (i) printf(\" \"); fflush(stdout); pid_t p = fork(); if (!p) \{ printf(\"%lld\", (long long)t[i](5)); fflush(stdout); _exit(0); \} int s; waitpid(p, &s, 0); if (s) printf(\"crash\"); \} return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-w", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+val FA_ANSWERS: [text] = fa_run(FA_PROGRAM, "fa", 12).split(" ")
+
+describe "a capturing lambda in an array":
+    it "compiles, links and runs every case":
+        expect(FA_ANSWERS.len()).to_equal(12)
+
+    it "is called through a pushed element":
+        expect(FA_ANSWERS[0]).to_equal("6")
+
+    it "is called through an element read into a local":
+        expect(FA_ANSWERS[1]).to_equal("6")
+
+    it "is called through an array literal":
+        expect(FA_ANSWERS[2]).to_equal("7")
+
+    it "is called through an element assigned by index":
+        expect(FA_ANSWERS[3]).to_equal("10")
+
+    it "is called through an array in a class field":
+        expect(FA_ANSWERS[4]).to_equal("6")
+
+    it "is called through a for loop over the array":
+        expect(FA_ANSWERS[5]).to_equal("10")
+
+    it "is called through a lambda out of an if expression":
+        expect(FA_ANSWERS[6]).to_equal("6")
+
+    it "is called through a bound lambda pushed":
+        expect(FA_ANSWERS[7]).to_equal("6")
+
+    it "is called through an alias of an annotated lambda":
+        expect(FA_ANSWERS[8]).to_equal("6")
+
+    it "is called through a lambda passed to a function that stores it":
+        expect(FA_ANSWERS[9]).to_equal("6")
+
+    it "is called through a lambda returned by a function":
+        expect(FA_ANSWERS[10]).to_equal("6")
+
+    it "is called through an alias of a lambda without annotation":
+        expect(FA_ANSWERS[11]).to_equal("6")

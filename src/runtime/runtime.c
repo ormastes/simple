@@ -171,7 +171,6 @@ typedef long long ssize_t;
  * ================================================================ */
 
 static bool spl_macro_trace_enabled = false;
-static bool spl_debug_mode_enabled = false;
 
 /* Failed-existence-probe counter: one body shared with runtime_native.c. */
 #include "runtime_file_exists_probe_impl.h"
@@ -201,14 +200,6 @@ void rt_set_macro_trace(bool enabled) {
 
 bool rt_is_macro_trace_enabled(void) {
     return spl_macro_trace_enabled;
-}
-
-void rt_set_debug_mode(bool enabled) {
-    spl_debug_mode_enabled = enabled;
-}
-
-bool rt_is_debug_mode_enabled(void) {
-    return spl_debug_mode_enabled;
 }
 
 SPL_RUNTIME_NATIVE_TWIN bool rt_is_interpreter_runtime(void) {
@@ -2405,16 +2396,8 @@ static int64_t rt_process_status_kib(const char* key) {
 int64_t rt_process_rss_kib(void) { return rt_process_status_kib("VmRSS:"); }
 int64_t rt_process_hwm_kib(void) { return rt_process_status_kib("VmHWM:"); }
 
-int64_t rt_file_stat(const uint8_t* path_ptr, uint64_t path_len) {
-    char path[RT_TEXT_PATH_MAX];
-    if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return 0;
-    struct stat st;
-    if (stat(path, &st) == 0) {
-        return (int64_t)st.st_mtime;
-    }
-    return 0;
-}
-
+/* rt_file_stat, rt_hostname, rt_unix_socket_connect and the debug mode flag:
+ * runtime_core_host_services.c, which both link lists take. */
 typedef struct { struct stat st; } rt_stat_handle;
 
 int64_t rt_stat_open(const char* path) {
@@ -2968,7 +2951,7 @@ void spl_panic(const char* msg) {
         }
     }
 
-    exit(1);
+    rt_panic_exit();
 }
 
 /* ================================================================

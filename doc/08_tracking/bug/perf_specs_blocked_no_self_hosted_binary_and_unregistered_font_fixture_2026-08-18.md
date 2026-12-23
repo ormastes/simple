@@ -1,6 +1,6 @@
 # Two perf specs blocked: no self-hosted Simple binary, and an unregistered font fixture (2026-08-18)
 
-Status: wait-verify
+Status: open (2026-12-23: a self-hosted Stage 2 fails too, because `run` does not bind two externs: `stage2_run_unbound_rt_exit_and_thread_spawn_isolated_2026-12-23`)
 registered test font-fixture provenance support and unit verification implemented; remaining blocker is deployment of a
 pure-Simple self-hosted binary plus host-pinned baseline env, both outside a
 P3 lane's grant.
