@@ -1,7 +1,12 @@
 # LLVM plugin PipelineOp raw optional destination fails strict bootstrap lowering
 
-Status: source fix implemented; focused current-producer regression execution
-and a new Stage2 build remain pending. No self-hosted qualification is claimed.
+**Status:** CLOSED (2026-12-24): fixed and verified. Evidence: `doc/08_tracking/evidence/vpclean_l4i_newer_seed_2026-12-24.md`
+
+A self-hosted Stage 2 (`e5941fe64de1`) builds the plugin object without an `E-OPT-CAST` line. The same Stage 2 refuses the unfixed cast
+(`optional_raw_cast_refused.spl`) and accepts the repaired one (`optional_raw_cast_accepted.spl`), both in `test/fixtures/repro/vpclean_l4`.
+Rust seed `457c6e4a4ba5` passes the reproducer and the prevention spec with the strict JIT. The Rust unit test was not run again since
+2026-12-07. Later commits (`a0cfc0b7959`, `7b363626840`) changed how HIR lowering reads some optional names; seed `3165b851551b`, built from release `4741e5d4982` with both, gives the same results.
+The two Windows results of 2026-12-18 are in `llvm_plugin_specs_windows_surface_missing_and_timeout_2026-12-24`.
 
 Build Binaries run42551927286 and Phase Ladder run42551927129, source c72e2c57,
 failed Linux and MinGW Stage2 at

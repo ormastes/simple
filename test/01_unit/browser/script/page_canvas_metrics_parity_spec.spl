@@ -1,0 +1,48 @@
+# Regression spec for browser_session_open_html_showcase_slow_2026-12-23:
+# verifies the batched single-read page_canvas_metrics_js() table matches the
+# per-glyph engine2d_sfnt_text_advance_px oracle identically for all six canvas
+# font faces and printable ASCII 32..126, and verifies find_text byte offsets.
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{canvas_font_face_path}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_metrics_js}
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_text_advance_px, engine2d_sfnt_units_per_em}
+use std.gc_async_mut.web.browser_session_url.{find_text}
+use std.common.char_from_code_pure.{char_from_code}
+
+describe "page_canvas_metrics_js batched SFNT hmtx parity":
+    it "matches engine2d_sfnt_text_advance_px for all six faces and ASCII 32..126":
+        val faces = [
+            "10px sans-serif", "bold 10px sans-serif",
+            "10px serif", "bold 10px serif",
+            "10px monospace", "bold 10px monospace"
+        ]
+        var units = ""
+        var advs = ""
+        for desc in faces:
+            val path = canvas_font_face_path(desc)
+            val upem = engine2d_sfnt_units_per_em(path)
+            var row = ""
+            if upem > 0:
+                var c = 32
+                while c <= 126:
+                    val adv = engine2d_sfnt_text_advance_px(char_from_code(c), upem as f64, path) as i64
+                    row = row + (if c > 32: "," else: "") + adv.to_text()
+                    c = c + 1
+            units = units + (if units != "": "," else: "") + upem.to_text()
+            advs = advs + (if advs != "": "," else: "") + "[" + row + "]"
+        val expected = r"var __simple_canvas_metrics = { u: [" + units + "], a: [" + advs + r"] };"
+        expect(page_canvas_metrics_js()).to_equal(expected)
+
+    it "preserves find_text byte offsets with start=0, start>0, missing needle, and multi-byte text":
+        expect(find_text("abcdef", "cd", 0)).to_equal(2)
+        expect(find_text("abcabc", "bc", 2)).to_equal(4)
+        expect(find_text("abcdef", "zz", 0)).to_equal(-1)
+        expect(find_text("abcdef", "", 0)).to_equal(-1)
+        val nonascii = "Case İ</body>"
+        val idx = find_text(nonascii, "</body>", 0)
+        expect(idx).to_equal(7)
+        expect(nonascii.substring(idx, idx + 7)).to_equal("</body>")
+        val idx2 = find_text(nonascii, ">", 7)
+        expect(idx2).to_equal(13)
+        expect(nonascii.substring(idx2, idx2 + 1)).to_equal(">")

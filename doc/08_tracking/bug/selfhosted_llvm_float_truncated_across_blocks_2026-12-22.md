@@ -1,6 +1,6 @@
 # Self-hosted LLVM backend: a float used in a later block loses its value
 
-**Status:** CLOSED, fixed by `2db85905710`. An admitted Stage 2 with the fix (sha256 `e5941fe64de1`, source `52511d7e419`) builds the right program with LLVM. Evidence: `doc/08_tracking/evidence/bugclose_v1_2026-12-23.md`.
+**Status:** FIXED 2026-12-24. Verified with an admitted Stage 2 that contains the repair (source `cdc0412cf66`); see `doc/08_tracking/evidence/rel100_c21f_stage2_cdc0412_2026-12-24.md`.
 **Date:** 2026-12-22
 
 ```simple
@@ -43,4 +43,5 @@ Test: `test/01_unit/compiler/backend/llvm_float_slot_across_blocks_spec.spl`, 2/
 
 Build and run the fixture with a self-hosted compiler that contains the fix.
 
-Met on 2026-12-23: LLVM `native-build` by the Stage 2 named above prints every value right.
+Met on 2026-12-23: a Stage 2 built from `92c632e24ed` (sha256 `c977f89e6f12…`, not admitted), which contains the
+fix `2db85905710`, prints every value right. Receipt `rcpt_bcc1_float_native_20261223`, details in `doc/08_tracking/evidence/bugclose_c1_2026-12-23.md`.

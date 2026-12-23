@@ -16,6 +16,8 @@ use winit::{
 };
 #[cfg(target_os = "linux")]
 use winit::platform::x11::EventLoopBuilderExtX11;
+#[cfg(target_os = "windows")]
+use winit::platform::windows::EventLoopBuilderExtWindows;
 
 // The previous closure handled only requests and window events. Keep every
 // other lifecycle callback inert, including resumed, while using run_app.
@@ -220,7 +222,7 @@ impl WindowManager {
         request_receiver: crossbeam::channel::Receiver<WindowRequest>,
     ) {
         let mut event_loop_builder = EventLoop::<UserEvent>::with_user_event();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         event_loop_builder.with_any_thread(true);
         let event_loop = match event_loop_builder.build() {
             Ok(el) => el,

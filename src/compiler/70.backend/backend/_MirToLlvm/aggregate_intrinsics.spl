@@ -19,6 +19,12 @@ use std.common.math.ieee754_bits.{math_f64_round_to_f32_bits}
 
 extern fn rt_env_get(key: text) -> text?
 
+fn asm_tied_input_needs_extension(input_type: text, output_type: text) -> bool:
+    """True when the output of an `inout` operand is a wider integer than its input."""
+    if input_type == "i1":
+        return is_integer_type(output_type)
+    is_integer_type(input_type) and is_integer_type(output_type) and natural_alignment(output_type) > natural_alignment(input_type)
+
 fn llvm_inline_asm_rewrite_template(
     asm_template: text, outputs: [MirAsmOperand], inputs: [MirAsmOperand]
 ) -> text:
@@ -150,6 +156,7 @@ impl MirToLlvm:
         # Multiple indices may select a different aggregate leaf instead.
         if indices.len() == 1:
             self.remember_gep_element_type(dest_name, base_ty)
+            self.remember_gep_element_unsigned(dest_name, self.gep_element_unsigned_for_value(base_val))
 
     me llvm_emit_aggregate_impl(dest: LocalId, kind: AggregateKind, operands: [MirOperand]):
         """Real aggregate emission. Named so the trait cannot shadow it."""
@@ -1137,16 +1144,27 @@ impl MirToLlvm:
 
         for input in inputs:
             var constraint = self.build_input_constraint(input)
+            # The operand keeps its own type: a `u32` in EAX is an i32.
+            val operand_type = self.valid_llvm_type(self.get_operand_type(input.operand))
+            var argument_type = operand_type
             if input.kind == AsmConstraintKind.InOut:
                 var output_index = 0
                 for output in outputs:
                     if output.constraint_index == input.constraint_index:
                         constraint = output_index.to_string()
+                        # `inout(reg) a => o` with a wider `o` shares one register.
+                        # LLVM leaves the bits above `a` undefined, so extend `a`.
+                        val output_type = self.valid_llvm_type(self.get_operand_type(output.operand))
+                        if asm_tied_input_needs_extension(operand_type, output_type):
+                            argument_type = output_type
+                        elif operand_type != output_type and (is_float_type(operand_type) or is_float_type(output_type)):
+                            # A conversion would change the bits that the assembly reads.
+                            self.codegen_error("inline assembly: inout operand {input.constraint_index} has the types {operand_type} and {output_type}; a float operand needs one type for both sides")
                     output_index = output_index + 1
             constraint_parts.push(constraint)
-            val operand_value = self.translate_operand(input.operand)
+            val operand_value = self.value_as_type_signed(self.translate_operand(input.operand), operand_type, argument_type, self.get_operand_unsigned(input.operand))
             arg_values.push(operand_value)
-            arg_types.push(self.native_int())
+            arg_types.push(argument_type)
 
         val no_memory = options.contains("nomem")
         val preserves_flags = options.contains("preserves_flags")
@@ -1197,14 +1215,14 @@ impl MirToLlvm:
             # Single output: capture result directly
             val out_op = outputs[0]
             val out_val = self.translate_operand(out_op.operand)
-            val out_ty = self.native_int()
+            val out_ty = self.valid_llvm_type(self.get_operand_type(out_op.operand))
             val asm_call = "  {out_val} = call {out_ty} asm{asm_flags} \"{llvm_asm_template}\", \"{constraints}\"({arg_list}){memory_attr}"
             self.builder.emit(asm_call)
         else:
             # Multiple outputs: use struct return type
             var out_types: [text] = []
             for out in outputs:
-                out_types.push(self.native_int())
+                out_types.push(self.valid_llvm_type(self.get_operand_type(out.operand)))
             val struct_ty = "{{ " + out_types.join(", ") + " }}"
             val first_out_val = self.translate_operand(outputs[0].operand)
             val tmp_name = "{first_out_val}.asm_ret"
@@ -1214,7 +1232,6 @@ impl MirToLlvm:
             var out_idx = 0
             for out in outputs:
                 val out_val = self.translate_operand(out.operand)
-                val out_ty = self.native_int()
                 self.builder.emit("  {out_val} = extractvalue {struct_ty} {tmp_name}, {out_idx}")
                 out_idx = out_idx + 1
 

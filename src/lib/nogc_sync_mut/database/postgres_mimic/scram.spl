@@ -19,6 +19,8 @@ struct PgScramVerifier:
     salt: text
     stored_key: [u8]
     server_key: [u8]
+    # Set by the users file: this user may run queries only.
+    read_only: bool
 
 fn _scram_bytes(value: text) -> [u8]:
     var out: [u8] = []
@@ -43,10 +45,13 @@ fn pg_scram_parse_verifier(encoded: text) -> PgScramVerifier?:
     val server = base64_decode_bytes(keys[1])
     if iterations < PG_SCRAM_ITERATIONS or base64_decode_bytes(cost[1]).len() == 0 or
             stored.len() != 32 or server.len() != 32: return None
-    Some(PgScramVerifier(iterations: iterations, salt: cost[1], stored_key: stored, server_key: server))
+    Some(PgScramVerifier(iterations: iterations, salt: cost[1], stored_key: stored, server_key: server, read_only: false))
 
 fn pg_scram_parse_users(content: text) -> Result<Dict<text, PgScramVerifier>, text>:
-    """One `user:verifier` per line; blank lines and `#` comments are skipped."""
+    """One `user:verifier` per line; blank lines and `#` comments are skipped.
+
+    ` read-only` after the verifier lets the user run queries only.
+    """
     var users: Dict<text, PgScramVerifier> = {}
     var number = 0
     for raw in content.split("\n"):
@@ -55,9 +60,14 @@ fn pg_scram_parse_users(content: text) -> Result<Dict<text, PgScramVerifier>, te
         if line != "" and not line.starts_with("#"):
             val colon = line.index_of(":") ?? -1
             if colon < 1: return Err("line {number}: expected user:verifier")
-            val verifier = pg_scram_parse_verifier(line.slice(colon + 1, line.byte_len()))
-            if verifier.is_none(): return Err("line {number}: invalid SCRAM-SHA-256 verifier")
-            users[line.slice(0, colon)] = verifier.unwrap()
+            val fields = line.slice(colon + 1, line.byte_len()).split(" ").filter(\w: w != "")
+            if fields.len() > 2 or (fields.len() == 2 and fields[1] != "read-only"):
+                return Err("line {number}: only `read-only` may follow the verifier")
+            val parsed = if fields.len() == 0: None else: pg_scram_parse_verifier(fields[0])
+            if parsed.is_none(): return Err("line {number}: invalid SCRAM-SHA-256 verifier")
+            var verifier = parsed.unwrap()
+            verifier.read_only = fields.len() == 2
+            users[line.slice(0, colon)] = verifier
     if users.len() == 0: return Err("no users")
     Ok(users)
 
@@ -114,7 +124,7 @@ fn _pg_scram_decoy(user: text, secret: [u8]) -> PgScramVerifier:
     # The salt must not change between attempts, or it would tell users apart.
     val key = hmac_sha256_bytes(secret, _scram_bytes(user))
     PgScramVerifier(iterations: PG_SCRAM_ITERATIONS, salt: base64_encode_bytes(key.slice(0, 16)),
-        stored_key: key, server_key: key)
+        stored_key: key, server_key: key, read_only: false)
 
 export PgScramVerifier, PgScramExchange, PG_SCRAM_MECHANISM
 export pg_scram_make_verifier, pg_scram_parse_verifier, pg_scram_parse_users
