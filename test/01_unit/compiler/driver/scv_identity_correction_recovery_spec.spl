@@ -1,0 +1,104 @@
+# @tag: unit, compiler, driver, scv
+# @cover src/compiler/80.driver/scv/identity_corrections.spl
+# @cover src/compiler/80.driver/scv/identity.spl
+"""A crash in the middle of an SCV identity correction loses nothing.
+
+Reproducer for scv_identity_correction_not_atomic_2026-12-22. Each case stops a
+correction at its last write, puts the files back to what a crash at an earlier
+step leaves, and runs the same command again. The store must then equal the
+store of a repository in which the command ran without a crash.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.scv.store.{scv_init_repo}
+use compiler.driver.scv.core.{scv_meta_dir}
+use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_state}
+use compiler.driver.scv.identity_corrections.{scv_identity_correct_link, scv_identity_correct_unlink, scv_identity_correct_split, scv_identity_correct_merge}
+
+fn _meta(root: text, name: text) -> text:
+    "{scv_meta_dir(root)}/{name}"
+
+fn _read(root: text, name: text) -> text:
+    file_read(_meta(root, name)) ?? ""
+
+fn _store(root: text) -> text:
+    _read(root, "file_identity.sdn") + "--\n" + _read(root, "identity_edges.sdn") + "--\n" + _read(root, "identity_corrections.sdn") + "--\n" + _read(root, "file_identity_seq")
+
+fn _repo(tag: text) -> text:
+    val root = get_temp_dir() + "/scv_recover_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(root)
+    scv_init_repo(root)
+    expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+    expect(scv_identity_allocate(root, "b.txt", "c1")).to_equal("file_2")
+    root
+
+fn _run(op: text, root: text) -> text:
+    match op:
+        "link": scv_identity_correct_link(root, "file_1", "z.txt", "note")
+        "unlink": scv_identity_correct_unlink(root, "a.txt", "note")
+        "split": scv_identity_correct_split(root, "file_1", "x.txt", "y.txt", "note")
+        _: scv_identity_correct_merge(root, "file_1", "file_2", "note")
+
+# Run `op` with the corrections log blocked, put rows and edges back to the state
+# after `step`, unblock the log and run `op` again.
+fn _crash_and_retry(op: text, step: text):
+    val clean = _repo("clean")
+    val expected = _run(op, clean)
+    expect(expected).to_start_with("PASS")
+
+    val root = _repo("crash")
+    val rows = _read(root, "file_identity.sdn")
+    val edges = _read(root, "identity_edges.sdn")
+    val log = _meta(root, "identity_corrections.sdn")
+    dir_create_all(log)
+    expect(_run(op, root)).to_start_with("FAIL")
+    dir_remove_all(log)
+    val new_edges = _read(root, "identity_edges.sdn")
+    if step == "nothing":
+        file_write(_meta(root, "file_identity.sdn"), rows)
+    if step == "nothing" or step == "rows":
+        file_write(_meta(root, "identity_edges.sdn"), edges)
+    if step == "half an edge":
+        file_write(_meta(root, "identity_edges.sdn"), new_edges.substring(0, edges.len() + 9))
+
+    expect(_run(op, root)).to_equal(expected)
+    expect(_store(root)).to_equal(_store(clean))
+    # The recovered change is not applied a second time.
+    expect(scv_identity_allocate(root, "new.txt", "c2")).to_equal(scv_identity_allocate(clean, "new.txt", "c2"))
+    expect(_store(root)).to_equal(_store(clean))
+    dir_remove_all(root)
+    dir_remove_all(clean)
+
+describe "scv identity correction after a crash":
+    it "completes a split on retry, from every step":
+        for step in ["nothing", "rows", "half an edge", "edges"]:
+            _crash_and_retry("split", step)
+
+    it "completes a link on retry, from every step":
+        for step in ["nothing", "rows", "half an edge", "edges"]:
+            _crash_and_retry("link", step)
+
+    it "completes an unlink on retry, from every step":
+        for step in ["nothing", "rows", "half an edge", "edges"]:
+            _crash_and_retry("unlink", step)
+
+    it "completes a merge on retry, from every step":
+        for step in ["nothing", "rows", "half an edge", "edges"]:
+            _crash_and_retry("merge", step)
+
+    it "is finished by the next writer when nobody retries":
+        val clean = _repo("clean")
+        _run("split", clean)
+        val root = _repo("crash")
+        val log = _meta(root, "identity_corrections.sdn")
+        dir_create_all(log)
+        expect(_run("split", root)).to_start_with("FAIL")
+        dir_remove_all(log)
+        expect(scv_identity_allocate(root, "new.txt", "c2")).to_equal("file_5")
+        expect(scv_identity_allocate(clean, "new.txt", "c2")).to_equal("file_5")
+        expect(_store(root)).to_equal(_store(clean))
+        expect(scv_identity_state(root, "file_1")).to_equal("split")
+        dir_remove_all(root)
+        dir_remove_all(clean)
