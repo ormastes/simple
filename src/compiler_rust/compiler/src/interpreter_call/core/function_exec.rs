@@ -541,7 +541,7 @@ fn mark_pattern_locals(pattern: &Pattern, env: &mut Env) {
     visit_pattern_binding_names(pattern, &mut |name| env.mark_local(name.to_owned()));
 }
 
-pub(super) fn mark_nodes_locals(nodes: &[Node], env: &mut Env) {
+pub(crate) fn mark_nodes_locals(nodes: &[Node], env: &mut Env) {
     for node in nodes {
         match node {
             Node::Let(stmt) => mark_pattern_locals(&stmt.pattern, env),

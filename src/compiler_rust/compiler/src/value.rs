@@ -2846,11 +2846,6 @@ impl CowEnv {
                 env.local_bindings.insert(name.clone(), mark);
             }
         }
-        for name in &self.refreshed_globals {
-            if names.contains(name.as_str()) && env.overlay.contains_key(name.as_str()) {
-                env.refreshed_globals.insert(name.clone());
-            }
-        }
         // Built field-by-field above, so seed the superset from the finished
         // overlay/local sets rather than from any single insertion point.
         let projected: FrameSet<String> = env
@@ -2859,6 +2854,11 @@ impl CowEnv {
             .filter(|k| !env.local_bindings.contains_key(k.as_str()))
             .cloned()
             .collect();
+        for name in &projected {
+            if self.refreshed_globals.contains(name.as_str()) || self.global_binding(name).is_some() {
+                env.refreshed_globals.insert(name.clone());
+            }
+        }
         env.nonlocal_overlay = if projected.is_empty() { None } else { Some(projected) };
         if names.contains("\u{1}block_enums") {
             env.block_enum_defs = self.block_enum_defs.clone();
