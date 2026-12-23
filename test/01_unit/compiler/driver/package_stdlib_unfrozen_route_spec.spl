@@ -1,0 +1,97 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Native builds without a published closure request verify the packaged stdlib
+
+`compile --source` walks the closure in its own process and hands the driver no
+closure request. The walk checks every package file it admits, and the driver
+checks the bytes it loaded again, so a change in between is refused too.
+"""
+
+# @tag: unit, compiler, driver, native-build
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.io_runtime.{dir_create_all, file_write, file_read, getpid}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure}
+use compiler.driver.driver_build.package_stdlib_authority_v1.*
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_source_pipeline_loading.*
+use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+
+val MODULE = "/src/lib/common/string_core.spl"
+
+fn fixture(label: text) -> text:
+    package_stdlib_request_release_v1()
+    package_stdlib_prepare_v1("")
+    val root = path_absolute(".") + "/build/test-artifacts/package-route-{label}-{getpid()}"
+    dir_create_all(root + "/src/lib/common")
+    dir_create_all(root + "-project/src")
+    file_write(root + "-project/src/main.spl", "use std.common.string_core.*\nfn main() -> i64:\n    len2()\n")
+    val content = "pub fn len2() -> i64:\n    2\n"
+    file_write(root + MODULE, content)
+    file_write(root + "/STDLIB_INVENTORY",
+        "simple-stdlib-inventory/1\nsrc/lib/common/string_core.spl|sha256_{sha256_text(content)}|{content.byte_len()}\n")
+    root
+
+# The closure walk in a directory without version control, as `compile --source`.
+fn walk(root: text) -> [text]:
+    val home = env_cwd_raw()
+    env_set("SIMPLE_ASSET_ROOT", root)
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")
+    env_set_cwd_raw(root + "-project")
+    val paths = _native_build_entry_closure("src/main.spl", ["src"], "")
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "")
+    env_set("SIMPLE_ASSET_ROOT", "")
+    paths
+
+fn load(root: text, paths: [text]) -> text:
+    val home = env_cwd_raw()
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Aot
+    options.input_files = paths
+    env_set("SIMPLE_ASSET_ROOT", root)
+    env_set_cwd_raw(root + "-project")
+    driver_entry_scan_cache_release()
+    var driver = CompilerDriver.create(options)
+    val (ctx, ok) = driver.load_sources_impl(nil)
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_ASSET_ROOT", "")
+    if ok: "ok" else: ctx.errors.join("; ")
+
+describe "a native build without a closure request":
+    it "admits listed package files":
+        val root = fixture("ok")
+        val paths = walk(root)
+        expect(paths.len()).to_equal(2)
+        expect(paths[1]).to_equal(root + MODULE)
+        expect(load(root, paths)).to_equal("ok")
+
+    it "refuses changed files, unlisted policies and packages without an inventory":
+        val changed = fixture("changed")
+        file_write(changed + MODULE, "pub fn len2() -> i64:\n    3\n")
+        expect(walk(changed).len()).to_equal(0)
+        val policy = fixture("policy")
+        file_write(policy + "/src/lib/common/__init__.spl", "pub mod string_core\n")
+        expect(walk(policy).len()).to_equal(0)
+        val old = fixture("old")
+        process_run("rm", [old + "/STDLIB_INVENTORY"])
+        expect(walk(old).len()).to_equal(0)
+
+    it "refuses bytes or policies changed between the walk and the load":
+        val changed = fixture("late")
+        val paths = walk(changed)
+        expect(paths.len()).to_equal(2)
+        file_write(changed + MODULE, "pub fn len2() -> i64:\n    3\n")
+        expect(load(changed, paths)).to_contain("package-source-changed: ")
+        val policy = fixture("late-policy")
+        val admitted = walk(policy)
+        expect(admitted.len()).to_equal(2)
+        file_write(policy + "/src/lib/common/__init__.spl", "pub mod string_core\n")
+        expect(load(policy, admitted)).to_contain("package-policy-not-listed: ")

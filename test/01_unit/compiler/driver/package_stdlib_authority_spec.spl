@@ -85,8 +85,8 @@ describe "the packaged stdlib inventory":
     it "refuses package files outside src/lib":
         val root = package_fixture("outside")
         package_stdlib_prepare_v1(root)
-        expect(package_stdlib_judges_v1(root + "/src/app/tool.spl", true)).to_equal(true)
-        expect(package_stdlib_judges_v1(root + "/work/src/main.spl", true)).to_equal(false)
+        expect(package_stdlib_judges_v1(root + "/src/app/tool.spl")).to_equal(true)
+        expect(package_stdlib_judges_v1(root + "/work/src/main.spl")).to_equal(false)
         expect(source_error(root + "/src/app/tool.spl")).to_start_with("package-source-outside-stdlib: ")
         write_inventory(root, [inventory_row(root, "src/app/tool.spl")])
         expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-inventory-row-invalid: ")
@@ -100,13 +100,14 @@ describe "the packaged stdlib inventory":
         process_run("rm", ["-r", root + "/src/lib/common"])
         process_run("ln", ["-s", twin + "/src/lib/common", root + "/src/lib/common"])
         expect(source_error(root + MODULE)).to_start_with("package-source-symlink: ")
+        # Windows resolves no junction in the canonical spelling.
+        expect(package_stdlib_source_error_v1(root + MODULE, root + MODULE)).to_start_with("package-source-symlink: ")
 
     it "says why an older package without an inventory cannot be used":
         val root = package_fixture("old")
         process_run("rm", [root + "/STDLIB_INVENTORY"])
         package_stdlib_prepare_v1(root)
-        expect(package_stdlib_judges_v1(root + MODULE, true)).to_equal(true)
-        expect(package_stdlib_judges_v1(root + MODULE, false)).to_equal(false)
+        expect(package_stdlib_judges_v1(root + MODULE)).to_equal(true)
         expect(source_error(root + MODULE)).to_contain("no readable STDLIB_INVENTORY")
         expect(package_stdlib_identity_v1(root + MODULE)).to_equal("")
 
@@ -129,12 +130,77 @@ describe "package visibility policies":
             root + POLICY + "=true", root + "/src/lib/__init__.spl=false", root + "/src/__init__.spl=false"])
         expect(evidence.reads[0].content_sha256).to_equal(sha256_text("pub mod string_core\n"))
 
+    it "refuse an __init__.spl on disk that the inventory does not list":
+        val root = package_fixture("extra-policy")
+        package_stdlib_prepare_v1(root)
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).is_ok()).to_equal(true)
+        file_write(root + "/src/lib/__init__.spl", "pub mod common\n")
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).unwrap_err()).to_equal(
+            "package-policy-not-listed: " + root + "/src/lib/__init__.spl")
+        process_run("rm", [root + "/src/lib/__init__.spl"])
+        file_write(root + "/src/__init__.spl", "pub mod lib\n")
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).unwrap_err()).to_equal(
+            "package-policy-not-listed: " + root + "/src/__init__.spl")
+
+    it "refuse a listed __init__.spl that was changed, removed or linked":
+        val root = package_fixture("changed-policy")
+        package_stdlib_prepare_v1(root)
+        file_write(root + POLICY, "pub mod string_cord\n")
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).unwrap_err()).to_equal("package-policy-changed: " + root + POLICY)
+        process_run("rm", [root + POLICY])
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).unwrap_err()).to_equal("package-policy-changed: " + root + POLICY)
+        file_write(root + "/same", "pub mod string_core\n")
+        process_run("ln", ["-s", root + "/same", root + POLICY])
+        expect(package_stdlib_visibility_reads_v1(root + MODULE).unwrap_err()).to_equal("package-policy-changed: " + root + POLICY)
+
     it "cannot be bypassed by a policy above src/lib":
         val root = package_fixture("ancestor")
         file_write(root + "/src/__init__.spl", "pub mod lib\n")
         expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-ancestor-policy-unlisted: ")
 
-fn choose_from(dir: text, asset_root: text, request: text = "") -> text:
+describe "action keys":
+    it "change with the package digest and only for builds that use the package":
+        val root = package_fixture("scope")
+        package_stdlib_prepare_v1(root)
+        var project: Dict<text, text> = {}
+        project["/p/src/main.spl"] = "aa"
+        val (_same, untouched) = package_stdlib_scope_v1(["/p/src/main.spl"], project, "ff")
+        expect(untouched).to_equal("ff")
+        val (maps, before) = package_stdlib_scope_v1(["/p/src/main.spl", root + MODULE], project, "ff")
+        expect(maps.len()).to_equal(2)
+        expect(maps[root + MODULE]).to_equal(sha256_text(file_read(root + MODULE)))
+        val identity = package_stdlib_identity_v1(root + MODULE)
+        # Another module of the package changes; the used one does not.
+        file_write(root + "/src/lib/common/extra.spl", "val x = 1\n")
+        write_inventory(root, [inventory_row(root, "src/lib/common/__init__.spl"),
+            inventory_row(root, "src/lib/common/extra.spl"), inventory_row(root, "src/lib/common/string_core.spl")])
+        package_stdlib_prepare_v1("")
+        package_stdlib_prepare_v1(root)
+        val (_maps, after) = package_stdlib_scope_v1(["/p/src/main.spl", root + MODULE], project, "ff")
+        expect(before == "ff" or after == "ff" or before == after).to_equal(false)
+        expect(package_stdlib_identity_v1(root + MODULE) == identity).to_equal(false)
+
+describe "Windows path forms":
+    it "accept a drive root and refuse other spellings of a listed file":
+        val base = package_fixture("drive")
+        val home = env_cwd_raw()
+        # `C:/sdk` is an ordinary relative directory on this host.
+        dir_create_all(base + "/C:/sdk")
+        process_run("cp", ["-r", base + "/src", base + "/STDLIB_INVENTORY", base + "/C:/sdk/"])
+        env_set_cwd_raw(base)
+        package_stdlib_prepare_v1("C:/sdk")
+        val native = package_stdlib_source_error_v1("C:/sdk" + MODULE, "C:\\sdk\\src\\lib\\common\\string_core.spl")
+        val policies = package_stdlib_visibility_reads_v1("C:/sdk" + MODULE)
+        env_set_cwd_raw(home)
+        expect(native).to_equal("")
+        expect(policies.is_ok()).to_equal(true)
+        expect(package_stdlib_identity_v1("C:/sdk" + MODULE)).to_end_with(MODULE)
+        for other in ["C:\\sdk\\src\\lib\\common\\string_core.spl", "c:/sdk" + MODULE, "C:/sdk/src/lib/../lib/common/string_core.spl"]:
+            expect(package_stdlib_identity_v1(other)).to_equal("")
+        for root in ["C:\\sdk", "C:sdk", "C:/sdk/", "sdk"]:
+            expect(package_stdlib_load_v1(root).unwrap_err()).to_start_with("package-stdlib-root-invalid: ")
+
+fn choose_from(dir: text, asset_root: text, request: text = "", module: text = "std.common.string_core") -> text:
     val home = env_cwd_raw()
     val saved = env_get("SIMPLE_ASSET_ROOT") ?? ""
     env_set("SIMPLE_ASSET_ROOT", asset_root)
@@ -142,7 +208,7 @@ fn choose_from(dir: text, asset_root: text, request: text = "") -> text:
     val moved = env_set_cwd_raw(dir)
     driver_package_stdlib_prepare_v1()
     driver_entry_sync_resolver_cwd_v1()
-    val found = if moved: _driver_resolve_entry_import("std.common.string_core", "/tmp") else: "chdir failed"
+    val found = if moved: _driver_resolve_entry_import(module, "/tmp") else: "chdir failed"
     env_set_cwd_raw(home)
     env_set("SIMPLE_ASSET_ROOT", saved)
     env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
@@ -164,6 +230,18 @@ describe "choosing the package":
         val root = package_fixture("choose")
         expect(choose_from("/", root + "/src/..")).to_equal(root + MODULE)
         expect(package_stdlib_root_v1()).to_equal(root)
+
+    it "lets a project with an unrelated src/lib use its own modules first":
+        val root = package_fixture("shadow")
+        val project = root + "-project"
+        dir_create_all(project + "/src/lib/common")
+        file_write(project + "/src/lib/common/mine.spl", "val y = 1\n")
+        file_write(root + "/src/lib/common/mine.spl", "val y = 2\n")
+        expect(choose_from(project, root)).to_equal(root + MODULE)
+        expect(choose_from(project, root, "", "std.common.mine")).to_equal("src/lib/common/mine.spl")
+        expect(package_stdlib_identity_v1("src/lib/common/mine.spl")).to_equal("")
+        # Package modules never see the project's same-named ones.
+        expect(source_error(root + "/src/lib/common/mine.spl")).to_start_with("package-source-not-listed: ")
 
     it "is left to the request in a worker, whatever the environment says":
         val root = package_fixture("worker")

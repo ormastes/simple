@@ -8,11 +8,12 @@
 # never choose a package themselves.
 use std.common.crypto.sha256.{sha256_text}
 use std.common.build_manager.contracts.{builder_digest_valid_v1}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
-use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.io_runtime.{file_exists, file_hash_sha256_or_empty}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
 use compiler.common.cache.visibility_manifest_read_v1.{visibility_manifest_path_valid_v1,
-    visibility_manifest_reads_v1, VisibilityManifestEvidenceV1}
+    visibility_manifest_parent_v1, visibility_manifest_reads_v1, VisibilityManifestEvidenceV1}
 
 pub val PACKAGE_STDLIB_INVENTORY_NAME_V1: text = "STDLIB_INVENTORY"
 val _PACKAGE_STDLIB_SCHEMA_V1: text = "simple-stdlib-inventory/1"
@@ -21,7 +22,7 @@ val _PACKAGE_STDLIB_MAX_BYTES_V1: i64 = 16777216
 val _PACKAGE_STDLIB_MAX_SOURCE_V1: i64 = 67108864
 
 # Both maps are keyed by absolute path; together they are the complete source
-# universe of `<root>/src/lib`, so a missing `__init__.spl` row proves absence.
+# universe of `<root>/src/lib`, so an `__init__.spl` without a row must not exist.
 # reason: byte counts mirror the i64 counts of the closure receipt
 @allow(primitive_api)
 pub struct PackageStdlibV1:
@@ -45,11 +46,9 @@ fn _package_stdlib_identity_valid_v1(identity: text) -> bool:
         return false
     if not identity.ends_with(".spl") and not identity.ends_with("/simple.sdn"):
         return false
-    for segment in identity.split("/"):
-        if segment == "" or segment == "." or segment == "..": return false
-    for character in identity:
-        if character < " " or character == "\x7f": return false
-    true
+    # `src/lib/` and the suffix leave no other place for a `.` or `..` segment.
+    # No per-segment or per-character loop: ~9,600 rows are checked per process.
+    not identity.contains("/./") and not identity.contains("/../")
 
 pub fn package_stdlib_load_v1(root: text) -> Result<PackageStdlibV1, text>:
     if not visibility_manifest_path_valid_v1(root):
@@ -62,7 +61,7 @@ pub fn package_stdlib_load_v1(root: text) -> Result<PackageStdlibV1, text>:
     val wire = opened.unwrap()
     val rows = wire.split("\n")
     if rows.len() < 3 or rows[0] != _PACKAGE_STDLIB_SCHEMA_V1 or
-            rows[rows.len() - 1] != "" or wire.contains("\r"):
+            rows[rows.len() - 1] != "" or wire.contains("\r") or wire.contains("\t"):
         return Err("package-stdlib-inventory-invalid: " + root)
     var digests: Dict<text, text> = {}
     var byte_counts: Dict<text, i64> = {}
@@ -200,17 +199,14 @@ pub fn package_stdlib_row_valid_v1(identity: text, digest: text, byte_count: i64
     val package = _g_package_stdlib[0]
     package.digests[path] == digest and package.byte_counts[path] == byte_count
 
-# Is this source the package authority's to judge? A frozen build admits
-# nothing else from the package, so every file below `<root>/src` is. A build
-# without a snapshot has no source authority; there only stdlib content is
-# checked, and only if the package ships an inventory.
+# Is this source the package authority's to judge? A native build admits
+# nothing else from the package, so every file below `<root>/src` is. A package
+# that could not even be pinned judges (and so refuses) every file.
 # reason: yes/no path-ownership predicate over the chosen package root
 @allow(primitive_api)
-pub fn package_stdlib_judges_v1(path: text, frozen: bool) -> bool:
-    if _g_package_stdlib_root == "": return false
-    if frozen: return path.starts_with(_g_package_stdlib_root + "/src/")
-    if _g_package_stdlib_error.starts_with("package-stdlib-inventory-missing: "): return false
-    path.starts_with(_g_package_stdlib_root + "/src/lib/")
+pub fn package_stdlib_judges_v1(path: text) -> bool:
+    if _g_package_stdlib_root == "": return _g_package_stdlib_error != ""
+    path.starts_with(_g_package_stdlib_root + "/src/")
 
 # "" when a file below the package root is listed with this content digest.
 pub fn package_stdlib_loaded_error_v1(path: text, digest: text) -> text:
@@ -226,19 +222,57 @@ pub fn package_stdlib_loaded_error_v1(path: text, digest: text) -> text:
     ""
 
 # Verify the bytes on disk before the closure walk scans them. `canonical` is
-# the resolved spelling of `path`: any symlink below the root changes it.
+# the resolved spelling of `path`: any symlink below the root changes it, except
+# on Windows, where only the per-directory check sees a junction.
 pub fn package_stdlib_source_error_v1(path: text, canonical: text) -> text:
     if package_stdlib_identity_v1(path) == "":
         return package_stdlib_loaded_error_v1(path, "")
     if canonical.replace("\\", "/") != path:
         return "package-source-symlink: " + path
+    var directory = visibility_manifest_parent_v1(path)
+    while directory.byte_len() > _g_package_stdlib_root.byte_len():
+        if not dir_is_real_no_follow(directory): return "package-source-symlink: " + path
+        directory = visibility_manifest_parent_v1(directory)
     val opened = file_read_regular_no_follow_bounded(path, _PACKAGE_STDLIB_MAX_SOURCE_V1)
     if opened.is_err(): return "package-source-unreadable: " + path
     package_stdlib_loaded_error_v1(path, sha256_text(opened.unwrap()))
 
+# SHA-256 of a real file, "" if it is missing, linked or unreadable.
+fn _package_stdlib_policy_digest_v1(path: text) -> text:
+    if not file_is_regular_no_follow(path): return ""
+    val direct = file_hash_sha256_or_empty(path)
+    if direct != "": return direct
+    val opened = file_read_regular_no_follow_bounded(path, _PACKAGE_STDLIB_MAX_SOURCE_V1)
+    if opened.is_err(): "" else: sha256_text(opened.unwrap())
+
 # The unchanged visibility check, run with the package's own complete inventory.
+# An installed package is not frozen like a snapshot, so the policy files on
+# disk must also be the listed ones: same bytes, and none the list omits.
 pub fn package_stdlib_visibility_reads_v1(path: text) -> Result<VisibilityManifestEvidenceV1, text>:
     if not _g_package_stdlib_ready: return Err("package-stdlib-not-pinned: " + path)
     val package = _g_package_stdlib[0]
-    visibility_manifest_reads_v1(path, package.root, [package.root + "/src/lib"],
+    val observed = visibility_manifest_reads_v1(path, package.root, [package.root + "/src/lib"],
         package_stdlib_snapshot_id_v1(package), package.digests, package.digests)
+    if observed.is_err(): return observed
+    for row in observed.unwrap().reads:
+        if not row.exists:
+            if file_exists(row.manifest_path):
+                return Err("package-policy-not-listed: " + row.manifest_path)
+        elif _package_stdlib_policy_digest_v1(row.manifest_path) != row.content_sha256:
+            return Err("package-policy-changed: " + row.manifest_path)
+    observed
+
+# Adds the package's pinned digests to the scope maps of a build that uses it,
+# and the package digest to the scope digest that keys unit actions. Other
+# builds get their own maps back untouched.
+pub fn package_stdlib_scope_v1(paths: [text], digests: Dict<text, text>,
+        scope_digest: text) -> (Dict<text, text>, text):
+    var with_package: Dict<text, text> = {}
+    for path in paths:
+        if package_stdlib_identity_v1(path) != "":
+            with_package[path] = _g_package_stdlib[0].digests[path]
+    if with_package.len() == 0 or scope_digest == "":
+        return (digests, scope_digest)
+    for path, digest in digests:
+        with_package[path] = digest
+    (with_package, sha256_text(scope_digest + "\n" + package_stdlib_digest_v1()))

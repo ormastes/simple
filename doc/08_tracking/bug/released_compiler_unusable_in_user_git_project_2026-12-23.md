@@ -43,7 +43,17 @@ The package is a second source authority with the same checks, not an exemption
   `simple.sdn` below `src/lib`. Its own sha256 is the package identity.
 - Only listed files below `<package>/src/lib/` are admitted, with content and
   `__init__.spl` policy checks. Symlinks, `..`, `src/app` and `src/compiler`
-  are refused. A project with its own stdlib never consults the package.
+  are refused. Each directory below the package root must be a real one, which
+  also refuses Windows junctions; that part has not run on Windows.
+- An installed package is not frozen, so the `__init__.spl` policies of every
+  used module are compared with the inventory on disk: an edited, removed or
+  linked one is refused, and so is one the inventory does not list. The closure
+  walk, the driver load and a warm-receipt hit all do this.
+- "Has its own stdlib" means `src/lib/common/string_core.spl` exists, because
+  `src/lib` is an ordinary directory name in user projects. A project with an
+  unrelated `src/lib` uses its own modules first and the package for the rest;
+  package modules never resolve into the project. A partial copy of the stdlib
+  without that file therefore builds as a mix, with the package recorded.
 - The coordinator pins package root and digest in the closure request (wire v3);
   workers verify the pin and never choose a package from the environment. A
   build without a package writes the same request bytes as before.
@@ -51,6 +61,16 @@ The package is a second source authority with the same checks, not an exemption
   unit action keys and of the warm-receipt key. The warm receipt lists the
   inventory file with its sha256.
 - An SDK without the inventory is still refused, now with the reason.
+
+Builds without a published request (`compile --source`, positional builds with
+`SIMPLE_TLDR_IMPORTS=1`) verify the same files and refuse a package without an
+inventory. As for project sources, that route has no visibility evidence, so the
+frozen visibility rules are not applied there. `compile` without `--source`
+resolves imports in the driver, like `run`, and does not verify the package.
+
+The inventory detects corruption, partial upgrades and stray edits. It does not
+prove authenticity: whoever can write to the package can also rewrite the
+inventory. That rests on the `.spk` checksum verified at install.
 
 Limit: 31 of 9,566 stdlib modules import `compiler.*` or `app.*`. In a Git
 project a native build that reaches one of those imports is refused, because
