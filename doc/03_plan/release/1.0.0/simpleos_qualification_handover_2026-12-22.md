@@ -43,7 +43,9 @@ Architecture for every open row, with the owner decisions each one needs:
 The compiler defect that stops the Cosmos ARM32 image has its own design:
 [LLVM 32-bit aggregate slot layout](../../../04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md)
 ([bug](../../../08_tracking/bug/llvm_32bit_target_i64_struct_field_one_word_2026-12-23.md)).
-Both are proposals; nothing in them is implemented or approved.
+Both are proposals and are not approved. Only the parts of the first design that
+need no owner decision have been started: checks that now fail closed, and the
+Thor readiness record below.
 
 ## ARM64 guest result (TODO 1576)
 
@@ -168,6 +170,45 @@ redundant and has been removed. Counts per spec are in
   fixed. Remaining risks:
   `doc/08_tracking/bug/fat32_directory_change_open_risks_2026-12-22.md`.
 - The power-cut matrix still passes 141 of 141 with this driver.
+
+## Thor GPU readiness record (TODO 1578)
+
+Run on 2026-12-23 on the Thor host (aarch64 Linux), base commit `6dcc4d6560d`,
+clang 23. TODO 1578 stays blocked: neither check reached a pass, and neither
+got as far as testing a device.
+
+`check-cuda-device-query-native.shs`, exit 2. The two inputs it needs, the
+native probe and `build/sffi/libsimple_gpu_cuda.so`, are not built on this host,
+so no CUDA device query was executed:
+
+```text
+ERROR — nothing was checked (usage: <probe-bin> <provider.so> [name])
+```
+
+`check-processing-ir-vulkan-break-even.shs`, exit 1. It stopped before device
+admission because `spirv-val` is not installed:
+
+```text
+processing_ir_vulkan_status=unavailable
+processing_ir_vulkan_reason=spirv-val-missing
+```
+
+The Vulkan producer that check had compiled was then run by hand with the
+check's default arguments. This is not a result of the check. Exit 3:
+
+```text
+processing_ir_vulkan_offload_status=fail
+processing_ir_vulkan_offload_reason=physical-vulkan-device-unavailable
+```
+
+No cause is established. To get a device result from both checks, build the CUDA
+probe and provider and install `spirv-val`. If the producer itself fails, the
+Vulkan check exits 1 and prints nothing; the reason is only in
+`producer.out` in its build directory.
+
+These are not hardware evidence for this TODO, and now say so in their output:
+`check-gui-vulkan-window.shs`, `check-gpu-runnable.shs` and
+`check-simpleos-arm64-wm-vulkan-pixel-evidence.shs`.
 
 ## Parallel execution
 
