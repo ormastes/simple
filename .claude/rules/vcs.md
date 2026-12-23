@@ -366,6 +366,54 @@ parent only (an empty diff). Both are fixed:
   visible common ancestor with the base is an `ERROR` (the cut may hide the
   ancestry), never "no base-side parent".
 
+## Release base moved during the required job (2026-12-23)
+
+The last step of the required job, `Refuse a stale release PR merge candidate`,
+used to fail whenever `release/<x.y>` moved between the event and the end of
+the job. Jobs wait 25-60 minutes for a runner and a merge lands every few
+minutes, so nearly every PR failed with all gates green (runs 51328151064,
+51320511909). The rule is unchanged: a verdict never vouches for a merge
+result that was not checked. The step now revalidates instead of refusing,
+through `scripts/check/release-base-revalidate.shs`, read from the **event
+base** (a PR cannot edit the script that admits it; a base without the script
+refuses as before).
+
+When the live tip differs from the checked base, each round fetches the live
+tip, completes the commit graph if the clone is shallow, requires the tip to
+descend from the event base (a rewound or rewritten line is refused), builds
+`git merge-tree --write-tree <live> <head>` and runs, with the gate programs
+of the live tip, on that merge: conflict tree, conflict markers in every file
+the merge changes, **all** SDN seals, todo ids and the todo seal count, bug
+record truncation, tree size against the new base, the stale-snapshot rewind
+scan, traceability, guide links, and every `range` and `ref` row of the live
+tip's local tier (`run-gate-tier.shs` in a private worktree that holds only
+the live tip's `scripts/check`, `scripts/lib` and `config/check`). Gates run
+in parallel; a round took about 30 s in rehearsal. Before round 1 the runner
+must reproduce the tree of GitHub's own merge. The tip is read again after each round; a
+fourth tip after 3 rounds refuses with the old message. Any fetch, merge-tree
+or gate error, a conflict, or "nothing was checked" refuses.
+
+```
+PASS — release base unchanged: candidate <m> was validated on base <sha>
+PASS — release base revalidated: merge of head <h> onto live base <sha> (tree <t>) passed <n> gate(s) in round <r>; the job checked base <b>
+FAIL — <reason>
+Release base changed during validation. Sync the PR and validate the new merge tree.
+```
+
+**What this does not re-run.** Selftests, fixture replays and checks of the
+event itself do not read the base side. The `tree` rows of the local tier DO:
+they read a checkout of the merge, and after a revalidation they were judged
+on merge(event base, head) only. A defect that exists only in the combination
+of the PR with what landed after the event base, and that none of the gates
+above sees, passes; no required check re-judges those rows on the landed tree
+(`release-seals.yml` audits seals only). Closing this needs a second checkout
+of the new merge and the whole trusted tier (about two minutes a round): an
+owner decision. A PR that shrinks a baseline under `scripts/check` is judged
+against the live tip's copy and refused on a moved base. `--selftest` (47
+checks over scratch repositories, including two reseals of one record meeting
+and the workflow step itself) runs in the required job next to
+`release_seal_race_test.shs`.
+
 ## Pre-push guards
 
 **(2026-09-28) Merging main into a stale PR branch no longer trips the 64-commit bound:** `check-push-must-pass.shs` excludes `refs/remotes/<remote>/main` from the conflict-tree union and uses the tip's merge-base with it as the per-ref range base, so only the branch's own commits count; `check-tree-size-push.shs` bands a merge against its closest parent. Missing remote main ⇒ NOTE on stderr and the old range (fail-closed); 65 genuinely new commits still FAIL. **(2026-11-17) Release lines too:** the per-ref base is the closest unique merge-base among remote main and every `refs/remotes/<remote>/release/<x.y>` (conflict-tree union already excluded advertised release tips), so merging an advanced `release/1.0.0` into a release-based PR counts only the branch's own commits (selftest: release-line merge fixture).
