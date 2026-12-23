@@ -56,6 +56,18 @@ and records shared by assignment, by a store or by
 (`SIMPLE_MIR_VERIFY_WARNING_CAP=100000` prints them all);
 `SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
 
+`W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
+elements are of different kinds. A later release refuses them (decision 37):
+
+```simple
+val d = [1, "x", true]          # warning: mixes integer and text
+val d: list = [1, "x", true]    # fine
+```
+
+Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
+beside a value, an integer beside a float, integers of two widths, and two
+different records. The same cap and level switch apply.
+
 ## Level switch
 
 ```

@@ -1,0 +1,71 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# W-ARRAY-MIXED-LITERAL: an array literal without a type mixes kinds
+
+`val d = [1, "x", true]` has no element type. A later release refuses it; until then
+lowering counts it and treats it as a `list` (decision 37, 2026-12-24,
+native_unannotated_mixed_literal_takes_first_element_kind_2026-12-24). It must stay
+silent where the literal is declared, and it must never be an error.
+"""
+
+# @tag: unit, compiler, mir, verify
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val TYPES = "struct P:\n    a: i64\nstruct Q:\n    a: i64\nstruct H:\n    d: list\nenum E:\n    A\n    B(n: i64)\nfn take(d: list) -> i64: d.len()\n"
+
+fn mixed_in(source: text) -> text:
+    """What each warning of `source` says is mixed, plus the errors if any."""
+    val ast = parse_full_frontend(TYPES + source, "m.spl", "m", Logger(level: 0))
+    var hl = HirLowering.with_filename("m.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    for error in ml.errors:
+        # `list` itself is counted as `Any`; that is no error in a build.
+        if error.fatal or not error.message.starts_with("E-MIR-TYPE-Any"):
+            return "error " + error.message
+    var out: [text] = []
+    for advisory in ml.mir_advisories:
+        if advisory.message.starts_with("W-ARRAY-MIXED-LITERAL: array literal mixes "):
+            out.push(advisory.message.replace("W-ARRAY-MIXED-LITERAL: array literal mixes ", "").split(";")[0])
+    out.join(", ")
+
+fn mixed_local(literal: text) -> text:
+    mixed_in("fn main() -> i64:\n    val d = " + literal + "\n    d.len()\n")
+
+describe "W-ARRAY-MIXED-LITERAL":
+    it "names the two kinds, once for a literal":
+        expect(mixed_local("[1, \"x\", true]")).to_equal("integer and text")
+        expect(mixed_local("[true, 1]")).to_equal("bool and integer")
+        expect(mixed_local("[[1, 2], \"x\"]")).to_equal("array and text")
+        expect(mixed_local("[P(a: 1), 5]")).to_equal("`P` and integer")
+        expect(mixed_local("[nil, 1, \"x\"]")).to_equal("integer and text")
+
+    it "is silent for what is one kind":
+        expect(mixed_local("[1, 2, 3]")).to_equal("")
+        expect(mixed_local("[1, 2.5]")).to_equal("")
+        expect(mixed_local("[1, nil]")).to_equal("")
+        expect(mixed_local("[\"a\", nil, \"b\"]")).to_equal("")
+        expect(mixed_local("[E.A, E.B(4)]")).to_equal("")
+        expect(mixed_local("[P(a: 1), Q(a: 2)]")).to_equal("")
+        expect(mixed_local("[[1], [2, 3]]")).to_equal("")
+        expect(mixed_local("[(1, \"a\"), (2, \"b\")]")).to_equal("")
+
+    it "is silent where the literal is declared a list":
+        expect(mixed_in("fn main() -> i64:\n    val d: list = [1, \"x\"]\n    d.len()\n")).to_equal("")
+        expect(mixed_in("fn main() -> i64:\n    val d: list = [[1, \"x\"], true]\n    d.len()\n")).to_equal("")
+        expect(mixed_in("fn main() -> i64: take([1, \"x\"])\n")).to_equal("")
+        expect(mixed_in("fn main() -> i64:\n    val h = H(d: [1, \"x\"])\n    h.d.len()\n")).to_equal("")
+        expect(mixed_in("fn made() -> list: [1, \"x\"]\nfn main() -> i64: made().len()\n")).to_equal("")
+        expect(mixed_in("fn made() -> list:\n    return [1, \"x\"]\nfn main() -> i64: made().len()\n")).to_equal("")
+        expect(mixed_in("fn made(d: list = [1, \"x\"]) -> i64: d.len()\nfn main() -> i64: made()\n")).to_equal("")
+        expect(mixed_in("fn main() -> i64:\n    var d: list = [1]\n    d = [1, \"x\"]\n    d.len()\n")).to_equal("")
+        expect(mixed_in("fn main() -> i64:\n    var d: list = []\n    d.push([1, \"x\"])\n    d.len()\n")).to_equal("")
+        expect(mixed_in("fn main() -> i64:\n    var h = H(d: [1])\n    h.d = [1, \"x\"]\n    h.d.len()\n")).to_equal("")
