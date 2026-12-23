@@ -23,3 +23,12 @@ The self-hosted interpreter was measured by review 94, the same on release 2f27e
 For a bool native code stops in an integer place while both interpreters return `true`: one of the two has to change, and the rule for
 floats says it is the interpreters.
 By the owner's decision of 2026-11-24 a float in an integer place is a type error.
+
+## Repaired: the result of a function
+
+The self-hosted interpreter stops when a function that declares an integer, a float or a bool returns another kind, from its tail or an early `return`:
+`'whole' is declared to return i64, but its result is of another kind`. A char, Unit and an opaque pointer pass as before.
+Spec: `test/01_unit/compiler/backend/interpreter_scalar_return_kind_spec.spl`.
+
+Still open: a binding with a declared type, a parameter, a field, `s = d[0]` and `s += e` in the self-hosted interpreter; every place in the seed
+(only nil is refused in a result).
