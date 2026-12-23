@@ -74,3 +74,22 @@ The rule "does this target link the hosted runtime" is written twice, and a new 
 host; bare metal is not hosted). They are not shared, because one gets an OS name and the other a triple.
 
 Missing: a native run from a self-hosted compiler that contains the change.
+
+## rc.78 cannot build a spec file natively
+
+A `*_spec.spl` with `std.spec` stops in `native-build`: "cannot materialize lambda for its declared function slot" for
+every block given to `describe` and `it`, and "unresolved method call: to_equal". So a native claim needs a plain
+program. A spec can build and run one with the compiler in `SIMPLE_NATIVE_COMPILER`.
+
+## gzip_untyped_reader_byte_array_text_dispatch_2026_10_21: closed
+
+The interpreter was always right, so the defect needs a native check. `erased_byte_reader_native_spec.spl` passes 1/1
+with rc.78 (LLVM): bytes 139 and 255, nil -1, text 139, integer 139. `erased_element_to_int_dispatch_spec.spl` checks
+the lowering and passes 13/13 on the seed.
+
+## phase2_runner_empty_limit_classification_2026_10_28: closed
+
+`result_tuple_match_native_spec.spl` passes 1/1 with rc.78 (LLVM). It has the two original shapes, `case Ok((run,
+path))` with assigning and with returning arms. `check-native-scoped-result.shs` passes nine cases with a fixture
+built by rc.78. `result_tuple_record_text_spec.spl` checks the lowering and passes 1/1 on the seed. Not run again: the
+Phase 3 compile failure of 2026-11-07 on Windows.

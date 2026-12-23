@@ -1,7 +1,7 @@
 # Native runner reports a resource limit with an empty limit kind
 
 Canonical ID: `phase2_runner_empty_limit_classification_2026_10_28`
-Status: OPEN; authoritative DB reconciliation pending.
+**Status:** CLOSED (2026-12-23). The original tuple pattern keeps every field in a program built by rc.78.
 Owner: native test-runner result transport/classification; cached phase2 compiler.
 
 After the linked resource-scope shell-name workaround at `75a52c487ae`,
@@ -123,3 +123,11 @@ Root cause in source: wrapper match `case Ok((run, path))` on a tuple with a tex
 - **Classification:** `ROOT-FIXED+RETIRED` for `test/fixtures/test_runner_scoped_result/main.spl:19`.
 - Batch E9 (`a2312dfc0fb`) already retired both `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl` sites to `val (scoped_child, evidence_path) = match invocation:`.
 - Updated `test/fixtures/test_runner_scoped_result/main.spl` to use the matching `val (scoped_child, evidence_path) = match invocation:` destructuring (removing `invocation_pair` and `# @workaround`) so the manual `scripts/check/check-native-scoped-result.shs` fixture matches production `test_runner_execute.spl`. Verified clean HIR/MIR/LLVM lowering (`hir=0 mir=0 llvm=0 void=0`) of the destructured `Result<(Run, text), text>` pattern in `test/01_unit/compiler/wa_w2_lane3_fixtures_audit_spec.spl`.
+
+## 2026-12-23: the original form is right in native code
+
+rc.78 (pure-Simple Stage 2, linux aarch64, LLVM) builds and runs both original shapes: `case Ok((run, path))` with
+arms that assign (`wrunner_tm3`) and with arms that return (`wrunner_tm2`). Every field is right for exit 0 and 7, and
+the `Err` arm works. `test/02_integration/compiler/backend/result_tuple_match_native_spec.spl` checks it.
+`check-native-scoped-result.shs` passes its nine cases with a fixture built by the same compiler. The Phase 3 compile
+failure of 2026-11-07 was seen on Windows and was not run again there.
