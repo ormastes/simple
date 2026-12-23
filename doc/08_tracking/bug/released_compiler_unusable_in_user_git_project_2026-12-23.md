@@ -52,7 +52,9 @@ The package is a second source authority with the same checks, not an exemption
 - "Has its own stdlib" means `src/lib/common/string_core.spl` exists, because
   `src/lib` is an ordinary directory name in user projects. A project with an
   unrelated `src/lib` uses its own modules first and the package for the rest;
-  package modules never resolve into the project. A partial copy of the stdlib
+  package modules resolve each other inside the package. Explicit source roots
+  come first for every importer, though: with `--source src/lib` a project's
+  `std.X` replaces the package's, for package modules too. A partial copy of the stdlib
   without that file therefore builds as a mix, with the package recorded.
 - The coordinator pins package root and digest in the closure request (wire v3);
   workers verify the pin and never choose a package from the environment. A

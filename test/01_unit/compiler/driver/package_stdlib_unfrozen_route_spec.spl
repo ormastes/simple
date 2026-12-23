@@ -16,11 +16,12 @@ use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.io_runtime.{dir_create_all, file_write, file_read, getpid}
 use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
 use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
-use app.io._CliCompile.native_build_closure.{_native_build_entry_closure}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, native_build_package_source_error_v1}
 use compiler.driver.driver_build.package_stdlib_authority_v1.*
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_source_pipeline_loading.*
-use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release}
+use compiler.driver.driver_entry_closure_core.{driver_entry_scan_cache_release,
+    driver_entry_sync_resolver_cwd_v1, _driver_resolve_entry_import}
 use compiler.common.driver_core_modes.{CompileMode}
 use compiler.common.driver_compile_options.{driver_core_compile_options_default}
 
@@ -39,31 +40,48 @@ fn fixture(label: text) -> text:
         "simple-stdlib-inventory/1\nsrc/lib/common/string_core.spl|sha256_{sha256_text(content)}|{content.byte_len()}\n")
     root
 
-# The closure walk in a directory without version control, as `compile --source`.
-fn walk(root: text) -> [text]:
-    val home = env_cwd_raw()
+# The runner turns MC/DC on; its probe owner is not in these projects and would
+# stop every walk before it reaches the package.
+fn enter(root: text, request: text) -> text:
+    val mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+    env_set("SIMPLE_MCDC_MODE", "")
     env_set("SIMPLE_ASSET_ROOT", root)
-    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")
+    env_set("SIMPLE_PARSE_CLOSURE_REQUEST", request)
     env_set_cwd_raw(root + "-project")
-    val paths = _native_build_entry_closure("src/main.spl", ["src"], "")
+    mcdc
+
+fn leave(home: text, mcdc: text):
     env_set_cwd_raw(home)
-    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "")
+    env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
     env_set("SIMPLE_ASSET_ROOT", "")
+    env_set("SIMPLE_MCDC_MODE", mcdc)
+
+# The closure walk in a directory without version control, as `compile --source`.
+fn walk(root: text, request: text = "") -> [text]:
+    val home = env_cwd_raw()
+    val mcdc = enter(root, request)
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "1")
+    val paths = _native_build_entry_closure("src/main.spl", ["src"], "")
+    env_set("SIMPLE_SCV_FREEZE_FALLBACK", "")
+    leave(home, mcdc)
     paths
 
-fn load(root: text, paths: [text]) -> text:
+# A refused walk returns no paths; the reason is what its package check says.
+fn refusal(root: text) -> text:
+    val paths = walk(root)
+    if paths.len() != 0: "walked {paths.len()}" else: native_build_package_source_error_v1(root + MODULE)
+
+fn load(root: text, paths: [text], request: text = "") -> text:
     val home = env_cwd_raw()
     var options = driver_core_compile_options_default()
     options.mode = CompileMode.Aot
     options.input_files = paths
-    env_set("SIMPLE_ASSET_ROOT", root)
-    env_set_cwd_raw(root + "-project")
+    val mcdc = enter(root, request)
     driver_entry_scan_cache_release()
     var driver = CompilerDriver.create(options)
     val (ctx, ok) = driver.load_sources_impl(nil)
-    env_set_cwd_raw(home)
-    env_set("SIMPLE_ASSET_ROOT", "")
-    if ok: "ok" else: ctx.errors.join("; ")
+    leave(home, mcdc)
+    if ok: "ok {ctx.source_paths_owner.len()}" else: ctx.errors.join("; ")
 
 describe "a native build without a closure request":
     it "admits listed package files":
@@ -71,27 +89,50 @@ describe "a native build without a closure request":
         val paths = walk(root)
         expect(paths.len()).to_equal(2)
         expect(paths[1]).to_equal(root + MODULE)
-        expect(load(root, paths)).to_equal("ok")
+        expect(load(root, paths)).to_equal("ok 2")
 
     it "refuses changed files, unlisted policies and packages without an inventory":
-        val changed = fixture("changed")
-        file_write(changed + MODULE, "pub fn len2() -> i64:\n    3\n")
-        expect(walk(changed).len()).to_equal(0)
-        val policy = fixture("policy")
-        file_write(policy + "/src/lib/common/__init__.spl", "pub mod string_core\n")
-        expect(walk(policy).len()).to_equal(0)
+        val root = fixture("refused")
+        expect(walk(root).len()).to_equal(2)
+        file_write(root + "/src/lib/common/__init__.spl", "pub mod string_core\n")
+        expect(refusal(root)).to_equal("package-policy-not-listed: " + root + "/src/lib/common/__init__.spl")
+        process_run("rm", [root + "/src/lib/common/__init__.spl"])
+        expect(walk(root).len()).to_equal(2)
+        file_write(root + MODULE, "pub fn len2() -> i64:\n    3\n")
+        expect(refusal(root)).to_equal("package-source-changed: " + root + MODULE)
         val old = fixture("old")
+        val paths = walk(old)
+        expect(paths.len()).to_equal(2)
         process_run("rm", [old + "/STDLIB_INVENTORY"])
-        expect(walk(old).len()).to_equal(0)
+        package_stdlib_prepare_v1("")
+        expect(refusal(old)).to_start_with("package-stdlib-inventory-missing: " + old)
+        expect(load(old, paths)).to_start_with("package-stdlib-inventory-missing: " + old)
 
     it "refuses bytes or policies changed between the walk and the load":
         val changed = fixture("late")
         val paths = walk(changed)
         expect(paths.len()).to_equal(2)
+        expect(load(changed, paths)).to_equal("ok 2")
         file_write(changed + MODULE, "pub fn len2() -> i64:\n    3\n")
-        expect(load(changed, paths)).to_contain("package-source-changed: ")
+        expect(load(changed, paths)).to_equal("package-source-changed: " + changed + MODULE)
         val policy = fixture("late-policy")
         val admitted = walk(policy)
         expect(admitted.len()).to_equal(2)
         file_write(policy + "/src/lib/common/__init__.spl", "pub mod string_core\n")
-        expect(load(policy, admitted)).to_contain("package-policy-not-listed: ")
+        expect(load(policy, admitted)).to_equal("package-policy-not-listed: " + policy + "/src/lib/common/__init__.spl")
+
+    it "never takes the package from the environment under an unopened request":
+        val root = fixture("bogus")
+        expect(walk(root).len()).to_equal(2)
+        file_write(root + MODULE, "pub fn len2() -> i64:\n    3\n")
+        # As in a new process: nothing chosen or loaded yet.
+        package_stdlib_prepare_v1("")
+        expect(walk(root, "/bogus.v1").len()).to_equal(0)
+        # The walk stopped at an unresolved import, not at an unrelated check.
+        val home = env_cwd_raw()
+        val mcdc = enter(root, "/bogus.v1")
+        driver_entry_sync_resolver_cwd_v1()
+        val found = _driver_resolve_entry_import("std.common.string_core", "src")
+        leave(home, mcdc)
+        expect(found).to_equal("")
+        expect(package_stdlib_root_v1()).to_equal("")
