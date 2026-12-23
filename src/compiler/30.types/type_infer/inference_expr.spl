@@ -479,6 +479,50 @@ impl HmInferContext:
             case FloatLexeme(_, None): 2
             case _: 0
 
+    fn array_literal_class(e: HirExpr) -> i64:
+        """The literal class of an array made of plain literals only: 1 integer,
+        2 float, 3 empty, 0 anything else. Looks at the value of a block and
+        of each arm of a match."""
+        match e.kind:
+            case ArrayRepeat(fill, _, _): self.array_fill_literal_class(fill)
+            case ArrayLit(elems, _):
+                var joined = 3
+                for elem in elems:
+                    joined = self.array_literal_class_join(joined, self.array_fill_literal_class(elem))
+                joined
+            case Block(block): self.array_literal_block_class(block)
+            case MatchCase(_, arms):
+                var joined = 3
+                for arm in arms:
+                    joined = self.array_literal_class_join(joined, self.array_literal_block_class(arm.body))
+                if arms.len() > 0: joined else: 0
+            # A match on text reaches inference as a chain of tests.
+            case If(_, then_, else_):
+                if val other = else_:
+                    return self.array_literal_class_join(self.array_literal_block_class(then_), self.array_literal_block_class(other))
+                0
+            case IfChain(arms, else_):
+                if val other = else_:
+                    var joined = self.array_literal_block_class(other)
+                    for arm in arms:
+                        joined = self.array_literal_class_join(joined, self.array_literal_block_class(arm.then_))
+                    return joined
+                0
+            case _: 0
+
+    fn array_literal_block_class(block: HirBlock) -> i64:
+        if block.has: self.array_literal_class(block.value) else: 0
+
+    fn array_literal_class_join(left: i64, right: i64) -> i64:
+        if left == 0 or right == 0: 0
+        elif left == 3: right
+        elif right == 3 or left == right: left
+        else: 0
+
+    me array_literal_takes_declared(e: HirExpr, declared: HirType) -> bool:
+        val literal_class = self.array_literal_class(e)
+        (literal_class == 1 and self.array_declares_number_elements(declared, false)) or (literal_class == 2 and self.array_declares_number_elements(declared, true))
+
     me array_declares_number_elements(declared: HirType, float_only: bool) -> bool:
         val d: HirType = self.resolve(declared)
         val name = match d.kind:
@@ -559,9 +603,11 @@ impl HmInferContext:
                 # `val a: [u8] = [0; 4]`: the fill is a plain integer literal and
                 # takes the declared number type, as in `[0, 0, 0, 0]`.
                 # A float fill (`val a: [f32] = [0.0; 4]`) takes a declared float type.
+                # Plain literals in return position (`fn f() -> [u8]: [200, 7]`,
+                # also as the arms of a match) take it the same way.
                 val literal_fill = match expr.kind:
                     case ArrayRepeat(fill, _, _): self.array_fill_literal_class(fill)
-                    case _: 0
+                    case _: if cross_site == "return": self.array_literal_class(expr) else: 0
                 if literal_fill == 1 and self.array_declares_number_elements(expected, false):
                     return Ok(())
                 if literal_fill == 2 and self.array_declares_number_elements(expected, true):
@@ -879,6 +925,8 @@ impl HmInferContext:
                                         # enclosing body-vs-return-type
                                         # subsume stays silent after this
                                         # diagnostic.
+                                        Ok(declared)
+                                    elif self.array_literal_takes_declared(v, declared):
                                         Ok(declared)
                                     elif self.report_array_elem_crossing("return", v.span, value_ty, declared):
                                         Ok(declared)
