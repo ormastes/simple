@@ -1,0 +1,458 @@
+#![allow(primitive_api)] # interface fixed by plan section 4.3: a check answers bool, and Argon2id costs are the RFC 9106 integers m, t and p
+# Shared account store: one format and one password verifier for sshd, ftpd and ssod.
+#
+# Pure: parsing, Argon2id verification and key lookup only. The caller owns file
+# I/O and must refuse a store that is not owner-only (0600) or has no records.
+#
+# Every verifier uses the one profile below. A record with other parameters is
+# refused at parse time, so an edited file can neither weaken the hash nor force
+# a huge allocation, and every login attempt costs the same.
+
+use std.common.crypto.argon2.{Argon2Cost, Argon2Lanes, Argon2MemoryKib, Argon2Passes, Argon2Status, Argon2Workspace}
+use std.common.crypto.argon2.{argon2id_bytes, argon2id_hash_with, argon2id_workspace}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
+use std.common.jwt.encode.{base64url_decode_to_bytes, base64url_encode_bytes}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub struct AccountRecord:
+    name: text
+    password_verifier: text
+    authorized_keys: [[u8]]
+    home: text
+    roles: [text]
+    disabled: bool
+
+pub struct AccountStore:
+    records: [AccountRecord]
+
+# Argon2id cost. `account_kdf_profile` is the only one product code reaches.
+pub struct AccountKdfProfile:
+    m_cost_kib: i64
+    t_cost: i64
+    parallelism: i64
+
+pub fn account_kdf_profile() -> AccountKdfProfile:
+    AccountKdfProfile(m_cost_kib: 65536, t_cost: 3, parallelism: 4)
+
+val _SALT_LEN: i64 = 16
+val _HASH_LEN: i64 = 32
+val _MAX_PASSWORD_LEN: i64 = 1024
+val _MAX_KEY_BLOB_LEN: i64 = 16384
+
+fn _profile_tag(profile: AccountKdfProfile) -> text:
+    "m={profile.m_cost_kib},t={profile.t_cost},p={profile.parallelism}"
+
+fn _derive(password: [u8], salt: [u8], profile: AccountKdfProfile) -> [u8]:
+    argon2id_bytes(password, salt, profile.t_cost, profile.m_cost_kib, profile.parallelism, _HASH_LEN)
+
+fn _password_len_ok(password: [u8]) -> bool:
+    password.len() as i64 > 0 and password.len() as i64 <= _MAX_PASSWORD_LEN
+
+fn _verifier_with(password: [u8], salt: [u8], profile: AccountKdfProfile) -> text:
+    if not _password_len_ok(password) or salt.len() as i64 != _SALT_LEN:
+        return ""
+    var hash = _derive(password, salt, profile)
+    val complete = hash.len() as i64 == _HASH_LEN
+    val encoded = if complete: base64url_encode_bytes(hash) else: ""
+    if not _wiped(hash) or not complete:
+        return ""
+    "argon2id$" + _profile_tag(profile) + "$" + base64url_encode_bytes(salt) + "$" + encoded
+
+# True when every byte was overwritten (a volatile fill) and reads back as zero.
+# secure_zero_u8_slots does the same, but allocates a report.
+fn _wiped(mut secret: [u8]) -> bool:
+    val count = secret.len() as i64
+    if count == 0:
+        return true
+    val written = secret.fill_span(0, count, 0u8)
+    var left: i64 = 0
+    var i: i64 = 0
+    while i < count:
+        left = left | (secret[i] as i64)
+        i = i + 1
+    written == count and left == 0
+
+# Compares two tags and overwrites both, whatever the outcome. A tag that could
+# not be overwritten does not match.
+fn _match_and_wipe(mut actual: [u8], mut expected: [u8]) -> bool:
+    val matches = constant_time_compare_bytes(actual, expected)
+    val actual_gone = _wiped(actual)
+    val expected_gone = _wiped(expected)
+    matches and actual_gone and expected_gone
+
+# Decode only the canonical spelling: the lenient decoder drops foreign bytes.
+fn _decode_exact(encoded: text) -> [u8]:
+    val raw = base64url_decode_to_bytes(encoded)
+    if base64url_encode_bytes(raw) != encoded:
+        return []
+    raw
+
+fn _sextet(byte: i64) -> i64:
+    if byte >= 65 and byte <= 90: return byte - 65
+    if byte >= 97 and byte <= 122: return byte - 71
+    if byte >= 48 and byte <= 57: return byte + 4
+    if byte == 45: return 62
+    if byte == 95: return 63
+    return -1
+
+# Decodes base64url that fills `out` exactly, from encoded[at..], without heap
+# use. False for a foreign byte, or a spelling that the encoder does not produce.
+# The caller has checked that the text is long enough.
+fn _decode_into(encoded: text, at: i64, mut out: [u8]) -> bool:
+    val size = out.len() as i64
+    val letters = _encoded_len(size)
+    var good = true
+    var bits: i64 = 0
+    var held: i64 = 0
+    var done: i64 = 0
+    var i: i64 = 0
+    while i < letters:
+        val sextet = _sextet(encoded.byte_at(at + i) as i64)
+        if sextet < 0:
+            good = false
+        held = ((held & 255) << 6) | (sextet & 63)
+        bits = bits + 6
+        if bits >= 8 and done < size:
+            bits = bits - 8
+            out[done] = ((held >> bits) & 255).to_u8()
+            done = done + 1
+        i = i + 1
+    good and (held & ((1 << bits) - 1)) == 0
+
+fn _encoded_len(size: i64) -> i64:
+    (size * 8 + 5) / 6
+
+# "argon2id$<profile>$<salt>$<tag>" with this profile, decoded into `salt` and
+# `tag`. False, with both zeroed, for everything else.
+fn _read_verifier(verifier: text, prefix: text, mut salt: [u8], mut tag: [u8]) -> bool:
+    val salt_at = prefix.byte_len()
+    val tag_at = salt_at + _encoded_len(_SALT_LEN) + 1
+    # The length first: reading past the end is not an error in native code.
+    var good = verifier.byte_len() == tag_at + _encoded_len(_HASH_LEN) and verifier.starts_with(prefix)
+    if good:
+        good = verifier.byte_at(tag_at - 1) as i64 == 36 and _decode_into(verifier, salt_at, salt) and _decode_into(verifier, tag_at, tag)
+    if not good:
+        _wiped(salt)
+        _wiped(tag)
+    good
+
+fn _verifier_prefix(profile: AccountKdfProfile) -> text:
+    "argon2id$" + _profile_tag(profile) + "$"
+
+fn _verifier_ok(verifier: text, prefix: text) -> bool:
+    var salt = _zero_bytes(_SALT_LEN)
+    var tag = _zero_bytes(_HASH_LEN)
+    val good = _read_verifier(verifier, prefix, salt, tag)
+    _wiped(tag) and good
+
+val _MIN_PASSWORD_CHARACTERS: i64 = 12
+
+# For every place where a password is set, so that ssh, ftp and ssod refuse the
+# same ones. Err says what is wrong and never repeats the password. An existing
+# verifier is not judged. A name of one or two letters is not looked for.
+pub fn account_new_password_verifier(name: text, password: [u8], salt: [u8]) -> Result<text, text>:
+    if name == "":
+        return Err("the account name is missing")
+    var characters: i64 = 0
+    for byte in password:
+        # Not the later bytes of a UTF-8 character.
+        if byte < 128u8 or byte >= 192u8:
+            characters = characters + 1
+    if characters < _MIN_PASSWORD_CHARACTERS:
+        return Err("the password must have at least 12 characters")
+    if name.byte_len() >= 3 and _contains_name(password, name.bytes()):
+        return Err("the password must not contain the account name")
+    val made = account_password_verifier_new(password, salt)
+    if made == "": Err("the password must have at most 1024 bytes, and the salt 16") else: Ok(made)
+
+fn _contains_name(password: [u8], name: [u8]) -> bool:
+    val last: i64 = password.len() as i64 - name.len() as i64
+    var start: i64 = 0
+    while start <= last:
+        var i: i64 = 0
+        while i < name.len() as i64 and _lower(password[start + i]) == _lower(name[i]):
+            i = i + 1
+        if i == name.len() as i64:
+            return true
+        start = start + 1
+    false
+
+fn _lower(byte: u8) -> u8:
+    if byte >= 65u8 and byte <= 90u8: byte + 32u8 else: byte
+
+# Does not judge the password; see account_new_password_verifier.
+# "" when the password is empty or over 1024 bytes, or the salt is not 16 bytes.
+# "" is the "no password" verifier, which never matches. The salt must come from
+# the OS CSPRNG.
+pub fn account_password_verifier_new(password: [u8], salt: [u8]) -> text:
+    _verifier_with(password, salt, account_kdf_profile())
+
+fn _zero_bytes(count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(0u8)
+        i = i + 1
+    out
+
+# The salt and tag to check `name` against, all zero when there are none.
+# False when no password can log this name in.
+fn _find_verifier(store: AccountStore, name: text, prefix: text, mut salt: [u8], mut tag: [u8]) -> bool:
+    _wiped(salt)
+    _wiped(tag)
+    var usable = false
+    var i = 0
+    while i < store.records.len():
+        if store.records[i].name == name:
+            usable = _read_verifier(store.records[i].password_verifier, prefix, salt, tag) and not store.records[i].disabled
+        i = i + 1
+    usable
+
+fn _verify_with(store: AccountStore, name: text, password: [u8], profile: AccountKdfProfile) -> bool:
+    var salt = _zero_bytes(_SALT_LEN)
+    var expected = _zero_bytes(_HASH_LEN)
+    val usable = _find_verifier(store, name, _verifier_prefix(profile), salt, expected)
+    val length_ok = _password_len_ok(password)
+    # The password itself stays with the caller: no copy is made here.
+    var actual = if length_ok: _derive(password, salt, profile) else: _derive(_zero_bytes(1), salt, profile)
+    val matches = _match_and_wipe(actual, expected)
+    matches and usable and length_ok
+
+# One full Argon2id computation whether or not the account exists, is disabled
+# or has a password.
+pub fn account_verify_password(store: AccountStore, name: text, password: [u8]) -> bool:
+    _verify_with(store, name, password, account_kdf_profile())
+
+# All the memory of a password check: 64 MiB and three small buffers. A server
+# makes one at its start and checks one password at a time with it.
+pub class AccountPasswordWorkspace:
+    busy: bool
+    argon: Argon2Workspace
+    cost: Argon2Cost
+    prefix: text
+    salt: [u8]
+    actual: [u8]
+    expected: [u8]
+    blank: [u8]
+    none: [u8]
+
+    # True while a check runs on it. A check would then answer false without
+    # computing, which a caller must not count as a wrong password.
+    pub fn in_use() -> bool:
+        self.busy or self.argon.busy
+
+fn _password_workspace(profile: AccountKdfProfile) -> Option<AccountPasswordWorkspace>:
+    val cost = Argon2Cost(passes: Argon2Passes(value: profile.t_cost), memory: Argon2MemoryKib(value: profile.m_cost_kib),
+        lanes: Argon2Lanes(value: profile.parallelism))
+    match argon2id_workspace(cost):
+        case Some(argon):
+            Some(AccountPasswordWorkspace(busy: false, argon: argon, cost: cost, prefix: _verifier_prefix(profile), salt: _zero_bytes(_SALT_LEN),
+                actual: _zero_bytes(_HASH_LEN), expected: _zero_bytes(_HASH_LEN), blank: _zero_bytes(1), none: []))
+        case None: None
+
+pub fn account_password_workspace() -> Option<AccountPasswordWorkspace>:
+    _password_workspace(account_kdf_profile())
+
+# account_verify_password without heap use. False also when the workspace is in
+# use; then, and only then, nothing is computed.
+pub fn account_verify_password_with(ws: AccountPasswordWorkspace, store: AccountStore, name: text, password: [u8]) -> bool:
+    if ws.in_use():
+        return false
+    # Before the buffers are written, and until they are wiped.
+    ws.busy = true
+    val usable = _find_verifier(store, name, ws.prefix, ws.salt, ws.expected)
+    val length_ok = _password_len_ok(password)
+    val status = if length_ok:
+        argon2id_hash_with(ws.argon, ws.cost, password, ws.salt, ws.none, ws.none, ws.actual)
+    else:
+        argon2id_hash_with(ws.argon, ws.cost, ws.blank, ws.salt, ws.none, ws.none, ws.actual)
+    val hashed = match status:
+        case Argon2Status.Hashed: true
+        case _: false
+    val matches = _match_and_wipe(ws.actual, ws.expected)
+    ws.busy = false
+    matches and usable and length_ok and hashed
+
+# Accounts whose verifier this build cannot check, for example one made with
+# another cost: no password logs them in, and a check of one takes as long as any
+# other. account_store_parse refuses a file that has one and names the account;
+# this is for stores that are made in another way.
+pub fn account_unusable_verifier_count(store: AccountStore) -> i64:
+    val prefix = _verifier_prefix(account_kdf_profile())
+    var count: i64 = 0
+    for record in store.records:
+        if record.password_verifier != "" and not _verifier_ok(record.password_verifier, prefix):
+            count = count + 1
+    count
+
+pub fn account_find(store: AccountStore, name: text) -> AccountRecord?:
+    for record in store.records:
+        if record.name == name:
+            return Some(record)
+    None
+
+pub fn account_key_authorized(store: AccountStore, name: text, key_blob: [u8]) -> bool:
+    if key_blob.len() as i64 == 0:
+        return false
+    var authorized = false
+    for record in store.records:
+        if record.name == name and not record.disabled:
+            for key in record.authorized_keys:
+                if constant_time_compare_bytes(key, key_blob):
+                    authorized = true
+    authorized
+
+fn _identifier_ok(value: text) -> bool:
+    if value.byte_len() == 0 or value.byte_len() > 64:
+        return false
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i) as i64
+        val alnum = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+        val inner = b == 45 or b == 46
+        if not alnum and not (inner and i > 0):
+            return false
+        i = i + 1
+    true
+
+# A jail root: absolute, normalised, no control bytes.
+fn _home_ok(home: text) -> bool:
+    if not home.starts_with("/") or home.byte_len() > 4096:
+        return false
+    if home == "/":
+        return true
+    var i = 0
+    while i < home.byte_len():
+        val b = home.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    val segments = home.split("/")
+    var s = 1
+    while s < segments.len():
+        if segments[s] == "" or segments[s] == "." or segments[s] == "..":
+            return false
+        s = s + 1
+    true
+
+fn _text_field(fields: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not fields.contains_key(key):
+        return Err("account field '{key}' is missing")
+    match fields[key]:
+        case String(value): Ok(value)
+        case _: Err("account field '{key}' must be text")
+
+fn _text_list_field(fields: Dict<text, SdnValue>, key: text) -> Result<[text], text>:
+    if not fields.contains_key(key):
+        return Err("account field '{key}' is missing")
+    var out: [text] = []
+    match fields[key]:
+        case Array(items):
+            for item in items:
+                match item:
+                    case String(value): out.push(value)
+                    case _: return Err("account field '{key}' must be a list of text")
+        case _: return Err("account field '{key}' must be a list of text")
+    Ok(out)
+
+fn _bool_field(fields: Dict<text, SdnValue>, key: text) -> Result<bool, text>:
+    if not fields.contains_key(key):
+        return Err("account field '{key}' is missing")
+    match fields[key]:
+        case Bool(value): Ok(value)
+        case _: Err("account field '{key}' must be true or false")
+
+fn _record_from(fields: Dict<text, SdnValue>, profile: AccountKdfProfile) -> Result<AccountRecord, text>:
+    for key in fields.keys():
+        if not ["name", "password_verifier", "authorized_keys", "home", "roles", "disabled"].contains(key):
+            return Err("unknown account field '{key}'")
+    val name = _text_field(fields, "name")?
+    if not _identifier_ok(name):
+        return Err("invalid account name")
+    val verifier = _text_field(fields, "password_verifier")?
+    if verifier != "" and not _verifier_ok(verifier, _verifier_prefix(profile)):
+        return Err("account '{name}' has an invalid password verifier")
+    val home = _text_field(fields, "home")?
+    if not _home_ok(home):
+        return Err("account '{name}' needs a normalised absolute home")
+    val roles = _text_list_field(fields, "roles")?
+    for role in roles:
+        if not _identifier_ok(role):
+            return Err("account '{name}' has an invalid role")
+    var keys: [[u8]] = []
+    for encoded in _text_list_field(fields, "authorized_keys")?:
+        val blob = _decode_exact(encoded)
+        if blob.len() as i64 == 0 or blob.len() as i64 > _MAX_KEY_BLOB_LEN:
+            return Err("account '{name}' has an invalid authorized key")
+        keys.push(blob)
+    val disabled = _bool_field(fields, "disabled")?
+    Ok(AccountRecord(name: name, password_verifier: verifier, authorized_keys: keys,
+        home: home, roles: roles, disabled: disabled))
+
+fn _parse_with(sdn: text, profile: AccountKdfProfile) -> Result<AccountStore, text>:
+    val document = match sdn_parse_strict_v1(sdn, sdn_strict_limits_v1()):
+        case Ok(parsed): parsed
+        case Err(issue): return Err("account store is not valid SDN at line {issue.line}: {issue.code}")
+    val root = match document.value:
+        case Dict(fields): fields
+        case _: return Err("account store root must be a mapping")
+    for key in root.keys():
+        if key != "version" and key != "accounts":
+            return Err("unknown account store field '{key}'")
+    if not root.contains_key("version") or not root.contains_key("accounts"):
+        return Err("account store needs version and accounts")
+    val version = match root["version"]:
+        case Int(value): value
+        case _: 0
+    if version != 1:
+        return Err("unsupported account store version")
+    val items = match root["accounts"]:
+        case Array(values): values
+        case _: return Err("accounts must be a list")
+    var records: [AccountRecord] = []
+    for item in items:
+        val fields = match item:
+            case Dict(values): values
+            case _: return Err("each account must be a mapping")
+        val record = _record_from(fields, profile)?
+        for existing in records:
+            if existing.name == record.name:
+                return Err("duplicate account '{record.name}'")
+        records.push(record)
+    Ok(AccountStore(records: records))
+
+pub fn account_store_parse(sdn: text) -> Result<AccountStore, text>:
+    _parse_with(sdn, account_kdf_profile())
+
+fn _text_values(items: [text]) -> SdnValue:
+    var out: [SdnValue] = []
+    for item in items:
+        out.push(SdnValue.String(item))
+    SdnValue.Array(out)
+
+pub fn account_store_render(store: AccountStore) -> text:
+    var accounts: [SdnValue] = []
+    for record in store.records:
+        var keys: [text] = []
+        for key in record.authorized_keys:
+            keys.push(base64url_encode_bytes(key))
+        var fields: Dict<text, SdnValue> = {}
+        fields["name"] = SdnValue.String(record.name)
+        fields["password_verifier"] = SdnValue.String(record.password_verifier)
+        fields["authorized_keys"] = _text_values(keys)
+        fields["home"] = SdnValue.String(record.home)
+        fields["roles"] = _text_values(record.roles)
+        fields["disabled"] = SdnValue.Bool(record.disabled)
+        accounts.push(SdnValue.Dict(fields))
+    var root: Dict<text, SdnValue> = {}
+    root["version"] = SdnValue.Int(1)
+    root["accounts"] = SdnValue.Array(accounts)
+    sdn_encode_canonical(SdnValue.Dict(root)) + "\n"
+
+export AccountRecord, AccountStore, AccountKdfProfile
+export account_kdf_profile, account_store_parse, account_store_render, account_find
+export account_new_password_verifier, account_password_verifier_new, account_verify_password, account_key_authorized
+export AccountPasswordWorkspace, account_password_workspace, account_verify_password_with, account_unusable_verifier_count

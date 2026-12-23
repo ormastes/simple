@@ -27,3 +27,13 @@ two self-hosted lanes differ there now. The interpreter is right.
 
 Earlier text of this record and of that row called the native result 44 for the one-level cases. That was measured
 with an indexed read.
+
+## 2026-12-23: slots with a declared element type are repaired
+
+Array, tuple and dict literals, repeats, nested arrays, `push`, `append`, `insert`, `set`, index and whole assignment,
+arguments, fields, results, branch arms and module variables now wrap. Spec:
+`test/01_unit/compiler/mir/container_narrow_int_element_native_repro_spec.spl`.
+
+Still wide: `val s = xs + [n]` without an annotation, `concat` and `extend` with a wide array, and an array value of
+another element type, such as a comprehension or a `map` result bound to a narrow array. These need a rule first: an
+element-wise conversion, or a type error.

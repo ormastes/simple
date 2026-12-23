@@ -3,12 +3,14 @@ use std.io_runtime.{dir_list_or_empty, file_exists, file_read, host_os}
 use compiler.backend.runtime_c_source_manifest_v1.{
     RuntimeCSourceResolveRequestV1, runtime_c_manifest_known_names_v1,
     runtime_c_manifest_parse_sdn_v1, runtime_c_manifest_select_sources_v1,
-    runtime_c_manifest_ui_gpu_media_v1
+    runtime_c_manifest_ui_gpu_media_v1,
+    runtime_c_text_defines_v1
 }
 use compiler.backend.runtime_compiler.{
     runtime_core_c_sources_v1, runtime_core_c_platform_sources_v1,
     runtime_ui_gpu_media_c_sources_v1, runtime_resolve_c_sources_from_dir_v1,
-    runtime_resolve_c_sources_with_entries_v1, runtime_resolve_native_cpp_sources_v1
+    runtime_resolve_c_sources_with_entries_v1, runtime_resolve_native_cpp_sources_v1,
+    runtime_core_c_only_owner_v1
 }
 
 val SKEW_FIXTURES_ROOT: text = "test/01_unit/compiler/backend/fixtures/runtime_skew"
@@ -172,3 +174,23 @@ describe "Runtime C source manifest and skew detection":
             case Ok(_): ""
             case Err(msg): msg
         expect(bad_err).to_contain("[runtime-skew]")
+
+    it "links the host services, I/O and cache files without a named bundle":
+        val request = _skew_req("ordinary", "other", host_os(), "dynload", "standard", "rt_full")
+        match runtime_resolve_c_sources_from_dir_v1("src/runtime", request, ["runtime"], ["runtime"]):
+            case Ok(resolved):
+                expect(resolved.sources.contains("runtime_core_host_services")).to_equal(true)
+                expect(resolved.sources.contains("runtime_core_io_exports")).to_equal(true)
+                expect(resolved.sources.contains("runtime_cache_host_authority_v1")).to_equal(true)
+            case Err(msg): expect(msg).to_equal("")
+
+    it "names the file of a function that only the core-C bundle links":
+        expect(runtime_core_c_only_owner_v1("rt_cranelift_new_module")).to_equal("runtime_cranelift_bridge_stub.c")
+        expect(runtime_core_c_only_owner_v1("rt_time_now")).to_equal("")
+        expect(runtime_core_c_only_owner_v1("rt_no_such_function")).to_equal("")
+
+    it "does not take a prototype, a call or a longer name for a definition":
+        expect(runtime_c_text_defines_v1("int64_t rt_a(int64_t x) {\n", "rt_a")).to_equal(true)
+        expect(runtime_c_text_defines_v1("char* rt_a(\n    int64_t x) {\n", "rt_a")).to_equal(true)
+        expect(runtime_c_text_defines_v1("int64_t rt_a(int64_t x);\n    return rt_a(1);\n/* rt_a() */\n", "rt_a")).to_equal(false)
+        expect(runtime_c_text_defines_v1("int64_t my_rt_a(int64_t x) {\n", "rt_a")).to_equal(false)

@@ -535,7 +535,8 @@ general mute button.
   don't know why" is not in-development; it is an unfiled bug.
 - **Never** for environmental unavailability — no GPU, no board, no network.
   That is `skip(name, reason)` / `pending(name)` (`src/lib/gc_async_mut/spec/__init__.spl:40-43`)
-  or the host-aware `skip:` / `blocked:` wording, not this tag.
+  followed by `return`, not this tag. Do not return or only print a `skip: ...` text: no runner
+  sees it and the example counts as passed (`check-spec-vacuity.shs` refuses the returned form).
 - **Never** as a substitute for deleting a spec that describes behaviour nobody
   intends to build. Delete it.
 
@@ -1316,6 +1317,9 @@ sdoctest:
 - `exclude` (default): only markdown under `<path>` is discovered.
 - `include`: files under `<path>` plus every configured source, deduplicated.
 - An explicit `--sdoctest` run or a `.md` target always stays narrow.
+- `SIMPLE_SDOCTEST_SPL=1 bin/simple test <file.spl>` runs the comment doctests of
+  that one source file, like `--spl-doctest`. A file without a doctest fence still
+  runs as a spec.
 - Per-file `ignore:` paths/tags in the same config still apply.
 
 ## Best Practices

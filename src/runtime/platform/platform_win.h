@@ -586,15 +586,6 @@ int64_t rt_getpid(void) {
     return (int64_t)GetCurrentProcessId();
 }
 
-char* rt_hostname(void) {
-    char buf[MAX_COMPUTERNAME_LENGTH + 1];
-    DWORD size = sizeof(buf);
-    if (GetComputerNameA(buf, &size)) {
-        return rt_oom_strdup("text", buf);
-    }
-    return rt_oom_strdup("text", "localhost");
-}
-
 int64_t rt_thread_available_parallelism(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);

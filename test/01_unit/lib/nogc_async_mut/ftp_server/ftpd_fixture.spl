@@ -1,0 +1,402 @@
+# Drives ftpd sessions without sockets: an in-memory file tree, a password
+# check that counts its calls, and an audit store that can be made to fail.
+
+use std.common.account.{AccountStore, AccountRecord}
+use std.common.ftp.listing.{FtpListEntry, FtpEntryKind}
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_async_mut.ftp.server_files.{FtpFiles}
+use std.nogc_async_mut.ftp.server_shared.{FtpServerShared, FtpServerOptions, FtpCheck, FtpVerdict}
+use std.nogc_async_mut.ftp.server_conn.{FtpConn, ftp_conn_session, ftp_session_of}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSocket, SvcChildEvent, SvcChildPhase, SvcSession, SvcDeadline}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+
+pub class FakeWorld:
+    names: [text]
+    contents: [text]
+    verify_calls: i64
+    audit_lines: [text]
+    audit_fails: bool
+    saves: i64
+    save_fails: bool
+    free: i64
+    later: bool                                             # password checks are answered by FakeClient.verdict
+    many: i64                                               # so many more files with names of 255 bytes in a listing
+    left: bool                                              # every client has closed its control connection
+
+    static fn new() -> FakeWorld:
+        FakeWorld(names: ["/d/", "/a.txt"], contents: ["", "hello"], verify_calls: 0, audit_lines: [], audit_fails: false,
+            saves: 0, save_fails: false, free: 1000000000000, later: false, many: 0, left: false)
+
+    me save() -> bool:
+        self.saves = self.saves + 1
+        not self.save_fails
+
+    fn find(path: text) -> i64:
+        var i = 0
+        while i < self.names.len():
+            if self.names[i] == path:
+                return i
+            i = i + 1
+        -1
+
+    fn entry(path: text) -> Result<FtpListEntry, FsError>:
+        if path == "/" or self.find(path + "/") >= 0:
+            return Ok(FtpListEntry(name: path, kind: FtpEntryKind.Dir, size: -1, mtime_us: 0, mode: 0o755))
+        val i = self.find(path)
+        if i < 0:
+            return Err(FsError.NotFound)
+        Ok(FtpListEntry(name: path, kind: FtpEntryKind.File, size: self.contents[i].byte_len(), mtime_us: 0, mode: 0o644))
+
+    me check(name: text, password: [u8]) -> FtpCheck:
+        self.verify_calls = self.verify_calls + 1
+        if self.later:
+            return FtpCheck.Queued
+        FtpCheck.Done(if bytes_to_text(password) == "pw-" + name: FtpVerdict.Match else: FtpVerdict.NoMatch)
+
+    me audit(event: SvcAuditEvent) -> Result<(), text>:
+        if self.audit_fails:
+            return Err("disk full")
+        self.audit_lines.push("{event.action} {event.principal} {event.target} {event.outcome} {event.reason}")
+        Ok(())
+
+    fn audited(part: text) -> bool:
+        for line in self.audit_lines:
+            if line.contains(part):
+                return true
+        false
+
+pub class FakeFiles:
+    world: FakeWorld
+    home: text
+    at: i64
+    index: i64
+    staged: text
+    listing: i64
+
+    me open_home(home: text) -> Result<(), FsError>:
+        if home == "/missing":
+            return Err(FsError.NotFound)
+        self.home = home
+        Ok(())
+
+    me open_read(path: text, offset: i64) -> Result<i64, FsError>:
+        self.index = self.world.find(path)
+        if self.index < 0:
+            return Err(FsError.NotFound)
+        if offset > self.world.contents[self.index].byte_len():
+            return Err(FsError.InvalidArg)
+        self.at = offset
+        Ok(self.world.contents[self.index].byte_len())
+
+    me read(max: i64) -> Result<[u8], FsError>:
+        val all = self.world.contents[self.index].bytes()
+        val end = if all.len() - self.at > max: self.at + max else: all.len()
+        val start = self.at
+        self.at = end
+        Ok(all[start:end])
+
+    me open_write(path: text, append: bool) -> Result<i64, FsError>:
+        self.staged = ""
+        if append:
+            val i = self.world.find(path)
+            if i < 0:
+                return Err(FsError.NotFound)
+            self.staged = self.world.contents[i]
+        Ok(self.staged.byte_len())
+
+    me write(data: [u8]) -> Result<(), FsError>:
+        self.staged = self.staged + bytes_to_text(data)
+        Ok(())
+
+    me finish_write(path: text) -> Result<(), FsError>:
+        val i = self.world.find(path)
+        if i >= 0:
+            self.world.contents[i] = self.staged
+        else:
+            self.world.names.push(path)
+            self.world.contents.push(self.staged)
+        Ok(())
+
+    me list_open(path: text) -> Result<(), FsError>:
+        self.listing = 0
+        Ok(())
+
+    me list_next(max: i64) -> Result<[FtpListEntry], FsError>:
+        var out: [FtpListEntry] = []
+        while out.len() < max and self.listing < self.world.many:
+            self.listing = self.listing + 1
+            out.push(FtpListEntry(name: "n".repeat(255), kind: FtpEntryKind.File, size: 5, mtime_us: 0, mode: 0o644))
+        if out.len() == 0 and self.listing == self.world.many:
+            self.listing = self.listing + 1
+            out.push(FtpListEntry(name: "a.txt", kind: FtpEntryKind.File, size: 5, mtime_us: 0, mode: 0o644))
+            if self.world.find("/link") >= 0:
+                out.push(FtpListEntry(name: "link", kind: FtpEntryKind.Link, size: 3, mtime_us: 0, mode: 0o777))
+        Ok(out)
+
+    me remove(path: text, is_dir: bool) -> Result<(), FsError>:
+        val i = self.world.find(if is_dir: path + "/" else: path)
+        if i < 0:
+            return Err(FsError.NotFound)
+        self.world.names[i] = ""
+        Ok(())
+
+    me mkdir(path: text) -> Result<(), FsError>:
+        self.world.names.push(path + "/")
+        self.world.contents.push("")
+        Ok(())
+
+    me rename(from: text, to: text) -> Result<(), FsError>:
+        val i = self.world.find(from)
+        if i < 0:
+            return Err(FsError.NotFound)
+        self.world.names[i] = to
+        Ok(())
+
+    me abandon():
+        self.staged = ""
+
+    me close_home():
+        self.home = ""
+
+pub fn fake_files(world: FakeWorld) -> FtpFiles:
+    val files = FakeFiles(world: world, home: "", at: 0, index: 0, staged: "", listing: 0)
+    FtpFiles(
+        open_home: \home: files.open_home(home),
+        stat: \path: world.entry(path),
+        open_read: \path, offset: files.open_read(path, offset),
+        read: \max: files.read(max),
+        open_write: \path, append: files.open_write(path, append),
+        write: \data: files.write(data),
+        finish_write: \path: files.finish_write(path),
+        list_open: \path: files.list_open(path),
+        list_next: \max: files.list_next(max),
+        remove: \path, is_dir: files.remove(path, is_dir),
+        mkdir: \path: files.mkdir(path),
+        rename: \from, to: files.rename(from, to),
+        abandon: \: files.abandon(),
+        close_home: \: files.close_home(),
+        free_bytes: \: world.free
+    )
+
+fn account(name: text, home: text, roles: [text]) -> AccountRecord:
+    AccountRecord(name: name, password_verifier: "", authorized_keys: [], home: home, roles: roles, disabled: false)
+
+pub fn fake_shared(world: FakeWorld, active_mode: bool) -> FtpServerShared:
+    val store = AccountStore(records: [account("alice", "/home/alice", ["ftp"]),
+        account("bob", "/home/bob", ["ftp"]), account("lost", "/missing", ["ftp"]), account("shell", "/home/shell", ["ssh-shell"])])
+    val shared = FtpServerShared.new(FtpServerOptions(passive_first: 50000, passive_last: 50003, active_mode: active_mode, stall_ms: 60000,
+        max_upload_bytes: 20, min_free_bytes: 1000),
+        store, AuthThrottle.new(10, 600000, 900000), "")
+    shared.check = \job, name, password: world.check(name, password)
+    shared.audit = \event: world.audit(event)
+    shared.save_throttle = \throttle, now: world.save()
+    shared.peer_left = \fd: world.left
+    shared.new_files = \slot: fake_files(world)
+    shared
+
+# One client: control slot 0, data slot 1. `out` collects the replies and
+# `acts` every other action as text.
+pub class FakeClient:
+    shared: FtpServerShared
+    conn: FtpConn
+    control: SvcSession
+    data: SvcSession
+    host: text
+    now: i64
+    out: text
+    acts: [text]
+    key: i64
+    sent: text
+    data_id: i64
+    id: i64                                                 # of the control connection
+
+    me take(actions: [SvcAction]):
+        for action in actions:
+            match action:
+                case SvcAction.Send(data): self.out = self.out + bytes_to_text(data)
+                case SvcAction.Close(reason): self.acts.push("close {reason}")
+                case SvcAction.Listen(addr, kind):
+                    self.key = kind
+                    self.acts.push("listen {addr}")
+                case SvcAction.Connect(addr, kind, timeout_ms):
+                    self.key = kind
+                    self.acts.push("connect {addr}")
+                case SvcAction.CloseListener(listener_id): self.acts.push("unlisten {listener_id}")
+                case SvcAction.SetDeadline(at_ms): self.acts.push("deadline {at_ms}")
+                case SvcAction.Wake(conn_id): self.acts.push("wake {conn_id}")
+                case SvcAction.ReceiveSize(size): self.acts.push("receive {size}")
+                case SvcAction.PauseRead(paused): self.acts.push("pause {paused}")
+                case SvcAction.IdleTimeout(ms): self.acts.push("idle {ms}")
+                case SvcAction.LoginDelay(ms): self.acts.push("logindelay {ms}")
+                case SvcAction.Authenticated(principal): self.acts.push("auth {principal}")
+                case SvcAction.AuthFailed(principal): self.acts.push("authfail {principal}")
+
+    fn did(part: text) -> bool:
+        for act in self.acts:
+            if act.starts_with(part):
+                return true
+        false
+
+    # Clears what was collected, sends raw text and returns the replies.
+    me raw(input: text) -> text:
+        self.out = ""
+        self.acts.clear()
+        val on_bytes = self.control.on_bytes
+        self.take(on_bytes(input.bytes(), self.now))
+        self.out
+
+    me say(line: text) -> text:
+        self.raw(line + "\r\n")
+
+    me open():
+        val on_open = self.control.on_open
+        self.take(on_open(SvcPeer(conn_id: self.id, parent_id: 0, listener_id: 1, kind: 0, peer_addr: self.host + ":40000",
+            local_addr: (if self.host.starts_with("["): self.host else: "127.0.0.1") + ":21", opened_ms: self.now, socket: SvcSocket(fd: 7)), self.now))
+
+    # The slot is given to another connection.
+    me reopen(host: text):
+        self.host = host
+        self.id = self.id + 65536
+        self.open()
+
+    # The checker answers a job; the pump hands that to the open connection.
+    me verdict(job: i64, answer: FtpVerdict) -> text:
+        self.out = ""
+        self.acts.clear()
+        self.take(self.conn.on_password(job, answer, self.now))
+        self.out
+
+    me close(reason: text):
+        val on_close = self.control.on_close
+        on_close(reason, self.now)
+
+    me login(name: text) -> text:
+        self.say("USER " + name)
+        self.pass_word("pw-" + name)
+
+    # On a loaded host even the fake check takes a moment, and the next one
+    # would wait for twice that; the specs of that rule use say().
+    me pass_word(password: text) -> text:
+        val shared = self.shared
+        shared.verify_free_ms = 0
+        val answer = self.say("PASS " + password)
+        if answer == "": self.tick(1000) else: answer
+
+    me child(phase: SvcChildPhase, local_addr: text, error: text) -> text:
+        self.child_from(phase, local_addr, "", error)
+
+    # A limit of the pump refused a connection to the data port.
+    me refused(peer_addr: text) -> text:
+        self.child_from(SvcChildPhase.Refused, "127.0.0.1:50001", peer_addr, "max_connections_per_peer")
+
+    me child_from(phase: SvcChildPhase, local_addr: text, peer_addr: text, error: text) -> text:
+        self.out = ""
+        self.acts.clear()
+        val on_child = self.control.on_child
+        self.take(on_child(SvcChildEvent(phase: phase, kind: self.key, listener_id: 9, conn_id: self.data_id,
+            local_addr: local_addr, peer_addr: peer_addr, error: error), self.now))
+        self.out
+
+    # The pump bound the port the session asked for.
+    me listening() -> text:
+        self.child(SvcChildPhase.Listening, "127.0.0.1:50001", "")
+
+    me passive() -> text:
+        self.say("EPSV")
+        self.listening()
+
+    # A peer connects to the data port; what it is told lands in `sent`.
+    me data_open(peer_addr: text):
+        val on_open = self.data.on_open
+        self.data_take(on_open(SvcPeer(conn_id: self.data_id, parent_id: self.id, listener_id: 9, kind: self.key, peer_addr: peer_addr,
+            local_addr: "127.0.0.1:50001", opened_ms: self.now, socket: SvcSocket(fd: 8)), self.now))
+
+    # Another address reaches the data port; the pump closes it at once.
+    me stranger() -> text:
+        self.data_id = 3
+        self.data_open("127.0.0.2:41000")
+        val closed = self.did("close data connection from another address")
+        val on_close = self.data.on_close
+        on_close("data connection from another address", self.now)
+        val answer = self.child(SvcChildPhase.Closed, "", "data connection from another address")
+        self.data_id = 2
+        if closed: answer else: "not closed"
+
+    me data_take(actions: [SvcAction]):
+        self.out = ""
+        self.acts.clear()
+        self.take(actions)
+        self.sent = self.sent + self.out
+
+    me data_tick():
+        val on_deadline = self.data.on_deadline
+        self.data_take(on_deadline(SvcDeadline.Own, self.now))
+
+    me data_flushed(queued: i64):
+        val on_sent = self.data.on_sent
+        self.data_take(on_sent(1, queued, self.now))
+
+    me data_bytes(content: text):
+        val on_bytes = self.data.on_bytes
+        self.data_take(on_bytes(content.bytes(), self.now))
+
+    # Ends the data connection the way the pump does.
+    me data_close(reason: text) -> text:
+        val on_close = self.data.on_close
+        on_close(reason, self.now)
+        val ended = self.child(SvcChildPhase.Closed, "", reason)
+        if ended != "" or not self.did("deadline "):
+            return ended
+        self.publish(100)
+
+    # A complete upload waits a moment, looks round once more and is published.
+    me publish(later_ms: i64) -> text:
+        val early = self.tick(later_ms)
+        early + self.tick(0)
+
+    me tick(later_ms: i64) -> text:
+        self.now = self.now + later_ms
+        self.told(SvcDeadline.Own)
+
+    me told(why: SvcDeadline) -> text:
+        self.out = ""
+        self.acts.clear()
+        val on_deadline = self.control.on_deadline
+        self.take(on_deadline(why, self.now))
+        self.out
+
+pub fn fake_client(shared: FtpServerShared, first_slot: i64, host: text) -> FakeClient:
+    val conn = FtpConn.new(shared, first_slot)
+    val client = FakeClient(shared: shared, conn: conn, control: ftp_session_of(conn), data: ftp_conn_session(shared, first_slot + 1),
+        host: host, now: 1000000, out: "", acts: [], key: 0, sent: "", data_id: 2, id: first_slot + 1)
+    client.open()
+    client
+
+export FakeWorld, FakeClient, fake_shared, fake_client, fake_files
+
+# A session together with the object behind it, to look at its buffers.
+pub class OpenConn:
+    conn: FtpConn
+    session: SvcSession
+
+    # Any byte left in the buffers that see passwords?
+    fn dirty() -> bool:
+        for b in self.conn.password.buf:
+            if b != 0u8:
+                return true
+        for b in self.conn.input.buf:
+            if b != 0u8:
+                return true
+        false
+
+pub fn shared_conn(shared: FtpServerShared) -> OpenConn:
+    val conn = FtpConn.new(shared, 0)
+    val session = ftp_session_of(conn)
+    val on_open = session.on_open
+    on_open(SvcPeer(conn_id: 1, parent_id: 0, listener_id: 1, kind: 0, peer_addr: "127.0.0.1:40000",
+        local_addr: "127.0.0.1:21", opened_ms: 1000000, socket: SvcSocket(fd: 7)), 1000000)
+    OpenConn(conn: conn, session: session)
+
+export OpenConn, shared_conn
