@@ -292,4 +292,5 @@ The result type of any plain method comes from one place, `plain_method_return_t
 A type belongs to its module. If several loaded modules declare one name, `Environment.note_type_declaration` marks it and a
 value of that type carries `Name\u001fmodule` (`interp_type_identity`), as enum values always do. Pass that text on to
 `call_method_by_key` and `resolve_decl_fields_for_type`; cut the module off only for display. A name declared once stays
-plain, so its lookups keep the direct path. Spec: `test/01_unit/compiler/backend/interpreter_same_named_types_spec.spl`.
+plain, so its lookups keep the direct path. `index_owned_methods` finds the owner of a method from the type symbol of its impl
+block, so an impl under an import alias counts too. Spec: `test/01_unit/compiler/backend/interpreter_same_named_types_spec.spl`.

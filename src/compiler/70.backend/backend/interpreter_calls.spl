@@ -3357,22 +3357,41 @@ impl InterpreterBackendImpl:
         None
 
     fn call_method_of_owned_type(key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
-        """`Name\\u001fowner::method`: the method of `owner`'s type `Name`, from
-        `owner` itself or from a module whose `Name` is that same type."""
-        val mark = key.index_of("\u001f")
-        val sep = key.index_of("::")
-        val type_name = key.substring(0, mark)
-        val owner = key.substring(mark + 1, sep)
-        val plain = type_name + key.substring(sep, key.byte_len())
-        if val declaring = ctx.env.modules_by_name.get(owner):
-            if val found = self.call_method_in_module(declaring, plain, hir_args, has_hir_args, param_offset, args, ctx):
-                return Some(found)
+        """`Name\\u001fowner::method`: the method of `owner`'s type `Name`,
+        whichever module implements it and under whichever name it binds it."""
+        if not ctx.env.owned_methods_ready:
+            self.index_owned_methods(ctx)
+        val fn_opt: HirFunction? = ctx.env.owned_methods.get(key)
+        if fn_opt.is_none():
+            return None
+        val m: HirModule = ctx.env.owned_method_module[key]
+        Some(self.dispatch_hir_call_with_hir_args(fn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(m, ctx)))
+
+    fn index_owned_methods(ctx: EvalContext):
+        """Index the methods of every same-named type by the type's owner. The
+        impl's type symbol names the owner, also through an import alias."""
+        ctx.env.owned_methods_ready = true
         for m_ in ctx.env.modules_by_name.values():
             val m: HirModule = m_
-            if hir_symbol_owner_module(interp_scope_binding_owner(m, type_name)) == owner:
-                if val found = self.call_method_in_module(m, plain, hir_args, has_hir_args, param_offset, args, ctx):
-                    return Some(found)
-        None
+            val here = hir_symbol_owner_module(m.name)
+            for impl_ in m.impls:
+                val im: HirImpl = impl_
+                val symbol_id = match im.type_.kind:
+                    case HirTypeKind.Named(sym, _): sym.id
+                    case _: -1
+                if val declared_ = m.symbols.get_symbol_raw(symbol_id):
+                    val declared: HirSymbol = declared_
+                    if ctx.env.same_named_types.has(declared.name):
+                        val written = declared.defining_module ?? ""
+                        val owner = if written == "": here else: hir_symbol_owner_module(written)
+                        val idx = self.ensure_module_index(m, ctx)
+                        for name in im.methods.keys():
+                            val mid: SymbolId = im.methods[name]
+                            val method: HirFunction? = idx.fn_by_id.get(mid.id)
+                            val key = declared.name + "\u001f" + owner + "::" + name
+                            # The declaring module's own method comes first.
+                            if method.is_some() and (owner == here or not ctx.env.owned_methods.has(key)):
+                                ctx.env.note_owned_method(key, method.unwrap(), m)
 
     fn call_method_in_module(m: HirModule, key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
         val idx = self.ensure_module_index(m, ctx)

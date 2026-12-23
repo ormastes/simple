@@ -124,3 +124,30 @@ describe "same-named types in the self-hosted interpreter":
         val rest = [source("a", a), source("b", b), source("more", more)]
         expect(run_modules([source("main", head + "mk_a().which() * 1000 + mk_b().which()\n")].concat(rest))).to_equal("10020")
         expect(run_modules([source("main", head + "mk_b().extra()\n")].concat(rest))).to_equal("301")
+
+    it "finds an implementation written under an import alias":
+        step("ext implements the class as Sh while an unrelated Box2 is loaded: 7, by inherent and by trait method")
+        val shapes = "class Box2:\n    n: i64\n\nstruct P:\n    n: i64\n\nfn mk() -> Box2: Box2(n: 1)\nfn mk_p() -> P: P(n: 1)\n"
+        val ext = "use shapes.\{Box2 as Sh, P as Q\}\n\ntrait Sized2:\n    fn size2() -> i64\n\nimpl Sh:\n    fn plus() -> i64: self.n + 6\n\nimpl Q:\n    fn plus() -> i64: self.n + 7\n\nimpl Sized2 for Sh:\n    fn size2() -> i64: self.n + 8\n"
+        val far = "class Box2:\n    q: i64\n\nstruct P:\n    q: i64\n\nfn far_n() -> i64: 0\n"
+        val head = "use shapes.\{mk, mk_p\}\nuse ext.*\nuse far.\{far_n\}\n\nfn main() -> i64:\n    "
+        val rest = [source("shapes", shapes), source("ext", ext), source("far", far)]
+        expect(run_modules([source("main", head + "mk().plus() + far_n()\n")].concat(rest))).to_equal("7")
+        expect(run_modules([source("main", head + "mk_p().plus() + far_n()\n")].concat(rest))).to_equal("8")
+        expect(run_modules([source("main", head + "mk().size2() + far_n()\n")].concat(rest))).to_equal("9")
+
+    it "keeps the alias's methods apart from those of the implementer's own type":
+        step("ext implements plus() for Sh and for its own Box2: 7 and 20")
+        val shapes = "class Box2:\n    n: i64\n\nfn mk() -> Box2: Box2(n: 1)\n"
+        val ext = "use shapes.\{Box2 as Sh\}\n\nclass Box2:\n    q: i64\n\nimpl Sh:\n    fn plus() -> i64: self.n + 6\n\nimpl Box2:\n    fn plus() -> i64: 20\n\nfn own() -> Box2: Box2(q: 1)\n"
+        val head = "use shapes.\{mk\}\nuse ext.*\n\nfn main() -> i64:\n    "
+        val rest = [source("shapes", shapes), source("ext", ext)]
+        expect(run_modules([source("main", head + "mk().plus()\n")].concat(rest))).to_equal("7")
+        expect(run_modules([source("main", head + "own().plus()\n")].concat(rest))).to_equal("20")
+
+    it "finds methods written inside the class itself":
+        step("Both classes declare which() in their body")
+        val far = "class Box2:\n    n: i64\n    fn which() -> i64: 1\n\nfn mk() -> Box2: Box2(n: 1)\n"
+        val near = "use shapes.\{mk\}\n\nclass Box2:\n    q: i64\n    fn which() -> i64: 2\n\nfn main() -> i64:\n    "
+        expect(run_two(near + "mk().which()\n", far)).to_equal("1")
+        expect(run_two(near + "Box2(q: 1).which()\n", far)).to_equal("2")
