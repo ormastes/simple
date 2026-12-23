@@ -224,6 +224,7 @@ impl HmInferContext:
                 field_index = position
                 position = position + 1
             val field: HirField = fields[field_index]
+            self.array_cross_site = "field"
             self.check_expr(arg.value, field.type_)?
         # Field defaults and omitted-slot initialization remain owned by
         # constructor lowering. HM checks the explicit values and spread.
@@ -286,6 +287,7 @@ impl HmInferContext:
                         val expected_param: HirType = expected_params[slot]
                         val classify_option_arg = self.option_arg_shape_is_certain(arg.value)
                         val err_mark = self.errors.len()
+                        self.array_cross_site = "argument"
                         match self.check_expr(arg.value, expected_param):
                             case Ok(_):
                                 if classify_option_arg:
@@ -462,7 +464,10 @@ impl HmInferContext:
                 while argument_index < argument_count:
                     match self.synthesize_expr(args[argument_index].value):
                         case Err(e): return Err(e)
-                        case _: pass
+                        case Ok(argument_ty):
+                            val stores_element = method_name == "push" or method_name == "append" or (method_name == "insert" and argument_index == 1)
+                            if stores_element and argument_index == argument_count - 1:
+                                self.report_array_push_crossing(method_name, receiver_ty, argument_ty, span)
                     argument_index = argument_index + 1
 
                 if needs_trait_obligation:
@@ -481,6 +486,12 @@ impl HmInferContext:
                                 case _: false
                             if not bare_u64:
                                 return Ok(HirType(kind: HirTypeKind.Optional(value_ty), span: span))
+                        case _: pass
+                # `xs[a:b]` arrives as `xs.slice(a, b)`: a slice of an array keeps
+                # the element type (the array element check needs it).
+                if method_name == "slice":
+                    match recv_resolved.kind:
+                        case Array(_, _) | Slice(_): return Ok(recv_resolved)
                         case _: pass
                 if not has_resolved_method:
                     match recv_resolved.kind:
