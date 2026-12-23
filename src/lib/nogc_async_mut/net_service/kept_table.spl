@@ -1,0 +1,285 @@
+#![allow(primitive_api)] # row numbers, sizes and plain answers of a container, on the per-event path
+# Values that outlive an event, by key; a single value is a table of one row
+# with the key "". The table holds bytes, not references: writing copies a
+# value in, reading builds a fresh one that ends with the event.
+#
+#   write_member(member, table.begin())
+#   if table.put(name) != KeptPut.Stored: ...
+#   if table.open(name):
+#       val member = read_member(table.bytes)
+#
+# Everything is allocated once, in new, for max_rows; size_bytes tells how much.
+# Replacing, removing and clearing write into the same buffers, so nothing is
+# left behind and nothing that lasts is allocated in an event, however the
+# table is reached. Unused bytes are zero. A full table refuses a new key.
+#
+# A service makes its tables before its pump runs the first event. new stops
+# the process inside an event: the end of the event could free the buffers
+# under the table. Keep a table outside the sessions and what their closures
+# hold: the end of an event would visit 6 to 8 words for each of its rows, in
+# use or not.
+#
+# Not for secrets: the copies made while reading are not wiped. Keys should be
+# digests, values digests and plain facts.
+#
+# No type parameter: native code of rc.78 hands a record to a generic class of
+# another module as if it were a number, and crashes.
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_async_mut.net_service.kept_bytes.{KeptBytes, KeptPut}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
+
+# No product of the three numbers of a table can overflow below this.
+val LARGEST: i64 = 1073741824
+
+# Rows of key and value in one buffer, found through a hash index in place.
+# There is one row more than max_rows: a value is written into the spare row
+# and takes its place only when it is whole; the old row is wiped and becomes
+# the spare.
+# ponytail: the hash has no secret. Somebody who picks keys can make them
+# collide; a look-up then visits at most max_rows rows. Seed it when a table
+# of outsiders' keys has many thousand rows.
+pub class KeptTable:
+    bytes: KeptBytes
+    type_tag: i64          # with version: what the form of its one type writes first
+    version: i64
+    max_rows: i64
+    max_key: i64
+    max_value: i64
+    key_sizes: [i64]
+    value_sizes: [i64]     # 0: the row is not in use
+    hashes: [i64]
+    index: [i64]           # row + 1, or 0; the length is a power of two
+    unused: [i64]
+    unused_count: i64
+    spare: i64
+    count: i64
+    dirty: bool            # the spare row may hold bytes of a write that was not put
+    on_refused: fn(KeptPut) -> ()    # writes the audit line
+
+    # The memory that a table of these numbers takes, all of it from the start;
+    # -1 when new refuses them. For a service to compare with its limit.
+    static fn size_bytes(max_rows: i64, max_key: i64, max_value: i64) -> i64:
+        if max_rows < 1 or max_rows > LARGEST or max_key < 0 or max_key > LARGEST or max_value < 1 or max_value > LARGEST:
+            return -1
+        (max_rows + 1) * (max_key + max_value) + (4 * (max_rows + 1) + _index_size(max_rows)) * 8
+
+    # A table holds values of one type, whose form writes type_tag and version.
+    # max_value counts these 3 bytes and 8 bytes per number and per length.
+    static fn new(type_tag: i64, version: i64, max_rows: i64, max_key: i64, max_value: i64, on_refused: fn(KeptPut) -> ()) -> KeptTable:
+        if type_tag < 0 or type_tag > 65535 or version < 1 or version > 255 or KeptTable.size_bytes(max_rows, max_key, max_value) < 0:
+            panic("a kept table needs a type tag, a version, a number of rows and a largest value")
+        if transient_array_scope_state_v1() != 0:
+            panic("a kept table is made inside an event, whose end could free it: make it before the first one")
+        var sizes: [i64] = []
+        var values: [i64] = []
+        var hashes: [i64] = []
+        var unused: [i64] = []
+        var row = 0
+        while row <= max_rows:
+            sizes.push(0)
+            values.push(0)
+            hashes.push(0)
+            unused.push(row)
+            row = row + 1
+        val slots = _index_size(max_rows)
+        var index: [i64] = []
+        while index.len() < slots:
+            index.push(0)
+        KeptTable(bytes: KeptBytes.with_size((max_rows + 1) * (max_key + max_value)),
+            type_tag: type_tag, version: version, max_rows: max_rows, max_key: max_key, max_value: max_value,
+            key_sizes: sizes, value_sizes: values, hashes: hashes, index: index,
+            unused: unused, unused_count: max_rows, spare: max_rows, count: 0, dirty: false, on_refused: on_refused)
+
+    fn _start(row: i64) -> i64:
+        row * (self.max_key + self.max_value)
+
+    fn _hash(key: [u8]) -> i64:
+        var h = 2166136261 & 2147483647
+        for b in key:
+            h = ((h ^ b.to_i64()) * 16777619) & 2147483647
+        h
+
+    fn _same_key(row: i64, key: [u8]) -> bool:
+        if self.key_sizes[row] != key.len():
+            return false
+        val start = self._start(row)
+        var i = 0
+        while i < key.len():
+            if self.bytes.buf[start + i] != key[i]:
+                return false
+            i = i + 1
+        true
+
+    # The index position of the key, or of the empty place where it belongs.
+    fn _place(hash: i64, key: [u8]) -> i64:
+        val mask = self.index.len() - 1
+        var i = hash & mask
+        while self.index[i] != 0:
+            val row = self.index[i] - 1
+            if self.hashes[row] == hash and self._same_key(row, key):
+                return i
+            i = (i + 1) & mask
+        i
+
+    me _wipe(row: i64):
+        self.bytes.buf.fill_span(self._start(row), self.max_key + self.max_value, 0u8)
+        self.key_sizes[row] = 0
+        self.value_sizes[row] = 0
+
+    fn _row_of(key: text) -> i64:
+        val raw = key.bytes()
+        self.index[self._place(self._hash(raw), raw)] - 1
+
+    fn len() -> i64:
+        self.count
+
+    fn has(key: text) -> bool:
+        self._row_of(key) >= 0
+
+    # ---- reading: open, then the form reads from `bytes` ----
+
+    # False when there is no such key.
+    me open(key: text) -> bool:
+        self.open_row(self._row_of(key))
+
+    # For a walk over all rows, 0 to max_rows; false for an unused one. A row
+    # may be removed during the walk, nothing may be put.
+    me open_row(row: i64) -> bool:
+        if row < 0 or row > self.max_rows or self.value_sizes[row] == 0:
+            return false
+        self.bytes.open(self._start(row) + self.max_key, self.value_sizes[row])
+        true
+
+    fn key_at(row: i64) -> text:
+        val start = self._start(row)
+        if row < 0 or row > self.max_rows or self.key_sizes[row] == 0:
+            return ""
+        match bytes_to_text_checked(self.bytes.buf[start:start + self.key_sizes[row]]):
+            case Ok(key): return key
+            case Err(_): return ""
+
+    # ---- writing: the form writes into begin(), then put ----
+
+    # Wipes what a write left in the spare row that was not put.
+    me _drop_write():
+        if self.dirty:
+            self._wipe(self.spare)
+            self.dirty = false
+
+    me begin() -> KeptBytes:
+        self._drop_write()
+        self.dirty = true
+        self.bytes.open(self._start(self.spare) + self.max_key, self.max_value)
+        self.bytes.writable = true
+        self.bytes
+
+    # Stores what was written since begin, under a new key or in the place of
+    # the old value. Any other answer than Stored leaves the old value; without
+    # begin, or with a read since, that is Damaged.
+    me put(key: text) -> KeptPut:
+        val result = self._commit(key)
+        self.bytes.writable = false
+        if result == KeptPut.Stored:
+            self.dirty = false                             # the spare row is another one now
+        self._drop_write()
+        if result != KeptPut.Stored:
+            self.refuse(result)
+        result
+
+    me refuse(why: KeptPut) -> KeptPut:
+        val refused = self.on_refused
+        refused(why)
+        why
+
+    # ---- files ----
+
+    # The stored form of a row; empty when there is none. To take it back, let
+    # the form read from KeptBytes.over(stored) and put the value when outcome()
+    # says Stored; a form of an older version, if still read, has its own type.
+    fn stored(key: text) -> [u8]:
+        val row = self._row_of(key)
+        if row < 0:
+            return []
+        val start = self._start(row) + self.max_key
+        self.bytes.buf[start:start + self.value_sizes[row]]
+
+    me _commit(key: text) -> KeptPut:
+        val row = self.spare
+        val start = self._start(row)
+        val size = self.bytes.at - start - self.max_key
+        val raw = key.bytes()
+        if not self.bytes.writable:
+            return KeptPut.Damaged
+        if self.bytes.failed or size < 1 or raw.len() > self.max_key:
+            return KeptPut.TooLarge
+        val tag_at = start + self.max_key
+        if size < 3 or self.bytes.buf[tag_at].to_i64() * 256 + self.bytes.buf[tag_at + 1].to_i64() != self.type_tag or self.bytes.buf[tag_at + 2].to_i64() != self.version:
+            return KeptPut.WrongType
+        val hash = self._hash(raw)
+        val place = self._place(hash, raw)
+        val old = self.index[place] - 1
+        if old < 0 and self.count == self.max_rows:
+            return KeptPut.Full
+        if raw.len() > 0:
+            self.bytes.buf.write_span(raw, start, 0, raw.len())
+        self.key_sizes[row] = raw.len()
+        self.value_sizes[row] = size
+        self.hashes[row] = hash
+        self.index[place] = row + 1
+        if old >= 0:
+            self._wipe(old)
+            self.spare = old
+        else:
+            self.count = self.count + 1
+            self.unused_count = self.unused_count - 1
+            self.spare = self.unused[self.unused_count]
+        KeptPut.Stored
+
+    me remove(key: text) -> bool:
+        val raw = key.bytes()
+        val mask = self.index.len() - 1
+        var hole = self._place(self._hash(raw), raw)
+        val row = self.index[hole] - 1
+        if row < 0:
+            return false
+        # Moves later entries of the same run into the hole, so no marker for
+        # a removed entry is needed.
+        var i = (hole + 1) & mask
+        while self.index[i] != 0:
+            val home = self.hashes[self.index[i] - 1] & mask
+            if ((i - home) & mask) >= ((i - hole) & mask):
+                self.index[hole] = self.index[i]
+                hole = i
+            i = (i + 1) & mask
+        self.index[hole] = 0
+        self._wipe(row)
+        self.unused[self.unused_count] = row
+        self.unused_count = self.unused_count + 1
+        self.count = self.count - 1
+        true
+
+    me clear():
+        self.bytes.buf.fill_span(0, self.bytes.buf.len(), 0u8)
+        var row = 0
+        while row <= self.max_rows:
+            self.key_sizes[row] = 0
+            self.value_sizes[row] = 0
+            self.unused[row] = row
+            row = row + 1
+        var i = 0
+        while i < self.index.len():
+            self.index[i] = 0
+            i = i + 1
+        self.unused_count = self.max_rows
+        self.spare = self.max_rows
+        self.count = 0
+        self.dirty = false
+        self.bytes.writable = false
+
+fn _index_size(max_rows: i64) -> i64:
+    var slots = 4
+    while slots < max_rows * 2:
+        slots = slots * 2
+    slots
+
+export KeptTable
