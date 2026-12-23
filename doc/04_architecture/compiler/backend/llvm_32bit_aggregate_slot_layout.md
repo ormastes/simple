@@ -1,6 +1,8 @@
 # LLVM backend: aggregate slot layout on 32-bit targets
 
-- Status: **proposed design, 2026-12-23.** Not implemented, not approved.
+- Status: **blocked at the step 1 gate, 2026-12-23.** Not implemented. The
+  census in section 10 found C and assembly that use Simple structs at a 4-byte
+  stride on ARM32 and x86_32.
 - Bug: [64-bit struct fields do not fit on 32-bit targets](../../../08_tracking/bug/llvm_32bit_target_i64_struct_field_one_word_2026-12-23.md).
 - Release context: item 7 of the
   [remaining SimpleOS 1.0.0 qualification design](../../os/simpleos/simpleos_rel100_remaining_qualification.md).
@@ -354,13 +356,107 @@ extension instead of the invalid truncation (the bug report explains why).
 
 - Every `[S]` citation.
 - That `f64` fields build and return wrong values on 32-bit targets today.
-- That no code outside the LLVM construct/read/write functions walks a struct
-  or tuple block at native-word stride on a 32-bit target.
-- The allocator return convention and alignment of each 32-bit runtime other
-  than the ARM32 SimpleOS stub read above.
-- That every tuple base reaching `llvm_gep_element_type` carries a tuple MIR
-  type.
-- The cause of the 64-bit divide, and why the coverage structs reach the board
-  object.
-- Closures, bitfields, enum payloads, the wasm and C text backends, the
+- Outside readers, allocator conventions, tuple base types and the section 6
+  question: answered in section 10. Two of the design's assumptions were wrong
+  (outside readers exist; by reading, some tuple bases carry no tuple MIR type).
+- The cause of the 64-bit divide.
+- Bitfields, the wasm and C text backends, the
   interpreter and the Rust seed.
+
+## 10. Census result (steps 1 and 1a, 2026-12-23): the gate stops the change
+
+Read at `6dcc4d6560d`. `X/` is `examples/09_embedded/simple_os/arch/`, `K/` is
+`src/os/kernel/arch/`. "Built" lines used the self-hosted compiler with SHA-256
+`c977f89e6f12…`, LLVM 23.1.0.
+
+**Result: stop.** C and assembly in two 32-bit products read and write a Simple
+struct block at a 4-byte stride. Under section 8, step 1, the backend was not
+changed and steps 2 to 7 were not started.
+
+**Readers and writers outside the compiler**
+
+| Block | Outside code | Stride |
+|---|---|---|
+| `Arm32Context`, passed as `(&ctx) as u32` (`K/arm32/context.spl:127,134,145`) | `X/arm32/boot/baremetal_stubs.c:1659-1706`: `Arm32SavedContext`, 18 `uint32_t`; save **writes** it. `X/arm32/boot/enter_user_first.s:70-92`: `ldmia r3, {r0-r11}`, SP at `#52`, PC at `#60`, CPSR at `#64` | **4** |
+| `X86Context`, same way (`K/x86_32/context.spl:99,114,124`) | `X/x86_32/boot/baremetal_stubs.c:2707-2772`: `movl` at offsets 0 to 52; `:2818-2834` reads `fpu_state` at 56 | **4** |
+| `Riscv32Context` (`K/riscv32/context.spl:101,111,123`) | no provider found in the tree | none |
+| `IdtPointer32` for `lidt` (`K/x86_32/interrupt.spl:183-187`) | the CPU reads a packed 2+4 byte record; the word layout is already wrong for it today | packed |
+| `rt_rv32_sbi_call -> (u32, u32)` (`K/riscv32/sbi.spl:30`) | would be a tuple built outside; no RISC-V 32 provider found | none |
+| Cosmos and Cortex-M33 policy headers | no `struct`; scalars and raw byte pointers | none |
+
+- Built for `armv7-unknown-none-eabi`: a struct of three `u32` calls
+  `rt_alloc(12)` and stores at offsets 0, 4 and 8. That matches the C layout
+  today. With 64-bit slots field *i* moves to offset 8*i*, and the ARM restore
+  path would load SP and PC (offsets 52 and 60) from the upper halves of
+  fields 6 and 7, which are zero.
+- **Reachability.** This compiler rejects `K/arm32/context.spl` with plain
+  `native-build` flags: the borrow checker refuses `switch`, `save_current` and
+  `restore` ("call argument requires a checked non-retaining short contract").
+  `K/x86_32/context.spl` was not compiled (its 526-file build was stopped in
+  the parse phase); a small module with the same call, built for
+  `i686-unknown-none`, is rejected with the same error. The check runs before
+  code generation and is not specific to 32-bit targets. The kernel build's own
+  flags were not tried.
+- **Heap tag, by reading, not executed.** On ARM32 and x86_32 `rt_alloc` returns
+  the address plus 1. The constructor stores through that value and publishes
+  it, `llvm_ref_impl` passes it on, and the C code uses it without removing the
+  tag. Field reads do remove the tag, so a constructor and a field read already
+  disagree by one byte on these two runtimes, whatever the stride.
+
+**Producers of a block that a field read or tuple index can reach**
+
+| Producer | Where | Stride |
+|---|---|---|
+| Struct construct and copy | `50.mir/mir_lowering_stmts.spl:1281`, `switch_operators_calls.spl:8437`, `expr_dispatch.spl:3018,8297` | constructor |
+| Tuple construct | `method_calls_literals.spl:9260`, `enum_constructor_payload.spl:1526` | constructor |
+| Trait object and its table | `native_trait_conversion.spl:495,497,723` | constructor (tuple) |
+| Runtime pair (`rt_tuple_new`) | `builtin_method_extras.spl:248-309` reads it with `rt_tuple_get` and rebuilds a tuple | constructor |
+| Enum payload of two or more fields | `rt_tuple_new`/`rt_tuple_get` | runtime call, 8-byte elements |
+| Closure captures | `rt_closure_*` calls | runtime call |
+| Typed `alloca` arm (`case _`) | only `AggregateKind.Enum` can reach it; a search found no lowering that emits it, only two decoders that rebuild stored MIR | typed |
+| Struct and tuple constants | `core_codegen.spl:3687-3689,3799-3804` emit `zeroinitializer`, not a block | none |
+| Runtime tuples returned as `ptr` (`rt_process_run*_tuple`, `rt_cpuid_tuple_block`, `rt_process_owned_v3_poll_tuple`, `rt_host_wm_client_poll_event`) | no definition in the ARM32, x86_32 or RISC-V 32 runtimes | not traced in the hosted runtime |
+
+**Tuple index stride.** The indexed read (`expr_dispatch.spl:6985-7010`) takes
+"is a tuple" from the MIR type. The write-back sites use
+`writeback_index_base_is_tuple` (`method_calls_literals.spl:7620`), which also
+accepts a base known only by its HIR type, whose MIR type "was erased to the
+Array(i64) default". By reading, such a base reaches the `ptr` fallback, so the rule in
+section 3 ("a base whose MIR type is a tuple") does not cover it. Also, that
+rule changes the text `getelementptr ptr` to `getelementptr i64` on 64-bit
+targets; to keep their IR identical it must apply to 32-bit targets only.
+
+**`rt_alloc` on each 32-bit runtime**
+
+| Runtime | Returns | Alignment |
+|---|---|---|
+| ARM32 SimpleOS (`X/arm32/boot/baremetal_stubs.c:155-192`) | tagged, bit 0 | 16 |
+| x86_32 SimpleOS (`X/x86_32/boot/baremetal_stubs.c`, `rt_alloc`) | tagged, bit 0 | 16 |
+| RISC-V 32 (`K/riscv32/core_runtime.spl:180-203`, `core_runtime_layout.spl:28`) | raw; 0 on failure | 8 |
+| RISC-V 32 C stubs, `bm_rt32.spl`, Cosmos, Cortex-M33 | no `rt_alloc` | aggregates cannot link |
+
+ARM32 and x86_32 return the tag value 3 on failure, which untagging leaves
+as an address.
+
+**Section 6 answer.** Built `cosmos_nfc_ecc.spl` for ARM: the build stops at the
+invalid cast, and the retained IR defines
+`cosmos_nfc_ecc_policy_decision_manifest`, a `pub fn` that calls `rt_alloc` and
+the array runtime, as does its helper `_ecc_decision_count`. So the coverage
+structs are emitted into the board object. Fixing the
+layout alone would move the failure to the empty undefined-symbol gate.
+`cosmos_ftl_policy.spl` builds, with `rt_panic` as its only undefined symbol.
+
+**Before the backend can change,** one of these is needed. The first two are
+changes in simple-os and are not made here:
+
+1. convert at the boundary: `context.spl` copies the fields with explicit
+   32-bit stores to and loads from a raw C-layout buffer, and passes that
+   (recommended; it removes the dependency on compiler slot width). A `[u32]`
+   array is not such a buffer: these runtimes keep 8-byte array elements;
+2. widen the C and assembly offsets to 8 bytes in the same landing;
+3. an owner decision that these context paths are dead and may break.
+
+**Still not verified:** the kernel side of the user-library calls that pass
+`&struct as u64` to `syscall` (`src/os/userlib/net.spl:122`, `system.spl:17`,
+`device.spl:162,172`); products outside this repository; the `[S]` citations
+not listed above; hosted 32-bit targets and `Wasm32`, whose runtime was not read.
