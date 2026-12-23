@@ -129,5 +129,10 @@ Root cause in source: wrapper match `case Ok((run, path))` on a tuple with a tex
 rc.78 (pure-Simple Stage 2, linux aarch64, LLVM) builds and runs both original shapes: `case Ok((run, path))` with
 arms that assign (`wrunner_tm3`) and with arms that return (`wrunner_tm2`). Every field is right for exit 0 and 7, and
 the `Err` arm works. `test/02_integration/compiler/backend/result_tuple_match_native_spec.spl` checks it.
-`check-native-scoped-result.shs` passes its nine cases with a fixture built by the same compiler. The Phase 3 compile
-failure of 2026-11-07 was seen on Windows and was not run again there.
+`check-native-scoped-result.shs` passes its nine cases with a fixture built by the same compiler.
+
+The Phase 3 compile failure of 2026-11-07 on Windows is not part of the closing condition. The scope of this row is
+Stage 2 and names no OS, and the condition was that both shapes build and run natively. That failure ("i64 to void",
+in a function that only matches) is the same defect in its loud form: the note of 2026-11-09 above names the cause and
+the fix, 11192da46b4 of 2026-11-07. The fixture also has the match in a function without a result type, and it builds
+and runs with rc.78. No Windows run was made.

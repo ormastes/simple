@@ -91,5 +91,5 @@ the lowering and passes 13/13 on the seed.
 
 `result_tuple_match_native_spec.spl` passes 1/1 with rc.78 (LLVM). It has the two original shapes, `case Ok((run,
 path))` with assigning and with returning arms. `check-native-scoped-result.shs` passes nine cases with a fixture
-built by rc.78. `result_tuple_record_text_spec.spl` checks the lowering and passes 1/1 on the seed. Not run again: the
-Phase 3 compile failure of 2026-11-07 on Windows.
+built by rc.78. `result_tuple_record_text_spec.spl` checks the lowering and passes 1/1 on the seed. No Windows
+run was made; the record says why the failure of 2026-11-07 there is not part of the condition.
