@@ -1,0 +1,76 @@
+"""
+# An Option pattern on a value that a nil check already narrowed
+
+After `if r.is_none(): return` the checker reads a `val r: T?` as `T`. A later
+`Some(v)`, `None`, `is_some()` or `unwrap_or(..)` on it is redundant and right,
+and must stay accepted. The same forms on a value that was never optional are
+refused with SPL-PAT-001, and a default build must show that finding.
+"""
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# Row: option_pattern_accepted_on_non_option_scrutinee_2026-07-27
+
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1}
+
+val HEAD = "struct P:\n    n: i64\nimpl P:\n    fn pre() -> P?:\n        if self.n > 1:\n            return Some(self)\n        None\nfn num(n: i64) -> i64?:\n    if n > 0:\n        return Some(n)\n    None\n"
+
+fn lowered(body: text) -> HirModule:
+    var lowering = HirLowering.with_filename("guarded.spl")
+    val hir = lowering.lower_module(parse_and_build_module(HEAD + body, "guarded.spl"))
+    expect(lowering.errors.len()).to_equal(0)
+    hir
+
+fn refusals(body: text) -> text:
+    collect_module_typecheck_receipt_v1("guarded", lowered(body), TypecheckPassSeverity.Advisory).errors.join("; ")
+
+describe "Option pattern after a nil check":
+    it "accepts Some on a struct value behind a not-present early return":
+        expect(refusals("fn f(p: P) -> i64:\n    val r = p.pre()\n    if not r.?:\n        return 0\n    if val Some(v) = r:\n        return v.n\n    0\n")).to_equal("")
+
+    it "accepts a match with Some and None behind an is_none early return":
+        expect(refusals("fn f(p: P) -> i64:\n    val r = p.pre()\n    if r.is_none():\n        return 0\n    match r:\n        case Some(v): v.n\n        case None: 0\n")).to_equal("")
+
+    it "accepts Some inside an is_some branch, for a number and for a parameter":
+        expect(refusals("fn f(n: i64) -> i64:\n    val r = num(n)\n    if r.is_some():\n        if val Some(v) = r:\n            return v\n    0\nfn g(r: P?) -> i64:\n    if r.is_some():\n        if val Some(v) = r:\n            return v.n\n    0\n")).to_equal("")
+
+    it "accepts the Option methods on a checked value":
+        expect(refusals("fn f(n: i64) -> i64:\n    val r = num(n)\n    if not r.?:\n        return 0\n    if r.is_some():\n        return r.unwrap_or(7)\n    0\n")).to_equal("")
+
+    it "gives the binding the payload type":
+        expect(refusals("fn f(n: i64) -> text:\n    val r = num(n)\n    if r.is_none():\n        return \"\"\n    match r:\n        case Some(v): v.unwrap_or(\"\")\n        case None: \"\"\n")).to_contain("Option method 'unwrap_or' requires an optional receiver")
+
+    it "keeps the checked value usable as the plain type":
+        expect(refusals("fn plain(n: i64) -> i64: n\nfn f(p: P, n: i64) -> i64:\n    val r = p.pre()\n    val k = num(n)\n    if r.is_none() or k.is_none():\n        return 0\n    if val Some(v) = r:\n        return v.n + r.n + plain(k)\n    0\n")).to_equal("")
+
+    it "accepts Some on a variable that is assigned again after the check":
+        expect(refusals("fn f(p: P) -> i64:\n    var r = p.pre()\n    if r.is_none():\n        return 0\n    r = p.pre()\n    if val Some(v) = r:\n        return v.n\n    0\n")).to_equal("")
+
+    it "keeps the variants of a user enum with its own Some":
+        expect(refusals("enum E:\n    Some(n: i64)\n    Other\nfn mk(n: i64) -> E?:\n    if n > 0:\n        return Option.Some(E.Some(n))\n    None\nfn f(n: i64) -> i64:\n    val e = mk(n)\n    if e.is_none():\n        return 0\n    match e:\n        case E.Some(v): v + 1\n        case E.Other: 0\n")).to_equal("")
+
+    it "refuses Some on a plain value inside the check of another one":
+        expect(refusals("fn f(p: P) -> i64:\n    val r = p.pre()\n    if r.is_none():\n        return 0\n    if val Some(v) = p:\n        return v.n\n    0\n")).to_contain("found 'P'")
+        expect(refusals("fn f(p: P, n: i64) -> i64:\n    val r = p.pre()\n    if not r.?:\n        return 0\n    match n:\n        case Some(v): v\n        case _: 0\n")).to_contain("found 'i64'")
+        expect(refusals("fn f(p: P, n: i64) -> i64:\n    val r = p.pre()\n    if r.is_some():\n        if val Some(v) = n:\n            return v\n    0\n")).to_contain("found 'i64'")
+
+    it "refuses Some on a plain value that has a check of its own":
+        expect(refusals("fn f(n: i64) -> i64:\n    if n != nil:\n        if val Some(v) = n:\n            return v\n    0\n")).to_contain("SPL-PAT-001")
+
+    it "refuses Some on a plain copy of a checked value":
+        expect(refusals("fn f(p: P) -> i64:\n    val r = p.pre()\n    if r.is_none():\n        return 0\n    val q: P = r\n    if val Some(v) = q:\n        return v.n\n    0\n")).to_contain("found 'P'")
+
+    it "still refuses Some on a value that was never optional":
+        expect(refusals("fn f(n: i64) -> i64:\n    match n:\n        case Some(v): v\n        case _: 0\n")).to_contain("SPL-PAT-001")
+        expect(refusals("fn f(p: P) -> i64:\n    if val Some(v) = p:\n        return v.n\n    0\n")).to_contain("found 'P'")
+
+    it "shows the refusal in a default build":
+        val receipt = collect_module_fn_value_receipt_v1("guarded", lowered("fn f(n: i64) -> i64:\n    match n:\n        case Some(v): v\n        case _: 0\n"))
+        expect(receipt.messages.join("; ")).to_contain("SPL-PAT-001")
+        val clean = collect_module_fn_value_receipt_v1("guarded", lowered("fn f(n: i64) -> i64:\n    match num(n):\n        case Some(v): v\n        case None: 0\n"))
+        expect(clean.messages.join("; ")).to_equal("")
