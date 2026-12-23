@@ -1,6 +1,6 @@
 # Rust seed: `~` of an unsigned value is wrong, and its two lanes disagree
 
-**Status:** OPEN (P2)
+**Status:** CLOSED on 2026-12-24, checked with a seed built from 2d6841e1801 (evidence/rel100_c21f_seed6_rows_2026-12-24.md).
 **Date:** 2026-12-23
 
 `test/fixtures/repro/rel100_value_gaps/unsigned_bitnot.spl` with `a` of 0, seed sha256 `7822808ad2d7`, linux aarch64:
@@ -40,4 +40,4 @@ build and a redeploy.
   covering all expressions in `unsigned_bitnot.spl` plus `u16`, non-zero `u32`,
   signed `i32`, direct literals, and subexpressions across both interpreter and
   Cranelift JIT.
-- Status remains `open` pending rebuilt seed binary deployment.
+- Closed for the interpreter and the JIT; the LLVM half of the change has not been run.

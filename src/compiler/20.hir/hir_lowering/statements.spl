@@ -317,22 +317,74 @@ impl HirLowering:
             slot_types = slot_types.push(slot_type)
         if has_sized: HirType(kind: HirTypeKind.Tuple(slot_types), span: span) else: unknown
 
-    # `[T]` when every element is a cast to one narrow integer type `T`.
+    # `[T]` when every element is a cast to one narrow integer type `T`, or
+    # when every element has one settled nominal class/struct/enum type `T`.
+    # Bug: selfhosted_array_literal_of_instances_untyped_2026-12-23
     fn binding_narrow_cast_array_type(elements: [HirExpr], span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        if elements.len() == 0:
+            return unknown
         var code = 0
         var element_type = unknown
+        var all_narrow_cast = true
         for raw_element in elements:
             val element: HirExpr = raw_element
             match element.kind:
                 case HirExprKind.Cast(_, target):
                     val element_code = hir_narrow_int_code(target)
                     if element_code == 0 or (code != 0 and element_code != code):
-                        return unknown
+                        all_narrow_cast = false
+                        break
                     code = element_code
                     element_type = target
-                case _: return unknown
-        if code == 0: unknown else: HirType(kind: HirTypeKind.Array(element_type, None), span: span)
+                case _:
+                    all_narrow_cast = false
+                    break
+        if all_narrow_cast and code != 0:
+            return HirType(kind: HirTypeKind.Array(element_type, None), span: span)
+        # Fallback: homogeneous settled nominal instances (e.g. `[Maker(n: 1)]`).
+        var named_elem = unknown
+        for raw_element in elements:
+            val element: HirExpr = raw_element
+            val candidate: HirType = if element.has_type_:
+                element.type_
+            else:
+                val inferred = self.binding_kind_type(element.kind, span)
+                if not binding_type_is_unknown(inferred):
+                    inferred
+                else:
+                    var ctor_ty = unknown
+                    match element.kind:
+                        case HirExprKind.Call(callee, _, type_args):
+                            if type_args.len() == 0:
+                                val ctor_sym = _hir_expr_symbol_or_invalid(callee.kind)
+                                if ctor_sym.is_valid():
+                                    if val decl = self.symbols.get_symbol_raw(ctor_sym.id):
+                                        if decl.generic_param_count == 0 and self.owner_type_param_names_raw(ctor_sym.id).len() == 0 and (decl.kind == SymbolKind.Class or decl.kind == SymbolKind.Struct):
+                                            ctor_ty = HirType(kind: HirTypeKind.Named(ctor_sym, []), span: span)
+                        case _: ()
+                    ctor_ty
+            match candidate.kind:
+                case HirTypeKind.Named(sym_id, named_args):
+                    if not hir_const_type_settled(candidate):
+                        return unknown
+                    if named_args.len() == 0 and self.owner_type_param_names_raw(sym_id.id).len() > 0:
+                        return unknown
+                    var is_nominal = false
+                    if val sym = self.symbols.get_symbol_raw(sym_id.id):
+                        match sym.kind:
+                            case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum:
+                                is_nominal = true
+                            case _: ()
+                    if not is_nominal:
+                        return unknown
+                    if binding_type_is_unknown(named_elem):
+                        named_elem = candidate
+                    elif not hir_types_equal(named_elem, candidate):
+                        return unknown
+                case _:
+                    return unknown
+        if binding_type_is_unknown(named_elem): unknown else: HirType(kind: HirTypeKind.Array(named_elem, None), span: span)
 
     # Branch-tail / payload type for the `if` join (`type_` is read only when
     # `has_type_` is true):
@@ -571,6 +623,12 @@ impl HirLowering:
             return right
         if binding_type_is_unknown(right) and self.binding_joined_result(left) and hir_const_type_settled(left):
             return left
+        # A u64 arm and a narrower unsigned arm join to the u64 (decision 22):
+        # every value of the narrow arm is a u64 value.
+        if hir_type_is_u64(left) and hir_narrow_int_code(right) < 0:
+            return left
+        if hir_type_is_u64(right) and hir_narrow_int_code(left) < 0:
+            return right
         # Non-Result branches join only when both are known and identical.
         if not binding_type_is_unknown(left) and not binding_type_is_unknown(right) and hir_types_equal(left, right):
             return left
@@ -1326,7 +1384,9 @@ impl HirLowering:
             case ExprKind.Call(callee, call_args):
                 match callee.kind:
                     case ExprKind.Ident(callee_name):
-                        if self.struct_field_types_by_name.has(callee_name):
+                        # `use m.{Table as T2}`: `T2` has no field table under that name.
+                        if self.struct_field_types_by_name.has(callee_name) or
+                                self.symbols.record_owner_identity_scalar_raw(self.symbols.lookup_or_invalid(callee_name).id) != "":
                             self.local_struct_types[sym.id] = callee_name
                             # ParserStruct field type ANNOTATIONS are unreliable here
                             # (`arr: [i64]` parses to TypeKind.Infer on this

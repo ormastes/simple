@@ -43,8 +43,8 @@ use std.crypto.hmac.{hmac_sha256_bytes}
 use std.common.crypto.constant_time.{constant_time_compare}
 use std.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 use std.common.base_encoding.base64.{base64url_decode_strict, base64url_encode_bytes}
-use std.common.jwt.decode.{split_token, json_decode}
-use std.common.jwt.claims.{get_claim, has_claim, current_timestamp}
+use std.common.jwt.decode.{split_token, json_audience_has, json_check_no_crit, json_decode, json_parse_claims}
+use std.common.jwt.claims.{get_claim, has_claim, current_timestamp, numeric_date_seconds}
 
 # ============================================================================
 # JWT Auth Configuration
@@ -133,8 +133,9 @@ fn session_auth_middleware(request: HttpRequestData,
 fn jwt_auth_middleware(request: HttpRequestData, secret: text) -> Result<text, text>:
     """Authenticate a request using JWT Bearer token.
 
-    Extracts the token from the Authorization header, verifies
-    the HMAC-SHA256 signature, and returns the subject claim.
+    The same checks as `jwt_auth_middleware_v2` with HS256 and no required
+    claims: header, signature, exp and nbf. A token without exp is accepted;
+    use v2 with "exp" in required_claims to refuse it.
 
     Args:
         request: HTTP request
@@ -143,46 +144,10 @@ fn jwt_auth_middleware(request: HttpRequestData, secret: text) -> Result<text, t
     Returns:
         Ok(user_id) from the JWT subject claim, Err(reason) otherwise
     """
-    if secret == "":
-        return Err("JWT secret is not configured")
-    val token = extract_bearer_token(request)
-    if token == nil:
-        return Err("No Bearer token found")
-
-    val jwt = token ?? ""
-    val parts = jwt.split(".")
-    if parts.len() != 3:
-        return Err("Invalid JWT format")
-
-    val header = parts[0]
-    val payload = parts[1]
-    val signature = parts[2]
-
-    # Reject malformed base64url BEFORE anything else. The lenient decoder
-    # silently dropped out-of-alphabet bytes, so a malformed segment was
-    # indistinguishable from a well-formed one here.
-    # -> doc/08_tracking/bug/base64url_decode_accepts_invalid_alphabet_2026-08-18.md
-    val header_res = base64url_decode_strict(header)
-    if not header_res.is_ok():
-        return Err("Invalid JWT: header segment is not valid base64url")
-    val payload_res = base64url_decode_strict(payload)
-    if not payload_res.is_ok():
-        return Err("Invalid JWT: payload segment is not valid base64url")
-
-    # Verify signature
-    val signing_input = "{header}.{payload}"
-    val expected_sig = compute_jwt_signature(signing_input, secret)
-    if not constant_time_compare(signature, expected_sig):
-        return Err("Invalid JWT signature")
-
-    val decoded_payload = payload_res.unwrap()
-
-    # Extract "sub" field (simple JSON parsing)
-    val user_id = extract_json_field(decoded_payload, "sub")
-    if user_id.len() == 0:
-        return Err("JWT has no subject claim")
-
-    Ok(user_id)
+    val config = JwtAuthConfig(secret: secret, algorithm: "HS256", required_claims: [], issuer: None, audience: None)
+    match jwt_auth_middleware_v2(request, config):
+        Ok(found): Ok(found.user_id)
+        Err(reason): Err(reason)
 
 # ============================================================================
 # JWT-Based Authentication (Configurable, v2)
@@ -192,9 +157,11 @@ fn jwt_auth_middleware_v2(request: HttpRequestData,
                          config: JwtAuthConfig) -> Result<JwtAuthResult, text>:
     """Authenticate a request using JWT with full configuration.
 
-    Extracts the Bearer token, verifies the HMAC signature, validates
-    required claims (exp, iss, aud), and returns a JwtAuthResult
-    containing the user_id and all decoded claims.
+    Extracts the Bearer token, checks that the header says HS256, verifies
+    the HMAC signature, checks exp and nbf when present, the required claims,
+    iss and aud, and returns a JwtAuthResult containing the user_id and all
+    decoded claims. A token without exp is accepted unless required_claims
+    names "exp".
 
     Args:
         request: HTTP request
@@ -240,7 +207,10 @@ fn verify_and_decode_jwt(raw_token: text,
     if not payload_res.is_ok():
         return Err("Invalid JWT: payload segment is not valid base64url")
 
-    # --- 1. Verify signature ---
+    # --- 1. Verify algorithm and signature ---
+    if get_claim(json_decode(header_res.unwrap()), "alg") != "HS256":
+        return Err("JWT algorithm is not HS256")
+    json_check_no_crit(header_res.unwrap())?
     val signing_input = "{header_b64}.{payload_b64}"
     if config.algorithm == "HS256":
         val expected_sig = compute_jwt_signature(signing_input, config.secret)
@@ -251,7 +221,9 @@ fn verify_and_decode_jwt(raw_token: text,
 
     # --- 2. Decode payload ---
     val payload_json = payload_res.unwrap()
-    val claims = json_decode(payload_json)
+    val claims = match json_parse_claims(payload_json):
+        Ok(found): found
+        Err(reason): return Err("JWT " + reason)
 
     # --- 3. Validate required claims ---
     var i = 0
@@ -262,15 +234,10 @@ fn verify_and_decode_jwt(raw_token: text,
             return Err("Missing required claim: " + claim_key)
         i = i + 1
 
-    # --- 4. Validate exp (expiration) ---
-    if has_claim(claims, "exp"):
-        val exp_str = get_claim(claims, "exp")
-        val exp_val = parse_i64_simple(exp_str)
-        val now = match current_timestamp():
-            Ok(value): value
-            Err(error): return Err(error)
-        if now > exp_val:
-            return Err("JWT has expired")
+    # --- 4. Validate exp and nbf ---
+    match check_time_claims(claims):
+        Ok(_): pass_do_nothing
+        Err(reason): return Err(reason)
 
     # --- 5. Validate iss (issuer) ---
     val expected_issuer = config.issuer ?? ""
@@ -282,9 +249,8 @@ fn verify_and_decode_jwt(raw_token: text,
     # --- 6. Validate aud (audience) ---
     val expected_audience = config.audience ?? ""
     if expected_audience.len() > 0:
-        val actual_audience = get_claim(claims, "aud")
-        if actual_audience != expected_audience:
-            return Err("JWT audience mismatch: expected " + expected_audience + ", got " + actual_audience)
+        if not json_audience_has(payload_json, expected_audience):
+            return Err("JWT audience mismatch: expected " + expected_audience + ", got " + get_claim(claims, "aud"))
 
     # --- 7. Extract user_id from sub claim ---
     val user_id = get_claim(claims, "sub")
@@ -292,6 +258,23 @@ fn verify_and_decode_jwt(raw_token: text,
         return Err("JWT has no subject (sub) claim")
 
     Ok(JwtAuthResult(user_id: user_id, claims: claims))
+
+fn check_time_claims(claims: [(text, text)]) -> Result<(), text>:
+    """Refuse a token on or after its exp and before its nbf (RFC 7519 4.1.4
+    and 4.1.5), without leeway. A value that cannot be compared is refused."""
+    for claim in claims:
+        if claim.0 == "exp" or claim.0 == "nbf":
+            val limit = match numeric_date_seconds(claim.1, claim.0 == "nbf"):
+                Ok(seconds): seconds
+                Err(_): return Err("JWT claim {claim.0} is not a number of seconds")
+            val now = match current_timestamp():
+                Ok(value): value
+                Err(error): return Err(error)
+            if claim.0 == "exp" and now >= limit:
+                return Err("JWT has expired")
+            if claim.0 == "nbf" and now < limit:
+                return Err("JWT is not valid yet")
+    Ok(())
 
 # ============================================================================
 # Token Extraction
@@ -390,83 +373,3 @@ fn compute_jwt_signature(signing_input: text, secret: text) -> text:
         return ""
     val hash_bytes = hmac_sha256_bytes(text_to_bytes(secret), text_to_bytes(signing_input))
     base64url_encode_bytes(hash_bytes)
-
-fn extract_json_field(json: text, field: text) -> text:
-    """Extract a simple string value from JSON by field name.
-
-    Very basic JSON parsing for extracting known fields.
-    Looks for `"field":"value"` or `"field": "value"`.
-
-    Args:
-        json: JSON string
-        field: Field name to extract
-
-    Returns:
-        Field value or empty string
-    """
-    val search = "\"" + field + "\""
-    val pos = json.index_of(search)
-    if pos < 0:
-        return ""
-
-    # Find the colon after the key
-    var i = pos + search.byte_len()
-    while i < json.len():
-        val c = json[i:i + 1]
-        if c == ":":
-            i = i + 1
-            # Skip whitespace
-            while i < json.len() and json[i:i + 1] == " ":
-                i = i + 1
-            # Check for quoted value
-            if i < json.len() and json[i:i + 1] == "\"":
-                i = i + 1
-                val start = i
-                while i < json.len() and json[i:i + 1] != "\"":
-                    i = i + 1
-                return json[start:i]
-            # Unquoted value (number, bool, etc.)
-            val start = i
-            while i < json.len() and json[i:i + 1] != "," and json[i:i + 1] != "}":
-                i = i + 1
-            return json[start:i].trim()
-        i = i + 1
-
-    ""
-
-# ============================================================================
-# Utility Helpers
-# ============================================================================
-
-fn parse_i64_simple(s: text) -> i64:
-    """Parse a decimal integer string to i64. Returns 0 on invalid input."""
-    var result: i64 = 0
-    var i = 0
-    var negative = false
-    if s.len() > 0 and s[0:1] == "-":
-        negative = true
-        i = 1
-    while i < s.len():
-        val c = s[i:i + 1]
-        val digit = char_digit(c)
-        if digit < 0:
-            return 0
-        result = result * 10 + digit
-        i = i + 1
-    if negative:
-        return 0 - result
-    result
-
-fn char_digit(c: text) -> i64:
-    """Convert a single-character string to its digit value, or -1."""
-    if c == "0": return 0
-    if c == "1": return 1
-    if c == "2": return 2
-    if c == "3": return 3
-    if c == "4": return 4
-    if c == "5": return 5
-    if c == "6": return 6
-    if c == "7": return 7
-    if c == "8": return 8
-    if c == "9": return 9
-    return -1

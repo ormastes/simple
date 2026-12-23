@@ -1,6 +1,6 @@
 # A failing `after_each` hook is lost when the case was skipped
 
-**Status:** OPEN (P2).
+**Status:** VERIFICATION PENDING (P2). Fixed in `src/lib/nogc_sync_mut/spec.spl`; pending rebuilt self-hosted Stage 2 binary verification.
 **Date:** 2026-12-23
 
 ```

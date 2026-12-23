@@ -44,6 +44,7 @@ use compiler.common.value_access.{compiler_value_discriminant, compiler_value_pa
 # there is no element block (seed #14411).
 val RSF_PRIM_LAYOUT_V1: text = "#prim"
 val RSF_TEXT_LAYOUT_V1: text = "#text"
+val RSF_TRAIT_LAYOUT_V1: text = "#trait"
 
 fn mir_param_is_me_receiver_v1(fn_is_mutable: bool, fn_is_method: bool, fn_is_static: bool, index: i64, name: text) -> bool:
     """Single authority for the by-reference `me` receiver of a lowered function.
@@ -3754,6 +3755,13 @@ impl MirLowering:
                 self.rsf_value_struct_layout_key_v1(element)
             case _: ""
 
+    fn rsf_array_elem_trait_v1(t: HirType) -> bool:
+        """The array's element type is a native trait object (not Optional)."""
+        match t.kind:
+            case HirTypeKind.Array(element, _):
+                self.native_trait_owner_for_type(element) != ""
+            case _: false
+
     fn rsf_array_elem_class_v1(t: HirType) -> bool:
         """The array's element type is a class (the buffer is freed, elements never)."""
         match t.kind:
@@ -4443,14 +4451,16 @@ impl MirLowering:
         count
 
     fn rsf_array_type_mode_v1(t: HirType) -> i64:
-        """1 = array of value structs, 0 = array of classes, 3 = array of bool / integer / float, -1 = anything
-        else."""
+        """1 = array of value structs, 0 = array of classes, 3 = array of bool / integer / float,
+        7 = array of native trait objects, -1 = anything else."""
         if self.rsf_array_value_elem_layout_v1(t) != "":
             return 1
         if self.rsf_array_elem_class_v1(t):
             return 0
         if self.rsf_array_prim_elem_v1(t):
             return 3
+        if self.rsf_array_elem_trait_v1(t):
+            return 7
         -1
 
     fn rsf_array_param_layout_of_v1(fn_: HirFunction, el: HirExpr) -> text:
@@ -4935,7 +4945,13 @@ impl MirLowering:
                     push_count = pushes
                     mode = if type_mode == 1 and all_owned and pushes > 0: 5 else: 4
                 else:
-                    mode = self.rsf_array_lit_mode_v1(fn_, init_expr, elems)
+                    if rsf_let_type_present_v1(stmt.kind):
+                        val declared_trait_t: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                        if self.rsf_array_elem_trait_v1(declared_trait_t):
+                            mode = 7
+                            elem_layout = RSF_TRAIT_LAYOUT_V1
+                    if mode < 0:
+                        mode = self.rsf_array_lit_mode_v1(fn_, init_expr, elems)
                     if mode < 0:
                         return
                     if mode == 1:
@@ -4944,6 +4960,8 @@ impl MirLowering:
                             return
                     if mode == 3:
                         elem_layout = RSF_PRIM_LAYOUT_V1
+                    if mode == 7:
+                        elem_layout = RSF_TRAIT_LAYOUT_V1
                 if mode < 4 and rsf_let_type_present_v1(stmt.kind):
                     val declared: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
                     val declared_mode = self.rsf_array_type_mode_v1(declared)
@@ -5111,7 +5129,7 @@ impl MirLowering:
         else:
             if not self.array_lit_owned.has(init_local.id):
                 return
-            owned = mode == 1 and self.array_lit_owned[init_local.id]
+            owned = (mode == 1 or mode == 7) and self.array_lit_owned[init_local.id]
         self.returned_struct_bound_locals[sym_id] = bound_local.id
         self.array_release_owned[sym_id] = owned
         val top_idx = self.returned_struct_release_frames.len() - 1
@@ -5160,6 +5178,90 @@ impl MirLowering:
             b_next.terminate_goto(cond_block)
             b_next.switch_to_block(exit_block)
             self.builder = b_next
+        val free_array_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        val free_array_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free"), free_array_type), call_origin: MirCallOrigin.Runtime)
+        var b_free = self.builder
+        _ = b_free.emit_call(free_array_fn, [mir_operand_copy(array)], MirType.unit())
+        self.builder = b_free
+
+    me emit_fresh_trait_array_release_v1(array: LocalId, elements: bool):
+        """Free a fresh array of native trait objects `(data, table)`.
+        When `elements` is true, each element is a heap-owned `(data, table)` tuple:
+        if `table` passes the heap-tag guard and `table[1]` (`reference_semantics`) is 0
+        (value struct), `data` is freed (guarded) first; then the `(data, table)` tuple
+        itself is freed (guarded). `table` is never freed because copies share it.
+        Finally the array buffer is freed through `rt_array_free`."""
+        if self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
+            return
+        if elements:
+            val len_operand = self.rt_array_len_operand()
+            val get_operand = self.rt_array_get_operand()
+            val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+            val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [free_pointer_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+            var b = self.builder
+            val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero = b.new_temp(MirType.i64())
+            b.emit_const(zero, MirConstValue.Int(0), MirType.i64())
+            b.emit_copy(counter, zero)
+            val one = b.new_temp(MirType.i64())
+            b.emit_const(one, MirConstValue.Int(1), MirType.i64())
+            val cond_block = b.new_block(Some("tarrrel_cond"))
+            val body_block = b.new_block(Some("tarrrel_body"))
+            val elem_free_block = b.new_block(Some("tarrrel_elem"))
+            val table_ok_block = b.new_block(Some("tarrrel_table"))
+            val data_free_block = b.new_block(Some("tarrrel_data_free"))
+            val table_done_block = b.new_block(Some("tarrrel_table_done"))
+            val elem_done_block = b.new_block(Some("tarrrel_elem_done"))
+            val exit_block = b.new_block(Some("tarrrel_exit"))
+            b.terminate_goto(cond_block)
+            b.switch_to_block(cond_block)
+            val len_opt = b.emit_call(len_operand, [mir_operand_copy(array)], MirType.i64())
+            val len_local = len_opt ?? b.emit_const_int(0)
+            val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+            b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+            b.switch_to_block(body_block)
+            val elem_opt = b.emit_call(get_operand, [mir_operand_copy(array), mir_operand_copy(counter)], MirType.i64())
+            val elem_word = elem_opt ?? b.emit_const_int(0)
+            val untag_mask = b.emit_const_int(-8)
+            val special_mask = b.emit_const_int(6)
+            val elem_untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(elem_word), mir_operand_copy(untag_mask), MirType.i64())
+            val elem_non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(elem_untagged), mir_operand_copy(zero), MirType.bool())
+            val elem_special = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(elem_word), mir_operand_copy(special_mask), MirType.i64())
+            val elem_tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(elem_special), mir_operand_copy(zero), MirType.bool())
+            val elem_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(elem_non_null), mir_operand_copy(elem_tag_ok), MirType.bool())
+            b.terminate_if(mir_operand_copy(elem_ok), elem_free_block, elem_done_block)
+            b.switch_to_block(elem_free_block)
+            val data_word = b.emit_get_field(mir_operand_copy(elem_word), 0, MirType.i64())
+            val table_word = b.emit_get_field(mir_operand_copy(elem_word), 1, MirType.i64())
+            val table_untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(table_word), mir_operand_copy(untag_mask), MirType.i64())
+            val table_non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(table_untagged), mir_operand_copy(zero), MirType.bool())
+            val table_special = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(table_word), mir_operand_copy(special_mask), MirType.i64())
+            val table_tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(table_special), mir_operand_copy(zero), MirType.bool())
+            val table_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(table_non_null), mir_operand_copy(table_tag_ok), MirType.bool())
+            b.terminate_if(mir_operand_copy(table_ok), table_ok_block, table_done_block)
+            b.switch_to_block(table_ok_block)
+            val is_ref = b.emit_get_field(mir_operand_copy(table_word), 1, MirType.i64())
+            val is_value = b.emit_binop(MirBinOp.Eq, mir_operand_copy(is_ref), mir_operand_copy(zero), MirType.bool())
+            b.terminate_if(mir_operand_copy(is_value), data_free_block, table_done_block)
+            b.switch_to_block(data_free_block)
+            self.builder = b
+            self.emit_guarded_struct_free_v1(data_word)
+            b = self.builder
+            if not b.current_block_has_explicit_terminator():
+                b.terminate_goto(table_done_block)
+            b.switch_to_block(table_done_block)
+            val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+            val elem_ptr = b.emit_cast(mir_operand_copy(elem_untagged), free_pointer_type)
+            _ = b.emit_call(free_fn, [mir_operand_copy(elem_ptr)], MirType.unit())
+            b.terminate_goto(elem_done_block)
+            b.switch_to_block(elem_done_block)
+            val next = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+            b.emit_copy(counter, next)
+            b.terminate_goto(cond_block)
+            b.switch_to_block(exit_block)
+            self.builder = b
         val free_array_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
             params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
         val free_array_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free"), free_array_type), call_origin: MirCallOrigin.Runtime)
@@ -6725,7 +6827,10 @@ impl MirLowering:
         val lid = self.returned_struct_bound_locals[sid]
         self.object_release_emitted_syms[sid] = true
         if self.array_release_owned.has(sid):
-            self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [])
+            if self.array_release_syms.has(sid) and self.array_release_syms[sid] == 7:
+                self.emit_fresh_trait_array_release_v1(LocalId(id: lid), self.array_release_owned[sid])
+            else:
+                self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [])
             return
         if self.returned_struct_wrapped_array_syms.has(sid):
             self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_array_syms[sid], [], true)

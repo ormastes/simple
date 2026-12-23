@@ -1,6 +1,6 @@
 # Native primitive `to_i64` collides with imported custom methods
 
-**Status:** OPEN (P2; reproduced again 2026-12-22, see the last section)
+**Status:** VERIFICATION PENDING (P2; fixture refreshed 2026-12-23, Stage 2/3 native-build pending)
 
 ## Reproduction
 

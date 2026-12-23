@@ -67,10 +67,36 @@ pub(crate) fn eval_arg_usize(
     // A bare `as usize` turned `-5` into 18446744073709551611, which every
     // caller then treated as a real length: `"ab".pad_left(-5)` reached
     // `repeat_n(pad_char, huge)` and PANICKED the interpreter with "capacity
-    // overflow". All 21 call sites pass a count, width, or index, so a negative
-    // argument means "none" -- never "usize::MAX".
+    // overflow". Every caller passes a count or a width, so a negative argument
+    // means "none". An index does not come through here: 0 is the first element.
     let raw = eval_arg_int(args, idx, default as i64, env, functions, classes, enums, impl_methods)?;
     Ok(if raw < 0 { 0 } else { raw as usize })
+}
+
+/// `raw` counted from the end when it is negative. A position before the first
+/// element wraps to a number that no container length reaches.
+pub(crate) fn counted_from_end(raw: i64, len: usize) -> usize {
+    (if raw < 0 { len as i64 + raw } else { raw }) as usize
+}
+
+/// The error of a read or write outside a container of `len` elements.
+pub(crate) fn index_out_of_bounds(index: i64, len: usize) -> CompileError {
+    CompileError::semantic_with_context(
+        format!("array index out of bounds: index is {index} but length is {len}"),
+        ErrorContext::new()
+            .with_code(codes::INDEX_OUT_OF_BOUNDS)
+            .with_help("use push(..) to add an element"),
+    )
+}
+
+/// The element that `xs[raw] = v` writes: the one that `xs[raw]` reads.
+pub(crate) fn write_index(raw: i64, len: usize) -> Result<usize, CompileError> {
+    let idx = counted_from_end(raw, len);
+    if idx < len {
+        Ok(idx)
+    } else {
+        Err(index_out_of_bounds(raw, len))
+    }
 }
 
 /// Apply a lambda or named function to each item in an array, returning Vec of results.
