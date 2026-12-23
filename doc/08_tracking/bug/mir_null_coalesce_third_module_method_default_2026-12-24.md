@@ -1,6 +1,6 @@
 # `a.m(x) ?? a.n(x)` is rejected when the methods' `impl` is in a third module
 
-- Status: open, fix in source; close after a Stage 2 gate compiles `expr_dispatch.spl`
+- Status: VERIFICATION PENDING (fix in source at `expr_dispatch.spl:1806`; `third_module_method_coalesce_default_spec.spl` 4/4 on `linux_aarch64` tip seed; close after a Stage 2 gate compiles `expr_dispatch.spl`)
 - Severity: P1 (stops the Stage 2 compiler-test gate)
 - Found: 2026-12-23, macOS arm64, release/1.0.0 `fe59ff72e7d`. Not platform specific.
 

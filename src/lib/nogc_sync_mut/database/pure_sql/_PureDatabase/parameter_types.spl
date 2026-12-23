@@ -1,0 +1,82 @@
+# Types of the `$n` parameters of a statement, taken from the columns they are
+# stored in or compared with. A client that binds values needs them; the engine
+# itself does not.
+
+use nogc_sync_mut.database.pure_sql.schema.{PureColumnTypeV1}
+use nogc_sync_mut.db.dbfs_engine.sql_parser.{SqlStatement, SqlExpr, SqlExprKind}
+use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.expression.*
+
+class _PureParameterTypes:
+    scope: _PxScope
+    # One entry per slot of `scope`.
+    slots: [PureColumnTypeV1]
+    # None where nothing determines the type.
+    found: [PureColumnTypeV1?]
+
+    me add_table(store: _PureStore, name: text, alias: text):
+        val at = _store_find(store, name)
+        if at < 0: return
+        val table = store.tables[at]
+        # Tables of an old file have no declared types.
+        if not table.schema_known: return
+        _px_add_table(self.scope, if alias != "": alias else: name, table.cols, table.affinity)
+        for declared in table.types: self.slots.push(declared)
+
+    me note(ordinal: i64, declared: PureColumnTypeV1):
+        if ordinal >= 0 and ordinal < self.found.len() and self.found[ordinal].is_none():
+            self.found[ordinal] = Some(declared)
+
+    # `param` is stored in, or compared with, `other`.
+    me pair(param: SqlExpr, other: SqlExpr):
+        if param.kind != SqlExprKind.Placeholder or not param.value.starts_with("$"): return
+        val ordinal = param.value.slice(1, param.value.byte_len()).parse_int() ?? -1
+        if other.kind == SqlExprKind.Column:
+            val slot = _px_resolve(self.scope, other.value)
+            if slot >= 0: self.note(ordinal, self.slots[slot])
+        elif other.kind == SqlExprKind.FunctionCall and other.value.to_lower() == "count":
+            self.note(ordinal, PureColumnTypeV1.Integer)
+
+    me visit(root: SqlExpr?):
+        if root.is_none(): return
+        val expr = root.unwrap()
+        if expr.kind == SqlExprKind.BinaryOp and ["=", "!=", "<", "<=", ">", ">="].contains(expr.value):
+            self.pair(expr.left!, expr.right!)
+            self.pair(expr.right!, expr.left!)
+        elif expr.kind == SqlExprKind.Between or expr.kind == SqlExprKind.InList:
+            for arg in expr.args: self.pair(arg, expr.left!)
+        self.visit(expr.left)
+        self.visit(expr.right)
+        for arg in expr.args: self.visit(Some(arg))
+
+fn _parameter_types(store: _PureStore, stmt: SqlStatement, count: i64) -> [PureColumnTypeV1?]:
+    var types = _PureParameterTypes(scope: _px_scope([]), slots: [], found: [])
+    for i in 0..count: types.found.push(None)
+    if val Some(sel) = stmt.select:
+        types.add_table(store, sel.from_table, sel.from_alias)
+        for join in sel.joins: types.add_table(store, join.table, join.alias)
+        types.note(sel.limit_param, PureColumnTypeV1.Integer)
+        types.note(sel.offset_param, PureColumnTypeV1.Integer)
+        for column in sel.columns: types.visit(Some(column))
+        for join in sel.joins: types.visit(join.on_expr)
+        types.visit(sel.where_expr)
+        types.visit(sel.having)
+    if val Some(ins) = stmt.insert:
+        types.add_table(store, ins.table, "")
+        val names = if ins.columns.len() > 0: ins.columns else: types.scope.names
+        for row in ins.values:
+            val pairs = if row.len() < names.len(): row.len() else: names.len()
+            for i in 0..pairs: types.pair(row[i], _parameter_column(names[i]))
+    if val Some(upd) = stmt.update:
+        types.add_table(store, upd.table, "")
+        for name in upd.assignments.keys():
+            types.pair(upd.assignments[name], _parameter_column(name))
+            types.visit(Some(upd.assignments[name]))
+        types.visit(upd.where_expr)
+    if val Some(del) = stmt.delete:
+        types.add_table(store, del.table, "")
+        types.visit(del.where_expr)
+    types.found
+
+fn _parameter_column(name: text) -> SqlExpr:
+    SqlExpr(kind: SqlExprKind.Column, value: name, left: None, right: None, args: [])

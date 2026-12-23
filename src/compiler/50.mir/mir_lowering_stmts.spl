@@ -520,6 +520,38 @@ fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
     # enum-ctor match arm (`Opaque("enum")`) with a concrete `Result` / `Enum`
     # / aggregate / pointer arm must keep the richer concrete arm type (never
     # regressing to bare `I64` or void regardless of arm order).
+    # Decision 22 with amendment 1: joining two integer arms keeps the same
+    # type, keeps u64 beside a narrower unsigned type (u8/u16/u32), and yields
+    # i64 for any other pair of different integer types.
+    val first_int_code = match first.kind:
+        case I8: 1
+        case I16: 2
+        case I32: 3
+        case I64: 4
+        case U8: -1
+        case U16: -2
+        case U32: -3
+        case U64: -4
+        case _: 0
+    if first_int_code != 0:
+        val second_int_code = match second.kind:
+            case I8: 1
+            case I16: 2
+            case I32: 3
+            case I64: 4
+            case U8: -1
+            case U16: -2
+            case U32: -3
+            case U64: -4
+            case _: 0
+        if second_int_code != 0:
+            if first_int_code == second_int_code:
+                return first
+            if first_int_code == -4 and second_int_code < 0:
+                return first
+            if second_int_code == -4 and first_int_code < 0:
+                return second
+            return MirType.i64()
     match first.kind:
         case I64:
             match second.kind:
@@ -2648,8 +2680,7 @@ impl MirLowering:
                     if expr == None:
                         self.error_fatal("empty HIR expression-statement payload", Some(span))
                         return
-                    val stmt_expr_local = self.lower_expr(expr)
-                    self.maybe_free_discarded_call_stmt_v1(expr, stmt_expr_local)
+                    self.lower_discarded_stmt_expr_v1(expr)
                     # Emission-loss probe (bootstrap_stage2_empty_mir_bodies_2026-07-05).
                     # `lower_expr` is proven to RUN and return a valid local on a
                     # self-compiled Stage 2, yet the function ends with 0
@@ -2671,8 +2702,7 @@ impl MirLowering:
                 match stmt_kind_value:
                     case HirStmtKind.Expr(extracted_expr):
                         val expr: HirExpr = extracted_expr
-                        val stmt_expr_local = self.lower_expr(expr)
-                        self.maybe_free_discarded_call_stmt_v1(expr, stmt_expr_local)
+                        self.lower_discarded_stmt_expr_v1(expr)
 
                     case Let(symbol, type_, init):
                         # [mir-let-slot-probe] -- DIAGNOSTIC, default OFF (SIMPLE_MIRB_TRACE).
@@ -6562,6 +6592,10 @@ impl MirLowering:
 
     me lower_if(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?) -> LocalId:
         """Lower if expression."""
+        self.lower_if_impl_v1(cond, then_, else_, expected_type, false)
+
+    me lower_if_impl_v1(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?, discard_result: bool) -> LocalId:
+        """Lower if expression, omitting an unused Unit join temp only when discarded by lower_stmt."""
         val effective_expected = mir_expected_join_type_v1(expected_type)
         # The If dispatcher decodes and validates its mandatory payloads, but
         # keep this boundary fail-safe for any other caller. Without this
@@ -6631,7 +6665,8 @@ impl MirLowering:
         # ifs). An else-less if is Unit-typed and never defines a value slot.
         val if_has_else: bool = else_ != None
         val result_slot_type = if if_has_else: self.match_result_mir_type(effective_expected) else: MirType.unit()
-        val result = b.new_temp(result_slot_type)
+        val skip_result_temp = discard_result and not if_has_else
+        val result = if skip_result_temp: LocalId(id: -1) else: b.new_temp(result_slot_type)
         # bug=native_const_type_void_unit_tail_if_join_2026-11-13: a Unit slot
         # (unit fn tail, expected Some(Unit), or else-less if) never takes a
         # `Const 0` or `Copy` def; read that from the slot type value, not from
@@ -6766,7 +6801,13 @@ impl MirLowering:
         if if_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known and if_has_else:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = effective_expected:
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
         if effective_expected == None and else_ != None:
@@ -6785,36 +6826,43 @@ impl MirLowering:
                         else:
                             joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
                 case _: ()
-            if not preserve_optional_join:
+            if result.id >= 0 and not preserve_optional_join:
                 self.remember_local_hir_type(result.id, found_expected, 0, 0)
-            match found_expected.kind:
-                case HirTypeKind.Optional(_):
-                    self.option_value_locals[result.id] = true
-                    self.mark_runtime_value_local(result.id)
-                case HirTypeKind.Named(_, _):
-                    if else_ != None and not self.struct_value_syms.contains(result.id):
-                        self.remember_merged_arm_identity(result, merged_arm_locals, false)
-                    if not self.struct_value_syms.contains(result.id) and not self.hir_type_mentions_type_param(found_expected, self.symbols):
-                        val expected_record = self.optional_payload_struct_name(found_expected)
-                        if expected_record != "":
-                            self.struct_value_syms[result.id] = expected_record
-                case _:
-                    ()
+            if result.id >= 0:
+                match found_expected.kind:
+                    case HirTypeKind.Optional(_):
+                        self.option_value_locals[result.id] = true
+                        self.mark_runtime_value_local(result.id)
+                    case HirTypeKind.Named(_, _):
+                        if else_ != None and not self.struct_value_syms.contains(result.id):
+                            self.remember_merged_arm_identity(result, merged_arm_locals, false)
+                        if not self.struct_value_syms.contains(result.id) and not self.hir_type_mentions_type_param(found_expected, self.symbols):
+                            val expected_record = self.optional_payload_struct_name(found_expected)
+                            if expected_record != "":
+                                self.struct_value_syms[result.id] = expected_record
+                    case _:
+                        ()
 
         val reaching_arms = (if then_reaches_merge: 1 else: 0) + (if else_reaches_merge: 1 else: 0)
-        if effective_expected == None and joined_result.id == result.id:
+        if result.id >= 0 and effective_expected == None and joined_result.id == result.id:
             self.remember_join_of_type_param_words_v1(result, merged_arm_locals)
-        self.rsf_mark_joined_fresh_object_v1(joined_result, if_has_else and else_ != None, reaching_arms, merged_arm_locals)
+        if joined_result.id >= 0:
+            self.rsf_mark_joined_fresh_object_v1(joined_result, if_has_else and else_ != None, reaching_arms, merged_arm_locals)
 
         joined_result
 
     me lower_if_chain(arms: [HirIfArm], else_: HirBlock?, expected_type: HirType?) -> LocalId:
+        """Lower a flat ordered if/elif chain to one CFG merge."""
+        self.lower_if_chain_impl_v1(arms, else_, expected_type, false)
+
+    me lower_if_chain_impl_v1(arms: [HirIfArm], else_: HirBlock?, expected_type: HirType?, discard_result: bool) -> LocalId:
         """Lower a flat ordered if/elif chain to one CFG merge.
 
         Each condition is emitted only after every preceding condition has
         branched false.  Unlike rebuilding nested HirExprKind.If values, this
         keeps both lowering and the generated CFG iterative while retaining a
-        single result local and terminal merge.
+        single result local and terminal merge.  Omits an unused Unit join temp
+        only when discarded by lower_stmt.
         """
         val effective_expected = mir_expected_join_type_v1(expected_type)
         if arms == None or arms.len() == 0:
@@ -6836,7 +6884,8 @@ impl MirLowering:
         # (native_const_type_void_checked_join_host_facade_2026-11-07).
         val chain_has_else: bool = else_ != None
         val result_type = if chain_has_else: self.match_result_mir_type(effective_expected) else: MirType.unit()
-        val result = b.new_temp(result_type)
+        val skip_result_temp = discard_result and not chain_has_else
+        val result = if skip_result_temp: LocalId(id: -1) else: b.new_temp(result_type)
         # bug=native_const_type_void_unit_tail_if_join_2026-11-13: decide every
         # default `Const 0` def from the slot's own MIR type value. The frozen
         # native Phase 2 put Const 0 into the Unit join of a unit fn's tail
@@ -7021,15 +7070,20 @@ impl MirLowering:
         if chain_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
             val _ = self.emit_join_default_const_v1(result)
         if inferred_known and chain_has_else:
-            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
+            var keep_declared_int = false
+            if val exp_int = effective_expected:
+                match exp_int.kind:
+                    case HirTypeKind.Int(_, _): keep_declared_int = true
+                    case _: ()
+            if not keep_declared_int:
+                self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
-        if effective_expected == None:
+        if effective_expected == None and chain_has_else:
             self.remember_merged_arm_identity(result, merged_arm_locals)
-            if chain_has_else:
-                joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
-                if joined_result.id == result.id:
-                    joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
+            joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
+            if joined_result.id == result.id:
+                joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
         if val found_expected = effective_expected:
             var preserve_optional_join = false
             match found_expected.kind:
@@ -7041,24 +7095,26 @@ impl MirLowering:
                         else:
                             joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
                 case _: ()
-            if not preserve_optional_join:
+            if result.id >= 0 and not preserve_optional_join:
                 self.remember_local_hir_type(result.id, found_expected, 0, 0)
-            match found_expected.kind:
-                case HirTypeKind.Optional(_):
-                    self.option_value_locals[result.id] = true
-                    self.mark_runtime_value_local(result.id)
-                case HirTypeKind.Named(_, _):
-                    if chain_has_else and not self.struct_value_syms.contains(result.id):
-                        self.remember_merged_arm_identity(result, merged_arm_locals, false)
-                    if not self.struct_value_syms.contains(result.id) and not self.hir_type_mentions_type_param(found_expected, self.symbols):
-                        val expected_record = self.optional_payload_struct_name(found_expected)
-                        if expected_record != "":
-                            self.struct_value_syms[result.id] = expected_record
-                case _:
-                    ()
-        if effective_expected == None and joined_result.id == result.id:
+            if result.id >= 0:
+                match found_expected.kind:
+                    case HirTypeKind.Optional(_):
+                        self.option_value_locals[result.id] = true
+                        self.mark_runtime_value_local(result.id)
+                    case HirTypeKind.Named(_, _):
+                        if chain_has_else and not self.struct_value_syms.contains(result.id):
+                            self.remember_merged_arm_identity(result, merged_arm_locals, false)
+                        if not self.struct_value_syms.contains(result.id) and not self.hir_type_mentions_type_param(found_expected, self.symbols):
+                            val expected_record = self.optional_payload_struct_name(found_expected)
+                            if expected_record != "":
+                                self.struct_value_syms[result.id] = expected_record
+                    case _:
+                        ()
+        if result.id >= 0 and effective_expected == None and joined_result.id == result.id:
             self.remember_join_of_type_param_words_v1(result, merged_arm_locals)
-        self.rsf_mark_joined_fresh_object_v1(joined_result, chain_has_else, reaching_arms, merged_arm_locals)
+        if joined_result.id >= 0:
+            self.rsf_mark_joined_fresh_object_v1(joined_result, chain_has_else, reaching_arms, merged_arm_locals)
         joined_result
 
     me lower_loop(body: HirBlock) -> LocalId:

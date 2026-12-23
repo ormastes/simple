@@ -317,22 +317,74 @@ impl HirLowering:
             slot_types = slot_types.push(slot_type)
         if has_sized: HirType(kind: HirTypeKind.Tuple(slot_types), span: span) else: unknown
 
-    # `[T]` when every element is a cast to one narrow integer type `T`.
+    # `[T]` when every element is a cast to one narrow integer type `T`, or
+    # when every element has one settled nominal class/struct/enum type `T`.
+    # Bug: selfhosted_array_literal_of_instances_untyped_2026-12-23
     fn binding_narrow_cast_array_type(elements: [HirExpr], span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        if elements.len() == 0:
+            return unknown
         var code = 0
         var element_type = unknown
+        var all_narrow_cast = true
         for raw_element in elements:
             val element: HirExpr = raw_element
             match element.kind:
                 case HirExprKind.Cast(_, target):
                     val element_code = hir_narrow_int_code(target)
                     if element_code == 0 or (code != 0 and element_code != code):
-                        return unknown
+                        all_narrow_cast = false
+                        break
                     code = element_code
                     element_type = target
-                case _: return unknown
-        if code == 0: unknown else: HirType(kind: HirTypeKind.Array(element_type, None), span: span)
+                case _:
+                    all_narrow_cast = false
+                    break
+        if all_narrow_cast and code != 0:
+            return HirType(kind: HirTypeKind.Array(element_type, None), span: span)
+        # Fallback: homogeneous settled nominal instances (e.g. `[Maker(n: 1)]`).
+        var named_elem = unknown
+        for raw_element in elements:
+            val element: HirExpr = raw_element
+            val candidate: HirType = if element.has_type_:
+                element.type_
+            else:
+                val inferred = self.binding_kind_type(element.kind, span)
+                if not binding_type_is_unknown(inferred):
+                    inferred
+                else:
+                    var ctor_ty = unknown
+                    match element.kind:
+                        case HirExprKind.Call(callee, _, type_args):
+                            if type_args.len() == 0:
+                                val ctor_sym = _hir_expr_symbol_or_invalid(callee.kind)
+                                if ctor_sym.is_valid():
+                                    if val decl = self.symbols.get_symbol_raw(ctor_sym.id):
+                                        if decl.generic_param_count == 0 and self.owner_type_param_names_raw(ctor_sym.id).len() == 0 and (decl.kind == SymbolKind.Class or decl.kind == SymbolKind.Struct):
+                                            ctor_ty = HirType(kind: HirTypeKind.Named(ctor_sym, []), span: span)
+                        case _: ()
+                    ctor_ty
+            match candidate.kind:
+                case HirTypeKind.Named(sym_id, named_args):
+                    if not hir_const_type_settled(candidate):
+                        return unknown
+                    if named_args.len() == 0 and self.owner_type_param_names_raw(sym_id.id).len() > 0:
+                        return unknown
+                    var is_nominal = false
+                    if val sym = self.symbols.get_symbol_raw(sym_id.id):
+                        match sym.kind:
+                            case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum:
+                                is_nominal = true
+                            case _: ()
+                    if not is_nominal:
+                        return unknown
+                    if binding_type_is_unknown(named_elem):
+                        named_elem = candidate
+                    elif not hir_types_equal(named_elem, candidate):
+                        return unknown
+                case _:
+                    return unknown
+        if binding_type_is_unknown(named_elem): unknown else: HirType(kind: HirTypeKind.Array(named_elem, None), span: span)
 
     # Branch-tail / payload type for the `if` join (`type_` is read only when
     # `has_type_` is true):
@@ -463,6 +515,116 @@ impl HirLowering:
             case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_): true
             case HirExprKind.Block(inner_block): self.binding_block_diverges(inner_block)
             case _: false
+
+    fn int_arm_type_v1(block: HirBlock, span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        if not block.has:
+            return unknown
+        if hir_is_plain_int_literal(block.value.kind):
+            return HirType(kind: HirTypeKind.Unit, span: span)
+        var declared: HirType = unknown
+        if block.value.has_type_:
+            declared = block.value.type_
+        var arm_type: HirType = self.binding_block_value_type(block.value.kind, declared, span)
+        # An element read (`xs[0]`) has the element type of its array.
+        if binding_type_is_unknown(arm_type):
+            match block.value.kind:
+                case HirExprKind.Index(base, index):
+                    match index.kind:
+                        case HirExprKind.Range(_, _, _, _): ()
+                        case _: arm_type = self.binding_receiver_element_type(base.kind, span)
+                case _: ()
+        match arm_type.kind:
+            case HirTypeKind.Int(_, _): arm_type
+            case _: unknown
+
+    fn u64_literal_arms_join_v1(arm_types: [HirType], span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var literals = 0
+        var wide: HirType = unknown
+        for arm_type in arm_types:
+            match arm_type.kind:
+                case HirTypeKind.Unit: literals = literals + 1
+                case HirTypeKind.Int(_, signed):
+                    if signed:
+                        return unknown
+                    if hir_type_is_u64(arm_type):
+                        wide = arm_type
+                case _: return unknown
+        if literals > 0: wide else: unknown
+
+    fn u64_literal_arm_v1(block: HirBlock, joined: HirType) -> HirBlock:
+        if not hir_is_plain_int_literal(block.value.kind):
+            return block
+        var typed_block = block
+        typed_block.value = self.int_typed_operand_v1(block.value, joined)
+        typed_block
+
+    # A plain literal arm beside unsigned arms of which one is a u64 is a u64,
+    # as a literal operand beside a u64 is (`if c: 1 else: a`): MIR joins the
+    # arm types (decision 22), and an untyped literal there is an i64, which
+    # made the whole value signed. Only the literal arms are touched.
+    # Not covered: a literal arm in a match on text or on a tuple, and a
+    # nested `if` of literals as an arm (`if c: (if d: 1 else: 3) else: a`).
+    # Bug: native_if_match_value_takes_first_arm_type_2026-12-23
+    me u64_literal_arms_kind_v1(kind: HirExprKind, span: Span) -> HirExprKind:
+        var arm_types: [HirType] = []
+        match kind:
+            case HirExprKind.If(_, then_, else_):
+                val else_opt: HirBlock? = else_
+                if val else_block = else_opt:
+                    if not self.binding_block_diverges(then_):
+                        arm_types.push(self.int_arm_type_v1(then_, span))
+                    if not self.binding_block_diverges(else_block):
+                        arm_types.push(self.int_arm_type_v1(else_block, span))
+                else:
+                    return kind
+            case HirExprKind.IfChain(arms, chain_else):
+                val chain_else_opt: HirBlock? = chain_else
+                if val chain_else_block = chain_else_opt:
+                    for arm in arms:
+                        val if_arm: HirIfArm = arm
+                        if not self.binding_block_diverges(if_arm.then_):
+                            arm_types.push(self.int_arm_type_v1(if_arm.then_, span))
+                    if not self.binding_block_diverges(chain_else_block):
+                        arm_types.push(self.int_arm_type_v1(chain_else_block, span))
+                else:
+                    return kind
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms:
+                    val match_arm: HirMatchArm = arm
+                    if not self.binding_block_diverges(match_arm.body):
+                        arm_types.push(self.int_arm_type_v1(match_arm.body, span))
+            case _: return kind
+        val joined: HirType = self.u64_literal_arms_join_v1(arm_types, span)
+        if binding_type_is_unknown(joined):
+            return kind
+        match kind:
+            case HirExprKind.If(cond, then_, else_):
+                val else_opt: HirBlock? = else_
+                if val else_block = else_opt:
+                    val cast_then = if self.binding_block_diverges(then_): then_ else: self.u64_literal_arm_v1(then_, joined)
+                    val cast_else = if self.binding_block_diverges(else_block): else_block else: self.u64_literal_arm_v1(else_block, joined)
+                    return HirExprKind.If(cond, cast_then, Some(cast_else))
+            case HirExprKind.IfChain(arms, chain_else):
+                val chain_else_opt: HirBlock? = chain_else
+                if val chain_else_block = chain_else_opt:
+                    var cast_arms: [HirIfArm] = []
+                    for arm in arms:
+                        val if_arm: HirIfArm = arm
+                        val cast_then = if self.binding_block_diverges(if_arm.then_): if_arm.then_ else: self.u64_literal_arm_v1(if_arm.then_, joined)
+                        cast_arms.push(HirIfArm(cond: if_arm.cond, then_: cast_then, span: if_arm.span))
+                    val cast_else = if self.binding_block_diverges(chain_else_block): chain_else_block else: self.u64_literal_arm_v1(chain_else_block, joined)
+                    return HirExprKind.IfChain(cast_arms, Some(cast_else))
+            case HirExprKind.MatchCase(scrutinee, arms):
+                var cast_arms: [HirMatchArm] = []
+                for arm in arms:
+                    val match_arm: HirMatchArm = arm
+                    val cast_body = if self.binding_block_diverges(match_arm.body): match_arm.body else: self.u64_literal_arm_v1(match_arm.body, joined)
+                    cast_arms.push(HirMatchArm(pattern: match_arm.pattern, has_guard: match_arm.has_guard, guard: match_arm.guard, body: cast_body, span: match_arm.span))
+                return HirExprKind.MatchCase(scrutinee, cast_arms)
+            case _: ()
+        kind
 
     fn binding_block_diverges(block: HirBlock) -> bool:
         if block.has:

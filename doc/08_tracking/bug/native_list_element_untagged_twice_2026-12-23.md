@@ -1,6 +1,6 @@
 # Native: an element of a `list` parameter is untagged twice
 
-**Status:** OPEN (P1)
+**Status:** VERIFICATION PENDING (P1)
 **Date:** 2026-12-23
 
 ```

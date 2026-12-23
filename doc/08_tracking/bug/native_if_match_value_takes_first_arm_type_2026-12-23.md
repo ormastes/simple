@@ -1,6 +1,6 @@
 # Native code takes the type of the first arm of an `if` or `match` expression
 
-**Status:** OPEN (P1)
+**Status:** VERIFICATION PENDING (P1)
 **Date:** 2026-12-23
 
 ## What goes wrong
@@ -27,3 +27,20 @@ Decision 22 with amendment 1: the MIR result type is the joined type of all arms
 ## Not measured
 
 Optimised levels, Cranelift, rc.78 or another self-hosted binary, the Rust seed's own lanes. The numbers are the reviewer's (irprobe, seed 21c05364c248 running `src/compiler` as source).
+
+## A literal arm beside u64 arms (2026-12-24, after review 89)
+
+The MIR join (489a25f4fde) joins the types of typed arms. A plain literal arm has no type there and counts as an i64, so `if c: 1 else: a` with a u64 `a` was an i64 value: `a > 9223372036854775807` read false on both lanes.
+
+Repair in HIR lowering (`u64_literal_arms_kind_v1`, `statements.spl`): when every typed arm is unsigned and one of them is a u64, a plain literal arm is given the u64 type, as a literal operand beside a u64 is. Nothing else is converted; the join of typed arms stays in MIR.
+
+`test/01_unit/compiler/mir/int_arm_join_type_spec.spl`: 9 of 10 on release, 10 of 10 with the repair. The other nine cases pin what release has right on both lanes: u64 with a narrower unsigned arm, two other integer types, three-way if and match, a match on text or a tuple (fixture, compiled and run), element reads, a negated literal arm, a literal arm beside a u8 arm for an i64 slot, return or argument and where the value is unused (300, no refusal), and `val s: u8 = if c: b else: -1` staying E1003.
+
+An earlier form of this branch (`work/rel100-native-arm-join-c21f`, reviews 86 and 89) joined all arms in HIR and refused a literal that does not fit the other arms. It is abandoned: the refusal was wrong for an i64 slot and for an unused value, and it hid `-1` from the u8 slot check.
+
+Still wrong, not repaired here:
+- A plain literal arm beside a u64 arm in a match on text or on a tuple (`match t: "b": 1; _: a`): for 9223372036854776808 `s / 2` is negative on both lanes, on release too. The literal arm is typed before the match is turned into nested tests, and that is not enough (review 92).
+- A nested `if` of literals as an arm: `if c: (if d: 1 else: 3) else: a` with a u64 `a` is signed on both lanes (review 92).
+- `val s = if c: b else: return 77` (u8), then `val t = if c: a else: s` with a u64 `a`: `t / 2` is signed on both lanes (-4611686018427387404 for 9223372036854776808).
+- The interpreter reads a u64 that comes out of a match on text or on a tuple as signed; native is right.
+- `narrow_int_binding_untyped_with_literal_arm_2026-12-24`.

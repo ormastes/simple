@@ -258,17 +258,19 @@ impl HirLowering:
     me field_tuple_element_type(base_kind: HirExprKind, index: i64) -> HirType?:
         val base_symbol = _hir_expr_symbol_or_invalid(base_kind)
         if base_symbol.is_valid():
-            unsafe(capabilities: [ffi]):
-                val base_symbol_raw: i64 = base_symbol.id
-                if rt_dict_contains(self.local_tuple_types, base_symbol_raw):
-                    # Native: a class-field `d[k]` bracket read of an array
-                    # value is unsafe (dict_native_pitfalls.md) and the by-value
-                    # element return fed a garbage HirType? to lower_hir_expr
-                    # (AV lower_hir_expr+0x495e). Read via get, re-root the type.
-                    val element_types: [HirType] = self.local_tuple_types.get(base_symbol_raw) ?? []
-                    if index >= 0 and index < element_types.len():
-                        val element_type: HirType = element_types[index]
-                        return HirType(kind: element_type.kind, span: element_type.span)
+            val base_symbol_raw: i64 = base_symbol.id
+            # Use `.has(...)` (native Dict lowering emits rt_dict_contains != 0);
+            # direct extern rt_dict_contains returns false for i64 keys on the
+            # Rust seed interpreter.
+            if self.local_tuple_types.has(base_symbol_raw):
+                # Native: a class-field `d[k]` bracket read of an array
+                # value is unsafe (dict_native_pitfalls.md) and the by-value
+                # element return fed a garbage HirType? to lower_hir_expr
+                # (AV lower_hir_expr+0x495e). Read via get, re-root the type.
+                val element_types: [HirType] = self.local_tuple_types.get(base_symbol_raw) ?? []
+                if index >= 0 and index < element_types.len():
+                    val element_type: HirType = element_types[index]
+                    return HirType(kind: element_type.kind, span: element_type.span)
         None
 
     me member_owner_key_for_hir_base(base: HirExpr) -> text:
@@ -355,7 +357,10 @@ impl HirLowering:
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in field_type_for_base_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     me field_type_for_base_raw(raw_base_symbol_id: i64, field_name: text) -> HirType:
         unsafe(capabilities: [ffi]):
-            if rt_dict_contains(self.local_struct_types, raw_base_symbol_id):
+            # Use `.has(...)` (matches member_owner_key_for_hir_base and native
+            # Dict lowering to rt_dict_contains); direct extern rt_dict_contains
+            # returns false for i64 keys on the Rust seed interpreter.
+            if self.local_struct_types.has(raw_base_symbol_id):
                 val struct_name = self.local_struct_types[raw_base_symbol_id]
                 if rt_dict_contains(self.struct_field_types_by_name, struct_name):
                     val struct_fields = self.struct_field_types_by_name[struct_name]
@@ -383,12 +388,11 @@ impl HirLowering:
         name before treating that name as a function-typed FIELD, so a
         same-named method always wins (see the P2 field-call precedence fix's
         call site in expression_core.spl)."""
-        unsafe(capabilities: [ffi]):
-            if rt_dict_contains(self.local_struct_types, raw_base_symbol_id):
-                val struct_name = self.local_struct_types[raw_base_symbol_id]
-                val struct_symbol = self.symbols.lookup_or_invalid(struct_name)
-                if struct_symbol.is_valid():
-                    return struct_symbol.id
+        if self.local_struct_types.has(raw_base_symbol_id):
+            val struct_name = self.local_struct_types[raw_base_symbol_id]
+            val struct_symbol = self.symbols.lookup_or_invalid(struct_name)
+            if struct_symbol.is_valid():
+                return struct_symbol.id
 
         val raw_owner_symbol_id = self.symbols.get_symbol_named_type_raw(raw_base_symbol_id)
         if raw_owner_symbol_id >= 0:
@@ -585,7 +589,7 @@ impl HirLowering:
         if self.forbid_interp_builtin_fallback and is_interp_only_builtin_fn(name):
             self.error("[E-HIR-BUILTIN-IMPORT-001] `{name}` is not imported here: it resolves only to the interpreter-only builtin, which has no native lowering; import it from its std module (e.g. `use std.io_runtime` accessors) at {span.file}:{span.line}:{span.col}", span)
             return HirExprKind.Error
-        if is_interp_builtin_fn(name) or is_bootstrap_builtin or is_result_variant or is_option_variant or is_result_or_option_type_name or is_gpu_builtin:
+        if is_interp_builtin_fn(name) or name == "exit" or is_bootstrap_builtin or is_result_variant or is_option_variant or is_result_or_option_type_name or is_gpu_builtin:
             val symbol_type = if is_bootstrap_builtin:
                 bootstrap_builtin_signature(name, span)
             else:

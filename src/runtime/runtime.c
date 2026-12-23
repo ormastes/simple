@@ -3199,6 +3199,18 @@ const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
 
     EVP_PKEY* pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
     BIO_free(bio);
+    if (!pkey) {
+        /* Also accept binary PKCS#8 / PKCS#1 DER keys. */
+        const unsigned char* der_start = (const unsigned char*)private_key_pem;
+        const unsigned char* der_ptr = der_start;
+        pkey = d2i_AutoPrivateKey(NULL, &der_ptr, (long)pk_len);
+        if (pkey &&
+            (der_ptr != der_start + pk_len ||
+             EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA)) {
+            EVP_PKEY_free(pkey);
+            pkey = NULL;
+        }
+    }
     if (!pkey) return SPL_STRDUP("", "str");
 
     EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(pkey, NULL);
