@@ -28,13 +28,22 @@ Hardware access, driver repair and new failures can extend that schedule.
 | TODO | Work | Estimate | Completion evidence |
 |---|---|---:|---|
 | 1576 | ARM64 guest link and boot | done in QEMU | Default internal linker and LLD links, QEMU boot and Simple ARP receipts captured (see below). |
-| 1577 | SPipe with MC/DC | measured; runner change waits for a decision | FAT32 driver coverage is complete natively (see below). The normal test command needs branch `work/rel100-mcdc-snapshot-scope`. |
+| 1577 | SPipe with MC/DC | measured; decided, not landed | FAT32 driver coverage is complete natively (see below). The owner decided on 2026-12-23 that one spec only reports incomplete MC/DC and one combined release check requires it in full. The implementation is on branch `work/rel100-mcdc-report-only` and is not landed. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
 | 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
 | 1580 | FAT32 power-loss recovery | done in QEMU | All 141 power-cut states recover (see below). |
 | 1581 | Performance (now tracked in simple-os) | 1–3 days | Record boot, rendering and I/O results against release criteria. |
 | 1582 | Defensive security (now tracked in simple-os) | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
 | 1583 | Release CI | 0.5–2 days | Obtain a clean structural and contract check on the release candidate. The file-type check passes since 2026-12-23: the owner accepted the 241 existing Python and shell scripts for 1.0.0, and a new or edited one still fails. A full passing run is still needed. |
+
+## Design for the remaining work (2026-12-23)
+
+Architecture for every open row, with the owner decisions each one needs:
+[remaining qualification design](../../../04_architecture/os/simpleos/simpleos_rel100_remaining_qualification.md).
+The compiler defect that stops the Cosmos ARM32 image has its own design:
+[LLVM 32-bit aggregate slot layout](../../../04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md)
+([bug](../../../08_tracking/bug/llvm_32bit_target_i64_struct_field_one_word_2026-12-23.md)).
+Both are proposals; nothing in them is implemented or approved.
 
 ## ARM64 guest result (TODO 1576)
 
@@ -146,10 +155,13 @@ redundant and has been removed. Counts per spec are in
 `doc/08_tracking/bug/native_mcdc_recorder_overflow_and_repeats_2026-12-22.md`.
 
 - The specs were built and measured one by one with local scripts. The normal
-  test command cannot do this until branch `work/rel100-mcdc-snapshot-scope`
-  (c228bfdfb6b) lands. Its PR #19567 was closed on 2026-12-22 by the draft time
-  limit, not rejected. Before a new PR, the owner must decide whether incomplete
-  coverage fails one spec, or only a combined check.
+  test command cannot do this until branch `work/rel100-mcdc-report-only`
+  (92c632e24ed, which contains the earlier `work/rel100-mcdc-snapshot-scope`
+  commit c228bfdfb6b) lands. PR #19567 was closed on 2026-12-22 by the draft
+  time limit, not rejected. The owner has since decided: a single spec only
+  reports incomplete coverage, and one combined release check requires it in
+  full. The branch's combined check is not yet called by any gate and accepts
+  a shrunken condition count; see the design below.
 - `fat32_fd_table_spec.spl` cannot be built natively yet. It passes in the
   interpreter.
 - The work found driver bugs that hid files or acted on the wrong file; they are
