@@ -256,7 +256,7 @@
             'scrim-in': [['opacity', 0, 1, 'color-ease', 220]],
             'sheet-in': [['translateYPercent', 100, 0, 'spring-morph', 450]],
             'sheet-out': [['translateYPercent', 0, 100, 'liquid-exit', 220]],
-            'popup-in': [['opacity', 0, 1, 'spring-press', 200], ['scale', 0.96, 1, 'spring-press', 200]],
+            'popup-in': [['opacity', 1, 1, 'linear', 1], ['scale', 0.96, 1, 'spring-press', 200]],
             'popup-out': [['opacity', 1, 0, 'liquid-exit', 120]],
             'tooltip-in': [['opacity', 0, 1, 'liquid-ease', 120, 400], ['translateY', 4, 0, 'liquid-ease', 120, 400]],
             'row-in': [['opacity', 0, 1, 'liquid-ease', 220], ['translateY', 6, 0, 'liquid-ease', 220]],
