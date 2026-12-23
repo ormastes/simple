@@ -746,7 +746,8 @@ pub(crate) fn compile_binop<M: Module>(
                     res
                 }
             } else {
-                if !ctx.fam_arrays {
+                let unsigned_exp = vreg_is_signed(ctx, right_vreg) == Some(false);
+                if !ctx.fam_arrays && !unsigned_exp {
                     // A negative integer exponent is a runtime error, as on the
                     // interpreter; the loop below used to run zero times and
                     // answer 1. Sandboxed modules leave through `before_fatal`.
@@ -763,30 +764,40 @@ pub(crate) fn compile_binop<M: Module>(
                     builder.switch_to_block(pow_entry);
                     builder.seal_block(pow_entry);
                 }
+                // By squaring: at most 64 rounds, wrapping like the interpreter.
                 let loop_header = builder.create_block();
                 let loop_body = builder.create_block();
                 let loop_exit = builder.create_block();
 
                 builder.append_block_param(loop_header, types::I64);
                 builder.append_block_param(loop_header, types::I64);
+                builder.append_block_param(loop_header, types::I64);
                 builder.append_block_param(loop_exit, types::I64);
 
                 let one = builder.ins().iconst(types::I64, 1);
-                builder.ins().jump(loop_header, &[one, rhs]);
+                builder.ins().jump(loop_header, &[one, lhs, rhs]);
 
                 builder.switch_to_block(loop_header);
                 let result_param = builder.block_params(loop_header)[0];
-                let exp_param = builder.block_params(loop_header)[1];
-                let zero = builder.ins().iconst(types::I64, 0);
-                let cond = builder.ins().icmp(IntCC::SignedGreaterThan, exp_param, zero);
+                let square_param = builder.block_params(loop_header)[1];
+                let exp_param = builder.block_params(loop_header)[2];
+                let more = if unsigned_exp {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::SignedGreaterThan
+                };
+                let cond = builder.ins().icmp_imm(more, exp_param, 0);
                 builder.ins().brif(cond, loop_body, &[], loop_exit, &[result_param]);
                 builder.seal_block(loop_body);
                 builder.seal_block(loop_exit);
 
                 builder.switch_to_block(loop_body);
-                let new_result = builder.ins().imul(result_param, lhs);
-                let new_exp = builder.ins().isub(exp_param, one);
-                builder.ins().jump(loop_header, &[new_result, new_exp]);
+                let odd = builder.ins().band_imm(exp_param, 1);
+                let product = builder.ins().imul(result_param, square_param);
+                let new_result = builder.ins().select(odd, product, result_param);
+                let new_square = builder.ins().imul(square_param, square_param);
+                let new_exp = builder.ins().ushr_imm(exp_param, 1);
+                builder.ins().jump(loop_header, &[new_result, new_square, new_exp]);
                 builder.seal_block(loop_header);
 
                 builder.switch_to_block(loop_exit);
