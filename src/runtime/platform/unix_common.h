@@ -563,15 +563,19 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_time_now_unix_micros(void) {
  * Process Async
  * ---------------------------------------------------------------- */
 
+/* The argument gate of both spawn functions, as in runtime_legacy_core.c. */
+static bool rt_unix_spawn_args_ok(const char* cmd, const char** args, int64_t arg_count) {
+    if (!cmd || !*cmd || arg_count < 0 || arg_count > 32768 || (arg_count > 0 && !args)) return false;
+    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return false;
+    return true;
+}
+
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count) {
-    if (!cmd || !*cmd || arg_count < 0 ||
-            (arg_count > 0 && !args)) return -1;
+    if (!rt_unix_spawn_args_ok(cmd, args, arg_count)) return -1;
 
 #if defined(__APPLE__)
     /* Prepare argv in the parent. A multithreaded macOS runtime must not do
      * malloc/execvp work in a forked child before exec. */
-    if (arg_count > 32768) return -1;
-    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return -1;
     char** argv = (char**)calloc((size_t)arg_count + 2, sizeof(char*));
     if (!argv) return -1;
     argv[0] = (char*)cmd;
@@ -619,7 +623,7 @@ static void rt_guarded_stop_group(pid_t worker, bool worker_live) {
 /* Supervise ordinary descendants; a child that deliberately calls setsid()
  * escapes this process-group ownership contract. */
 int64_t rt_process_spawn_guarded(const char* cmd, const char** args, int64_t arg_count) {
-    if (!cmd) return -1;
+    if (!rt_unix_spawn_args_ok(cmd, args, arg_count)) return -1;
     pid_t expected_parent = getpid();
     pid_t guardian = fork();
     if (guardian < 0) return -1;

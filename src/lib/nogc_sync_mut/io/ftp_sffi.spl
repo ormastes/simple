@@ -1,94 +1,28 @@
-#!/usr/bin/env simple
-# FTP/FTPS Client SFFI Wrapper
+# FTP client functions with plain results, over std.nogc_async_mut.ftp.client.
 #
-# SFFI pattern for FTP and FTPS (FTP over TLS) operations.
-# Supports file upload/download, directory listing, and secure connections.
+# The name is historical: there is no foreign provider behind this module.
+# These functions keep the older bool/text API; new code should use FtpClient
+# or FtpRemoteFs, which report why an operation failed.
 #
-# Rust crate: suppaftp (https://docs.rs/suppaftp/)
+# FTPS is not available yet, so ftp_connect_secure never connects. Transfers
+# are binary and passive; asking for ASCII or active mode returns false.
 
-use std.nogc_sync_mut.io.sffi_common.{is_valid_handle, is_invalid_handle}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_files.{ftp_download_file, ftp_upload_file}
+use std.common.ftp.listing.{ftp_time_render}
+use std.nogc_sync_mut.fs_driver.error.{errno_of}
 
-# ============================================================================
-# Tier 1: Extern Declarations (Raw SFFI)
-# ============================================================================
-
-# --- Connection Management ---
-
-@unsafe(reason: "unbacked raw host/port ABI; requires a reviewed provider and owned handle contract", capabilities: [ffi])
-extern fn rt_ftp_connect(host: text, port: i64) -> i64
-@unsafe(reason: "unbacked raw FTPS host/port ABI; requires TLS policy and owned handle contract", capabilities: [ffi])
-extern fn rt_ftp_connect_secure(host: text, port: i64) -> i64  # FTPS (TLS)
-@unsafe(reason: "unbacked raw connection and credential text ABI", capabilities: [ffi])
-extern fn rt_ftp_login(conn: i64, username: text, password: text) -> bool
-@unsafe(reason: "unbacked raw connection-handle lifecycle ABI", capabilities: [ffi])
-extern fn rt_ftp_disconnect(conn: i64) -> bool
-@unsafe(reason: "unbacked raw connection-handle lifecycle ABI", capabilities: [ffi])
-extern fn rt_ftp_quit(conn: i64) -> bool
-
-# --- Directory Operations ---
-
-@unsafe(reason: "unbacked raw connection handle and runtime-owned path text ABI; empty is ambiguous", capabilities: [ffi])
-extern fn rt_ftp_pwd(conn: i64) -> text
-@unsafe(reason: "unbacked raw connection handle and remote path text ABI", capabilities: [ffi])
-extern fn rt_ftp_cwd(conn: i64, path: text) -> bool
-@unsafe(reason: "unbacked raw connection-handle ABI", capabilities: [ffi])
-extern fn rt_ftp_cdup(conn: i64) -> bool
-@unsafe(reason: "unbacked raw connection handle and remote directory text ABI", capabilities: [ffi])
-extern fn rt_ftp_mkdir(conn: i64, dirname: text) -> bool
-@unsafe(reason: "unbacked raw connection handle and remote directory text ABI", capabilities: [ffi])
-extern fn rt_ftp_rmdir(conn: i64, dirname: text) -> bool
-@unsafe(reason: "unbacked raw connection/path ABI and runtime-owned listing text; empty is ambiguous", capabilities: [ffi])
-extern fn rt_ftp_list(conn: i64, path: text) -> text  # Newline-separated list
-
-# --- File Operations ---
-
-@unsafe(reason: "unbacked raw connection plus remote/local path transfer ABI", capabilities: [ffi])
-extern fn rt_ftp_get(conn: i64, remote_file: text, local_file: text) -> bool
-@unsafe(reason: "unbacked raw connection plus local/remote path transfer ABI", capabilities: [ffi])
-extern fn rt_ftp_put(conn: i64, local_file: text, remote_file: text) -> bool
-@unsafe(reason: "unbacked raw connection plus local/remote path transfer ABI", capabilities: [ffi])
-extern fn rt_ftp_append(conn: i64, local_file: text, remote_file: text) -> bool
-@unsafe(reason: "unbacked raw connection and remote filename ABI", capabilities: [ffi])
-extern fn rt_ftp_delete(conn: i64, filename: text) -> bool
-@unsafe(reason: "unbacked raw connection and remote source/destination text ABI", capabilities: [ffi])
-extern fn rt_ftp_rename(conn: i64, from: text, to: text) -> bool
-@unsafe(reason: "unbacked raw connection/filename ABI; negative size is failure", capabilities: [ffi])
-extern fn rt_ftp_size(conn: i64, filename: text) -> i64
-@unsafe(reason: "unbacked raw connection/filename ABI and runtime-owned timestamp text; empty is ambiguous", capabilities: [ffi])
-extern fn rt_ftp_mdtm(conn: i64, filename: text) -> text  # Modification time
-
-# --- Transfer Settings ---
-
-@unsafe(reason: "unbacked raw connection and transfer-mode ABI", capabilities: [ffi])
-extern fn rt_ftp_set_mode_passive(conn: i64) -> bool
-@unsafe(reason: "unbacked raw connection and transfer-mode ABI", capabilities: [ffi])
-extern fn rt_ftp_set_mode_active(conn: i64) -> bool
-@unsafe(reason: "unbacked raw connection and transfer-type ABI", capabilities: [ffi])
-extern fn rt_ftp_set_transfer_type_binary(conn: i64) -> bool
-@unsafe(reason: "unbacked raw connection and transfer-type ABI", capabilities: [ffi])
-extern fn rt_ftp_set_transfer_type_ascii(conn: i64) -> bool
-
-# --- Status ---
-
-@unsafe(reason: "unbacked raw connection and network keep-alive ABI", capabilities: [ffi])
-extern fn rt_ftp_noop(conn: i64) -> bool  # Keep-alive
-@unsafe(reason: "unbacked raw connection and runtime-owned welcome text ABI; empty is ambiguous", capabilities: [ffi])
-extern fn rt_ftp_get_welcome_msg(conn: i64) -> text
-@unsafe(reason: "unbacked raw connection state ABI", capabilities: [ffi])
-extern fn rt_ftp_is_connected(conn: i64) -> bool
-
-# ============================================================================
-# Tier 2: Simple-Friendly Wrapper Functions
-# ============================================================================
-
-# --- Core Types ---
+# Longest wait for the server without progress, for callers that name none.
+val _TIMEOUT_MS: i64 = 30000
 
 struct FtpConnection:
-    handle: i64
+    handle: i64                               # socket of the control connection; -1 when not connected
     host: text
     port: i64
     is_secure: bool
     is_valid: bool
+    error: text                               # why is_valid is false, else ""
+    client: FtpClient?
 
 enum TransferType:
     Binary
@@ -98,302 +32,175 @@ enum TransferMode:
     Passive
     Active
 
-# --- Connection Management ---
+# Never secure: only an open FTPS connection would be.
+fn _not_connected(host: text, port: i64, why: text) -> FtpConnection:
+    FtpConnection(
+        handle: -1, host: host, port: port, is_secure: false, is_valid: false, error: why, client: None
+    )
 
-@unsafe(reason: "unbacked FTP provider and unverified handle contract", capabilities: [ffi])
 fn ftp_connect(host: text, port: i64) -> FtpConnection:
-    """Connect to FTP server (insecure)
-
-    Args:
-        host: FTP server hostname
-        port: Port number (usually 21)
-
-    Returns: FtpConnection (check is_valid)
+    """Connect to an FTP server, unencrypted. Check `is_valid`; `error`
+    says why it is false.
 
     Example:
         conn = ftp_connect("ftp.example.com", 21)
         if conn.is_valid:
             ftp_login(conn, "user", "pass")
     """
-    val handle = rt_ftp_connect(host, port)
-    FtpConnection(handle: handle, host: host, port: port, is_secure: false, is_valid: is_valid_handle(handle))
+    ftp_connect_timeout(host, port, _TIMEOUT_MS)
 
-@unsafe(reason: "unbacked FTPS provider, TLS policy, and handle contract", capabilities: [ffi])
+fn ftp_connect_timeout(host: text, port: i64, timeout_ms: i64) -> FtpConnection:
+    """ftp_connect with the longest wait without progress, in milliseconds;
+    it holds for every later call on the connection as well."""
+    match FtpClient.connect("{host}:{port}", timeout_ms):
+        case Err(error): _not_connected(host, port, "cannot connect: errno {errno_of(error)}")
+        case Ok(client):
+            FtpConnection(
+                handle: client.control.stream.fd, host: host, port: port, is_secure: false, is_valid: true, error: "",
+                client: Some(client)
+            )
+
 fn ftp_connect_secure(host: text, port: i64) -> FtpConnection:
-    """Connect to FTPS server (TLS encrypted)
+    """FTPS is not available yet: always an invalid connection whose `error`
+    says so. It opens no socket, so nothing is ever sent in clear instead."""
+    _not_connected(host, port, "FTPS is not available yet; the connection was not opened")
 
-    Args:
-        host: FTPS server hostname
-        port: Port number (usually 990 for implicit TLS, 21 for explicit)
-
-    Returns: FtpConnection with TLS encryption
-
-    Example:
-        conn = ftp_connect_secure("ftps.example.com", 990)
-    """
-    val handle = rt_ftp_connect_secure(host, port)
-    FtpConnection(handle: handle, host: host, port: port, is_secure: true, is_valid: is_valid_handle(handle))
-
-@unsafe(reason: "unbacked FTP provider and credential ABI", capabilities: [ffi])
 fn ftp_login(conn: FtpConnection, username: text, password: text) -> bool:
-    """Login to FTP server
+    """Log in. The password travels unencrypted."""
+    if val client = conn.client:
+        return client.login(username, password).is_ok()
+    false
 
-    Args:
-        conn: FTP connection
-        username: Username (use "anonymous" for anonymous FTP)
-        password: Password (use email for anonymous FTP)
-
-    Returns: true if login successful
-
-    Example:
-        if ftp_login(conn, "user", "pass"):
-            print "Logged in successfully"
-    """
-    if is_invalid_handle(conn.handle):
-        return false
-
-    rt_ftp_login(conn.handle, username, password)
-
-@unsafe(reason: "unbacked FTP provider and handle lifecycle", capabilities: [ffi])
 fn ftp_disconnect(conn: FtpConnection) -> bool:
-    """Disconnect from FTP server"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Drop the connection without a goodbye."""
+    if val client = conn.client:
+        client.close()
+        return true
+    false
 
-    rt_ftp_disconnect(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider and handle lifecycle", capabilities: [ffi])
 fn ftp_quit(conn: FtpConnection) -> bool:
-    """Send QUIT command and disconnect gracefully"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Send QUIT and disconnect."""
+    if val client = conn.client:
+        client.quit()
+        return true
+    false
 
-    rt_ftp_quit(conn.handle)
+# --- Directory operations ---
 
-# --- Directory Operations ---
-
-@unsafe(reason: "unbacked FTP provider with ambiguous empty text", capabilities: [ffi])
 fn ftp_pwd(conn: FtpConnection) -> text:
-    """Get current working directory
+    """Current remote directory; "" when not connected."""
+    if val client = conn.client:
+        return client.working_directory()
+    ""
 
-    Returns: Current directory path
-
-    Example:
-        dir = ftp_pwd(conn)
-        print "Current directory: {dir}"
-    """
-    if is_invalid_handle(conn.handle):
-        return ""
-
-    rt_ftp_pwd(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider and remote path ABI", capabilities: [ffi])
 fn ftp_cwd(conn: FtpConnection, path: text) -> bool:
-    """Change working directory
+    if val client = conn.client:
+        return client.change_directory(path).is_ok()
+    false
 
-    Args:
-        path: Directory path
-
-    Returns: true if successful
-    """
-    if is_invalid_handle(conn.handle):
-        return false
-
-    rt_ftp_cwd(conn.handle, path)
-
-@unsafe(reason: "unbacked FTP provider and connection handle", capabilities: [ffi])
 fn ftp_cdup(conn: FtpConnection) -> bool:
-    """Change to parent directory"""
-    if is_invalid_handle(conn.handle):
-        return false
+    ftp_cwd(conn, "..")
 
-    rt_ftp_cdup(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider and remote path ABI", capabilities: [ffi])
 fn ftp_mkdir(conn: FtpConnection, dirname: text) -> bool:
-    """Create directory on server"""
-    if is_invalid_handle(conn.handle):
-        return false
+    if val client = conn.client:
+        return client.make_directory(dirname).is_ok()
+    false
 
-    rt_ftp_mkdir(conn.handle, dirname)
-
-@unsafe(reason: "unbacked FTP provider and remote path ABI", capabilities: [ffi])
 fn ftp_rmdir(conn: FtpConnection, dirname: text) -> bool:
-    """Remove directory from server"""
-    if is_invalid_handle(conn.handle):
-        return false
+    if val client = conn.client:
+        return client.remove_directory(dirname).is_ok()
+    false
 
-    rt_ftp_rmdir(conn.handle, dirname)
-
-@unsafe(reason: "unbacked FTP provider with ambiguous empty listing", capabilities: [ffi])
 fn ftp_list(conn: FtpConnection, path: text) -> [text]:
-    """List files in directory
+    """Entry names of a directory ("" for the current one). Empty on failure
+    as well; use FtpClient.list to tell the difference."""
+    var names: [text] = []
+    if val client = conn.client:
+        match client.list(path):
+            case Err(_): ()
+            case Ok(listing):
+                for entry in listing.entries:
+                    names.push(entry.name)
+    names
 
-    Args:
-        path: Directory path (empty for current dir)
+# --- File operations ---
 
-    Returns: Array of filenames/directory entries
-
-    Example:
-        files = ftp_list(conn, "/pub")
-        for file in files:
-            print file
-    """
-    if is_invalid_handle(conn.handle):
-        return []
-
-    val result = rt_ftp_list(conn.handle, path)
-    if result == "":
-        return []
-
-    result.split("\n")
-
-# --- File Operations ---
-
-@unsafe(reason: "unbacked FTP provider and cross-filesystem transfer ABI", capabilities: [ffi])
 fn ftp_download(conn: FtpConnection, remote_file: text, local_file: text) -> bool:
-    """Download file from server
+    """Download and replace `local_file`; it is untouched unless the whole
+    file arrived."""
+    if val client = conn.client:
+        return ftp_download_file(client, remote_file, local_file, true).is_ok()
+    false
 
-    Args:
-        remote_file: Path on FTP server
-        local_file: Local file path to save
-
-    Returns: true if successful
-
-    Example:
-        if ftp_download(conn, "report.pdf", "/tmp/report.pdf"):
-            print "Download successful"
-    """
-    if is_invalid_handle(conn.handle):
-        return false
-
-    rt_ftp_get(conn.handle, remote_file, local_file)
-
-@unsafe(reason: "unbacked FTP provider and cross-filesystem transfer ABI", capabilities: [ffi])
 fn ftp_upload(conn: FtpConnection, local_file: text, remote_file: text) -> bool:
-    """Upload file to server
+    if val client = conn.client:
+        return ftp_upload_file(client, local_file, remote_file, false).is_ok()
+    false
 
-    Args:
-        local_file: Local file to upload
-        remote_file: Destination path on server
-
-    Returns: true if successful
-
-    Example:
-        if ftp_upload(conn, "/tmp/data.txt", "data.txt"):
-            print "Upload successful"
-    """
-    if is_invalid_handle(conn.handle):
-        return false
-
-    rt_ftp_put(conn.handle, local_file, remote_file)
-
-@unsafe(reason: "unbacked FTP provider and cross-filesystem transfer ABI", capabilities: [ffi])
 fn ftp_append(conn: FtpConnection, local_file: text, remote_file: text) -> bool:
-    """Append local file to remote file"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Append a local file to a remote file."""
+    if val client = conn.client:
+        return ftp_upload_file(client, local_file, remote_file, true).is_ok()
+    false
 
-    rt_ftp_append(conn.handle, local_file, remote_file)
-
-@unsafe(reason: "unbacked FTP provider and remote path ABI", capabilities: [ffi])
 fn ftp_delete(conn: FtpConnection, filename: text) -> bool:
-    """Delete file on server"""
-    if is_invalid_handle(conn.handle):
-        return false
+    if val client = conn.client:
+        return client.delete_file(filename).is_ok()
+    false
 
-    rt_ftp_delete(conn.handle, filename)
-
-@unsafe(reason: "unbacked FTP provider and remote path ABI", capabilities: [ffi])
 fn ftp_rename(conn: FtpConnection, from_name: text, to_name: text) -> bool:
-    """Rename file on server"""
-    if is_invalid_handle(conn.handle):
-        return false
+    if val client = conn.client:
+        return client.rename_path(from_name, to_name).is_ok()
+    false
 
-    rt_ftp_rename(conn.handle, from_name, to_name)
-
-@unsafe(reason: "unbacked FTP provider with ambiguous negative size", capabilities: [ffi])
 fn ftp_size(conn: FtpConnection, filename: text) -> i64:
-    """Get file size in bytes
+    """File size in bytes, or -1 on error."""
+    if val client = conn.client:
+        return match client.size(filename):
+            case Ok(size): size
+            case Err(_): -1
+    -1
 
-    Returns: File size, or -1 on error
-    """
-    if is_invalid_handle(conn.handle):
-        return -1
-
-    rt_ftp_size(conn.handle, filename)
-
-@unsafe(reason: "unbacked FTP provider with ambiguous empty timestamp", capabilities: [ffi])
 fn ftp_get_modify_time(conn: FtpConnection, filename: text) -> text:
-    """Get file modification time
+    """Modification time as YYYYMMDDhhmmss in UTC; "" on error."""
+    if val client = conn.client:
+        return match client.modified_us(filename):
+            case Ok(at): ftp_time_render(at)
+            case Err(_): ""
+    ""
 
-    Returns: Timestamp string (FTP format: YYYYMMDDhhmmss)
-    """
-    if is_invalid_handle(conn.handle):
-        return ""
+# --- Transfer settings ---
 
-    rt_ftp_mdtm(conn.handle, filename)
-
-# --- Transfer Settings ---
-
-@unsafe(reason: "unbacked FTP provider and transfer-mode ABI", capabilities: [ffi])
 fn ftp_set_passive_mode(conn: FtpConnection) -> bool:
-    """Enable passive mode (recommended for firewalls)"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Passive mode is the only mode: true while connected."""
+    ftp_is_connected(conn)
 
-    rt_ftp_set_mode_passive(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider and transfer-mode ABI", capabilities: [ffi])
 fn ftp_set_active_mode(conn: FtpConnection) -> bool:
-    """Enable active mode"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Not supported: the client never accepts connections."""
+    false
 
-    rt_ftp_set_mode_active(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider and transfer-type ABI", capabilities: [ffi])
 fn ftp_set_binary_mode(conn: FtpConnection) -> bool:
-    """Set binary transfer mode (for images, executables, etc.)"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Binary is the only transfer type: true while connected."""
+    ftp_is_connected(conn)
 
-    rt_ftp_set_transfer_type_binary(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider and transfer-type ABI", capabilities: [ffi])
 fn ftp_set_ascii_mode(conn: FtpConnection) -> bool:
-    """Set ASCII transfer mode (for text files)"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Not supported: it would rewrite the bytes of the file."""
+    false
 
-    rt_ftp_set_transfer_type_ascii(conn.handle)
+# --- Status ---
 
-# --- Status Functions ---
-
-@unsafe(reason: "unbacked FTP provider and keep-alive ABI", capabilities: [ffi])
 fn ftp_noop(conn: FtpConnection) -> bool:
-    """Send NOOP command (keep-alive)"""
-    if is_invalid_handle(conn.handle):
-        return false
+    """Keep the connection alive."""
+    if val client = conn.client:
+        return client.noop().is_ok()
+    false
 
-    rt_ftp_noop(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider with ambiguous empty welcome text", capabilities: [ffi])
 fn ftp_get_welcome(conn: FtpConnection) -> text:
-    """Get server welcome message"""
-    if is_invalid_handle(conn.handle):
-        return ""
+    if val client = conn.client:
+        return client.welcome()
+    ""
 
-    rt_ftp_get_welcome_msg(conn.handle)
-
-@unsafe(reason: "unbacked FTP provider and connection-state ABI", capabilities: [ffi])
 fn ftp_is_connected(conn: FtpConnection) -> bool:
-    """Check if connection is still alive"""
-    if is_invalid_handle(conn.handle):
-        return false
-
-    rt_ftp_is_connected(conn.handle)
-
-# ============================================================================
-# Export Functions
-# ============================================================================
+    if val client = conn.client:
+        return client.is_connected()
+    false

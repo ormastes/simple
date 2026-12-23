@@ -110,12 +110,49 @@ adoption agency on BeDomNodes, and the hand-off still walks the open
 elements. The JIT is below base in every row (2-3.6x faster when deep). The
 interpreter is about 15% slower than base on the 30-deep page, because the
 per-slot hand-off walk costs more calls there than one linear canonical
-pass; that is the remaining gap, and closing it means keeping the canonical
-stack across hand-offs instead of rebuilding it from the arena. The spec
-bounds both per-row pages at 2.5x.
+pass. The follow-up below closes that gap.
 
 The bug report's 300 ms / 850 ms figures were not reproduced: this harness
 (5204 nodes) parses in about 40 ms on the JIT.
+
+## Follow-up (2026-12-22): the interpreter gap is closed
+
+Lane work/interp-perf-18847-followup-20261222. The page with a misnest in
+every row, 30 elements deep, had become slower on the interpreter than the
+full canonical rebuild. Two walks over all open elements caused it:
+
+- Every hand-off rebuilt the canonical stack from the arena, and every
+  hand-back compared the whole stack again. The arena and `_TreeStack` now
+  each keep `dirty_from`, the lowest slot whose element, parent or children
+  changed. Slots below it are kept, so a hand-off costs the open elements
+  that changed, not all of them. A foster-parented child links to a slot
+  well below its own, so `foster_from` caps `dirty_from` while one is open.
+- `_TreeStack.in_foreign_content` classified every open tag at every
+  formatting token. It now returns at once unless svg or math was opened.
+
+The arena's per-text and per-element path also lost a few calls.
+
+`test` mode (interpreter), `html_direct_projection_misnest_perf_spec`, same
+seed as above (sha256 prefix `6a41f4bbd2b67f60`), ms. Base is `2491a793187`,
+the parent of the #18847 merge. Base and fix: 4 alternated runs. The #18847
+column is 3 runs of its builder in the base tree, taken in an earlier round.
+
+| page | base | #18847 | follow-up |
+|---|---|---|---|
+| well-nested | 1101-1158 | 1225-1268 | 1112-1159 |
+| trailing misnest | 2170-2261 | 1221-1291 | 1116-1198 |
+| leading misnest | 1776-1836 | 1243-1282 | 1105-1196 |
+| one misnest per row | 1568-1637 | 1601-1695 | 1375-1488 |
+| one misnest per row, 30 deep | 1816-1905 | 2257-2324 | 1438-1480 |
+
+In that earlier round base measured 1918-1964 on the last page. The spec now
+bounds both per-row pages at 1.7x of their well-nested page (measured 1.3x).
+`run` mode (lazy JIT) was not measured again.
+
+The resume spec has two new examples for slots kept across hand-offs. Each
+`dirty_from`, `foster_from` and foreign-content update was removed in turn;
+the spec fails for all of them except the one in `_remove_open_at`, which is
+redundant because every caller attaches the element first.
 
 ## Attribute order
 

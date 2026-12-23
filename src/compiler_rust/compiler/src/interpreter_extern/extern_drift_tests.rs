@@ -436,10 +436,13 @@ fn posix_abi_serves_path_identity_externs() {
         assert!(super::posix_abi::is_supported_name(name), "{name} not served by posix_abi");
     }
     // retained_file_abi.spl's Linux branch declares statx/openat/geteuid;
-    // linux_machine_policy_abi_v1.spl's Linux branch declares the rest.
+    // linux_machine_policy_abi_v1.spl's Linux branch declares the id/fs/ioctl
+    // externs; host_identity_store_abi_v1.spl and
+    // linux_protected_storage_abi_v1.spl declare mkdirat/fchmod/linkat/
+    // renameat/unlinkat/flock.
     for name in [
-        "statx", "openat", "geteuid", "getuid", "getgid", "getegid", "gettid", "getpid", "readlinkat", "fstatfs",
-        "ioctl", "sysconf",
+        "statx", "openat", "geteuid", "getuid", "getgid", "getegid", "setuid", "setgid", "gettid", "getpid", "readlinkat", "fstatfs",
+        "ioctl", "sysconf", "mkdirat", "fchmod", "linkat", "renameat", "unlinkat", "flock",
     ] {
         assert_eq!(
             super::posix_abi::is_supported_name(name),

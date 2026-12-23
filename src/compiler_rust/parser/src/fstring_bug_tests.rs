@@ -431,6 +431,81 @@ main()
     }
 
     // =========================================================================
+    // Python-style specs are not Simple syntax: the text stays literal
+    // =========================================================================
+
+    /// The literal text of a string made of literal parts only, and its
+    /// W-STR-BRACE-001 warnings.
+    fn literal_and_warnings(source: &str) -> (Option<String>, Vec<String>) {
+        let mut parser = Parser::new_expression(source);
+        let parsed = parser.parse_expression().expect("string must parse");
+        let warnings = parser
+            .error_hints()
+            .iter()
+            .filter(|h| h.message.contains("W-STR-BRACE-001"))
+            .map(|h| h.message.clone())
+            .collect();
+        let text = match parsed {
+            Expr::String(s) => Some(s),
+            Expr::FString { parts, .. } => parts
+                .into_iter()
+                .map(|p| match p {
+                    FStringPart::Literal(s) => Some(s),
+                    _ => None,
+                })
+                .collect(),
+            other => panic!("expected a string, got {other:?}"),
+        };
+        (text, warnings)
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn python_format_specs_stay_literal_and_name_the_library() {
+        for hole in [
+            "{x:.2}", "{x:.0f}", "{x:.2f}", "{x:.1%}", "{x:02}", "{x:05d}", "{x:x}", "{x:04x}", "{x:08X}", "{x:#x}",
+            "{x:#06x}", "{x:b}", "{x:o}", "{x:>5}", "{x:<20}", "{x:^9}", "{x:*^20}", "{x:>7.1f}", "{x:+.1f}",
+            "{x:>+6.1f}", "{x:010.1f}", "{x:,}", "{x:e}", "{x:5d}", "{f(x, 1):.2f}", "{a.b:<4}", "{a - b:.2f}",
+        ] {
+            let (text, warnings) = literal_and_warnings(&format!("\"{hole}\""));
+            assert_eq!(text.as_deref(), Some(hole));
+            assert_eq!(warnings.len(), 1, "{hole}: {warnings:?}");
+            assert!(warnings[0].contains("std.common.format"), "{hole}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn css_js_json_and_dict_text_stays_literal_without_a_format_warning() {
+        for hole in [
+            // CSS
+            "{color:#fff}", "{color:#000}", "{color:#00b}", "{color:#123456}", "{color:#11223344}", "{margin:0}",
+            "{opacity:.5}", "{opacity:0.5}", "{scale:1.5}", "{line-height:.9}", "{max-width:100%}", "{margin-left:-10%}",
+            "{display:none}", "{order:2}", "{transition:5s}",
+            // JavaScript, JSON and dictionaries
+            "{a:1}", "{a:-1}", "{a: 1}", "{port:8080}", "{1: 10}", "{1:10}", "{'id':42}", "{n: x}",
+            // shell parameter text
+            "{HOME:-}", "{JOBS:-2}", "{1:-}",
+        ] {
+            let (text, warnings) = literal_and_warnings(&format!("\"{hole}\""));
+            assert_eq!(text.as_deref(), Some(hole));
+            assert!(!warnings.iter().any(|w| w.contains("std.common.format")), "{hole}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn text_around_a_format_spec_still_interpolates() {
+        let mut parser = Parser::new_expression(r#""{a} {b:.2f} {c}""#);
+        match parser.parse_expression().expect("string must parse") {
+            Expr::FString { parts, .. } => {
+                let shape: Vec<bool> = parts.iter().map(|p| matches!(p, FStringPart::Expr(_))).collect();
+                assert_eq!(shape, [true, false, false, false, true], "{parts:?}");
+            }
+            other => panic!("expected FString, got {other:?}"),
+        }
+    }
+
+    // =========================================================================
     // Nested-quote tests (the reported bug)
     // =========================================================================
 

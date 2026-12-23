@@ -1,0 +1,31 @@
+#![allow(primitive_api)] # socket addresses as the runtime writes them; the keys are for logs and tables
+# The client behind a socket address as the runtime writes it: 192.0.2.1:80,
+# [2001:db8::1]:80, or either without its port.
+
+use std.common.binary_inspect.{bytes_to_hex}
+use std.common.net.addr.{ip_addr_parse, ip_addr_to_bytes}
+
+# For logs: the address without its port, otherwise unchanged.
+pub fn peer_host(address: text) -> text:
+    # A port follows "]:" or the only colon; an IPv6 address alone has more.
+    val parts = address.split(":")
+    if parts.len() == 2 or address.contains("]:"):
+        parts[0:parts.len() - 1].join(":")
+    else:
+        address
+
+# For limits: one key for one client. A host may use every address of its
+# IPv6 network of 64 bits, so that network is the client; ::ffff:a.b.c.d is the
+# IPv4 client a.b.c.d. All that is no IP address shares the key "unknown".
+pub fn peer_limit_key(address: text) -> text:
+    val host = peer_host(address)
+    val bare = if host.starts_with("[") and host.ends_with("]"): host[1:host.len() - 1] else: host
+    match ip_addr_parse(bare.split("%")[0]):
+        case Err(_): "unknown"
+        case Ok(ip):
+            val bytes = ip_addr_to_bytes(ip)
+            val mapped = bytes.len() == 16 and bytes[0:12] == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8]
+            if bytes.len() == 16 and not mapped:
+                return "{bytes_to_hex(bytes[0:8])}/64"
+            val at = bytes.len() - 4
+            "{bytes[at]}.{bytes[at + 1]}.{bytes[at + 2]}.{bytes[at + 3]}"
