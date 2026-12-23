@@ -1,0 +1,139 @@
+# Regression spec for native_summary_store_text_fields_print_as_numbers_2026-12-23:
+# unwrapping text? via `?`, `.unwrap()`, `.unwrap_or()`, or narrowed receiver
+# must preserve the tagged RuntimeValue string handle instead of stripping it
+# to a raw char* via rt_interp_cstr (which untyped/generic consumers such as
+# std.spec expect/to_equal read as a raw decimal pointer address).
+
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+
+val SOURCE = r"""
+enum Cell:
+    Text(value: text)
+    Number(value: i64)
+
+impl Cell:
+    fn as_text() -> text?:
+        match self:
+            Cell.Text(value): Some(value)
+            _: nil
+
+struct Row:
+    names: [text]
+    cells: [Cell]
+
+impl Row:
+    fn get(name: text) -> Cell?:
+        for i in 0..self.names.len():
+            if self.names[i] == name:
+                return Some(self.cells[i])
+        nil
+
+    fn get_text(name: text) -> text?:
+        val v = self.get(name)?
+        v.as_text()
+
+struct Lookup<T>:
+    present: bool
+    value: T?
+
+struct Reading:
+    offset: i64
+    complete: bool
+    digest: text
+
+class Store:
+    rows: [Row]
+
+impl Store:
+    me row(at: i64) -> Result<Row?, text>:
+        if at >= self.rows.len(): return Ok(nil)
+        Ok(Some(self.rows[at]))
+
+class Adapter:
+    store: Store
+
+impl Adapter:
+    me written(at: i64) -> Result<Reading, text>:
+        val row = self.store.row(at)?
+        if row.is_none(): return Err("absent")
+        val value = row?
+        Ok(Reading(offset: 5, complete: true, digest: value.get_text("digest")?))
+
+    me looked_up(digest: text) -> Result<Lookup<Reading>, text>:
+        Ok(Lookup(present: true, value: Some(Reading(offset: 5, complete: true, digest: digest))))
+
+    me both(at: i64) -> Result<Lookup<Reading>, text>:
+        val row = self.store.row(at)?
+        if row.is_none(): return Ok(Lookup(present: false, value: None))
+        val value = row?
+        Ok(Lookup(present: true, value: Some(Reading(offset: 5, complete: true, digest: value.get_text("digest")?))))
+
+fn new_adapter() -> Adapter:
+    Adapter(store: Store(rows: [Row(names: ["size", "digest"], cells: [Cell.Number(value: 9), Cell.Text(value: "abc123")])]))
+
+fn same(name: text, got, want) -> i64:
+    if got == want:
+        print "PASS {name}"
+        return 0
+    print "FAIL {name} want={want} got={got}"
+    1
+
+fn in_block(block: fn()):
+    block()
+
+fn maybe_text(flag: bool) -> text?:
+    if flag: Some("hello") else: None
+
+fn main() -> i64:
+    var a = new_adapter()
+    val want = "abc123"
+    var bad = 0
+
+    val w = a.written(0).unwrap()
+    bad = bad + same("writer, text", w.digest, want)
+    bad = bad + same("writer, i64", w.offset, 5)
+
+    val r = a.looked_up(want).unwrap().value?
+    bad = bad + same("reader, text", r.digest, want)
+    bad = bad + same("reader, i64", r.offset, 5)
+    bad = bad + same("reader, bool", r.complete, true)
+
+    val b = a.both(0).unwrap().value?
+    bad = bad + same("both, text", b.digest, want)
+
+    val uw = maybe_text(true).unwrap()
+    bad = bad + same("unwrap, text", uw, "hello")
+    val uo_hit = maybe_text(true).unwrap_or("fallback")
+    bad = bad + same("unwrap_or hit", uo_hit, "hello")
+    val uo_miss = maybe_text(false).unwrap_or("fallback")
+    bad = bad + same("unwrap_or miss", uo_miss, "fallback")
+    bad = bad + same("unwrap len", uw.len(), 5)
+    val opt_n = maybe_text(true)
+    if opt_n != None:
+        bad = bad + same("narrowed method", opt_n.upper(), "HELLO")
+
+    in_block:
+        var c = new_adapter()
+        val cw = c.written(0).unwrap()
+        val _w = same("block, writer, text", cw.digest, "abc123")
+        val cr = c.looked_up("abc123").unwrap().value?
+        val _r = same("block, reader, text", cr.digest, "abc123")
+        val cb = c.both(0).unwrap().value?
+        val _b = same("block, both, text", cb.digest, "abc123")
+    if bad > 0: 1 else: 0
+"""
+
+describe "option_text_value preserves tagged text handle natively":
+    it "keeps text fields and unwrapped text? equal and printable through untyped consumers":
+        if true:
+            val out = native_program_output(SOURCE, "option_text_unwrap_preserves_handle")
+            expect(out.contains("FAIL")).to_equal(false)
+            expect(out).to_contain("PASS writer, text")
+            expect(out).to_contain("PASS both, text")
+            expect(out).to_contain("PASS unwrap, text")
+            expect(out).to_contain("PASS unwrap_or hit")
+            expect(out).to_contain("PASS unwrap_or miss")
+            expect(out).to_contain("PASS narrowed method")
+            expect(out).to_contain("PASS block, writer, text")
+            expect(out).to_contain("PASS block, both, text")
