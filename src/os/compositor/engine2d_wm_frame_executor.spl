@@ -42,8 +42,10 @@ use common.ui.wm_chrome_theme.{
     active_wm_theme_id,
     active_wm_theme_snapshot_unchecked,
     active_wm_theme_snapshot_present,
+    set_wm_theme_glass,
     wm_chrome_colors_css_override,
-    wm_chrome_theme
+    wm_chrome_theme,
+    wm_theme_glass_enabled
 }
 use common.ui.window_scene.{
     SharedWmScene,
@@ -174,13 +176,26 @@ fn engine2d_wm_taskbar_layout_key(taskbar: TaskbarModel) -> text:
         key = key + "t:{_engine2d_wm_key_field(item.item_id)}|{_engine2d_wm_key_field(item.icon)}|{_engine2d_wm_key_field(label)};"
     key
 
+# Free heap that must stay after the glass was painted, beside one more plane of
+# the whole screen: a frame at 3840x2160 asks for such a plane.
+val _THEME_GLASS_RESERVE_BYTES: i64 = 16777216
+
+# reason: heap bytes and screen size in px
+# @allow(primitive_api)
+fn engine2d_wm_theme_glass_fits(free_bytes: i64, needed_bytes: i64, width: i32, height: i32) -> bool:
+    """Whether the glass can be painted without endangering the frame. A heap
+    of unknown size (below 0) counts as large enough."""
+    if free_bytes < 0 or needed_bytes <= 0:
+        return true
+    free_bytes >= needed_bytes + (width as i64) * (height as i64) * 8 + _THEME_GLASS_RESERVE_BYTES
+
 fn engine2d_wm_local_frame_key(scene: SharedWmScene, content_frames: [WmContentFrame], degraded_window_count: i32) -> text:
     # Inputs a local retained replay depends on beyond the revisions: the
     # lane, the active WM theme, and which windows' content resolved (ids: a
     # content update damages its window rect, see retained_scene_damage_plan).
     val theme_id = active_wm_theme_id()
     val palette = wm_chrome_colors_css_override(wm_chrome_theme())
-    var key = "{engine2d_wm_background_key(scene)}|lane=local|theme={theme_id}:{palette}|degraded={degraded_window_count}"
+    var key = "{engine2d_wm_background_key(scene)}|lane=local|theme={theme_id}:{palette}|glass={wm_theme_glass_enabled()}|degraded={degraded_window_count}"
     for frame in content_frames:
         key = key + "|{frame.window_id}"
     key
@@ -639,6 +654,12 @@ class Engine2dWmFrameExecutor:
     parent_scratch: [Engine2D] = []
     # The active theme's wallpaper, painted once per theme and screen size.
     theme_images: WmThemeImages = WmThemeImages()
+    # Bar, dock and windows show the blurred wallpaper. False draws them in the
+    # theme's solid colours, for reduced transparency.
+    theme_glass: bool = true
+    # Decided once per theme and screen size: false when the heap is too full.
+    theme_glass_key: text = ""
+    theme_glass_fits: bool = true
     damage_tiles: DirtyTilePyramid
 
     static fn create(engine: Engine2D, framebuffer: FramebufferDriver, fb_w: i64 = 0, fb_h: i64 = 0, cpu_simd_enabled: bool = false) -> Engine2dWmFrameExecutor:
@@ -1086,6 +1107,19 @@ class Engine2dWmFrameExecutor:
         self.last_successful_content_ids = ids
         self.last_successful_content_uris = uris
 
+    me _theme_glass_allowed(width: i32, height: i32) -> bool:
+        if not self.theme_glass:
+            return false
+        val key = "{active_wm_theme_id()}/{width}x{height}"
+        if key != self.theme_glass_key:
+            self.theme_glass_key = key
+            val needed = self.theme_images.glass_bytes(width, height)
+            val available = baremetal_heap_observe(0)
+            self.theme_glass_fits = engine2d_wm_theme_glass_fits(available, needed, width, height)
+            if not self.theme_glass_fits:
+                _engine2d_wm_log("[wm-frame] theme-glass-solid theme={active_wm_theme_id()} size={width}x{height} free={available} needed={needed} reason=low-heap")
+        self.theme_glass_fits
+
     me render(scene: SharedWmScene, taskbar: TaskbarModel, content_frames: [WmContentFrame], scene_revision: i64, taskbar_revision: i64, clock_label: text) -> i64:
         if scene_revision <= 0 or taskbar_revision <= 0:
             return 0
@@ -1234,6 +1268,7 @@ class Engine2dWmFrameExecutor:
                 if self.host_gpu_base != 0u64:
                     host_images.push(simpleos_host_gpu_image_resource(image_uri, frame.width, frame.height, frame.pixels))
                 good_content_frames.push(frame)
+        set_wm_theme_glass(self._theme_glass_allowed(scene.width, scene.height))
         if self.theme_images.prepare(scene.width, scene.height):
             for theme_image in self.theme_images.images:
                 images.push(theme_image)

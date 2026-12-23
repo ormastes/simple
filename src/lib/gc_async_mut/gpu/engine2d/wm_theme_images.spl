@@ -11,12 +11,14 @@ use common.ui.theme_app_glyph.{ThemeAppGlyph, theme_app_glyph}
 use common.ui.generated.theme_app_glyphs.{THEME_APP_GLYPH_BOX_256}
 use common.ui.theme_render_snapshot.{ThemeChromeSurface, ThemeGradientLayer, ThemeRenderSnapshot}
 use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
-use common.ui.wm_theme_chrome_draw_ir.{WM_THEME_GLYPH_PREFIX, WM_THEME_SHADOW_PREFIX, wm_theme_shadow_picture, wm_theme_shadow_surface, wm_theme_content_corners_px, wm_theme_content_corners_uri}
-use common.ui.wm_theme_chrome_layout.{wm_theme_content_row_cuts}
+use common.ui.wm_theme_chrome_draw_ir.{WM_THEME_GLASS_PREFIX, WM_THEME_GLYPH_PREFIX, WM_THEME_SHADOW_PREFIX, wm_theme_glass_shown, wm_theme_shadow_picture, wm_theme_shadow_surface, wm_theme_content_corners_px, wm_theme_content_corners_uri}
+use common.ui.wm_theme_chrome_layout.{WmChromeBox, wm_theme_content_open_cuts, wm_theme_content_row_cuts, wm_theme_dock_height}
 use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_present, active_wm_theme_snapshot_unchecked}
 use std.gc_async_mut.gpu.engine2d.backend_emu.{linear_gradient_pixels, radial_gradient_pixels}
 use std.gc_async_mut.gpu.engine2d.color.{blend}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig, engine2d_draw_ir_glass_material_own_plane, engine2d_draw_ir_glass_material_pixels}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 
 # Rows painted at a time; bounds the scratch image of one gradient layer.
@@ -95,15 +97,21 @@ pub fn wm_theme_gradient_geometry_q10(layer: ThemeGradientLayer, width: i32, hei
 
 # reason: raw pixel kernel, sizes in px and colours packed 0xAARRGGBB
 # @allow(primitive_api)
-pub fn wm_theme_wallpaper_pixels(buffer: [u32], width: i32, height: i32, base: u32, layers: [ThemeGradientLayer]) -> [u32]:
+pub fn wm_theme_wallpaper_pixels(mut buffer: [u32], width: i32, height: i32, base: u32, layers: [ThemeGradientLayer]) -> [u32]:
     """Paint `layers` (topmost first) over the opaque `base`. Writes into
     `buffer` when it has the right size, else into a new array."""
     if width <= 0 or height <= 0:
         return []
+    if buffer.len() != (width as i64) * (height as i64):
+        var fresh: [u32] = [0u32; width * height]
+        return _wm_paint_wallpaper(fresh, width, height, base, layers)
+    _wm_paint_wallpaper(buffer, width, height, base, layers)
+
+# `out` is `mut` and gets no second name: in compiled code a new local name for
+# an array parameter copies it, and SimpleOS does not free the copy (66 MB at
+# 3840x2160).
+fn _wm_paint_wallpaper(mut out: [u32], width: i32, height: i32, base: u32, layers: [ThemeGradientLayer]) -> [u32]:
     val count = width * height
-    var out: [u32] = buffer
-    if out.len() != count:
-        out = [0u32; count]
     var i = 0
     # cpu-lane-loop-ok: solid base of a wallpaper painted once per theme and screen size
     while i < count:
@@ -144,10 +152,11 @@ pub fn wm_theme_wallpaper_pixels(buffer: [u32], width: i32, height: i32, base: u
 
 # reason: corner lengths in px and one packed ARGB colour
 # @allow(primitive_api)
-pub fn wm_theme_corner_pixels(edge: i32, radius_top: i32, radius_bottom: i32, shell: u32, cuts: [i32] = []) -> [u32]:
+pub fn wm_theme_corner_pixels(edge: i32, radius_top: i32, radius_bottom: i32, shell: u32, cuts: [i32] = [], top_cuts: [i32] = []) -> [u32]:
     """The four corners of rounded content in one 2 x `edge` square: `shell`
     outside the rounding, transparent inside, 8 x 8 samples on the curve. Also
-    transparent where `cuts` keeps the content off the window's border."""
+    transparent where `cuts` (lower corners, from the lowest row up) and
+    `top_cuts` (upper corners, from the top row down) leave the content out."""
     val size = edge * 2
     val rgb = shell & 0x00FFFFFFu32
     var out: [u32] = [0u32; size * size]
@@ -157,7 +166,10 @@ pub fn wm_theme_corner_pixels(edge: i32, radius_top: i32, radius_bottom: i32, sh
         var x: i32 = 0
         # cpu-lane-loop-ok: one row of that picture
         while x < edge:
-            val top = _wm_corner_alpha(x, y, radius_top)
+            var top = _wm_corner_alpha(x, y, radius_top)
+            if y < top_cuts.len() as i32:
+                if x < top_cuts[y]:
+                    top = 0u32
             var low = _wm_corner_alpha(x, y, radius_bottom)
             if y < cuts.len() as i32:
                 if x < cuts[y]:
@@ -190,6 +202,126 @@ fn _wm_corner_alpha(x: i32, y: i32, radius: i32) -> u32:
             i = i + 1
         j = j + 1
     (outside * 255u32 + 32u32) / 64u32
+
+# ---- glass -------------------------------------------------------------------
+
+# reason: box and wallpaper size in px and whole-number device scale
+# @allow(primitive_api)
+pub fn wm_theme_glass_config(surface: ThemeChromeSurface, box: WmChromeBox, screen_width: i32, screen_height: i32, scale: i32, step: i32 = 1) -> Engine2dGlassMaterialConfig:
+    """The glass material of `surface` over the wallpaper under `box`, without
+    rounding: the pictures carry it in their alpha. All lengths but `scale` are
+    in pixels of a wallpaper reduced to one in `step`."""
+    val alpha = ((surface.fill_rgba >> 24) & 0xFFu32) as i32
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: screen_width,
+        framebuffer_height: screen_height,
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        radius: 0,
+        blur_radius: surface.blur_px * scale / step,
+        saturation_milli: surface.saturation_milli,
+        # Rounded up: the material turns it back into the same 8-bit alpha.
+        surface_alpha_milli: (alpha * 1000 + 254) / 255,
+        surface_color: surface.fill_rgba,
+        gradient_from: 0u32,
+        gradient_to: 0u32,
+        gradient_enabled: false,
+        gradient_layered_over_surface: false)
+
+# Largest screen whose window glass is kept at full size. A 3840x2160 picture
+# would hold 66 MB of a SimpleOS heap of 512 MB for good.
+val _GLASS_FULL_PIXELS: i64 = 2600000
+
+# reason: screen size in px
+# @allow(primitive_api)
+pub fn wm_theme_glass_step(width: i32, height: i32) -> i32:
+    """4 when the windows' glass is kept at a quarter of the screen's width and
+    height, else 1."""
+    if (width as i64) * (height as i64) > _GLASS_FULL_PIXELS and width % 4 == 0 and height % 4 == 0:
+        return 4
+    1
+
+# `plane` is `mut` and has no second name in here: in compiled code that would
+# copy the whole screen. Use the returned array only.
+# reason: raw ARGB pixels handed to the Draw IR executor
+# @allow(primitive_api)
+pub fn wm_theme_window_glass_pixels(mut plane: [u32], wallpaper: [u32], surface: ThemeChromeSurface, width: i32, height: i32, scale: i32, step: i32 = 1) -> [u32]:
+    """Glass of the whole `width` x `height` screen, painted into `plane`, which
+    has that size divided by `step`."""
+    val w = width / step
+    val h = height / step
+    if step == 1:
+        plane.write_span(wallpaper, 0, 0, wallpaper.len())
+    else:
+        var y: i32 = 0
+        # cpu-lane-loop-ok: reduces the wallpaper, once per theme and screen size
+        while y < h:
+            var x: i32 = 0
+            while x < w:
+                plane[(y as i64) * (w as i64) + (x as i64)] = _wm_mean_pixel(wallpaper, width, x * step, y * step, step)
+                x = x + 1
+            y = y + 1
+    engine2d_draw_ir_glass_material_own_plane(plane, wm_theme_glass_config(surface, WmChromeBox(x: 0, y: 0, width: w, height: h), w, h, scale, step))
+
+# Mean colour of `step` x `step` opaque pixels.
+fn _wm_mean_pixel(pixels: [u32], width: i32, left: i32, top: i32, step: i32) -> u32:
+    var r: u32 = 0u32
+    var g: u32 = 0u32
+    var b: u32 = 0u32
+    var y: i32 = 0
+    while y < step:
+        val row = ((top + y) as i64) * (width as i64) + (left as i64)
+        var x: i32 = 0
+        while x < step:
+            val pixel = pixels[row + (x as i64)]
+            r = r + ((pixel >> 16) & 0xFFu32)
+            g = g + ((pixel >> 8) & 0xFFu32)
+            b = b + (pixel & 0xFFu32)
+            x = x + 1
+        y = y + 1
+    val count = (step * step) as u32
+    val half = count / 2u32
+    0xFF000000u32 | ((r + half) / count << 16) | ((g + half) / count << 8) | ((b + half) / count)
+
+# reason: raw ARGB pixels handed to the Draw IR executor, sizes in px
+# @allow(primitive_api)
+pub fn wm_theme_strip_glass_pixels(mut strip: [u32], wallpaper: [u32], surface: ThemeChromeSurface, box: WmChromeBox, screen_width: i32, screen_height: i32, scale: i32) -> [u32]:
+    """Glass of `box` in a strip as wide as the screen and as high as the box.
+    Transparent beside the box; on its curve the alpha is the coverage."""
+    val pixels = engine2d_draw_ir_glass_material_pixels(wallpaper, wm_theme_glass_config(surface, box, screen_width, screen_height, scale))
+    val half = (if box.width < box.height: box.width else: box.height) / 2
+    val wanted = surface.radius_px * scale
+    val radius = if wanted > half: half else: wanted
+    val whole = pixels.len() == (box.width as i64) * (box.height as i64)
+    var i: i64 = 0
+    # cpu-lane-loop-ok: clears a strip painted once per theme and box
+    while i < strip.len():
+        strip[i] = 0u32
+        i = i + 1
+    var y: i32 = 0
+    # cpu-lane-loop-ok: rows of that strip
+    while whole and y < box.height:
+        val from = (y as i64) * (box.width as i64)
+        val to = (y as i64) * (screen_width as i64) + (box.x as i64)
+        strip.write_span(pixels, to, from, box.width as i64)
+        if y < radius or y >= box.height - radius:
+            var x: i32 = 0
+            # cpu-lane-loop-ok: the two corners of one row
+            while x < radius:
+                val cover = rounded_rect_coverage256(x, y, 0, 0, box.width, box.height, radius, radius, radius, radius) as u32
+                if cover < 256u32:
+                    val alpha = (cover * 255u32 + 128u32) / 256u32
+                    val far = (box.width - 1 - x) as i64
+                    strip[to + (x as i64)] = (alpha << 24) | (pixels[from + (x as i64)] & 0x00FFFFFFu32)
+                    strip[to + far] = (alpha << 24) | (pixels[from + far] & 0x00FFFFFFu32)
+                x = x + 1
+        y = y + 1
+    # A fresh array of this call.
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(pixels)
+    strip
 
 # Share of a normal distribution below t sigma in 1/65536, t = 0, 1/16, .. 3.
 fn _wm_normal_shares() -> [i32]:
@@ -414,6 +546,10 @@ val _SHADOW_PICTURES: i32 = 12
 
 # Glyph pictures kept at a time: every shape once, for two themes or scales.
 val _GLYPH_PICTURES: i32 = 12
+# Glass strips kept: bar and dock, whose heights differ from theme to theme.
+val _GLASS_STRIPS: i32 = 8
+# Lines and tables of one blur; under half of this at 3840x2160.
+val _GLASS_SCRATCH_BYTES: i64 = 1048576
 
 # A picture to overwrite: same size, not in `names`. -1 asks for a new one.
 # A full pool gives up its oldest unused picture.
@@ -452,12 +588,19 @@ class WmThemeImages:
     # Shadow pictures of all themes seen; see `prepare_shadows`.
     shadows: [Engine2dResolvedDrawIrImage] = []
     glyphs: [Engine2dResolvedDrawIrImage] = []
+    # Screen-sized glass for windows, one or two pictures; see `prepare_glass`.
+    window_glass: [Engine2dResolvedDrawIrImage] = []
+    # Strips with the glass of the bar and the dock.
+    strip_glass: [Engine2dResolvedDrawIrImage] = []
 
     # reason: whole-number device scale
     # @allow(primitive_api)
     me prepare_named(composition: DrawIrComposition, scale: i32 = 1) -> [Engine2dResolvedDrawIrImage]:
-        """Every shadow and app glyph `composition` names, each once."""
+        """Every shadow, app glyph and glass picture `composition` names, each
+        once. Call `prepare` first: glass is painted from the wallpaper."""
         var used = self.prepare_shadows(composition, scale)
+        for glass in self.prepare_glass(composition, scale):
+            used.push(glass)
         for glyph in self.prepare_glyphs(composition, scale):
             used.push(glyph)
         used
@@ -529,6 +672,85 @@ class WmThemeImages:
             used.push(self.shadows[slot])
         used
 
+    # reason: screen size in px, whole-number device scale, a number of bytes
+    # @allow(primitive_api)
+    fn glass_bytes(width: i32, height: i32, scale: i32 = 1) -> i64:
+        """Heap bytes the active theme's glass can ask for at this screen size,
+        beyond what is held already; 0 for a theme without glass. An element of
+        a pixel array takes 8 bytes in the kernel."""
+        if not active_wm_theme_snapshot_present():
+            return 0
+        val chrome = active_wm_theme_snapshot_unchecked().chrome
+        if not chrome.present or chrome.wallpaper.len() == 0:
+            return 0
+        val screen = (width as i64) * (height as i64)
+        val step = wm_theme_glass_step(width, height)
+        val w = width / step
+        val h = height / step
+        var elements: i64 = 0
+        if self.wallpaper_uri == "":
+            elements = elements + screen
+        if self.window_glass.len() == 0 or self.window_glass[0].width != w or self.window_glass[0].height != h:
+            elements = elements + (w as i64) * (h as i64)
+        # Each strip once to keep and once while it is painted.
+        val strips = chrome.bar_height_px * scale + wm_theme_dock_height(chrome, scale)
+        elements = elements + (width as i64) * (strips as i64) * 2
+        elements * 8 + _GLASS_SCRATCH_BYTES
+
+    # reason: whole-number device scale
+    # @allow(primitive_api)
+    me prepare_glass(composition: DrawIrComposition, scale: i32 = 1) -> [Engine2dResolvedDrawIrImage]:
+        """The glass `composition` names. A picture of the same size that this
+        frame does not show is painted over."""
+        var used: [Engine2dResolvedDrawIrImage] = []
+        if not active_wm_theme_snapshot_present() or self.wallpaper_uri == "":
+            return used
+        val chrome = active_wm_theme_snapshot_unchecked().chrome
+        val names = _wm_picture_names(composition, WM_THEME_GLASS_PREFIX)
+        for name in names:
+            val parts = name.split("/")
+            val count = parts.len() as i32
+            val part = parts[count - 7]
+            val box = WmChromeBox(x: parts[count - 6].to_i64() as i32, y: parts[count - 5].to_i64() as i32, width: parts[count - 4].to_i64() as i32, height: parts[count - 3].to_i64() as i32)
+            val width = parts[count - 2].to_i64() as i32
+            val height = parts[count - 1].to_i64() as i32
+            if self.images[0].width == width and self.images[0].height == height:
+                val surface = wm_theme_shadow_surface(chrome, part)
+                if part == "bar" or part == "dock":
+                    used.push(self._strip_glass(name, names, surface, box, width, height, scale))
+                else:
+                    used.push(self._window_glass(name, names, surface, width, height, scale))
+        used
+
+    me _window_glass(name: text, names: [text], surface: ThemeChromeSurface, width: i32, height: i32, scale: i32) -> Engine2dResolvedDrawIrImage:
+        var slot = _wm_picture_index(self.window_glass, name)
+        if slot < 0:
+            val step = wm_theme_glass_step(width, height)
+            val w = width / step
+            val h = height / step
+            slot = _wm_free_slot(self.window_glass, 1, names, w, h)
+            self.paint_count = self.paint_count + 1
+            if slot < 0:
+                slot = self.window_glass.len() as i32
+                self.window_glass.push(engine2d_resolved_draw_ir_image(name, w, h, [0u32; w * h]))
+            elif self.window_glass[slot].width != w or self.window_glass[slot].height != h:
+                self.window_glass[slot] = engine2d_resolved_draw_ir_image(name, w, h, [0u32; w * h])
+            self.window_glass[slot] = engine2d_resolved_draw_ir_image(name, w, h, wm_theme_window_glass_pixels(self.window_glass[slot].pixels, self.images[0].pixels, surface, width, height, scale, step))
+        self.window_glass[slot]
+
+    me _strip_glass(name: text, names: [text], surface: ThemeChromeSurface, box: WmChromeBox, width: i32, height: i32, scale: i32) -> Engine2dResolvedDrawIrImage:
+        var slot = _wm_picture_index(self.strip_glass, name)
+        if slot < 0:
+            slot = _wm_free_slot(self.strip_glass, _GLASS_STRIPS, names, width, box.height)
+            self.paint_count = self.paint_count + 1
+            if slot < 0:
+                slot = self.strip_glass.len() as i32
+                self.strip_glass.push(engine2d_resolved_draw_ir_image(name, width, box.height, [0u32; width * box.height]))
+            elif self.strip_glass[slot].width != width or self.strip_glass[slot].height != box.height:
+                self.strip_glass[slot] = engine2d_resolved_draw_ir_image(name, width, box.height, [0u32; width * box.height])
+            self.strip_glass[slot] = engine2d_resolved_draw_ir_image(name, width, box.height, wm_theme_strip_glass_pixels(self.strip_glass[slot].pixels, self.images[0].pixels, surface, box, width, height, scale))
+        self.strip_glass[slot]
+
     # reason: screen size in px and whole-number device scale
     # @allow(primitive_api)
     me prepare(width: i32, height: i32, scale: i32 = 1) -> bool:
@@ -548,11 +770,12 @@ class WmThemeImages:
         if wallpaper_uri != "":
             if wallpaper_uri == self.wallpaper_uri:
                 next.push(old[0])
+            elif self.wallpaper_uri != "":
+                next.push(engine2d_resolved_draw_ir_image(wallpaper_uri, width, height, wm_theme_wallpaper_pixels(self.images[0].pixels, width, height, snapshot.material.desktop_fill_rgba, snapshot.chrome.wallpaper)))
+                self.paint_count = self.paint_count + 1
             else:
-                var buffer: [u32] = []
-                if self.wallpaper_uri != "":
-                    buffer = old[0].pixels
-                next.push(engine2d_resolved_draw_ir_image(wallpaper_uri, width, height, wm_theme_wallpaper_pixels(buffer, width, height, snapshot.material.desktop_fill_rgba, snapshot.chrome.wallpaper)))
+                var fresh: [u32] = [0u32; width * height]
+                next.push(engine2d_resolved_draw_ir_image(wallpaper_uri, width, height, _wm_paint_wallpaper(fresh, width, height, snapshot.material.desktop_fill_rgba, snapshot.chrome.wallpaper)))
                 self.paint_count = self.paint_count + 1
         if corners_uri != "":
             if corners_uri == self.corners_uri:
@@ -560,11 +783,12 @@ class WmThemeImages:
             else:
                 val chrome = snapshot.chrome
                 val edge = wm_theme_content_corners_px(chrome, scale)
-                next.push(engine2d_resolved_draw_ir_image(corners_uri, edge * 2, edge * 2, wm_theme_corner_pixels(edge, chrome.content_radius_top_px * scale, chrome.content_radius_bottom_px * scale, chrome.window_focused.solid_rgba, wm_theme_content_row_cuts(chrome, scale))))
+                next.push(engine2d_resolved_draw_ir_image(corners_uri, edge * 2, edge * 2, wm_theme_corner_pixels(edge, chrome.content_radius_top_px * scale, chrome.content_radius_bottom_px * scale, chrome.window_focused.solid_rgba, if wm_theme_glass_shown(snapshot): wm_theme_content_open_cuts(chrome, scale, true) else: wm_theme_content_row_cuts(chrome, scale), if wm_theme_glass_shown(snapshot): wm_theme_content_open_cuts(chrome, scale, false) else: [])))
                 self.paint_count = self.paint_count + 1
         self.images = next
         self.wallpaper_uri = wallpaper_uri
         self.corners_uri = corners_uri
         true
 
+export wm_theme_glass_step, wm_theme_glass_config, wm_theme_window_glass_pixels, wm_theme_strip_glass_pixels
 export WmThemeImages, wm_theme_glyph_pixels, wm_theme_shadow_pixels, wm_theme_wallpaper_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10

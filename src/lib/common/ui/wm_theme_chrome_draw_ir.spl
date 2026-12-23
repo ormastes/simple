@@ -2,8 +2,10 @@
 # buttons, top bar and dock. Every colour and length comes from the theme's
 # `ThemeDesktopChrome`, every position from `wm_theme_chrome_layout`.
 #
-# Surfaces are drawn with the theme's opaque `solid_rgba`; colours that are
-# translucent in CSS are mixed over it here, so no box needs a blend.
+# Without glass (`set_wm_theme_glass`) surfaces are drawn with the theme's opaque
+# `solid_rgba`; colours that are translucent in CSS are mixed over it here, so no
+# box needs a blend. With glass a surface is a picture of the blurred and tinted
+# wallpaper, and these colours keep their alpha.
 
 use common.layout.text_metrics.{text_cell_width, truncate_to_cells}
 use common.ui.font_weight_request.{font_weight_request}
@@ -32,7 +34,10 @@ use common.ui.wm_theme_chrome_layout.{
     wm_theme_bar_item_width,
     wm_theme_button_box,
     wm_theme_button_group_box,
+    wm_theme_content_insets,
+    wm_theme_content_open_cuts,
     wm_theme_content_row_cuts,
+    wm_theme_corner_inside,
     wm_theme_dock_height,
     wm_theme_dock_inset_x,
     wm_theme_note_text_width,
@@ -44,6 +49,7 @@ use common.ui.wm_theme_chrome_layout.{
     wm_theme_title_height,
     wm_theme_title_icon_box
 }
+use common.ui.wm_chrome_theme.{wm_theme_glass_enabled}
 
 val _WM_THEME_BRAND: text = "SimpleOS"
 
@@ -57,6 +63,11 @@ fn wm_theme_color_over(base: u32, top: u32) -> u32:
     val g = (((top >> 8) & 0xFFu32) * alpha + ((base >> 8) & 0xFFu32) * rest + 127u32) / 255u32
     val b = ((top & 0xFFu32) * alpha + (base & 0xFFu32) * rest + 127u32) / 255u32
     0xFF000000u32 | (r << 16) | (g << 8) | b
+
+# `top` over `base`, or `top` as it is when `base` is 0: on glass the picture
+# below is not one colour, so the drawing blends.
+fn _wm_theme_mix(base: u32, top: u32) -> u32:
+    if base == 0u32: top else: wm_theme_color_over(base, top)
 
 fn _wm_theme_with_opacity(color: u32, opacity_milli: i32) -> u32:
     val alpha = ((color >> 24) & 0xFFu32) * (opacity_milli as u32) / 1000u32
@@ -92,6 +103,98 @@ fn _wm_theme_box(id: text, box: WmChromeBox, fill: u32, radius: i32, border_widt
 fn _wm_theme_shell(id: text, box: WmChromeBox, surface: ThemeChromeSurface, scale: i32) -> DrawIrCommand:
     val solid = _wm_theme_solid(surface)
     _wm_theme_box(id, box, solid, surface.radius_px * scale, surface.border_width_px * scale, wm_theme_color_over(solid, surface.border_rgba))
+
+# ---- glass -------------------------------------------------------------------
+# A glass surface shows the desktop wallpaper blurred, saturated and tinted.
+# Other windows behind it are not seen through it. `WmThemeImages` paints the
+# pictures named here: one of the whole screen for all windows of a state, and
+# one strip across the screen for the bar and for the dock.
+
+val WM_THEME_GLASS_PREFIX: text = "wm-theme://glass/"
+
+fn wm_theme_glass_shown(snapshot: ThemeRenderSnapshot) -> bool:
+    """True when the chrome is drawn as glass: switched on, and the theme has a
+    wallpaper to show and translucent surfaces."""
+    if not wm_theme_glass_enabled() or not snapshot.chrome.present or snapshot.chrome.wallpaper.len() == 0:
+        return false
+    val alpha = (snapshot.chrome.window_focused.fill_rgba >> 24) & 0xFFu32
+    alpha > 0u32 and alpha < 255u32
+
+# reason: box and screen size in px and whole-number device scale
+# @allow(primitive_api)
+fn wm_theme_glass_uri(snapshot: ThemeRenderSnapshot, part: text, box: WmChromeBox, screen_width: i32, screen_height: i32, scale: i32) -> text:
+    """`part` as in `wm_theme_shadow_surface`; `box` is blurred on its own."""
+    WM_THEME_GLASS_PREFIX + "{snapshot.id}/{snapshot.source_manifest_sha256}/{scale}/{part}/{box.x}/{box.y}/{box.width}/{box.height}/{screen_width}/{screen_height}"
+
+fn _wm_theme_ring(id: text, box: WmChromeBox, surface: ThemeChromeSurface, scale: i32) -> DrawIrCommand:
+    _wm_theme_box(id, box, 0u32, surface.radius_px * scale, surface.border_width_px * scale, surface.border_rgba)
+
+# The bar or the dock: its glass, or its solid fill.
+fn _wm_theme_push_shell(mut out: [DrawIrCommand], id: text, part: text, box: WmChromeBox, surface: ThemeChromeSurface, snapshot: ThemeRenderSnapshot, scene: SharedWmScene, scale: i32):
+    if not _wm_theme_glass_fits(snapshot, box, scene.width, scene.height):
+        out.push(_wm_theme_shell(id, box, surface, scale))
+        return
+    var glass = draw_ir_image_command(id, 0, box.y, scene.width, box.height, wm_theme_glass_uri(snapshot, part, box, scene.width, scene.height, scale), [draw_ir_style_prop("blend-mode", "alpha")])
+    glass.clip_rect = draw_ir_rect_bounds(box.x, box.y, box.width, box.height)
+    out.push(glass)
+    out.push(_wm_theme_ring("{id}-border", box, surface, scale))
+
+fn _wm_theme_glass_fits(snapshot: ThemeRenderSnapshot, box: WmChromeBox, screen_width: i32, screen_height: i32) -> bool:
+    wm_theme_glass_shown(snapshot) and box.width > 0 and box.height > 0 and box.x >= 0 and box.y >= 0 and box.x + box.width <= screen_width and box.y + box.height <= screen_height
+
+# Focused and other windows share one picture when they differ in nothing it shows.
+fn _wm_theme_glass_window_part(snapshot: ThemeRenderSnapshot, focused: bool) -> text:
+    val a = snapshot.chrome.window_focused
+    val b = snapshot.chrome.window_idle
+    if focused or (a.fill_rgba == b.fill_rgba and a.blur_px == b.blur_px and a.saturation_milli == b.saturation_milli):
+        return "focused"
+    "idle"
+
+# One rectangle of a window that shows the screen picture at its own place.
+fn _wm_theme_push_glass_piece(mut out: [DrawIrCommand], id: text, uri: text, window: SharedWmWindow, screen_width: i32, screen_height: i32, x: i32, y: i32, width: i32, height: i32):
+    if width <= 0 or height <= 0:
+        return
+    var piece = draw_ir_image_command(id, 0 - window.x, 0 - window.y, screen_width, screen_height, uri, [])
+    piece.clip_rect = draw_ir_rect_bounds(x, y, width, height)
+    out.push(piece)
+
+# The glass of a window wherever its content does not cover it. The pixels on
+# the curve of the corners are left to the solid box below.
+fn _wm_theme_push_window_glass(mut out: [DrawIrCommand], snapshot: ThemeRenderSnapshot, window: SharedWmWindow, surface: ThemeChromeSurface, screen_width: i32, screen_height: i32, scale: i32):
+    val chrome = snapshot.chrome
+    val uri = wm_theme_glass_uri(snapshot, _wm_theme_glass_window_part(snapshot, window.focused), WmChromeBox(x: 0, y: 0, width: screen_width, height: screen_height), screen_width, screen_height, scale)
+    val id = "{window.window_id}-glass"
+    val w = window.width
+    val h = window.height
+    val half = (if w < h: w else: h) / 2
+    val wanted = surface.radius_px * scale
+    val radius = if wanted > half: half else: wanted
+    val insets = wm_theme_content_insets(chrome, scale)
+    var foot = insets.bottom + (wm_theme_content_open_cuts(chrome, scale, true).len() as i32)
+    if chrome.content_radius_bottom_px * scale + insets.bottom > foot:
+        foot = insets.bottom + chrome.content_radius_bottom_px * scale
+    if foot < radius:
+        foot = radius
+    var top = insets.top + chrome.content_radius_top_px * scale
+    if top < radius:
+        top = radius
+    if top + foot > h:
+        foot = radius
+        top = h - radius
+    var row: i32 = 0
+    # cpu-lane-loop-ok: at most one step per pixel of a window's corner radius
+    while row < radius:
+        val cut = wm_theme_corner_inside(radius, row)
+        var next = row + 1
+        while next < radius and wm_theme_corner_inside(radius, next) == cut:
+            next = next + 1
+        _wm_theme_push_glass_piece(out, "{id}-top-{row}", uri, window, screen_width, screen_height, cut, row, w - cut * 2, next - row)
+        _wm_theme_push_glass_piece(out, "{id}-foot-{row}", uri, window, screen_width, screen_height, cut, h - next, w - cut * 2, next - row)
+        row = next
+    _wm_theme_push_glass_piece(out, "{id}-top", uri, window, screen_width, screen_height, 0, radius, w, top - radius)
+    _wm_theme_push_glass_piece(out, "{id}-left", uri, window, screen_width, screen_height, 0, top, insets.left, h - top - foot)
+    _wm_theme_push_glass_piece(out, "{id}-right", uri, window, screen_width, screen_height, w - insets.right, top, insets.right, h - top - foot)
+    _wm_theme_push_glass_piece(out, "{id}-foot", uri, window, screen_width, screen_height, 0, h - foot, w, foot - radius)
 
 # The theme's font at the weight the theme's CSS gives titles and labels.
 fn _wm_theme_font_request(snapshot: ThemeRenderSnapshot, strong: bool) -> text:
@@ -158,7 +261,7 @@ fn wm_theme_glyph_uri(snapshot: ThemeRenderSnapshot, label: text, scale: i32) ->
 # theme has no glyphs.
 fn _wm_theme_push_icon(mut out: [DrawIrCommand], id: text, box: WmChromeBox, name: text, base: u32, ink: u32, snapshot: ThemeRenderSnapshot, scale: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics):
     val chrome = snapshot.chrome
-    val fill = wm_theme_color_over(base, chrome.title_icon_fill_rgba)
+    val fill = _wm_theme_mix(base, chrome.title_icon_fill_rgba)
     out.push(_wm_theme_box(id, box, fill, chrome.icon_radius_px * scale, 0, fill))
     val glyph_uri = wm_theme_glyph_uri(snapshot, name, scale)
     if glyph_uri != "":
@@ -186,8 +289,9 @@ fn _wm_theme_push_glyph(mut out: [DrawIrCommand], id: text, kind: text, box: WmC
         val top = cy - 4 * scale
         out.push(draw_ir_rect("{id}-top", left, top, 10 * scale, scale, color))
         out.push(draw_ir_rect("{id}-bottom", left, top + 7 * scale, 10 * scale, scale, color))
-        out.push(draw_ir_rect("{id}-left", left, top, scale, 8 * scale, color))
-        out.push(draw_ir_rect("{id}-right", left + 9 * scale, top, scale, 8 * scale, color))
+        # Between the two lines, so that no pixel is blended twice.
+        out.push(draw_ir_rect("{id}-left", left, top + scale, scale, 6 * scale, color))
+        out.push(draw_ir_rect("{id}-right", left + 9 * scale, top + scale, scale, 6 * scale, color))
         return
     var k: i32 = 0
     while k < 8:
@@ -195,23 +299,32 @@ fn _wm_theme_push_glyph(mut out: [DrawIrCommand], id: text, kind: text, box: WmC
         out.push(draw_ir_rect("{id}-b{k}", cx + (3 - k) * scale, cy + (k - 4) * scale, scale, scale, color))
         k = k + 1
 
-# reason: whole-number device scale
+# reason: screen size in px and whole-number device scale
 # @allow(primitive_api)
-fn wm_theme_window_commands(snapshot: ThemeRenderSnapshot, window: SharedWmWindow, scale: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> [DrawIrCommand]:
+fn wm_theme_window_commands(snapshot: ThemeRenderSnapshot, window: SharedWmWindow, screen_width: i32, screen_height: i32, scale: i32, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> [DrawIrCommand]:
     """Frame, title row and buttons of one window, in window coordinates."""
     val chrome = snapshot.chrome
     val surface = if window.focused: chrome.window_focused else: chrome.window_idle
-    val solid = _wm_theme_solid(surface)
+    val glass = wm_theme_glass_shown(snapshot) and screen_width > 0 and screen_height > 0
+    # 0 on glass: colours are then not mixed here, see `_wm_theme_mix`.
+    val solid = if glass: 0u32 else: _wm_theme_solid(surface)
     val border = surface.border_width_px * scale
     val title_h = wm_theme_title_height(chrome, scale)
-    var out: [DrawIrCommand] = [
-        _wm_theme_shell("{window.window_id}-body", WmChromeBox(x: 0, y: 0, width: window.width, height: window.height), surface, scale)
-    ]
+    val whole = WmChromeBox(x: 0, y: 0, width: window.width, height: window.height)
+    var out: [DrawIrCommand] = []
+    if glass:
+        # The solid box stays below: it paints the curve of the corners, and it
+        # tells the renderer that nothing behind the window is visible.
+        out.push(_wm_theme_box("{window.window_id}-body", whole, _wm_theme_solid(surface), surface.radius_px * scale, 0, 0u32))
+        _wm_theme_push_window_glass(out, snapshot, window, surface, screen_width, screen_height, scale)
+        out.push(_wm_theme_ring("{window.window_id}-border", whole, surface, scale))
+    else:
+        out.push(_wm_theme_shell("{window.window_id}-body", whole, surface, scale))
     if (chrome.title_separator_rgba >> 24) != 0u32:
-        out.push(draw_ir_rect("{window.window_id}-titlebar-sep", border, title_h - scale, window.width - border * 2, scale, wm_theme_color_over(solid, chrome.title_separator_rgba)))
+        out.push(draw_ir_rect("{window.window_id}-titlebar-sep", border, title_h - scale, window.width - border * 2, scale, _wm_theme_mix(solid, chrome.title_separator_rgba)))
 
     val strong_ink = 0xFF000000u32 | (snapshot.material.text_rgba & 0x00FFFFFFu32)
-    val ink = if window.focused: strong_ink else: wm_theme_color_over(solid, snapshot.material.secondary_text_rgba)
+    val ink = if window.focused: strong_ink else: _wm_theme_mix(solid, snapshot.material.secondary_text_rgba)
     val icon = wm_theme_title_icon_box(chrome, scale)
     _wm_theme_push_icon(out, "{window.window_id}-app-dot", icon, window.title, solid, strong_ink, snapshot, scale, resolve_fn)
 
@@ -222,20 +335,22 @@ fn wm_theme_window_commands(snapshot: ThemeRenderSnapshot, window: SharedWmWindo
         out.push(_wm_theme_text_fit("{window.window_id}-title", title_x, border, title_h - border - scale, window.title, room, ink, snapshot, snapshot.material.font_size_px * scale, true, window.language, resolve_fn))
 
     var under = solid
-    val group_border = wm_theme_color_over(solid, chrome.button_group.border_rgba)
+    val group_border = _wm_theme_mix(solid, chrome.button_group.border_rgba)
     if chrome.button_group.border_width_px > 0:
-        under = wm_theme_color_over(solid, chrome.button_group.fill_rgba)
-        out.push(_wm_theme_box("{window.window_id}-csd-group", group, under, chrome.button_group.radius_px * scale, chrome.button_group.border_width_px * scale, group_border))
-    val face = wm_theme_color_over(under, chrome.button.fill_rgba)
+        val group_fill = _wm_theme_mix(solid, chrome.button_group.fill_rgba)
+        if not glass:
+            under = group_fill
+        out.push(_wm_theme_box("{window.window_id}-csd-group", group, group_fill, chrome.button_group.radius_px * scale, chrome.button_group.border_width_px * scale, group_border))
+    val face = _wm_theme_mix(under, chrome.button.fill_rgba)
     val glyph_alpha = if window.focused: 1000 else: chrome.button_glyph_idle_opacity_milli
-    val glyph = wm_theme_color_over(face, _wm_theme_with_opacity(chrome.button_glyph_rgba, glyph_alpha))
+    val glyph = _wm_theme_mix(if glass: 0u32 else: face, _wm_theme_with_opacity(chrome.button_glyph_rgba, glyph_alpha))
     var i = 0
     while i < 3:
         val kind = if i == 0: "minimize" elif i == 1: "maximize" else: "close"
         val box = wm_theme_button_box(chrome, window.width, kind, scale)
         val id = "{window.window_id}-csd-{kind}"
         if chrome.button.border_width_px > 0 or (chrome.button.fill_rgba >> 24) != 0u32:
-            out.push(_wm_theme_box(id, box, face, chrome.button.radius_px * scale, chrome.button.border_width_px * scale, wm_theme_color_over(under, chrome.button.border_rgba)))
+            out.push(_wm_theme_box(id, box, face, chrome.button.radius_px * scale, chrome.button.border_width_px * scale, _wm_theme_mix(under, chrome.button.border_rgba)))
         elif i > 0 and chrome.button_group.border_width_px > 0:
             # Buttons that share one capsule are parted by a line.
             out.push(draw_ir_rect("{id}-divider", box.x, box.y, scale, box.height, group_border))
@@ -265,7 +380,7 @@ fn wm_theme_desktop_commands(snapshot: ThemeRenderSnapshot, scene: SharedWmScene
     val bar_inset = wm_theme_bar_inset(chrome, scale)
     for shadow in wm_theme_shadow_commands(snapshot, "command-lane-shadow", "bar", bar, scale):
         out.push(shadow)
-    out.push(_wm_theme_shell("command-lane", bar, chrome.bar, scale))
+    _wm_theme_push_shell(out, "command-lane", "bar", bar, chrome.bar, snapshot, scene, scale)
     _wm_theme_measure(_WM_THEME_BRAND, bar_size, snapshot, resolve_fn)
     _wm_theme_measure(clock_label, bar_size, snapshot, resolve_fn)
     var left = bar.x + bar_inset
@@ -304,8 +419,8 @@ fn wm_theme_desktop_commands(snapshot: ThemeRenderSnapshot, scene: SharedWmScene
         val dock = WmChromeBox(x: first.x - inset, y: scene.height - wm_theme_reserved_bottom(chrome, scale), width: last.x + last.width - first.x + inset * 2, height: wm_theme_dock_height(chrome, scale))
         for shadow in wm_theme_shadow_commands(snapshot, "taskbar-shadow", "dock", dock, scale):
             out.push(shadow)
-        out.push(_wm_theme_shell("taskbar", dock, chrome.dock, scale))
-        val solid = _wm_theme_solid(chrome.dock)
+        _wm_theme_push_shell(out, "taskbar", "dock", dock, chrome.dock, snapshot, scene, scale)
+        val solid = if _wm_theme_glass_fits(snapshot, dock, scene.width, scene.height): 0u32 else: _wm_theme_solid(chrome.dock)
         var i: i32 = 0
         while i < count:
             _wm_theme_push_dock_item(out, slots[i], snapshot, solid, ink, scale, resolve_fn)
@@ -316,8 +431,10 @@ fn _wm_theme_push_dock_item(mut out: [DrawIrCommand], slot: SharedWmDockSlotLayo
     val chrome = snapshot.chrome
     var under = solid
     if slot.focused and (chrome.dock_active_fill_rgba >> 24) != 0u32:
-        under = wm_theme_color_over(solid, chrome.dock_active_fill_rgba)
-        out.push(_wm_theme_box("dock-slot-bg-{slot.slot_index}", WmChromeBox(x: slot.x, y: slot.y, width: slot.width, height: slot.height), under, chrome.dock_item_radius_px * scale, 0, under))
+        val active = _wm_theme_mix(solid, chrome.dock_active_fill_rgba)
+        if solid != 0u32:
+            under = active
+        out.push(_wm_theme_box("dock-slot-bg-{slot.slot_index}", WmChromeBox(x: slot.x, y: slot.y, width: slot.width, height: slot.height), active, chrome.dock_item_radius_px * scale, 0, active))
     val size = chrome.dock_icon_px * scale
     val pad = (chrome.item_border_px + chrome.dock_item_padding_x_px) * scale
     val icon_x = if slot.show_label: slot.x + pad else: slot.x + (slot.width - size) / 2
@@ -327,7 +444,7 @@ fn _wm_theme_push_dock_item(mut out: [DrawIrCommand], slot: SharedWmDockSlotLayo
     if slot.running and chrome.dock_dot_px > 0:
         val height = chrome.dock_dot_px * scale
         val width = (if chrome.dock_dot_width_px > 0: chrome.dock_dot_width_px else: chrome.dock_dot_px) * scale
-        val color = wm_theme_color_over(under, if slot.focused: chrome.dock_dot_active_rgba else: chrome.dock_dot_running_rgba)
+        val color = _wm_theme_mix(under, if slot.focused: chrome.dock_dot_active_rgba else: chrome.dock_dot_running_rgba)
         val box = WmChromeBox(x: slot.x + (slot.width - width) / 2, y: slot.y + slot.height - (chrome.dock_dot_bottom_px + chrome.item_border_px) * scale - height, width: width, height: height)
         out.push(_wm_theme_box("dock-dot-{slot.slot_index}", box, color, height / 2, 0, color))
 
@@ -451,23 +568,38 @@ fn wm_theme_content_corners_px(chrome: ThemeDesktopChrome, scale: i32) -> i32:
 fn wm_theme_content_corners_uri(snapshot: ThemeRenderSnapshot, scale: i32) -> text:
     if not snapshot.chrome.present or wm_theme_content_corners_px(snapshot.chrome, scale) <= 0:
         return ""
-    "wm-theme://content-corners/{snapshot.id}/{snapshot.source_manifest_sha256}/{scale}"
+    val kind = if wm_theme_glass_shown(snapshot): "/glass" else: ""
+    "wm-theme://content-corners/{snapshot.id}/{snapshot.source_manifest_sha256}/{scale}{kind}"
 
 # reason: content size in px and whole-number device scale
 # @allow(primitive_api)
 fn wm_theme_content_image_commands(snapshot: ThemeRenderSnapshot, window_id: text, width: i32, height: i32, scale: i32, uri: text) -> [DrawIrCommand]:
     """The content image. Its lowest rows are shorter where the full row would
-    cover the window's rounded border; equal rows share one command."""
+    cover the window's rounded border; equal rows share one command. On glass
+    all four corners are left out, see `wm_theme_content_open_cuts`."""
     var cuts: [i32] = []
-    if snapshot.chrome.present:
+    var head: [i32] = []
+    if wm_theme_glass_shown(snapshot):
+        cuts = wm_theme_content_open_cuts(snapshot.chrome, scale, true)
+        head = wm_theme_content_open_cuts(snapshot.chrome, scale, false)
+    elif snapshot.chrome.present:
         cuts = wm_theme_content_row_cuts(snapshot.chrome, scale)
-    if cuts.len() > 0 and (width <= cuts[0] * 2 or height <= cuts.len() as i32):
+    if (cuts.len() > 0 and width <= cuts[0] * 2) or (head.len() > 0 and width <= head[0] * 2) or height <= (cuts.len() + head.len()) as i32:
         cuts = []
+        head = []
     var body = draw_ir_image_command("{window_id}-content-image", 0, 0, width, height, uri, [])
     val rows = cuts.len() as i32
-    if rows > 0:
-        body.clip_rect = draw_ir_rect_bounds(0, 0, width, height - rows)
+    val head_rows = head.len() as i32
+    if rows + head_rows > 0:
+        body.clip_rect = draw_ir_rect_bounds(0, head_rows, width, height - rows - head_rows)
     var out: [DrawIrCommand] = [body]
+    _wm_theme_push_content_strips(out, "{window_id}-content-image-foot", cuts, true, width, height, uri)
+    _wm_theme_push_content_strips(out, "{window_id}-content-image-head", head, false, width, height, uri)
+    out
+
+# The shortened rows of a content image; `cuts` counts from the edge inwards.
+fn _wm_theme_push_content_strips(mut out: [DrawIrCommand], id: text, cuts: [i32], lower: bool, width: i32, height: i32, uri: text):
+    val rows = cuts.len() as i32
     var first: i32 = 0
     # cpu-lane-loop-ok: at most one step per pixel of a window's corner radius
     while first < rows:
@@ -475,11 +607,10 @@ fn wm_theme_content_image_commands(snapshot: ThemeRenderSnapshot, window_id: tex
         var next = first + 1
         while next < rows and cuts[next] == cut:
             next = next + 1
-        var strip = draw_ir_image_command("{window_id}-content-image-foot-{first}", 0, 0, width, height, uri, [])
-        strip.clip_rect = draw_ir_rect_bounds(cut, height - next, width - cut * 2, next - first)
+        var strip = draw_ir_image_command("{id}-{first}", 0, 0, width, height, uri, [])
+        strip.clip_rect = draw_ir_rect_bounds(cut, if lower: height - next else: first, width - cut * 2, next - first)
         out.push(strip)
         first = next
-    out
 
 # reason: content size in px and whole-number device scale
 # @allow(primitive_api)
@@ -506,6 +637,7 @@ fn wm_theme_content_corner_commands(snapshot: ThemeRenderSnapshot, window_id: te
     out
 
 export WM_THEME_SHADOW_PREFIX, WmThemeShadowPicture, wm_theme_shadow_picture, wm_theme_shadow_surface, wm_theme_shadow_commands
+export WM_THEME_GLASS_PREFIX, wm_theme_glass_shown, wm_theme_glass_uri
 export WM_THEME_GLYPH_PREFIX, wm_theme_glyph_uri
 export wm_theme_color_over, wm_theme_window_commands, wm_theme_desktop_commands
 export wm_theme_content_corners_px, wm_theme_content_corners_uri, wm_theme_content_corner_commands, wm_theme_content_image_commands
