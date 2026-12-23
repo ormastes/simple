@@ -35,6 +35,40 @@ extern fn rt_privspawn_run_v1(spawn: i64) -> i64
 extern fn rt_privspawn_free_v1(spawn: i64) -> i64
 extern fn rt_privspawn_wait_v1(pid: i64) -> i64
 
+# The drop is confirmed with libc directly, not with the runtime that made it.
+@when(os="windows"):
+fn privdrop_observe_v1() -> PrivDropObservedV1:
+    PrivDropObservedV1(real_uid: 0, effective_uid: 0, real_gid: 0, effective_gid: 0, root_refused: false)
+@else:
+@unsafe(reason: "real user id of this process; contract: never fails", capabilities: [ffi])
+extern fn getuid() -> u32
+@unsafe(reason: "effective user id of this process; contract: never fails", capabilities: [ffi])
+extern fn geteuid() -> u32
+@unsafe(reason: "real group id of this process; contract: never fails", capabilities: [ffi])
+extern fn getgid() -> u32
+@unsafe(reason: "effective group id of this process; contract: never fails", capabilities: [ffi])
+extern fn getegid() -> u32
+@unsafe(reason: "tries to become root again; contract: 0 means it worked, which is the failure here", capabilities: [ffi])
+extern fn setuid(uid: u32) -> i32
+@unsafe(reason: "tries to join the root group again; contract: 0 means it worked, which is the failure here", capabilities: [ffi])
+extern fn setgid(gid: u32) -> i32
+
+fn privdrop_observe_v1() -> PrivDropObservedV1:
+    unsafe(capabilities: [ffi]):
+        # setuid(0) also succeeds when only the saved id is still root.
+        val uid_refused = setuid(0) != 0
+        val gid_refused = setgid(0) != 0
+        PrivDropObservedV1(real_uid: getuid() as i64, effective_uid: geteuid() as i64, real_gid: getgid() as i64, effective_gid: getegid() as i64, root_refused: uid_refused and gid_refused)
+@end
+
+# Who this process is after a drop, and whether root stayed out of reach.
+struct PrivDropObservedV1:
+    real_uid: i64
+    effective_uid: i64
+    real_gid: i64
+    effective_gid: i64
+    root_refused: bool
+
 pub enum PrivDropStepV1:
     Invalid
     Lookup
@@ -129,56 +163,108 @@ pub fn privdrop_error_v1(status: i64) -> PrivDropErrorV1:
     val magnitude = 0 - status
     PrivDropErrorV1(step: privdrop_step_v1(magnitude / 65536), errno: magnitude % 65536)
 
-fn privdrop_check_v1(status: i64) -> Result<i64, PrivDropErrorV1>:
+# Runtime statuses, read so that a missing or stubbed function cannot pass:
+# such a function answers 0 to everything. A handle, a pid and an id are always
+# positive, so 0 is refused there. Setters do answer 0 on success, but they take
+# a handle, and one source file provides all of these functions.
+fn privdrop_failure_v1(status: i64) -> PrivDropErrorV1:
     if status < 0:
-        return Err(privdrop_error_v1(status))
+        return privdrop_error_v1(status)
+    PrivDropErrorV1(step: PrivDropStepV1.Unsupported, errno: 0)
+
+fn privdrop_positive_v1(status: i64) -> Result<i64, PrivDropErrorV1>:
+    if status <= 0:
+        return Err(privdrop_failure_v1(status))
     Ok(status)
 
-# Build a runtime credential handle from a plain value. Caller frees it.
-fn privcred_handle_v1(credential: PrivCredentialV1) -> Result<i64, PrivDropErrorV1>:
-    val handle = rt_privcred_new_v1(credential.uid.value, credential.gid.value)
-    if handle < 0:
-        return Err(privdrop_error_v1(handle))
-    for gid in credential.groups:
-        val rc = rt_privcred_add_group_v1(handle, gid.value)
-        if rc < 0:
-            rt_privcred_free_v1(handle)
-            return Err(privdrop_error_v1(rc))
-    Ok(handle)
+fn privdrop_done_v1(status: i64) -> Result<(), PrivDropErrorV1>:
+    if status != 0:
+        return Err(privdrop_failure_v1(status))
+    Ok(())
 
-# Resolve a user name to uid, primary gid and full supplementary group list.
-pub fn privdrop_lookup_user_v1(name: text) -> Result<PrivCredentialV1, PrivDropErrorV1>:
-    val handle = rt_privcred_from_user_v1(name)
-    if handle < 0:
-        return Err(privdrop_error_v1(handle))
+fn privdrop_group_id_v1(status: i64) -> Result<PosixGidV1, PrivDropErrorV1>:
+    if status < 0:
+        return Err(privdrop_error_v1(status))
+    Ok(PosixGidV1(value: status))
+
+# The identity a runtime credential handle really holds.
+fn privcred_read_v1(handle: i64) -> Result<PrivCredentialV1, PrivDropErrorV1>:
+    val uid = privdrop_positive_v1(rt_privcred_uid_v1(handle))?
+    val gid = privdrop_positive_v1(rt_privcred_gid_v1(handle))?
     val count = rt_privcred_group_count_v1(handle)
+    if count < 0:
+        return Err(privdrop_error_v1(count))
     var groups: [PosixGidV1] = []
     var i = 0
     while i < count:
-        groups.push(PosixGidV1(value: rt_privcred_group_at_v1(handle, i)))
+        groups.push(privdrop_group_id_v1(rt_privcred_group_at_v1(handle, i))?)
         i = i + 1
-    val credential = PrivCredentialV1(uid: PosixUidV1(value: rt_privcred_uid_v1(handle)), gid: PosixGidV1(value: rt_privcred_gid_v1(handle)), groups: groups)
-    rt_privcred_free_v1(handle)
-    Ok(credential)
+    Ok(PrivCredentialV1(uid: PosixUidV1(value: uid), gid: PosixGidV1(value: gid), groups: groups))
 
-# Irreversibly drop this process to `credential`. Ok(()) only after the
-# verification step proved root cannot be regained.
-pub fn privdrop_self_v1(credential: PrivCredentialV1) -> Result<(), PrivDropErrorV1>:
-    val handle = privcred_handle_v1(credential)?
-    val rc = rt_privcred_drop_self_v1(handle)
-    rt_privcred_free_v1(handle)
-    if rc < 0:
-        return Err(privdrop_error_v1(rc))
+fn privcred_same_v1(a: PrivCredentialV1, b: PrivCredentialV1) -> bool:
+    if a.uid.value != b.uid.value or a.gid.value != b.gid.value or a.groups.len() != b.groups.len():
+        return false
+    var i = 0
+    while i < a.groups.len():
+        if a.groups[i].value != b.groups[i].value:
+            return false
+        i = i + 1
+    true
+
+fn privcred_fill_v1(handle: i64, credential: PrivCredentialV1) -> Result<(), PrivDropErrorV1>:
+    for gid in credential.groups:
+        privdrop_done_v1(rt_privcred_add_group_v1(handle, gid.value))?
+    if not privcred_same_v1(privcred_read_v1(handle)?, credential):
+        return Err(PrivDropErrorV1(step: PrivDropStepV1.Verify, errno: 0))
     Ok(())
 
+# Build a runtime credential handle from a plain value and read it back.
+# Caller frees it.
+fn privcred_handle_v1(credential: PrivCredentialV1) -> Result<i64, PrivDropErrorV1>:
+    val handle = privdrop_positive_v1(rt_privcred_new_v1(credential.uid.value, credential.gid.value))?
+    match privcred_fill_v1(handle, credential):
+        case Ok(_): Ok(handle)
+        case Err(error):
+            rt_privcred_free_v1(handle)
+            Err(error)
+
+# Resolve a user name to uid, primary gid and full supplementary group list.
+pub fn privdrop_lookup_user_v1(name: text) -> Result<PrivCredentialV1, PrivDropErrorV1>:
+    val handle = privdrop_positive_v1(rt_privcred_from_user_v1(name))?
+    val credential = privcred_read_v1(handle)
+    rt_privcred_free_v1(handle)
+    credential
+
+# The drop happened only if the runtime says so AND the process shows it.
+fn privdrop_verdict_v1(status: i64, seen: PrivDropObservedV1, credential: PrivCredentialV1) -> Result<(), PrivDropErrorV1>:
+    privdrop_done_v1(status)?
+    val uid = credential.uid.value
+    val gid = credential.gid.value
+    val dropped = uid > 0 and gid > 0 and seen.real_uid == uid and seen.effective_uid == uid and seen.real_gid == gid and seen.effective_gid == gid
+    if not dropped or not seen.root_refused:
+        return Err(PrivDropErrorV1(step: PrivDropStepV1.Verify, errno: 0))
+    Ok(())
+
+# Irreversibly drop this process to `credential`. Ok(()) only when the runtime
+# verified ids, saved ids and groups, libc reports the new ids, and becoming
+# root again was tried and refused. After an Err the process may be half
+# dropped or still root: exit, do not continue.
+pub fn privdrop_self_v1(credential: PrivCredentialV1) -> Result<(), PrivDropErrorV1>:
+    val handle = privcred_handle_v1(credential)?
+    val status = rt_privcred_drop_self_v1(handle)
+    rt_privcred_free_v1(handle)
+    privdrop_done_v1(status)?
+    privdrop_verdict_v1(status, privdrop_observe_v1(), credential)
+
 # Spawn `request.path` with privileges dropped in the child before exec.
-# Ok(pid) means execve succeeded; the caller reaps the pid.
+# Ok(pid) means execve succeeded; the caller reaps the pid. The child's drop is
+# verified by the runtime inside the child, before execve.
 pub fn privdrop_spawn_v1(request: PrivSpawnRequestV1) -> Result<PosixPidV1, PrivDropErrorV1>:
     val cred = privcred_handle_v1(request.credential)?
     val spawn = rt_privspawn_new_v1(request.path)
-    if spawn < 0:
+    if spawn <= 0:
         rt_privcred_free_v1(cred)
-        return Err(privdrop_error_v1(spawn))
+        return Err(privdrop_failure_v1(spawn))
     val result = privdrop_spawn_configure_v1(spawn, cred, request)
     rt_privspawn_free_v1(spawn)
     rt_privcred_free_v1(cred)
@@ -186,22 +272,25 @@ pub fn privdrop_spawn_v1(request: PrivSpawnRequestV1) -> Result<PosixPidV1, Priv
 
 fn privdrop_spawn_configure_v1(spawn: i64, cred: i64, request: PrivSpawnRequestV1) -> Result<PosixPidV1, PrivDropErrorV1>:
     for arg in request.args:
-        privdrop_check_v1(rt_privspawn_arg_v1(spawn, arg))?
+        privdrop_done_v1(rt_privspawn_arg_v1(spawn, arg))?
     for entry in request.env:
-        privdrop_check_v1(rt_privspawn_env_v1(spawn, entry))?
-    privdrop_check_v1(rt_privspawn_cred_v1(spawn, cred))?
+        privdrop_done_v1(rt_privspawn_env_v1(spawn, entry))?
+    privdrop_done_v1(rt_privspawn_cred_v1(spawn, cred))?
     if request.session == PrivSpawnSessionV1.NewSession:
-        privdrop_check_v1(rt_privspawn_new_session_v1(spawn))?
+        privdrop_done_v1(rt_privspawn_new_session_v1(spawn))?
     match request.procs_join:
         case Some(target):
-            privdrop_check_v1(rt_privspawn_join_procs_v1(spawn, target.dir_fd.value, target.leaf))?
+            privdrop_done_v1(rt_privspawn_join_procs_v1(spawn, target.dir_fd.value, target.leaf))?
         case None:
             ()
-    Ok(PosixPidV1(value: privdrop_check_v1(rt_privspawn_run_v1(spawn))?))
+    Ok(PosixPidV1(value: privdrop_positive_v1(rt_privspawn_run_v1(spawn))?))
 
 # Reap a pid returned by privdrop_spawn_v1 (blocking). Ok(raw wait status);
 # decoding exit code / signal is the caller's (raw status, not interpreted).
 # Ok holds the raw wait status word, deliberately undecoded (the OS ABI).
 @allow(primitive_api)
 pub fn privdrop_wait_v1(pid: PosixPidV1) -> Result<i64, PrivDropErrorV1>:
-    privdrop_check_v1(rt_privspawn_wait_v1(pid.value))
+    val status = rt_privspawn_wait_v1(pid.value)
+    if status < 0:
+        return Err(privdrop_error_v1(status))
+    Ok(status)

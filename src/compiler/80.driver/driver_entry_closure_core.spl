@@ -299,6 +299,37 @@ pub fn driver_entry_resolver_cache_release_v1():
     _g_resolved_source_root_import_cache = {}
     _g_resolved_entry_import_cache = {}
 
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_has_stdlib_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _driver_has_stdlib_v1(prefix: text) -> bool:
+    # One known file: a project may have a src/lib/common of its own.
+    unsafe(capabilities: [ffi]):
+        return rt_file_exists(prefix + "src/lib/common/string_core.spl")
+    false
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_installed_library_prefix_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _driver_installed_library_prefix_v1(snapshot: text) -> text:
+    # The released wrapper exports SIMPLE_ASSET_ROOT. A stdlib in the working
+    # directory or in its SCV snapshot always wins over the packaged one.
+    if _driver_has_stdlib_v1("") or (snapshot != "" and _driver_has_stdlib_v1(snapshot + "/")):
+        return ""
+    val asset_root = sosix_env_get_nullable("SIMPLE_ASSET_ROOT") ?? ""
+    val installed = if asset_root == "": "" else: (unsafe(capabilities: [ffi]): rt_path_absolute(asset_root)) ?? ""
+    if installed == "" or not _driver_has_stdlib_v1(installed + "/"):
+        return ""
+    installed.replace("\\", "/") + "/"
+
+# reason: yes/no source-origin predicate over existing driver paths
+@allow(primitive_api)
+pub fn driver_installed_library_used_v1(source_paths: [text], snapshot: text) -> bool:
+    """True when a source comes from the packaged stdlib, not from the project."""
+    val prefix = _driver_installed_library_prefix_v1(snapshot)
+    if prefix == "":
+        return false
+    for path in source_paths:
+        if path.replace("\\", "/").starts_with(prefix + "src/"):
+            return true
+    false
+
 fn _driver_sync_scv_snapshot_cache_v1() -> text:
     # The SOSIX getter widens the key and the value to byte arrays to admit
     # them as UTF-8, and the no-GC runtime keeps both: ~31 KiB per call with a
@@ -315,6 +346,7 @@ fn _driver_sync_scv_snapshot_cache_v1() -> text:
     _driver_resolver_scratch_end_text_v1(scratch, snap)
     driver_entry_resolver_cache_release_v1()
     _g_last_scv_snapshot_root = snap
+    _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
     snap
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_entry_sync_resolver_cwd_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -326,13 +358,7 @@ pub fn driver_entry_sync_resolver_cwd_v1():
         driver_entry_resolver_cache_release_v1()
         _g_last_scv_snapshot_root = snap
         _g_last_resolver_cwd = cur_cwd
-        _g_installed_library_prefix = ""
-        # The released wrapper exports SIMPLE_ASSET_ROOT; a checkout's own stdlib wins.
-        if snap == "" and not dir_exists("src/lib/common"):
-            val asset_root = sosix_env_get_nullable("SIMPLE_ASSET_ROOT") ?? ""
-            val installed = if asset_root == "": "" else: (unsafe(capabilities: [ffi]): rt_path_absolute(asset_root)) ?? ""
-            if installed != "" and dir_exists(installed + "/src/lib/common"):
-                _g_installed_library_prefix = installed.replace("\\", "/") + "/"
+        _g_installed_library_prefix = _driver_installed_library_prefix_v1(snap)
 
 pub fn driver_entry_scan_cache_release():
     """Release build-local scan payloads while retaining diagnostic counters."""
@@ -1654,10 +1680,10 @@ fn _driver_entry_import_checkout_prefix(entry_dir: text) -> text:
     # Keep ordinary checkout resolution unchanged outside the path boundary.
     # This is a bounded environment/path check, with no directory walk.
     val snapshot = _driver_canonical_source_path(sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
+    if _g_installed_library_prefix != "" and
+        _driver_canonical_source_path(entry_dir).starts_with(_g_installed_library_prefix + "src/"):
+        return _g_installed_library_prefix
     if snapshot == "":
-        if _g_installed_library_prefix != "" and
-            _driver_canonical_source_path(entry_dir).starts_with(_g_installed_library_prefix + "src/"):
-            return _g_installed_library_prefix
         return ""
     val importer = _driver_canonical_source_path(entry_dir)
     if importer == snapshot or importer.starts_with(snapshot + "/"):
@@ -2013,8 +2039,26 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
     if numbered_compiler != "":
         return numbered_compiler
 
-    val library_prefix = _driver_entry_import_checkout_prefix(entry_dir)
-    val library_root = (if library_prefix != "": library_prefix else: _g_installed_library_prefix) + "src/lib/"
+    val library_root = _driver_entry_import_checkout_prefix(entry_dir) + "src/lib/"
+    val own_library = _driver_resolve_library_import_v1(module_path, library_root)
+    if own_library != "":
+        return own_library
+    if _g_installed_library_prefix != "" and library_root != _g_installed_library_prefix + "src/lib/":
+        val packaged = _driver_resolve_library_import_v1(module_path, _g_installed_library_prefix + "src/lib/")
+        if packaged != "":
+            return packaged
+
+    # Non-compiler rewrites retain generic library precedence.
+    for candidate in _driver_dotted_application_candidates_v1(module_path):
+        val mapped = _driver_try_entry_import_rel(candidate, entry_dir)
+        if mapped != "": return mapped
+    # Git may materialize the TRACE32 app symlinks as plain files on Windows.
+    # Resolve their physical owners (both app.<name> and bare <name>) after
+    # ordinary module probes fail.
+    driver_rewrite_windows_app_symlink_import_v1(module_path, entry_dir)
+
+fn _driver_resolve_library_import_v1(module_path: text, library_root: text) -> text:
+    val rel = module_path.replace(".", "/")
     if not module_path.starts_with("std."):
         val lib_base = library_root + rel
         val lib_spl_path = lib_base + ".spl"
@@ -2112,14 +2156,7 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
             if numbered_family != "":
                 return numbered_family
 
-    # Non-compiler rewrites retain generic library precedence.
-    for candidate in _driver_dotted_application_candidates_v1(module_path):
-        val mapped = _driver_try_entry_import_rel(candidate, entry_dir)
-        if mapped != "": return mapped
-    # Git may materialize the TRACE32 app symlinks as plain files on Windows.
-    # Resolve their physical owners (both app.<name> and bare <name>) after
-    # ordinary module probes fail.
-    driver_rewrite_windows_app_symlink_import_v1(module_path, entry_dir)
+    ""
 
 fn _driver_nested_compiler_owner_rel_v1(module_path: text) -> text:
     # These declared compiler families retain same-name nested owners behind
