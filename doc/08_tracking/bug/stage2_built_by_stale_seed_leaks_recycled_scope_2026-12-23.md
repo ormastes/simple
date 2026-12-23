@@ -6,7 +6,8 @@ Under `run`, `test/fixtures/repro/vpclean_l6/scope_reuse_sum.spl` prints `sum 0`
 
 Cause, found by the peer session: a seed without `b5432743bec` compiles `popped.vars.clear()` in
 `Environment._recycle_popped_scope` (`src/compiler/70.backend/backend/env.spl`) as an array clear on a dict, which does
-nothing. A later call then sees the variables of a finished one. No fault is known in the current source.
+nothing. A later call then sees the variables of a finished one. That the current source has no fault is an inference from
+the machine code of 20251b0064eb, not a test.
 
 | Stage 2 (sha256) | Result | Run by |
 | --- | --- | --- |
@@ -15,4 +16,7 @@ nothing. A later call then sees the variables of a finished one. No fault is kno
 | S2B, c977f89e6f12 | `sum 0` | coordinator and peer session |
 | 20251b0064eb | `sum 0` | peer session |
 
-To close: a Stage 2 built from a seed that contains `b5432743bec` prints `sum 6`. This is not proven yet.
+S2A does not settle this: its source lacks `6d6fa645021`, which moved the variables into a class field and so introduced the
+call `popped.vars.clear()`. Before it the clear was on a dict local.
+
+To close: a Stage 2 whose source contains `6d6fa645021`, built by a seed that contains `b5432743bec`, prints `sum 6`.
