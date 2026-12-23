@@ -26,7 +26,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, box_right_edge_err_at, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_establishes_fixed_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout, grid_px_track_exact_milli}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli, is_google_logo_img}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{item_auto_size_stretches, input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli, is_google_logo_img}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{relative_offset_x, absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set}
@@ -828,6 +828,19 @@ fn flex_item_content_uses_height(styles: [Style], child_index: HtmlChildIndex, c
             return true
         k = child_index.next_sibling[k]
     false
+
+# `st` of an auto-width `<input>`, `<select>` or `<textarea>` stretched to
+# `outer_w`: with that width written in, inside its min- and max-width.
+# Any other item keeps its style, its layout fills the width given.
+# reason: a px edge is a layout-array scalar.
+# @allow(primitive_api)
+fn stretched_control_style(node: HNode, st: Style, outer_w: i32) -> Style:
+    if st.width_px != 0 or st.width_zero or node.tag == "button" or not form_control_tag(node.tag) or not item_auto_size_stretches(node):
+        return st
+    val used_w = constrained_outer_width(node, st, outer_w)
+    val outer_box = node.has_widget_class or node.has_icon_image_class or st.border_box
+    val css_w = if outer_box: used_w else: used_w - st.pad_l - st.pad_r - st.border_l - st.border_r
+    style_with_width(st, if css_w < 1: 1 else: css_w)
 
 # Lays item `c` (`c_st`) out again where it is, `outer_h` px high.
 # reason: node index and px edges are layout-array scalars.
@@ -5496,8 +5509,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 grid_child_style.height_auto and
                 not grid_child_style.margin_t_auto and
                 not grid_child_style.margin_b_auto and
-                (nodes[grid_child].tag == "button" or not grid_child_is_replaced)
+                item_auto_size_stretches(nodes[grid_child])
             )
+            if grid_justify == "stretch" and not grid_child_style.margin_l_auto and not grid_child_style.margin_r_auto:
+                resolved_grid_child_style = stretched_control_style(nodes[grid_child], resolved_grid_child_style, grid_item_w)
             if grid_stretches and grid_rows_final:
                 resolved_grid_child_style = grid_stretched_item_style(
                     nodes[grid_child], grid_child_style, resolved_grid_child_style,
@@ -6247,7 +6262,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         # item beside an 11 px one has no whole-px room).
                         val al_free_milli = (line_exact[al_line] as i64) - (al_outer as i64) * 1000 - (wrap_item_frac[al_i] as i64)
                         if (al_free > 0 or al_free_milli > 0) and nodes[al_n].tag != "#text" and not al_st.margin_t_auto and not al_st.margin_b_auto:
-                            if (al_align == "stretch" or al_align == "normal" or al_align == "") and al_st.height_px == 0 and al_st.max_height_px <= 0 and not grid_item_is_replaced(nodes[al_n]):
+                            if (al_align == "stretch" or al_align == "normal" or al_align == "") and al_st.height_px == 0 and al_st.max_height_px <= 0 and item_auto_size_stretches(nodes[al_n]):
                                 if al_free > 0:
                                     lay_set_bh(al_n, lay_bh_at(al_n) + al_free)
                             elif (al_align == "flex-end" or al_align == "end" or al_align == "center") and al_st.height_px > 0 and al_st.margin_t_milli == 0 and al_st.margin_b_milli == 0:
@@ -7160,7 +7175,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # room, and still ends half a px down.
                     if sl_free > 0 or line_milli > flex_item_outer_millis[sl_i] or (line_clamped and sl_free < 0):
                         if sl_stretch and nodes[sl_n].tag != "#text":
-                            if sl_st.height_px == 0 and sl_free != 0 and not grid_item_is_replaced(nodes[sl_n]):
+                            if sl_st.height_px == 0 and sl_free != 0 and item_auto_size_stretches(nodes[sl_n]):
                                 val sl_was = lay_bh_at(sl_n)
                                 val sl_h = constrained_outer_height(nodes[sl_n], sl_st, sl_was + sl_free)
                                 if sl_h != sl_was:
@@ -7420,7 +7435,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # exact top: its whole height is the snapped bottom minus top.
                 val col_tm = if col_k < col_targets_milli.len(): col_targets_milli[col_k] else: -1
                 val col_t = if col_tm >= 0: cursor_advance_px(col_item_frac, col_tm) elif col_k < col_targets.len(): col_targets[col_k] else: -1
-                var item_cst = resolved_cst
+                # A stretched form control takes the column's width; its own
+                # layout would use the control's intrinsic width.
+                val sized_cst = if col_aligned: resolved_cst else: stretched_control_style(nodes[flex_c], resolved_cst, child_w)
+                var item_cst = sized_cst
                 var natural_first = false
                 var col_item_has_frac_h = false
                 if col_t >= 0:
@@ -7430,14 +7448,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val col_exact_base = if col_tm >= 0: col_tm / 1000 else: col_t
                     val col_exact_tc = if col_outer_box: col_exact_base else: col_exact_base - col_frame
                     if col_exact_frac > 0 and col_exact_tc >= 1 and (col_outer_box or resolved_cst.pad_t_milli + resolved_cst.pad_b_milli == 0):
-                        item_cst = style_with_height(resolved_cst, col_exact_tc)
+                        item_cst = style_with_height(sized_cst, col_exact_tc)
                         item_cst.height_frac_milli = col_exact_frac
                         col_item_has_frac_h = true
                     else:
                         var col_tc = if col_outer_box: col_t else: col_t - col_frame
                         if col_tc < 1:
                             col_tc = 1
-                        item_cst = style_with_height(resolved_cst, col_tc)
+                        item_cst = style_with_height(sized_cst, col_tc)
                     val clips_or_scrolls_y = resolved_cst.overflow_hidden or resolved_cst.overflow_auto_y or resolved_cst.overflow_scroll_y
                     natural_first = resolved_cst.height_px == 0 and child_index.first_child[flex_c] >= 0 and not clips_or_scrolls_y
                 # An item that is not flexed is its flex base size high: a
@@ -7453,15 +7471,15 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # the item is its content high. Otherwise the basis.
                     val basis_auto = col_flex_basis_auto_min_milli(nodes, styles, child_index, flex_c, resolved_cst, child_x, cy_flex, child_w, viewport_w, viewport_h, col_item_frac)
                     if basis_auto < 0:
-                        item_cst = style_with_height(resolved_cst, resolved_cst.flex_basis_px)
+                        item_cst = style_with_height(sized_cst, resolved_cst.flex_basis_px)
                     elif basis_auto < item_height_outer_milli(nodes, styles, flex_c, resolved_cst):
                         val basis_frame = if nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box: 0 else: resolved_cst.pad_t + resolved_cst.pad_b + resolved_cst.border_t + resolved_cst.border_b
-                        item_cst = style_with_height(resolved_cst, basis_auto / 1000 - basis_frame)
+                        item_cst = style_with_height(sized_cst, basis_auto / 1000 - basis_frame)
                 val col_float_n = float_ctx_count()
                 val col_float_max = g_float_max_y1
                 g_origin_frac_milli = col_item_frac
                 box_device_top_record(nodes.len() as i32, flex_c, col_item_frac)
-                var child = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], if natural_first: resolved_cst else: item_cst)
+                var child = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], if natural_first: sized_cst else: item_cst)
                 if natural_first and child.height < col_t:
                     # The natural pass placed this subtree's floats; drop them.
                     float_ctx_truncate(col_float_n)
