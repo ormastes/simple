@@ -3214,6 +3214,12 @@ impl Lowerer {
             if let Some(HirType::Pointer { inner, .. }) = self.module.types.get(recv_ty) {
                 return *inner;
             }
+            // `expect` of an `Option<f64>`: the bits of the float.
+            if let Some(ty @ (TypeId::F64 | TypeId::F32)) =
+                self.enum_variant_payload_type_for_builtin_method(recv_ty, "Some")
+            {
+                return ty;
+            }
         }
         // Presence predicates on a flat-nullable `T?` are BOOL, not ANY.
         //
@@ -3987,6 +3993,55 @@ impl Lowerer {
                         args: vec![tagged],
                     },
                     ty: inner,
+                }));
+            }
+            // An optional float holds raw bits or a boxed float, and only
+            // `unwrap` tells them apart. `expect` of nil stops with the message.
+            let float = self
+                .module
+                .types
+                .optional_inner(receiver.ty)
+                .or_else(|| match self.module.types.get(receiver.ty) {
+                    Some(HirType::Enum { name, .. }) if name == "Option" => {
+                        self.enum_variant_payload_type_for_builtin_method(receiver.ty, "Some")
+                    }
+                    _ => None,
+                })
+                .filter(|ty| matches!(*ty, TypeId::F64 | TypeId::F32));
+            if let Some(float) = float {
+                let subject = ctx.locals.len();
+                ctx.add_local("$expect_subject".to_string(), receiver.ty, simple_parser::ast::Mutability::Immutable);
+                let subject_read = HirExpr {
+                    kind: HirExprKind::Local(subject),
+                    ty: receiver.ty,
+                };
+                let call = |on: HirExprKind, method: &str, args: Vec<HirExpr>, ty: TypeId| HirExpr {
+                    kind: HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr { kind: on, ty: receiver.ty }),
+                        method: method.to_string(),
+                        args,
+                        dispatch: DispatchMode::Dynamic,
+                        generic_args: vec![],
+                    },
+                    ty,
+                };
+                let present = self
+                    .lower_builtin_method_call(&subject_read, "unwrap", &[], ctx)?
+                    .unwrap_or_else(|| call(HirExprKind::Local(subject), "unwrap", vec![], float));
+                return Ok(Some(HirExpr {
+                    kind: HirExprKind::LetIn {
+                        local_idx: subject,
+                        value: Box::new(receiver.clone()),
+                        body: Box::new(HirExpr {
+                            kind: HirExprKind::If {
+                                condition: Box::new(call(HirExprKind::Local(subject), "is_some", vec![], TypeId::BOOL)),
+                                then_branch: Box::new(present),
+                                else_branch: Some(Box::new(call(HirExprKind::Nil, "expect", hir_args.clone(), float))),
+                            },
+                            ty: float,
+                        }),
+                    },
+                    ty: float,
                 }));
             }
         }

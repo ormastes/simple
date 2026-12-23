@@ -546,3 +546,121 @@ fn a_presence_test_is_accepted_in_a_bool_slot_only() {
     let error = hir::lower(&ast).err().expect("refused").to_string();
     assert!(error.contains("one arm of its value is `nil`"), "{error}");
 }
+
+/// Element type, a value, a default: small, zero, and the edges of the word.
+const EDGES: [(&str, &str, &str); 19] = [
+    ("i64", "3", "9"),
+    ("i64", "0", "9"),
+    ("i64", "-5", "9"),
+    ("i64", "1152921504606846976", "9"),
+    ("i64", "-1152921504606846977", "9"),
+    ("i64", "9223372036854775807", "9"),
+    ("u64", "3u64", "9u64"),
+    ("u64", "1152921504606846976u64", "9u64"),
+    ("u64", "9223372036854775808u64", "9u64"),
+    ("u64", "18446744073709551615u64", "9u64"),
+    ("u8", "255u8", "9u8"),
+    ("i32", "-3i32", "9i32"),
+    ("bool", "true", "false"),
+    ("bool", "false", "true"),
+    ("f64", "3.5", "9.5"),
+    ("f64", "0.1", "9.5"),
+    ("f64", "-0.0", "9.5"),
+    ("f64", "big()", "9.5"),
+    ("f64", "(big() - big())", "9.5"),
+];
+
+/// `if c: 3 else: nil` for an `any` or a type parameter arrives as 3 or nil. It
+/// came as an `Option`: `x == 3` was false and `idg(..) + 1` was garbage.
+#[test]
+fn a_join_with_a_nil_arm_reaches_an_erased_parameter_as_the_bare_value() {
+    let shapes = [
+        ("", "if n == 0: V else: nil"),
+        ("", "if n == 1: nil else: V"),
+        ("", "if n == 1: nil elif n == 2: V else: V"),
+        ("", "match n:\n        case 0: V\n        case _: nil"),
+        ("", "if n == 0: V else: o"),
+        ("    val m = if n == 0: V else: nil\n", "m"),
+        ("    val l = if n == 0: V else: nil\n    val m = l\n", "m"),
+    ];
+    let calls = [
+        "anyp(@)", "show(@)", "S(k: 1).sel(@)", "S(k: 1).an(@)", "S.st(@)", "G<T>(d: 1).put(@)", "g(@)",
+        "show(idg(@))", "show(anyi(@))", "\"{@}\"", "\"{idg(@)}\"", "show(tail(n))", "show(early(n))",
+    ];
+    let mut wrong = Vec::new();
+    for (ty, value, _) in EDGES {
+        for (setup, shape) in shapes {
+            let mut source = "fn big() -> f64: 1.0e308 * 10.0\nfn anyp(x: any) -> text: \"{x}\"\nfn show<A>(x: A) -> text: \"{x}\"\nfn idg<A>(x: A) -> A: x\nfn anyi(x: any) -> any: x\nstruct S:\n    k: i64\n    fn sel<A>(x: A) -> text: \"{x}\"\n    fn an(x: any) -> text: \"{x}\"\n    static fn st<A>(x: A) -> text: \"{x}\"\nclass G<A>:\n    d: i64\n    fn put(x: A) -> text: \"{x}\"\nfn tail(n: i64) -> any:\n    if n == 0: V else: nil\nfn early(n: i64) -> any:\n    val m = if n == 0: V else: nil\n    return m\nfn run(n: i64) -> i64:\n    val o: T? = nil\n    val g = \\x: \"{x}\"\n    val want = \"{V}\"\n    var bad = 0\n".to_string();
+            source += setup;
+            for (i, call) in calls.iter().enumerate() {
+                // A text takes an expression of one line.
+                if call.starts_with('"') && shape.contains('\n') {
+                    continue;
+                }
+                let call = call.replace('@', shape);
+                source += &format!("    val out{i} = {call}\n    if out{i} != want: bad = bad + {}\n", 1 << i);
+            }
+            source += "    bad\nfn table() -> i64: run(0)\n";
+            let source = source.replace("<T>", &format!("<{ty}>")).replace("T?", &format!("{ty}?")).replace('V', value);
+            let bad = run_jit_function(&source, "table");
+            for (i, call) in calls.iter().enumerate() {
+                if bad >> i & 1 == 1 {
+                    wrong.push(format!("{ty} {value}, {setup}{shape}: {call}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    let sum = "fn show(x: any) -> text: \"{x}\"\nfn opt() -> i64?: 3\nfn is3(x: any) -> bool: x == 3\nfn idg<A>(x: A) -> A: x\nfn main() -> i64:\n    val c = true\n    if not is3(if c: 3 else: nil): return 1\n    if is3(if c: nil else: 3): return 2\n    val o: i64? = 3\n    if show(if c: 3 else: o) != \"3\": return 5\n    if show(if c: opt() else: 3) != \"Option::Some(3)\": return 6\n    idg(if c: 3 else: nil) + 1\n";
+    assert_eq!(run_jit(sum), 4);
+}
+
+/// A `u64` of 2^63 or more read back as a negative number.
+#[test]
+fn an_accessor_keeps_a_value_at_the_edge_of_its_word() {
+    let reads = [
+        "{p ?? D}",
+        "{p.expect(\"m\")}",
+        "{p.unwrap()}",
+        "{p.unwrap_or(D)}",
+        "{through(p) ?? D}",
+        "{l[0] ?? D}",
+        "{bound(p)}",
+    ];
+    let mut wrong = Vec::new();
+    for (ty, value, default) in EDGES {
+        for method in ["first", "last", "pop"] {
+            for bind in [
+                format!("    val p: {ty}? = a.{method}()\n"),
+                format!("    val p = a.{method}()\n"),
+                format!("    var p: {ty}? = nil\n    p = a.{method}()\n"),
+                format!("    val p: {ty}? = if a.len() > 0: a.{method}() else: nil\n"),
+            ] {
+                // seed_jit_bool_optional_unwrap_false_is_true_2026-12-24.
+                let skip = |read: &str| value == "false" && (read.contains("unwrap()") || read.contains("expect("));
+                let mut source = format!(
+                    "fn big() -> f64: 1.0e308 * 10.0\nfn through(x: {ty}?) -> {ty}?: x\nfn bound(x: {ty}?) -> text:\n    if val v = x: \"{{v}}\" else: \"none\"\nfn table() -> i64:\n    var a: [{ty}] = [{value}]\n{bind}    val l: [{ty}?] = [p]\n    val want = \"{{{value}}}\"\n    var bad = 0\n"
+                );
+                for (i, read) in reads.iter().enumerate().filter(|(_, read)| !skip(read)) {
+                    let read = read.replace('D', default);
+                    source += &format!("    val out{i} = \"{read}\"\n    if out{i} != want: bad = bad + {}\n", 1 << i);
+                }
+                source += "    bad\n";
+                let bad = run_jit_function(&source, "table");
+                for (i, read) in reads.iter().enumerate() {
+                    if bad >> i & 1 == 1 {
+                        wrong.push(format!("{ty} {value}, {bind}: {read}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// `pop` on a float list shortens it by one each time and stops at the start.
+#[test]
+fn a_float_pop_shortens_the_list_and_ends_absent() {
+    let source = "fn main() -> i64:\n    var a: [f64] = [1.5, 2.5]\n    val x = a.pop()\n    val y = a.pop()\n    val z = a.pop()\n    if (x ?? 9.0) != 2.5 or (y ?? 9.0) != 1.5: return 1\n    if z.is_some() or a.len() != 0: return 2\n    a.push(7.5)\n    if (a.last() ?? 9.0) != 7.5 or a.len() != 1: return 3\n    0\n";
+    assert_eq!(run_jit(source), 0);
+}

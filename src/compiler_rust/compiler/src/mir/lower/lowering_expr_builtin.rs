@@ -11,16 +11,46 @@ impl<'a> MirLowerer<'a> {
     /// (`slot_holds_tagged_value`). `None` for every other type, including
     /// heap optionals.
     fn optional_scalar_renderer(&self, arg: &HirExpr) -> Option<&'static str> {
+        // `if c: 3 else: nil` shows 3 or nil: no `Some` was written.
+        // Neither was one for `val p: Option<i64> = a.last()`.
+        let from_accessor = matches!(arg.kind, HirExprKind::Local(index)
+            if self.accessor_option_locals.get(&index) == Some(&true));
+        let plain_join = from_accessor || self.is_plain_scalar_join(arg);
         if self.is_f64_optional(arg) {
-            return Some("rt_opt_f64_value_to_string");
+            return Some(if plain_join { "rt_to_string" } else { "rt_opt_f64_value_to_string" });
         }
         match self.type_registry?.get(arg.ty) {
             // An `i8?` is left to the generic renderer, which shows it bare.
             Some(HirType::Pointer { inner, .. }) if *inner != TypeId::I8 && Self::is_raw_scalar_type(*inner) => {
-                Some("rt_opt_value_to_string")
+                Some(if plain_join { "rt_to_string" } else { "rt_opt_value_to_string" })
             }
+            Some(HirType::Enum { .. }) if from_accessor => Some("rt_to_string"),
             _ => None,
         }
+    }
+
+    pub(super) fn is_option_enum(&self, ty: TypeId) -> bool {
+        matches!(self.type_registry.and_then(|tr| tr.get(ty)), Some(HirType::Enum { name, .. }) if name == "Option")
+    }
+
+    /// The word that `renderer` reads: `rt_to_string` cannot tell the raw bits
+    /// of an `f64?` from a tagged value.
+    fn optional_scalar_operand(&mut self, arg: &HirExpr, value: VReg, renderer: &str) -> MirLowerResult<VReg> {
+        if renderer == "rt_to_string" && self.is_f64_optional(arg) {
+            return Ok(self.f64_option_some_as_tagged_float(value, false, false)?.0);
+        }
+        if self.is_option_enum(arg.ty) {
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![value],
+                });
+                dest
+            });
+        }
+        Ok(value)
     }
 
     /// Materialize `if cond_reg: then_reg else: else_reg` from already-lowered
@@ -718,6 +748,7 @@ impl<'a> MirLowerer<'a> {
             // Flat primitive optional (`i64?`/`f64?`/`bool?`, HirType::Pointer) or
             // `Option<f64>`/`Option<f32>`: render as `Option::Some(v)` / `Option::None`.
             if let Some(renderer) = self.optional_scalar_renderer(arg) {
+                let arg_reg = self.optional_scalar_operand(arg, arg_reg, renderer)?;
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
@@ -894,6 +925,7 @@ impl<'a> MirLowerer<'a> {
                 // the tagged 3 as 24 and a tagged false as true
                 // (seed_jit_prints_optional_scalar_wrong_2026-12-23).
                 if let Some(renderer) = self.optional_scalar_renderer(arg) {
+                    let arg_reg = self.optional_scalar_operand(arg, arg_reg, renderer)?;
                     let stringified = self.with_func(|func, current_block| {
                         let stringified = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();

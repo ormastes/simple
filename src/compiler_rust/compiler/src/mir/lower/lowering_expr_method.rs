@@ -2540,10 +2540,16 @@ impl<'a> MirLowerer<'a> {
                             || matches!(tr.get(expr_ty), Some(HirType::Enum { name, .. }) if name == "Option")
                     })
                 {
+                    let is_flat = self.type_registry.is_some_and(|tr| tr.optional_inner(expr_ty).is_some());
+                    // A packed `[u64]` hands its word out as a signed integer.
+                    if element_ty == TypeId::U64 && is_flat && self.signed_word_lane {
+                        return self.lower_raw_array_accessor(receiver_reg, method, TypeId::U64, TypeId::ANY);
+                    }
                     // The slot word of an integer or bool is already what a
                     // `T?` holds: the tagged value, or nil. An Option around it
                     // would be made in every loop pass and never freed. A float
-                    // still gets one: `expect` and `map` misread a bare float.
+                    // still gets one where it escapes: `expect` and `map`
+                    // misread a bare float.
                     // An erased `A?` place reads the tagged word of any type.
                     if self.type_registry.is_some_and(|tr| {
                         tr.optional_inner(expr_ty).is_some_and(|inner| needs_int_unbox || inner == TypeId::ANY)
@@ -2557,6 +2563,20 @@ impl<'a> MirLowerer<'a> {
                             });
                             stored
                         });
+                    }
+                    // The merge slot has the type of the optional, so that
+                    // `float_option_inline` keeps it as a (tag, bits) pair and
+                    // makes the Option only where the value leaves the function.
+                    let slot_ty = if self
+                        .type_registry
+                        .is_some_and(|tr| crate::mir::float_option_inline::is_f64_option_type(tr, expr_ty))
+                    {
+                        expr_ty
+                    } else {
+                        TypeId::ANY
+                    };
+                    if element_ty == TypeId::F64 && slot_ty != TypeId::ANY && self.signed_word_lane {
+                        return self.lower_raw_array_accessor(receiver_reg, method, TypeId::F64, slot_ty);
                     }
                     let (stored, present) = self.with_func(|func, current_block| {
                         let stored = func.new_vreg();
@@ -2576,7 +2596,8 @@ impl<'a> MirLowerer<'a> {
                     })?;
                     // Absent, the slot is the nil word, as `None` is: `x != nil` of
                     // an `Option<T>` compares the word.
-                    return self.lower_present_option(present, element_ty, Some(stored), |_| Ok(stored));
+                    let absent = if slot_ty == TypeId::ANY { stored } else { self.nil_word()? };
+                    return self.lower_present_option(present, element_ty, slot_ty, Some(absent), true, |_| Ok(stored));
                 }
                 if needs_int_unbox || needs_float_unbox {
                     // `remove` passes its index through; the others are nullary.
@@ -3878,7 +3899,7 @@ impl<'a> MirLowerer<'a> {
             });
             present
         })?;
-        self.lower_present_option(present, value_ty, None, |this| {
+        self.lower_present_option(present, value_ty, TypeId::ANY, None, true, |this| {
             this.with_func(|func, current_block| {
                 let stored = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -3892,14 +3913,109 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    fn nil_word(&mut self) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let nil = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: nil, value: 3 });
+            nil
+        })
+    }
+
+    /// `first` / `last` / `pop` of an `[f64]` or `[u64]` as an optional, read
+    /// raw as `a[i]` does. The packed array holds raw words: `rt_array_last`
+    /// makes a box for each double that nothing frees (a boxed array owns the
+    /// box it answers, so the caller cannot free it either), and it answers a
+    /// `u64` of 2^63 or more as a negative integer.
+    fn lower_raw_array_accessor(
+        &mut self,
+        array: VReg,
+        method: &str,
+        element_ty: TypeId,
+        slot_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        use crate::mir::effects::CallTarget;
+
+        let nil = self.nil_word()?;
+        let (len, present) = self.with_func(|func, current_block| {
+            let (len, zero, present) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(len),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![array],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: present,
+                op: BinOp::Gt,
+                left: len,
+                right: zero,
+            });
+            (len, present)
+        })?;
+        // `ANY` as the value type: the word needs no decoding.
+        let wrap = element_ty == TypeId::F64;
+        self.lower_present_option(present, TypeId::ANY, slot_ty, Some(nil), wrap, |this| {
+            let value = this.with_func(|func, current_block| {
+                let (index, value) = (func.new_vreg(), func.new_vreg());
+                let (one, header, rest) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: index,
+                    value: if method == "first" { 0 } else { -1 },
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(value),
+                    target: CallTarget::from_name(if element_ty == TypeId::F64 {
+                        "rt_typed_f64_at"
+                    } else {
+                        "rt_typed_words_u64_at"
+                    }),
+                    args: vec![array, index],
+                });
+                if method == "pop" {
+                    // All that `rt_array_pop` does besides making the box.
+                    block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+                    block.instructions.push(MirInst::BinOp {
+                        dest: rest,
+                        op: BinOp::Sub,
+                        left: len,
+                        right: one,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(header),
+                        target: CallTarget::from_name("rt_array_header_ptr"),
+                        args: vec![array],
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_array_set_len_known"),
+                        args: vec![header, rest],
+                    });
+                }
+                value
+            })?;
+            if wrap {
+                Ok(value)
+            } else {
+                this.box_u64_runtime_value(value)
+            }
+        })
+    }
+
     /// `Some(<collection slot>)` when `present`, else `None`. `read` gives the
     /// tagged slot word and runs only on the present side. `absent` is the word
-    /// to give in place of a `None` object.
+    /// to give in place of a `None` object. `slot_ty` is the type of the merge
+    /// slot: a float optional, or `ANY` for the one-word form. Without `wrap`
+    /// a present value stays the bare tagged word.
     fn lower_present_option(
         &mut self,
         present: VReg,
         value_ty: TypeId,
+        slot_ty: TypeId,
         absent: Option<VReg>,
+        wrap: bool,
         read: impl FnOnce(&mut Self) -> MirLowerResult<VReg>,
     ) -> MirLowerResult<VReg> {
         use crate::mir::effects::LocalKind;
@@ -3909,7 +4025,7 @@ impl<'a> MirLowerer<'a> {
             let index = func.params.len() + func.locals.len();
             func.locals.push(MirLocal {
                 name: format!("$dict_get_option_{}", index),
-                ty: TypeId::ANY,
+                ty: slot_ty,
                 kind: LocalKind::Local,
                 is_ghost: false,
             });
@@ -3977,14 +4093,19 @@ impl<'a> MirLowerer<'a> {
         } else {
             stored
         };
-        let payload = self.box_enum_payload_if_needed(decoded, value_ty)?;
+        let mut payload = self.box_enum_payload_if_needed(decoded, value_ty)?;
+        if slot_ty != TypeId::ANY {
+            payload = self.mark_typed_f64_option_payload(payload, TypeId::F64)?;
+        }
         self.with_func(|func, current_block| {
-            let some = func.new_vreg();
+            let some = if wrap { func.new_vreg() } else { payload };
             let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::OptionSome {
-                dest: some,
-                value: payload,
-            });
+            if wrap {
+                block.instructions.push(MirInst::OptionSome {
+                    dest: some,
+                    value: payload,
+                });
+            }
             block.instructions.push(MirInst::Store {
                 addr: slot_addr,
                 value: some,

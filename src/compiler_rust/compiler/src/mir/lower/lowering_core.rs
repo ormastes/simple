@@ -593,6 +593,11 @@ pub struct MirLowerer<'a> {
     /// Addresses of each object's release-token slot. Assign real slots in
     /// end_function after lowering has discovered all lambda and block locals.
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
+    /// Locals first set to a join of plain scalars (`is_plain_scalar_join`).
+    pub(super) plain_join_locals: std::collections::HashSet<usize>,
+    /// `val p: Option<i64> = a.last()`: false until its `Let` is lowered, then
+    /// true when an accessor filled it. Only `val` locals are in the map.
+    pub(super) accessor_option_locals: HashMap<usize, bool>,
     /// Results of `closure_result_calls` whose argument snapshot was made:
     /// the register IS that private copy, owned by the caller.
     pub(super) closure_owned_results: HashMap<VReg, TypeId>,
@@ -869,6 +874,8 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_block: None,
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
+            plain_join_locals: Default::default(),
+            accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -1007,6 +1014,8 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_block: None,
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
+            plain_join_locals: Default::default(),
+            accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -5667,6 +5676,14 @@ impl<'a> MirLowerer<'a> {
         self.last_fresh_scalar_option_block = None;
         self.last_fresh_scalar_option_match = None;
         self.object_token_addresses.clear();
+        self.plain_join_locals.clear();
+        self.accessor_option_locals = func
+            .locals
+            .iter()
+            .enumerate()
+            .filter(|(_, local)| !local.is_mutable() && self.is_option_enum(local.ty))
+            .map(|(index, _)| (func.params.len() + index, false))
+            .collect();
         self.closure_owned_results.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(
