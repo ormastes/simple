@@ -11,3 +11,6 @@ Expected `x=4`. S2C (sha256 `e5941fe64de1041f7e8070d40f3bbbfde77055a9f533905aca3
 
 By reading: `lower_try_expr` ends the absent branch with `terminate_return(Some(none_handle))` and does not check for a Unit
 function. `cranelift_unit_fn_return_unit_value_2026-10-24` is the same fault for `return ()`.
+
+Log: `~/.cache/vpclean-20261223/l3/l3d_logs/try_optional_in_unit_fn.cranelift.log`, sha256
+`bd0ec7791f88e800b5fb3a37ecf6a121e08592384aa099ac323a2b0ebe0f186d`.
