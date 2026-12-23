@@ -1,6 +1,6 @@
 # Seed native: constructing a class through a module alias fails
 
-Status: open
+Status: fix on work/boot-seed-s2-20261223, verification pending (see the shard)
 
 Found 2026-12-22. P2, open.
 

@@ -812,6 +812,23 @@ pub const RT_ENUM_FLAG_NONE_VARIANT: u16 = 1 << 15;
 /// IEEE-754 `f64` bits directly in `payload` rather than a tagged `RuntimeValue`.
 pub const RT_ENUM_FLAG_RAW_F64_PAYLOAD: u16 = 1 << 14;
 
+/// Enum header flag (`HeapHeader.reserved`): an `Option` box that
+/// `rt_box_flat_f64_option_for_any` / `rt_box_tagged_option_for_any` allocated
+/// for one crossing into an `ANY` slot. This runtime allocates such a box on
+/// every call, also for `None`, `Some(0)` and `Some(false)`, where the C
+/// runtime hands out a shared singleton. The mark lets `rt_enum_release_fresh`
+/// free the box whatever its payload.
+/// seed_jit_option_wrapper_per_call_not_released_2026-12-22
+pub const RT_ENUM_FLAG_PER_CALL_OPTION: u16 = 1 << 13;
+
+fn per_call_option_none() -> RuntimeValue {
+    enum_new_with_flags(OPTION_ENUM_ID, hash_variant_discriminant("None"), RuntimeValue::NIL, RT_ENUM_FLAG_PER_CALL_OPTION)
+}
+
+fn per_call_option_some(payload: RuntimeValue) -> RuntimeValue {
+    enum_new_with_flags(OPTION_ENUM_ID, hash_variant_discriminant("Some"), payload, RT_ENUM_FLAG_PER_CALL_OPTION)
+}
+
 /// `rt_enum_new` for a variant named `None` of a user enum. A bare `None` /
 /// `nil` arm over an untyped subject matches such a value by name (the
 /// interpreter rule); stamping the object lets `rt_is_none_variant` answer
@@ -828,7 +845,9 @@ pub extern "C" fn rt_enum_new_none(enum_id: u32, discriminant: u32, payload: Run
 /// 0 and frees nothing for an unregistered value (also a double release), a
 /// unit payload (the C runtime shares those as singletons), or while a
 /// transient scope or session heap that may own the box is live. Otherwise
-/// unregisters and frees the box, never its payload, and returns 1.
+/// unregisters and frees the box, never its payload, and returns 1. A box
+/// marked `RT_ENUM_FLAG_PER_CALL_OPTION` is never shared, so its unit payload
+/// does not keep it.
 /// Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
 #[no_mangle]
 pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
@@ -838,8 +857,8 @@ pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
     if super::rc_graph::rc_is_rooted(value) {
         return 0;
     }
-    let payload = unsafe { (*ptr).payload };
-    if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
+    let (payload, flags) = unsafe { ((*ptr).payload, (*ptr).header.reserved) };
+    if (flags & RT_ENUM_FLAG_PER_CALL_OPTION) == 0 && (payload.is_nil() || payload.to_raw() == 0 || payload.is_bool()) {
         return 0;
     }
     if super::collections::transient_or_session_heap_live() {
@@ -1010,14 +1029,14 @@ pub extern "C" fn rt_box_flat_bool_option_for_any(raw: i64) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_box_flat_f64_option_for_any(raw: i64) -> RuntimeValue {
     if raw == RuntimeValue::NIL.0 as i64 {
-        return rt_option_none();
+        return per_call_option_none();
     }
     let v = RuntimeValue::from_raw(raw as u64);
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
         let (enum_id, payload) = unsafe { ((*p).enum_id, (*p).payload) };
         if enum_id == OPTION_ENUM_ID {
             if rt_is_none(v) {
-                return rt_option_none();
+                return per_call_option_none();
             }
             if payload.as_heap_float_ptr().is_some() {
                 return v;
@@ -1037,7 +1056,7 @@ pub extern "C" fn rt_box_flat_f64_option_for_any(raw: i64) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_box_tagged_option_for_any(v: RuntimeValue) -> RuntimeValue {
     if rt_is_none(v) {
-        return rt_option_none();
+        return per_call_option_none();
     }
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
         let (enum_id, discriminant, payload, reserved) =
@@ -1051,7 +1070,7 @@ pub extern "C" fn rt_box_tagged_option_for_any(v: RuntimeValue) -> RuntimeValue 
             return v;
         }
     }
-    rt_option_some(v)
+    per_call_option_some(v)
 }
 
 /// An ownership token captured at a float's producer. Only a box born outside
