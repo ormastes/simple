@@ -53,4 +53,8 @@ The reproducer on a self-hosted compiler:
     SIMPLE_LIB=src <stage2> run test/01_unit/app/check/check_without_scope_support_spec.spl
 
 Expected: exit 0 and `executed=2 passed=2 failed=0`. Then one real check: `<stage2> run src/app/check/main.spl
-test/fixtures/app/check/check_transient_valid.spl`, exit 0 and "Semantic check passed". Neither has been run yet.
+test/fixtures/app/check/check_transient_valid.spl`, exit 0 and "Semantic check passed". 
+Both were run once on Stage 2 `e5941fe64de1` on 2026-12-24 and gave no verdict. They stop at `sspec_source.spl:34`, because
+that compiler gives empty elements in a text loop (`selfhosted_run_for_in_text_yields_empty_elements_2026-12-23`). The real
+check did get past the false begin. The next run needs a compiler whose own source has both `96a9f450df2` and `725739fa879`.
+Details: `doc/08_tracking/evidence/vpclean_l1_checkclose_2026-12-24.md`.
