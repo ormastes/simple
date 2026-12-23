@@ -18,7 +18,7 @@ use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, _hir_expr_symbol_or_invalid}
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
-use compiler.hir.hir_operators.{HirBinOp, HirAssignOp, narrow_int_result_code}
+use compiler.hir.hir_operators.{HirBinOp, HirAssignOp, HirUnaryOp, narrow_int_result_code}
 use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_is_bare_self_assign, receiver_copy_write_self_assign_warning}
 
@@ -57,6 +57,76 @@ fn binding_type_is_unknown(type_: HirType) -> bool:
 
 # An integer that an untyped i64 word misreads: narrower than 64 bits, so its
 # results wrap, or u64, so `>>`, `/`, `%` and ordering are unsigned.
+fn _binding_plain_int_lit_kind(kind: HirExprKind) -> bool:
+    if hir_is_plain_int_literal(kind):
+        return true
+    match kind:
+        case HirExprKind.Unary(op, inner):
+            match op:
+                case HirUnaryOp.Neg: hir_is_plain_int_literal(inner.kind)
+                case _: false
+        case _: false
+
+fn _binding_plain_int_lit_fits(kind: HirExprKind, code: i64) -> bool:
+    if code == 0:
+        return false
+    match kind:
+        case HirExprKind.IntLit(v, suffix):
+            if not suffix.is_none():
+                return false
+            if v < 0:
+                if code < 0:
+                    return false
+                return v >= -(1 << (code - 1))
+            val bits = if code > 0: code - 1 else: -code
+            return (v >> bits) == 0
+        case HirExprKind.Unary(op, inner):
+            match op:
+                case HirUnaryOp.Neg:
+                    match inner.kind:
+                        case HirExprKind.IntLit(v, suffix):
+                            if not suffix.is_none() or v < 0:
+                                return false
+                            if code < 0:
+                                return v == 0
+                            return v <= (1 << (code - 1))
+                        case _: false
+                case _: false
+        case _: false
+
+# Decision 22: a plain (or negated plain) integer literal arm beside one
+# narrow integer type takes that narrow type when every literal fits in range.
+fn _binding_narrow_int_literal_join(arm_kinds: [HirExprKind], arm_types: [HirType], span: Span) -> HirType:
+    val unknown = HirType(kind: HirTypeKind.Error, span: span)
+    var target_code: i64 = 0
+    var target_type: HirType = unknown
+    var lit_count: i64 = 0
+    var i = 0
+    while i < arm_types.len():
+        val arm_ty: HirType = arm_types[i]
+        val arm_kind: HirExprKind = arm_kinds[i]
+        val code = hir_narrow_int_code(arm_ty)
+        if code != 0:
+            if target_code == 0:
+                target_code = code
+                target_type = arm_ty
+            elif target_code != code:
+                return unknown
+        elif _binding_plain_int_lit_kind(arm_kind):
+            lit_count = lit_count + 1
+        else:
+            return unknown
+        i = i + 1
+    if target_code == 0 or lit_count == 0:
+        return unknown
+    var j = 0
+    while j < arm_types.len():
+        if hir_narrow_int_code(arm_types[j]) == 0:
+            if not _binding_plain_int_lit_fits(arm_kinds[j], target_code):
+                return unknown
+        j = j + 1
+    target_type
+
 fn binding_int_is_sized(type_: HirType) -> bool:
     hir_narrow_int_code(type_) != 0 or hir_type_is_u64(type_)
 
@@ -826,6 +896,9 @@ impl HirLowering:
                     return unknown
                 var has_value_arm = false
                 var joined_match: HirType = unknown
+                var match_ok = true
+                var match_kinds: [HirExprKind] = []
+                var match_types: [HirType] = []
                 for arm_raw in arms:
                     val arm: HirMatchArm = arm_raw
                     val arm_body: HirBlock = arm.body
@@ -837,17 +910,24 @@ impl HirLowering:
                     if arm_body.value.has_type_:
                         arm_declared = arm_body.value.type_
                     val arm_type: HirType = self.binding_block_value_type(arm_body.value.kind, arm_declared, span)
+                    match_kinds.push(arm_body.value.kind)
+                    match_types.push(arm_type)
+                    if not match_ok:
+                        continue
                     if binding_type_is_unknown(arm_type):
-                        return unknown
+                        match_ok = false
+                        continue
                     if not has_value_arm:
                         joined_match = arm_type
                         has_value_arm = true
                     else:
                         joined_match = self.binding_join_type(arm_type, joined_match, span)
                         if binding_type_is_unknown(joined_match):
-                            return unknown
-                if has_value_arm:
+                            match_ok = false
+                if match_ok and has_value_arm:
                     return joined_match
+                if match_types.len() > 0:
+                    return _binding_narrow_int_literal_join(match_kinds, match_types, span)
                 return unknown
             case HirExprKind.If(_, then_, else_):
                 val else_opt: HirBlock? = else_
@@ -860,7 +940,12 @@ impl HirLowering:
                     var else_declared: HirType = unknown
                     if else_block.value.has_type_:
                         else_declared = else_block.value.type_
-                    return self.binding_join_type(self.binding_block_value_type(then_.value.kind, then_declared, span), self.binding_block_value_type(else_block.value.kind, else_declared, span), span)
+                    val then_type: HirType = self.binding_block_value_type(then_.value.kind, then_declared, span)
+                    val else_type: HirType = self.binding_block_value_type(else_block.value.kind, else_declared, span)
+                    val joined_if: HirType = self.binding_join_type(then_type, else_type, span)
+                    if not binding_type_is_unknown(joined_if):
+                        return joined_if
+                    return _binding_narrow_int_literal_join([then_.value.kind, else_block.value.kind], [then_type, else_type], span)
             case HirExprKind.IfChain(arms, chain_else):
                 val chain_else_opt: HirBlock? = chain_else
                 if val chain_else_block = chain_else_opt:
@@ -869,7 +954,10 @@ impl HirLowering:
                     var chain_else_declared: HirType = unknown
                     if chain_else_block.value.has_type_:
                         chain_else_declared = chain_else_block.value.type_
-                    var joined: HirType = self.binding_block_value_type(chain_else_block.value.kind, chain_else_declared, span)
+                    val chain_else_type: HirType = self.binding_block_value_type(chain_else_block.value.kind, chain_else_declared, span)
+                    var joined: HirType = chain_else_type
+                    var chain_kinds: [HirExprKind] = [chain_else_block.value.kind]
+                    var chain_types: [HirType] = [chain_else_type]
                     for arm in arms:
                         val arm_value: HirIfArm = arm
                         if not arm_value.then_.has:
@@ -877,8 +965,13 @@ impl HirLowering:
                         var arm_declared: HirType = unknown
                         if arm_value.then_.value.has_type_:
                             arm_declared = arm_value.then_.value.type_
-                        joined = self.binding_join_type(self.binding_block_value_type(arm_value.then_.value.kind, arm_declared, span), joined, span)
-                    return joined
+                        val arm_type: HirType = self.binding_block_value_type(arm_value.then_.value.kind, arm_declared, span)
+                        chain_kinds.push(arm_value.then_.value.kind)
+                        chain_types.push(arm_type)
+                        joined = self.binding_join_type(arm_type, joined, span)
+                    if not binding_type_is_unknown(joined):
+                        return joined
+                    return _binding_narrow_int_literal_join(chain_kinds, chain_types, span)
             case _: ()
         unknown
 
