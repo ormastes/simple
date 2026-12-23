@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use simple_parser::ast::{Mutability, ReferenceCapability};
 
@@ -148,11 +148,14 @@ pub(super) struct FunctionContext {
     /// `it` bodies) never collide. Only fully resolved, non-conflicting,
     /// non-escaping candidates appear.
     pub inferred_lambda_sigs: HashMap<usize, TypeId>,
-    /// Unannotated `val/var x = arr.pop()` bindings proven to be used only in
-    /// optional-testing positions (`??`, `.?`, `is_some`/`is_none`/`unwrap*`,
-    /// `if val`, `match Some|None`, `== nil`/`!= nil`). Address-keyed by
-    /// `&ast::LetStmt` so shadowed names never collide.
-    pub optionalized_pop_lets: std::collections::HashSet<usize>,
+    /// `val x = a.pop()` (also `first`, `last`) whose scope tests `x` for
+    /// presence: such a binding is `T?`. Keyed like `inferred_lambda_sigs`.
+    pub tested_accessor_lets: HashSet<usize>,
+    /// Locals of those bindings. A read is a checked `T`, except the reads of
+    /// `tested_accessor_reads` and a value written into a `T?` place.
+    pub tested_accessor_locals: HashSet<usize>,
+    /// The identifiers in the presence tests of those bindings, by address.
+    pub tested_accessor_reads: HashSet<usize>,
     /// Local slots explicitly declared via immutable `val` `Let` bindings
     /// (excluding function parameters and compiler-synthesized temporaries).
     /// Used to reject mutating array methods like `.push()` in HIR (TODO #1002).
@@ -163,6 +166,14 @@ pub(super) struct FunctionContext {
 }
 
 impl FunctionContext {
+    /// A local may be read as another type than its own: a guarded or narrowed
+    /// optional, or a tested accessor binding.
+    pub fn reads_optional_locals(&self) -> bool {
+        !self.presence_guarded.is_empty()
+            || !self.narrowed_view_payloads.is_empty()
+            || !self.tested_accessor_locals.is_empty()
+    }
+
     pub fn new(return_type: TypeId) -> Self {
         Self {
             locals: Vec::new(),
@@ -197,7 +208,9 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
-            optionalized_pop_lets: std::collections::HashSet::new(),
+            tested_accessor_lets: HashSet::new(),
+            tested_accessor_locals: HashSet::new(),
+            tested_accessor_reads: HashSet::new(),
             immutable_val_locals: std::collections::HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
         }
@@ -238,7 +251,9 @@ impl FunctionContext {
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
-            optionalized_pop_lets: std::collections::HashSet::new(),
+            tested_accessor_lets: HashSet::new(),
+            tested_accessor_locals: HashSet::new(),
+            tested_accessor_reads: HashSet::new(),
             immutable_val_locals: std::collections::HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
         }

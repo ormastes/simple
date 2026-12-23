@@ -1168,6 +1168,7 @@ impl Lowerer {
 
     pub(super) fn arg_needs_presence_narrowing(&self, arg: &HirExpr, ctx: &FunctionContext) -> bool {
         matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+            || Self::tested_accessor_subject(arg, ctx).is_some()
             || self.guarded_sequence_inner(arg, ctx).is_some()
             || self.guarded_payload_inner(arg, ctx).is_some()
     }
@@ -1687,7 +1688,7 @@ impl Lowerer {
         // A presence-narrowed name passed positionally takes the form its
         // parameter declares: the Option for `T?`, the payload for `T` or a
         // non-optional trait slot (whose `TypeId` is erased to `ANY`).
-        let mut args_hir = if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+        let mut args_hir = if ctx.reads_optional_locals()
             && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
             && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
         {
@@ -1944,7 +1945,7 @@ impl Lowerer {
             };
             // Only now do named arguments (and forward-declared callees) have
             // the same order as the slots.
-            if !ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty() {
+            if ctx.reads_optional_locals() {
                 for (i, arg) in args_hir.iter_mut().enumerate() {
                     let slot = slot_types.get(i).and_then(|s| *s);
                     let is_trait_slot = callee_symbol.is_some_and(|sym| self.is_non_optional_trait_param(sym, i));
@@ -1967,6 +1968,7 @@ impl Lowerer {
                 if let Some(pty) = pty {
                     if !optional_slots.and_then(|s| s.get(i)).copied().unwrap_or(false) {
                         self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
+                        self.reject_accessor_argument(*pty, arg, i, callee_name)?;
                     }
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;

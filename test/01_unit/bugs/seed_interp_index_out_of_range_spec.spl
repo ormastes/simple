@@ -1,0 +1,55 @@
+# @req bug seed_interpreter_negative_index_write_and_remove_2026-12-23
+# @req bug seed_jit_drops_out_of_range_write_remove_insert_2026-12-23
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/args.rs
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/patterns.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/calls.rs
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# `xs[-1] = v` padded the array up to the index as usize and took all memory;
+# `xs.remove(-1)` removed the first element. The jit dropped such a write, remove
+# and insert without an error. Every run has a memory limit.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val DIR = "test/fixtures/compiler/seed_group2/index_range/"
+
+fn run_in(mode: text, name: text) -> text:
+    shell("ulimit -v 4000000; SIMPLE_RUST_SEED_WARNING=0 timeout 60 \"" + (self_exe_path() ?? "missing") +
+        "\" run --mode=" + mode + " " + DIR + name + ".spl 2>&1; echo \"exit=$?\"").stdout
+
+fn expect_stop(name: text, index: text):
+    for mode in ["interpreter", "jit"]:
+        val out = run_in(mode, name)
+        expect(out).to_contain("before")
+        expect(out).to_contain("array index out of bounds: index is " + index + " but length is 3")
+        expect(out.contains("after")).to_equal(false)
+        expect(out.contains("exit=0")).to_equal(false)
+
+describe "an index outside an array in the seed":
+    it "counts a negative write index from the end, as a read does":
+        val expected = "list [7, 7, 9]\nbytes [1, 2, 9]\nfields [1, 2, 9] [1, 2, 9]\nmodule [1, 2, 9]\nitem 1 8\ninsert [0, 7, 7, 9, 4] removed 4 left [0, 7, 7, 9]\nexit=0\n"
+        expect(run_in("interpreter", "inside")).to_equal(expected)
+        expect(run_in("jit", "inside")).to_equal(expected)
+
+    it "refuses a write outside the array":
+        expect_stop("stop_write_end", "3")
+        expect_stop("stop_write_before", "-4")
+        expect_stop("stop_write_byte", "3")
+
+    it "refuses it for every element type":
+        for kind in ["u32", "u64", "float", "text", "bool"]:
+            expect_stop("stop_write_" + kind, "3")
+
+    it "refuses to remove an element outside the array":
+        expect_stop("stop_remove_negative", "-1")
+        expect_stop("stop_remove_end", "3")
+        expect_stop("stop_remove_byte", "3")
+
+    it "refuses to insert outside the array":
+        expect_stop("stop_insert_negative", "-1")
+        expect_stop("stop_insert_behind", "4")
+
+    it "keeps the answer of set, a new key and a missing key":
+        for mode in ["interpreter", "jit"]:
+            expect(run_in(mode, "keeps")).to_equal("set true [1.0, 4.5, 3.0]\ndict 2\nnames 1\nexit=0\n")
