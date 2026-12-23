@@ -14,6 +14,7 @@
 #     [--platform-regex <regex>] [--bin-names <csv>] \
 #     [--requested-tag <tag>] [--tag-regex <regex>] [--semver-tags] \
 #     [--max-tags <N>] [--out-env <file>] [--skip-version-check]
+#     [--resolve-only]
 #   sh scripts/release/select-highest-phase-rc.shs --selftest
 set -eu
 
@@ -84,12 +85,12 @@ parse_manifest_phase() {
 
 read_spk_phase() {
   _rsp_spk=$1
-  _rsp_entry=$(tar -tzf "$_rsp_spk" 2>/dev/null | awk '
+  _rsp_entry=$(tar -tzf - < "$_rsp_spk" 2>/dev/null | awk '
     { sub(/\r$/, "") }
     $0 == "PHASE" || $0 == "./PHASE" || $0 ~ /\/PHASE$/ { print; exit 0 }
   ' || true)
   [ -n "$_rsp_entry" ] || return 0
-  _rsp_val=$(tar -xzOf "$_rsp_spk" "$_rsp_entry" 2>/dev/null | tr -d '\r \t' | awk 'NR == 1 { print }' || true)
+  _rsp_val=$(tar -xzOf - "$_rsp_entry" < "$_rsp_spk" 2>/dev/null | tr -d '\r \t' | awk 'NR == 1 { print }' || true)
   if is_uint "$_rsp_val"; then
     printf '%s\n' "$_rsp_val"
   fi
@@ -181,6 +182,7 @@ run_selection() {
   shift 9
   _rs_out_env=$1
   _rs_skip_ver=$2
+  _rs_resolve_only=${3:-0}
 
   mkdir -p "$_rs_out_dir/dl" "$_rs_out_dir/meta" "$_rs_out_dir/extract"
   _rs_asset_re="^simple-bootstrap-.*-${_rs_plat_re}\\.spk\$"
@@ -216,9 +218,11 @@ run_selection() {
     _rs_cand_phase=""
     _rs_cand_spk=""
 
-    # If the caller explicitly requested a single tag, skip scanning other tags
-    # and avoid redundant manifest downloads.
-    if [ -n "$_rs_req_tag" ]; then
+    # If the caller explicitly requested a single tag and needs the binary,
+    # skip scanning other tags and avoid redundant manifest downloads.
+    # With --resolve-only, prefer manifest phase metadata before falling back
+    # to downloading the SPK.
+    if [ -n "$_rs_req_tag" ] && [ "$_rs_resolve_only" -eq 0 ]; then
       _rs_tag_dl="$_rs_out_dir/dl/$_rs_tag"
       mkdir -p "$_rs_tag_dl"
       gh release download "$_rs_tag" --repo "$_rs_repo" -p "$_rs_asset" -p "${_rs_asset}.sha256" -D "$_rs_tag_dl"
@@ -279,6 +283,12 @@ run_selection() {
     return 0
   fi
 
+  if [ "$_rs_resolve_only" -eq 1 ]; then
+    echo "select-highest-phase-rc: resolved tag=$_rs_best_tag platform=$_rs_plat phase=$_rs_best_phase asset=$_rs_best_asset" >&2
+    write_outputs "$_rs_out_env" "true" "$_rs_best_tag" "$_rs_best_phase" ""
+    return 0
+  fi
+
   if [ -z "$_rs_best_spk" ]; then
     _rs_win_dl="$_rs_out_dir/dl/$_rs_best_tag"
     mkdir -p "$_rs_win_dl"
@@ -291,7 +301,7 @@ run_selection() {
   fi
 
   echo "select-highest-phase-rc: selected tag=$_rs_best_tag platform=$_rs_plat phase=$_rs_best_phase asset=$_rs_best_asset" >&2
-  tar -xzf "$_rs_best_spk" -C "$_rs_out_dir/extract"
+  tar -xzf - -C "$_rs_out_dir/extract" < "$_rs_best_spk"
   _rs_bin=$(find_extracted_bin "$_rs_out_dir/extract" "$_rs_bin_names" || true)
   [ -n "$_rs_bin" ] || { echo "missing simple binary inside $_rs_best_spk (looked for: $_rs_bin_names)" >&2; return 1; }
   chmod +x "$_rs_bin"
@@ -314,7 +324,7 @@ mk_fake_spk() {
 echo "simple fake 1.0.0"
 EOF
   chmod +x "$_mfs_stage/bin/simple"
-  tar -czf "$_mfs_dir/$_mfs_name" -C "$_mfs_stage" .
+  tar -czf - -C "$_mfs_stage" . > "$_mfs_dir/$_mfs_name"
   printf '%s  %s\n' "$(sha256_file "$_mfs_dir/$_mfs_name")" "$_mfs_name" > "$_mfs_dir/${_mfs_name}.sha256"
   rm -rf "$_mfs_stage"
 }
@@ -460,7 +470,33 @@ EOF
   grep -Fxq 'available=false' "$_st_tmp/e6" || { echo "SELFTEST FAIL t6: expected available=false" >&2; exit 1; }
   grep -Fxq 'rc_phase=0' "$_st_tmp/e6" || { echo "SELFTEST FAIL t6: expected rc_phase=0" >&2; exit 1; }
 
-  echo "PASS — select-highest-phase-rc selftest: 6 fixture(s) checked, 0 failures"
+  # Test 7: --resolve-only picks highest phase from manifests without downloading any SPK
+  printf 'rc-1.0.0-rc.83\nrc-1.0.0-rc.82\n' > "$_st_fx/tags.txt"
+  FAKE_GH_LOG="$_st_tmp/t7.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --resolve-only --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o7" --out-env "$_st_tmp/e7" 2>/dev/null
+  grep -Fxq 'available=true' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected available=true" >&2; exit 1; }
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.82' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected rc.82 (phase 3)" >&2; exit 1; }
+  grep -Fxq 'rc_phase=3' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected rc_phase=3" >&2; exit 1; }
+  grep -Fxq 'rc_bin=' "$_st_tmp/e7" || { echo "SELFTEST FAIL t7: expected empty rc_bin" >&2; exit 1; }
+  if grep -Fq '.spk' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t7: --resolve-only should not download any SPK when manifest has phase" >&2; exit 1
+  fi
+
+  # Test 8: --resolve-only --requested-tag resolves from manifest with no release list and no SPK
+  FAKE_GH_LOG="$_st_tmp/t8.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --resolve-only --repo o/r --platform linux-x86_64 --requested-tag rc-1.0.0-rc.83 --out-dir "$_st_tmp/o8" --out-env "$_st_tmp/e8" 2>/dev/null
+  grep -Fxq 'available=true' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected available=true" >&2; exit 1; }
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.83' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected rc.83" >&2; exit 1; }
+  grep -Fxq 'rc_phase=2' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected rc_phase=2" >&2; exit 1; }
+  grep -Fxq 'rc_bin=' "$_st_tmp/e8" || { echo "SELFTEST FAIL t8: expected empty rc_bin" >&2; exit 1; }
+  if grep -Fq 'release list' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t8: --requested-tag should not list releases" >&2; exit 1
+  fi
+  if grep -Fq '.spk' "$FAKE_GH_LOG"; then
+    echo "SELFTEST FAIL t8: --resolve-only --requested-tag should not download any SPK when manifest has phase" >&2; exit 1
+  fi
+
+  echo "PASS — select-highest-phase-rc selftest: 8 fixture(s) checked, 0 failures"
   exit 0
 }
 
@@ -475,6 +511,7 @@ bin_names="simple-runtime,simple"
 max_tags=12
 out_env=""
 skip_ver=0
+resolve_only=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -490,6 +527,7 @@ while [ "$#" -gt 0 ]; do
     --max-tags) max_tags=$2; shift 2 ;;
     --out-env) out_env=$2; shift 2 ;;
     --skip-version-check) skip_ver=1; shift ;;
+    --resolve-only) resolve_only=1; shift ;;
     *) echo "select-highest-phase-rc: unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -509,4 +547,4 @@ if [ -z "$platform_regex" ]; then
   platform_regex="$platform"
 fi
 
-run_selection "$repo" "$platform" "$platform_regex" "$out_dir" "$requested_tag" "$tag_regex" "$semver_tags" "$bin_names" "$max_tags" "$out_env" "$skip_ver"
+run_selection "$repo" "$platform" "$platform_regex" "$out_dir" "$requested_tag" "$tag_regex" "$semver_tags" "$bin_names" "$max_tags" "$out_env" "$skip_ver" "$resolve_only"
