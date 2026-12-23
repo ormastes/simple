@@ -3600,6 +3600,35 @@ impl ArrayData {
         matches!(self.store, ArrayStore::Packed(_))
     }
 
+    /// True when stored packed with every element already matching `elem_name`
+    /// (`"u32"` or `"i64"`) without materializing the boxed view.
+    pub(crate) fn is_packed_all(&self, elem_name: &str) -> bool {
+        let ArrayStore::Packed(p) = &self.store else {
+            return false;
+        };
+        let len = p.words.len();
+        match elem_name {
+            "u32" => p.int_bits.iter().all(|w| *w == 0),
+            "i64" => {
+                if len == 0 {
+                    return true;
+                }
+                let full_words = len / 64;
+                let rem = len % 64;
+                if !p.int_bits[..full_words].iter().all(|w| *w == u64::MAX) {
+                    return false;
+                }
+                if rem == 0 {
+                    true
+                } else {
+                    let mask = (1u64 << rem) - 1;
+                    p.int_bits[full_words] & mask == mask
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Element count, without materializing a packed array.
     pub fn len(&self) -> usize {
         match &self.store {

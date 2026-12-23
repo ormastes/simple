@@ -41,3 +41,57 @@ describe "Backend diagnostic route evidence":
         expect(wrong).to_equal(0)
         val (_, success) = diagnostic_probe_payload("", jit, 0, "jit")
         expect(success).to_equal(0)
+
+# Texts and exit codes as a Rust seed and process_run_bounded gave them on 2026-12-24.
+val SEED_BANNER = "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool.\nBuild and use the pure-Simple bin/simple instead.\n"
+val SEED_MISMATCH = "error: semantic: type mismatch: cannot initialize `i64` binding with a text literal\n"
+val SEED_DUPLICATE = "error: semantic: duplicate method `get` in `impl` blocks of the same type (the same signature is defined twice)\n"
+val SEED_STRICT = "error: SIMPLE_JIT_STRICT: HIR lowering error: Unsupported feature: type mismatch: cannot initialize `i64` binding with a text literal [in /t/let.spl]; refusing to fall back to the interpreter\n"
+val SEED_INDEX = "error: semantic: array index out of bounds: index is 7 but length is 1\n"
+
+fn seed_probe_rc(out: text, err: text, rc: i64, mode: text) -> i64:
+    diagnostic_probe_payload(out, err, rc, mode).1
+
+describe "Refusal by a Rust seed":
+    it "accepts the diagnostic of the requested engine and keeps its text":
+        val (msg, rc) = diagnostic_probe_payload("", SEED_BANNER + SEED_MISMATCH, 1, "interpreter")
+        expect(rc).to_equal(1)
+        expect(msg).to_contain("cannot initialize `i64`")
+        expect(seed_probe_rc("", SEED_BANNER + SEED_DUPLICATE, 1, "interpreter")).to_equal(1)
+        expect(seed_probe_rc("", SEED_BANNER + SEED_STRICT, 1, "jit")).to_equal(1)
+
+    it "rejects a crash":
+        expect(seed_probe_rc("", SEED_BANNER + SEED_MISMATCH, -1, "interpreter")).to_equal(0)
+        expect(seed_probe_rc("", SEED_BANNER + SEED_STRICT, -1, "jit")).to_equal(0)
+        expect(seed_probe_rc("", SEED_BANNER, -1, "interpreter")).to_equal(0)
+
+    it "rejects a timeout":
+        expect(seed_probe_rc("", SEED_BANNER + SEED_MISMATCH + "\nProcess timed out", -1, "interpreter")).to_equal(0)
+        expect(seed_probe_rc("", SEED_BANNER + SEED_STRICT + "\nProcess timed out", -1, "jit")).to_equal(0)
+
+    it "rejects a missing file":
+        val missing = SEED_BANNER + "error[E0001]: cannot read file: /t/none.spl: No such file or directory (os error 2)\n  = help: check that the path exists and is readable\n"
+        expect(seed_probe_rc("", missing, 1, "interpreter")).to_equal(0)
+        expect(seed_probe_rc("", missing, 1, "jit")).to_equal(0)
+
+    it "rejects an accepted program":
+        expect(seed_probe_rc("accepted\n", SEED_BANNER, 0, "interpreter")).to_equal(0)
+        expect(seed_probe_rc("", SEED_BANNER + SEED_MISMATCH, 0, "interpreter")).to_equal(0)
+        expect(seed_probe_rc("", SEED_BANNER + SEED_STRICT, 0, "jit")).to_equal(0)
+
+    it "rejects another semantic error, with and without output before it":
+        for mode in ["interpreter", "jit"]:
+            expect(seed_probe_rc("before\n", SEED_BANNER + SEED_INDEX, 1, mode)).to_equal(0)
+            expect(seed_probe_rc("", SEED_BANNER + SEED_INDEX, 1, mode)).to_equal(0)
+
+    it "rejects the right text after program output":
+        expect(seed_probe_rc("before\n", SEED_BANNER + SEED_MISMATCH, 1, "interpreter")).to_equal(0)
+        expect(seed_probe_rc("before\n", SEED_BANNER + SEED_STRICT, 1, "jit")).to_equal(0)
+
+    it "rejects the right text without the seed banner":
+        expect(seed_probe_rc("", SEED_MISMATCH, 1, "interpreter")).to_equal(0)
+        expect(seed_probe_rc("", SEED_STRICT, 1, "jit")).to_equal(0)
+
+    it "rejects the diagnostic of the other engine":
+        expect(seed_probe_rc("", SEED_BANNER + SEED_MISMATCH, 1, "jit")).to_equal(0)
+        expect(seed_probe_rc("", SEED_BANNER + SEED_STRICT, 1, "interpreter")).to_equal(0)
