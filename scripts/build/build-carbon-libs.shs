@@ -5,7 +5,7 @@
 # Subcommands:
 #   --explain                         Print topological waves and pack inventory
 #   --plan [--base REF] [--shared]     Compute incremental plan (UP_TO_DATE / REBUILD_LIB / RELINK_ONLY / REBUILD_AND_RELINK / VERSION_BUMP_REQUIRED)
-#   --check-versions [--base REF]     Verify pack DAG, semver, ABI, and fail if public interface changed without semver/ABI bump
+#   --check-versions --base REF       Verify pack DAG, semver, ABI, and fail if public interface changed without semver/ABI bump
 #   --build [--lib PACK] [--shared]   Rebuild only changed packs (preserving UP_TO_DATE libs) + write result.sdn, .lib.sdn sidecars, and (with --shared) 6 compiler DSOs + simple_rt_core + pack_manifest.sdn
 #   --dry-run                         Print resolved plan (including --shared DSO manifest plan) without writing artifacts
 #   --selftest                        Run isolated temp-repo tests covering cold, warm, body-edit (relink-only), iface-edit w/o bump (FAIL), iface-edit w/ bump (PASS), and --shared DSO/pack_manifest.sdn modes
@@ -1069,6 +1069,9 @@ run_plan() {
 }
 
 run_check_versions() {
+    # Without a base nothing is compared, so there is no verdict to give.
+    [ -n "$BASE_REF" ] ||
+        error_verdict "--check-versions needs --base REF (for example origin/release/1.0.0); nothing was compared"
     resolve_root_and_cfg
     _w=$(mktempdir) || error_verdict "cannot create temp dir"
     cleanup_on_exit "$_w"
@@ -1680,10 +1683,16 @@ EOF
     [ "$_vtrc" -eq 143 ] || fail_verdict "selftest(5b) TERM must end --check-versions with rc=143 (got rc=$_vtrc): $_vt"
     case "$_vt" in *PASS*) fail_verdict "selftest(5b) TERM during --check-versions printed PASS: $_vt" ;; esac
 
+    # 5c. Without --base there is nothing to compare: ERROR, not PASS
+    _v5c=$(sh "$0" --check-versions --root "$_r" 2>&1)
+    _vrc5c=$?
+    [ "$_vrc5c" -eq 2 ] || fail_verdict "selftest(5c) --check-versions without --base must be ERROR rc=2 (got rc=$_vrc5c): $_v5c"
+    case "$_v5c" in *PASS*) fail_verdict "selftest(5c) --check-versions without --base printed PASS: $_v5c" ;; esac
+
     # 6. Planted cycle detection -> MUST FAIL
     sed 's/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, none/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, simple_nogc_sync_mut/' "$_r/config/build/carbon_lib_packs.sdn" > "$_r/config/build/carbon_lib_packs.sdn.cyc"
     mv "$_r/config/build/carbon_lib_packs.sdn.cyc" "$_r/config/build/carbon_lib_packs.sdn"
-    _v6=$(sh "$0" --check-versions --root "$_r" 2>&1)
+    _v6=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1)
     _vrc6=$?
     [ "$_vrc6" -eq 1 ] || fail_verdict "selftest(6) planted cycle MUST fail (got rc=$_vrc6): $_v6"
 
