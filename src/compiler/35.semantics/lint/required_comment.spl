@@ -16,7 +16,8 @@ use compiler.core.ast_expr.{
     expr_get_span
 }
 use compiler.frontend.core.ast_stmt.{
-    stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_span, stmt_get_type
+    stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_span, stmt_get_type,
+    stmt_is_if_val_decl
 }
 use compiler.core.types.{span_is_valid, span_line}
 use compiler.core.ast.{
@@ -26,12 +27,56 @@ use compiler.core.ast.{
 }
 use compiler.frontend.core.dangerous_keywords.{is_dangerous_keyword, source_may_contain_dangerous_keyword}
 
+fn _is_ident_char(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+
+fn _is_horiz_space(ch: text) -> bool:
+    ch == " " or ch == "\t"
+
+fn _source_has_if_binding_wildcard(source: text) -> bool:
+    """Match (if|elif)[ \\t]+(val|var)[ \\t]+_ with token boundaries."""
+    val n = source.len()
+    var i = 0
+    while i < n:
+        val ch = source[i:i + 1]
+        if ch == "i" or ch == "e":
+            val at_boundary = i == 0 or not _is_ident_char(source[i - 1:i])
+            if at_boundary:
+                var kw_end = -1
+                if ch == "i" and i + 2 <= n and source[i:i + 2] == "if":
+                    kw_end = i + 2
+                elif ch == "e" and i + 4 <= n and source[i:i + 4] == "elif":
+                    kw_end = i + 4
+                if kw_end >= 0:
+                    var p = kw_end
+                    var ws1 = 0
+                    while p < n and _is_horiz_space(source[p:p + 1]):
+                        ws1 = ws1 + 1
+                        p = p + 1
+                    if ws1 > 0 and p + 3 <= n:
+                        val bind_kw = source[p:p + 3]
+                        if bind_kw == "val" or bind_kw == "var":
+                            p = p + 3
+                            var ws2 = 0
+                            while p < n and _is_horiz_space(source[p:p + 1]):
+                                ws2 = ws2 + 1
+                                p = p + 1
+                            if ws2 > 0 and p < n and source[p:p + 1] == "_":
+                                val after_ok = p + 1 == n or not _is_ident_char(source[p + 1:p + 2])
+                                if after_ok:
+                                    return true
+        i = i + 1
+    false
+
 fn required_comment_source_may_match(source: text) -> bool:
     """Cheap conservative admission for the recursive REQC AST walk."""
     if source.contains("pass_") or source.contains("todo("):
         return true
     if source.contains("case _"):
         return true
+    if (source.contains("val") or source.contains("var")) and source.contains("_"):
+        if _source_has_if_binding_wildcard(source):
+            return true
     source_may_contain_dangerous_keyword(source)
 
 fn req_comment_expr_get_tag(idx: i64) -> i64:
@@ -163,6 +208,19 @@ fn _check_stmt(stmt_idx: i64, site_name: text) -> [RequiredCommentWarning]:
                 warnings.push(warning)
     elif tag == 10:
         val body = req_comment_stmt_get_body(stmt_idx)
+        # Plain `if/elif val/var _ = expr:` lowers to Block([if_val_decl("_"), if(_ != nil, ...)]).
+        if body.len() == 2 and stmt_is_if_val_decl(body[0]) and req_comment_stmt_get_tag(body[1]) == 6:
+            val cond_expr = req_comment_stmt_get_expr(body[1])
+            val cond_lhs = if cond_expr >= 0: req_comment_expr_get_left(cond_expr) else: -1
+            if cond_lhs >= 0 and req_comment_expr_get_tag(cond_lhs) == 6 and req_comment_expr_get_str(cond_lhs) == "_":
+                warnings.push(RequiredCommentWarning(
+                    code: "REQC004",
+                    severity: "warn",
+                    message: "wildcard if-binding used without a rationale",
+                    hint: "Use if val _(\"why value is ignored\") = expr:",
+                    site_name: site_name,
+                    line: req_comment_span_line(stmt_get_span(body[1]))
+                ))
         for s in body:
             val stmt_warnings = _check_stmt(s, site_name)
             for warning in stmt_warnings:
