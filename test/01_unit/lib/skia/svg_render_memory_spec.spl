@@ -1,0 +1,112 @@
+"""
+## Purpose and audience
+Purpose: Pin that drawing an SVG picture gives back its working memory. A
+compiled program frees no array by itself, so a canvas, a coverage row or a
+list of edges that is not released stays for the life of the program.
+Audience: maintainers of std.skia and the browser image pipeline.
+## Operator workflow
+Run it compiled: the interpreter owns its arrays by value, its counter does
+not move and the limits hold there without saying anything.
+## Compatibility and limitations
+Counts array buffers only (`heap_array_capacity_bytes`), not object headers.
+"""
+# @req: REQ-LIB-SKIA_RASTER_PRIMS-001
+# @cover src/lib/skia/feature/codec/svg_render.spl 40%
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_array}
+use std.skia.feature.codec.svg_render.{decode_svg_to_argb_sized}
+
+val HEAD = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">"
+val STAR = "<path d=\"M32 2 L52 60 L2 24 L62 24 L12 60 Z\" fill=\"#336699\"/>"
+val RING = "<circle cx=\"32\" cy=\"32\" r=\"20\" fill=\"none\" stroke=\"#aa3311\" stroke-width=\"4\"/>"
+
+fn picture(shapes: i64) -> [u8]:
+    var src: text = HEAD
+    var i: i64 = 0
+    while i < shapes:
+        src = src + (if i % 2 == 0: STAR else: RING)
+        i = i + 1
+    src = src + "</svg>"
+    src.bytes()
+
+fn refused_picture() -> [u8]:
+    val src: text = HEAD + STAR + "<text>no</text></svg>"
+    src.bytes()
+
+fn refusal(data: [u8]) -> text:
+    match decode_svg_to_argb_sized(data, 512, 512, 2097152):
+        case Ok(_image): return "drawn"
+        case Err(reason): return reason
+
+fn draw_and_drop(data: [u8], side: i64) -> i64:
+    """Draw, give the pixels back, answer their number; -1 when refused."""
+    match decode_svg_to_argb_sized(data, side, side, 2097152):
+        case Ok(image):
+            val n: i64 = image.pixels.len()
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(image.pixels)
+            return n
+        case Err(_reason):
+            return -1
+
+fn kept_per_draw(data: [u8], side: i64) -> i64:
+    """Array bytes that one more draw leaves behind, after a first one."""
+    draw_and_drop(data, side)
+    val before: i64 = heap_array_capacity_bytes()
+    var i: i64 = 0
+    while i < 4:
+        draw_and_drop(data, side)
+        i = i + 1
+    val after: i64 = heap_array_capacity_bytes()
+    val kept: i64 = (after - before) / 4
+    print "kept per draw: side {side}, document {data.len()} bytes: {kept}"
+    kept
+
+fn sum_of(pixels: [u32]) -> i64:
+    var sum: i64 = 0
+    for p in pixels:
+        sum = (sum * 31 + p.to_i64()) % 1000000007
+    sum
+
+fn pixels_of(data: [u8], side: i64) -> [u32]:
+    match decode_svg_to_argb_sized(data, side, side, 2097152):
+        case Ok(image): return image.pixels
+        case Err(_reason): return []
+
+describe "SVG drawing gives back its working memory":
+    it "keeps no canvas after a draw":
+        val data = picture(2)
+        expect(draw_and_drop(data, 512)).to_equal(262144)
+        # The canvas has 1048576 channels, the output 262144 pixels.
+        expect(kept_per_draw(data, 512) < 100000).to_equal(true)
+
+    it "keeps no more for a large picture than for a small one":
+        val data = picture(2)
+        val small: i64 = kept_per_draw(data, 32)
+        val large: i64 = kept_per_draw(data, 1024)
+        expect(large - small < 100000).to_equal(true)
+
+    it "keeps no work lists per shape":
+        val one: i64 = kept_per_draw(picture(2), 64)
+        val many: i64 = kept_per_draw(picture(42), 64)
+        # Each filled path has two coverage rows of 65 columns and more.
+        expect((many - one) / 40 < 1024).to_equal(true)
+
+    it "keeps nothing large of a refused picture":
+        val data = refused_picture()
+        # Read up to the <text>, not refused for some other reason before it.
+        expect(refusal(data)).to_equal("SVG uses an unsupported feature in <text>")
+        expect(draw_and_drop(data, 512)).to_equal(-1)
+        expect(kept_per_draw(data, 512) < 100000).to_equal(true)
+
+    it "leaves earlier pictures alone":
+        val first = pixels_of(picture(2), 96)
+        val sum: i64 = sum_of(first)
+        expect(first.len()).to_equal(9216)
+        val second = pixels_of(picture(1), 96)
+        val third = pixels_of(picture(2), 96)
+        expect(second.len()).to_equal(9216)
+        expect(sum_of(first)).to_equal(sum)
+        expect(sum_of(third)).to_equal(sum)
+        expect(sum_of(second) == sum).to_equal(false)
