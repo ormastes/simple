@@ -12,7 +12,7 @@ use super::super::{
     resolve_object_method, ResolvedMethod, Enums, ImplMethods, CONST_NAMES, MODULE_GLOBALS,
 };
 
-use super::args::{eval_arg, eval_arg_int, eval_arg_usize};
+use super::args::{eval_arg, eval_arg_int, index_out_of_bounds};
 use super::collections::bind_sequence_pattern;
 use super::method_dispatch::call_method_on_value_with_args;
 use crate::value::{OptionVariant, ResultVariant};
@@ -310,24 +310,23 @@ fn apply_array_mutation_in_place(
         }
         "insert" => {
             let i = idx.unwrap_or(0);
-            if i <= vec.len() {
-                vec.insert(i, second.unwrap_or(Value::Nil));
+            if i > vec.len() {
+                return Err(index_out_of_bounds(i as i64, vec.len()));
             }
+            vec.insert(i, second.unwrap_or(Value::Nil));
             Ok(None)
         }
         // Returns the REMOVED ELEMENT, like `pop` above — not the array. Both
         // this in-place fast path and the clone-then-mutate slow path go through
-        // this one kernel, so the two lanes stay provably identical. An
-        // out-of-range index is a no-op yielding Nil (never a panic: `Vec::remove`
-        // would abort the interpreter).
+        // this one kernel, so the two lanes stay provably identical. An index
+        // out of range, a negative one too, is an error.
         // doc/08_tracking/bug/array_remove_returns_mutated_array_not_removed_element_2026-07-20.md
         "remove" => {
             let i = idx.unwrap_or(0);
-            if i < vec.len() {
-                Ok(Some(vec.remove(i)))
-            } else {
-                Ok(Some(Value::Nil))
+            if i >= vec.len() {
+                return Err(index_out_of_bounds(i as i64, vec.len()));
             }
+            Ok(Some(vec.remove(i)))
         }
         "extend" => {
             match item {
@@ -418,16 +417,7 @@ fn eval_array_mutator_args(
             )?),
         ),
         "insert" => (
-            Some(eval_arg_usize(
-                args,
-                0,
-                0,
-                env,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?),
+            Some(eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize),
             Some(eval_arg(
                 args,
                 1,
@@ -440,16 +430,7 @@ fn eval_array_mutator_args(
             )?),
         ),
         "remove" => (
-            Some(eval_arg_usize(
-                args,
-                0,
-                0,
-                env,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?),
+            Some(eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize),
             None,
         ),
         _ => (None, None),
@@ -2371,16 +2352,7 @@ fn handle_method_call_with_self_update_inner(
                             )?),
                         ),
                         "insert" => (
-                            Some(eval_arg_usize(
-                                args,
-                                0,
-                                0,
-                                env,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )?),
+                            Some(eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize),
                             Some(eval_arg(
                                 args,
                                 1,
@@ -2393,16 +2365,7 @@ fn handle_method_call_with_self_update_inner(
                             )?),
                         ),
                         "remove" => (
-                            Some(eval_arg_usize(
-                                args,
-                                0,
-                                0,
-                                env,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )?),
+                            Some(eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize),
                             None,
                         ),
                         _ => (None, None),
@@ -2442,25 +2405,25 @@ fn handle_method_call_with_self_update_inner(
                                 "insert" => {
                                     let index = idx.unwrap_or(0);
                                     let value = second.unwrap_or(Value::Nil);
-                                    if index <= bytes.len() {
-                                        if let Some(byte) = byte_value(&value) {
-                                            bytes.insert(index, byte);
-                                        } else {
-                                            let mut values = Value::byte_array_values(bytes);
-                                            values.insert(index, value);
-                                            widened = Some(Value::array(values));
-                                        }
+                                    if index > bytes.len() {
+                                        return Err(index_out_of_bounds(index as i64, bytes.len()));
+                                    }
+                                    if let Some(byte) = byte_value(&value) {
+                                        bytes.insert(index, byte);
+                                    } else {
+                                        let mut values = Value::byte_array_values(bytes);
+                                        values.insert(index, value);
+                                        widened = Some(Value::array(values));
                                     }
                                 }
                                 "remove" => {
                                     let index = idx.unwrap_or(0);
-                                    element_result = Some(if index < bytes.len() {
-                                        Value::UInt {
-                                            value: u64::from(bytes.remove(index)),
-                                            width: 8,
-                                        }
-                                    } else {
-                                        Value::Nil
+                                    if index >= bytes.len() {
+                                        return Err(index_out_of_bounds(index as i64, bytes.len()));
+                                    }
+                                    element_result = Some(Value::UInt {
+                                        value: u64::from(bytes.remove(index)),
+                                        width: 8,
                                     });
                                 }
                                 "extend" => match item {

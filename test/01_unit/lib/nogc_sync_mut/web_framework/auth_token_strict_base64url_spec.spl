@@ -43,6 +43,21 @@ fn bearer(token: text) -> HttpRequestData:
                     headers: [("Authorization", "Bearer {token}")], body: "",
                     params: {}, peer_addr: "127.0.0.1:1234")
 
+fn token_with(alg: text, claims: text) -> text:
+    """A token for alice with these further claims and a right HS256 signature."""
+    signed(base64url_encode("{\"alg\":\"" + alg + "\",\"typ\":\"JWT\"}"),
+           base64url_encode("{\"sub\":\"alice\"," + claims + "}"))
+
+fn refusals(token: text) -> [text]:
+    """The errors of the simple and of the configurable function; empty when accepted."""
+    val simple = match jwt_auth_middleware(bearer(token), "s3cret"):
+        Ok(user): if user == "alice": "" else: "wrong user " + user
+        Err(e): e
+    val configured = match jwt_auth_middleware_v2(bearer(token), cfg()):
+        Ok(found): if found.user_id == "alice": "" else: "wrong user " + found.user_id
+        Err(e): e
+    [simple, configured]
+
 describe "JWT/reset-token decode rejects malformed base64url segments":
     # @manual scenario evidence
 
@@ -130,6 +145,51 @@ describe "JWT under an empty secret":
         assert_equal(compute_jwt_signature("{h}.{p}", ""), "")
         # The same request passes with a secret, so the refusals are about the key.
         assert_equal(jwt_auth_middleware(bearer(signed(h, p)), "s3cret").unwrap(), "admin")
+
+describe "JWT claims and header are checked in both middleware functions":
+
+    it "accepts a token that is valid now, and one without exp and nbf":
+        # @req REQ-SSPEC-LIB
+        step("Sign a token that began an hour ago and ends in an hour, and one without times")
+        val now = current_timestamp().unwrap()
+        for claims in ["\"nbf\":{now - 3600},\"exp\":{now + 3600}", "\"iat\":{now}"]:
+            assert_equal(refusals(token_with("HS256", claims)), ["", ""])
+
+    it "refuses a token that has expired":
+        # @req REQ-SSPEC-LIB
+        step("refuses a token that has expired")
+        val now = current_timestamp().unwrap()
+        assert_equal(refusals(token_with("HS256", "\"exp\":{now - 3600}")), ["JWT has expired", "JWT has expired"])
+
+    it "refuses a token in the second in which it expires":
+        # @req REQ-SSPEC-LIB
+        step("RFC 7519 4.1.4: on or after exp the token is not accepted")
+        val now = current_timestamp().unwrap()
+        assert_equal(refusals(token_with("HS256", "\"exp\":{now}")), ["JWT has expired", "JWT has expired"])
+
+    it "refuses a token before its nbf":
+        # @req REQ-SSPEC-LIB
+        step("RFC 7519 4.1.5: before nbf the token is not accepted")
+        val now = current_timestamp().unwrap()
+        val early = refusals(token_with("HS256", "\"nbf\":{now + 3600},\"exp\":{now + 7200}"))
+        assert_equal(early, ["JWT is not valid yet", "JWT is not valid yet"])
+
+    it "refuses exp and nbf that are no whole number of seconds":
+        # @req REQ-SSPEC-LIB
+        step("Text, an empty text, null, a sign, a fraction and a number that does not fit")
+        for value in ["\"soon\"", "\"\"", "null", "-1", "1.5", "99999999999999999999"]:
+            for name in ["exp", "nbf"]:
+                val wrong = "JWT claim {name} is not a number of seconds"
+                assert_equal(refusals(token_with("HS256", "\"{name}\":{value}")), [wrong, wrong])
+
+    it "refuses every alg but HS256, also when the HS256 signature is right":
+        # @req REQ-SSPEC-LIB
+        step("Sign headers with other algorithms, and one without alg, with the HS256 key")
+        for alg in ["none", "None", "RS256", "HS512", "hs256", ""]:
+            val wrong = "JWT algorithm is not HS256"
+            assert_equal(refusals(token_with(alg, "\"iat\":1")), [wrong, wrong])
+        val no_alg = signed(base64url_encode("{\"typ\":\"JWT\"}"), base64url_encode("{\"sub\":\"alice\"}"))
+        assert_equal(refusals(no_alg), ["JWT algorithm is not HS256", "JWT algorithm is not HS256"])
 
 describe "password reset token rejects malformed base64url payload":
 

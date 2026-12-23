@@ -45,11 +45,11 @@ pub fn backend_shell_tuple(command: text) -> (text, text, i64):
 # `command -v /abs/tool`. A host with no PATH and none of those directories
 # (SimpleOS, scrubbed bootstrap environment) yields "" -- the same "not
 # detected" answer the shells gave, with no spawn attempted.
-pub fn backend_tool_on_path(candidates: [text]) -> text:
+pub fn backend_tool_on_path_in_env(candidates: [text], path_env: text?, pathext_env: text?) -> text:
     if candidates.len() == 0:
         return ""
     val windows = host_os() == "windows"
-    val raw_dirs = _backend_tool_search_dirs(windows)
+    val raw_dirs = _backend_tool_search_dirs_from_env(path_env, windows)
     if not windows and candidates.len() == 1:
         # Each file probe already rejects a missing parent. Stop at the first
         # executable without inspecting later directories on this PATH.
@@ -58,7 +58,7 @@ pub fn backend_tool_on_path(candidates: [text]) -> text:
     for dir in raw_dirs:
         if dir == "." or dir_exists(dir):
             dirs.push(dir)
-    val exts = if windows: _backend_tool_path_exts() else: [""]
+    val exts = if windows: _backend_tool_path_exts_from_env(pathext_env) else: [""]
     if windows:
         return _backend_tool_on_path_windows(candidates, dirs, exts)
     for candidate in candidates:
@@ -66,6 +66,9 @@ pub fn backend_tool_on_path(candidates: [text]) -> text:
         if found != "":
             return found
     ""
+
+pub fn backend_tool_on_path(candidates: [text]) -> text:
+    backend_tool_on_path_in_env(candidates, sosix_env_get_nullable("PATH"), sosix_env_get_nullable("PATHEXT"))
 
 fn _backend_tool_ascii_lower_byte(b: i64) -> i64:
     if b >= 65 and b <= 90: b + 32 else: b
@@ -201,8 +204,7 @@ fn _backend_tool_on_path_windows(candidates: [text], dirs: [text], exts: [text])
         i = i + 1
     ""
 
-fn _backend_tool_search_dirs(windows: bool) -> [text]:
-    val path_env = sosix_env_get_nullable("PATH")
+fn _backend_tool_search_dirs_from_env(path_env: text?, windows: bool) -> [text]:
     val raw = if path_env.is_some(): path_env! elif windows: "" else: "/usr/local/bin:/usr/bin:/bin"
     var dirs: [text] = []
     var seen: Dict<text, bool> = {}
@@ -224,8 +226,8 @@ fn _backend_tool_strip_quotes(entry: text) -> text:
         return entry
     entry.replace("\"", "")
 
-fn _backend_tool_path_exts() -> [text]:
-    val raw = sosix_env_get_nullable("PATHEXT") ?? ""
+fn _backend_tool_path_exts_from_env(pathext_env: text?) -> [text]:
+    val raw = pathext_env ?? ""
     val source = if raw.trim() == "": ".COM;.EXE;.BAT;.CMD" else: raw
     var exts: [text] = []
     for entry in source.split(";"):
