@@ -53,3 +53,10 @@ Outside `SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap` lowering refuses `d[0] +
 Open, with their own rows: `native_option_of_any_payload_2026-12-23`, `native_nil_element_prints_empty_2026-12-23`,
 `native_field_of_untyped_object_reads_slot_zero_2026-12-23`. Crypto functions of `src/lib` that still declare `list` parameters
 (tls12_prf, rsa_pkcs1, ml_dsa and others) read right with this lowering; a declared `[u8]` is still cheaper.
+
+## An element that a closure captures (found at the release merge, 2026-12-23)
+
+`val n = d[0]; val f = \k: n + k; f(3)` gave 35 for 7 in native code: the copy that a closure keeps of a captured variable had no
+mark, so the tagged word was used as a number. A closure passed to `fn(i64) -> i64` gave 112 for 14: its result, a tagged word, was
+returned as the plain integer. The copy takes the mark, and the result is decoded for the declared return type. The first fault is
+older for a bare `T` (`val y = xs[0]; val g = \k: y` in a generic function). Fixture `list_closures`.

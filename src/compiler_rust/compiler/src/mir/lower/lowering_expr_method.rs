@@ -1858,7 +1858,95 @@ impl<'a> MirLowerer<'a> {
             use crate::mir::effects::LocalKind;
             use crate::mir::function::MirLocal;
 
-            let receiver_reg = self.lower_expr(receiver)?;
+            enum ArrayFieldWriteBack {
+                Struct {
+                    owner_reg: VReg,
+                    owner_name: Option<String>,
+                    owner_has_vtable: Option<bool>,
+                    byte_offset: u32,
+                },
+                Tuple {
+                    owner_reg: VReg,
+                    field_index: usize,
+                },
+            }
+
+            let (receiver_reg, write_back_field) = match &receiver.kind {
+                HirExprKind::FieldAccess {
+                    receiver: owner,
+                    field_index,
+                } => {
+                    let owner_reg = self.lower_expr(owner)?;
+                    let owner_ty = self.recover_receiver_type(owner).unwrap_or(owner.ty);
+                    let mut unwrapped_owner_ty = owner_ty;
+                    for _ in 0..8 {
+                        if let Some(HirType::Pointer { inner, .. }) =
+                            self.type_registry.and_then(|tr| tr.get(unwrapped_owner_ty))
+                        {
+                            if *inner != unwrapped_owner_ty {
+                                unwrapped_owner_ty = *inner;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let is_tuple = self
+                        .type_registry
+                        .and_then(|tr| tr.get(unwrapped_owner_ty))
+                        .is_some_and(|t| matches!(t, HirType::Tuple(_) | HirType::LabeledTuple(_)));
+                    if is_tuple {
+                        let field_reg = self.with_func(|func, current_block| {
+                            let idx_reg = func.new_vreg();
+                            let dest = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::ConstInt {
+                                dest: idx_reg,
+                                value: *field_index as i64,
+                            });
+                            block.instructions.push(MirInst::Call {
+                                dest: Some(dest),
+                                target: crate::mir::CallTarget::from_name("rt_tuple_get"),
+                                args: vec![owner_reg, idx_reg],
+                            });
+                            dest
+                        })?;
+                        (
+                            field_reg,
+                            Some(ArrayFieldWriteBack::Tuple {
+                                owner_reg,
+                                field_index: *field_index,
+                            }),
+                        )
+                    } else {
+                        let byte_offset = (*field_index as u32) * 8;
+                        let owner_name = self.field_owner_name(owner, unwrapped_owner_ty);
+                        let owner_has_vtable = None;
+                        let field_reg = self.with_func(|func, current_block| {
+                            let dest = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::FieldGet {
+                                dest,
+                                object: owner_reg,
+                                owner_name: owner_name.clone(),
+                                owner_has_vtable,
+                                byte_offset,
+                                field_type: receiver.ty,
+                            });
+                            dest
+                        })?;
+                        (
+                            field_reg,
+                            Some(ArrayFieldWriteBack::Struct {
+                                owner_reg,
+                                owner_name,
+                                owner_has_vtable,
+                                byte_offset,
+                            }),
+                        )
+                    }
+                }
+                _ => (self.lower_expr(receiver)?, None),
+            };
             let idx_reg = self.lower_expr(&args[0])?;
             let item_lowered = self.lower_expr(&args[1])?;
             // An int literal inserted into a `[f64]` is the float constant, as
@@ -2055,11 +2143,13 @@ impl<'a> MirLowerer<'a> {
             })?;
             self.finalize_block_jump(merge_id)?;
 
-            // merge: load the result. When the receiver is a local binding,
-            // write the new array back into it: the interpreter's
-            // `var a = [1, 3]; a.insert(1, 2)` leaves `a == [1, 2, 3]`, so a
-            // statement-form insert must update the binding, not drop the
-            // spliced copy. doc/08_tracking/bug/jit_primitive_method_parity_gaps_2026-11-13.md
+            // merge: load the result. When the receiver is a local binding or
+            // a struct/class field, write the new array back into it: the
+            // interpreter's `a.insert(1, 2)` / `b.data.insert(0, 3)` leaves the
+            // receiver updated, so a statement-form insert must not drop the
+            // spliced copy.
+            // doc/08_tracking/bug/jit_primitive_method_parity_gaps_2026-11-13.md
+            // doc/08_tracking/bug/db/seed_jit_insert_into_field_array_lost_2026-12-23.sdn
             self.set_current_block(merge_id)?;
             let write_back_local = match &receiver.kind {
                 HirExprKind::Local(idx) => Some(*idx),
@@ -2082,6 +2172,39 @@ impl<'a> MirLowerer<'a> {
                         value: dest,
                         ty: receiver.ty,
                     });
+                }
+                if let Some(wb) = write_back_field {
+                    match wb {
+                        ArrayFieldWriteBack::Struct {
+                            owner_reg,
+                            owner_name,
+                            owner_has_vtable,
+                            byte_offset,
+                        } => {
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::FieldSet {
+                                object: owner_reg,
+                                owner_name,
+                                owner_has_vtable,
+                                byte_offset,
+                                field_type: receiver.ty,
+                                value: dest,
+                            });
+                        }
+                        ArrayFieldWriteBack::Tuple { owner_reg, field_index } => {
+                            let idx_reg = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::ConstInt {
+                                dest: idx_reg,
+                                value: field_index as i64,
+                            });
+                            block.instructions.push(MirInst::Call {
+                                dest: None,
+                                target: crate::mir::CallTarget::from_name("rt_tuple_set"),
+                                args: vec![owner_reg, idx_reg, dest],
+                            });
+                        }
+                    }
                 }
                 dest
             });

@@ -79,3 +79,8 @@ green on the unfixed source). Bugs:
 `codegen_ssa_cross_block_live_quadratic_memory_2026-12-10` (fixed),
 `native_by_value_array_param_push_copy_retained_2026-12-10` (open, the
 underlying copy retention).
+## `bounds_check_elim`: the size in an array type is only the first size (2026-12-23)
+
+`Array(T, n)` of a literal names the size at construction. `_bce_drop_resized_arrays` drops it as a proof for each local, and for
+each copy of it, that goes to a runtime call that can shorten the array. A new runtime call that keeps the length belongs in
+`mir_is_structure_preserving_collection_runtime` (`loop_licm.spl`); an unknown one counts as shortening.

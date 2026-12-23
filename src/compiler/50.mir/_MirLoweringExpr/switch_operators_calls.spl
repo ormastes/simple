@@ -1682,6 +1682,26 @@ impl MirLowering:
         sentinel, and a handle is never wrapped twice."""
         self.classify_option_word(local, option_type, true)
 
+    fn scalar_optional_element_type(arr: LocalId) -> HirType?:
+        """`T?` when `arr` is a `[T?]` of numbers or bools."""
+        if val arr_hir = self.find_local_hir_type(arr.id):
+            match arr_hir.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    if self.is_scalar_optional_type(element):
+                        return Some(element)
+                case _: ()
+        None
+
+    me optional_slot_value_v1(word: LocalId, element: HirType) -> LocalId:
+        """A slot of a `[T?]` as an option. The slot holds an option (`Some(3)` in
+        a literal) or the bare tagged value (`3` in a literal, `xs.push(3)`)."""
+        self.mark_runtime_value_local(word.id)
+        val handle = self.normalize_flat_rv_optional_handle(word, element)
+        self.option_value_locals[handle.id] = true
+        self.mark_runtime_value_local(handle.id)
+        self.remember_local_hir_type(handle.id, element, 2, 0)
+        handle
+
     me normalize_flat_rv_optional_handle(local: LocalId, option_type: HirType) -> LocalId:
         """Promote a flat tagged-RuntimeValue scalar optional (or a mix of
         canonical handles and flat tagged-RuntimeValue scalars) into the canonical
@@ -4025,8 +4045,12 @@ impl MirLowering:
         var element: HirType? = None
         var optional_read = false
         match expr.kind:
-            case HirExprKind.Index(index_base, _):
-                if val container = self.receiver_declared_type(index_base):
+            case HirExprKind.Index(index_base, index):
+                if val container = self.method_call_receiver_declared_type_v1(index_base):
+                    # `xs[a..b]` is a container of the same type, not an element.
+                    match index.kind:
+                        case HirExprKind.Range(_, _, _, _): return Some(container)
+                        case _: ()
                     match container.kind:
                         case HirTypeKind.Dict(_, dict_value): element = Some(dict_value)
                         case HirTypeKind.Array(array_element, _): element = Some(array_element)
@@ -7991,9 +8015,14 @@ impl MirLowering:
         # ordinary uncontextualized [] retain their existing lowering path.
         if val expected = declared:
             match expected.kind:
-                case HirTypeKind.Array(_, _):
+                case HirTypeKind.Array(element, _):
                     match expression.kind:
                         case HirExprKind.ArrayLit(_, _):
+                            # An optional element is built like in a declared
+                            # variable; the check below knows only its payload.
+                            match element.kind:
+                                case HirTypeKind.Optional(_): return self.lower_expr(self.int_slot_value_v1(expression, expected))
+                                case _: ()
                             # `items: [T]` of a generic struct: the template's
                             # element type is no context (generics are erased;
                             # the literal's own elements type the instance),
@@ -8914,6 +8943,10 @@ impl MirLowering:
                         val frozen = b.new_temp(ty)
                         b.emit_copy(frozen, live_local)
                         self.builder = b
+                        self.copy_local_hir_type_metadata(live_local.id, frozen.id)
+                        # The copy of a tagged word is a tagged word.
+                        if self.is_runtime_value_local(live_local.id):
+                            self.mark_runtime_value_local(frozen.id)
                         snap[fsid] = frozen
                     fi = fi + 1
                 snap
@@ -11400,6 +11433,10 @@ impl MirLowering:
                 lw.global_constants_by_id = self.global_constants_by_id
                 lw.global_const_exprs = self.global_const_exprs
                 lw.struct_type_param_names = self.struct_type_param_names
+                # Both lanes: without these a closure reads a generic field
+                # (`a: T`, `value: T?`) as the erased template's type.
+                lw.struct_field_type_param = self.struct_field_type_param
+                lw.struct_field_over_type_param = self.struct_field_over_type_param
                 lw.module_fn_params = self.module_fn_params
                 if self.declaration_repository != None:
                     # Share only admitted declaration metadata and expression
@@ -11418,10 +11455,8 @@ impl MirLowering:
                     lw.struct_field_hir_type = self.struct_field_hir_type
                     lw.struct_field_type_ownership_key = self.struct_field_type_ownership_key
                     lw.struct_field_has_default = self.struct_field_has_default
-                    lw.struct_field_type_param = self.struct_field_type_param
                     lw.struct_type_param_names = self.struct_type_param_names
                     lw.module_fn_params = self.module_fn_params
-                    lw.struct_field_over_type_param = self.struct_field_over_type_param
                     lw.struct_method_ambiguous = self.struct_method_ambiguous
                     lw.struct_inherent_method_syms = self.struct_inherent_method_syms
                     lw.struct_trait_method_ambiguous = self.struct_trait_method_ambiguous
@@ -11659,7 +11694,7 @@ impl MirLowering:
                                         if hir_type_is_erased_opt_scalar_v1(det_tail):
                                             result = lw.encode_erased_scalar_opt_arg_v1(result, body, [], Some(det_tail))
                         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
-                            result = lw.option_scalar_payload_of(result)
+                            result = lw.decode_erased_word_v1(lw.option_scalar_payload_of(result), return_type)
                         case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                             # A lambda lifted for `fn(.., C) -> C` (walker
                             # callbacks) returns into a tagged slot: box the
@@ -11669,6 +11704,10 @@ impl MirLowering:
                         case _: ()
                 elif runtime_any_abi:
                     result = lw.box_runtime_value(result)
+                elif lw.local_is_list_element_word_v1(result):
+                    # `val f = \k: d[0] + k`: a caller without a signature
+                    # reads the plain word.
+                    result = lw.decode_runtime_value(result, MirType.i64())
                 # Only a FATAL child error aborts the lift; non-fatal warnings
                 # (e.g. the staged no-default enum match diagnostic) are
                 # carried to the parent and the lift proceeds.
