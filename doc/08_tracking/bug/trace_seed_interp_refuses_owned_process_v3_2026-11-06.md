@@ -1,6 +1,6 @@
 # trace_seed_interp_refuses_owned_process_v3_2026-11-06
 
-- **Status:** fix-implemented-verification-pending (2026-12-23: the seed refusals now name the function and the trace specs pass on the seed; still needed: the same specs on a self-hosted binary)
+- **Status:** fix-implemented-verification-pending (2026-12-23: the seed refusals now name the function; still needed: trace_query_p0_spec and the owned-process spec on a self-hosted binary)
 - **Severity:** P2
 - **Spec:** test/03_system/app/traceability/feature/trace_query_p0_spec.spl
 
