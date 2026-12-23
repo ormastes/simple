@@ -683,7 +683,7 @@ impl Lowerer {
             }
             Expr::FString { parts, .. } => {
                 for part in parts {
-                    if let ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) = part {
+                    if let ast::FStringPart::Expr(e) = part {
                         self.collect_candidates_in_expr(e, solver);
                     }
                 }
@@ -1284,7 +1284,7 @@ impl Lowerer {
             }
             Expr::FString { parts, .. } => {
                 for part in parts {
-                    if let ast::FStringPart::Expr(e) | ast::FStringPart::ExprWithFormat(e, _) = part {
+                    if let ast::FStringPart::Expr(e) = part {
                         self.visit_expr(e, None, scope);
                     }
                 }
