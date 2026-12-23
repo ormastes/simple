@@ -347,12 +347,20 @@ impl HirLowering:
             # A single source statement may desugar into several HIR statements
             # (tuple destructuring, see lower_hir_stmt_multi) -- splice them all
             # in, applying the tail-value extraction only to the very last one.
-            # Non-tail bare string statements are docstrings — strip their
-            # interpolations (see strip_discarded_string_interps).
-            val src_stmt = if stmt_idx < stmt_count - 1:
-                self.strip_discarded_string_interps(b.stmts[stmt_idx])
-            else:
-                b.stmts[stmt_idx]
+            # Non-tail bare string statements are docstrings — omit them so
+            # compiled code never allocates or looks up discarded docstring text
+            # (docstring_text_built_on_every_call_2026-12-24).
+            if stmt_idx < stmt_count - 1:
+                val cand_stmt: Stmt = b.stmts[stmt_idx]
+                match cand_stmt.kind:
+                    case StmtKind.Expr(cand_expr):
+                        match cand_expr.kind:
+                            case ExprKind.StringLit(_, _):
+                                stmt_idx = stmt_idx + 1
+                                continue
+                            case _: ()
+                    case _: ()
+            val src_stmt = b.stmts[stmt_idx]
             if val ea_guard = self._maybe_emit_empty_accessor_guard(src_stmt, b.stmts, stmt_idx + 1):
                 stmts = stmts.push(self.lower_hir_stmt(ea_guard))
             # Preserve the typed, fresh return for the common value-tail path.
@@ -548,7 +556,15 @@ impl HirLowering:
             var boot_stmts: [HirStmt] = []
             var boot_idx = 0
             while boot_idx < b.stmts.len():
-                val boot_stmt = b.stmts[boot_idx]
+                val boot_stmt: Stmt = b.stmts[boot_idx]
+                match boot_stmt.kind:
+                    case StmtKind.Expr(boot_expr):
+                        match boot_expr.kind:
+                            case ExprKind.StringLit(_, _):
+                                boot_idx = boot_idx + 1
+                                continue
+                            case _: ()
+                    case _: ()
                 if self.hir_stmt_requires_multi_lowering(boot_stmt):
                     val boot_lowered_list = self.lower_hir_stmt_multi(boot_stmt)
                     var boot_li = 0
@@ -567,9 +583,18 @@ impl HirLowering:
         var stmt_idx = 0
         while stmt_idx < stmt_count:
             # Unit block: EVERY statement's value is discarded, so a bare
-            # string statement at ANY position is a docstring — strip its
-            # interpolations (see strip_discarded_string_interps).
-            val unit_stmt = self.strip_discarded_string_interps(b.stmts[stmt_idx])
+            # string statement at ANY position is a docstring — omit it so
+            # compiled code never calls rt_string_new_literal for discarded text
+            # (docstring_text_built_on_every_call_2026-12-24).
+            val unit_stmt: Stmt = b.stmts[stmt_idx]
+            match unit_stmt.kind:
+                case StmtKind.Expr(unit_expr):
+                    match unit_expr.kind:
+                        case ExprKind.StringLit(_, _):
+                            stmt_idx = stmt_idx + 1
+                            continue
+                        case _: ()
+                case _: ()
             if val ea_guard = self._maybe_emit_empty_accessor_guard(unit_stmt, b.stmts, stmt_idx + 1):
                 stmts = stmts.push(self.lower_hir_stmt(ea_guard))
             if self.hir_stmt_requires_multi_lowering(unit_stmt):
