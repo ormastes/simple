@@ -84,7 +84,7 @@ function sceneBody(theme) {
 ${wmWindow("win_files", "Files", "Projects", false, [70, 84, 640, 470, 21], files)}
 ${wmWindow("win_inspector", "Inspector", theme, false, [930, 110, 440, 360, 22], inspector)}
 ${wmWindow("win_editor", "Editor", "release_notes.md", true, theme.startsWith("liquid") ? [420, 190, 720, 616, 23] : [420, 214, 720, 566, 23], editor)}
-<div class="widget-toast success" id="scene_toast" style="position:absolute;right:36px;bottom:104px;z-index:40">Snapshot regenerated for 4 themes</div>
+<div class="widget-toast success" id="scene_toast" style="position:absolute;right:16px;bottom:104px;z-index:40">Snapshot regenerated for 4 themes</div>
 <div class="widget-context-menu" id="scene_menu" style="position:absolute;left:150px;top:600px;z-index:41"><div class="context-item">Open</div><div class="context-item selected">Rename</div><div class="context-separator"></div><div class="context-item">Move to archive</div></div>
 <div id="wm-taskbar"><div class="wm-taskbar-section pinned">${taskItem("Files", "pinned running")}${taskItem("Terminal", "pinned")}${taskItem("Browser", "pinned")}</div><div class="wm-taskbar-section running">${taskItem("Editor", "running active")}${taskItem("Inspector", "running")}</div></div>
 </div>`;
@@ -186,7 +186,7 @@ if (mode === "scene") {
     { name: "toggle", clip: [836, 264, 150, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
     { name: "button_press", clip: [972, 260, 96, 58], end: [200, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-pressed", "true");` },
     { name: "menu", clip: [136, 586, 232, 166], end: [200, 90], trigger: restart("#scene_menu") },
-    { name: "toast", clip: [1112, 724, 312, 96], end: [450, 160], trigger: restart("#scene_toast") },
+    { name: "toast", clip: [1128, 724, 312, 96], end: [450, 160], trigger: restart("#scene_toast") },
     { name: "focus_ring", clip: [1046, 260, 104, 58], end: [120, 90], trigger: `document.querySelector("#scene_apply").setAttribute("data-ui-focus-visible", "true");` },
     { name: "window_focus", clip: [56, 70, 668, 200], end: [220, 160], trigger: `document.querySelector("#win_editor").classList.remove("focused"); document.querySelector("#win_files").classList.add("focused");` },
     { name: "button_hover", clip: [972, 260, 96, 58], end: [120, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-hover", "true");` },
@@ -194,7 +194,7 @@ if (mode === "scene") {
     { name: "dialog_open", clip: [440, 290, 560, 320], end: [450, 160], trigger: addDialog(false) },
     { name: "dialog_close", clip: [440, 290, 560, 320], end: [160, 90], trigger: addDialog(true) },
     { name: "window_close", clip: [396, 202, 768, 608], end: [160, 90], trigger: `document.querySelector("#win_editor").classList.add("closing");` },
-    { name: "toast_close", clip: [1112, 724, 312, 96], end: [160, 90], trigger: still("#scene_toast") },
+    { name: "toast_close", clip: [1128, 724, 312, 96], end: [160, 90], trigger: still("#scene_toast") },
   ].filter(e => !only || only.split(",").includes(e.name));
   const jobs = [], strips = [];
   for (const theme of themes) {
