@@ -98,3 +98,17 @@ The dictionary rule is confirmed: `d[1] = 257` and `d[1] += 258` on a `Dict<i64,
 - Not narrowed: `xs.push([n])` on a variable declared `[[u8]]`.
 - Not narrowed: an `f32` array. `xs.push(0.1 + 0.2)` on `[f32]` reads back 0.300000000 on the interpreter and
   0.300000011 in native code. The rows here speak of integers only.
+
+## Not covered: a field of a generic struct whose type argument is narrow (2026-12-23, rel100-value-gaps4-c21f)
+
+```simple
+struct Box<T>:
+    v: T
+
+fn u8f(a: u8) -> i64:
+    var c = Box(v: a)
+    c.v = c.v + a
+    c.v as i64          # u8f(200u8): HIR interpreter 400, native 144
+```
+
+The field is declared `T`, so the store sees no narrow type and keeps the wide sum. Native code is right since the generic struct field holds a tagged word and the read decodes at the bound type (`native_generic_struct_getter_int_field_zero_2026-12-23`). Seen as answer 21 of the review fixture `fx/a.spl` (200400 interpreted, 200144 native). Not fixed in this lane: the narrow stores of the interpreter belong to the lane of this record.
