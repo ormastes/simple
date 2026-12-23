@@ -1,0 +1,56 @@
+# @cover src/compiler/80.driver/driver_aot_native_output.spl
+# @req REQ-SSPEC-UNIT
+"""
+# native-build --clean tolerates an absent cache scope directory
+
+Regression coverage for `native_build_clean_fails_when_cache_scope_absent_2026-12-24`:
+on runtimes where `rt_dir_remove_all` returns `false` for a missing directory
+(including the Rust seed and `platform/unix_common.h`), the first `--clean`
+build of an entry failed with `native-build failed to remove clean cache scope`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_create, dir_exists, env_get_nullable, file_exists, file_read, file_write_exact, getpid}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+
+extern fn rt_dir_remove_all(path: text) -> bool
+
+describe "native-build --clean absent cache scope":
+    it "succeeds when cache scope is absent and removes stale files when present":
+        step("Create an isolated temp parent directory")
+        val tmp_parent = env_get_nullable("TMPDIR") ?? "build"
+        val _mk_parent = dir_create(tmp_parent, true)
+        val root = secure_temp_dir_raw(tmp_parent, "nb_clean_scope_{getpid()}")
+        expect(root != "").to_equal(true)
+        val absent = "{root}/missing_scope"
+        expect(file_exists(absent)).to_equal(false)
+
+        # Same guard condition used by driver_aot_native_output.spl.
+        var absent_failed = false
+        if file_exists(absent) and not rt_dir_remove_all(absent):
+            if file_exists(absent):
+                absent_failed = true
+        expect(absent_failed).to_equal(false)
+
+        step("Create a present scope directory with a stale marker file and remove it")
+        val present = "{root}/present_scope"
+        expect(dir_create(present, true)).to_equal(true)
+        val stale = "{present}/stale.o"
+        expect(file_write_exact(stale, "stale")).to_equal(true)
+        expect(file_exists(present)).to_equal(true)
+        expect(file_exists(stale)).to_equal(true)
+
+        var present_failed = false
+        if file_exists(present) and not rt_dir_remove_all(present):
+            if file_exists(present):
+                present_failed = true
+        expect(present_failed).to_equal(false)
+        expect(dir_exists(present)).to_equal(false)
+        expect(file_exists(stale)).to_equal(false)
+        val _cleanup = rt_dir_remove_all(root)
+
+    it "guards _sffi_dir_remove_all with _sffi_file_exists in driver_aot_native_output.spl":
+        step("Verify both pre-check and post-failure re-check avoid failing on an absent scope")
+        val src = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        expect(src).to_contain("if _sffi_file_exists(cache_scope_root) and not _sffi_dir_remove_all(cache_scope_root):")
+        expect(src).to_contain("if _sffi_file_exists(cache_scope_root):\n                    return CompileResult.CodegenError(")
