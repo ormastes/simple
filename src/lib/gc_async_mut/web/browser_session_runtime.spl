@@ -21,6 +21,15 @@ pub struct BrowserDomPresentationAttribute:
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_reconcile_animation_instances
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
+    SimpleWebFocusOrigin, SimpleWebInteractionState, SimpleWebStateRule,
+    simple_web_interaction_arm, simple_web_interaction_disarm,
+    simple_web_state_rules, simple_web_state_rules_touch
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    STATE_HOVER, STATE_ACTIVE, STATE_FOCUS, STATE_FOCUS_VISIBLE,
+    STATE_FOCUS_WITHIN
+}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance, CssAnimEventTrack, CssFxEvent,
     browser_css_animation_end_mono_ms, browser_css_animation_event_step,
@@ -39,8 +48,9 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_find_by_tag,
     be_dom_find_by_node_id,
     be_dom_get_attr, be_dom_get_text_content,
-    be_dom_has_attr,
+    be_dom_get_classes, be_dom_has_attr,
     be_dom_serialize_children, be_dom_serialize_html, be_dom_serialize_html_for_render,
+    be_dom_serialize_html_for_render_within,
     be_dom_set_children,
     be_dom_keyboard_activation_event_for_target,
     be_dom_input_blocks_implicit_submission
@@ -81,7 +91,7 @@ use std.gc_async_mut.gpu.browser_engine.script.form_api.{
 }
 use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{
     CssTransitionState, LayoutElementSnapshot, LayoutReadbackResult,
-    layout_compute_dom_readback, layout_detect_transitions,
+    layout_compute_dom_readback, layout_detect_transitions, layout_transition_overlays,
     layout_find_node_id_for_target_key
 }
 use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
@@ -102,7 +112,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
+use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserHostStyle, BROWSER_HOST_FRAME_DEPTH, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -2090,6 +2100,50 @@ fn _browser_session_optional_route_matches(
     if val Some(route) = candidate:
         return _browser_session_same_route(route, expected)
     false
+
+fn _browser_session_same_optional_route(
+    left: DomNodeRoute?, right: DomNodeRoute?
+) -> bool:
+    if val Some(route) = right:
+        return _browser_session_optional_route_matches(left, route)
+    left.is_none()
+
+# Can a rule testing one of `bits` apply to an element of `chain` from
+# position `start` down? A label passes its state on to its control, so any
+# rule that tests the state counts for a label.
+fn _browser_interaction_tail_restyles(
+    rules: [SimpleWebStateRule], chain: [BeDomNode], start: i64, bits: i32
+) -> bool:
+    var i: i64 = if start > 0: start else: 0
+    while i < chain.len():
+        val node = chain[i]
+        if node.tag_name == "label":
+            for rule in rules:
+                if (rule.bit & bits) != 0:
+                    return true
+        elif simple_web_state_rules_touch(
+            rules, bits, node.tag_name, be_dom_get_attr(node, "id"),
+            be_dom_get_attr(node, "class")
+        ):
+            return true
+        i = i + 1
+    false
+
+# The same for the elements that are in only one of two ancestor chains.
+fn _browser_interaction_chains_restyle(
+    rules: [SimpleWebStateRule], before: [BeDomNode], after: [BeDomNode],
+    bits: i32
+) -> bool:
+    var shared: i64 = 0
+    while (
+        shared < before.len() and shared < after.len() and
+        before[shared].node_id == after[shared].node_id
+    ):
+        shared = shared + 1
+    (
+        _browser_interaction_tail_restyles(rules, before, shared, bits) or
+        _browser_interaction_tail_restyles(rules, after, shared, bits)
+    )
 
 impl BrowserSession:
 
@@ -4951,6 +5005,53 @@ impl BrowserSession:
             self.clear_dom_text_selection()
         Ok(blur_dispatch)
 
+    fn ui_state_owner_route(route: DomNodeRoute) -> DomNodeRoute?:
+        """Nearest element that carries hover, press and focus styling. The set
+        matches INTERACTIVE in src/app/ui.electron/motion_runtime.js."""
+        val index = match self._live_dom_index_for_route(route):
+            Ok(value): value
+            Err(_): return None
+        val path = index.event_path_for_route(route)
+        var i = path.len() - 1
+        while i >= 0:
+            if val Some(node) = be_dom_node_for_route(self.current_dom, index, path[i]):
+                val tag = node.tag_name
+                if (tag == "button" or tag == "input" or tag == "select" or
+                    tag == "textarea" or be_dom_has_attr(node, "data-action") or
+                    be_dom_get_attr(node, "role") == "button" or
+                    be_dom_has_attr(node, "tabindex")):
+                    return Some(path[i])
+                for class_name in be_dom_get_classes(node):
+                    if (class_name == "menu-item" or class_name == "tree-label" or
+                        class_name == "widget-card"):
+                        return Some(path[i])
+            i = i - 1
+        None
+
+    me set_ui_state_attribute(
+        route: DomNodeRoute, attribute: text, active: bool
+    ) -> bool:
+        """Set or remove one data-ui-* state mark; false when nothing changed."""
+        val index = match self._live_dom_index_for_route(route):
+            Ok(value): value
+            Err(_): return false
+        val node = match be_dom_node_for_route(self.current_dom, index, route):
+            Some(value): value
+            None: return false
+        if be_dom_has_attr(node, attribute) == active:
+            return false
+        val before = _bsr_capture_pre_snapshots(self.current_dom, index, [route])
+        val action = if active:
+            "set-attr:" + attribute + "=true"
+        else:
+            "remove-attr:" + attribute
+        val marked = script_host_apply_action_to_route(
+            self.current_dom, index, route, action, false, false
+        )
+        self._publish_nonstructural_candidate(
+            marked, index.event_path_for_route(route), true, before
+        ).is_ok()
+
     me blur_dom_text_input_route(
         route: DomNodeRoute
     ) -> Result<BeDomRouteEventDispatch, text>:
@@ -4984,15 +5085,32 @@ impl BrowserSession:
                 self._sync_runtime_body_from_dom()
         self.clear_dom_text_selection()
 
+    # The animations and running transitions at this instant, on the
+    # renderer's clock.
+    fn css_render_overlay() -> CssRenderOverlay:
+        val time_ms = self.monotonic_time_ms - self.animation_start_time_ms
+        if self.css_transitions.len() == 0:
+            return CssRenderOverlay(time_ms: time_ms, instances: self.css_animation_instances)
+        # The renderer applies no overlay before its time 0.
+        val overlay_ms: i64 = if time_ms > 0: time_ms else: 0
+        CssRenderOverlay(
+            time_ms: overlay_ms,
+            instances: self.css_animation_instances + layout_transition_overlays(
+                self.css_transitions, self.monotonic_time_ms, overlay_ms)
+        )
+
     me render(width: i32, height: i32) -> BeRenderResult:
         var renderer = BrowserRenderer.create(width, height)
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
-        val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
+        val overlay = self.css_render_overlay()
+        # Fetched before arming: it may run page script, which may style too.
+        val images = self.render_image_resources(html, 1)
+        simple_web_interaction_arm(self._interaction_state())
         var result = renderer.render_html_to_pixels_at_time_with_animations_with_images(
-            html, animation_time_ms, self.css_animation_instances,
-            self.render_image_resources(html, 1)
+            html, overlay.time_ms, overlay.instances, images
         )
+        simple_web_interaction_disarm()
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
 
@@ -5046,7 +5164,7 @@ impl BrowserSession:
         var renderer = BrowserRenderer.create(width, height)
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
-        val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
+        val overlay = self.css_render_overlay()
         var active_scroll_id = ""
         var active_scroll_top: i32 = 0
         var si: i64 = 0
@@ -5056,16 +5174,18 @@ impl BrowserSession:
                 active_scroll_top = self.element_scroll_tops[si]
                 break
             si = si + 1
+        val images = self.render_image_resources(html, 1)
+        simple_web_interaction_arm(self._interaction_state())
         var result = if active_scroll_id != "":
             renderer.render_html_to_pixels_at_time_with_animations_with_images_with_element_scroll(
-                html, animation_time_ms, self.css_animation_instances,
-                self.render_image_resources(html, 1), active_scroll_id, active_scroll_top
+                html, overlay.time_ms, overlay.instances,
+                images, active_scroll_id, active_scroll_top
             )
         else:
             renderer.render_html_to_pixels_at_time_with_animations_with_images(
-                html, animation_time_ms, self.css_animation_instances,
-                self.render_image_resources(html, 1)
+                html, overlay.time_ms, overlay.instances, images
             )
+        simple_web_interaction_disarm()
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
 
@@ -5085,13 +5205,42 @@ impl BrowserSession:
             return self.image_resources
         self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
 
+    me set_host_style(style: BrowserHostStyle) -> Result<bool, text>:
+        """Style and frame every page of this session until the next call.
+        Ok(false) when nothing changed; `BrowserHostStyle.none()` removes it."""
+        if style.css.lower().contains("</style"):
+            return Err("host css closes its style element")
+        for attributes in [style.root_attributes, style.outer_attributes, style.content_attributes]:
+            if attributes.contains("<") or attributes.contains(">"):
+                return Err("host attributes contain markup")
+        if style.equals(self.host_style):
+            return Ok(false)
+        self.host_style = style
+        self.host_style_framed = not style.is_none()
+        self.host_style_has_transition = style.css.contains("transition")
+        self.host_style_has_keyframes = style.css.contains("@keyframes")
+        self._advance_style_revision()
+        self._mark_css_animation_reconcile(false)
+        self.layout_readback_dirty = true
+        Ok(true)
+
     me render_html_document() -> text:
         val title = if self.current_title != "": self.current_title else: self.current_url
         val bodies = be_dom_find_by_tag(self.current_dom, "body")
-        val body_html = if bodies.len() > 0:
-            be_dom_serialize_html_for_render(bodies[0])
+        val host = self.host_style
+        val frame_open = if self.host_style_framed:
+            "<div {host.outer_attributes}><div {host.content_attributes}>"
         else:
-            "<body>" + self.current_body_html + "</body>"
+            ""
+        val frame_close = if self.host_style_framed: "</div></div>" else: ""
+        val body_html = if bodies.len() == 0:
+            "<body>" + frame_open + self.current_body_html + frame_close + "</body>"
+        elif self.host_style_framed:
+            be_dom_serialize_html_for_render_within(bodies[0], frame_open, frame_close)
+        else:
+            be_dom_serialize_html_for_render(bodies[0])
+        # First in the document, so that a page rule wins at equal specificity.
+        val host_css = if host.css != "": "<style>" + host.css + "</style>" else: ""
         val style_html = bind_render_stylesheet_image_urls(
             self.current_style_html, self.document_url,
             self.admitted_image_sources
@@ -5110,9 +5259,13 @@ impl BrowserSession:
             val hstyle = be_dom_get_attr(hnode, "style")
             if hstyle != "":
                 html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
+            if host.root_attributes != "":
+                html_attrs = html_attrs + " " + host.root_attributes
             if html_attrs != "":
                 html_open = "<html{html_attrs}>"
-        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
+        elif host.root_attributes != "":
+            html_open = "<html " + host.root_attributes + ">"
+        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{host_css}{style_html}</head>{body_html}</html>"
 
     fn render_revisions() -> BrowserRenderRevisions:
         BrowserRenderRevisions(
@@ -5139,7 +5292,8 @@ impl BrowserSession:
             revisions: revisions,
             document_html: document_html,
             resources_changed:
-                revisions.resource_revision != resource_revision
+                revisions.resource_revision != resource_revision,
+            interaction: Some(self._interaction_state())
         )
 
     me close():
@@ -5215,6 +5369,12 @@ impl BrowserSession:
             self.simple_script_executor.dom_vm = old_ss_vm
             self.ss_vm_dom_revision = -1
         self.pending_space_activation_route = nil
+        self.interaction_hovered = None
+        self.interaction_pressed = None
+        self.interaction_focused = None
+        self.interaction_focus_origin = SimpleWebFocusOrigin.Keyboard
+        self.interaction_rules = []
+        self.interaction_rules_css = ""
         self.text_selection_route = nil
         self.text_selection_anchor_byte = 0
         self.text_selection_focus_byte = 0
@@ -5236,6 +5396,136 @@ impl BrowserSession:
         if reset_descendants:
             self.css_animation_reset_descendants = true
 
+    # -- :hover, :active, :focus, :focus-visible, :focus-within ------------
+    #
+    # Once per input event a host names the element under the pointer, the
+    # pressed one and the focused one (none where there is none) and how the
+    # focus was made; simple_web_focus_origin_after() has the rule for that.
+    # This call opens no style-change pair of its own. To start transitions, a
+    # host brackets it, when interaction_state_would_restyle() says so:
+    #   begin_style_state_change() / set_interaction_state() /
+    #   finish_style_state_change()
+
+    # Records the state. True when an element's style may have changed: the
+    # style revision then moves, so the next render restyles the page.
+    # reason: true means a style may have changed and the page needs a repaint
+    # @allow(primitive_api)
+    me set_interaction_state(
+        hovered: DomNodeRoute?, pressed: DomNodeRoute?,
+        focused: DomNodeRoute?, focus_origin: SimpleWebFocusOrigin
+    ) -> bool:
+        val restyles = self.interaction_state_would_restyle(
+            hovered, pressed, focused, focus_origin
+        )
+        self.interaction_hovered = hovered
+        self.interaction_pressed = pressed
+        self.interaction_focused = focused
+        self.interaction_focus_origin = focus_origin
+        if restyles:
+            self.interaction_restyle_count = self.interaction_restyle_count + 1
+            self._advance_style_revision()
+            self.layout_readback_dirty = true
+            if self._html_has_keyframes():
+                self._mark_css_animation_reconcile(false)
+        restyles
+
+    # Would this state change the style of any element? Costs no style pass:
+    # only elements whose state changes are compared with the page's rules
+    # that test a state.
+    # reason: true means at least one element's style may change with this state
+    # @allow(primitive_api)
+    me interaction_state_would_restyle(
+        hovered: DomNodeRoute?, pressed: DomNodeRoute?,
+        focused: DomNodeRoute?, focus_origin: SimpleWebFocusOrigin
+    ) -> bool:
+        val same_hover = _browser_session_same_optional_route(self.interaction_hovered, hovered)
+        val same_press = _browser_session_same_optional_route(self.interaction_pressed, pressed)
+        val same_focus = _browser_session_same_optional_route(self.interaction_focused, focused)
+        val same_ring = same_focus and self.interaction_focus_origin == focus_origin
+        if same_hover and same_press and same_ring:
+            return false
+        self._refresh_interaction_rules()
+        val rules = self.interaction_rules
+        if rules.len() == 0:
+            return false
+        if not same_hover and self._interaction_crosses_frame(self.interaction_hovered, hovered):
+            return true
+        if not same_press and self._interaction_crosses_frame(self.interaction_pressed, pressed):
+            return true
+        if not same_focus and self._interaction_crosses_frame(self.interaction_focused, focused):
+            return true
+        if not same_hover and _browser_interaction_chains_restyle(
+            rules, self._interaction_chain(self.interaction_hovered),
+            self._interaction_chain(hovered), STATE_HOVER
+        ):
+            return true
+        if not same_press and _browser_interaction_chains_restyle(
+            rules, self._interaction_chain(self.interaction_pressed),
+            self._interaction_chain(pressed), STATE_ACTIVE
+        ):
+            return true
+        if same_ring:
+            return false
+        val before = self._interaction_chain(self.interaction_focused)
+        val after = self._interaction_chain(focused)
+        if same_focus:
+            return _browser_interaction_tail_restyles(
+                rules, after, after.len() - 1, STATE_FOCUS_VISIBLE
+            )
+        (
+            _browser_interaction_chains_restyle(rules, before, after, STATE_FOCUS_WITHIN) or
+            _browser_interaction_tail_restyles(rules, before, before.len() - 1, STATE_FOCUS | STATE_FOCUS_VISIBLE) or
+            _browser_interaction_tail_restyles(rules, after, after.len() - 1, STATE_FOCUS | STATE_FOCUS_VISIBLE)
+        )
+
+    # A <style> below <body> stays in the body text, so that is read too.
+    me _refresh_interaction_rules():
+        val css: text = if self.current_body_html.contains("<style"):
+            self.current_style_html + self.current_body_html
+        else:
+            self.current_style_html
+        val all_css = self.host_style.css + css
+        if all_css == self.interaction_rules_css:
+            return
+        self.interaction_rules_css = all_css
+        self.interaction_rules = simple_web_state_rules(all_css)
+
+    # Entering or leaving the page also enters or leaves the host's frame,
+    # whose elements are in no page chain.
+    fn _interaction_crosses_frame(before: DomNodeRoute?, after: DomNodeRoute?) -> bool:
+        if not self.host_style_framed:
+            return false
+        val was_inside = self._interaction_chain(before).len() > 0
+        val is_inside = self._interaction_chain(after).len() > 0
+        was_inside != is_inside
+
+    # The elements from the document down to `route`; empty when it is gone.
+    fn _interaction_chain(route: DomNodeRoute?) -> [BeDomNode]:
+        if val Some(target) = route:
+            if val Ok(index) = self._live_dom_index_for_route(target):
+                return be_dom_path_for_route(self.current_dom, index, target)
+        []
+
+    fn _interaction_key(route: DomNodeRoute?) -> text:
+        if val Some(target) = route:
+            if val Ok(index) = self._live_dom_index_for_route(target):
+                if val Ok(key) = self.layout_target_key_for_route(target, self.dom_generation):
+                    return key
+                if val Some(node) = be_dom_node_for_route(self.current_dom, index, target):
+                    if node.tag_name == "html":
+                        return "html:"
+        ""
+
+    # The state by today's element positions; elements that have left the
+    # document are dropped.
+    fn _interaction_state() -> SimpleWebInteractionState:
+        SimpleWebInteractionState(
+            hovered_key: self._interaction_key(self.interaction_hovered),
+            pressed_key: self._interaction_key(self.interaction_pressed),
+            focused_key: self._interaction_key(self.interaction_focused),
+            focus_origin: self.interaction_focus_origin
+        )
+
     me prepare_css_animation_instances(width: i32):
         self.prepare_css_animation_instances_with_html(
             width, self.render_html_document()
@@ -5255,6 +5545,7 @@ impl BrowserSession:
             return
         val elapsed = self.monotonic_time_ms - self.animation_start_time_ms
         val current_time_ms = if elapsed > 0: elapsed else: 0
+        simple_web_interaction_arm(self._interaction_state())
         self.css_animation_instances = (
             simple_web_layout_reconcile_animation_instances(
                 html, width, current_time_ms,
@@ -5264,6 +5555,7 @@ impl BrowserSession:
                 height
             )
         )
+        simple_web_interaction_disarm()
         self.css_animation_reconcile_pending = false
         self.css_animation_reset_descendants = false
 
@@ -6360,10 +6652,10 @@ impl BrowserSession:
         self.dom_ctx.mutations
 
     fn _html_has_keyframes() -> bool:
-        self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
+        self.host_style_has_keyframes or self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
 
     fn _html_has_css_fx() -> bool:
-        self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
+        self.host_style_has_transition or self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
 
     fn _script_uses_layout(script: text) -> bool:
         script.contains("getComputedStyle") or
@@ -6384,13 +6676,15 @@ impl BrowserSession:
             script.contains("transitioncancel")
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
+        self.layout_pass_count = self.layout_pass_count + 1
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
         val vh: i32 = self.viewport_height
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(vw, html)
         val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
         val anim_time_ms = if anim_elapsed > 0: anim_elapsed else: 0
-        layout_compute_dom_readback(
+        simple_web_interaction_arm(self._interaction_state())
+        val readback = layout_compute_dom_readback(
             self.current_dom,
             html,
             vw,
@@ -6400,8 +6694,11 @@ impl BrowserSession:
             self.css_transitions,
             self.monotonic_time_ms,
             self.viewport_scroll_x,
-            self.viewport_scroll_y
+            self.viewport_scroll_y,
+            if self.host_style_framed: BROWSER_HOST_FRAME_DEPTH else: 0
         )
+        simple_web_interaction_disarm()
+        readback
 
     me _publish_layout_readback_to_runtime(res: LayoutReadbackResult):
         if val Some(state) = self.runtime_state:
@@ -6528,14 +6825,45 @@ impl BrowserSession:
             self.runtime_state = Some(state)
 
     me _ensure_layout_readback_published():
-        if not self.layout_readback_dirty and self.last_layout_snapshots.len() > 0:
+        if self.last_layout_snapshots.len() > 0:
+            # A pending change must be compared here: publishing it without
+            # detection would clear the flag and lose its transitions.
+            if self.layout_readback_dirty:
+                self._refresh_layout_and_detect_transitions()
             return
         val res = self._compute_current_layout_readback()
-        if self.last_layout_snapshots.len() == 0:
-            self.last_layout_snapshots = res.snapshots
-            self.last_layout_idx_by_nid = res.snapshot_index_by_node_id
+        self.last_layout_snapshots = res.snapshots
+        self.last_layout_idx_by_nid = res.snapshot_index_by_node_id
         self._publish_layout_readback_to_runtime(res)
         self.layout_readback_dirty = false
+
+    # A host that changes style state itself (hover, press, focus) calls this
+    # once before the first change of an input event, after advancing the
+    # clock, and `finish_style_state_change` once after the last one.
+    me begin_style_state_change():
+        """Settle earlier changes and store the styles transitions start from."""
+        if self._html_has_css_fx():
+            self.layout_readback_active = true
+            self._ensure_layout_readback_published()
+
+    me finish_style_state_change():
+        """Start, keep or reverse the transitions of the changes since `begin`."""
+        if self._html_has_css_fx() and self.layout_readback_dirty:
+            self._refresh_layout_and_detect_transitions()
+
+    fn needs_animation_frames() -> bool:
+        """True while a transition or CSS animation still changes the page. The
+        host draws one more frame after this turns false: the end state."""
+        if self.css_transitions.len() > 0:
+            return true
+        if self.css_animation_reconcile_pending and self._html_has_keyframes():
+            return true
+        for inst in self.css_animation_instances:
+            if not inst.paused and inst.duration_ms > 0:
+                val end_ms = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+                if end_ms < 0 or self.monotonic_time_ms < end_ms:
+                    return true
+        false
 
     me _ensure_layout_readback_published_for_script(script: text):
         self._note_css_fx_listened_types(script)
@@ -6560,7 +6888,11 @@ impl BrowserSession:
             )
             self._queue_css_transition_cancels(self.css_transitions, next_trs, self.monotonic_time_ms)
             self.css_transitions = next_trs
-            if next_trs.len() != prev_len:
+            var restarted = next_trs.len() != prev_len
+            for tr in next_trs:
+                if tr.start_time_ms == self.monotonic_time_ms:
+                    restarted = true
+            if restarted:
                 val tr_res = self._compute_current_layout_readback()
                 self._publish_layout_readback_to_runtime(tr_res)
             else:
@@ -6603,7 +6935,7 @@ impl BrowserSession:
                 if not tr.fired_end and now_ms >= tr.end_ms():
                     events.push(_browser_css_fx_node_event(tr.node_id, "transitionend", tr.property, tr.duration_ms))
                 elif now_ms < tr.end_ms():
-                    active_trs.push(_browser_css_transition_with_flags(tr, true, tr.fired_start or now_ms >= start_due))
+                    active_trs.push(tr.with_progress(tr.target_key, true, tr.fired_start or now_ms >= start_due))
             self.css_transitions = active_trs
         if self._html_has_keyframes():
             if self.css_animation_reconcile_pending:
@@ -6634,8 +6966,10 @@ impl BrowserSession:
             if not self._css_fx_event_wanted(ev.event_type):
                 continue
             var nid = ev.node_id
-            if ev.target_key != "":
-                nid = layout_find_node_id_for_target_key(self.current_dom, ev.target_key)
+            if ev.target_key != "" and not self._is_host_frame_key(ev.target_key):
+                nid = layout_find_node_id_for_target_key(
+                    self.current_dom, self._page_layout_key(ev.target_key)
+                )
             if nid >= 0:
                 if val Some(route) = self._route_for_node_id(nid):
                     self.pending_fx_event_name = ev.name
@@ -7161,20 +7495,17 @@ fn _browser_dom_js_i32_val(v: JsValue, fallback: i32) -> i32:
         JsValue.Number(n): n.round().to_i32()
         _: fallback
 
+class CssRenderOverlay:
+    time_ms: i64
+    instances: [BrowserCssAnimationInstance]
+
 fn _browser_anim_end_key(inst: BrowserCssAnimationInstance) -> text:
+    if inst.list_index > 0:
+        return "{inst.target_key}#{inst.list_index}:{inst.start_time_ms}"
     "{inst.target_key}:{inst.start_time_ms}"
 
 fn _browser_css_fx_node_event(node_id: i64, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
     CssFxEvent(target_key: "", node_id: node_id, event_type: event_type, name: name, elapsed_ms: elapsed_ms)
-
-fn _browser_css_transition_with_flags(tr: CssTransitionState, fired_run: bool, fired_start: bool) -> CssTransitionState:
-    CssTransitionState(
-        node_id: tr.node_id, property: tr.property,
-        start_time_ms: tr.start_time_ms, delay_ms: tr.delay_ms,
-        duration_ms: tr.duration_ms, timing_fn: tr.timing_fn,
-        from_num: tr.from_num, to_num: tr.to_num, unit: tr.unit,
-        fired_end: tr.fired_end, fired_run: fired_run, fired_start: fired_start
-    )
 
 fn _browser_set_obj_str(mut runtime: JsRuntime, obj_id: i64, key: text, val_text: text):
     runtime.set_host_property(obj_id, key, JsValue.String(v: val_text))

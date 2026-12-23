@@ -212,7 +212,8 @@ fn render_html_hbox(node: WidgetNode, state: UIState, focus_class: text) -> text
         children_html = "{children_html}{render_html_widget(child, state)}"
     val flex_prop = node.get_prop("flex")
     var style = "display: flex; flex-direction: row; gap: 12px; min-width: 0; min-height: 0;"
-    if flex_prop != "" or node.id == "main_hbox":
+    # A row that keeps the size of its content has nothing to cut off but shadows.
+    if (flex_prop != "" and flex_prop != "none") or node.id == "main_hbox":
         style = "{style} overflow: hidden;"
     if flex_prop != "":
         style = "{style} flex: {flex_prop};"
@@ -356,14 +357,17 @@ fn render_html_statusbar(node: WidgetNode, state: UIState) -> text:
     val right_text = expand_template(node.get_prop("right"), state)
     return "<div class=\"widget-statusbar\" id=\"{node.id}\"><span class=\"status-left\">{left_text}</span><span class=\"status-right\">{right_text}</span></div>"
 
+# Inline colours in this file are theme tokens with the previous literal as the
+# fallback: a package that defines the token restyles the state, and one that
+# does not renders exactly as before (doc/05_design/theme_pro_four_config.md).
 fn html_input_focus_attrs(node_id: text, focus_class: text) -> text:
     if focus_class != "":
-        return " data-target-id=\"{node_id}\" data-focused=\"true\" style=\"border: 2px solid #38bdf8; outline: none;\""
+        return " data-target-id=\"{node_id}\" data-focused=\"true\" style=\"border: var(--ui-input-focused-border, 2px solid #38bdf8); outline: var(--ui-input-focused-outline, none);\""
     return " data-target-id=\"{node_id}\""
 
 fn render_html_input(node: WidgetNode, focus_class: text) -> text:
-    val placeholder = node.get_prop("placeholder")
-    val value = node.get_prop("value")
+    val placeholder = html_escape_core(node.get_prop("placeholder"))
+    val value = html_escape_core(node.get_prop("value"))
     val is_error = node.get_prop("error") == "true"
     val error_msg = node.get_prop("error_message")
     val is_readonly = node.get_prop("readonly") == "true"
@@ -404,6 +408,17 @@ fn render_html_tabs(node: WidgetNode, state: UIState, focus_class: text) -> text
 # =========================================================================
 # New HTML Widget Renderers
 # =========================================================================
+fn html_icon(icon: text) -> text:
+    """An icon name (home, file_manager) becomes an element the theme draws;
+    any other value (a symbol such as * or [ ]) is shown as it is."""
+    if icon.len() < 2 or icon[0:1] < "a" or icon[0:1] > "z":
+        return html_escape_core(icon)
+    for ch in icon:
+        val named = (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-"
+        if not named:
+            return html_escape_core(icon)
+    return "<span class=\"icon icon-{icon}\" data-icon=\"{icon}\" aria-hidden=\"true\"></span>"
+
 fn render_html_button(node: WidgetNode, focus_class: text) -> text:
     """Render a button as HTML."""
     val node_id = html_escape_core(node.id)
@@ -415,8 +430,12 @@ fn render_html_button(node: WidgetNode, focus_class: text) -> text:
     val click_count = html_escape_core(node.get_prop("click_count"))
     val disabled_attr = if disabled: " disabled" else: ""
     val active_class = if pressed: " active" else: ""
+    # `variant: primary` or `variant: danger` marks the one action that leads;
+    # themes style .widget-button.primary / .danger, others ignore the class.
+    val variant = node.get_prop("variant")
+    val variant_class = if variant == "primary": " primary" elif variant == "danger": " danger" else: ""
     val count_attr = if click_count != "": " data-click-count=\"{click_count}\"" else: ""
-    val pressed_style = if pressed: " style=\"background: #0284c7; color: #ffffff; border-color: #7dd3fc;\"" else: ""
+    val pressed_style = if pressed: " style=\"background: var(--ui-button-pressed-background, #0284c7); color: var(--ui-button-pressed-text, #ffffff); border-color: var(--ui-button-pressed-border, #7dd3fc);\"" else: ""
 
     var icon_html = ""
     var with_icon_class = ""
@@ -424,7 +443,7 @@ fn render_html_button(node: WidgetNode, focus_class: text) -> text:
         icon_html = "<span class=\"icon icon-{icon_id}\" data-icon=\"{icon_id}\"></span> "
         with_icon_class = " with-icon"
 
-    return "<button type=\"button\" class=\"widget-button{focus_class}{with_icon_class}{active_class}\" id=\"{node_id}\" data-action=\"{action}\"{count_attr}{pressed_style}{disabled_attr}>{icon_html}{label}</button>"
+    return "<button type=\"button\" class=\"widget-button{focus_class}{with_icon_class}{active_class}{variant_class}\" id=\"{node_id}\" data-action=\"{action}\"{count_attr}{pressed_style}{disabled_attr}>{icon_html}{label}</button>"
 
 fn render_html_checkbox(node: WidgetNode, focus_class: text) -> text:
     val label = node.get_prop("label")
@@ -483,18 +502,18 @@ fn render_html_dropdown(node: WidgetNode, focus_class: text) -> text:
         if is_open:
             val item_active = selected or idx == hov_idx
             val item_cls = if item_active: "widget-dropdown-item selected" else: "widget-dropdown-item"
-            val item_bg = if idx == hov_idx: "background: #0284c7; color: #ffffff;" elif selected: "background: #1e3a5f; color: #7dd3fc;" else: "background: transparent; color: #e2e8f0;"
-            popup_items_html = "{popup_items_html}<div class=\"{item_cls}\" id=\"{child.id}\" data-index=\"{idx}\" style=\"padding: 4px 8px; border-radius: 4px; font-size: 12px; {item_bg}\">{label}</div>"
+            val item_bg = if idx == hov_idx: "background: var(--ui-dropdown-item-hover-background, #0284c7); color: var(--ui-dropdown-item-hover-text, #ffffff);" elif selected: "background: var(--ui-dropdown-item-selected-background, #1e3a5f); color: var(--ui-dropdown-item-selected-text, #7dd3fc);" else: "background: transparent; color: var(--ui-dropdown-item-text, #e2e8f0);"
+            popup_items_html = "{popup_items_html}<div class=\"{item_cls}\" id=\"{child.id}\" data-index=\"{idx}\" style=\"padding: var(--ui-dropdown-item-padding, 4px 8px); border-radius: var(--ui-dropdown-item-radius, 4px); font-size: var(--ui-dropdown-item-font-size, 12px); {item_bg}\">{label}</div>"
         idx = idx + 1
     val open_attr = if is_open: " data-open=\"true\"" else: ""
     val select_html = "<select class=\"widget-dropdown{focus_class}\" id=\"{node.id}\"{open_attr}{disabled_attr}>{options_html}</select>"
     if is_open:
-        return "<div class=\"widget-dropdown-wrap\" id=\"{node.id}_wrap\" style=\"position: relative; display: inline-block;\">{select_html}<div class=\"widget-dropdown-popup\" id=\"{node.id}_popup\" style=\"position: absolute; left: 0; top: 100%; min-width: 140px; background: #0f172a; border: 1px solid #38bdf8; border-radius: 8px; padding: 4px; z-index: 200;\">{popup_items_html}</div></div>"
+        return "<div class=\"widget-dropdown-wrap\" id=\"{node.id}_wrap\" style=\"position: relative; display: inline-block;\">{select_html}<div class=\"widget-dropdown-popup\" id=\"{node.id}_popup\" style=\"position: absolute; left: 0; top: 100%; min-width: 140px; background: var(--ui-dropdown-popup-background, #0f172a); border: var(--ui-dropdown-popup-border, 1px solid #38bdf8); border-radius: var(--ui-dropdown-popup-radius, 8px); padding: var(--ui-dropdown-popup-padding, 4px); z-index: 200;\">{popup_items_html}</div></div>"
     return select_html
 
 fn render_html_textfield(node: WidgetNode, focus_class: text) -> text:
-    val value = node.get_prop("value")
-    val placeholder = node.get_prop("placeholder")
+    val value = html_escape_core(node.get_prop("value"))
+    val placeholder = html_escape_core(node.get_prop("placeholder"))
     val is_readonly = node.get_prop("readonly") == "true"
     val is_disabled = node.get_prop("disabled") == "true"
     val is_error = node.get_prop("error") == "true"
@@ -523,7 +542,7 @@ fn render_html_dialog(node: WidgetNode, state: UIState, focus_class: text) -> te
         val ww = html_int_or(node.get_prop("width"), 240)
         val wh = html_int_or(node.get_prop("height"), 140)
         val wz = html_int_or(node.get_prop("z_order"), 10)
-        return "<div class=\"widget-dialog widget-internal-window{focus_class}\" id=\"{node.id}\" data-internal-window=\"true\" style=\"position: fixed; left: {wx}px; top: {wy}px; width: {ww}px; height: {wh}px; z-index: {wz}; margin: 0; background: #162033; border: 1px solid #38bdf8; border-radius: 10px; overflow: hidden;\"><div class=\"dialog-title\" id=\"{node.id}_titlebar\" style=\"padding: 5px 10px; background: #1e3a5f; color: #f8fafc; font-weight: bold;\">{title}</div><div class=\"dialog-content\" style=\"padding: 8px 10px;\">{children_html}</div></div>"
+        return "<div class=\"widget-dialog widget-internal-window{focus_class}\" id=\"{node.id}\" data-internal-window=\"true\" style=\"position: fixed; left: {wx}px; top: {wy}px; width: {ww}px; height: {wh}px; z-index: {wz}; margin: 0; background: var(--ui-internal-window-background, #162033); border: var(--ui-internal-window-border, 1px solid #38bdf8); border-radius: var(--ui-internal-window-radius, 10px); overflow: hidden;\"><div class=\"dialog-title\" id=\"{node.id}_titlebar\" style=\"padding: var(--ui-internal-window-title-padding, 5px 10px); background: var(--ui-internal-window-title-background, #1e3a5f); color: var(--ui-internal-window-title-text, #f8fafc); font-weight: bold;\">{title}</div><div class=\"dialog-content\" style=\"padding: var(--ui-internal-window-content-padding, 8px 10px);\">{children_html}</div></div>"
     return "<div class=\"widget-dialog-overlay\"><div class=\"widget-dialog{focus_class}\" id=\"{node.id}\"><div class=\"dialog-title\">{title}</div><div class=\"dialog-content\">{children_html}</div></div></div>"
 
 pub fn render_html_tooltip(node: WidgetNode, focus_class: text) -> text:
@@ -551,8 +570,8 @@ fn render_html_scroll(node: WidgetNode, state: UIState, focus_class: text) -> te
 
 fn render_html_textarea(node: WidgetNode, focus_class: text) -> text:
     """Render a multi-line textarea."""
-    val value = node.get_prop("value")
-    val placeholder = node.get_prop("placeholder")
+    val value = html_escape_core(node.get_prop("value"))
+    val placeholder = html_escape_core(node.get_prop("placeholder"))
     val rows = node.get_prop("rows")
     val is_readonly = node.get_prop("readonly") == "true"
     val is_disabled = node.get_prop("disabled") == "true"
@@ -621,7 +640,7 @@ fn render_html_tab_bar(node: WidgetNode, state: UIState, focus_class: text) -> t
         if badge != "" and badge != "0":
             badge_html = "<span class=\"tab-bar-badge\">{badge}</span>"
         items_html = "{items_html}<div class=\"tab-bar-item{active_class}\" data-action=\"tab_{node.id}_{idx}\">"
-        items_html = "{items_html}<span class=\"tab-bar-icon\">{icon}{badge_html}</span>"
+        items_html = "{items_html}<span class=\"tab-bar-icon\">{html_icon(icon)}{badge_html}</span>"
         items_html = "{items_html}<span class=\"tab-bar-label\">{label}</span>"
         items_html = "{items_html}</div>"
         idx = idx + 1
@@ -685,8 +704,8 @@ fn render_html_segmented_control(node: WidgetNode, focus_class: text) -> text:
 
 fn render_html_search_bar(node: WidgetNode, focus_class: text) -> text:
     """Render an iOS-style search bar."""
-    val placeholder = node.get_prop("placeholder")
-    val value = node.get_prop("value")
+    val placeholder = html_escape_core(node.get_prop("placeholder"))
+    val value = html_escape_core(node.get_prop("value"))
     val show_cancel = node.get_prop("show_cancel")
 
     var html = "<div class=\"widget-search-bar{focus_class}\" id=\"{node.id}\">"
@@ -799,7 +818,7 @@ fn render_html_utility_rail(node: WidgetNode, focus_class: text) -> text:
     for child in node.children():
         val icon = child.get_prop("icon")
         val label = child.get_prop("label")
-        val display = if icon != "": icon else: label
+        val display = if icon != "": html_icon(icon) else: html_escape_core(label)
         val active_class = if idx == active_idx: " active" else: ""
         icons_html = "{icons_html}<div class=\"rail-icon{active_class}\" data-action=\"rail_{node.id}_{idx}\">{display}</div>"
         idx = idx + 1
@@ -832,7 +851,7 @@ fn render_html_empty_state(node: WidgetNode, focus_class: text) -> text:
     val title = node.get_prop("title")
     val subtitle = node.get_prop("subtitle")
     val icon = node.get_prop("icon")
-    val icon_html = if icon != "": "<div class=\"empty-icon\">{icon}</div>" else: ""
+    val icon_html = if icon != "": "<div class=\"empty-icon\">{html_icon(icon)}</div>" else: ""
     val sub_html = if subtitle != "": "<div class=\"empty-subtitle\">{subtitle}</div>" else: ""
     return "<div class=\"widget-empty-state{focus_class}\" id=\"{node.id}\">{icon_html}<div class=\"empty-title\">{title}</div>{sub_html}</div>"
 

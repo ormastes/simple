@@ -47,6 +47,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans, gradient_pixels_round_clip, gradient_layer_stack_over}
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_rrect_fill_aaa_corner_cells}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile}
+use std.gc_async_mut.gpu.engine2d.helpers.inset_shadow.{engine2d_inset_shadow, engine2d_inset_shadow_row}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{parse_box_shadow_layers}
 use std.common.math.special.{atan2_f64, sqrt_f64, sin_f64, cos_f64}
 export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{ClipRect, composite_over_base, web_effect_blend_pixel, web_effect_gradient_color, web_effect_lerp_channel, gradient_angle_sin_cos_q16, fb_radial_gradient_clip, BackgroundGradientLayer, fb_gradient_layer_clip, fb_gradient_layers_round_clip, _fb_blend_pixels, gradient_layer_tiled_pixels, _gradient_layer_kernel, background_gradient_box_rects, linear_gradient_line_q10, linear_gradient_line_q10_at_angle, BACKGROUND_GRADIENT_TILE_CAP, background_gradient_layers_paintable, background_gradient_clip_shape, _inset_radius, _gradient_layers_default_position, fb_gradient_layers_clip, radial_gradient_box_paintable, canvas_background_extent, canvas_gradient_source, _canvas_gradient_paintable, _fb_border_translucent, _border_style_disabled, text_decoration_rects, fb_glyph_thin_scaled_clip, fb_text_thin_scaled_clip_range, fb_text_thin_scaled_clip_range_adv, _TtfFaceEntry, _TtfGlyphBitmap, _TtfEdge, _TTF_BLOB_CACHE_LIMIT, _TTF_FACE_CACHE_LIMIT, _TTF_RESOLVE_CACHE_LIMIT, _TTF_GLYPH_DM_SIZE, _ttf_empty_cmap12, _ttf_empty_cmap4, _ttf_empty_glyph_bitmap, _ttf_floor_i32, _ttf_ceil_i32, _ttf_spec_has_bold, _ttf_spec_has_italic, _ttf_cmap_glyph, _ttf_hmtx_advance_px, _ttf_rasterize_glyph, WidgetChromeRects, widget_chrome_rects_concat, fb_widget_chrome_rects, widget_frame_rects, sparse_text_rects, fb_text_sparse_range, fb_px, WidgetChromeTextPixels, widget_chrome_text_fits, widget_chrome_text_active, fb_generated_widget_chrome_text, generated_widget_chrome_text_pixels, WidgetPaintFlags, compute_widget_paint_flags, is_text_flow_fixture, fb_text_flow_chrome_overlay, _fb_border_mitred, _fb_mitre_cut, _fb_text_px}
 export use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{bidi_cp_is_neutral, apply_text_transform_for_paint, reverse_text_for_paint, text_has_rtl_strong, bidi_visual_text_for_rtl, bidi_visual_text_for_style}
@@ -109,6 +111,10 @@ class PaintClipCache:
     # parent for in-flow boxes, its containing block for abspos / fixed boxes
     # (CSS 2.2 11.1.1), -1 for the viewport. Empty when has_node_clips is false.
     sources: [i32]
+    # The clips already hold every ancestor's overflow and the page bottom,
+    # seen through the CSS transforms (simple_web_paint_transform.spl): read
+    # them as they are, a walk over the laid-out boxes would undo that.
+    transformed: bool = false
 
 fn clip_intersect(c: ClipRect, x0: i32, y0: i32, x1: i32, y1: i32) -> ClipRect:
     var nx0 = c.x0
@@ -829,6 +835,7 @@ fn _paint_box_shadow_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32
         while li >= 0:
             val layer = layers[li]
             li = li - 1
+            # Inset layers lie over the background: _paint_inset_box_shadow_in_place.
             if layer.contains("inset"):
                 continue
             val layer_lower = layer.trim().lower()
@@ -870,6 +877,73 @@ fn _paint_box_shadow_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32
     if st.box_shadow_blur_px > 0:
         return _fb_soft_box_shadow_in_place(out, fbw, fbh, x + st.box_shadow_x_px, y + st.box_shadow_y_px, w, h, st.box_shadow_color, st.box_shadow_blur_px, st.box_shadow_alpha, clip)
     _fb_style_rounded_rect_opacity_clip_in_place(out, fbw, fbh, x + st.box_shadow_x_px, y + st.box_shadow_y_px, w, h, st, st.box_shadow_color, 100, clip)
+
+# Shadow coverage 0..255 rescaled to the 0..256 the row blend uses.
+fn _inset_cov256(cov: [i64]) -> [i32]:
+    var out: [i32] = []
+    for c in cov:  # cpu-lane-loop-ok: one shadow band row
+        out.push(((c * 256 + 127) / 255) as i32)
+    out
+
+# The inset layers of a node's box-shadow, last to first, over its background
+# and under its border (CSS Backgrounds 3, 6.1). (x, y, w, h) is the border
+# box, the rectangle the outer shadow is cast from. Only the shadow band is
+# visited, not the clear middle of the box.
+fn _paint_inset_box_shadow_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, w: i32, h: i32, st: Style, clip: ClipRect) -> [u32]:
+    if not st.box_shadow_raw.lower().contains("inset"):
+        return out
+    # The Draw IR lane reads the list with the same parser.
+    val parsed = parse_box_shadow_layers(st.box_shadow_raw, st.fg)
+    if not parsed.valid:
+        return out
+    val px = x + st.border_l
+    val py = y + st.border_t
+    val left = if clip.x0 > 0: clip.x0 else: 0
+    val top = if clip.y0 > 0: clip.y0 else: 0
+    val right = if clip.x1 < fbw: clip.x1 else: fbw
+    val bottom = if clip.y1 < fbh: clip.y1 else: fbh
+    var li = parsed.layers.len()
+    while li > 0:
+        li = li - 1
+        val layer = parsed.layers[li]
+        val alpha = ((layer.color_rgba >> 24) & 255u32) as i32
+        if layer.kind != "inset" or alpha == 0:
+            continue
+        val s = engine2d_inset_shadow(
+            x, y, w, h, [st.border_t, st.border_r, st.border_b, st.border_l],
+            [st.border_radius_tl_px, st.border_radius_tr_px, st.border_radius_br_px, st.border_radius_bl_px],
+            layer.offset_x_px, layer.offset_y_px, layer.blur_radius_px, layer.spread_radius_px)
+        val x0 = if left > px: left - px else: 0
+        val x1 = if right < px + s.width: right - px else: s.width
+        val y0 = if top > py: top - py else: 0
+        val y1 = if bottom < py + s.height: bottom - py else: s.height
+        if x1 <= x0:
+            continue
+        # Rows between the corners and the top / bottom bands are all alike.
+        val near = if s.clear_x0 < x1: s.clear_x0 else: x1
+        val far = if s.clear_x1 > x0: s.clear_x1 else: x0
+        val side_a = _inset_cov256(engine2d_inset_shadow_row(s, s.clear_y0, x0, near))
+        val side_b = _inset_cov256(engine2d_inset_shadow_row(s, s.clear_y0, far, x1))
+        # Columns between the corners share one coverage per row.
+        val f0 = if s.flat_x0 < x0: x0 elif s.flat_x0 > x1: x1 else: s.flat_x0
+        val f1 = if s.flat_x1 < f0: f0 elif s.flat_x1 > x1: x1 else: s.flat_x1
+        var row = y0
+        while row < y1:
+            val at = (py + row) * fbw + px
+            if row >= s.clear_y0 and row < s.clear_y1:
+                out = _blend_cov_row_in_place(out, at + x0, side_a, side_a.len() as i32, 256, alpha, layer.color_rgba)
+                out = _blend_cov_row_in_place(out, at + far, side_b, side_b.len() as i32, 256, alpha, layer.color_rgba)
+            else:
+                val cov_l = _inset_cov256(engine2d_inset_shadow_row(s, row, x0, f0))
+                out = _blend_cov_row_in_place(out, at + x0, cov_l, f0 - x0, 256, alpha, layer.color_rgba)
+                if f1 > f0:
+                    val one = _inset_cov256(engine2d_inset_shadow_row(s, row, f0, f0 + 1))
+                    val flat: [i32] = [one[0]; (f1 - f0) as i64]
+                    out = _blend_cov_row_in_place(out, at + f0, flat, f1 - f0, 256, alpha, layer.color_rgba)
+                val cov_r = _inset_cov256(engine2d_inset_shadow_row(s, row, f1, x1))
+                out = _blend_cov_row_in_place(out, at + f1, cov_r, x1 - f1, 256, alpha, layer.color_rgba)
+            row = row + 1
+    out
 
 fn paint_box_shadow(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, w: i32, h: i32, st: Style, clip: ClipRect) -> [u32]:
     var out = fb

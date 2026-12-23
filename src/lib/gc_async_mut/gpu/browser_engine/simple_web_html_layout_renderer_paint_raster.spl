@@ -15,7 +15,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_pr
     radial_gradient_box_paintable, canvas_background_extent,
     canvas_gradient_source, canvas_gradient_layers,
     background_gradient_layers_paintable, background_gradient_layers, fb_gradient_layers_clip,
-    _fb_rect_in_place, _fb_rect_clip_in_place, _paint_box_shadow_in_place,
+    _fb_rect_in_place, _fb_rect_clip_in_place, _paint_box_shadow_in_place, _paint_inset_box_shadow_in_place,
     _fb_style_background_opacity_clip_in_place, _fb_background_radial_stack_clip_in_place,
     _fb_border_sides_styled_clip_in_place, _fb_chrome_spans_clip_in_place,
     _fb_select_chevron_clip_in_place, _fb_textarea_grip_clip_in_place,
@@ -311,8 +311,6 @@ fn _raster_white_shadow_layer(layer: text) -> text:
         if white == "":
             return ""
         s = layer.substring(0, h + 1) + white + layer.substring(e, layer.byte_len())
-    if layer.contains("inset"):
-        return s
     val c = parse_color_any(s)
     if c == 0u32 or (c & 0x00FFFFFFu32) != 0x00FFFFFFu32 or shadow_layer_alpha(s) != shadow_layer_alpha(layer):
         return ""
@@ -474,13 +472,31 @@ fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i3
         return PaintClipCache(has_node_clips: false, default_clip: default_clip, clips: [], sources: [])
     val node_count = nodes.len()
     var clips: [ClipRect] = [default_clip; node_count]
+    val sources = clip_source_chain(nodes, styles)
+    var i = 0
+    # cpu-lane-loop-ok: single forward pass over the node list building each node's clip from its already-computed clip source (parent or containing block); this loop IS the bulk idiom that replaces a per-node ancestor walk, bound is node_count
+    while i < node_count:
+        val src = sources[i]
+        # The source's own clip, narrowed to its padding box when it clips.
+        if src >= 0:
+            var clip = clips[src]
+            val sst = styles[src]
+            if _clips_children(nodes[src], sst):
+                clip = clip_intersect(clip, bx[src] + sst.border_l, by[src] + sst.border_t, bx[src] + bw[src] - sst.border_r, by[src] + bh[src] - sst.border_b)
+            clips[i] = clip
+        i = i + 1
+    PaintClipCache(has_node_clips: true, default_clip: default_clip, clips: clips, sources: sources)
+
+# Per node, the box whose clip it inherits (`PaintClipCache.sources`).
+fn clip_source_chain(nodes: [HNode], styles: [Style]) -> [i32]:
+    val node_count = nodes.len()
     var sources: [i32] = [-1; node_count]
     # Nearest box (self included) that contains abspos descendants.
     var abs_cb: [i32] = [-1; node_count]
     # The same for fixed descendants: the nearest transformed box.
     var fixed_cb: [i32] = [-1; node_count]
     var i = 0
-    # cpu-lane-loop-ok: single forward pass over the node list building each node's clip from its already-computed clip source (parent or containing block); this loop IS the bulk idiom that replaces a per-node ancestor walk, bound is node_count
+    # cpu-lane-loop-ok: single forward pass carrying each node's containing blocks from its parent's; bound is node_count
     while i < node_count:
         val st = styles[i]
         val p = nodes[i].parent
@@ -498,15 +514,8 @@ fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i3
         if style_establishes_fixed_containing_block(st):
             fixed_cb[i] = i
         sources[i] = src
-        # The source's own clip, narrowed to its padding box when it clips.
-        if src >= 0:
-            var clip = clips[src]
-            val sst = styles[src]
-            if _clips_children(nodes[src], sst):
-                clip = clip_intersect(clip, bx[src] + sst.border_l, by[src] + sst.border_t, bx[src] + bw[src] - sst.border_r, by[src] + bh[src] - sst.border_b)
-            clips[i] = clip
         i = i + 1
-    PaintClipCache(has_node_clips: true, default_clip: default_clip, clips: clips, sources: sources)
+    sources
 
 fn paint_clip_at(cache: PaintClipCache, i: i32) -> ClipRect:
     if cache.has_node_clips:
@@ -1744,6 +1753,8 @@ fn _raster_paint_node_box_and_img(
                 out = _paint_box_shadow_outside_box(out, fbw, fbh, x, y, w, h, st, clip)
             if paint_bg:
                 out = _fb_style_background_opacity_clip_in_place(out, fbw, fbh, x, y, w, h, st, clip)
+            if paint_shadow:
+                out = _paint_inset_box_shadow_in_place(out, fbw, fbh, x, y, w, h, st, clip)
             if paint_border:
                 out = _paint_node_border(out, fbw, fbh, x, y, w, h, nd, st, clip)
             if paint_outline:

@@ -1,0 +1,79 @@
+# Splitting of one CSS selector list, the only splitter of the layout renderer:
+# the list of a rule and the lists inside `:is()`, `:where()`, `:not()`,
+# `:has()` and `An+B of S`.
+#
+# CSS has no length limit for a selector list. The list grows with its
+# entries; `cap` only guards against hostile input, logs once per process and
+# drops the entries past it, never the list. The text is still scanned to its
+# end, so a malformed tail makes the list invalid whatever its length.
+
+# Deepest `(` / `[` nesting of one selector list; a deeper list is invalid
+# (Chrome accepts more, no author style sheet comes near it).
+val CSS_SELECTOR_LIST_DEPTH_CAP: i32 = 32
+
+var _css_selector_list_cap_logged: bool = false
+
+# The trimmed entries of `list`, split on commas outside quotes, escapes,
+# parentheses and attribute brackets. [] when the list is invalid: an empty
+# entry, unbalanced delimiters, an open quote, or nesting past the depth cap.
+# reason: selector text in, selector texts out; `cap` is a plain entry count.
+# @allow(primitive_api)
+pub fn css_selector_list_split(list: text, cap: i32) -> [text]:
+    var entries: [text] = []
+    var dropped = 0
+    var paren_depth = 0
+    var bracket_depth = 0
+    var quote = ""
+    var start = 0
+    var i = 0
+    val list_len = list.byte_len()
+    while i < list_len:  # cpu-lane-loop-ok: one pass over ONE selector list at parse time; bound is that list's length
+        val ch = list.substring(i, i + 1)
+        if quote != "":
+            if ch == "\\":
+                i = i + 1
+            elif ch == quote:
+                quote = ""
+        elif ch == "\\":
+            i = i + 1
+        elif ch == "\"" or ch == "'":
+            quote = ch
+        elif ch == "(":
+            paren_depth = paren_depth + 1
+            if paren_depth + bracket_depth > CSS_SELECTOR_LIST_DEPTH_CAP:
+                return []
+        elif ch == "[":
+            bracket_depth = bracket_depth + 1
+            if paren_depth + bracket_depth > CSS_SELECTOR_LIST_DEPTH_CAP:
+                return []
+        elif ch == ")":
+            paren_depth = paren_depth - 1
+            if paren_depth < 0:
+                return []
+        elif ch == "]":
+            bracket_depth = bracket_depth - 1
+            if bracket_depth < 0:
+                return []
+        elif ch == "," and paren_depth == 0 and bracket_depth == 0:
+            val entry = list.substring(start, i).trim()
+            if entry.byte_len() == 0:
+                return []
+            if entries.len() < cap:
+                entries.push(entry)
+            else:
+                dropped = dropped + 1
+            start = i + 1
+        i = i + 1
+    if paren_depth != 0 or bracket_depth != 0 or quote != "":
+        return []
+    val tail = list.substring(start, list_len).trim()
+    if tail.byte_len() == 0:
+        return []
+    if entries.len() < cap:
+        entries.push(tail)
+    else:
+        dropped = dropped + 1
+    if dropped > 0 and not _css_selector_list_cap_logged:
+        _css_selector_list_cap_logged = true
+        print "[css-selector-list] list longer than {cap} entries: kept the first {cap}, dropped {dropped}"
+    entries

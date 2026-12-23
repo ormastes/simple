@@ -415,7 +415,51 @@ fn _dir_has_device_prop(style: [DrawIrStyleProp]) -> bool:
             return true
     false
 
+# `device-space` = "dx,dy,w,h,cx,cy,cw,ch": the command is finished in DEVICE px
+# already (a box or run under a CSS transform). Its x / y are CSS px, which the
+# compose stages may still translate; scaled, they move by (dx, dy) device px
+# and take the device size. The clip lies (cx, cy) device px from that CSS
+# origin, inside the CSS clip rect, which an embedding may have narrowed.
+# Points, advances and style props are not scaled again.
+fn _dir_finish_device_space(command: DrawIrCommand, k: i32) -> DrawIrCommand:
+    val f = _dir_device_ints(command.computed_style, "device-space")
+    var scaled = command
+    if f.len() != 8:
+        return scaled
+    scaled.x = _dir_scale_i32(command.x, k) + f[0]
+    scaled.y = _dir_scale_i32(command.y, k) + f[1]
+    scaled.width = f[2]
+    scaled.height = f[3]
+    var x0 = _dir_scale_i32(command.x, k) + f[4]
+    var y0 = _dir_scale_i32(command.y, k) + f[5]
+    var x1 = x0 + f[6]
+    var y1 = y0 + f[7]
+    if command.clip_rect.present:
+        val c = command.clip_rect
+        if _dir_scale_i32(c.x, k) > x0: x0 = _dir_scale_i32(c.x, k)
+        if _dir_scale_i32(c.y, k) > y0: y0 = _dir_scale_i32(c.y, k)
+        if _dir_scale_i32(c.x + c.width, k) < x1: x1 = _dir_scale_i32(c.x + c.width, k)
+        if _dir_scale_i32(c.y + c.height, k) < y1: y1 = _dir_scale_i32(c.y + c.height, k)
+    scaled.clip_rect = DrawIrRect(present: true, x: x0, y: y0,
+        width: if x1 > x0: x1 - x0 else: 0, height: if y1 > y0: y1 - y0 else: 0)
+    var style: [DrawIrStyleProp] = []
+    for prop in command.computed_style:
+        if prop.key == "css-opacity-group-nest":
+            style.push(DrawIrStyleProp(key: prop.key, value: _dir_scale_opacity_nest(prop.value, k)))
+        elif prop.key != "device-space":
+            style.push(prop)
+    scaled.computed_style = style
+    scaled
+
+# One command as the device pass scales it, for a producer that places it in
+# device px itself (`device-space`).
+@allow(primitive_api)  # same integer device scale k as draw_ir_composition_at_device_scale
+pub fn draw_ir_command_at_device_scale(command: DrawIrCommand, k: i32) -> DrawIrCommand:
+    if k <= 1: command else: _dir_scale_command(command, k)
+
 fn _dir_scale_command(command: DrawIrCommand, k: i32) -> DrawIrCommand:
+    if _dir_device_value(command.computed_style, "device-space") != "":
+        return _dir_finish_device_space(command, k)
     var scaled = command
     scaled.x = _dir_scale_i32(command.x, k) + _dir_device_x_offset(command.computed_style)
     val device_dy = _dir_device_y_offset(command.computed_style)
@@ -551,3 +595,4 @@ pub fn draw_ir_composition_at_device_scale(composition: DrawIrComposition, k: i3
     scaled
 
 export draw_ir_composition_at_device_scale
+export draw_ir_command_at_device_scale

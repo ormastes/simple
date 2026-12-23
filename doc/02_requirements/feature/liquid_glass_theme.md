@@ -29,6 +29,7 @@
   - *Then* the inner card resolves `14px` and a `4px`-padded compact control resolves `10px`, and squircle edge sampling produces anti-aliased transition coverage rather than $C^1$ circular arc steps.
 
 ### REQ-LIQUID-003 — O(1)/px 3-Pass Separable Sliding-Window Gaussian Blur (up to 36px)
+- **Status:** implemented by RW-8 of `doc/05_design/theme_pro_four_config.md`; verification pending. The realized radius limit is 135 px (`src/lib/common/ui/glass_blur_limits.spl`). The value is a CSS standard deviation, as in Chromium.
 - **Requirement:** Lift the hardcoded 4px CPU/DrawIR blur clamp in `theme_draw_ir_material.spl` (`cpu-blur-radius-bounded-to-4`) and `draw_ir_glass_material.spl` (`_glass_clamp(config.blur_radius, 0, 4)`), implementing an $O(1)\text{/pixel}$ 3-pass separable sliding-window Gaussian blur supporting `blur_radius` up to `36px` on CPU/SIMD and matching compute shader twins (`glass_material.comp` / `glass_material_v2.comp`).
 - **Acceptance Criteria:**
   - Requesting `backdrop_blur_px = 24` or `36` emits `backdrop-filter-realized-blur-radius-px` equal to `24` or `36` without `cpu-blur-radius-bounded-to-4`.

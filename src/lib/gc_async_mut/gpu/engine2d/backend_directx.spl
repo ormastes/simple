@@ -19,6 +19,7 @@ Usage:
     val pixels = b.read_pixels()
 """
 
+use std.common.ui.glass_blur_limits.{glass_blur_realized_px}
 use std.gc_async_mut.gpu.engine2d.backend.{
     RenderBackend,
     Engine2DExtended,
@@ -1371,22 +1372,27 @@ impl DirectXBackend:
         if rect_pixels <= 0 or rect_pixels > ENGINE2D_GLASS_MAX_WORK_PIXELS:
             self.last_error = "glass-device-work-budget-exceeded"
             return false
-        val blur: i32 = if config.blur_radius < 0: 0 elif config.blur_radius > 4: 4 else: config.blur_radius
-        val scratch_bytes = config.width.to_i64() * (config.height.to_i64() + 2 * blur.to_i64()) * 4
+        val blur: i32 = glass_blur_realized_px(config.blur_radius as i64)
+        # Blurred rect, then the rows the vertical pass reads.
+        val scratch_bytes = rect_pixels * 8
         if not self._ensure_scratch(scratch_bytes):
             return false
         self._flush_pending_rect_batch()
 
-        val h_gx = (config.width.to_i64() + 15) / 16
-        val h_gy = (config.height.to_i64() + 2 * blur.to_i64() + 15) / 16
-        val h_cbuf: [u32] = [
-            _i32_u32(self.w), _i32_u32(self.h),
-            _i32_u32(config.x), _i32_u32(config.y),
-            _i32_u32(config.width), _i32_u32(config.height),
-            _i32_u32(blur), 0u32
-        ]
-        if not self._append_cmd((DX_SLOT_GLASS_BLUR_H as u32) | DX_CMD_FLAG_AUX_UAV, 0, 0, h_gx, h_gy, h_cbuf):
-            return false
+        # Rows (framebuffer -> scratch), then columns (scratch -> scratch); one
+        # thread walks one line. Without blur the composite reads the
+        # framebuffer itself.
+        val passes: [i32] = if blur > 0: [1, 2] else: []
+        for mode in passes:  # cpu-lane-loop-ok: the two blur passes of one glass rect
+            val lines = if mode == 1: config.height.to_i64() else: config.width.to_i64()
+            val blur_cbuf: [u32] = [
+                _i32_u32(self.w), _i32_u32(self.h),
+                _i32_u32(config.x), _i32_u32(config.y),
+                _i32_u32(config.width), _i32_u32(config.height),
+                _i32_u32(blur), _i32_u32(mode)
+            ]
+            if not self._append_cmd((DX_SLOT_GLASS_BLUR_H as u32) | DX_CMD_FLAG_AUX_UAV, 0, 0, (lines + 255) / 256, 1, blur_cbuf):
+                return false
 
         val grad_en = if config.gradient_enabled: 1 else: 0
         val grad_layered = if config.gradient_layered_over_surface: 1 else: 0

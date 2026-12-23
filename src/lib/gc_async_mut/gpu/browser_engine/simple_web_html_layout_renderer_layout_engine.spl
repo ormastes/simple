@@ -28,7 +28,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli, is_google_logo_img}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set, style_transform_bounds_milli, inflow_unfolded_box_record}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set}
 fn _html_block_centering_applies(
     nodes: [HNode], styles: [Style], parent_i: i32, child_c: i32
 ) -> bool:
@@ -1460,8 +1460,6 @@ fn layout_with_style(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
     # block (normal flow, inline atomic, float, abspos, flex). One still
     # unresolved here (a table cell, which ignores max-width) is `none`.
     var st = style_with_resolved_percent_min_max(authored_st, 0, 0)
-    if st.size_fold_on and not st.size_fold_applied and not st.position_absolute and not st.position_fixed and not st.position_sticky:
-        g_lay_saw_inflow_size_fold = true
     if nodes[i].tag == "html" and viewport_h > 0:
         var html_st = authored_st
         if html_st.height_px < 0:
@@ -1695,105 +1693,6 @@ var g_lay_saw_marker: bool = false
 var g_lay_saw_button: bool = false
 var g_lay_saw_fixed_cb: bool = false
 var g_lay_saw_abs_or_fixed: bool = false
-var g_lay_saw_inflow_size_fold: bool = false
-
-fn _snap_milli_px_i64(milli: i64) -> i32:
-    val shifted = milli + 500
-    val q = if shifted >= 0: shifted / 1000 else: 0 - ((999 - shifted) / 1000)
-    q as i32
-
-# Post-layout visual scale / quarter-turn rotate pass for transformable in-flow
-# boxes (`st.size_fold_on and not st.size_fold_applied`). Runs after all flow
-# and containing-block placement is complete so siblings keep their unscaled CSS
-# layout positions while the box itself paints scaled/rotated about its
-# `transform-origin` (Chrome 159 / CSS Transforms 1 §3).
-fn inflow_transform_visual_pass(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex):
-    val n = nodes.len() as i32
-    val k = layout_device_scale()
-    val root_font_px = layout_root_font_px(nodes, styles)
-    var i = 0
-    while i < n:  # cpu-lane-loop-ok: one post-layout pass over nodes when g_lay_saw_inflow_size_fold is armed; bound is node_count
-        val st = styles[i]
-        if (
-            st.size_fold_on and not st.size_fold_applied and
-            not st.position_absolute and not st.position_fixed and not st.position_sticky and
-            st.display != "none" and nodes[i].tag != "#text" and
-            not (st.display == "inline" and not grid_item_is_replaced(nodes[i].tag))
-        ):
-            val bx0 = lay_bx_at(i)
-            val by0 = lay_by_at(i)
-            val bw0 = lay_bw_at(i)
-            val bh0 = lay_bh_at(i)
-            if bw0 > 0 and bh0 > 0:
-                inflow_unfolded_box_record(n, i, bx0, by0, bw0, bh0)
-                val err_x0 = box_line_start_err_at(i) as i64
-                val x0_milli = if k > 1:
-                    (bx0 as i64) * 1000 + ((box_device_dx_total(nodes, i) as i64) * 1000 + err_x0 * (k as i64)) / (k as i64)
-                else:
-                    (bx0 as i64) * 1000 + err_x0
-                val y0_milli = if k > 1:
-                    (by0 as i64) * 1000 + (box_device_top_inherited_milli(nodes, i) as i64) / (k as i64)
-                else:
-                    (by0 as i64) * 1000
-                var w0_milli: i64 = (bw0 as i64) * 1000
-                if st.width_px > 0 and (st.width_milli > 0 or st.pad_l_milli + st.pad_r_milli > 0):
-                    val base_outer_w = css_outer_width(nodes[i], st, st.width_px)
-                    if bw0 == base_outer_w or bw0 == base_outer_w + 1:
-                        val pad_w_frac = if st.border_box: 0 else: st.pad_l_milli + st.pad_r_milli
-                        val wm = if st.width_milli > 0: st.width_milli else: 0
-                        w0_milli = (base_outer_w as i64) * 1000 + (wm as i64) + (pad_w_frac as i64)
-                elif box_frac_w_at(i) != BOX_FRAC_W_UNSET:
-                    w0_milli = (bw0 as i64) * 1000 + (box_frac_w_at(i) as i64)
-                var h0_milli: i64 = (bh0 as i64) * 1000
-                val h_frac0 = style_height_frac_milli(st, root_font_px)
-                val pad_h_frac0 = if st.border_box: 0 else: st.pad_t_milli + st.pad_b_milli
-                if st.height_px > 0 and (h_frac0 > 0 or pad_h_frac0 > 0):
-                    val base_outer_h = css_outer_height(nodes[i], st, st.height_px)
-                    val total_h0 = (base_outer_h as i64) * 1000 + (h_frac0 as i64) + (pad_h_frac0 as i64)
-                    val approx_h0 = (total_h0 / 1000) as i32
-                    if bh0 == approx_h0 or bh0 == approx_h0 + 1:
-                        h0_milli = total_h0
-                val rel_bounds = style_transform_bounds_milli(st, w0_milli, h0_milli)
-                val x_min_milli = x0_milli + rel_bounds[0]
-                val x_max_milli = x0_milli + rel_bounds[1]
-                val y_min_milli = y0_milli + rel_bounds[2]
-                val y_max_milli = y0_milli + rel_bounds[3]
-                if k <= 1:
-                    val x_px = _snap_milli_px_i64(x_min_milli)
-                    val x1_px = _snap_milli_px_i64(x_max_milli)
-                    val y_px = _snap_milli_px_i64(y_min_milli)
-                    val y1_px = _snap_milli_px_i64(y_max_milli)
-                    val w_px = if x1_px > x_px: x1_px - x_px else: 0
-                    val h_px = if y1_px > y_px: y1_px - y_px else: 0
-                    if x_px != bx0 or y_px != by0:
-                        val _moved = offset_layout_subtree(child_index, i, x_px - bx0, y_px - by0, [], [])
-                    lay_set_bw(i, w_px)
-                    lay_set_bh(i, h_px)
-                    box_device_extra_w_record(n, i, 0)
-                else:
-                    val x_px = _snap_milli_px_i64(x_min_milli)
-                    val err_x = (x_min_milli - (x_px as i64) * 1000) as i32
-                    val span_w = if x_max_milli > x_min_milli: x_max_milli - x_min_milli else: 0
-                    val w_px = (span_w / 1000) as i32
-                    val w_frac = (span_w - (w_px as i64) * 1000) as i32
-                    val want_dx = box_device_top_px(err_x * k)
-                    val anc_dx = if nodes[i].parent >= 0: box_device_dx_total(nodes, nodes[i].parent as i32) else: 0
-                    box_device_dx_record(n, i, want_dx - anc_dx)
-                    box_device_extra_w_record(n, i, box_device_top_px((err_x + w_frac) * k) - want_dx)
-
-                    val y_px = _snap_milli_px_i64(y_min_milli)
-                    val err_y = (y_min_milli - (y_px as i64) * 1000) as i32
-                    val span_h = if y_max_milli > y_min_milli: y_max_milli - y_min_milli else: 0
-                    val h_px = (span_h / 1000) as i32
-                    val h_frac = (span_h - (h_px as i64) * 1000) as i32
-                    box_device_top_record(n, i, err_y)
-                    box_device_extra_h_record(n, i, box_device_top_px((err_y + h_frac) * k) - box_device_top_px(err_y * k))
-
-                    if x_px != bx0 or y_px != by0:
-                        val _moved = offset_layout_subtree(child_index, i, x_px - bx0, y_px - by0, [], [])
-                    lay_set_bw(i, w_px)
-                    lay_set_bh(i, h_px)
-        i = i + 1
 
 # @allow(primitive_api): internal sibling-module layout pass over flat i32 box coordinate arrays
 pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, x: i32, y: i32, w: i32, viewport_w: i32, viewport_h: i32, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32]) -> LayoutResult:
@@ -1821,7 +1720,6 @@ pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlCh
     g_lay_saw_button = false
     g_lay_saw_fixed_cb = false
     g_lay_saw_abs_or_fixed = false
-    g_lay_saw_inflow_size_fold = false
     lay_begin_pass(nodes.len() as i32, false, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths)
     val flow = layout_with_style(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, [], [], [], [], [], [], [], styles[i])
     if g_lay_saw_marker:
@@ -1844,8 +1742,6 @@ pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlCh
         val _fixed_sized = fixed_cb_percent_size_pass(nodes, styles, child_index, [], [])
     if g_lay_saw_abs_or_fixed:
         val _cb_moved = abspos_containing_block_pass(nodes, styles, child_index, [], [], [], [], viewport_w, viewport_h)
-    if g_lay_saw_inflow_size_fold:
-        inflow_transform_visual_pass(nodes, styles, child_index)
     lay_finish_result(flow.height, flow.trailing_margin_b, flow.leading_margin_t, flow.end_frac_milli, flow.end_frac_valid, flow.end_device_extra_h)
 
 # =========================================================================
@@ -2042,7 +1938,6 @@ fn layout_sparse_blocks(
     g_lay_saw_button = false
     g_lay_saw_fixed_cb = false
     g_lay_saw_abs_or_fixed = false
-    g_lay_saw_inflow_size_fold = false
     lay_begin_pass(
         n, true, retained.bx, retained.by, retained.bw, retained.bh,
         retained.wrap_starts, retained.wrap_ends, retained.intrinsic_widths
@@ -2611,8 +2506,6 @@ fn style_height_frac_milli(st: Style, root_font_px: i32) -> i32:
         return st.height_frac_milli
     if st.height_px > 0 and st.height_milli > 0:
         return st.height_milli
-    if st.size_fold_applied:
-        return 0
     authored_height_frac_milli(st, root_font_px)
 
 # LayoutUnit rest (milli px, 0..999) of a container's definite `height`: an
@@ -4520,8 +4413,6 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             if svg_exact_h > 0 and (replaced_h == svg_floor_h or replaced_h == svg_floor_h + 1):
                 replaced_h = svg_floor_h
                 replaced_frac_h = (svg_exact_h % 1000) as i32
-        elif st.size_fold_on and st.height_milli > 0:
-            replaced_frac_h = st.height_milli
         elif svg_exact_h > 0:
             replaced_frac_h = (svg_exact_h % 1000) as i32
         val unclamped_replaced_h = replaced_h
