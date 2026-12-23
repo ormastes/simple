@@ -1,0 +1,143 @@
+#!/bin/sh
+# Use an unpacked release package the way the install guide says: only bin/ on
+# PATH, from a user's own directory, with programs that import the library.
+#
+#   sh scripts/release/test-installed-package.shs --package <package.spk | unpacked dir>
+#   sh scripts/release/test-installed-package.shs --selftest
+#
+# Linux and macOS packages. Exit 0 PASS, 1 FAIL, 2 ERROR (nothing was checked).
+set -eu
+
+SELF=$0
+# The one accepted failure: doc/08_tracking/bug/released_compiler_unusable_in_user_git_project_2026-12-23.md
+KNOWN_NATIVE_STD='visibility-manifest-source-binding-invalid'
+# Seconds for one command.
+LIMIT=${SIMPLE_PACKAGE_TEST_TIMEOUT:-600}
+
+die() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
+
+make_project() {
+  mkdir -p "$1/src"
+  printf 'fn main() -> i64:\n    print "own ok"\n    0\n' > "$1/src/own.spl"
+  printf 'use std.common.ascii_pure.{is_ascii_text}\nfn main() -> i64:\n    if is_ascii_text("abc"):\n        print "std ok"\n    0\n' > "$1/src/main.spl"
+}
+
+# in_project <dir> <command...>: a clean environment, output in $work/log
+in_project() {
+  _dir=$1; shift
+  rc=0
+  (cd "$_dir" && env -i HOME="$work/home" TMPDIR="$work/tmp" LANG=C.UTF-8 \
+    PATH="$bin:$PATH" "$TIMEOUT" "$LIMIT" "$@") > "$work/log" 2>&1 || rc=$?
+}
+
+passed() { checks=$((checks + 1)); echo "ok      $1"; }
+failed() { checks=$((checks + 1)); failures=$((failures + 1)); echo "FAILED  $1 (exit $rc)"; tail -n 15 "$work/log" | sed 's/^/        /'; }
+
+expect_line() { # <label> <line>
+  if [ "$rc" -eq 0 ] && grep -Fxq "$2" "$work/log"; then passed "$1"; else failed "$1"; fi
+}
+
+native() { # <label> <source> <line> <accepted failure text or "">
+  rm -f "$work/git/my_app"
+  in_project "$work/git" simple native-build --entry "$2" --output ./my_app
+  if [ "$rc" -eq 0 ] && [ -x "$work/git/my_app" ]; then
+    in_project "$work/git" ./my_app
+    expect_line "$1" "$3"
+  elif [ "$rc" -ne 0 ] && [ -n "$4" ] && grep -Fq "$4" "$work/log"; then
+    checks=$((checks + 1)); known=$((known + 1)); echo "known   $1: $4"
+  else
+    failed "$1"
+  fi
+}
+
+test_package() {
+  TIMEOUT=$(command -v timeout || command -v gtimeout) || die "no timeout command"
+  command -v git >/dev/null 2>&1 || die "no git"
+  work=$(mktemp -d "${TMPDIR:-/tmp}/simple-installed-package.XXXXXX")
+  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  work=$(CDPATH= cd -- "$work" && pwd -P)
+  mkdir -p "$work/home" "$work/tmp" "$work/links"
+  if [ -d "$1" ]; then
+    bin=$(CDPATH= cd -- "$1/bin" && pwd -P) || die "no bin directory in $1"
+  elif [ -f "$1" ]; then
+    mkdir "$work/package"
+    tar -xzf "$1" -C "$work/package" || die "cannot unpack $1"
+    bin=$(CDPATH= cd -- "$work/package"/*/bin && pwd -P) || die "no bin directory in $1"
+  else
+    die "no such package: $1"
+  fi
+  [ -x "$bin/simple" ] || die "no bin/simple launcher in $1"
+
+  make_project "$work/plain"
+  make_project "$work/git"
+  (cd "$work/git" && git init -q && git add -A &&
+    git -c user.name=t -c user.email=t@example.invalid commit -qm project) || die "cannot make a Git project"
+  ln -s "$bin/simple" "$work/links/simple"
+
+  checks=0; failures=0; known=0
+  in_project "$work/plain" simple run src/main.spl
+  expect_line "run a library program in a plain directory" "std ok"
+  in_project "$work/git" simple run src/main.spl
+  expect_line "run a library program in a Git project" "std ok"
+  in_project "$work/plain" "$work/links/simple" run src/main.spl
+  expect_line "run through a link to the launcher" "std ok"
+  native "native-build as in the install guide, no library" src/own.spl "own ok" ""
+  native "native-build as in the install guide, with the library" src/main.spl "std ok" "$KNOWN_NATIVE_STD"
+
+  if [ "$failures" -eq 0 ]; then
+    echo "PASS — $checks check(s) on an installed package, $known known failure(s)"
+  else
+    echo "FAIL — $failures of $checks check(s) on an installed package failed, $known known failure(s)"
+    exit 1
+  fi
+}
+
+run_selftest() {
+  st=$(mktemp -d "${TMPDIR:-/tmp}/simple-installed-package-st.XXXXXX")
+  trap 'rm -rf "$st"' EXIT HUP INT TERM
+  here=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
+  mkdir -p "$st/simple-x/bin"
+  # Stand-in compiler: needs the asset root, and refuses native-build with the library.
+  cat > "$st/simple-x/bin/simple-runtime" <<'EOF'
+#!/bin/sh
+case "$1" in
+  run) [ -d "${SIMPLE_ASSET_ROOT:-/nowhere}/bin" ] || { echo "unresolved import"; exit 1; }; echo "std ok" ;;
+  native-build)
+    if grep -q 'use std' "$3"; then echo "NATIVE_STD_TEXT"; exit 1; fi
+    printf '#!/bin/sh\necho "own ok"\n' > "$5"; chmod +x "$5" ;;
+esac
+EOF
+  sed "s/NATIVE_STD_TEXT/$KNOWN_NATIVE_STD/" "$st/simple-x/bin/simple-runtime" > "$st/known"
+  cp "$st/simple-x/bin/simple-runtime" "$st/other"
+  chmod +x "$st/simple-x/bin/simple-runtime"
+  sh "$here/write-package-launcher.shs" "$st/simple-x/bin/simple" simple-runtime
+  n=0
+  want() { # <exit code> <text> <label>
+    got=0
+    out=$(sh "$SELF" --package "$st/$4" 2>&1) || got=$?
+    [ "$got" -eq "$1" ] && printf '%s\n' "$out" | grep -Fq -- "$2" || {
+      echo "SELFTEST FAIL: $3: exit $got, wanted $1 and '$2'" >&2; printf '%s\n' "$out" >&2; exit 1
+    }
+    n=$((n + 1))
+  }
+  cat "$st/known" > "$st/simple-x/bin/simple-runtime"
+  want 0 "PASS — 5 check(s) on an installed package, 1 known failure(s)" "good package" simple-x
+  tar -czf "$st/simple-x.spk" -C "$st" simple-x
+  want 0 "PASS — 5 check(s)" "good archive" simple-x.spk
+  cat "$st/other" > "$st/simple-x/bin/simple-runtime"
+  want 1 "FAILED  native-build as in the install guide, with the library" "another native-build failure" simple-x
+  cat "$st/known" > "$st/simple-x/bin/simple-runtime"
+  printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(dirname -- "$0")' 'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' \
+    'exec "$SCRIPT_DIR/simple-runtime" "$@"' > "$st/simple-x/bin/simple"
+  want 1 "FAILED  run through a link to the launcher" "launcher that does not follow links" simple-x
+  printf '%s\n' '#!/bin/sh' 'exec "$(dirname -- "$0")/simple-runtime" "$@"' > "$st/simple-x/bin/simple"
+  want 1 "FAILED  run a library program in a plain directory" "launcher without the asset root" simple-x
+  want 2 "ERROR — nothing was checked" "missing package" absent
+  echo "PASS — test-installed-package selftest ($n cases checked)"
+}
+
+case "${1:-}" in
+  --selftest) run_selftest ;;
+  --package) [ -n "${2:-}" ] || die "--package needs a value"; test_package "$2" ;;
+  *) echo "usage: $0 --package <spk|dir> | --selftest" >&2; exit 2 ;;
+esac
