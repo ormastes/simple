@@ -1,0 +1,75 @@
+#!/bin/sh
+# check-simpleos-repaint-memory.shs -- memory left behind by one repaint of the
+# SimpleOS desktop kernel. Run by hand; no gate calls it.
+#
+#   sh scripts/check/check-simpleos-repaint-memory.shs --elf <kernel.elf>
+#       the glass blur line calls rt_array_copy nowhere
+#   sh scripts/check/check-simpleos-repaint-memory.shs --log <serial.log> [--limit-mb 256]
+#       between two frames the live heap grows by no more than the limit. Needs a
+#       log of a 3840x2160 kernel built with the heap frame lines and without
+#       the collector, in which F11 is pressed. The first two frames build the
+#       desktop and are not counted.
+#
+# Why a check on the kernel: only the seed compiler makes these copies, so a
+# host test of the same source passes with and without the fault. See
+# doc/08_tracking/bug/seed_read_only_param_beside_written_array_copied_2026-12-23.md
+#
+# The last line is the verdict: PASS exit 0, FAIL exit 1, ERROR (nothing was
+# checked) exit 2.
+set -u
+ELF= LOG= LIMIT=256
+die() { echo "ERROR: $*"; exit 2; }
+while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case $1 in
+        --elf) ELF=$2 ;;
+        --log) LOG=$2 ;;
+        --limit-mb) LIMIT=$2 ;;
+        *) die "unknown option $1" ;;
+    esac
+    shift 2
+done
+[ -n "$ELF$LOG" ] || die "give --elf or --log"
+case $LIMIT in ''|*[!0-9]*) die "--limit-mb needs a whole number" ;; esac
+bad=0
+
+if [ -n "$ELF" ]; then
+    [ -r "$ELF" ] || die "cannot read $ELF"
+    NM=$(command -v llvm-nm || command -v nm) || die "no nm"
+    OD=$(command -v llvm-objdump || command -v objdump) || die "no objdump"
+    copy=$("$NM" "$ELF" | awk '$3 == "rt_array_copy" { sub(/^0+/, "", $1); print $1; exit }')
+    [ -n "$copy" ] || die "no symbol rt_array_copy in $ELF"
+    for f in _e2d_glass_blur_line; do
+        range=$("$NM" -n "$ELF" | awk -v f="blur_kernel__$f" '
+            hit && $1 != from { print "0x" from, "0x" $1; exit }
+            length($3) >= length(f) && substr($3, length($3) - length(f) + 1) == f { hit = 1; from = $1 }')
+        [ -n "$range" ] || die "no function $f in $ELF"
+        code=$("$OD" -d --no-show-raw-insn --start-address="${range% *}" --stop-address="${range#* }" "$ELF")
+        lines=$(printf '%s\n' "$code" | grep -c '^ *[0-9a-f][0-9a-f]*:')
+        [ "$lines" -gt 100 ] || die "only $lines instructions read for $f"
+        # The seed loads the address into a register and calls that, so look
+        # for the address as an operand, not for a call instruction.
+        n=$(printf '%s\n' "$code" | sed 's/^ *[0-9a-f]*://' | grep -Ec "(^|[^0-9a-f])(0x)?0*$copy([^0-9a-f]|\$)")
+        echo "$f: $n uses of rt_array_copy in $lines instructions"
+        [ "$n" -eq 0 ] || bad=1
+    done
+fi
+
+if [ -n "$LOG" ]; then
+    [ -r "$LOG" ] || die "cannot read $LOG"
+    ! grep -aq '\[heap\] collect reason' "$LOG" || die "the collector ran in this log"
+    out=$(awk -v limit="$LIMIT" '
+        /\[heap\] frame revision=/ && match($0, / live=[0-9]+/) {
+            v = substr($0, RSTART + 6, RLENGTH - 6) + 0
+            if (++n > 2 && v - p > max) max = v - p
+            p = v
+        }
+        END { printf "%d %d %d\n", n, max / 1000000, (max > limit * 1000000) }' "$LOG")
+    set -- $out
+    [ "$1" -gt 2 ] || die "only $1 frames in $LOG"
+    echo "largest growth between two frames: $2 MB, limit $LIMIT MB, $1 frames"
+    [ "$3" -eq 0 ] || bad=1
+fi
+
+[ "$bad" -eq 0 ] && { echo "PASS: repaint memory"; exit 0; }
+echo "FAIL: repaint memory"; exit 1
