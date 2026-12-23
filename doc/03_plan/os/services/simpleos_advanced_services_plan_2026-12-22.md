@@ -6,8 +6,8 @@ remote backends, terminal client. Target: production level, proven by tests in
 section 6.
 
 Bases read: `ormastes/simple` `release/1.0.0` `14a0779ff03` (worktree
-`/home/yoon/dev/simple-adv-lib`), `ormastes/simple-os` `main` `26466c0`
-(`/home/yoon/dev/simple-os-adv`). Paths below are relative to the repo named in
+`<simple-adv-lib>`), `ormastes/simple-os` `main` `26466c0`
+(`<simple-os-adv>`). Paths below are relative to the repo named in
 each row; `lib:` = simple, `os:` = simple-os.
 
 This file lives in `doc/03_plan/os/services/` because
@@ -537,13 +537,13 @@ trait TerminalTransport:                     # static contract for both link sta
 
 Common rules for every lane:
 
-- Inner loop: seed specs (`/home/yoon/dev/simple/bin/local/simple test <one spec>`),
+- Inner loop: seed specs (`bin/local/simple test <one spec>`),
   one run at a time, under an 8 GB cgroup.
 - Exit evidence: an rc.78 **native binary** talking to an independent peer.
   Recipe (cwd = lane worktree; the entry file must be under `test/`, `src/` or
   `examples/10_tooling/`): `SIMPLE_CACHE_SCOPE=<lane> SIMPLE_BOOTSTRAP=1
   systemd-run --user --scope -q -p MemoryMax=10G
-  /home/yoon/.cache/simple-rc78/x/bin/simple native-build --source src/lib
+  $HOME/.cache/simple-rc78/x/bin/simple native-build --source src/lib
   --entry-closure --entry <file> -o <out>` (cold build measured at 396 s,
   2.6 GB).
 - Interop drivers are `.shs` scripts next to the spec that owns them (not in
