@@ -196,14 +196,28 @@ fn _driver_source_has_rt_annotation(content: text) -> bool:
 pub fn driver_single_entry_needs_closure_v1(mode: CompileMode, cli_mode_text: text) -> bool:
     """Return true when a lone `.spl` entry must walk its transitive import closure.
 
-    Covers in-process `run` (`Interpret`), `check` (`Check`), and single-file
-    `jit_file` / `SIMPLE_JIT_STRICT=1` (`Jit` / `cli_mode_text == "jit"`).
+    When `cli_mode_text` is non-empty it takes precedence over `mode` (because
+    `driver_core_compile_options_default()` initializes `mode: CompileMode.Jit`
+    with `cli_mode_text: ""`).
     """
+    if cli_mode_text != "":
+        return (cli_mode_text == "interpret" or
+            cli_mode_text == "check" or
+            cli_mode_text == "jit")
     (mode == CompileMode.Interpret or
-        cli_mode_text == "interpret" or
         mode == CompileMode.Check or
-        mode == CompileMode.Jit or
-        cli_mode_text == "jit")
+        mode == CompileMode.Jit)
+
+pub fn driver_single_entry_uses_spec_prelude_v1(mode: CompileMode, cli_mode_text: text) -> bool:
+    """Return true when a lone `.spl` entry may receive the implicit spec prelude.
+
+    Only `interpret` and `check` routes inject `use std.spec.*`; JIT routes keep
+    the prelude empty so `*_spec.spl` files compiled as JIT `main()` are never
+    polluted.
+    """
+    if cli_mode_text != "":
+        return cli_mode_text == "interpret" or cli_mode_text == "check"
+    mode == CompileMode.Interpret or mode == CompileMode.Check
 
 impl CompilerDriver:
     # Positive manifests are authenticated policy inputs, not implicit compile
@@ -508,7 +522,13 @@ impl CompilerDriver:
                 driver_inputs[0]
             else:
                 ""
-        driver_set_spec_prelude_entry(interpret_single_entry)
+        val spec_prelude_entry = if (interpret_single_entry != "" and
+                driver_single_entry_uses_spec_prelude_v1(
+                    self.ctx.options.mode, self.ctx.options.cli_mode_text)):
+            interpret_single_entry
+        else:
+            ""
+        driver_set_spec_prelude_entry(spec_prelude_entry)
         val interpret_entry_closure = interpret_single_entry != ""
         val native_entry_env = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
         val native_entry_input = if native_entry_env != "": native_entry_env else: interpret_single_entry

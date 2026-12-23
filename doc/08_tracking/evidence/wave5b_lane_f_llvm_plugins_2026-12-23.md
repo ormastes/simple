@@ -48,17 +48,22 @@ Once the snapshot was committed, Stage-3b reproduced the exact historical `v1.0.
 2. `jit_file` sets `options.mode = CompileMode.Jit` (`src/compiler/80.driver/driver_api_compile_single.spl:50`).
 3. `src/compiler/80.driver/driver_source_pipeline_loading.spl:487-490` only enabled `interpret_entry_closure` (the transitive import closure walk) for `CompileMode.Interpret`, `cli_mode_text == "interpret"`, and `CompileMode.Check`, omitting `CompileMode.Jit` and `cli_mode_text == "jit"`. Consequently, single-file `jit_file` loaded only `1` source with zero transitive imports and failed phase 3 HIR lowering with `missing module surface` for every braced import.
 
-**Fix** (`src/compiler/80.driver/driver_source_pipeline_loading.spl`):
-- Extracted `pub fn driver_single_entry_needs_closure_v1(mode: CompileMode, cli_mode_text: text) -> bool` returning `true` for `Interpret`, `"interpret"`, `Check`, `Jit`, and `"jit"` (and `false` for `Aot` / other modes).
+**Fix (Wall 1 only)** (`src/compiler/80.driver/driver_source_pipeline_loading.spl`):
+- Extracted `pub fn driver_single_entry_needs_closure_v1(mode: CompileMode, cli_mode_text: text) -> bool` returning `true` for `interpret`, `check`, and `jit` (with non-empty `cli_mode_text` taking precedence over `mode` since `driver_core_compile_options_default()` defaults `mode` to `CompileMode.Jit` with `cli_mode_text: ""`).
+- Extracted `pub fn driver_single_entry_uses_spec_prelude_v1(mode: CompileMode, cli_mode_text: text) -> bool` returning `true` only for `interpret`/`check` (never `jit`/`aot`), gating `driver_set_spec_prelude_entry` so JIT `*_spec.spl` `main()` files are never polluted with `use std.spec.*`.
 - Updated `is_interpret_mode` to call `driver_single_entry_needs_closure_v1(self.ctx.options.mode, self.ctx.options.cli_mode_text)`.
 
 ## 4. Regression Spec Verification
 
-- Added `test/01_unit/compiler/driver/jit_single_entry_closure_spec.spl` (3 examples covering `Jit`, `"jit"`, `Interpret`, `"interpret"`, `Check`, `Aot`, and `"aot"`).
+- Added `test/01_unit/compiler/driver/jit_single_entry_closure_spec.spl` (4 examples covering `driver_single_entry_needs_closure_v1` including `cli_mode_text` precedence overrides `(Jit, "aot")`, `(Check, "aot")`, `(Aot, "check")`, and `driver_single_entry_uses_spec_prelude_v1` across `interpret`/`check`/`jit`/`aot`).
 - Executed on Windows `SEED` (`f9e2a738...`):
   `SIMPLE_LIB=<wt>/src simple.exe test test/01_unit/compiler/driver/jit_single_entry_closure_spec.spl --mode=interpreter`
-  -> exit `0`, **3 examples, 0 failures** (`outcome=OK`).
+  -> exit `0`, **4 examples, 0 failures** (`outcome=OK`).
 
-## 5. Why `verification_pending` (Not Closed Yet)
+## 5. Why `verification_pending` (Not Closed Yet — Remaining Downstream Walls)
 
-Per lane constraints (no heavy full-CLI LLVM compiles), the pure-Simple Stage-3 / P4 CLI binary has not yet been rebuilt with the `driver_source_pipeline_loading.spl` fix. Blocker `blk_w5b_lanef_rebuilt_p4_jit` tracks re-running both `llvm_lib_ssa_phi_nary_join_spec.spl` and `call_origin_plugins_spec.spl` on the rebuilt pure-Simple binary.
+This PR fixes **Wall 1** (Phase 1–3 single-entry JIT import closure / `missing module surface`). Two follow-up walls remain before both specs can pass on pure-Simple `SIMPLE_JIT_STRICT=1 SIMPLE_JIT_SPEC_ENTRY=1`:
+1. Downstream single-module strict-JIT checks reject multi-module closures (`src/compiler/80.driver/driver_pipeline_execution.spl:84-86`, `src/compiler/70.backend/backend/static_backend_cranelift_jit_lane.spl:29-35`).
+2. Pure-Simple has no `SIMPLE_JIT_SPEC_ENTRY=1` synthesizer (it currently exists only in the Rust seed at `src/compiler_rust/driver/src/exec_core.rs:1235`).
+
+Per lane constraints (no heavy full-CLI LLVM compiles), the pure-Simple Stage-3 / P4 CLI binary has not yet been rebuilt with the `driver_source_pipeline_loading.spl` fix. Blocker `blk_w5b_lanef_rebuilt_p4_jit` tracks both rebuilding with Wall 1 fixed and resolving the remaining downstream strict-JIT walls before re-running `llvm_lib_ssa_phi_nary_join_spec.spl` and `call_origin_plugins_spec.spl` on Windows x86_64.
