@@ -1,0 +1,163 @@
+# Checks the confined file access of ftpd on the real file system.
+#
+# Usage: files_check_main <directory prepared by files_check.shs>
+# Prints one line per item; exit 0 only when every item passed.
+
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.common.ftp.listing.{FtpListEntry, ftp_entry_kind_name}
+use std.nogc_async_mut.ftp.server_files.{FtpFiles, ftp_host_files}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.io.file_ops.{file_rename, file_exists, package_chmod}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.sffi.cli_args.{cli_get_args}
+
+class Tally:
+    checked: i64
+    failed: i64
+
+    me item(good: bool, name: text):
+        self.checked = self.checked + 1
+        if good:
+            print "ok   {name}"
+        else:
+            self.failed = self.failed + 1
+            print "FAIL {name}"
+
+fn refused(result: Result<i64, FsError>) -> bool:
+    result.is_err()
+
+fn traversal(result: Result<i64, FsError>) -> bool:
+    match result:
+        case Err(FsError.PathTraversal): true
+        case _: false
+
+fn read_file(files: FtpFiles, path: text, offset: i64) -> text:
+    val open_read = files.open_read
+    if open_read(path, offset).is_err():
+        return "(error)"
+    val read = files.read
+    val got = match read(4096):
+        case Ok(data): bytes_to_text(data)
+        case Err(_): "(read error)"
+    val abandon = files.abandon
+    abandon()
+    got
+
+fn put(files: FtpFiles, path: text, content: text, append: bool, finish: bool) -> bool:
+    val open_write = files.open_write
+    if open_write(path, append).is_err():
+        return false
+    val write = files.write
+    if write(text_to_bytes(content)).is_err():
+        return false
+    if finish:
+        val finish_write = files.finish_write
+        return finish_write(path).is_ok()
+    true
+
+fn listed(files: FtpFiles, path: text) -> text:
+    val list_open = files.list_open
+    if list_open(path).is_err():
+        return "(error)"
+    val list_next = files.list_next
+    var names: [text] = []
+    var more = true
+    while more:
+        match list_next(2):
+            case Ok(entries):
+                more = entries.len() > 0
+                for entry in entries:
+                    names.push("{entry.name}:{ftp_entry_kind_name(entry.kind)}:{entry.size}")
+            case Err(_): return "(read error)"
+    names.sort()
+    names.join(" ")
+
+fn check(base: text, tally: Tally):
+    val home = base + "/home"
+    val files = ftp_host_files(3, 77)
+    val open_home = files.open_home
+    val stat = files.stat
+    val mkdir = files.mkdir
+    val remove = files.remove
+    val rename = files.rename
+    val open_write = files.open_write
+    val open_read = files.open_read
+    val abandon = files.abandon
+    tally.item(open_home(base + "/nothing").is_err(), "a missing home is an error")
+    tally.item(open_home(home).is_ok(), "home opens")
+
+    tally.item(put(files, "/new.txt", "hello world", false, true) and file_read(home + "/new.txt") == "hello world", "upload is published")
+    tally.item(read_file(files, "/new.txt", 0) == "hello world", "read back")
+    tally.item(read_file(files, "/new.txt", 6) == "world", "read from an offset")
+    tally.item(refused(open_read("/new.txt", 12)), "offset past the end refused")
+    tally.item(put(files, "/new.txt", "!", true, true) and file_read(home + "/new.txt") == "hello world!", "append")
+    tally.item(put(files, "/new.txt", "short", false, true) and file_read(home + "/new.txt") == "short", "replace")
+    # 0600 below: the file must stay private when it is replaced, and before.
+    tally.item(package_chmod(home + "/new.txt", 384) == 0 and mode_of(files, "/new.txt") == 384, "file made private")
+    tally.item(put(files, "/new.txt", "short", false, true) and mode_of(files, "/new.txt") == 384, "a replaced file stays private")
+    tally.item(package_chmod(home + "/new.txt", 432) == 0 and put(files, "/new.txt", "short", false, true) and mode_of(files, "/new.txt") == 432, "and keeps 0660 whatever the umask")
+    tally.item(package_chmod(home + "/new.txt", 420) == 0 and put(files, "/new.txt", "short", false, false) and package_chmod(home + "/new.txt", 384) == 0 and
+        finish(files, "/new.txt") and mode_of(files, "/new.txt") == 384, "also when it became private during the upload")
+
+    tally.item(put(files, "/half.txt", "half", false, false), "unfinished upload")
+    tally.item(not file_exists(home + "/half.txt"), "unfinished upload has no name")
+    tally.item(not put(files, "/no/such/x", "x", false, true), "upload into a missing directory refused")
+    tally.item(listed(files, "/") == "in:link:{(base + "/outside").byte_len()} new.txt:file:5 pipe:other:0 sub:dir:{dir_size(files)}", "listing hides unfinished uploads: " + listed(files, "/"))
+    abandon()
+
+    tally.item(mkdir("/sub/deep").is_ok() and mkdir("/sub/deep").is_err(), "mkdir once")
+    tally.item(put(files, "/sub/deep/f", "f", false, true) and remove("/sub/deep", true).is_err(), "rmdir of a full directory refused")
+    tally.item(rename("/sub/deep/f", "/moved").is_ok() and file_read(home + "/moved") == "f", "rename across directories")
+    tally.item(remove("/moved", false).is_ok() and remove("/sub/deep", true).is_ok(), "remove")
+    tally.item(remove("/sub", false).is_err(), "a directory is not deleted as a file")
+
+    # `in` is a link to the directory outside the home.
+    tally.item(traversal(open_read("/in/secret.txt", 0)), "read through a link refused")
+    tally.item(traversal(open_write("/in/planted.txt", false)) and not file_exists(base + "/outside/planted.txt"), "write through a link refused")
+    tally.item(listed(files, "/in") == "(error)", "list through a link refused")
+    tally.item(mkdir("/in/d").is_err() and remove("/in/secret.txt", false).is_err() and rename("/in/secret.txt", "/got").is_err() and
+        rename("/new.txt", "/in/new.txt").is_err(), "mkdir, delete and rename through a link refused")
+    tally.item(rename("/in", "/leaf").is_ok() and open_read("/leaf", 0).is_err() and open_write("/leaf", true).is_err(), "a link as the file itself refused")
+    tally.item(put(files, "/leaf", "mine", false, true) and file_read(home + "/leaf") == "mine" and
+        file_read(base + "/outside/secret.txt") == "secret", "upload replaces the link, not its target")
+
+    # A directory exchanged during an upload: the held one still counts.
+    tally.item(put(files, "/sub/u.txt", "held", false, false), "upload starts in sub")
+    tally.item(file_rename(home + "/sub", home + "/old") and file_rename(base + "/link2", home + "/sub"), "sub becomes a link")
+    val finish_write = files.finish_write
+    tally.item(finish_write("/sub/u.txt").is_ok() and file_read(home + "/old/u.txt") == "held" and
+        not file_exists(base + "/outside/u.txt"), "upload stays in the held directory")
+    tally.item(open_read("/pipe", 0).is_err(), "a pipe is refused without waiting")
+    tally.item(open_read("/", 0).is_err() and remove("/", true).is_err() and rename("/", "/x").is_err(), "the home itself is not a file")
+    val close_home = files.close_home
+    close_home()
+    tally.item(stat("/new.txt").is_err(), "nothing is reachable after close")
+
+fn finish(files: FtpFiles, path: text) -> bool:
+    val finish_write = files.finish_write
+    finish_write(path).is_ok()
+
+fn mode_of(files: FtpFiles, path: text) -> i64:
+    val stat = files.stat
+    match stat(path):
+        case Ok(entry): entry.mode
+        case Err(_): -1
+
+fn dir_size(files: FtpFiles) -> i64:
+    val stat = files.stat
+    match stat("/sub"):
+        case Ok(entry): entry.size
+        case Err(_): -1
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 2:
+        print "usage: files_check_main <prepared directory>"
+        return 2
+    val tally = Tally(checked: 0, failed: 0)
+    check(args[1], tally)
+    if tally.failed == 0:
+        print "PASS — {tally.checked} item(s) checked"
+        return 0
+    print "FAIL — {tally.checked} item(s) checked, {tally.failed} failed"
+    1
