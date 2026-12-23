@@ -277,3 +277,24 @@ Each place becomes `skip(name, reason)` plus `return`, as above. After that the 
 | `test/03_system/os/qemu_x64_freestanding_deep_starts_with_spec.spl` | 1 |
 | `test/03_system/os/qemu_x64_freestanding_dynamic_text_char_code_at_spec.spl` | 1 |
 | `test/03_system/os/qemu_x64_freestanding_imported_class_spec.spl` | 1 |
+
+## GPU cases that printed the skip line themselves (2026-12-23)
+
+`gpu_lane_report_skip` printed a line that looks like a skip, and the case then asserted that the lane was skipped. The
+runner does not count such a line, so the case passed (probe: passed=1, skipped=0). 19 cases in 14 files now call `skip()`
+and return when the verdict of the probe is `skip`; a probe that skips on a host with the device fails, as before. The
+function is gone. `passed / failed / skipped` with the same seed and host; the other files find their device here:
+
+| spec | before | after |
+|---|---|---|
+| `test/03_system/acceptance/gpu_backend_portability_acceptance_spec.spl` | 4 / 1 / 0 | 4 / 0 / 1 |
+| `test/03_system/gpu_lane/metal_debug_session_conformance_spec.spl` | 2 / 0 / 0 | 1 / 0 / 1 |
+| `test/03_system/gpu_lane/metal_vm_executor_conformance_spec.spl` | 4 / 0 / 0 | 2 / 0 / 2 |
+
+The one failure before was "function `gpu_lane_report_skip` not found"; `metal_lane_session_spec.spl` had the same one
+(1 of 2 passed, now 2 of 2). The Vulkan specs fail now and then on this host with
+`skip:vulkan-instance-init-failed` or with wrong data. The old code calls that a failure too.
+
+Not converted, because the text is what the case checks: the routing case of `metal_vm_executor_conformance_spec.spl`,
+`metal_debug_session_spec.spl`, and the notebook specs vulkan_exec, cuda_exec and remote_exec_qemu_rv32, whose
+`lane_outcome_is_acceptable` accepts `skip:` and `blocked:`. The notebook specs still count a skipped lane as passed.
