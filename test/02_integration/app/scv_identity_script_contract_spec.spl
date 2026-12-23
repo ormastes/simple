@@ -1,0 +1,85 @@
+"""What a script may conclude from `scv snapshot` and from a file id.
+
+The guide is doc/07_guide/compiler/simple_cache_scv.md, section 1.1. The CLI
+prints the result of scv_snapshot_with_identity unchanged and exits 1 when it
+starts with ERROR, so the first line has to tell a recorded snapshot from one
+that was not.
+"""
+use std.spec.{describe, it, expect}
+use app.io.mod (dir_create, file_read, file_write)
+use compiler.driver.scv.store.{scv_init_repo}
+use compiler.driver.scv.file_history.{scv_snapshot_with_identity}
+use compiler.driver.scv.identity.{scv_identity_lookup_by_path, scv_identity_seq_path,
+    scv_identity_rows_path, scv_identity_edges_path}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val RECORDED = "ERROR snapshot: recorded, but not every file has an identity"
+
+fn new_root(tag: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val root = "{base}/scv-script-{tag}-{current_time_ms()}"
+    dir_create(root, true)
+    root
+
+fn snapshot(root: text) -> text:
+    val hints: [text] = []
+    scv_snapshot_with_identity(root, hints)
+
+fn write_meta(root: text, rows: text, edges: text, seq: text):
+    file_write(scv_identity_rows_path(root), rows)
+    file_write(scv_identity_edges_path(root), edges)
+    file_write(scv_identity_seq_path(root), seq)
+
+describe "scv snapshot result for scripts":
+    it "names a recorded snapshot in its first two lines when a file got no id":
+        val root = new_root("noid")
+        scv_init_repo(root)
+        file_write("{root}/one.txt", "one\n")
+        expect(snapshot(root).split("\n")[0].starts_with("snapshot ")).to_equal(true)
+        file_write(scv_identity_seq_path(root), "-5")
+        file_write("{root}/two.txt", "two\n")
+        val lines = snapshot(root).split("\n")
+        expect(lines[0]).to_equal(RECORDED)
+        expect(lines[1].starts_with("snapshot ")).to_equal(true)
+        expect(lines[1].split(" ").len()).to_equal(3)
+
+    it "does not say recorded when no snapshot was taken":
+        val root = new_root("norepo")
+        file_write("{root}/one.txt", "one\n")
+        val out = snapshot(root)
+        expect(out.starts_with("ERROR ")).to_equal(true)
+        expect(out.contains("recorded")).to_equal(false)
+        expect(out.contains("\nsnapshot ")).to_equal(false)
+
+describe "scv file ids after a restore of .scv/meta":
+    it "repeats an id when rows, edges and sequence all come from the older copy":
+        val root = new_root("restoreall")
+        scv_init_repo(root)
+        file_write("{root}/one.txt", "one\n")
+        snapshot(root)
+        val rows = file_read(scv_identity_rows_path(root))
+        val edges = file_read(scv_identity_edges_path(root))
+        val seq = file_read(scv_identity_seq_path(root))
+        file_write("{root}/two.txt", "two\n")
+        snapshot(root)
+        val given = scv_identity_lookup_by_path(root, "two.txt")
+        expect(given).to_equal("file_2")
+        write_meta(root, rows, edges, seq)
+        file_write("{root}/three.txt", "three\nother\n")
+        snapshot(root)
+        expect(scv_identity_lookup_by_path(root, "three.txt")).to_equal(given)
+
+    it "gives a new id when only the sequence comes from the older copy":
+        val root = new_root("restoreseq")
+        scv_init_repo(root)
+        file_write("{root}/one.txt", "one\n")
+        snapshot(root)
+        val seq = file_read(scv_identity_seq_path(root))
+        file_write("{root}/two.txt", "two\n")
+        snapshot(root)
+        file_write(scv_identity_seq_path(root), seq)
+        file_write("{root}/three.txt", "three\nother\n")
+        snapshot(root)
+        expect(scv_identity_lookup_by_path(root, "two.txt")).to_equal("file_2")
+        expect(scv_identity_lookup_by_path(root, "three.txt")).to_equal("file_3")
