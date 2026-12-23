@@ -13400,7 +13400,6 @@ class SimpleWindowManager {
         if (!el) continue;
         el.style.left = `${geo.x}px`;
         el.style.top = `${geo.y}px`;
-        if (geo.kind === 'drag' && !landed && phase !== 'cancel') continue;
         el.style.width = `${geo.w}px`;
         el.style.height = `${geo.h}px`;
       }
