@@ -611,18 +611,23 @@ impl HmInferContext:
         (name.starts_with("i") or name.starts_with("u") or name.starts_with("f")) and not name.ends_with("?")
 
     me result_coalesce_type(ok_type: HirType, default_type: HirType, at: Span) -> HirType:
-        """`result ?? d` gives the Ok payload or d, so its type is the payload
-        type (decision 25). The form hides the error value and is refused in the
-        end, as a bare `if val` on a Result is; a warning first."""
+        """`result ?? d` takes d for an Err and for an Ok without a value, so it
+        opens the Result and an optional payload (decision 25). The form hides
+        the error value; a warning now, refused later."""
         self.report_array_elem_message("[W-RESULT-COALESCE] `??` on a Result in function '{self.current_fn_name}' drops the error value; write `result.ok ?? d`, or match Ok/Err", at)
-        val payload = self.resolve(ok_type)
+        val ok_resolved = self.resolve(ok_type)
+        val payload = match ok_resolved.kind:
+            case Optional(inner): self.resolve(inner)
+            case _: ok_resolved
         val default_ = self.resolve(default_type)
-        # `r ?? None` on a plain payload is the payload as an optional.
-        val (left, right, result) = match (payload.kind, default_.kind):
-            case (Optional(_), _): (payload, default_, payload)
-            case (_, Optional(inner)): (payload, inner, default_)
-            case _: (payload, default_, payload)
-        match self.unify(left, right):
+        # An optional default keeps the value optional, as for `T? ?? T?`.
+        val default_value = match default_.kind:
+            case Optional(inner): inner
+            case _: default_
+        val result = match default_.kind:
+            case Optional(_): default_
+            case _: payload
+        match self.unify(payload, default_value):
             case Ok(_): self.resolve(result)
             case Err(e):
                 self.error(e)
