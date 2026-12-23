@@ -1,10 +1,11 @@
 #!/bin/sh
 # Build one guest probe with a self-hosted compiler, boot it in QEMU and compare
 # the serial lines. arm64 boots through AAVMF and limine, x86_64 through OVMF and
-# limine. arm32 and x86_32 have no firmware lane: they boot with -kernel, which is
-# not real-firmware evidence. No boot here is board evidence.
+# limine, riscv64 through OpenSBI. arm32, x86_32 and riscv32 have no firmware lane:
+# they boot with -kernel, which is not real-firmware evidence. No boot here is board
+# evidence.
 #
-# Usage: SIMPLE_BIN=<compiler> run.shs <arm64|x86_64|x86_32|arm32> <literal|text|codepoint|enums|flat|search>
+# Usage: SIMPLE_BIN=<compiler> run.shs <arm64|x86_64|x86_32|arm32|riscv64|riscv32> <literal|text|codepoint|enums|flat|search|structs>
 #   Optional: OUT_DIR, BOOT_SECONDS (600). Needs clang, ld.lld, llvm-objcopy, qemu, and
 #   the firmware tools of scripts/os/build-simpleos-aarch64-efi-esp.shs.
 # Last line: PASS (exit 0), FAIL (exit 1) or ERROR - nothing was checked (exit 2).
@@ -31,6 +32,7 @@ rm -f "$elf" "$obj" "$serial"
 # spl_start on x86_64. The probe is built from a copy that exports the name itself.
 simple() { # TARGET OUTPUT [arguments]
     target=$1 output=$2 entry=$here/$probe.spl; shift 2
+    [ ! -f "$here/${probe}_$arch.spl" ] || entry=$here/${probe}_$arch.spl
     # A clean environment: the test runner exports SIMPLE_BINARY, and the workers
     # of the compiler under test would run that compiler instead.
     if [ -n "${PROBE_SEED:-}" ]; then
@@ -41,8 +43,8 @@ simple() { # TARGET OUTPUT [arguments]
         seed="SIMPLE_BOOTSTRAP=1 SIMPLE_ALLOW_FREESTANDING_STUBS=1"
     else
         if [ -n "${PROBE_EXPORT_ENTRY:-}" ] && [ "$arch" = x86_64 ]; then
-            entry=build/os/boot_text_probe_$probe.spl
-            sed 's/^fn spl_start():/@export("C", name: "spl_start")\n&/' "$here/$probe.spl" >"$entry"
+            source=$entry entry=build/os/boot_text_probe_$probe.spl
+            sed 's/^fn spl_start():/@export("C", name: "spl_start")\n&/' "$source" >"$entry"
         fi
         set -- --backend llvm "$@"
         seed=
@@ -52,9 +54,9 @@ simple() { # TARGET OUTPUT [arguments]
         --timeout 1800 --entry "$entry" --target "$target" "$@" -o "$output" >"$log" 2>&1 ||
         error "compiler failed, see $log"
 }
-# The self-hosted compiler links 32-bit targets with its own small runtime, so
+# The self-hosted compiler links these targets with its own small runtime, so
 # the SimpleOS boot files are linked here.
-link32() { # CLANG_TARGET EMULATION "FLAGS" SOURCE...
+link_boot() { # CLANG_TARGET EMULATION "FLAGS" SOURCE...
     target=$1 emulation=$2 flags=$3; shift 3
     start=$(llvm-nm --defined-only "$obj" | awk '$3 ~ /[.]spl_start$/ { print $3 }')
     set -- "$@" --
@@ -101,15 +103,27 @@ case $arch in
             -drive "file=fat:rw:$esp/disk,format=raw,id=esp,if=none" -device virtio-blk-pci,drive=esp,bootindex=0 ;;
     x86_32)
         simple i686-unknown-none "$obj" --emit-object
-        link32 i686-unknown-none-elf elf_i386 '-march=i686 -mno-sse -mno-mmx -DSIMPLEOS_ARCH_X86_32=1' \
+        link_boot i686-unknown-none-elf elf_i386 '-march=i686 -mno-sse -mno-mmx -DSIMPLEOS_ARCH_X86_32=1' \
             crt0.s enter_user_first.s baremetal_stubs.c
         set -- qemu-system-i386 -m 128M -kernel "$elf" ;;
     arm32)
         simple armv7-unknown-none-eabihf "$obj" --emit-object
-        link32 armv7-unknown-none-eabihf armelf '-DSIMPLEOS_ARCH_ARM32=1' \
+        link_boot armv7-unknown-none-eabihf armelf '-DSIMPLEOS_ARCH_ARM32=1' \
             crt0.s baremetal_interrupt_control.S \
             baremetal_stubs.c
         set -- qemu-system-arm -machine virt -cpu cortex-a15 -m 128M -kernel "$elf" ;;
+    riscv64)
+        simple riscv64gc-unknown-none-elf "$obj" --emit-object
+        link_boot riscv64-unknown-elf elf64lriscv '-march=rv64gc -mabi=lp64d -mcmodel=medany -ffunction-sections -DSIMPLE_LLVM_CSTR_ABI=1 -DSIMPLE_RV64_EXTERNAL_CRT0=1' \
+            crt0.S boot_entry.c baremetal_stubs.c
+        bios=/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin
+        [ -f "$bios" ] || bios=$HOME/.cache/simple/storage/toolchains/qemu/root$bios
+        [ -f "$bios" ] || error "no OpenSBI firmware"
+        set -- qemu-system-riscv64 -machine virt -m 1024M -bios "$bios" -kernel "$elf" ;;
+    riscv32)
+        simple riscv32-unknown-none "$obj" --emit-object
+        link_boot riscv32-unknown-elf elf32lriscv '-march=rv32imac -mabi=ilp32 -ffunction-sections' baremetal_stubs.c
+        set -- qemu-system-riscv32 -machine virt -m 256M -bios none -kernel "$elf" ;;
     *) error "unknown architecture $arch" ;;
 esac
 # Stop when the guest is done: it would only hold the machine.
@@ -125,11 +139,13 @@ wait "$guest" || rc=$?
 [ -s "$serial" ] || error "no serial output, QEMU exit $rc, see $serial.qemu"
 # The probe lines are those between the boot banner and the end marker.
 want=$(wc -l <"$here/$probe.expected")
-tr -d '\r' <"$serial" | grep -B$((want - 1)) -xF '[probe] end' >"$serial.lines" || :
+tr -d '\r' <"$serial" | grep -a -B$((want - 1)) -xF '[probe] end' >"$serial.lines" || :
 if cmp -s "$serial.lines" "$here/$probe.expected"; then
     echo "PASS - $arch $probe: $want serial lines match"
 else
     diff "$here/$probe.expected" "$serial.lines" || :
+    # 124: the limit ended the guest. On a loaded host the boot loader may still be at work.
+    [ "$rc" -ne 124 ] || echo "The guest was stopped after ${BOOT_SECONDS:-600} s."
     echo "FAIL - $arch $probe: serial lines differ, see $serial"
     exit 1
 fi

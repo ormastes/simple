@@ -260,6 +260,8 @@ class SimpleWindowManager {
     this._shortcutSearchQuery = '';
     this._shortcutOverlayFeedbackTimer = 0;
     this._quickSettingLevels = { audio: 42, brightness: 68 };
+    this.windowGestureSupported = null;
+    this._windowGestureWarned = false;
 
     this._applyMotionPreference(options.motion || '');
     this._applyTransparencyPreference(options.transparency || '');
@@ -1121,8 +1123,16 @@ class SimpleWindowManager {
     }
 
     switch (frame.t) {
-      case 'capabilities':
-        // Server has greeted us. Send open_session or resume_session.
+      case 'capabilities': {
+        // Server has greeted us. Record whether it handles window_gesture
+        // frames so older servers fail visibly instead of silently dropping them.
+        const granted = frame.payload && Array.isArray(frame.payload.granted) ? frame.payload.granted : [];
+        this.windowGestureSupported = granted.includes('window_gesture');
+        this._windowGestureWarned = false;
+        if (!this.windowGestureSupported) {
+          console.error('[WM] server does not advertise window_gesture capability — window drag, resize, and snap disabled');
+        }
+        // Send open_session or resume_session.
         if (this._pendingResume) {
           this._send({
             t: 'resume_session', v: PROTOCOL_VERSION, s: this.sessionId, seq: null,
@@ -1138,6 +1148,7 @@ class SimpleWindowManager {
         }
         this._startAckTimer();
         break;
+      }
 
       case 'snapshot':
         if (!this.renderer) break;
@@ -1271,6 +1282,13 @@ class SimpleWindowManager {
   // window_gesture frame: raw pointer position plus the desktop size. The
   // gesture itself is Simple (wm_gesture_route.spl).
   _sendWindowGesture(kind, e, extra = {}) {
+    if (this.windowGestureSupported === false) {
+      if (!this._windowGestureWarned) {
+        this._windowGestureWarned = true;
+        console.error('[WM] ignoring window_gesture — server does not advertise window_gesture capability');
+      }
+      return;
+    }
     if (!this.desktop) return;
     const r = this.desktop.getBoundingClientRect();
     this._send({
