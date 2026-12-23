@@ -20,6 +20,9 @@ clang and run. An answer is the value as an i64, so 16777216 is the f32 sum of
 use std.spec.{describe, it, expect, step}
 use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
 use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use std.io_runtime.{file_read, host_os}
+use std.nogc_sync_mut.spec.{skip}
+use test.helpers.native_program_run.{native_program_output}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.core.parser.{parser_has_errors, parser_get_errors}
@@ -191,6 +194,21 @@ describe "a plain literal that enters an f32 slot is the f32 value":
         val shapes = "fn nc(g: f32) -> bool:\n    val d: Dict<text, f64> = \{\"k\": 0.1\}\n    val six: f64 = 0.6\n    val exact: f64 = 0.1\n    val r = (d.get(\"k\") ?? g) + g\n    val x = (d.get(\"k\") ?? g) * 1.0\n    r == six and x == exact\n\n" +
             "fn nd() -> bool:\n    val t: ((f32, i64), f32) = ((0.1, 1), 0.1)\n    val (a, b) = t\n    val (u, w) = a\n    u == 0.1\n\n"
         expect(fl_interpreted(FL_PRE + shapes, ["yes(nc(0.5))", "yes(nd())"])).to_equal("1 1")
+
+    it "joins an empty f32? with an f64 fallback to f64":
+        # Review 90, N3: `(o ?? d) * 1.0` with `o: f32?` and an f64 `d` was
+        # stamped f32 and lost the digits of `d` (decision 26: f32 with f64
+        # is f64). Beside an f32 fallback or a plain literal it stays f32.
+        val shapes = "fn ne(d: f64) -> bool:\n    val o: f32? = None\n    val exact: f64 = 0.1\n    ((o ?? d) * 1.0) == exact\n\n" +
+            "fn nf(g: f32) -> i64:\n    val o: f32? = None\n    ((o ?? g) + 1.0) as i64\n\n"
+        expect(fl_interpreted(FL_PRE + shapes, ["yes(ne(0.1))", "nf(16777216.0)"])).to_equal("1 16777216")
+
+    if host_os() != "linux":
+        skip("joins f32? with an f64 fallback and types a declared tuple part, native", "the link line uses Linux linker flags")
+    else:
+        it "joins f32? with an f64 fallback and types a declared tuple part, native":
+            # Optionals and tuples need the runtime: compiled, linked and run.
+            expect(native_program_output(file_read("test/fixtures/compiler/f32_literal/coalesce.spl"), "f32_literal_coalesce")).to_equal("coalesce 1 2 2\ntuple 11\n")
 
     it "and a dict of f64 stays exact":
         expect(fl_interpreted(FL_PRE + FL_SLOTS, ["yes(d64())"])).to_equal("1")
