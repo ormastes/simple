@@ -1,6 +1,6 @@
 # Native: insert into a `u8` array stores an eighth of a `u8` value
 
-**Status:** OPEN (P1), repaired in the source, not proven with a self-hosted binary
+**Status:** CLOSED (P1, 2026-12-23, fixed in MIR lowering)
 **Date:** 2026-12-23
 
 ```
@@ -34,7 +34,8 @@ and as a `list` for `for x in d`.
 `fold`, `first`, `last`, `get` and `pop`. A known `[u8]` uses `rt_bytes_u8_at`; a `list`, a `[T]` or an unknown element uses `rt_index_get`,
 which looks at the array; every other type keeps `rt_array_get`. `d[i]`, `for` and the array copy use it for `list` and `[T]`.
 
-`array_element_native_reads_spec` runs the table natively. Cost: a read `d[i]` on a `list` or `[T]` took 1.13 to 1.45 s for 10^8 reads
+`array_element_native_reads_spec` runs the table natively, `u8_array_insert_native_repro_spec` and
+`u8_array_element_methods_native_prevention_spec` (PR #19855) the insert and the methods. Not proven with a self-hosted binary. Cost: a read `d[i]` on a `list` or `[T]` took 1.13 to 1.45 s for 10^8 reads
 before and 1.74 to 3.00 s after, on a loaded host. Typed arrays are unchanged.
 
 Not covered: a `[u8]` accepted as `[i64]` (`native_u8_array_as_i64_array_reads_an_eighth_2026-12-23`) and the integer elements of a

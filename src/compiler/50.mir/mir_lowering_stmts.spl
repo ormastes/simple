@@ -1401,18 +1401,11 @@ impl MirLowering:
         Materializes a private per-binding copy with a synthesized counted
         loop (rt_array_len -> rt_array_new(len) -> per-index rt_array_get +
         rt_array_push), the EXACT same shape as lower_array_map/
-        lower_array_filter in method_calls_literals.spl -- NOT a call to
-        core_array_ops.spl's `rt_array_copy`, even though that helper exists
-        and does the equivalent memcpy in one call: this project's default
-        native-build link step compiles/links the hand-written C runtime
-        (src/runtime/runtime_native.c), not the pure-Simple `simple_core`
-        layer, and runtime_native.c implements rt_array_len/rt_array_new/
-        rt_array_get/rt_array_push but NOT rt_array_copy -- a first attempt
-        wiring a bare `rt_array_copy` call hit "undefined symbol:
-        rt_array_copy" at the ld.lld link step. Adding rt_array_copy to
-        runtime_native.c was avoided on purpose (repo hard rule: never wire
-        a new `extern fn rt_*` into a CLI-closure module here); the loop
-        form needs zero new runtime surface. Ordinary slot arrays preserve
+        lower_array_filter in method_calls_literals.spl. A `[u8]` source on a
+        hosted target is one `rt_array_copy` call instead, which keeps the
+        packed bytes packed; every hosted runtime defines it. Freestanding
+        and wasm runtimes do not all define it and keep the loop. Ordinary
+        slot arrays preserve
         each tagged element unchanged. Authoritatively typed u8 arrays use
         the existing typed getter and box each octet, since packed backing
         returns raw bytes rather than tagged words. This remains a SHALLOW array
@@ -1428,28 +1421,6 @@ impl MirLowering:
         the one case that actually needs it, per repo perf-review rules)."""
         if not init_is_place or not self.local_is_runtime_array(init_local):
             return None
-        val loop_ty = MirType.i64()
-
-        var b_len = self.builder
-        val len_call = b_len.emit_call(self.rt_array_len_operand(), [mir_operand_copy(init_local)], MirType.i64())
-        val len_local = len_call ?? b_len.new_temp(MirType.i64())
-        self.builder = b_len
-
-        # Pre-size the result at the source's exact length (unlike
-        # lower_array_map/filter, which start from an unknown-length 0-cap
-        # array since a map/filter result length isn't known up front) --
-        # a copy's length IS known up front, so allocate it once instead of
-        # growing via push reallocation.
-        var b_new = self.builder
-        val new_call = b_new.emit_call(MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_array_new"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: effective_type, is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(len_local)], effective_type)
-        val result_arr = new_call ?? b_new.new_temp(effective_type)
-        self.builder = b_new
-        self.runtime_array_locals[result_arr.id] = true
-        self.mark_runtime_value_local(result_arr.id)
-
         # `rt_array_get` returns stored words unchanged for ordinary arrays,
         # but packed byte arrays return a raw octet. Use the typed byte accessor
         # for an authoritative [u8] element type and re-box that octet before
@@ -1481,6 +1452,43 @@ impl MirLowering:
                 case MirTypeKind.Array(element_mir_type, _):
                     copy_is_u8_array = element_mir_type.kind == MirTypeKind.U8
                 case _: ()
+
+        # `rt_array_copy` keeps packed bytes packed; the loop below stores a word
+        # per element. Freestanding and wasm runtimes keep the loop.
+        val copies_bytes = copy_is_u8_array and self.packed_f64_lane_target_v1()
+        if copies_bytes:
+            var b_copy = self.builder
+            val copy_call = b_copy.emit_call(MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_copy"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [effective_type], return_type: effective_type, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(init_local)], effective_type)
+            val bytes_copy = copy_call ?? b_copy.new_temp(effective_type)
+            self.builder = b_copy
+            self.runtime_array_locals[bytes_copy.id] = true
+            self.mark_runtime_value_local(bytes_copy.id)
+            return Some(self.finish_array_copy_v1(init_local, bytes_copy))
+
+        val loop_ty = MirType.i64()
+
+        var b_len = self.builder
+        val len_call = b_len.emit_call(self.rt_array_len_operand(), [mir_operand_copy(init_local)], MirType.i64())
+        val len_local = len_call ?? b_len.new_temp(MirType.i64())
+        self.builder = b_len
+
+        # Pre-size the result at the source's exact length (unlike
+        # lower_array_map/filter, which start from an unknown-length 0-cap
+        # array since a map/filter result length isn't known up front) --
+        # a copy's length IS known up front, so allocate it once instead of
+        # growing via push reallocation.
+        var b_new = self.builder
+        val new_call = b_new.emit_call(MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: effective_type, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(len_local)], effective_type)
+        val result_arr = new_call ?? b_new.new_temp(effective_type)
+        self.builder = b_new
+        self.runtime_array_locals[result_arr.id] = true
+        self.mark_runtime_value_local(result_arr.id)
 
         var b_init = self.builder
         val counter = b_init.new_local(None, loop_ty, LocalKind.Var)
@@ -1560,6 +1568,10 @@ impl MirLowering:
         b_exit.switch_to_block(exit_block)
         self.builder = b_exit
 
+        Some(self.finish_array_copy_v1(init_local, result_arr))
+
+    me finish_array_copy_v1(init_local: LocalId, result_arr: LocalId) -> LocalId:
+        """Carry the source array's recorded facts over to its private copy."""
         if self.nil_locals.contains(init_local.id):
             self.nil_locals[result_arr.id] = true
         # Keep HirType inside MirLowering's aligned metadata arrays. Passing
@@ -1571,7 +1583,7 @@ impl MirLowering:
             val ael_name = ael_sym ?? ""
             if ael_name != "":
                 self.array_element_struct_syms[result_arr.id] = ael_name
-        Some(result_arr)
+        result_arr
 
     me array_move_ctor_tables(body: HirBlock) -> ArrayMoveCtorTables:
         """Constructor tables for mir_array_move.spl: only symbols whose

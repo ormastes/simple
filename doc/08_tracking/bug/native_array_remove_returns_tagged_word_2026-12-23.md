@@ -27,6 +27,10 @@ A `[char]` slot holds a text handle, because a character literal is still a text
 Ownership: 600,000 removes each on `[text]`, `[[i64]]` and `[class]`, result kept, passed on and dropped, give the right sums and
 leave the right array, at the default and with `SIMPLE_NATIVE_TEXT_RC=3`, also when freed memory is overwritten
 (`MALLOC_PERTURB_`). Nothing is freed twice. A removed element is not released with `SIMPLE_NATIVE_TEXT_RC=3`: 200,000 rounds on
-`[text]` grow by 12,159 pages, by 12,158 before the repair, while the same loop with `pop` grows by 27.
+`[text]` grow by 12,159 pages, by 12,158 before the repair, while the same loop with `pop` grows by 27: row `native_array_remove_leaks_element_rc3_2026-12-23`.
 
 Not covered: an index out of range (`native_array_remove_out_of_range_gives_zero_2026-12-23`).
+
+Joined with `native_array_remove_result_is_raw_word_2026-12-23` (PR #19855), which measured the same fault on another tree: 1600 for an
+i64 and for a u8 of 200, an address for a text and an f64. Its program is
+`test/fixtures/repro/rel100_p3p4_sdk/native_array_remove_result.spl`. `remove(i)` has the type `T`, like an index read, not `T?` like `pop`.

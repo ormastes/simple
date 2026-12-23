@@ -34,6 +34,7 @@
 # the built-in vector/bitmap renderers for unsupported glyphs.
 
 use std.nogc_sync_mut.sffi.io.{file_exists, file_read_bytes}
+use std.io_runtime.{cwd}
 use std.common.encoding.sfnt.{font_runtime_ttf_default_supported, font_runtime_unmanaged_sfnt_supported, sfnt_face_blob, font_face_spec_path, font_face_spec_index, font_unmanaged_face_identity}
 use std.common.encoding.sfnt_glyf.{SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_glyf_void_transport_probe, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_blob_glyph_exists}
 use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_candidate_for_path, validate_selected_font_asset_host, load_selected_font_file, selected_font_asset_identity_for_path}
@@ -92,6 +93,44 @@ fn _pure_simple_font_generation_for_identity(identity: text) -> i64:
     _pure_simple_font_identities.push(identity)
     _pure_simple_font_generations.push(next_gen)
     next_gen
+
+# The working directory, then the provider paths found absent from it. A face
+# switch asks every candidate path again (15 of them), and a failed open of a
+# missing library costs about 0.8 ms on Windows: 12 ms per switch, 725 ms of a
+# 1 s 8K text frame with 61 switches. The candidates are relative, so a miss
+# holds for one working directory only: after a chdir the list starts over. A
+# file that exists but does not open (locked, half written) is not recorded and
+# is tried again. A provider installed after the miss is picked up by the next
+# process. Replaced whole, never edited in place: a lost update costs one
+# repeated open.
+var _font_provider_absent: [text] = []
+var _font_provider_failed_opens: i64 = 0
+
+# reason: diagnostic event count read by the face-switch cost spec
+# @allow(primitive_api)
+pub fn font_provider_failed_opens() -> i64:
+    """Native font provider opens that failed in this process."""
+    _font_provider_failed_opens
+
+fn _font_provider_open(dylib_path: text) -> i64:
+    val directory = cwd()
+    val absent = _font_provider_absent
+    val same_directory = absent.len() > 0 and absent[0] == directory
+    if same_directory:
+        var i: i64 = 1
+        while i < absent.len():
+            if absent[i] == dylib_path:
+                return 0
+            i = i + 1
+    val h = unsafe(capabilities: [ffi]):
+        spl_dlopen(dylib_path)
+    if h > 0:
+        return h
+    _font_provider_failed_opens = _font_provider_failed_opens + 1
+    if not file_exists(dylib_path):
+        val known = if same_directory: absent else: [directory]
+        _font_provider_absent = known + [dylib_path]
+    h
 
 fn _fonts_is_pure_hir_interpreter() -> bool:
     unsafe(capabilities: [ffi]):
@@ -382,8 +421,7 @@ impl FontRasterizer:
             return FontRasterizer.invalid()
         if _fonts_is_pure_hir_interpreter():
             return FontRasterizer.invalid()
-        val h = unsafe(capabilities: [ffi]):
-            spl_dlopen(dylib_path)
+        val h = _font_provider_open(dylib_path)
         if h <= 0:
             return FontRasterizer.invalid()
         val selected = selected_font_asset_candidate_for_path(ttf_path)
