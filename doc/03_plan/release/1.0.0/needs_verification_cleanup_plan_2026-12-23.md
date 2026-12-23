@@ -12,7 +12,7 @@ Host facts used (thor, linux aarch64, 122 GB): QEMU 8.2.2 with `qemu-img` and `x
 
 | Group | Rows | Missing condition | Exit |
 |---|---|---|---|
-| NOT-LANDED | 17 | The fix or a decision is missing; there is nothing to verify | Reopen (6), owner sets the status (8), or lane work (3); see below |
+| NOT-LANDED | 17 | The fix or a decision is missing; there is nothing to verify | Reopen (14) or lane work (3); see below |
 | S2-REPRO | 4 | One small run on an existing Stage 2 | Run now (2 rows), close or reopen |
 | FREEBSD | 3 | FreeBSD guest under QEMU | Smoke run on thor serves 2 rows; 1 needs an in-guest Stage 2 |
 | S2-BUILD | 5 | One instrumented full Stage 2 build | Receipts from the one build |
@@ -27,7 +27,7 @@ Host facts used (thor, linux aarch64, 122 GB): QEMU 8.2.2 with `qemu-img` and `x
 | IN-FLIGHT | 3 | Another session's open PR edits the shard | Do not touch; recount after merge |
 
 ### NOT-LANDED (17)
-These rows say "pending verification" but the shard itself says code or a decision is missing. Most have owner decisions of 2026-12-23 in `doc/08_tracking/evidence/rel100_c21f_open_row_decisions_2026-12-23.md`.
+These rows say "pending verification" but the shard itself says code or a decision is missing. Several have a design decision of 2026-12-23 in `doc/08_tracking/evidence/rel100_c21f_open_row_decisions_2026-12-23.md`. A Fable agent wrote those decisions; the project owner has not confirmed them.
 - `BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210`
 - `cuda_session_unconfirmed_retirement_owner_2026-12-22`
 - `doctest_surfaces_registered_but_not_executed_2026-09-19`
@@ -46,9 +46,9 @@ These rows say "pending verification" but the shard itself says code or a decisi
 - `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`
 - `trace_seed_interp_refuses_owned_process_v3_2026-11-06`
 
-Three kinds, with different exits:
+Two exits, reopen (first two kinds) and lane work (third kind):
 - A failure is recorded in the shard, so the lane rule allows a reopen: `BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210`, `doctest_surfaces_registered_but_not_executed_2026-09-19`, `jit_caret_392_unregistered_externs_hybrid_splice_2026-11-13`, `mir_runtime_call_origin_ambiguity_2026-07-17`, `native_cache_mir_fingerprint_prerequisite_blocked_2026-08-02`, `seed_live_scope_object_retention_2026-12-11`.
-- The owner decided the work is after 1.0.0, or the code is not written; the owner sets the status (open, or split: close the verified part and file the rest): `pure_simple_returned_object_scope_parity_2026-12-11`, `smf_interpret_cache_never_admits_default_writer_rows_2026-12-12`, `prelude_builtins_rebindable_by_transitive_import_2026-08-10`, `pure_parser_const_generic_params_no_hir_typecheck_2026_12_11`, `pure_simple_ctype_perf_gap_2026-05-18`, `sffi_authority_census_ambient_call_gap_2026-08-24`, `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`, `trace_seed_interp_refuses_owned_process_v3_2026-11-06`.
+- The code is not written, so the row is reopened with the missing work named. Whether that work belongs in 1.0.0 is for the owner to decide; reopening does not decide it: `pure_simple_returned_object_scope_parity_2026-12-11`, `smf_interpret_cache_never_admits_default_writer_rows_2026-12-12`, `prelude_builtins_rebindable_by_transitive_import_2026-08-10`, `pure_parser_const_generic_params_no_hir_typecheck_2026_12_11`, `pure_simple_ctype_perf_gap_2026-05-18`, `sffi_authority_census_ambient_call_gap_2026-08-24`, `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`, `trace_seed_interp_refuses_owned_process_v3_2026-11-06`.
 - A spec, a criterion or a review is missing; this is lane work, not a reopen: `non_discriminating_spec_family_2026-08-08`, `seed_array_option_local_memory_growth_2026-12-11`, `cuda_session_unconfirmed_retirement_owner_2026-12-22`.
 
 Called out:
@@ -201,7 +201,7 @@ No row was placed in NOT-LANDED or in a build group on an ancestry result. NOT-L
 
 ## Order
 
-1. Now, no new build: the two S2-REPRO runs, one FreeBSD smoke run, the seed rerun of the trace spec, one long `stage2-w9 run` of a spec, the 6 reopens, and the owner's word on 8 NOT-LANDED and 2 REWORD rows.
+1. Now, no new build: the two S2-REPRO runs, one FreeBSD smoke run, the seed rerun of the trace spec, one long `stage2-w9 run` of a spec, the 14 reopens, and the owner's word on the 2 REWORD rows.
 2. One serial slot, announced to the peer session: the instrumented Stage 2 build, then the bootstrap checks, then the Stage 3 replay with the binary it made. Reuse the Stage 2 matrix run for `922ec935bda` if it recorded the items below.
 3. When a Linux full CLI is deployed from that line: the LINUX-FULL-CLI batch (20 rows, the largest single unlock on this host).
 4. Hand the WINDOWS and MACOS lists to the sessions that have those hosts.
@@ -225,7 +225,7 @@ Existing gates only: `check-bug-close-evidence.shs`, `check-bug-status-consisten
 
 1. A row is pending verification only if its fix is merged on the release line. A row whose code or decision is missing is not moved to pending in the first place.
 2. A pending row has at least one acceptance row, and each blocker names a host, a command and the criterion it serves.
-3. Record the commit a binary was built from. A binary is evidence only if it contains the fix. Commit `7a26d97c111` squashed the history before 2026-12-18, so most fix ids cited in shards fail `git merge-base --is-ancestor` although their content landed. A failed ancestry check proves nothing: look the id up in `~/.cache/vpclean-20261223/sha_map.tsv`, or check the content with `git show <binary commit>:<file>`. A fix whose content is absent from the release tip is a finding to report.
+3. Record the commit a binary was built from. A binary is evidence only if it contains the fix. Commit `7a26d97c111` squashed the history before 2026-12-18, so most fix ids cited in shards fail `git merge-base --is-ancestor` although their content landed. A failed ancestry check proves nothing: find the landed commit by author date and subject, or check the content with `git show <binary commit>:<file>`. A fix whose content is absent from the release tip is a finding to report.
 4. A blocker that names a tool, a PR or a host is checked again at each census; one that names a closed PR or a tool that is now present is removed.
 5. Each wave ends with a count. A lane that adds a pending row names the run that will clear it.
 6. Before editing a shard, look for open PRs that touch it: three sessions wrote to rows of this plan today.
