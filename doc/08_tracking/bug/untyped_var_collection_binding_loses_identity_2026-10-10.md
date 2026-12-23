@@ -1,5 +1,7 @@
 # Untyped `var`/param collection bindings lose runtime collection identity (2026-10-10)
 
+**Status:** open (P2). Seen again on 2026-12-23 on the admitted Stage 2 (source `eefba6a212f`); see the end.
+
 Phase-2 matrix follow-up to
 `doc/08_tracking/bug/phase2_matrix_strict_stage2_error_family_2026-10-09.md`
 (#2784 landed the missing text-builtin names; this is the next class down).
@@ -68,3 +70,11 @@ correctly (verified under both the strict stage-2 compiler and the seed):
 - Repro probes: build/matrix-probes/p17_emptylist.spl, p18_varval.spl,
   p19_one.spl, p20_nonempty.spl, p21_bind.spl, p22_disc.spl
   (p18/p22 discriminate: val passes, var fails, annotated var passes).
+
+## 2026-12-23 (vpclean-l9)
+
+Admitted Stage 2 (sha256 `12300caf1aed9aeed21b232843595e7bdff750f95257bca5766b48df645b4eb7`), native, Cranelift. Not rechecked with a compiler built from the release tip.
+
+- Still refused: `.get` on `var c = []`, on `val c = []`, and on an untyped parameter. The fixture `test/fixtures/bootstrap/stage2_micro/diff_untyped_var_collection/main.spl` fails.
+- Works now: `var c = [7, 8]` with `get`, and `has` on an untyped `var d = {}`.
+- `src/os/crypto/ml_kem_kpke.spl:112` has this shape, so a native program cannot call `kpke_keygen_params`.

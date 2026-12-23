@@ -8284,16 +8284,19 @@ impl MirLowering:
                                 val declared = if fi < field_hir_types.len(): Some(field_hir_types[fi]) else: None
                                 def_v = self.lower_struct_array_initializer_v1(default_expr, struct_name, fi, declared)
                             if def_v != None:
+                                # Unwrap: a compiled `LocalId?` is a box, and its header read as an id
+                                # corrupted this field and every id made after it.
+                                var default_local: LocalId = def_v ?? LocalId(id: -1)
                                 if fi < field_hir_types.len():
                                     match field_hir_types[fi].kind:
                                         case HirTypeKind.Optional(_):
-                                            def_v = self.ensure_option_handle(def_v, field_hir_types[fi])
+                                            default_local = self.ensure_option_handle(default_local, field_hir_types[fi])
                                         case _:
                                             ()
-                                val default_operand = if default_moves: mir_operand_move(def_v) else: mir_operand_copy(def_v)
+                                val default_operand = if default_moves: mir_operand_move(default_local) else: mir_operand_copy(default_local)
                                 ops = ops.push(default_operand)
-                                field_type_names.push(self.struct_value_syms.get(def_v.id) ?? "")
-                                instance_field_types.push(self.local_mir_type_of(def_v) ?? MirType.i64())
+                                field_type_names.push(self.struct_value_syms.get(default_local.id) ?? "")
+                                instance_field_types.push(self.local_mir_type_of(default_local) ?? MirType.i64())
                                 filled_default = true
                             else:
                                 self.error_fatal("cannot lower declared default for {struct_name}", Some(default_expr.span))
@@ -8860,6 +8863,7 @@ impl MirLowering:
                         val frozen = b.new_temp(ty)
                         b.emit_copy(frozen, live_local)
                         self.builder = b
+                        self.copy_local_hir_type_metadata(live_local.id, frozen.id)
                         snap[fsid] = frozen
                     fi = fi + 1
                 snap

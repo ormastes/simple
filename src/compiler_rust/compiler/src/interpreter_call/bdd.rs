@@ -353,12 +353,17 @@ fn record_describe_level_skip(name: String) {
 }
 
 /// `skip(...)` called while an `it` body runs: flag that example skipped so the
-/// `it` arm records it as skipped instead of a pass. Returns whether it did.
+/// `it` arm records it as skipped instead of a pass. If an `expect` has
+/// already failed in this example, leave `BDD_SKIP_IN_IT` unset so the failure
+/// is not hidden as a skip, while still returning `true` so callers do not
+/// record a separate describe-level skip.
 fn mark_skip_in_example() -> bool {
     if !BDD_INSIDE_IT.with(|cell| *cell.borrow()) {
         return false;
     }
-    BDD_SKIP_IN_IT.with(|cell| *cell.borrow_mut() = true);
+    if !BDD_EXPECT_FAILED.with(|cell| *cell.borrow()) {
+        BDD_SKIP_IN_IT.with(|cell| *cell.borrow_mut() = true);
+    }
     true
 }
 
@@ -3176,6 +3181,17 @@ mod skip_in_example_tests {
         clear_bdd_state();
         assert!(!mark_skip_in_example());
         assert!(!BDD_SKIP_IN_IT.with(|cell| *cell.borrow()));
+    }
+
+    #[test]
+    fn skip_after_failed_expect_does_not_hide_failure() {
+        clear_bdd_state();
+        BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = true);
+        BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = true);
+        assert!(mark_skip_in_example());
+        assert!(!BDD_SKIP_IN_IT.with(|cell| *cell.borrow()));
+        assert!(BDD_EXPECT_FAILED.with(|cell| *cell.borrow()));
+        clear_bdd_state();
     }
 }
 

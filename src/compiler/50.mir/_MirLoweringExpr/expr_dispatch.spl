@@ -32,6 +32,7 @@ use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
 use compiler.mir._MirLoweringExpr.text_index_ranges.*
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free, enum_payload_nominal_kind}
 use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.mir._MirLoweringExpr.element_equality_v1.*
 # MIR Lowering - Expression Lowering
 #
 # Expression lowering from HIR to MIR:
@@ -2209,8 +2210,10 @@ impl MirLowering:
             var field_enum_eq_fn = ""
             if not compare_nested and (declared_field_is_enum or self.mir_layout_or_runtime_key_is_enum(nested_ownership) or self.mir_layout_or_runtime_key_is_enum(nested_layout)):
                 field_enum_eq_fn = self.enum_eq_function_for_field_v1(declared_field_enum_owner, declared_field_enum_type, nested_ownership, nested_layout)
-            # 0 = runtime word, 1 = text, 2 = raw scalar, 3 = nested record, 4 = structural enum
+            # 0 = runtime word, 1 = text, 2 = raw scalar, 3 = nested record, 4 = structural enum, 5 = tuple, 6 = array
             var field_mode = 0
+            var declared_tuple_arity = 0
+            var array_element: HirType? = None
             var field_type = MirType.i64()
             if compare_nested:
                 field_mode = 3
@@ -2227,6 +2230,16 @@ impl MirLowering:
                     case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                         field_mode = 2
                         field_type = self.lower_type(declared)
+                    case HirTypeKind.Tuple(elements):
+                        if self.hir_type_is_plain_tuple_v1(declared):
+                            declared_tuple_arity = elements.len()
+                            field_mode = 5
+                            field_type = self.lower_type(declared)
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                        array_element = self.array_field_typed_element_v1(layout_key, fi, declared)
+                        if array_element.is_some():
+                            field_mode = 6
+                            field_type = self.lower_type(HirType(kind: HirTypeKind.Array(array_element.unwrap(), None), span: declared.span))
                     case _: ()
             elif fi < repr_names.len() and repr_names[fi] == "str":
                 field_mode = 1
@@ -2248,6 +2261,12 @@ impl MirLowering:
                 field_equal = self.emit_enum_eq_call_bool_v1(field_enum_eq_fn, left_field, right_field)
             elif field_mode == 1:
                 field_equal = self.emit_text_word_eq(left_field, right_field)
+            elif field_mode == 5:
+                self.remember_local_hir_type(left_field.id, declared_field_types[fi], 0, 0)
+                self.remember_local_hir_type(right_field.id, declared_field_types[fi], 0, 0)
+                field_equal = self.lower_tuple_eq_v1(left_field, right_field, None, None, declared_tuple_arity, false, Span.empty())
+            elif field_mode == 6:
+                field_equal = self.lower_typed_array_eq_v1(left_field, right_field, array_element.unwrap(), false)
             elif field_mode == 2:
                 var sb = self.builder
                 field_equal = sb.emit_binop(MirBinOp.Eq, mir_operand_copy(left_field), mir_operand_copy(right_field), MirType.bool())
@@ -2263,6 +2282,130 @@ impl MirLowering:
         mb.terminate_goto(merge_block)
         mb.switch_to_block(merge_block)
         val result = mb.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        self.builder = mb
+        result
+
+    fn hir_type_is_plain_tuple_v1(type_: HirType) -> bool:
+        """A tuple of scalars, texts and such tuples. Comparing its members
+        cannot reach the record that holds it."""
+        match type_.kind:
+            case HirTypeKind.Tuple(members):
+                for member in members:
+                    match member.kind:
+                        case HirTypeKind.Str | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: ()
+                        case _:
+                            if not self.hir_type_is_plain_tuple_v1(member): return false
+                return members.len() > 0
+            case _: return false
+
+    me tuple_eq_arity_v1(expression: HirExpr, local: LocalId, optional: HirType?) -> i64:
+        """Number of members of a native or optional tuple operand, else 0. An
+        optional value can carry the MIR type `(bool, payload)`, a text or trait
+        object `(pointer, x)`. So a MIR tuple counts only when the operand is
+        not declared as something else, and one of those two shapes only when
+        it is a literal or declared as a tuple."""
+        if val tuple_type = optional:
+            match tuple_type.kind:
+                case HirTypeKind.Tuple(elements): return elements.len()
+                case _: ()
+        var proven = match expression.kind:
+            case HirExprKind.TupleLit(_): true
+            case _: false
+        if not proven:
+            if val declared = self.receiver_declared_or_result_type(expression, local):
+                match declared.kind:
+                    case HirTypeKind.Tuple(_): proven = true
+                    case HirTypeKind.Infer(_, _): ()
+                    case _: return 0
+        if val type_ = self.local_mir_type_of(local):
+            match type_.kind:
+                case MirTypeKind.Tuple(members):
+                    if members.len() == 0: return 0
+                    val first: MirType = members[0]
+                    match first.kind:
+                        case MirTypeKind.Bool | MirTypeKind.Ptr(_, _): return if proven: members.len() else: 0
+                        case _: return members.len()
+                case _: ()
+        0
+
+    me tuple_eq_operand_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """The tuple type of an operand declared as an optional tuple."""
+        if val declared = self.receiver_declared_or_result_type(expression, local):
+            match declared.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Tuple(_): return Some(inner)
+                        case _: ()
+                case _: ()
+        None
+
+    fn compares_member_v1(operand: HirExpr) -> bool:
+        """`operand` is a member read of a tuple or array comparison. Both
+        compare the fields of a record member and never its own `__eq__`."""
+        match operand.kind:
+            case HirExprKind.Index(base, _):
+                match base.kind:
+                    case HirExprKind.Var(symbol):
+                        val name = self.symbols.symbol_name_scalar_raw(symbol.id)
+                        name == "__tuple_eq" or name == "__element_eq"
+                    case _: false
+            case _: false
+
+    me lower_tuple_eq_v1(left: LocalId, right: LocalId, left_optional: HirType?, right_optional: HirType?, arity: i64, negate: bool, span: Span) -> LocalId:
+        """`==` / `!=` of two native tuples of one arity: a tuple is a raw
+        aggregate that the runtime cannot inspect, so this compares member by
+        member (`l.0 == r.0 and l.1 == r.1`) with the normal `==`, which knows
+        each member's type. An optional tuple is equal to another one when
+        both are absent, or both present with equal members."""
+        val is_some = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val optionals = [left_optional, right_optional]
+        var operands = [left, right]
+        var gb = self.builder
+        val result_slot = gb.emit_entry_alloc(MirType.bool())
+        val merge_block = gb.new_block(Some("tupleeq_merge"))
+        if left_optional.is_some() or right_optional.is_some():
+            var present: [LocalId] = []
+            for i in 0..2:
+                if optionals[i].is_some():
+                    present.push(gb.emit_call_value(is_some, [mir_operand_copy(operands[i])], MirType.bool()))
+                else:
+                    val always = gb.new_temp(MirType.bool())
+                    gb.emit_const(always, MirConstValue.Bool(true), MirType.bool())
+                    present.push(always)
+            val same_presence = gb.emit_binop(MirBinOp.Eq, mir_operand_copy(present[0]), mir_operand_copy(present[1]), MirType.bool())
+            gb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(same_presence))
+            val both = gb.emit_binop(MirBinOp.BitAnd, mir_operand_copy(present[0]), mir_operand_copy(present[1]), MirType.bool())
+            val members_block = gb.new_block(Some("tupleeq_members"))
+            gb.terminate_if(mir_operand_copy(both), members_block, merge_block)
+            gb.switch_to_block(members_block)
+        self.builder = gb
+        val unknown = HirType(kind: HirTypeKind.Unit, span: span)
+        var sides: [HirExpr] = []
+        for i in 0..2:
+            var operand = operands[i]
+            if val payload_type = optionals[i]:
+                operand = self.recover_optional_tuple_payload(self.option_payload_or_self(operand), payload_type)
+            val symbol = self.symbols.define("__tuple_eq", SymbolKind.Variable, None, span, Visibility.Private, false, None)
+            self.bind_local(symbol.id, operand)
+            sides.push(HirExpr(kind: HirExprKind.Var(symbol), has_type_: false, type_: unknown, span: span))
+        var pairs: [HirExpr] = []
+        for i in 0..arity:
+            var pair: [HirExpr] = []
+            for side in sides:
+                val position = HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: unknown, span: span)
+                pair.push(HirExpr(kind: HirExprKind.Index(side, position), has_type_: false, type_: unknown, span: span))
+            pairs.push(HirExpr(kind: HirExprKind.Binary(HirBinOp.Eq, pair[0], pair[1]), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: span), span: span))
+        val equal = if arity == 1: self.lower_expr(pairs[0]) else: self.lower_logical_chain_v1(HirBinOp.And, pairs)
+        var mb = self.builder
+        mb.emit_store(mir_operand_copy(result_slot), mir_operand_copy(equal))
+        mb.terminate_goto(merge_block)
+        mb.switch_to_block(merge_block)
+        var result = mb.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        if negate:
+            result = mb.emit_unary(MirUnaryOp.Not, mir_operand_copy(result), MirType.bool())
         self.builder = mb
         result
 
@@ -4609,8 +4752,16 @@ impl MirLowering:
                     present = b_cmp.emit_binop(MirBinOp.Ne, mir_operand_copy(local), mir_operand_copy(nil_word), MirType.bool())
                     self.builder = b_cmp
                 return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, bare, "")))
-            if self.presence_word_bit(local.id) >= 0:
-                return None
+            # A text payload-or-nil word that carries its own presence bool
+            # and is still typed `text?`: the value of `x.?` bound to a name
+            # (`val held = x.?`). It is not a boxed handle. Returning None
+            # here let the caller render the word as a (tag, payload) pair
+            # (rt_raw_bool_to_string + rt_interp_cstr), and a present text
+            # stopped with SIGSEGV. Branch on the bool; the word is the text.
+            # bug let_bound_exists_present_text_native_segv_2026-12-23
+            val text_word_present = self.presence_word_bit(local.id)
+            if text_word_present >= 0:
+                return Some(mir_operand_copy(self.render_option_by_presence(LocalId(id: text_word_present), local, 0, bare, "")))
             return Some(mir_operand_copy(self.render_boxed_option_text(local, bare)))
         # Integer payload.
         if self.presence_word_bit(local.id) >= 0 and self.presence_scalar_word_bit(local) < 0:
@@ -6253,22 +6404,23 @@ impl MirLowering:
                 val provider_index: i64 = self.provider_method_row_provider[row]
                 if provider_index < 0 or provider_index >= self.provider_method_modules.len():
                     continue
-                val provider_module: HirModule = self.provider_method_modules[provider_index]
-                if provider_module.name == self.provider_method_consumer:
+                if self.provider_method_modules[provider_index].name == self.provider_method_consumer:
                     continue
+                # See provider_links_at_v1: never bind the HirModule per row.
+                val provider_symbols: SymbolTable = self.provider_method_modules[provider_index].symbols
                 val method_symbol = SymbolId(id: self.provider_method_row_symbol[row])
-                val dispatch_key = self.provider_method_dispatch_key_v1(method_symbol, provider_module.symbols)
+                val dispatch_key = self.provider_method_dispatch_key_v1(method_symbol, provider_symbols)
                 if dispatch_key == "":
                     continue
                 val row_key = if static_key: "static::{dispatch_key}" else: dispatch_key
                 if row_key != rkey:
                     continue
                 if consumer_owner_mod != "":
-                    val prov_owner = _hir_symbol_owner_module(provider_module.symbols.symbol_defining_module_scalar_raw(method_symbol.id))
+                    val prov_owner = _hir_symbol_owner_module(provider_symbols.symbol_defining_module_scalar_raw(method_symbol.id))
                     if prov_owner != "" and prov_owner != consumer_owner_mod:
                         continue
                 val raw_row_ret: HirType = self.provider_method_row_return_type[row]
-                val row_ret = self.relocate_provider_type(raw_row_ret, provider_module.symbols)
+                val row_ret = self.relocate_provider_type(raw_row_ret, provider_symbols)
                 match row_ret.kind:
                     case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
                     case _:
@@ -7289,7 +7441,8 @@ impl MirLowering:
         val tuple_positional_read = self.index_is_tuple_positional(base, index)
         if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
             return self.lower_any_runtime_index_get(base_local, index_local)
-        if not gpu_raw_pointer and not typed_u8_runtime_read:
+        # A tuple has no length header; its arity was checked above.
+        if not gpu_raw_pointer and not typed_u8_runtime_read and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
             self.emit_bounds_check_for_index(base.type_, base_local, index_local)
         # Bug (native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02,
         # gap (a) follow-up, part 2): a tuple's physical storage is a raw
@@ -8955,6 +9108,11 @@ impl MirLowering:
                     val eq_negate = match op:
                         case NotEq: true
                         case _: false
+                    val left_optional_tuple = self.tuple_eq_operand_type_v1(left, left_local)
+                    val right_optional_tuple = self.tuple_eq_operand_type_v1(right, right_local)
+                    val tuple_arity = self.tuple_eq_arity_v1(left, left_local, left_optional_tuple)
+                    if tuple_arity > 0 and tuple_arity == self.tuple_eq_arity_v1(right, right_local, right_optional_tuple):
+                        return self.lower_tuple_eq_v1(left_local, right_local, left_optional_tuple, right_optional_tuple, tuple_arity, eq_negate, expr_value.span)
                     if self.local_is_declared_scalar_optional(left_local) and self.local_is_declared_scalar_optional(right_local):
                         return self.lower_scalar_optional_eq_optional(left_local, right_local, eq_negate)
                     if self.local_is_declared_scalar_optional(left_local) and self.local_is_provably_scalar_payload(right_local):
@@ -9316,7 +9474,7 @@ impl MirLowering:
                         case Sub: binop_dunder = "__sub__"
                         case Mul: binop_dunder = "__mul__"
                         case Div: binop_dunder = "__div__"
-                        case Eq | NotEq: binop_dunder = "__eq__"
+                        case Eq | NotEq: binop_dunder = if self.compares_member_v1(left): "" else: "__eq__"
                         case Lt: binop_dunder = "__lt__"
                         case Gt: binop_dunder = "__gt__"
                         case _: ()
@@ -9746,6 +9904,12 @@ impl MirLowering:
                     case _:
                         ()
                 if bin_is_array_eq:
+                    if val element = self.common_element_type_v1(left, left_local, right, right_local):
+                        if self.element_needs_typed_eq_v1(element):
+                            val negate_arrays = match op:
+                                case NotEq: true
+                                case _: false
+                            return self.lower_typed_array_eq_v1(left_local, right_local, element, negate_arrays)
                     val array_eq_local = self.emit_runtime_word_eq(left_local, right_local)
                     match op:
                         case NotEq:

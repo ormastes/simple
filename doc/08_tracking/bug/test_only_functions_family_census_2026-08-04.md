@@ -1,6 +1,7 @@
 # Test-only functions: a vacuity family nobody had enumerated (2026-08-04)
 
-**Status:** VERIFICATION_PENDING (2026-12-13: `.spl` census refreshed, batch 1
+**Status:** OPEN (2026-12-23: the deletions are left for after 1.0.0; see the last section).
+Before: VERIFICATION_PENDING (2026-12-13: `.spl` census refreshed, batch 1
 removed/moved; residual owner-triage slice listed at the end). Earlier status:
 OPEN (census landed; individual class-(ii) items to be filed/fixed per
 lane; re-verified 2026-08-10 — the "Fixed in this change" deletion below is only
@@ -661,3 +662,16 @@ deleted, those places and the split-out repositories must be searched.
 
 The functions of this census (1,111 single-test candidates and the Rust residuals) have no ratchet.
 The record stays open.
+
+## 2026-12-23: open, unfinished work
+
+The decision above is from the planning agent (Fable), not from the owner. The owner may overrule it.
+It is recorded, and the ratchet exists, so nothing here waits for verification or for a decision.
+The work itself is left, for after 1.0.0:
+
+- the modules that `sh scripts/check/check-compiler-modules-without-importer.shs --list` prints
+  (389 of 3,070 on this date), in batches of about ten;
+- the 1,111 single-test candidates and the Rust seed residuals, which have no ratchet.
+
+Both hygiene specs also pass when a Stage 2 compiler executes them with `run` (4/4 and 4/4). They were
+not compiled to native code. Evidence: `doc/08_tracking/evidence/vpclean_l7_2026-12-23.md`.
