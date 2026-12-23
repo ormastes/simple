@@ -1,0 +1,44 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/arg_binding.rs
+# @req REQ-SSPEC-UNIT
+"""
+# `f(a.pop())` into a parameter of a plain type is refused
+
+`pop`, `first` and `last` are `T?`. Handed straight to a parameter, a method
+parameter or an enum payload slot of the type `T` they are a compile error,
+also for a full array (decision 21, amendment 1). The seed interpreter printed
+4 for an empty `[i64]`: the word of nil plus one. The text is the one of the
+self-hosted compiler. An optional parameter, a type parameter and a value that
+was unwrapped are accepted.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+val FIXTURES = "test/fixtures/compiler/seed_group2/accessor_argument"
+
+fn refusal(mode: text, name: text) -> text:
+    """The method named in the refusal, or what the program did instead."""
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/refuse_{name}.spl"])
+    for method in ["pop", "first", "last"]:
+        val message = "argument type mismatch at 0: optional 'i64?' value from `.{method}()` into non-optional parameter (declared 'i64')"
+        if code != 0 and out.trim() == "" and err.contains(message): return method
+    "exit {code}: {out.trim()} {err}"
+
+describe "an array accessor as a direct argument":
+    it "is refused for a function, a method and a static function":
+        for mode in ["interpreter", "jit"]:
+            expect(refusal(mode, "call")).to_equal("pop")
+            expect(refusal(mode, "empty")).to_equal("last")
+            expect(refusal(mode, "method")).to_equal("first")
+            expect(refusal(mode, "static")).to_equal("last")
+
+    it "is refused for an array field and for an enum payload":
+        for mode in ["interpreter", "jit"]:
+            expect(refusal(mode, "field")).to_equal("last")
+            expect(refusal(mode, "payload")).to_equal("last")
+
+    it "is accepted for an optional or type parameter and after an unwrap":
+        for mode in ["interpreter", "jit"]:
+            val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", "{FIXTURES}/accept.spl"])
+            expect("{code} {out.trim()}").to_equal("0 6 5 9\n3 9 7\n4\n4 2")

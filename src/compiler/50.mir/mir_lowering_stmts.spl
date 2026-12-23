@@ -3682,7 +3682,7 @@ impl MirLowering:
                 self.emit_bounds_check_for_index(base.type_, receiver, index_local)
                 # `xs[i] = v` with `v: T?` into a `[T]` receiver stores the
                 # record, not its Option box (`target` is the `T` slot).
-                var elem_value = if op.?: value_local else: self.option_record_element_payload_v1(receiver, target, value_local)
+                var elem_value = if op.?: value_local else: self.option_record_element_payload_v1(receiver, assigned_expression_v1(value_kind, target.span), value_local)
                 if op.?:
                     # Bug jit_struct_field_compound_assign_loads_zero: `arr[i]
                     # += v` stored `v` (probe: [1,2,3] then `arr[1] += 10`
@@ -3792,12 +3792,17 @@ impl MirLowering:
                     case _: false
             case _: false
 
+    fn takes_slot_type_v1(element: HirType) -> bool:
+        """An array literal needs its declared element type to store an optional
+        scalar or a trait object."""
+        self.is_scalar_optional_type(element) or self.native_trait_value_type(element)
+
     fn has_narrow_integer_elements(declared: HirType) -> bool:
         match declared.kind:
             case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
             case HirTypeKind.Optional(payload): self.has_narrow_integer_elements(payload)
-            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): self.is_scalar_optional_type(element) or self.has_narrow_integer_elements(element)
-            case HirTypeKind.Dict(_, dict_value): self.has_narrow_integer_elements(dict_value)
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): self.takes_slot_type_v1(element) or self.has_narrow_integer_elements(element)
+            case HirTypeKind.Dict(_, dict_value): self.native_trait_value_type(dict_value) or self.has_narrow_integer_elements(dict_value)
             case HirTypeKind.Tuple(slots):
                 for slot in slots:
                     if self.has_narrow_integer_elements(slot):
@@ -3844,7 +3849,7 @@ impl MirLowering:
                         var wrapped: [HirExpr] = []
                         for item in elements:
                             wrapped.push(self.int_elem_value_v1(item, element))
-                        return HirExpr(kind: HirExprKind.ArrayLit(wrapped, if self.is_scalar_optional_type(element): Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        return HirExpr(kind: HirExprKind.ArrayLit(wrapped, if self.takes_slot_type_v1(element): Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case HirExprKind.ArrayRepeat(item, count, literal_type):
                         var fill = self.int_elem_value_v1(item, element)
                         match (fill.kind, element.kind):
@@ -3852,7 +3857,7 @@ impl MirLowering:
                                 # `[0; n]` in a `[u8]` slot is `[0u8; n]`: one byte per element.
                                 fill = HirExpr(kind: HirExprKind.Cast(fill, element), has_type_: true, type_: element, span: item.span)
                             case _: ()
-                        return HirExpr(kind: HirExprKind.ArrayRepeat(fill, count, if self.is_scalar_optional_type(element): Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        return HirExpr(kind: HirExprKind.ArrayRepeat(fill, count, if self.takes_slot_type_v1(element): Some(element) else: literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case HirExprKind.Binary(HirBinOp.Add, left, right):
                         joined.kind = HirExprKind.Binary(HirBinOp.Add, self.int_slot_value_v1(left, declared), self.int_slot_value_v1(right, declared))
                         return joined
@@ -3872,7 +3877,7 @@ impl MirLowering:
                         var wrapped: [(HirExpr, HirExpr)] = []
                         for entry in entries:
                             wrapped.push((entry.0, self.int_elem_value_v1(entry.1, dict_value)))
-                        return HirExpr(kind: HirExprKind.DictLit(wrapped, key_type, value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        return HirExpr(kind: HirExprKind.DictLit(wrapped, key_type, if self.native_trait_value_type(dict_value): Some(dict_value) else: value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                     case _: ()
             case _: ()
         value

@@ -190,6 +190,80 @@ pub(crate) fn try_const_eval(expr: &Expr) -> Option<i64> {
     }
 }
 
+/// A module variable that the startup code sets, and the globals its
+/// initializer reads.
+struct DynamicGlobal {
+    name: String,
+    owner: Option<String>,
+    reads: Vec<String>,
+}
+
+/// The globals that evaluating `expr` reads. The body of a lambda runs later,
+/// and a read inside a called function or a statement block is not seen.
+fn collect_global_reads(expr: &HirExpr, out: &mut Vec<String>) {
+    match &expr.kind {
+        HirExprKind::Global(name) => out.push(name.clone()),
+        HirExprKind::Binary { left: a, right: b, .. }
+        | HirExprKind::Index { receiver: a, index: b }
+        | HirExprKind::ArrayRepeat { value: a, count: b } => {
+            collect_global_reads(a, out);
+            collect_global_reads(b, out);
+        }
+        HirExprKind::Unary { operand: inner, .. }
+        | HirExprKind::FieldAccess { receiver: inner, .. }
+        | HirExprKind::PointerNew { value: inner, .. }
+        | HirExprKind::Cast { expr: inner, .. } => collect_global_reads(inner, out),
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            collect_global_reads(receiver, out);
+            args.iter().for_each(|arg| collect_global_reads(arg, out));
+        }
+        HirExprKind::Call { args: parts, .. }
+        | HirExprKind::BuiltinCall { args: parts, .. }
+        | HirExprKind::StructInit { fields: parts, .. }
+        | HirExprKind::Tuple(parts)
+        | HirExprKind::Array(parts)
+        | HirExprKind::VecLiteral(parts) => parts.iter().for_each(|part| collect_global_reads(part, out)),
+        HirExprKind::Dict(pairs) => pairs.iter().for_each(|(key, value)| {
+            collect_global_reads(key, out);
+            collect_global_reads(value, out);
+        }),
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_global_reads(condition, out);
+            collect_global_reads(then_branch, out);
+            if let Some(branch) = else_branch {
+                collect_global_reads(branch, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `val a = b + 1` before `val b = f()` read `b` as 0 without a message. The
+/// interpreter refuses it too. Only within one module: between modules the
+/// order of the imports decides.
+fn refuse_early_global_reads(initialized: &[DynamicGlobal]) -> LowerResult<()> {
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (index, global) in initialized.iter().enumerate() {
+        first.entry(&global.name).or_insert(index);
+    }
+    for (index, global) in initialized.iter().enumerate() {
+        for read in &global.reads {
+            let Some(&set_at) = first.get(read.as_str()) else { continue };
+            if set_at >= index && initialized[set_at].owner == global.owner {
+                return Err(LowerError::Unsupported(format!(
+                    "{LOWERING_TYPE_ERROR_TAG} the initializer of `{name}` reads `{read}`, which gets its value later; move `{name}` below it",
+                    name = global.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Static initializer bytes for a module-global `bool` literal.
 ///
 /// Module-global slots are baked as **raw/native** values by both backends, not
@@ -2446,6 +2520,7 @@ impl Lowerer {
         // `flatten_global_owner::declaration_owners`).
         let mut marked_owner: Option<String> = None;
         let mut marked_stmt_owner: Option<String> = None;
+        let mut initialized: Vec<DynamicGlobal> = Vec::new();
         for item in &ast_module.items {
             let declaring_owner = marked_owner.take();
             let stmt_owner = marked_stmt_owner.take();
@@ -2523,12 +2598,19 @@ impl Lowerer {
             // defines nor imports it").
             let initializer_owner =
                 self.flatten_global_symbol_owners.get(&name).cloned().flatten().or(declaring_owner);
-            let previous_owner = std::mem::replace(&mut self.current_function_owner, initializer_owner);
+            let previous_owner = std::mem::replace(&mut self.current_function_owner, initializer_owner.clone());
             let previous_type_scope = self.enter_flatten_struct_scope();
             let hir_val = self.lower_expr(value, &mut dyn_ctx);
             self.module.types.replace_scope_aliases(previous_type_scope);
             self.current_function_owner = previous_owner;
             let hir_val = hir_val?;
+            let mut reads = Vec::new();
+            collect_global_reads(&hir_val, &mut reads);
+            initialized.push(DynamicGlobal {
+                name: name.clone(),
+                owner: initializer_owner,
+                reads,
+            });
             // Codegen decides whether a global's backing data is writable
             // by consulting `dynamic_init_globals` (mirrors the same
             // check for global_init_strings/arrays/functions/structs) --
@@ -2548,6 +2630,7 @@ impl Lowerer {
                 chunks.push((full_ctx, std::mem::take(&mut dyn_body)));
             }
         }
+        refuse_early_global_reads(&initialized)?;
         if !dyn_body.is_empty() {
             chunks.push((dyn_ctx, dyn_body));
         }

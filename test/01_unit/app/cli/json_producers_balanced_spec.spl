@@ -1,0 +1,61 @@
+# @cover src/app/mcp/nogc_async_mut/error_handler.spl
+# @cover src/app/mcp/nogc_async_mut/schema.spl
+# @cover src/app/cli/query_rich_common.spl
+# @cover src/lib/hardware/fpga_linux/fpga_linux_manifest.spl
+# @cover src/lib/nogc_sync_mut/replay/vm/qemu_bridge.spl
+# @cover src/lib/nogc_sync_mut/web_framework/tracing.spl
+"""
+# JSON producers write complete JSON
+
+In a string literal without the raw form, two closing braces next to each other
+are one brace. A producer that ends a nested object that way writes text that
+no strict parser takes, and a text search does not see it. Each case parses the
+real output with the strict parser and reads a member behind the brace.
+"""
+use std.spec.{describe, it, expect}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_field, json_value_at, json_value_items, json_value_serialize}
+use app.mcp.nogc_async_mut.error_handler.{ErrorCategory, mcp_error}
+use app.mcp.nogc_async_mut.schema.{build_all_schemas}
+use app.cli.query_rich_common.{query_related_information_json}
+use std.hardware.fpga_linux.fpga_linux_manifest.{sidecar_json}
+use std.nogc_sync_mut.replay.vm.qemu_bridge.{qmp_monitor_command_json}
+use std.nogc_sync_mut.web_framework.tracing.{TraceContext, TraceSpan, TraceExporter}
+
+# The JSON text at a path of member names; a number is a list position.
+fn at(json: text, path: [text]) -> text:
+    match json_parse_value_strict(json):
+        Err(reason): "not JSON: " + json
+        Ok(root):
+            var value = root
+            for name in path:
+                value = if name == "0": json_value_at(value, 0) else: json_value_field(value, name)
+            json_value_serialize(value)
+
+describe "JSON producers":
+    it "MCP error":
+        val json = mcp_error(ErrorCategory.MethodNotFound, "Unknown").with_details("d").to_json_rpc()
+        expect(at(json, ["data", "details"])).to_equal("\"d\"")
+
+    it "MCP tool schemas":
+        expect(at(build_all_schemas(), ["0", "inputSchema", "required"])).to_equal("[\"path\"]")
+
+    it "related information of a diagnostic":
+        val json = query_related_information_json("\"a.spl\"", 3, 5, "\"m\"")
+        expect(at(json, ["message"])).to_equal("\"m\"")
+        expect(at(json, ["location", "range", "end", "character"])).to_equal("5")
+
+    it "QMP monitor command":
+        expect(at(qmp_monitor_command_json("savevm s"), ["arguments", "command-line"])).to_equal("\"savevm s\"")
+
+    it "FPGA manifest":
+        expect(at(sidecar_json("o", "rv32", "p", "c", 1, 2, 3, 4), ["shellServices", "mailbox"])).to_equal("false")
+
+    it "trace spans, alone and in an OTLP document":
+        var span = TraceSpan.new(TraceContext.new(), "op")
+        span.set_attribute("k", "v")
+        span.end()
+        expect(at(span.to_json(), ["attributes", "0", "value", "stringValue"])).to_equal("\"v\"")
+        expect(at(span.to_otlp_span_json(), ["attributes", "0", "value", "stringValue"])).to_equal("\"v\"")
+        var exporter = TraceExporter.new(4)
+        exporter.add_span(span)
+        expect(at(exporter.export_otlp_json(), ["resourceSpans", "0", "scopeSpans", "0", "spans", "0", "name"])).to_equal("\"op\"")

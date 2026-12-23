@@ -206,6 +206,11 @@ fn hir_expr_static_unsigned(e: HirExpr) -> bool:
         case _:
             false
 
+fn mir_type_is_narrow_unsigned_v1(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32: true
+        case _: false
+
 fn mir_narrow_unsigned_integer_common_type(left: MirType, right: MirType) -> MirType?:
     # Every narrow unsigned value fits in i64, as does every signed integer
     # type here. Promote without truncating the other operand. U64 is kept
@@ -9128,6 +9133,15 @@ impl MirLowering:
                             if val right_type = self.nil_compare_operand_hir_type(right, right_local):
                                 if self.binop_optional_text_depth_v1(right_type) == left_depth:
                                     return self.lower_optional_text_eq_v1(left_local, right_local, left_depth, eq_negate)
+                    # Optional records, arrays, tuples, and nested optionals
+                    # require presence check plus structural payload equality;
+                    # raw pointer comparison fails for equal Some(...) values.
+                    if val left_inner = self.optional_inner_eq_type_v1(left, left_local):
+                        if val right_inner = self.optional_inner_eq_type_v1(right, right_local):
+                            if hir_types_equal(left_inner, right_inner) and self.element_needs_typed_eq_v1(left_inner):
+                                return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
+                        elif right.kind == HirExprKind.NilLit and self.element_needs_typed_eq_v1(left_inner):
+                            return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
                 # Custom enum values are tagged runtime handles, so a
                 # raw backend Eq compares allocation addresses. Route
                 # only operands proven to share one declared enum type
@@ -10058,11 +10072,15 @@ impl MirLowering:
                     match op:
                         case Shl | Shr: result_type = left_binop_type
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor:
-                            if (right_binop_type_known and right_binop_type.kind == MirTypeKind.U64) or hir_is_plain_int_literal(right.kind):
+                            # A narrower unsigned value beside a u64 leaves it a
+                            # u64 (decision 22).
+                            # Bug: selfhosted_u64_beside_narrow_unsigned_signed_2026-12-23
+                            if (right_binop_type_known and (right_binop_type.kind == MirTypeKind.U64 or mir_type_is_narrow_unsigned_v1(right_binop_type))) or hir_is_plain_int_literal(right.kind):
                                 result_type = left_binop_type
                         case _: ()
-                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and hir_is_plain_int_literal(left.kind):
-                    # `1 + a`: a plain literal takes the type of the u64 beside it.
+                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and (hir_is_plain_int_literal(left.kind) or (left_binop_type_known and mir_type_is_narrow_unsigned_v1(left_binop_type))):
+                    # `1 + a`: a plain literal takes the type of the u64 beside
+                    # it, and so does a narrower unsigned value (`b + a`).
                     match op:
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor: result_type = right_binop_type
                         case _: ()
@@ -11272,8 +11290,8 @@ impl MirLowering:
             case ArrayRepeat(value, count, slot_element):
                 self.lower_array_repeat(value, count, slot_element)
 
-            case DictLit(entries, _, _):
-                self.lower_dict_lit(entries, None)
+            case DictLit(entries, _, slot_value):
+                self.lower_dict_lit(entries, None, None, slot_value)
 
             case Index(base, index):
                 val has_index_result_type = expr_value.has_type_ == true and expr_value.type_ != None
@@ -11900,6 +11918,8 @@ impl MirLowering:
                 var exists_enum_payload = false
                 var exists_inner_is_erased_tp = false
                 if val exists_inner_type = self.option_inner_hir_type_for_local(base, base_local):
+                    if self.native_trait_owner_for_type(exists_inner_type) != "":
+                        exists_nominal_payload = true
                     if not self.current_fn_is_method and not self.native_trait_concrete_option_locals.contains(base_local.id) and self.hir_type_is_bare_type_param(exists_inner_type):
                         exists_inner_is_erased_tp = true
                     match exists_inner_type.kind:
