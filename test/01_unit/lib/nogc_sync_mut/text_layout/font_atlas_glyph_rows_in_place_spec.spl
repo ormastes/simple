@@ -1,0 +1,147 @@
+"""
+## Purpose and audience
+Purpose: Pin that writing one glyph into the font atlas changes exactly the
+glyph's own pixels and never copies the whole atlas.
+Audience: text-layout and Engine2D maintainers.
+
+`FontAtlasPixels.write_glyph_rows` took the atlas off its field into a local.
+The native compiler copies the array for that: 1,048,576 elements (8 MB) per
+glyph, more than half of a page's first frame.
+doc/08_tracking/bug/native_font_atlas_copied_per_glyph_2026-12-23.md
+
+The copy check reads the runtime's array-capacity counter. The interpreter
+does not feed that counter, so there it only pins the pixels.
+"""
+# @cover src/lib/nogc_sync_mut/text_layout/font_types.spl
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_arrays_owned_by_value}
+use std.nogc_sync_mut.text_layout.font_types.{FontAtlasPixels}
+
+# Reaches the atlas the way FontRenderer does: through a field of its own.
+class RowsOwner:
+    live: FontAtlasPixels
+
+    me put(gray: [u8], sub: [u8], lcd: bool, gw: i64, gh: i64, x: i32, y: i32, words: [u32], stride: i64) -> i64:
+        self.live.write_glyph_rows(gray, sub, lcd, gw, gh, x, y, words, stride, true)
+
+fn rows_words() -> [u32]:
+    var words: [u32] = []
+    var i: i64 = 0
+    while i < 256:
+        words.push(((i * 16777216) + (255 - i) * 65536 + i * 7) as u32)
+        i = i + 1
+    words
+
+fn rows_bytes(n: i64, seed: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(((i * 37 + seed * 11) % 256) as u8)
+        i = i + 1
+    out
+
+fn rows_background(n: i64) -> [u32]:
+    var out: [u32] = []
+    var i: i64 = 0
+    while i < n:
+        out.push((i * 2654435 % 4294967296) as u32)
+        i = i + 1
+    out
+
+fn rows_nonzero(gray: [u8]) -> i64:
+    var n: i64 = 0
+    for g in gray:
+        if g > 0u8:
+            n = n + 1
+    n
+
+# Writes glyphs of twelve sizes, gray and LCD, side by side into a 256 x 256
+# atlas and into `want` pixel by pixel. Returns [differing atlas elements,
+# glyphs written, glyphs whose reported ink count is wrong, changed elements].
+fn rows_compare(lcd: bool) -> [i64]:
+    val stride: i64 = 256
+    val words = rows_words()
+    var want = rows_background(stride * stride)
+    val before = rows_background(stride * stride)
+    val owner = RowsOwner(live: FontAtlasPixels(pixels: rows_background(stride * stride)))
+    val sizes: [i64] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 21, 33]
+    var x: i64 = 0
+    var y: i64 = 0
+    var glyphs: i64 = 0
+    var bad_ink: i64 = 0
+    var round: i64 = 0
+    while round < 3:
+        var si: i64 = 0
+        while si < sizes.len():
+            val gw: i64 = sizes[si]
+            val gh: i64 = gw + round * 2
+            if x + gw + 1 > stride:
+                x = 0
+                y = y + 38
+            val gray = rows_bytes(gw * gh, glyphs + 1)
+            val sub = if lcd: rows_bytes(gw * gh * 3, glyphs + 5) else: rows_bytes(0, 0)
+            val ink = owner.put(gray, sub, lcd, gw, gh, x.to_i32(), y.to_i32(), words, stride)
+            if ink != rows_nonzero(gray):
+                bad_ink = bad_ink + 1
+            var p: i64 = 0
+            while p < gw * gh:
+                val at: i64 = (y + p / gw) * stride + x + p % gw
+                if lcd:
+                    want[at] = ((gray[p] as i64) * 16777216 + (sub[p * 3] as i64) * 65536 + (sub[p * 3 + 1] as i64) * 256 + (sub[p * 3 + 2] as i64)) as u32
+                else:
+                    want[at] = words[gray[p] as i64]
+                p = p + 1
+            x = x + gw + 1
+            glyphs = glyphs + 1
+            si = si + 1
+        round = round + 1
+    val got = owner.live.pixels
+    var differs: i64 = if got.len() == want.len(): 0 else: -1
+    var changed: i64 = 0
+    var i: i64 = 0
+    while i < want.len():
+        if got[i] != want[i]:
+            differs = differs + 1
+        if got[i] != before[i]:
+            changed = changed + 1
+        i = i + 1
+    [differs, glyphs, bad_ink, changed]
+
+# Array capacity left behind by `count` glyph writes into a full-size atlas.
+fn rows_growth(owner: RowsOwner, count: i64) -> i64:
+    val words = rows_words()
+    val gray = rows_bytes(16 * 18, 3)
+    val sub = rows_bytes(0, 0)
+    val before = heap_array_capacity_bytes()
+    var i: i64 = 0
+    while i < count:
+        owner.put(gray, sub, false, 16, 18, (i * 17).to_i32(), 40, words, 1024)
+        i = i + 1
+    heap_array_capacity_bytes() - before
+
+describe "font atlas glyph rows":
+    it "gray glyphs change their own pixels and nothing else":
+        val r = rows_compare(false)
+        expect(r[1]).to_equal(36)
+        expect(r[0]).to_equal(0)
+        expect(r[2]).to_equal(0)
+        expect(r[3]).to_be_greater_than(7000)
+
+    it "LCD glyphs change their own pixels and nothing else":
+        val r = rows_compare(true)
+        expect(r[1]).to_equal(36)
+        expect(r[0]).to_equal(0)
+        expect(r[2]).to_equal(0)
+        expect(r[3]).to_be_greater_than(7000)
+
+    it "ten glyphs leave far less memory than one atlas copy":
+        val owner = RowsOwner(live: FontAtlasPixels(pixels: [0u32; 1048576]))
+        val made = heap_array_capacity_bytes()
+        val growth = rows_growth(owner, 10)
+        print("atlas glyph rows: counter={made} growth={growth}")
+        expect(growth).to_be_less_than(1048576)
+        expect(owner.live.pixels.len()).to_equal(1048576)
+        expect(owner.live.pixels[40 * 1024 + 17 * 9 + 1]).to_equal(rows_words()[70])
+        # The counter works on this lane, so a small growth means no copy.
+        if not heap_arrays_owned_by_value():
+            expect(made).to_be_greater_than(4000000)
