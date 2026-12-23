@@ -1,6 +1,6 @@
 # macOS CI tools build: "no clang found" although clang is installed
 
-- **Status:** open. The misleading message is fixed; the launch failure is not.
+- **Status:** VERIFICATION PENDING. The misleading message, cross-target shell lookup, `popen()` errno reporting, and CI `ulimit -n 4096` are landed; macOS CI tools link verification on the next published RC is pending.
 - **Severity:** P1. No macOS tools or SDK asset can be published while this fails.
 
 ## Observed
@@ -27,8 +27,22 @@
 
 `_c_driver_probe_v1` now looks the driver up in-process with
 `backend_tool_on_path`, and prints the exit code and error text when
-`<driver> --version` fails. The old lookup also refused any driver path that
-contains a space; `c_driver_clang_only_spec.spl` pins that.
+`<driver> --version` fails (`933469727f2`). The old lookup also refused any
+driver path that contains a space; `c_driver_clang_only_spec.spl` pins that.
+
+Follow-up commit `9c95a80c140` also replaced the remaining `command -v` shell
+lookup in `_find_c_compiler_for_target_uncached` with `backend_tool_on_path`,
+included `strerror(saved_errno) (errno=%d)` on `popen()` failure in
+`src/runtime/runtime_native.c`, and raised `ulimit -n 4096 || true` in
+`.github/workflows/platform-wide-tools-rc.yml`.
+
+## Host Verification (Linux `aarch64`, 2026-12-23)
+
+Verified on `origin/release/1.0.0` (`63f60691952ae91ff8f94c5af2d9806d9836a34c`)
+with the bootstrap seed interpreter (`SIMPLE_LIB=src`):
+
+- `test/01_unit/compiler/backend/c_driver_clang_only_spec.spl`: 13/13 PASS
+- `test/01_unit/compiler/backend/llvm_tool_resolution_spec.spl`: 2/2 PASS
 
 ## Left to do
 
