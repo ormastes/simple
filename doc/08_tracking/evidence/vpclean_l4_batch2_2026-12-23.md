@@ -8,13 +8,17 @@ b5432743bec), which compiles an untyped `clear()` on a Dict to nothing. No resul
 
 | Row | What rests on it | Rest of the evidence |
 |---|---|---|
-| selfhosted_duplicate_method_last_wins | the routes spec (its fix is newer than S2A) | none on a good self-hosted compiler; repeat on the next shared Stage 2 |
+| selfhosted_duplicate_method_last_wins | the routes spec (its fix is newer than S2A) | none; the row is `verification_pending` again and the receipt is `stale` |
 | interp_uint_mixed_int_arith | the S2B results | seed; repeat on S2A |
 | selfhosted_run_refuses_smf_it_compiled | "S2B gives the same" | receipt from S2A |
 | cross_language_actual_execution_mode_receipt | "S2B gives the same" | receipts from S2A |
 
 bool_typed_parameter, unresolved_type_declared_nowhere and kernel_launch_grammar use S2B `compile` or `native-build`.
-Those programs are to be repeated on S2A in the next batch. The other rows do not use S2B.
+Those programs are to be repeated on S2A in the next batch. The receipt of
+kernel_launch_grammar is from S2A already; the S2B receipts of the other two are not evidence. The other rows do not use S2B.
+
+selfhosted_duplicate_method_last_wins needs a Stage 2 from a fresh seed whose source contains `534aad67288` and `3caf1846790`.
+It was closed on S2B results only, and S2A is older than the fix.
 
 ## native_spl_lane_runtime_c_legacy_value_representation_divergence: held
 
