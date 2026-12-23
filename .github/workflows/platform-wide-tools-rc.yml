@@ -163,58 +163,118 @@ jobs:
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
-          # Keep matrix formatting at the workflow revision. The target owns its tool catalog.
+          # Keep matrix formatting and phase-aware RC producer selection at the
+          # workflow revision. The target commit owns its tool catalog.
           . ./scripts/release/platform-tool-shards.shs
+          RC_RESOLVE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/tools-rc-resolve.XXXXXX")
+          trap 'rm -rf "$RC_RESOLVE_TMP"' EXIT
+
+          resolve_lane_rc() {
+            _rl_plat=$1
+            _rl_plat_re=$2
+            _rl_dir="$RC_RESOLVE_TMP/$_rl_plat"
+            _rl_env="$_rl_dir/out.env"
+            _rl_avail="false"
+            _rl_tag=""
+            _rl_phase="0"
+            mkdir -p "$_rl_dir"
+            if [ -n "$INPUT_SIMPLE_RC_TAG" ]; then
+              : > "$_rl_env"
+              sh scripts/release/select-highest-phase-rc.shs \
+                --resolve-only \
+                --repo "$GITHUB_REPOSITORY" \
+                --platform "$_rl_plat" \
+                --platform-regex "$_rl_plat_re" \
+                --requested-tag "$INPUT_SIMPLE_RC_TAG" \
+                --out-dir "$_rl_dir/req" \
+                --out-env "$_rl_env" >&2
+              _rl_avail=$(sed -n 's/^available=//p' "$_rl_env" | head -n 1 || true)
+              _rl_tag=$(sed -n 's/^rc_tag=//p' "$_rl_env" | head -n 1 || true)
+              _rl_phase=$(sed -n 's/^rc_phase=//p' "$_rl_env" | head -n 1 || true)
+              if [ "$_rl_avail" != "true" ] && [ "$INPUT_PRODUCER_FALLBACK" = "true" ]; then
+                : > "$_rl_env"
+                sh scripts/release/select-highest-phase-rc.shs \
+                  --resolve-only \
+                  --semver-tags \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --platform "$_rl_plat" \
+                  --platform-regex "$_rl_plat_re" \
+                  --out-dir "$_rl_dir/fb" \
+                  --out-env "$_rl_env" >&2
+                _rl_avail=$(sed -n 's/^available=//p' "$_rl_env" | head -n 1 || true)
+                _rl_tag=$(sed -n 's/^rc_tag=//p' "$_rl_env" | head -n 1 || true)
+                _rl_phase=$(sed -n 's/^rc_phase=//p' "$_rl_env" | head -n 1 || true)
+              fi
+            elif [ "$INPUT_PRODUCER_FALLBACK" != "true" ]; then
+              : > "$_rl_env"
+              sh scripts/release/select-highest-phase-rc.shs \
+                --resolve-only \
+                --repo "$GITHUB_REPOSITORY" \
+                --platform "$_rl_plat" \
+                --platform-regex "$_rl_plat_re" \
+                --requested-tag "$SIMPLE_RC_TAG" \
+                --out-dir "$_rl_dir/strict" \
+                --out-env "$_rl_env" >&2
+              _rl_avail=$(sed -n 's/^available=//p' "$_rl_env" | head -n 1 || true)
+              _rl_tag=$(sed -n 's/^rc_tag=//p' "$_rl_env" | head -n 1 || true)
+              _rl_phase=$(sed -n 's/^rc_phase=//p' "$_rl_env" | head -n 1 || true)
+            else
+              : > "$_rl_env"
+              sh scripts/release/select-highest-phase-rc.shs \
+                --resolve-only \
+                --semver-tags \
+                --repo "$GITHUB_REPOSITORY" \
+                --platform "$_rl_plat" \
+                --platform-regex "$_rl_plat_re" \
+                --out-dir "$_rl_dir/auto" \
+                --out-env "$_rl_env" >&2
+              _rl_avail=$(sed -n 's/^available=//p' "$_rl_env" | head -n 1 || true)
+              _rl_tag=$(sed -n 's/^rc_tag=//p' "$_rl_env" | head -n 1 || true)
+              _rl_phase=$(sed -n 's/^rc_phase=//p' "$_rl_env" | head -n 1 || true)
+            fi
+            if [ "$_rl_avail" != "true" ]; then
+              _rl_tag=""
+              _rl_phase="0"
+            fi
+            printf '%s|%s\n' "$_rl_tag" "${_rl_phase:-0}"
+          }
+
+          IFS='|' read -r L64_TAG L64_PHASE <<EOF
+          $(resolve_lane_rc "linux-x86_64" "linux-x86_64")
+          EOF
+          IFS='|' read -r LA64_TAG LA64_PHASE <<EOF
+          $(resolve_lane_rc "linux-aarch64" "linux-aarch64")
+          EOF
+          LINUX_TAG=""
+          LINUX_PHASE=0
+          LINUX_PRODUCER_PLATFORM=""
+          LINUX_PRODUCER_ARCH=""
+          LINUX_RUNNER=""
+          if [ -n "$L64_TAG" ] && { [ -z "$LA64_TAG" ] || [ "${L64_PHASE:-0}" -ge "${LA64_PHASE:-0}" ]; }; then
+            LINUX_TAG="$L64_TAG"
+            LINUX_PHASE="${L64_PHASE:-0}"
+            LINUX_PRODUCER_PLATFORM="linux-x86_64"
+            LINUX_PRODUCER_ARCH="x86_64"
+            LINUX_RUNNER="ubuntu-24.04"
+          elif [ -n "$LA64_TAG" ]; then
+            LINUX_TAG="$LA64_TAG"
+            LINUX_PHASE="${LA64_PHASE:-0}"
+            LINUX_PRODUCER_PLATFORM="linux-aarch64"
+            LINUX_PRODUCER_ARCH="aarch64"
+            LINUX_RUNNER="ubuntu-24.04-arm"
+          fi
+          IFS='|' read -r DARWIN_TAG DARWIN_PHASE <<EOF
+          $(resolve_lane_rc "darwin-arm64" "(darwin-arm64|aarch64-apple-darwin)")
+          EOF
+          IFS='|' read -r WIN_MSVC_TAG WIN_MSVC_PHASE <<EOF
+          $(resolve_lane_rc "windows-x86_64-msvc" "(windows-x86_64-msvc|x86_64-pc-windows-msvc)")
+          EOF
+          rm -rf "$RC_RESOLVE_TMP"
+
           git checkout --detach "$TARGET_COMMIT"
           sh scripts/release/cross-compile-platform-tools.shs --selftest
           sh scripts/release/platform-wide-tools-manifest.shs --selftest
           sh scripts/release/package-libs-rc.shs --selftest
-
-          find_producer_tag() {
-            _pat=$1
-            _first_tags="$SIMPLE_RC_TAG"
-            for _t in $tags; do
-              [ "$_t" = "$SIMPLE_RC_TAG" ] && continue
-              _first_tags="$_first_tags $_t"
-            done
-            for _t in $_first_tags; do
-              _hit=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets \
-                --jq '.assets[].name' | grep -E "$_pat" | head -n 1 || true)
-              if [ -n "$_hit" ]; then
-                echo "$_t"
-                return 0
-              fi
-            done
-            echo ""
-          }
-
-          LINUX_TAG=""
-          LINUX_PRODUCER_PLATFORM=""
-          LINUX_PRODUCER_ARCH=""
-          LINUX_RUNNER=""
-          _first_tags="$SIMPLE_RC_TAG"
-          for _t in $tags; do
-            [ "$_t" = "$SIMPLE_RC_TAG" ] && continue
-            _first_tags="$_first_tags $_t"
-          done
-          for _t in $_first_tags; do
-            _assets=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
-            if printf '%s\n' "$_assets" | grep -Eq '^simple-bootstrap-.*-linux-x86_64\.spk$'; then
-              LINUX_TAG="$_t"
-              LINUX_PRODUCER_PLATFORM="linux-x86_64"
-              LINUX_PRODUCER_ARCH="x86_64"
-              LINUX_RUNNER="ubuntu-24.04"
-              break
-            elif printf '%s\n' "$_assets" | grep -Eq '^simple-bootstrap-.*-linux-aarch64\.spk$'; then
-              LINUX_TAG="$_t"
-              LINUX_PRODUCER_PLATFORM="linux-aarch64"
-              LINUX_PRODUCER_ARCH="aarch64"
-              LINUX_RUNNER="ubuntu-24.04-arm"
-              break
-            fi
-          done
-          DARWIN_TAG=$(find_producer_tag '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$')
-          WIN_MSVC_TAG=$(find_producer_tag '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\.spk$')
 
           STABLE_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
           CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
@@ -248,11 +308,15 @@ jobs:
           TOOLS_CSV=$(printf '%s\n' "$tools_plan" | sed -n 's/^TOOLS=//p')
           [ -n "$TOOLS_CSV" ] || { echo "no tools resolved for platforms=$PLATFORMS_CSV tools=$INPUT_TOOLS" >&2; exit 1; }
           SHARDS_JSON=$(tool_shards_json "$TOOLS_CSV" "$INPUT_TOOLS_PER_JOB")
-          for _lane in "linux:$LINUX_TAG" "darwin:$DARWIN_TAG" "windows-msvc:$WIN_MSVC_TAG"; do
-            case "${_lane#*:}" in
+          for _lane in "linux:$LINUX_TAG:$LINUX_PHASE" "darwin:$DARWIN_TAG:$DARWIN_PHASE" "windows-msvc:$WIN_MSVC_TAG:$WIN_MSVC_PHASE"; do
+            _l_name=${_lane%%:*}
+            _l_rest=${_lane#*:}
+            _l_tag=${_l_rest%%:*}
+            _l_phase=${_l_rest#*:}
+            case "$_l_tag" in
               "$SIMPLE_RC_TAG") ;;
-              "") echo "::warning::no ${_lane%%:*} compiler in $SIMPLE_RC_TAG; its lanes are skipped (producer_fallback=$INPUT_PRODUCER_FALLBACK)" ;;
-              *) echo "::warning::${_lane%%:*} lanes build with the OLDER compiler ${_lane#*:}, not $SIMPLE_RC_TAG" ;;
+              "") echo "::warning::no $_l_name compiler in $SIMPLE_RC_TAG; its lanes are skipped (producer_fallback=$INPUT_PRODUCER_FALLBACK)" ;;
+              *) echo "::warning::$_l_name lanes build with compiler $_l_tag (phase=$_l_phase), not $SIMPLE_RC_TAG" ;;
             esac
           done
 
@@ -274,7 +338,7 @@ jobs:
           echo "tool_shards_json=$SHARDS_JSON" >> "$GITHUB_OUTPUT"
           echo "Tool shards: $SHARDS_JSON"
           echo "Simple RC: $SIMPLE_RC_TAG | Commit: $TARGET_COMMIT"
-          echo "Producers: linux=$LINUX_TAG ($LINUX_PRODUCER_PLATFORM on $LINUX_RUNNER) darwin=$DARWIN_TAG win_msvc=$WIN_MSVC_TAG"
+          echo "Producers: linux=$LINUX_TAG ($LINUX_PRODUCER_PLATFORM phase=$LINUX_PHASE on $LINUX_RUNNER) darwin=$DARWIN_TAG (phase=$DARWIN_PHASE) win_msvc=$WIN_MSVC_TAG (phase=$WIN_MSVC_PHASE)"
 
   tools-cross:
     name: Tools & MCP ${{ matrix.platform }} [${{ matrix.shard.id }}/${{ matrix.shard.tools }}]

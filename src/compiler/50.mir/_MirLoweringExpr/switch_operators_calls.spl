@@ -2081,6 +2081,8 @@ impl MirLowering:
             return self.pad_declaration_default_call_args_v1(callee_name, args_in)
         val maybe_params = bootstrap_fn_param_defaults_lookup(callee_name)
         if not maybe_params.?:
+            if (_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+                eprint("[mir-default-pad-miss] case=lookup_none callee={callee_name} given={args_in.len()}\n")
             return args_in
         val params = maybe_params ?? []
         if args_in.len() >= params.len():
@@ -2088,6 +2090,8 @@ impl MirLowering:
         var probe = args_in.len()
         while probe < params.len():
             if not params[probe].has_default:
+                if (_sffi_env_get("SIMPLE_MIR_DEFAULT_PAD_TRACE") ?? "") == "1":
+                    eprint("[mir-default-pad-miss] case=no_default callee={callee_name} given={args_in.len()} arity={params.len()} missing_slot={probe}\n")
                 return args_in
             probe = probe + 1
         var result = args_in
@@ -4015,6 +4019,12 @@ impl MirLowering:
                         match container.kind:
                             case HirTypeKind.Dict(_, dict_value):
                                 element = Some(dict_value)
+                                optional_read = true
+                            case HirTypeKind.Array(array_elem, _):
+                                element = Some(array_elem)
+                                optional_read = true
+                            case HirTypeKind.Slice(slice_elem):
+                                element = Some(slice_elem)
                                 optional_read = true
                             case _: ()
                 elif get_method == "map" and get_args.len() == 1:
@@ -8994,21 +9004,23 @@ impl MirLowering:
                 # The binding store is the parallel-array pair behind
                 # bind_local/find_local; save a value copy, overlay the
                 # frozen snapshot and the params, lower, and restore.
-                val snap_opt = if self.lambda_capture_snapshot.has(sid): Some(self.lambda_capture_snapshot[sid]) else: None
-                Some(self.lower_inline_lambda_body_with_locals(params, body, arg_locals, args, snap_opt))
+                var snap: Dict<i64, LocalId> = {}
+                if self.lambda_capture_snapshot.has(sid):
+                    snap = self.lambda_capture_snapshot[sid]
+                Some(self.lower_inline_lambda_body_with_locals(params, body, arg_locals, args, snap))
             case _:
                 None
 
     me lower_inline_lambda_with_locals(params: [HirParam], body: HirExpr, arg_locals: [LocalId]) -> LocalId:
         """Lower a lambda body at its call site with already-lowered args."""
-        self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], None)
+        self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], {})
 
     me lower_inline_lambda_body_with_locals(
         params: [HirParam],
         body: HirExpr,
         arg_locals: [LocalId],
         arg_exprs: [HirCallArg],
-        snap_opt: Dict<i64, LocalId>?
+        snap: Dict<i64, LocalId>
     ) -> LocalId:
         """Bind capture snapshot (if any) and parameters, snapshotting mutable/escaping
         value-struct parameters so caller storage keeps value semantics (todo 900),
@@ -9016,7 +9028,9 @@ impl MirLowering:
         val saved_ids = self.local_symbol_ids
         val saved_values = self.local_symbol_values
         val saved_index_slots = self.local_symbol_index_slots
-        if val snap = snap_opt:
+        # `snap` is a plain Dict on purpose: unwrapped from a `Dict?`, the seed lost
+        # its type and compiled snap.has() as an unrelated class's `has`.
+        if snap.len() > 0:
             # Re-derive the free-variable list instead of iterating
             # `snap.keys()`: under the seed interpreter dict keys come
             # back as strings, and bind_local compares ids as i64.
@@ -10312,12 +10326,15 @@ impl MirLowering:
         instance here would read that tag raw. A bare `T` result (or a
         container of one) is left to the tagged erased decode arms, as the
         record route above does. Nothing is specialized: one erased body."""
+        var array_result = false
         match return_hir.kind:
             case HirTypeKind.Named(_, return_args):
                 if return_args.len() == 0: return
             # `fn stored<T>(r: Result<T, E>) -> Result<T, E>` / `-> T?`: the
             # same one-representation rule types the use site's payload.
             case HirTypeKind.Result(_, _) | HirTypeKind.Optional(_): ()
+            # `[T]`: a tuple is one word in the array as well; see below.
+            case HirTypeKind.Array(_, _): array_result = true
             case _: return
         val names: [text] = self.hir_type_param_names_into(return_hir, self.symbols, [])
         if names.len() == 0: return
@@ -10354,12 +10371,19 @@ impl MirLowering:
             # substituted raw read would add the tag bits; keep the tagged
             # erased decode arms (rt_value_as_int_wide / rt_value_truthy).
             if hir_type_is_plain_scalar(bound): return
+            if array_result:
+                match bound.kind:
+                    case HirTypeKind.Tuple(_): ()
+                    case _: return
             bound_args = bound_args.push(bound)
         val instance = self.substitute_struct_type_params(return_hir, names, bound_args)
         if self.hir_type_mentions_type_param(instance, self.symbols): return
         if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
             print "[erased-result-instance] result={result.id} params={names.len()} bound={bound_args.len()}"
         self.remember_local_hir_type(result.id, instance, 0, 0)
+        if array_result:
+            self.runtime_array_locals[result.id] = true
+            self.mark_runtime_value_local(result.id)
         val record = self.optional_payload_struct_name(instance)
         if record != "" and not self.struct_value_syms.contains(result.id):
             self.struct_value_syms[result.id] = record
@@ -12438,6 +12462,33 @@ impl MirLowering:
                 return self.lower_bootstrap_print_call(args, "rt_println")
             if direct_name == "panic":
                 return self.lower_bootstrap_panic_call(args)
+            if direct_name == "exit" and not self.is_known_top_level_function(direct_name, direct_symbol):
+                # prelude_builtins_rebindable_by_transitive_import_2026-08-10 (Fable decision 7):
+                # Route bare unimported `exit(code)` straight to `rt_exit` and diverge,
+                # so a transitively loaded `fn exit` cannot hijack process termination.
+                # Same-module and explicitly imported `exit` (e.g. kernel cstart.spl,
+                # `use std.io_runtime.{exit}`) satisfy `is_known_top_level_function`.
+                var exit_code_local = LocalId(id: 0)
+                if args.len() > 0:
+                    exit_code_local = self.lower_expr(args[0].value)
+                else:
+                    var b_zero = self.builder
+                    val zero_loc = b_zero.new_temp(MirType.i64())
+                    b_zero.emit_const(zero_loc, MirConstValue.Int(0), MirType.i64())
+                    self.builder = b_zero
+                    exit_code_local = zero_loc
+                var b_exit = self.builder
+                val exit_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_exit"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                b_exit.emit_call(exit_op, [mir_operand_copy(exit_code_local)], MirType.unit())
+                val exit_res = b_exit.new_temp(MirType.unit())
+                b_exit.terminate_abort("explicit exit() -- diverging, must not fall through")
+                val after_exit = b_exit.new_block(Some("after_exit"))
+                b_exit.switch_to_block(after_exit)
+                self.builder = b_exit
+                return exit_res
             if direct_name == "__assert":
                 return self.lower_bootstrap_assert_call(args)
             # Task #178 (text3 lane): `int("42")` -- the global value-parsing
@@ -13237,7 +13288,8 @@ impl MirLowering:
                     case _:
                         ()
             val scalar_call_result = self.decode_erased_scalar_call_payload(result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args, erased_opt_callable_inners)
-            val final_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
+            val decoded_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
+            val final_call_result = self.tuple_bound_call_result_v1(decoded_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
             if not self.verification_capture_enabled:
                 # A redirected generic call is published under its clone's link name: only that name reaches
                 # `fresh_*_returns`, so a call that stayed on the erased (aliasing) body is never released.

@@ -1,0 +1,117 @@
+# Regression for imported_bitfield_type_is_refused_by_hir_2026-12-23:
+# Self-hosted HIR lowering must register bitfields imported from another
+# module (selective, glob, and module alias), and MIR must register a layout
+# digest for a bitfield so foreign importers get owner_count == 1.
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+fn _lower_bitfield_pair(main_src: text) -> [text]:
+    # Returns [hard_errors, undecl_warnings, shape_owner, alias_shape_owner, all_messages]
+    val dep_src = file_read("test/fixtures/compiler/imported_bitfield/dep.spl")
+    val log = Logger(level: 0)
+    val dep_mod = parse_full_frontend(dep_src, "dep", "dep", log)
+    val main_mod = parse_full_frontend(main_src, "main", "main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["dep"] = dep_mod
+    modules["main"] = main_mod
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: "dep.spl", content: dep_src, module_name: "dep"),
+            SourceFile(path: "main.spl", content: main_src, module_name: "main")
+        ]):
+        case Ok(value): surfaces = value
+        case Err(_): assert_true(false)
+    var hl = hirlowering_for_module("main", surfaces)
+    val _hir = hl.lower_module(main_mod)
+    var hard = 0
+    for rec in hl.diagnostic_recovered:
+        if not rec:
+            hard = hard + 1
+    var undecl = 0
+    var all_msgs = ""
+    for m in hl.diagnostic_messages:
+        all_msgs = all_msgs + m + "\n"
+        if m.contains("W-HIR-UNDECL-IMPORT-001"):
+            undecl = undecl + 1
+    var shape_owner = "MISSING"
+    var alias_owner = "MISSING"
+    for (_, sym) in hl.symbols.symbols:
+        if sym.name == "Shape":
+            shape_owner = sym.defining_module ?? "NONE"
+    val d_shape = hl.symbols.lookup_or_invalid("d.Shape")
+    if d_shape.is_valid():
+        alias_owner = hl.symbols.symbols[d_shape.id].defining_module ?? "NONE"
+    ["{hard}", "{undecl}", shape_owner, alias_owner, all_msgs]
+
+describe "imported bitfield type resolution":
+    it "resolves a selectively imported bitfield from the fixture without errors or undeclared warnings":
+        step("given test/fixtures/compiler/imported_bitfield/main.spl importing Shape and made from dep when lowered then zero hard errors and zero W-HIR-UNDECL-IMPORT-001 warnings")
+        val main_src = file_read("test/fixtures/compiler/imported_bitfield/main.spl")
+        val r = _lower_bitfield_pair(main_src)
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("0")
+        expect(r[2]).to_equal("dep")
+        expect(r[4].contains("unresolved type: Shape")).to_equal(false)
+
+    it "resolves a bitfield through a glob import":
+        step("given use dep.* when lowered then Shape is registered from dep with zero errors")
+        val r = _lower_bitfield_pair("use dep.*\nfn main() -> Shape:\n    made()\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_equal("0")
+        expect(r[2]).to_equal("dep")
+
+    it "resolves a bitfield through a module alias import":
+        step("given use dep as d when lowered then d.Shape is registered from dep")
+        val r = _lower_bitfield_pair("use dep as d\nfn main() -> d.Shape:\n    d.made()\n")
+        expect(r[0]).to_equal("0")
+        expect(r[3]).to_equal("dep")
+
+    it "registers a layout digest for a bitfield in MIR so foreign importers get owner_count 1":
+        step("given dep defining bitfield Shape when lowered to MIR then composite_layout_digests contains dep::Shape with owner_count 1")
+        val dep_src = file_read("test/fixtures/compiler/imported_bitfield/dep.spl")
+        val log = Logger(level: 0)
+        val dep_mod = parse_full_frontend(dep_src, "dep", "dep", log)
+        var hl = HirLowering.with_filename("dep.spl")
+        val hir = hl.lower_module(dep_mod)
+        var ml = MirLowering.new(hir.symbols)
+        val _mir = ml.lower_module(hir)
+        expect(ml.composite_layout_digests.has("dep::Shape")).to_equal(true)
+        expect(ml.composite_layout_owner_counts["dep::Shape"]).to_equal(1)
+        expect(ml.composite_layout_digests["dep::Shape"] != "").to_equal(true)
+
+    it "coalesces physical aliases of bitfield modules and uses a canonical backing digest":
+        step("given two module aliases sharing dep.spl defining bitfield Shape(u32) when building module surfaces then module_surface_declaration_matches accepts them and MIR layout digest matches canonical sha256")
+        val dep_src = file_read("test/fixtures/compiler/imported_bitfield/dep.spl")
+        val log = Logger(level: 0)
+        val dep_mod = parse_full_frontend(dep_src, "dep", "dep", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["dep"] = dep_mod
+        modules["dep_alias"] = dep_mod
+        val res = module_surfaces_from_test_modules(modules, [
+                SourceFile(path: "dep.spl", content: dep_src, module_name: "dep"),
+                SourceFile(path: "dep.spl", content: dep_src, module_name: "dep_alias")
+            ])
+        expect(res.is_ok()).to_equal(true)
+        var hl = HirLowering.with_filename("dep.spl")
+        val hir = hl.lower_module(dep_mod)
+        var ml = MirLowering.new(hir.symbols)
+        val _mir = ml.lower_module(hir)
+        # Flat-AST bridge (module_assembly.spl:583) currently records bitfield
+        # backing_type as TypeKind.Infer (infer:0:0); canonical match keeps the
+        # digest deterministic across Rust seed and Stage-2 LLVM.
+        val expected_rows = "bitfield=Shape;backing=infer:0:0\nfield=tag;offset=0;width=3;reserved=false\nfield=rest;offset=3;width=29;reserved=false"
+        expect(ml.composite_layout_digests["dep::Shape"]).to_equal(sha256_text(expected_rows))

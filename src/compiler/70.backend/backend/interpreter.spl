@@ -574,10 +574,43 @@ impl InterpreterBackendImpl:
             pending = next
             pending_left = next_left
         if pending.len() > 0:
-            # No progress: surface the first remaining failure.
-            val stuck: HirModule = pending[0]
-            val sctx = if stuck.name == module.name: ctx else: self.module_context(stuck, ctx)
-            self.run_module_initializer(pending_left[0][0], sctx, ctx)?
+            # No progress: report the first remaining failure that is not a
+            # missing binding (a waiting `val` whose dependency never bound),
+            # falling back to the first remaining failure. Prefix with module
+            # and initializer name so the root failure is visible.
+            var first_err: BackendError? = None
+            var root_err: BackendError? = None
+            var ei = 0
+            while ei < pending.len() and root_err.is_none():
+                val stuck: HirModule = pending[ei]
+                val sleft: [HirConst] = pending_left[ei]
+                val sctx = if stuck.name == module.name: ctx else: self.module_context(stuck, ctx)
+                var ci = 0
+                while ci < sleft.len() and root_err.is_none():
+                    val sc: HirConst = sleft[ci]
+                    if initializer_is_statement(sc.name):
+                        break
+                    match self.run_module_initializer(sc, sctx, ctx):
+                        case Ok(_): ()
+                        case Err(e):
+                            val labelled = BackendError(
+                                message: "{stuck.name}.{sc.name}: {e.message}",
+                                span: e.span,
+                                kind: e.kind,
+                                ctl_value: e.ctl_value,
+                                panic_message: e.panic_message
+                            )
+                            if first_err.is_none():
+                                first_err = Some(labelled)
+                            if e.message != "undefined variable" and not e.message.starts_with("undefined variable"):
+                                root_err = Some(labelled)
+                    ci = ci + 1
+                ei = ei + 1
+            if root_err.is_some():
+                return Err(root_err.unwrap())
+            if first_err.is_some():
+                return Err(first_err.unwrap())
+            return Err(BackendError.runtime_error("{pending[0].name}: module initializer did not complete", None))
         Ok(ctx)
 
     fn run_module_initializers(left: [HirConst], eval_ctx: EvalContext, ctx: EvalContext, earlier_pending: bool, bind_early: bool) -> Result<[HirConst], BackendError>:

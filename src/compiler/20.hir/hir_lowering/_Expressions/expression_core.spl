@@ -1862,12 +1862,7 @@ impl HirLowering:
                     # before the if-val destructure (p2_add cycle-65/66 class).
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
-                        return HirExpr(
-                            kind: HirExprKind.IfChain(hir_arms, self.lower_hir_block(else_block_src)),
-                            has_type_: false,
-                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
-                            span: e.span
-                        )
+                        return self.literal_arms_expr_v1(HirExprKind.IfChain(hir_arms, self.lower_hir_block(else_block_src)), e.span)
                     return HirExpr(kind: HirExprKind.IfChain(hir_arms, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
                 case _:
                     pass
@@ -1884,12 +1879,7 @@ impl HirLowering:
                     val hir_then = self.lower_hir_block(then_)
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
-                        return HirExpr(
-                            kind: HirExprKind.If(hir_cond, hir_then, self.lower_hir_block(else_block_src)),
-                            has_type_: false,
-                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
-                            span: e.span
-                        )
+                        return self.literal_arms_expr_v1(HirExprKind.If(hir_cond, hir_then, self.lower_hir_block(else_block_src)), e.span)
                     return HirExpr(
                         kind: HirExprKind.If(hir_cond, hir_then, None),
                         has_type_: false,
@@ -2258,23 +2248,35 @@ impl HirLowering:
 
             case ExprKind.NullCoalesce(left, right):
                 val coalesce_left: HirExpr = self.lower_hir_expr(left)
-                val coalesce_fallback: HirExpr = self.lower_hir_expr(right)
-                val coalesce_kind = HirExprKind.NullCoalesce(coalesce_left, coalesce_fallback)
-                # `f32?` beside an f64 fallback is an f64 (decision 26): MIR
-                # sized the merge slot by the payload and cut the fallback.
-                val coalesce_left_f32 = match self.binding_source_type(coalesce_left).kind:
+                var coalesce_fallback: HirExpr = self.lower_hir_expr(right)
+                # The fallback of an `f32?` enters an f32 value: a plain
+                # literal is rounded here, once, and the value is an f32.
+                # Beside a typed f64 fallback the value is an f64 (decision
+                # 26): MIR sized the merge slot by the payload and cut it.
+                val coalesce_left_type: HirType = self.binding_source_type(coalesce_left)
+                var coalesce_f32: HirType = HirType(kind: HirTypeKind.Error, span: e.span)
+                match coalesce_left_type.kind:
                     case HirTypeKind.Optional(coalesce_inner):
                         match coalesce_inner.kind:
-                            case HirTypeKind.Float(bits): bits == 32
-                            case _: false
-                    case _: false
-                if coalesce_left_f32:
-                    val coalesce_fallback_type: HirType = self.binding_source_type(coalesce_fallback)
-                    val fallback_f64 = match coalesce_fallback_type.kind:
-                        case HirTypeKind.Float(bits): bits == 64 and self.plain_number_literal_class_v1(coalesce_fallback.kind) == 0
-                        case _: false
-                    if fallback_f64:
-                        return HirExpr(kind: coalesce_kind, has_type_: true, type_: coalesce_fallback_type, span: e.span)
+                            case HirTypeKind.Float(bits):
+                                if bits == 32:
+                                    coalesce_f32 = coalesce_inner
+                            case _: ()
+                    case _: ()
+                match coalesce_f32.kind:
+                    case HirTypeKind.Float(_):
+                        val fallback_class = self.plain_number_literal_class_v1(coalesce_fallback.kind)
+                        if fallback_class == 1 or fallback_class == 2:
+                            coalesce_fallback = HirExpr(kind: HirExprKind.Cast(coalesce_fallback, coalesce_f32), has_type_: true, type_: coalesce_f32, span: coalesce_fallback.span)
+                            return HirExpr(kind: HirExprKind.NullCoalesce(coalesce_left, coalesce_fallback), has_type_: true, type_: coalesce_f32, span: e.span)
+                        val coalesce_fallback_type: HirType = self.binding_source_type(coalesce_fallback)
+                        match coalesce_fallback_type.kind:
+                            case HirTypeKind.Float(_):
+                                if fallback_class == 0:
+                                    return HirExpr(kind: HirExprKind.NullCoalesce(coalesce_left, coalesce_fallback), has_type_: true, type_: coalesce_fallback_type, span: e.span)
+                            case _: ()
+                    case _: ()
+                val coalesce_kind = HirExprKind.NullCoalesce(coalesce_left, coalesce_fallback)
                 # A narrow or u64 result carries its type: MIR sizes the merge
                 # slot by it, and the interpreter wraps and shifts by it.
                 val coalesce_type: HirType = self.binding_kind_type(coalesce_kind, e.span)
@@ -2662,7 +2664,14 @@ impl HirLowering:
                         body: arm_body,
                         span: typed_arm.span
                     ))
-                self.build_match_expr(hir_scrutinee, hir_arms, scrutinee.span)
+                # While it is still one match: build_match_expr turns a match
+                # on text or on a tuple into nested tests. That alone does not
+                # repair a literal arm beside a u64 in such a match: the value
+                # is still signed on both lanes (open, see the row).
+                val literal_arms: [HirMatchArm] = match self.u64_literal_arms_kind_v1(HirExprKind.MatchCase(hir_scrutinee, hir_arms), e.span):
+                    case HirExprKind.MatchCase(_, typed_arms): typed_arms
+                    case _: hir_arms
+                self.build_match_expr(hir_scrutinee, literal_arms, scrutinee.span)
 
             case ExprKind.Lambda(params, body):
                 val lam_params_t: [LambdaParam] = params

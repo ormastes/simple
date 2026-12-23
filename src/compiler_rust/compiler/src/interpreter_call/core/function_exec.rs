@@ -1006,7 +1006,7 @@ pub(crate) fn execute_function_body(
         let narrow_slot_ty = param
             .ty
             .as_ref()
-            .filter(|ty| crate::impl_duplicate_check::has_narrow_integer_payload(ty))
+            .filter(|ty| crate::interpreter::should_record_declared_slot_type(ty))
             .cloned();
         local_env.mark_local_with_width(param.name.as_str(), width);
         local_env.set_declared_slot_type(param.name.as_str(), narrow_slot_ty);
