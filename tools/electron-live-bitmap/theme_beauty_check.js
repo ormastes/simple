@@ -50,7 +50,8 @@ const BODY = `<div id="app">
 <div class="widget-card" style="width:300px"><ul class="widget-list"><li class="list-item" id="p_row">Row</li><li class="list-item selected" id="p_row_sel">Selected</li></ul></div>
 <div class="widget-context-menu" style="position:relative;width:200px"><div class="context-item" id="p_ctx">Open</div></div>
 <div class="layout-hbox" id="grp" style="gap:10px;width:700px"><div class="widget-switch switch-on" id="g1"><span class="switch-label" id="g1l">On</span><div class="switch-track" id="g1t"><div class="switch-thumb"></div></div></div><div class="widget-switch" id="g2"><span class="switch-label">Off</span><div class="switch-track"><div class="switch-thumb"></div></div></div><div class="widget-checkbox" id="g3"><div class="check-box"></div><span>Box</span></div><button class="widget-button" id="g4">Next</button></div>
-<div class="widget-toast success" id="toast" style="position:relative;width:300px">Saved</div>
+<div class="widget-toast success" id="toast" style="position:relative;width:300px">Saved<span class="simple-toast-timer" id="timer" style="width:100%"></span></div>
+<div class="wm-window" id="win_idle" style="position:relative;width:300px;height:70px"><div class="wm-titlebar"><span class="wm-title" id="title_idle">Idle</span></div><div class="wm-body"><ul class="widget-list"><li class="list-item selected" id="row_idle">Row</li></ul></div></div>
 </div>`;
 const lin = v => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
 const lum = c => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
@@ -124,20 +125,37 @@ async function main() {
     // track when the switch is toggled), and in the dark configs a pressed tab darkens as a pressed button does.
     const r4 = await js(`(() => { const t = document.querySelector("#sw_off .switch-track"); const rest = getComputedStyle(t).borderTopColor; document.getElementById("sw_off").setAttribute("data-ui-hover", "true"); const c = getComputedStyle(t); const out = { rest, hover: c.borderTopColor, halo: c.boxShadow }; document.getElementById("sw_off").removeAttribute("data-ui-hover"); const seg = document.getElementById("seg"); seg.setAttribute("data-ui-hover", "true"); seg.setAttribute("data-ui-pressed", "true"); out.tab = getComputedStyle(seg).backgroundColor; seg.removeAttribute("data-ui-hover"); seg.removeAttribute("data-ui-pressed"); return out; })()`);
     check(r4.rest === r4.hover && /0px 0px 0px 5px/.test(r4.halo), `${theme}: hovered off switch keeps its edge and shows a 5 px halo`, JSON.stringify(r4));
-    const tabRgb = r4.tab.match(/[\d.]+/g).slice(0, 3).map(Number);
-    check(!dark || tabRgb[0] + tabRgb[1] + tabRgb[2] < 60, `${theme}: a pressed tab${dark ? " darkens (dark config)" : ""}: ${r4.tab}`, "");
+    // Round 5. A pressed tab in the dark configs stays seen against rest and hover: a weaker tint than hover, never darker than rest, with an edge.
+    const r5 = await js(`(() => { const al = v => { const m = v.match(/[\\d.]+/g); return m.length > 3 ? Number(m[3]) : 1; }; const o = {};
+      const seg = document.getElementById("seg"); seg.setAttribute("data-ui-hover", "true"); o.tabHover = getComputedStyle(seg).backgroundColor; seg.setAttribute("data-ui-pressed", "true"); const c = getComputedStyle(seg); o.tabPress = c.backgroundColor; o.tabEdge = al(c.borderTopColor); seg.removeAttribute("data-ui-hover"); seg.removeAttribute("data-ui-pressed");
+      o.hoverA = al(o.tabHover); o.pressA = al(o.tabPress); o.pressRgb = o.tabPress.match(/[\\d.]+/g).slice(0, 3).map(Number);
+      const R = id => document.getElementById(id).getBoundingClientRect(); const bar = document.querySelector("#win2 .widget-command-bar");
+      o.barLeft = R("p_plain").left - bar.getBoundingClientRect().left; o.bodyLeft = bar.getBoundingClientRect().left - (document.querySelector("#win2 .wm-body").getBoundingClientRect().left + parseFloat(getComputedStyle(document.querySelector("#win2 .wm-body")).paddingLeft));
+      o.wPlain = getComputedStyle(document.getElementById("p_plain")).fontWeight; o.wOutline = getComputedStyle(document.getElementById("p_outline")).fontWeight; o.wPrimary = getComputedStyle(document.getElementById("p_primary")).fontWeight;
+      o.trayH = seg.parentElement.getBoundingClientRect().height; o.btnH = R("b_plain").height;
+      o.titleIdle = getComputedStyle(document.getElementById("title_idle")).color; o.titleActive = getComputedStyle(document.querySelector("#win2 .wm-title")).color;
+      const t = getComputedStyle(document.getElementById("timer")); o.timerLeft = t.left; o.timerRight = t.right; o.timerOrigin = t.transformOrigin;
+      const b = document.getElementById("b_plain"); b.setAttribute("data-ui-pressed", "true"); o.pressEdge = getComputedStyle(b).borderTopColor; b.removeAttribute("data-ui-pressed"); const pr = document.createElement("div"); pr.style.cssText = "border:1px solid var(--ui-control-pressed-border)"; document.body.appendChild(pr); o.pressEdgeToken = getComputedStyle(pr).borderTopColor; pr.remove();
+      return o; })()`);
+    check(!dark || (r5.pressA > 0 && r5.pressA < r5.hoverA && r5.pressRgb[0] + r5.pressRgb[1] + r5.pressRgb[2] >= 60 && r5.tabEdge >= 0.3), `${theme}: a pressed tab${dark ? " is a weaker tint than hover, not darker than rest, with an edge" : ""}`, JSON.stringify([r5.tabHover, r5.tabPress, r5.tabEdge]));
+    check(Math.abs(r5.barLeft) <= 1 && Math.abs(r5.bodyLeft) <= 1, `${theme}: a bar without a surface starts where its window's content starts (first button ${r5.barLeft} px, bar ${r5.bodyLeft} px)`, "");
+    check(r5.wPlain === "600" && r5.wOutline === "600" && r5.wPrimary === "700", `${theme}: button labels: plain and outline 600, primary 700`, JSON.stringify([r5.wPlain, r5.wOutline, r5.wPrimary]));
+    check(Math.abs(r5.trayH - r5.btnH) <= 0.5, `${theme}: a segmented control is as high as a button (${r5.trayH} against ${r5.btnH} px)`, "");
+    check(r5.titleIdle !== r5.titleActive, `${theme}: the title of an inactive window is weaker than the active one`, JSON.stringify([r5.titleIdle, r5.titleActive]));
+    check(parseFloat(r5.timerLeft) >= 8 && r5.timerLeft === r5.timerRight && /^0px/.test(r5.timerOrigin), `${theme}: the toast time bar is inset alike at both ends and shrinks from the left (${r5.timerLeft}, ${r5.timerRight}, origin ${r5.timerOrigin})`, "");
+    check(r5.pressEdge === r5.pressEdgeToken && r5.pressEdgeToken !== "rgba(0, 0, 0, 0)", `${theme}: a pressed plain button has the pressed edge token`, JSON.stringify([r5.pressEdge, r5.pressEdgeToken]));
     // Motion, from the style sheet's own timing.
     const m = await js(`(async () => { document.getElementById("still").disabled = true; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))); const o = {};
       const dur = (e, prop) => { const c = getComputedStyle(e); const props = c.transitionProperty.split(",").map(s => s.trim()), ds = c.transitionDuration.split(",").map(s => parseFloat(s) * (s.trim().endsWith("ms") ? 1 : 1000)); let best = 0; props.forEach((p, i) => { if (p === prop || p === "all") best = Math.max(best, ds[i % ds.length]); }); return best; };
       const b = document.getElementById("b_pri"); b.setAttribute("data-ui-focus-visible", "true"); await raf2(); o.ringNow = getComputedStyle(b).boxShadow; o.ringDur = dur(b, "box-shadow"); b.removeAttribute("data-ui-focus-visible");
       const p = document.getElementById("b_plain"); await raf2(); p.setAttribute("data-ui-pressed", "true"); o.pressBg = dur(p, "background-color"); o.pressTr = dur(p, "transform"); p.removeAttribute("data-ui-pressed");
       const at = async (sel, cls, frac) => { const e = document.querySelector(sel); e.classList.add(cls); await raf2(); const a = e.getAnimations()[0]; if (!a) { e.classList.remove(cls); return null; } a.pause(); const end = a.effect.getComputedTiming().endTime; a.currentTime = end * frac; await raf2(); const v = { opacity: Number(getComputedStyle(e).opacity), transform: getComputedStyle(e).transform, end }; a.cancel(); e.classList.remove(cls); await raf2(); return v; };
-      o.winClose = await at("#win", "closing", 0.6); const stop = ${JSON.stringify(theme)}.startsWith("glass") ? 0.6 : 0.3; o.winOpen = await at("#win", "opening", stop); o.winOpenMid = await at("#win", "opening", stop + 0.1); o.toastClose = await at("#toast", "closing", 0.6);
+      o.winClose = await at("#win", "closing", 0.6); o.winOpen = await at("#win", "opening", 0.01); o.winOpenMid = await at("#win", "opening", 0.5); o.toastClose = await at("#toast", "closing", 0.6);
       document.getElementById("still").disabled = false; return o; })()`);
     check(m.ringDur === 0 && /0px 0px 0px 2px/.test(m.ringNow), `${theme}: the focus ring is complete in its first frame`, JSON.stringify([m.ringDur, m.ringNow]));
     check(m.pressBg <= 100 && m.pressTr <= 100, `${theme}: a press answers within 100 ms (fill ${m.pressBg} ms, transform ${m.pressTr} ms)`, "");
     for (const [k, name] of [["winClose", "window"], ["toastClose", "toast"]]) check(m[k] && m[k].opacity <= 0.55, `${theme}: a closing ${name} is at most 55 % opaque after 60 % of its time (${m[k] ? m[k].opacity.toFixed(2) : "no animation"})`, "");
-    check(m.winOpen && m.winOpen.opacity >= 0.97 && m.winOpenMid && m.winOpenMid.transform !== "none" && m.winOpenMid.transform !== "matrix(1, 0, 0, 1, 0, 0)", `${theme}: an opening window is opaque after ${theme.startsWith("glass") ? 60 : 30} % of its time (${m.winOpen ? m.winOpen.opacity.toFixed(2) : "no animation"}) and still moves after that`, JSON.stringify(m.winOpenMid));
+    check(m.winOpen && m.winOpen.opacity >= 0.99 && m.winOpenMid && m.winOpenMid.transform !== "none" && m.winOpenMid.transform !== "matrix(1, 0, 0, 1, 0, 0)", `${theme}: an opening window is opaque from its first frame (${m.winOpen ? m.winOpen.opacity.toFixed(2) : "no animation"}) and still moves half way`, JSON.stringify(m.winOpenMid));
   }
   console.log(`${total - failed}/${total} passed`);
   app.exit(failed ? 1 : 0);
