@@ -1,0 +1,167 @@
+# Shapes of the UI symbols the bundled text faces do not have.
+#
+# Check marks, crosses, triangles and the bullet are drawn as strokes, discs
+# and triangles, with no font: Nunito has no U+2713, and the one bundled face
+# that has it is a 17 MB CJK file. The shapes, their size and their advance are
+# those of the raster page painter (`_pgt_paint_ui_symbol_clip_in_place` in
+# gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_gradients_text.spl);
+# keep the two equal. ui_symbol_glyph_spec.spl pins the shapes, and
+# ui_symbol_glyph_raster_parity_spec.spl compares them with the painter.
+#
+# No libm: the square root is a Newton iteration, so a kernel can use this.
+
+use std.nogc_sync_mut.text_layout.font_types.{CachedGlyph}
+
+# Up and small up, right and small right, down and small down, left and small
+# left triangle; check mark, heavy check mark, cross, multiplication sign, bullet.
+fn ui_symbol_is(cp: i32) -> bool:
+    (cp == 0x25B2 or cp == 0x25B4 or cp == 0x25B6 or cp == 0x25B8 or
+     cp == 0x25BC or cp == 0x25BE or cp == 0x25C0 or cp == 0x25C2 or
+     cp == 0x2713 or cp == 0x2714 or cp == 0x2715 or cp == 0x00D7 or
+     cp == 0x2022)
+
+# Three quarters of an em, at least 6 px, in milli-px.
+fn ui_symbol_advance_milli(font_size: i32) -> i32:
+    val adv: i32 = (font_size * 3000 + 2) / 4
+    if adv < 6000: 6000 else: adv
+
+fn _uis_sqrt(v: f64) -> f64:
+    if v <= 0.0:
+        return 0.0
+    var g: f64 = 1.0
+    if v >= 1.0:
+        g = v * 0.5
+    var n: i64 = 0
+    while n < 16:
+        g = (g + v / g) * 0.5
+        n = n + 1
+    g
+
+fn _uis_floor(v: f64) -> i32:
+    val t: i32 = v as i32
+    if (t as f64) > v: t - 1 else: t
+
+fn _uis_ceil(v: f64) -> i32:
+    val t: i32 = v as i32
+    if (t as f64) < v: t + 1 else: t
+
+# Distance from (px, py) to the segment a-b.
+fn _uis_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64:
+    val vx: f64 = bx - ax
+    val vy: f64 = by - ay
+    var t: f64 = ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)
+    if t < 0.0:
+        t = 0.0
+    if t > 1.0:
+        t = 1.0
+    val dx: f64 = px - (ax + t * vx)
+    val dy: f64 = py - (ay + t * vy)
+    _uis_sqrt(dx * dx + dy * dy)
+
+# Signed distance to the line p-q, positive on the right of p -> q (y down, a
+# clockwise triangle has its inside on the left of this sign).
+fn _uis_edge(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64:
+    val ex: f64 = bx - ax
+    val ey: f64 = by - ay
+    ((px - ax) * ey - (py - ay) * ex) / _uis_sqrt(ex * ex + ey * ey)
+
+fn _uis_max3(a: f64, b: f64, c: f64) -> f64:
+    var m: f64 = a
+    if b > m:
+        m = b
+    if c > m:
+        m = c
+    m
+
+# Signed distance from (x, y), relative to the symbol's centre, to the ink of
+# `cp`. `h` is its half size, `r` its stroke or disc radius.
+fn _uis_distance(cp: i32, x: f64, y: f64, h: f64, r: f64) -> f64:
+    if cp == 0x2022:
+        return _uis_sqrt(x * x + y * y) - r
+    # Each triangle's corners run clockwise.
+    if cp == 0x25B2 or cp == 0x25B4:
+        return _uis_max3(
+            _uis_edge(x, y, 0.0, h * -0.85, h, h * 0.78),
+            _uis_edge(x, y, h, h * 0.78, h * -1.0, h * 0.78),
+            _uis_edge(x, y, h * -1.0, h * 0.78, 0.0, h * -0.85))
+    if cp == 0x25BC or cp == 0x25BE:
+        return _uis_max3(
+            _uis_edge(x, y, h * -1.0, h * -0.72, h, h * -0.72),
+            _uis_edge(x, y, h, h * -0.72, 0.0, h * 0.85),
+            _uis_edge(x, y, 0.0, h * 0.85, h * -1.0, h * -0.72))
+    if cp == 0x25B6 or cp == 0x25B8:
+        return _uis_max3(
+            _uis_edge(x, y, h * -0.72, h * -1.0, h * 0.85, 0.0),
+            _uis_edge(x, y, h * 0.85, 0.0, h * -0.72, h),
+            _uis_edge(x, y, h * -0.72, h, h * -0.72, h * -1.0))
+    if cp == 0x25C0 or cp == 0x25C2:
+        return _uis_max3(
+            _uis_edge(x, y, h * -0.85, 0.0, h * 0.72, h * -1.0),
+            _uis_edge(x, y, h * 0.72, h * -1.0, h * 0.72, h),
+            _uis_edge(x, y, h * 0.72, h, h * -0.85, 0.0))
+    # Two strokes: a check mark or a cross.
+    var a: f64 = 0.0
+    var b: f64 = 0.0
+    if cp == 0x2713 or cp == 0x2714:
+        a = _uis_segment(x, y, h * -0.88, h * 0.08, h * -0.22, h * 0.72)
+        b = _uis_segment(x, y, h * -0.22, h * 0.72, h * 0.92, h * -0.72)
+    else:
+        val d: f64 = h * 0.85
+        a = _uis_segment(x, y, d * -1.0, d * -1.0, d, d)
+        b = _uis_segment(x, y, d * -1.0, d, d, d * -1.0)
+    if b < a:
+        a = b
+    a - r
+
+# The coverage bitmap of `cp` at a whole-pixel pen; empty for any other
+# codepoint. Placement is that of every glyph: left = pen + bearing_x,
+# top = baseline - bearing_y - height.
+fn ui_symbol_glyph(cp: i32, font_size: i32) -> CachedGlyph:
+    if font_size <= 0 or not ui_symbol_is(cp):
+        return CachedGlyph.empty(cp, font_size)
+    val fs: f64 = font_size as f64
+    val advance: i32 = (ui_symbol_advance_milli(font_size) + 500) / 1000
+    val cx: f64 = (advance as f64) * 0.5
+    val cy: f64 = fs * -0.34
+    var h: f64 = fs * 0.30
+    if cp == 0x25B4 or cp == 0x25B8 or cp == 0x25BE or cp == 0x25C2:
+        h = fs * 0.22
+    if cp == 0x00D7:
+        h = fs * 0.24
+    var stroke: f64 = fs * 0.068
+    if stroke < 0.65:
+        stroke = 0.65
+    if cp == 0x2714:
+        stroke = stroke * 1.35
+    var r: f64 = stroke
+    if cp == 0x2022:
+        r = fs * 0.16
+        if r < 1.8:
+            r = 1.8
+    val pad: f64 = h + stroke + 1.5
+    val x0: i32 = _uis_floor(cx - pad)
+    val y0: i32 = _uis_floor(cy - pad)
+    val x1: i32 = _uis_ceil(cx + pad)
+    val y1: i32 = _uis_ceil(cy + pad)
+    val w: i32 = x1 - x0
+    val rows: i32 = y1 - y0
+    var pixels: [u8] = [0u8; (w as i64) * (rows as i64)]
+    var i: i64 = 0
+    var y: i32 = y0
+    while y < y1:
+        val dy: f64 = (y as f64) + 0.5 - cy
+        var x: i32 = x0
+        while x < x1:
+            val dx: f64 = (x as f64) + 0.5 - cx
+            val sd: f64 = _uis_distance(cp, dx, dy, h, r)
+            if sd < 0.5:
+                val c: f64 = (0.5 - sd) * 255.0
+                var cov: i32 = 255
+                if c < 255.0:
+                    cov = (c + 0.5) as i32
+                pixels[i] = cov as u8
+            i = i + 1
+            x = x + 1
+        y = y + 1
+    CachedGlyph(codepoint: cp, face_id: 0, face_generation: 0, glyph_index: -1, font_size: font_size,
+        width: w, height: rows, advance: advance, bearing_x: x0, bearing_y: 0 - y1, pixels: pixels)
