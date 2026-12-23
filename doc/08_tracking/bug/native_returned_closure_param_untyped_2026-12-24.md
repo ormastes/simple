@@ -16,5 +16,5 @@ With `-> fn(f64) -> f64: \x: x + 1.5` native code gave 2.0 for 2.0, and with a s
 lifted again with the types of the slot it fills; it keeps the captured values of the place where it was bound.
 Spec: `test/01_unit/compiler/mir/closure_returned_param_native_spec.spl`.
 
-**Still open:** a second name for the same lambda (`val h = g`, then `h`) prints the address. A captured `f64` stops the build ("cannot materialize lambda for
+**Still open:** a `var` that holds the lambda, or a second name for one, stops the build ("indirect callable lacks a proven function signature"). `var f = \x: x + 1`, then `f = dbl`, then `f(5)` silently calls the first function (6, wanted 10); release does the same. A captured `f64` stops the build ("cannot materialize lambda for
 its declared function slot").
