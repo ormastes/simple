@@ -47,6 +47,8 @@ Cross-build boundaries on hosted CI:
    (`resolve-bootstrap-compiler.shs`, `config/bootstrap.sdn` `compiler: auto`) picks it.
    Rung 1 has no handoff, so the resolver takes the newest RC instead; when no RC
    package qualifies, the step builds phase 1 with the Rust seed (the `release.yml` commands).
+   A `fresh=true` dispatch never takes an RC: it builds phase 1 from the commit with the
+   Rust seed, except on `windows-x86_64-msvc`, where the seed is not allowed.
 3. Builds phase N+1 with `build-next-phase-ci.shs` (capped at 4).
 4. Requires the new compiler to build and run a hello world. `--version` alone is not enough.
 5. Writes `<out-dir>/<platform>-p<N+1>/{simple,PHASE}` as the next rung's input.

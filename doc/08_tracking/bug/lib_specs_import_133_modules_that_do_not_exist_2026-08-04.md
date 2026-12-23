@@ -4,7 +4,9 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN
+**Status:** OPEN (reopened 2026-12-23, vpclean-l1). Modules that five specs import are still absent. See `doc/08_tracking/evidence/vpclean_l1_2026-12-23.md`.
+
+**Previous status:** OPEN
 **Found:** 2026-08-04
 **Severity:** medium — these are not broken tests, they are tests for code that
 was never written; they cost a red suite and hide the specs that fail for a
