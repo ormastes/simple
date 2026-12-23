@@ -41,7 +41,8 @@ val _PX_CALL: i32 = 29
 
 class _Px:
     op: i32
-    # Column slot of _PX_SLOT.
+    # Column slot of _PX_SLOT. Comparison: the operand (0 or 1) that is an
+    # untyped `$n` text and becomes a number when the other one is; else -1.
     slot: i32
     # Constant value of _PX_CONST.
     value: DbValue
@@ -195,6 +196,10 @@ fn _px_compare(op: i32, left: _Px, right: _Px) -> _Px:
     elif ra == _AFF_TEXT and la == _AFF_NONE: to_left = _AFF_TEXT
     var a = left
     var b = right
+    var untyped: i32 = -1
+    if la == _AFF_NONE and ra == _AFF_NONE:
+        if _px_is_untyped(right): untyped = 1
+        elif _px_is_untyped(left): untyped = 0
     if a.op == _PX_CONST:
         a = _px_const(_cell_apply(to_left, a.value))
         to_left = _AFF_NONE
@@ -204,7 +209,20 @@ fn _px_compare(op: i32, left: _Px, right: _Px) -> _Px:
     val node = _px_node(op, [a, b])
     node.affinity = to_left
     node.right_affinity = to_right
+    node.slot = untyped
     node
+
+# A `$n` whose value arrived as text: the client declared no type for it.
+fn _px_is_untyped(px: _Px) -> bool:
+    if px.op != _PX_CONST or px.name != "$": return false
+    if val DbValue.Text(_) = px.value: true else: false
+
+# `v` as a number when `other` is one, as PostgreSQL infers a parameter's type.
+fn _px_like(v: DbValue, other: DbValue) -> DbValue:
+    match other:
+        DbValue.Integer(_): _cell_apply(_AFF_NUMERIC, v)
+        DbValue.Real(_): _cell_apply(_AFF_NUMERIC, v)
+        _: v
 
 fn _px_compile(expr: SqlExpr, scope: _PxScope) -> _Px:
     if expr.kind == SqlExprKind.Column:
@@ -214,10 +232,13 @@ fn _px_compile(expr: SqlExpr, scope: _PxScope) -> _Px:
     if expr.kind == SqlExprKind.Text:
         return _px_const(DbValue.Text(value: expr.value))
     if expr.kind == SqlExprKind.Placeholder:
-        val ordinal = _pdb_i64_from_text(expr.value)
+        val numbered = expr.value.starts_with("$")
+        val ordinal = _pdb_i64_from_text(if numbered: expr.value.slice(1, expr.value.byte_len()) else: expr.value)
         if ordinal >= scope.params.len():
             return _px_fail(scope, "no value bound to parameter {ordinal + 1}")
-        return _px_const(scope.params[ordinal])
+        val bound = _px_const(scope.params[ordinal])
+        if numbered: bound.name = "$"
+        return bound
     if expr.kind == SqlExprKind.BinaryOp:
         val op = _px_binary_op(expr.value)
         if op < 0:
@@ -248,11 +269,18 @@ fn _px_compile(expr: SqlExpr, scope: _PxScope) -> _Px:
         val target = _px_compile(expr.left!, scope)
         val own = _px_own_affinity(target)
         var args: [_Px] = [target]
+        var typed_by_value: _Px? = None
         for item in expr.args:
             val member = _px_compile(item, scope)
+            if own == _AFF_NONE and _px_is_untyped(member):
+                val same = _px_compare(_PX_EQ, target, member)
+                typed_by_value = Some(if val Some(before) = typed_by_value: _px_node(_PX_OR, [before, same]) else: same)
+                continue
             args.push(if member.op == _PX_CONST: _px_const(_cell_apply(own, member.value)) else: member)
         val node = _px_node(_PX_IN, args)
         node.right_affinity = own
+        if val Some(matches) = typed_by_value:
+            return if args.len() == 1: matches else: _px_node(_PX_OR, [matches, node])
         return node
     if expr.kind == SqlExprKind.FunctionCall:
         return _px_compile_call(expr, scope)
@@ -329,8 +357,10 @@ fn _px_fold(node: _Px) -> _Px:
 # Three-valued condition: 1 true, 0 false, -1 unknown (NULL).
 fn _px_test(px: _Px, row: [DbValue]) -> i32:
     if px.op >= _PX_EQ and px.op <= _PX_GE:
-        val a = _cell_apply(px.affinity, _px_eval(px.args[0], row))
-        val b = _cell_apply(px.right_affinity, _px_eval(px.args[1], row))
+        var a = _cell_apply(px.affinity, _px_eval(px.args[0], row))
+        var b = _cell_apply(px.right_affinity, _px_eval(px.args[1], row))
+        if px.slot == 1: b = _px_like(b, a)
+        elif px.slot == 0: a = _px_like(a, b)
         if a.is_null() or b.is_null():
             return -1
         val order = _cell_cmp(a, b)

@@ -30,6 +30,7 @@ enum PgWireActionKind:
     SendSslUnsupported
     BeginAuthentication
     DispatchSimpleQuery
+    DispatchExtended
     Terminate
     CancelUnsupported
     RejectAndClose
@@ -46,12 +47,14 @@ struct PgWireAction:
     secret_key: i64
     error: PgWireErrorCode
     detail: text
+    tag: i64
+    payload: [i64]
 
 fn pgwire_action(kind: PgWireActionKind, consumed: i64 = 0,
         required: i64 = 0) -> PgWireAction:
     PgWireAction(kind: kind, consumed: consumed, required: required, user: "", database: "",
         application_name: "", query: "", process_id: 0, secret_key: 0,
-        error: PgWireErrorCode.None, detail: "")
+        error: PgWireErrorCode.None, detail: "", tag: 0, payload: [])
 
 fn pgwire_close_action(error: PgWireErrorCode, detail: text) -> PgWireAction:
     var action = pgwire_action(PgWireActionKind.RejectAndClose)
@@ -101,6 +104,8 @@ class PgWireConnection:
     fn action_secret_key() -> i64: self.last_action.secret_key
     fn action_error() -> PgWireErrorCode: self.last_action.error
     fn action_detail() -> text: self.last_action.detail
+    fn action_tag() -> i64: self.last_action.tag
+    fn action_payload() -> [i64]: self.last_action.payload
 
     me tls_established() -> PgWireAction:
         if self.state != PgWireConnectionState.AwaitTlsHandshake:
@@ -142,7 +147,8 @@ class PgWireConnection:
         val decode_status = if self.state == PgWireConnectionState.AwaitStartup:
             # As in PostgreSQL, a peer that has not authenticated may not make
             # the server buffer more than a small startup packet.
-            self.decoder.decode_startup(bytes, min(self.max_frame, PGWIRE_MAX_STARTUP_FRAME), self.max_parameters)
+            val limit = if self.max_frame < PGWIRE_MAX_STARTUP_FRAME: self.max_frame else: PGWIRE_MAX_STARTUP_FRAME
+            self.decoder.decode_startup(bytes, limit, self.max_parameters)
         else:
             self.decoder.decode_frontend(bytes, self.max_frame)
         if decode_status == PgWireDecodeStatus.NeedMore:
@@ -183,6 +189,11 @@ class PgWireConnection:
             var query = pgwire_action(PgWireActionKind.DispatchSimpleQuery, self.decoder.consumed())
             query.query = self.decoder.query()
             return query
+        if message_kind == PgWireMessageKind.Extended:
+            var extended = pgwire_action(PgWireActionKind.DispatchExtended, self.decoder.consumed())
+            extended.tag = self.decoder.tag()
+            extended.payload = self.decoder.payload()
+            return extended
         if message_kind == PgWireMessageKind.Terminate:
             self.state = PgWireConnectionState.Closed
             return pgwire_action(PgWireActionKind.Terminate, self.decoder.consumed())
