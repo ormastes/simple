@@ -23800,8 +23800,8 @@ static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
     for (;;) {
         size_t avail = cap - len;
         if (avail <= 1) {
-            if (cap > SIZE_MAX / 2) rt_oom_panic("process output", SIZE_MAX);
-            cap *= 2;
+            /* One byte over the limit has to fit, and the closing NUL. */
+            cap = cap > RT_PROCESS_RUN_OUTPUT_LIMIT / 2 ? RT_PROCESS_RUN_OUTPUT_LIMIT + 2 : cap * 2;
             buf = (char*)rt_oom_realloc("process output", buf, cap);
             avail = cap - len;
         }
@@ -23953,7 +23953,9 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
     size_t stdout_len = 0;
     char* stdout_buf = rt_slurp_stream_bytes(pipe, &stdout_len);
     /* Past the limit the pipe closes here with output unread, and the child
-     * ends with SIGPIPE at its next write. */
+     * ends with SIGPIPE at its next write. ponytail: a child that ignores
+     * SIGPIPE or writes no more is waited for until it ends by itself; popen
+     * gives no pid to kill. rt_process_run_bounded has one. */
     int status = pclose(pipe);
     int exit_code = status == -1 ? -1 : (status >> 8);
 
