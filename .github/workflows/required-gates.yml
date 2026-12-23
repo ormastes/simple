@@ -46,6 +46,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    # The gates read committed bytes: Git takes path attributes from the empty
+    # tree for every command of this job, the checkout included, so no file is
+    # converted on its way to the working tree. The step after the checkout
+    # compares every checked-out file with its blob.
+    env:
+      GIT_ATTR_SOURCE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+      GIT_ATTR_NOSYSTEM: '1'
     steps:
       # This repo also has a persistent Linux runner labelled ubuntu-latest.
       # Earlier jobs on it (M5 advisory evidence, bootstrap stage3
@@ -174,6 +181,27 @@ jobs:
             test/perf/ctype
             tools/counterpart/sdk/c
           sparse-checkout-cone-mode: true
+
+      # `git archive` reads attributes from the archived tree whatever the
+      # environment says, so the same rule is also set for the repository.
+      # The comparison does not depend on either setting being honoured.
+      - name: Compare the checked-out files with their committed blobs
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p .git/info
+          printf '%s\n' '* -text -eol -ident -filter -working-tree-encoding -export-ignore -export-subst' > .git/info/attributes
+          git -c core.quotePath=false ls-files -t --stage |
+            awk '{ tab = index($0, "\t"); p = substr($0, tab + 1); split(substr($0, 1, tab - 1), m, " ") }
+              m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print m[3] "\t" p }' > "$RUNNER_TEMP/checkout.want"
+          [ -s "$RUNNER_TEMP/checkout.want" ] || { echo "ERROR — nothing was checked (no checked-out file)"; exit 2; }
+          cut -f 2- "$RUNNER_TEMP/checkout.want" | git hash-object --no-filters --stdin-paths > "$RUNNER_TEMP/checkout.got"
+          want=$(wc -l < "$RUNNER_TEMP/checkout.want"); got=$(wc -l < "$RUNNER_TEMP/checkout.got")
+          [ "$want" -eq "$got" ] || { echo "ERROR — nothing was checked ($got of $want file(s) hashed)"; exit 2; }
+          paste "$RUNNER_TEMP/checkout.got" "$RUNNER_TEMP/checkout.want" |
+            awk -F '\t' '$1 != $2 { n++; if (n <= 10) print "::error::checked-out file differs from its blob: " $3 }
+              END { if (n) { print "FAIL — " n " checked-out file(s) differ from their blobs"; exit 1 } }'
+          echo "PASS — $want checked-out file(s) equal their blobs"
 
       # The event payload's base.sha can lag the base GitHub actually merged
       # (#19538: payload 5ec6fe9, merge parent f5de7b0), which failed the exact
