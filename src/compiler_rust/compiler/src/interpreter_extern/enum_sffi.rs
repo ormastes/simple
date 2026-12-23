@@ -69,15 +69,15 @@ pub fn rt_enum_payload_fn(args: &[Value]) -> Result<Value, CompileError> {
     Ok(payload)
 }
 
-/// The payload of the builtin `Option::Some`, any other value unchanged.
+/// The payload of the builtin `Option`, any other value unchanged.
 ///
-/// Mirrors `simple_runtime::value::objects::rt_unwrap_or_self`: only the
-/// canonical Option unwraps. `None`, a user enum (even one with a `Some`
-/// variant) and a non-enum value are returned as they are.
+/// Mirrors `rt_unwrap_or_self` of both native runtimes: the canonical Option
+/// yields its payload, which for `None` is nil. A user enum (even one with a
+/// `Some` variant) and a non-enum value are returned as they are.
 pub fn rt_unwrap_or_self_fn(args: &[Value]) -> Result<Value, CompileError> {
     Ok(match args.first() {
-        Some(Value::Enum { enum_name, variant, payload: Some(p) }) if enum_name == "Option" && variant == "Some" => {
-            (**p).clone()
+        Some(Value::Enum { enum_name, payload, .. }) if enum_name == "Option" => {
+            payload.as_deref().cloned().unwrap_or(Value::Nil)
         }
         Some(other) => other.clone(),
         None => Value::Nil,
@@ -173,11 +173,11 @@ mod rt_enum_new_tests {
     }
 
     #[test]
-    fn unwrap_or_self_unwraps_only_the_builtin_option_some() {
+    fn unwrap_or_self_yields_the_payload_of_the_builtin_option_only() {
         let some = rt_enum_new_fn(&[Value::Int(1), Value::Int(0), Value::Int(7)]).unwrap();
         assert_eq!(rt_unwrap_or_self_fn(&[some]).unwrap(), Value::Int(7));
         let none = Value::Enum { enum_name: "Option".into(), variant: "None".into(), payload: None };
-        assert_eq!(rt_unwrap_or_self_fn(&[none.clone()]).unwrap(), none);
+        assert_eq!(rt_unwrap_or_self_fn(&[none]).unwrap(), Value::Nil);
         let user = Value::Enum { enum_name: "Maybe".into(), variant: "Some".into(), payload: Some(Box::new(Value::Int(7))) };
         assert_eq!(rt_unwrap_or_self_fn(&[user.clone()]).unwrap(), user);
         assert_eq!(rt_unwrap_or_self_fn(&[Value::Int(9)]).unwrap(), Value::Int(9));
