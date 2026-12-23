@@ -44,3 +44,9 @@ should cite this record: the miscompile is demonstrated, not hypothetical.
 
 - **Verdict:** `verification_pending` (held on `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`).
 - Checked-in worktree `bin/simple.exe` (`38,403,072` bytes, `2026-11-17`) still fails on `@representation_boundary`; seed redeploy / commit-freshness gate remains pending.
+
+## 2026-12-23: still open
+
+Resolution 2 is partly done. The age check is corrected (it compares `src/compiler_rust` and the C runtime) and six
+scripts use it. Missing: 37 scripts without the check, listed in `aot_scripts_require_fresh_seed_spec.spl`, and a run
+on Windows with a seed built from release, which answers the note above.
