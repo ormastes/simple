@@ -36,13 +36,20 @@ A struct field was worse: `H(d: [7, 8])` with `d: list` stored 0 in the field, s
 
 **Causes and repair**
 
-- `lower_array_lit` typed a literal by its first element even in a slot declared `list`; it takes the element type of the slot now.
-- the binding copied the literal's type over the declared `list`; the declaration wins, except over a packed `[f64]`.
-- a push, an insert or `d[i] = v` changed the element type of the whole list; it does not for a `list`.
+- `lower_array_lit` typed every literal by its first element. In a slot declared `list`, a literal whose elements are of different kinds now holds elements of any
+  kind. Elements of one kind keep their type: a tagged word tells its kind, but not the parts of a tuple or an option.
+- a push, an insert, `d[i] = v` or `d = [..]` with another kind makes such a binding a list of any kind from that line on.
+- a list that came from elsewhere (a parameter) is no longer typed by the first push.
 - a literal for a `list` field went through the check for enum payloads; it is lowered like a declared local.
 - `h.d[1]` was untagged twice when the literal stood in the constructor.
 
-Spec: `test/01_unit/compiler/mir/list_declared_native_spec.spl`, 0 of 4 on release, 4 of 4 with the repair.
+Spec: `test/01_unit/compiler/mir/list_declared_native_spec.spl`.
 
-**Still open:** `var d: list = ints` (an `[i64]` variable), then `d.push("x")`: `d[0]` prints as an empty text. An unannotated `val d = [1, "x", true]` has a row of
-its own, `native_unannotated_mixed_literal_takes_first_element_kind_2026-12-24`.
+**Still open (as on release):**
+
+- a tuple or option beside another kind in one list: `[(1, "a"), 5]` reads the tuple, `[5, (1, "a")]` prints an address for it.
+- the kind changes later in the text than a read in the same loop (`while ..: print e[0]; e = ["w", i]`): the second round prints an address.
+- `var d: list = ints` (a typed array, also `[bool]`, `[u8]`), then `d.push("x")`: the elements are read as those of the source. A `[f64]` source refuses the push.
+- `val d: list = [1]`, then `val a: bool = d[0]` gives true; with a literal of several kinds it stops.
+- a literal as a branch value (`val d: list = if c: [true, 1] else: ..`) and in an enum payload is typed by its first element.
+- an unannotated `val d = [1, "x", true]` has a row of its own, `native_unannotated_mixed_literal_takes_first_element_kind_2026-12-24`.
