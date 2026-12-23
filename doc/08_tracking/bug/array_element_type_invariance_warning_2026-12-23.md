@@ -61,3 +61,7 @@ So the seed lacks the rule for a tuple element, for every pair that does not sta
 - Not covered: an enum payload, a closure signature, a comprehension (`[x for x in bs]` is an unsupported expression in inference).
 - A slice of an array is typed now (`xs[a:b]` arrives as `xs.slice(a, b)` and had no type in inference); that also lets the generic mismatch see slices it did not see before.
 - No census yet. It runs with a native compiler after the next Phase 3 build (`~/.claude/handover/rel100-bugfix-c21f/bin/typecensus.sh <binary> <file list>`: one line per finding for this rule and the mixed-sign rule; tried with stand-in binaries only).
+
+## Review 74 (2026-12-23)
+
+In return position only bare or negated literals take the declared type (`200 * 2` does not: 400 in the interpreter, 144 natively). Integer literals for a float array are taken only in a direct `return [..]`; in `return if`, `return match`, a text-match tail, a fill and a computed element native code stores raw integer bits, so those stay reported. See `native_int_literals_in_float_array_raw_bits_2026-12-23`.

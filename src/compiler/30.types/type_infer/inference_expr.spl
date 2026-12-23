@@ -479,16 +479,29 @@ impl HmInferContext:
             case FloatLexeme(_, None): 2
             case _: 0
 
+    fn array_bare_literal_class(e: HirExpr) -> i64:
+        """1 a bare integer literal, 2 a bare float literal (also negated), 0
+        anything else. `200 * 2` is not bare: HIR's range check and native
+        code's conversion see bare literals only."""
+        val inner_kind = match e.kind:
+            case Unary(HirUnaryOp.Neg, operand): operand.kind
+            case _: e.kind
+        match inner_kind:
+            case IntLit(_, None): 1
+            case FloatLit(_, None): 2
+            case FloatLexeme(_, None): 2
+            case _: 0
+
     fn array_literal_class(e: HirExpr) -> i64:
-        """The literal class of an array made of plain literals only: 1 integer,
+        """The literal class of an array made of bare literals only: 1 integer,
         2 float, 3 empty, 0 anything else. Looks at the value of a block and
         of each arm of a match."""
         match e.kind:
-            case ArrayRepeat(fill, _, _): self.array_fill_literal_class(fill)
+            case ArrayRepeat(fill, _, _): self.array_bare_literal_class(fill)
             case ArrayLit(elems, _):
                 var joined = 3
                 for elem in elems:
-                    joined = self.array_literal_class_join(joined, self.array_fill_literal_class(elem))
+                    joined = self.array_literal_class_join(joined, self.array_bare_literal_class(elem))
                 joined
             case Block(block): self.array_literal_block_class(block)
             case MatchCase(_, arms):
@@ -519,9 +532,21 @@ impl HmInferContext:
         elif right == 3 or left == right: left
         else: 0
 
-    me array_literal_takes_declared(e: HirExpr, declared: HirType) -> bool:
+    me array_literal_takes_declared(e: HirExpr, declared: HirType, direct_return: bool) -> bool:
+        """Bare literals in return position. Integer literals for a float
+        array only as the array of a `return [..]` statement: native code
+        converts them there and nowhere else (a branch, a fill, a tail)."""
         val literal_class = self.array_literal_class(e)
-        (literal_class == 1 and self.array_declares_number_elements(declared, false)) or (literal_class == 2 and self.array_declares_number_elements(declared, true))
+        val float_declared = self.array_declares_number_elements(declared, true)
+        if literal_class == 2:
+            return float_declared
+        if literal_class != 1 or not self.array_declares_number_elements(declared, false):
+            return false
+        if not float_declared:
+            return true
+        match e.kind:
+            case ArrayLit(_, _): direct_return
+            case _: false
 
     me array_declares_number_elements(declared: HirType, float_only: bool) -> bool:
         val d: HirType = self.resolve(declared)
@@ -605,9 +630,11 @@ impl HmInferContext:
                 # A float fill (`val a: [f32] = [0.0; 4]`) takes a declared float type.
                 # Plain literals in return position (`fn f() -> [u8]: [200, 7]`,
                 # also as the arms of a match) take it the same way.
+                if cross_site == "return" and self.array_literal_takes_declared(expr, expected, false):
+                    return Ok(())
                 val literal_fill = match expr.kind:
                     case ArrayRepeat(fill, _, _): self.array_fill_literal_class(fill)
-                    case _: if cross_site == "return": self.array_literal_class(expr) else: 0
+                    case _: 0
                 if literal_fill == 1 and self.array_declares_number_elements(expected, false):
                     return Ok(())
                 if literal_fill == 2 and self.array_declares_number_elements(expected, true):
@@ -926,7 +953,7 @@ impl HmInferContext:
                                         # subsume stays silent after this
                                         # diagnostic.
                                         Ok(declared)
-                                    elif self.array_literal_takes_declared(v, declared):
+                                    elif self.array_literal_takes_declared(v, declared, true):
                                         Ok(declared)
                                     elif self.report_array_elem_crossing("return", v.span, value_ty, declared):
                                         Ok(declared)
