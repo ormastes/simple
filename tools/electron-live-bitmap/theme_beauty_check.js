@@ -120,6 +120,12 @@ async function main() {
     // Toggles in a row: label and mark are one group (inner gap at most 10 px), and the next control is clearly further away (at least 20 px).
     const grp = await js(`(() => { const r = id => document.getElementById(id).getBoundingClientRect(); return { inner: r("g1t").left - r("g1l").right, a: r("g2").left - r("g1").right, b: r("g3").left - r("g2").right, c: r("g4").left - r("g3").right }; })()`);
     check(grp.inner <= 10 && grp.inner >= 6 && grp.a >= 20 && grp.b >= 20 && grp.c >= 20, `${theme}: toggles in a row: inner gap ${grp.inner} px, to the next control ${grp.a}, ${grp.b}, ${grp.c} px (need at most 10, at least 20)`, "");
+    // Switch feedback and tab press (round 4): the hover halo is 5 px, the off edge does not change on hover (it changes with the
+    // track when the switch is toggled), and in the dark configs a pressed tab darkens as a pressed button does.
+    const r4 = await js(`(() => { const t = document.querySelector("#sw_off .switch-track"); const rest = getComputedStyle(t).borderTopColor; document.getElementById("sw_off").setAttribute("data-ui-hover", "true"); const c = getComputedStyle(t); const out = { rest, hover: c.borderTopColor, halo: c.boxShadow }; document.getElementById("sw_off").removeAttribute("data-ui-hover"); const seg = document.getElementById("seg"); seg.setAttribute("data-ui-hover", "true"); seg.setAttribute("data-ui-pressed", "true"); out.tab = getComputedStyle(seg).backgroundColor; seg.removeAttribute("data-ui-hover"); seg.removeAttribute("data-ui-pressed"); return out; })()`);
+    check(r4.rest === r4.hover && /0px 0px 0px 5px/.test(r4.halo), `${theme}: hovered off switch keeps its edge and shows a 5 px halo`, JSON.stringify(r4));
+    const tabRgb = r4.tab.match(/[\d.]+/g).slice(0, 3).map(Number);
+    check(!dark || tabRgb[0] + tabRgb[1] + tabRgb[2] < 60, `${theme}: a pressed tab${dark ? " darkens (dark config)" : ""}: ${r4.tab}`, "");
     // Motion, from the style sheet's own timing.
     const m = await js(`(async () => { document.getElementById("still").disabled = true; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))); const o = {};
       const dur = (e, prop) => { const c = getComputedStyle(e); const props = c.transitionProperty.split(",").map(s => s.trim()), ds = c.transitionDuration.split(",").map(s => parseFloat(s) * (s.trim().endsWith("ms") ? 1 : 1000)); let best = 0; props.forEach((p, i) => { if (p === prop || p === "all") best = Math.max(best, ds[i % ds.length]); }); return best; };

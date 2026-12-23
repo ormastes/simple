@@ -1665,6 +1665,11 @@ its edge; a pressed text-only button shows the outline edge.
 
 `motion_runtime.js` holds the same curves and durations as the CSS (driven mode); its test pins them.
 
+Round 4 took back two steps of round 1 after the motion judgement: the toggle halo is 5 px on hover and 7 px pressed again
+(the 3 px halo read as feedback that vanishes), and a hovered off switch keeps its own edge, so the edge changes only with the
+track. A pressed tab in the dark configs darkens like a pressed button. Items on a bar (menu bar, top menu, dock, rail) have
+`--ui-bar-hover-background`, the hover fill from before the plain button got a stronger one in the light configs.
+
 Not changed, by decision: the dark thumb of the liquid dark "on" switch (a variant picture exists), the glass light
 shell, pill fields beside the 14 px textarea, the side of the switch label.
 

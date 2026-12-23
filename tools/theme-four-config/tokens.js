@@ -56,7 +56,7 @@ q("--ui-tab-hover", "rgba(132,144,168,0.22)", "rgba(10,20,40,0.10)", "rgba(255,2
 // A pressed tab, segment or pill: a second calm tonal step in the same direction as hover.
 // Focus of a field: one accent ring (the border plus one pixel outside). It reaches 3:1 against every surface in all four.
 q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)");
-q("--ui-tab-pressed", "rgba(150,164,192,0.46)", "rgba(10,20,40,0.24)", "rgba(255,255,255,0.22)", "rgba(17,19,24,0.26)");
+q("--ui-tab-pressed", "rgba(0,0,0,0.30)", "rgba(10,20,40,0.24)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.26)");
 // A press happens while the pointer is over the control, so these fills are bound to :hover:active as well and win over hover.
 // Pressed fill of title bar buttons and dock items, of a selected item, and of a row.
 q("--ui-chrome-pressed", "rgba(3,7,15,0.50)", "rgba(10,20,40,0.13)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.18)");
@@ -173,6 +173,8 @@ all("--ui-control-hover-text", "var(--ui-fg)");
 q("--ui-control-hover-background", "rgba(58,61,69,0.56)", "rgba(230,238,250,0.92)", "var(--app-surface-hover)", "rgba(210,214,226,0.88)");
 q("--ui-control-hover-border", "var(--app-border-strong)", "rgba(10,20,40,0.34)", "var(--app-border-strong)", "rgba(17,19,24,0.34)");
 all("--ui-control-hover-shadow", "var(--ui-shadow-1)");
+// Items on a bar (menu bar, top menu, dock, rail) keep the hover fill they had before the plain button got a stronger one in the light configs.
+q("--ui-bar-hover-background", "rgba(58,61,69,0.56)", "var(--app-surface-hover)", "var(--app-surface-hover)", "var(--app-surface-hover)");
 fam("--ui-interaction-transition",
   "background-color 120ms var(--motion-color-ease), border-color 120ms var(--motion-color-ease), box-shadow 120ms var(--motion-color-ease), color 120ms var(--motion-color-ease), transform 120ms var(--motion-ease)",
   "background-color 90ms var(--motion-color-ease), border-color 90ms var(--motion-color-ease), box-shadow 90ms var(--motion-color-ease), color 90ms var(--motion-color-ease), transform 90ms var(--motion-ease)");
@@ -220,8 +222,8 @@ all("--ui-progress-bar-shadow", "none");
 all("--ui-badge-text", "var(--ui-on-error)");
 all("--ui-badge-background", "var(--ui-error-fill)");
 all("--ui-badge-shadow", "none");
-q("--ui-toggle-halo", "rgba(98,198,255,0.15)", "rgba(8,88,200,0.11)", "rgba(170,181,255,0.14)", "rgba(68,80,208,0.11)");
-q("--ui-toggle-halo-pressed", "rgba(98,198,255,0.26)", "rgba(8,88,200,0.20)", "rgba(170,181,255,0.24)", "rgba(68,80,208,0.20)");
+q("--ui-toggle-halo", "rgba(98,198,255,0.24)", "rgba(8,88,200,0.16)", "rgba(170,181,255,0.22)", "rgba(68,80,208,0.15)");
+q("--ui-toggle-halo-pressed", "rgba(98,198,255,0.42)", "rgba(8,88,200,0.30)", "rgba(170,181,255,0.40)", "rgba(68,80,208,0.30)");
 q("--ui-dialog-overlay-background", "rgba(2,4,10,0.48)", "rgba(20,40,80,0.22)", "rgba(0,0,0,0.52)", "rgba(17,19,24,0.24)");
 all("--ui-dialog-overlay-backdrop-filter", "none");
 all("--ui-tree-toggle-color", "var(--ui-fg)");
