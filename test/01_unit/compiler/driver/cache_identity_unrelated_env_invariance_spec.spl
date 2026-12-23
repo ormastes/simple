@@ -376,6 +376,24 @@ describe "object environment of the in-process route":
             expect(native_build_object_environment_digest_from_snapshot_v1(base + [row]) == plain).to_equal(false)
 
     it "gives no such key in bootstrap mode or for a name given twice":
-        expect(native_build_object_environment_digest_from_snapshot_v1([("SIMPLE_BOOTSTRAP", "1")])).to_equal("")
-        expect(native_build_object_environment_digest_from_snapshot_v1([("SIMPLE_BOOTSTRAP", "0")]).len()).to_equal(64)
+        # Each of the three lets the LLVM emitter read the table of all functions.
+        for name in ["SIMPLE_BOOTSTRAP", "SIMPLE_BOOTSTRAP_DEBUG", "SIMPLE_BOOTSTRAP_REAL_LLVM"]:
+            expect(native_build_object_environment_digest_from_snapshot_v1([(name, "1")])).to_equal("")
+            expect(native_build_object_environment_digest_from_snapshot_v1([(name, "0")]).len()).to_equal(64)
         expect(native_build_object_environment_digest_from_snapshot_v1([("SIMPLE_A", "1"), ("SIMPLE_A", "2")])).to_equal("")
+
+    it "names the entry file by its path inside the frozen tree":
+        val entry = "SIMPLE_NATIVE_BUILD_ENTRY"
+        val key = \root, name, file: native_build_object_environment_digest_from_snapshot_v1(
+            [("PATH", "/usr/bin"), ("SIMPLE_SCV_SNAPSHOT_ROOT", root), (name, file)])
+        expect(key("/s/one", entry, "/s/one/app/main.spl")).to_equal(key("/s/two", entry, "/s/two/app/main.spl"))
+        expect(key("/s/one", entry, "/s/one/app/main.spl") == key("/s/one", entry, "/s/one/app/other.spl")).to_equal(false)
+        # The content of any other file there is in no key, so its path stays.
+        expect(key("/s/one", "SIMPLE_RUNTIME_PATH", "/s/one/rt") == key("/s/two", "SIMPLE_RUNTIME_PATH", "/s/two/rt")).to_equal(false)
+        step("the same on the worker route, and not in bootstrap mode")
+        val a = NativePostMirReuseAuthorityV2("/s/one", "revision-a", "commit-a", "tree-a", sha256_text("inv-a"), sha256_text("source-a"), "1", sha256_text("route-stable"))
+        val b = NativePostMirReuseAuthorityV2("/s/two", "revision-b", "commit-b", "tree-b", sha256_text("inv-b"), sha256_text("source-b"), "2", sha256_text("route-stable"))
+        val unit_key = \authority, more: native_build_ordinary_scv_environment_pair_from_snapshot_v1(
+            ordinary_scv_env_rows_v1(authority, "baseline") + [(entry, authority.snapshot_root + "/app/main.spl")] + more, Some(authority)).unwrap().1
+        expect(unit_key(a, [])).to_equal(unit_key(b, []))
+        expect(unit_key(a, [("SIMPLE_BOOTSTRAP", "1")]) == unit_key(b, [("SIMPLE_BOOTSTRAP", "1")])).to_equal(false)

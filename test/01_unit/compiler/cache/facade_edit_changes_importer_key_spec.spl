@@ -7,10 +7,11 @@ Bug: native_object_key_holds_scv_snapshot_path_2026-12-24.
 """
 
 use std.spec.*
-use compiler.backend.backend.backend_types.{compileoptions_default_options}
+use compiler.backend.backend.backend_types.{BackendCompileOptions, compileoptions_default_options}
 use compiler.backend.llvm_codegen_adapter.{llvm_translate_module_direct_ir}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.session.build_session.{build_session_end_reset_globals_v1}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
 use compiler.driver.native_capsule_mir_identity.{compute_native_capsule_mir_identity_v1}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -25,12 +26,19 @@ val IMPL = "pub val LIMIT: i64 = 7\n\npub class Box:\n    low: i64\n    high: i6
 val FACADE = "export use lib.impl.\{LIMIT, Box, Shade, make, wide\}\n"
 val APP = "use lib.facade.\{LIMIT, Box, Shade, make, wide\}\n\nfn use_all(x: i64) -> i64:\n    val b = make(x)\n    val s = if x > 1: Shade.Light else: Shade.Dark\n    val t = match s:\n        case Shade.Dark: 1\n        case Shade.Light: 2\n    b.high + t + LIMIT + wide(x)\n"
 
+# Kinds whose code or layout the importer may take from the provider.
+val IMPL_KINDS = "pub val LIMIT: i64 = 7\n\n@packed\npub struct Reg:\n    flag: u8\n    word: i64\n\npub fn pick<T>(a: T, b: T) -> T:\n    a\n\n@always_inline\npub fn small(a: i64) -> i64:\n    a + 1\n\npub fn scaled(a: i64, by: i64 = 3 * 2) -> i64:\n    a * by\n\npub fn reg(a: i64) -> Reg:\n    Reg(flag: 1 as u8, word: a)\n"
+val FACADE_KINDS = "export use lib.impl.\{LIMIT, Reg, pick, small, scaled, reg\}\n"
+val APP_KINDS = "use lib.facade.\{Reg, pick, small, scaled, reg\}\n\nfn use_kinds(x: i64) -> i64:\n    val r = reg(x)\n    val own = Reg(flag: 2 as u8, word: x)\n    pick(x, 2) + small(x) + scaled(x) + r.word + own.word\n"
+
 # (errors, MIR identity, LLVM IR) of the importer.
-fn importer_of(impl_source: text) -> (text, text, text):
+fn importer_of(impl_source: text, facade: text = FACADE, app_source: text = APP, debug_info: bool = false) -> (text, text, text):
+    # Parameter defaults stay in process tables until a build session ends.
+    build_session_end_reset_globals_v1()
     val logger = Logger(level: 0)
     var modules: Dict<text, ParserModule> = {}
     var sources: [SourceFile] = []
-    for row in [("lib.impl", impl_source), ("lib.facade", FACADE), ("app.consumer", APP)]:
+    for row in [("lib.impl", impl_source), ("lib.facade", facade), ("app.consumer", app_source)]:
         val path = row.0.replace(".", "/") + ".spl"
         modules[row.0] = parse_full_frontend(row.1, path, row.0, logger)
         sources.push(SourceFile(path: path, content: row.1, module_name: row.0))
@@ -52,7 +60,7 @@ fn importer_of(impl_source: text) -> (text, text, text):
     for name in ["lib.impl", "lib.facade", "app.consumer"]: lowering.prescan_module_struct_names(hirs, name)
     val mir = lowering.lower_module(hir, providers, true)
     for e in lowering.errors: errors = errors + "mir: " + e.message + "\n"
-    val ir = llvm_translate_module_direct_ir(compileoptions_default_options(), mir)
+    val ir = llvm_translate_module_direct_ir(BackendCompileOptions(..compileoptions_default_options(), debug_info: debug_info), mir)
     for line in ir.split("\n"):
         if line.contains("CODEGEN-ERROR"): errors = errors + line + "\n"
     (errors, compute_native_capsule_mir_identity_v1(mir), ir)
@@ -79,5 +87,39 @@ describe "an edit behind an export use facade":
                 expect(after.1 == before.1).to_equal(false)
         print "importer code changed by: {changed.join(\" \")}"
         # Without these the check above would hold for want of a case.
-        for name in ["field", "enum", "type"]: expect(changed.contains(name)).to_equal(true)
+        for name in ["field", "enum", "default", "type"]: expect(changed.contains(name)).to_equal(true)
         expect(changed.contains("body")).to_equal(false)
+
+    it "does so for generic, inline and packed declarations and an expression default":
+        val before = importer_of(IMPL_KINDS, FACADE_KINDS, APP_KINDS)
+        expect(before.0).to_equal("")
+        expect(before.2).to_contain("use_kinds")
+        var changed: [text] = []
+        for edit in [("generic", "-> T:\n    a\n", "-> T:\n    b\n"), ("inline", "a + 1", "a + 2"),
+                ("layout", "@packed\n", ""), ("align", "@packed\n", "@align(16)\n"), ("expression default", "3 * 2", "3 * 4")]:
+            val source = IMPL_KINDS.replace(edit.1, edit.2)
+            expect(source == IMPL_KINDS).to_equal(false)
+            val after = importer_of(source, FACADE_KINDS, APP_KINDS)
+            expect(after.0).to_equal("")
+            if after.2 != before.2:
+                changed.push(edit.0)
+                expect(after.1 == before.1).to_equal(false)
+        print "importer code changed by: {changed.join(\", \")}"
+        # Generic code is erased and nothing is inlined across modules, so the
+        # bodies stay with the provider; @packed and @align move no slot.
+        expect(changed.join(", ")).to_equal("expression default")
+
+    it "keeps the line numbers of the importer when a line is added in the provider":
+        val before = importer_of(IMPL_KINDS, FACADE_KINDS, APP_KINDS, true)
+        expect(before.0).to_equal("")
+        expect(before.2).to_contain("!DISubprogram")
+        val after = importer_of(IMPL_KINDS.replace("pub fn pick", "# one more line\npub fn pick"), FACADE_KINDS, APP_KINDS, true)
+        print "key changed: {after.1 != before.1}"
+        expect(after.2).to_equal(before.2)
+
+    it "refuses a macro of another module, so no key can miss an edit of one":
+        val impl_source = "macro twice(x: Int) -> (returns result: Int):\n    emit result:\n        x + x\n\n" + IMPL_KINDS
+        val built = importer_of(impl_source, FACADE_KINDS.replace("pick,", "pick, twice,"),
+            "use lib.facade.\{twice\}\n\nfn use_macro(x: i64) -> i64:\n    twice!(x)\n")
+        expect(built.0).to_contain("`twice` is named in `use lib.facade")
+        expect(built.0).to_contain("E-MIR-EXPR-Error")

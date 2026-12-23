@@ -756,19 +756,37 @@ val NATIVE_BUILD_OBJECT_SNAPSHOT_FIELDS_V1: [text] = ["SIMPLE_SCV_SNAPSHOT_ROOT"
     "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST", "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
     "SIMPLE_SCV_INVENTORY_GENERATION"]
 
-# False in bootstrap mode: the LLVM emitter then takes the types of a callee
-# from a table of all functions of the program (bootstrap_globals.spl), and no
-# module key holds that table.
+# The switches of the bootstrap paths of the LLVM emitter (class_def.spl). There
+# it takes the types of a callee from a table of all functions of the program
+# (bootstrap_globals.spl), and no module key holds that table. A group job gets
+# the mode from the same variable.
+val NATIVE_BUILD_BOOTSTRAP_EMITTER_FIELDS_V1: [text] = ["SIMPLE_BOOTSTRAP", "SIMPLE_BOOTSTRAP_DEBUG",
+    "SIMPLE_BOOTSTRAP_REAL_LLVM"]
+
 fn native_build_object_key_without_snapshot_v1(snapshot: [(text, text)]) -> bool:
-    not snapshot.any(\pair: pair.0 == "SIMPLE_BOOTSTRAP" and pair.1 == "1")
+    not snapshot.any(\pair: pair.1 == "1" and NATIVE_BUILD_BOOTSTRAP_EMITTER_FIELDS_V1.contains(pair.0))
+
+# The settings for one module's object key: no names of the frozen tree, and the
+# entry file by its path inside it. Another setting that points into the tree
+# keeps its path, because no key holds the content of that file.
+fn _native_build_object_rows_v1(snapshot: [(text, text)]) -> [(text, text)]:
+    var root = ""
+    for pair in snapshot:
+        if pair.0 == "SIMPLE_SCV_SNAPSHOT_ROOT": root = pair.1
+    var rows: [(text, text)] = []
+    for pair in snapshot:
+        if pair.0 == "SIMPLE_NATIVE_BUILD_ENTRY" and root != "" and pair.1.starts_with(root + "/"):
+            rows.push((pair.0, pair.1.replace(root + "/", "")))
+        elif not NATIVE_BUILD_OBJECT_SNAPSHOT_FIELDS_V1.contains(pair.0):
+            rows.push(pair)
+    rows
 
 # Environment part of ONE module's object key; "" = take the module
 # environment above, snapshot names included. Link, resume and whole-program
 # keys never use this.
 fn native_build_object_environment_digest_from_snapshot_v1(snapshot: [(text, text)]) -> text:
     if not native_build_object_key_without_snapshot_v1(snapshot): return ""
-    val projected = native_build_module_environment_snapshot_fingerprint_v1(
-        snapshot.filter(\pair: not NATIVE_BUILD_OBJECT_SNAPSHOT_FIELDS_V1.contains(pair.0)))
+    val projected = native_build_module_environment_snapshot_fingerprint_v1(_native_build_object_rows_v1(snapshot))
     if projected.valid: projected.digest else: ""
 
 fn native_build_object_environment_digest_v1() -> text:
@@ -811,13 +829,13 @@ fn native_build_ordinary_scv_environment_pair_from_snapshot_v1(snapshot: [(text,
             if row.1 == "" or row.1 != exact[name]:
                 return Err("ordinary-scv-module-acquisition-environment-mismatch")
             observed[name] = true
-        if name != "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST" and name != "SIMPLE_SCV_INVENTORY_GENERATION" and
-                not (tree_free and NATIVE_BUILD_OBJECT_SNAPSHOT_FIELDS_V1.contains(name)):
+        if name != "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST" and name != "SIMPLE_SCV_INVENTORY_GENERATION":
             semantic_rows.push(row)
     for name in exact.keys():
         if not observed.contains_key(name):
             return Err("ordinary-scv-module-acquisition-environment-missing")
-    val projected = native_build_module_environment_snapshot_fingerprint_v1(semantic_rows)
+    val projected = native_build_module_environment_snapshot_fingerprint_v1(
+        if tree_free: _native_build_object_rows_v1(semantic_rows) else: semantic_rows)
     if not projected.valid: return Err(projected.reason)
     val semantic = sha256_text("simple-native-module-scv-generation-independent-v1\n" +
         admitted.semantic_route_digest + "\n" + (if tree_free: "" else: sha256_text(admitted.commit)) + "\n" + projected.digest)
