@@ -45,7 +45,7 @@ Section "Simple Language" SEC01
     SetOutPath "$INSTDIR\bin"
     File "${SOURCE_DIR}\bin\simple.exe"
 
-    SetOutPath "$INSTDIR\lib"
+    SetOutPath "$INSTDIR\src\lib"
     File /r "${SOURCE_DIR}\lib\*.*"
 
     SetOutPath "$INSTDIR\doc"
@@ -70,18 +70,22 @@ Section -Post
     WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "URLInfoAbout" "${PRODUCT_WEB_SITE}"
     WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
 
-    ; Add to PATH
+    ; Add to PATH and expose install root for stdlib/asset lookup
     ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"
     WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0;$INSTDIR\bin"
+    WriteRegStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "SIMPLE_ASSET_ROOT" "$INSTDIR"
     SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=5000
 SectionEnd
 
 ; ---- Uninstaller Section ----
 Section Uninstall
-    ; Remove from PATH
+    ; Remove from PATH and clear SIMPLE_ASSET_ROOT if it still points here
     ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"
     ${WordReplace} $0 ";$INSTDIR\bin" "" "+" $0
     WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0"
+    ReadRegStr $1 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "SIMPLE_ASSET_ROOT"
+    StrCmp $1 "$INSTDIR" 0 +2
+        DeleteRegValue HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "SIMPLE_ASSET_ROOT"
 
     ; Remove shortcuts
     Delete "$SMPROGRAMS\Simple Language\Simple REPL.lnk"
@@ -91,7 +95,8 @@ Section Uninstall
 
     ; Remove files
     RMDir /r "$INSTDIR\bin"
-    RMDir /r "$INSTDIR\lib"
+    RMDir /r "$INSTDIR\src\lib"
+    RMDir "$INSTDIR\src"
     RMDir /r "$INSTDIR\doc"
     Delete "$INSTDIR\uninst.exe"
     RMDir "$INSTDIR"

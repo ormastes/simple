@@ -2242,6 +2242,25 @@ impl MirLowering:
         var push_val_raw = self.option_record_element_payload_v1(actual_recv, push_value, self.lower_expr(push_value))
         if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
+        # A bare integer literal carries no local HIR type, and `i64` MIR type
+        # is the erased default (ignored by infer_empty_array_elem_hir_type).
+        # Record `Int(64, true)` when the pushed expression is a literal `i64`
+        # (or negated literal `i64`) so `var c = []; c.push(1); c.get(0)` knows
+        # the element type without guessing on untyped variables.
+        if self.find_local_hir_type(push_val_raw.id) == None:
+            var push_int_lit = false
+            match push_value.kind:
+                case HirExprKind.IntLit(_, suffix):
+                    push_int_lit = suffix == None
+                case HirExprKind.Unary(op, inner):
+                    if op == HirUnaryOp.Neg:
+                        match inner.kind:
+                            case HirExprKind.IntLit(_, suffix):
+                                push_int_lit = suffix == None
+                            case _: ()
+                case _: ()
+            if push_int_lit:
+                self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Int(64, true), span: push_value.span), 0, 0)
         self.note_container_elem_type(actual_recv, push_val_raw)
         if push_u8_receiver:
             val u8_type = MirType(kind: MirTypeKind.U8)
@@ -8193,12 +8212,16 @@ impl MirLowering:
             # guard-only fix (still a clean loud build failure, never a crash).
             val errors_before = self.errors.len()
             var local: LocalId = 0
+            var trait_elem_owned = false
             if val expected = element_context:
                 local = self.lower_payload_element_v1(expected, elem, "enum payload array element type mismatch")
             else:
                 local = self.lower_expr(elem)
                 if val slot = slot_element:
+                    val before_slot = local
                     local = self.option_payload_for_slot_v1(elem, local, slot)
+                    if self.native_trait_value_type(slot) and local.id != before_slot.id and (mir_expr_kind_is_place(elem.kind) or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.rsf_object_literal_symbol_v1(elem) >= 0):
+                        trait_elem_owned = true
             if self.errors.len() != errors_before:
                 return self.builder.emit_const_int(0)
             if local == None:
@@ -8214,7 +8237,7 @@ impl MirLowering:
                 local = self.copy_array_literal_place_element_v1(elem, local, elem_moves_entry, elem_is_dup)
                 # The array alone holds the block when it is a snapshot, a moved entry copy, a struct literal or a
                 # plain fresh-struct call result (`array_lit_owned`, read by the fresh-array release).
-                if not (elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
+                if not (trait_elem_owned or elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
                     all_elements_owned = false
                 if operands.len() == 0:
                     # Bug (array_index_rw native-build failure): `local_mir_type_of`
@@ -8460,12 +8483,24 @@ impl MirLowering:
                             else:
                                 match key_expr.kind:
                                     case HirExprKind.IntLit(_, suffix):
-                                        if suffix.is_none(): current_key_hir = HirType(kind: HirTypeKind.Int(64, true), span: key_expr.span)
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_key_hir = HirType(kind: suffix_kind, span: key_expr.span)
+                                        else:
+                                            current_key_hir = HirType(kind: HirTypeKind.Int(64, true), span: key_expr.span)
                                     case HirExprKind.FloatLit(_, suffix):
-                                        if suffix.is_none(): current_key_hir = HirType(kind: HirTypeKind.Float(64), span: key_expr.span)
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_key_hir = HirType(kind: suffix_kind, span: key_expr.span)
+                                        else:
+                                            current_key_hir = HirType(kind: HirTypeKind.Float(64), span: key_expr.span)
                                     case HirExprKind.BoolLit(_):
                                         current_key_hir = HirType(kind: HirTypeKind.Bool, span: key_expr.span)
-                                    case _: ()
+                                    case _:
+                                        if self.builtin_numeric_expr_kind(key_expr) == 1:
+                                            current_key_hir = HirType(kind: HirTypeKind.Int(64, true), span: key_expr.span)
+                                        elif self.builtin_numeric_expr_kind(key_expr) == 3:
+                                            current_key_hir = HirType(kind: HirTypeKind.Float(64), span: key_expr.span)
                         case _: ()
                     match current_key_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
@@ -8499,15 +8534,29 @@ impl MirLowering:
                                 current_val_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
                             elif val enum_val_hir = self.enum_match_expr_type(value_expr):
                                 current_val_hir = enum_val_hir
+                            elif val arr_val_hir = self.array_literal_type_v1(value_expr):
+                                current_val_hir = arr_val_hir
                             else:
                                 match value_expr.kind:
                                     case HirExprKind.IntLit(_, suffix):
-                                        if suffix.is_none(): current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                        else:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
                                     case HirExprKind.FloatLit(_, suffix):
-                                        if suffix.is_none(): current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                                        if val suffix_name = suffix:
+                                            if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
+                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                        else:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
                                     case HirExprKind.BoolLit(_):
                                         current_val_hir = HirType(kind: HirTypeKind.Bool, span: value_expr.span)
-                                    case _: ()
+                                    case _:
+                                        if self.builtin_numeric_expr_kind(value_expr) == 1:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                        elif self.builtin_numeric_expr_kind(value_expr) == 3:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
                         case _: ()
                     match current_val_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
