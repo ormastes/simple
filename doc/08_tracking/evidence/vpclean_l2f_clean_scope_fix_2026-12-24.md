@@ -36,7 +36,8 @@ source `4741e5d498210cf3829bc51e7d5a07866a07a9d1`), with the fix of lane-a55: th
 
 **"no sealed ledger".** By reading, no second fault in the current source: `native_build_focused_capsule_shards_v1`
 strips `--clean`, wipes the scopes and runs the pool; an empty result goes on in process; the refusal text is gone.
-On that route a wipe that is not complete gives only a warning, not an error as here.
+On that route a wipe that is not complete gives only a warning, not an error as here. Filed as
+`native_build_pool_clean_wipe_incomplete_only_warns_2026-12-24`.
 
 Logs are on the host in `~/.cache/vpclean-20261223/l2f/`, not in git: `probe2.out`, `exists_default.log`,
 `exists_simple-core.log`, `landed_*.log`.
