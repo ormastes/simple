@@ -194,6 +194,8 @@ qualify_archive() {
   [ -n "$_evidence_base" ] || _evidence_base="file://${_out_abs}/logs"
 
   _tmp_work=$(mktemp -d "${TMPDIR:-/tmp}/qualify-sdk.XXXXXX")
+  # The build runner compares real paths: resolve a symlinked or doubled TMPDIR.
+  _tmp_work=$(cd "$_tmp_work" && pwd -P)
   trap 'rm -rf "$_tmp_work"' EXIT HUP INT TERM
 
   mkdir -p "$_tmp_work/install" "$_tmp_work/work"
@@ -591,8 +593,7 @@ EOF
         _g3_ok=0
       fi
 
-      mkdir -p "$_tmp_work/work/g3/proj/src" "$_tmp_work/work/g3/proj/task-context" \
-        "$_tmp_work/work/g3/state1" "$_tmp_work/work/g3/out1"
+      mkdir -p "$_tmp_work/work/g3/proj/src" "$_tmp_work/work/g3/proj/task-context"
       cat > "$_tmp_work/work/g3/proj/src/main.spl" <<'EOF'
 fn main() -> i64:
     print "scv-v1"
@@ -606,190 +607,131 @@ EOF
         git -C "$_tmp_work/work/g3/proj" commit -q -m "init"
       fi
 
-      # Local SCV inventory open/init with NO gateway
-      if SIMPLE_LIB="$_prefix/src/lib" "$_simple_cmd" scv init --dir "$_tmp_work/work/g3/proj" 2>&1 || \
-         (cd "$_tmp_work/work/g3/proj" && SIMPLE_LIB="$_prefix/src/lib" "$_simple_cmd" scv init 2>&1); then
+      # Optional: `simple scv init` has no packaged binary, so it compiles its
+      # own source first. Bounded, and on a copy: it must not touch the project.
+      cp -R "$_tmp_work/work/g3/proj" "$_tmp_work/work/g3/init"
+      if (cd "$_tmp_work/work/g3/init" && SIMPLE_LIB="$_prefix/src/lib" timeout 60 "$_simple_cmd" scv init 2>&1); then
         echo "local scv init: PASS"
       else
-        echo "note: simple scv init skipped/unsupported; continuing buildrunner SCV session"
+        echo "note: simple scv init skipped/unsupported/over 60s; continuing buildrunner SCV session"
       fi
 
-      _src_sha1=$(host_sha256_file "$_tmp_work/work/g3/proj/src/main.spl")
-      cat > "$_tmp_work/work/g3/scv-plan.sdn" <<EOF
-schema_version: 1
-source_scopes = ["src"]
-cold_init: false
-inputs |task, path, role|
-    compile, src/main.spl, source
+      # Every build below is a real tracked native-build of proj/src. The state
+      # directory sits inside the SDK because the compiler looks for its C
+      # runtime sources in the ancestors of the runner's work directory.
+      _g3_state="$_prefix/.qualify-g3"
+      _g3_runner="$_prefix/bin/$_br_cmd"
+      _g3_compiler="$_prefix/bin/simple${_exe}"
+      for _r in simple-runtime simple-debug; do
+        [ ! -f "$_prefix/bin/$_r${_exe}" ] || { _g3_compiler="$_prefix/bin/$_r${_exe}"; break; }
+      done
+      _g3_csha=$(host_sha256_file "$_g3_compiler")
+      _g3_rsha=$(host_sha256_file "$_g3_runner")
+      # The task context pins the exact environment of the runner and its child.
+      cat > "$_tmp_work/work/g3/env" <<EOF
+HOME=$_tmp_work/work/g3/home
+LC_ALL=C
+PATH=$PATH
+SIMPLE_ASSET_ROOT=$_prefix
+SIMPLE_LIB=src
+SIMPLE_SCV_MODE=native
 EOF
-      cat > "$_tmp_work/work/g3/manifest.sdn" <<EOF
-SIMPLE-BUILD-RUN-4
-1
-1
-1
-local
-local
+      for _r in SDKROOT MACOSX_DEPLOYMENT_TARGET; do
+        eval "_v=\${$_r:-}"; [ -z "$_v" ] || printf '%s=%s\n' "$_r" "$_v" >> "$_tmp_work/work/g3/env"
+      done
+      mkdir -p "$_tmp_work/work/g3/home"
+      { cat "$_tmp_work/work/g3/env"
+        for _r in SIMPLE_NATIVE_BUILD_CACHE_DIR:native SIMPLE_RT_OBJ_CACHE_DIR:runtime SIMPLE_HIR_CACHE_DIR:hir \
+          SIMPLE_FRONTEND_CACHE_DIR:frontend TEMP:temp TMP:temp TMPDIR:temp; do
+          printf '%s=@OWNED-CACHE@/%s\n' "${_r%%:*}" "${_r#*:}"
+        done
+        echo "SIMPLE_NO_STUB_FALLBACK=1"
+      } | LC_ALL=C sort | { printf 'SIMPLE-BUILD-ENVIRONMENT-1\n'
+        while IFS= read -r _l; do _k=${_l%%=*}; _v=${_l#*=}; printf '%s:%s%s:%s' "${#_k}" "$_k" "${#_v}" "$_v"; done
+      } > "$_tmp_work/work/g3/env.payload"
+      printf 'SIMPLE-BUILD-TASK-CONTEXT-1\nllvm\n%s\n%s\n%s\n' "$_g3_csha" "$_g3_rsha" \
+        "$(host_sha256_file "$_tmp_work/work/g3/env.payload")" > "$_tmp_work/work/g3/proj/task-context/compile.sdn"
 
-$_tmp_work/work/g3/proj
-$_prefix/bin/simple
-$_producer_digest
-1
-1
-compile
-1
-module
-$_producer_digest
-$_src_sha1
-$_producer_digest
-$_prefix/bin/simple
-key-v1
-60000
-1048576
-0
-2
-build
-src/main.spl
-1
-src/main.spl
-$_src_sha1
-0
-1
-out/main.out
-EOF
+      # g3_build <state no> <source>...: write manifest and plan, run the runner.
+      g3_build() {
+        _n=$1; shift
+        mkdir -p "$_g3_state/$_n" "$_tmp_work/work/g3/out$_n" "$_tmp_work/work/g3/ws"
+        { printf 'schema_version: 1\nsource_scopes = ["src"]\ncold_init: false\ninputs |task, path, role|\n'
+          for _s in "$@"; do printf '    compile, %s, source\n' "$_s"; done
+          printf '    compile, task-context/compile.sdn, ordinary\n'
+        } > "$_tmp_work/work/g3/scv-plan$_n.sdn"
+        for _s in "$@" task-context/compile.sdn; do
+          printf '%s\n%s\n' "$_s" "$(host_sha256_file "$_tmp_work/work/g3/proj/$_s")"
+        done > "$_tmp_work/work/g3/inputs$_n"
+        _isha=$(host_sha256_file "$_tmp_work/work/g3/inputs$_n")
+        { printf '%s\n' SIMPLE-BUILD-RUN-5 1 1 1 local local '' "$_tmp_work/work/g3/ws" "$_g3_runner" "$_g3_rsha" 1 1 \
+            compile 1 module "$_g3_csha" "$_isha" "$_g3_csha" "$_g3_compiler" "$_isha" 600000 8589934592 0 \
+            10 native-build --source src --entry src/main.spl --backend llvm --output main.out --entry-closure "$(($# + 1))"
+          cat "$_tmp_work/work/g3/inputs$_n"
+          printf '%s\n' 0 1 main.out monitor
+        } > "$_tmp_work/work/g3/manifest$_n.sdn"
+        (set --
+         while IFS= read -r _l; do set -- "$@" "$_l"; done < "$_tmp_work/work/g3/env"
+         cd "$_tmp_work/work/g3" && env -i "$@" "$_g3_runner" run \
+          --manifest "$_tmp_work/work/g3/manifest$_n.sdn" --state "$_g3_state/$_n" \
+          --source-root "$_tmp_work/work/g3/proj" --output-root "$_tmp_work/work/g3/out$_n" \
+          --scv-session "$_tmp_work/work/g3/scv-plan$_n.sdn" 2>&1) || {
+          cat "$_g3_state/$_n"/attempts/compile/*/local/worker.error "$_g3_state/$_n"/attempts/compile/*/local/stderr.log 2>/dev/null
+          return 1
+        }
+      }
+      # g3_expect <state no> <text>: the built program must run and print it.
+      g3_expect() {
+        _got=$("$_tmp_work/work/g3/out$1/main.out" 2>&1) || { echo "FAIL: build $1 program exited $?"; _g3_ok=0; }
+        [ "$_got" = "$2" ] || { echo "FAIL: build $1 printed '$_got', expected '$2'"; _g3_ok=0; }
+      }
 
       # 3a. Cold build via build_runner + --scv-session (with NO gateway)
-      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
-        --manifest "$_tmp_work/work/g3/manifest.sdn" \
-        --state "$_tmp_work/work/g3/state1" \
-        --source-root "$_tmp_work/work/g3/proj" \
-        --output-root "$_tmp_work/work/g3/out1" \
-        --scv-session "$_tmp_work/work/g3/scv-plan.sdn" 2>&1; then
+      _snap_before=""
+      if g3_build 1 src/main.spl; then
+        g3_expect 1 scv-v1
         _g3_count=$((_g3_count + 1))
       else
         echo "FAIL: cold scv_build_runner run failed"
         _g3_ok=0
       fi
+      [ -f "$_g3_state/1/scv-session.sdn" ] && _snap_before=$(host_sha256_file "$_g3_state/1/scv-session.sdn")
+      [ -n "$_snap_before" ] || { echo "FAIL: no SCV session written in state 1"; _g3_ok=0; }
 
-      # Assert SCV session/receipt identity created
-      _snap_before=""
-      if [ -f "$_tmp_work/work/g3/state1/scv-session.sdn" ]; then
-        _snap_before=$(host_sha256_file "$_tmp_work/work/g3/state1/scv-session.sdn")
-      elif [ -f "$_tmp_work/work/g3/state1/receipts/compile.sdn" ]; then
-        _snap_before=$(host_sha256_file "$_tmp_work/work/g3/state1/receipts/compile.sdn")
-      fi
-      [ -n "$_snap_before" ] || { echo "FAIL: no SCV session or receipt written in state1"; _g3_ok=0; }
-
-      # 3b. Warm snapshot repeat -> identity preserved
-      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
-        --manifest "$_tmp_work/work/g3/manifest.sdn" \
-        --state "$_tmp_work/work/g3/state1" \
-        --source-root "$_tmp_work/work/g3/proj" \
-        --output-root "$_tmp_work/work/g3/out1" \
-        --scv-session "$_tmp_work/work/g3/scv-plan.sdn" 2>&1; then
-        _snap_after=""
-        if [ -f "$_tmp_work/work/g3/state1/scv-session.sdn" ]; then
-          _snap_after=$(host_sha256_file "$_tmp_work/work/g3/state1/scv-session.sdn")
-        elif [ -f "$_tmp_work/work/g3/state1/receipts/compile.sdn" ]; then
-          _snap_after=$(host_sha256_file "$_tmp_work/work/g3/state1/receipts/compile.sdn")
-        fi
-        [ "$_snap_before" = "$_snap_after" ] || { echo "FAIL: warm repeat mutated SCV session/receipt identity"; _g3_ok=0; }
+      # 3b. Warm repeat -> identity preserved, published output restored
+      rm -f "$_tmp_work/work/g3/out1/main.out"
+      if g3_build 1 src/main.spl; then
+        g3_expect 1 scv-v1
+        [ "$_snap_before" = "$(host_sha256_file "$_g3_state/1/scv-session.sdn")" ] || {
+          echo "FAIL: warm repeat mutated SCV session identity"; _g3_ok=0; }
         _g3_count=$((_g3_count + 1))
       else
         echo "FAIL: warm repeat scv_build_runner run failed"
         _g3_ok=0
       fi
 
-      # 3c. Input edit -> invalidation -> changed output
-      _out_sha1=""
-      [ -f "$_tmp_work/work/g3/out1/out/main.out" ] && _out_sha1=$(host_sha256_file "$_tmp_work/work/g3/out1/out/main.out")
-      cat > "$_tmp_work/work/g3/proj/src/main.spl" <<'EOF'
-fn main() -> i64:
-    print "scv-v2-edited"
-    0
-EOF
-      _src_sha2=$(host_sha256_file "$_tmp_work/work/g3/proj/src/main.spl")
-      mkdir -p "$_tmp_work/work/g3/state2" "$_tmp_work/work/g3/out2"
-      sed "s/$_src_sha1/$_src_sha2/g; s/key-v1/key-v2/g" "$_tmp_work/work/g3/manifest.sdn" > "$_tmp_work/work/g3/manifest2.sdn"
-      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
-        --manifest "$_tmp_work/work/g3/manifest2.sdn" \
-        --state "$_tmp_work/work/g3/state2" \
-        --source-root "$_tmp_work/work/g3/proj" \
-        --output-root "$_tmp_work/work/g3/out2" \
-        --scv-session "$_tmp_work/work/g3/scv-plan.sdn" 2>&1; then
-        _out_sha2=""
-        [ -f "$_tmp_work/work/g3/out2/out/main.out" ] && _out_sha2=$(host_sha256_file "$_tmp_work/work/g3/out2/out/main.out")
-        if [ -z "$_out_sha1" ] || [ -z "$_out_sha2" ]; then
-          echo "FAIL: build runner left no main.out to compare"
-          _g3_ok=0
-        elif [ "$_out_sha1" = "$_out_sha2" ]; then
-          echo "FAIL: edited input produced identical stale output"
-          _g3_ok=0
-        fi
+      # 3c. Input edit -> changed program
+      sed 's/scv-v1/scv-v2-edited/' "$_tmp_work/work/g3/proj/src/main.spl" > "$_tmp_work/work/g3/main.new"
+      mv "$_tmp_work/work/g3/main.new" "$_tmp_work/work/g3/proj/src/main.spl"
+      if g3_build 2 src/main.spl; then
+        g3_expect 2 scv-v2-edited
         _g3_count=$((_g3_count + 1))
       else
         echo "FAIL: edited input rebuild failed"
         _g3_ok=0
       fi
 
-      # 3d. New input file added -> handled without stale output
+      # 3d. New input file added and imported -> part of the program
       printf 'pub fn extra() -> i64:\n    7\n' > "$_tmp_work/work/g3/proj/src/extra.spl"
-      _extra_sha=$(host_sha256_file "$_tmp_work/work/g3/proj/src/extra.spl")
-      cat > "$_tmp_work/work/g3/scv-plan3.sdn" <<EOF
-schema_version: 1
-source_scopes = ["src"]
-cold_init: false
-inputs |task, path, role|
-    compile, src/main.spl, source
-    compile, src/extra.spl, source
-EOF
-      mkdir -p "$_tmp_work/work/g3/state3" "$_tmp_work/work/g3/out3"
-      cat > "$_tmp_work/work/g3/manifest3.sdn" <<EOF
-SIMPLE-BUILD-RUN-4
-1
-1
-1
-local
-local
-
-$_tmp_work/work/g3/proj
-$_prefix/bin/simple
-$_producer_digest
-1
-1
-compile
-1
-module
-$_producer_digest
-$_extra_sha
-$_producer_digest
-$_prefix/bin/simple
-key-v3
-60000
-1048576
-0
-2
-build
-src/main.spl
-2
-src/main.spl
-$_src_sha2
-src/extra.spl
-$_extra_sha
-0
-1
-out/main.out
-EOF
-      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
-        --manifest "$_tmp_work/work/g3/manifest3.sdn" \
-        --state "$_tmp_work/work/g3/state3" \
-        --source-root "$_tmp_work/work/g3/proj" \
-        --output-root "$_tmp_work/work/g3/out3" \
-        --scv-session "$_tmp_work/work/g3/scv-plan3.sdn" 2>&1; then
+      printf 'use extra.{extra}\nfn main() -> i64:\n    print "scv-v3-{extra()}"\n    0\n' > "$_tmp_work/work/g3/proj/src/main.spl"
+      if g3_build 3 src/extra.spl src/main.spl; then
+        g3_expect 3 scv-v3-7
         _g3_count=$((_g3_count + 1))
       else
         echo "FAIL: new input admission rebuild failed"
         _g3_ok=0
       fi
+      rm -rf "$_g3_state"
     } > "$_g3_log" 2>&1
     _g3_res="fail"
     [ "$_g3_ok" -eq 1 ] && [ "$_g3_count" -ge 4 ] && _g3_res="pass"
@@ -1102,8 +1044,8 @@ esac
 EOF
   fi
 
-  cat > "$_bms_dir/bin/simple_build_runner" <<'EOF'
-#!/bin/sh
+  printf '#!/bin/sh\nMOCK_MODE=%s\n' "$_bms_mode" > "$_bms_dir/bin/simple_build_runner"
+  cat >> "$_bms_dir/bin/simple_build_runner" <<'EOF'
 if [ "${1:-}" = "--help" ]; then
   echo "buildrunner run --manifest FILE --state DIR"
   echo "source snapshot opt-in for run/verify/verify-settled: --scv-session FILE"
@@ -1123,12 +1065,17 @@ if [ "${1:-}" = "run" ]; then
     esac
   done
   [ -n "$scv" ] && [ -f "$scv" ] || { echo "missing scv-session" >&2; exit 2; }
-  mkdir -p "$state/receipts" "$out_root/out"
+  # The real runner rejects a cache key that is not a SHA-256.
+  sed -n 20p "$manifest" | grep -Eq '^[0-9a-f]{64}$' || { echo "builder: invalid task identity digest" >&2; exit 1; }
+  mkdir -p "$state/receipts" "$out_root"
+  [ "$MOCK_MODE" != br_lazy ] || [ ! -f "$state/scv-session.sdn" ] || exit 0
   if [ ! -f "$state/scv-session.sdn" ]; then
     printf 'scv_plan_sha=%s\n' "$(cksum < "$scv" | awk '{print $1}')" > "$state/scv-session.sdn"
   fi
-  _in_hash=$(cat "$src_root/src/main.spl" "$src_root/src/extra.spl" 2>/dev/null | cksum | awk '{print $1 ":" $2}')
-  printf 'built:%s\n' "$_in_hash" > "$out_root/out/main.out"
+  _msg=$(sed -n 's/.*print "\(.*\)"$/\1/p' "$src_root/src/main.spl" | sed 's/{extra()}/7/')
+  printf '#!/bin/sh\necho "%s"\n' "$_msg" > "$out_root/main.out"; chmod +x "$out_root/main.out"
+  [ "$MOCK_MODE" != br_crash ] || echo 'kill -SEGV $$' >> "$out_root/main.out"
+  [ "$MOCK_MODE" != br_stale ] || printf '#!/bin/sh\necho scv-v1\n' > "$out_root/main.out"
   printf 'status: OK\n' > "$state/receipts/compile.sdn"
   exit 0
 fi
@@ -1182,7 +1129,8 @@ exit 0
 EOF
   chmod +x "$_bms_dir/bin/"*
 
-  if [ "$_bms_mode" = "good" ] || [ "$_bms_mode" = "no_payload" ]; then
+  case "$_bms_mode" in good|no_payload|br_*) _bms_full=1 ;; *) _bms_full=0 ;; esac
+  if [ "$_bms_full" = 1 ]; then
     sh "$SCRIPT_DIR/assemble-sdk-spk.shs" \
       --version "$_bms_ver" \
       --platform "$_bms_plat" \
@@ -1319,6 +1267,19 @@ run_selftest() {
     "$_st_tmp/out_no_payload/logs/spm_install.log"
   echo "PASS: SDK qualification rejected SPM success without installed payload or receipt"
 
+  # Gate 3 rejects a runner whose program crashes, whose repeat publishes
+  # nothing, or whose output ignores an edit.
+  for _br in crash:exited lazy:exited stale:expected; do
+    build_mock_sdk_archive "$_st_tmp/br_${_br%%:*}" "1.0.0-rc.77" "linux-x86_64" "$_sha" "br_${_br%%:*}"
+    _spk_br="$_st_tmp/br_${_br%%:*}/pkg_out/$(basename "$_spk")"; _out_br="$_st_tmp/out_br_${_br%%:*}"
+    if sh "$0" --archive "$_spk_br" --sha256-file "${_spk_br}.sha256" --platform linux-x86_64 --abi gnu \
+      --source-revision "$_sha" --producer-digest "$_prod" --require-standalone-spm --out-dir "$_out_br" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: Gate 3 accepted a ${_br%%:*} build runner" >&2; exit 1
+    fi
+    grep -q "^FAIL: build .*${_br#*:}" "$_out_br/logs/scv_build_runner.log" && [ "$(grep -c 'result: fail' "$_out_br/receipts.sdn")" -eq 1 ] || {
+      echo "SELFTEST FAIL: ${_br%%:*} build runner failed for another reason" >&2; exit 1; }
+  done
+  echo "PASS: Gate 3 rejected a crashing program, a repeat without output and a stale output"
   # 2. Negative: corrupt SHA-256 rejected
   printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-sdk-1.0.0-rc.77-linux-x86_64.spk\n' > "$_st_tmp/corrupt.sha256"
   if sh "$0" \
