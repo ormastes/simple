@@ -2,7 +2,7 @@
 
 - id: `native_build_target_flag_not_propagated_to_env_target_2026_11_16`
 - severity: P2
-- status: closed (2026-12-23: Stage 2 `native-build --target thumbv7em-unknown-none-eabihf` with the variable unset writes a v7E-M Thumb-2 object; see `doc/08_tracking/evidence/vpclean_l5_2026-12-23.md`)
+- status: fix-implemented-verification-pending
 
 ## Symptom
 
