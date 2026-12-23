@@ -8,9 +8,10 @@ use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_v
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
 use std.common.jwt.claims.{get_claim}
-use std.common.jwt.decode.{json_parse_object, split_token}
+use std.common.json.value.{json_value_field, json_value_type}
+use std.common.jwt.decode.{json_parse_object, json_parse_unique_object, split_token}
 use std.common.jwt.encode.{base64url_decode, base64url_decode_to_bytes, base64url_encode, base64url_encode_bytes}
-use std.common.jwt.jwks.{JwkEntryV1, jwk_okp_ed25519_pubkey}
+use std.common.jwt.jwks.{jwk_entry_v1, jwk_okp_ed25519_pubkey}
 
 pub fn create_dpop_proof(
     dpop_seed_32: [u8],
@@ -24,7 +25,8 @@ pub fn create_dpop_proof(
         return Err("DPoP seed must be 32 bytes")
     val pub_bytes = ed25519_pubkey(dpop_seed_32)
     val x_b64 = base64url_encode_bytes(pub_bytes)
-    val header_json = "{\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + x_b64 + "\"}}"
+    # Two closing braces in one literal would become one.
+    val header_json = "{\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + x_b64 + "\"}" + "}"
     val ath = if access_token != "":
         base64url_encode_bytes(sha256_bytes(crypto_text_to_bytes(access_token)))
     else:
@@ -62,23 +64,10 @@ pub fn verify_dpop_proof(
     if get_claim(header_pairs, "typ") != "dpop+jwt" or get_claim(header_pairs, "alg") != "EdDSA":
         return Err("invalid DPoP header typ/alg")
 
-    val jwk_start = header_json.index_of("\"jwk\":") ?? -1
-    if jwk_start < 0:
+    val jwk = json_value_field(json_parse_unique_object(header_json)?, "jwk")
+    if json_value_type(jwk) != "object":
         return Err("DPoP header missing embedded jwk")
-    val jwk_sub = header_json.slice(jwk_start + 6, header_json.byte_len() - 1)
-    val jwk_pairs = json_parse_object(jwk_sub)
-    val jwk = JwkEntryV1(
-        kid: "",
-        kty: get_claim(jwk_pairs, "kty"),
-        alg: "EdDSA",
-        use_claim: "sig",
-        crv: get_claim(jwk_pairs, "crv"),
-        x: get_claim(jwk_pairs, "x"),
-        y: "",
-        n: "",
-        e: ""
-    )
-    val pub_bytes = jwk_okp_ed25519_pubkey(jwk)?
+    val pub_bytes = jwk_okp_ed25519_pubkey(jwk_entry_v1(jwk))?
     val thumb = bytes_to_hex(sha256_bytes(pub_bytes))
     if expected_jwk_thumbprint_hex != "" and thumb != expected_jwk_thumbprint_hex:
         return Err("DPoP key thumbprint mismatch")
