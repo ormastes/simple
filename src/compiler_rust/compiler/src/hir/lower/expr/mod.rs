@@ -4541,6 +4541,9 @@ impl Lowerer {
                 // no declared type its JIT result was printed/compared as a
                 // tagged word (jit_text_byte_len_untagged_int_boxing_2026-11-06).
                 "char_count" | "byte_len" => Some(TypeId::I64),
+                // A raw machine address. Untyped, `s.ptr() as i64` unboxed it
+                // like a tagged number and gave an eighth of the address.
+                "ptr" if hir_args.is_empty() => Some(TypeId::I64),
                 "capitalize" | "swapcase" | "title" | "titlecase" | "chomp" | "trim_start_matches"
                 | "trim_end_matches" | "removeprefix" | "remove_prefix" | "removesuffix" | "remove_suffix"
                 | "squeeze" | "replace_first" | "push_str" | "pad_left" | "pad_start" | "pad_right" | "pad_end"
@@ -4716,6 +4719,8 @@ impl Lowerer {
             let result_ty = match method {
                 // "length" synonym — see the string-methods comment above.
                 "len" | "length" => Some(TypeId::I64),
+                // A raw machine address, see `ptr` in the string table.
+                "ptr" | "data_ptr" if hir_args.is_empty() => Some(TypeId::I64),
                 "push" => Some(receiver.ty), // Returns the new array (same type)
                 // Commit the checked floating inputs lowered above. Falling
                 // through to generic dispatch would lower the AST arguments
