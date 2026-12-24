@@ -1,0 +1,40 @@
+# @cover src/compiler/70.backend/inline_asm.spl
+# @cover src/compiler/70.backend/backend/arm_asm.spl
+# @cover src/compiler/70.backend/backend/riscv_asm.spl
+# @cover src/compiler/70.backend/backend/riscv32_asm.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Every ARM and RISC-V assembly helper takes the registers of its own architecture
+
+Prevention for `inline_asm_new_always_x86_64_2026-12-23`. The reproducer names some helpers of
+each file; this spec calls the others, and asks each block which registers it accepts.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.backend.inline_asm.{InlineAsm, AsmRegister}
+use compiler.backend.backend.arm_asm.{cpsie, wfi, wfe, sev, dsb}
+use compiler.backend.backend.riscv_asm.{csrr, csrw, csrs, csrc, wfi_riscv, fence_i, ebreak, sret}
+use compiler.backend.backend.riscv32_asm.{rv32_lw, rv32_sw}
+
+fn accepted(blocks: [InlineAsm]) -> text:
+    var out: [text] = []
+    for b in blocks:
+        val arm = AsmRegister.R0.is_valid_for_arch(b.arch)
+        val riscv = AsmRegister.X0.is_valid_for_arch(b.arch)
+        val x86 = AsmRegister.Rax.is_valid_for_arch(b.arch)
+        out.push("{arm} {riscv} {x86}")
+    out.join("/")
+
+describe "registers of the assembly helpers":
+    it "accepts r0 and refuses x0 and rax in every other ARM block":
+        step("Build the ARM blocks and test one register of each architecture")
+        expect(accepted([cpsie(), wfi(), wfe(), sev(), dsb()])).to_equal("true false false/true false false/true false false/true false false/true false false")
+
+    it "accepts x0 and refuses r0 and rax in every other RISC-V 64 block":
+        step("Build the RISC-V 64 blocks and test one register of each architecture")
+        expect(accepted([csrr("mstatus"), csrw("mie", 1), csrs("mie", 1), csrc("mie", 1)])).to_equal("false true false/false true false/false true false/false true false")
+        expect(accepted([wfi_riscv(), fence_i(), ebreak(), sret()])).to_equal("false true false/false true false/false true false/false true false")
+
+    it "accepts x0 and refuses r0 and rax in the RISC-V 32 memory blocks":
+        step("Build the RISC-V 32 blocks and test one register of each architecture")
+        expect(accepted([rv32_lw("a0", 4, "sp"), rv32_sw("a0", 4, "sp")])).to_equal("false true false/false true false")
