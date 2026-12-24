@@ -178,3 +178,36 @@ describe "H3Server authenticated loopback UDP exchange":
         cli_t.close()
         srv = h3_server_close(srv)
         expect(_is_closed_state(srv.state)).to_be(true)
+
+    it "reports a request once, also when its stream brings more data":
+        val now = QuicUnixTime(seconds: 1735689600)
+        val fx = quic_build_ed25519_cert_fixture(
+            _h3_ca(), _h3_leaf(), "localhost",
+            QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000)
+        )
+        var srv = h3_server_new("127.0.0.1", 19631, quic_config_server_tls("h3", [fx[0]], _h3_leaf(), now))
+        var cli_t = QuicUdpTransport.bind_client("127.0.0.1:19632")
+        cli_t.set_recv_timeout(200)
+        val ckey = cli_t.open_connection("127.0.0.1:19631")
+        expect(cli_t.configure_client_tls(ckey, "localhost", "h3", [fx[1]], now)).to_be(true)
+        cli_t.send_initial_packet(ckey, "127.0.0.1:19631")
+        srv = h3_server_accept(srv)
+        cli_t.poll_once()
+        cli_t.poll_once()
+        srv = h3_server_process(srv).0
+        expect(_is_connected_state(srv.state)).to_be(true)
+        cli_t.poll_once()
+
+        val block = QpackCodec.create().encode_headers([
+            (":method", "POST"), (":path", "/pay"), (":scheme", "https"), (":authority", "localhost")
+        ])
+        var requests = 0
+        for frame in [h3_encode_frame(H3_FRAME_HEADERS, block), h3_encode_frame(H3_FRAME_DATA, text_to_bytes("one")), h3_encode_frame(H3_FRAME_DATA, text_to_bytes("two"))]:
+            expect(cli_t.send_stream_bytes(ckey, 0, frame, false) > 0).to_be(true)
+            for event in h3_server_process(srv).1:
+                match event:
+                    case Request(_): requests = requests + 1
+                    case _: pass
+        expect(requests).to_equal(1)
+        cli_t.close()
+        srv = h3_server_close(srv)
