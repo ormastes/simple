@@ -68,7 +68,8 @@ pub enum FtpLogin:
 # A password check that is running. It stays when its client leaves.
 class FtpPending:
     job: i64                                                # 0 = not in use
-    peer: ByteFifo
+    peer: ByteFifo                                          # its address, for the audit log
+    client: ByteFifo                                        # peer_limit_key of it, for the throttle
     name: ByteFifo
 
 var _servers: [FtpServerShared] = []
@@ -120,20 +121,21 @@ pub class FtpServerShared:
     # next waits as long as it took: checks use at most half of the time.
     # `held` tells whether this connection is already counted as waiting.
     me login(peer_addr: text, name: text, password: [u8], held: bool, now_ms: i64) -> FtpLogin:
-        val delay = self.throttle.delay_ms(peer_addr, name, now_ms)
+        val client = peer_limit_key(peer_addr)
+        val delay = self.throttle.delay_ms(client, name, now_ms)
         if delay < 0 or delay > LOGIN_HOLD_MS:
             return FtpLogin.Locked
         var at = now_ms + delay
         if self.verify_free_ms > at:
             at = self.verify_free_ms
-        val row = self._free_check(peer_addr, name)
+        val row = self._free_check(client, name)
         if row < 0 and now_ms + CHECK_AGAIN_MS > at:
             at = now_ms + CHECK_AGAIN_MS
         if at > now_ms:
             return self._wait(at, held)
         # Asked last, so that a grant is only taken for a check that starts
         # now: a row of `pending` is a grant that answered 0.
-        val more = self.throttle.grant(peer_addr, name, now_ms)
+        val more = self.throttle.grant(client, name, now_ms)
         if more < 0:
             return FtpLogin.Locked
         if more > 0:
@@ -142,6 +144,7 @@ pub class FtpServerShared:
         self.jobs = self.jobs + 1
         self.pending[row].job = self.jobs
         self.pending[row].peer.append(peer_addr.bytes())
+        self.pending[row].client.append(client.bytes())
         self.pending[row].name.append(name.bytes())
         val check = self.check
         match check(self.jobs, name, password):
@@ -179,21 +182,20 @@ pub class FtpServerShared:
 
     # A row for a check of this name from this address; -1 while there is one
     # running for either, or no row left.
-    fn _free_check(peer_addr: text, name: text) -> i64:
-        val host = peer_limit_key(peer_addr)
+    fn _free_check(client: text, name: text) -> i64:
         var free = -1
         for i in 0..self.pending.len():
             if self.pending[i].job == 0:
                 free = i
-            elif fifo_text(self.pending[i].name) == name or peer_limit_key(fifo_text(self.pending[i].peer)) == host:
+            elif fifo_text(self.pending[i].name) == name or fifo_text(self.pending[i].client) == client:
                 return -1
         free
 
     # Records an attempt; false when that could not be stored.
-    me _count(peer_addr: text, name: text, known: bool, now_ms: i64) -> bool:
+    me _count(client: text, name: text, known: bool, now_ms: i64) -> bool:
         # A missing role is a failure too: the pace of further tries must not
         # tell that the password was right.
-        self.throttle.record(peer_addr, name, known and self.has_role(name), now_ms)
+        self.throttle.record(client, name, known and self.has_role(name), now_ms)
         val save = self.save_throttle
         save(self.throttle, now_ms)
 
@@ -203,23 +205,23 @@ pub class FtpServerShared:
         val row = self._row_of(job)
         if row < 0:
             return FtpLogin.Unchecked
-        val peer_addr = fifo_text(self.pending[row].peer)
+        val client = fifo_text(self.pending[row].client)
         val name = fifo_text(self.pending[row].name)
         self._end_check(row)
         match verdict:
             case FtpVerdict.Busy:
-                self.throttle.release(peer_addr, name, now_ms)
+                self.throttle.release(client, name, now_ms)
                 return FtpLogin.Wait(now_ms + CHECK_AGAIN_MS)
             case FtpVerdict.Unavailable:
-                self.throttle.release(peer_addr, name, now_ms)
+                self.throttle.release(client, name, now_ms)
                 return FtpLogin.Unchecked
             # Counts nothing. When the checker tells why, a check during which it
             # crashed or ran out of time becomes a failure of the address here
             # (record_cancelled), never of the account.
             case FtpVerdict.NoResult: return FtpLogin.Unchecked
-            case FtpVerdict.NoMatch: return if self._count(peer_addr, name, false, now_ms): FtpLogin.Refused else: FtpLogin.Broken
+            case FtpVerdict.NoMatch: return if self._count(client, name, false, now_ms): FtpLogin.Refused else: FtpLogin.Broken
             case FtpVerdict.Match:
-                if not self._count(peer_addr, name, true, now_ms):
+                if not self._count(client, name, true, now_ms):
                     return FtpLogin.Broken
                 return if self.has_role(name): FtpLogin.Accepted else: FtpLogin.NoRole
 
@@ -250,6 +252,7 @@ pub class FtpServerShared:
     me _end_check(row: i64):
         self.pending[row].job = 0
         self.pending[row].peer.clear()
+        self.pending[row].client.clear()
         self.pending[row].name.clear()
 
     fn has_role(name: text) -> bool:
@@ -303,7 +306,7 @@ pub class FtpServerShared:
 fn _no_checks() -> [FtpPending]:
     var out: [FtpPending] = []
     while out.len() < CHECKS_MAX:
-        out.push(FtpPending(job: 0, peer: ByteFifo.with_capacity(128), name: ByteFifo.with_capacity(255)))
+        out.push(FtpPending(job: 0, peer: ByteFifo.with_capacity(128), client: ByteFifo.with_capacity(64), name: ByteFifo.with_capacity(255)))
     out
 
 # 32 random bits modulo `bound`: uniform enough for ports and names. -1 when

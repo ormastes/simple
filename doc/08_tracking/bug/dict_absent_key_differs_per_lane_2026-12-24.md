@@ -57,6 +57,9 @@ are printed, then one line with the full number:
 - A module can be checked by more than one worker, so add up unique lines:
   `grep -a '^\[typecheck-count\] W-DICT-OPTIONAL-KEY count=' log | sort -u | sed 's/.*count=//; s/ .*//' | awk '{ n += $1 } END { print n }'`
 
+Known false warning: after `if k == None: return` with an `elif` that goes on, two arms go on, and what only the first
+condition proved is not kept for the lines after the `if`. Write the return as an `if` of its own.
+
 ## Step 2b: what native lowering does not know
 
 Step 2a emits the check from the static type `K?` of the key. Two kinds of key have none:

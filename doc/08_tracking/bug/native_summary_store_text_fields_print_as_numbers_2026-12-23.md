@@ -1,6 +1,6 @@
 # Native: text fields read from the summary store print as raw numbers
 
-- Status: VERIFICATION PENDING
+- Status: CLOSED (fixed) 2026-12-24: `summary_store_byte_paging_spec` passes 4/4 natively on macOS arm64 with the admitted Stage 2 `26ae7c85553b` (source `afe3fab680b`, contains `8a360b8fd61`)
 - Severity: P1
 - Fixed on: `linux_aarch64` (LLVM, awaiting rebuilt Stage 2 `macos_aarch64` verification of `summary_store_byte_paging_spec`)
 - Split from: `2026-10-30_summary_store_byte_paging_spec_timeout_after_value_q_fix`

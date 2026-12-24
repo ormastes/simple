@@ -72,4 +72,46 @@ fn scv_auto_admit_mutation_io() -> text:
     if not frozen.reason.starts_with("snapshot-index-drift"): return "wrong-reason:" + frozen.reason
     ""
 
+# A project with neither `src` nor `test`: its only source lives in a directory
+# outside the event families, so the default cold scan legitimately lists nothing.
+fn scv_auto_admit_no_family_dirs_io() -> text:
+    val root = compile_source_inventory_plain_checkout_v1(path_absolute(
+        "build/tests/scv-auto-admit-nofamily-{time_now_unix_micros()}"))
+    val source = "fn main():\n    print(\"check\")\n"
+    if not dir_create_all(root + "/tests") or not file_write(root + "/tests/check.spl", source):
+        return "setup"
+    if not scv_auto_git(root, ["init", "-q"]) or not scv_auto_git(root, ["add", "tests"]) or
+            not scv_auto_git(root, ["-c", "user.name=scv fixture", "-c",
+                "user.email=fixture@example.invalid", "commit", "-qm", "fixture"]):
+        return "setup-git"
+    val cache = root + "/build/scv"
+    val first = compiler_source_authority_acquire_v1(root, cache, ["tests/check.spl"], false)
+    if not first.valid: return "first:" + first.reason
+    if file_read(first.snapshot.snapshot_root + "/tests/check.spl") != source: return "entry-not-frozen"
+    val warm = compiler_source_authority_acquire_v1(root, cache, ["tests/check.spl"], false)
+    if not warm.valid: return "warm:" + warm.reason
+    if warm.inventory_generation != first.inventory_generation: return "warm-republished"
+    # An explicit cold re-init replaces the published inventory with an empty listing.
+    val recold = compiler_source_authority_acquire_v1(root, cache, ["tests/check.spl"], true)
+    if not recold.valid: return "recold:" + recold.reason
+    if file_read(recold.snapshot.snapshot_root + "/tests/check.spl") != source: return "recold-not-frozen"
+    # A `src` added later must be picked up, not hidden by the empty first scan.
+    if not dir_create_all(root + "/src") or not file_write(root + "/src/late.spl", source): return "late-setup"
+    val late = compiler_source_authority_acquire_v1(root, cache, ["src/late.spl"], false)
+    if not late.valid: return "late:" + late.reason
+    ""
+
+# The guard itself: `src` exists but lists no source, so an empty inventory is refused.
+fn scv_auto_admit_empty_src_io() -> text:
+    val root = scv_auto_setup("emptysrc")
+    if root == "": return "setup"
+    if not scv_auto_git(root, ["rm", "-rqf", "src"]) or not dir_create_all(root + "/src") or
+            not file_write(root + "/src/README.md", "no sources\n"):
+        return "empty-setup"
+    val refused = compiler_source_authority_acquire_v1(root, root + "/build/scv", ["build/hw/hello.spl"], false)
+    if refused.valid: return "empty-src-admitted"
+    if not refused.reason.starts_with("cold-init-listed-no-sources"): return "wrong-reason:" + refused.reason
+    ""
+
 export scv_auto_admit_roundtrip_io, scv_auto_admit_mutation_io
+export scv_auto_admit_no_family_dirs_io, scv_auto_admit_empty_src_io
