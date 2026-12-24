@@ -164,13 +164,13 @@ impl HirLowering:
         # HirImpl.trait_ writer, #7069). Use a bare placeholder; has_type_
         # carries presence.
         var ftype: HirType = HirType(kind: HirTypeKind.Error, span: Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0))
-        if val present_type = f.type_:
-            ftype = self.lower_type(present_type)
+        if f.has_type_:
+            ftype = self.lower_type(f.type_)
         HirBitfieldField(
             symbol: symbol,
             name: f.name,
             type_: ftype,
-            has_type_: f.type_.?,
+            has_type_: f.has_type_,
             bit_width: bit_width,
             bit_offset: offset,
             is_reserved: f.is_reserved,
@@ -370,6 +370,21 @@ impl HirLowering:
             key_index = key_index + 1
         false
 
+    me record_method_params_v1(method: HirFunction):
+        """A method publishes no callable type while a parameter is unannotated,
+        so a caller passed its raw word into the `any` the body reads. The
+        lowered method knows its parameters: record them."""
+        val published = self.symbols.get_symbol_raw(method.symbol.id)
+        if val symbol = published:
+            if symbol.type_.is_some(): return
+            var param_types: [HirType] = []
+            for param in method.params:
+                val untyped = match param.type_.kind:
+                    case HirTypeKind.Infer(_, _): true
+                    case _: false
+                param_types.push(if untyped: HirType(kind: HirTypeKind.Any, span: param.span) else: param.type_)
+            self.symbols.mark_declared_callable_params_v1(method.symbol, Some(param_types))
+
     me lower_impl(impl_: Impl) -> HirImpl:
         # `class X with Trait:` is a trait impl only once confirmed here.
         val has_trait = impl_.has_trait_ or self.with_trait_candidate_conforms(impl_)
@@ -469,6 +484,8 @@ impl HirLowering:
             if type_params.len() > 0:
                 hir_fn.is_generic_template = true
             methods[name] = hir_fn.symbol
+            if type_params.len() == 0 and hir_fn.type_params.len() == 0:
+                self.record_method_params_v1(hir_fn)
             self.lowered_impl_functions[hir_fn.symbol.id] = hir_fn
             var ret_struct_name = ""
             var ret_is_array = false

@@ -47,9 +47,11 @@ struct NarrowingFact:
 struct NarrowingScope:
     """A single scope level of narrowing facts."""
     facts: [NarrowingFact]
+    # Locals that a condition proved present, without a change of their type.
+    present: [i64]
 
 fn _new_narrowing_scope() -> NarrowingScope:
-    NarrowingScope(facts: [])
+    NarrowingScope(facts: [], present: [])
 
 # ============================================================================
 # Narrowing Context
@@ -83,6 +85,18 @@ impl NarrowingContext:
         var scope = self.scopes[idx]
         scope.facts = scope.facts.push(fact)
         self.scopes[idx] = scope
+
+    me add_present(sym_id: i64):
+        """Note a local that the condition of the current scope proves present."""
+        val idx = self.scopes.len() - 1
+        var scope = self.scopes[idx]
+        scope.present = scope.present.push(sym_id)
+        self.scopes[idx] = scope
+
+    fn is_present(sym_id: i64) -> bool:
+        for scope in self.scopes:
+            if scope.present.contains(sym_id): return true
+        false
 
     fn lookup(sym_id: i64) -> HirType?:
         """Look up the narrowed type for a symbol.
@@ -201,7 +215,16 @@ fn _analyze_binary_condition(op: HirBinOp, left: HirExpr, right: HirExpr, span: 
 
         case _: []
 
-fn _narrowable_symbol_id(e: HirExpr) -> i64:
+# reason: internal compiler helper over one expression node.
+@allow(primitive_api)
+pub fn is_none_name_v1(e: HirExpr) -> bool:
+    match e.kind:
+        case NamedVar(_, name): name == "None"
+        case _: false
+
+# reason: internal compiler helper over one expression node.
+@allow(primitive_api)
+pub fn local_symbol_id_v1(e: HirExpr) -> i64:
     """Symbol id of a plain local reference (`Var`, or `NamedVar`, which is how
     HIR lowering spells a named local), else -1."""
     match e.kind:
@@ -324,7 +347,7 @@ fn _analyze_is_not(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i6
 
 fn _analyze_exists_check(base: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
     """Analyze x.? for narrowing -- narrows Optional(T) to T."""
-    val exists_sym_id = _narrowable_symbol_id(base)
+    val exists_sym_id = local_symbol_id_v1(base)
     match base.kind:
         case Var(_) | NamedVar(_, _):
             val sym_type = type_lookup(exists_sym_id)

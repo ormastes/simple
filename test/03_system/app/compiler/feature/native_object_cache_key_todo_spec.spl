@@ -18,11 +18,12 @@
 
 use std.spec.*
 use std.spec.step
-use std.io_runtime.{cwd, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get, env_set, getpid, time_now_unix_micros}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.driver.cache.native_object_source_key_v1.*
-use compiler.driver.driver_types.{FrozenNativeModuleCapsuleV1, FrozenStorageModuleSnapshotV1}
-use compiler.driver.driver_build.incremental.{BuildCache, FileFingerprint, build_cache_record_entry_with_fp, build_cache_rebind_scv_snapshot_all_v1}
+use compiler.driver.driver_types.{FrozenNativeModuleCapsuleV1, FrozenStorageModuleSnapshotV1, frozen_storage_module_identity_v1}
+use compiler.driver.driver_build.incremental.{BuildCache, FileFingerprint, build_cache_record_entry_with_fp, build_cache_rebind_scv_snapshot_all_v1, build_cache_persist, build_cache_entry_is_valid, native_build_object_producer_identity, native_build_compiler_executable_hash, _native_build_compiler_executable_hash_uncached}
+use compiler.driver.driver_aot_native_output.{driver_native_build_cache_scope_for_compiler_id, _driver_native_capsule_result_bytes_impl_v1, driver_native_disk_source_identity}
 use compiler.mir.mir_data.{MirModule}
 
 val REV_A_ROOT: text = "build/scv/snapshots/scv-revision-v1-89766ed566d1220ecdd3320d0fa2b213e88b8b7ab002fc2349ca41cb482850d4/"
@@ -76,11 +77,160 @@ describe "native object cache key":
             expect(cache.entries.contains_key(src_a_rev_a)).to_equal(true)
             expect(cache.entries.contains_key(src_a_rev_b)).to_equal(false)
 
-            val rebound = build_cache_rebind_scv_snapshot_all_v1(cache, [src_a_rev_b])
+            val rebound = build_cache_rebind_scv_snapshot_all_v1(cache, [src_a_rev_b], "/tmp")
             expect(rebound).to_equal(1)
             expect(cache.entries.contains_key(src_a_rev_b)).to_equal(true)
             expect(cache.entries.contains_key(src_a_rev_a)).to_equal(false)
             expect(cache.entries[src_a_rev_b].outputs).to_equal(["/tmp/aot-keep.o"])
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+        it "still moves the entry at the third edit, and per cache folder":
+            step("save and load the manifest after every build, as separate processes do")
+            val tmp = cwd() + "/build/test/native-obj-key3-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+            for scope in ["one", "two"]:
+                expect(dir_create_all("{tmp}/cache/{scope}")).to_equal(true)
+                expect(file_atomic_write("{tmp}/cache/{scope}/aot-keep.o", "object")).to_equal(true)
+            val manifest = tmp + "/cache.sdn"
+            val source = \revision: "{tmp}/build/scv/snapshots/scv-revision-v1-{revision}/{MOD_A_REL}"
+            val build = \revision, folder:
+                val scope = "{tmp}/{folder}"
+                expect(dir_create_all("{tmp}/build/scv/snapshots/scv-revision-v1-{revision}/src/compiler/20.hir/hir_lowering")).to_equal(true)
+                expect(file_atomic_write(source(revision), "fn keep() -> i64: 1\n")).to_equal(true)
+                var cache = BuildCache.load(manifest)
+                val moved = build_cache_rebind_scv_snapshot_all_v1(cache, [source(revision)], scope)
+                if moved == 0:
+                    build_cache_record_entry_with_fp(cache, source(revision),
+                        FileFingerprint(path: source(revision), content_hash: "hash-a", modified_time: 1, size: 20),
+                        [], ["{scope}/aot-keep.o"], "witness-a")
+                expect(build_cache_persist(cache)).to_equal(true)
+                moved
+            expect(build("aa", "cache/one")).to_equal(0)
+            expect(build("bb", "cache/one")).to_equal(1)
+            expect(build("cc", "cache/one")).to_equal(1)
+            expect(BuildCache.load(manifest).entries.keys()).to_equal([source("cc")])
+            step("another cache folder has its own entry and leaves this one alone")
+            expect(build("dd", "cache/two")).to_equal(0)
+            expect(build("ee", "cache/one")).to_equal(1)
+            expect(build("ff", "cache/two")).to_equal(1)
+            step("several old entries of one folder: none is trusted and all go")
+            var cache = BuildCache.load(manifest)
+            expect(build_cache_rebind_scv_snapshot_all_v1(cache, [source("99")], "no/such/folder")).to_equal(0)
+            build_cache_record_entry_with_fp(cache, source("99"),
+                FileFingerprint(path: source("99"), content_hash: "hash-a", modified_time: 1, size: 20), [], ["{tmp}/cache/two/aot-keep.o"], "witness-b")
+            expect(build_cache_persist(cache)).to_equal(true)
+            expect(build("a1", "cache/two")).to_equal(0)
+            expect(build("b2", "cache/two")).to_equal(1)
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+        it "loses no entry of a build that saves the same manifest at the same time":
+            step("two builds load one manifest, then save one after the other")
+            val tmp = cwd() + "/build/test/native-obj-key4-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+            val manifest = tmp + "/cache.sdn"
+            expect(dir_create_all(tmp + "/cache")).to_equal(true)
+            val source = \revision, name: "{tmp}/build/scv/snapshots/scv-revision-v1-{revision}/src/{name}.spl"
+            val record = \cache, revision, name:
+                expect(dir_create_all("{tmp}/build/scv/snapshots/scv-revision-v1-{revision}/src")).to_equal(true)
+                expect(file_atomic_write(source(revision, name), "fn keep() -> i64: 1\n")).to_equal(true)
+                expect(file_atomic_write("{tmp}/cache/aot-{name}.o", "object")).to_equal(true)
+                build_cache_record_entry_with_fp(cache, source(revision, name),
+                    FileFingerprint(path: source(revision, name), content_hash: "hash-" + name, modified_time: 1, size: 20),
+                    [], ["{tmp}/cache/aot-{name}.o"], "witness-" + name)
+            var old = BuildCache.load(manifest)
+            record(old, "aa", "shared")
+            expect(build_cache_persist(old)).to_equal(true)
+            var one = BuildCache.load(manifest)
+            var two = BuildCache.load(manifest)
+            expect(build_cache_rebind_scv_snapshot_all_v1(one, [source("bb", "shared")], tmp + "/cache")).to_equal(1)
+            record(one, "bb", "only_one")
+            expect(build_cache_persist(one)).to_equal(true)
+            expect(build_cache_rebind_scv_snapshot_all_v1(two, [source("cc", "shared")], tmp + "/cache")).to_equal(1)
+            record(two, "cc", "only_two")
+            expect(build_cache_persist(two)).to_equal(true)
+            expect(BuildCache.load(manifest).entries.keys().sort()).to_equal([source("bb", "only_one"), source("bb", "shared"),
+                source("cc", "only_two"), source("cc", "shared")])
+            step("the next build trusts neither of the two, and keeps what only one build had")
+            var next = BuildCache.load(manifest)
+            val names = ["shared", "only_one", "only_two"]
+            expect(build_cache_rebind_scv_snapshot_all_v1(next, names.map(\name: source("dd", name)), tmp + "/cache")).to_equal(2)
+            expect(next.entries.contains_key(source("dd", "shared"))).to_equal(false)
+            expect(build_cache_persist(next)).to_equal(true)
+            step("two workers of one build: the save of one does not bring back what the other moved")
+            var worker_one = BuildCache.load(manifest)
+            var worker_two = BuildCache.load(manifest)
+            expect(build_cache_rebind_scv_snapshot_all_v1(worker_one, [source("ee", "only_one")], tmp + "/cache")).to_equal(1)
+            expect(build_cache_persist(worker_one)).to_equal(true)
+            expect(build_cache_rebind_scv_snapshot_all_v1(worker_two, [source("ee", "only_two")], tmp + "/cache")).to_equal(1)
+            expect(build_cache_persist(worker_two)).to_equal(true)
+            expect(BuildCache.load(manifest).entries.keys().sort()).to_equal([source("ee", "only_one"), source("ee", "only_two")])
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+        it "gives another compiler binary at the same path another cache folder":
+            step("replace the binary by one of the same size")
+            val tmp = cwd() + "/build/test/native-obj-key5-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+            expect(dir_create_all(tmp)).to_equal(true)
+            val before = env_get("SIMPLE_BINARY")
+            env_set("SIMPLE_BINARY", tmp + "/simple")
+            var folders: [text] = []
+            for bytes in ["compiler one", "compiler two", "compiler one"]:
+                expect(file_atomic_write(tmp + "/simple", bytes)).to_equal(true)
+                val hash = _native_build_compiler_executable_hash_uncached()
+                expect(hash.len()).to_equal(64)
+                val (_, folder) = driver_native_build_cache_scope_for_compiler_id(
+                    "llvm", "build/native_cache", "aarch64-unknown-linux-gnu", "", 2,
+                    "", "storage", "environment", "profile", "exe=" + hash, "")
+                folders.push(folder)
+            env_set("SIMPLE_BINARY", before ?? "")
+            expect(folders[0] == folders[1]).to_equal(false)
+            expect(folders[0]).to_equal(folders[2])
+            expect(native_build_object_producer_identity(false)).to_contain("exe=71:sha256:" + native_build_compiler_executable_hash())
+            expect(dir_remove_all(tmp)).to_equal(true)
+
+        it "refuses an entry with a wrong source hash and an object with wrong bytes":
+            val tmp = cwd() + "/build/test/native-obj-key6-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+            expect(dir_create_all(tmp)).to_equal(true)
+            val source = tmp + "/a.spl"
+            val object = tmp + "/aot-a.o"
+            expect(file_atomic_write(source, "fn keep() -> i64: 1\n")).to_equal(true)
+            expect(file_atomic_write(object, "object one")).to_equal(true)
+            step("the manifest entry: true for the recorded source, false for another hash")
+            var cache = BuildCache.load(tmp + "/cache.sdn")
+            val right = FileFingerprint.from_file(source).unwrap()
+            build_cache_record_entry_with_fp(cache, source, right, [], [object], "witness")
+            expect(build_cache_entry_is_valid(cache, source)).to_equal(true)
+            build_cache_record_entry_with_fp(cache, source,
+                FileFingerprint(path: source, content_hash: "hash-of-other-bytes", modified_time: right.modified_time, size: right.size),
+                [], [object], "witness")
+            expect(build_cache_entry_is_valid(cache, source)).to_equal(false)
+            step("the object: accepted with its receipt")
+            var capsule = _make_capsule(source, driver_native_disk_source_identity(source), "mir")
+            capsule.object_path = object
+            capsule.storage_snapshot.module_identity = frozen_storage_module_identity_v1(
+                capsule.storage_snapshot.module_name, [], [])
+            capsule.capsule_identity = capsule.expected_identity()
+            val digest = FileFingerprint.from_file(object).unwrap().content_hash
+            expect(file_atomic_write(object + ".capsule-receipt",
+                "native-capsule-result-v1\n{capsule.capsule_identity}\n{object}\n10\n{digest}\n")).to_equal(true)
+            val verdict = \: match _driver_native_capsule_result_bytes_impl_v1(capsule, false):
+                case Ok(_): "accepted"
+                case Err(reason): reason.split(":")[0]
+            expect(verdict()).to_equal("accepted")
+            step("other bytes of the same size are refused")
+            expect(file_atomic_write(object, "object two")).to_equal(true)
+            expect(verdict()).to_equal("receipt-content-mismatch")
+            expect(file_atomic_write(object, "object one")).to_equal(true)
+            expect(verdict()).to_equal("accepted")
+            step("the object of another build of the module is refused")
+            val own_identity = capsule.capsule_identity
+            capsule.module_witness = "other"
+            capsule.capsule_identity = capsule.expected_identity()
+            expect(capsule.capsule_identity == own_identity).to_equal(false)
+            expect(verdict()).to_equal("receipt-content-mismatch")
+            capsule.module_witness = "w"
+            capsule.capsule_identity = own_identity
+            expect(verdict()).to_equal("accepted")
+            step("an edited source is refused")
+            expect(file_atomic_write(source, "fn keep() -> i64: 2\n")).to_equal(true)
+            expect(verdict()).to_equal("source-identity-mismatch")
             expect(dir_remove_all(tmp)).to_equal(true)
 
         it "invalidates a cached object when its own closure changes":

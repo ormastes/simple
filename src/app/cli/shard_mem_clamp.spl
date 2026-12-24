@@ -1018,14 +1018,26 @@ pub fn shard_pool_admitted_peer_count_v1(configured_peers: i64, dynamic_window: 
         live = live.push(0)
     if live.len() < 1: 1 else: live.len()
 
-# Workers that share the work once the next one has started. `admitted` counts
-# from zero workers against headroom that the live ones already reduced, so with
-# five live and room for one more it says 1.
-# reason: pure worker-count arithmetic beside shard_pool_admitted_peer_count_v1
+# Workers that share the work once the pool is full, for a worker that joins
+# `live_count` running ones: goes on admitting from the live workers with the
+# spawn loop's own test. shard_pool_admitted_peer_count_v1 counts from zero
+# against headroom that the live ones already reduced, so it says too few here.
+# Below the window at least live_count + 1: only a worker that starts reads it.
+# reason: pure worker-count simulation beside shard_pool_admitted_peer_count_v1
 @allow(primitive_api)
-pub fn shard_pool_joining_peer_count_v1(admitted: i64, live: i64, configured: i64) -> i64:
-    val joined = if admitted > live: admitted else: live + 1
-    if configured > 0 and joined > configured: configured else: joined
+pub fn shard_pool_joining_peer_count_v1(dynamic_window: i64, headroom_kib: i64,
+        reserve_kib: i64, tree_worker_budget_kib: i64, est_kib: i64,
+        live_private_kib: [i64], live_count: i64, live_grants_kib: [i64] = []) -> i64:
+    var live: [i64] = []
+    for kib in live_private_kib:
+        live = live.push(kib)
+    var count = live_count
+    while count < dynamic_window and
+            shard_pool_spawn_admit_v1(headroom_kib, reserve_kib,
+                tree_worker_budget_kib, est_kib, live, count, live_grants_kib):
+        live = live.push(0)
+        count = count + 1
+    if count > live_count or count >= dynamic_window: count else: live_count + 1
 
 # Pure model of wave-0 initial pool admission (`run_ledger_shards`): counts how
 # many workers wave 0 admits at startup given window, headroom, tree worker

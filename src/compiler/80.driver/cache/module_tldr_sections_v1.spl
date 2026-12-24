@@ -109,6 +109,93 @@ pub fn module_tldr_paren_delta_v1(line: text) -> i64:
         i = i + 1
     depth
 
+# Whether `body_line`, the first body line under the one-line `header`, calls
+# a bare (untyped, no default) parameter of it: `fn apply(f, x) -> i64: f(x)`.
+# An importer must not take such parameters for `any`
+# (module_surface_calls_unannotated_param_v1), so every body-dropping form of a
+# module keeps this fact. Textual and wide: a false hit only keeps more source.
+# reason: header and body line are raw source text with no domain type
+@allow(primitive_api)
+pub fn module_tldr_calls_bare_param_v1(header: text, body_line: text) -> bool:
+    val open = header.index_of("(")
+    if open < 0:
+        return false
+    val piped = body_line.contains("|>")
+    val first = _tldr_leading_word_v1(body_line)
+    for piece in header.substring(open + 1, module_tldr_params_end_v1(header, open)).split(","):
+        val name = piece.trim()
+        if name != "" and (name == first or (piped and body_line.contains(name))):
+            return true
+    false
+
+# `f` of `f(x)`, `(f)(x)`, `(f(x))` and `f "x"`; "" for `f` alone or `f.x`.
+fn _tldr_leading_word_v1(line: text) -> text:
+    var start = 0
+    val n = line.byte_len()
+    while start < n and (line.byte_at(start) == 40 or line.byte_at(start) == 32): start = start + 1
+    var end = start
+    while end < n and _tldr_word_byte_v1(line.byte_at(end)): end = end + 1
+    if end == n or line.byte_at(end) == 46: return ""
+    line.substring(start, end)
+
+fn _tldr_word_byte_v1(b: i64) -> bool:
+    b == 95 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+# `raw_line` without its trailing `#` comment; a `#` inside a string stays.
+# reason: one raw source line has no domain type
+@allow(primitive_api)
+pub fn module_tldr_strip_line_comment_v1(raw_line: text) -> text:
+    var in_dq = false
+    var in_sq = false
+    var escaped = false
+    var i = 0
+    val n = raw_line.byte_len()
+    while i < n:
+        val b = raw_line.byte_at(i)
+        if in_dq:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_dq = false
+        elif in_sq:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 39:
+                in_sq = false
+        else:
+            if b == 34:
+                in_dq = true
+            elif b == 39:
+                in_sq = true
+            elif b == 35:
+                return raw_line.substring(0, i)
+        i = i + 1
+    raw_line
+
+# Byte offset of the `)` that closes the `(` at `open`, or the header's end.
+# reason: a byte offset into raw source text has no domain type
+@allow(primitive_api)
+pub fn module_tldr_params_end_v1(header: text, open: i64) -> i64:
+    var depth = 0
+    var quote = 0
+    var i = open
+    while i < header.byte_len():
+        val b = header.byte_at(i)
+        if quote != 0:
+            if b == 92: i = i + 1
+            elif b == quote: quote = 0
+        elif b == 34 or b == 39: quote = b
+        elif b == 40: depth = depth + 1
+        elif b == 41:
+            depth = depth - 1
+            if depth == 0: return i
+        i = i + 1
+    i
+
 # Shared lexical state for section collection and scalar summary scanning.
 # reason: single-line triple-quote state transition over raw source text has no domain type
 @allow(primitive_api)
