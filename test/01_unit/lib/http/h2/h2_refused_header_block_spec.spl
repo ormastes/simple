@@ -1,0 +1,82 @@
+"""The synchronous HTTP/2 server ends the connection when a header block does
+not decode (RFC 9113 4.3): the header table is no longer the client's."""
+# @req REQ-SSPEC-LIB
+
+use std.spec
+use std.nogc_sync_mut.http_server.h2_server.{h2_serve_connection}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.io.tcp.{Shutdown, TcpListener, TcpStream}
+
+# HEADERS with END_STREAM and END_HEADERS.
+fn headers_frame(stream_id: i64, block: [i64]) -> [i64]:
+    headers_frame_with(5, stream_id, block)
+
+fn headers_frame_with(flags: i64, stream_id: i64, payload: [i64]) -> [i64]:
+    [0, 0, payload.len(), 1, flags, 0, 0, 0, stream_id] + payload
+
+fn frames_for(requests: [i64]) -> [text]:
+    """The frames the server sends, "type:stream:first payload bytes"."""
+    var wire: [u8] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
+    for value in [0, 0, 0, 4, 0, 0, 0, 0, 0] + requests:
+        wire.push(value as u8)
+    var seen: [text] = []
+    if val listener = TcpListener.bind("127.0.0.1:0").ok():
+        if val address = listener.local_addr().ok():
+            if val client = TcpStream.connect(address).ok():
+                val limited = client.set_read_timeout_status(2000)
+                val sent = client.write_all(wire)
+                val ended = client.shutdown(Shutdown.Write)
+                if val accepted = listener.accept().ok():
+                    h2_serve_connection(accepted, Router.new())
+                    while val head = client.read_exact(9).ok():
+                        val length = (head[0].to_i64() * 256 + head[1].to_i64()) * 256 + head[2].to_i64()
+                        var payload: [u8] = []
+                        if length > 0:
+                            payload = client.read_exact(length).unwrap()
+                        var start = ""
+                        for index in 0..payload.len():
+                            if index < 8:
+                                start = start + "{payload[index]} "
+                        seen.push("{head[3]}:{head[8]}:{start.trim()}")
+                val closed = client.close()
+        val stopped = listener.close()
+    seen
+
+fn of_type(frames: [text], kind: text) -> [text]:
+    frames.filter(\frame: frame.starts_with(kind + ":"))
+
+# :method GET, :scheme https, :path /
+val GOOD = [130, 135, 132]
+# A literal header whose value is longer than the block.
+val BAD = [130, 135, 132, 0, 1, 97, 127, 128, 255, 255, 255, 255, 255, 255, 255, 127, 98, 99]
+
+describe "a header block that does not decode":
+    it "is answered with GOAWAY COMPRESSION_ERROR, and the next request is not answered":
+        val frames = frames_for(headers_frame(1, BAD) + headers_frame(3, GOOD))
+        expect(of_type(frames, "7")).to_equal(["7:0:0 0 0 1 0 0 0 9"])
+        expect(of_type(frames, "1").len()).to_equal(0)
+        expect(of_type(frames, "3").len()).to_equal(0)
+
+    it "does not concern a good one":
+        val frames = frames_for(headers_frame(1, GOOD) + headers_frame(3, GOOD))
+        expect(of_type(frames, "7").len()).to_equal(0)
+        expect(of_type(frames, "1").len()).to_equal(2)
+
+    it "is not provoked in a normal client: the server announces that it keeps no header table":
+        # SETTINGS_HEADER_TABLE_SIZE (1) = 0 comes first.
+        val settings = of_type(frames_for([]), "4")
+        expect(settings[0]).to_start_with("4:0:0 1 0 0 0 0")
+
+describe "a HEADERS frame that must not be served":
+    it "ends the connection when its envelope is malformed or it has no stream":
+        # PADDED (8): padding longer than the frame, no padding length. PRIORITY (32): cut off, alone and after the padding length.
+        for frame in [headers_frame_with(13, 1, [9] + GOOD), headers_frame_with(13, 1, []), headers_frame_with(37, 1, [0, 0, 0, 0]),
+            headers_frame_with(45, 1, [0, 0, 0, 0, 0]), headers_frame_with(5, 0, GOOD)]:
+            val frames = frames_for(frame + headers_frame(3, GOOD))
+            expect("{frame}: {of_type(frames, "7").len()} {of_type(frames, "1").len()}").to_equal("{frame}: 1 0")
+
+    it "is refused on a stream that has ended":
+        val frames = frames_for(headers_frame(3, GOOD) + headers_frame(3, GOOD) + headers_frame(1, GOOD) + headers_frame(5, GOOD))
+        expect(of_type(frames, "1").map(\frame: frame.slice(0, 3))).to_equal(["1:3", "1:5"])
+        # RST_STREAM with STREAM_CLOSED (5).
+        expect(of_type(frames, "3")).to_equal(["3:3:0 0 0 5", "3:1:0 0 0 5"])
