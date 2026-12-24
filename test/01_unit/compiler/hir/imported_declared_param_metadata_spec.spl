@@ -19,8 +19,8 @@ use compiler.mir._MirLowering.module_lowering.*
 fn declared_params_fixture() -> HirModule:
     val logger = Logger(level: 0)
     val kinds = "pub enum PrimitiveType:\n    F32\n    F64\n"
-    val provider = "use params.kinds.\{PrimitiveType\}\npub class Builder:\n    handle: i64\n\nimpl Builder:\n    me emit_const_float(dest: text, ty: PrimitiveType, value: f64):\n        pass\n\npub fn emit_free(ty: PrimitiveType, value: f64):\n    pass\npub fn empty():\n    pass\npub fn unknown(value):\n    pass\n"
-    val consumer = "use params.owner.\{Builder, emit_free, empty, unknown\}\nstruct PrimitiveType:\n    decoy: i64\nfn main() -> i64:\n    empty()\n    0\n"
+    val provider = "use params.kinds.\{PrimitiveType\}\npub class Builder:\n    handle: i64\n\n    me inner(callback, value):\n        callback(value)\n    static fn still(callback, value):\n        callback(value)\n\nimpl Builder:\n    me emit_const_float(dest: text, ty: PrimitiveType, value: f64):\n        pass\n    me applies(callback, value):\n        callback(value)\n    me keeps(value):\n        pass\n\npub fn emit_free(ty: PrimitiveType, value: f64):\n    pass\npub fn empty():\n    pass\npub fn untyped(value):\n    pass\npub fn written(value: any):\n    pass\npub fn returns(tag: text, value) -> Builder:\n    Builder(handle: 1)\npub fn unknown(value = 3):\n    pass\npub fn applies(callback, value):\n    callback(value)\npub fn forwards(callback, value):\n    returns(callback, value)\n"
+    val consumer = "use params.owner.\{Builder, emit_free, empty, untyped, written, returns, unknown, applies, forwards\}\nstruct PrimitiveType:\n    decoy: i64\nfn main() -> i64:\n    empty()\n    0\n"
     var modules: Dict<text, ParserModule> = {}
     modules["params.kinds"] = parse_full_frontend(kinds, "params/kinds.spl", "params.kinds", logger)
     modules["params.owner"] = parse_full_frontend(provider, "params/owner.spl", "params.owner", logger)
@@ -58,6 +58,17 @@ fn declared_params_generic_trait_fixture() -> HirModule:
     trait_fixture_recovered_count = lowering.errors.len() - hard_errors
     hir
 
+
+# "any" when the last of `count` parameters a call to `name` sees is `any`.
+fn last_call_param(hir: HirModule, name: text, count: i64) -> text:
+    var lowering = MirLowering.new(hir.symbols)
+    val id = hir.symbols.lookup_or_invalid(name)
+    if not id.is_valid(): return "no symbol"
+    val params = lowering.resolved_call_hir_param_types(id)
+    if params.len() != count: return "{params.len()} parameters"
+    match params[count - 1].kind:
+        case HirTypeKind.Any: "any"
+        case _: "other"
 
 fn check_declared_params(hir: HirModule):
     val id = hir.symbols.lookup_or_invalid("params.owner.Builder::emit_const_float")
@@ -103,7 +114,7 @@ describe "imported callable declared parameter metadata":
         expect(restored.?).to_equal(true)
         check_declared_params(restored.unwrap())
 
-    it "distinguishes known zero arity from missing parameter annotations":
+    it "distinguishes known zero arity from a parameter typed by its default":
         val hir = declared_params_fixture()
         val empty = hir.symbols.get_symbol(hir.symbols.lookup_or_invalid("empty")).unwrap()
         val unknown = hir.symbols.get_symbol(hir.symbols.lookup_or_invalid("unknown")).unwrap()
@@ -113,6 +124,38 @@ describe "imported callable declared parameter metadata":
             empty_known_zero = empty_params.len() == 0
         expect(empty_known_zero).to_equal(true)
         expect(unknown.declared_param_types_v1 == nil).to_equal(true)
+
+    it "gives a written any and an unannotated parameter the declaring module's any":
+        # The caller tags the argument only when it sees `any`; unknown, the
+        # callee received an untagged word and printed a raw pointer.
+        val hir = declared_params_fixture()
+        expect(last_call_param(hir, "written", 1)).to_equal("any")
+        expect(last_call_param(hir, "untyped", 1)).to_equal("any")
+        expect(last_call_param(hir, "returns", 2)).to_equal("any")
+
+    it "leaves a function that calls its own unannotated parameter unknown":
+        # `callback` has a function type where it is declared. Taken for `any`,
+        # `applies(twice, 4)` handed the tagged 4 to `twice` and gave 64.
+        val hir = declared_params_fixture()
+        expect(last_call_param(hir, "applies", 2)).to_equal("0 parameters")
+        expect(last_call_param(hir, "forwards", 2)).to_equal("any")
+        expect(last_call_param(hir, "params.owner.Builder::applies", 2)).to_equal("0 parameters")
+        expect(last_call_param(hir, "params.owner.Builder::keeps", 2)).to_equal("any")
+        expect(last_call_param(hir, "params.owner.Builder::inner", 2)).to_equal("0 parameters")
+        expect(last_call_param(hir, "params.owner.Builder::still", 2)).to_equal("0 parameters")
+
+    it "keeps the declared return type beside an unannotated parameter":
+        val hir = declared_params_fixture()
+        val returns: HirSymbol = hir.symbols.get_symbol(hir.symbols.lookup_or_invalid("returns")).unwrap()
+        var owner_name = ""
+        if val signature = returns.type_:
+            match signature.kind:
+                case HirTypeKind.Function(_, result, _):
+                    match result.kind:
+                        case HirTypeKind.Named(owner, _): owner_name = hir.symbols.symbol_name_scalar_raw(owner.id)
+                        case _: ()
+                case _: ()
+        expect(owner_name).to_equal("Builder")
 
     it "keeps callable metadata through a lexical alias rename":
         val hir = declared_params_fixture()
