@@ -8,3 +8,5 @@ val lam = \a, b: a * 10 + b; lam(b: 1, a: 2) gives 12 in the HIR interpreter and
 - 2026-12-24: found with the named-argument repair of the interpreter; probe ~/.cache/c21f/values4-keep/argorder/e_lam.spl. No stop built.
 
 - Same class: a nested `fn` called by name gives 12 on both lanes; a function value called by name (`val fv = total; fv(k: 3, xs: [1, 2])`) answers 23 in the interpreter and prints 211670806086305 in native code.
+
+- Decision 35: the nested `fn` is bound by name on both lanes since nested_fn_named_call_v1 (HIR). Lambda and function-holding values stay open (counted warning, then refusal).
