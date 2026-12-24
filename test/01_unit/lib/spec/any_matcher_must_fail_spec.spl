@@ -1,0 +1,100 @@
+# @req REQ-SSPEC-LIB
+# @tag: unit, lib, spec
+#
+# Bug: doc/08_tracking/bug/db/stage2_native_bare_expect_bool_subject_vacuous_2026-12-23.sdn
+#
+# The must-FAIL half of the std.spec argument matrix. A passing example cannot
+# assert that another assertion fails, so the matrix is a fixture run in a
+# child process and its per-example outcome is read from the output:
+# `expect(1).to_equal(true)`, `expect(true).to_equal(1)`, `assert_false(true)`
+# and the like must be reported as failures, never as passes.
+#
+# LIMIT: the Rust seed does not run src/lib/nogc_sync_mut/spec.spl for the
+# matchers; it has its own built-in ones (src/compiler_rust/compiler/src/
+# interpreter_call/bdd.rs). A seed child therefore stays green whatever
+# spec.spl does, and is refused here. The child has to be a self-hosted
+# `simple`: SIMPLE_BIN, else bin/simple, whichever answers `--version` without
+# the seed banner. With no such binary every example is BLOCKED (counted,
+# never green): the matchers of spec.spl were NOT tested in that run.
+# The child interprets the fixture (`run`). The native lane of the same matrix
+# is not run here; see the bug record for the hand runs.
+use std.spec.*
+use std.io_runtime.{process_run, env_get}
+
+val FIXTURE = "test/01_unit/lib/spec/fixtures/any_matcher_matrix_fixture.spl"
+val NOT_TESTED = "BLOCKED: no self-hosted simple binary (SIMPLE_BIN and bin/simple are absent or the Rust seed, whose built-in matchers bypass spec.spl); std.spec matchers NOT tested"
+
+fn is_self_hosted(bin: text) -> bool:
+    if bin == "":
+        return false
+    val probe = "SIMPLE_BOOTSTRAP=0 SIMPLE_RUST_SEED_WARNING=1 '" + bin + "' --version 2>&1"
+    val (out, _err, code) = process_run("sh", ["-c", probe])
+    code == 0 and out.contains("Simple") and not out.contains("Rust-built Simple binary")
+
+var child_bin_cache = "?"
+
+# "" when no self-hosted binary is available.
+fn child_bin() -> text:
+    if child_bin_cache == "?":
+        child_bin_cache = ""
+        for candidate in [env_get("SIMPLE_BIN"), "bin/simple"]:
+            if child_bin_cache == "" and is_self_hosted(candidate):
+                child_bin_cache = candidate
+    child_bin_cache
+
+var fixture_out_cache = ""
+
+# One child run for the whole file.
+fn fixture_out() -> text:
+    if fixture_out_cache == "":
+        val cmd = "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=interpreter '" + child_bin() + "' run " + FIXTURE + " 2>&1"
+        fixture_out_cache = process_run("sh", ["-c", cmd]).0
+    fixture_out_cache
+
+fn reads_as_pass(line: text) -> bool:
+    line.contains("✓") or line.trim().ends_with(" ok")
+
+fn reads_as_fail(line: text) -> bool:
+    line.contains("✗") or line.trim().ends_with(" FAILED")
+
+fn count_pass(marker: text) -> i64:
+    var n = 0
+    for line in fixture_out().split("\n"):
+        if line.contains(marker) and reads_as_pass(line):
+            n = n + 1
+    n
+
+fn count_fail(marker: text) -> i64:
+    var n = 0
+    for line in fixture_out().split("\n"):
+        if line.contains(marker) and reads_as_fail(line):
+            n = n + 1
+    n
+
+# The fixture has 40 must-pass and 52 must-fail examples. Each check counts
+# lines it recognises, so output in an unknown format, or a fixture the child
+# refuses to compile, fails instead of passing.
+describe "std.spec matchers on arguments of every kind":
+    it "reports all 52 must-fail examples as failed":
+        if child_bin() == "":
+            pending(NOT_TESTED)
+        else:
+            expect(count_fail("must-fail: ")).to_equal(52)
+
+    it "reports no must-fail example as passed":
+        if child_bin() == "":
+            pending(NOT_TESTED)
+        else:
+            expect(count_pass("must-fail: ")).to_equal(0)
+
+    it "reports all 40 must-pass examples as passed":
+        if child_bin() == "":
+            pending(NOT_TESTED)
+        else:
+            expect(count_pass("must-pass: ")).to_equal(40)
+
+    it "reports no must-pass example as failed":
+        if child_bin() == "":
+            pending(NOT_TESTED)
+        else:
+            expect(count_fail("must-pass: ")).to_equal(0)

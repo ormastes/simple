@@ -16,10 +16,11 @@ Mirrors `metal_resident_2d.spl` cleanly for Windows DirectX 11:
 use std.common.contracts.execution.simple_ring_async_v1.{
     RingGeneration,
     RingPayloadLease,
-    RingPayloadOwnership
+    RingPayloadOwnership,
+    RingToken
 }
 use std.common.contracts.sosix.operation_v1.{
-    SOSIX_OPERATION_COMPLETED,
+    SOSIX_OPERATION_PENDING,
     SosixOperationSlot
 }
 use std.common.contracts.sosix.processing_execution_v1.{
@@ -63,7 +64,12 @@ use std.common.gpu.processing_backend_artifact.{ProcessingBackendArtifact}
 use std.common.mission_critical.draw_ir_packed_generation_store_v3.{
     DRAW_IR_PACKED_REASON_OK,
     DRAW_IR_PACKED_REASON_STALE,
-    DrawIrPackedGenerationStoreV3
+    DrawIrPackedAdmissionV3,
+    DrawIrPackedGenerationRefV3,
+    DrawIrPackedGenerationStoreV3,
+    DrawIrPackedHandoffV3,
+    DrawIrPackedSealV3,
+    DrawIrPackedSubmissionV3
 }
 use std.common.ui.draw_ir_v3_execution_route.{
     DRAW_IR_V3_REASON_CAPACITY_OVERFLOW,
@@ -330,37 +336,29 @@ fn _dx_resident_refusal(
     request: Engine2dGpuEpochRequest,
     profile: DirectXOffloadProfile,
     binding: ProcessingBinding,
-    route_reason: u16,
+    reason_code: u32,
     store_reason: u16,
     diagnostic: text
 ) -> Engine2dDirectXResidentFrame:
-    val base = engine2d_gpu_epoch_admit(
-        request, true, 16u32, false, false, 0,
-        ENGINE2D_DIRECTX_CORE_CAPABILITIES, 0u32,
-        engine2d_gpu_truth_none()
-    )
+    # Terminal, no ring token, nothing proven: a refused frame never reached the ring.
     val receipt = Engine2dGpuEpochReceipt(
+        profile: request.profile,
+        queue_handle: request.queue_handle,
+        backend_handle: request.backend_handle,
+        queue_generation: request.queue_generation,
+        operation_generation: request.operation_generation,
+        scene_generation: request.scene_generation,
+        surface_generation: request.surface_generation,
+        arena_generation: request.arena_generation,
+        token: None,
         phase: ENGINE2D_GPU_PHASE_REJECTED,
-        profile: base.profile,
-        frame_id: base.frame_id,
-        queue_generation: base.queue_generation,
-        operation_generation: base.operation_generation,
-        scene_generation: base.scene_generation,
-        surface_generation: base.surface_generation,
-        arena_generation: base.arena_generation,
-        payload_lease: base.payload_lease,
-        fallback_used: false,
-        readback_avoided: false,
-        fallback_reason: base.fallback_reason,
-        required_capabilities: base.required_capabilities,
-        supported_capabilities: base.supported_capabilities,
+        terminal: true,
+        reason_code: reason_code,
+        missing_capabilities: 0u32,
+        truth: engine2d_gpu_truth_none(),
+        routing_evidence_only: true,
         device_execution_proven: false,
-        negative_control_passed: false,
-        route_reason: route_reason,
-        store_reason: store_reason,
-        diagnostic: diagnostic,
-        evidence: engine2d_gpu_device_evidence_none(),
-        truth: base.truth
+        diagnostic: diagnostic
     )
     val ticket = directx_offload_make_ticket(binding, 0u32, request.scene_generation as u32)
     val offload_receipt = directx_offload_receipt_new(
@@ -533,8 +531,16 @@ impl Engine2dDirectXResidentArena:
                 "stale arena generation rejected before store admission"
             )
         val ticket = directx_offload_make_ticket(caller_binding, 0u32, request.scene_generation as u32)
-        val dummy_slot = SosixOperationSlot.occupied(ticket.operation, SOSIX_OPERATION_COMPLETED, 0u32, 0u64)
-        val obs = directx_offload_observe_ticket(ticket, self.binding, 0u32, dummy_slot, true)
+        val probe_slot = SosixOperationSlot(
+            generation: request.scene_generation as u32,
+            state: SOSIX_OPERATION_PENDING,
+            status: 0i32,
+            transferred: 0u64,
+            partial_progress: false,
+            cancellation_requested: false,
+            deadline_ns: 0u64
+        )
+        val obs = directx_offload_observe_ticket(ticket, self.binding, 0u32, probe_slot, true)
         match obs:
             case Err(reason):
                 return _dx_resident_refusal(
@@ -552,6 +558,61 @@ impl Engine2dDirectXResidentArena:
                 request, profile, caller_binding,
                 DRAW_IR_V3_REASON_CAPACITY_OVERFLOW, DRAW_IR_PACKED_REASON_OK, adm.reason
             )
+        var generation_ref = DrawIrPackedGenerationRefV3(arena_id: self.arena_id, generation: 0u64, slot: 0u32)
+        match self.store.admit(rows.len() as u32):
+            case DrawIrPackedAdmissionV3.Refused(reason):
+                return _dx_resident_refusal(
+                    request, profile, caller_binding,
+                    DRAW_IR_V3_REASON_CAPACITY_OVERFLOW, reason,
+                    "fixed arena refused the frame: store reason {reason}"
+                )
+            case DrawIrPackedAdmissionV3.Admitted(reference):
+                generation_ref = reference
+        var row_index = 0
+        while row_index < rows.len():
+            val written = self.store.write(generation_ref, rows[row_index])
+            if written != DRAW_IR_PACKED_REASON_OK:
+                self.store.abort(generation_ref)
+                return _dx_resident_refusal(
+                    request, profile, caller_binding,
+                    DRAW_IR_V3_REASON_DEVICE_FAULT, written,
+                    "packed write refused at row {row_index}"
+                )
+            row_index = row_index + 1
+        var submission = DrawIrPackedSubmissionV3(generation_ref: generation_ref, row_count: 0u32, content_hash: "")
+        match self.store.seal(generation_ref):
+            case DrawIrPackedSealV3.Refused(reason):
+                self.store.abort(generation_ref)
+                return _dx_resident_refusal(
+                    request, profile, caller_binding,
+                    DRAW_IR_V3_REASON_DEVICE_FAULT, reason, "seal refused"
+                )
+            case DrawIrPackedSealV3.Sealed(sealed):
+                submission = sealed
+        val published = self.store.publish(submission)
+        if published != DRAW_IR_PACKED_REASON_OK:
+            self.store.abort(generation_ref)
+            return _dx_resident_refusal(
+                request, profile, caller_binding,
+                DRAW_IR_V3_REASON_CAPACITY_OVERFLOW, published,
+                "handoff queue refused the generation"
+            )
+        match self.store.take():
+            case DrawIrPackedHandoffV3.Refused(reason):
+                return _dx_resident_refusal(
+                    request, profile, caller_binding,
+                    DRAW_IR_V3_REASON_DEVICE_FAULT, reason, "handoff queue was empty"
+                )
+            case DrawIrPackedHandoffV3.Ready(taken):
+                submission = taken
+        val same_rows = self.store.matches(submission, rows)
+        self.store.complete(submission.generation_ref)
+        if not same_rows:
+            return _dx_resident_refusal(
+                request, profile, caller_binding,
+                DRAW_IR_V3_REASON_DEVICE_FAULT, DRAW_IR_PACKED_REASON_STALE,
+                "taken generation does not match the submitted rows"
+            )
         val identity = engine2d_directx_resident_scene_identity(rows)
         val changed = (self.frames_submitted > 0 and
             (self.last_scene_identity != identity or not _dx_scene_rows_equal(self.last_scene_rows, rows)))
@@ -561,11 +622,12 @@ impl Engine2dDirectXResidentArena:
             self.last_scene_identity = identity
             self.last_scene_rows = _dx_scene_snapshot(rows)
         self.frames_submitted = self.frames_submitted + 1
-        val epoch = engine2d_gpu_epoch_admit(
-            request, true, 16u32, false, true, 0,
-            caps, ENGINE2D_DIRECTX_CORE_CAPABILITIES,
-            engine2d_gpu_truth_none()
+        val token = RingToken(
+            ring_id: self.arena_id,
+            slot: submission.generation_ref.slot as u64,
+            generation: RingGeneration(value: submission.generation_ref.generation)
         )
+        val epoch = engine2d_gpu_epoch_admit(request, token, device_available, caps)
         val offload_rec = directx_offload_receipt_new(
             profile, DirectXOffloadDomain.Engine2dResident,
             caller_binding, ticket, adm.origin, adm.fallback_level, adm.route,
@@ -578,7 +640,7 @@ impl Engine2dDirectXResidentArena:
             admitted: true,
             slot_acquired: true,
             store_reason: DRAW_IR_PACKED_REASON_OK,
-            generation: self.arena_generation,
+            generation: submission.generation_ref.generation,
             scene_identity: identity
         )
 
