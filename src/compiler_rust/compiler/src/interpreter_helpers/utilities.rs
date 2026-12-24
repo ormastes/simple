@@ -250,6 +250,7 @@ fn execute_callable_with_arg(
             ref env,
         } => {
             // For lambdas, always use the captured env (they are closures)
+            let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(env);
             let mut local_env = Env::clone(env);
             if let Some(first_param) = params.first() {
                 local_env.insert(first_param.clone(), arg);

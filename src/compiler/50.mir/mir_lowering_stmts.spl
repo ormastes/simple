@@ -42,6 +42,7 @@ use compiler.mir._MirLowering.declaration_default_bindings_v1.*
 use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_release_symbol, resource_method_symbol, resource_sharing_mode, resource_retain_symbol, resource_wrapper_release_symbol, resource_is_thread_safe, resource_ownership_kind}
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, mir_type_probe_text}  # explicit: a glob is not an import-origin for surface projection
 use std.common.mcdc.model.{McdcSyntheticDecisionKeyV1, mcdc_authored_path_v1, mcdc_runtime_decision_id_v1, mcdc_synthetic_runtime_decision_id_v1, mcdc_path_in_instrumentation_scope}
 use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
@@ -3790,6 +3791,8 @@ impl MirLowering:
                     # `d[k]` is lowered ONCE and reused by both the compound
                     # read and the write, so a side-effecting key expression
                     # runs exactly once (same rule as the array arm below).
+                    # A key read ends the block, so the text is looked up first.
+                    val shared_text: LocalId? = if op.is_none() and self.local_is_str(value_local): text_read_handle_v1(self.builder.instructions, value_local) else: None
                     val dict_key = self.lower_dict_key(index, Some(base))
                     val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
@@ -3836,7 +3839,7 @@ impl MirLowering:
                         self.builder = b_dmove
                         dict_value = dmove_local
                     self.note_container_elem_type(receiver, dict_value)
-                    val boxed_value = self.box_runtime_value(dict_value)
+                    val boxed_value = if dict_value.id == value_local.id and shared_text.is_some(): shared_text.unwrap() else: self.box_runtime_value(dict_value)
                     val dict_set_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_dict_set"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -3964,7 +3967,9 @@ impl MirLowering:
                     b_u64_set.emit_call(u64_set_op, [mir_operand_copy(receiver), mir_operand_copy(index_local), mir_operand_copy(u64_bits)], MirType(kind: MirTypeKind.I8))
                     self.builder = b_u64_set
                     return
-                val boxed_value = self.box_runtime_value(elem_value)
+                # The replaced element is not freed, so a copy per store is a leak
+                # (native_text_list_store_leaks_replaced_element_2026-12-24).
+                val boxed_value = self.stored_element_word_v1(elem_value)
 
                 # Create function operand for rt_array_set(ptr, i64, i64) -> void.
                 # Mirror the rt_array_get callee shape (see expr_dispatch.spl
