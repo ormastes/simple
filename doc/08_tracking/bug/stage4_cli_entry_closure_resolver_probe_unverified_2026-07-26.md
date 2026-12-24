@@ -159,3 +159,27 @@ No Windows-side signal can advance it.
 Verdict: **needs-artifact:stage4**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
 
 Artifact needed to settle this record: a manifest-attested full CLI (receipted Stage 4).
+
+## Baseline with a released full CLI (2026-12-24, linux_aarch64)
+
+Compiler: the released rc.78 full CLI, sha256 `737153014fed8853...`. It describes that
+compiler and is no evidence for the current source. Sources read: `017c692b305` (10 s, 30 s, 105 s
+runs) and `d7b87f9f9cf` (170 s run). Host load average about 70, memory cap 4 GiB.
+
+```
+SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1 timeout <t> <rc.78> native-build --backend llvm --threads 1 \
+  --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/cli/main.spl
+```
+
+| wall time | last trace line | 2026-07-26 handoff |
+|---:|---|---|
+| 10 s | none, the source snapshot is still being taken | visited 50, queued 163 |
+| 30 s | visited 250, queued 646 | visited 75, queued 255 |
+| end of the walk | 1990 files selected; peak 723 MB | not reached |
+
+The end comes from separate runs with longer limits: the last trace line (visited 1975, queued
+1984) came after 51 s and after about 70 s. The walk is slow but finite, and the compiler driver
+starts after it. That run then stopped by design (`per-file worker pool refused`), because it
+asked for one worker; no full build was made. One run per boundary on a busy host: a baseline,
+not a regression limit. No optimization was made, so steps 2 to 4 of "Required next experiment"
+did not run.

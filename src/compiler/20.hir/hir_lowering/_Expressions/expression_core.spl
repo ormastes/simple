@@ -731,9 +731,9 @@ impl HirLowering:
         else:
             element
         val added: HirExpr = if method_name == "extend":
-            hir_float_slot_literal_v1(args[at].value, slot)
+            hir_float_slot_literal_v1(args[at].value, slot, self)
         else:
-            hir_float_element_literal_v1(args[at].value, element)
+            hir_float_element_literal_v1(args[at].value, element, self)
         self.validate_contextual_integer_slot(added, slot)
         var slotted: [HirCallArg] = []
         for i in 0..args.len():
@@ -1573,6 +1573,8 @@ impl HirLowering:
                 hir_args = self.check_call_arity(lowered_call_callee, hir_args, e.span)
                 if self.immutable_receiver_symbol_id >= 0:
                     self.flag_immutable_receiver_call_args(lowered_call_callee, hir_args, e.span)
+                if val by_name = self.nested_fn_named_call_v1(lowered_call_callee, hir_args, hir_type_args, e.span):
+                    return by_name
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
             case ExprKind.OptionalChain(oc_base, oc_field):
                 val oc_field_lowered = self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
@@ -2159,7 +2161,9 @@ impl HirLowering:
                     if val found_def = self.symbols.get_symbol_raw(found_symbol.id):
                         match found_def.kind:
                             case SymbolKind.Variable | SymbolKind.Parameter: ()
-                            case _: self.warn_bare_field_shadowed_by_global(ident_name_t, e.span)
+                            case _:
+                                self.mark_import_name_use_v1(ident_name_t, found_symbol.id)
+                                self.warn_bare_field_shadowed_by_global(ident_name_t, e.span)
                     val named_var_kind = HirExprKind.NamedVar(found_symbol, display_name)
                     named_var_kind
                 else:
@@ -2742,7 +2746,7 @@ impl HirLowering:
                 self.contextual_integer_return_type = lambda_return_type
                 var hir_body = self.lower_hir_expr(body)
                 if val declared = lambda_return_type:
-                    hir_body = hir_float_slot_literal_v1(hir_body, declared)
+                    hir_body = hir_float_slot_literal_v1(hir_body, declared, self)
                     self.validate_contextual_integer_slot(hir_body, declared)
                 self.contextual_integer_return_type = enclosing_return_type
                 self.closure_first_symbol_id = enclosing_first_symbol_id
@@ -2823,6 +2827,7 @@ impl HirLowering:
                 for (name, value) in fields:
                     hir_fields = hir_fields.push((name, self.lower_hir_expr(value)))
                 val symbol = self.symbols.lookup_or_invalid(type_)
+                self.mark_import_name_use_v1(type_, symbol.id)
                 val hir_type = if symbol.is_valid():
                     HirType(kind: HirTypeKind.Named(symbol, []), span: e.span)
                 else:
@@ -2831,6 +2836,7 @@ impl HirLowering:
 
             case ExprKind.EnumLit(enum_, variant, payload):
                 val symbol = self.symbols.lookup_or_invalid(enum_)
+                self.mark_import_name_use_v1(enum_, symbol.id)
                 val hir_type = if symbol.is_valid():
                     HirType(kind: HirTypeKind.Named(symbol, []), span: e.span)
                 else:
