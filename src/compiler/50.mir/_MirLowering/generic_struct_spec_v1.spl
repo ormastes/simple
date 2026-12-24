@@ -11,7 +11,8 @@
 #
 # A body that may compare a `T` (`a == b`, `xs.contains(x)`) gets the clone too, since erased code compares
 # the addresses of two records. Then a parameter may also be `[T]`, and where the clone keeps no entry copy
-# the call site copies as for the erased body.
+# the call site copies as for the erased body. There `T` may also be a tuple, an optional, an array or a
+# dictionary that the runtime comparison gets wrong; no copy is involved for those.
 #
 # Only active inside `lower_module_emit_all_v1` for a whole-module (non-archive) emission: the registry
 # is per module and the clones are drained after the module function loop.
@@ -22,6 +23,7 @@ use compiler.hir.hir_definitions.*
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 
@@ -31,7 +33,7 @@ fn gss_same_struct(t: HirType, st: HirType) -> bool:
             match st.kind:
                 case HirTypeKind.Named(b, _): a.id == b.id
                 case _: false
-        case _: false
+        case _: hir_types_equal(t, st)
 
 fn gss_any_mentions(ts: [HirType], name: text) -> bool:
     for t in ts:
@@ -292,7 +294,65 @@ impl MirLowering:
                             return Some(HirType(kind: HirTypeKind.Named(sym, []), span: arg_value.span))
                         case _: ()
                 case _: ()
-        self.generic_spec_arg_type_v1(arg_value)
+        if val record = self.generic_spec_arg_type_v1(arg_value):
+            return Some(record)
+        if val open = self.generic_spec_static_type_v1(arg_value):
+            if self.generic_spec_container_v1(open): return Some(open)
+        None
+
+    me generic_spec_container_v1(type_: HirType) -> bool:
+        """A type other than a record that needs the clone to be compared by value."""
+        val is_container = match type_.kind:
+            case HirTypeKind.Tuple(_) | HirTypeKind.Optional(_) | HirTypeKind.Array(_, _) | HirTypeKind.Dict(_, _): true
+            case _: false
+        is_container and self.element_needs_typed_eq_v1(type_) and self.native_trait_signature_type_key(type_) != ""
+
+    me generic_spec_static_type_v1(value: HirExpr) -> HirType?:
+        """The type of an argument that is not lowered yet, a tuple literal included."""
+        match value.kind:
+            case HirExprKind.TupleLit(members):
+                var types: [HirType] = []
+                for member in members:
+                    if val known = self.generic_spec_static_type_v1(member): types.push(known)
+                    else: return None
+                return Some(HirType(kind: HirTypeKind.Tuple(types), span: value.span))
+            case HirExprKind.IntLit(_, None): return Some(HirType(kind: HirTypeKind.Int(64, true), span: value.span))
+            case HirExprKind.FloatLit(_, None): return Some(HirType(kind: HirTypeKind.Float(64), span: value.span))
+            case HirExprKind.StringLit(_, _): return Some(HirType(kind: HirTypeKind.Str, span: value.span))
+            case HirExprKind.BoolLit(_): return Some(HirType(kind: HirTypeKind.Bool, span: value.span))
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                val local = self.find_local(symbol.id)
+                if local.id >= 0:
+                    if val known = self.find_local_hir_type(local.id): return Some(known)
+            case HirExprKind.ArrayLit(elements, _):
+                if elements.len() == 0: return None
+                val first = self.generic_spec_static_type_v1(elements[0])
+                if val element = first:
+                    for other in elements:
+                        if val known = self.generic_spec_static_type_v1(other):
+                            if not hir_types_equal(known, element): return None
+                        else: return None
+                    return Some(HirType(kind: HirTypeKind.Array(element, None), span: value.span))
+                return None
+            case HirExprKind.Call(_, _, _):
+                if val payload = self.native_trait_some_argument(value):
+                    if val inner = self.generic_spec_static_type_v1(payload):
+                        return Some(HirType(kind: HirTypeKind.Optional(inner), span: value.span))
+                    return None
+                if self.rsf_fresh_ctor_layout_key_v1(value) != "": return self.generic_spec_compared_type_v1(value)
+            case _: ()
+        self.enum_match_expr_type(value)
+
+    me generic_spec_arg_holds_v1(value: HirExpr, type_: HirType) -> bool:
+        """Proof that an argument without a written type, such as a lambda parameter, holds `type_`."""
+        val local = match value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): self.find_local(symbol.id)
+            case _: LocalId(id: -1)
+        match type_.kind:
+            case HirTypeKind.Optional(_):
+                if self.rsf_wrapper_ctor_name_v1(value) == "None": return true
+            case _: ()
+        self.value_has_element_type_v1(value, local, type_)
 
     me generic_spec_array_arg_elem_v1(arg_value: HirExpr) -> HirType?:
         """Static value-struct element type of an array argument: a typed local, or a literal whose first
@@ -316,7 +376,7 @@ impl MirLowering:
         if val present = array_type:
             match present.kind:
                 case HirTypeKind.Array(element, _):
-                    if self.rsf_value_struct_layout_key_v1(element) != "":
+                    if self.rsf_value_struct_layout_key_v1(element) != "" or self.generic_spec_container_v1(element):
                         return Some(element)
                 case _: ()
         None
@@ -400,7 +460,8 @@ impl MirLowering:
                         is_exact = true
                 case _: ()
             if is_exact:
-                if not (arg_has[index] and gss_same_struct(arg_types[index], st)):
+                val holds = if arg_has[index]: gss_same_struct(arg_types[index], st) else: may_compare and self.generic_spec_arg_holds_v1(args[index].value, st)
+                if not holds:
                     return ("", no_skip)
                 indices = indices.push(index)
             elif may_compare and gss_array_of_param(param.type_) == tp_name:
@@ -410,7 +471,8 @@ impl MirLowering:
             index = index + 1
         if not gss_type_substitutable(fn_.return_type, tp_name):
             return ("", no_skip)
-        val layout_key = self.rsf_value_struct_layout_key_v1(st)
+        val record_key = self.rsf_value_struct_layout_key_v1(st)
+        val layout_key = if record_key != "": record_key else: self.native_trait_signature_type_key(st)
         val key = "{fn_.symbol.id}|{layout_key}"
         if self.generic_spec_keys.has(key):
             val known = self.generic_spec_keys[key]

@@ -1065,6 +1065,9 @@ impl Lowerer {
             .or_else(|| self.optional_enum_payload_inner(expr.ty))?;
         match self.module.types.get(inner) {
             Some(HirType::Struct { .. } | HirType::Tuple(_)) => Some(inner),
+            // Not bool: a plain bool place takes the presence of a `bool?`
+            // (`present_value_as_bool_arg`).
+            Some(HirType::Char | HirType::Int { .. } | HirType::Float { .. }) => Some(inner),
             Some(HirType::Enum { name, .. }) if name != "Option" => Some(inner),
             _ => None,
         }
@@ -2503,7 +2506,7 @@ impl Lowerer {
             stmts.push(HirStmt::Expr(call_hir));
         } else {
             self.check_self_mutation_in_fn_method(&frozen_target, ctx)?;
-            self.reject_float_join_for_int_slot(frozen_target.ty, &call_hir, "the assignment target")?;
+            self.reject_float_join_for_int_slot(frozen_target.ty, &call_hir, "the assignment target", ctx)?;
             stmts.push(HirStmt::Assign {
                 target: frozen_target.clone(),
                 value: call_hir,
@@ -2747,6 +2750,7 @@ impl Lowerer {
         // `[u8]`-into-word-array check also follows named arguments.
         if !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
             let positional = args.iter().all(|a| a.name.is_none());
+            self.census_option_method_args(receiver_hir.ty, method, &hir_args, positional, ctx);
             // The float-into-int check can only reject a float argument.
             let has_float_arg = positional && hir_args.iter().any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64));
             // The `[u8]`-into-word-array check can only reject a `[u8]` argument.
@@ -2824,7 +2828,16 @@ impl Lowerer {
             None => self.method_return_type_marking_guess_with_erased(recv_ty, method, unannotated_erased),
         };
         if let Some(&first_generic) = resolved_generic_args.first() {
+            // The result word of an erased body is tagged. Typed as the plain
+            // scalar it was read undecoded (`true` for false, 24 for 3); typed
+            // `any`, the place that takes it decodes it.
+            let tagged_scalar = method != "collect"
+                && matches!(
+                    self.module.types.get(first_generic),
+                    Some(HirType::Bool | HirType::Int { .. } | HirType::Float { .. })
+                );
             if first_generic != TypeId::ANY
+                && !tagged_scalar
                 && (method == "collect" || (return_ty == TypeId::ANY && self.method_returns_generic_param(method)))
             {
                 return_ty = first_generic;
@@ -3737,7 +3750,7 @@ impl Lowerer {
                 _ => None,
             }
         });
-        let hir_args = match (method, element_ty.or(callback_param_ty), args) {
+        let mut hir_args = match (method, element_ty.or(callback_param_ty), args) {
             ("map" | "filter" | "any" | "all", Some(element_ty), [arg]) => {
                 if let Expr::Lambda {
                     params,
@@ -3763,11 +3776,13 @@ impl Lowerer {
             }
             ("push" | "append", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) if element_ty.is_some() => {
                 let value = self.lower_expr(&arg.value, ctx)?;
+                let value = self.narrowed_value_for_slot(value, target, ctx);
                 vec![self.float_array_input(value, target, ctx)?]
             }
             ("set" | "insert", Some(target @ (TypeId::F64 | TypeId::F32)), [index, item]) if element_ty.is_some() => {
                 let index = self.lower_expr(&index.value, ctx)?;
                 let item = self.lower_expr(&item.value, ctx)?;
+                let item = self.narrowed_value_for_slot(item, target, ctx);
                 vec![index, self.float_array_input(item, target, ctx)?]
             }
             ("extend", Some(TypeId::F64 | TypeId::F32), [other])
@@ -3833,6 +3848,15 @@ impl Lowerer {
         {
             if let Some(element) = element_ty {
                 self.reject_u8_array_push_element(element, &hir_args[0], method)?;
+            }
+        }
+
+        if matches!((method, hir_args.len()), ("push" | "append", 1) | ("insert", 2)) {
+            if let Some(HirType::Array { element, .. }) = self.module.types.get(receiver.ty).cloned() {
+                let item = hir_args.remove(hir_args.len() - 1);
+                let item = self.narrowed_value_for_slot(item, element, ctx);
+                self.census_option_slot(element, &item, &format!("element of `{method}`"), ctx);
+                hir_args.push(item);
             }
         }
 
@@ -3975,7 +3999,10 @@ impl Lowerer {
         if method == "expect" && hir_args.len() == 1 && !matches!(args[0].value, Expr::Spread(_)) {
             let inner = self
                 .optional_boxint_scalar_inner(receiver.ty)
-                .or_else(|| self.module.types.optional_inner(receiver.ty).filter(|ty| *ty == TypeId::U64));
+                .or_else(|| {
+                    let inner = self.module.types.optional_inner(receiver.ty);
+                    inner.filter(|ty| matches!(*ty, TypeId::U64 | TypeId::BOOL))
+                });
             if let Some(inner) = inner {
                 let tagged = HirExpr {
                     kind: HirExprKind::MethodCall {
@@ -4148,13 +4175,14 @@ impl Lowerer {
                     // slot is not BoxInt. Typed U64, the checked helper's
                     // payload is decoded by `rt_value_as_u64` in MIR. Left to
                     // dynamic dispatch, the address of the cell came back.
-                    if self.module.types.optional_inner(receiver.ty) == Some(TypeId::U64) {
+                    // `bool?`: the word of a present false is not 0 either.
+                    if let Some(inner @ (TypeId::U64 | TypeId::BOOL)) = self.module.types.optional_inner(receiver.ty) {
                         return Ok(Some(HirExpr {
                             kind: HirExprKind::BuiltinCall {
                                 name: "rt_unwrap_or_trap".to_string(),
                                 args: vec![receiver.clone()],
                             },
-                            ty: TypeId::U64,
+                            ty: inner,
                         }));
                     }
                     // `f32?`/`f64?` unwrap: the same flat-nullable tagged
