@@ -7,6 +7,8 @@
 
 #include "freestanding_value_registry.h"
 
+#include "../object_header.h"
+
 typedef struct { uintptr_t ptr; size_t bytes; } SimpleOsFvAllocation;
 /* A registry is a chain of SIMPLEOS_FV_REGISTRY_CAP-entry chunks: the first is
  * static, later ones come from SIMPLEOS_FV_ALLOC. It used to be ONE fixed
@@ -96,9 +98,12 @@ int simpleos_fv_register_enum(void *ptr, size_t bytes)
     return simpleos_fv_register(&simpleos_fv_enums, ptr, bytes);
 }
 
+extern RuntimeValue rt_value_int(RuntimeValue value);
+extern RuntimeValue rt_value_as_int(RuntimeValue value);
+
 static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return (SimpleOsFreestandingWideValueV1 *)0;
+    if (!HAS_HEADER(value)) return (SimpleOsFreestandingWideValueV1 *)0;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return 0;
     /* Identified by the box's own magic/abi/kind header, NOT by membership in
@@ -106,14 +111,14 @@ static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
     SimpleOsFreestandingWideValueV1 *box = (SimpleOsFreestandingWideValueV1 *)raw;
     if (box->magic != SIMPLEOS_FV_UINT_MAGIC ||
         box->abi_version != SIMPLEOS_FV_ABI_VERSION ||
-        box->kind != SIMPLEOS_FV_KIND_UINT) return 0;
+        (box->kind != SIMPLEOS_FV_KIND_UINT && box->kind != SIMPLEOS_FV_KIND_INT)) return 0;
     return box;
 }
 
 RuntimeValue rt_value_u64(RuntimeValue bits)
 {
     SimpleOsFreestandingWideValueV1 *box =
-        (SimpleOsFreestandingWideValueV1 *)SIMPLEOS_FV_ALLOC(sizeof(*box));
+        (SimpleOsFreestandingWideValueV1 *)rt_object_alloc(sizeof(*box));
     /* Do NOT register into simpleos_fv_wide. That table is a fixed 4096-entry,
      * never-freed array, and rt_value_u64 boxes EVERY u64 the kernel creates --
      * LBAs, byte counts, file handles -- so any real workload exhausts it. The
@@ -131,6 +136,47 @@ RuntimeValue rt_value_u64(RuntimeValue bits)
     return ENCODE_PTR(box);
 }
 
+/* An i64 that a tagged integer cannot hold (rt_value_int). */
+RuntimeValue simpleos_wide_int(int64_t value)
+{
+    RuntimeValue boxed = rt_value_u64((RuntimeValue)value);
+    simpleos_fv_as_uint(boxed)->kind = SIMPLEOS_FV_KIND_INT;
+    return boxed;
+}
+
+int simpleos_is_wide_int(RuntimeValue value) { return simpleos_fv_as_uint(value) != 0; }
+
+int simpleos_is_wide_unsigned(RuntimeValue value)
+{
+    SimpleOsFreestandingWideValueV1 *box = simpleos_fv_as_uint(value);
+    return box && box->kind == SIMPLEOS_FV_KIND_UINT;
+}
+
+/* An unsigned word as a value: small when a tagged integer can hold it. The
+ * signed twin is rt_value_int; rt_value_as_int reads both. */
+RuntimeValue simpleos_word_value(uint64_t word)
+{
+    return word >> 60 ? rt_value_u64((RuntimeValue)word) : ENCODE_INT(word);
+}
+
+/* -1, 0, 1 by the numbers two integer values stand for, as the hosted runtime
+ * orders them: an unsigned box from 2^63 on is above every signed integer, so
+ * i64 -1 is NOT equal to u64 2^64-1 although the 64 bits are the same. */
+int simpleos_int_compare(RuntimeValue a, RuntimeValue b)
+{
+    int64_t x = rt_value_as_int(a), y = rt_value_as_int(b);
+    int above = (x < 0 && simpleos_is_wide_unsigned(a)) - (y < 0 && simpleos_is_wide_unsigned(b));
+    if (above) return above;
+    return x < y ? -1 : x > y;
+}
+
+/* The result of an operation on a and b: unsigned when one of them is. */
+RuntimeValue simpleos_int_result(RuntimeValue a, RuntimeValue b, uint64_t bits)
+{
+    if (simpleos_is_wide_unsigned(a) || simpleos_is_wide_unsigned(b)) return simpleos_word_value(bits);
+    return rt_value_int((RuntimeValue)bits);
+}
+
 RuntimeValue rt_value_as_u64(RuntimeValue value)
 {
     SimpleOsFreestandingWideValueV1 *box = simpleos_fv_as_uint(value);
@@ -146,6 +192,12 @@ RuntimeValue rt_value_unbox_int(RuntimeValue value)
     if (value == 11) return 1;
     if (value == 19) return 0;
     return value;
+}
+
+/* The name compiled code calls for the same read. */
+RuntimeValue rt_value_as_int_wide(RuntimeValue value)
+{
+    return IS_NIL(value) ? 0 : rt_value_unbox_int(value); /* nil reads as 0, as on the host */
 }
 
 void *rt_struct_alloc(int64_t size)
@@ -186,7 +238,7 @@ int8_t rt_struct_receiver_valid(RuntimeValue receiver,
 
 RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return value;
+    if (!HAS_HEADER(value)) return value;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return value;
     /* Identify the enum by its heap header, NOT by membership in
@@ -236,7 +288,7 @@ RuntimeValue rt_enum_check_variant(RuntimeValue value,
                                    RuntimeValue expected_enum_id,
                                    RuntimeValue expected_discriminant)
 {
-    if (!IS_HEAP(value)) return 0;
+    if (!HAS_HEADER(value)) return 0;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return 0;
     SimpleOsFreestandingEnumV1 *e = (SimpleOsFreestandingEnumV1 *)raw;
@@ -257,7 +309,7 @@ RuntimeValue rt_is_present(RuntimeValue value)
      * Err are absent, scalar values are present. The weak zero body made every `to_i64() ?? -1` in
      * DBFS checkpoint decoding choose -1 even for a valid Some. */
     if (IS_NIL(value)) return 0;
-    if (!IS_HEAP(value)) return 1;
+    if (!HAS_HEADER(value)) return 1;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return 1;
     SimpleOsFreestandingEnumV1 *e = (SimpleOsFreestandingEnumV1 *)raw;
