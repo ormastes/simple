@@ -7,19 +7,18 @@
 
 use std.common.account.{AccountStore}
 use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1}
-use std.common.ftp.data_addr.{ftp_addr_split}
 use std.common.ftp.wire_text.{ftp_decimal_text}
+use std.common.net.peer_address.{addr_port_split}
+use std.common.text_bytes.{text_to_bytes}
 use std.io_runtime.{file_delete}
 use std.nogc_async_mut.ftp.server_conn.{ftp_conn_session}
-use std.nogc_async_mut.ftp.server_files.{ftp_umask_private, ftp_umask_restore}
 use std.nogc_async_mut.ftp.server_shared.{FtpServerShared, FtpServerOptions, FTP_ROLE, ftp_hex_bytes}
 use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
 use std.nogc_async_mut.net_service.config.{SvcConfig}
 use std.nogc_async_mut.net_service.limits.{SvcLimits}
 use std.nogc_async_mut.net_service.pump.{ServicePump}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
-use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded}
-use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_create_v1, secret_file_read_text_v1}
 
 # Service keys beside the common ones (net_service.config).
 pub val FTPD_CONFIG_KEYS: [text] = ["passive_ports", "active_mode", "stall_timeout_ms", "max_upload_bytes", "min_free_bytes"]
@@ -36,7 +35,7 @@ val SEND_QUEUE_BYTES: i64 = 131072
 val SECRET_BYTES: i64 = 32
 
 fn _is_loopback(addr: text) -> bool:
-    match ftp_addr_split(addr):
+    match addr_port_split(addr):
         case Ok(parts): parts.host == "::1" or parts.host.starts_with("127.")
         case Err(_): false
 
@@ -106,24 +105,19 @@ pub fn ftpd_load_throttle(shared: FtpServerShared, throttle_path: text, now_ms: 
 
 # The names and addresses in the saved throttle are hashed under this key.
 fn ftpd_throttle_secret(path: text) -> Result<[u8], text>:
-    if secret_file_is_owner_only_v1(path):
-        match file_read_regular_no_follow_bounded(path, 2 * SECRET_BYTES):
-            case Ok(digits):
-                val kept = ftp_hex_bytes(digits)
-                if kept.len() == SECRET_BYTES:
-                    return Ok(kept)
-            case Err(_): pass_do_nothing
+    match secret_file_read_text_v1(path, "login throttle key", 2 * SECRET_BYTES):
+        case Ok(digits):
+            val kept = ftp_hex_bytes(digits)
+            if kept.len() == SECRET_BYTES:
+                return Ok(kept)
+        case Err(_): pass_do_nothing
     # Missing or unusable. A table saved under another key is refused by load.
     val digits = random_hex(SECRET_BYTES) ?? ""
     val made = ftp_hex_bytes(digits)
     if made.len() != SECRET_BYTES:
         return Err("the system has no randomness for {path}")
     file_delete(path)
-    val before = ftp_umask_private()
-    val written = file_create_exclusive(path, digits)
-    ftp_umask_restore(before)
-    if not written or not secret_file_is_owner_only_v1(path):
-        return Err("cannot write {path}")
+    secret_file_create_v1(path, text_to_bytes(digits))?
     Ok(made)
 
 # The pump allocates a send queue for every slot in use, control and data
