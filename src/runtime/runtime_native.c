@@ -3499,6 +3499,27 @@ static int rt_core_unregister_immortal_ptr(void* ptr) {
     return erased;
 }
 
+static int core_rc_explicit_free_admits(void* ptr);
+static int core_rc_is_rooted(void* ptr);
+
+/* rt_free and rt_realloc (`moves`) on the header of a registered object: its
+ * registry entry and count row go with it. Else the scope end would free the
+ * object a second time, and what gets the address next would inherit both.
+ * Returns 1 when the caller may free or move `ptr`. Returns 0, and `ptr` must
+ * stay allocated (a leak, never a double free), for a process-wide cached
+ * text, for an object with other counts (a free drops one, a move needs it
+ * uncounted), and when the entry was not removed (erase refused, or another
+ * thread removed it). Of an array or dict only the header is freed; its buffer
+ * leaks, rt_array_free / rt_dict_free free both. A raw block pays one lookup,
+ * without a lock unless a forked child still reads its frozen parent table. */
+int spl_object_entry_forget_v1(void* ptr, int moves) {
+    if (!core_immortal_table_has_ptr(ptr)) return 1;
+    if (rt_core_registered_object_kind(ptr) == RT_VALUE_HEAP_STRING &&
+            (((RtCoreString*)ptr)->reserved & RT_CORE_STRING_FLAG_SHARED)) return 0;
+    if (moves ? core_rc_is_rooted(ptr) : !core_rc_explicit_free_admits(ptr)) return 0;
+    return rt_core_unregister_immortal_ptr(ptr);
+}
+
 /* Free one tracked object if it is still registered and still owned by
  * `scope_id` (strings: transient, unshared, and session-flagged exactly when
  * `session`). Caller holds the heap lifecycle lock. Shared by module-scope end
@@ -11069,6 +11090,7 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_free(ptr);
             return NULL;
         }
+        if (!persistent_tracked && !spl_object_entry_forget_v1(ptr, 1)) return NULL;
         void* next = rt_oom_realloc("reallocation", ptr, (size_t)size);
         if (persistent_tracked) {
             if ((uintptr_t)next != (uintptr_t)ptr) {
@@ -11101,7 +11123,7 @@ void* rt_realloc(void* ptr, int64_t size) {
 }
 
 void rt_free(void* ptr) {
-    if (!ptr) return;
+    if (!ptr || !spl_object_entry_forget_v1(ptr, 0)) return;
     rt_struct_alloc_unregister(ptr);
     rt_struct_type_unregister_ptr(ptr);
     rt_persistent_raw_unregister(ptr);
