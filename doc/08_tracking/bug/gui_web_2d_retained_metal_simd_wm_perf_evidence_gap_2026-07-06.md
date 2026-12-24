@@ -156,3 +156,7 @@ self-hosted binary; this change does not claim live performance verification.
   - `sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test` -> `wm_retained_web2d_perf_capture_self_test_status=pass` (`RC=0`).
   - `sh scripts/check/check-engine2d-simd-c-kernels.shs` -> `engine2d-simd-c-kernels: pass` (`RC=0`, `x86_64 AVX2`, `4k` `73.216 -> 16.989 ms`, `8k` `332.472 -> 38.448 ms`, `row_scheduling=true`).
 - **Disposition:** Held honestly at `verification_pending` (live SimpleOS QEMU WM perf capture requires prebuilt SimpleOS kernel ELF + `grub-mkstandalone`; macOS Metal lane requires macOS host).
+
+## 2026-12-24: SimpleOS half split out
+
+The SimpleOS/QEMU window manager capture is tracked in `simpleos_qemu_wm_retained_perf_capture_2026-12-24`: it needs a SimpleOS image, not macOS or Metal. This record keeps the hosted window manager on macOS Metal and stays `verification_pending`: no live capture exists, because the native hosted build does not compile yet.
