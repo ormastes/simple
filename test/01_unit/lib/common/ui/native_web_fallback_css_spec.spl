@@ -1,0 +1,91 @@
+# Purpose and audience: the native renderer's stop-gap CSS and the rail names, for the web and theme engineers.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.step
+use std.spec.*
+use common.ui.native_web_fallback_css.{native_web_fallback_css, native_web_fallback_request}
+use common.ui.web_render_api.{WEB_RENDER_TARGET_PURE_SIMPLE, WebRenderRequest}
+use common.ui.widget.{WidgetNode, UITree}
+use common.ui.state.{init_state}
+use app.ui.render.html_widgets.{render_html_widget}
+use app.ui.web.html_css.{generate_css, generate_compat_css}
+
+fn rail_html(icon: text, label: text) -> text:
+    var entry = WidgetNode.new("e0", "option")
+    entry = entry.set_prop("icon", icon)
+    entry = entry.set_prop("label", label)
+    var node = WidgetNode.new("ur", "utility_rail")
+    node = node.set_prop("active_index", "0")
+    node = node.add_child(entry)
+    render_html_widget(node, init_state(UITree.new(node)))
+
+describe "stop-gap CSS of the native web renderer":
+    # @manual scenario evidence
+
+    it "draws disabled controls opaque and dims them by colour":
+        # @req REQ-SSPEC-UNIT
+        step("read the rules for a light and a dark theme")
+        val light = native_web_fallback_css("liquid_light")
+        val dark = native_web_fallback_css("liquid_dark")
+        expect(light).to_contain(":root { --ui-disabled-opacity: 1; }")
+        expect(light).to_contain("[aria-disabled=\"true\"]) { opacity: 1 !important; color: #434c5a !important; }")
+        expect(dark).to_contain("[aria-disabled=\"true\"]) { opacity: 1 !important; color: #9aa6ba !important; }")
+        expect(light).to_contain("border-color: var(--ui-disabled-border)")
+
+    it "hides the empty icon boxes and shows the rail names":
+        # @req REQ-SSPEC-UNIT
+        step("read the icon and rail rules")
+        val css = native_web_fallback_css("glass_dark")
+        expect(css).to_contain(".widget-button .icon, .tab-bar-icon .icon, .menu-item .icon, .rail-icon .icon { display: none !important; }")
+        expect(css).to_contain(".rail-icon .rail-label { display: inline !important; }")
+
+    it "puts the rules after the CSS of the request and keeps the rest":
+        # @req REQ-SSPEC-UNIT
+        step("add the rules to a request")
+        val req = WebRenderRequest.html(WEB_RENDER_TARGET_PURE_SIMPLE, "T", "<p>B</p>", ".theme {}", "", 30, 20).with_root_attrs("data-x='1'")
+        val out = native_web_fallback_request(req, "liquid_light")
+        expect(out.css).to_equal(".theme {}\n" + native_web_fallback_css("liquid_light"))
+        expect(out.title + out.body_html + out.root_attrs).to_equal("T<p>B</p>data-x='1'")
+        expect(out.viewport_w).to_equal(30)
+
+describe "name of an icon-only rail entry":
+    # @manual scenario evidence
+
+    it "carries the name for assistive technology and as hidden text":
+        # @req REQ-SSPEC-UNIT
+        step("render an entry with a named icon")
+        val html = rail_html("files", "Files")
+        expect(html).to_contain("data-action=\"rail_ur_0\" role=\"button\" aria-label=\"Files\">")
+        expect(html).to_contain("aria-hidden=\"true\"></span><span class=\"rail-label\" hidden>Files</span></div>")
+
+    it "escapes the name":
+        # @req REQ-SSPEC-UNIT
+        step("render a name with markup and a quote")
+        val html = rail_html("files", "<b>\"A\" & B</b>")
+        expect(html).to_contain("aria-label=\"&lt;b&gt;&quot;A&quot; &amp; B&lt;/b&gt;\"")
+        expect(html).to_contain("hidden>&lt;b&gt;&quot;A&quot; &amp; B&lt;/b&gt;</span>")
+        expect(html.contains("<b>")).to_equal(false)
+
+    it "writes a visible name or symbol once, and no empty name":
+        # @req REQ-SSPEC-UNIT
+        step("render entries without a picture or without a name")
+        expect(rail_html("", "Files")).to_contain("data-action=\"rail_ur_0\">Files</div>")
+        expect(rail_html("*", "Files")).to_contain("data-action=\"rail_ur_0\">*</div>")
+        expect(rail_html("files", "").contains("rail-label")).to_equal(false)
+        expect(rail_html("files", "").contains("aria-label")).to_equal(false)
+
+describe "CSS that web pages get":
+    # @manual scenario evidence
+
+    it "hides the rail names in both sheets and has no native rule":
+        # @req REQ-SSPEC-UNIT
+        step("generate the CSS of all nine themes")
+        for theme in ["liquid_light", "liquid_dark", "glass_light", "glass_dark", "fluid_light", "fluid_dark", "aqua_light", "aqua_dark", "aetheric_dark"]:
+            val css = generate_css(theme)
+            expect(css).to_contain(".rail-label { display: none; }")
+            expect(css.contains("--ui-disabled-opacity: 1;")).to_equal(false)
+            expect(css.contains(".rail-icon .rail-label")).to_equal(false)
+        val compat = generate_compat_css("aqua_light")
+        expect(compat).to_contain(".rail-label { display: none; }")
+        expect(compat.contains(".rail-icon .rail-label")).to_equal(false)
