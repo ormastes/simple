@@ -8733,8 +8733,70 @@ impl MirLowering:
         self.builder = b_merge
         result
 
+    me struct_symbol_layout_v1(type_symbol: SymbolId) -> text:
+        """Layout key of a struct that is a record in memory, else ""."""
+        if val present = self.symbols.get_symbol_raw(type_symbol.id):
+            val symbol: HirSymbol = present
+            if symbol.kind == SymbolKind.Struct and not self.bitfield_map.has(type_symbol.id):
+                self.provider_layout_demand_v1(symbol.name)
+                val qualified = self.declared_struct_layout_key(self.composite_layout_key(symbol))
+                if self.struct_field_order.contains(qualified):
+                    return qualified
+                # Only asked, so an ambiguous name is no unit here and no error.
+                if not self.struct_field_order_conflict_warned.contains(symbol.name):
+                    return symbol.name
+        ""
+
+    fn layout_is_unit_shaped_v1(layout_name: text) -> bool:
+        if layout_name == "" or self.class_type_names.contains(layout_name) or not self.struct_field_order.contains(layout_name) or
+                not self.struct_field_hir_type.contains(layout_name):
+            return false
+        val fields = self.struct_field_order[layout_name]
+        fields.len() == 1 and fields[0] == "value"
+
+    me unit_cast_operand_v1(operand: HirExpr, operand_local: LocalId, target: HirType) -> LocalId:
+        """`d as i64` of a `unit`/`newtype` value reads its field, as `d.value`
+        does (decision 48). The value is a record, so the cast used to hand
+        out its address. A unit is told by its shape, a struct whose only
+        field is `value`: the tables of declared units hold those of some
+        parsed files only."""
+        match target.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: ()
+            case _: return operand_local
+        var layout_name = ""
+        if self.struct_value_syms.contains(operand_local.id):
+            layout_name = self.struct_value_syms[operand_local.id]
+        if layout_name == "":
+            if val type_symbol = self.receiver_type_symbol_v1(operand, operand_local):
+                layout_name = self.struct_symbol_layout_v1(type_symbol)
+        if not self.layout_is_unit_shaped_v1(layout_name):
+            return operand_local
+        val field_type: HirType = self.struct_field_hir_type[layout_name][0]
+        var b = self.builder
+        val word = b.emit_get_field(mir_operand_copy(operand_local), 0, self.lower_type(field_type))
+        self.builder = b
+        self.remember_local_hir_type(word.id, field_type, 0, 0)
+        word
+
     me lower_cast_or_convert(operand: HirExpr, target: HirType, span: Span, conversion_call: bool) -> LocalId:
         """Lower casts, extracting a runtime enum's resolved discriminant."""
+        # `v as Dist` builds the record from `v as i64`.
+        if not conversion_call:
+            match target.kind:
+                case HirTypeKind.Named(unit_symbol, _):
+                    val unit_layout = self.struct_symbol_layout_v1(unit_symbol)
+                    if self.layout_is_unit_shaped_v1(unit_layout):
+                        val payload_type: HirType = self.struct_field_hir_type[unit_layout][0]
+                        val payload = self.lower_cast_or_convert(operand, payload_type, span, false)
+                        self.emit_unit_range_check_v1(payload, target)
+                        val record_symbol = self.canonical_mir_type_symbol(unit_symbol)
+                        var unit_builder = self.builder
+                        val record = unit_builder.emit_aggregate(AggregateKind.Struct(record_symbol), [mir_operand_copy(payload)], MirType(kind: MirTypeKind.Struct(record_symbol)))
+                        self.builder = unit_builder
+                        self.struct_value_syms[record.id] = unit_layout
+                        self.remember_local_hir_type(record.id, target, 0, 0)
+                        return record
+                case _: ()
         var operand_local = self.lower_expr(operand)
         self.emit_unit_range_check_v1(operand_local, target)
         # `e as Trait`: a trait object is two words (data, vtable); a raw
@@ -8753,6 +8815,7 @@ impl MirLowering:
         if hir_type_is_plain_scalar(target) and self.local_is_declared_scalar_optional(operand_local):
             operand_local = self.option_scalar_payload_via(operand_local, "rt_unwrap_or_trap")
             opened_option = true
+        operand_local = self.unit_cast_operand_v1(operand, operand_local, target)
         val mir_target = self.lower_type(target)
         var target_is_integer = false
         match target.kind:

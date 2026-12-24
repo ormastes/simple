@@ -13,6 +13,7 @@ use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind}
 use compiler.hir.hir_definitions.{hir_narrow_int_code}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
+use compiler.core.unit_constraint.{unit_constraint_predicate, unit_constraint_eval, unit_constraint_violation_message}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
@@ -277,6 +278,11 @@ fn interp_enum_struct_variant_field_names(pat_type: HirType, val_type_identity: 
         val mf = interp_enum_struct_fields_in_module(mod_item, type_name, variant)
         if mf.len() > 0: return mf
     []
+
+fn hir_type_is_unsigned_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Int(_, signed): not signed
+        case _: false
 
 impl InterpreterBackendImpl:
     fn construct_wrapper(name: text, args: [Value]) -> Value?:
@@ -578,8 +584,59 @@ impl InterpreterBackendImpl:
         val no_payload: EnumPayloadValue? = None
         Ok(Value.Enum(type_identity, variant, no_payload))
 
+    fn unit_cast_operand_v1(v: Value, target: HirType) -> Value:
+        """`d as i64` of a `unit`/`newtype` value (a struct whose only field
+        is `value`) reads that field, as `d.value` does (decision 48); any
+        other value stays as it is."""
+        match target.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: ()
+            case _: return v
+        match v:
+            case Value.Struct(_, fields):
+                val present_fields: Dict<text, Value> = fields
+                if present_fields.len() == 1:
+                    return present_fields.get("value") ?? v
+            case _: ()
+        v
+
+    fn unit_field_type_v1(type_identity: text, ctx: EvalContext) -> HirType?:
+        """Declared type of the field of a unit-shaped struct, else None."""
+        val fields = self.resolve_decl_fields_for_type(type_identity, ctx)
+        if fields.len() == 1 and fields[0].name == "value": Some(fields[0].type_) else: None
+
+    fn eval_cast_to_unit_v1(inner: HirExpr, field_type: HirType, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """`v as Port` builds the record from `v as i64` and checks its range."""
+        val payload = self.eval_cast(inner, field_type, ctx, span)?
+        val unit_name = interp_hir_type_name(target, ctx)
+        val predicate = unit_constraint_predicate(unit_name)
+        if predicate != "":
+            val number = match payload:
+                case Value.Int(n): interp_int_to_f64(n, hir_type_is_unsigned_v1(field_type))
+                case Value.Float(f): f
+                case _: 0.0
+            val written = match payload:
+                case Value.Int(n): "{n}"
+                case _: "{number}"
+            if unit_constraint_eval(predicate, number) != 1:
+                return Err(BackendError.runtime_error(unit_constraint_violation_message(unit_name, written, predicate), Some(span)))
+        Ok(backend_value_struct_v1(interp_hir_type_identity(target, ctx), {"value": payload}))
+
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val written = self.eval_expr(inner, ctx)?
+        match target.kind:
+            case HirTypeKind.Named(unit_symbol, _):
+                if val declared = ctx.module.symbols.get_symbol_raw(unit_symbol.id):
+                    if declared.kind == SymbolKind.Struct:
+                        if val field_type = self.unit_field_type_v1(interp_hir_type_identity(target, ctx), ctx):
+                            return self.eval_cast_to_unit_v1(inner, field_type, target, ctx, span)
+            case _: ()
+        val operand = self.eval_expr(inner, ctx)?
+        val written = self.unit_cast_operand_v1(operand, target)
+        var is_unsigned = interp_hir_expr_unsigned_ctx(inner, ctx)
+        match operand:
+            case Value.Struct(identity, _):
+                if val field_type = self.unit_field_type_v1(identity, ctx):
+                    is_unsigned = hir_type_is_unsigned_v1(field_type)
+            case _: ()
         val v = match target.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: interp_open_accessor(inner, written, ctx)?
             case _: written
@@ -587,7 +644,7 @@ impl InterpreterBackendImpl:
             case HirTypeKind.Float(bits):
                 match v:
                     case Value.Int(n):
-                        if interp_hir_expr_unsigned_ctx(inner, ctx):
+                        if is_unsigned:
                             if bits == 32:
                                 if n < 0:
                                     # Fold low bit as sticky so rounding once to f32 avoids double rounding via f64.
