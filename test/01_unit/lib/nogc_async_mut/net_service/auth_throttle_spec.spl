@@ -4,6 +4,8 @@
 # test/03_system/net_service/throttle_cost_main.spl.
 
 use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.common.net.peer_address.{peer_limit_key}
 use std.nogc_async_mut.net_service.policy.{AuthThrottle}
 use std.nogc_async_mut.net_service.auth_throttle.{THROTTLE_NAME_DELAY_MAX_MS}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
@@ -27,76 +29,95 @@ fn holds(data: [u8], part: [u8]) -> bool:
     false
 
 describe "AuthThrottle":
-    it "doubles the delay per address from one second and counts the host, not the port":
+    # sshd gives the key of a network, ssod digests: a second conversion would
+    # make one row of them all, and one attacker would lock everybody.
+    it "takes the key of a client as it is":
+        val pairs = [
+            [peer_limit_key("[2001:db8::1]:5"), peer_limit_key("[2001:db8:0:1::1]:5")],
+            [sha256_text("one"), sha256_text("two")]
+        ]
+        for pair in pairs:
+            var t = small()
+            t.record(pair[0], "a", false, 0)
+            expect(t.delay_ms(pair[0], "b", 0)).to_equal(1000)
+            expect(t.delay_ms(pair[1], "b", 0)).to_equal(0)
+            t.record_cancelled(pair[0], 1)
+            t.record_cancelled(pair[0], 2)
+            expect(t.grant(pair[0], "b", 3)).to_equal(-1)
+            expect(t.grant(pair[1], "b", 3)).to_equal(0)
+            t.release(pair[1], "b", 3)
+            expect(t.grant(pair[1], "b", 3)).to_equal(0)
+
+    it "doubles the delay per address from one second":
         var t = small()
-        expect(t.delay_ms("10.0.0.1:5", "a", 0)).to_equal(0)
-        t.record("10.0.0.1:5", "a", false, 0)
-        expect(t.delay_ms("10.0.0.1:6", "b", 0)).to_equal(1000)
-        t.record("10.0.0.1:7", "b", false, 1000)
-        expect(t.delay_ms("10.0.0.1:8", "c", 1000)).to_equal(2000)
-        expect(t.delay_ms("10.0.0.1:8", "c", 2500)).to_equal(500)
+        expect(t.delay_ms("10.0.0.1", "a", 0)).to_equal(0)
+        t.record("10.0.0.1", "a", false, 0)
+        expect(t.delay_ms("10.0.0.1", "b", 0)).to_equal(1000)
+        t.record("10.0.0.1", "b", false, 1000)
+        expect(t.delay_ms("10.0.0.1", "c", 1000)).to_equal(2000)
+        expect(t.delay_ms("10.0.0.1", "c", 2500)).to_equal(500)
 
     it "locks an address after max_failures inside the window and unlocks it after lock_ms":
         var t = small()
-        t.record("10.0.0.1:1", "a", false, 0)
-        t.record("10.0.0.1:1", "b", false, 10)
-        t.record("10.0.0.1:1", "c", false, 20)
-        expect(t.delay_ms("10.0.0.1:1", "d", 30)).to_equal(-1)
-        expect(t.delay_ms("10.0.0.1:1", "d", 300019)).to_equal(-1)
-        expect(t.delay_ms("10.0.0.1:1", "d", 300020)).to_equal(0)
+        t.record("10.0.0.1", "a", false, 0)
+        t.record("10.0.0.1", "b", false, 10)
+        t.record("10.0.0.1", "c", false, 20)
+        expect(t.delay_ms("10.0.0.1", "d", 30)).to_equal(-1)
+        expect(t.delay_ms("10.0.0.1", "d", 300019)).to_equal(-1)
+        expect(t.delay_ms("10.0.0.1", "d", 300020)).to_equal(0)
 
     it "forgets failures of an address older than the window":
         var t = small()
-        t.record("10.0.0.1:1", "a", false, 0)
-        t.record("10.0.0.1:1", "b", false, 10)
-        t.record("10.0.0.1:1", "c", false, 60001)
-        expect(t.delay_ms("10.0.0.1:1", "d", 62000)).to_equal(0)
+        t.record("10.0.0.1", "a", false, 0)
+        t.record("10.0.0.1", "b", false, 10)
+        t.record("10.0.0.1", "c", false, 60001)
+        expect(t.delay_ms("10.0.0.1", "d", 62000)).to_equal(0)
 
     it "never refuses by account name: strangers' failures delay it by at most four seconds":
         var t = small()
         var i = 0
         while i < 40:
-            t.record("10.1.0.{i}:1", "alice", false, i)
+            t.record("10.1.0.{i}", "alice", false, i)
             i = i + 1
-        val wait = t.delay_ms("10.2.0.1:1", "alice", 40)
+        val wait = t.delay_ms("10.2.0.1", "alice", 40)
         expect(wait > 0).to_equal(true)
         expect(wait <= THROTTLE_NAME_DELAY_MAX_MS).to_equal(true)
-        expect(t.delay_ms("10.2.0.1:1", "alice", 40 + THROTTLE_NAME_DELAY_MAX_MS)).to_equal(0)
+        expect(t.delay_ms("10.2.0.1", "alice", 40 + THROTTLE_NAME_DELAY_MAX_MS)).to_equal(0)
 
     it "does not delay an address from which the account has logged in successfully":
         var t = small()
-        t.record("10.9.9.9:1", "alice", true, 0)
+        t.record("10.9.9.9", "alice", true, 0)
         var i = 0
         while i < 40:
-            t.record("10.1.0.{i}:1", "alice", false, 10 + i)
+            t.record("10.1.0.{i}", "alice", false, 10 + i)
             i = i + 1
-        expect(t.delay_ms("10.9.9.9:2", "alice", 50)).to_equal(0)
-        expect(t.delay_ms("10.2.0.1:1", "alice", 50) > 0).to_equal(true)
+        expect(t.delay_ms("10.9.9.9", "alice", 50)).to_equal(0)
+        expect(t.delay_ms("10.2.0.1", "alice", 50) > 0).to_equal(true)
         # The known address is still strict for itself.
-        t.record("10.9.9.9:2", "alice", false, 60)
-        expect(t.delay_ms("10.9.9.9:2", "alice", 60)).to_equal(1000)
+        t.record("10.9.9.9", "alice", false, 60)
+        expect(t.delay_ms("10.9.9.9", "alice", 60)).to_equal(1000)
 
     it "remembers the last eight addresses of an account":
         var t = small()
         var i = 0
         while i < 9:
-            t.record("10.3.0.{i}:1", "alice", true, i)
+            t.record("10.3.0.{i}", "alice", true, i)
             i = i + 1
-        t.record("10.1.0.1:1", "alice", false, 20)
-        expect(t.delay_ms("10.3.0.8:1", "alice", 20)).to_equal(0)
-        expect(t.delay_ms("10.3.0.1:1", "alice", 20)).to_equal(0)
-        expect(t.delay_ms("10.3.0.0:1", "alice", 20)).to_equal(1000)
+        t.record("10.1.0.1", "alice", false, 20)
+        expect(t.delay_ms("10.3.0.8", "alice", 20)).to_equal(0)
+        expect(t.delay_ms("10.3.0.1", "alice", 20)).to_equal(0)
+        expect(t.delay_ms("10.3.0.0", "alice", 20)).to_equal(1000)
 
     it "a success clears the delay of the account but not the count of the address":
         var t = small()
-        t.record("10.0.0.1:1", "alice", false, 0)
-        t.record("10.0.0.1:1", "alice", true, 0)
-        expect(t.delay_ms("10.0.0.2:1", "alice", 0)).to_equal(0)
-        expect(t.delay_ms("10.0.0.1:1", "bob", 0)).to_equal(1000)
+        t.record("10.0.0.1", "alice", false, 0)
+        t.record("10.0.0.1", "alice", true, 0)
+        expect(t.delay_ms("10.0.0.2", "alice", 0)).to_equal(0)
+        expect(t.delay_ms("10.0.0.1", "bob", 0)).to_equal(1000)
 
     it "stores no name and no address in the clear":
         var t = small()
-        t.record("10.77.66.55:1", "hunter2-typed-as-name", false, 0)
+        t.record("10.77.66.55", "hunter2-typed-as-name", false, 0)
         val dump = t.export_bytes(0)
         expect(holds(dump, "hunter2".bytes())).to_equal(false)
         expect(holds(dump, "10.77".bytes())).to_equal(false)
@@ -104,83 +125,83 @@ describe "AuthThrottle":
 
     it "a full table pushes out rows without known addresses before any row with them, and no lock":
         var t = small()
-        t.record("10.9.9.9:1", "owner", true, 0)
-        t.record("10.5.0.1:1", "x", false, 1)
-        t.record("10.5.0.1:1", "y", false, 2)
-        t.record("10.5.0.1:1", "z", false, 3)
+        t.record("10.9.9.9", "owner", true, 0)
+        t.record("10.5.0.1", "x", false, 1)
+        t.record("10.5.0.1", "y", false, 2)
+        t.record("10.5.0.1", "z", false, 3)
         # 200 invented names from 200 addresses through 64 rows.
         var i = 0
         while i < 200:
-            t.record("10.6.{i / 100}.{i % 100}:1", "invented{i}", false, 100 + i)
+            t.record("10.6.{i / 100}.{i % 100}", "invented{i}", false, 100 + i)
             i = i + 1
         expect(t.count()).to_equal(64)
-        expect(t.delay_ms("10.5.0.1:1", "q", 400)).to_equal(-1)
-        t.record("10.7.0.1:1", "owner", false, 400)
-        expect(t.delay_ms("10.9.9.9:1", "owner", 400)).to_equal(0)
-        expect(t.delay_ms("10.7.0.2:1", "owner", 400)).to_equal(1000)
+        expect(t.delay_ms("10.5.0.1", "q", 400)).to_equal(-1)
+        t.record("10.7.0.1", "owner", false, 400)
+        expect(t.delay_ms("10.9.9.9", "owner", 400)).to_equal(0)
+        expect(t.delay_ms("10.7.0.2", "owner", 400)).to_equal(1000)
 
     it "locks and rows with known addresses take at most three quarters of the table each":
         var t = small()
         var i = 0
         while i < 60:
-            t.record("10.8.0.{i}:1", "user{i}", true, i)
+            t.record("10.8.0.{i}", "user{i}", true, i)
             i = i + 1
         expect(t.known_rows()).to_equal(48)
         # The oldest were pushed out, the newest stayed.
-        t.record("10.1.0.1:1", "user59", false, 100)
-        expect(t.delay_ms("10.8.0.59:1", "user59", 100)).to_equal(0)
+        t.record("10.1.0.1", "user59", false, 100)
+        expect(t.delay_ms("10.8.0.59", "user59", 100)).to_equal(0)
         var k = 0
         while k < 60:
-            t.record("10.4.0.{k}:1", "a", false, 200)
-            t.record("10.4.0.{k}:1", "b", false, 201)
-            t.record("10.4.0.{k}:1", "c", false, 202 + k)
+            t.record("10.4.0.{k}", "a", false, 200)
+            t.record("10.4.0.{k}", "b", false, 201)
+            t.record("10.4.0.{k}", "c", false, 202 + k)
             k = k + 1
         expect(t.locked_rows()).to_equal(48)
-        expect(t.delay_ms("10.4.0.59:1", "z", 300)).to_equal(-1)
+        expect(t.delay_ms("10.4.0.59", "z", 300)).to_equal(-1)
 
     it "finds a key in a full table without comparing it with every row":
         var t = small()
         var i = 0
         while i < 32:
-            t.record("10.6.0.{i}:1", "n{i}", false, i)
+            t.record("10.6.0.{i}", "n{i}", false, i)
             i = i + 1
-        expect(t.lookup_steps("10.6.0.5:1") < 16).to_equal(true)
+        expect(t.lookup_steps("10.6.0.5") < 16).to_equal(true)
 
     it "carries locks, counts and known addresses over a restart with the same secret":
         var t = small()
-        t.record("10.0.0.1:1", "a", false, 0)
-        t.record("10.0.0.1:1", "b", false, 10)
-        t.record("10.0.0.1:1", "c", false, 20)
-        t.record("10.9.9.9:1", "alice", true, 30)
-        t.record("10.0.0.2:1", "alice", false, 40)
+        t.record("10.0.0.1", "a", false, 0)
+        t.record("10.0.0.1", "b", false, 10)
+        t.record("10.0.0.1", "c", false, 20)
+        t.record("10.9.9.9", "alice", true, 30)
+        t.record("10.0.0.2", "alice", false, 40)
         val path = "/tmp/auth_throttle_spec_{getpid()}.state"
         expect(t.save(path, 50)).to_equal(true)
         var fresh = small()
         expect(fresh.load(path, 50)).to_equal(t.count())
-        expect(fresh.delay_ms("10.0.0.1:1", "d", 50)).to_equal(-1)
-        expect(fresh.delay_ms("10.9.9.9:1", "alice", 50)).to_equal(0)
-        expect(fresh.delay_ms("10.0.0.3:1", "alice", 50)).to_equal(990)
+        expect(fresh.delay_ms("10.0.0.1", "d", 50)).to_equal(-1)
+        expect(fresh.delay_ms("10.9.9.9", "alice", 50)).to_equal(0)
+        expect(fresh.delay_ms("10.0.0.3", "alice", 50)).to_equal(990)
         # Another secret: nothing of the file is taken.
         var other = AuthThrottle.with_rows(3, 60000, 300000, "another secret of the same size!".bytes(), 64)
         expect(other.load(path, 50)).to_equal(-1)
         expect(other.count()).to_equal(0)
         # Not silently empty: for one window all new addresses share one check
         # a second, so nobody is shut out either.
-        expect(other.delay_ms("10.0.0.9:1", "x", 50)).to_equal(0)
-        expect(other.grant("10.0.0.9:1", "x", 50)).to_equal(0)
-        expect(other.grant("10.0.0.8:1", "y", 60)).to_equal(990)
-        expect(other.delay_ms("10.0.0.8:1", "y", 60)).to_equal(990)
-        expect(other.grant("10.0.0.8:1", "y", 1050)).to_equal(0)
-        expect(other.grant("10.0.0.7:1", "z", 1050)).to_equal(1000)
+        expect(other.delay_ms("10.0.0.9", "x", 50)).to_equal(0)
+        expect(other.grant("10.0.0.9", "x", 50)).to_equal(0)
+        expect(other.grant("10.0.0.8", "y", 60)).to_equal(990)
+        expect(other.delay_ms("10.0.0.8", "y", 60)).to_equal(990)
+        expect(other.grant("10.0.0.8", "y", 1050)).to_equal(0)
+        expect(other.grant("10.0.0.7", "z", 1050)).to_equal(1000)
         # The checker was busy: the shared check is free again.
-        other.release("10.0.0.8:1", "y", 1050)
-        expect(other.grant("10.0.0.7:1", "z", 1050)).to_equal(0)
+        other.release("10.0.0.8", "y", 1050)
+        expect(other.grant("10.0.0.7", "z", 1050)).to_equal(0)
         # An address with a row of its own does not use the shared check.
-        other.record("10.0.0.9:1", "x", false, 1050)
-        expect(other.grant("10.0.0.9:1", "w", 2050)).to_equal(0)
-        expect(other.grant("10.0.0.7:1", "z", 2050)).to_equal(0)
-        expect(other.grant("10.0.0.6:1", "u", 60050)).to_equal(0)
-        expect(other.grant("10.0.0.5:1", "v", 60050)).to_equal(0)
+        other.record("10.0.0.9", "x", false, 1050)
+        expect(other.grant("10.0.0.9", "w", 2050)).to_equal(0)
+        expect(other.grant("10.0.0.7", "z", 2050)).to_equal(0)
+        expect(other.grant("10.0.0.6", "u", 60050)).to_equal(0)
+        expect(other.grant("10.0.0.5", "v", 60050)).to_equal(0)
         # The file is kept for the operator, under another name.
         expect(file_exists(path)).to_equal(false)
         expect(small().load(path + ".damaged", 50)).to_equal(t.count())
@@ -190,16 +211,16 @@ describe "AuthThrottle":
         expect(dir_create_all(path + ".damaged/taken")).to_equal(true)
         var stuck = small()
         expect(stuck.load(path, 50)).to_equal(-2)
-        expect(stuck.grant("10.0.0.9:1", "x", 50)).to_equal(0)
-        expect(stuck.grant("10.0.0.8:1", "y", 50)).to_equal(1000)
+        expect(stuck.grant("10.0.0.9", "x", 50)).to_equal(0)
+        expect(stuck.grant("10.0.0.8", "y", 50)).to_equal(1000)
         file_delete(path)
         expect(dir_remove_all(path + ".damaged")).to_equal(true)
 
     it "a missing file is an empty table; a damaged one reports it and keeps the sound rows":
         var t = small()
         expect(t.load("/tmp/auth_throttle_spec_none_{getpid()}", 0)).to_equal(0)
-        t.record("10.0.0.1:1", "a", false, 0)
-        t.record("10.0.0.2:1", "b", false, 0)
+        t.record("10.0.0.1", "a", false, 0)
+        t.record("10.0.0.2", "b", false, 0)
         var dump = t.export_bytes(0)
         # Destroy the kind of the last stored row.
         var at = dump.len() - 1
@@ -213,10 +234,10 @@ describe "AuthThrottle":
         var cut = small()
         expect(cut.import_bytes(dump[0:dump.len() - 7], 0)).to_equal(-1)
         expect(cut.count()).to_equal(t.count() - 1)
-        expect(cut.delay_ms("10.0.0.1:1", "x", 0)).to_equal(1000)
+        expect(cut.delay_ms("10.0.0.1", "x", 0)).to_equal(1000)
         # A part is missing, so the addresses that are not in it are strict.
-        expect(cut.grant("10.0.0.8:1", "y", 0)).to_equal(0)
-        expect(cut.grant("10.0.0.7:1", "z", 0)).to_equal(1000)
+        expect(cut.grant("10.0.0.8", "y", 0)).to_equal(0)
+        expect(cut.grant("10.0.0.7", "z", 0)).to_equal(1000)
         var none = small()
         expect(none.import_bytes(dump[0:10], 0)).to_equal(-1)
         expect(none.count()).to_equal(0)
@@ -224,26 +245,26 @@ describe "AuthThrottle":
     it "keeps a lock over a restart with an earlier clock, for lock_ms at most":
         var t = small()
         val then = 3600000
-        t.record("10.0.0.9:1", "a", false, then)
-        t.record("10.0.0.9:1", "b", false, then)
-        t.record("10.0.0.9:1", "c", false, then)
-        expect(t.delay_ms("10.0.0.9:1", "x", then)).to_equal(-1)
+        t.record("10.0.0.9", "a", false, then)
+        t.record("10.0.0.9", "b", false, then)
+        t.record("10.0.0.9", "c", false, then)
+        expect(t.delay_ms("10.0.0.9", "x", then)).to_equal(-1)
         var back = small()
         # The clock of the restarted service is one hour behind.
         expect(back.import_bytes(t.export_bytes(then), 0) > 0).to_equal(true)
-        expect(back.delay_ms("10.0.0.9:1", "x", 0)).to_equal(-1)
-        expect(back.delay_ms("10.0.0.9:1", "x", 299999)).to_equal(-1)
-        expect(back.delay_ms("10.0.0.9:1", "x", 300000) >= 0).to_equal(true)
+        expect(back.delay_ms("10.0.0.9", "x", 0)).to_equal(-1)
+        expect(back.delay_ms("10.0.0.9", "x", 299999)).to_equal(-1)
+        expect(back.delay_ms("10.0.0.9", "x", 300000) >= 0).to_equal(true)
         # The delay of a name is bounded as before.
-        expect(back.delay_ms("10.0.0.7:1", "a", 0) <= THROTTLE_NAME_DELAY_MAX_MS).to_equal(true)
-        expect(back.delay_ms("10.0.0.7:1", "a", 0) > 0).to_equal(true)
+        expect(back.delay_ms("10.0.0.7", "a", 0) <= THROTTLE_NAME_DELAY_MAX_MS).to_equal(true)
+        expect(back.delay_ms("10.0.0.7", "a", 0) > 0).to_equal(true)
 
     it "grants one check per delay to connections that wait for the same name":
         var t = small()
-        t.record("10.9.9.9:1", "alice", true, 0)         # alice's own address
-        t.record("10.0.0.1:1", "alice", false, 1)
-        t.record("10.0.0.2:1", "alice", false, 2)
-        t.record("10.0.0.3:1", "alice", false, 3)
+        t.record("10.9.9.9", "alice", true, 0)         # alice's own address
+        t.record("10.0.0.1", "alice", false, 1)
+        t.record("10.0.0.2", "alice", false, 2)
+        t.record("10.0.0.3", "alice", false, 3)
         var now = 10000
         var round = 0
         while round < 3:
@@ -251,7 +272,7 @@ describe "AuthThrottle":
             var longest = 0
             var k = 0
             while k < 256:
-                val wait = t.grant("10.1.{k / 250}.{k % 250}:1", "alice", now)
+                val wait = t.grant("10.1.{k / 250}.{k % 250}", "alice", now)
                 if wait == 0:
                     granted = granted + 1
                 if wait > longest:
@@ -260,27 +281,27 @@ describe "AuthThrottle":
             expect(granted).to_equal(1)
             expect(longest).to_equal(THROTTLE_NAME_DELAY_MAX_MS)
             # Her own address is not held up, and not by asking twice.
-            expect(t.grant("10.9.9.9:7", "alice", now)).to_equal(0)
-            expect(t.grant("10.9.9.9:8", "alice", now + 1)).to_equal(0)
+            expect(t.grant("10.9.9.9", "alice", now)).to_equal(0)
+            expect(t.grant("10.9.9.9", "alice", now + 1)).to_equal(0)
             # One millisecond before the reserved time nobody else gets through.
-            expect(t.grant("10.2.0.1:1", "alice", now + THROTTLE_NAME_DELAY_MAX_MS - 1)).to_equal(1)
+            expect(t.grant("10.2.0.1", "alice", now + THROTTLE_NAME_DELAY_MAX_MS - 1)).to_equal(1)
             # The granted client disappeared: nothing was recorded, and the
             # next round still gets its one check.
             now = now + THROTTLE_NAME_DELAY_MAX_MS
             round = round + 1
-        expect(t.delay_ms("10.2.0.2:1", "bob", now)).to_equal(0)
+        expect(t.delay_ms("10.2.0.2", "bob", now)).to_equal(0)
 
     it "gives a reservation back when no check was started":
         var t = small()
-        t.record("10.0.0.1:1", "alice", false, 0)
-        expect(t.grant("10.0.0.2:1", "alice", 5000)).to_equal(0)
-        expect(t.grant("10.0.0.3:1", "alice", 5000) > 0).to_equal(true)
-        t.release("10.0.0.2:1", "alice", 5000)
-        expect(t.grant("10.0.0.3:1", "alice", 5000)).to_equal(0)
+        t.record("10.0.0.1", "alice", false, 0)
+        expect(t.grant("10.0.0.2", "alice", 5000)).to_equal(0)
+        expect(t.grant("10.0.0.3", "alice", 5000) > 0).to_equal(true)
+        t.release("10.0.0.2", "alice", 5000)
+        expect(t.grant("10.0.0.3", "alice", 5000)).to_equal(0)
 
     it "refuses a second writer of the same file and clears a leftover at the start":
         var t = small()
-        t.record("10.0.0.1:1", "a", false, 0)
+        t.record("10.0.0.1", "a", false, 0)
         val path = "/tmp/auth_throttle_spec_writer_{getpid()}"
         expect(file_write_bytes(path + ".tmp", [1u8])).to_equal(true)
         expect(t.save(path, 0)).to_equal(false)
@@ -292,36 +313,36 @@ describe "AuthThrottle":
 
     it "a release clears only the grant of its own address, once":
         var t = small()
-        t.record("10.9.9.9:1", "alice", true, 0)
-        t.record("10.0.0.1:1", "alice", false, 1)
-        expect(t.grant("10.0.0.2:1", "alice", 5000)).to_equal(0)
-        expect(t.grant("10.0.0.3:1", "alice", 5000) > 0).to_equal(true)
+        t.record("10.9.9.9", "alice", true, 0)
+        t.record("10.0.0.1", "alice", false, 1)
+        expect(t.grant("10.0.0.2", "alice", 5000)).to_equal(0)
+        expect(t.grant("10.0.0.3", "alice", 5000) > 0).to_equal(true)
         # A stranger that was not granted gives nothing back.
-        t.release("10.0.0.3:1", "alice", 5000)
-        expect(t.grant("10.0.0.4:1", "alice", 5000) > 0).to_equal(true)
+        t.release("10.0.0.3", "alice", 5000)
+        expect(t.grant("10.0.0.4", "alice", 5000) > 0).to_equal(true)
         # A known address was never held up and reserved nothing.
-        expect(t.grant("10.9.9.9:2", "alice", 5000)).to_equal(0)
-        t.release("10.9.9.9:2", "alice", 5000)
-        expect(t.grant("10.0.0.4:1", "alice", 5000) > 0).to_equal(true)
+        expect(t.grant("10.9.9.9", "alice", 5000)).to_equal(0)
+        t.release("10.9.9.9", "alice", 5000)
+        expect(t.grant("10.0.0.4", "alice", 5000) > 0).to_equal(true)
         # The holder gives it back; the next one takes it; a second release
         # of the first holder does not free the new grant.
-        t.release("10.0.0.2:1", "alice", 5000)
-        expect(t.grant("10.0.0.4:1", "alice", 5000)).to_equal(0)
-        t.release("10.0.0.2:1", "alice", 5000)
-        expect(t.grant("10.0.0.5:1", "alice", 5000) > 0).to_equal(true)
+        t.release("10.0.0.2", "alice", 5000)
+        expect(t.grant("10.0.0.4", "alice", 5000)).to_equal(0)
+        t.release("10.0.0.2", "alice", 5000)
+        expect(t.grant("10.0.0.5", "alice", 5000) > 0).to_equal(true)
 
     it "counts a cancelled check that had started against the address only":
         var t = small()
-        t.record_cancelled("10.0.0.1:1", 0)
-        expect(t.delay_ms("10.0.0.1:1", "alice", 0)).to_equal(1000)
-        expect(t.delay_ms("10.0.0.2:1", "alice", 0)).to_equal(0)
-        t.record_cancelled("10.0.0.1:1", 1)
-        t.record_cancelled("10.0.0.1:1", 2)
-        expect(t.delay_ms("10.0.0.1:1", "bob", 3)).to_equal(-1)
+        t.record_cancelled("10.0.0.1", 0)
+        expect(t.delay_ms("10.0.0.1", "alice", 0)).to_equal(1000)
+        expect(t.delay_ms("10.0.0.2", "alice", 0)).to_equal(0)
+        t.record_cancelled("10.0.0.1", 1)
+        t.record_cancelled("10.0.0.1", 2)
+        expect(t.delay_ms("10.0.0.1", "bob", 3)).to_equal(-1)
 
     it "a save that fails leaves nothing behind that blocks the next save":
         var t = small()
-        t.record("10.0.0.1:1", "a", false, 0)
+        t.record("10.0.0.1", "a", false, 0)
         val dir = "/tmp/auth_throttle_spec_nodir_{getpid()}"
         expect(t.save(dir + "/state", 0)).to_equal(false)
         val path = "/tmp/auth_throttle_spec_own_{getpid()}"

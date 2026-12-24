@@ -1,0 +1,158 @@
+#!/bin/sh
+# check-windows-scv-inventory-budget.shs -- acceptance gate for the Windows
+# SCV inventory budgets named by todo 1440 (cold init), 941 (warm re-hash) and
+# 1439 (P4 cold source admission). It judges one measured native-build run on
+# a deployed Windows Stage 3 / P4 simple.exe; it never builds anything.
+#
+#   sh scripts/check/check-windows-scv-inventory-budget.shs --selftest
+#   sh scripts/check/check-windows-scv-inventory-budget.shs --mode cold \
+#       --log <stderr.log> --peak-kib <n> --wall-ms <n>
+#   sh scripts/check/check-windows-scv-inventory-budget.shs --mode warm \
+#       --log <stderr.log> [--max-inventory-ns <n>]
+#   sh scripts/check/check-windows-scv-inventory-budget.shs --mode p4-admission \
+#       --log <stderr.log> --peak-kib <n>
+#
+# <stderr.log> is the native-build stderr of a run started with
+# SIMPLE_INVENTORY_TRACE_ATTEMPT=<16-64 lowercase hex chars> (read by
+# source_authority.spl:497 and inventory_events.spl:2295). It must hold an
+# `inventory-trace-v1 ... phase=cost ... inventory_ns=<n>` record
+# (inventory_trace.spl:133) and, for p4-admission, the refresh path's
+# `phase=4 ... valid=true` record. --peak-kib is the peak commit/working set of
+# the compiler process tree (KiB), --wall-ms its wall time. --require <text>
+# (repeatable) additionally demands a literal line fragment in the log.
+#
+# Budgets (defaults; the 1 GB / 30 s / 6 GiB figures come from the todo text,
+# the 5 s warm figure is a proposed threshold -- todo 941 states none):
+#   cold          peak <= 1048576 KiB (1 GB) and wall <= 30000 ms   (todo 1440)
+#   warm          inventory_ns <= 5000000000 (5 s; was 76.43 s)     (todo 941)
+#   p4-admission  admission valid=true and peak <= 6291456 KiB (6 GiB) (todo 1439)
+# Not covered: todo 1440's "closure does not load through the JIT" and todo
+# 1439's "reach ABI assertions" have no log marker known to this script; pass
+# one with --require once a marker exists.
+# Verdict is the last stdout line: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+# A missing log, a log without the trace record, or a missing measurement is
+# ERROR: absence of a measurement is not a pass.
+
+COLD_PEAK_KIB=1048576
+COLD_WALL_MS=30000
+WARM_INVENTORY_NS=5000000000
+P4_PEAK_KIB=6291456
+
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# inventory_ns of the LAST cost record in the log, or empty.
+log_inventory_ns() {
+    grep 'inventory-trace-v1 .*phase=cost ' "$1" 2>/dev/null | tail -n 1 |
+        sed -n 's/.* inventory_ns=\([0-9][0-9]*\).*/\1/p'
+}
+
+# check <mode> <log> <peak_kib> <wall_ms> <max_inventory_ns>; prints the verdict line, returns 0/1/2.
+check() {
+    mode=$1; log=$2; peak=$3; wall=$4; max_ns=$5
+    if [ -z "$log" ] || [ ! -f "$log" ]; then
+        echo "ERROR — nothing was checked (no --log file: ${log:-unset})"; return 2
+    fi
+    inv=$(log_inventory_ns "$log")
+    if [ -z "$inv" ]; then
+        echo "ERROR — nothing was checked ($log has no inventory-trace-v1 phase=cost record)"; return 2
+    fi
+    # REQUIRES: newline-separated literal fragments from --require.
+    missing=$(printf '%s\n' "${REQUIRES:-}" | while IFS= read -r frag; do
+        [ -z "$frag" ] && continue
+        grep -qF -- "$frag" "$log" || printf '%s; ' "$frag"
+    done)
+    if [ -n "$missing" ]; then
+        echo "FAIL — required log fragment(s) absent: $missing"; return 1
+    fi
+    case "$mode" in
+        cold)
+            if ! is_uint "$peak" || ! is_uint "$wall"; then
+                echo "ERROR — nothing was checked (cold needs --peak-kib and --wall-ms)"; return 2
+            fi
+            if [ "$peak" -le "$COLD_PEAK_KIB" ] && [ "$wall" -le "$COLD_WALL_MS" ]; then
+                echo "PASS — 1 cold run checked: peak=${peak}KiB<=${COLD_PEAK_KIB} wall=${wall}ms<=${COLD_WALL_MS} inventory_ns=$inv"; return 0
+            fi
+            echo "FAIL — cold run over budget: peak=${peak}KiB (max ${COLD_PEAK_KIB}) wall=${wall}ms (max ${COLD_WALL_MS}) inventory_ns=$inv"; return 1
+            ;;
+        warm)
+            if [ "$inv" -le "$max_ns" ]; then
+                echo "PASS — 1 warm run checked: inventory_ns=$inv<=$max_ns"; return 0
+            fi
+            echo "FAIL — warm run re-hashes: inventory_ns=$inv (max $max_ns)"; return 1
+            ;;
+        p4-admission)
+            if ! is_uint "$peak"; then
+                echo "ERROR — nothing was checked (p4-admission needs --peak-kib)"; return 2
+            fi
+            if ! grep -q 'inventory-trace-v1 .*phase=4 .* valid=true' "$log"; then
+                echo "FAIL — P4 cold admission did not complete (no phase=4 valid=true record) peak=${peak}KiB"; return 1
+            fi
+            if [ "$peak" -le "$P4_PEAK_KIB" ]; then
+                echo "PASS — 1 P4 admission checked: valid=true peak=${peak}KiB<=${P4_PEAK_KIB}"; return 0
+            fi
+            echo "FAIL — P4 admission over 6 GiB: peak=${peak}KiB (max ${P4_PEAK_KIB})"; return 1
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown --mode: ${mode:-unset})"; return 2
+            ;;
+    esac
+}
+
+selftest() {
+    work=$(mktemp -d "${TMPDIR:-/tmp}/scv-inv-budget.XXXXXX") || verdict "ERROR — selftest could not create a temp dir" 2
+    trap 'rm -rf "$work"' EXIT HUP INT TERM
+    p='inventory-trace-v1 attempt=t pid=1'
+    printf '%s phase=cost exists_calls=1 inventory_ns=1200000000 snapshot_ns=1\n%s phase=4 reached=3 valid=true reason_sha=x\n' "$p" "$p" > "$work/ok.log"
+    printf '%s phase=cost exists_calls=1 inventory_ns=76430000000 snapshot_ns=1\n%s phase=4 reached=2 valid=false reason_sha=x\n' "$p" "$p" > "$work/bad.log"
+    printf 'no trace here\n' > "$work/none.log"
+    n=0; fails=""
+    expect() { # <want_rc> <name> <args...>
+        want=$1; name=$2; shift 2
+        out=$(check "$@"); rc=$?
+        n=$((n + 1))
+        [ "$rc" = "$want" ] || fails="$fails $name(rc=$rc want=$want: $out)"
+    }
+    expect 0 cold_ok        cold "$work/ok.log" 900000 25000 "$WARM_INVENTORY_NS"
+    expect 1 cold_rss       cold "$work/ok.log" 2982000 25000 "$WARM_INVENTORY_NS"
+    expect 1 cold_wall      cold "$work/ok.log" 900000 175000 "$WARM_INVENTORY_NS"
+    expect 2 cold_no_meas   cold "$work/ok.log" "" "" "$WARM_INVENTORY_NS"
+    expect 0 warm_ok        warm "$work/ok.log" "" "" "$WARM_INVENTORY_NS"
+    expect 1 warm_rehash    warm "$work/bad.log" "" "" "$WARM_INVENTORY_NS"
+    expect 0 p4_ok          p4-admission "$work/ok.log" 5000000 "" "$WARM_INVENTORY_NS"
+    expect 1 p4_rss         p4-admission "$work/ok.log" 7000000 "" "$WARM_INVENTORY_NS"
+    expect 1 p4_invalid     p4-admission "$work/bad.log" 5000000 "" "$WARM_INVENTORY_NS"
+    expect 2 no_trace       warm "$work/none.log" "" "" "$WARM_INVENTORY_NS"
+    expect 2 no_log         cold "$work/missing.log" 1 1 "$WARM_INVENTORY_NS"
+    expect 2 bad_mode       jit "$work/ok.log" 1 1 "$WARM_INVENTORY_NS"
+    REQUIRES='phase=4 reached=3'
+    expect 0 require_hit    warm "$work/ok.log" "" "" "$WARM_INVENTORY_NS"
+    REQUIRES='abi-assertions reached'
+    expect 1 require_miss   warm "$work/ok.log" "" "" "$WARM_INVENTORY_NS"
+    REQUIRES=''
+    if [ -n "$fails" ]; then
+        verdict "FAIL — selftest:$fails" 1
+    fi
+    verdict "PASS — $n selftest fixture(s) checked" 0
+}
+
+mode=""; log=""; peak=""; wall=""; max_ns=$WARM_INVENTORY_NS; REQUIRES=""
+nl='
+'
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --require) REQUIRES="${REQUIRES}${2:-}${nl}"; shift ;;
+        --selftest) selftest ;;
+        --mode) mode=${2:-}; shift ;;
+        --log) log=${2:-}; shift ;;
+        --peak-kib) peak=${2:-}; shift ;;
+        --wall-ms) wall=${2:-}; shift ;;
+        --max-inventory-ns) max_ns=${2:-}; shift ;;
+        *) verdict "ERROR — nothing was checked (unknown argument: $1)" 2 ;;
+    esac
+    shift
+done
+is_uint "$max_ns" || verdict "ERROR — nothing was checked (--max-inventory-ns must be an integer)" 2
+out=$(check "$mode" "$log" "$peak" "$wall" "$max_ns"); rc=$?
+verdict "$out" "$rc"

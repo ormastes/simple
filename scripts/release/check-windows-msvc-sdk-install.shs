@@ -1,0 +1,321 @@
+#!/bin/sh
+# check-windows-msvc-sdk-install.shs — acceptance check for a published Windows
+# MSVC SDK (simple-sdk-*-windows-x86_64-msvc.spk and/or its .msi).
+#
+# Bug: spm_windows_sdk_install_path_msvc_abi_gaps_2026-12-21. PR 19560 made
+# `spm sdk install` print PATH hints (never edit PATH) and pick the MSVC asset
+# from a Visual Studio prompt. This script checks a REAL downloaded artifact:
+#
+#   1 static  (any host)  sha256 sidecar; exactly one SDK_INVENTORY.sdn with
+#                         platform windows-x86_64-msvc, triple
+#                         x86_64-pc-windows-msvc, abi msvc, runtime_abi
+#                         simple-rt-win-msvc-v1; RUNTIME_ABI agrees;
+#                         bin/simple.exe + bin/spm.exe are non-empty x86-64 PE
+#                         files whose import tables name no MinGW runtime DLL
+#                         (libgcc_s*, libwinpthread*, libstdc++*, libc++.dll,
+#                         libunwind.dll, msvcrt.dll), read with llvm-readobj.
+#   2 exec    (Windows)   with PATH = <sdk>/bin + System32 only, `simple` and
+#                         `spm` resolve into <sdk>/bin and `--version` exits 0.
+#   3 install (Windows)   from a simulated Visual Studio prompt (VSINSTALLDIR
+#                         set, SIMPLE_WINDOWS_ABI unset): `spm sdk install
+#                         --archive --manifest --install-dir` exits 0, prints the
+#                         PowerShell PATH hint naming <install>\bin, writes
+#                         sdk-install.sdn with abi msvc, and the installed
+#                         simple.exe runs from PATH.
+#   4 msi     (Windows)   `msiexec /a` administrative extraction yields
+#                         simple.exe + spm.exe passing the static PE checks;
+#                         with --spk too, simple.exe is byte-identical.
+#
+# Usage:
+#   sh scripts/release/check-windows-msvc-sdk-install.shs \
+#       --spk <spk> [--sha256-file <f>] [--manifest <simple-downloads-v1.sdn>] \
+#       [--msi <msi>] [--work-dir <dir>] [--static-only]
+#   sh scripts/release/check-windows-msvc-sdk-install.shs --selftest
+#
+#   --static-only  run only step 1 (allowed on any host); the verdict says so.
+#   Without it, --spk requires --manifest (step 3 is the bug's acceptance).
+#   llvm-readobj: $SDK_CHECK_READOBJ, else llvm-readobj / llvm-readobj-23 on PATH.
+#
+# Verdict (last line of stdout):
+#   PASS — <n> check(s) passed (<steps>)                   exit 0
+#   FAIL — <n> check(s) failed: <names>                    exit 1
+#   ERROR — nothing was checked (<reason>)                 exit 2
+# A non-Windows host asked for steps 2-4 is ERROR, never PASS.
+#
+# Known limit: the import check catches a dynamically linked MinGW runtime
+# only; a fully static llvm-mingw image imports none of those DLLs, so the
+# inventory/RUNTIME_ABI identity is what pins the MSVC asset. `msiexec /a` is
+# an administrative extraction: it does not run the MSI's system PATH entry
+# (build-windows-simple-msi.ps1 <Environment Name="PATH">), so step 4 does not
+# verify that entry; only a real `msiexec /i` install would.
+set -u
+
+# Resolved before PATH is narrowed: under a System32-only PATH a bare
+# `timeout` is Windows TIMEOUT.EXE, which rejects these arguments.
+TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=timeout
+
+EXPECT_PLATFORM=windows-x86_64-msvc
+EXPECT_TRIPLE=x86_64-pc-windows-msvc
+EXPECT_ABI=msvc
+EXPECT_RUNTIME_ABI=simple-rt-win-msvc-v1
+MINGW_DLL_RE='^(libgcc_s[^ ]*|libwinpthread[^ ]*|libstdc\+\+[^ ]*|libc\+\+\.dll|libunwind\.dll|msvcrt\.dll)$'
+
+_pass=0
+_fails=""
+ok() { _pass=$((_pass + 1)); echo "  ok   $1"; }
+bad() { _fails="$_fails $1"; echo "  FAIL $1${2:+: $2}"; }
+die_error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+
+# host.shs: beside this script's tree, else the repo root it is run from (a
+# copy of this script outside the tree).
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || die_error "cannot resolve the script directory"
+host_lib="$script_dir/../lib/host.shs"
+[ -f "$host_lib" ] || host_lib=./scripts/lib/host.shs
+[ -f "$host_lib" ] || die_error "scripts/lib/host.shs not found; run from the repo root"
+. "$host_lib"
+
+is_windows_host() { [ "$(host_os 2>/dev/null)" = windows ]; }
+
+readobj_cmd() {
+    if [ -n "${SDK_CHECK_READOBJ:-}" ]; then echo "$SDK_CHECK_READOBJ"; return 0; fi
+    for _r in llvm-readobj llvm-readobj-23; do
+        command -v "$_r" >/dev/null 2>&1 && { echo "$_r"; return 0; }
+    done
+    return 1
+}
+
+# inv_field <file> <key> -> value of "key: value"
+inv_field() { sed -n "s/^$2:[[:space:]]*//p" "$1" | head -1 | tr -d '\r'; }
+
+# pe_machine_hex <file> -> e.g. 6486 (x86-64), or "" when not a PE image
+pe_machine_hex() {
+    [ "$(od -An -tx1 -N 2 "$1" 2>/dev/null | tr -d ' \n')" = "4d5a" ] || return 0
+    _e=$(od -An -tu4 -j 60 -N 4 "$1" 2>/dev/null | tr -d ' \n')
+    [ -n "$_e" ] || return 0
+    [ "$(od -An -tx1 -j "$_e" -N 4 "$1" 2>/dev/null | tr -d ' \n')" = "50450000" ] || return 0
+    od -An -tx1 -j $((_e + 4)) -N 2 "$1" 2>/dev/null | tr -d ' \n'
+}
+
+# check_pe <label> <exe> : non-empty, x86-64 PE, no MinGW runtime import
+check_pe() {
+    if [ ! -s "$2" ]; then bad "$1-present" "missing or empty $2"; return; fi
+    ok "$1-present"
+    _m=$(pe_machine_hex "$2")
+    if [ "$_m" = "6486" ]; then ok "$1-pe-x86-64"; else bad "$1-pe-x86-64" "machine='${_m:-not a PE image}'"; fi
+    _ro=$(readobj_cmd) || { bad "$1-imports" "llvm-readobj not found (set SDK_CHECK_READOBJ)"; return; }
+    if ! _imports=$("$_ro" --coff-imports "$2" 2>&1); then
+        bad "$1-imports" "llvm-readobj failed: $(printf '%s' "$_imports" | head -1)"; return
+    fi
+    _names=$(printf '%s\n' "$_imports" | sed -n 's/^[[:space:]]*Name:[[:space:]]*//p' | tr -d '\r' | tr 'A-Z' 'a-z' | sort -u)
+    if [ -z "$_names" ]; then bad "$1-imports" "no import table read"; return; fi
+    _mingw=$(printf '%s\n' "$_names" | grep -E "$MINGW_DLL_RE" | tr '\n' ' ')
+    if [ -n "$_mingw" ]; then bad "$1-msvc-imports" "MinGW runtime import(s): $_mingw"; else ok "$1-msvc-imports"; fi
+}
+
+# check_static <spk> <sha256-file> <work> -> sets SDK_ROOT
+check_static() {
+    _spk=$1; _side=$2; _work=$3
+    SDK_ROOT=""
+    if [ ! -f "$_side" ]; then bad spk-sha256 "missing sidecar $_side"
+    else
+        _want=$(head -1 "$_side" | tr -d '\r' | cut -d' ' -f1 | tr 'A-F' 'a-f')
+        _got=$(host_sha256_file "$_spk")
+        if [ -n "$_got" ] && [ "$_want" = "$_got" ]; then ok spk-sha256; else bad spk-sha256 "sidecar $_want, archive $_got"; fi
+    fi
+    mkdir -p "$_work/extract"
+    _tar=tar
+    is_windows_host && [ -x /c/Windows/System32/tar.exe ] && _tar=/c/Windows/System32/tar.exe
+    if ! "$_tar" -xzf "$_spk" -C "$_work/extract" 2>"$_work/tar.err"; then
+        bad spk-extract "$(head -1 "$_work/tar.err")"; return
+    fi
+    ok spk-extract
+    _invs=$(find "$_work/extract" -mindepth 2 -maxdepth 2 -name SDK_INVENTORY.sdn -type f)
+    _count=$(printf '%s' "$_invs" | grep -c . )
+    if [ "$_count" -ne 1 ]; then bad inventory-unique "found $_count top-level SDK_INVENTORY.sdn"; return; fi
+    ok inventory-unique
+    SDK_ROOT=$(dirname "$_invs")
+    for _kv in "platform=$EXPECT_PLATFORM" "triple=$EXPECT_TRIPLE" "abi=$EXPECT_ABI" "runtime_abi=$EXPECT_RUNTIME_ABI"; do
+        _k=${_kv%%=*}; _v=${_kv#*=}
+        _a=$(inv_field "$_invs" "$_k")
+        if [ "$_a" = "$_v" ]; then ok "inventory-$_k"; else bad "inventory-$_k" "expected '$_v', got '$_a'"; fi
+    done
+    _rabi=$(tr -d ' \t\r\n' < "$SDK_ROOT/RUNTIME_ABI" 2>/dev/null)
+    if [ "$_rabi" = "$EXPECT_RUNTIME_ABI" ]; then ok runtime-abi-file; else bad runtime-abi-file "RUNTIME_ABI='$_rabi'"; fi
+    check_pe simple "$SDK_ROOT/bin/simple.exe"
+    check_pe spm "$SDK_ROOT/bin/spm.exe"
+}
+
+win_path() { host_path_native "$1" m 2>/dev/null || echo "$1"; }
+
+# check_exec <label> <bin-dir> : PATH-only resolution + --version
+check_exec() {
+    for _t in simple spm; do
+        _where=$(PATH="$2:/c/Windows/System32:/c/Windows" command -v "$_t" 2>/dev/null)
+        if [ "$(dirname "${_where:-/none/x}")" = "$2" ]; then ok "$1-$_t-on-path"; else bad "$1-$_t-on-path" "resolved '${_where:-nothing}'"; fi
+        if PATH="$2:/c/Windows/System32:/c/Windows" "$TIMEOUT_BIN" 120 "$_t" --version >/dev/null 2>&1; then
+            ok "$1-$_t-version"
+        else
+            bad "$1-$_t-version" "exit $?"
+        fi
+    done
+}
+
+check_install() {
+    _inst="$3/installed"
+    _out="$3/install.out"
+    env -u SIMPLE_WINDOWS_ABI -u SIMPLE_SDK_DIR VSINSTALLDIR='C:\Program Files\Microsoft Visual Studio\probe\' \
+        PATH="$SDK_ROOT/bin:/c/Windows/System32:/c/Windows" \
+        "$TIMEOUT_BIN" 900 "$SDK_ROOT/bin/spm.exe" sdk install "--archive=$(win_path "$1")" \
+        "--manifest=$(win_path "$2")" "--install-dir=$(win_path "$_inst")" >"$_out" 2>&1
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then bad install-exit "spm sdk install exit $_rc: $(tail -1 "$_out")"; return; fi
+    ok install-exit
+    _bin_win=$(host_path_native "$_inst/bin" w 2>/dev/null || echo "$_inst/bin")
+    if grep -F 'PowerShell (this session): $env:Path = ' "$_out" | grep -qiF "$_bin_win"; then
+        ok install-path-hint
+    else
+        bad install-path-hint "no PowerShell PATH hint naming $_bin_win"
+    fi
+    _rcpt="$_inst/sdk-install.sdn"
+    if [ "$(inv_field "$_rcpt" abi)" = "$EXPECT_ABI" ] && [ "$(inv_field "$_rcpt" platform)" = "$EXPECT_PLATFORM" ]; then
+        ok install-receipt-msvc
+    else
+        bad install-receipt-msvc "receipt abi='$(inv_field "$_rcpt" abi)' platform='$(inv_field "$_rcpt" platform)'"
+    fi
+    check_exec installed "$_inst/bin"
+}
+
+check_msi() {
+    _t="$2/msi"
+    mkdir -p "$_t"
+    MSYS2_ARG_CONV_EXCL='*' msiexec.exe /a "$(host_path_native "$1" w)" /qn "TARGETDIR=$(host_path_native "$_t" w)"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then bad msi-extract "msiexec /a exit $_rc"; return; fi
+    ok msi-extract
+    _s=$(find "$_t" -type f -name simple.exe | head -1)
+    _p=$(find "$_t" -type f -name spm.exe | head -1)
+    check_pe msi-simple "${_s:-$_t/missing/simple.exe}"
+    check_pe msi-spm "${_p:-$_t/missing/spm.exe}"
+    if [ -n "$SDK_ROOT" ] && [ -n "$_s" ]; then
+        _msi_sha=$(host_sha256_file "$_s")
+        if [ -n "$_msi_sha" ] && [ "$_msi_sha" = "$(host_sha256_file "$SDK_ROOT/bin/simple.exe")" ]; then ok msi-matches-spk; else bad msi-matches-spk "simple.exe differs"; fi
+    fi
+}
+
+verdict() {
+    if [ -n "$_fails" ]; then
+        echo "FAIL — $(echo $_fails | wc -w | tr -d ' ') check(s) failed:$_fails ($_pass passed)"; exit 1
+    fi
+    [ "$_pass" -gt 0 ] || die_error "0 checks ran"
+    echo "PASS — $_pass check(s) passed ($1)"; exit 0
+}
+
+# ---------------------------------------------------------------- selftest
+selftest() {
+    _st=$(mktemp -d 2>/dev/null || echo "${TMPDIR:-/tmp}/sdkmsvc.$$")
+    mkdir -p "$_st"
+    trap 'rm -rf "$_st"' EXIT
+    # fake llvm-readobj: prints the "<exe>.imports" fixture next to the exe
+    cat > "$_st/readobj" <<'EOF'
+#!/bin/sh
+[ "$1" = "--coff-imports" ] || exit 9
+cat "$2.imports" 2>/dev/null || exit 1
+EOF
+    chmod +x "$_st/readobj"
+    SDK_CHECK_READOBJ=$_st/readobj
+    _fail=0
+    # make_fixture <name> <platform> <abi> <runtime_abi> <dlls> <omit-spm>
+    make_fixture() {
+        _d="$_st/$1/stage/simple-sdk-0.0.0-$2"
+        mkdir -p "$_d/bin"
+        printf 'schema: simple-sdk-inventory/1\nplatform: %s\ntriple: %s\nabi: %s\nruntime_abi: %s\n' \
+            "$2" "$EXPECT_TRIPLE" "$3" "$4" > "$_d/SDK_INVENTORY.sdn"
+        printf '%s\n' "$4" > "$_d/RUNTIME_ABI"
+        for _x in simple spm; do
+            [ "$_x" = spm ] && [ "$6" = omit-spm ] && continue
+            { printf 'MZ'; head -c 58 /dev/zero; printf '\100\000\000\000PE\000\000\144\206'; head -c 64 /dev/zero; } > "$_d/bin/$_x.exe"
+            for _dll in $5; do printf '  Name: %s\n' "$_dll"; done > "$_d/bin/$_x.exe.imports"
+        done
+        (cd "$_st/$1/stage" && tar -czf "$_st/$1/sdk.spk" "simple-sdk-0.0.0-$2")
+        printf '%s  sdk.spk\n' "$(host_sha256_file "$_st/$1/sdk.spk")" > "$_st/$1/sdk.spk.sha256"
+    }
+    # expect_case <name> <want-exit> <want-text>
+    expect_case() {
+        _o=$(SDK_CHECK_READOBJ=$SDK_CHECK_READOBJ sh "$0" --spk "$_st/$1/sdk.spk" --static-only --work-dir "$_st/$1/work" 2>&1)
+        _r=$?
+        if [ "$_r" -eq "$2" ] && printf '%s' "$_o" | grep -qF -- "$3"; then echo "  selftest ok   $1"
+        else echo "  selftest FAIL $1 (exit $_r, want $2 + '$3')"; printf '%s\n' "$_o" | tail -3; _fail=1; fi
+    }
+    make_fixture good "$EXPECT_PLATFORM" msvc "$EXPECT_RUNTIME_ABI" "kernel32.dll api-ms-win-crt-runtime-l1-1-0.dll vcruntime140.dll" keep
+    expect_case good 0 "PASS — "
+    make_fixture gnu_inv windows-x86_64 gnu simple-rt-win-gnu-v1 "kernel32.dll" keep
+    expect_case gnu_inv 1 "inventory-abi"
+    make_fixture mingw_dll "$EXPECT_PLATFORM" msvc "$EXPECT_RUNTIME_ABI" "kernel32.dll libwinpthread-1.dll" keep
+    expect_case mingw_dll 1 "simple-msvc-imports"
+    make_fixture no_spm "$EXPECT_PLATFORM" msvc "$EXPECT_RUNTIME_ABI" "kernel32.dll" omit-spm
+    expect_case no_spm 1 "spm-present"
+    make_fixture bad_sha "$EXPECT_PLATFORM" msvc "$EXPECT_RUNTIME_ABI" "kernel32.dll" keep
+    printf '%064d  sdk.spk\n' 0 > "$_st/bad_sha/sdk.spk.sha256"
+    expect_case bad_sha 1 "spk-sha256"
+    _o=$(sh "$0" 2>&1); _r=$?
+    if [ "$_r" -eq 2 ] && printf '%s' "$_o" | grep -qF "ERROR — nothing was checked"; then echo "  selftest ok   no_input"
+    else echo "  selftest FAIL no_input (exit $_r)"; _fail=1; fi
+    _o=$(sh "$0" --spk "$_st/good/sdk.spk" --work-dir "$_st/good/work2" 2>&1); _r=$?
+    if [ "$_r" -eq 2 ] && printf '%s' "$_o" | grep -qF "manifest"; then echo "  selftest ok   no_manifest"
+    else echo "  selftest FAIL no_manifest (exit $_r)"; _fail=1; fi
+    if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; exit 1; fi
+    echo "PASS — 7 selftest fixture(s) checked"
+    exit 0
+}
+
+# ---------------------------------------------------------------- main
+spk=""; side=""; manifest=""; msi=""; work=""; static_only=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --spk) spk=${2:-}; shift 2 ;;
+        --sha256-file) side=${2:-}; shift 2 ;;
+        --manifest) manifest=${2:-}; shift 2 ;;
+        --msi) msi=${2:-}; shift 2 ;;
+        --work-dir) work=${2:-}; shift 2 ;;
+        --static-only) static_only=1; shift ;;
+        --selftest) selftest ;;
+        -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+        *) die_error "unknown argument $1" ;;
+    esac
+done
+
+[ -n "$spk" ] || [ -n "$msi" ] || die_error "give --spk and/or --msi"
+[ -z "$spk" ] || [ -f "$spk" ] || die_error "--spk not found: $spk"
+[ -z "$msi" ] || [ -f "$msi" ] || die_error "--msi not found: $msi"
+if [ "$static_only" -eq 0 ]; then
+    [ -z "$spk" ] || [ -n "$manifest" ] || die_error "--spk needs --manifest for the install step (or --static-only)"
+    is_windows_host || die_error "steps exec/install/msi need a Windows host; use --static-only here"
+    [ -z "$manifest" ] || [ -f "$manifest" ] || die_error "--manifest not found: $manifest"
+fi
+[ -n "$msi" ] && [ "$static_only" -eq 1 ] && die_error "--msi needs msiexec on a Windows host; drop --static-only"
+[ -n "$work" ] || work=$(mktemp -d 2>/dev/null) || die_error "cannot create a work dir"
+mkdir -p "$work" || die_error "cannot create $work"
+[ -z "$(ls -A "$work" 2>/dev/null)" ] || die_error "work dir $work is not empty"
+work=$(cd "$work" && pwd)
+
+SDK_ROOT=""
+steps=""
+if [ -n "$spk" ]; then
+    echo "== static: $spk"
+    check_static "$spk" "${side:-$spk.sha256}" "$work"
+    steps="static"
+    if [ "$static_only" -eq 0 ] && [ -n "$SDK_ROOT" ]; then
+        echo "== exec: $SDK_ROOT/bin"
+        check_exec sdk "$SDK_ROOT/bin"
+        echo "== install (simulated Visual Studio prompt)"
+        check_install "$spk" "$manifest" "$work"
+        steps="$steps+exec+install"
+    fi
+fi
+if [ -n "$msi" ]; then
+    echo "== msi: $msi"
+    check_msi "$msi" "$work"
+    steps="${steps:+$steps+}msi"
+fi
+[ "$static_only" -eq 1 ] && steps="$steps, static-only: exec/install/msi NOT run"
+verdict "$steps"
