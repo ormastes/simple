@@ -54,6 +54,10 @@ extern fn rt_value_int_wide(value: i64) -> i64
 extern fn signed_integer_is_valid(value: i64) -> i64
 @unsafe(reason: "numeric owner signed integer projection including registered wide boxes; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_int_wide(value: i64) -> i64
+@unsafe(reason: "kind of a registered numeric box; contract: total, 0 for any other value", capabilities: [ffi])
+extern fn numeric_box_kind(value: i64) -> i64
+@unsafe(reason: "full-width projection of a registered numeric box; contract: total", capabilities: [ffi])
+extern fn rt_value_as_u64(value: i64) -> i64
 @unsafe(reason: "bounded numeric registry capacity observation; contract: bounded scoped read with explicit fuel", capabilities: [ffi])
 extern fn scope_read_numeric_bound_v1() -> i64
 @unsafe(reason: "bounded text registry capacity observation; contract: bounded scoped read with explicit fuel", capabilities: [ffi])
@@ -999,12 +1003,26 @@ fn dict_reserve(dict: i64, needed: i64) -> i8:
     _sffi_core_array_store_i64(dict_ptr(dict), 32, new_items)
     1
 
+# The kind of a registered numeric box holding a position: compiled code passes a
+# u64 index in one when the receiver is untyped. A u64 above the i64 range is none.
+fn index_is_position(idx: i64) -> bool:
+    if (idx & 7) == 0: return true
+    unsafe(capabilities: [ffi]):
+        val kind = numeric_box_kind(idx)
+        if kind == 0x494E5431: return true
+        kind == 0x55494E54 and rt_value_as_u64(idx) >= 0
+
+fn index_position(idx: i64) -> i64:
+    if (idx & 7) == 0: return idx >> 3
+    unsafe(capabilities: [ffi]):
+        rt_value_as_u64(idx)
+
 pub fn rt_index_get(collection: i64, idx: i64) -> i64:
     if dict_ptr(collection) > 0:
         return rt_dict_get(collection, idx)
-    if (idx & 7) > 0:
+    if not index_is_position(idx):
         return 3
-    val raw_idx = idx >> 3
+    val raw_idx = index_position(idx)
     if array_is_valid(collection) > 0:
         return array_get_raw(collection, raw_idx)
     _sffi_core_array_rt_string_char_at(collection, raw_idx)
@@ -1012,9 +1030,9 @@ pub fn rt_index_get(collection: i64, idx: i64) -> i64:
 pub fn rt_index_set(collection: i64, idx: i64, value: i64) -> i8:
     if dict_ptr(collection) > 0:
         return if rt_dict_set(collection, idx, value) != 0: 1 else: 0
-    if (idx & 7) > 0:
+    if not index_is_position(idx):
         return 0
-    array_set_raw(collection, idx >> 3, value)
+    array_set_raw(collection, index_position(idx), value)
 
 pub fn rt_tuple_new(len: i64) -> i64:
     val tuple = rt_array_new(len)
