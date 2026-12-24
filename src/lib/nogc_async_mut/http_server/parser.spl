@@ -11,7 +11,7 @@ pub val parser = HttpRequestParser.new()
 
 # Feed data as it arrives from recv completions
 val consumed = parser.feed("GET / HTTP/1.1\r\nHost: example.com\r\n")
-val consumed2 = parser.feed("\r\n")
+val consumed2 = parser.feed_bytes(received)   # what a socket gives: bytes, split anywhere
 
 if parser.is_complete():
     val request = parser.to_request("127.0.0.1")
@@ -19,6 +19,8 @@ if parser.is_complete():
 """
 
 use std.http_server.types.{HttpRequestData}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{bytes_to_text, text_to_utf8_bytes, text_bytes_concat_checked, utf8_bytes_valid}
 use std.http_server.error.{HttpServerError}
 use std.common.net.http_core.{
     MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE,
@@ -55,6 +57,24 @@ fn _async_find_headers_end(buf: text, pos: i64) -> i64:
 # Parse State
 # ============================================================================
 
+fn _join_bytes(head: [u8], tail: [u8]) -> [u8]:
+    match text_bytes_concat_checked(head, tail):
+        Ok(joined): joined
+        Err(_): panic("http request parser: out of memory")
+
+fn _cut_off_character_bytes(bytes: [u8]) -> i64:
+    """How many bytes at the end start a UTF-8 character that needs more."""
+    var back = 1
+    while back <= 3 and back <= bytes.len():
+        val code = bytes[bytes.len() - back].to_i64()
+        if code >= 192:
+            val need = if code >= 240: 4 elif code >= 224: 3 else: 2
+            return if need > back: back else: 0
+        if code < 128:
+            return 0
+        back = back + 1
+    0
+
 # What the next bytes of a chunked body are.
 enum ChunkPart:
     SizeLine
@@ -90,9 +110,16 @@ class HttpRequestParser:
     # slicing the remaining buffer on every line; compacted lazily at >= 4 KiB
     # when at least half of `buffer` is consumed, or on `reset()`.
     buf_pos: i64
-    # Incoming socket fragments queued in O(1) per `feed()` and coalesced only
-    # when header/request-line scanning sees a newline, or drained straight into
-    # `body_chunks` when already in `ParseState.Body`.
+    # Received bytes not consumed yet, from `raw_pos`. Only the head becomes
+    # text (`buffer`, `rx_chunks`); a body may hold any byte.
+    raw: [u8]
+    raw_pos: i64
+    # How much of the blank line that ends the head has been seen (0..3 bytes).
+    head_end_seen: i64
+    # Start of a character of the head whose other bytes have not arrived.
+    head_carry: [u8]
+    # Head fragments queued in O(1) per `feed_bytes()` and coalesced only when
+    # header/request-line scanning sees a newline.
     rx_chunks: [text]
     rx_pending_bytes: i64
     rx_scan_idx: i64
@@ -104,10 +131,12 @@ class HttpRequestParser:
     query: text
     version: text
     headers: [(text, text)]
+    # The body as received, and its text ("" when it is not UTF-8).
+    body_bytes: [u8]
     body: text
     # Body is accumulated as chunks and joined once on completion; appending
     # to `body` per feed rebuilt the whole retained body each time (O(n^2)).
-    body_chunks: [text]
+    body_chunks: [[u8]]
     body_len: i64
     # Test-observability hook: cumulative bytes copied while accumulating the
     # body. Linear in body size here; the pre-fix concat made it quadratic.
@@ -136,6 +165,10 @@ class HttpRequestParser:
             state: ParseState.RequestLine,
             buffer: "",
             buf_pos: 0,
+            raw: [],
+            raw_pos: 0,
+            head_end_seen: 0,
+            head_carry: [],
             rx_chunks: [],
             rx_pending_bytes: 0,
             rx_scan_idx: 0,
@@ -145,6 +178,7 @@ class HttpRequestParser:
             query: "",
             version: "",
             headers: [],
+            body_bytes: [],
             body: "",
             body_chunks: [],
             body_len: 0,
@@ -163,16 +197,62 @@ class HttpRequestParser:
         )
 
     me feed(data: text) -> Result<i64, HttpServerError>:
-        """Feed data to the parser.
+        """`feed_bytes` for input that is text already."""
+        self.feed_bytes(text_to_utf8_bytes(data))
 
-        Processes as much as possible and buffers the rest.
+    me feed_bytes(data: [u8]) -> Result<i64, HttpServerError>:
+        """Feed received bytes to the parser.
+
+        Processes as much as possible and buffers the rest. The head must be
+        UTF-8; the body may hold any byte. All lengths and limits count bytes.
 
         Args:
-            data: Raw bytes received from socket
+            data: Bytes received from the socket, split anywhere
 
         Returns:
             Number of bytes consumed, or ParseError
         """
+        if data.len() > 0:
+            self.raw = if self.raw_pos >= self.raw.len(): data else: _join_bytes(self.raw.slice(self.raw_pos, self.raw.len()), data)
+            self.raw_pos = 0
+        var consumed: i64 = 0
+        while true:
+            match self.state:
+                ParseState.Complete:
+                    return Ok(consumed)
+                ParseState.Error:
+                    return Err(HttpServerError.ParseError(self.error_message))
+                ParseState.Body:
+                    if self.is_chunked_encoding:
+                        val pending = self.raw_unread()
+                        val problem = self.drain_chunked_body()
+                        if problem.starts_with("413"):
+                            return Err(self.fail_body_too_large(problem))
+                        if problem != "":
+                            return Err(self.fail(problem))
+                        consumed = consumed + pending - self.raw_unread()
+                    else:
+                        consumed = consumed + self.drain_content_length_body()
+                    if not self.is_complete():
+                        return Ok(consumed)
+                _:
+                    if self.raw_unread() == 0:
+                        return Ok(consumed)
+                    val head_end = self.find_head_end()
+                    val cut = if head_end < 0: self.raw.len() else: head_end
+                    val piece = self.take_raw(cut - self.raw_pos)
+                    val fragment = match self.head_text(piece):
+                        Some(value): value
+                        None: return Err(self.fail("400 Request head is not UTF-8"))
+                    match self.feed_head(fragment):
+                        Ok(count): consumed = consumed + count
+                        Err(e): return Err(e)
+                    if head_end >= 0 and self.reading_head():
+                        return Err(self.fail("400 Malformed request head"))
+        Ok(consumed)
+
+    me feed_head(data: text) -> Result<i64, HttpServerError>:
+        """Feed text of the head. `data` never reaches past the blank line."""
         val data_len = data.byte_len()
         if data_len > 0:
             self.rx_chunks.push(data)
@@ -272,28 +352,11 @@ class HttpRequestParser:
                             return Err(self.fail("431 Header line too long: {unread_bytes} bytes"))
                         return Ok(consumed)
 
-                ParseState.Body:
-                    if self.is_chunked_encoding:
-                        val pending = self.unread_bytes()
-                        val problem = self.drain_chunked_body()
-                        if problem.starts_with("413"):
-                            return Err(self.fail_body_too_large(problem))
-                        if problem != "":
-                            return Err(self.fail(problem))
-                        consumed = consumed + pending - self.unread_bytes()
-                        if not self.is_complete():
-                            return Ok(consumed)
-                    else:
-                        val body_consumed = self.drain_content_length_body()
-                        consumed = consumed + body_consumed
-                        if not self.is_complete():
-                            return Ok(consumed)
-
-                ParseState.Complete:
-                    return Ok(consumed)
-
                 ParseState.Error:
                     return Err(HttpServerError.ParseError(self.error_message))
+
+                _:
+                    return Ok(consumed)
 
         Ok(consumed)
 
@@ -318,7 +381,7 @@ class HttpRequestParser:
 
     fn has_pending_data() -> bool:
         """True when buffered or queued bytes remain unread for a pipelined request."""
-        (self.buffer.byte_len() - self.buf_pos) > 0 or self.rx_pending_bytes > 0
+        self.raw_unread() > 0
 
     fn has_error() -> bool:
         """Check if the parser encountered an error."""
@@ -345,7 +408,8 @@ class HttpRequestParser:
             headers: self.headers,
             body: self.body,
             params: {},
-            peer_addr: peer_addr
+            peer_addr: peer_addr,
+            body_bytes: self.body_bytes
         )
 
     fn reading_head() -> bool:
@@ -357,14 +421,13 @@ class HttpRequestParser:
 
     me reset():
         """Reset parser for next request on keep-alive connection."""
-        if self.buf_pos > 0:
-            val buf_len = self.buffer.byte_len()
-            if self.buf_pos >= buf_len:
-                self.buffer = ""
-            else:
-                self.buffer = self.buffer.slice(self.buf_pos, buf_len)
-            self.buf_pos = 0
+        self.buffer = ""
+        self.buf_pos = 0
+        self.rx_chunks = []
+        self.rx_pending_bytes = 0
         self.rx_scan_idx = 0
+        self.head_end_seen = 0
+        self.head_carry = []
         self.state = ParseState.RequestLine
         self.header_copy_bytes = 0
         self.method = ""
@@ -372,6 +435,7 @@ class HttpRequestParser:
         self.query = ""
         self.version = ""
         self.headers = []
+        self.body_bytes = []
         self.body = ""
         self.body_chunks = []
         self.body_len = 0
@@ -383,7 +447,13 @@ class HttpRequestParser:
         self.chunk_framing_bytes = 0
         self.chunk_trailers = 0
         self.error_message = ""
-        # Keep buffer and rx_chunks — may contain pipelined request data
+        # Keep raw — it may hold the start of a pipelined request
+
+    me discard_received():
+        """Forget every received byte: the parser is about to serve another socket."""
+        self.raw = []
+        self.raw_pos = 0
+        self.reset()
 
     # ========================================================================
     # Internal Buffer & Chunk Management
@@ -445,33 +515,6 @@ class HttpRequestParser:
         self.rx_pending_bytes = 0
         self.rx_scan_idx = 0
 
-    me coalesce_rx_body():
-        """Materialize `buffer[buf_pos..] + rx_chunks.join(\"\")` for chunked-body framing."""
-        if self.rx_pending_bytes <= 0:
-            return
-        val buf_len = self.buffer.byte_len()
-        val unread = buf_len - self.buf_pos
-        val chunk_count = self.rx_chunks.len()
-        val incoming = if chunk_count == 1:
-            self.rx_chunks[0]
-        else:
-            self.rx_chunks.join("")
-        if unread <= 0:
-            self.buffer = incoming
-            self.buf_pos = 0
-            self.body_copy_bytes = self.body_copy_bytes + self.rx_pending_bytes
-        else:
-            val tail = if self.buf_pos == 0:
-                self.buffer
-            else:
-                self.buffer.slice(self.buf_pos, buf_len)
-            self.buffer = tail + incoming
-            self.buf_pos = 0
-            self.body_copy_bytes = self.body_copy_bytes + unread + self.rx_pending_bytes
-        self.rx_chunks = []
-        self.rx_pending_bytes = 0
-        self.rx_scan_idx = 0
-
     me maybe_compact_buffer():
         """Release fully consumed buffer or compact once cursor passes >= 4 KiB and 50%."""
         val buf_len = self.buffer.byte_len()
@@ -484,35 +527,114 @@ class HttpRequestParser:
             self.buf_pos = 0
             self.header_copy_bytes = self.header_copy_bytes + rem
 
-    fn unread_bytes() -> i64:
+    fn raw_unread() -> i64:
         """Bytes received and not consumed."""
-        (self.buffer.byte_len() - self.buf_pos) + self.rx_pending_bytes
+        self.raw.len() - self.raw_pos
+
+    me take_raw(count: i64) -> [u8]:
+        """The next `count` received bytes, now consumed."""
+        val end = self.raw_pos + count
+        if end >= self.raw.len():
+            val rest = if self.raw_pos == 0: self.raw else: self.raw.slice(self.raw_pos, end)
+            self.raw = []
+            self.raw_pos = 0
+            return rest
+        val piece = self.raw.slice(self.raw_pos, end)
+        self.raw_pos = end
+        piece
+
+    me find_head_end() -> i64:
+        """Index after the blank line that ends the head, or -1. The blank line
+        may be split between reads."""
+        val end = self.raw.len()
+        var seen = self.head_end_seen
+        var i = self.raw_pos
+        while i < end:
+            val code = self.raw[i]
+            i = i + 1
+            if code == 13u8:
+                seen = if seen == 2: 3 else: 1
+            elif code == 10u8 and seen == 3:
+                self.head_end_seen = 0
+                return i
+            elif code == 10u8 and seen == 1:
+                seen = 2
+            else:
+                seen = 0
+        self.head_end_seen = seen
+        return -1
+
+    me head_text(piece: [u8]) -> text?:
+        """Text of the next bytes of the head, None when they are not UTF-8. A
+        character cut off at the end waits for its other bytes."""
+        val all: [u8] = if self.head_carry.len() == 0: piece else: _join_bytes(self.head_carry, piece)
+        if utf8_bytes_valid(all):
+            self.head_carry = []
+            return Some(bytes_to_text(all))
+        val whole = all.len() - _cut_off_character_bytes(all)
+        val ready = all.slice(0, whole)
+        if whole == all.len() or not utf8_bytes_valid(ready):
+            return None
+        self.head_carry = all.slice(whole, all.len())
+        Some(bytes_to_text(ready))
+
+    me finish_body():
+        """Join the chunks; every byte is copied once, a whole chunk at a time."""
+        if self.body_chunks.len() == 1:
+            self.body_bytes = self.body_chunks[0]
+        else:
+            var joined: [u8] = []
+            for chunk in self.body_chunks:
+                val expected = joined.len() + chunk.len()
+                joined.extend(chunk)
+                # The seed runtime's extend drops a list with another layout:
+                # seed_u8_list_extend_drops_bytes_of_text_2026-12-24.
+                if joined.len() != expected:
+                    for byte in chunk:
+                        joined.push(byte)
+            self.body_bytes = joined
+        self.body_chunks = []
+        # Strict: "" when the bytes are not UTF-8.
+        self.body = bytes_to_text(self.body_bytes)
+        self.body_copy_bytes = self.body_copy_bytes + self.body_len
+        self.state = ParseState.Complete
+
+    me take_body(count: i64):
+        """Move the next `count` received bytes to the body."""
+        self.body_chunks.push(self.take_raw(count))
+        self.body_len = self.body_len + count
+        self.body_copy_bytes = self.body_copy_bytes + count
+
+    fn find_raw_crlf() -> i64:
+        """Index of the next CRLF in the received bytes, or -1."""
+        val last = self.raw.len() - 1
+        var i = self.raw_pos
+        while i < last:
+            if self.raw[i] == 13u8 and self.raw[i + 1] == 10u8:
+                return i
+            i = i + 1
+        return -1
 
     me drain_chunked_body() -> text:
         """Consume what has arrived of a chunked body. Returns "" or a
         status-prefixed problem; the state is Complete after the last trailer.
 
-        Every byte is looked at once. Only an unfinished line stays in `buffer`.
+        Only an unfinished line stays in `raw`.
         """
-        self.coalesce_rx_body()
         while true:
-            val unread = self.buffer.byte_len() - self.buf_pos
+            val unread = self.raw_unread()
             if self.chunk_part == ChunkPart.Data:
                 if unread == 0:
                     return ""
                 val take = if unread < self.chunk_left: unread else: self.chunk_left
-                self.body_chunks.push(self.buffer.slice(self.buf_pos, self.buf_pos + take))
-                self.body_len = self.body_len + take
-                self.body_copy_bytes = self.body_copy_bytes + take
-                self.buf_pos = self.buf_pos + take
+                self.take_body(take)
                 self.chunk_left = self.chunk_left - take
                 if self.chunk_left == 0:
                     self.chunk_part = ChunkPart.DataEnd
-                self.maybe_compact_buffer()
                 continue
 
-            val line_end = _async_find_crlf(self.buffer, self.buf_pos)
-            val line_len = if line_end < 0: unread else: line_end - self.buf_pos
+            val line_end = self.find_raw_crlf()
+            val line_len = if line_end < 0: unread else: line_end - self.raw_pos
             val longest = match self.chunk_part:
                 ChunkPart.DataEnd: 1
                 ChunkPart.Trailer: self.max_header_line.to_i64()
@@ -524,12 +646,14 @@ class HttpRequestParser:
                     _: "400 Malformed chunked body: missing chunk terminator"
             if line_end < 0:
                 return ""
-            val line = self.buffer.slice(self.buf_pos, line_end)
-            self.buf_pos = line_end + 2
+            val line_bytes = self.take_raw(line_len)
+            val _line_end = self.take_raw(2)
             self.chunk_framing_bytes = self.chunk_framing_bytes + line_len + 2
-            self.maybe_compact_buffer()
             if self.body_len + self.chunk_framing_bytes > self.max_body + self.max_header_line:
                 return "413 Chunked body too large"
+            val line = match bytes_to_text_checked(line_bytes):
+                Ok(value): value
+                Err(_): return "400 Malformed chunked body: not UTF-8"
             if not _chunk_line_is_clean(line):
                 return "400 Malformed chunked body: control character"
 
@@ -549,9 +673,7 @@ class HttpRequestParser:
                     self.chunk_part = ChunkPart.SizeLine
                 _:
                     if line_len == 0:
-                        self.body = self.body_chunks.join("")
-                        self.body_copy_bytes = self.body_copy_bytes + self.body_len
-                        self.state = ParseState.Complete
+                        self.finish_body()
                         return ""
                     # Trailers are checked and dropped.
                     self.chunk_trailers = self.chunk_trailers + 1
@@ -563,98 +685,15 @@ class HttpRequestParser:
         ""
 
     me drain_content_length_body() -> i64:
-        """Drain buffered tail and queued `rx_chunks` straight into `body_chunks`."""
-        var newly_consumed: i64 = 0
-        var remaining = self.content_length - self.body_len
-
-        val buf_len = self.buffer.byte_len()
-        if self.buf_pos < buf_len and remaining > 0:
-            val avail = buf_len - self.buf_pos
-            if avail >= remaining:
-                val piece = self.buffer.slice(self.buf_pos, self.buf_pos + remaining)
-                self.body_chunks.push(piece)
-                self.body_len = self.body_len + remaining
-                self.body_copy_bytes = self.body_copy_bytes + remaining
-                self.buf_pos = self.buf_pos + remaining
-                self.maybe_compact_buffer()
-                newly_consumed = newly_consumed + remaining
-                self.body = self.body_chunks.join("")
-                self.body_copy_bytes = self.body_copy_bytes + self.body_len
-                self.state = ParseState.Complete
-                return newly_consumed
-            else:
-                val piece = if self.buf_pos == 0:
-                    self.buffer
-                else:
-                    self.buffer.slice(self.buf_pos, buf_len)
-                self.body_chunks.push(piece)
-                self.body_len = self.body_len + avail
-                self.body_copy_bytes = self.body_copy_bytes + avail
-                self.buffer = ""
-                self.buf_pos = 0
-                newly_consumed = newly_consumed + avail
-
-        var idx: i64 = 0
-        val total_chunks = self.rx_chunks.len()
-        while idx < total_chunks:
-            remaining = self.content_length - self.body_len
-            val chunk = self.rx_chunks[idx]
-            val clen = chunk.byte_len()
-            if clen < remaining:
-                self.body_chunks.push(chunk)
-                self.body_len = self.body_len + clen
-                self.body_copy_bytes = self.body_copy_bytes + clen
-                self.rx_pending_bytes = self.rx_pending_bytes - clen
-                newly_consumed = newly_consumed + clen
-                idx = idx + 1
-            elif clen == remaining:
-                self.body_chunks.push(chunk)
-                self.body_len = self.body_len + clen
-                self.body_copy_bytes = self.body_copy_bytes + clen
-                self.rx_pending_bytes = self.rx_pending_bytes - clen
-                newly_consumed = newly_consumed + clen
-                idx = idx + 1
-                var rest_chunks: [text] = []
-                while idx < total_chunks:
-                    rest_chunks.push(self.rx_chunks[idx])
-                    idx = idx + 1
-                self.rx_chunks = rest_chunks
-                if rest_chunks.len() == 0:
-                    self.rx_pending_bytes = 0
-                self.rx_scan_idx = 0
-                self.body = self.body_chunks.join("")
-                self.body_copy_bytes = self.body_copy_bytes + self.body_len
-                self.state = ParseState.Complete
-                return newly_consumed
-            else:
-                val body_part = chunk.slice(0, remaining)
-                val tail_part = chunk.slice(remaining, clen)
-                self.body_chunks.push(body_part)
-                self.body_len = self.body_len + remaining
-                self.body_copy_bytes = self.body_copy_bytes + remaining
-                self.rx_pending_bytes = self.rx_pending_bytes - clen
-                newly_consumed = newly_consumed + remaining
-                self.buffer = tail_part
-                self.buf_pos = 0
-                idx = idx + 1
-                var rest_chunks: [text] = []
-                while idx < total_chunks:
-                    rest_chunks.push(self.rx_chunks[idx])
-                    idx = idx + 1
-                self.rx_chunks = rest_chunks
-                if rest_chunks.len() == 0:
-                    self.rx_pending_bytes = 0
-                self.rx_scan_idx = 0
-                self.body = self.body_chunks.join("")
-                self.body_copy_bytes = self.body_copy_bytes + self.body_len
-                self.state = ParseState.Complete
-                return newly_consumed
-
-        if idx > 0:
-            self.rx_chunks = []
-            self.rx_pending_bytes = 0
-            self.rx_scan_idx = 0
-        newly_consumed
+        """Move received bytes to the body, up to Content-Length."""
+        val remaining = self.content_length - self.body_len
+        val unread = self.raw_unread()
+        val take = if unread < remaining: unread else: remaining
+        if take > 0:
+            self.take_body(take)
+        if self.body_len == self.content_length:
+            self.finish_body()
+        take
 
     # ========================================================================
     # Internal Parsing
