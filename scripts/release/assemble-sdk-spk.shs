@@ -220,19 +220,24 @@ discover_file() {
 # missing here cannot be compiled in, so refuse a partial list.
 write_stdlib_inventory() {
   _si_root=$1
-  _si_sha="sha256sum"
-  command -v sha256sum >/dev/null 2>&1 || _si_sha="shasum -a 256"
   [ ! -e "$_si_root/src/__init__.spl" ] || fail_refuse "src/__init__.spl is not covered by STDLIB_INVENTORY"
   (
     cd "$_si_root" || exit 1
     echo 'simple-stdlib-inventory/1'
     {
-      find src/lib -type f \( -name '*.spl' -o -name simple.sdn \) -exec $_si_sha {} +
+      # Groups of 100 stay below the Windows command line limit. A path with
+      # a space would be split; the row count below then refuses the package.
+      set -f; set --
+      for _si_f in $(find src/lib -type f \( -name '*.spl' -o -name simple.sdn \)); do
+        set -- "$@" "$_si_f"
+        [ "$#" -lt 100 ] || { host_sha256_batch "$@"; set --; }
+      done
+      [ "$#" -eq 0 ] || host_sha256_batch "$@"
       echo '=sizes'
       find src/lib -type f \( -name '*.spl' -o -name simple.sdn \) -exec wc -c {} +
     } | awk '
       $0 == "=sizes" { sizes = 1; next }
-      !sizes { path = $0; sub(/^[0-9a-f]+ [ *]/, "", path); sha[path] = $1; next }
+      !sizes { path = $0; sub(/^[0-9a-f]+[ \t]+/, "", path); sha[path] = $1; next }
       { path = $0; sub(/^ *[0-9]+ /, "", path); if (path in sha) print path "|sha256_" sha[path] "|" $1 }
     ' | LC_ALL=C sort
   ) > "$_si_root/STDLIB_INVENTORY"
