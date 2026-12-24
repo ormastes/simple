@@ -63,6 +63,10 @@ pub class KeptTable:
             return -1
         (max_rows + 1) * (max_key + max_value) + (4 * (max_rows + 1) + _index_size(max_rows)) * 8
 
+    # new takes any number of rows whose size can be counted, many GB of them. A
+    # service that lets its config choose the number compares size_bytes with
+    # its memory limit first and refuses the config, or the start fails for want
+    # of memory.
     # A table holds values of one type, whose form writes type_tag and version.
     # max_value counts these 3 bytes and 8 bytes per number and per length.
     static fn new(type_tag: i64, version: i64, max_rows: i64, max_key: i64, max_value: i64, on_refused: fn(KeptPut) -> ()) -> KeptTable:
@@ -175,7 +179,7 @@ pub class KeptTable:
 
     # Stores what was written since begin, under a new key or in the place of
     # the old value. Any other answer than Stored leaves the old value; without
-    # begin, or with a read since, that is Damaged.
+    # begin, with a read since, or with nothing written, that is Damaged.
     me put(key: text) -> KeptPut:
         val result = self._commit(key)
         self.bytes.writable = false
@@ -208,9 +212,9 @@ pub class KeptTable:
         val start = self._start(row)
         val size = self.bytes.at - start - self.max_key
         val raw = key.bytes()
-        if not self.bytes.writable:
-            return KeptPut.Damaged
-        if self.bytes.failed or size < 1 or raw.len() > self.max_key:
+        if not self.bytes.writable or (size < 1 and not self.bytes.failed):
+            return KeptPut.Damaged                         # nothing was written
+        if self.bytes.failed or raw.len() > self.max_key:
             return KeptPut.TooLarge
         val tag_at = start + self.max_key
         if size < 3 or self.bytes.buf[tag_at].to_i64() * 256 + self.bytes.buf[tag_at + 1].to_i64() != self.type_tag or self.bytes.buf[tag_at + 2].to_i64() != self.version:
