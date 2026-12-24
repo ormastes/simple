@@ -380,6 +380,19 @@ fn mir_exact_extern_pointee_v1(type_: HirType) -> bool:
         case HirTypeKind.Ptr(inner, _): mir_exact_extern_pointee_v1(inner)
         case _: false
 
+# The LLVM backend gives these two externs an inline bitcast body, but only for
+# a recorded fixed signature. Other f64 externs keep `declared_params`: it also
+# carries the int-literal coercion marks that Cranelift refuses imports by.
+fn mir_float_bits_extern_v1(declaration: HirFunction) -> bool:
+    if declaration.params.len() != 1:
+        return false
+    val parameter: HirParam = declaration.params[0]
+    if declaration.name == "spl_f64_to_bits":
+        return parameter.type_.kind == HirTypeKind.Float(64) and declaration.return_type.kind == HirTypeKind.Int(64, true)
+    if declaration.name == "spl_bits_to_f64":
+        return parameter.type_.kind == HirTypeKind.Int(64, true) and declaration.return_type.kind == HirTypeKind.Float(64)
+    false
+
 # Local diagnostic decisions only; cleanup/abort return values are not counted.
 # Bits1/2/4/8/16/32/64/128/256: normal begin/pause/module/owner/MIRregistry/
 # functionregistry/seal/end/publish succeeded. Outcome0 precedes fallback work.
@@ -3353,12 +3366,13 @@ impl MirLowering:
         # adapted text signatures must retain their existing lowering.
         if not declaration.is_extern or declaration.is_method or declaration.is_async or declaration.type_params.len() != 0 or declaration.is_generic_template:
             return
-        if not mir_exact_extern_type_v1(declaration.return_type, true):
+        val float_bits = mir_float_bits_extern_v1(declaration)
+        if not float_bits and not mir_exact_extern_type_v1(declaration.return_type, true):
             return
         var parameters: [MirType] = []
         for raw_parameter in declaration.params:
             val parameter: HirParam = raw_parameter
-            if parameter.has_default or not mir_exact_extern_type_v1(parameter.type_, false):
+            if parameter.has_default or (not float_bits and not mir_exact_extern_type_v1(parameter.type_, false)):
                 return
             parameters.push(self.lower_type(parameter.type_))
         if declaration.symbol.id < 0:

@@ -1149,6 +1149,26 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    /// Drop each `n = xs.len()` that `stmt` makes stale: it may shorten `xs`, or
+    /// it writes `n` somewhere inside. A loop needs this before its body is
+    /// lowered as well, because the end of the body runs before its start.
+    pub(super) fn forget_stale_len_sources(&mut self, stmt: &HirStmt) {
+        if self.len_local_sources.is_empty() {
+            return;
+        }
+        // Recorded by the statement itself (`record_len_local_source`).
+        let own = match stmt {
+            HirStmt::Let { local_index, .. } => Some(*local_index),
+            HirStmt::Assign { target, .. } => Self::local_index_for_expr(target),
+            _ => None,
+        };
+        let stmt = std::slice::from_ref(stmt);
+        self.len_local_sources.retain(|len_local, array_local| {
+            !Self::body_may_mutate_or_escape_array(stmt, *array_local)
+                && (own == Some(*len_local) || !super::array_move::stmts_write_through_local(stmt, *len_local, &|_| false))
+        });
+    }
+
     pub(super) fn record_array_capacity_local_source(&mut self, local_index: usize, value: Option<&HirExpr>) {
         self.array_capacity_local_sources.remove(&local_index);
         if let Some(capacity_local_index) = value.and_then(Self::capacity_local_for_new_array_expr) {
@@ -1258,6 +1278,16 @@ impl<'a> MirLowerer<'a> {
             .any(|stmt| Self::stmt_may_mutate_or_escape_array(stmt, array_local_index))
     }
 
+    /// Whether the loop condition's `index < len` still holds wherever `body`
+    /// reads the array: the index changes in the last statement or not at all.
+    pub(super) fn index_keeps_its_bound(body: &[HirStmt], index_local: usize) -> bool {
+        let before = match body.split_last() {
+            Some((HirStmt::Assign { target, .. }, before)) if Self::local_index_for_expr(target) == Some(index_local) => before,
+            _ => body,
+        };
+        !super::array_move::stmts_write_through_local(before, index_local, &|_| false)
+    }
+
     fn stmt_may_mutate_or_escape_array(stmt: &HirStmt, array_local_index: usize) -> bool {
         match stmt {
             HirStmt::Assign { target, value } => {
@@ -1341,7 +1371,16 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::VecLiteral(items) => items
                 .iter()
                 .any(|item| Self::expr_may_escape_array(item, array_local_index)),
-            _ => false,
+            HirExprKind::Block(body) | HirExprKind::UnsafeBlock { statements: body, .. } => {
+                Self::body_may_mutate_or_escape_array(body, array_local_index)
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::array_move::expr_children(expr, &mut children);
+                children
+                    .into_iter()
+                    .any(|child| Self::expr_may_escape_array(child, array_local_index))
+            }
         }
     }
 
@@ -4423,6 +4462,70 @@ impl<'a> MirLowerer<'a> {
         ) || self
             .type_registry
             .is_some_and(|tr| matches!(tr.get(ty), Some(crate::hir::HirType::Int { .. })))
+    }
+
+    /// Whether `receiver_ty` is an array, tuple or text (behind any pointers):
+    /// an index into it is a position, not a key.
+    pub(super) fn is_indexed_by_position(&self, mut receiver_ty: TypeId) -> bool {
+        use crate::hir::HirType;
+        let Some(registry) = self.type_registry else {
+            return receiver_ty == TypeId::STRING;
+        };
+        while let Some(HirType::Pointer { inner, .. }) = registry.get(receiver_ty) {
+            if *inner == receiver_ty {
+                return false;
+            }
+            receiver_ty = *inner;
+        }
+        receiver_ty == TypeId::STRING
+            || matches!(
+                registry.get(receiver_ty),
+                Some(HirType::Array { .. } | HirType::Tuple(_) | HirType::LabeledTuple(_) | HirType::String)
+            )
+    }
+
+    /// `index` as a position. Runtimes read a position as signed, and -1 is the
+    /// last element; a u64 has no negative values. So a u64 of 2^60 and more
+    /// becomes some value from 2^56 to 2^60 - 1: past the end of every array,
+    /// and still a plain tagged integer. Smaller values stay as they are.
+    pub(super) fn position_of_index(&mut self, index: &HirExpr, ty: TypeId, reg: VReg) -> MirLowerResult<VReg> {
+        if ty != TypeId::U64 || matches!(index.kind, HirExprKind::Integer(0..=0xFFF_FFFF_FFFF_FFFF)) {
+            return Ok(reg);
+        }
+        self.with_func(|func, current_block| {
+            let [below, low, four, moved, high, top, position] = std::array::from_fn(|_| func.new_vreg());
+            let binop = |dest, op, left, right| MirInst::BinOp { dest, op, left, right };
+            func.block_mut(current_block).unwrap().instructions.extend([
+                MirInst::ConstInt { dest: below, value: (1 << 60) - 1 },
+                binop(low, BinOp::BitAnd, reg, below),
+                MirInst::ConstInt { dest: four, value: 4 },
+                binop(moved, BinOp::ShiftRight, reg, four),
+                // The mask makes a signed and an unsigned shift the same.
+                MirInst::ConstInt { dest: high, value: 0xF << 56 },
+                binop(top, BinOp::BitAnd, moved, high),
+                binop(position, BinOp::BitOr, low, top),
+            ]);
+            position
+        })
+    }
+
+    /// Whether a value of `ty` can never be a position in an array. The
+    /// runtime has no way to report such an index: it would store nothing.
+    pub(super) fn cannot_be_position(&self, ty: TypeId) -> bool {
+        use crate::hir::HirType;
+        matches!(ty, TypeId::F32 | TypeId::F64 | TypeId::BOOL | TypeId::STRING)
+            || self.type_registry.and_then(|registry| registry.get(ty)).is_some_and(|ty| {
+                matches!(
+                    ty,
+                    HirType::Struct { .. }
+                        | HirType::Enum { .. }
+                        | HirType::Array { .. }
+                        | HirType::Tuple(_)
+                        | HirType::LabeledTuple(_)
+                        | HirType::Dict { .. }
+                        | HirType::Function { .. }
+                )
+            })
     }
 
     /// Box a key/index by its HIR type for a runtime call that reads a TAGGED
