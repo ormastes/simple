@@ -65,8 +65,18 @@ use os.kernel.ipc.syscall_shared.{CURRENT_EXEC_ARCH}
 use os.kernel.hal.arch_context.{Architecture}
 use os.kernel.memory.vmm_core.{vmm_publish_kernel_pml4}
 use os.kernel.memory.vmm_copy.{vmm_copy_clear_test_words, vmm_copy_set_test_word}
+use os.kernel.boot.mmio.{mmio_write64}
+use test.helpers.syscall_fixture.{spawn_machine_begin}
 
 extern fn rt_string_data(s: text) -> i64
+
+# A machine that can give a program a page table. _map_user_bytes publishes the
+# table at 0x140000 as the kernel's root; its low entry is what a new page table
+# copies from the kernel.
+fn _spawn_machine_begin() -> bool:
+    val ready = spawn_machine_begin()
+    mmio_write64(0x140000u64, 0x141007u64)
+    ready
 
 # Publish a page table that maps exactly the page of `user_va` with `leaf_flags`
 # (7 = present|writable|user, 3 = present|writable, supervisor only) and place
@@ -141,7 +151,7 @@ fn _make_current_arch_exec() -> [u8]:
     bytes = _push_u16_le(bytes, 2)
     bytes = _push_u16_le(bytes, _current_exec_machine())
     bytes = _push_u32_le(bytes, 1)
-    bytes = _push_u64_le(bytes, 0x400000)
+    bytes = _push_u64_le(bytes, 0x40000000)
     bytes = _push_u64_le(bytes, 64)
     bytes = _push_u64_le(bytes, 0)
     bytes = _push_u32_le(bytes, 0)
@@ -154,8 +164,8 @@ fn _make_current_arch_exec() -> [u8]:
     bytes = _push_u32_le(bytes, 1)
     bytes = _push_u32_le(bytes, 5)
     bytes = _push_u64_le(bytes, 0x1000)
-    bytes = _push_u64_le(bytes, 0x400000)
-    bytes = _push_u64_le(bytes, 0x400000)
+    bytes = _push_u64_le(bytes, 0x40000000)
+    bytes = _push_u64_le(bytes, 0x40000000)
     bytes = _push_u64_le(bytes, 4)
     bytes = _push_u64_le(bytes, 4)
     bytes = _push_u64_le(bytes, 0x1000)
@@ -192,6 +202,7 @@ describe "spl_handle_spawn_binary caller memory":
 
 describe "spl_handle_spawn_binary (syscall 13) C-ABI shim":
     it "threads the newly spawned task back into g_shim_scheduler":
+        expect(_spawn_machine_begin()).to_equal(true)
         fd_table_init()
         val path = "/sys/apps/shim_state_hello"
         _clear_synthetic_vfs_for_test()
@@ -221,6 +232,7 @@ describe "spl_handle_spawn_binary (syscall 13) C-ABI shim":
 
 describe "spl_handle_spawn_binary path range":
     it "refuses every bad path range and accepts a mapped one":
+        expect(_spawn_machine_begin()).to_equal(true)
         fd_table_init()
         val path = "/sys/apps/shim_state_hello"
         val len = path.len() as u64

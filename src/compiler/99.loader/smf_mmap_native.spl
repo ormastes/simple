@@ -299,6 +299,63 @@ fn native_make_executable(address: i64, size: i64) -> bool:
         return false
     _sffi_mprotect(address, size, PROT_READ | PROT_EXEC) == 0
 
+@unsafe(reason: "fixed runtime name table lookup, no dynamic loader; contract: 0 means the name is not offered to loaded code", capabilities: [ffi])
+extern fn spl_host_symbol_address_v1(name: text) -> i64
+
+# One function of each runtime archive member the loader itself does not use.
+# The name table holds weak references, and a weak reference does not take a
+# member out of libsimple_rt.a: without these roots a listed name such as
+# rt_any_lt has no address in the built binary. Strong references in the table
+# itself would fail the link of every binary whose runtime profile lacks a
+# name; here only a binary that contains the loader is affected. Members built
+# in some profiles only (runtime_dynload with spl_dlopen and rt_cuda_*, the
+# async driver dispatcher, counterpart_abi_runtime, the core-c-only members;
+# the full list is PROFILE_ONLY in check-smf-host-symbol-table.shs) get no
+# root, because a root would fail the link of a loader binary in a profile
+# without them; runtime_wire_hex and runtime_cache_host_authority_v1 get none
+# because the seed's interpreter registers none of their functions, so a
+# declaration here would be an extern the interpreted compiler cannot resolve: their names are on smf_host_symbol_absent_elf.txt and a call
+# stops with an error naming the function. Retaining them needs a link-line
+# change that knows the profile (retained_symbols, archive_retention.spl). scripts/check/check-smf-image-native.shs
+# --check-table tells when a built runner lacks a listed name.
+@unsafe(reason: "link roots only, never called: each takes one runtime archive member into a binary that contains the SMF image loader", capabilities: [ffi])
+extern fn rt_file_view_close_v1(descriptor: i64) -> bool
+@unsafe(reason: "link root only, never called", capabilities: [ffi])
+extern fn rt_cstring_to_text(ptr: i64) -> text
+@unsafe(reason: "link root only, never called", capabilities: [ffi])
+extern fn rt_packed_span_v1_last_verdict() -> i64
+@unsafe(reason: "link root only, never called", capabilities: [ffi])
+extern fn rt_simd_str_search(haystack: text, needle: text) -> i64
+@unsafe(reason: "link root only, never called", capabilities: [ffi])
+extern fn rt_host_memory_headroom_bytes_v1() -> i64
+@unsafe(reason: "link root only, never called", capabilities: [ffi])
+extern fn rt_host_disk_headroom_bytes_v1(path: text) -> i64
+@unsafe(reason: "link root only, never called", capabilities: [ffi])
+extern fn rt_privcred_free_v1(cred: i64) -> i64
+@unsafe(reason: "link root only, never called", capabilities: [ffi])
+extern fn rt_coverage_clear()
+
+fn native_host_runtime_member_roots(name: text) -> i64:
+    var roots = 0
+    unsafe(capabilities: [ffi]):
+        roots = rt_packed_span_v1_last_verdict() +
+            rt_simd_str_search(name, name) + rt_host_memory_headroom_bytes_v1() +
+            rt_host_disk_headroom_bytes_v1(name) +
+            rt_cstring_to_text(0).len() + rt_privcred_free_v1(0)
+        rt_coverage_clear()
+        if rt_file_view_close_v1(-1):
+            roots = roots + 1
+    roots
+
+# Address of a runtime function that loaded code may call, or 0. Only names in
+# the generated table (src/runtime/runtime_alloc_observer.c) resolve.
+fn native_host_symbol_address(name: text) -> i64:
+    # A text length is never negative: the roots are linked, never run.
+    if name.len() < 0:
+        return native_host_runtime_member_roots(name)
+    unsafe(capabilities: [ffi]):
+        return spl_host_symbol_address_v1(name)
+
 fn native_flush_icache(address: i64, size: i64):
     """Compatibility fence; the successful RX transition performs cache sync."""
     val _ = address

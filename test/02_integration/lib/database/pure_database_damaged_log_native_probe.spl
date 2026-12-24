@@ -1,0 +1,118 @@
+# The damaged-log cases as a program of their own: a spec runs on the JIT or interpreted. No gate runs this. Exit 0: all hold.
+# SIMPLE_BOOTSTRAP=1 simple native-build --release --source src/lib --entry-closure --entry test/02_integration/lib/database/pure_database_damaged_log_native_probe.spl -o /tmp/probe && /tmp/probe
+use std.common.crypto.sha256.{sha256_text}
+use std.database.pure_sql.{PureDatabase, PureLogWriterV1}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_delete, file_exists, file_write_bytes, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read, file_read_bytes}
+
+class _Count:
+    cases: i64
+    wrong: i64
+
+fn _check(mut n: _Count, name: text, got: text, want: text):
+    n.cases = n.cases + 1
+    if got != want:
+        n.wrong = n.wrong + 1
+        if n.wrong < 40: print "WRONG {name}: {got}, not {want}"
+
+fn _row(k: text, v: text) -> [DbValue]: [DbValue.Text(value: k), DbValue.Text(value: v)]
+
+fn _made(value: text) -> text:
+    val path = "/tmp/pure_damaged_native_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+    db.checkpoint().unwrap()
+    db.put("t", _row("a", "1")).unwrap()
+    db.commit_wal().unwrap()
+    db.put("t", _row("b", value)).unwrap()
+    db.commit_wal().unwrap()
+    path
+
+# Rows after opening, or "refused"; a "+" when it said that it dropped a line.
+fn _state(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            var db = opened
+            val rows = db.query("SELECT k FROM t", []).unwrap().len()
+            "{rows}" + (if db._dropped == "": "" else: "+")
+        case Err(_): "refused"
+
+fn _last_line(log: [u8]) -> i64:
+    var at = log.len() as i64 - 1
+    while at > 0 and log[at - 1] != 10u8: at = at - 1
+    at
+
+fn _hole(mut n: _Count, path: text, sound: [u8], name: text, from: i64, to: i64, want: text, writer: bool):
+    var log = file_read_bytes(path + ".wal")
+    for at in from..to: log[at] = 0u8
+    file_write_bytes(path + ".wal", log)
+    _check(n, "{name} {from}..{to}", _state(path), want)
+    if writer: _check(n, "writer {name} {from}..{to}", "{PureLogWriterV1.open(path, "t", 0).is_err()}", "true")
+    file_write_bytes(path + ".wal", sound)
+
+fn _cuts(mut n: _Count, path: text, name: text, begin: i64):
+    val sound = file_read_bytes(path + ".wal")
+    for end in begin..sound.len() as i64:
+        file_write_bytes(path + ".wal", sound[0:end])
+        _check(n, "{name} cut at {end}", _state(path), if end == begin: "1" else: "1+")
+    file_write_bytes(path + ".wal", sound)
+    _check(n, "{name} whole", _state(path), "2")
+
+fn _remove(path: text):
+    for name in [path, path + ".wal", path + ".commit.lock"]:
+        if file_exists(name): file_delete(name)
+
+fn main() -> i64:
+    var n = _Count(cases: 0, wrong: 0)
+    # One changed bit anywhere in the last line, and every length.
+    val short = _made("zwei \u{00e4}\u{00f6}")
+    val small = file_read_bytes(short + ".wal")
+    val first = _last_line(small)
+    for at in first..small.len() as i64:
+        var log = file_read_bytes(short + ".wal")
+        log[at] = log[at] ^ 1u8
+        file_write_bytes(short + ".wal", log)
+        _check(n, "bit at {at}", _state(short), "refused")
+        file_write_bytes(short + ".wal", small)
+    _cuts(n, short, "short", first)
+    _remove(short)
+    # A line as an earlier version wrote it, with the zero byte itself.
+    val raw = _made("x\0y and more")
+    val lines = file_read(raw + ".wal").split("\n")
+    val payload = lines[2].split("|")[3].replace("%2500", "\0").replace("%00", "\0")
+    _check(n, "raw zero", "{payload.contains("\0")}", "true")
+    val before = lines[0] + "\n" + lines[1] + "\n"
+    if not file_atomic_write(raw + ".wal", before + "TX|{payload.byte_len()}|" + sha256_text(payload) + "|" + payload + "\n"): return 2
+    _cuts(n, raw, "raw", before.byte_len())
+    _remove(raw)
+    # A length that is no number. The text is one empty change of three bytes.
+    val odd = _made("2")
+    val two = file_read(odd + ".wal")
+    val line = "|" + sha256_text("%0A") + "|%0A\n"
+    for length in ["3", "", "x", "-", "03", "3 ", "%03", "99999999999"]:
+        if not file_atomic_write(odd + ".wal", two + "TX|" + length + line): return 2
+        _check(n, "length '{length}'", _state(odd), if length == "3": "2" else: "refused")
+    _remove(odd)
+    # Holes that a disk leaves, and zeros that it does not leave.
+    val path = _made("\u{00e4}".repeat(6000))
+    val sound = file_read_bytes(path + ".wal")
+    val from = _last_line(sound)
+    val end = sound.len() as i64
+    val block = (from / 4096 + 1) * 4096
+    val sector = (end - 1) / 512 * 512
+    for hole in [(block, block + 4096), (block, block + 512), (from, block), (sector - 512, sector), (sector, end), (from, end)]:
+        _hole(n, path, sound, "unwritten", hole.0, hole.1, "1+", true)
+    for hole in [(block + 1, block + 2), (block, block + 511), (block + 1, block + 512), (from, from + 1), (end - 9, end - 8), (end - 9, end - 1), (end - 9, end)]:
+        _hole(n, path, sound, "damage", hole.0, hole.1, "refused", true)
+    # Another line behind it.
+    var writer = PureLogWriterV1.open(path, "t", 0).unwrap()
+    writer.commit([_row("c", "z".repeat(2000))], []).unwrap()
+    val three = file_read_bytes(path + ".wal")
+    val last = end / 512 * 512
+    for hole in [(last - 1024, last - 512), (last, last + 512), (last, three.len() as i64)]:
+        _hole(n, path, three, "line behind", hole.0, hole.1, "refused", hole.1 > end)
+    _check(n, "three rows", _state(path), "3")
+    _remove(path)
+    print "{n.cases} cases, {n.wrong} wrong"
+    if n.wrong == 0 and n.cases > 100: 0 else: 1

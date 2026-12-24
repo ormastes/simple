@@ -19,7 +19,7 @@ use compiler.hir.hir_types.{HirImport}
 # doc/08_tracking/bug/block_scoped_use_no_op_symbol_resolution_2026-08-18.md
 use compiler.driver.cache.cache_validator.{source_to_cache_path}
 use compiler.driver.cache.cache_root.{machine_cache_root}
-use compiler.driver.driver_aot_smf_output.{smf_entry_source_input_v1, smf_record_manifest_row_v1}
+use compiler.driver.driver_aot_smf_output.{smf_entry_source_input_v1, smf_record_manifest_row_v1, smf_effective_output_mode_v1}
 use compiler.driver.bootstrap_k1_selected.{
     bootstrap_compile_to_native_local
 }
@@ -558,6 +558,15 @@ impl CompilerDriver:
                 self.native_staged_codegen.smf_part_objects)
             self.native_staged_codegen.smf_part_manifests = {}
             return CompileResult.Success(output)
+        if recorded_parts > 1 and smf_effective_output_mode_v1(self.ctx.options.smf_output_mode) == "object_image":
+            # This copy is a cache entry nobody asked for by name, and the
+            # object image of a whole program holds every module object in
+            # memory at once. A program of several modules gets no copy (the
+            # next run interprets the source); `compile -o x.smf` writes one.
+            self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+                self.native_staged_codegen.smf_part_objects)
+            self.native_staged_codegen.smf_part_manifests = {}
+            return CompileResult.Success(output)
         val source_path = smf_entry_source_input_v1(self.ctx.options.input_files)
         val smf_cache_path = source_to_cache_path(source_path, native_build_cache_dir(), ".smf")
         val smf_result = self.compile_to_smf(smf_cache_path)
@@ -943,7 +952,8 @@ impl CompilerDriver:
             self.native_staged_codegen.shard_claimed_names, outcome_labels,
             self.native_staged_codegen.module_objects, self.native_staged_codegen.module_functions,
             self.native_staged_codegen.module_statics, self.ctx.cold_hir_native_capsule_identities,
-            excluded, true) >= 0
+            excluded, true,
+            self.native_staged_codegen.shard_ledger_names) >= 0
 
     me go_to_end_withhold_staged_batch_v1(batch_names: [text], batch_index: i64):
         """go-to-end after a MIR verify failure inside a staged batch. The
@@ -1121,7 +1131,8 @@ impl CompilerDriver:
                 val functions = if module_functions.contains_key(name): module_functions[name] else: 0
                 val statics = if module_statics.contains_key(name): module_statics[name] else: 0
                 val capsule_identity = if self.ctx.cold_hir_native_capsule_identities.has(name): self.ctx.cold_hir_native_capsule_identities[name] else: ""
-                if module_passed and native_mir_shard_publish_pass_v1(queue, name, object_path,
+                val ledger_name = self.native_staged_codegen.shard_ledger_names.get(name) ?? name
+                if module_passed and native_mir_shard_publish_pass_v1(queue, ledger_name, object_path,
                         functions, statics, capsule_identity):
                     passed = passed + 1
         val sealed = hir_shard_recovery_seal(queue, owner, "FAILED")
@@ -1265,7 +1276,8 @@ impl CompilerDriver:
                     return "MIR shard SMF part spool read failed: {spooled.unwrap_err()}"
                 part_object = spooled.unwrap()
                 part_manifest = self.native_staged_codegen.smf_part_manifests[claimed_name]
-            if not native_mir_shard_smf_part_write_v1(queue, claimed_name,
+            if not native_mir_shard_smf_part_write_v1(queue,
+                    self.native_staged_codegen.shard_ledger_names.get(claimed_name) ?? claimed_name,
                     smf_part_encode_v1(part_object, part_manifest)):
                 return "MIR shard SMF part write failed: {claimed_name}"
         self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(

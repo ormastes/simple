@@ -25,7 +25,7 @@ extern "C" {
 #define SEEK_CUR  1
 #define SEEK_END  2
 
-/* Opaque FILE type */
+#include "simpleos_file.h"
 typedef struct __simpleos_FILE FILE;
 
 extern FILE *stdin;
@@ -46,6 +46,7 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap);
 int scanf(const char *fmt, ...);
 int fscanf(FILE *stream, const char *fmt, ...);
 int sscanf(const char *str, const char *fmt, ...);
+int vsscanf(const char *str, const char *fmt, va_list ap);
 
 /* Character / string I/O */
 int   puts(const char *s);
@@ -78,10 +79,14 @@ int    feof(FILE *stream);
 int    ferror(FILE *stream);
 void   clearerr(FILE *stream);
 int    fileno(FILE *stream);
+void   flockfile(FILE *stream);
+int    ftrylockfile(FILE *stream); /* 0: the caller has the stream */
+void   funlockfile(FILE *stream);
 
 /* File management */
 int  remove(const char *path);
 int  rename(const char *oldpath, const char *newpath);
+int  renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
 FILE *tmpfile(void);
 char *tmpnam(char *s);
 

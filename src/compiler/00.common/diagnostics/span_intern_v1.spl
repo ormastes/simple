@@ -2,21 +2,37 @@
 
 Eliminates redundant per-AST/HIR-node path string clones and lets
 compact arenas store a single `i64` file_id per span.
+
+A path is entered only while no transient scope is open. An entry made inside
+one would belong to that scope: its key and its path text are freed at scope
+end, and a later lookup could then return the freed text. So every entry, and
+every id that was handed out, stays valid for the life of the process.
+
+A paused scope refuses too. New objects are permanent there, but the path may
+have been made before the pause, and a push may store the caller's text itself
+instead of a copy. The state is asked per thread. Scopes do not nest: a begin
+inside an open scope fails, also in another thread, so a paused scope never
+hides an active one.
 """
+
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 
 var _span_intern_paths: [text] = [""]
 var _span_intern_ids: Dict<text, i64> = {}
 
 fn _span_intern_ensure() -> ():
-    if _span_intern_paths.len() == 0:
+    if _span_intern_paths.len() == 0 and transient_array_scope_state_v1() == 0:
         _span_intern_paths = [""]
 
+# 0 (no file) for a path that is not entered yet while a transient scope is open.
 fn span_intern_file_v1(path: text) -> i64:
     _span_intern_ensure()
     if path == "":
         return 0
     if _span_intern_ids.contains_key(path):
         return _span_intern_ids[path]
+    if transient_array_scope_state_v1() != 0:
+        return 0
     val id = _span_intern_paths.len()
     _span_intern_paths = _span_intern_paths.push(path)
     _span_intern_ids[path] = id
@@ -32,6 +48,8 @@ fn span_intern_file_str_v1(path: text) -> text:
     if path == "":
         return ""
     val id = span_intern_file_v1(path)
+    if id == 0:
+        return path
     _span_intern_paths[id]
 
 fn span_intern_count_v1() -> i64:

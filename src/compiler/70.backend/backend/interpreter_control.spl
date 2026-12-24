@@ -21,10 +21,10 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call}
-use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
+use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_accessor, interp_read_option}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter_calls.{interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -1405,11 +1405,20 @@ impl InterpreterBackendImpl:
         """`discard`: the match's value is discarded (a statement-level match),
         so each arm body runs with discard_tail (eval_discarded_expr)."""
         val sv = self.eval_expr(scrutinee, ctx)?
+        val sv_present = match sv:
+            case Value.Option(sv_inner): sv_inner.is_some()
+            case _: false
         for arm in arms:
             val arm_t: HirMatchArm = arm
             val enum_mismatch = match arm_t.pattern.kind:
                 case HirPatternKind.Enum(_type, variant, _payload):
                     not self.enum_pattern_head_matches(variant, sv)
+                # A bare `None` arm over a scrutinee whose HIR type is no
+                # declared option (`val p = Some(4)`, `xs.pop()`, an untyped
+                # place) is lowered as a binding of that name, which takes any
+                # value: over a present option it is the None test.
+                case HirPatternKind.Binding(none_sym, _):
+                    sv_present and resolve_sym_name(none_sym, ctx) == "None"
                 case _: false
             if enum_mismatch:
                 continue
@@ -1603,7 +1612,7 @@ impl InterpreterBackendImpl:
         val um_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, receiver, args, ctx) else: interp_no_plan()
         for arg in args:
             val arg_t: HirCallArg = arg
-            if interp_copyout_is_index(arg_t.value) and self.copyout_computed_index(arg_t.value):
+            if interp_copyout_pin_candidate(arg_t.value) and self.copyout_computed_index(arg_t.value):
                 val captured = self.eval_computed_index_arg(arg_t.value, ctx)?
                 a.push(captured.value)
                 um_pargs = self.copyout_replace_arg(um_pargs, args, um_i, captured.place)
@@ -1765,7 +1774,7 @@ impl InterpreterBackendImpl:
                             return Ok(backend_value_option_v1(None))
                         val popped = elements[elements.len() - 1]
                         self.write_back(receiver, backend_value_array_v1(elements.slice(0, elements.len() - 1)), ctx, span)?
-                        return Ok(backend_value_option_v1(Some(popped)))
+                        return Ok(interp_read_accessor(popped, ctx))
                     case "reverse":
                         var rev: [Value] = []
                         var ri = elements.len() - 1
@@ -1906,7 +1915,7 @@ impl InterpreterBackendImpl:
                             match a[0]:
                                 case Value.Int(idx):
                                     if idx >= 0 and idx < elements.len():
-                                        return Ok(backend_value_option_v1(Some(elements[idx])))
+                                        return Ok(interp_read_option(elements[idx]))
                                     return Ok(backend_value_option_v1(None))
                                 case _: ()
                     case "set":
@@ -2022,11 +2031,11 @@ impl InterpreterBackendImpl:
                     case "first":
                         if a.len() == 0:
                             ctx.env.mark_array_accessor("first")
-                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[0])))
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_accessor(elements[0], ctx))
                     case "last":
                         if a.len() == 0:
                             ctx.env.mark_array_accessor("last")
-                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: backend_value_option_v1(Some(elements[elements.len() - 1])))
+                            return Ok(if elements.len() == 0: backend_value_option_v1(None) else: interp_read_accessor(elements[elements.len() - 1], ctx))
                     case "count_of":
                         if a.len() == 1:
                             var cnt_i = 0
@@ -2172,7 +2181,7 @@ impl InterpreterBackendImpl:
                                 val hit: Value? = entries.get(gk.unwrap())
                                 if a.len() == 1:
                                     if hit.is_some():
-                                        return Ok(backend_value_option_v1(hit))
+                                        return Ok(interp_read_option(hit.unwrap()))
                                     return Ok(backend_value_option_v1(None))
                                 if hit.is_some():
                                     return Ok(hit.unwrap())
@@ -2501,7 +2510,11 @@ impl InterpreterBackendImpl:
                 if val nb = self.copyout_pin_place(fb, ctx):
                     return Some(interp_hir_expr_with_kind(e, HirExprKind.Field(nb, fname, fres)))
                 None
-            case _: None
+            case _:
+                if val opened = interp_opened_base(e):
+                    if val nu = self.copyout_pin_place(opened, ctx):
+                        return Some(interp_with_base(e, nu))
+                None
 
     fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """`e` with each call-computed index on its Field/Index chain (not a
@@ -2533,7 +2546,10 @@ impl InterpreterBackendImpl:
                 val nfb: HirExpr = self.copyout_prepin_place(pf_base, ctx)?
                 val fout: HirExpr = interp_hir_expr_with_kind(e, HirExprKind.Field(nfb, fname, fres))
                 Ok(fout)
-            case _: Ok(e)
+            case _:
+                if val opened = interp_opened_base(e):
+                    return Ok(interp_with_base(e, self.copyout_prepin_place(opened, ctx)?))
+                Ok(e)
 
     fn copyout_prepin_expr(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """A receiver place to evaluate in place of `e`: its call-computed
@@ -2599,7 +2615,10 @@ impl InterpreterBackendImpl:
                         return 0
                     cur = ib
                 case _:
-                    return 0
+                    if val opened = interp_opened_base(cur):
+                        cur = opened
+                    else:
+                        return 0
         0
 
     fn narrow_for_receiver(receiver: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Value:
@@ -2686,8 +2705,15 @@ impl InterpreterBackendImpl:
             case HirExprKind.Var(s): name = resolve_sym_name(s, ctx)
             case HirExprKind.Index(_, _):
                 return self.store_place(target, value, ctx, span)
-            case _: ()
+            case _:
+                if interp_opened_base(target).is_some():
+                    return self.store_place(target, value, ctx, span)
+                if val changed = interp_changed_base(target):
+                    if self.copyout_place_kind(changed, ctx) != 0 or interp_changed_base(changed).is_some():
+                        return self.write_back_place(changed, value, ctx, span)
         if name == "":
+            if interp_receiver_is_temporary(target.kind):
+                return Ok(())
             return Err(BackendError.not_implemented("mutating method on a non-variable receiver"))
         val binding: ResolvedBinding = ctx.env.resolve_binding(name)
         if val cur_v = binding.value:

@@ -199,8 +199,7 @@ impl SmfReaderMemory:
         val sec_entry_offset = self.sections_offset + sec_idx * section_entry_size
 
         # Validate section entry is within data bounds
-        val sec_entry_end = sec_entry_offset + section_entry_size
-        if sec_entry_end > self.data.len():
+        if sec_idx < 0 or sec_entry_offset > self.data.len() - section_entry_size:
             return Err("Section entry {sec_idx} out of bounds")
 
         # Read the section's file offset from the entry (bytes 8..16 within entry)
@@ -210,18 +209,14 @@ impl SmfReaderMemory:
         # Read the section's size from the entry (bytes 16..24 within entry)
         val sec_size = bytes_to_u64(self.data, sec_entry_offset + 16) as i64
 
-        # Calculate start and end within self.data
+        # Both ranges are compared without a sum: file values near 2^63 wrap.
+        if (symbol.offset < 0 or symbol.size < 0 or sec_size < 0 or
+                symbol.offset > sec_size - symbol.size):
+            return Err("Symbol {symbol.name} extends beyond section (offset={symbol.offset}, size={symbol.size}, section_size={sec_size})")
+        if sec_offset < 0 or sec_offset > self.data.len() - sec_size:
+            return Err("Section {sec_idx} extends beyond file (offset={sec_offset}, size={sec_size}, data_len={self.data.len()})")
         val start = sec_offset + symbol.offset
         val end = start + symbol.size
-
-        # Bounds check against section size
-        val sym_end_in_sec = symbol.offset + symbol.size
-        if sym_end_in_sec > sec_size:
-            return Err("Symbol {symbol.name} extends beyond section (offset={symbol.offset}, size={symbol.size}, section_size={sec_size})")
-
-        # Bounds check against data length
-        if end > self.data.len():
-            return Err("Symbol {symbol.name} data extends beyond file (end={end}, data_len={self.data.len()})")
 
         # Extract bytes
         var result: [u8] = []
@@ -305,8 +300,8 @@ impl SmfReaderMemory:
                 val sec_offset_raw = bytes_to_u64(self.data, entry_off + 8) as i64
                 val sec_offset = smf_payload_file_offset(self.header, sec_offset_raw)
                 val sec_size = bytes_to_u64(self.data, entry_off + 16) as i64
-                if (sec_size >= 4 and
-                    sec_offset + 4 <= self.data.len()):
+                if (sec_size >= 4 and sec_offset >= 0 and
+                    sec_offset <= self.data.len() - 4):
                     val b0 = self.data[sec_offset]
                     val b1 = self.data[sec_offset + 1]
                     val b2 = self.data[sec_offset + 2]
@@ -325,8 +320,7 @@ impl SmfReaderMemory:
             val entry_off = self.sections_offset + i * section_entry_size
             val entry_end = entry_off + section_entry_size
             if entry_end > self.data.len():
-                i = i + 1
-                continue
+                return Err("Section entry {i} out of bounds")
             val sec_type = self.data[entry_off] as i32
             if sec_type == 1:
                 val sec_offset_raw = bytes_to_u64(self.data, entry_off + 8) as i64
@@ -334,7 +328,7 @@ impl SmfReaderMemory:
                 val sec_size = bytes_to_u64(self.data, entry_off + 16) as i64
                 if sec_size < 4:
                     return Err("Code section too small for ELF object")
-                if sec_offset + sec_size > self.data.len():
+                if sec_offset < 0 or sec_offset > self.data.len() - sec_size:
                     return Err("Code section extends beyond SMF data")
                 val b0 = self.data[sec_offset]
                 val b1 = self.data[sec_offset + 1]
@@ -371,69 +365,70 @@ impl SmfReaderMemory:
         while i < section_count:
             val entry_off = self.sections_offset + i * section_entry_size
             val entry_end = entry_off + section_entry_size
-            if entry_end <= self.data.len():
-                val sec_type = self.data[entry_off] as i32
-                if sec_type == 5:
-                    val sec_offset_raw = bytes_to_u64(self.data, entry_off + 8) as i64
-                    val sec_offset = smf_payload_file_offset(self.header, sec_offset_raw)
-                    val sec_size = bytes_to_u64(self.data, entry_off + 16) as i64
-                    if sec_offset < 0 or sec_size < 0 or sec_offset + sec_size > self.data.len():
-                        return Err("Reloc section extends beyond data")
-                    if sec_size % reloc_entry_size != 0:
-                        return Err("Reloc section has a partial entry")
-                    val (major, minor) = self.header.version
-                    if major != 1 or minor < 1 or minor > SMF_VERSION_MINOR:
-                        return Err("Reloc section has unsupported SMF version")
-                    val entry_count = sec_size / reloc_entry_size
-                    var j = 0
-                    while j < entry_count:
-                        val e_off = sec_offset + j * reloc_entry_size
-                        val source_low = self.data[e_off + 13] as i64
-                        val source_high = self.data[e_off + 14] as i64
-                        val marker = self.data[e_off + 15] as i64
-                        var source_section: i64 = 0
-                        if minor == 1:
-                            if source_low != 0 or source_high != 0 or marker != 0:
-                                return Err("v1.1 Reloc reserved bytes are nonzero")
-                        elif minor == 2:
+            if entry_end > self.data.len():
+                return Err("Section entry {i} out of bounds")
+            val sec_type = self.data[entry_off] as i32
+            if sec_type == 5:
+                val sec_offset_raw = bytes_to_u64(self.data, entry_off + 8) as i64
+                val sec_offset = smf_payload_file_offset(self.header, sec_offset_raw)
+                val sec_size = bytes_to_u64(self.data, entry_off + 16) as i64
+                if sec_offset < 0 or sec_size < 0 or sec_offset > self.data.len() - sec_size:
+                    return Err("Reloc section extends beyond data")
+                if sec_size % reloc_entry_size != 0:
+                    return Err("Reloc section has a partial entry")
+                val (major, minor) = self.header.version
+                if major != 1 or minor < 1 or minor > SMF_VERSION_MINOR:
+                    return Err("Reloc section has unsupported SMF version")
+                val entry_count = sec_size / reloc_entry_size
+                var j = 0
+                while j < entry_count:
+                    val e_off = sec_offset + j * reloc_entry_size
+                    val source_low = self.data[e_off + 13] as i64
+                    val source_high = self.data[e_off + 14] as i64
+                    val marker = self.data[e_off + 15] as i64
+                    var source_section: i64 = 0
+                    if minor == 1:
+                        if source_low != 0 or source_high != 0 or marker != 0:
+                            return Err("v1.1 Reloc reserved bytes are nonzero")
+                    elif minor == 2:
+                        if marker != 0xA2:
+                            return Err("v1.2 Reloc source marker is invalid")
+                        source_section = source_low | (source_high << 8)
+                    else:
+                        # v1.3+: the header flag SMF_FLAG_SOURCE_RELOCS (0x80)
+                        # selects the entry form, so a corrupted marker is
+                        # still rejected rather than read as the plain form.
+                        if (self.data[self.header.header_offset + 8] as i64) & 0x80 != 0:
                             if marker != 0xA2:
-                                return Err("v1.2 Reloc source marker is invalid")
+                                return Err("v1.3 Reloc source marker is invalid")
                             source_section = source_low | (source_high << 8)
-                        else:
-                            # v1.3+: the header flag SMF_FLAG_SOURCE_RELOCS (0x80)
-                            # selects the entry form, so a corrupted marker is
-                            # still rejected rather than read as the plain form.
-                            if (self.data[self.header.header_offset + 8] as i64) & 0x80 != 0:
-                                if marker != 0xA2:
-                                    return Err("v1.3 Reloc source marker is invalid")
-                                source_section = source_low | (source_high << 8)
-                            elif source_low != 0 or source_high != 0 or marker != 0:
-                                return Err("v1.3 Reloc reserved bytes are nonzero")
-                        if source_section >= section_count:
-                            return Err("Reloc source section index is invalid")
-                        val source_entry = self.sections_offset + source_section * section_entry_size
-                        if source_entry < 0 or source_entry + section_entry_size > self.data.len():
-                            return Err("Reloc source section table entry is out of bounds")
-                        val source_kind = self.data[source_entry] as i64
-                        if source_kind != 1 and source_kind != 2 and source_kind != 3:
-                            return Err("Reloc source is not Code/Data/RoData")
-                        val reloc_type = self.data[e_off + 12] as i64
-                        if reloc_type < 1 or reloc_type > 5:
-                            return Err("Reloc type is unsupported")
-                        val source_size = bytes_to_u64(self.data, source_entry + 16) as i64
-                        val offset = bytes_to_u64(self.data, e_off) as i64
-                        val width = if reloc_type == 1: 8 else: 4
-                        if source_size < width or offset < 0 or offset > source_size - width:
-                            return Err("Reloc patch exceeds source section")
-                        relocs.push(SmfRelocEntry(
-                            offset: offset,
-                            symbol_index: bytes_to_u32(self.data, e_off + 8) as i64,
-                            reloc_type: reloc_type as i32,
-                            addend: bytes_to_u64(self.data, e_off + 16) as i64,
-                            source_section_index: source_section
-                        ))
-                        j = j + 1
-                    return Ok(relocs)
+                        elif source_low != 0 or source_high != 0 or marker != 0:
+                            return Err("v1.3 Reloc reserved bytes are nonzero")
+                    if source_section >= section_count:
+                        return Err("Reloc source section index is invalid")
+                    val source_entry = self.sections_offset + source_section * section_entry_size
+                    if source_entry < 0 or source_entry + section_entry_size > self.data.len():
+                        return Err("Reloc source section table entry is out of bounds")
+                    val source_kind = self.data[source_entry] as i64
+                    if source_kind != 1 and source_kind != 2 and source_kind != 3:
+                        return Err("Reloc source is not Code/Data/RoData")
+                    val reloc_type = self.data[e_off + 12] as i64
+                    if reloc_type < 1 or reloc_type > 5:
+                        return Err("Reloc type is unsupported")
+                    val source_size = bytes_to_u64(self.data, source_entry + 16) as i64
+                    val offset = bytes_to_u64(self.data, e_off) as i64
+                    val width = if reloc_type == 1: 8 else: 4
+                    if source_size < width or offset < 0 or offset > source_size - width:
+                        return Err("Reloc patch exceeds source section")
+                    relocs.push(SmfRelocEntry(
+                        offset: offset,
+                        symbol_index: bytes_to_u32(self.data, e_off + 8) as i64,
+                        reloc_type: reloc_type as i32,
+                        addend: bytes_to_u64(self.data, e_off + 16) as i64,
+                        source_section_index: source_section
+                    ))
+                    j = j + 1
+                return Ok(relocs)
             i = i + 1
         Ok(relocs)
 

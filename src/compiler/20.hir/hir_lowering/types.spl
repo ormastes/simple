@@ -139,6 +139,11 @@ class HirLowering:
     # by the `[E-OPT-CAST-001]` check; never a type.
     local_optional_call_init: Dict<i64, bool> = {}
     errors: [LoweringError]
+    # Warnings (`warning(..)`, the "[W-...]" codes) are kept apart from
+    # errors: a reader of `errors` sees failures only. Both stay, in the
+    # order they were reported, in the flat stream below, which is what the
+    # driver prints and counts from.
+    warnings: [LoweringError] = []
     # Flat diagnostic projections avoid reading a nested Span back out of an
     # array-of-struct element on the no-GC bootstrap ABI.
     diagnostic_messages: [text]
@@ -329,6 +334,9 @@ class HirLowering:
     # call that names arguments is put into parameter order in HIR
     # (nested_fn_named_call_v1), since neither lane sees names of a local.
     nested_fn_param_names: {i64: [text]}
+    # Locals bound to a placeholder callback (`val f = _1 + 1`): not a value
+    # for a place whose type is not a function (is_placeholder_callback).
+    placeholder_callback_symbols: {i64: bool}
     # Set of every enum-variant short name declared in this compilation
     # (populated up-front in module_lowering pre-scan, parallel to
     # struct_field_order_by_name). Used by lower_pattern to keep a bare
@@ -1024,6 +1032,7 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         class_method_return_types_by_name: empty_class_method_return_types,
         local_tuple_types: empty_local_tuple_types,
         nested_fn_param_names: {},
+        placeholder_callback_symbols: {},
         enum_variant_names: empty_enum_variant_names,
         enum_unit_pattern_names: empty_enum_unit_pattern_names,
         generic_enum_constructor_owners: {},
@@ -1193,10 +1202,11 @@ fn hirlowering_for_module_with_diagnostics(filename: text, module_surfaces: Modu
 # @allow(primitive_api) bare bool slot predicate shared by HIR lowering files
 pub fn hir_float_array_slot_v1(declared: HirType) -> bool:
     """A slot declared as f32 / f64 or as an array of them (also nested, a
-    slice, a tuple part, a dictionary value, or an optional of one)."""
+    slice, a tuple part, a dictionary value, or an optional or result of one)."""
     match declared.kind:
         case HirTypeKind.Float(_): true
         case HirTypeKind.Optional(inner): hir_float_array_slot_v1(inner)
+        case HirTypeKind.Result(ok_slot, err_slot): hir_float_array_slot_v1(ok_slot) or hir_float_array_slot_v1(err_slot)
         case HirTypeKind.Dict(_, dict_value): hir_float_array_slot_v1(dict_value)
         case HirTypeKind.Tuple(parts):
             for part in parts:
@@ -1255,17 +1265,15 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType, lowering: Hi
         case HirTypeKind.Float(_): hir_float_element_literal_v1(value, declared, lowering)
         case HirTypeKind.Optional(inner):
             # `Some([3])` / `Some(3)`: the payload is the value that enters.
-            match value.kind:
-                case HirExprKind.Call(callee, call_args, type_args):
-                    val wraps = match callee.kind:
-                        case HirExprKind.NamedVar(_, callee_name): callee_name == "Some"
-                        case _: false
-                    if wraps and call_args.len() == 1:
-                        val payload: HirCallArg = call_args[0]
-                        val entered = HirCallArg(has_name: payload.has_name, name: payload.name, value: hir_float_slot_literal_v1(payload.value, inner, lowering), span: payload.span)
-                        return HirExpr(kind: HirExprKind.Call(callee, [entered], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span)
-                case _: ()
+            if val entered = hir_float_wrapped_payload_v1(value, "Some", inner, lowering):
+                return entered
             hir_float_slot_literal_v1(value, inner, lowering)
+        case HirTypeKind.Result(ok_slot, err_slot):
+            if val entered_ok = hir_float_wrapped_payload_v1(value, "Ok", ok_slot, lowering):
+                return entered_ok
+            if val entered_err = hir_float_wrapped_payload_v1(value, "Err", err_slot, lowering):
+                return entered_err
+            value
         case HirTypeKind.Tuple(parts):
             match value.kind:
                 case HirExprKind.TupleLit(items):
@@ -1303,6 +1311,20 @@ pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType, lowering: Hi
                 case _: value
         case _: value
 
+fn hir_float_wrapped_payload_v1(value: HirExpr, wrapper: text, slot: HirType, lowering: HirLowering?) -> HirExpr?:
+    """`Some(3)`, `Ok(3)`, `Err(3)`: the payload enters `slot`. None for any other value."""
+    match value.kind:
+        case HirExprKind.Call(callee, call_args, type_args):
+            val wraps = match callee.kind:
+                case HirExprKind.NamedVar(_, callee_name): callee_name == wrapper
+                case _: false
+            if wraps and call_args.len() == 1:
+                val payload: HirCallArg = call_args[0]
+                val entered = HirCallArg(has_name: payload.has_name, name: payload.name, value: hir_float_slot_literal_v1(payload.value, slot, lowering), span: payload.span)
+                return Some(HirExpr(kind: HirExprKind.Call(callee, [entered], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span))
+        case _: ()
+    None
+
 fn hir_int_valued_v1(item: HirExpr, owner: HirLowering) -> bool:
     """`item` is known to be an integer: typed so, or `-x`, `x + y` and the
     like over integers. An untyped binding (unknown) is not."""
@@ -1317,7 +1339,7 @@ fn hir_int_valued_v1(item: HirExpr, owner: HirLowering) -> bool:
                 case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: hir_int_valued_v1(left, owner) and hir_int_valued_v1(right, owner)
                 case _: false
         case _:
-            val source = if item.has_type_: item.type_ else: owner.binding_kind_type(item.kind, item.span)
+            val source = if item.has_type_: item.type_ else: owner.binding_number_type_v1(item.kind, owner.binding_kind_type(item.kind, item.span), item.span)
             match source.kind:
                 case HirTypeKind.Int(_, _): true
                 case _: false
@@ -1600,6 +1622,8 @@ impl HirLowering:
     # The destination has already been resolved from a written declaration.
     # Do not infer a width from the literal or evaluate the expression.
     me validate_contextual_integer_slot(value: HirExpr, declared: HirType):
+        if self.refuse_placeholder_callback_slot(value, declared, "the declared type"):
+            return
         if not self.admits_contextual_integer_slot(declared):
             return
         match value.kind:
@@ -1687,11 +1711,15 @@ impl HirLowering:
         self.diagnostic_recovered = self.diagnostic_recovered.push(false)
 
     me record_recovered_diagnostic(message: text, span: Span, label: text):
-        self.errors = self.errors.push(LoweringError(
+        val record = LoweringError(
             message: message,
             span: span,
             kind: LoweringErrorKind.Recovered
-        ))
+        )
+        if label == "warning":
+            self.warnings = self.warnings.push(record)
+        else:
+            self.errors = self.errors.push(record)
         val rendered = "HIR lowering {label} in {self.module_filename}: {message}"
         self.diagnostic_messages = self.diagnostic_messages.push(rendered)
         self.diagnostic_recovered = self.diagnostic_recovered.push(true)
@@ -1699,14 +1727,17 @@ impl HirLowering:
     me recovered(message: text, span: Span):
         self.record_recovered_diagnostic(message, span, "error")
 
+    # Every new "[W-...]" message is reported through `warning`, never through
+    # `recovered`: only `warning` keeps the record out of `errors`, and a
+    # reader of `errors` takes each entry as a failure.
     me warning(message: text, span: Span):
         self.record_recovered_diagnostic(message, span, "warning")
 
     me promote_diagnostics_transient_owner() -> bool:
         # These parallel owners form one diagnostic record stream. Promote all
-        # three or fail closed; promoting only errors leaves scalar projections
+        # of them or fail closed; promoting only errors leaves scalar projections
         # dangling after the per-file lowering scope ends.
-        val errors_ok = _hir_diagnostic_promote_raw(self.errors)
+        val errors_ok = _hir_diagnostic_promote_raw(self.errors) and _hir_diagnostic_promote_raw(self.warnings)
         val messages_ok = _hir_diagnostic_promote_raw(self.diagnostic_messages)
         val recovered_ok = _hir_diagnostic_promote_raw(self.diagnostic_recovered)
         errors_ok and messages_ok and recovered_ok

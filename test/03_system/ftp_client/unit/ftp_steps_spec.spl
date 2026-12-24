@@ -1,0 +1,388 @@
+"""
+## Purpose and audience
+Purpose: RemoteFs in steps over FTP: no step waits for the server, every operation ends by itself, and a cancelled upload leaves the old file.
+Audience: engineers of RemoteSteps implementations (FTP lane L4, SFTP lane L8) and of the file explorer.
+The server is a script in the same thread; the real peers are in ftp_client_steps.shs.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/ftp/remote_fs_ftp.spl
+# @cover src/lib/nogc_async_mut/remote_fs/remote_steps.spl
+
+use std.spec.*
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_async_mut.ftp.remote_fs_ftp.{FtpRemoteFs}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, RemoteSteps}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use std.nogc_async_mut.remote_fs.remote_steps.{remote_nap}
+use test.03_system.ftp_client.unit.cancel_table.{cancel_everywhere, cancel_operations}
+use test.03_system.ftp_client.unit.fake_ftp_server.{FakeFtp}
+
+val BUDGET_MS: i64 = 10
+# A step that waits for the server takes seconds here; a busy host takes less.
+val LONGEST_MS: i64 = 700
+
+struct Run:
+    state: text
+    longest_ms: i64
+    took_ms: i64
+
+fn state_name(state: RemoteStep) -> text:
+    match state:
+        case RemoteStep.Pending: "pending"
+        case RemoteStep.Done: "done"
+        case RemoteStep.Failed: "failed"
+
+# Steps while the server works, until the operation is over or `limit_ms` passed.
+fn drive(steps: RemoteSteps, server: FakeFtp, handle: i64, limit_ms: i64) -> Run:
+    val started = time_now_monotonic_ms()
+    var state = "pending"
+    var longest = 0
+    while state == "pending" and time_now_monotonic_ms() - started < limit_ms:
+        val before = time_now_monotonic_ms()
+        state = state_name(steps.step(handle, BUDGET_MS))
+        val took = time_now_monotonic_ms() - before
+        longest = if took > longest: took else: longest
+        server.serve()
+    Run(state: state, longest_ms: longest, took_ms: time_now_monotonic_ms() - started)
+
+fn outcome(result: Result<(), FsError>) -> i64:
+    match result:
+        case Ok(_): 0
+        case Err(error):
+            match error:
+                case FsError.Transient(code): code.to_i64()       # errno_of makes EAGAIN of it
+                case _: errno_of(error)
+
+fn logged_in(server: FakeFtp, timeout_ms: i64) -> FtpRemoteFs:
+    val fs = FtpRemoteFs.connecting(server.addr(), timeout_ms)
+    val handle = fs.begin_connect("u", "p").unwrap()
+    expect("{drive(fs.steps(), server, handle, 20000).state} {fs.last_error()}").to_equal("done ")
+    fs
+
+# An upload over /kept that has sent its bytes.
+fn sent_replacement(fs: FtpRemoteFs, server: FakeFtp) -> i64:
+    val steps = fs.steps()
+    val opening = steps.begin_write_begin("/kept", 0, true).unwrap()
+    expect(drive(steps, server, opening, 20000).state).to_equal("done")
+    val transfer = steps.result_write_begin(opening).unwrap()
+    val sending = steps.begin_write_chunk(transfer, "new".bytes()).unwrap()
+    expect(drive(steps, server, sending, 20000).state).to_equal("done")
+    transfer
+
+describe "a server that accepts and never answers":
+    it "holds no step of connecting, which ends with a timeout":
+        val server = FakeFtp.new()
+        server.silent = true
+        val fs = FtpRemoteFs.connecting(server.addr(), 2000)
+        val handle = fs.begin_connect("u", "p").unwrap()
+        val run = drive(fs.steps(), server, handle, 20000)
+        expect(run.state).to_equal("failed")
+        expect(run.longest_ms).to_be_less_than(LONGEST_MS)
+        expect(run.took_ms).to_be_greater_than(1900)
+        val steps = fs.steps()
+        val ended = steps.result(handle)
+        expect(outcome(ended)).to_equal(110)
+        # Not the number of a refusal such as 421.
+        expect(errno_of(ended.unwrap_err())).to_equal(110)
+        expect(errno_of(FsError.Transient(code: 421))).to_equal(11)
+        expect(fs.last_error()).to_contain("no answer after 2 s")
+        expect(fs.is_connected()).to_equal(false)
+
+    it "holds no step of a listing, which ends at the deadline of the operation":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 2000)
+        fs.operation_ms = 300
+        server.silent = true
+        val steps = fs.steps()
+        val handle = steps.begin_list("/").unwrap()
+        val run = drive(steps, server, handle, 20000)
+        expect(run.state).to_equal("failed")
+        expect(run.longest_ms).to_be_less_than(LONGEST_MS)
+        expect(run.took_ms).to_be_greater_than(290)
+        expect(run.took_ms).to_be_less_than(6000)
+        expect(outcome(fs.steps().result(handle))).to_equal(110)
+
+    it "does not hold close()":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        server.silent = true
+        val before = time_now_monotonic_ms()
+        fs.close()
+        expect(time_now_monotonic_ms() - before).to_be_less_than(LONGEST_MS)
+        expect(fs.is_connected()).to_equal(false)
+        server.silent = false
+        server.serve()
+        expect(server.seen[server.seen.len() - 1]).to_equal("QUIT")
+
+describe "operations in steps":
+    it "list, read and stat while the caller does other work":
+        val server = FakeFtp.new()
+        val steps = logged_in(server, 5000).steps()
+        val listing = steps.begin_list("/").unwrap()
+        expect(drive(steps, server, listing, 20000).state).to_equal("done")
+        expect(steps.result_list(listing).unwrap().entries[0].name).to_equal("kept")
+        val reading = steps.begin_read_range("/kept", 0, 100).unwrap()
+        expect(drive(steps, server, reading, 20000).state).to_equal("done")
+        expect(bytes_to_text(steps.result_read_range(reading).unwrap())).to_equal("old content")
+        # The download is still open: the next operation gives it up first.
+        val asking = steps.begin_stat("/kept").unwrap()
+        expect(drive(steps, server, asking, 20000).state).to_equal("done")
+        expect(steps.result_stat(asking).unwrap().size.to_i64()).to_equal(11)
+
+    it "refuse a second operation, old handles and other results":
+        val server = FakeFtp.new()
+        val steps = logged_in(server, 5000).steps()
+        val first = steps.begin_stat("/kept").unwrap()
+        expect(outcome(steps.result(first))).to_equal(errno_of(FsError.Busy))
+        val second_begun = steps.begin_list("/")
+        expect(errno_of(second_begun.unwrap_err())).to_equal(errno_of(FsError.Busy))
+        expect(state_name(steps.step(first + 1, 0))).to_equal("failed")
+        expect(drive(steps, server, first, 20000).state).to_equal("done")
+        val second = steps.begin_mkdir("/dir").unwrap()
+        expect(drive(steps, server, second, 20000).state).to_equal("done")
+        expect(outcome(steps.result(first))).to_equal(errno_of(FsError.StaleHandle))
+        expect(steps.result_stat(second).is_err()).to_equal(true)
+
+    it "replace a file":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val transfer = sent_replacement(fs, server)
+        expect(server.files()).to_contain("/kept=11")
+        val steps = fs.steps()
+        val ending = steps.begin_write_end(transfer, true).unwrap()
+        expect(drive(steps, server, ending, 20000).state).to_equal("done")
+        expect(server.files()).to_equal("/kept=3")
+
+describe "cancel":
+    it "ends a listing and keeps the connection":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val steps = fs.steps()
+        val handle = steps.begin_list("/").unwrap()
+        steps.step(handle, 0)
+        steps.cancel(handle)
+        expect(drive(steps, server, handle, 20000).state).to_equal("failed")
+        expect(outcome(steps.result(handle))).to_equal(errno_of(FsError.Interrupted))
+        expect(fs.is_connected()).to_equal(true)
+        val again = steps.begin_list("/").unwrap()
+        expect(drive(steps, server, again, 20000).state).to_equal("done")
+
+    it "in the middle of a replacement leaves the old file and nothing else":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val steps = fs.steps()
+        val transfer = sent_replacement(fs, server)
+        server.slow = true
+        val sending = steps.begin_write_chunk(transfer, [65u8; 9000000]).unwrap()
+        expect(drive(steps, server, sending, 300).state).to_equal("pending")
+        steps.cancel(sending)
+        val run = drive(steps, server, sending, 20000)
+        expect(run.state).to_equal("failed")
+        expect(run.longest_ms).to_be_less_than(LONGEST_MS)
+        expect(outcome(steps.result(sending))).to_equal(errno_of(FsError.Interrupted))
+        expect("{server.files()} {fs.last_error()}").to_equal("/kept=11 cancelled")
+        expect(fs.is_connected()).to_equal(true)
+        expect(steps.begin_write_end(transfer, true).is_err()).to_equal(true)
+
+    it "between the two halves of the final rename leaves the old file and nothing else":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val steps = fs.steps()
+        val transfer = sent_replacement(fs, server)
+        val ending = steps.begin_write_end(transfer, true).unwrap()
+        while not server.renaming:
+            steps.step(ending, 0)
+            server.serve()
+        steps.step(ending, 0)                 # reads the answer to RNFR
+        expect(server.saw("RNTO")).to_equal(false)
+        steps.cancel(ending)
+        expect(drive(steps, server, ending, 20000).state).to_equal("failed")
+        expect("{server.files()} {fs.is_connected()} {fs.last_error()}").to_equal("/kept=11 true cancelled")
+
+    it "gives up on a server that no longer answers, and says what may remain":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 20000)
+        val steps = fs.steps()
+        val transfer = sent_replacement(fs, server)
+        server.keeps_final = true
+        val ending = steps.begin_write_end(transfer, true).unwrap()
+        expect(drive(steps, server, ending, 200).state).to_equal("pending")
+        steps.cancel(ending)
+        val run = drive(steps, server, ending, 20000)
+        expect(run.state).to_equal("failed")
+        expect(run.took_ms).to_be_less_than(6000)
+        expect(server.files()).to_contain("/kept=11")
+        expect(fs.is_connected()).to_equal(false)
+        expect(fs.last_error()).to_contain("may remain")
+
+    # The third mode, a server that goes silent, takes two seconds for each
+    # line: ftp_client_steps.shs runs it, compiled.
+    it "after every sent line of every operation leaves a right or a closed connection":
+        for operation in cancel_operations():
+            expect(cancel_everywhere(operation, "line").join("; ")).to_equal("{operation}: all right")
+
+    it "after every step of every operation leaves a right or a closed connection":
+        for operation in cancel_operations():
+            expect(cancel_everywhere(operation, "step").join("; ")).to_equal("{operation}: all right")
+
+    it "before the first step sends nothing":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val sent = server.seen.len()
+        val handle = fs.begin_remove("/kept", false).unwrap()
+        fs.cancel(handle)
+        expect(drive(fs.steps(), server, handle, 20000).state).to_equal("failed")
+        server.serve()
+        expect(server.seen.len()).to_equal(sent)
+        expect("{server.files()} {fs.is_connected()} {fs.last_error()}").to_equal("/kept=11 true cancelled")
+
+    it "of a sent command that is answered says that it was too late":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val handle = begin_unanswered_remove(fs, server)
+        fs.cancel(handle)
+        server.hold_at = -1
+        expect(drive(fs.steps(), server, handle, 20000).state).to_equal("failed")
+        expect(outcome(fs.result(handle))).to_equal(errno_of(FsError.Interrupted))
+        expect("{server.files()} {fs.is_connected()}").to_equal(" true")
+        expect(fs.last_error()).to_contain("too late")
+
+    it "of a sent command without an answer says that nobody knows":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val handle = begin_unanswered_remove(fs, server)
+        fs.cancel(handle)
+        expect(drive(fs.steps(), server, handle, 20000).state).to_equal("failed")
+        expect(fs.is_connected()).to_equal(false)
+        expect(fs.last_error()).to_contain("unknown whether it happened")
+
+    it "of an unanswered upload command says what may remain":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val handle = fs.begin_write_begin("/new", 0, true).unwrap()
+        while not server.saw("EPSV"):
+            fs.step(handle, 0)
+            server.serve()
+        server.hold_at = server.seen.len()
+        while not server.saw("STOR"):
+            fs.step(handle, 0)
+            server.serve()
+        fs.cancel(handle)
+        expect(drive(fs.steps(), server, handle, 20000).state).to_equal("failed")
+        expect(fs.is_connected()).to_equal(false)
+        expect(fs.last_error()).to_contain("/new may remain")
+
+# A sent DELE that the server has not answered.
+fn begin_unanswered_remove(fs: FtpRemoteFs, server: FakeFtp) -> i64:
+    server.hold_at = server.seen.len()
+    val handle = fs.begin_remove("/kept", false).unwrap()
+    while not server.saw("DELE"):
+        fs.step(handle, 0)
+        server.serve()
+    handle
+
+describe "connecting":
+    it "takes one announcement of a later greeting, also one without a text":
+        val server = FakeFtp.new()
+        server.greeting = "120 \r\n120 "
+        val fs = FtpRemoteFs.connecting(server.addr(), 2000)
+        val handle = fs.begin_connect("u", "p").unwrap()
+        expect(drive(fs.steps(), server, handle, 20000).state).to_equal("failed")
+        expect(outcome(fs.result(handle))).to_equal(errno_of(FsError.Corrupt))
+
+    it "has one deadline together with the login":
+        val server = FakeFtp.new()
+        server.delay_ms = 500                 # each answer is in time, all of them are not
+        val fs = FtpRemoteFs.connecting(server.addr(), 600)
+        fs.operation_ms = 60000
+        val handle = fs.begin_connect("u", "p").unwrap()
+        val run = drive(fs.steps(), server, handle, 20000)
+        expect(run.state).to_equal("failed")
+        expect(run.took_ms).to_be_less_than(5000)
+        expect(outcome(fs.result(handle))).to_equal(110)
+        expect(fs.is_connected()).to_equal(false)
+
+    it "closes a connection whose login was refused, and can begin again":
+        val server = FakeFtp.new()
+        server.pass_reply = "530 no"
+        val fs = FtpRemoteFs.connecting(server.addr(), 5000)
+        val refused = fs.begin_connect("u", "p").unwrap()
+        expect(drive(fs.steps(), server, refused, 20000).state).to_equal("failed")
+        expect(outcome(fs.result(refused))).to_equal(errno_of(FsError.Permission))
+        expect(fs.is_connected()).to_equal(false)
+        server.pass_reply = ""
+        server.serve()
+        val again = fs.begin_connect("u", "p").unwrap()
+        expect(drive(fs.steps(), server, again, 20000).state).to_equal("done")
+
+    it "keeps the password out of every error":
+        for echo in ["500 what is PASS secret", "421 PASS secret", "230 in\r\n500 PASS secret", "PASS secret", "530-PASS secret\r\n530 PASS secret"]:
+            val server = FakeFtp.new()
+            server.pass_reply = echo
+            val fs = FtpRemoteFs.connecting(server.addr(), 1000)
+            val handle = fs.begin_connect("u", "secret").unwrap()
+            expect(drive(fs.steps(), server, handle, 20000).state).to_equal("failed")
+            expect(server.saw("PASS secret")).to_equal(true)
+            expect(fs.last_error() != "").to_equal(true)
+            expect("{fs.last_error()}{fs.client.control._argument}".contains("secret")).to_equal(false)
+
+describe "a read":
+    it "from the start is whole after a refused read from the middle":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        server.retr_reply = "550 not now"
+        val refused = fs.begin_read_range("/kept", 4, 100).unwrap()
+        expect(drive(fs.steps(), server, refused, 20000).state).to_equal("failed")
+        expect(fs.last_error()).to_contain("550 not now")
+        expect(server.saw("REST 4")).to_equal(true)
+        server.retr_reply = ""
+        val reading = fs.begin_read_range("/kept", 0, 100).unwrap()
+        expect(drive(fs.steps(), server, reading, 20000).state).to_equal("done")
+        expect(bytes_to_text(fs.result_read_range(reading).unwrap())).to_equal("old content")
+
+    it "is no complete file when the connection has ended meanwhile":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val reading = fs.begin_read_range("/kept", 0, 100).unwrap()
+        expect(drive(fs.steps(), server, reading, 20000).state).to_equal("done")
+        fs.close()
+        expect(fs.result_read_range(reading).is_err()).to_equal(true)
+
+    it "belongs to its connection":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 5000)
+        val other_server = FakeFtp.new()
+        val other = logged_in(other_server, 5000)
+        val old = fs.begin_read_range("/kept", 0, 100).unwrap()
+        expect(drive(fs.steps(), server, old, 20000).state).to_equal("done")
+        val reading = other.begin_read_range("/kept", 0, 100).unwrap()
+        expect(drive(other.steps(), other_server, reading, 20000).state).to_equal("done")
+        expect(outcome(result_of(other, old))).to_equal(errno_of(FsError.StaleHandle))
+        fs.close()
+        server.serve()
+        val connecting = fs.begin_connect("u", "p").unwrap()
+        expect(drive(fs.steps(), server, connecting, 20000).state).to_equal("done")
+        val again = fs.begin_read_range("/kept", 0, 100).unwrap()
+        expect(again > old + 1000).to_equal(true)
+
+    it "may be taken long after it was done":
+        val server = FakeFtp.new()
+        val fs = logged_in(server, 300)
+        val first = fs.begin_read_range("/kept", 0, 4).unwrap()
+        expect(drive(fs.steps(), server, first, 20000).state).to_equal("done")
+        expect(bytes_to_text(fs.result_read_range(first).unwrap())).to_equal("old ")
+        val reading = fs.begin_read_range("/kept", 4, 100).unwrap()
+        expect(drive(fs.steps(), server, reading, 20000).state).to_equal("done")
+        val until = time_now_monotonic_ms() + 700
+        while time_now_monotonic_ms() < until:
+            remote_nap(200)
+        expect(bytes_to_text(fs.result_read_range(reading).unwrap())).to_equal("content")
+        val ending = fs.begin_read_range("/kept", 11, 100).unwrap()
+        expect(drive(fs.steps(), server, ending, 20000).state).to_equal("done")
+        expect(fs.result_read_range(ending).unwrap().len()).to_equal(0)
+
+fn result_of(fs: FtpRemoteFs, handle: i64) -> Result<(), FsError>:
+    match fs.result_read_range(handle):
+        case Ok(_): Ok(())
+        case Err(error): Err(error)

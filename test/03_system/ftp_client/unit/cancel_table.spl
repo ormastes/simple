@@ -1,0 +1,188 @@
+# Cancel at every point of every operation of FtpRemoteFs, against the scripted
+# server. Whatever the point was: the operation fails as interrupted, only the
+# clean-up of an upload is still sent, a change on the server is told, and the
+# next read of a known file is right or the connection is closed; a new one
+# then reads it right. Used by ftp_steps_spec and, compiled, by
+# ftp_conformance_main.
+
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_async_mut.ftp.remote_fs_ftp.{FtpRemoteFs}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, remote_nap}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use .fake_ftp_server.{FakeFtp}
+
+val _LIMIT_MS: i64 = 20000
+val _MOST_POINTS: i64 = 200
+
+pub fn cancel_operations() -> [text]:
+    [
+        "connect", "list", "stat", "read", "read inside", "open new", "open replace", "open append", "open patch", "write",
+        "commit new", "commit replace", "drop", "mkdir", "remove", "rename", "rmdir",
+        "old connect", "old list", "old stat", "old read", "old commit replace"
+    ]
+
+# "old ..." is a server without EPSV, MLST and REST: PASV, LIST, and CWD, SIZE
+# and MDTM for a stat.
+val _OLD_OFFERS: text = " SIZE\r\n MDTM\r\n UTF8"
+
+fn is_pending(state: RemoteStep) -> bool:
+    match state:
+        case RemoteStep.Pending: true
+        case _: false
+
+# Steps to the end; "" when that was good.
+fn finish(fs: FtpRemoteFs, server: FakeFtp, begun: Result<i64, FsError>) -> text:
+    if begun.is_err():
+        return "did not begin: {fs.last_error()}"
+    val handle = begun.unwrap()
+    val until = time_now_monotonic_ms() + _LIMIT_MS
+    while is_pending(fs.step(handle, 5)):
+        server.serve()
+        if time_now_monotonic_ms() > until:
+            return "never ended"
+    if fs.result(handle).is_ok(): "" else: "failed: {fs.last_error()}"
+
+fn begin_upload(fs: FtpRemoteFs, path: text, offset: i64) -> Result<i64, FsError>:
+    fs.begin_write_begin(path, offset, offset == 0)
+
+# An upload with its bytes sent.
+fn sent_upload(fs: FtpRemoteFs, server: FakeFtp, path: text) -> Result<i64, FsError>:
+    val transfer = begin_upload(fs, path, 0)?
+    val opened = finish(fs, server, Ok(transfer))
+    val sent = finish(fs, server, fs.begin_write_chunk(transfer, "new".bytes()))
+    if opened != "" or sent != "":
+        return Err(FsError.InvalidArg)
+    Ok(transfer)
+
+fn begin_operation(name: text, fs: FtpRemoteFs, server: FakeFtp) -> Result<i64, FsError>:
+    match name:
+        case "connect": fs.begin_connect("u", "p")
+        case "list": fs.begin_list("/")
+        case "stat": fs.begin_stat("/kept")
+        case "read": fs.begin_read_range("/kept", 0, 4)
+        case "read inside": fs.begin_read_range("/kept", 4, 4)
+        case "open new": begin_upload(fs, "/new", 0)
+        case "open replace": begin_upload(fs, "/kept", 0)
+        case "open append": begin_upload(fs, "/kept", 11)
+        case "open patch": begin_upload(fs, "/kept", 4)
+        case "write":
+            val transfer = sent_upload(fs, server, "/kept")?
+            fs.begin_write_chunk(transfer, "more".bytes())
+        case "commit new":
+            val transfer = sent_upload(fs, server, "/new")?
+            fs.begin_write_end(transfer, true)
+        case "commit replace":
+            val transfer = sent_upload(fs, server, "/kept")?
+            fs.begin_write_end(transfer, true)
+        case "drop":
+            val transfer = sent_upload(fs, server, "/kept")?
+            fs.begin_write_end(transfer, false)
+        case "mkdir": fs.begin_mkdir("/dir")
+        case "rmdir":
+            server.put("/dir", 0)
+            fs.begin_remove("/dir", true)
+        case "remove": fs.begin_remove("/kept", false)
+        case _: fs.begin_rename("/kept", "/moved")
+
+fn read_known(fs: FtpRemoteFs, server: FakeFtp) -> text:
+    var out = ""
+    var more = true
+    while more:
+        val begun = fs.begin_read_range("/known", out.len(), 4)
+        val why = finish(fs, server, begun)
+        if why != "":
+            return why
+        match fs.result_read_range(begun.unwrap()):
+            case Err(_): return "no bytes: {fs.last_error()}"
+            case Ok(part):
+                out = out + bytes_to_text(part)
+                more = part.len() > 0
+    out
+
+fn is_clean_up(operation: text, line: text) -> bool:
+    val uploads = operation.starts_with("open") or operation.starts_with("commit") or operation == "write" or operation == "drop"
+    val asks = line.starts_with("SIZE /kept") or line.starts_with("MLST /kept")
+    uploads and (line == "ABOR" or line.starts_with("DELE /ft") or line == "DELE /new" or line.starts_with("RNTO /ft") or asks)
+
+fn tells_change(said: text) -> bool:
+    said.contains("unknown whether it happened") or said.contains("too late") or said.contains("may remain") or said.contains("stays in")
+
+pub fn cancel_at(name: text, mode: text, point: i64) -> text:
+    """Cancel the operation `name` when it has sent its `point`-th line, which is
+    answered after that (mode "line") or never ("silent"), or after `point`
+    steps ("step"). "" when all is right, "over" when the
+    operation has ended before that."""
+    val operation = if name.starts_with("old "): name.substring(4, name.len()) else: name
+    val server = FakeFtp.new()
+    if operation != name:
+        server.offers = _OLD_OFFERS
+    server.put("/known", 11)
+    val fs = FtpRemoteFs.connecting(server.addr(), 5000)
+    if operation != "connect":
+        val why = finish(fs, server, fs.begin_connect("u", "p"))
+        if why != "":
+            return why
+    val begun = begin_operation(operation, fs, server)
+    if begun.is_err():
+        return "did not begin: {fs.last_error()}"
+    val handle = begun.unwrap()
+    val files = server.files()
+    val first = server.seen.len()
+    val by_lines = mode != "step"
+    if by_lines:
+        server.hold_at = first + point - 1
+    var steps = 0
+    var there = not by_lines and point == 0
+    while not there:
+        if not is_pending(fs.step(handle, 0)):
+            if server.unknown != "":
+                return "ended by itself: the scripted server does not know {server.unknown}"
+            return if fs.result(handle).is_ok(): "over" else: "ended by itself: {fs.last_error()}"
+        server.serve()
+        steps = steps + 1
+        remote_nap(0)                         # compiled code would take hundreds of steps in the same place
+        there = if by_lines: server.seen.len() >= first + point else: steps >= point
+    val sent = server.seen.len()
+    fs.cancel(handle)
+    server.hold_at = -1
+    server.silent = mode == "silent"
+    finish(fs, server, Ok(handle))
+    server.silent = false
+    val said = fs.last_error()
+    match fs.result(handle):
+        case Ok(_): return "done after a cancel"
+        case Err(error):
+            if errno_of(error) != errno_of(FsError.Interrupted):
+                return "errno {errno_of(error)}: {said}"
+    server.serve()
+    for line in server.seen[sent:server.seen.len()]:
+        if not is_clean_up(operation, line):
+            return "sent after the cancel: {line}"
+    if server.files() != files and not tells_change(said):
+        return "{files} became {server.files()}, and the client says: {said}"
+    if operation == "connect" and fs.is_connected():
+        return "half a login counts as a connection"
+    if not fs.is_connected():
+        server.serve()                        # sees the end
+        val why = finish(fs, server, fs.begin_connect("u", "p"))
+        if why != "":
+            return "no new connection: {why}"
+    val seen = read_known(fs, server)
+    if seen == "old content": "" else: "the next read gives <{seen}>"
+
+pub fn cancel_everywhere(operation: text, mode: text) -> [text]:
+    """"<operation>: all right", or one line for each point that went wrong.
+    No line at all means that there was no point to cancel at, which only a
+    write may have: it sends no line."""
+    var bad: [text] = []
+    for point in (if mode == "step": 0 else: 1).._MOST_POINTS:
+        val why = cancel_at(operation, mode, point)
+        if why == "over":
+            print "cancel table: {operation} by {mode} is over before point {point}"
+            return if bad.len() == 0 and (point > 1 or operation == "write"): ["{operation}: all right"] else: bad
+        if why != "":
+            bad.push("{operation}, {mode} {point}: {why}")
+        if why.starts_with("ended by itself"):
+            return bad
+    ["{operation}: has no end"]

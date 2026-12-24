@@ -1,0 +1,120 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_mir_physical_owners.spl 0%
+# @cover src/compiler/80.driver/driver_hir_recovery.spl 0%
+"""
+# A selected composition overlay has one MIR ledger row in every unit
+
+**Category:** Compiler / driver
+**Bug:** doc/08_tracking/bug/mir_ledger_inventory_refused_selected_overlay_row_2026-12-24.md
+
+## Purpose and Audience
+
+A selected composition overlay is lowered under the name of the module it
+stands in for (eb3708cdb75), so its HirModule.name no longer folds to its row
+path. A per-file unit that held its HIR named the row after the module, every
+other unit after the path, and the must-match ledger inventory refused the
+first unit that held it (CI run 51473090368, unit m14).
+
+## Expected Outcome
+
+Every unit of a scoped pool names a row by its path, held or not, in either
+publication order. The MIR module name, and so the symbols, stay the selected
+module's. Terminals are published under the ledger row. Outside a scoped unit
+nothing changes. A refusal names the first differing row.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{env_set, dir_create_all, dir_remove_all, getpid}
+use compiler.driver.driver_mir_physical_owners.{driver_mir_schedule_name_v1}
+use compiler.driver.driver_entry_closure_core.{driver_module_owner_filename_v1}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_claim_v1, native_mir_shard_publish_batch_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory,
+    hir_shard_recovery_inventory_refusal_v1, hir_shard_recovery_row_terminal_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+
+val K1_PATH = "src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl"
+val K1_MODULE = "compiler.driver.bootstrap_k1_selected"
+val K1_ROW = "compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected"
+val SLIM_PATH = "src/compositions/core_host_slim/app/build/cli_entry.spl"
+val SLIM_MODULE = "app.build.cli_entry"
+val SLIM_ROW = "compositions.core_host_slim.app.build.cli_entry"
+val PLAIN_PATH = "src/compiler/80.driver/driver_types.spl"
+
+fn fresh_ledger(tag: text) -> text:
+    val dir = "build/test_tmp/mir_ledger_overlay_{tag}_{getpid()}"
+    val _removed = dir_remove_all(dir)
+    val _created = dir_create_all(dir)
+    dir
+
+# The schedule of one scoped unit: `held[i]` says whether it holds row i's HIR.
+# A held row passes the name its HIR carries, as the driver does.
+fn unit_schedule(held: [bool]) -> [text]:
+    val paths = [K1_PATH, PLAIN_PATH, SLIM_PATH]
+    val hir_names = [K1_MODULE, PLAIN_PATH, SLIM_MODULE]
+    var rows: [text] = []
+    var index = 0
+    while index < paths.len():
+        rows = rows.push(driver_mir_schedule_name_v1(true, held[index],
+            if held[index]: hir_names[index] else: "", hir_names[index], paths[index]))
+        index = index + 1
+    rows
+
+describe "MIR ledger row of a selected composition overlay":
+    it "names the row by its path whether or not the unit holds the HIR":
+        expect(driver_mir_schedule_name_v1(true, true, K1_MODULE, K1_MODULE, K1_PATH)).to_equal(K1_ROW)
+        expect(driver_mir_schedule_name_v1(true, false, "", K1_MODULE, K1_PATH)).to_equal(K1_ROW)
+        expect(driver_mir_schedule_name_v1(true, true, SLIM_MODULE, SLIM_MODULE, SLIM_PATH)).to_equal(SLIM_ROW)
+        expect(driver_mir_schedule_name_v1(true, false, "", SLIM_MODULE, SLIM_PATH)).to_equal(SLIM_ROW)
+
+    it "accepts the inventory of a unit that holds the overlays after one that does not":
+        val queue = fresh_ledger("without_first")
+        expect(hir_shard_recovery_inventory(queue, "src-id", unit_schedule([false, true, false]))).to_equal(true)
+        expect(hir_shard_recovery_inventory(queue, "src-id", unit_schedule([true, false, true]))).to_equal(true)
+        val _cleanup = dir_remove_all(queue)
+
+    it "accepts the inventory of a unit that holds no overlay after one that holds both":
+        val queue = fresh_ledger("with_first")
+        expect(hir_shard_recovery_inventory(queue, "src-id", unit_schedule([true, true, true]))).to_equal(true)
+        expect(hir_shard_recovery_inventory(queue, "src-id", unit_schedule([false, false, false]))).to_equal(true)
+        expect(hir_shard_recovery_inventory(queue, "src-id", unit_schedule([true, false, false]))).to_equal(true)
+        val _cleanup = dir_remove_all(queue)
+
+    it "keeps the selected module as MIR module name and declaration owner":
+        expect(driver_module_owner_filename_v1(K1_MODULE, K1_PATH)).to_equal(K1_MODULE)
+        expect(mir_layout_canonical_module_name(K1_MODULE)).to_equal(K1_MODULE)
+        expect(driver_mir_schedule_name_v1(false, true, K1_MODULE, K1_MODULE, K1_PATH)).to_equal(K1_MODULE)
+        expect(driver_mir_schedule_name_v1(false, false, "", K1_MODULE, K1_PATH)).to_equal(K1_MODULE)
+
+    it "publishes the terminal of a claimed overlay under its ledger row":
+        val queue = fresh_ledger("publish")
+        val saved_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
+        val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", "0/1@0")
+        expect(hir_shard_recovery_inventory(queue, "src-id", [K1_ROW, "mod.plain"])).to_equal(true)
+        expect(native_mir_shard_claim_v1(queue, K1_ROW, "src-id")).to_equal(1)
+        expect(native_mir_shard_claim_v1(queue, "mod.plain", "src-id")).to_equal(1)
+        val labels: Dict<text, text> = {}
+        val objects: Dict<text, text> = {}
+        val counts: Dict<text, i64> = {}
+        val capsules: Dict<text, text> = {}
+        val ledger_names: Dict<text, text> = {K1_MODULE: K1_ROW}
+        # The worker's claims and batch are MIR module names.
+        expect(native_mir_shard_publish_batch_v1(queue, [K1_MODULE, "mod.plain"], [K1_MODULE, "mod.plain"],
+            labels, objects, counts, counts, capsules, [], true, ledger_names)).to_equal(2)
+        expect(hir_shard_recovery_row_terminal_v1(queue, K1_ROW)).to_equal(true)
+        expect(hir_shard_recovery_row_terminal_v1(queue, "mod.plain")).to_equal(true)
+        expect(hir_shard_recovery_row_terminal_v1(queue, K1_MODULE)).to_equal(false)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", saved_owner)
+        val _cleanup = dir_remove_all(queue)
+
+    it "names the first differing row of a refused inventory":
+        val queue = fresh_ledger("refusal")
+        expect(hir_shard_recovery_inventory(queue, "src-id", [K1_ROW, "mod.plain"])).to_equal(true)
+        expect(hir_shard_recovery_inventory(queue, "src-id", [K1_MODULE, "mod.plain"])).to_equal(false)
+        expect(hir_shard_recovery_inventory_refusal_v1(queue, "src-id", [K1_MODULE, "mod.plain"])).to_equal(
+            "row 0 differs: published={K1_ROW} worker={K1_MODULE}")
+        expect(hir_shard_recovery_inventory_refusal_v1(queue, "other-id", [K1_ROW, "mod.plain"])).to_equal(
+            "closure identity differs: published=src-id worker=other-id")
+        expect(hir_shard_recovery_inventory_refusal_v1("{queue}/absent", "src-id", [K1_ROW])).to_equal(
+            "no ledger queue directory")
+        val _cleanup = dir_remove_all(queue)
