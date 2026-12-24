@@ -51,6 +51,11 @@ unrunnable.
 src/compiler_rust/target/bootstrap/simple run test/03_system/tools/llm_dashboard_tui_smoke.spl
 ```
 
+## Options
+
+`agents`, `dashboard` and `ios` exit 2 on an option the dashboard does not have.
+Add a new one to `llm_dashboard_unknown_option` in `src/app/llm_dashboard/main.spl`.
+
 ## Update Rule
 
 When research, requirements, architecture, design, tests, implementation,
