@@ -1,6 +1,7 @@
 # When a list or record is copied
 
-**Status:** rule accepted (decision 43, 2026-12-24). Not switched on in any compiler yet. **Applies to:** interpreter, seed (JIT, native), self-hosted compiler.
+**Status:** rule accepted (decision 43). Not switched on in any compiler yet. **Applies to:** interpreter, seed (JIT, native), self-hosted compiler.
+The text of PR #20455, which added this page on 2026-12-24, says that the rule was agreed with the self-hosted compiler's session. No other record of decision 43 is in the repo. This page is the record.
 "Record" is a `struct`. "Place" is a variable, a field or an element.
 Based on ADR-004, `array_value_abi_contract.md` §3 and `value_semantics_by_engine.md`.
 
@@ -10,6 +11,7 @@ Based on ADR-004, `array_value_abi_contract.md` §3 and `value_semantics_by_engi
 This holds all the way down: lists in lists, records in lists, lists in records.
 
 **Today a constant table can be overwritten silently in a compiled program:** with a module `val TABLE: [P]`, rc.78 lets `var t = TABLE[0]; t.a = 9` change the table itself. That reaches any table of records, such as permissions or cipher parameters. For a table of lists it is not measured.
+Bug row: `native_record_element_binding_shares_2026-12-23`. It covers a record read from a list or a dictionary. It does not mention a module `val`, so that case has no row of its own yet.
 
 | Place | Rule |
 |---|---|
@@ -140,7 +142,11 @@ A declaration from `[..]` copies, one from `first`, `last` or `get` does not. An
 2. **Sources that rely on sharing.** Known so far:
    - `vmm_mmap`, and nine netstack functions that must write in place (`g!.x = v`).
    - `self.rows().push(x)` and `owner.buffer()[i] = v`.
-   - **Wiping secrets.** On rc.78 a wipe of an `if val` binding, an `Ok(..)` payload, an `unwrap_or` result or a loop over `[x.a, x.b]` clears the original only because it is shared. After the switch it clears a copy and the secret stays in memory, without a message. The SSH lane found 13 such places in the simple-os sshd and `src/lib`. Two places miss the original already today: `src/lib/nogc_sync_mut/terminal/credential/store.spl:716` and `provider.spl:453` there. Their shape was run (`wipe_misses.spl`, native, rc.78 and Phase 3): a `var` made from the `if val` or `Ok(..)` name is a copy, the wipe clears that copy, and the original stays and is never freed.
+   - **Wiping secrets.** On rc.78 a wipe of an `if val` binding, an `Ok(..)` payload, an `unwrap_or` result or a loop over `[x.a, x.b]` clears the original only because it is shared. After the switch it clears a copy and the secret stays in memory, without a message. The SSH lane found 13 such places in the simple-os sshd and `src/lib`.
+     **Some wipes miss the original already today**, because they wipe a `var` that is a copy: `secret_wipe_clears_copy_original_stays_2026-12-24`. Six places are known, read from source and not run:
+     `src/lib/nogc_sync_mut/terminal/credential/store.spl:716` and `provider.spl:453` there (a `var` from an `if val` name), `src/os/apps/servers_user/main.spl:443` (from an `Ok(..)` name),
+     `src/lib/common/crypto/ed25519.spl:518` and `src/app/orchestrator/host_identity_command_v1.spl:206` (from a field that is emptied afterwards), `src/os/kernel/arch/riscv32/secure_entropy.spl:42` (from a field of a parameter without `mut`; no secret is lost there with the callers of today). The row names three more of the same form; the list is not complete.
+     Their forms were run with `wipe_misses.spl`. Native, rc.78 and Phase 3: a `var` from the `if val` or `Ok(..)` name and one from the emptied field are copies, the wipe clears the copy, and the original stays and is never freed. For the parameter's field the result of that run is not recorded; the table in section 4 has `var r = x.field` as a copy. Seed 8fa24ec3f70f, default lane: the original stays in all these forms except the emptied field, where it is cleared.
      **Recommended form, right with and without sharing:** a class with `me wipe()` holds the secret (`SecretBytes`, section 1), and producers write into a `mut out: [u8]` parameter.
      The wiping functions take a `mut` argument that outlives the call. An `if val` name, an `unwrap`, `??` or `unwrap_or` result, an `Ok(..)` payload or a loop name is a warning in step 1 and a compile error from the switch.
      Each wipe is rewritten in step 2 (`wipe(x.field)`, `wipe(list[i])`) with a test in every lane that reads the original after the wipe.
