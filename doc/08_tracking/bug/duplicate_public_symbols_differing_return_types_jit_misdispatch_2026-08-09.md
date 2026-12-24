@@ -8,7 +8,7 @@ instruction.
 > **CLAIMED-OFFHOST 2026-08-17** — do not work locally; assigned to a second host. See doc/03_plan/infra/priority_bug.md
 
 **Date:** 2026-08-09 (rewritten same day after measurement disproved the first version)
-Status: VERIFICATION PENDING (P1) — synced with bug shard (held on `blk_p1c_dup_tree_consolidation_20261217`)
+Status: OPEN (P1). 222 same-signature duplicates in one spec run on 24 Dec 2026; the owner decision on the trees is in blocker `blk_p1c_dup_tree_consolidation_20261217`
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 **Severity:** silent wrong-body dispatch; the same-signature class can make importing specs **vacuous**
 

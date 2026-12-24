@@ -1,6 +1,6 @@
 # u64 `/ % < <= > >=` are signed on the HIR interpreter
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** OPEN (P1). The seed JIT still orders a signed value against a u64 as unsigned (24 Dec 2026)
 **Date:** 2026-12-23
 
 The self-hosted HIR interpreter divides and orders two integers as `i64`, whatever their type. A `u64` of 2^63 or more is a negative number to it. The program is `test/fixtures/repro/rel100_value_gaps/u64_divide_order.spl`, with `wide = 16000000000000000000`.

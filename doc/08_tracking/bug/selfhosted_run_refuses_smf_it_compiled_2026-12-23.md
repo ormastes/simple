@@ -1,6 +1,6 @@
 # Self-hosted `run` refuses an SMF that the same compiler wrote (2026-12-23)
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2). Fixed in `244ab7e0df0`; needs a Stage 2 that contains it.
 **Host:** linux aarch64. **Compiler:** Stage 2 `12300caf1aed`, source `eefba6a212f`; also Stage 2 `c977f89e6f12`.
 
 ```

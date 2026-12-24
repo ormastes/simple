@@ -909,6 +909,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         trait_impl_owner_seen: {},
         trait_impl_methods: {},
         trait_impl_closure_complete: false,
+        mark_field_access: false,
         devirtualized_calls: 0,
         trait_impl_provider_modules: [],
         enum_payload_struct_names: {},
@@ -922,6 +923,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         runtime_array_locals: {},
         runtime_dict_locals: {},
         collection_literal_operands: {},
+        fresh_tuple_keys: [],
         collection_literal_ordinals: {},
         runtime_elem_value_type: {},
         inferred_array_elem_state: {},
@@ -933,6 +935,7 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         erased_scalar_result_types: {},
         exists_collection_locals: {},
         exists_scalar_word_locals: {},
+        kept_exists_int_locals: {},
         presence_word_locals: {},
         option_none_locals: {},
         empty_array_lit_locals: {},
@@ -3172,9 +3175,11 @@ impl MirLowering:
             self.runtime_value_extern_abis = {}
             self.adapted_file_write_bytes_externs = {}
             self.collection_literal_operands = {}
+            self.fresh_tuple_keys = []
             self.collection_literal_ordinals = {}
             self.module_fn_declared_returns = {}
             self.module_fn_params = {}
+        self.module_me_methods = {}
         if not self.ambient_bootstrap_enabled():
             self.field_map = {}
             self.bitfield_map = {}
@@ -3414,6 +3419,7 @@ impl MirLowering:
             eprint("[enum-reg] lower-module-start module={module.name} functions={module.functions.len()} enums={module.enums.len()}")
         self.external_layout_traces = []
         self.collection_literal_operands = {}
+        self.fresh_tuple_keys = []
         self.collection_literal_ordinals = {}
         # Refresh before any expression can reach lower_expr_impl. This is a
         # per-module lowering session, not a process-lifetime trace cache.
@@ -3527,6 +3533,8 @@ impl MirLowering:
             val declaration: HirFunction = raw_declaration
             self.module_fn_declared_returns[declaration.symbol.id] = declaration.return_type
             self.module_fn_params[declaration.symbol.id] = declaration.params
+            if declaration.is_mutable and not declaration.is_static:
+                self.module_me_methods[declaration.symbol.id] = true
             if declaration.type_params.len() > 0:
                 val decl_call_name = mir_provider_callable_identity(self.current_module_id, declaration.name)
                 mir_register_fn_type_param_names_v1(self.current_module_id, declaration.name, decl_call_name, declaration.type_params)
@@ -4840,6 +4848,13 @@ impl MirLowering:
         match const_.value.kind:
             case DictLit(_, _, _): value_type = MirType.i64()
             case _: ()
+        # The size of the literal is only the first size of the array: any
+        # function of the module may shorten it, through a `val` name as well,
+        # so a read must not take that size for a proof. HIR does not keep the
+        # n of a declared `[T; n]`, so such an array loses the proof too.
+        match value_type.kind:
+            case MirTypeKind.Array(element, _): value_type = MirType(kind: MirTypeKind.Array(element, 0))
+            case _: pass_do_nothing
         # A Unit-valued initializer (a top-level `main()` statement,
         # lowered as `_expr_N`) runs for its side effects only: the call
         # was just emitted above. Unit has no storage -- LLVM would emit

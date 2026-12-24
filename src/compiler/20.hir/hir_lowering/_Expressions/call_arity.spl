@@ -16,7 +16,8 @@ use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_kind_named_
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind}
 use compiler.hir.hir_operators.{HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
@@ -505,6 +506,96 @@ impl HirLowering:
         if record_owner != "" and (raw_owner == self.module_filename or raw_owner == "") and record_owner == record_name and self.struct_field_order_by_name.contains_key(record_name):
             return record_name
         ""
+
+    me note_nested_fn_params_v1(symbol: SymbolId, init: Expr):
+        match init.kind:
+            case ExprKind.Lambda(params, _):
+                var names: [text] = []
+                for param in params:
+                    names.push(param.name)
+                self.nested_fn_param_names[symbol.id] = names
+            case _: ()
+
+    me nested_fn_named_call_v1(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> HirExpr?:
+        """`inner(b: 1, a: 2)` for a nested `fn inner(a, b)`: the call in
+        parameter order, without names. The interpreter and native code both
+        bind the arguments of a local by position, so the order is decided
+        here, once. Arguments are still evaluated as written: one that is not
+        a literal is bound to a temporary first. None: no name, not a nested
+        fn, already in order, or an error was reported."""
+        var named = false
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and arg.name != "":
+                named = true
+        if not named:
+            return None
+        val callee_id = match callee.kind:
+            case HirExprKind.Var(callee_symbol): callee_symbol.id
+            case HirExprKind.NamedVar(callee_symbol, _): callee_symbol.id
+            case _: -1
+        if callee_id < 0 or not self.nested_fn_param_names.has(callee_id):
+            return None
+        val params: [text] = self.nested_fn_param_names[callee_id]
+        if args.len() != params.len():
+            self.error("nested function takes {params.len()} argument(s) ({params.join(", ")}), but {args.len()} were provided", span)
+            return None
+        var slot_of: [i64] = []
+        var taken: [bool] = []
+        for _ in params:
+            taken.push(false)
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            var slot = -1
+            if arg.has_name and arg.name != "":
+                var at = 0
+                while at < params.len():
+                    if params[at] == arg.name:
+                        slot = at
+                    at = at + 1
+                if slot < 0:
+                    self.error("nested function has no parameter `{arg.name}` (parameters: {params.join(", ")})", arg.span)
+                    return None
+                if taken[slot]:
+                    self.error("argument `{arg.name}` is given twice", arg.span)
+                    return None
+                taken[slot] = true
+            slot_of.push(slot)
+        var next_free = 0
+        var in_order = true
+        var index = 0
+        while index < slot_of.len():
+            if slot_of[index] < 0:
+                while next_free < params.len() and taken[next_free]:
+                    next_free = next_free + 1
+                slot_of[index] = next_free
+                taken[next_free] = true
+            if slot_of[index] != index:
+                in_order = false
+            index = index + 1
+        if in_order:
+            return None
+        var stmts: [HirStmt] = []
+        var by_slot: [HirCallArg] = args
+        index = 0
+        while index < args.len():
+            val arg: HirCallArg = args[index]
+            val literal = match arg.value.kind:
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_): true
+                case _: false
+            var entered = arg.value
+            if not literal:
+                val held = self.symbols.define("__named_arg_{span.line}_{span.col}_{index}", SymbolKind.Variable, None, arg.span, Visibility.Private, false, None)
+                self.local_annotation_provenance[held.id] = false
+                stmts.push(HirStmt(kind: HirStmtKind.Let(held, self.binding_payload_type(arg.value), arg.value), span: arg.span))
+                entered = HirExpr(kind: HirExprKind.Var(held), has_type_: arg.value.has_type_, type_: arg.value.type_, span: arg.span)
+            by_slot[slot_of[index]] = HirCallArg(has_name: false, name: "", value: entered, span: arg.span)
+            index = index + 1
+        val unit = HirType(kind: HirTypeKind.Unit, span: span)
+        val call = HirExpr(kind: HirExprKind.Call(callee, by_slot, type_args), has_type_: false, type_: unit, span: span)
+        if stmts.len() == 0:
+            return Some(call)
+        Some(HirExpr(kind: HirExprKind.Block(HirBlock(stmts: stmts, has: true, value: call, span: span)), has_type_: false, type_: unit, span: span))
 
     me check_constructor_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span):
         if symbol_id < 0:

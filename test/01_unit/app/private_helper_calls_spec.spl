@@ -1,0 +1,62 @@
+# @req REQ-SSPEC-UNIT
+# Tracks: doc/08_tracking/bug/db/app_sources_call_unimported_private_helpers_2026-12-24.sdn
+"""
+# The callers of the private helpers do what their owner's helper does
+
+`private_helper_import_owner_spec.spl` checks which module owns each helper. This
+spec runs the callers: a function of the same name with another signature or
+another result would show here.
+"""
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_write, file_delete}
+use std.editor.common.gui_types.{GuiEvent}
+use std.editor.core.session.{EditSession}
+use common.ui.builder.{label, build_tree}
+use nogc_sync_mut.ui.session.{UISession}
+use app.cli.query_sem_query.{_sem_top_level_fn_name}
+use app.editor.gui_shell.{DragState}
+use app.editor.gui_shell_core.{gui_shell_new, gui_shell_handle_event, _gui_shell_handle_polled_event}
+use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable, host_taskbar_runtime_catalog, host_taskbar_runtime_launch, host_taskbar_runtime_minimize, host_taskbar_runtime_sync_minimize, host_taskbar_runtime_taskbar_model}
+use app.ui.web._HostTaskbarRuntime.host_taskbar_runtime.{_get_host_taskbar_runtime}
+
+describe "callers of private helpers":
+    it "the semantic query finds the parenthesis of a declaration":
+        step("The name ends at the first parenthesis, with or without a space before it")
+        expect(_sem_top_level_fn_name("fn first(a: (i64, i64)) -> i64:")).to_equal("first")
+        expect(_sem_top_level_fn_name("fn second (y: i64) -> i64:")).to_equal("second")
+        step("A line without a parenthesis has no name")
+        expect(_sem_top_level_fn_name("fn broken")).to_equal("")
+
+    it "a mouse event of the editor shell carries its coordinates":
+        val state = gui_shell_new(EditSession.new())
+        val dragging = DragState(active: true, source_panel_id: "problems", source_zone: 1, mouse_x: 0, mouse_y: 0, drop_target_zone: -1)
+        step("Move the pointer during a drag")
+        val moved = _gui_shell_handle_polled_event(state, dragging, GuiEvent(kind: "mouse-move", data: "12,34"))
+        expect(moved.drag.mouse_x).to_equal(12)
+        expect(moved.drag.mouse_y).to_equal(34)
+
+    it "an embed is named after the note without folder and Markdown extension":
+        val path = "private_helper_calls_fixture.md"
+        expect(file_write(path, "# Host\n")).to_equal(true)
+        var session = EditSession.new()
+        session.open_file(path)
+        var state = gui_shell_new(session)
+        for item in [["notes/plan.md", "plan"], ["plan.markdown", "plan"], ["nöte/plän.md", "plän"], ["notes/", "notes/"]]:
+            step("Insert an embed of " + item[0])
+            state = gui_shell_handle_event(state, "quick-switch-insert", item[0])
+            expect(state.ctrl.status_msg).to_equal("inserted embed: " + item[1])
+        file_delete(path)
+
+    it "minimizing a taskbar window twice lists it once":
+        host_taskbar_runtime_reset()
+        host_taskbar_runtime_enable("embedded", false)
+        val session = UISession.new(build_tree(label("root", "root")))
+        step("Launch the first application and minimize its window twice")
+        val app = host_taskbar_runtime_catalog()[0]
+        expect(host_taskbar_runtime_launch(session, app.app_id).is_ok()).to_equal(true)
+        expect(host_taskbar_runtime_minimize(session, "host-surface-1").is_ok()).to_equal(true)
+        expect(host_taskbar_runtime_taskbar_model(session).running[0].minimized).to_equal(true)
+        expect(host_taskbar_runtime_sync_minimize(session, "host-surface-1").is_ok()).to_equal(true)
+        expect(_get_host_taskbar_runtime().minimized_surface_ids).to_equal(["host-surface-1"])
+        host_taskbar_runtime_reset()
