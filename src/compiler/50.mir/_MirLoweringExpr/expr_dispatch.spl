@@ -3676,7 +3676,8 @@ impl MirLowering:
                 match existing.kind:
                     case HirTypeKind.Array(existing_elem, _):
                         match existing_elem.kind:
-                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            # A `list` from elsewhere may hold any kind already.
                             case _: return
                     # An unannotated `var c = []` binding records no element and
                     # may record an unresolved container type; neither is evidence.
@@ -3703,6 +3704,9 @@ impl MirLowering:
                         elem_type = HirType(kind: HirTypeKind.Bool, span: Span.empty())
                         elem_kind_found = true
                     case _: ()
+        if state >= 3:
+            self.store_in_declared_list_v1(container, elem_type, elem_kind_found)
+            return
         var agrees = elem_kind_found
         if agrees and state == 1:
             agrees = false
@@ -3719,6 +3723,96 @@ impl MirLowering:
         self.inferred_array_elem_state[container.id] = 2
         if state == 1:
             self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Error, span: Span.empty()), None), span: Span.empty()), 0, 0)
+
+    fn hir_is_untyped_list_v1(t: HirType) -> bool:
+        """`list` or `[Any]`: every element is a tagged word of any kind."""
+        match t.kind:
+            case HirTypeKind.Array(element, _): element.kind == HirTypeKind.Any
+            case _: false
+
+    fn local_is_untyped_list_v1(local_id: i64) -> bool:
+        if val known = self.find_local_hir_type(local_id): self.hir_is_untyped_list_v1(known) else: false
+
+    fn literal_element_word_v1(local: LocalId) -> text:
+        """What a lowered element is, as far as its local tells."""
+        if self.local_is_str(local): return "text"
+        if self.local_is_runtime_array(local): return "array"
+        if val known = self.local_mir_type_of(local):
+            match known.kind:
+                case MirTypeKind.F64 | MirTypeKind.F32: return "float"
+                case MirTypeKind.Bool: return "bool"
+                case _: ()
+        "word"
+
+    fn list_element_needs_type_v1(t: HirType) -> bool:
+        """A tagged word tells its kind, but not the parts of a tuple or an option:
+        a list that holds one is read by the type of its elements."""
+        match t.kind:
+            case HirTypeKind.Tuple(_) | HirTypeKind.Optional(_): true
+            case _: false
+
+    me note_declared_list_literal_v1(local: LocalId, init: HirExpr, declared: HirType):
+        """`var d: list = [1, 2]` has the type its elements show until a store of
+        another kind (state 3 of `inferred_array_elem_state`, 4 when it starts empty)."""
+        if self.hir_is_untyped_list_v1(declared):
+            match init.kind:
+                case HirExprKind.ArrayLit(elements, _): 
+                    self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                case _: ()
+
+    fn declared_list_target_v1(target: HirExpr) -> LocalId?:
+        """The local of a variable that was declared `list` with a literal."""
+        var symbol_id = -1
+        match target.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
+            case _: ()
+        if val local = self.find_local(symbol_id):
+            if self.inferred_array_elem_state.contains(local.id):
+                val state = self.inferred_array_elem_state[local.id]
+                if state >= 3 or (state == 2 and self.local_is_untyped_list_v1(local.id)):
+                    return Some(local)
+        None
+
+    me declared_list_assigned_v1(target: HirExpr, value: HirExpr) -> HirExpr:
+        """`d = ["a", true]` for a declared list `d`: the literal fills a list again."""
+        if val local = self.declared_list_target_v1(target):
+            self.runtime_elem_value_type.remove(local.id)
+            match value.kind:
+                case HirExprKind.ArrayLit(elements, None):
+                    return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(HirType(kind: HirTypeKind.Any, span: value.span))), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: ()
+        value
+
+    me store_in_declared_list_v1(container: LocalId, stored: HirType, known: bool):
+        """A store into a declared list. An element of another kind makes it a
+        list of any kind from here on.
+        ponytail: from here on in the text, not in the loop before it; a scan of
+        the stores before the binding is lowered would cover that."""
+        if val list_type = self.find_local_hir_type(container.id):
+            match list_type.kind:
+                case HirTypeKind.Array(current, _):
+                    val first = current.kind == HirTypeKind.Any
+                    if first and known:
+                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(stored, None), span: stored.span), 0, 0)
+                        return
+                    if known and hir_types_equal(current, stored):
+                        return
+                    # The tuples or floats of the literal stay readable, the new element does not.
+                    if self.inferred_array_elem_state[container.id] == 3:
+                        match current.kind:
+                            case HirTypeKind.Float(_): return
+                            case _: ()
+                        if self.list_element_needs_type_v1(current):
+                            return
+                    if not first:
+                        self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
+                        self.runtime_elem_value_type.remove(container.id)
+                        # Every element is a tagged word: the handle is the same, the read is not.
+                        var builder = self.builder
+                        builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
+                        self.builder = builder
+                    self.inferred_array_elem_state[container.id] = 2
+                case _: ()
 
     fn array_element_owner_is_enum_v1(owner: text) -> bool:
         # An enum call result carries its enum's qualified layout key in
@@ -3741,8 +3835,11 @@ impl MirLowering:
     # literal). Reads consult runtime_elem_value_type so decode takes the
     # rt_value_as_float arm instead of shredding the heap-box ptr via `>>3`.
     me note_container_elem_type(container: LocalId, value_local: LocalId):
+        # A `list` holds elements of any kind: one store says nothing about the others.
+        # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
         self.infer_empty_array_elem_hir_type(container, value_local)
-        val vt = self.local_mir_type_of(value_local)
+        val holds_any = self.local_is_untyped_list_v1(container.id)
+        val vt = if holds_any: None else: self.local_mir_type_of(value_local)
         # Presence test does not unwrap; .kind and the concrete
         # runtime_elem_value_type slot need the payload (4710b22a991 class).
         if val present_vt = vt:
@@ -3797,7 +3894,7 @@ impl MirLowering:
         # copied through, runtime_array_locals re-registered) instead of the
         # is_integer `>> 3`, which turned every `outer[i].len()` into a silent
         # 0 while the outer `.len()` stayed correct.
-        if self.local_is_runtime_array(value_local):
+        if not holds_any and self.local_is_runtime_array(value_local):
             var elem_array_type = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
             val optional_vt: MirType? = vt
             if optional_vt != None:
@@ -7695,8 +7792,10 @@ impl MirLowering:
                         case HirTypeKind.Str:
                             result_type = self.bootstrap_text_type()
                         case HirTypeKind.Any:
-                            val index_is_concrete = has_index_result_hir_type and index_result_hir_type.kind != HirTypeKind.Any
-                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none() and not index_is_concrete:
+                            # The expression's own type may name the kind that a
+                            # literal shows (`H(d: [7, 8]).d[1]`); the element is a
+                            # tagged word all the same.
+                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none():
                                 result_type = MirType.i64()
                                 erased_element_hir = Some(element_type)
                             else:
