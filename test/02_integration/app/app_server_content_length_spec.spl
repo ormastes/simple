@@ -1,0 +1,86 @@
+"""The small application servers refuse a request whose Content-Length they
+cannot use, and close: none goes on without the body the client announced."""
+# @req REQ-SSPEC-INTEGRATION
+
+use std.spec
+use std.common.string_core.{bytes_to_text}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.io.tcp.{Shutdown, TcpListener, TcpStream}
+use app.portal.server.{PortalServer}
+use app.simple_portal.content_db.{simple_portal_default_app_root, simple_portal_default_data_root}
+use app.simple_portal.server.{SimplePortalServer}
+use app.ui.tui_web.backend.{TuiWebBackend}
+use app.ui.tui_web.server.{TuiWebServer}
+use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
+use nogc_sync_mut.ui.session.{UISession}
+
+val READ_TIMEOUT_MS: i64 = 2000
+
+# Header lines, and the status that answers them.
+val REFUSED = [
+    ("Content-Length: 99999999", "413"), ("Content-Length: 4294967301", "400"),
+    ("Content-Length: 18446744073709551621", "400"), ("Content-Length: +5", "400"), ("Content-Length: -5", "400"),
+    ("Content-Length: 5 5", "400"), ("Content-Length:", "400"), ("content-length: 0x5", "400"),
+    ("Content-Length: 5\r\nContent-Length: 6", "400"), ("Transfer-Encoding: chunked", "501")]
+
+fn received_until_end(client: TcpStream) -> text:
+    """Everything the server sent, then "<end>", or "<open>" if it did not close."""
+    var received = ""
+    var turns = 0
+    while turns < 100:
+        turns = turns + 1
+        val started = current_time_ms()
+        match client.read(65536):
+            Ok(data):
+                if data.len() == 0:
+                    return received + "<end>"
+                received = received + bytes_to_text(data)
+            Err(_):
+                # A reset (closed with unread bytes) and the timeout are both
+                # errors; only the timeout takes long.
+                val reset = current_time_ms() - started < READ_TIMEOUT_MS / 2
+                return received + (if reset: "<end>" else: "<open>")
+    received + "<open>"
+
+fn exchange(fields: text, serve: fn(TcpStream)) -> text:
+    """What a client gets for a POST with these header lines and the body "hello"."""
+    var seen = "no connection"
+    if val listener = TcpListener.bind("127.0.0.1:0").ok():
+        if val address = listener.local_addr().ok():
+            if val client = TcpStream.connect(address).ok():
+                val limited = client.set_read_timeout_status(READ_TIMEOUT_MS)
+                val sent = client.write_text("POST / HTTP/1.1\r\nHost: a\r\n{fields}\r\n\r\nhello")
+                # A server that waits for more body sees the end instead.
+                val ended = client.shutdown(Shutdown.Write)
+                if val accepted = listener.accept().ok():
+                    serve(accepted)
+                    seen = received_until_end(client)
+                    # Held until here, so only the server can have closed it.
+                    val released = accepted.close()
+                val closed = client.close()
+        val stopped = listener.close()
+    seen
+
+fn expect_refused(serve: fn(TcpStream)):
+    for entry in REFUSED:
+        val seen = exchange(entry.0, serve)
+        expect("{entry.0}: {seen}").to_start_with("{entry.0}: HTTP/1.1 {entry.1} ")
+        expect("{entry.0}: {seen.split("HTTP/1.1 ").len()} {seen.ends_with("<end>")}").to_equal("{entry.0}: 2 true")
+
+describe "Content-Length in the application servers":
+    it "is checked by the portal":
+        val server = PortalServer.with_login("127.0.0.1", "0", "/nonexistent", false, "", "", "")
+        expect_refused(\stream: server.handle_connection(stream))
+        expect(exchange("Content-Length: 5", \stream: server.handle_connection(stream))).to_start_with("HTTP/1.1 405 ")
+
+    it "is checked by simple_portal":
+        val server = SimplePortalServer.new(0, simple_portal_default_app_root(), simple_portal_default_data_root(), "t").unwrap()
+        expect_refused(\stream: server.handle_connection(stream))
+        expect(exchange("Content-Length: 5", \stream: server.handle_connection(stream))).to_start_with("HTTP/1.1 405 ")
+
+    it "is checked by the terminal web server":
+        # Built directly: only the request parser is of interest, not the first render.
+        val tree = parse_ui_to_tree("test/03_system/gui/ui_browser/fixtures/hello.ui.sdn").unwrap()
+        var server = TuiWebServer(port: 0, session: UISession.new(tree), backend: TuiWebBackend.new(), file_path: "", last_file_content: "")
+        expect_refused(\stream: server.handle_connection(stream))
+        expect(exchange("Content-Length: 5", \stream: server.handle_connection(stream)).starts_with("HTTP/1.1 4")).to_equal(false)
