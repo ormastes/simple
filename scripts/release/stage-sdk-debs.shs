@@ -1,0 +1,55 @@
+#!/bin/sh
+# Stage the two Ubuntu installers of one qualified SDK archive for the release.
+#
+#   sh scripts/release/stage-sdk-debs.shs <sdk-asset> <installers-dir> <stage-dir>
+#   sh scripts/release/stage-sdk-debs.shs --selftest
+#
+# build-ubuntu-simple-deb.shs names a package simple-sdk_1.0.0~rc.2_amd64.deb.
+# GitHub changes `~` in an asset name on upload, so the release uses the name
+# form of the .msi files: simple-sdk-1.0.0-rc.2-linux-x86_64.deb. Prints the
+# staged names; prints nothing for an SDK that has no Ubuntu installer.
+set -eu
+
+stage_debs() {
+  case "$1" in
+    simple-sdk-*-linux-x86_64.spk) _plat=linux-x86_64; _arch=amd64 ;;
+    simple-sdk-*-linux-aarch64.spk) _plat=linux-aarch64; _arch=arm64 ;;
+    *) return 0 ;;
+  esac
+  _ver=${1#simple-sdk-}; _ver=${_ver%-"$_plat".spk}
+  _deb_ver=$(printf '%s' "$_ver" | sed 's/-rc\./~rc./')
+  for _pkg in simple-sdk simple-spm; do
+    _src="$2/$_plat/${_pkg}_${_deb_ver}_${_arch}.deb"
+    _dst="${_pkg}-${_ver}-${_plat}.deb"
+    [ -s "$_src" ] && [ -s "$_src.sha256" ] || { echo "Missing Ubuntu installer or sidecar: $_src" >&2; return 1; }
+    (cd "$2/$_plat" && sha256sum -c "$(basename -- "$_src").sha256" >/dev/null) || { echo "Checksum mismatch: $_src" >&2; return 1; }
+    cp -- "$_src" "$3/$_dst"
+    (cd "$3" && sha256sum "$_dst" > "$_dst.sha256")
+    echo "$_dst"
+  done
+}
+
+run_selftest() {
+  _t=$(mktemp -d "${TMPDIR:-/tmp}/stage-debs.XXXXXX")
+  trap 'rm -rf "$_t"' EXIT HUP INT TERM
+  mkdir -p "$_t/in/linux-x86_64" "$_t/out"
+  for _p in simple-sdk simple-spm; do
+    printf '%s\n' "$_p" > "$_t/in/linux-x86_64/${_p}_1.0.0~rc.2_amd64.deb"
+    (cd "$_t/in/linux-x86_64" && sha256sum "${_p}_1.0.0~rc.2_amd64.deb" > "${_p}_1.0.0~rc.2_amd64.deb.sha256")
+  done
+  _a=simple-sdk-1.0.0-rc.2-linux-x86_64.spk
+  _got=$(stage_debs "$_a" "$_t/in" "$_t/out" | tr '\n' ' ')
+  [ "$_got" = "simple-sdk-1.0.0-rc.2-linux-x86_64.deb simple-spm-1.0.0-rc.2-linux-x86_64.deb " ] || { echo "SELFTEST FAIL: staged '$_got'" >&2; exit 1; }
+  (cd "$_t/out" && sha256sum -c ./*.sha256 >/dev/null) || { echo "SELFTEST FAIL: staged sidecar does not verify" >&2; exit 1; }
+  [ -z "$(stage_debs simple-sdk-1.0.0-rc.2-darwin-arm64.spk "$_t/in" "$_t/out")" ] || { echo "SELFTEST FAIL: staged a .deb for macOS" >&2; exit 1; }
+  if stage_debs simple-sdk-1.0.0-rc.2-linux-aarch64.spk "$_t/in" "$_t/out" >/dev/null 2>&1; then echo "SELFTEST FAIL: accepted a missing installer" >&2; exit 1; fi
+  echo changed >> "$_t/in/linux-x86_64/simple-spm_1.0.0~rc.2_amd64.deb"
+  if stage_debs "$_a" "$_t/in" "$_t/out" >/dev/null 2>&1; then echo "SELFTEST FAIL: accepted a changed installer" >&2; exit 1; fi
+  echo "PASS — stage-sdk-debs selftest (names, sidecars, other platform, missing and changed installer)"
+}
+
+case "${1:-}" in
+  --selftest) run_selftest ;;
+  *) [ "$#" -eq 3 ] || { echo "Usage: stage-sdk-debs.shs <sdk-asset> <installers-dir> <stage-dir>" >&2; exit 2; }
+     stage_debs "$1" "$2" "$3" ;;
+esac
