@@ -1,0 +1,172 @@
+# Purpose and audience: compiler engineers who own the self-hosted interpreter.
+# @req REQ-SSPEC-UNIT
+# Tracks: interp_same_named_module_variables_share_storage_2026-12-24
+# @tag:unix
+"""
+# Module variables of one name in several modules stay apart
+
+A `val` or `var` at the top of a file belongs to that module. The self-hosted
+interpreter kept the variables of all modules in one table keyed by the bare
+name, so two modules with a `_base` each read and wrote one value.
+
+Every example lowers two or more modules and interprets `main`. `vlib` has
+`_base` 900 and `_k` 33, `main` has `_base` 10 and `_k` 4.
+"""
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.env.{Environment, GlobalKeys}
+
+fn source(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_modules(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+
+val LIB = "var _base: i64 = 900\nval _k: i64 = 33\nvar _xs: [i64] = [1, 2]\nval shown: i64 = 70\nstruct Conf:\n    size: i64 = _k\n\nfn lib_base() -> i64: _base\nfn lib_k() -> i64: _k\nfn lib_bump() -> i64:\n    _base = _base + 1\n    _base\nfn lib_snap() -> [i64]: _xs\nfn lib_len() -> i64: _xs.len() * 10 + _xs[0]\nfn lib_grow():\n    _xs.push(5)\n    _xs[0] = 7\nfn lib_default(n: i64 = _k) -> i64: n\nfn lib_conf() -> i64: Conf().size\nfn lib_maker() -> fn() -> i64:\n    \\: _base + _k\nfn lib_apply(f: fn() -> i64) -> i64: f() + _k\n"
+val HEAD = "use vlib.\{lib_base, lib_k, lib_bump, lib_snap, lib_len, lib_grow, lib_default, lib_conf, lib_maker, lib_apply, Conf\}\n\nvar _base: i64 = 10\nval _k: i64 = 4\nvar _xs: [i64] = [9]\n\n"
+
+fn show(body: text) -> text:
+    run_modules([source("main", HEAD + "fn main() -> i64:\n    " + body + "\n"), source("vlib", LIB)])
+
+describe "module variables of the same name in the self-hosted interpreter":
+    it "reads each module's own var and val":
+        step("Read _base and _k in both modules")
+        expect(show("lib_base()")).to_equal("900")
+        expect(show("lib_k()")).to_equal("33")
+        expect(show("_base * 100 + _k")).to_equal("1004")
+
+    it "writes only the variable of the module that assigns":
+        step("Assign on one side and read the other")
+        expect(show("lib_bump()\n    _base")).to_equal("10")
+        expect(show("lib_bump()\n    lib_bump()")).to_equal("902")
+        expect(show("_base = 55\n    lib_base()")).to_equal("900")
+        expect(show("_base = 55\n    _base += 1\n    lib_bump()\n    _base")).to_equal("56")
+
+    it "keeps lists apart under push and element assignment":
+        step("Grow and change each list")
+        expect(show("lib_grow()\n    _xs.len() * 10 + _xs[0]")).to_equal("19")
+        expect(show("lib_grow()\n    lib_len()")).to_equal("37")
+        expect(show("_xs.push(3)\n    _xs[0] = 8\n    lib_len()")).to_equal("21")
+        expect(show("_xs.push(3)\n    _xs[0] = 8\n    _xs.len() * 10 + _xs[0]")).to_equal("28")
+
+    it "leaves a list alone that someone else holds":
+        step("Take the library's list, push on the own one, then let the library grow its list")
+        expect(show("val s = lib_snap()\n    _xs.push(3)\n    lib_grow()\n    s.len() * 10 + s[0]")).to_equal("21")
+        expect(show("lib_grow()\n    val s = _xs\n    lib_grow()\n    _xs.push(3)\n    s.len() * 10 + s[0]")).to_equal("19")
+
+    it "does not take one module's list for the other's when it writes in place":
+        step("Mark the list of module one as owned and ask from module two")
+        val env = Environment.new()
+        env.shared_globals["_xs"] = true
+        env.has_shared_globals = true
+        env.module_keys["one"] = GlobalKeys(by_name: {"_xs": "one:_xs"})
+        env.module_keys["two"] = GlobalKeys(by_name: {"_xs": "two:_xs"})
+        env.enter_module("one")
+        env.mark_owned_array("_xs", -1)
+        expect(env.owns_array("_xs", -1)).to_equal(true)
+        env.enter_module("two")
+        expect(env.owns_array("_xs", -1)).to_equal(false)
+        env.leave_module()
+        expect(env.owns_array("_xs", -1)).to_equal(true)
+
+    it "drops the in-place mark when a reference reads or writes the list":
+        step("Read and write through the table key, as a reference to the variable does")
+        val env = Environment.new()
+        env.shared_globals["_xs"] = true
+        env.has_shared_globals = true
+        env.module_keys["one"] = GlobalKeys(by_name: {"_xs": "one\u001f_xs"})
+        env.enter_module("one")
+        env.mark_owned_array("_xs", -1)
+        val _seen = env.read_at_scope(-2, env.global_key("_xs"))
+        expect(env.owns_array("_xs", -1)).to_equal(false)
+        env.mark_owned_array("_xs", -1)
+        env.write_at_scope(-2, env.global_key("_xs"), Value.Int(1))
+        expect(env.owns_array("_xs", -1)).to_equal(false)
+
+    it "evaluates defaults in the module that wrote them":
+        step("Take a parameter default and a field default of the imported module")
+        expect(show("lib_default()")).to_equal("33")
+        expect(show("lib_default(_k)")).to_equal("4")
+        expect(show("lib_conf()")).to_equal("33")
+        expect(show("Conf().size")).to_equal("33")
+        expect(show("Conf().size * 100 + _k")).to_equal("3304")
+
+    it "lets a closure use the variables of the module that wrote it":
+        step("Run closures on both sides")
+        expect(show("val f = lib_maker()\n    f()")).to_equal("933")
+        expect(show("lib_apply(\\: _base + _k)")).to_equal("47")
+        expect(show("lib_apply(\\: lib_base() + _base)")).to_equal("943")
+
+    it "binds an imported variable to the module that declares it":
+        step("Import one by name, by alias, through a facade and by glob while a third module has its own")
+        val other = "val shown: i64 = 5\nfn other_shown() -> i64: shown\n"
+        val call = "fn main() -> i64:\n    shown * 100 + other_shown()\n"
+        val use_other = "use other.\{other_shown\}\n"
+        expect(run_modules([source("main", "use vlib.\{shown\}\n" + use_other + call), source("vlib", LIB), source("other", other)])).to_equal("7005")
+        expect(run_modules([source("main", use_other + "use vlib.\{shown\}\n" + call), source("other", other), source("vlib", LIB)])).to_equal("7005")
+        expect(run_modules([source("main", "use vlib.\{shown as seen\}\n" + use_other + "fn main() -> i64:\n    seen * 100 + other_shown()\n"), source("vlib", LIB), source("other", other)])).to_equal("7005")
+        expect(run_modules([source("main", "use facade.\{shown\}\n" + use_other + call), source("facade", "export use vlib.\{shown\}\n"), source("vlib", LIB), source("other", other)])).to_equal("7005")
+        expect(run_modules([source("main", "use vlib.*\n" + use_other + call), source("vlib", LIB), source("other", other)])).to_equal("7005")
+
+    it "evaluates each module's initializers with its own variables":
+        step("Derive a value from a same-named one in both modules")
+        val lib2 = "val _k: i64 = 33\nval twice: i64 = _k * 2\nfn lib_twice() -> i64: twice\n"
+        expect(run_modules([source("main", "use lib2.\{lib_twice\}\nval _k: i64 = 4\nval twice: i64 = _k * 2\nfn main() -> i64:\n    lib_twice() * 100 + twice\n"), source("lib2", lib2)])).to_equal("6608")
+
+    it "keeps a variable apart from a function of that name in another module":
+        step("The entry file has fn count, the library has val count")
+        val lib3 = "val count: i64 = 6\nfn lib_count() -> i64: count\n"
+        expect(run_modules([source("main", "use lib3.\{lib_count\}\nfn count() -> i64: 3\nfn main() -> i64:\n    val f = count\n    lib_count() * 100 + count() * 10 + f()\n"), source("lib3", lib3)])).to_equal("633")
+
+    it "keeps the caller's variables after a call that fails or recurses":
+        step("Return early, recurse across the two modules, and leave through an error value")
+        val lib4 = "var _n: i64 = 100\nfn lib_down(k: i64) -> i64:\n    if k == 0: return _n\n    _n = _n + 1\n    lib_down(k - 1)\nfn lib_try(k: i64) -> Result<i64, text>:\n    val r = lib_res(k)?\n    Ok(r + _n)\nfn lib_res(k: i64) -> Result<i64, text>: if k > 0: Ok(k) else: Err(\"no\")\n"
+        val head4 = "use lib4.\{lib_down, lib_try\}\nvar _n: i64 = 5\nfn main() -> i64:\n    "
+        expect(run_modules([source("main", head4 + "lib_down(3) * 10 + _n\n"), source("lib4", lib4)])).to_equal("1035")
+        expect(run_modules([source("main", head4 + "val a = lib_try(0)\n    _n * 1000 + lib_try(2).unwrap()\n"), source("lib4", lib4)])).to_equal("5102")
+
+    it "gives a mut parameter the variable that the caller named":
+        step("Pass a module list to a function of a module with a list of that name")
+        val lib5 = "var _xs: [i64] = [1]\nfn lib_add(mut xs: [i64]):\n    _xs.push(2)\n    xs.push(9)\nfn lib_n() -> i64: _xs.len()\n"
+        expect(run_modules([source("main", "use lib5.\{lib_add, lib_n\}\nvar _xs: [i64] = [7, 7, 7]\nfn main() -> i64:\n    lib_add(_xs)\n    _xs.len() * 10 + lib_n()\n"), source("lib5", lib5)])).to_equal("42")
+
+    it "keeps an own variable beside an alias of the imported one":
+        step("Declare shown and import another shown as seen")
+        expect(run_modules([source("main", "use vlib.\{shown as seen\}\nval shown: i64 = 5\nfn main() -> i64: seen * 100 + shown\n"), source("vlib", LIB)])).to_equal("7005")
+
+    it "binds a plain import before another module's alias of that name":
+        step("Import xs and n plainly from one module and under aliases from another, in both orders")
+        val one = "var xs: [i64] = [1]\nvar n: i64 = 1\nfn one_sum() -> i64: xs.len() * 10 + n\n"
+        val two = "var xs: [i64] = [2]\nvar n: i64 = 2\nfn two_sum() -> i64: xs.len() * 10 + n\n"
+        val plain = "use one.\{xs, n, one_sum\}\n"
+        val alias = "use two.\{xs as b, n as m, two_sum\}\n"
+        val body = "fn main() -> i64:\n    xs.push(5)\n    n = 7\n    one_sum() * 100 + two_sum()\n"
+        expect(run_modules([source("main", plain + alias + body), source("one", one), source("two", two)])).to_equal("2712")
+        expect(run_modules([source("main", alias + plain + body), source("one", one), source("two", two)])).to_equal("2712")
+
+    it "keeps a script's own top-level variables":
+        step("A file without fn main, with a library variable of the same name")
+        expect(run_modules([source("main", "use vlib.\{lib_bump, lib_base\}\nvar _base: i64 = 10\nfn own() -> i64: _base\nlib_bump()\n_base = _base + lib_base()\nown()\n"), source("vlib", LIB)])).to_equal("911")
