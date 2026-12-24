@@ -28,6 +28,7 @@ use compiler.types.type_infer.generic_calls.*
 use compiler.types.type_infer_types.{HmInferContext}
 use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
 use std.nogc_async_mut.io.env_ops.{env_get}
+use compiler.semantics.narrowing.{definitely_terminates}
 
 # SPL-PAT-001 (config/policy/diagnostic_policy.sdn): how the offending pattern
 # is shown in the diagnostic, mirroring the seed's option_pattern_shape_diag.rs.
@@ -125,6 +126,23 @@ fn hm_trait_method_names(hir_trait: HirTrait) -> [text]:
     for d in hir_trait.defaults:
         names = names.push(d.name)
     names
+
+fn block_ends_in_panic_v1(block: HirBlock) -> bool:
+    var last: HirExpr? = None
+    if block.has: last = Some(block.value)
+    elif block.stmts.len() > 0:
+        val stmt: HirStmt = block.stmts[block.stmts.len() - 1]
+        match stmt.kind:
+            case Expr(expr): last = Some(expr)
+            case _: pass
+    if val expr = last:
+        match expr.kind:
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, name): return name == "panic"
+                    case _: pass
+            case _: pass
+    false
 
 impl HmInferContext:
     # =========================================================================
@@ -553,8 +571,14 @@ impl HmInferContext:
         var stmt_idx = 0
         var last_stmt_ty = HirType(kind: HirTypeKind.Unit, span: block.span)
         var last_stmt_is_return = false
+        val narrowing_depth = self.narrowing.scopes.len()
+        val level = self.level
+        val counting = self.counting_only
+        var stopped_by: TypeInferError? = None
+        var stopped_at = 0
         while stmt_idx < stmts.len():
             val stmt: HirStmt = stmts[stmt_idx]
+            if stmt.span.line > 0: self.statement_span = Some(stmt.span)
             match self.infer_stmt(stmt):
                 case Ok(stmt_ty):
                     last_stmt_ty = stmt_ty
@@ -565,8 +589,28 @@ impl HmInferContext:
                                 case _: false
                         case _: false
                 case Err(e):
-                    return Err(e)
+                    if not self.option_census: return Err(e)
+                    # The rest of the block is read for the two counted
+                    # optional warnings only; its other findings are dropped.
+                    if stopped_by.is_none():
+                        stopped_by = Some(e)
+                        stopped_at = self.errors.len()
+                    while self.narrowing.scopes.len() > narrowing_depth:
+                        self.narrowing.pop_scope()
+                    self.level = level
+                    self.counting_only = true
+                    self.note_guard_of_failed_if_v1(stmt)
             stmt_idx = stmt_idx + 1
+
+        if val first_error = stopped_by:
+            if block.has:
+                val _ = self.synthesize_expr(block.value)
+            while self.narrowing.scopes.len() > narrowing_depth:
+                self.narrowing.pop_scope()
+            self.level = level
+            self.counting_only = counting
+            self.keep_census_since_v1(stopped_at)
+            return Err(first_error)
 
         if block.has:
             return self.synthesize_expr(block.value)
@@ -618,6 +662,9 @@ impl HmInferContext:
                 val init_is_exists = match init.kind:
                     case HirExprKind.ExistsCheck(_): true
                     case _: false
+                if has_annotation and (not self.local_annotation_provenance.contains_key(symbol.id) or self.local_annotation_provenance[symbol.id]):
+                    val local_name = if self.symbol_names.contains_key(symbol.id): self.symbol_names[symbol.id] else: "local"
+                    self.report_optional_key_declaration(local_name, type_, stmt.span)
                 val unannotated_provenance = (not has_annotation) or (self.local_annotation_provenance.contains_key(symbol.id) and not self.local_annotation_provenance[symbol.id])
                 val is_if_val_binding = init_is_exists and (init.implicit_option_binding or (has_annotation and not is_optional_annotation and unannotated_provenance))
 
@@ -695,9 +742,15 @@ impl HmInferContext:
                         val scheme = self.generalize(init_ty)
                         val name = symbol.id.to_text()
                         self.bind_poly(name, scheme)
+                        if unannotated_provenance and self.optional_key_inner(init_ty).is_some() and self.option_from_container_v1(init):
+                            self.container_read_locals[symbol.id] = true
                         Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
                     case Err(e):
                         self.exit_level()
+                        # The places after this one still know its type.
+                        if not self.option_census: ()
+                        elif has_annotation: self.bind_mono(symbol.id.to_text(), type_)
+                        elif val record = self.imported_record_type_v1(init): self.bind_mono(symbol.id.to_text(), record)
                         Err(e)
 
             case Assign(target, assign_op, value):
@@ -1362,6 +1415,7 @@ impl HmInferContext:
                                 case Err(e): self.error(e)
                                 case _: pass
                 case Err(e):
+                    if fn_.body.has: self.count_options_in_branches_v1(fn_.body.value, declared_return)
                     self.error(e)
         else:
             # No return type annotation - just synthesize
@@ -1442,9 +1496,43 @@ impl HmInferContext:
                     self.error(e)
             p_idx = p_idx + 1
 
+    me note_guard_of_failed_if_v1(stmt: HirStmt):
+        """`if o.is_none(): panic("no")`: the error in the body ended the
+        inference of the `if`, but what follows still runs with `o` present."""
+        match stmt.kind:
+            case Expr(expr):
+                match expr.kind:
+                    case HirExprKind.If(cond, then_, _):
+                        if definitely_terminates(then_) or block_ends_in_panic_v1(then_):
+                            self.note_present_keys_v1(cond, false, false)
+                    case HirExprKind.IfChain(arms, _):
+                        if arms.len() == 1:
+                            val arm: HirIfArm = arms[0]
+                            if definitely_terminates(arm.then_) or block_ends_in_panic_v1(arm.then_):
+                                self.note_present_keys_v1(arm.cond, false, false)
+                    case _: pass
+            case _: pass
+
+    me count_options_in_constants_v1(module: HirModule):
+        """`val N: i64 = f()` at module level: no other pass checks the value of
+        a constant with a written type. Only the counted warnings are kept."""
+        for key in module.constants.keys():
+            val const_: HirConst = module.constants[key]
+            match const_.type_.kind:
+                case HirTypeKind.Infer(_, _): pass
+                case _:
+                    val mark = self.errors.len()
+                    self.current_fn_name = const_.name
+                    self.statement_span = Some(const_.span)
+                    self.array_cross_site = "declaration"
+                    val _ = self.check_expr(const_.value, const_.type_)
+                    self.current_fn_name = ""
+                    self.keep_census_since_v1(mark)
+
     me infer_module(module: HirModule):
         """Infer types for all functions in a module."""
         # Register symbol mutability from module symbol table for narrowing
+        self.option_census = (env_get("SIMPLE_OPTION_CENSUS") ?? "") == "1"
         val previous_errors = self.errors.len()
         self.collect_function_bounds_from_module(module)
         if self.errors.len() != previous_errors: return
@@ -1455,6 +1543,7 @@ impl HmInferContext:
         self._register_module_symbols(module)
         self.local_annotation_provenance = module.local_annotation_provenance
         self._bind_imported_function_symbols(module)
+        self.report_optional_key_declarations(module)
         self.module_env_vars = self.env_free_var_ids()
         self.module_env_vars_ready = true
 
@@ -1497,6 +1586,7 @@ impl HmInferContext:
             if symbol.?:
                 self.infer_function_with_declared_return(fn_, rti_bootstrap_optional_body_return_v1(module, fn_))
             infer_idx = infer_idx + 1
+        if self.option_census: self.count_options_in_constants_v1(module)
 
         self.module_env_vars_ready = false
         self.module_env_vars = {}

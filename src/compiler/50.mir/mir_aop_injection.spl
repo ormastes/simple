@@ -158,6 +158,17 @@ fn _advice_runtime_i64_call(name: text, dest: LocalId, arg: LocalId) -> MirInst:
         call_origin: MirCallOrigin.Runtime)
     MirInst(kind: MirInstKind.Call(Some(dest), callee, [MirOperand(kind: MirOperandKind.Copy(arg))]), span: None)
 
+# `renewed` = a new Err (variant 1 of Result, runtime enum 0) around `text_word`.
+fn _advice_new_err_call(renewed: LocalId, text_word: LocalId) -> MirInst:
+    val word = MirType(kind: MirTypeKind.I32)
+    val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_new"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [word, word, MirType.i64()], return_type: MirType.i64(), is_variadic: false)))),
+        call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(Some(renewed), callee, [
+        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), word)),
+        MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), word)),
+        MirOperand(kind: MirOperandKind.Copy(text_word))]), span: None)
+
 fn _advice_temp(id: i64, type_: MirType) -> MirLocal:
     MirLocal(id: LocalId(id: id), name: None, type_: type_, kind: LocalKind.Temp, is_ghost: false)
 
@@ -199,17 +210,26 @@ fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn
             new_blocks.push(MirBlock(id: block.id, label: block.label, instructions: head,
                 terminator: MirTerminator.If(MirOperand(kind: MirOperandKind.Copy(denied)), deny_id, rest_id)))
             new_blocks.push(MirBlock(id: rest_id, label: Some("aop_allowed_{rest_id.id}"), instructions: rest, terminator: block.terminator))
-    val denial = if on_error == AdviceDenial.ReturnErr:
-        MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(result))))
+    # A caller frees the box of a Result it drops, so it must not get one that
+    # the advice keeps.
+    val text_word = LocalId(id: next_local + 4)
+    val renewed = LocalId(id: next_local + 5)
+    val renews = on_error == AdviceDenial.ReturnNewErr
+    val renewal = if renews: [_advice_runtime_i64_call("rt_enum_payload", text_word, result), _advice_new_err_call(renewed, text_word)] else: []
+    val denial = if renews or on_error == AdviceDenial.ReturnErr:
+        MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(if renews: renewed else: result))))
     else:
         MirTerminator.Abort("advice {advice_fn_name} denied {func.name}")
-    new_blocks.push(MirBlock(id: deny_id, label: Some("aop_denied_{deny_id.id}"), instructions: [], terminator: denial))
+    new_blocks.push(MirBlock(id: deny_id, label: Some("aop_denied_{deny_id.id}"), instructions: renewal, terminator: denial))
     var slots: [MirLocal] = []
     for slot in func.locals: slots.push(slot)
     slots.push(_advice_temp(result.id, MirType.i64()))
     slots.push(_advice_temp(tag.id, MirType.i64()))
     slots.push(_advice_temp(err_tag.id, MirType.i64()))
     slots.push(_advice_temp(denied.id, MirType.bool()))
+    if renews:
+        slots.push(_advice_temp(text_word.id, MirType.i64()))
+        slots.push(_advice_temp(renewed.id, MirType.i64()))
     MirFunction(..func, blocks: new_blocks, locals: slots)
 
 # ============================================================================
@@ -579,24 +599,34 @@ pub fn aop_facts_of_v1(facts: Dict<text, Dict<i64, AopFunctionFactsV1>>, module:
             return rows[symbol.id]
     AopFunctionFactsV1(attributes: [], error_type: "")
 
+# An advice that returns a Result: the type of its error, and whether every
+# Result it returns is one it makes for that call (never a stored one).
+# reason: the type is named by text, as in AopFunctionFactsV1; the flag is a yes/no answer
+@allow(primitive_api)
+pub struct AopAdviceErrorV1:
+    error_type: text
+    makes_result: bool
+
 # The collected calls with what an Err of each advice does to `func`.
-# `advice_errors` has the error type of every advice that returns a Result.
+# `advice_errors` has an entry for every advice that returns a Result.
 # reason: module and link names are text in every driver table
 @allow(primitive_api)
-pub fn aop_denials_v1(calls: [AdviceCallInfo], func: MirFunction, module: text, advice_errors: Dict<text, text>,
+pub fn aop_denials_v1(calls: [AdviceCallInfo], func: MirFunction, module: text, advice_errors: Dict<text, AopAdviceErrorV1>,
         facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> [AdviceCallInfo]:
     val own_error = aop_facts_of_v1(facts, module, func.symbol).error_type
     var resolved: [AdviceCallInfo] = []
     for call in calls:
-        val advice_error = advice_errors.get(call.advice_function) ?? ""
-        val on_error = if advice_error == "": AdviceDenial.Ignored
-            elif advice_error == "text" and own_error == "text": AdviceDenial.ReturnErr
-            else: AdviceDenial.Stop
+        var on_error = AdviceDenial.Ignored
+        if advice_errors.contains_key(call.advice_function):
+            val advice: AopAdviceErrorV1 = advice_errors[call.advice_function]
+            on_error = if advice.error_type != "text" or own_error != "text": AdviceDenial.Stop
+                elif advice.makes_result: AdviceDenial.ReturnErr
+                else: AdviceDenial.ReturnNewErr
         resolved.push(AdviceCallInfo(..call, on_error: on_error))
     resolved
 
 fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig, module: text = "",
-        advice_errors: Dict<text, text> = {},
+        advice_errors: Dict<text, AopAdviceErrorV1> = {},
         facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {}) -> (MirModule, [WeavingDiagnostic]):
     if not config.enabled or mir_mod.attr_sites.len() == 0:
         return (mir_mod, [])
@@ -728,7 +758,7 @@ fn mir_marked_field_calls_v1(func: MirFunction, module_name: text, rules: [Weavi
 
 # Every marker of the module replaced by the advice its access selects.
 pub fn weave_mir_field_markers_v1(mir_mod: MirModule, config: WeavingConfig, module: text,
-        advice_errors: Dict<text, text>, facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> (MirModule, [WeavingDiagnostic]):
+        advice_errors: Dict<text, AopAdviceErrorV1>, facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> (MirModule, [WeavingDiagnostic]):
     var rules: [WeavingRule] = []
     for rule in weavingconfig_all_rules(config):
         if aop_predicate_reads_fields_v1(rule.predicate_text): rules.push(rule)
