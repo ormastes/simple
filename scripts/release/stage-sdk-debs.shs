@@ -9,6 +9,17 @@
 # form of the .msi files: simple-sdk-1.0.0-rc.2-linux-x86_64.deb. Prints the
 # staged names; prints nothing for an SDK that has no Ubuntu installer.
 set -eu
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=../lib/host.shs
+. "$script_dir/../lib/host.shs"
+
+write_sidecar() { _sum=$(host_sha256_file "$1") && [ -n "$_sum" ] && printf "%s  %s\n" "$_sum" "${1##*/}" > "$1.sha256"; }
+# The sidecar must hold the hash of the file and name the file itself.
+check_sidecar() {
+  read -r _want _name < "$1.sha256" || return 1
+  _sum=$(host_sha256_file "$1") || return 1
+  [ -n "$_sum" ] && [ "$_want" = "$_sum" ] && [ "${_name#\*}" = "${1##*/}" ]
+}
 
 stage_debs() {
   case "$1" in
@@ -22,9 +33,9 @@ stage_debs() {
     _src="$2/$_plat/${_pkg}_${_deb_ver}_${_arch}.deb"
     _dst="${_pkg}-${_ver}-${_plat}.deb"
     [ -s "$_src" ] && [ -s "$_src.sha256" ] || { echo "Missing Ubuntu installer or sidecar: $_src" >&2; return 1; }
-    (cd "$2/$_plat" && sha256sum -c "$(basename -- "$_src").sha256" >/dev/null) || { echo "Checksum mismatch: $_src" >&2; return 1; }
+    check_sidecar "$_src" || { echo "Checksum mismatch: $_src" >&2; return 1; }
     cp -- "$_src" "$3/$_dst"
-    (cd "$3" && sha256sum "$_dst" > "$_dst.sha256")
+    write_sidecar "$3/$_dst" || { echo "Cannot write the checksum of $_dst" >&2; return 1; }
     echo "$_dst"
   done
 }
@@ -35,12 +46,12 @@ run_selftest() {
   mkdir -p "$_t/in/linux-x86_64" "$_t/out"
   for _p in simple-sdk simple-spm; do
     printf '%s\n' "$_p" > "$_t/in/linux-x86_64/${_p}_1.0.0~rc.2_amd64.deb"
-    (cd "$_t/in/linux-x86_64" && sha256sum "${_p}_1.0.0~rc.2_amd64.deb" > "${_p}_1.0.0~rc.2_amd64.deb.sha256")
+    write_sidecar "$_t/in/linux-x86_64/${_p}_1.0.0~rc.2_amd64.deb"
   done
   _a=simple-sdk-1.0.0-rc.2-linux-x86_64.spk
   _got=$(stage_debs "$_a" "$_t/in" "$_t/out" | tr '\n' ' ')
   [ "$_got" = "simple-sdk-1.0.0-rc.2-linux-x86_64.deb simple-spm-1.0.0-rc.2-linux-x86_64.deb " ] || { echo "SELFTEST FAIL: staged '$_got'" >&2; exit 1; }
-  (cd "$_t/out" && sha256sum -c ./*.sha256 >/dev/null) || { echo "SELFTEST FAIL: staged sidecar does not verify" >&2; exit 1; }
+  for _f in "$_t"/out/*.deb; do check_sidecar "$_f" || { echo "SELFTEST FAIL: staged sidecar does not verify: $_f" >&2; exit 1; }; done
   [ -z "$(stage_debs simple-sdk-1.0.0-rc.2-darwin-arm64.spk "$_t/in" "$_t/out")" ] || { echo "SELFTEST FAIL: staged a .deb for macOS" >&2; exit 1; }
   if stage_debs simple-sdk-1.0.0-rc.2-linux-aarch64.spk "$_t/in" "$_t/out" >/dev/null 2>&1; then echo "SELFTEST FAIL: accepted a missing installer" >&2; exit 1; fi
   echo changed >> "$_t/in/linux-x86_64/simple-spm_1.0.0~rc.2_amd64.deb"
