@@ -24,10 +24,13 @@ set -u
 
 usage() { echo "usage: $0 --log <sweep.log> --classified <file> --binary <exe> [--out <receipt>] | --selftest" >&2; exit 2; }
 
-sha_of() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-    else shasum -a 256 "$1" | cut -d' ' -f1; fi
-}
+# host.shs: beside this script's tree, else the repo root it is run from (a
+# copy of this script outside the tree).
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
+host_lib="$script_dir/../lib/host.shs"
+[ -f "$host_lib" ] || host_lib=./scripts/lib/host.shs
+[ -f "$host_lib" ] || { echo "ERROR: scripts/lib/host.shs not found; run from the repo root" >&2; exit 2; }
+. "$host_lib"
 
 # failing_paths <log>: one path per failing SPEC FILE VERDICT line, sorted unique.
 failing_paths() {
@@ -52,6 +55,7 @@ build_receipt() {
     [ -f "$bin" ] || { echo "ERROR: no binary: $bin" >&2; return 1; }
     verdicts=$(grep -c 'SPEC FILE VERDICT:' "$log")
     [ "${verdicts:-0}" -gt 0 ] || { echo "ERROR: $log has no SPEC FILE VERDICT lines; nothing was swept" >&2; return 1; }
+    bin_sha=$(host_sha256_file "$bin") || { echo "ERROR: cannot hash binary: $bin" >&2; return 1; }
     tmp=$(mktemp -d) || return 1
     failing_paths "$log" > "$tmp/fail"
     bad=0
@@ -74,7 +78,7 @@ build_receipt() {
     done < "$tmp/fail"
     {
         echo "binary: $bin"
-        echo "binary_sha256: $(sha_of "$bin")"
+        echo "binary_sha256: $bin_sha"
         echo "spec_files: $verdicts"
         echo "failing_spec_files: $(wc -l < "$tmp/fail" | tr -d ' ')"
         echo "shared_scheduler_failed: $(count_marker 'SHARED-SCHEDULER-FAILED:' "$log")"
