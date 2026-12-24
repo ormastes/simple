@@ -810,6 +810,42 @@ impl MirLowering:
                 case _: ()
         false
 
+    # `text.count(needle)`: split out of lower_method_call, which is at its size budget.
+    me lower_text_count_v1(count_receiver: LocalId, needle: HirExpr, span: Span) -> LocalId:
+        val count_needle = self.lower_expr(needle)
+        if not self.local_is_str(count_needle) and not self.local_hir_type_is_str(count_needle):
+            self.error_fatal("text.count requires a text needle", Some(needle.span))
+            var b_invalid_count = self.builder
+            val invalid_count = b_invalid_count.emit_const_int(0)
+            self.builder = b_invalid_count
+            return invalid_count
+        val count_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_count"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val count_len_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_len"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val receiver_type = self.local_mir_type_of(count_receiver) ?? MirType.unit()
+        val needle_type = self.local_mir_type_of(count_needle) ?? MirType.unit()
+        var b_count = self.builder
+        # Keep an already-tagged I64 text operand visible to the local
+        # ownership pass. Other representations still need the ABI cast.
+        val counted_text = if receiver_type.kind == MirTypeKind.I64: count_receiver else: b_count.emit_bitcast(mir_operand_copy(count_receiver), MirType.i64())
+        val counted_needle = if needle_type.kind == MirTypeKind.I64: count_needle else: b_count.emit_bitcast(mir_operand_copy(count_needle), MirType.i64())
+        val matches = b_count.emit_call_value(count_op, [mir_operand_copy(counted_text), mir_operand_copy(counted_needle)], MirType.i64())
+        val needle_width = b_count.emit_call_value(count_len_op, [mir_operand_copy(counted_needle)], MirType.i64())
+        val zero = b_count.emit_const_int(0)
+        val is_empty_needle = b_count.emit_binop(MirBinOp.Eq, mir_operand_copy(needle_width), mir_operand_copy(zero), MirType.bool())
+        # The runtime counts code points for an empty needle. The text
+        # method counts the extra boundary after the last code point.
+        val extra_boundary = b_count.emit_cast(mir_operand_copy(is_empty_needle), MirType.i64())
+        val count_result = b_count.emit_binop(MirBinOp.Add, mir_operand_copy(matches), mir_operand_copy(extra_boundary), MirType.i64())
+        self.builder = b_count
+        self.remember_local_hir_type(count_result.id, HirType(kind: HirTypeKind.Int(64, true), span: span), 2, 0)
+        return count_result
+
     me lower_text_data_ptr_v1(text_local: LocalId, span: Span) -> LocalId:
         """`text.ptr()`: raw address of the text's byte buffer as i64, via
         the shared rt_string_data text-ABI helper (tagged heap text or raw
@@ -4854,39 +4890,7 @@ impl MirLowering:
 
         if method == "count" and args.len() == 1 and text_builtin_resolution_allowed and resolution_is_unresolved and static_receiver_name == "" and not predicate_has_custom_owner:
             val count_receiver = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
-            val count_needle = self.lower_expr(args[0].value)
-            if not self.local_is_str(count_needle) and not self.local_hir_type_is_str(count_needle):
-                self.error_fatal("text.count requires a text needle", Some(args[0].value.span))
-                var b_invalid_count = self.builder
-                val invalid_count = b_invalid_count.emit_const_int(0)
-                self.builder = b_invalid_count
-                return invalid_count
-            val count_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_string_count"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val count_len_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_string_len"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val receiver_type = self.local_mir_type_of(count_receiver) ?? MirType.unit()
-            val needle_type = self.local_mir_type_of(count_needle) ?? MirType.unit()
-            var b_count = self.builder
-            # Keep an already-tagged I64 text operand visible to the local
-            # ownership pass. Other representations still need the ABI cast.
-            val counted_text = if receiver_type.kind == MirTypeKind.I64: count_receiver else: b_count.emit_bitcast(mir_operand_copy(count_receiver), MirType.i64())
-            val counted_needle = if needle_type.kind == MirTypeKind.I64: count_needle else: b_count.emit_bitcast(mir_operand_copy(count_needle), MirType.i64())
-            val matches = b_count.emit_call_value(count_op, [mir_operand_copy(counted_text), mir_operand_copy(counted_needle)], MirType.i64())
-            val needle_width = b_count.emit_call_value(count_len_op, [mir_operand_copy(counted_needle)], MirType.i64())
-            val zero = b_count.emit_const_int(0)
-            val is_empty_needle = b_count.emit_binop(MirBinOp.Eq, mir_operand_copy(needle_width), mir_operand_copy(zero), MirType.bool())
-            # The runtime counts code points for an empty needle. The text
-            # method counts the extra boundary after the last code point.
-            val extra_boundary = b_count.emit_cast(mir_operand_copy(is_empty_needle), MirType.i64())
-            val count_result = b_count.emit_binop(MirBinOp.Add, mir_operand_copy(matches), mir_operand_copy(extra_boundary), MirType.i64())
-            self.builder = b_count
-            self.remember_local_hir_type(count_result.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 2, 0)
-            return count_result
+            return self.lower_text_count_v1(count_receiver, args[0].value, receiver.span)
 
         # Built-in collections implement Len.is_empty() as `self.len() == 0`.
         # The native MIR path already has concrete runtime dispatch for len,
