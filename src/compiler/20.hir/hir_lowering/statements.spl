@@ -739,6 +739,23 @@ impl HirLowering:
     #   unknown: their width comes from context);
     # - a nested `if` is the join of its own branches;
     # - anything else is ordinary binding transport, then `declared`.
+    # An arm `idg(n8)` of a generic `fn idg<T>(x: T) -> T` is the sized integer
+    # its arguments bind `T` to. Untyped, `(if c: idg(n8) else: 0i8) + 1i8` did
+    # not wrap. Only an arm asks: a plain binding keeps the tagged word.
+    # Bug: native_generic_call_in_branch_arm_stays_tagged_2026-12-23
+    fn generic_call_sized_int_type_v1(call_kind: HirExprKind, span: Span) -> HirType:
+        match call_kind:
+            case HirExprKind.Call(callee, args, type_args):
+                val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+                if type_args.len() == 0 and callee_symbol.is_valid():
+                    val names_key = "#fn_tp#" + callee_symbol.id.to_text()
+                    if self.struct_type_param_names_by_name.has(names_key):
+                        if val signature = self.symbols.get_symbol_type_raw(callee_symbol.id):
+                            if val bound = self.infer_generic_callable_return_from_args(signature, self.struct_type_param_names_by_name[names_key], args, callee_symbol):
+                                if binding_int_is_sized(bound): return bound
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: span)
+
     fn binding_block_value_type(tail_kind: HirExprKind, declared: HirType, span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
         match tail_kind:
@@ -770,6 +787,8 @@ impl HirLowering:
             case _: ()
         val transported: HirType = self.binding_kind_type(tail_kind, span)
         if binding_type_is_unknown(transported):
+            if binding_type_is_unknown(declared):
+                return self.generic_call_sized_int_type_v1(tail_kind, span)
             return declared
         transported
 

@@ -1108,6 +1108,16 @@ impl MirLowering:
             self.option_value_locals[local.id] = true
             self.mark_runtime_value_local(local.id)
             return local
+        # `val x: i64? = idg(3)`: the option holds the scalar, not its tagged
+        # word. An option of a bare `T` keeps the word.
+        if self.erased_scalar_result_types.contains(local.id):
+            var scalar_slot: HirType? = None
+            match option_type.kind:
+                case HirTypeKind.Optional(slot_payload): scalar_slot = Some(slot_payload)
+                case _: ()
+            val scalar_word = self.decode_scalar_call_arm_v1(local, scalar_slot)
+            if scalar_word.id != local.id:
+                return self.ensure_option_handle(scalar_word, option_type)
         if self.local_is_list_element_word_v1(local):
             match option_type.kind:
                 case HirTypeKind.Optional(slot_inner):
@@ -1608,6 +1618,26 @@ impl MirLowering:
         val boxed = self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(number), mir_operand_copy(shifted), MirType.bool())
         self.builder.emit_binop(MirBinOp.BitOr, mir_operand_copy(immediate), mir_operand_copy(boxed), MirType.bool())
 
+    me decode_scalar_call_arm_v1(arm: LocalId, expected: HirType?) -> LocalId:
+        """An arm that is the result of a generic call which bound its `T` to a
+        scalar (erased_scalar_result_types) is a tagged word beside plain arms:
+        the merge read `idg(127i8)` as 1017. It becomes the scalar, unless the
+        join itself is declared a tagged word.
+        Bug: native_generic_call_in_branch_arm_stays_tagged_2026-12-23"""
+        if not self.erased_scalar_result_types.contains(arm.id):
+            return arm
+        if val declared = mir_expected_join_type_v1(expected):
+            match declared.kind:
+                case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any: return arm
+                case _: ()
+        if val arm_hir = self.find_local_hir_type(arm.id):
+            if self.local_needs_erased_decode(arm.id, arm_hir):
+                val scalar = self.erased_scalar_result_types[arm.id]
+                val decoded = self.decode_runtime_value(arm, self.lower_type(scalar))
+                self.remember_local_hir_type(decoded.id, scalar, 0, 0)
+                return decoded
+        arm
+
     me adapt_join_arm_v1(arm: LocalId, earlier: [LocalId], expected: HirType?) -> LocalId:
         """An arm of an untyped `if` / `match` value takes the form of the arms
         before it: beside a `list` element (a tagged word) a plain scalar is
@@ -1615,6 +1645,7 @@ impl MirLowering:
         join of a declared scalar type is decoded for it. A bare `T` is
         left alone: bound from an enum payload it may hold the plain word.
         Bug: native_list_element_untagged_twice_2026-12-23"""
+        val arm = self.decode_scalar_call_arm_v1(arm, expected)
         if val declared = mir_expected_join_type_v1(expected):
             # The join has the declared type: a `list` element is decoded for it,
             # or the tagged word of `false` is stored as a true bool.
@@ -10615,6 +10646,9 @@ impl MirLowering:
                                 actual = literal_target
                         case _: ()
                     found = self.erased_scalar_hir_type_v1(actual)
+                    # `val yes = a == b`: a bool that carries no HIR type.
+                    if found == None and self.local_is_bool(arg_local):
+                        found = Some(HirType(kind: HirTypeKind.Bool, span: call_arg.value.span))
                 if found == None: return
                 val scalar: HirType = found.unwrap()
                 if val prior = bound:
