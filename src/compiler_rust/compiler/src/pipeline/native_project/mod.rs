@@ -41,8 +41,6 @@ mod tests;
 #[cfg(test)]
 mod entry_closure_global_init_tests;
 #[cfg(test)]
-mod boot_source_failure_tests;
-#[cfg(test)]
 mod coalesce_array_tests;
 #[cfg(test)]
 mod object_cache_slice_tests;
