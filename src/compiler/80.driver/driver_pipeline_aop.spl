@@ -23,7 +23,9 @@ use compiler.mir.mir_aop_injection.{
     aop_weave_accounting_add,
     aop_facts_of_v1,
     aop_denials_v1,
-    weave_mir_attr_sites_v1
+    weave_mir_attr_sites_v1,
+    weave_mir_field_markers_v1,
+    aop_predicate_reads_fields_v1
 }
 use compiler.mir.mir_debug_trace_injection.{inject_debug_trace}
 use compiler.mdsoc.weaving.weaving_config.{
@@ -145,6 +147,15 @@ impl CompilerDriver:
             self.ctx.save_aop_function_facts(name)
         val facts = self.ctx.aop_function_facts_saved
         val attribute_rule = _aop_attribute_rule_v1(all_rules)
+        val marked = self.ctx.aop_field_access_marked
+        if all_rules.any(\rule: aop_predicate_reads_fields_v1(rule.predicate_text)):
+            if not marked:
+                self.ctx.add_error("[AOP] E-AOP-FIELD-UNMARKED: this build lowers code without field access marks, so its get/set rules would not run")
+                return
+            if self.ctx.demand_mir_admission.is_some() or self.ctx.demand_dirty_modules.len() > 0 or
+                    self.ctx.runtime_std_full_inventory_selection.is_some():
+                self.ctx.add_error("[AOP] E-AOP-FIELD-ARCHIVED: get/set rules need every module lowered in this build, not taken from an archive")
+                return
         for mod_name in self.ctx.mir_modules.keys():
             val mir_module = self.ctx.mir_modules[mod_name]
             if attribute_rule != "" and not facts.contains_key(mod_name) and mir_module.functions.len() > 0:
@@ -188,7 +199,10 @@ impl CompilerDriver:
                 mir_module.initializer_plan_v1,
                 mir_module.xray_ring_wrap
             )
-            val attr_woven = weave_mir_attr_sites_v1(pre_woven, config, mod_name, self.ctx.aop_advice_errors_saved, facts)
+            val attr_woven = if marked:
+                weave_mir_field_markers_v1(pre_woven, config, mod_name, self.ctx.aop_advice_errors_saved, facts)
+            else:
+                weave_mir_attr_sites_v1(pre_woven, config, mod_name, self.ctx.aop_advice_errors_saved, facts)
             for attr_diag in attr_woven.1:
                 if attr_diag.is_error():
                     self.ctx.add_error("[AOP] {attr_diag.message}")

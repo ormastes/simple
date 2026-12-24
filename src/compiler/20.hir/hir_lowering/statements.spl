@@ -13,7 +13,7 @@ use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is not an import-origin for surface projection
 use compiler.common.diagnostics.span.{Span}
 use compiler.core.capture_write_check.{cw_is_mutating_method}
-use compiler.hir.hir_lowering.types.{HirLowering, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name, read_only_handle_inner_type_name}
+use compiler.hir.hir_lowering.types.{HirLowering, hir_float_slot_literal_v1, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name, read_only_handle_inner_type_name}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, _hir_expr_symbol_or_invalid}
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
@@ -135,6 +135,15 @@ fn binding_join_arm_conflicts(left: HirType, right: HirType) -> bool:
         return false
     not hir_types_equal(left, right)
 
+fn hir_type_has_f32_part_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Float(bits): bits == 32
+        case HirTypeKind.Tuple(slots):
+            for slot in slots:
+                if hir_type_has_f32_part_v1(slot): return true
+            false
+        case _: false
+
 fn hir_type_is_known_v1(type_: HirType) -> bool:
     match type_.kind:
         case HirTypeKind.Infer(_, _): false
@@ -168,6 +177,104 @@ impl HirLowering:
         match source_type.kind:
             case HirTypeKind.Int(_, _): HirExpr(kind: operand.kind, has_type_: true, type_: source_type, span: operand.span)
             case _: operand
+
+    fn plain_number_literal_class_v1(kind: HirExprKind) -> i64:
+        """0 not a plain literal, 1 a float literal, 2 an integer literal that
+        f32 holds exactly, 3 an integer literal that it does not. A negated
+        literal counts; an expression of two literals does not."""
+        match kind:
+            case HirExprKind.FloatLit(_, suffix): (if suffix.is_none(): 1 else: 0)
+            case HirExprKind.FloatLexeme(_, suffix): (if suffix.is_none(): 1 else: 0)
+            case HirExprKind.IntLit(value, suffix):
+                if suffix.?:
+                    return 0
+                # Exact in f32: at most 24 significant bits.
+                var magnitude = if value < 0: 0 - value else: value
+                while magnitude > 0 and magnitude % 2 == 0:
+                    magnitude = magnitude / 2
+                if magnitude < 16777216: 2 else: 3
+            case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+                if inner.has_type_: 0 else: self.plain_number_literal_class_v1(inner.kind)
+            case _: 0
+
+    me f32_tuple_part_type_v1(base: HirExpr, index: i64, unknown: HirType) -> HirType:
+        val base_type: HirType = self.binding_source_type(base)
+        match base_type.kind:
+            case HirTypeKind.Tuple(slots):
+                if index >= 0 and index < slots.len():
+                    return slots[index]
+            case _: ()
+        unknown
+
+    me f32_operand_type_v1(other: HirExpr) -> HirType:
+        """The type of the operand beside a plain literal, for decision 13
+        only: also a tuple part (`t.0`) and `o ?? d`, which a binding does not
+        type. Kept apart from binding_source_type so that no binding changes."""
+        val direct: HirType = self.binding_source_type(other)
+        match direct.kind:
+            case HirTypeKind.Error: ()
+            case _: return direct
+        match other.kind:
+            case HirExprKind.TupleIndex(base, index):
+                return self.f32_tuple_part_type_v1(base, index, direct)
+            case HirExprKind.Index(base, at):
+                match at.kind:
+                    case HirExprKind.IntLit(index, _): return self.f32_tuple_part_type_v1(base, index, direct)
+                    case _: ()
+            case HirExprKind.Field(base, name, _):
+                if name == "0": return self.f32_tuple_part_type_v1(base, 0, direct)
+                if name == "1": return self.f32_tuple_part_type_v1(base, 1, direct)
+                if name == "2": return self.f32_tuple_part_type_v1(base, 2, direct)
+                if name == "3": return self.f32_tuple_part_type_v1(base, 3, direct)
+            case HirExprKind.NullCoalesce(left, fallback):
+                val left_type: HirType = self.binding_source_type(left)
+                match left_type.kind:
+                    case HirTypeKind.Optional(inner):
+                        # `f32?` beside an f64 fallback joins to f64 (decision
+                        # 26); beside an f32 or a plain literal it stays f32.
+                        # A fallback of unknown type decides nothing.
+                        val narrow_left = match inner.kind:
+                            case HirTypeKind.Float(bits): bits == 32
+                            case _: false
+                        if not narrow_left or self.plain_number_literal_class_v1(fallback.kind) > 0:
+                            return inner
+                        val fallback_type: HirType = self.binding_source_type(fallback)
+                        match fallback_type.kind:
+                            case HirTypeKind.Float(_): return fallback_type
+                            case _: return direct
+                    case _: ()
+                # A left side of unknown type decides nothing: the fallback
+                # alone must not narrow `(d.get("k") ?? g) * 1.0` to f32.
+            case _: ()
+        direct
+
+    me f32_literal_operand_v1(op: HirBinOp, operand: HirExpr, other: HirExpr, span: Span) -> HirExpr:
+        """Decision 13: a plain literal has no type of its own beside a typed
+        operand. Beside an f32 it is an f32 (`g + 1.0`, `1.0 + g`, `g == 0.1`,
+        `g / 24`), written here as a cast of the literal so that every lane
+        below reads one type and rounds the literal once. An integer literal
+        that f32 cannot hold exactly is an error. Two literals, an untyped
+        `val K = 1.0` and a suffixed literal keep f64.
+        Bug: llvm_f32_plus_f64_literal_in_f32_2026-12-10"""
+        match op:
+            case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: ()
+            case _: return operand
+        if operand.has_type_:
+            return operand
+        val literal_class = self.plain_number_literal_class_v1(operand.kind)
+        if literal_class == 0 or self.plain_number_literal_class_v1(other.kind) != 0:
+            return operand
+        val other_type: HirType = self.f32_operand_type_v1(other)
+        match other_type.kind:
+            case HirTypeKind.Float(bits):
+                if bits != 32:
+                    return operand
+            case _: return operand
+        if literal_class == 3:
+            self.error("E-HIR-F32-LITERAL: this integer literal has no exact f32 value (f32 holds 24 significant bits); write the f32 value, or widen the other side (`x as f64`)", span)
+            return operand
+        val f32_type = HirType(kind: HirTypeKind.Float(32), span: operand.span)
+        HirExpr(kind: HirExprKind.Cast(operand, f32_type), has_type_: true, type_: f32_type, span: operand.span)
 
     me binding_source_type(source: HirExpr, bind_optional_payload: bool = false) -> HirType:
         val resolved: HirType = if source.has_type_:
@@ -597,6 +704,9 @@ impl HirLowering:
             return unknown
         if hir_is_plain_int_literal(block.value.kind):
             return HirType(kind: HirTypeKind.Unit, span: span)
+        # A plain float literal arm: width 0 marks it for the join.
+        if self.plain_number_literal_class_v1(block.value.kind) == 1:
+            return HirType(kind: HirTypeKind.Float(0), span: span)
         var declared: HirType = unknown
         if block.value.has_type_:
             declared = block.value.type_
@@ -611,12 +721,27 @@ impl HirLowering:
                 case _: ()
         match arm_type.kind:
             case HirTypeKind.Int(_, _): arm_type
+            case HirTypeKind.Float(bits): (if bits == 32: arm_type else: unknown)
             case _: unknown
 
     fn u64_literal_arms_join_v1(arm_types: [HirType], span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
         var literals = 0
         var wide: HirType = unknown
+        # A plain literal arm beside f32 arms is an f32 (decisions 13, 26).
+        var narrow_float: HirType = unknown
+        var other_typed = 0
+        for arm_type in arm_types:
+            match arm_type.kind:
+                case HirTypeKind.Float(bits):
+                    if bits == 32:
+                        narrow_float = arm_type
+                case HirTypeKind.Unit: ()
+                case _: other_typed = other_typed + 1
+        if not binding_type_is_unknown(narrow_float):
+            if other_typed == 0 and arm_types.len() > 1:
+                return narrow_float
+            return unknown
         for arm_type in arm_types:
             match arm_type.kind:
                 case HirTypeKind.Unit: literals = literals + 1
@@ -629,11 +754,59 @@ impl HirLowering:
         if literals > 0: wide else: unknown
 
     fn u64_literal_arm_v1(block: HirBlock, joined: HirType) -> HirBlock:
+        match joined.kind:
+            case HirTypeKind.Float(_):
+                val literal_class = self.plain_number_literal_class_v1(block.value.kind)
+                if block.value.has_type_ or (literal_class != 1 and literal_class != 2):
+                    return block
+                var f32_block = block
+                f32_block.value = HirExpr(kind: HirExprKind.Cast(block.value, joined), has_type_: true, type_: joined, span: block.value.span)
+                return f32_block
+            case _: ()
         if not hir_is_plain_int_literal(block.value.kind):
             return block
         var typed_block = block
         typed_block.value = self.int_typed_operand_v1(block.value, joined)
         typed_block
+
+    fn f32_block_value_v1(block: HirBlock) -> bool:
+        match self.int_arm_type_v1(block, block.span).kind:
+            case HirTypeKind.Float(bits): bits == 32
+            case _: false
+
+    # The `if` / `match` value as an expression: an f32 when every arm that
+    # yields a value is an f32 after the literal arms were typed, so that a
+    # literal beside the whole value (`(if c: y else: 0.1) * 3.0`) is one too.
+    me literal_arms_expr_v1(raw_kind: HirExprKind, span: Span) -> HirExpr:
+        val kind = self.u64_literal_arms_kind_v1(raw_kind, span)
+        var all_f32 = true
+        var arms_seen = 0
+        match kind:
+            case HirExprKind.If(_, then_, else_):
+                val else_opt: HirBlock? = else_
+                if val else_block = else_opt:
+                    for block in [then_, else_block]:
+                        if not self.binding_block_diverges(block):
+                            arms_seen = arms_seen + 1
+                            if not self.f32_block_value_v1(block):
+                                all_f32 = false
+            case HirExprKind.IfChain(arms, chain_else):
+                val chain_else_opt: HirBlock? = chain_else
+                if val chain_else_block = chain_else_opt:
+                    for arm in arms:
+                        val if_arm: HirIfArm = arm
+                        if not self.binding_block_diverges(if_arm.then_):
+                            arms_seen = arms_seen + 1
+                            if not self.f32_block_value_v1(if_arm.then_):
+                                all_f32 = false
+                    if not self.binding_block_diverges(chain_else_block):
+                        arms_seen = arms_seen + 1
+                        if not self.f32_block_value_v1(chain_else_block):
+                            all_f32 = false
+            case _: ()
+        if all_f32 and arms_seen > 1:
+            return HirExpr(kind: kind, has_type_: true, type_: HirType(kind: HirTypeKind.Float(32), span: span), span: span)
+        HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
 
     # A plain literal arm beside unsigned arms of which one is a u64 is a u64,
     # as a literal operand beside a u64 is (`if c: 1 else: a`): MIR joins the
@@ -1431,6 +1604,31 @@ impl HirLowering:
             case _: ()
         false
 
+    # `a = [3, 4]` for a variable or field declared as an array of floats, and
+    # `x = 4` / `x += 1` for one declared f32 / f64.
+    fn float_slot_assigned_v1(target: HirExpr, op: HirAssignOp?, value: HirExpr) -> HirExpr:
+        match target.kind:
+            case HirExprKind.Field(base, name, _):
+                return hir_float_slot_stored_v1(value, self.binding_field_type(base.kind, name, target.span), op.?)
+            case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
+                if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
+                    if val declared_type = self.symbols.get_symbol_type_raw(sym.id):
+                        return hir_float_slot_stored_v1(value, declared_type, op.?)
+            case HirExprKind.Index(indexed, _):
+                var indexed_type: HirType? = if indexed.has_type_: Some(indexed.type_) else: None
+                match indexed.kind:
+                    case HirExprKind.NamedVar(indexed_sym, _) | HirExprKind.Var(indexed_sym):
+                        if self.local_annotation_provenance.contains_key(indexed_sym.id) and self.local_annotation_provenance[indexed_sym.id]:
+                            indexed_type = self.symbols.get_symbol_type_raw(indexed_sym.id)
+                    case _: ()
+                if val container = indexed_type:
+                    match container.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                            return hir_float_slot_stored_v1(value, element, op.?)
+                        case _: ()
+            case _: ()
+        value
+
     me validate_contextual_integer_assignment(target: HirExpr, op: HirAssignOp?, value: HirExpr):
         # The operand of `x += n` is held to `x`'s type as well. A literal of
         # `x ^= n` or a shift is a bit pattern or a count.
@@ -1516,17 +1714,18 @@ impl HirLowering:
                         val acc_lhs = self.lower_hir_expr(target)
                         self.flag_immutable_view_write(acc_lhs, span)
                         self.flag_captured_write(acc_lhs, span)
-                        self.validate_contextual_integer_assignment(acc_lhs, hir_op, acc_rhs)
+                        val acc_slot_rhs = self.float_slot_assigned_v1(acc_lhs, hir_op, acc_rhs)
+                        self.validate_contextual_integer_assignment(acc_lhs, hir_op, acc_slot_rhs)
                         match acc_lhs.kind:
                             case HirExprKind.Field(afbase, afname, _):
                                 self.record_field_handle_capability(afbase, afname, self.resolve_read_only_handle_of_expr(acc_rhs))
                             case _: ()
-                        return HirStmtKind.Assign(self.narrow_typed_assign_target(acc_lhs), hir_op, acc_rhs)
+                        return HirStmtKind.Assign(self.narrow_typed_assign_target(acc_lhs), hir_op, acc_slot_rhs)
                 case _: ()
         val lhs = self.lower_hir_expr(target)
         self.flag_immutable_view_write(lhs, span)
         self.flag_captured_write(lhs, span)
-        val rhs = self.lower_hir_expr(value)
+        val rhs = self.float_slot_assigned_v1(lhs, hir_op, self.lower_hir_expr(value))
         self.validate_contextual_integer_assignment(lhs, hir_op, rhs)
         self.flag_read_only_handle_expr_calls(rhs, span)
         match lhs.kind:
@@ -1665,7 +1864,15 @@ impl HirLowering:
                         # an optional member unwrap it; the read finds the type itself.
                         case _: HirTypeKind.Infer(0, 0)
                     elem_types = elem_types.push(HirType(kind: elem_kind, span: elem.span))
-                self.local_tuple_types[sym.id] = elem_types
+                # A declared tuple type is the type of the parts: the f64 of
+                # the literal `0.1` is not the part's type in
+                # `val t: (f32, i64) = (0.1, 1)` (decision 13: `t.0 == 0.1`).
+                var recorded: [HirType] = elem_types
+                if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
+                    if val declared = self.symbols.get_symbol_type_raw(sym.id):
+                        val declared_parts = hir_binding_tuple_elements(declared, init_expr.span)
+                        if declared_parts.len() == elem_types.len(): recorded = declared_parts
+                self.local_tuple_types[sym.id] = recorded
             case _: ()
 
     fn lower_hir_assign_op(assign_op: AssignOp) -> HirAssignOp:
@@ -2032,6 +2239,8 @@ impl HirLowering:
         if td_elem_types.len() == 0:
             val td_typed = hir_binding_tuple_elements(value_type, span)
             if td_typed.len() == parts.len(): td_elem_types = td_typed
+        val td_declared_all = hir_binding_tuple_elements(value_type, span)
+        val td_declared: [HirType] = if td_declared_all.len() == parts.len(): td_declared_all else: []
         var i = 0
         while i < parts.len():
             val pname = parts[i]
@@ -2041,7 +2250,15 @@ impl HirLowering:
                     HirExpr(kind: HirExprKind.Var(tmp_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span),
                     HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
                 ), has_type_: hir_type_is_known_v1(td_idx_type), type_: td_idx_type, span: span)
-                val binding_type = self.binding_payload_type(idx_expr)
+                # An f32 part keeps its type (`val (u, w) = t; u == 0.1`): the
+                # stored value is the f32 value, so a literal beside it must
+                # be an f32 too (decision 13).
+                # The declared tuple type is asked: `local_tuple_types` of
+                # `val t: (f32, i64) = (0.1, 1)` holds the literal's f64.
+                # A part that is itself a tuple with an f32 in it keeps its
+                # type too, for `val (a, b) = t; val (u, w) = a`.
+                val part_is_f32 = i < td_declared.len() and hir_type_has_f32_part_v1(td_declared[i])
+                val binding_type = if part_is_f32: td_declared[i] else: self.binding_payload_type(idx_expr)
                 val psym = self.symbols.define(pname, SymbolKind.Variable, binding_type, span, Visibility.Private, is_mut, nil)
                 self.local_annotation_provenance[psym.id] = false
                 stmts = stmts.push(HirStmt(kind: HirStmtKind.Let(psym, binding_type, idx_expr), span: span))
@@ -2129,13 +2346,14 @@ impl HirLowering:
             var v_symbol = SymbolId(id: -1)
             if s.binds_named_fn:
                 v_symbol = self.symbols.define(v_name, SymbolKind.Variable, v_hir_type, s.span, Visibility.Private, false, None)
+                self.note_nested_fn_params_v1(v_symbol, v_init)
             val v_lowered_init = if v_has_annotation:
                 self.lower_hir_contextual_integer_initializer(v_init, v_annotated_hir_type)
             else:
                 self.lower_hir_expr(v_init)
             var v_hir_init = if v_has_annotation: self.retain_attributed_collection_type(v_lowered_init, v_hir_type) else: v_lowered_init
             self.validate_presence_binding(v_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-            v_hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+            v_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(v_hir_init)
             var v_sym_type = v_hir_type
             if not v_has_annotation:
                 val inferred = self.binding_source_type(v_hir_init, s.bind_optional_payload)
@@ -2218,7 +2436,7 @@ impl HirLowering:
                 HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span), span: s.span, is_uninit_marker: true)
             var vr_hir_init = if vr_has_annotation: self.retain_attributed_collection_type(vr_lowered_init, vr_hir_type) else: vr_lowered_init
             self.validate_presence_binding(vr_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-            vr_hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+            vr_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(vr_hir_init)
             if not vr_has_annotation:
                 val inferred = self.binding_source_type(vr_hir_init, s.bind_optional_payload)
                 match inferred.kind:
@@ -2267,7 +2485,7 @@ impl HirLowering:
             # with `if val`, the repo idiom for nullables.
             var rt_hir: HirExpr? = None
             if val rt_val_e = rt_val:
-                val lowered_ret = self.lower_hir_expr(rt_val_e)
+                val lowered_ret = self.float_slot_return_v1(self.lower_hir_expr(rt_val_e))
                 self.validate_contextual_integer_return(lowered_ret)
                 self.flag_read_only_handle_expr_calls(lowered_ret, s.span)
                 self.record_return_handle_capability(lowered_ret)
@@ -2424,13 +2642,14 @@ impl HirLowering:
                 var symbol = SymbolId(id: -1)
                 if s.binds_named_fn:
                     symbol = self.symbols.define(name, SymbolKind.Variable, hir_type, s.span, Visibility.Private, false, None)
+                    self.note_nested_fn_params_v1(symbol, init)
                 val lowered_init = if has_annotation:
                     self.lower_hir_contextual_integer_initializer(init, annotated_hir_type)
                 else:
                     self.lower_hir_expr(init)
                 var hir_init = if has_annotation: self.retain_attributed_collection_type(lowered_init, hir_type) else: lowered_init
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-                hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+                hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 var sym_type = hir_type
                 if not has_annotation:
                     val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
@@ -2493,7 +2712,7 @@ impl HirLowering:
                     HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span), span: s.span, is_uninit_marker: true)
                 var hir_init = if has_annotation: self.retain_attributed_collection_type(lowered_init, hir_type) else: lowered_init
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-                hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+                hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 if not has_annotation:
                     val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
                     match inferred.kind:
@@ -2655,7 +2874,7 @@ impl HirLowering:
                 # Bare-lift: explicit Some(...) builds a heap Option box on the
                 # stage4 native lane; MIR lower_expr then sees the box header
                 # (<value:0x100000004>) instead of the expr (bug doc 2026-07-23).
-                val lowered_ret_fb = self.lower_hir_expr(value)
+                val lowered_ret_fb = self.float_slot_return_v1(self.lower_hir_expr(value))
                 self.validate_contextual_integer_return(lowered_ret_fb)
                 self.flag_read_only_handle_expr_calls(lowered_ret_fb, s.span)
                 self.record_return_handle_capability(lowered_ret_fb)
@@ -2760,3 +2979,12 @@ fn accessor_pure_receiver_path(e: Expr) -> bool:
                 return accessor_pure_receiver_path(inner_e)
             case _: ()
     false
+
+# The value of `slot = value` or `slot op= value`: with an operator only the
+# operand of a scalar float slot is converted (`xs += [1]` is another rule).
+fn hir_float_slot_stored_v1(value: HirExpr, declared: HirType, compound: bool) -> HirExpr:
+    if compound:
+        match declared.kind:
+            case HirTypeKind.Float(_): return hir_float_slot_literal_v1(value, declared)
+            case _: return value
+    hir_float_slot_literal_v1(value, declared)

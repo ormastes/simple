@@ -1,0 +1,110 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Named call arguments are bound by name, both lanes
+
+`interp_named_call_arguments_bound_by_position_2026-12-24`: the HIR interpreter
+bound the arguments of `f(c: 1, a: 2, b: 3)` in written order, so the call
+answered 123 where native code answers 231. One fixture runs on both lanes:
+free function, method, static function, trait method, generic, positional
+with named, a default in the middle and at the end, a default that reads an
+earlier parameter, arguments with side effects (evaluated as written), an
+enum payload, a constructor, a `mut` array parameter given out of order, an
+extern, an owned array, recursion, and an imported function and method
+(interpreter; native code needs the multi-module driver).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val NC_CALLS = "231 271 921 21 922 4 231 271 258 231 231 21 21 27 9241 231 2357 278"
+val NC_MORE = "8 12 123 329 12749 12385 200007 55 9 16340"
+val NC_NESTED = "21 21 21 231 231 10 521 12"
+val NC_METHOD = "struct S:\n    k: i64\nimpl S:\n    fn m(a: i64, b: i64) -> i64:\n        return self.k * 100 + a * 10 + b\nfn main() -> text:\n    val s = S(k: 9)\n"
+
+fn nc_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "nc.spl", "nc", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("nc.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn nc_interpret_two(main_text: text, shapes: text) -> text:
+    """`main` of two modules on the interpreter; the first module runs."""
+    val sources = [SourceFile(path: "main.spl", content: main_text, module_name: "main"), SourceFile(path: "shapes.spl", content: shapes, module_name: "shapes")]
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered["main"], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "no integer"
+        case Err(e): "error: " + e.message
+
+describe "Named call arguments":
+    it "reach the parameter they name on the interpreter":
+        val calls = file_read("test/fixtures/compiler/named_call_args/calls.spl")
+        expect(nc_interpret(calls + "\nfn main() -> text:\n    report()\n")).to_equal(NC_CALLS)
+        expect(nc_interpret(calls + "\nfn main() -> text:\n    report_more()\n")).to_equal(NC_MORE)
+
+    it "reach the parameter of an imported function, method and static function":
+        val dir = "test/fixtures/compiler/named_call_args/two/"
+        expect(nc_interpret_two(file_read(dir + "main.spl"), file_read(dir + "shapes.spl"))).to_equal("271921241")
+
+    it "are refused in HIR when a method call names no parameter, names one twice or leaves one out":
+        expect(nc_interpret(NC_METHOD + "    \"\{s.m(a: 1, z: 2)\}\"\n")).to_contain("requires argument(s) b")
+        expect(nc_interpret(NC_METHOD + "    \"\{s.m(a: 1, a: 2)\}\"\n")).to_contain("requires argument(s) b")
+        expect(nc_interpret(NC_METHOD + "    \"\{s.m(b: 2)\}\"\n")).to_contain("requires argument(s) a")
+
+    it "reach the parameter of a nested fn on the interpreter":
+        val nested = file_read("test/fixtures/compiler/named_call_args/nested.spl")
+        expect(nc_interpret(nested + "\nfn main() -> text:\n    report()\n")).to_equal(NC_NESTED)
+
+    it "are refused for a nested fn when the name is unknown, given twice, or an argument is missing":
+        val head = "fn main() -> text:\n    fn inner(a: i64, b: i64) -> i64:\n        a * 10 + b\n"
+        expect(nc_interpret(head + "    \"\{inner(z: 1, a: 2)\}\"\n")).to_contain("nested function has no parameter `z`")
+        expect(nc_interpret(head + "    \"\{inner(a: 1, a: 2)\}\"\n")).to_contain("argument `a` is given twice")
+        expect(nc_interpret(head + "    \"\{inner(b: 1)\}\"\n")).to_contain("nested function takes 2 argument(s) (a, b), but 1 were provided")
+
+    if host_os() != "linux":
+        skip("reach the parameter of a nested fn in native code", "the link line uses Linux linker flags")
+    else:
+        it "reach the parameter of a nested fn in native code":
+            val nested = file_read("test/fixtures/compiler/named_call_args/nested.spl")
+            expect(native_program_output(nested + "\nfn main() -> i64:\n    print report()\n    0\n", "named_call_args_nested")).to_equal(NC_NESTED + "\n")
+
+    if host_os() != "linux":
+        skip("reach the parameter they name in native code", "the link line uses Linux linker flags")
+    else:
+        it "reach the parameter they name in native code":
+            val calls = file_read("test/fixtures/compiler/named_call_args/calls.spl")
+            expect(native_program_output(calls + "\nfn main() -> i64:\n    print report()\n    print report_more()\n    0\n", "named_call_args")).to_equal(NC_CALLS + "\n" + NC_MORE + "\n")

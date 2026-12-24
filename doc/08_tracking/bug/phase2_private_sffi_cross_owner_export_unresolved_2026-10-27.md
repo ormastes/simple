@@ -1,7 +1,7 @@
 # Phase 2: private SFFI helper imports reach the linker undeclared
 
 Canonical ID: `phase2_private_sffi_cross_owner_export_unresolved_2026-10-27`.
-Status: VERIFICATION PENDING (2026-12-23: the original form builds and runs on an admitted Stage 2; a regression spec for it is missing, see the last section). The consumers use public owner facades (driver_parse_*_v1) with explicit imports, and that design stays.
+Status: OPEN (2026-12-24: the fault is reproduced on a rebuilt affected seed; the current seed refuses the call instead of building it, and the import rule for `_` names waits for the user, see the last section). The consumers use public owner facades (driver_parse_*_v1) with explicit imports, and that design stays.
 Severity: build-blocking. DB reconciliation pending: no admitted full CLI is
 available to update the authoritative bug DB in this lane.
 
@@ -82,3 +82,29 @@ producer fails or the owner accepts the passing run alone.
 
 This record cited an "owner decision 7" for the rule that cross-module private access is an error. No owner document with
 that decision was found, so the citation is removed here. Four comments in `driver_source_parse_*.spl` still have it.
+
+## 2026-12-24: reproduced
+
+A Rust seed was built from the affected source `bd7ce676d81`. The one-owner fixture is green on it, so that fixture never had the fault.
+What was missing is a second module in the program with a private helper of the same name. Each of the seven helpers above has two to five
+definitions in the affected source. `use owner.*` skips names that start with `_`; the seed then finds such a name only while it is unique
+in the whole program.
+
+`test/fixtures/repro/vpclean_l3/private_two_owners` has that form:
+
+| Compiler | Result |
+|---|---|
+| affected seed (`bd7ce676d81`) | the original error: `_sffi_env_get` "reached the linker undeclared because HIR lowering resolved it to nothing" |
+| seed of release `4741e5d4982` | refused at compile time: "ambiguous private call `_sffi_env_get` in `main` must be imported explicitly" |
+| admitted Stage 2 S2C | builds, right value |
+
+`test/01_unit/compiler/driver/private_inline_wildcard_native_spec.spl` has both forms: red on the affected seed, green on the other two.
+It accepts the right value or the refusal.
+
+Open question to the user: may `use owner.*` reach a private function whose name starts with `_` when the owner lists it in `export`?
+Then the seed must build this form. Or is the refusal the rule? Then this record can close on the spec. It is part of the open question
+in `compiler_interpreter_integration_real_gaps_found_2026-09-06.md`: "The `_` rule cannot be enforced before an owner decides on it: 656
+imports in 392 files break it."
+
+A silent fault close to this one: `seed_native_private_helper_of_other_module_called_2026-12-24`.
+Results: `doc/08_tracking/evidence/vpclean_l3g_2026-12-24.md`.
