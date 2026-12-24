@@ -60,3 +60,7 @@ unannotated `concat`/`extend`/comprehension/`map` conversions remain pending bef
 | `h.xs[0] = 4294967297` | `[4294967297]` | `[1]` |
 
 The same writes to a local with a declared type are right, and so is a push into a `[u8]` field.
+
+The seed (sha256 `c0c02d58fbd3`) differs by mode. `run`, `run --interpret` and `run --mode=jit` print the table above and `bytes [1, 44]`.
+`run --mode=interpreter` is wrong for the push and the insert, right for the index store (`[1]`), and prints `bytes [1, 300]` for the
+`[u8]` field, where 44 is right.

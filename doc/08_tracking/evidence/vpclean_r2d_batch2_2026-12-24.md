@@ -21,7 +21,6 @@
 | `native_generic_narrow_result_not_wrapped_2026-12-23` | `vpclean_r2d/generic_narrow_sum.spl`, llvm and cranelift | `44 44 -56 44 464 200 44` | llvm: `96 2400 64 2400 3712 200 96` |
 | `imported_module_statements_silently_lost_2026-12-23` | `vpclean_r2d/imported_statement/main.spl`, run and llvm | `counter 1` / `main 1` | `main 0` on both |
 | `selfhosted_run_u8_sum_not_wrapped_2026-12-23` | `rel100_c21f/selfhosted_narrow_sum_in_interpolation.spl`, run, llvm and cranelift | `4 4 4 4 44` | run: `260 260 260 260 300` |
-| `inline_asm_new_always_x86_64_2026-12-23` | the two `inline_asm_helper_*` specs, run | 4 of 4, 4 of 4 | not run; see the red controls below |
 
 Red control of each closed row:
 
@@ -30,7 +29,6 @@ Red control of each closed row:
   `imported_module_statements…`, `selfhosted_run_u8_sum…`.
 - The spec without the source change of the repair, on the seed: `hir_bare_use…`.
 - The spec before its repair, on the seed: `interp_copyout…`.
-- The specs with the helper files before the repair, on the seed: `inline_asm_new…`.
 
 The driver refuses the bare use before the lowering, on both compilers. The control is therefore
 `hir_bare_use_missing_module_spec.spl` with the source change of `48e5360fe4c` taken out: 6 of 8; with it 8 of 8.
@@ -65,6 +63,7 @@ Results: 4 total, 4 passed, 0 failed
 |---|---|---|
 | `enum_case_unknown_variant_matches_every_value_2026-12-23` | `789cfc3f631` | run of `vpclean_r2d/enum_case_unknown.spl` and llvm print `slow slow` |
 | `native_bounds_check_dropped_after_call_shrinks_array_2026-12-23` | `e4279b4317f` | `shrunk_by_function.spl` is right already (llvm, cranelift), so it proves nothing; the other seven not run yet |
+| `inline_asm_new_always_x86_64_2026-12-23` | `21bbb2b96f9` and `81fc3d056c1` | S2C has neither; it interprets the repaired sources: 4 of 4, 4 of 4 |
 | `llvm_backend_specs_hidden_failures_2026-12-22` | the repair of `selfhosted_parser_refuses_tag_after_spec_name_2026-12-24` | parse error at `tag:` |
 
 ## New
