@@ -1,0 +1,144 @@
+# `pop`, `first`, `last` and `get` in a place of type `T` (decision 21).
+#
+# The accessors have the type `T?`. A place that needs the plain `T` announces
+# the call before it lowers it: then the empty case stops the program with
+# "<method> on empty array" and the element comes back without its Option.
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.{hir_expr_is_static_scalar, hir_type_is_plain_scalar}
+use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
+
+# reason: a method name and a key, both text.
+# @allow(primitive_api)
+pub fn array_accessor_name_v1(expr: HirExpr) -> text:
+    """The accessor that `expr` calls, or "". A receiver that is no array is
+    told apart later: only the array lowering reads the announcement."""
+    match expr.kind:
+        case HirExprKind.MethodCall(_, method, args, _):
+            if args.len() == 0 and (method == "pop" or method == "first" or method == "last"): return method
+            if args.len() == 1 and (method == "get" or method == "at"): return method
+        case _: ()
+    ""
+
+fn array_accessor_site_v1(receiver: HirExpr, method: text) -> text:
+    "{receiver.span.start}:{receiver.span.end}:{method}"
+
+# reason: a method name and a key, both text.
+# @allow(primitive_api)
+pub fn array_accessor_site_of_v1(expr: HirExpr) -> text:
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, method, _, _): array_accessor_site_v1(receiver, method)
+        case _: ""
+
+fn array_accessor_beside_text_v1(left: HirExpr, right: HirExpr) -> bool:
+    """`xs.last() == "a"`: a comparison with a text literal reads the text."""
+    match (left.kind, right.kind):
+        case (HirExprKind.StringLit(_, _), _) | (_, HirExprKind.StringLit(_, _)): true
+        case _: false
+
+fn array_literal_is_plain_v1(elements: [HirExpr]) -> bool:
+    """`[xs.last(), 1]`: a number or a text beside the accessor names the
+    element type. `[xs.last(), ys.last()]` and `[xs.last(), nil]` stay `[T?]`."""
+    var plain = false
+    for element in elements:
+        match element.kind:
+            case HirExprKind.NilLit: return false
+            case HirExprKind.StringLit(_, _): plain = true
+            case _:
+                if hir_expr_is_static_scalar(element, 0): plain = true
+    plain
+
+impl MirLowering:
+    me lower_stored_element_v1(array: LocalId, value: HirExpr) -> LocalId:
+        """The value of `array.push(value)`."""
+        if array_accessor_name_v1(value) == "":
+            return self.lower_expr(value)
+        if val array_type = self.find_local_hir_type(array.id):
+            match array_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    if self.is_plain_accessor_place_v1(element):
+                        return self.lower_plain_operand_v1(value)
+                case _: ()
+        self.lower_expr(value)
+
+    me lower_plain_operand_v1(expr: HirExpr) -> LocalId:
+        """Lower `expr` for a place of type `T`."""
+        if array_accessor_name_v1(expr) == "":
+            return self.lower_expr(expr)
+        val site = array_accessor_site_of_v1(expr)
+        self.accessor_plain_sites[site] = true
+        val local = self.lower_expr(expr)
+        self.accessor_plain_sites.remove(site)
+        local
+
+    me lower_declared_value_v1(expr: HirExpr, declared: HirType) -> LocalId:
+        """Lower `expr` for a binding, a field or a return of type `declared`."""
+        if array_accessor_name_v1(expr) == "" or not self.is_plain_accessor_place_v1(declared):
+            return self.lower_expr_for_slot(expr, declared)
+        val site = array_accessor_site_of_v1(expr)
+        self.accessor_plain_sites[site] = true
+        val local = self.lower_expr_for_slot(expr, declared)
+        self.accessor_plain_sites.remove(site)
+        local
+
+    me is_plain_accessor_place_v1(declared: HirType) -> bool:
+        match declared.kind:
+            case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Unit: false
+            case _: self.native_trait_owner_for_type(declared) == ""
+
+    me lower_untyped_binding_v1(symbol_id: i64, init: HirExpr) -> LocalId:
+        """`val p = xs.pop()`: a `T` unless the function uses `p` as an optional."""
+        if array_accessor_name_v1(init) == "" or self.binding_is_presence_tested_v1(symbol_id):
+            return self.lower_expr(init)
+        self.lower_plain_operand_v1(init)
+
+    me lower_assigned_value_v1(target: HirExpr, compound: bool, value: HirExpr) -> LocalId:
+        """The value of `target = value`. The target decides: a place whose
+        type is not known keeps the Option."""
+        if array_accessor_name_v1(value) == "":
+            return self.lower_expr(value)
+        if compound:
+            return self.lower_plain_operand_v1(value)
+        var place: HirType? = None
+        match target.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if self.binding_is_presence_tested_v1(symbol.id):
+                    return self.lower_expr(value)
+                place = self.receiver_declared_type(target)
+                val slot = self.find_local(symbol.id)
+                if place == None and slot.id >= 0 and not self.nil_locals.contains(slot.id) and not self.option_value_locals.contains(slot.id):
+                    # `var x = 0`: a literal registers no type.
+                    return self.lower_plain_operand_v1(value)
+            case HirExprKind.Index(base, _):
+                if val base_type = self.receiver_declared_type(base):
+                    match base_type.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element): place = Some(element)
+                        case _: ()
+            case _: place = self.receiver_declared_type(target)
+        if val declared = place:
+            if self.is_plain_accessor_place_v1(declared):
+                return self.lower_plain_operand_v1(value)
+        self.lower_expr(value)
+
+    me binding_is_presence_tested_v1(symbol_id: i64) -> bool:
+        """Computed at the first accessor binding of a function."""
+        if val body = self.accessor_tests_body:
+            self.accessor_tests_body = None
+            self.accessor_tested_syms = hir_optional_use_symbols_v1(body, self.accessor_tests_result, self.symbols, self.struct_field_order, self.struct_field_hir_type, self.enum_variant_payload_types)
+            self.accessor_tests_known = true
+        not self.accessor_tests_known or self.accessor_tested_syms.contains(symbol_id)
+
+    me plain_accessor_payload_v1(receiver: HirExpr, handle: LocalId, element: HirType) -> LocalId:
+        """The element in the Option that a checked accessor just built. An
+        element of a `list` or of type `T` never gets here: it has no Option."""
+        if hir_type_is_plain_scalar(element):
+            return self.option_scalar_payload_via(handle, "rt_unwrap_or_trap")
+        match element.kind:
+            case HirTypeKind.Named(_, _):
+                val record = self.option_record_receiver_payload_v1(receiver, handle)
+                if record.id != handle.id:
+                    return record
+            case _: ()
+        self.option_payload_for_plain_sink(handle, HirType(kind: HirTypeKind.Optional(element), span: element.span)) ?? handle
