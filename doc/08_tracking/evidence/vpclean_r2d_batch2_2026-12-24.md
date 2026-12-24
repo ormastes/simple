@@ -59,6 +59,8 @@ Results: 4 total, 4 passed, 0 failed
 
 - `native_unwrap_of_optional_generic_struct_forgets_type_2026-12-24` (P2): `opt().unwrap().item.size` with
   `opt() -> Box<Stat>?` is refused by the MIR lowering of release; `??`, `if val` and `Result` are accepted.
+- `native_lambda_untyped_param_text_prints_address_2026-12-24` (P1): `val c = \s: s + "t"`; the lowering of release `4ad7e1b71c2`
+  calls `rt_raw_i64_to_string` on the text.
 - `selfhosted_parser_refuses_tag_after_spec_name_2026-12-24` (P2).
 - `selfhosted_interp_generic_narrow_result_keeps_wide_2026-12-24` (P2): S2C `run` of `generic_narrow_sum.spl` prints
   `44 300 -56 300 464 200 44`.
