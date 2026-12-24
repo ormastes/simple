@@ -12,6 +12,8 @@ silent where nothing is shared, and it must never be an error.
 
 use std.spec
 use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use compiler.mir.mir_verify_levels.{mir_verify_warning_cap}
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
@@ -93,3 +95,18 @@ describe "W-RECORD-ALIAS":
         expect(warned_lines("    var h = H(rows: [], o: None, f: P(a: 1))\n    var xs = [P(a: 1)]\n    val p = xs[0]\n    h.fill(xs)\n    val n = p.a\n", "W-RECORD-ALIAS-POSSIBLE")).to_equal("5")
         expect(warned_lines("    var xs = [P(a: 1)]\n    val p = xs[0]\n    val k = look(xs)\n    val n = p.a\n", "W-RECORD-ALIAS-POSSIBLE")).to_equal("")
         expect(warned_lines("    var h = H(rows: [P(a: 1)], o: None, f: P(a: 1))\n    val p = h.rows[0]\n    val k = h.size()\n    val n = p.a\n", "W-RECORD-ALIAS-POSSIBLE")).to_equal("")
+
+    it "is printed per module and code, ten places and then the full number":
+        val (_, err, code) = process_run_bounded("env", ["SIMPLE_EXECUTION_MODE=interpret", self_exe_path() ?? "", "run", "test/fixtures/compiler/record_alias/advisory_lines.spl"], 300000, 1048576)
+        expect(code).to_equal(0)
+        expect(err.split("[mir] app.first: ").len()).to_equal(21)
+        expect(err.split("[W-RECORD-ALIAS] ").len()).to_equal(12)
+        expect(err.split("[W-RECORD-ALIAS-POSSIBLE] ").len()).to_equal(12)
+        expect(err).to_contain("[mir] app.first: 8:5: [W-RECORD-ALIAS] this write through `p0`")
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS count=12 module=app.first\n")
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS-POSSIBLE count=11 module=app.first\n")
+        # Only what the second module added.
+        expect(err.split("[mir] app.second: ").len()).to_equal(3)
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS count=1 module=app.second\n")
+        expect(err).to_contain("[typecheck-count] W-RECORD-ALIAS-POSSIBLE count=1 module=app.second\n")
+        expect(err.contains("not counted here")).to_equal(false)

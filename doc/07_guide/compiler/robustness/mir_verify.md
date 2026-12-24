@@ -67,8 +67,16 @@ Not reported: a write inside a `me` method called on `p`, in a function that tak
 a possible write by a method or function of another module; a place with `!` inside it
 (`h.o!.items[0]`); a record bound by
 `if val`, by an assignment to an existing variable, by a function that returns an
-element, or by `first()` / `get()`. Lines beyond the first 10 of a build are only
-counted (`SIMPLE_MIR_VERIFY_WARNING_CAP=100000` prints them all);
+element, or by `first()` / `get()`.
+
+The build log gets, for each module and each of the two codes, the first 10 places
+(`SIMPLE_MIR_VERIFY_WARNING_CAP=100000` prints them all) and one line with the full
+number, also with `SIMPLE_BOOTSTRAP=1`:
+`[typecheck-count] W-RECORD-ALIAS count=<n> module=<m>` and
+`[typecheck-count] W-RECORD-ALIAS-POSSIBLE count=<n> module=<m>`. To count a build,
+use a new `SIMPLE_CACHE_SCOPE` (a module that is not lowered to MIR prints nothing,
+so no line is not a zero), add up unique lines (`sort -u`), and match the code with
+the space after it: `W-RECORD-ALIAS ` is the certain cases only.
 `SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
 
 ## Level switch
