@@ -1,0 +1,119 @@
+#![allow(primitive_api)] # handles, milliseconds, offsets and flags as in RemoteFs
+# RemoteFs in steps, for a program that must stay responsive, such as a window:
+# begin an operation, call step() from the frame loop until it is no longer
+# Pending, then take the result. remote_fs_over() makes the synchronous
+# RemoteFs out of it, so an implementation writes only the steps.
+
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, RemoteListing}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.fs_driver.types.{FileStat}
+use std.nogc_async_mut.io_runtime.{thread_sleep}
+
+# Work of one step in the synchronous loop, in milliseconds.
+val _SLICE_MS: i64 = 50
+
+pub enum RemoteStep:
+    Pending
+    Done
+    Failed
+
+pub struct RemoteSteps:
+    """One operation at a time: begin_* gives its handle, or FsError.Busy
+    while another one runs. begin_* checks the arguments and touches neither
+    the network nor the file system. The arguments are those of RemoteFs.
+
+    An operation has an overall deadline, counted from begin_*, after which it
+    fails with a timeout. Do not put a transient scope around single calls:
+    the operation keeps what it allocates until it is over."""
+    begin_list: fn(text) -> Result<i64, FsError>
+    begin_stat: fn(text) -> Result<i64, FsError>
+    begin_read_range: fn(text, i64, i64) -> Result<i64, FsError>
+    begin_write_begin: fn(text, i64, bool) -> Result<i64, FsError>
+    # The caller must not change or free the bytes before the operation is over.
+    begin_write_chunk: fn(i64, [u8]) -> Result<i64, FsError>
+    begin_write_end: fn(i64, bool) -> Result<i64, FsError>
+    begin_mkdir: fn(text) -> Result<i64, FsError>
+    begin_remove: fn(text, bool) -> Result<i64, FsError>
+    begin_rename: fn(text, text) -> Result<i64, FsError>
+    # handle, budget in ms: works until the budget is used or nothing is
+    # waiting, and does not wait itself. One piece of work is always done, so it
+    # may take that much longer. An unknown handle is Failed.
+    step: fn(i64, i64) -> RemoteStep
+    # Asks the operation to stop and returns at once. Nothing more is sent for
+    # it, except to clean up. Go on with step() until it is over, for at most
+    # 5 s: always Failed with FsError.Interrupted, never Done. What had been
+    # sent before may have happened: last_error() then says that it did, or
+    # that nobody knows. The connection is usable after that, or
+    # is_connected() is false. Stopping any part of a write gives up the whole
+    # transfer like write_end(transfer, false); a temporary file can stay only
+    # when the connection is lost.
+    cancel: fn(i64) -> ()
+    # Outcome of the operation that is over; valid until the next begin_*.
+    # FsError.StaleHandle for any other handle, Busy while it runs.
+    result: fn(i64) -> Result<(), FsError>
+    result_list: fn(i64) -> Result<RemoteListing, FsError>
+    result_stat: fn(i64) -> Result<FileStat, FsError>
+    # Hands the bytes over: they are the caller's, and a second call fails.
+    # An empty array means the confirmed end of the file and nothing else.
+    result_read_range: fn(i64) -> Result<[u8], FsError>
+    result_write_begin: fn(i64) -> Result<i64, FsError>
+    is_connected: fn() -> bool
+    last_error: fn() -> text                  # printable reason of the last failure
+    # Ends everything at once and does not wait. An open write has to be
+    # cancelled or ended first, or a part of it can stay on the server.
+    close: fn() -> ()
+
+pub fn remote_nap(round: i64):
+    """Sleep in a synchronous loop that found nothing to do for the
+    `round`-th time in a row: 1 ms at first, longer when it takes longer."""
+    thread_sleep(if round < 50: 1 elif round < 200: 5 else: 20)
+
+pub fn remote_steps_wait(steps: RemoteSteps, handle: i64) -> Result<(), FsError>:
+    """Step until the operation is over; it ends at its own deadline."""
+    var round = 0
+    var over = false
+    while not over:
+        match steps.step(handle, _SLICE_MS):
+            case RemoteStep.Pending:
+                remote_nap(round)
+                round = round + 1
+            case _: over = true
+    steps.result(handle)
+
+pub fn remote_fs_over(scheme: text, steps: RemoteSteps) -> RemoteFs:
+    """The synchronous functions: begin, wait, take the result."""
+    RemoteFs(
+        scheme: scheme, is_connected: \: steps.is_connected(),
+        list: \path: _list(steps, path), stat: \path: _stat(steps, path),
+        read_range: \path, offset, max_bytes: _read_range(steps, path, offset, max_bytes),
+        write_begin: \path, offset, truncate: _write_begin(steps, path, offset, truncate),
+        write_chunk: \transfer, data: _plain(steps, steps.begin_write_chunk(transfer, data)),
+        write_end: \transfer, commit: _plain(steps, steps.begin_write_end(transfer, commit)),
+        mkdir: \path: _plain(steps, steps.begin_mkdir(path)),
+        remove: \path, is_dir: _plain(steps, steps.begin_remove(path, is_dir)),
+        rename: \from, to: _plain(steps, steps.begin_rename(from, to)), close: \: steps.close()
+    )
+
+fn _plain(steps: RemoteSteps, begun: Result<i64, FsError>) -> Result<(), FsError>:
+    val handle = begun?
+    remote_steps_wait(steps, handle)
+
+fn _list(steps: RemoteSteps, path: text) -> Result<RemoteListing, FsError>:
+    val handle = steps.begin_list(path)?
+    remote_steps_wait(steps, handle)?
+    steps.result_list(handle)
+
+fn _stat(steps: RemoteSteps, path: text) -> Result<FileStat, FsError>:
+    val handle = steps.begin_stat(path)?
+    remote_steps_wait(steps, handle)?
+    steps.result_stat(handle)
+
+fn _read_range(steps: RemoteSteps, path: text, offset: i64, max_bytes: i64) -> Result<[u8], FsError>:
+    val handle = steps.begin_read_range(path, offset, max_bytes)?
+    remote_steps_wait(steps, handle)?
+    steps.result_read_range(handle)
+
+fn _write_begin(steps: RemoteSteps, path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
+    val handle = steps.begin_write_begin(path, offset, truncate)?
+    remote_steps_wait(steps, handle)?
+    steps.result_write_begin(handle)
