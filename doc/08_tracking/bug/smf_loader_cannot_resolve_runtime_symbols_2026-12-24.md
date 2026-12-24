@@ -1,5 +1,7 @@
 # SMF loader cannot bind runtime symbols or keep data near code
 
+**Status:** VERIFICATION PENDING (P1)
+
 - Severity: P1 (blocks the SDK: `simple smf-run hello.smf` must print)
 - Found: 2026-12-24, lane rel100-smf-run
 

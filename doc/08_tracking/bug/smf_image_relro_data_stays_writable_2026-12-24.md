@@ -1,5 +1,7 @@
 # SMF image loader leaves .data.rel.ro writable after relocation
 
+**Status:** OPEN (P2)
+
 - Severity: P2, open (2026-12-24)
 - File: `src/compiler/99.loader/smf_image_exec.spl:255`
 

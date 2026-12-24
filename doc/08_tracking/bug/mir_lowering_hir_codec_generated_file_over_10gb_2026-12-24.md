@@ -1,5 +1,7 @@
 # MIR lowering of the generated hir_codec.spl (11,951 lines) needs more than 13.4 GB
 
+**Status:** OPEN (P2)
+
 - Severity: P2, performance, open (2026-12-24)
 - File: `src/compiler/20.hir/generated/hir_codec.spl`
 
