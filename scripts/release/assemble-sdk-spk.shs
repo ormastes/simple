@@ -221,38 +221,6 @@ discover_file() {
   return 1
 }
 
-# Complete module inventory of src/lib, read by native-build in projects that
-# have no stdlib of their own (package_stdlib_authority_v1.spl). A module that is
-# missing here cannot be compiled in, so refuse a partial list.
-write_stdlib_inventory() {
-  _si_root=$1
-  [ ! -e "$_si_root/src/__init__.spl" ] || fail_refuse "src/__init__.spl is not covered by STDLIB_INVENTORY"
-  (
-    cd "$_si_root" || exit 1
-    echo 'simple-stdlib-inventory/1'
-    {
-      # Groups of 100 stay below the Windows command line limit. A path with
-      # a space would be split; the row count below then refuses the package.
-      set -f; set --
-      for _si_f in $(find src/lib -type f \( -name '*.spl' -o -name simple.sdn \)); do
-        set -- "$@" "$_si_f"
-        [ "$#" -lt 100 ] || { host_sha256_batch "$@"; set --; }
-      done
-      [ "$#" -eq 0 ] || host_sha256_batch "$@"
-      echo '=sizes'
-      find src/lib -type f \( -name '*.spl' -o -name simple.sdn \) -exec wc -c {} +
-    } | awk '
-      $0 == "=sizes" { sizes = 1; next }
-      !sizes { path = $0; sub(/^[0-9a-f]+[ \t]+/, "", path); sha[path] = $1; next }
-      { path = $0; sub(/^ *[0-9]+ /, "", path); if (path in sha) print path "|sha256_" sha[path] "|" $1 }
-    ' | LC_ALL=C sort
-  ) > "$_si_root/STDLIB_INVENTORY"
-  _si_files=$(find "$_si_root/src/lib" -type f \( -name '*.spl' -o -name simple.sdn \) | wc -l | tr -d ' ')
-  _si_rows=$(grep -Ec '^src/lib/[^|]+\|sha256_[0-9a-f]{64}\|[0-9]+$' "$_si_root/STDLIB_INVENTORY")
-  [ "$_si_files" -ge 1 ] && [ "$_si_rows" -eq "$_si_files" ] || \
-    fail_refuse "STDLIB_INVENTORY lists $_si_rows of $_si_files stdlib modules"
-}
-
 assemble_sdk() {
   _version=$1
   _platform=$2
@@ -615,7 +583,7 @@ assemble_sdk() {
   fi
   rm -rf "$_pkg/src/runtime/test" "$_pkg/src/app/vscode_extension/node_modules" "$_pkg/src/app/vscode_extension/.vscode-test"
 
-  write_stdlib_inventory "$_pkg"
+  sh "$SCRIPT_DIR/write-stdlib-inventory.shs" "$_pkg" || fail_refuse "STDLIB_INVENTORY was not written"
 
   # Required metadata & legal files
   printf '%s\n' "$_phase" > "$_pkg/PHASE"
