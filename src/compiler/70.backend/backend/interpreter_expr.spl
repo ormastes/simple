@@ -59,8 +59,23 @@ fn interp_local_closure(name: text, ctx: EvalContext) -> bool:
         case _: false
 
 impl InterpreterBackendImpl:
+    fn lookup_shared_global(name: text, symbol: SymbolId, ctx: EvalContext) -> Value?:
+        """`ctx.env.lookup`, which also tells an imported variable under an alias
+        from the module's own one: HIR gives both the declared name."""
+        # ponytail: a write or an element access through such an alias still
+        # goes by name; give NamedVar the bound name in HIR when one needs it.
+        if ctx.env.shared_globals.has(name) and ctx.env.resolve_scope_index_peek(name) < 0:
+            if val sym_ = ctx.module.symbols.get_symbol_raw(symbol.id):
+                val sym: HirSymbol = sym_
+                val declared_in = sym.defining_module ?? ""
+                if declared_in != "" and sym.name == name:
+                    val bound: Value? = ctx.env.globals.get(hir_symbol_owner_module(declared_in) + "\u001f" + name)
+                    if bound.is_some():
+                        return bound
+        ctx.env.lookup(name)
+
     fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val hit = ctx.env.lookup(name)
+        val hit = if ctx.env.has_shared_globals: self.lookup_shared_global(name, symbol, ctx) else: ctx.env.lookup(name)
         if hit.?:
             # Entry globals use physical names. A renamed function symbol can
             # originate in a different module than the global at that name.
