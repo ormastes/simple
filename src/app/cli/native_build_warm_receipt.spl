@@ -41,7 +41,7 @@ use app.startup.launch_metadata.{launch_metadata_for_native_build,
 use compiler.common.structural_contracts.frontend_offload_switch.{frontend_offload_rows}
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.driver.cache.native_build_environment_identity.{native_build_link_environment_digest_v1,
-    native_build_module_environment_snapshot_fingerprint_v1}
+    native_build_module_environment_snapshot_fingerprint_v1, native_build_unlisted_environment_digest_v1}
 use std.env.variables.{env_list_checked}
 use compiler.driver.driver_log_helpers.{native_build_coordinator_span_start_v1,
     native_build_coordinator_span_end_v1, log_build_trace}
@@ -535,7 +535,7 @@ fn _warm_scv_prepare(args: [text], checkout: text = ".",
         env_set("SIMPLE_SCV_SOURCE_DRIFTED", "")
     bound
 
-# Module settings that stay out of the key of the finished binary.
+# Settings that stay out of the key of the finished binary.
 val _WARM_ENVIRONMENT_DROPPED_V1: [text] = [
     # Stops a failing build earlier; only exit 0 is stored. The worker request sets it after the early check.
     "SIMPLE_COMPILE_FAIL_FAST",
@@ -547,11 +547,21 @@ val _WARM_ENVIRONMENT_DROPPED_V1: [text] = [
     "SIMPLE_NATIVE_BUILD_THREADS",
     # Read only by the admission of workers.
     "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY",
+    # The path of the compiler; the `binary` row holds its content.
+    "SIMPLE_BINARY",
+    # How the compiler process itself runs. The worker request sets it after the early check.
+    "SIMPLE_EXECUTION_MODE",
+    # The name of a bootstrap launch, new each time; only the bootstrap scripts read it.
+    "SIMPLE_EVIDENCE_RUN_ID",
+    # Absent or off alike here: a request with one of them on has no key.
+    "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING",
+    "SIMPLE_SCV_SOURCE_DRIFTED",
 ]
 
 # The settings that can change compiled code (the list of the object cache),
-# with llc and clang by content. "" = unknown: no finished binary is reused.
-fn _warm_module_environment_v1() -> text:
+# with llc and clang by content, then every setting that no list names.
+# "" = unknown: no finished binary is reused.
+fn _warm_environment_v1() -> text:
     match env_list_checked():
         case Err(_): ""
         case Ok(snapshot):
@@ -560,7 +570,7 @@ fn _warm_module_environment_v1() -> text:
                 if not _WARM_ENVIRONMENT_DROPPED_V1.contains(pair.0):
                     kept.push(pair)
             val fingerprint = native_build_module_environment_snapshot_fingerprint_v1(kept)
-            if fingerprint.valid: fingerprint.digest else: ""
+            if fingerprint.valid: fingerprint.digest + " " + native_build_unlisted_environment_digest_v1(kept) else: ""
 
 fn _warm_frontend_identity(
     args: [text], binary_digest: text, environment_variant_policy_identity: text,
@@ -574,12 +584,12 @@ fn _warm_frontend_identity(
     val profile_identity = native_build_warm_collection_profile_digest(args)
     if not profile_identity[0]:
         return ("", "")
-    val module_environment = _warm_module_environment_v1()
-    if module_environment == "" or link_identity == "":
+    val environment = _warm_environment_v1()
+    if environment == "" or link_identity == "":
         return ("", "")
     var rows = [
         "binary=" + binary_digest,
-        "module_environment=" + module_environment,
+        "environment=" + environment,
         "link_identity=" + link_identity,
         "scv=" + scv_binding,
         "package_index=" + index_binding,
