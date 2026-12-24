@@ -372,6 +372,10 @@ struct MirLowering:
     # implementor set is unknown there, so trait-object calls fail closed at
     # compile time. Not reset per module.
     trait_impl_closure_complete: bool
+    # The program has advice on `get(..)` or `set(..)`: every field access gets
+    # a marker call (mir_field_access_marker_v1) that weaving replaces. Set by
+    # the driver before lowering, not reset per module.
+    mark_field_access: bool
     # Running count of trait-object calls this lowering DEVIRTUALIZED (direct
     # call to the single implementor). Never reset; the driver reads the delta
     # per module and refuses to archive a module whose delta is non-zero
@@ -502,6 +506,10 @@ struct MirLowering:
     # Only these may be nil despite a scalar HIR type; nil compares on them
     # must stay runtime compares.
     exists_scalar_word_locals: Dict<i64, bool>
+    # The kept value of an explicit `x.?` over an integer (`val z = x.?`). It is
+    # `T?` for every reader, but as a condition it is its own payload: a present
+    # 0 is false (lower_cond_operand). `if d.get(k)` still asks for presence.
+    kept_exists_int_locals: Dict<i64, bool>
     # Payload-or-nil WORD local -> the Bool local that proves its presence
     # (`rt_is_some` on the `.?` subject, the Result tag of `.ok`/`.err`, the
     # dict-miss test of `d.get(k)`), and the if-val binders copied from them.
@@ -875,6 +883,9 @@ struct MirLowering:
     literal_bind_params: Dict<i64, i64> = {}
     # `val p = xs[0]` that shares the record in `xs`: binding -> its line, until W-RECORD-ALIAS reported it.
     element_alias_lines: Dict<i64, i64> = {}
+    # The place each of them was read from, and the line of a later write through that place (negative: a call may write).
+    element_alias_places: Dict<i64, HirExpr> = {}
+    element_alias_changed: Dict<i64, i64> = {}
     # By-value struct parameters whose entry copy the returned array literal MOVES (seed `array_param_moves`).
     array_literal_move_syms: Dict<i64, bool> = {}
     # Fresh arrays of structs released when they die (seed #14275 twin): `fresh_array_returns` link -> element
@@ -1080,6 +1091,8 @@ struct MirLowering:
     # match arms over a call whose callee symbol carries no Function type.
     module_fn_declared_returns: Dict<i64, HirType> = {}
     module_fn_params: Dict<i64, [HirParam]> = {}
+    # `me` methods of the current module; a method's HirSymbol does not carry the flag.
+    module_me_methods: Dict<i64, bool> = {}
     # Return-type interface v1 for declared callables, consumed by
     # enum_match_expr_type before falling back to module_fn_declared_returns.
     rti: ReturnTypeInterfaceTable = ReturnTypeInterfaceTable.new()
@@ -1557,6 +1570,8 @@ impl MirLowering:
         """
         if self.exists_collection_locals.contains(source_local_id):
             self.exists_collection_locals[destination_local_id] = true
+        if self.kept_exists_int_locals.contains(source_local_id):
+            self.kept_exists_int_locals[destination_local_id] = true
         self.copy_optional_record_owner(source_local_id, destination_local_id)
         self.copy_result_err_record_owner(source_local_id, destination_local_id)
         var source_index: i64 = -1

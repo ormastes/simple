@@ -776,9 +776,6 @@ pub fn hir_float_collection_literal(value: HirExpr, declared: HirType) -> HirExp
                     for element_value in elements:
                         converted.push(hir_float_collection_literal(element_value, element))
                     return HirExpr(kind: HirExprKind.ArrayLit(converted, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
-                case HirExprKind.ArrayRepeat(element_value, count, literal_type):
-                    val converted = hir_float_collection_literal(element_value, element)
-                    return HirExpr(kind: HirExprKind.ArrayRepeat(converted, count, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case _: ()
         case HirTypeKind.Dict(_, dict_value):
             match value.kind:
@@ -1411,16 +1408,30 @@ impl MirLowering:
             return copied
         None
 
+    fn record_read_shares_v1(kind: HirExprKind, read: LocalId, struct_sym: text?) -> bool:
+        match kind:
+            case HirExprKind.Index(_, _): struct_sym != None or self.optional_record_type_v1(read)
+            case HirExprKind.Field(_, _, _) | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): self.optional_record_type_v1(read)
+            case _: false
+
     me note_element_alias_v1(symbol_id: i64, init: HirExpr, init_local: LocalId, struct_sym: text?, copied: bool, span: Span):
-        """Remember a binding that shares a record with the array or dictionary it was read from."""
-        if copied or struct_sym == None:
+        """Remember a binding that shares a record with the place it was read from. A plain field and a
+        plain variable are copied; an optional record is shared from any place."""
+        if copied or self.class_type_names.contains(struct_sym ?? ""):
             return
-        val record: text = struct_sym ?? ""
-        if self.class_type_names.contains(record):
-            return
+        # The place is copied into the map, so only a binding that shares pays for it.
         match init.kind:
-            case HirExprKind.Index(_, _): self.element_alias_lines[symbol_id] = init.span.line
-            case _: ()
+            case HirExprKind.Unwrap(inner):
+                if not self.record_read_shares_v1(inner.kind, init_local, struct_sym):
+                    return
+                self.element_alias_places[symbol_id] = inner
+            case _:
+                if not self.record_read_shares_v1(init.kind, init_local, struct_sym):
+                    return
+                self.element_alias_places[symbol_id] = init
+        self.element_alias_lines[symbol_id] = init.span.line
+        if self.element_alias_changed.contains(symbol_id):
+            self.element_alias_changed.remove(symbol_id)
 
     fn struct_symbol_for_layout_key(layout_key: text) -> SymbolId?:
         """Resolve a module-qualified record layout key (`mod::Name`) back to
@@ -2052,6 +2063,8 @@ impl MirLowering:
                                 # same flat optional. Never read `.kind` until
                                 # the payload itself is proven non-nil.
                                 if declared_type != None:
+                                    if self.binds_exists_payload_v1(let_init, declared_type, init_local):
+                                        self.forget_local_hir_type(init_local.id)
                                     # `val x: i64 = v` with `v: i64?` binds the
                                     # payload, not the Option handle.
                                     if hir_type_is_plain_scalar(declared_type):
@@ -2065,7 +2078,10 @@ impl MirLowering:
                                                 init_local = self.decode_runtime_value(init_local, self.lower_type(declared_type))
                                     match declared_type.kind:
                                         case HirTypeKind.Optional(_):
+                                            val keeps_exists_int = self.kept_exists_int_locals.contains(init_local.id)
                                             init_local = self.ensure_option_handle(init_local, declared_type)
+                                            if keeps_exists_int:
+                                                self.kept_exists_int_locals[init_local.id] = true
                                         case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                                             # any_slot_holds_untagged_scalar_2026-08-05
                                             # (pure-Simple parity gap): a scalar
@@ -2536,6 +2552,8 @@ impl MirLowering:
                                     self.static_scalar_locals[local.id] = true
                                 if self.exists_scalar_word_locals.contains(init_local.id):
                                     self.exists_scalar_word_locals[local.id] = true
+                                if self.kept_exists_int_locals.contains(init_local.id):
+                                    self.kept_exists_int_locals[local.id] = true
                                 # The binding gets its OWN bool slot holding a
                                 # copy of the bit: a `var`'s slot is rewritten
                                 # by every assignment (lower_assign_var), and a
@@ -3061,6 +3079,8 @@ impl MirLowering:
         (shared by the `Var` and `NamedVar` lvalue cases)."""
         if op.is_none() and self.element_alias_lines.contains(symbol_id):
             self.element_alias_lines[symbol_id] = -1
+            if self.element_alias_changed.contains(symbol_id):
+                self.element_alias_changed.remove(symbol_id)
         if symbol_id < 0:
             self.error_fatal("assignment target has no resolved symbol", Some(span))
         elif self.global_symbol_ids.contains(symbol_id) and self.find_global_static(symbol_id).?:
@@ -3467,6 +3487,27 @@ impl MirLowering:
             self.lower_assign(target_element, None, field_local, target_element.kind)
             element_index = element_index + 1
 
+    fn binds_exists_payload_v1(initializer: HirExpr, declared: HirType, value: LocalId) -> bool:
+        """`if val v = x.?` (and `val v: i64 = x.?`) binds the integer itself:
+        the word of `x.?`, whose presence the `v != nil` test reads. It is not
+        unwrapped here, before that test."""
+        val is_payload_binder = match initializer.kind:
+            case HirExprKind.ExistsCheck(_):
+                match declared.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Infer(_, 1): true
+                    case _: false
+            case _: false
+        if not is_payload_binder or self.presence_scalar_word_bit(value) < 0:
+            return false
+        if val kept = self.find_local_hir_type(value.id):
+            match kept.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Int(_, _): return true
+                        case _: ()
+                case _: ()
+        false
+
     me assign_presence_word_var(local: LocalId, slot: LocalId, value_local: LocalId):
         """`x = v` where the `var x` holds a decoded payload-or-nil word plus
         its presence bit slot (`var x = d.get(k)`). Every reader of `x` tests
@@ -3556,6 +3597,7 @@ impl MirLowering:
                 # the place is resolved exactly once, so a receiver expression
                 # with side effects still runs exactly once.
                 self.warn_element_alias_write_v1(target)
+                self.note_container_write_v1(target, target.span.line)
                 # A `T?` record receiver stores into the record, not its Option box.
                 val receiver: LocalId = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
                 var rhs_value = value_local
@@ -3564,6 +3606,9 @@ impl MirLowering:
                 # get/set helpers instead of a raw GetField on a packed word.
                 val bitfield_sym = self.bitfield_type_sym_for(base, receiver)
                 val is_bitfield = bitfield_sym >= 0 and self.bitfield_map.contains(bitfield_sym)
+                val access = if op.?: "read_modify_write" else: "write"
+                if is_bitfield:
+                    self.note_field_access_v1(access, base, receiver, field)
                 if op.? and is_bitfield:
                     val bf_current = self.try_lower_bitfield_get(base, receiver, field)
                     if val bf_current_local = bf_current:
@@ -3575,7 +3620,7 @@ impl MirLowering:
                     bitfield_b.emit_copy(receiver, bitfield_local)
                     self.builder = bitfield_b
                     return
-                val field_index = self.resolve_field_index(base, receiver, field, resolved)
+                val field_index = self.resolve_field_index(base, receiver, field, resolved, access)
                 if op.? and not is_bitfield:
                     # Read-modify-write through the same (receiver, field_index)
                     # place the emit_set_field below writes to.
@@ -3621,6 +3666,7 @@ impl MirLowering:
                                     elif hir_type_is_plain_scalar(declared_field_type):
                                         # `s.f += d[0]` holds the plain word of the field.
                                         assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)
+                            assigned_field_value = self.f32_slot_local_v1(assigned_field_value, declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -3955,6 +4001,28 @@ impl MirLowering:
                 if bits == 32:
                     return self.f32_slot_literal_v1(value, declared)
             case _: ()
+        value
+
+    me f32_slot_local_v1(value: LocalId, declared: HirType) -> LocalId:
+        """An f64 value on its way into an f32 field is rounded to f32, as
+        every other f32 store does. The field keeps float bits in its word:
+        the 64 bits of a double there read back as 0 (`p.v += x`, where the
+        sum is a double) or as garbage (`P(v: d)` with an f64 `d`).
+        Bugs: native_f32_field_compound_assign_gives_zero_2026-12-24,
+        native_f32_field_from_f64_expr_reads_garbage_2026-12-24"""
+        val into_f32 = match declared.kind:
+            case HirTypeKind.Float(bits): bits == 32
+            case _: false
+        if not into_f32:
+            return value
+        if val value_type = self.local_mir_type_of(value):
+            match value_type.kind:
+                case MirTypeKind.F64:
+                    var cast_builder = self.builder
+                    val rounded = cast_builder.emit_cast(mir_operand_copy(value), MirType.f32())
+                    self.builder = cast_builder
+                    return rounded
+                case _: ()
         value
 
     fn f32_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
@@ -4454,7 +4522,6 @@ impl MirLowering:
                 case _: ()
         var thread_cond_slot = false
         var expected_enum_slot = false
-        var expected_float_array_slot = false
         if value != None and declared != None:
             match declared.kind:
                 case HirTypeKind.Optional(optional_inner):
@@ -4465,12 +4532,6 @@ impl MirLowering:
                     expected_enum_slot = true
                 case HirTypeKind.Str:
                     thread_cond_slot = true
-                case HirTypeKind.Array(arr_elem, _):
-                    match arr_elem.kind:
-                        case HirTypeKind.Float(_):
-                            thread_cond_slot = true
-                            expected_float_array_slot = true
-                        case _: ()
                 case _: ()
         if thread_cond_slot:
             match value.kind:
@@ -4481,7 +4542,7 @@ impl MirLowering:
                     if else_ != None:
                         return self.lower_if_chain(arms, else_, Some(declared))
                 case HirExprKind.MatchCase(scrutinee, arms):
-                    if expected_enum_slot or expected_float_array_slot:
+                    if expected_enum_slot:
                         return self.lower_match_case(scrutinee, arms, Some(declared))
                 case _: ()
         if expected_enum_slot:
@@ -4524,7 +4585,7 @@ impl MirLowering:
         if param_index < 0 or param_index >= param_types.len():
             return self.lower_expr(arg.value)
         val declared_param_type: HirType = param_types[param_index]
-        var arg_local: LocalId = self.lower_expr_for_slot(arg.value, declared_param_type)
+        var arg_local: LocalId = self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(arg.value, declared_param_type), declared_param_type)
         arg_local = self.coerce_native_trait_object(arg_local, arg.value, declared_param_type)
         match declared_param_type.kind:
             case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
@@ -5784,8 +5845,8 @@ impl MirLowering:
                 val exists_bit = self.presence_word_bit(exists_local.id)
                 if exists_bit >= 0:
                     return LocalId(id: exists_bit)
+                val predicate = self.exists_check_predicate_v1(cond.implicit_option_binding, exists_base, exists_local)
                 var b_cond = self.builder
-                val predicate = if cond.implicit_option_binding: "rt_is_some" else: "rt_is_present"
                 val is_some_func = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str(predicate),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -5882,7 +5943,11 @@ impl MirLowering:
                                         case _: ()
                         case _:
                             ()
-                if cond_is_optional and self.presence_word_bit(cond_local.id) >= 0:
+                if self.kept_exists_int_locals.contains(cond_local.id) or (self.exists_scalar_word_locals.contains(cond_local.id) and self.presence_scalar_word_bit(cond_local) >= 0):
+                    # The kept value of `x.?`: its payload decides, and an
+                    # absent one is false.
+                    self.kept_exists_truth_v1(cond_local)
+                elif cond_is_optional and self.presence_word_bit(cond_local.id) >= 0:
                     # A bare presence-bit word (`if d.get(k):`) branches on
                     # its bit; rt_is_some read a present 3 as nil.
                     LocalId(id: self.presence_word_bit(cond_local.id))

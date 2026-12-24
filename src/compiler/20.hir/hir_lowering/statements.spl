@@ -13,7 +13,7 @@ use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is not an import-origin for surface projection
 use compiler.common.diagnostics.span.{Span}
 use compiler.core.capture_write_check.{cw_is_mutating_method}
-use compiler.hir.hir_lowering.types.{HirLowering, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name, read_only_handle_inner_type_name}
+use compiler.hir.hir_lowering.types.{HirLowering, hir_float_slot_literal_v1, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name, read_only_handle_inner_type_name}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, _hir_expr_symbol_or_invalid}
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
@@ -1604,6 +1604,31 @@ impl HirLowering:
             case _: ()
         false
 
+    # `a = [3, 4]` for a variable or field declared as an array of floats, and
+    # `x = 4` / `x += 1` for one declared f32 / f64.
+    fn float_slot_assigned_v1(target: HirExpr, op: HirAssignOp?, value: HirExpr) -> HirExpr:
+        match target.kind:
+            case HirExprKind.Field(base, name, _):
+                return hir_float_slot_stored_v1(value, self.binding_field_type(base.kind, name, target.span), op.?)
+            case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
+                if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
+                    if val declared_type = self.symbols.get_symbol_type_raw(sym.id):
+                        return hir_float_slot_stored_v1(value, declared_type, op.?)
+            case HirExprKind.Index(indexed, _):
+                var indexed_type: HirType? = if indexed.has_type_: Some(indexed.type_) else: None
+                match indexed.kind:
+                    case HirExprKind.NamedVar(indexed_sym, _) | HirExprKind.Var(indexed_sym):
+                        if self.local_annotation_provenance.contains_key(indexed_sym.id) and self.local_annotation_provenance[indexed_sym.id]:
+                            indexed_type = self.symbols.get_symbol_type_raw(indexed_sym.id)
+                    case _: ()
+                if val container = indexed_type:
+                    match container.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                            return hir_float_slot_stored_v1(value, element, op.?)
+                        case _: ()
+            case _: ()
+        value
+
     me validate_contextual_integer_assignment(target: HirExpr, op: HirAssignOp?, value: HirExpr):
         # The operand of `x += n` is held to `x`'s type as well. A literal of
         # `x ^= n` or a shift is a bit pattern or a count.
@@ -1689,17 +1714,18 @@ impl HirLowering:
                         val acc_lhs = self.lower_hir_expr(target)
                         self.flag_immutable_view_write(acc_lhs, span)
                         self.flag_captured_write(acc_lhs, span)
-                        self.validate_contextual_integer_assignment(acc_lhs, hir_op, acc_rhs)
+                        val acc_slot_rhs = self.float_slot_assigned_v1(acc_lhs, hir_op, acc_rhs)
+                        self.validate_contextual_integer_assignment(acc_lhs, hir_op, acc_slot_rhs)
                         match acc_lhs.kind:
                             case HirExprKind.Field(afbase, afname, _):
                                 self.record_field_handle_capability(afbase, afname, self.resolve_read_only_handle_of_expr(acc_rhs))
                             case _: ()
-                        return HirStmtKind.Assign(self.narrow_typed_assign_target(acc_lhs), hir_op, acc_rhs)
+                        return HirStmtKind.Assign(self.narrow_typed_assign_target(acc_lhs), hir_op, acc_slot_rhs)
                 case _: ()
         val lhs = self.lower_hir_expr(target)
         self.flag_immutable_view_write(lhs, span)
         self.flag_captured_write(lhs, span)
-        val rhs = self.lower_hir_expr(value)
+        val rhs = self.float_slot_assigned_v1(lhs, hir_op, self.lower_hir_expr(value))
         self.validate_contextual_integer_assignment(lhs, hir_op, rhs)
         self.flag_read_only_handle_expr_calls(rhs, span)
         match lhs.kind:
@@ -2326,7 +2352,7 @@ impl HirLowering:
                 self.lower_hir_expr(v_init)
             var v_hir_init = if v_has_annotation: self.retain_attributed_collection_type(v_lowered_init, v_hir_type) else: v_lowered_init
             self.validate_presence_binding(v_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-            v_hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+            v_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(v_hir_init)
             var v_sym_type = v_hir_type
             if not v_has_annotation:
                 val inferred = self.binding_source_type(v_hir_init, s.bind_optional_payload)
@@ -2409,7 +2435,7 @@ impl HirLowering:
                 HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span), span: s.span, is_uninit_marker: true)
             var vr_hir_init = if vr_has_annotation: self.retain_attributed_collection_type(vr_lowered_init, vr_hir_type) else: vr_lowered_init
             self.validate_presence_binding(vr_hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-            vr_hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+            vr_hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(vr_hir_init)
             if not vr_has_annotation:
                 val inferred = self.binding_source_type(vr_hir_init, s.bind_optional_payload)
                 match inferred.kind:
@@ -2458,7 +2484,7 @@ impl HirLowering:
             # with `if val`, the repo idiom for nullables.
             var rt_hir: HirExpr? = None
             if val rt_val_e = rt_val:
-                val lowered_ret = self.lower_hir_expr(rt_val_e)
+                val lowered_ret = self.float_slot_return_v1(self.lower_hir_expr(rt_val_e))
                 self.validate_contextual_integer_return(lowered_ret)
                 self.flag_read_only_handle_expr_calls(lowered_ret, s.span)
                 self.record_return_handle_capability(lowered_ret)
@@ -2621,7 +2647,7 @@ impl HirLowering:
                     self.lower_hir_expr(init)
                 var hir_init = if has_annotation: self.retain_attributed_collection_type(lowered_init, hir_type) else: lowered_init
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-                hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+                hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 var sym_type = hir_type
                 if not has_annotation:
                     val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
@@ -2684,7 +2710,7 @@ impl HirLowering:
                     HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span), span: s.span, is_uninit_marker: true)
                 var hir_init = if has_annotation: self.retain_attributed_collection_type(lowered_init, hir_type) else: lowered_init
                 self.validate_presence_binding(hir_init.kind, s.bind_optional_payload, s.binding_explicit_presence, s.span)
-                hir_init.implicit_option_binding = s.bind_optional_payload and not s.binding_explicit_presence
+                hir_init.implicit_option_binding = (s.bind_optional_payload and not s.binding_explicit_presence) or self.take_accessor_binding_opens(hir_init)
                 if not has_annotation:
                     val inferred = self.binding_source_type(hir_init, s.bind_optional_payload)
                     match inferred.kind:
@@ -2846,7 +2872,7 @@ impl HirLowering:
                 # Bare-lift: explicit Some(...) builds a heap Option box on the
                 # stage4 native lane; MIR lower_expr then sees the box header
                 # (<value:0x100000004>) instead of the expr (bug doc 2026-07-23).
-                val lowered_ret_fb = self.lower_hir_expr(value)
+                val lowered_ret_fb = self.float_slot_return_v1(self.lower_hir_expr(value))
                 self.validate_contextual_integer_return(lowered_ret_fb)
                 self.flag_read_only_handle_expr_calls(lowered_ret_fb, s.span)
                 self.record_return_handle_capability(lowered_ret_fb)
@@ -2951,3 +2977,12 @@ fn accessor_pure_receiver_path(e: Expr) -> bool:
                 return accessor_pure_receiver_path(inner_e)
             case _: ()
     false
+
+# The value of `slot = value` or `slot op= value`: with an operator only the
+# operand of a scalar float slot is converted (`xs += [1]` is another rule).
+fn hir_float_slot_stored_v1(value: HirExpr, declared: HirType, compound: bool) -> HirExpr:
+    if compound:
+        match declared.kind:
+            case HirTypeKind.Float(_): return hir_float_slot_literal_v1(value, declared)
+            case _: return value
+    hir_float_slot_literal_v1(value, declared)

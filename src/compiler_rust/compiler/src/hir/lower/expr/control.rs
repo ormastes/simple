@@ -236,6 +236,30 @@ fn hir_has_nil_path(expr: &HirExpr) -> bool {
     }
 }
 
+/// The value form of `x.?` (`lower_exists_check`): the payload, or nil. A bool
+/// slot takes it as the answer "is present".
+fn hir_is_existence_test(expr: &HirExpr) -> bool {
+    let HirExprKind::LetIn { local_idx, body, .. } = &expr.kind else {
+        return false;
+    };
+    let HirExprKind::If {
+        condition,
+        then_branch,
+        else_branch: Some(else_branch),
+    } = &body.kind
+    else {
+        return false;
+    };
+    let asks_subject = |part: &HirExpr, function: &str| {
+        matches!(&part.kind, HirExprKind::BuiltinCall { name, args }
+            if name == function
+                && matches!(args.as_slice(), [HirExpr { kind: HirExprKind::Local(i), .. }] if i == local_idx))
+    };
+    asks_subject(condition, "rt_is_present")
+        && asks_subject(then_branch, "rt_unwrap_or_self")
+        && matches!(else_branch.kind, HirExprKind::Nil)
+}
+
 /// The types of the values that the tail of `stmts` can give, through tail
 /// `if` statements, and whether one of its paths gives nil.
 fn hir_tail_arms(stmts: &[HirStmt], types: &mut Vec<TypeId>, nil: &mut bool) {
@@ -1303,6 +1327,10 @@ impl Lowerer {
         Ok(())
     }
 
+    pub(super) fn is_scalar_join_with_nil(&self, value: &HirExpr) -> bool {
+        self.optional_scalar_payload(value.ty).is_some() && hir_has_nil_path(value)
+    }
+
     /// `if c: 3 else: nil` is an optional. In a slot declared as the plain
     /// number or bool its nil would be read as 0 or false.
     pub(in crate::hir::lower) fn reject_nil_join_for_scalar_slot(
@@ -1312,8 +1340,8 @@ impl Lowerer {
         slot: &str,
     ) -> LowerResult<()> {
         if !self.is_join_scalar(expected)
-            || self.optional_scalar_payload(value.ty).is_none()
-            || !hir_has_nil_path(value)
+            || !self.is_scalar_join_with_nil(value)
+            || (expected == TypeId::BOOL && hir_is_existence_test(value))
         {
             return Ok(());
         }
