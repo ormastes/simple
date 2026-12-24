@@ -93,8 +93,8 @@ with only its `bin/` on `PATH`. That package has no `simple test` and no
   to the launcher fails with `simple-runtime: not found`.
 
 Fixed in source after rc.82, not yet in a published package: `run` finds the
-library without a copy, links to the launcher work, and `--source` is optional.
-`native-build` of a program that imports `std` still needs the copy.
+library without a copy, `native-build` of a program that imports `std` works without
+one too, links to the launcher work, and `--source` is optional.
 Record: [released_compiler_unusable_in_user_git_project](../../08_tracking/bug/released_compiler_unusable_in_user_git_project_2026-12-23.md).
 
 ---
