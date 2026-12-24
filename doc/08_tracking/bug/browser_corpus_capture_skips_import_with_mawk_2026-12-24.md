@@ -26,7 +26,7 @@ come from that branch.
 | Reproducer spec | 0 of 1 | 1 of 1 |
 | Prevention spec | 0 of 1 | 1 of 1 |
 
-The "Fixed tool" column is the version of release, on `73f24d0bad0`. The
+The "Fixed tool" column is the version of release, on `73f24d0bad0` (head of PR #20425). The
 prevention spec runs the selftest with every awk that is installed. On this host
 that means mawk and busybox awk; gawk and original-awk were not tried.
 
@@ -35,7 +35,7 @@ Policy dry run of the close (`simple tracking close --dry-run`):
 
 The gate row `local-browser-corpus-capture-selftest` could not run in GitHub's
 required job, because `scripts/tool` was missing from its sparse checkout. PR
-#20431 adds it.
+#20431 added it (merged as `f618b35bc8e`).
 
 The other patterns of `discover` that were compared (attribute value, trim,
 `stylesheet`) gave no difference on the same lines. Three check scripts also use
