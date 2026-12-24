@@ -288,6 +288,11 @@ impl HirLowering:
                 match source.kind:
                     case HirExprKind.ExistsCheck(present_base): binding_kind = present_base.kind
                     case _: ()
+            # A sized integer read by `d.get(k)` or `a.last()` keeps its type:
+            # without it a u64 of 2^63 or more prints and compares as negative.
+            if bind_optional_payload or source.implicit_option_binding:
+                val element: HirType = self.binding_optional_read_element(binding_kind, source.span)
+                if binding_int_is_sized(element): return element
             self.binding_kind_type(binding_kind, source.span)
         # Attribute and symbol lookup must share the same optional projection.
         # Unwrap exactly once so nested optionals retain their inner optional.
@@ -451,6 +456,18 @@ impl HirLowering:
             return method_return
         unknown
 
+    # The element or value type of `d.get(k)`, `a.pop()`, `a.first()` and
+    # `a.last()`, Error otherwise: these builtins carry no declared signature.
+    fn binding_optional_read_element(read_kind: HirExprKind, span: Span) -> HirType:
+        match read_kind:
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                if method == "get" or method == "first" or method == "last" or method == "pop":
+                    val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+                    if val element = hir_binding_index_element(container):
+                        return element
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: span)
+
     # `T` for `opt ?? ..` and `opt ?? opt2 ?? ..` over `T?` of one sized
     # integer `T`, Error otherwise. The fallback of the outermost `??` is the
     # caller's to check.
@@ -467,13 +484,11 @@ impl HirLowering:
                                 if hir_types_equal(inner_present, inner_payload): return inner_payload
                             case _: ()
                         return unknown
-                    # The builtin optional reads carry no declared signature.
-                    case HirExprKind.MethodCall(receiver, method, _, _):
-                        if method == "get" or method == "first" or method == "last" or method == "pop":
-                            val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
-                            if val element = hir_binding_index_element(container):
-                                return element
                     case _: ()
+                val read_element: HirType = self.binding_optional_read_element(left.kind, span)
+                match read_element.kind:
+                    case HirTypeKind.Error: ()
+                    case _: return read_element
                 val carrier: HirType = if left.has_type_: left.type_ else: self.binding_kind_type(left.kind, span)
                 match carrier.kind:
                     case HirTypeKind.Optional(present): return present
