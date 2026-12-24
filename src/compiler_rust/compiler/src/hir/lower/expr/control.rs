@@ -1320,10 +1320,12 @@ impl Lowerer {
         expected: TypeId,
         value: &HirExpr,
         slot: &str,
+        ctx: &FunctionContext,
     ) -> LowerResult<()> {
         if hir_is_value_join(value) {
             self.reject_float_for_int_slot(expected, value, slot)?;
         }
+        self.census_option_slot(expected, value, slot, ctx);
         Ok(())
     }
 
