@@ -31,7 +31,8 @@ acknowledged commits survived `kill -9` in three of three rounds).
 - `SET`, `SHOW` (except `SHOW server_stats`), `pg_catalog` and COPY.
 - Cancelling (done on 2026-12-24) works between rows of a SELECT, UPDATE or
   DELETE and between statements. CREATE INDEX, writing a commit to disk and
-  sending a result run to their end.
+  sending a result run to their end. When all connections are in use, a cancel
+  sent after an SSLRequest is refused; a plain CancelRequest works.
 - Per-user permissions are all or read-only; none per table.
 - A decimal value can be announced as int8: `sum` over an INTEGER column that
   also holds decimals, and arithmetic on parameters alone (`SELECT $1 + 1`).

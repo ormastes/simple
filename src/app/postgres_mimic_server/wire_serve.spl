@@ -430,6 +430,15 @@ class PgWireListener:
     me greet(conn: PgWireConn, now_us: i64):
         if conn.phase == PgWirePhase.Startup and not conn.dead:
             val _ = conn.step(self.server, self.cfg, self.secret, now_us)
+            self.drop_idle_cancels()
+
+    # As in PostgreSQL, a request that comes after the statement ended does
+    # nothing. Kept, it would stop the next statement of that client.
+    me drop_idle_cancels():
+        if self.server.cancelled.len() == 0: return
+        for conn in self.conns:
+            if self.server.is_cancelled(conn.session) and conn.session != self.server.running and not conn.waiting() and
+                    io_tcp_probe_peer(conn.stream.fd) == 0: self.server.clear_cancel(conn.session)
 
     # One round over the listener and every connection. True when any had work.
     me tick() -> bool:
@@ -441,6 +450,7 @@ class PgWireListener:
         var any_dead = false
         for conn in self.conns:
             if conn.step(self.server, self.cfg, self.secret, now_us): busy = true
+            self.drop_idle_cancels()
             if conn.dead: any_dead = true
         if any_dead: self.conns = self.closed_removed(self.conns)
         busy
