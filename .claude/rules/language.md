@@ -14,6 +14,11 @@ alwaysApply: false
 - **Constructors:** `Point(x: 3, y: 4)` not `.new()`
 - **`?` is operator only** - never in names. Use `.?` over `is_*` predicates
 - **NO inheritance** - `class Child(Parent)` is NOT supported. Use composition, alias forwarding, traits, or mixins instead
+- **A trait method on a builtin type needs the trait imported** (decided 2026-12-24) - by name, by alias or with `use m.*`; importing only a function of that module is not enough. The native build refuses the call (`unresolved method call`); the Rust seed still accepts it, so a seed run does not show the missing import. A spec handed directly to `native-build` uses `use std.spec.*` (the matchers are methods of the trait `ExpectScalarMatcher`). See `doc/07_guide/language/module_system.md` § Trait methods on builtin types
+  ```text
+  use meter.{make, Meter}       # Meter gives i64 the method doubled()
+  val n = make(21).doubled()    # with only {make}: unresolved in a native build
+  ```
 - **SDN format** for all config/data files, not JSON/YAML
 - **Error handling:** Use `Result<T, E>` + `?` operator (no try/catch/throw keywords — by design)
 - **nil only inside `unsafe:` (and interpreted scripts)** - safe compiled code handles `T?` only via `None`, `.?`, `??`, `if val`, or match; match arms are `None:`, never `nil:`
