@@ -12,6 +12,7 @@ use std.fs_driver.direct_io.{DirectIoExtent}
 use std.fs_driver.ops.{FsDriver}
 use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.fat32_core.{Fat32Core, OpenFile}
+use std.fs_driver.fat32_consts.{FAT32_CHANGES_BLOCKED, FAT32_CUT_RENAME_REPAIRED}
 use common.string_core.{char_from_code}
 use std.fs_driver.bytes_util.{text_to_bytes_pure}
 
@@ -31,11 +32,28 @@ fn _fat32_change_error(message: text) -> FsError:
         return FsError.Busy
     if message == "no free clusters" or message == "directory full":
         return FsError.NoSpace
+    if message == FAT32_CUT_RENAME_REPAIRED:
+        # Read the folder again, then decide. Never just repeat a delete or a
+        # replace: the name can stand for another file now.
+        return FsError.Transient(code: 0)
+    if message == FAT32_CHANGES_BLOCKED or message.contains("both names may exist") or message.contains("cannot be read") or message.contains("lost its directory entry"):
+        return FsError.IoError(code: 0u32)
+    if message.contains("out of FAT32 range"):
+        return FsError.TooLarge
     if message.contains("damaged") or message.contains("loops") or message.contains("outside the volume"):
         return FsError.Corrupt
     if message.starts_with("failed to") or message.starts_with("rename failed") or message.contains("durable flush"):
         return FsError.IoError(code: 0u32)
     FsError.InvalidArg
+
+fn _fat32_lookup_error(message: text) -> FsError:
+    """A program may create a file that is missing, but not one that the disk
+    could not show."""
+    if message == "file not found" or message.starts_with("not a directory") or message.starts_with("invalid FAT32 path"):
+        return FsError.NotFound
+    if message.contains("damaged") or message.contains("loops") or message.contains("outside the volume") or message.contains("larger than the format"):
+        return FsError.Corrupt
+    FsError.IoError(code: 0u32)
 
 fn _fat32_file_size(size: i64) -> u64:
     # On-disk FAT32 sizes are unsigned.  Keep corrupt negative values from
@@ -125,14 +143,14 @@ impl FsDriver for FsFat32Driver:
     me fn mount(opts: MountOptions) -> Result<(), FsError>:
         val rc = self.inner.mount()
         if rc.is_err():
-            return Err(FsError.Corrupt)
+            return Err(if rc.unwrap_err().starts_with("failed to flush"): FsError.IoError(code: 0u32) else: FsError.Corrupt)
         self.mounted = true
         Ok(())
 
     me fn unmount() -> Result<(), FsError>:
         val rc = self.inner.unmount()
         if rc.is_err():
-            return Err(FsError.InvalidArg)
+            return Err(_fat32_change_error(rc.unwrap_err()))
         self.mounted = false
         Ok(())
 
@@ -179,11 +197,14 @@ impl FsDriver for FsFat32Driver:
                 return Err(FsError.AlreadyExists)
             val rc = self.inner.open(path_str)
             if rc.is_err():
-                return Err(FsError.NotFound)
+                return Err(_fat32_lookup_error(rc.unwrap_err()))
             val handle = match rc:
                 Ok(value): value
                 Err(_): return Err(FsError.NotFound)
             return Ok(handle)
+        match _fat32_lookup_error(existing.unwrap_err()):
+            case FsError.NotFound: pass_do_nothing("then it can be created")
+            case other: return Err(other)
         if create_flag:
             val rc = self.inner.create_file(path_str)
             if rc.is_err():
@@ -199,7 +220,7 @@ impl FsDriver for FsFat32Driver:
             return Err(FsError.InvalidArg)
         val rc = self.inner.close(handle)
         if rc.is_err():
-            return Err(FsError.InvalidArg)
+            return Err(_fat32_change_error(rc.unwrap_err()))
         Ok(())
 
     me fn read(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
@@ -225,12 +246,9 @@ impl FsDriver for FsFat32Driver:
         val seek_rc = self.inner.seek(handle, offset)
         if seek_rc.is_err():
             return Err(FsError.InvalidArg)
-        val rc = self.inner.write(handle, buf, buf.len().to_i64())
-        if rc.is_err():
-            return Err(FsError.Corrupt)
-        match rc:
-            Ok(value): Ok(value)
-            Err(_): Err(FsError.Corrupt)
+        match self.inner.write(handle, buf, buf.len().to_i64()):
+            case Ok(value): Ok(value)
+            case Err(message): Err(_fat32_change_error(message))
 
     me fn pread(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
         if not self.mounted:
@@ -276,11 +294,9 @@ impl FsDriver for FsFat32Driver:
             handle, saved.current_cluster, saved.position)
         if restore_rc.is_err():
             return Err(FsError.Corrupt)
-        if rc.is_err():
-            return Err(FsError.Corrupt)
         match rc:
-            Ok(value): Ok(value)
-            Err(_): Err(FsError.Corrupt)
+            case Ok(value): Ok(value)
+            case Err(message): Err(_fat32_change_error(message))
 
     fn fstat(handle: FileHandle) -> Result<FileStat, FsError>:
         if not self.mounted:
@@ -312,7 +328,7 @@ impl FsDriver for FsFat32Driver:
             return Err(FsError.InvalidArg)
         val entry_rc = self.inner.resolve_path(path.raw)
         if entry_rc.is_err():
-            return Err(FsError.NotFound)
+            return Err(_fat32_lookup_error(entry_rc.unwrap_err()))
         val entry = match entry_rc:
             Ok(value): value
             Err(_): return Err(FsError.NotFound)
@@ -337,7 +353,7 @@ impl FsDriver for FsFat32Driver:
             return Err(FsError.InvalidArg)
         val entry_rc = self.inner.resolve_path(path.raw)
         if entry_rc.is_err():
-            return Err(FsError.NotFound)
+            return Err(_fat32_lookup_error(entry_rc.unwrap_err()))
         val entry = match entry_rc:
             Ok(value): value
             Err(_): return Err(FsError.NotFound)
@@ -353,7 +369,7 @@ impl FsDriver for FsFat32Driver:
             return Err(FsError.InvalidArg)
         val rc = self.inner.truncate(handle, length)
         if rc.is_err():
-            return Err(FsError.Corrupt)
+            return Err(_fat32_change_error(rc.unwrap_err()))
         Ok(())
 
     me fn fsync(handle: FileHandle) -> Result<(), FsError>:
@@ -410,7 +426,7 @@ impl FsDriver for FsFat32Driver:
         if old.raw == new.raw:
             val existing = self.inner.resolve_path(old.raw)
             if existing.is_err():
-                return Err(FsError.NotFound)
+                return Err(_fat32_lookup_error(existing.unwrap_err()))
             return Ok(())
         val rc = self.inner.replace(old.raw, new.raw)
         if rc.is_err():
@@ -462,21 +478,13 @@ impl FsDriver for FsFat32Driver:
             return Err(FsError.InvalidArg)
         val entry_rc = self.inner.resolve_path(path.raw)
         if entry_rc.is_err():
-            return Err(FsError.NotFound)
+            return Err(_fat32_lookup_error(entry_rc.unwrap_err()))
         val entry = match entry_rc:
             Ok(value): value
             Err(_): return Err(FsError.NotFound)
         if entry.is_dir:
             return Ok(StatInfo(is_dir: true, is_file: false, size: 0))
-        val size_rc = self.inner._get_file_size(path.raw)
-        var sz: i64 = 0
-        if size_rc.is_ok():
-            match size_rc:
-                Ok(value):
-                    sz = value
-                Err(_):
-                    pass_do_nothing("missing FAT32 size falls back to zero")
-        Ok(StatInfo(is_dir: false, is_file: true, size: sz))
+        Ok(StatInfo(is_dir: false, is_file: true, size: entry.size))
 
     me fn open_path(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
         self.open(path, flags)
