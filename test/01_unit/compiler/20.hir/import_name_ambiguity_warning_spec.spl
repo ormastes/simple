@@ -1,0 +1,132 @@
+# Purpose and audience: compiler engineers who own import binding in HIR.
+# @req REQ-SSPEC-COMPILER
+"""
+# One name from two imports is reported (decision 31, warning stage)
+
+A file whose imports give one name two definitions gets one warning per name
+and kind. Nothing is refused yet and no binding changes: types still keep the
+first import, functions the last one.
+
+- `W-HIR-IMPORT-NAME-001`: two explicit imports.
+- `W-HIR-IMPORT-NAME-002`: two globs, and the file uses the name.
+- `W-HIR-IMPORT-NAME-003`: one extern with two signatures, used or not.
+- `W-HIR-IMPORT-NAME-004`: the module named does not have the name, and the
+  name of another import is taken.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+use compiler.hir.hir_types.{HirSymbol}
+
+fn library(tag: text) -> text:
+    "pub struct Box:\n    {tag}: i64\n\npub enum Kind:\n    {tag.upper()}1\n\npub fn pick() -> i64:\n    1\n\npub val LIMIT: i64 = 1\n"
+
+fn messages(main_src: text) -> text:
+    """Every HIR message of a file that may import lib.a and lib.b (the same
+    names, different definitions), two facades of lib.a, and two modules with
+    externs and two with a function that is not `pub`; lib.ext_h
+    writes the types of lib.ext_a through an alias, lib.ext_far through a
+    name nothing declares."""
+    val log = Logger(level: 0)
+    val texts = [library("a"), library("b"),
+        "export use lib.a.\{Box, Kind, pick, LIMIT\}\n", "export use lib.a.*\n",
+        "extern fn rt_same(x: i64) -> i64\nextern fn rt_diff(x: i64) -> i64\n",
+        "extern fn rt_same(y: i64) -> i64\nextern fn rt_diff(x: text) -> i64\n",
+        "pub fn other() -> i64:\n    1\n", "fn pick() -> i64:\n    1\n", "fn pick() -> i64:\n    2\n",
+        "pub type H = i64\npub struct Box:\n    z: i64\n", "use lib.types.\{H\}\nextern fn rt_same(x: H) -> int\nextern fn rt_diff(x: H?) -> i64\n",
+        "use lib.absent.\{Far\}\nextern fn rt_same(x: Far) -> i64\n", main_src]
+    val modules_of = ["lib.a", "lib.b", "lib.facade", "lib.glob_facade", "lib.ext_a", "lib.ext_b", "lib.bare", "lib.plain_a", "lib.plain_b", "lib.types", "lib.ext_h", "lib.ext_far", "app.main"]
+    var builder = ModuleSurfaceBuilder.new()
+    var i = 0
+    while i < texts.len():
+        val path = "src/" + modules_of[i].replace(".", "/") + ".spl"
+        val source = SourceFile(path: path, content: texts[i], module_name: modules_of[i])
+        val parsed = parse_full_frontend(texts[i], path, modules_of[i], log)
+        expect(builder.add_parsed_canonical(parsed, source, i, path).is_ok()).to_equal(true)
+        i = i + 1
+    var lowering = hirlowering_for_module("app.main", builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(main_src, "src/app/main.spl", "app.main", log))
+    var out = ""
+    for e in lowering.errors:
+        out = out + e.message + "\n"
+    out
+
+fn two_globs(name: text) -> text:
+    "[W-HIR-IMPORT-NAME-002] `{name}` is used here and two glob imports give it: `lib.a` and `lib.b`; name the one meant in `use m.\{{name}\}`\n"
+
+fn two_explicit(name: text) -> text:
+    "[W-HIR-IMPORT-NAME-001] `{name}` is imported explicitly from `lib.a` and from `lib.b`; rename one with `as`\n"
+
+val globs = "use lib.a.*\nuse lib.b.*\n"
+val calls = "\nfn probe() -> i64:\n    pick() + pick()\n"
+
+describe "one name from two imports":
+    it "reports two explicit imports, used or not, once per name":
+        expect(messages("use lib.a.\{pick, Box\}\nuse lib.b.\{pick, Box\}\nuse lib.b.\{pick\}\n" + calls)).to_equal(two_explicit("pick") + two_explicit("Box"))
+
+    it "reports a function of two globs that the file calls, once":
+        expect(messages(globs + calls)).to_equal(two_globs("pick"))
+
+    it "reports a type and a constant of two globs that the file uses":
+        expect(messages(globs + "\nfn probe(b: Box) -> i64:\n    LIMIT\n")).to_equal(two_globs("Box") + two_globs("LIMIT"))
+        expect(messages(globs + "\nfn probe(k: i64) -> Kind:\n    Kind.A1\n")).to_equal(two_globs("Kind"))
+
+    it "counts a pattern as a use":
+        expect(messages(globs + "\nfn probe(n: i64) -> i64:\n    match n:\n        case LIMIT: 1\n        case _: 2\n")).to_equal(two_globs("LIMIT"))
+        expect(messages(globs + "\nfn probe(n: i64) -> i64:\n    match n:\n        case pick: pick\n")).to_equal("")
+
+    it "says nothing about a name of two globs that the file does not use":
+        expect(messages(globs + "\nfn probe() -> i64:\n    1\n")).to_equal("")
+
+    it "says nothing about a local or an own declaration of the name":
+        expect(messages(globs + "\nfn probe(pick: i64) -> i64:\n    pick\n")).to_equal("")
+        for imports in [globs, "use lib.a.\{pick, Box\}\nuse lib.b.\{pick, Box\}\n"]:
+            expect(messages(imports + "\nstruct Box:\n    own: i64\n\nfn pick() -> i64:\n    3\n\nfn use_box(b: Box) -> i64:\n    b.own\n" + calls)).to_equal("")
+
+    it "counts two routes to one definition as one":
+        for route in ["use lib.facade.*\n", "use lib.glob_facade.*\n", "use lib.a.*\n"]:
+            expect(messages("use lib.a.*\n" + route + calls)).to_equal("")
+            expect(messages(route + "use lib.a.*\n" + calls)).to_equal("")
+        expect(messages("use lib.a.\{pick, Kind\}\nuse lib.facade.\{pick, Kind\}\n" + calls)).to_equal("")
+
+    it "says nothing where an explicit import decides between globs":
+        val chosen = "use lib.b.\{pick\}\n"
+        expect(messages(chosen + globs + calls)).to_equal("")
+        expect(messages("use lib.a.*\n" + chosen + "use lib.b.*\n" + calls)).to_equal("")
+        expect(messages(globs + chosen + calls)).to_equal("")
+
+    it "lets `pub` win over a function without it, and reports two without it":
+        expect(messages("use lib.a.*\nuse lib.plain_a.*\n" + calls)).to_equal("")
+        expect(messages("use lib.plain_a.*\nuse lib.a.*\n" + calls)).to_equal("")
+        expect(messages("use lib.plain_a.*\nuse lib.plain_b.*\n" + calls)).to_equal(two_globs("pick").replace("lib.a", "lib.plain_a").replace("lib.b", "lib.plain_b"))
+
+    it "looks only at the import that `@when` selects":
+        val split = "@when(os=\"windows\"):\nuse lib.a.\{pick\}\n@else:\nuse lib.b.\{pick\}\n@end\n"
+        expect(messages(split + calls)).to_equal("")
+
+    it "counts an extern with one signature as one, and reports two signatures":
+        val use_same = "\nfn probe() -> i64:\n    rt_same(1)\n"
+        val both = "[W-HIR-IMPORT-NAME-003] extern `rt_diff` is imported with two signatures: (i64,) -> i64 from `lib.ext_a` and (text,) -> i64 from `lib.ext_b`\n"
+        expect(messages("use lib.ext_a.\{rt_same\}\nuse lib.ext_b.\{rt_same\}\n" + use_same)).to_equal("")
+        expect(messages("use lib.ext_a.*\nuse lib.ext_b.*\n" + use_same)).to_equal(both)
+        expect(messages("use lib.ext_a.\{rt_same\}\nuse lib.ext_h.\{rt_same\}\n" + use_same)).to_equal("")
+        expect(messages("use lib.ext_a.\{rt_same\}\nuse lib.ext_far.\{rt_same\}\n" + use_same).contains("NAME-003")).to_equal(false)
+        expect(messages("use lib.ext_a.\{rt_diff\}\nuse lib.ext_h.\{rt_diff\}\n" + "\nfn probe() -> i64:\n    1\n")).to_contain("NAME-003] extern `rt_diff` is imported with two signatures: (i64,) -> i64 from `lib.ext_a` and (Option<H,>,) -> i64")
+        expect(messages("use lib.ext_a.\{rt_diff\}\nuse lib.ext_b.\{rt_diff\}\n" + "\nfn probe() -> i64:\n    1\n")).to_equal(both)
+
+    it "names the import a missing explicit name falls back to":
+        val missing = "use lib.bare.\{pick\}\n"
+        val fallback = "[W-HIR-IMPORT-NAME-004] `lib.bare.pick` does not exist; `pick` is taken from `lib.a`\n"
+        expect(messages(missing + "use lib.a.*\n" + calls)).to_contain(fallback)
+        expect(messages("use lib.a.*\n" + missing + calls)).to_contain(fallback)
+        expect(messages(missing + "\nfn pick() -> i64:\n    3\n" + calls).contains("NAME-004")).to_equal(false)

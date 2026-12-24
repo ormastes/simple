@@ -19,7 +19,7 @@ use compiler.backend.interpreter.{
 }
 use compiler.backend.interpreter_calls.*
 use compiler.backend.interpreter_calls.{interp_wrap_narrow_result, interp_round_f32_result}
-use compiler.backend.interpreter_optional.{interp_present_inner}
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_open_accessor, interp_open_element, interp_present_inner}
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 
 # `Enum.Unit` as the EnumLit arm would build it, for an enum the current module
@@ -59,8 +59,23 @@ fn interp_local_closure(name: text, ctx: EvalContext) -> bool:
         case _: false
 
 impl InterpreterBackendImpl:
+    fn lookup_shared_global(name: text, symbol: SymbolId, ctx: EvalContext) -> Value?:
+        """`ctx.env.lookup`, which also tells an imported variable under an alias
+        from the module's own one: HIR gives both the declared name."""
+        # ponytail: a write or an element access through such an alias still
+        # goes by name; give NamedVar the bound name in HIR when one needs it.
+        if ctx.env.running_keys.aliased.has(name) and ctx.env.resolve_scope_index_peek(name) < 0:
+            if val sym_ = ctx.module.symbols.get_symbol_raw(symbol.id):
+                val sym: HirSymbol = sym_
+                val declared_in = sym.defining_module ?? ""
+                if declared_in != "" and sym.name == name:
+                    val bound: Value? = ctx.env.globals.get(hir_symbol_owner_module(declared_in) + "\u001f" + name)
+                    if bound.is_some():
+                        return bound
+        ctx.env.lookup(name)
+
     fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val hit = ctx.env.lookup(name)
+        val hit = if ctx.env.has_shared_globals: self.lookup_shared_global(name, symbol, ctx) else: ctx.env.lookup(name)
         if hit.?:
             # Entry globals use physical names. A renamed function symbol can
             # originate in a different module than the global at that name.
@@ -292,9 +307,15 @@ impl InterpreterBackendImpl:
                     itrace("[EE] Binary arm")
                 val bin_op_t: HirBinOp = op
                 val raw_lv = self.eval_expr(left, ctx)?
-                val lv = match raw_lv:
-                    case Value.Ref(_, _): self.deref_value(raw_lv, ctx)
-                    case _: raw_lv
+                var lv = raw_lv
+                var lv_opt = false
+                var left_opens = false
+                match raw_lv:
+                    case Value.Ref(_, _): lv = self.deref_value(raw_lv, ctx)
+                    case Value.Option(_):
+                        lv_opt = true
+                        left_opens = interp_is_array_accessor(left, ctx)
+                    case _: ()
                 match bin_op_t:
                     case HirBinOp.And:
                         if not lv.is_truthy():
@@ -315,9 +336,23 @@ impl InterpreterBackendImpl:
                     case _:
                         pass
                 val raw_rv = self.eval_expr(right, ctx)?
-                val rv = match raw_rv:
-                    case Value.Ref(_, _): self.deref_value(raw_rv, ctx)
-                    case _: raw_rv
+                var rv = raw_rv
+                var rv_opt = false
+                match raw_rv:
+                    case Value.Ref(_, _): rv = self.deref_value(raw_rv, ctx)
+                    case Value.Option(_): rv_opt = true
+                    case _: ()
+                # `a.pop() + 1`: an accessor call in an operand is a place of
+                # type T (decision 21); `==` with an option or nil tests it.
+                if lv_opt or rv_opt:
+                    val is_equality = match bin_op_t:
+                        case HirBinOp.Eq | HirBinOp.NotEq: true
+                        case _: false
+                    val right_opens = rv_opt and interp_is_array_accessor(right, ctx)
+                    val left_tested = is_equality and (rv_opt or interp_absent(rv))
+                    val right_tested = is_equality and (lv_opt or interp_absent(lv))
+                    if left_opens and not left_tested: lv = interp_open_element(left, lv)?
+                    if right_opens and not right_tested: rv = interp_open_element(right, rv)?
                 if tracing:
                     itrace("[EE] Binary lv_nil={lv == nil} rv_nil={rv == nil}")
                 val is_shr = match bin_op_t:
@@ -365,7 +400,7 @@ impl InterpreterBackendImpl:
                             case _:
                                 return Err(BackendError.type_error("cannot dereference non-reference value", Some(expr.span)))
                     case _:
-                        val raw_u = self.eval_expr(operand, ctx)?
+                        val raw_u = interp_open_accessor(operand, self.eval_expr(operand, ctx)?, ctx)?
                         val v = match raw_u:
                             case Value.Ref(_, _): self.deref_value(raw_u, ctx)
                             case _: raw_u
@@ -474,7 +509,7 @@ impl InterpreterBackendImpl:
                                     val target_ctx = if imported.is_some(): self.module_context(owner, ctx) else: ctx
                                     self.validate_call_args_contextual_integers(target, cp_args, 0, ctx)?
                                     val depth = self.copyout_begin(ctx)
-                                    val result = self.dispatch_hir_call(target, arg_values, target_ctx)
+                                    val result = self.dispatch_hir_call_by_names(target, cp_args, 0, arg_values, ctx, target_ctx)
                                     return self.copyout_finish(result, false, call_callee_t, cp_args, depth, ctx, expr.span)
                             if special_code == 17:
                                 return self.call_spec_catch_panic(arg_values, ctx, expr.span)
@@ -518,7 +553,7 @@ impl InterpreterBackendImpl:
                                         val alias_depth = self.copyout_begin(ctx)
                                         if interp_publish_wanted(cp_kept, arg_values):
                                             interp_call_publish_args(alias_depth, cp_kept, call_args_t, arg_values)
-                                        val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
+                                        val alias_res = self.dispatch_hir_call_by_names(alias_fn, cp_args, 0, arg_values, ctx, alias_ctx)
                                         return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
                             if cp_args.len() > 0:
                                 if self.validate_param_args_contextual_integers(named_fn.params, cp_args, 0, ctx)?:
@@ -526,7 +561,7 @@ impl InterpreterBackendImpl:
                             val named_depth = self.copyout_begin(ctx)
                             if interp_publish_wanted(cp_kept, arg_values):
                                 interp_call_publish_args(named_depth, cp_kept, call_args_t, arg_values)
-                            val named_res = self.dispatch_hir_call(named_fn, arg_values, ctx)
+                            val named_res = self.dispatch_hir_call_by_names(named_fn, cp_args, 0, arg_values, ctx, ctx)
                             if interp_copyout_pending_v1(named_depth):
                                 return self.copyout_finish(named_res, false, call_callee_t, cp_args, named_depth, ctx, expr.span)
                             return named_res
