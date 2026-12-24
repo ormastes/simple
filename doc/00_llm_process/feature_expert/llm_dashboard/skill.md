@@ -54,7 +54,10 @@ src/compiler_rust/target/bootstrap/simple run test/03_system/tools/llm_dashboard
 ## Options
 
 `agents`, `dashboard` and `ios` exit 2 on an option the dashboard does not have.
-Add a new one to `llm_dashboard_unknown_option` in `src/app/llm_dashboard/main.spl`.
+Add a new one to `llm_dashboard_unknown_option` in `src/app/llm_dashboard/options.spl`. The CLI
+checks it in `run_llm_dashboard`, because the self-hosted CLI starts the dashboard
+without its words (`cli_run_file_drops_program_args_2026-12-24`); `main.spl`
+checks it again for a direct start.
 
 ## Update Rule
 
