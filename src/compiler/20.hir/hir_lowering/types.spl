@@ -325,6 +325,10 @@ class HirLowering:
     # (e.g. a text field) of a mixed-type tuple -- see is_tuple_positional_field
     # in expressions.spl and lower_tuple_destructure below.
     local_tuple_types: {i64: [HirType]}
+    # Parameter names of each nested `fn`, by the symbol of its binding: a
+    # call that names arguments is put into parameter order in HIR
+    # (nested_fn_named_call_v1), since neither lane sees names of a local.
+    nested_fn_param_names: {i64: [text]}
     # Set of every enum-variant short name declared in this compilation
     # (populated up-front in module_lowering pre-scan, parallel to
     # struct_field_order_by_name). Used by lower_pattern to keep a bare
@@ -836,6 +840,19 @@ class HirLowering:
     undeclared_import_owner: text = ""
     undeclared_import_locals: [text] = []
     undeclared_import_origins: [text] = []
+    # Decision 31, warning stage: names two imports of this module give different
+    # definitions, the message, the symbol the imports left bound, and whether
+    # it counts as used.
+    # Parallel rows, reset with the undeclared-import rows above.
+    import_name_conflicts: [text] = []
+    import_name_conflict_notes: [text] = []
+    import_name_conflict_spans: [Span] = []
+    import_name_conflict_ids: [i64] = []
+    import_name_conflict_used: [bool] = []
+    # Symbols below this id were bound before the glob being expanded.
+    glob_root_first_symbol: i64 = 0
+    undeclared_import_ids: [i64] = []
+    import_name_warnings: [text] = []
     # Where this module declares each `val`/`var`, by symbol id: what tells
     # the replay in a script's synthetic main from another binding.
     module_const_spans: Dict<i64, Span> = {}
@@ -857,6 +874,9 @@ class HirLowering:
     written_value_types: Dict<i64, HirType> = {}
     # A directly annotated lambda consumes this before lowering its body.
     staged_lambda_integer_return_type: HirType? = None
+    # The next binding opens the option of `a.pop()`, `a.first()` or `a.last()`
+    # (decision 21); set for each block statement, taken by its Val/Var.
+    accessor_binding_opens: bool = false
 
 struct HirDeclaredPatternEnumSlots:
     # Declaration-only metadata: no field symbols/default expressions.
@@ -1003,6 +1023,7 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         struct_type_param_names_by_name: empty_struct_type_param_names,
         class_method_return_types_by_name: empty_class_method_return_types,
         local_tuple_types: empty_local_tuple_types,
+        nested_fn_param_names: {},
         enum_variant_names: empty_enum_variant_names,
         enum_unit_pattern_names: empty_enum_unit_pattern_names,
         generic_enum_constructor_owners: {},
@@ -1168,6 +1189,127 @@ fn hirlowering_for_module_with_diagnostics(filename: text, module_surfaces: Modu
     lowering.module_filename = filename
     lowering.module_surfaces = module_surfaces
     lowering
+
+# @allow(primitive_api) bare bool slot predicate shared by HIR lowering files
+pub fn hir_float_array_slot_v1(declared: HirType) -> bool:
+    """A slot declared as f32 / f64 or as an array of them (also nested, a
+    slice, a tuple part, a dictionary value, or an optional of one)."""
+    match declared.kind:
+        case HirTypeKind.Float(_): true
+        case HirTypeKind.Optional(inner): hir_float_array_slot_v1(inner)
+        case HirTypeKind.Dict(_, dict_value): hir_float_array_slot_v1(dict_value)
+        case HirTypeKind.Tuple(parts):
+            for part in parts:
+                if hir_float_array_slot_v1(part):
+                    return true
+            false
+        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+            match element.kind:
+                case HirTypeKind.Float(_): true
+                case _: hir_float_array_slot_v1(element)
+        case _: false
+
+pub fn hir_float_slot_block_v1(block: HirBlock, declared: HirType) -> HirBlock:
+    if not block.has:
+        return block
+    var converted = block
+    converted.value = hir_float_slot_literal_v1(block.value, declared)
+    converted
+
+pub fn hir_float_slot_literal_v1(value: HirExpr, declared: HirType) -> HirExpr:
+    """A plain integer literal that enters a slot declared f32 / f64, alone
+    or as an element or the fill of an array, a tuple part or a dictionary
+    value of that type, is the float literal of the slot's type, in every
+    position (declaration, assignment, return, tail, branch, match arm) and
+    for both lanes. The interpreter kept the integer (`xs[0] / 2` gave 1 for
+    3) and native code stored the raw integer bits outside a direct return.
+    Literals only: a computed element is returned as it came.
+    Bug: native_int_literals_in_float_array_raw_bits_2026-12-23"""
+    if not hir_float_array_slot_v1(declared):
+        return value
+    match value.kind:
+        case HirExprKind.Block(inner_block):
+            return HirExpr(kind: HirExprKind.Block(hir_float_slot_block_v1(inner_block, declared)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+        case HirExprKind.If(cond, then_, else_):
+            val else_opt: HirBlock? = else_
+            if val else_block = else_opt:
+                return HirExpr(kind: HirExprKind.If(cond, hir_float_slot_block_v1(then_, declared), Some(hir_float_slot_block_v1(else_block, declared))), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            return value
+        case HirExprKind.IfChain(arms, chain_else):
+            var converted_arms: [HirIfArm] = []
+            for arm in arms:
+                val if_arm: HirIfArm = arm
+                converted_arms.push(HirIfArm(cond: if_arm.cond, then_: hir_float_slot_block_v1(if_arm.then_, declared), span: if_arm.span))
+            val chain_else_opt: HirBlock? = chain_else
+            if val chain_else_block = chain_else_opt:
+                return HirExpr(kind: HirExprKind.IfChain(converted_arms, Some(hir_float_slot_block_v1(chain_else_block, declared))), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            return HirExpr(kind: HirExprKind.IfChain(converted_arms, None), has_type_: value.has_type_, type_: value.type_, span: value.span)
+        case HirExprKind.MatchCase(scrutinee, match_arms):
+            var converted_arms: [HirMatchArm] = []
+            for arm in match_arms:
+                val match_arm: HirMatchArm = arm
+                converted_arms.push(HirMatchArm(pattern: match_arm.pattern, has_guard: match_arm.has_guard, guard: match_arm.guard, body: hir_float_slot_block_v1(match_arm.body, declared), span: match_arm.span))
+            return HirExpr(kind: HirExprKind.MatchCase(scrutinee, converted_arms), has_type_: value.has_type_, type_: value.type_, span: value.span)
+        case _: ()
+    match declared.kind:
+        case HirTypeKind.Float(_): hir_float_element_literal_v1(value, declared)
+        case HirTypeKind.Optional(inner):
+            # `Some([3])` / `Some(3)`: the payload is the value that enters.
+            match value.kind:
+                case HirExprKind.Call(callee, call_args, type_args):
+                    val wraps = match callee.kind:
+                        case HirExprKind.NamedVar(_, callee_name): callee_name == "Some"
+                        case _: false
+                    if wraps and call_args.len() == 1:
+                        val payload: HirCallArg = call_args[0]
+                        val entered = HirCallArg(has_name: payload.has_name, name: payload.name, value: hir_float_slot_literal_v1(payload.value, inner), span: payload.span)
+                        return HirExpr(kind: HirExprKind.Call(callee, [entered], type_args), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: ()
+            hir_float_slot_literal_v1(value, inner)
+        case HirTypeKind.Tuple(parts):
+            match value.kind:
+                case HirExprKind.TupleLit(items):
+                    if items.len() != parts.len():
+                        return value
+                    var converted: [HirExpr] = []
+                    var at = 0
+                    while at < items.len():
+                        converted.push(hir_float_slot_literal_v1(items[at], parts[at]))
+                        at = at + 1
+                    HirExpr(kind: HirExprKind.TupleLit(converted), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: value
+        case HirTypeKind.Dict(_, dict_value):
+            match value.kind:
+                case HirExprKind.DictLit(entries, key_type, value_type):
+                    var converted: [(HirExpr, HirExpr)] = []
+                    for entry in entries:
+                        converted.push((entry.0, hir_float_slot_literal_v1(entry.1, dict_value)))
+                    HirExpr(kind: HirExprKind.DictLit(converted, key_type, value_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case _: value
+        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+            match value.kind:
+                case HirExprKind.ArrayLit(elements, literal_type):
+                    var converted: [HirExpr] = []
+                    for item in elements:
+                        converted.push(hir_float_element_literal_v1(item, element))
+                    HirExpr(kind: HirExprKind.ArrayLit(converted, literal_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case HirExprKind.ArrayRepeat(fill, count, fill_type):
+                    HirExpr(kind: HirExprKind.ArrayRepeat(hir_float_element_literal_v1(fill, element), count, fill_type), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                case HirExprKind.Binary(binary_op, left, right):
+                    # `[3] + [4]`: both sides enter the array slot.
+                    match binary_op:
+                        case HirBinOp.Add: HirExpr(kind: HirExprKind.Binary(binary_op, hir_float_slot_literal_v1(left, declared), hir_float_slot_literal_v1(right, declared)), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                        case _: value
+                case _: value
+        case _: value
+
+pub fn hir_float_element_literal_v1(item: HirExpr, element: HirType) -> HirExpr:
+    match element.kind:
+        case HirTypeKind.Float(_):
+            if val int_value = hir_contextual_integer_literal_value(item.kind):
+                return HirExpr(kind: HirExprKind.FloatLit(int_value.to_f64(), None), has_type_: true, type_: element, span: item.span)
+            item
+        case _: hir_float_slot_literal_v1(item, element)
 
 impl HirLowering:
     static fn new() -> HirLowering: hirlowering_new()
@@ -1396,6 +1538,12 @@ impl HirLowering:
                 false
             case _: false
 
+    # The value of a declared return slot: see `hir_float_slot_literal_v1`.
+    fn float_slot_return_v1(value: HirExpr) -> HirExpr:
+        if val declared = self.contextual_integer_return_type:
+            return hir_float_slot_literal_v1(value, declared)
+        value
+
     me validate_contextual_integer_tail(block: HirBlock, declared: HirType):
         if block.has:
             self.validate_contextual_integer_slot(block.value, declared)
@@ -1410,7 +1558,7 @@ impl HirLowering:
                 val literal_params: [LambdaParam] = lambda_params
                 match declared.kind:
                     case HirTypeKind.Function(params, result_type, _):
-                        if literal_params.len() == params.len() and self.admits_contextual_integer_slot(result_type):
+                        if literal_params.len() == params.len() and (self.admits_contextual_integer_slot(result_type) or hir_float_array_slot_v1(result_type)):
                             val saved = self.staged_lambda_integer_return_type
                             self.staged_lambda_integer_return_type = Some(result_type)
                             val lowered = self.lower_hir_expr(value)
@@ -1418,7 +1566,7 @@ impl HirLowering:
                             return lowered
                     case _: ()
             case _: ()
-        val lowered = self.lower_hir_expr(value)
+        val lowered = hir_float_slot_literal_v1(self.lower_hir_expr(value), declared)
         self.validate_contextual_integer_slot(lowered, declared)
         lowered
 
@@ -2267,6 +2415,7 @@ impl HirLowering:
                         val _registered_global = self.try_register_bootstrap_global_symbol(name, span)
                     symbol_id = self.symbols.lookup_or_invalid(name)
                 if symbol_id.is_valid():
+                    self.mark_import_name_use_v1(name, symbol_id.id)
                     if custom_primitive_is_name(name):
                         custom_primitive_bind_symbol(name, symbol_id.id)
                     return self.lower_resolved_named_kind(symbol_id, hir_args, span)

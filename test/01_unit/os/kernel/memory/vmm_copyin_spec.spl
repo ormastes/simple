@@ -18,10 +18,17 @@ use os.kernel.memory.vmm.{
     vmm_copyin_bytes,
     vmm_copyin_u64,
     vmm_copyin_cstr,
-    vmm_copyin_string_vector
+    vmm_copyin_string_vector,
+    vmm_copyout_bytes,
+    vmm_copy_clear_test_words,
+    vmm_copy_set_test_word
 }
-use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_write64}
-use os.kernel.memory.vmm_core.{vmm_publish_kernel_pml4}
+use os.kernel.memory.vmm_copy.{vmm_copy_set_test_word_under_root}
+use os.kernel.memory.vmm_address_space.{vmm_map_page_in, vmm_map_user_low_page, vmm_map_user_page_rw}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_disable_test_mode, mmio_read64, mmio_write64}
+use os.kernel.types.memory_types.{VirtAddr, PhysAddr, VmFlags}
+use os.kernel.types.task_types.{AddressSpace}
+use os.kernel.memory.vmm_core.{VMM_USER_LIMIT, vmm_publish_kernel_pml4, _read_cr3, rt_write_cr3_raw__fallback}
 use os.kernel.types.vmspace_types.{ProcessVmSpace, VmArea, VMA_READ, VMA_WRITE, VMA_EXEC, VMA_ANON}
 use os.posix.errno.{E2BIG, EFAULT, ESUCCESS}
 
@@ -33,7 +40,7 @@ val _TEST_PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
 fn _zero_test_page(page: u64):
     var i: u64 = 0
     while i < 512:
-        mmio_write64(page + i * 8, 0)
+        vmm_copy_set_test_word(page + i * 8, 0)
         i = i + 1
 
 fn _wire_test_user_pages(pml4: u64, pdpt: u64, pd: u64, pt: u64, first_user_page: u64, first_data_page: u64, second_data_page: u64):
@@ -42,13 +49,13 @@ fn _wire_test_user_pages(pml4: u64, pdpt: u64, pd: u64, pt: u64, first_user_page
     _zero_test_page(pd)
     _zero_test_page(pt)
     val flags = _TEST_PTE_PRESENT | _TEST_PTE_WRITABLE | _TEST_PTE_USER
-    mmio_write64(pml4 + (((first_user_page >> 39) & 0x1FF) * 8), (pdpt & _TEST_PTE_ADDR_MASK) | flags)
-    mmio_write64(pdpt + (((first_user_page >> 30) & 0x1FF) * 8), (pd & _TEST_PTE_ADDR_MASK) | flags)
-    mmio_write64(pd + (((first_user_page >> 21) & 0x1FF) * 8), (pt & _TEST_PTE_ADDR_MASK) | flags)
-    mmio_write64(pt + (((first_user_page >> 12) & 0x1FF) * 8), (first_data_page & _TEST_PTE_ADDR_MASK) | flags)
+    vmm_copy_set_test_word(pml4 + (((first_user_page >> 39) & 0x1FF) * 8), (pdpt & _TEST_PTE_ADDR_MASK) | flags)
+    vmm_copy_set_test_word(pdpt + (((first_user_page >> 30) & 0x1FF) * 8), (pd & _TEST_PTE_ADDR_MASK) | flags)
+    vmm_copy_set_test_word(pd + (((first_user_page >> 21) & 0x1FF) * 8), (pt & _TEST_PTE_ADDR_MASK) | flags)
+    vmm_copy_set_test_word(pt + (((first_user_page >> 12) & 0x1FF) * 8), (first_data_page & _TEST_PTE_ADDR_MASK) | flags)
     if second_data_page != 0:
         val second_user_page = first_user_page + 4096
-        mmio_write64(pt + (((second_user_page >> 12) & 0x1FF) * 8), (second_data_page & _TEST_PTE_ADDR_MASK) | flags)
+        vmm_copy_set_test_word(pt + (((second_user_page >> 12) & 0x1FF) * 8), (second_data_page & _TEST_PTE_ADDR_MASK) | flags)
 
 describe "vmm copy-in status":
     """
@@ -62,6 +69,14 @@ describe "vmm copy-in status":
         val result = vmm_copyin_bytes(0, 1)
         expect(result.status.ok).to_equal(false)
         expect(result.status.errno).to_equal(EFAULT)
+
+    it "refuses a longer copy than the kernel allocates for one call":
+        # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
+        step("Verify: refuses a longer copy than the kernel allocates for one call")
+        val result = vmm_copyin_bytes(0x1000, 1048577)
+        expect(result.status.ok).to_equal(false)
+        expect(result.status.errno).to_equal(22)
+        expect(result.bytes.len()).to_equal(0)
 
     it "allows zero-length byte copies from non-null pointers":
         # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
@@ -128,7 +143,7 @@ describe "vmm copy-in status":
     it "checks the unmapped tail page of an unaligned writable range":
         # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
         step("Verify: checks the unmapped tail page of an unaligned writable range")
-        mmio_reset_for_test()
+        vmm_copy_clear_test_words()
         val pml4: u64 = 0x120000
         val pdpt: u64 = 0x121000
         val pd: u64 = 0x122000
@@ -188,7 +203,7 @@ describe "explicit ProcessVmSpace page-table copy-in":
     it "copies a byte range that crosses two mapped readable pages":
         # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
         step("Verify: copies a byte range that crosses two mapped readable pages")
-        mmio_reset_for_test()
+        vmm_copy_clear_test_words()
         val pml4: u64 = 0x100000
         val pdpt: u64 = 0x101000
         val pd: u64 = 0x102000
@@ -196,10 +211,10 @@ describe "explicit ProcessVmSpace page-table copy-in":
         val data0: u64 = 0x104000
         val data1: u64 = 0x105000
         _wire_test_user_pages(pml4, pdpt, pd, pt, 0x7000, data0, data1)
-        mmio_write64(data0 + 0xFF0, 0x4746454443424140)
-        mmio_write64(data0 + 0xFF8, 0x4F4E4D4C4B4A4948)
-        mmio_write64(data1, 0x6766656463626160)
-        mmio_write64(data1 + 8, 0x6F6E6D6C6B6A6968)
+        vmm_copy_set_test_word(data0 + 0xFF0, 0x4746454443424140)
+        vmm_copy_set_test_word(data0 + 0xFF8, 0x4F4E4D4C4B4A4948)
+        vmm_copy_set_test_word(data1, 0x6766656463626160)
+        vmm_copy_set_test_word(data1 + 8, 0x6F6E6D6C6B6A6968)
         val area = VmArea(start: 0x7000, len: 8192, kind: VMA_ANON, flags: VMA_READ, backing: 0, backing_offset: 0)
         var space = ProcessVmSpace(pml4: pml4, id: 6, vma_count: 0, areas: [])
         space.vma_count = 1
@@ -212,10 +227,27 @@ describe "explicit ProcessVmSpace page-table copy-in":
         expect(result.bytes[16]).to_equal(0x60u8)  # oracle: expected value pinned by spec
         expect(result.bytes[31]).to_equal(0x6Fu8)  # oracle: expected value pinned by spec
 
+    it "refuses an address above the user half that selects the same page-table entries":
+        # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
+        step("Verify: the page walk ignores the high bits, so the range check must not")
+        vmm_copy_clear_test_words()
+        val pml4: u64 = 0x130000
+        val data0: u64 = 0x134000
+        _wire_test_user_pages(pml4, 0x131000, 0x132000, 0x133000, 0x7000, data0, 0)
+        vmm_copy_set_test_word(data0, 0x4746454443424140)
+        var space = ProcessVmSpace(pml4: pml4, id: 8, vma_count: 0, areas: [])
+        val inside = vmm_copyin_bytes_from_space(space, 0x7000, 8)
+        expect(inside.status.ok).to_equal(true)
+        expect(inside.bytes[0]).to_equal(0x40u8)
+        val above = vmm_copyin_bytes_from_space(space, 0x1000000007000, 8)
+        expect(above.status.ok).to_equal(false)
+        expect(above.status.errno).to_equal(EFAULT)
+        expect(vmm_pt_range_user_writable(space, 0x1000000007000, 8)).to_equal(false)
+
     it "rejects cross-page copy when the tail page is unmapped":
         # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
         step("Verify: rejects cross-page copy when the tail page is unmapped")
-        mmio_reset_for_test()
+        vmm_copy_clear_test_words()
         val pml4: u64 = 0x110000
         val pdpt: u64 = 0x111000
         val pd: u64 = 0x112000
@@ -229,3 +261,86 @@ describe "explicit ProcessVmSpace page-table copy-in":
         val result = vmm_copyin_bytes_from_space(space, 0x9FF0, 32)
         expect(result.status.ok).to_equal(false)
         expect(result.status.errno).to_equal(EFAULT)
+
+val _KERNEL_ROOT: u64 = 0x140000
+val _CALLER_ROOT: u64 = 0x150000
+# Selects the same page-table entries as 0x7000.
+val _ABOVE_USER_HALF: u64 = 0x1000000007000
+
+fn _program_calls():
+    """A program's root is in CR3; its page 0x7000 is frame 0x154000, 0x8000 is a kernel page."""
+    vmm_copy_clear_test_words()
+    mmio_reset_for_test()
+    _wire_test_user_pages(_CALLER_ROOT, 0x151000, 0x152000, 0x153000, 0x7000, 0x154000, 0)
+    vmm_copy_set_test_word(0x153000 + 8 * 8, 0x155000 | _TEST_PTE_PRESENT | _TEST_PTE_WRITABLE)
+    vmm_copy_set_test_word(0x154000, 0x4746454443424140)
+    vmm_copy_set_test_word(0x155000, 0x5757575757575757)
+    vmm_publish_kernel_pml4(_KERNEL_ROOT, 0)
+    rt_write_cr3_raw__fallback(_CALLER_ROOT)
+
+fn _program_call_ends():
+    rt_write_cr3_raw__fallback(0)
+    vmm_copy_clear_test_words()
+    mmio_disable_test_mode()
+
+describe "a program whose image covers the address of its own page table":
+    it "cannot supply the entries that the check reads":
+        # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
+        step("Verify: the tables are read with the kernel root in CR3")
+        _program_calls()
+        # The program's own page over its last table: there, 0x8000 is a user page.
+        vmm_copy_set_test_word_under_root(_CALLER_ROOT, 0x153000 + 8 * 8,
+            0x155000 | _TEST_PTE_PRESENT | _TEST_PTE_WRITABLE | _TEST_PTE_USER)
+        expect(vmm_verify_user_read(0x8000, 8)).to_equal(false)
+        expect(vmm_verify_user_write(0x8000, 8)).to_equal(false)
+        expect(vmm_copyin_bytes(0x8000, 8).status.errno).to_equal(EFAULT)
+        expect(vmm_copyin_u64(0x8000).status.errno).to_equal(EFAULT)
+        expect(vmm_copyin_cstr(0x8000, 8).status.errno).to_equal(EFAULT)
+        expect(vmm_copyout_bytes(0x8000, [1u8])).to_equal(-14)
+        val space = ProcessVmSpace(pml4: _CALLER_ROOT, id: 9, vma_count: 0, areas: [])
+        expect(vmm_pt_range_user_readable(space, 0x8000, 8)).to_equal(false)
+        expect(vmm_pt_range_user_writable(space, 0x8000, 8)).to_equal(false)
+        expect(vmm_pt_walk_user_read(space, 0x8000)).to_be_nil()
+        expect(vmm_copyin_bytes_from_space(space, 0x8000, 8).status.errno).to_equal(EFAULT)
+        # Every refusal put the program's root back.
+        expect(_read_cr3()).to_equal(_CALLER_ROOT)
+        _program_call_ends()
+
+    it "is read through the frame of its page, not through what covers that address":
+        # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
+        step("Verify: the bytes are moved with the kernel root in CR3")
+        _program_calls()
+        vmm_copy_set_test_word_under_root(_CALLER_ROOT, 0x154000, 0x5858585858585858)
+        val copied = vmm_copyin_bytes(0x7000, 8)
+        expect(copied.status.ok).to_equal(true)
+        expect(copied.bytes[0]).to_equal(0x40u8)
+        expect(vmm_copyin_u64(0x7000).value).to_equal(0x4746454443424140)
+        expect(_read_cr3()).to_equal(_CALLER_ROOT)
+        expect(vmm_copyout_bytes(0x7000, [1u8, 2u8])).to_equal(2)
+        expect(_read_cr3()).to_equal(_CALLER_ROOT)
+        _program_call_ends()
+
+    it "translates a 1 GiB page and refuses a frame that the kernel root does not map":
+        # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
+        step("Verify: a leaf of the second level is not read as a table")
+        _program_calls()
+        val leaf = 0x80 | _TEST_PTE_PRESENT | _TEST_PTE_WRITABLE | _TEST_PTE_USER
+        vmm_copy_set_test_word(0x151000 + 8, 0x40000000 | leaf)
+        vmm_copy_set_test_word(0x151000 + 16, 0x140000000 | leaf)
+        vmm_copy_set_test_word(0x40203000, 0x6766656463626160)
+        expect(vmm_copyin_u64(0x40203000).value).to_equal(0x6766656463626160)
+        expect(vmm_verify_user_write(0x7FFFFFF8, 8)).to_equal(true)
+        expect(vmm_verify_user_read(0x80000000, 8)).to_equal(false)
+        _program_call_ends()
+
+    it "refuses an address above the user half before the walk":
+        # @req: REQ-TEST-MEMORY_VMM_COPYIN-001
+        step("Verify: the CPU would fault on an address the walk reads as a lower one")
+        _program_calls()
+        expect(vmm_verify_user_read(0x7000, 8)).to_equal(true)
+        expect(vmm_verify_user_read(_ABOVE_USER_HALF, 8)).to_equal(false)
+        expect(vmm_verify_user_write(_ABOVE_USER_HALF, 8)).to_equal(false)
+        expect(vmm_verify_user_read(VMM_USER_LIMIT - 8, 16)).to_equal(false)
+        expect(vmm_copyin_bytes(_ABOVE_USER_HALF, 8).status.errno).to_equal(EFAULT)
+        expect(vmm_copyout_bytes(_ABOVE_USER_HALF, [1u8])).to_equal(-14)
+        _program_call_ends()

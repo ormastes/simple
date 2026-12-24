@@ -1,6 +1,6 @@
 # export_sdoctest_spec rewrites a checked-in notebook
 
-**Status:** VERIFICATION PENDING (P3), found and repaired 2026-12-23.
+**Status:** CLOSED (24 Dec 2026): the spec writes to the temp directory, and a second spec checks the fixtures from outside
 
 `test/01_unit/app/simple_lab/export_sdoctest_spec.spl` wrote `fixtures/hello.ipynb` and `hello_sdoctest.md` on each run. `ipynb_serialize` orders the members
 in another way than the checked-in notebook, so the working tree was changed after a test run and the change could go into a commit.
