@@ -1,0 +1,80 @@
+# Prevention for bug os_crypto_native_failures_2026_10_31.
+# The native KAT fixture failed to link on Windows (lld-link: undefined
+# rt_tls13_aes256_gcm_*) because os.crypto declared an extern that only the Rust
+# seed runtime defines. This spec pins the extern surface of the modules the KAT
+# fixture imports, directly or through the AES-GCM delegation chain (os.crypto
+# aes128/aes256 GCM and curve25519, std.common.crypto.aes_gcm and
+# constant_time, std.simd_crypto): each may declare only externs that the C
+# runtime defines, so a seed-only symbol cannot re-enter the Windows native link.
+# @cover src/os/crypto/aes128_gcm.spl
+# @cover src/os/crypto/aes256_gcm.spl
+# @cover src/os/crypto/curve25519.spl
+# @cover src/lib/common/crypto/aes_gcm.spl
+use std.spec.*
+use std.io_runtime.{file_read}
+
+val KAT_CLOSURE: [text] = [
+    "src/os/crypto/aes128_gcm.spl",
+    "src/os/crypto/aes128_tables.spl",
+    "src/os/crypto/aes256_gcm.spl",
+    "src/os/crypto/gcm_gf128.spl",
+    "src/os/crypto/curve25519.spl",
+    "src/os/crypto/curve25519_bigint.spl",
+    "src/os/crypto/curve25519_smalllimb.spl",
+    "src/lib/common/crypto/aes_gcm.spl",
+    "src/lib/common/crypto/constant_time.spl",
+    "src/lib/nogc_sync_mut/simd_crypto.spl",
+    "test/fixtures/devhub/native_os_crypto_kat/main.spl"
+]
+
+# Externs the C runtime defines (runtime_native.c / runtime_simd_dispatch.c).
+val C_BACKED_EXTERNS: [text] = [
+    "rt_bytes_u8_at", "rt_array_new_with_cap", "rt_black_box",
+    "rt_simd_add_u8x16", "rt_simd_aes_round_u8x16", "rt_simd_aes_round_last_u8x16",
+    "rt_simd_and_u64x4", "rt_simd_or_u64x4", "rt_simd_xor_u64x4",
+    "rt_simd_shl_u64x4", "rt_simd_shr_u64x4", "rt_simd_vec4u64_get",
+    "rt_simd_clmul_lo_u64", "rt_simd_clmul_hi_u64", "rt_simd_shuffle_u8x16",
+    "rt_simd_xor_u64x2", "rt_simd_xor_u8x16"
+]
+
+val C_RUNTIME_SOURCES: [text] = [
+    "src/runtime/runtime_native.c",
+    "src/runtime/runtime_simd_dispatch.c"
+]
+
+fn _extern_names(src: text) -> [text]:
+    var names: [text] = []
+    for line in src.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("extern fn "):
+            val rest = trimmed.slice(10, trimmed.byte_len())
+            val paren = rest.index_of("(") ?? -1
+            if paren > 0:
+                names.push(rest.slice(0, paren).trim())
+    names
+
+fn _c_defines(name: text) -> bool:
+    for path in C_RUNTIME_SOURCES:
+        val src = file_read(path)
+        # A plain definition `T name(...)` or a macro-generated one `MACRO(name, ...)`.
+        if src.contains(" {name}(") or src.contains("({name},"):
+            return true
+    false
+
+describe "os.crypto native KAT link closure":
+    it "declares only C-runtime-backed externs across the KAT closure":
+        for path in KAT_CLOSURE:
+            val src = file_read(path)
+            expect(src.len() > 0).to_equal(true)
+            for name in _extern_names(src):
+                expect(C_BACKED_EXTERNS.contains(name)).to_equal(true)
+
+    it "never declares a seed-only rt_tls13 or rt_x25519 extern":
+        for path in KAT_CLOSURE:
+            val src = file_read(path)
+            expect(src.contains("extern fn rt_tls13_")).to_equal(false)
+            expect(src.contains("extern fn rt_x25519")).to_equal(false)
+
+    it "keeps every allowed extern defined in the native C runtime":
+        for name in C_BACKED_EXTERNS:
+            expect(_c_defines(name)).to_equal(true)

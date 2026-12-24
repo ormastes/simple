@@ -114,6 +114,17 @@ fn interp_present_inner(v: Value) -> Value:
             Value.Nil
         case _: v
 
+fn interp_read_option(found: Value) -> Value:
+    """What a built-in read of a container answers for the element it found
+    (last, first, pop, get(i), d.get; decision 38): the flat `T?`. An element
+    that is itself an option is the answer, so a None element reads as
+    nothing, as in native code; any other element is `Some(element)`. Only
+    these reads flatten: a user function, a field or a generic container
+    that returns `Some(None)` keeps it as a present value."""
+    match found:
+        case Value.Option(_): found
+        case _: backend_value_option_v1(Some(found))
+
 fn interp_is_option(v: Value) -> bool:
     match v:
         case Value.Option(_): true
@@ -567,7 +578,7 @@ impl InterpreterBackendImpl:
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val written = self.eval_expr(inner, ctx)?
         val v = match target.kind:
-            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_open_accessor(inner, written, ctx)?
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: interp_open_accessor(inner, written, ctx)?
             case _: written
         match target.kind:
             case HirTypeKind.Float(bits):
@@ -616,6 +627,13 @@ impl InterpreterBackendImpl:
                         else:
                             Err(BackendError.type_error("cannot cast {v.type_name()} to a float", Some(span)))
                     case _: Err(BackendError.type_error("cannot cast {v.type_name()} to a float", Some(span)))
+            case HirTypeKind.Bool:
+                match v:
+                    case Value.Bool(_): Ok(v)
+                    case Value.Int(n): Ok(Value.Bool(n != 0))
+                    case Value.Float(f): Ok(Value.Bool(f != 0.0))
+                    case Value.String(s): Ok(Value.Bool(s != ""))
+                    case _: Err(BackendError.type_error("cannot cast {v.type_name()} to a bool", Some(span)))
             case _: Ok(v)
 
     fn payload_binds(patterns: [HirPattern], values: [Value], ctx: EvalContext, span: Span) -> Result<bool, BackendError>:

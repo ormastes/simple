@@ -809,6 +809,42 @@ impl MirLowering:
                 case _: ()
         false
 
+    # `text.count(needle)`: split out of lower_method_call, which is at its size budget.
+    me lower_text_count_v1(count_receiver: LocalId, needle: HirExpr, span: Span) -> LocalId:
+        val count_needle = self.lower_expr(needle)
+        if not self.local_is_str(count_needle) and not self.local_hir_type_is_str(count_needle):
+            self.error_fatal("text.count requires a text needle", Some(needle.span))
+            var b_invalid_count = self.builder
+            val invalid_count = b_invalid_count.emit_const_int(0)
+            self.builder = b_invalid_count
+            return invalid_count
+        val count_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_count"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val count_len_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_len"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val receiver_type = self.local_mir_type_of(count_receiver) ?? MirType.unit()
+        val needle_type = self.local_mir_type_of(count_needle) ?? MirType.unit()
+        var b_count = self.builder
+        # Keep an already-tagged I64 text operand visible to the local
+        # ownership pass. Other representations still need the ABI cast.
+        val counted_text = if receiver_type.kind == MirTypeKind.I64: count_receiver else: b_count.emit_bitcast(mir_operand_copy(count_receiver), MirType.i64())
+        val counted_needle = if needle_type.kind == MirTypeKind.I64: count_needle else: b_count.emit_bitcast(mir_operand_copy(count_needle), MirType.i64())
+        val matches = b_count.emit_call_value(count_op, [mir_operand_copy(counted_text), mir_operand_copy(counted_needle)], MirType.i64())
+        val needle_width = b_count.emit_call_value(count_len_op, [mir_operand_copy(counted_needle)], MirType.i64())
+        val zero = b_count.emit_const_int(0)
+        val is_empty_needle = b_count.emit_binop(MirBinOp.Eq, mir_operand_copy(needle_width), mir_operand_copy(zero), MirType.bool())
+        # The runtime counts code points for an empty needle. The text
+        # method counts the extra boundary after the last code point.
+        val extra_boundary = b_count.emit_cast(mir_operand_copy(is_empty_needle), MirType.i64())
+        val count_result = b_count.emit_binop(MirBinOp.Add, mir_operand_copy(matches), mir_operand_copy(extra_boundary), MirType.i64())
+        self.builder = b_count
+        self.remember_local_hir_type(count_result.id, HirType(kind: HirTypeKind.Int(64, true), span: span), 2, 0)
+        return count_result
+
     me lower_text_data_ptr_v1(text_local: LocalId, span: Span) -> LocalId:
         """`text.ptr()`: raw address of the text's byte buffer as i64, via
         the shared rt_string_data text-ABI helper (tagged heap text or raw
@@ -4847,39 +4883,7 @@ impl MirLowering:
 
         if method == "count" and args.len() == 1 and text_builtin_resolution_allowed and resolution_is_unresolved and static_receiver_name == "" and not predicate_has_custom_owner:
             val count_receiver = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
-            val count_needle = self.lower_expr(args[0].value)
-            if not self.local_is_str(count_needle) and not self.local_hir_type_is_str(count_needle):
-                self.error_fatal("text.count requires a text needle", Some(args[0].value.span))
-                var b_invalid_count = self.builder
-                val invalid_count = b_invalid_count.emit_const_int(0)
-                self.builder = b_invalid_count
-                return invalid_count
-            val count_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_string_count"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val count_len_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_string_len"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val receiver_type = self.local_mir_type_of(count_receiver) ?? MirType.unit()
-            val needle_type = self.local_mir_type_of(count_needle) ?? MirType.unit()
-            var b_count = self.builder
-            # Keep an already-tagged I64 text operand visible to the local
-            # ownership pass. Other representations still need the ABI cast.
-            val counted_text = if receiver_type.kind == MirTypeKind.I64: count_receiver else: b_count.emit_bitcast(mir_operand_copy(count_receiver), MirType.i64())
-            val counted_needle = if needle_type.kind == MirTypeKind.I64: count_needle else: b_count.emit_bitcast(mir_operand_copy(count_needle), MirType.i64())
-            val matches = b_count.emit_call_value(count_op, [mir_operand_copy(counted_text), mir_operand_copy(counted_needle)], MirType.i64())
-            val needle_width = b_count.emit_call_value(count_len_op, [mir_operand_copy(counted_needle)], MirType.i64())
-            val zero = b_count.emit_const_int(0)
-            val is_empty_needle = b_count.emit_binop(MirBinOp.Eq, mir_operand_copy(needle_width), mir_operand_copy(zero), MirType.bool())
-            # The runtime counts code points for an empty needle. The text
-            # method counts the extra boundary after the last code point.
-            val extra_boundary = b_count.emit_cast(mir_operand_copy(is_empty_needle), MirType.i64())
-            val count_result = b_count.emit_binop(MirBinOp.Add, mir_operand_copy(matches), mir_operand_copy(extra_boundary), MirType.i64())
-            self.builder = b_count
-            self.remember_local_hir_type(count_result.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 2, 0)
-            return count_result
+            return self.lower_text_count_v1(count_receiver, args[0].value, receiver.span)
 
         # Built-in collections implement Len.is_empty() as `self.len() == 0`.
         # The native MIR path already has concrete runtime dispatch for len,
@@ -5722,19 +5726,22 @@ impl MirLowering:
                     val jn_sep_local = self.bootstrap_coerce_to_raw_str(jn_sep_raw)
                     val jn_first_expr = jn_elements[0]
                     val jn_first_raw = self.lower_expr(jn_first_expr)
+                    self.emit_join_operand_check_v1(jn_first_raw)
                     var jn_result = self.bootstrap_coerce_to_raw_str(jn_first_raw)
                     var jn_i = 1
                     while jn_i < jn_elements.len():
                         jn_result = self.emit_raw_strcat(jn_result, jn_sep_local)
                         val jn_elem_expr = jn_elements[jn_i]
                         val jn_elem_raw = self.lower_expr(jn_elem_expr)
+                        self.emit_join_operand_check_v1(jn_elem_raw)
                         val jn_elem_local = self.bootstrap_coerce_to_raw_str(jn_elem_raw)
                         jn_result = self.emit_raw_strcat(jn_result, jn_elem_local)
                         jn_i = jn_i + 1
                     return jn_result
                 case _:
                     # Runtime-array receiver (`xs.join(sep)` where xs was
-                    # built via push): elements are raw-or-tagged i64 words;
+                    # built via push): a non-text element stops first (decision
+                    # 39); text elements are raw-or-tagged i64 words;
                     # rt_array_join_any normalizes each via rt_interp_cstr's
                     # autodetection (the reason the old rt_string_join route
                     # was skipped no longer applies). Previously this fell to
@@ -5746,6 +5753,7 @@ impl MirLowering:
                     val jna_sep_expr = jna_sep_arg.value
                     val jna_sep_raw = self.lower_expr(jna_sep_expr)
                     val jna_sep_local = self.bootstrap_coerce_to_raw_str(jna_sep_raw)
+                    self.emit_join_array_check_v1(receiver, jna_recv)
                     val jna_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_array_join_any"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))

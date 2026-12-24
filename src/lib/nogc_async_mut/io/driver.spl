@@ -27,7 +27,7 @@ driver.close()
 """
 
 use std.io.net_backend.{NetBackendCapabilities, net_backend_capabilities}
-use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_async_mut.io.time_ops.{sleep_ms, time_now_nanos}
 use std.nogc_async_mut.io.wait_rows.{WaitRows}
 
 val ERR_UNSUPPORTED: i64 = -38
@@ -83,7 +83,6 @@ extern fn rt_io_tcp_set_nodelay(fd: i64, enabled: bool) -> bool
 extern fn rt_io_tcp_flush(fd: i64) -> bool
 use std.nogc_async_mut.io.file_ops.{file_read_text, file_read_text_at, file_write_text_at, file_write, file_fsync}
 use std.nogc_async_mut.io.file_meta.{file_exists}
-use std.io_runtime.{time_now_unix_micros}
 use std.common.encoding.external_text.{ExternalTextDecoder, external_text_decoder, utf8_format}
 use std.common.string_core.{text_to_bytes}
 
@@ -222,7 +221,9 @@ class IoDriver:
         self._c_recv_byte_data.push(bytes)
 
     fn _now_ms(self) -> i64:
-        time_now_unix_micros() / 1000
+        # Monotonic: a system clock that is set back must not prolong a
+        # timer or the pause of a listener.
+        time_now_nanos() / 1000000
 
     fn _find_file(self, handle: i64) -> text:
         var i = 0
@@ -382,19 +383,31 @@ class IoDriver:
         self._accept_resume_ms = self._now_ms() + _ACCEPT_RETRY_MS
 
     # Polls the paused listeners again when their pause is over. Returns the
-    # milliseconds left of the pause, 0 when none is paused.
+    # milliseconds left of the pause, 0 when none is paused. One that the event
+    # loop refuses stays paused and is tried again: nothing else would ever
+    # register it.
     me _resume_accepts() -> i64:
         if self._accept_paused.len() == 0:
             return 0
         val left = self._accept_resume_ms - self._now_ms()
-        if left > 0:
+        # No pause is longer than _ACCEPT_RETRY_MS: more is left only when the
+        # two readings come from different clocks, and then it is over.
+        if left > 0 and left <= _ACCEPT_RETRY_MS:
             return left
-        while self._accept_paused.len() > 0:
-            val fd = self._accept_paused.pop()
+        var i = self._accept_paused.len() - 1
+        while i >= 0:
+            val fd = self._accept_paused[i]
             val mode = self._pending_interest_for_fd(fd, 0)
             if mode >= 0:
                 self._ev_register_mode(fd, mode)
-        0
+            if mode < 0 or self._rows.registered_mode(fd) >= 0:
+                self._accept_paused[i] = self._accept_paused[self._accept_paused.len() - 1]
+                self._accept_paused.pop()
+            i = i - 1
+        if self._accept_paused.len() == 0:
+            return 0
+        self._accept_resume_ms = self._now_ms() + _ACCEPT_RETRY_MS
+        _ACCEPT_RETRY_MS
 
     me _ev_complete_fd_interest(fd: i64, completed_op_id: i64):
         val next_mode = self._pending_interest_for_fd(fd, completed_op_id)

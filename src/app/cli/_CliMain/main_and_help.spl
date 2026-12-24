@@ -31,6 +31,7 @@ use app.io.cli_ops.{cli_current_exe_path, cli_file_exists, _cli_eprint, _cli_pri
 use app.io._CliCommands.bundled_source_path.{cli_installed_asset_root_v1}
 use app.io.cli_compile.{cli_compile, cli_native_build}
 use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+use app.cli._CliMain.unenforced_restriction.{cli_unenforced_restriction_option_v1, cli_unenforced_restriction_error_v1}
 use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_file_with_links, cli_run_repl,
     cli_run_verify,
     cli_run_migrate, cli_run_mcp, cli_run_caret, cli_run_lsp, cli_run_diff, cli_constr, cli_run_query, cli_info,
@@ -58,7 +59,7 @@ use app.compiler_entrypoint.admission.{
     CompilerEntrypointAdmissionV1,
     compiler_entrypoint_admit_v1,
     compiler_entrypoint_inherited_admit_v1}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_uncovered_root_v1, compiler_source_authority_resolve_checkout_root_v1}
 use app.cli.standalone_run.{ordinary_standalone_run, run_ordinary_standalone}
 use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
 use app.cli.bootstrap_internal_worker_routing.{
@@ -72,7 +73,7 @@ use app.cli.native_build_main.{run_native_build_worker}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
 use app.cli.native_build_direct_warm_v1.{run_native_build_direct_warm_v1}
 use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
-use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
+use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_srcless_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_arg_value}
@@ -445,6 +446,13 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
             env_set("SIMPLE_ASSET_ROOT", asset_root)
 
     var args = cli_clean_log_args(raw_args)
+    # Fail closed before any route can start a program: this binary enforces
+    # none of the seed's restriction options (unenforced_restriction.spl).
+    if cli_unenforced_restriction_option_v1(args, false) != "":
+        val restriction = cli_unenforced_restriction_option_v1(args, cli_registry_has_command_v1(args[0]))
+        if restriction != "":
+            _cli_eprint(cli_unenforced_restriction_error_v1(restriction))
+            return CLI_USAGE_ERROR_EXIT_CODE
     var native_profile_roots: [text] = []
     if args.len() > 0 and str_eq(args[0], "native-build") and not force_interpreter:
         match native_build_variant_profile_plan_v1(args):
@@ -492,6 +500,9 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
                 case Err(reason):
                     _cli_eprint("SCV-E-ADMISSION: " + reason)
                     return CLI_USAGE_ERROR_EXIT_CODE
+        match compiler_source_authority_resolve_checkout_root_v1():
+            case Ok(checkout): admission_roots = cli_srcless_admission_roots_v1(args, checkout, admission_roots)
+            case Err(_): pass
         val admission = if val reused = _cli_try_inherited_test_child_admit_v1(args, admission_roots):
             reused
         else:

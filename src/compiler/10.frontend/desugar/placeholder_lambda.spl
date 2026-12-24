@@ -24,6 +24,7 @@
 # transform (`xs.find(_ > 3)` -> `xs.find(\__p0: __p0 > 3)`), except that a bare
 # `_` or `_N` belongs to the argument around the call:
 #   `apply(dbl(_1), 5)` -> `apply(\__p0: dbl(__p0), 5)`
+# or, without one, to the `val` / `var` initializer (`val f = _1 + 1`).
 #
 # Operates on the compiler's arena-based AST (expr_owner_tag(), expr_owner_left(), etc.).
 # Applied to each call argument after parsing.
@@ -42,9 +43,10 @@ use compiler.core.ast_expr.{
 use compiler.frontend.core._AstExpr.accessors.{expr_interpolated_string, expr_interpolated_string_with_text}
 use compiler.core.ast.{
     expr_count, expr_get_arg_names, expr_call_args_set, arm_pattern_at, arm_pattern_len,
-    decl_count, decl_get_tag, decl_get_name, decl_param_names_at, decl_param_types_at
+    decl_count, decl_get_tag, decl_get_body, DECL_VAL, DECL_VAR
 }
-use compiler.core.types.{fixed_type_tag_name, is_function_tag}
+use compiler.frontend.core._Ast.decl_nodes.{decl_set_var_init}
+use compiler.core.ast_stmt.{STMT_VAL_DECL, STMT_VAR_DECL, stmt_count, stmt_get_expr, stmt_get_tag, stmt_set_expr}
 use compiler.core.ast.{expr_call_named, expr_method_call_named}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.frontend.core.ast_expr.{expr_get_call_type_args, expr_set_call_type_args}
@@ -74,6 +76,9 @@ fn placeholder_rebuild_call(original: i64, new_left: i64, new_args: [i64]) -> i6
 # so it must retain the parser's distinction between real call arguments and
 # match-pattern syntax. This array is rebuilt for each pass from arm_pattern.
 var _ph_pattern_node_marks: [bool] = []
+# Nodes inside an argument of a higher-order callee; filled and dropped by
+# placeholder_bind_calls_in_range.
+var _ph_inside_ho_marks: [bool] = []
 
 # The marks contain flat expression IDs and never escape their source parse.
 # Replace their owner only after the caller's transient scope has ended.
@@ -156,16 +161,9 @@ fn placeholder_exit_call_arg(prev: i64) -> ():
     _ph_ho_arg_depth = prev
 
 fn transform_placeholder_call_arg(eid: i64, callee_is_higher_order: bool) -> i64:
-    """Transform one parsed call argument under the higher-order scoping rule."""
-    if not callee_is_higher_order and _ph_ho_arg_depth > 0:
-        # An enclosing higher-order argument's lambda will capture these.
-        return eid
-    # One scan for the common argument without a placeholder.
-    if _ph_suppress_transform or not expr_has_placeholder(eid):
-        return eid
-    if not callee_is_higher_order and (expr_is_bare_placeholder(eid) or expr_has_open_call_arg(eid)):
-        # Whether the nested call takes a callback is known only after the
-        # parse; placeholder_bind_typed_calls_in_range decides.
+    """Transform one parsed call argument (seed transform_placeholder_args_for_call)."""
+    if not callee_is_higher_order and (_ph_ho_arg_depth > 0 or expr_is_bare_placeholder(eid)):
+        # The lambda of an enclosing argument will capture these.
         return eid
     transform_placeholder_lambda(eid)
 
@@ -178,37 +176,26 @@ fn expr_is_bare_placeholder(eid: i64) -> bool:
     val name = expr_owner_str(eid)
     name == "_" or is_numbered_placeholder(name)
 
-fn expr_has_open_call_arg(eid: i64) -> bool:
-    """Whether a call inside `eid` still has a bare placeholder argument."""
-    if eid < 0 or eid >= expr_owner_len():
-        return false
+fn placeholder_child_exprs(eid: i64) -> [i64]:
+    """The expressions directly inside `eid`, outside lambda bodies."""
     val tag = expr_owner_tag(eid)
-    if tag == EXPR_IDENT or tag == EXPR_LAMBDA:
-        return false
+    var children: [i64] = []
     if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL or tag == EXPR_BINARY or tag == EXPR_UNARY or
             tag == EXPR_FIELD_ACCESS or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or
             tag == EXPR_NULL_COALESCE or tag == EXPR_CAST or tag == EXPR_SPREAD or tag == EXPR_MATCH):
-        if expr_has_open_call_arg(expr_owner_left(eid)):
-            return true
-    if tag == EXPR_CALL or tag == EXPR_METHOD_CALL:
-        for arg in expr_owner_args(eid):
-            if expr_is_bare_placeholder(arg) or expr_has_open_call_arg(arg):
-                return true
-        return false
+        children.push(expr_owner_left(eid))
     if tag == EXPR_BINARY or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or tag == EXPR_NULL_COALESCE:
-        if expr_has_open_call_arg(expr_owner_right(eid)):
-            return true
+        children.push(expr_owner_right(eid))
     if tag == EXPR_SLICE or tag == EXPR_IF:
-        return expr_has_open_call_arg(expr_owner_extra(eid))
-    if tag == EXPR_ARRAY_LIT or tag == EXPR_TUPLE or tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT:
+        children.push(expr_owner_extra(eid))
+    if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL or tag == EXPR_ARRAY_LIT or tag == EXPR_TUPLE or
+            tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT):
         for part in expr_owner_args(eid):
-            if expr_has_open_call_arg(part):
-                return true
+            children.push(part)
     if tag == EXPR_DICT_LIT:
         for value in expr_owner_stmts(eid):
-            if expr_has_open_call_arg(value):
-                return true
-    false
+            children.push(value)
+    children
 
 # ===== Helper: Check if identifier is a numbered placeholder =====
 
@@ -236,6 +223,26 @@ fn is_numbered_placeholder(name: text) -> bool:
             return false
         i = i + 1
     true
+
+@allow(primitive_api)  # reason: raw literal text in, one yes/no answer out
+pub fn placeholder_in_template_text(value: text) -> bool:
+    """Whether a `{...}` region of a string literal names `_` or `_N`."""
+    var depth = 0
+    var word_start = 0
+    var i = 0
+    while i < value.byte_len():
+        val code = value.byte_at(i) as i64
+        val is_word = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or code == 95 or (code >= 97 and code <= 122) or code >= 128
+        if not is_word:
+            if depth > 0 and word_start < i and placeholder_ident_name(value.substring(word_start, i)):
+                return true
+            word_start = i + 1
+            if code == 123:
+                depth = depth + 1
+            elif code == 125 and depth > 0:
+                depth = depth - 1
+        i = i + 1
+    false
 
 fn placeholder_ident_name(name: text) -> bool:
     name == "_" or is_numbered_placeholder(name)
@@ -512,219 +519,98 @@ fn transform_placeholder_call_args_after_interpolation() -> ():
         return
     transform_placeholder_call_args_after_interpolation_known_present()
 
-fn placeholder_type_tag_callback_kind(ptag: i64) -> i64:
-    """Classify a flat AST parameter type tag: 1 = fn, -1 = concrete non-fn, 0 = unknown.
-
-    Uses `is_function_tag` and `fixed_type_tag_name` instead of reading imported
-    `TYPE_*` vals across a module boundary (Stage-3 self-host safety).
-    """
-    if ptag <= 0:
-        return 0
-    if is_function_tag(ptag):
-        return 1
-    val tname = fixed_type_tag_name(ptag)
-    if tname == "fn":
-        return 1
-    if (tname == "" or tname == "any" or tname == "Generic" or
-            tname == "Union" or tname == "Intersection" or tname == "Refinement"):
-        return 0
-    -1
-
-fn placeholder_call_arg_callback_kind(eid: i64, arg_index: i64) -> i64:
-    """Classify whether call `eid`'s argument at `arg_index` expects a callback.
-
-    Returns 1 (definitely function-typed or higher-order method name),
-    -1 (definitely concrete non-function parameter type in a local decl), or
-    0 (unknown: untyped/any/named alias/imported/builtin callee).
-    """
-    if eid < 0 or eid >= expr_owner_len():
-        return 0
-    val tag = expr_owner_tag(eid)
-    if tag == EXPR_METHOD_CALL:
-        if placeholder_callee_name_is_higher_order(expr_owner_str(eid)):
-            return 1
-        return 0
-    if tag != EXPR_CALL:
-        return 0
-    val callee = expr_owner_left(eid)
-    if callee < 0 or callee >= expr_owner_len() or expr_owner_tag(callee) != EXPR_IDENT:
-        return 0
-    val name = expr_owner_str(callee)
-    val arg_names = expr_get_arg_names(eid)
-    val arg_name = if arg_index < arg_names.len(): arg_names[arg_index] else: ""
-    var saw_fn = false
-    var saw_non_fn = false
-    var saw_unknown = false
-    var d = 0
-    val dcount = decl_count()
-    while d < dcount:
-        val dtag = decl_get_tag(d)
-        # DECL_FN = 1, DECL_EXTERN_FN = 2 (literal avoids cross-module val misread)
-        if (dtag == 1 or dtag == 2) and decl_get_name(d) == name:
-            var p_idx = arg_index
-            if arg_name != "":
-                val pnames = decl_param_names_at(d)
-                var pi = 0
-                p_idx = -1
-                while pi < pnames.len():
-                    if pnames[pi] == arg_name:
-                        p_idx = pi
-                        break
-                    pi = pi + 1
-            val ptags = decl_param_types_at(d)
-            if p_idx >= 0 and p_idx < ptags.len():
-                val pk = placeholder_type_tag_callback_kind(ptags[p_idx])
-                if pk == 1:
-                    saw_fn = true
-                elif pk == -1:
-                    saw_non_fn = true
-                else:
-                    saw_unknown = true
-            else:
-                saw_unknown = true
-        d = d + 1
-    if saw_fn:
-        return 1
-    if saw_non_fn and not saw_unknown:
-        return -1
-    0
-
-fn placeholder_bind_nested_calls_by_kind(eid: i64, limit: i64, allow_unknown: bool) -> ():
-    """Recursively bind nested call args inside `eid` innermost-first.
-
-    When `allow_unknown` is false, only definitely function-typed / higher-order
-    (`kind == 1`) arguments are wrapped, leaving calls like `dbl(_1)` raw so an
-    enclosing higher-order template argument captures `_1`.
-    When `allow_unknown` is true, untyped/unknown (`kind == 0`) nested calls are
-    also eligible, while definitely non-function (`kind == -1`) calls and bare
-    placeholders stay raw.
-    """
-    if eid < 0 or eid >= expr_owner_len():
+fn placeholder_mark_inside_higher_order(eid: i64, limit: i64) -> ():
+    if eid < 0 or eid >= limit or _ph_inside_ho_marks[eid]:
         return
-    val tag = expr_owner_tag(eid)
-    if tag == EXPR_IDENT or tag == EXPR_LAMBDA:
+    _ph_inside_ho_marks[eid] = true
+    for child in placeholder_child_exprs(eid):
+        placeholder_mark_inside_higher_order(child, limit)
+
+fn placeholder_call_is_higher_order(eid: i64) -> bool:
+    if expr_owner_tag(eid) == EXPR_METHOD_CALL:
+        return placeholder_callee_name_is_higher_order(expr_owner_str(eid))
+    expr_owner_tag(eid) == EXPR_CALL and placeholder_callee_expr_is_higher_order(expr_owner_left(eid))
+
+fn placeholder_bind_call(eid: i64, limit: i64) -> ():
+    """Apply the rule of transform_placeholder_call_arg to the arguments of
+    `eid`, after the calls inside them."""
+    if eid < 0 or eid >= limit or _ph_pattern_node_marks[eid]:
         return
-    if tag == EXPR_CALL or tag == EXPR_METHOD_CALL:
-        placeholder_bind_nested_calls_by_kind(expr_owner_left(eid), limit, allow_unknown)
-        val old_args = expr_owner_args(eid)
-        var new_args: [i64] = []
-        var changed = false
-        var arg_index = 0
-        while arg_index < old_args.len():
-            val old_arg = old_args[arg_index]
-            var new_arg = old_arg
-            if (old_arg >= 0 and old_arg < expr_owner_len() and
-                    expr_owner_tag(old_arg) != EXPR_LAMBDA and
-                    expr_has_placeholder(old_arg)):
-                val kind = placeholder_call_arg_callback_kind(eid, arg_index)
-                placeholder_bind_nested_calls_by_kind(old_arg, limit, allow_unknown and kind != 1)
-                val should_bind = (kind == 1) or (allow_unknown and kind == 0 and not expr_is_bare_placeholder(old_arg))
-                if should_bind and expr_has_placeholder(old_arg):
-                    new_arg = transform_placeholder_lambda(old_arg)
-                    if new_arg != old_arg:
-                        changed = true
-                        mark_placeholder_pattern_tree(old_arg, limit)
-            new_args.push(new_arg)
-            arg_index = arg_index + 1
-        if changed:
-            expr_call_args_set(eid, new_args, expr_get_arg_names(eid))
+    _ph_pattern_node_marks[eid] = true
+    for child in placeholder_child_exprs(eid):
+        placeholder_bind_call(child, limit)
+    if expr_owner_tag(eid) != EXPR_CALL and expr_owner_tag(eid) != EXPR_METHOD_CALL:
         return
-    if (tag == EXPR_BINARY or tag == EXPR_UNARY or tag == EXPR_FIELD_ACCESS or
-            tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or
-            tag == EXPR_NULL_COALESCE or tag == EXPR_CAST or tag == EXPR_SPREAD or
-            tag == EXPR_MATCH):
-        placeholder_bind_nested_calls_by_kind(expr_owner_left(eid), limit, allow_unknown)
-    if tag == EXPR_BINARY or tag == EXPR_INDEX or tag == EXPR_SLICE or tag == EXPR_IF or tag == EXPR_NULL_COALESCE:
-        placeholder_bind_nested_calls_by_kind(expr_owner_right(eid), limit, allow_unknown)
-    if tag == EXPR_SLICE or tag == EXPR_IF:
-        placeholder_bind_nested_calls_by_kind(expr_owner_extra(eid), limit, allow_unknown)
-    if tag == EXPR_ARRAY_LIT or tag == EXPR_TUPLE or tag == EXPR_INTERPOLATED_STRING or tag == EXPR_DICT_LIT:
-        for part in expr_owner_args(eid):
-            placeholder_bind_nested_calls_by_kind(part, limit, allow_unknown)
-    if tag == EXPR_DICT_LIT:
-        for value in expr_owner_stmts(eid):
-            placeholder_bind_nested_calls_by_kind(value, limit, allow_unknown)
+    val higher_order = placeholder_call_is_higher_order(eid)
+    var new_args: [i64] = []
+    var changed = false
+    for old_arg in expr_owner_args(eid):
+        var new_arg = old_arg
+        if (old_arg >= 0 and old_arg < limit and expr_owner_tag(old_arg) != EXPR_LAMBDA and
+                (higher_order or (not _ph_inside_ho_marks[eid] and not expr_is_bare_placeholder(old_arg)))):
+            new_arg = transform_placeholder_lambda(old_arg)
+        if new_arg != old_arg:
+            changed = true
+        new_args.push(new_arg)
+    if changed:
+        expr_call_args_set(eid, new_args, expr_get_arg_names(eid))
 
-fn placeholder_bind_typed_calls_in_range(start_expr: i64, limit: i64, interp_only: bool) -> ():
-    """Two-pass placeholder binding driven by callee parameter types.
+fn placeholder_call_has_placeholder_arg(eid: i64) -> bool:
+    if expr_owner_tag(eid) != EXPR_CALL and expr_owner_tag(eid) != EXPR_METHOD_CALL:
+        return false
+    for arg in expr_owner_args(eid):
+        if expr_has_placeholder(arg):
+            return true
+    false
 
-    Pass 1 wraps arguments whose callee parameter is definitely function-typed
-    (or a known higher-order method), binding any nested callback args first
-    while keeping non-callback nested calls like `dbl(_1)` raw for the outer
-    lambda. Replaced subtrees are marked in `_ph_pattern_node_marks` so Pass 2
-    never touches dead original nodes.
+fn placeholder_bind_calls_in_range(start_expr: i64, limit: i64) -> ():
+    """Bind the placeholders of all calls from `start_expr` on, by the rule the
+    parser applies to one argument. Parameter types have no part in it: the
+    type of an imported function is not known here, so the meaning of a call
+    would depend on the file that declares its callee (decision 27).
 
-    Pass 2 wraps any remaining eligible arguments (skipping definitely
-    non-function parameters). For unknown interpolated-string arguments, nested
-    non-excluded calls are bound first so `print("{call_once(_1 + 1)}")` wraps
-    `call_once` rather than `print`.
-    """
-    # Pass 1: known callback parameters (`kind == 1`).
+    Ids give no order: the expressions of a template are allocated after the
+    call around it. So the arguments of higher-order callees are marked first."""
+    # LOCAL fill and one assignment, for the reason given in
+    # transform_placeholder_call_args_after_interpolation_known_present.
+    var inside_marks: [bool] = []
+    while inside_marks.len() < limit:
+        inside_marks.push(false)
+    _ph_inside_ho_marks = inside_marks
     var eid = start_expr
     while eid < limit:
-        val tag = expr_owner_tag(eid)
-        if not _ph_pattern_node_marks[eid] and (tag == EXPR_CALL or tag == EXPR_METHOD_CALL):
-            val old_args = expr_owner_args(eid)
-            val old_names = expr_get_arg_names(eid)
-            var new_args: [i64] = []
-            var changed = false
-            var arg_index = 0
-            while arg_index < old_args.len():
-                val old_arg = old_args[arg_index]
-                var new_arg = old_arg
-                if (old_arg >= 0 and old_arg < limit and
-                        expr_owner_tag(old_arg) != EXPR_LAMBDA and
-                        placeholder_call_arg_callback_kind(eid, arg_index) == 1 and
-                        expr_has_placeholder(old_arg)):
-                    val callee_eid = expr_owner_left(eid)
-                    val is_ho_syntax = if tag == EXPR_METHOD_CALL: placeholder_callee_name_is_higher_order(expr_owner_str(eid)) else: placeholder_callee_expr_is_higher_order(callee_eid)
-                    if not is_ho_syntax and expr_is_bare_placeholder(old_arg):
-                        val callee_label = if callee_eid >= 0 and callee_eid < expr_owner_len() and expr_owner_tag(callee_eid) == EXPR_IDENT: expr_owner_str(callee_eid) else: "callee"
-                        eprint("warning: placeholder callback placement for bare argument of '" + callee_label + "' depends on local declaration; use an explicit lambda (decision 27)")
-                    placeholder_bind_nested_calls_by_kind(old_arg, limit, false)
-                    if expr_has_placeholder(old_arg):
-                        new_arg = transform_placeholder_lambda(old_arg)
-                        if new_arg != old_arg:
-                            changed = true
-                            mark_placeholder_pattern_tree(old_arg, limit)
-                new_args.push(new_arg)
-                arg_index = arg_index + 1
-            if changed:
-                expr_call_args_set(eid, new_args, old_names)
+        if not _ph_pattern_node_marks[eid] and placeholder_call_is_higher_order(eid) and placeholder_call_has_placeholder_arg(eid):
+            for arg in expr_owner_args(eid):
+                placeholder_mark_inside_higher_order(arg, limit)
         eid = eid + 1
-
-    # Pass 2: remaining unbound arguments (`kind != -1`).
     eid = start_expr
     while eid < limit:
-        val tag = expr_owner_tag(eid)
-        if not _ph_pattern_node_marks[eid] and (tag == EXPR_CALL or tag == EXPR_METHOD_CALL):
-            val old_args = expr_owner_args(eid)
-            val old_names = expr_get_arg_names(eid)
-            var new_args: [i64] = []
-            var changed = false
-            var arg_index = 0
-            while arg_index < old_args.len():
-                val old_arg = old_args[arg_index]
-                var new_arg = old_arg
-                if (old_arg >= 0 and old_arg < limit and
-                        expr_owner_tag(old_arg) != EXPR_LAMBDA):
-                    val is_interp = expr_owner_tag(old_arg) == EXPR_INTERPOLATED_STRING
-                    if (not interp_only or is_interp or (expr_has_placeholder(old_arg) and expr_has_open_call_arg(old_arg))):
-                        val kind = placeholder_call_arg_callback_kind(eid, arg_index)
-                        val bare = kind == 0 and expr_is_bare_placeholder(old_arg)
-                        if kind != -1 and not bare and expr_has_placeholder(old_arg):
-                            if is_interp and kind == 0:
-                                placeholder_bind_nested_calls_by_kind(old_arg, limit, true)
-                            if expr_has_placeholder(old_arg):
-                                new_arg = transform_placeholder_lambda(old_arg)
-                                if new_arg != old_arg:
-                                    changed = true
-                                    mark_placeholder_pattern_tree(old_arg, limit)
-                new_args.push(new_arg)
-                arg_index = arg_index + 1
-            if changed:
-                expr_call_args_set(eid, new_args, old_names)
+        if not _ph_pattern_node_marks[eid] and placeholder_call_has_placeholder_arg(eid):
+            placeholder_bind_call(eid, limit)
         eid = eid + 1
+    _ph_inside_ho_marks = []
+
+fn placeholder_bind_initializers() -> ():
+    """The last place a placeholder can go: `val f = "v={_1}"`. The parser has
+    done all others while it read the declaration."""
+    var sid = 0
+    while sid < stmt_count():
+        val tag = stmt_get_tag(sid)
+        if tag == STMT_VAL_DECL or tag == STMT_VAR_DECL:
+            val init = stmt_get_expr(sid)
+            if init >= 0 and expr_owner_tag(init) == EXPR_INTERPOLATED_STRING:
+                stmt_set_expr(sid, transform_placeholder_lambda(init))
+        sid = sid + 1
+    var did = 0
+    while did < decl_count():
+        val tag = decl_get_tag(did)
+        if tag == DECL_VAL or tag == DECL_VAR:
+            for init in decl_get_body(did):
+                if init >= 0 and expr_owner_tag(init) == EXPR_INTERPOLATED_STRING:
+                    val bound = transform_placeholder_lambda(init)
+                    if bound != init:
+                        decl_set_var_init(did, bound)
+        did = did + 1
 
 pub fn transform_placeholder_call_args_after_interpolation_known_present() -> ():
     """Run the transform when a preceding arena walk already proved at least
@@ -756,7 +642,8 @@ pub fn transform_placeholder_call_args_after_interpolation_known_present() -> ()
         mark_placeholder_pattern_tree(arm_pattern_at(arm_index), initial_expr_count)
         arm_index = arm_index + 1
 
-    placeholder_bind_typed_calls_in_range(0, initial_expr_count, false)
+    placeholder_bind_calls_in_range(0, initial_expr_count)
+    placeholder_bind_initializers()
 
 # ===== Count Placeholders (unnumbered mode) =====
 
@@ -1232,7 +1119,8 @@ fn transform_interpolated_placeholder_args(start_expr: i64) -> ():
     while arm_index < arm_pattern_len():
         mark_placeholder_pattern_tree(arm_pattern_at(arm_index), limit)
         arm_index = arm_index + 1
-    placeholder_bind_typed_calls_in_range(start_expr, limit, true)
+    placeholder_bind_calls_in_range(start_expr, limit)
+    placeholder_bind_initializers()
     val _ = set_placeholder_transform_suppressed(prev)
 
 # ===== PlaceholderLambdaState snapshot (ParseContext stage 1) =====

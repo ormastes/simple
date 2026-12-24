@@ -3,6 +3,7 @@
 //! Provides cryptographic SHA256 hashing functionality for compiled Simple code.
 //! SHA256 produces a 256-bit (32-byte) hash value.
 
+use crate::value::collections::runtime_byte_array_to_vec;
 use crate::value::core::RuntimeValue;
 
 use hmac::{Hmac, Mac};
@@ -16,34 +17,6 @@ lazy_static::lazy_static! {
 }
 
 static SHA256_COUNTER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
-
-fn runtime_byte_array_to_vec(data: RuntimeValue) -> Option<Vec<u8>> {
-    // PERF (2026-10-04): one validated borrow instead of a registry-checked
-    // `rt_array_get` per byte. That per-byte round trip made `sha256_text`
-    // cost ~1/3 of the ~360 s Stage 2 cold SCV inventory (x86_64 Linux); see
-    // doc/08_tracking/bug/stage2_x86_64_hir_shard_worker_segv_startup_2026-10-04.md.
-    // Same accept/reject contract; undecided shapes keep the loop below.
-    if let Some(decided) = crate::value::collections::checked_byte_array_bytes(data) {
-        return decided;
-    }
-    let len = crate::value::collections::rt_array_len(data);
-    if len < 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        let value = crate::value::collections::rt_array_get(data, i);
-        if !value.is_int() {
-            return None;
-        }
-        let byte = value.as_int();
-        if !(0..=255).contains(&byte) {
-            return None;
-        }
-        out.push(byte as u8);
-    }
-    Some(out)
-}
 
 fn vec_to_runtime_byte_array(bytes: &[u8]) -> RuntimeValue {
     let array = crate::value::collections::rt_byte_array_new_len(bytes.len() as u64);

@@ -1,0 +1,137 @@
+# Writes rows of one table to the log of a PureDatabase without holding the
+# database: for a program that keeps its own state and needs the file only to
+# start from. Every row that changed is put under its primary key; opening the
+# database applies the log as usual, and its checkpoint folds it.
+#
+#   val db = PureDatabase.open_deferred(path)?     # the state to start from
+#   db.checkpoint()?
+#   val log = PureLogWriterV1.open(path, "t", 0)?
+#   log.commit([[DbValue.Text("key"), DbValue.Text("value")]], [])?
+#
+# While a writer is in use it alone may write, and it folds the log itself with
+# fold(). When any other handle has changed the files, commit refuses: nobody
+# writes at a place that has moved. Open the writer again then.
+use std.io_runtime.{file_read_text_at_nullable}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_lock, file_unlock}
+use std.database.sql.types.{DbValue, DbError}
+use std.common.crypto.sha256.{sha256_text}
+use nogc_sync_mut.database.pure_sql._PureDatabase.disk_format.{_encode_cells, _image_load, _wal_header, _wal_line}
+use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{_pdb_v2_escape}
+use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.{_store_new}
+use nogc_sync_mut.database.pure_sql._PureDatabase.pure_database.{PureDatabase, _file_bytes, _file_text, _image_identity, _lock_files, _refused, _wal_append, _wal_image_named, _wal_torn_at}
+
+pub class PureLogWriterV1:
+    _path: text
+    _table: text
+    _key_at: i64
+    # Cells of one row.
+    _width: i64
+    _image_identity: text
+    _image_sha256: text
+    _bytes: i64
+    # Those bytes belong to the image; false for the log of another image, which
+    # the first commit puts aside.
+    _in_use: bool
+    # A write to a log in use failed. After a sync that failed, a later one can
+    # succeed although the system has dropped what the first did not write.
+    _failed: bool
+
+    # `key_at` is the column of the primary key, else it is refused. So is a log
+    # that is damaged or ends with half a line: open the database and
+    # checkpoint it first. A sound log of another image is not in use; a crash
+    # leaves one between the new image and the end of the old log.
+    @allow(primitive_api)  # A column number.
+    pub static fn open(path: text, table: text, key_at: i64) -> Result<PureLogWriterV1, DbError>:
+        if not file_exists(path) or table == "" or key_at < 0:
+            return Err(_refused("LOG", "no database image to add a log to"))
+        # Held so that the hash, the identity and the log are of one moment.
+        val lock = file_lock(path + ".commit.lock", 10)
+        if lock < 0:
+            return Err(DbError.ConnectionFailed(path: path, message: "failed to acquire pure database commit lock"))
+        val opened = PureLogWriterV1._read(path, table, key_at)
+        file_unlock(lock)
+        opened
+
+    static fn _read(path: text, table: text, key_at: i64) -> Result<PureLogWriterV1, DbError>:
+        val image = _file_text(path, _file_bytes(path)) ?? ""
+        if image == "":
+            return Err(_refused("LOG", "empty or unreadable pure database image"))
+        val store = _store_new()
+        match _image_load(store, image, false):
+            Ok(_): pass
+            Err(problem): return Err(_refused("LOG", problem))
+        # What the database would refuse when it is opened with the log.
+        if not store.by_name.has(table):
+            return Err(_refused("LOG", "no table {table}"))
+        val found = store.tables[store.by_name[table]]
+        if found.pk_ci < 0 or found.pk_ci as i64 != key_at:
+            return Err(_refused("LOG", "column {key_at} is not the primary key of table {table}"))
+        val sha = sha256_text(image)
+        val wal_path = path + ".wal"
+        val bytes = _file_bytes(wal_path)
+        # A log of version 1 that is in use needs its header renewed first.
+        val header = _wal_header(sha)
+        val named = if bytes > 0: _wal_image_named(wal_path) else: ""
+        if bytes > 0 and (named == "" or (named == sha and
+                ((file_read_text_at_nullable(wal_path, 0, header.byte_len()) ?? "") != header or _wal_torn_at(wal_path) != -1 or (file_read_text_at_nullable(wal_path, bytes - 1, 1) ?? "") != "\n"))):
+            return Err(_refused("LOG", "the log is damaged or cut short; open the database and checkpoint it"))
+        Ok(PureLogWriterV1(_path: path, _table: _pdb_v2_escape(table), _key_at: key_at, _width: found.cols.len(), _image_identity: _image_identity(path), _image_sha256: sha, _bytes: bytes, _in_use: named == sha, _failed: false))
+
+    # What the log holds, to decide when to fold it.
+    @allow(primitive_api)  # Bytes.
+    pub fn bytes() -> i64:
+        self._bytes
+
+    # One transaction, durable on return: each of `rows` in the place of the row
+    # with its key, and no row with a key of `gone`. After Err nothing of it is
+    # in the database. One exception: when the line was written but could not be
+    # synced, the line that takes it back may not be durable either, and after a
+    # power failure the refused transaction may be there, as a whole. After such
+    # a failure every further commit is refused.
+    pub me commit(rows: [[DbValue]], gone: [DbValue]) -> Result<(), DbError>:
+        var ops: [text] = []
+        for key in gone:
+            if key.is_null():
+                return Err(_refused("LOG", "a key that is null"))
+            ops.push(self._removal(key))
+        for row in rows:
+            if row.len() != self._width or row[self._key_at].is_null():
+                return Err(_refused("LOG", "a row needs {self._width} cells and its key"))
+            ops.push(self._removal(row[self._key_at]))
+            ops.push("P|" + self._table + "|" + _encode_cells(row))
+        if ops.len() == 0:
+            return Ok(())
+        if self._failed:
+            return Err(_refused("LOG", "an earlier write to the log failed; open the database, checkpoint it and open the log again"))
+        val frame = _wal_line(ops)
+        val lock = _lock_files(self._path, self._image_identity, self._bytes, "LOG")?
+        val outcome = _wal_append(self._path, self._image_sha256, self._bytes, self._in_use, frame)
+        file_unlock(lock)
+        self._bytes = outcome.bytes
+        if not outcome.written:
+            self._failed = self._in_use
+            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to append to the log"))
+        self._in_use = true
+        Ok(())
+
+    # Folds the log into a new image. Holds all rows for that time. After Err
+    # nothing is lost: commit goes on with the image that stands there, or is
+    # refused when that is not known.
+    pub me fold() -> Result<(), DbError>:
+        var db = PureDatabase.open_deferred(self._path)?
+        # Somebody else's changes are theirs to fold.
+        file_unlock(_lock_files(self._path, self._image_identity, self._bytes, "LOG")?)
+        val folded = db.checkpoint()
+        # Also after Err: the new image may stand there, and only its directory
+        # entry is not known to be durable.
+        if db._written_identity != "":
+            self._image_sha256 = db._image_sha256
+            self._image_identity = db._written_identity
+            self._bytes = db._wal_bytes
+            self._in_use = false
+        folded
+
+    fn _removal(key: DbValue) -> text:
+        "D|" + self._table + "||" + _encode_cells([key])
+
+export PureLogWriterV1
