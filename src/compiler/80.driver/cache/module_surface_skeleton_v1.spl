@@ -8,7 +8,7 @@
 # constant values, macro invocations (they regenerate their members on parse),
 # and generic / `@inline` / `const fn` bodies (importers need them).
 #
-# Four surface facts are read from a function BODY. A body that can carry one
+# Five surface facts are read from a function BODY. A body that can carry one
 # is kept VERBATIM, so the parser reads the same text on both sides and no
 # rule of the parser is re-implemented here:
 #   - implicit-static promotion (parser_decls_use.spl,
@@ -22,7 +22,9 @@
 #     (parser_stmts.spl, parse_extern_fn_stmt_inline);
 #   - the await points of an `async fn` decide which module-level declarations
 #     the desugarer generates (desugar_async.spl: state enum + poll function,
-#     or one ready-body helper).
+#     or one ready-body helper);
+#   - a body that calls its own untyped parameter (`fn apply(f, x): f(x)`)
+#     tells importers not to take the parameters for `any`.
 # Without them the skeleton surface differed from the full-parse surface and
 # moved hir_cache_closure_digest for the whole closure (bootstrap run 31).
 # Every blanked body has the one stub line `pass_do_nothing`:
@@ -37,6 +39,8 @@
 # indexes bytes. Bound it with `byte_len()`, never `len()` (code points): a
 # `len()` bound stopped short of a closing quote on any multibyte line and
 # blanked later declarations (module_surface_skeleton_multibyte_spec).
+
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_calls_bare_param_v1, module_tldr_strip_line_comment_v1}
 
 fn _skel_indent_v1(line: text) -> i64:
     var i = 0
@@ -346,14 +350,17 @@ pub fn module_surface_skeleton_v1(source: text) -> text:
             i = i + 1
             continue
         var h = i
+        var header = ""
         while h <= header_end:
             out.push(lines[h])
+            header = header + " " + module_tldr_strip_line_comment_v1(lines[h]).trim()
             h = h + 1
         var k = header_end + 1
         # Body-derived surface facts (see the header): one pass over the body
         # before it is blanked. Any hit keeps the whole body.
         var keep = keep_body
         val self_decides = not keep and _skel_implicit_static_name_v1(line)
+        var first_line = true
         var scan = header_end + 1
         while not keep and scan < lines.len() and (lines[scan].trim() == "" or _skel_indent_v1(lines[scan]) > indent or in_string[scan]):
             val body_line = lines[scan].trim()
@@ -361,6 +368,10 @@ pub fn module_surface_skeleton_v1(source: text) -> text:
                 keep = true
             elif self_decides and body_line.contains("self"):
                 keep = true
+            elif first_line and module_tldr_calls_bare_param_v1(header, body_line):
+                keep = true
+            if body_line != "" and not body_line.starts_with("#") and not body_line.starts_with("\"\"\"") and not in_string[scan]:
+                first_line = false
             scan = scan + 1
         var stubbed = false
         while k < lines.len() and (lines[k].trim() == "" or _skel_indent_v1(lines[k]) > indent or in_string[k]):
