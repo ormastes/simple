@@ -1,0 +1,62 @@
+# A record field left out of a constructor keeps its own class. The scan of
+# function bodies gave it the class of the named argument standing at its
+# index, and the constructor lowering moved every later field name up by one
+# per omitted field. A read of the field then used another class's layout.
+# Bug: ctor_omitted_field_takes_other_argument_class_2026-12-24
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val CLASSES = "class Font:\n    pad: i64\n    ident: i64\nclass Metal:\n    ident: i64\nclass Eng:\n    w: i64\n    metal: Metal? = None\n    font: Font\n"
+
+fn field_classes(constructor: text, lower: bool) -> [text]:
+    """The classes recorded for each field of Eng after scanning `constructor`,
+    joined over every key Eng is stored under."""
+    val source = CLASSES + "fn make() -> Eng:\n    " + constructor + "\n"
+    var hir = HirLowering.with_filename("app/ctor/eng.spl")
+    val module = hir.lower_module(parse_full_frontend(source, "app/ctor/eng.spl", "app.ctor.eng", Logger(level: 0)))
+    expect(hir.errors.len()).to_equal(0)
+    var lowering = MirLowering.new(module.symbols)
+    var modules: Dict<text, HirModule> = {}
+    modules["eng"] = module
+    lowering.prescan_module_struct_names(modules, "eng")
+    if lower:
+        val _mir = lowering.lower_module(module)
+        expect(lowering.errors.len()).to_equal(0)
+    else:
+        for body_owner in module.functions.values():
+            lowering.prescan_block_for_struct_types(body_owner.body)
+    var found = ["", "", ""]
+    for owner in lowering.struct_field_type_name.keys():
+        if owner == "Eng" or owner.ends_with(".Eng"):
+            val names = lowering.struct_field_type_name[owner]
+            for i in 0..names.len():
+                found[i] = found[i] + names[i]
+    found
+
+describe "Field classes recorded from a constructor":
+    it "leaves an omitted field alone when a named argument stands at its index":
+        val names = field_classes("Eng(w: 3, font: Font(pad: 1, ident: 9))", false)
+        expect(names[1]).to_equal("")
+        expect(names[2]).to_end_with("Font")
+
+    it "matches named arguments in any order":
+        val names = field_classes("Eng(font: Font(pad: 1, ident: 9), w: 3)", false)
+        expect(names[1]).to_equal("")
+        expect(names[2]).to_end_with("Font")
+
+    it "still counts positional arguments in order":
+        val names = field_classes("Eng(3, None, Font(pad: 1, ident: 9))", false)
+        expect(names[1]).to_equal("")
+        expect(names[2]).to_end_with("Font")
+
+    it "keeps the classes aligned when the constructor is lowered":
+        val names = field_classes("Eng(w: 3, font: Font(pad: 1, ident: 9))", true)
+        expect(names[1]).to_equal("")
+        expect(names[2]).to_end_with("Font")
