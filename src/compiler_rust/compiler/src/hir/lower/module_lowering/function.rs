@@ -559,13 +559,6 @@ impl Lowerer {
             self.reject_nil_join_for_scalar_slot(expected, value, slot)?;
         }
         self.reject_array_element_mismatch(expected, value, slot)?;
-        // Census for seed_optional_accepted_in_plain_scalar_slot_2026-12-23:
-        // these become errors when the sites in src are repaired and a value
-        // behind a presence test is told apart.
-        if self.is_option_into_scalar(expected, value.ty) && std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_some() {
-            let func = self.current_function_name.as_deref().unwrap_or("<module>");
-            eprintln!("[option-slot] {func}: {slot} is `{}`", self.scalar_type_name(expected));
-        }
         if !is_float_into_int(expected, value.ty) || self.guessed_float_in_function.get() {
             return Ok(());
         }
@@ -575,6 +568,56 @@ impl Lowerer {
             "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{int}` but receives `{}`; convert explicitly with `as {int}` or `.to_{int}()`",
             name(value.ty)
         )))
+    }
+
+    /// Census for seed_optional_accepted_in_plain_scalar_slot_2026-12-23, off
+    /// without `SIMPLE_DEBUG_OPTION_SLOT`: a `T?` in a place of type `T`
+    /// becomes an error (decision 34) when the sites in src are repaired.
+    /// `guarded`: a presence test holds here, so the value is opened instead.
+    pub(crate) fn census_option_slot(&self, expected: TypeId, value: &HirExpr, slot: &str, ctx: &FunctionContext) {
+        if std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_none() {
+            return;
+        }
+        if let (HirExprKind::Array(items), Some(HirType::Array { element, .. })) = (&value.kind, self.module.types.get(expected)) {
+            for item in items {
+                self.census_option_slot(*element, item, &format!("element of {slot}"), ctx);
+            }
+            return;
+        }
+        let plain = expected != TypeId::ANY && !self.is_option_type(expected);
+        let same = !self.suffix_guessed_return_types.contains(&value.ty) && self.option_payload(value.ty) == Some(expected);
+        if !plain || !(same || self.is_option_into_scalar(expected, value.ty)) {
+            return;
+        }
+        let state = match &value.kind {
+            HirExprKind::Local(index) if ctx.presence_guarded.contains(index) => "guarded",
+            HirExprKind::Local(_) => "unguarded",
+            _ => "expression",
+        };
+        eprintln!(
+            "[option-slot] {}:{} {}: {slot} is `{}` {state}",
+            self.body_diagnostic_file(),
+            self.current_function_line.unwrap_or(0),
+            self.current_function_name.as_deref().unwrap_or("<module>"),
+            self.signature_type_name(expected)
+        );
+    }
+
+    /// [`Self::census_option_slot`] for the arguments of a user method.
+    pub(crate) fn census_option_method_args(&self, receiver: TypeId, method: &str, args: &[HirExpr], positional: bool, ctx: &FunctionContext) {
+        let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver) else { return };
+        if !positional || std::env::var_os("SIMPLE_DEBUG_OPTION_SLOT").is_none() {
+            return;
+        }
+        let key = format!("{}.{method}", owner.rsplit('.').next().unwrap_or(owner));
+        let Some(names) = self.method_param_type_names.get(&key) else { return };
+        let optional = self.method_param_optional_slots.get(&key);
+        for (i, (arg, name)) in args.iter().zip(names).enumerate() {
+            let slot = name.as_deref().and_then(|name| self.module.types.lookup(name));
+            if let (Some(slot), Some(false)) = (slot, optional.and_then(|row| row.get(i))) {
+                self.census_option_slot(slot, arg, &format!("argument {} of `{key}`", i + 1), ctx);
+            }
+        }
     }
 
     /// A `[u8]` array bound to a slot of another numeric element type (`[i64]`,
