@@ -32,10 +32,28 @@ use std.spec.step
 use std.spec.*
 use compiler.driver.driver_types.{CompileContext}
 use compiler.common.driver_core_types.{driver_core_compile_options_default}
-use compiler.driver.driver_native_prelower_cache.{driver_native_prelower_mir_fingerprint_v1}
+use compiler.driver.driver_native_prelower_cache.{driver_native_prelower_build_admissible_v1, driver_native_prelower_mir_fingerprint_v1}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use std.io_runtime.{env_set}
 use compiler.mir.mir_canonical_fingerprint.{mir_module_canonical_fingerprint_v1}
 use compiler.mir.mir_data.{MirModule}
 use std.io_runtime.{file_read_nullable}
+
+fn admits(body: text) -> bool:
+    val parsed = parse_full_frontend(body, "app/rules.spl", "app.rules", Logger(level: 0))
+    val surfaces = module_surfaces_from_modules({"app.rules": parsed}, [SourceFile(path: "app/rules.spl", content: body, module_name: "app.rules")]).unwrap()
+    var lowering = hirlowering_for_module("app/rules.spl", surfaces)
+    var ctx = CompileContext.create(driver_core_compile_options_default())
+    ctx.hir_modules["app.rules"] = lowering.lower_module(parsed)
+    val _on = env_set("SIMPLE_NATIVE_PRELOWER_CACHE", "1")
+    val admitted = driver_native_prelower_build_admissible_v1(ctx, true, false, "")
+    val _off = env_set("SIMPLE_NATIVE_PRELOWER_CACHE", "")
+    admitted
 
 describe("native pre-lowering MIR fingerprint gate"):
     it("builds no fingerprint for a module without a pending pre-lowering key"):
@@ -64,3 +82,9 @@ describe("native pre-lowering MIR fingerprint gate"):
         expect(source.contains("mir_module_canonical_fingerprint_v1(")).to_equal(false)
         step("the objectless, cache-hit and emitted-object sites use the gate")
         expect(source.split("driver_native_prelower_mir_fingerprint_v1(ctx, name))").len() - 1).to_equal(3)
+
+    it("reuses nothing in a program with an aspect rule"):
+        step("the key of a module does not know the rules woven into it")
+        val advice = "fn note():\n    print \"n\"\n"
+        expect(admits(advice)).to_equal(true)
+        expect(admits(advice + "\non pc{{ execution(* work(..)) }} use note before priority 50\n")).to_equal(false)
