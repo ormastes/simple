@@ -1391,14 +1391,31 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         _engine2d_draw_ir_style_value(style, "backdrop-filter"))
     if (paint_decor and (backdrop_sigma > 0 or backdrop_mats.len() > 0) and kw > 0 and kh > 0 and
         _engine2d_draw_ir_style_value(style, "wm-material-request") == ""):
-        val under = _engine2d_read_pixels_region(eng, kx, ky, kw, kh).pixels
+        val under = eng.read_pixels_region_raw(kx, ky, kw, kh)
         val blurred = engine2d_backdrop_blur_pixels(under, kw, kh, backdrop_sigma)
+        # Every array below is a whole box region; without a release a window
+        # of the SimpleOS desktop kept five of them per frame. Only a read of
+        # the full region on a host-memory backend is released: those return a
+        # fresh region and their draw calls copy the rows and keep nothing.
+        # The blur hands `under` back when sigma is 0 and the colour filter
+        # hands `blurred` back without matrices, so each is released only when
+        # it is an array of its own.
+        val bd_backend = eng.backend_name()
+        val bd_sole = ((bd_backend == "software" or bd_backend == "cpu" or
+            bd_backend == "cpu_simd" or bd_backend == "baremetal") and
+            under.len().to_i64() == kw.to_i64() * kh.to_i64())
         if _engine2d_draw_ir_pixels_opaque(under):
             val filtered = engine2d_backdrop_color_filter_pixels(
                 blurred, under, backdrop_mats)
-            eng.draw_image(kx, ky, kw, kh, engine2d_draw_ir_shadow_knockout_pixels(
+            val shaped = engine2d_draw_ir_shadow_knockout_pixels(
                 filtered, under,
-                kx, ky, kw, kh, x, y, w, h, effective_corners))
+                kx, ky, kw, kh, x, y, w, h, effective_corners)
+            eng.draw_image(kx, ky, kw, kh, shaped)
+            if bd_sole:
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(shaped)
+                    if backdrop_mats.len() > 0:
+                        heap_release_sole_u32_array(filtered)
         else:
             # Inside a transparent group (a backdrop root's layer) the
             # filtered backdrop draws src-over the group content, as Chrome
@@ -1406,14 +1423,29 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
             # transparent; the corner coverage scales alpha only. The colour
             # functions composite over a transparent `under` (an exact
             # pass-through), so that src-over happens once, here.
+            val clear_under = _engine2d_draw_ir_pixels_alpha_zero(under)
             val filtered = engine2d_backdrop_color_filter_pixels(
-                blurred, _engine2d_draw_ir_pixels_alpha_zero(under), backdrop_mats)
-            eng.draw_image_blend(kx, ky, kw, kh, engine2d_draw_ir_shadow_knockout_pixels(
-                filtered, _engine2d_draw_ir_pixels_alpha_zero(filtered),
-                kx, ky, kw, kh, x, y, w, h, effective_corners))
+                blurred, clear_under, backdrop_mats)
+            val clear_filtered = _engine2d_draw_ir_pixels_alpha_zero(filtered)
+            val shaped = engine2d_draw_ir_shadow_knockout_pixels(
+                filtered, clear_filtered,
+                kx, ky, kw, kh, x, y, w, h, effective_corners)
+            eng.draw_image_blend(kx, ky, kw, kh, shaped)
+            if bd_sole:
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(shaped)
+                    heap_release_sole_u32_array(clear_filtered)
+                    heap_release_sole_u32_array(clear_under)
+                    if backdrop_mats.len() > 0:
+                        heap_release_sole_u32_array(filtered)
+        if bd_sole:
+            unsafe(capabilities: [ffi]):
+                if backdrop_sigma > 0:
+                    heap_release_sole_u32_array(blurred)
+                heap_release_sole_u32_array(under)
     var knockout_pre: [u32] = []
     if paint_decor and knockout and kw > 0 and kh > 0:
-        knockout_pre = _engine2d_read_pixels_region(eng, kx, ky, kw, kh).pixels
+        knockout_pre = eng.read_pixels_region_raw(kx, ky, kw, kh)
     # Outer shadows skip the border-box rows outside its corner bands that
     # the box provably replaces: the knockout restores them, or an opaque
     # plain colour fill (no gradient, layer list, glass or nonuniform corner
@@ -1447,7 +1479,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
             eng, style, x, y, w, h, fb_w, fb_h,
             x, hole_y, hole_w, hole_h)
     if knockout_pre.len() > 0:
-        val knockout_post = _engine2d_read_pixels_region(eng, kx, ky, kw, kh).pixels
+        val knockout_post = eng.read_pixels_region_raw(kx, ky, kw, kh)
         val knockout_out = engine2d_draw_ir_shadow_knockout_pixels(
             knockout_pre, knockout_post, kx, ky, kw, kh, x, y, w, h,
             effective_corners)
@@ -1458,6 +1490,10 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
             ko_backend == "baremetal" or ko_backend == "directx"):
             unsafe(capabilities: [ffi]):
                 heap_release_sole_u32_array(knockout_pre)
+                # After a read that failed the clip returned `knockout_post` itself.
+                if (knockout_post.len() == knockout_pre.len() and
+                    knockout_post.len().to_i64() == kw.to_i64() * kh.to_i64()):
+                    heap_release_sole_u32_array(knockout_post)
                 heap_release_sole_u32_array(knockout_out)
     # Engine2dGlassMaterialConfig currently carries one uniform radius. A
     # nonuniform typed box therefore stays on the bounded CPU mask path rather
@@ -4162,10 +4198,11 @@ fn _engine2d_draw_ir_pixels_opaque(pixels: [u32]) -> bool:
     true
 
 fn _engine2d_draw_ir_pixels_alpha_zero(pixels: [u32]) -> [u32]:
-    var out = pixels
+    # A new array on every lane, never the argument.
+    var out: [u32] = [0u32; pixels.len()]
     var i: i64 = 0
     while i < out.len():  # cpu-lane-loop-ok: one backdrop-filter box's region inside a transparent group; bound is that box's clipped pixel count
-        out[i] = out[i] & 0x00FFFFFFu32
+        out[i] = pixels[i] & 0x00FFFFFFu32
         i = i + 1
     out
 
