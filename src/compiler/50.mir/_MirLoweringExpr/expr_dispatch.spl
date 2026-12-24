@@ -6194,8 +6194,11 @@ impl MirLowering:
                 case _: ()
         local
 
-    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId):
-        """Emit an explicit bounds_check intrinsic before MIR indexed access."""
+    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId, from_end: bool = false):
+        """Emit an explicit check before MIR indexed access. With `from_end`, an
+        index from -len to -1 passes: only for an access by a runtime getter or
+        setter, which reads element len + i. An access by address needs the plain
+        check, and so does `remove`, where a negative index has no meaning."""
         # NOTE: avoid Option.unwrap() here -- the seed interpreter mishandles
         # .unwrap() on a "present" struct optional (a present optional is
         # stored as the bare payload; see mir_lowering_stmts.spl lower_stmt
@@ -6228,13 +6231,27 @@ impl MirLowering:
         if val len_local = len_result:
             val optional_dest: LocalId? = None
             b.emit(MirInst(
-                kind: MirInstKind.Intrinsic(optional_dest, "bounds_check", [
+                kind: MirInstKind.Intrinsic(optional_dest, if from_end: self.index_check_name_v1(index_local) else: "bounds_check", [
                     mir_operand_copy(index_local),
                     mir_operand_copy(len_local)
                 ]),
                 span: b.current_span
             ))
         self.builder = b
+
+    me index_check_name_v1(index_local: LocalId) -> text:
+        """`index_check` lets -len..-1 pass. An unsigned index has no negative
+        value: a u64 from 2^63 on only looks like one, so it keeps `bounds_check`."""
+        if self.current_gpu_lowering_caps.uses_raw_buffer_params: return "bounds_check"
+        if val index_type = self.local_mir_type_of(index_local):
+            match index_type.kind:
+                case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: return "bounds_check"
+                case _: ()
+        if val declared = self.find_local_hir_type(index_local.id):
+            match declared.kind:
+                case HirTypeKind.Int(_, false): return "bounds_check"
+                case _: ()
+        "index_check"
 
     me resolved_call_hir_return_type(symbol: SymbolId) -> HirType?:
         # Bare-lift accumulator + explicit tail: explicit Some(...) on return
@@ -7685,11 +7702,12 @@ impl MirLowering:
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
             var b_text_len = self.builder
+            val text_check = self.index_check_name_v1(index_local)
             val text_len_res = b_text_len.emit_call(text_len_op, [mir_operand_copy(tagged_base)], MirType.i64())
             if val text_len = text_len_res:
                 val optional_dest: LocalId? = None
                 b_text_len.emit(MirInst(
-                    kind: MirInstKind.Intrinsic(optional_dest, "bounds_check", [
+                    kind: MirInstKind.Intrinsic(optional_dest, text_check, [
                         mir_operand_copy(index_local),
                         mir_operand_copy(text_len)
                     ]),
@@ -7964,9 +7982,10 @@ impl MirLowering:
         val tuple_positional_read = self.index_is_tuple_positional(base, index)
         if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
             return self.lower_any_runtime_index_get(base_local, index_local)
+        val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
         # A tuple has no length header; its arity was checked above.
         if not gpu_raw_pointer and not typed_u8_runtime_read and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
-            self.emit_bounds_check_for_index(base.type_, base_local, index_local)
+            self.emit_bounds_check_for_index(base.type_, base_local, index_local, by_getter)
         # Bug (native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02,
         # gap (a) follow-up, part 2): a tuple's physical storage is a raw
         # rt_alloc(field_count*8) block with NO rt_array header
@@ -7985,7 +8004,7 @@ impl MirLowering:
         # `translate_get_field` already use for tuple/struct field reads.
         # (`is_tuple_base` was already computed above from the same
         # base_mir_type match -- no need to re-scan self.builder.locals.)
-        if (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base:
+        if by_getter:
             # `[u8]` has two runtime layouts: packed bytes from byte-producing
             # APIs and tagged word slots from ordinary array construction.
             # `rt_array_get` returns those representations differently, so

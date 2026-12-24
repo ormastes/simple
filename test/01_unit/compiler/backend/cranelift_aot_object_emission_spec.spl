@@ -16,7 +16,8 @@ use compiler.backend.cranelift_codegen_adapter.{CraneliftCodegenAdapter, craneli
 use compiler.backend.runtime_compiler.{_get_temp_dir}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.platform.{host_os, host_arch}
-use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
+use std.nogc_sync_mut.io_runtime.{cwd_process, dir_create_all, dir_list_or_empty, file_write, file_write_bytes, process_run_timeout}
+use compiler.backend.llvm_capability.{find_clang_portable}
 
 fn aot_fn(id: i64, name: text, insts: [MirInst], ret: MirOperand) -> MirFunction:
     MirFunction(
@@ -174,3 +175,24 @@ describe "Cranelift AOT lane emits an object through the shared lowering":
                 expect(payload[3] as i64).to_equal(70)
                 val machine = (payload[18] as i64) + 256 * (payload[19] as i64)
                 expect(machine).to_equal(183)
+
+    it "lets an index from -len to -1 pass an index_check and stops outside":
+        var probe = aot_fn(1, "check_probe", [
+            MirInst(kind: MirInstKind.Intrinsic(None, "index_check", [MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0))), aot_int(3)]), span: nil)
+        ], aot_int(5))
+        probe.signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
+        probe.locals = [MirLocal(id: LocalId(id: 0), name: nil, type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false)]
+        val module = MirModule(name: "aot_index_check_probe", functions: {SymbolId(id: 1): probe}, statics: {}, constants: {}, types: {})
+        val dir = cwd_process() + "/build/test/cranelift_index_check"
+        expect(dir_create_all(dir)).to_equal(true)
+        # Prints one letter per index from -5 to 4: `y` passes, `n` stops.
+        val shim = "#include <stdio.h>\n#include <setjmp.h>\nstatic jmp_buf out;\nlong long check_probe(long long);\nvoid __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) longjmp(out, 1); \}\nint main(void) \{ for (volatile long long i = -5; i <= 4; i++) \{ if (setjmp(out)) putchar('n'); else putchar(check_probe(i) == 5 ? 'y' : '?'); \} return 0; \}\n"
+        expect(file_write(dir + "/shim.c", shim)).to_equal(true)
+        match cranelift_compile_module_direct(compileoptions_default_options(), module):
+            case Err(error): fail(error.message)
+            case Ok(output):
+                expect(file_write_bytes(dir + "/probe.o", output.object_code)).to_equal(true)
+                val (_, link_err, link_rc) = process_run_timeout(find_clang_portable(), ["-w", dir + "/shim.c", dir + "/probe.o", "-o", dir + "/probe"], 60000)
+                expect("{link_rc} {link_err}").to_equal("0 ")
+                val (seen, _, _) = process_run_timeout(dir + "/probe", [], 10000)
+                expect(seen).to_equal("nnyyyyyynn")
