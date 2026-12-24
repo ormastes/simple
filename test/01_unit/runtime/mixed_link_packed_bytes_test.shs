@@ -1,0 +1,34 @@
+#!/bin/sh
+# Usage: mixed_link_packed_bytes_test.shs <libsimple_runtime.a>
+# 0 = the Rust runtime accepts a [u8] owned by C; 1 = it refuses it; 2 = nothing was checked.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+error() { echo "ERROR - nothing was checked ($1)" >&2; exit 2; }
+archive=${1:-${SIMPLE_RUST_RUNTIME_ARCHIVE:-}}
+[ -f "$archive" ] || error "pass a built libsimple_runtime.a"
+cc=${CC:-clang}
+command -v "$cc" >/dev/null 2>&1 || error "no C compiler"
+objcopy=${LLVM_OBJCOPY:-}
+if [ -z "$objcopy" ]; then
+  for c in llvm-objcopy llvm-objcopy-23 /opt/homebrew/opt/llvm/bin/llvm-objcopy; do
+    command -v "$c" >/dev/null 2>&1 && { objcopy=$c; break; }
+  done
+fi
+[ -n "$objcopy" ] || error "no llvm-objcopy"
+work=$(mktemp -d "${TMPDIR:-/tmp}/mixed-bytes.XXXXXX"); trap 'rm -rf "$work"' EXIT
+prefix=; set -- -lpthread -ldl -lm
+if [ "$(uname -s)" = Darwin ]; then
+  prefix=_; set -- -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -lobjc -liconv -Wl,-dead_strip
+  for f in Foundation Metal Cocoa QuartzCore CoreText CoreGraphics CoreAudio AudioToolbox IOSurface Security SystemConfiguration; do
+    set -- "$@" -framework "$f"
+  done
+  for u in worker_loop_entry simple_note_user_threads_started rt_heap_set_external_ptr_checker; do set -- "$@" "-Wl,-U,_$u"; done
+fi
+# The C definitions win, as in the compiler's mixed link.
+weak=; for s in rt_array_len rt_array_get rt_array_is_byte_packed rt_array_data_ptr; do weak="$weak --weaken-symbol=$prefix$s"; done
+# shellcheck disable=SC2086
+"$objcopy" $weak "$archive" "$work/rust.a" || error "cannot weaken symbols"
+"$cc" "$root/src/runtime/test/mixed_link_packed_bytes_selfcheck.c" "$work/rust.a" "$@" -o "$work/t" 2>"$work/err" ||
+  { grep -v '^ld: warning' "$work/err" | head -5 >&2; error "did not link"; }
+if "$work/t"; then echo 'PASS - 1 mixed-link check: Rust reads a [u8] owned by the C runtime'
+else echo 'FAIL - Rust refused a [u8] owned by the C runtime'; exit 1; fi
