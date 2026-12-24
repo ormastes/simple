@@ -1,4 +1,5 @@
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.types.units.unit_ops.{unit_op_is_unit}
 use compiler.frontend.core.unit_constraint.{unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
@@ -54,6 +55,7 @@ use compiler.hir.hir_definitions.*
 use compiler.hir.hir_definitions.{hir_plain_int_literal, hir_is_plain_int_literal}
 use compiler.hir.hir_operators.{narrow_int_result_code}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering._Expressions.expression_support.{_hir_expr_symbol_or_invalid}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.blocks.value.BlockValue
@@ -63,6 +65,7 @@ use compiler.mir.mir_lowering_types.{MirLowering, MirError}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.mir_types.{MirType}
 use compiler.mir.mir_types.{LocalId}  # explicit: a glob is not an import-origin for surface projection
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use std.io_runtime.{env_get_opt}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
 use compiler.common.value_access.{compiler_value_discriminant, compiler_value_payload, compiler_value_tuple_at}
@@ -104,6 +107,20 @@ fn _sffi_hir_expr_payload_req(tuple: i64, index: i64) -> HirExpr:
 
 # Unset and explicitly-empty environment values are both disabled through the
 # canonical nullable owner.
+# Whether `()` is a legitimate value of the type, so `return ()` may return it.
+fn hir_type_can_hold_unit_v1(declared: HirType) -> bool:
+    match declared.kind:
+        case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_): true
+        case HirTypeKind.Tuple(items): items.len() == 0
+        case HirTypeKind.Optional(inner): hir_type_can_hold_unit_v1(inner)
+        case _: false
+
+fn hir_expr_is_unit_value_v1(expression: HirExpr) -> bool:
+    match expression.kind:
+        case HirExprKind.UnitLit: true
+        case HirExprKind.TupleLit(items): items.len() == 0
+        case _: false
+
 fn hir_expr_is_scalar_literal(expression: HirExpr) -> bool:
     """A numeric/bool literal, or a negated numeric literal (`-5`, `-1.5`):
     its lowered scalar MIR word proves its type."""
@@ -3473,6 +3490,14 @@ impl MirLowering:
         self.mark_runtime_value_local(result.id)
         result
 
+    me stored_element_word_v1(value: LocalId) -> LocalId:
+        """`value` as an element of an array or a dictionary. A text that was
+        read from another one is shared; `box_runtime_value` copies its characters."""
+        if self.local_is_str(value):
+            if val handle = text_read_handle_v1(self.builder.instructions, value):
+                return handle
+        self.box_runtime_value(value)
+
     me box_runtime_value(local: LocalId) -> LocalId:
         # A presence-bit int word (`d.get(k)`, a `var` holding one, an inline
         # `.ok`) is marked a runtime value but holds the DECODED payload, and
@@ -6180,8 +6205,11 @@ impl MirLowering:
                 case _: ()
         local
 
-    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId):
-        """Emit an explicit bounds_check intrinsic before MIR indexed access."""
+    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId, from_end: bool = false):
+        """Emit an explicit check before MIR indexed access. With `from_end`, an
+        index from -len to -1 passes: only for an access by a runtime getter or
+        setter, which reads element len + i. An access by address needs the plain
+        check, and so does `remove`, where a negative index has no meaning."""
         # NOTE: avoid Option.unwrap() here -- the seed interpreter mishandles
         # .unwrap() on a "present" struct optional (a present optional is
         # stored as the bare payload; see mir_lowering_stmts.spl lower_stmt
@@ -6214,13 +6242,27 @@ impl MirLowering:
         if val len_local = len_result:
             val optional_dest: LocalId? = None
             b.emit(MirInst(
-                kind: MirInstKind.Intrinsic(optional_dest, "bounds_check", [
+                kind: MirInstKind.Intrinsic(optional_dest, if from_end: self.index_check_name_v1(index_local) else: "bounds_check", [
                     mir_operand_copy(index_local),
                     mir_operand_copy(len_local)
                 ]),
                 span: b.current_span
             ))
         self.builder = b
+
+    me index_check_name_v1(index_local: LocalId) -> text:
+        """`index_check` lets -len..-1 pass. An unsigned index has no negative
+        value: a u64 from 2^63 on only looks like one, so it keeps `bounds_check`."""
+        if self.current_gpu_lowering_caps.uses_raw_buffer_params: return "bounds_check"
+        if val index_type = self.local_mir_type_of(index_local):
+            match index_type.kind:
+                case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: return "bounds_check"
+                case _: ()
+        if val declared = self.find_local_hir_type(index_local.id):
+            match declared.kind:
+                case HirTypeKind.Int(_, false): return "bounds_check"
+                case _: ()
+        "index_check"
 
     me resolved_call_hir_return_type(symbol: SymbolId) -> HirType?:
         # Bare-lift accumulator + explicit tail: explicit Some(...) on return
@@ -7086,6 +7128,40 @@ impl MirLowering:
             case _:
                 return result
 
+    fn callee_registry_name_v1(symbol: SymbolId, name: text) -> text:
+        """The name of the function `symbol` calls in the return registries: its
+        link name, which has its module, or `name` when no link is known."""
+        if self.provider_callable_has_link(symbol): self.provider_callable_symbol_name(symbol, name) else: name
+
+    fn callee_return_shape_v1(symbol: SymbolId, name: text) -> text?:
+        """The registered shape of the result of a call of `symbol`. A list is
+        registered under the bare name too, so that row can belong to a function
+        of this name in another module: the callee's own row must agree."""
+        val shape = bootstrap_fn_ret_shape_lookup(name)
+        if (shape ?? "") == "__runtime_array__":
+            if (bootstrap_fn_ret_shape_lookup(self.callee_registry_name_v1(symbol, name)) ?? "") != "__runtime_array__":
+                return None
+            if self.callee_declares_no_list_v1(symbol):
+                return None
+        shape
+
+    fn callee_declares_no_list_v1(symbol: SymbolId) -> bool:
+        """True when the declaration of `symbol` itself has a result that is no
+        list. An `extern` or `@export("C")` function links under its bare name,
+        so the row of a list function of that name is found as its own."""
+        if val present_callee = self.symbols.get_symbol_raw(symbol.id):
+            val callee: HirSymbol = present_callee
+            if val present_type = callee.type_:
+                val callee_type: HirType = present_type
+                match callee_type.kind:
+                    case HirTypeKind.Function(_, result, _):
+                        return match result.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit: true
+                            case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Dict(_, _): true
+                            case _: false
+                    case _: ()
+        false
+
     me remember_call_hir_return(local: LocalId, symbol: SymbolId):
         _mir_last_call_result_local_v1 = local.id
         _mir_last_call_symbol_id_v1 = symbol.id
@@ -7097,7 +7173,7 @@ impl MirLowering:
         if optional_call_symbol != None:
             if val present_call_symbol = optional_call_symbol:
                 val call_symbol: HirSymbol = present_call_symbol
-                val return_shape = bootstrap_fn_ret_shape_lookup(call_symbol.name)
+                val return_shape = self.callee_return_shape_v1(symbol, call_symbol.name)
                 if return_shape != None:
                     # A callee returning a struct it IMPORTS registered the import
                     # symbol's dotted-owner key; the layout lives under the key the
@@ -7106,7 +7182,7 @@ impl MirLowering:
                     val raw_shape = return_shape ?? ""
                     if raw_shape == "__runtime_array__":
                         self.runtime_array_locals[local.id] = true
-                        self.remember_direct_array_return_element(local, call_symbol.name)
+                        self.remember_direct_array_return_element(local, self.callee_registry_name_v1(symbol, call_symbol.name))
                     elif self.mir_layout_or_runtime_key_is_enum(raw_shape):
                         self.struct_value_syms[local.id] = raw_shape
                     else:
@@ -7135,7 +7211,7 @@ impl MirLowering:
                     self.mark_runtime_value_local(local.id)
                     if val present_call_symbol = optional_call_symbol:
                         val call_symbol: HirSymbol = present_call_symbol
-                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(call_symbol.name):
+                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(self.callee_registry_name_v1(symbol, call_symbol.name)):
                             val rebound = self.rebind_record_element_owner(element, shape)
                             self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Array(rebound, size), span: found_type.span), 0, 0)
                     # Same recovery as the Named arm below: the name-keyed
@@ -7151,7 +7227,7 @@ impl MirLowering:
                     self.mark_runtime_value_local(local.id)
                     if val present_call_symbol = optional_call_symbol:
                         val call_symbol: HirSymbol = present_call_symbol
-                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(call_symbol.name):
+                        if val shape = bootstrap_fn_ret_array_element_shape_lookup(self.callee_registry_name_v1(symbol, call_symbol.name)):
                             val rebound = self.rebind_record_element_owner(element, shape)
                             self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Slice(rebound), span: found_type.span), 0, 0)
                 case HirTypeKind.Optional(optional_inner):
@@ -7346,6 +7422,25 @@ impl MirLowering:
         # else it is the explicit twin of the implicit-tail E-SFFI-016
         # (function_lowering.spl). `main` keeps its backend-owned i64 exit.
         # bug=cranelift_bare_return_in_valued_fn_verifier_2026-11-18
+        # `return ()` in a value-returning function is the unit twin of a bare
+        # `return`: its tuple pointer would leave as the declared value.
+        if val unit_candidate = return_value:
+            if hir_expr_is_unit_value_v1(unit_candidate):
+                val unit_builder = self.builder
+                match unit_builder.current_function:
+                    case Some(unit_fn):
+                        if unit_fn.name == "main":
+                            return_value = None
+                        else:
+                            val unit_declared: HirType? = self.resolved_call_hir_return_type(unit_fn.symbol)
+                            if val unit_type = unit_declared:
+                                if not hir_type_can_hold_unit_v1(unit_type):
+                                    self.error_fatal(
+                                        "E-SFFI-016: `return ()` in non-unit function '" + unit_fn.name + "'; return a value of the declared type",
+                                        Some(unit_fn.span)
+                                    )
+                    case None:
+                        ()
         var bare_return = true
         if val present_rv = value:
             bare_return = false
@@ -7390,9 +7485,9 @@ impl MirLowering:
                         case HirExprKind.MatchCase(scrutinee, arms):
                             result = self.lower_match_case(scrutinee, arms, Some(slot_return_type))
                         case _:
-                            result = self.lower_expr_for_slot(rv, slot_return_type)
+                            result = self.lower_declared_value_v1(rv, slot_return_type)
                 else:
-                    result = self.lower_expr_for_slot(rv, slot_return_type)
+                    result = self.lower_declared_value_v1(rv, slot_return_type)
             else:
                 result = self.lower_expr(rv)
             self.confirm_fresh_object_result_v1(result)
@@ -7635,7 +7730,7 @@ impl MirLowering:
             val read = self.lower_dict_runtime_read(base, base_local, dict_key, false, nil_probe)
             self.release_tuple_key_v1(made_key)
             return read
-        var index_local = self.lower_expr(index)
+        var index_local = self.lower_plain_operand_v1(index)
         index_local = self.option_payload_for_int_sink(
             index_local, HirType(kind: HirTypeKind.Int(64, true), span: index.span))
         # Index the evaluated array even for CLI-named calls. Ordinary
@@ -7652,11 +7747,12 @@ impl MirLowering:
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
             var b_text_len = self.builder
+            val text_check = self.index_check_name_v1(index_local)
             val text_len_res = b_text_len.emit_call(text_len_op, [mir_operand_copy(tagged_base)], MirType.i64())
             if val text_len = text_len_res:
                 val optional_dest: LocalId? = None
                 b_text_len.emit(MirInst(
-                    kind: MirInstKind.Intrinsic(optional_dest, "bounds_check", [
+                    kind: MirInstKind.Intrinsic(optional_dest, text_check, [
                         mir_operand_copy(index_local),
                         mir_operand_copy(text_len)
                     ]),
@@ -7931,9 +8027,10 @@ impl MirLowering:
         val tuple_positional_read = self.index_is_tuple_positional(base, index)
         if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
             return self.lower_any_runtime_index_get(base_local, index_local)
+        val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
         # A tuple has no length header; its arity was checked above.
         if not gpu_raw_pointer and not typed_u8_runtime_read and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
-            self.emit_bounds_check_for_index(base.type_, base_local, index_local)
+            self.emit_bounds_check_for_index(base.type_, base_local, index_local, by_getter)
         # Bug (native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02,
         # gap (a) follow-up, part 2): a tuple's physical storage is a raw
         # rt_alloc(field_count*8) block with NO rt_array header
@@ -7952,7 +8049,7 @@ impl MirLowering:
         # `translate_get_field` already use for tuple/struct field reads.
         # (`is_tuple_base` was already computed above from the same
         # base_mir_type match -- no need to re-scan self.builder.locals.)
-        if (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base:
+        if by_getter:
             # `[u8]` has two runtime layouts: packed bytes from byte-producing
             # APIs and tagged word slots from ordinary array construction.
             # `rt_array_get` returns those representations differently, so
@@ -9438,6 +9535,12 @@ impl MirLowering:
         acc_local
 
     me lower_binary_expr(expr_value: HirExpr, op: HirBinOp, left: HirExpr, right: HirExpr) -> LocalId:
+        # `x is nil` asks what `x == nil` asks. An absent operand is no reason to stop.
+        if right.kind == HirExprKind.NilLit:
+            if op == HirBinOp.Is:
+                return self.lower_binary_expr(expr_value, HirBinOp.Eq, left, right)
+            if op == HirBinOp.IsNot:
+                return self.lower_binary_expr(expr_value, HirBinOp.NotEq, left, right)
         # `d == [1, "x"]` for a `list` d: the literal is a list, nobody can write its type there.
         if op == HirBinOp.Eq or op == HirBinOp.NotEq:
             if self.is_untyped_literal_beside_list_v1(right, left):
@@ -9564,8 +9667,11 @@ impl MirLowering:
                     chain_index = chain_index - 1
                 self.lower_logical_chain_v1(op, chain_leaves)
             case _:
-                var left_local = self.lower_concat_operand_v1(left, op == HirBinOp.Add and self.operand_is_u64_array_v1(right))
-                var right_local = self.lower_concat_operand_v1(right, op == HirBinOp.Add and self.array_receiver_is_u64_v1(left_local))
+                val plain_operands = match op:
+                    case Eq | NotEq | Is: hir_expr_is_static_scalar(left, 0) or hir_expr_is_static_scalar(right, 0) or array_accessor_beside_text_v1(left, right)
+                    case _: true
+                var left_local = self.lower_concat_operand_v1(left, op == HirBinOp.Add and self.operand_is_u64_array_v1(right), plain_operands)
+                var right_local = self.lower_concat_operand_v1(right, op == HirBinOp.Add and self.array_receiver_is_u64_v1(left_local), plain_operands)
                 # Arithmetic / bitwise / ordering on a scalar Optional local
                 # (`v + 1` after `if v != nil:`) operates on its PAYLOAD; the
                 # local itself holds the Option handle. Eq / NotEq keep the
@@ -9574,8 +9680,9 @@ impl MirLowering:
                     case Eq | NotEq: false
                     case _: true
                 if binary_reads_payload:
-                    left_local = self.option_scalar_payload_of(left_local)
-                    right_local = self.option_scalar_payload_of(right_local)
+                    # An absent operand stops here: its nil word is no number.
+                    left_local = self.option_scalar_payload_via(left_local, "rt_unwrap_or_trap")
+                    right_local = self.option_scalar_payload_via(right_local, "rt_unwrap_or_trap")
                     # Erased generic `T` (or Any) operand against a raw
                     # scalar: decode the tagged word to the scalar's MIR type
                     # first. `ident(5) + 1` otherwise computes on `5 << 3`
@@ -11014,7 +11121,7 @@ impl MirLowering:
                         if val payload_type = projection_type:
                             return self.lower_result_projection(base, payload_type, field_name == "err")
                     # A `T?` record receiver reads the record, not its Option box.
-                    val lowered_field_base = self.lower_expr(base)
+                    val lowered_field_base = self.lower_plain_operand_v1(base)
                     val base_local = self.option_record_receiver_payload_v1(base, lowered_field_base)
                     # `.len`/`.length` on a native string must route to
                     # rt_strlen, not emit_get_field: the string is a raw char*

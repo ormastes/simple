@@ -67,6 +67,29 @@ use app.io
 shell("echo hi")                      # function not found
 ```
 
+### Trait methods on builtin types
+
+A trait can give a method to a builtin type such as `i64` or `text`. The
+method resolves only in a module that imports the trait: by name, by alias or
+with a glob. Importing a function of the same module is not enough.
+
+```text
+use meter.{make, Meter}       # Meter gives i64 the method doubled()
+val n = make(21).doubled()    # with only {make}: unresolved in a native build
+```
+
+The native build refuses the call without the import (`unresolved method
+call: doubled`). The Rust seed still accepts it, so a run on the seed does not
+show a missing import. The self-hosted interpreter has not been measured.
+
+The matchers of `std.spec` are such methods: `to_equal` and the others belong
+to the trait `ExpectScalarMatcher`. A spec handed directly to `native-build`
+therefore uses `use std.spec.*`. The native route of the test runner adds the
+trait import itself.
+
+Decision and remaining work:
+[bug record](../../08_tracking/bug/native_named_spec_import_misses_matcher_trait_2026-12-24.md).
+
 ### Function-local imports
 
 The frontend keeps a `use` in a function body as a lexical statement. HIR

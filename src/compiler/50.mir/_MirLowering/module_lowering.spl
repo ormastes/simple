@@ -3,6 +3,7 @@ use compiler.common.data.collection_site_select_v1.{COLLECTION_SITE_MIR_EXTERN_F
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_set_v1, site_alt_pools_promote_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps_none}
+use compiler.common.value_access.{rt_enum_discriminant}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir.struct_scalar_word_mask_v1.{mir_declared_scalar_word_mask_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -4264,15 +4265,15 @@ impl MirLowering:
                     # HirImpl.method_return_struct_names doc comment) so a
                     # chained `.m2()` on this call's RESULT can resolve too
                     # (consumed in method_calls_literals.spl's Unresolved arm).
-                    var impl_ret_struct_name = impl_def.method_return_struct_names.get(impl_method_name)
+                    var impl_ret_struct_name: text = impl_def.method_return_struct_names.get(impl_method_name) ?? ""
                     # A leaf shared by another declaration in the closure
                     # (`Fat32Bpb` in fat32_core and fat32_hardening) is
                     # ambiguous to every field reader; record the declaring
                     # module's layout key (mir_result_ok_payload_bare_owner_2026-11-22).
                     val impl_method_sid = self.symbol_id_value(impl_method_id)
                     if local_method_return_owner.has(impl_method_sid):
-                        impl_ret_struct_name = Some(local_method_return_owner[impl_method_sid])
-                    if (impl_ret_struct_name ?? "") != "":
+                        impl_ret_struct_name = local_method_return_owner[impl_method_sid]
+                    if impl_ret_struct_name != "":
                         self.struct_method_return_names["{impl_type_name}::{impl_method_name}"] = impl_ret_struct_name
                         if impl_type_key != impl_type_name:
                             self.struct_method_return_names["{impl_type_key}::{impl_method_name}"] = impl_ret_struct_name
@@ -4971,7 +4972,7 @@ impl MirLowering:
             val planned: HirConst = raw_planned
             initializer_steps.push(MirInitializerStepV1(symbol_id: planned.symbol.id, name: planned.name))
         if dynamic.len() == 0:
-            if self.errors.len() == initializer_errors_before:
+            if not self.fatal_errors_since_v1(initializer_errors_before):
                 var empty_builder = self.builder
                 var empty_module = empty_builder.module
                 empty_module.initializer_plan_v1 = Some(MirInitializerPlanV1(
@@ -5035,7 +5036,7 @@ impl MirLowering:
         if bootstrap_module_index >= 0:
             bootstrap_mir_functions_add(init_function.name, init_function, bootstrap_module_index)
         self.lower_global_initializer_wrapper(module_name_raw, init_name, bootstrap_module_index)
-        if self.errors.len() == initializer_errors_before:
+        if not self.fatal_errors_since_v1(initializer_errors_before):
             var planned_builder = self.builder
             var planned_module = planned_builder.module
             planned_module.initializer_plan_v1 = Some(MirInitializerPlanV1(
@@ -5081,7 +5082,7 @@ impl MirLowering:
             val field_offset: i64 = declared_offsets[fi]
             val errors_before = self.errors.len()
             val lowered_field_type = self.lower_type(hir_field.type_)
-            if self.errors.len() > errors_before:
+            if self.fatal_errors_since_v1(errors_before):
                 # Interpolating an enum value prints an opaque `<enum@0x..>`
                 # handle, which names nothing. Print the runtime discriminant
                 # too -- it is DefaultHasher(variant-name) truncated to u32, so
@@ -5299,15 +5300,28 @@ impl MirLowering:
                 if name != "" and self.struct_field_order.has(name):
                     val field_names = self.struct_field_order[name]
                     var field_type_names: [text] = []
+                    # Same argument matching as the struct literal lowering: a
+                    # name wins, else the next positional argument. An omitted
+                    # field must not take the class of the named argument that
+                    # happens to stand at its index.
+                    # Bug: ctor_omitted_field_takes_other_argument_class_2026-12-24
+                    var positional: [i64] = []
+                    for pai in 0..args.len():
+                        if not args[pai].has_name:
+                            positional.push(pai)
+                    var pos_i = 0
                     var fi = 0
                     while fi < field_names.len():
                         val want = field_names[fi]
-                        var chosen_idx = if fi < args.len(): fi else: -1
+                        var chosen_idx = -1
                         var ai = 0
                         while ai < args.len():
                             if args[ai].has_name and args[ai].name == want:
                                 chosen_idx = ai
                             ai = ai + 1
+                        if chosen_idx < 0 and pos_i < positional.len():
+                            chosen_idx = positional[pos_i]
+                            pos_i = pos_i + 1
                         var nested = ""
                         if chosen_idx >= 0 and chosen_idx < args.len():
                             nested = self.prescan_expr_for_struct_types(args[chosen_idx].value)

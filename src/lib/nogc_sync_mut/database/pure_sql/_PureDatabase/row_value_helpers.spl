@@ -16,6 +16,39 @@ struct PureSearchResult:
     score: f64
     row_index: i64
 
+# ── Rows for the caller ─────────────────────────────────────────────────────
+# Compiled code shares a list that is pushed, returned or put into a record; only
+# `var own = list` makes a copy. The caller may write into what it gets, so rows
+# that the database keeps go out as copies, one per returned row, with the bytes
+# inside a cell. Only the rows of one answer share their column names with each
+# other; the names are no longer those of the table.
+
+fn _cell_own(cell: DbValue) -> DbValue:
+    if val DbValue.Blob(bytes) = cell:
+        var own = bytes
+        return DbValue.Blob(value: own)
+    cell
+
+fn _row_out(names: [text], values: [DbValue]) -> DbRow:
+    var own = values
+    for ci in 0..own.len(): own[ci] = _cell_own(own[ci])
+    DbRow(columns: names, values: own)
+
+fn _rows_out(rows: [DbRow]) -> [DbRow]:
+    var out: [DbRow] = []
+    if rows.len() > 0:
+        var names = rows[0].columns
+        for row in rows: out.push(_row_out(names, row.values))
+    out
+
+fn _results_out(results: [PureSearchResult]) -> [PureSearchResult]:
+    var out: [PureSearchResult] = []
+    if results.len() > 0:
+        var names = results[0].row.columns
+        for found in results:
+            out.push(PureSearchResult(row: _row_out(names, found.row.values), score: found.score, row_index: found.row_index))
+    out
+
 # ── Search cache-key identity (§6.2 / §5.1) ─────────────────────────────────
 # The cache key must distinguish every input that changes the result set or
 # its scoring contract. `table|query|limit` alone collides whenever two calls
@@ -77,12 +110,14 @@ fn _build_col_map(cols: [text]) -> Dict<text, i32>:
 fn _pdb_v2_escape(value: text) -> text:
     if (not value.contains("%") and not value.contains("|") and
             not value.contains("\t") and not value.contains("\r") and
-            not value.contains("\n")):
+            not value.contains("\n") and not value.contains("\0")):
         return value
     var out = value.replace("%", "%25")
     out = out.replace("|", "%7C")
     out = out.replace("\t", "%09")
     out = out.replace("\r", "%0D")
+    # A zero byte in the files then always comes from a crash.
+    out = out.replace("\0", "%00")
     out.replace("\n", "%0A")
 
 fn _pdb_v2_unescape(value: text) -> text?:
@@ -109,6 +144,7 @@ fn _pdb_v2_unescape(value: text) -> text?:
         elif escape == "%09": pieces.push("\t")
         elif escape == "%0D": pieces.push("\r")
         elif escape == "%0A": pieces.push("\n")
+        elif escape == "%00": pieces.push("\0")
         else: return None
         i = i + 3
         run_start = i
@@ -125,7 +161,7 @@ fn _pdb_escape_fast(value: text) -> text:
         return _pdb_v2_escape(value)
     if (rt_simd_str_search(value, "%") < 0 and rt_simd_str_search(value, "|") < 0 and
             rt_simd_str_search(value, "\t") < 0 and rt_simd_str_search(value, "\r") < 0 and
-            rt_simd_str_search(value, "\n") < 0):
+            rt_simd_str_search(value, "\n") < 0 and not value.contains("\0")):
         return value
     _pdb_v2_escape(value)
 
@@ -177,7 +213,8 @@ fn _serialize_row_v2(values: [DbValue]) -> text:
 # checkpoint reload is engine-independent. Accepts exactly what the persisted
 # `to_text` spelling of an i32 can be: optional '-', then 1..=10 digits, in
 # [-2147483648, 2147483647]; leading zeros rejected (canonicality).
-fn _pdb_decimal_parse_strict(value: text) -> i32?:
+# i64? and not i32?: natively (rc.78) an absent i32? can read as 3.
+fn _pdb_decimal_parse_strict(value: text) -> i64?:
     if value == "": return None
     var start: i32 = 0
     var negative = false
@@ -196,10 +233,10 @@ fn _pdb_decimal_parse_strict(value: text) -> i32?:
         i = i + 1
     if negative:
         if magnitude > 2147483648: return None
-        Some((-magnitude) as i32)
+        Some(-magnitude)
     else:
         if magnitude > 2147483647: return None
-        Some(magnitude as i32)
+        Some(magnitude)
 
 # True when `value` is exactly the spelling `to_text` gives an i64: digits with
 # an optional '-', no leading zero, no "-0", within the signed 64-bit range.
@@ -236,7 +273,7 @@ fn _pdb_i64_from_text(value: text) -> i64:
         i = i + 1
     if negative: acc else: 0 - acc
 
-fn _pdb_v2_decimal_length(value: text) -> i32?:
+fn _pdb_v2_decimal_length(value: text) -> i64?:
     _pdb_decimal_parse_strict(value)
 
 fn _deserialize_row_v2(data: text) -> [DbValue]?:
@@ -252,7 +289,7 @@ fn _deserialize_row_v2(data: text) -> [DbValue]?:
         val length = _pdb_v2_decimal_length(data.slice(length_start, cursor))
         if length.is_none(): return None
         cursor = cursor + 1
-        val payload_length = length.unwrap()
+        val payload_length = length.unwrap() as i32
         if payload_length > data.byte_len() as i32 - cursor: return None
         val payload = data.slice(cursor, cursor + payload_length)
         cursor = cursor + payload_length
@@ -317,7 +354,7 @@ fn _pdb_v3_row_encoding_is_canonical(data: text) -> bool:
         if length.is_none():
             return false
         cursor = cursor + 1
-        val payload_length = length.unwrap()
+        val payload_length = length.unwrap() as i32
         if payload_length > data.byte_len() as i32 - cursor:
             return false
         val payload = data.slice(cursor, cursor + payload_length)

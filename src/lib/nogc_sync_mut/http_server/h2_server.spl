@@ -563,6 +563,8 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
 
     # Send our SETTINGS frame (server settings: no push, max concurrent 100).
     var server_settings: [H2Setting] = []
+    # HEADER_TABLE_SIZE=0: each header block is decoded with a new table.
+    server_settings.push(H2Setting(identifier: 1, value: 0))
     server_settings.push(H2Setting(identifier: 2, value: 0))   # ENABLE_PUSH=0
     server_settings.push(H2Setting(identifier: 3, value: 100)) # MAX_CONCURRENT=100
     server_settings.push(H2Setting(identifier: 4, value: 65535)) # INITIAL_WINDOW_SIZE
@@ -631,7 +633,8 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
             if stream_id == 0:
                 val _ = _emit_goaway(tcp_stream, session.last_stream_id, 1, "HEADERS on stream 0")
                 break
-            if stream_id > session.last_stream_id:
+            val stream_is_new = stream_id > session.last_stream_id
+            if stream_is_new:
                 session = H2ServerSession(
                     conn: session.conn,
                     streams: session.streams,
@@ -656,6 +659,10 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
             var entry = h2_stream_entry_new(stream_id)
             if entry_opt != nil:
                 entry = entry_opt ?? h2_stream_entry_new(stream_id)
+            elif not stream_is_new:
+                # The stream has ended, or a later one was opened first: never served again.
+                val _ = _emit_rst_stream(tcp_stream, stream_id, 5) # STREAM_CLOSED
+                continue
             elif session.streams.len() >= policy.max_streams:
                 val _ = _emit_rst_stream(tcp_stream, stream_id, 7) # REFUSED_STREAM
                 continue
@@ -754,7 +761,9 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
         # else: unknown frame type — ignore per RFC 9113 §4.1
 
     if session.error != "":
-        val _ = _emit_goaway(tcp_stream, session.last_stream_id, 2, session.error)
+        # COMPRESSION_ERROR (9) or INTERNAL_ERROR (2).
+        val code = if session.error == H2_HEADER_BLOCK_REFUSED: 9 else: 2
+        val _ = _emit_goaway(tcp_stream, session.last_stream_id, code, session.error)
 
     val _ = tcp_stream.close()
 
@@ -762,6 +771,8 @@ fn h2_serve_connection_with_policy(tcp_stream: TcpStream, router: Router, policy
 # header block does not decode).
 fn h2_request_from_hpack_v1(hpack_bytes: [u8], body_bytes: [u8]) -> HttpRequest?:
     _hpack_headers_to_request(hpack_bytes, body_bytes)
+
+val H2_HEADER_BLOCK_REFUSED = "header block does not decode"
 
 # Dispatch a fully-received stream (HEADERS + optional DATA) through the router.
 fn _h2_dispatch_stream(tcp_stream: TcpStream, session: H2ServerSession, stream_id: i64, policy: H2ServerPolicy) -> H2ServerSession:
@@ -772,8 +783,10 @@ fn _h2_dispatch_stream(tcp_stream: TcpStream, session: H2ServerSession, stream_i
 
     val req_opt = _hpack_headers_to_request(entry.recv_hpack.bytes, entry.recv_data.bytes)
     if req_opt == nil:
-        val _ = _emit_rst_stream(tcp_stream, stream_id, 1)  # PROTOCOL_ERROR
-        return session
+        # The client's header table is unknown from here on (RFC 9113 4.3).
+        return H2ServerSession(conn: session.conn, streams: session.streams,
+            last_stream_id: session.last_stream_id, router: session.router,
+            error: H2_HEADER_BLOCK_REFUSED)
     val req = req_opt ?? HttpRequest(
         method: HttpMethod.Get, path: "/", query: "", version: "HTTP/2",
         headers: [], body: "", remote_addr: ""

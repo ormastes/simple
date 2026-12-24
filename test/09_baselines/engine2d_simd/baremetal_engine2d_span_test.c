@@ -17,6 +17,8 @@ typedef struct {
     RuntimeValue *items;
 } RuntimeArray;
 
+/* Only what the kernel heap handed out counts as an array. */
+void *rt_object_alloc(size_t bytes);
 RuntimeValue rt_engine2d_simd_blend_span_u32(
     RuntimeValue dst, int64_t dst_offset, RuntimeValue src,
     int64_t src_offset, int64_t count);
@@ -66,8 +68,10 @@ int main(void) {
         0xff405060u, 0x00506070u, 0xff607080u
     };
     for (int i = 0; i < 6; i++) slots[i] = box(initial[i]);
-    RuntimeArray array = {{2, 0, 0, 0}, 6, 6, slots};
-    RuntimeValue h = handle(&array);
+    RuntimeArray *array = rt_object_alloc(sizeof(RuntimeArray));
+    if (!array) return 90;
+    *array = (RuntimeArray){{2, 0, 0, 0}, 6, 6, slots};
+    RuntimeValue h = handle(array);
 
     uint32_t overlap_expected[6];
     for (int i = 0; i < 6; i++) overlap_expected[i] = initial[i];

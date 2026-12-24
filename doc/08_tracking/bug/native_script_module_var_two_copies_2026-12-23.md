@@ -1,6 +1,6 @@
 # Native: a script's top-level code and its functions use two copies of a module var
 
-Status: VERIFICATION PENDING (fixed in source by `16cc103ecc3` / `edcf277f526`; awaiting rebuilt Stage 2 / RC `native-build` verification).
+Status: CLOSED (2026-12-24): repaired by `16cc103ecc3` and `edcf277f526`; run with an admitted Stage 2, see the row.
 
 ```simple
 var counter = 0

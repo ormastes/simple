@@ -44,3 +44,99 @@ describe "HIR interpreter array.reverse":
     it "reverses a parameter array copy locally without mutating the caller":
         val src = "fn rev_param(xs: [i64]) -> i64:\n    var local = xs\n    local.reverse()\n    local[0] * 100 + local[1] * 10 + local[2]\nfn main() -> i64:\n    var orig = [1, 2, 3]\n    val p = rev_param(orig)\n    orig[0] * 100000 + orig[1] * 10000 + orig[2] * 1000 + p\n"
         expect(array_rev_run(src)).to_equal("int:123321")
+
+val TEMP_DECLS = """
+class Box:
+    items: [i64]
+
+struct Row:
+    items: [i64]
+
+fn fresh() -> [i64]:
+    [3, 1, 2]
+
+fn box() -> Box:
+    Box(items: [3, 1, 2])
+
+fn row() -> Row:
+    Row(items: [3, 1, 2])
+
+fn code(a: [i64]) -> i64:
+    var n = 0
+    for x in a:
+        n = n * 10 + x
+    n
+
+"""
+
+fn temp_code(expr: text) -> text:
+    array_rev_run(TEMP_DECLS + "fn main() -> i64:\n    code({expr})\n")
+
+fn temp_value(expr: text) -> text:
+    array_rev_run(TEMP_DECLS + "fn main() -> i64:\n    {expr}\n")
+
+# interpreter_reverse_on_a_temporary_array_refused_2026-12-24: a value no
+# variable holds has nothing to write back; the call's result is what counts.
+describe "HIR interpreter: a mutating method on a temporary":
+    it "reverses and sorts a literal and a call result":
+        expect(temp_code("[1, 2, 3].reverse()")).to_equal("int:321")
+        expect(temp_code("[3, 1].sort()")).to_equal("int:13")
+        expect(temp_code("fresh().reverse()")).to_equal("int:213")
+        expect(temp_code("fresh().sort()")).to_equal("int:123")
+        expect(temp_code("fresh().sort().reverse()")).to_equal("int:321")
+        expect(temp_code("([1, 2] + [3]).reverse()")).to_equal("int:321")
+
+    it "grows and shrinks a call result":
+        expect(temp_code("fresh().push(9)")).to_equal("int:3129")
+        expect(temp_code("fresh().extend([7, 8])")).to_equal("int:31278")
+        expect(temp_code("fresh().insert(1, 5)")).to_equal("int:3512")
+        expect(temp_code("fresh().clear()")).to_equal("int:0")
+        expect(temp_value("fresh().pop() ?? -1")).to_equal("int:2")
+        expect(temp_value("fresh().remove(0)")).to_equal("int:3")
+
+    it "uses a field of a returned class and of a returned struct":
+        expect(temp_code("box().items.reverse()")).to_equal("int:213")
+        expect(temp_code("row().items.reverse()")).to_equal("int:213")
+        expect(temp_code("row().items.push(9)")).to_equal("int:3129")
+
+    it "still writes back to an element, a field and an object a call hands out":
+        expect(temp_value("var xs = [[1, 2], [3, 4]]\n    xs[0].reverse()\n    code(xs[0])")).to_equal("int:21")
+        expect(temp_value("var r = row()\n    r.items.reverse()\n    code(r.items)")).to_equal("int:213")
+        val held = "class Keeper:\n    box: Box\n\n    fn held() -> Box:\n        self.box\n\n"
+        val src = TEMP_DECLS + held + "fn main() -> i64:\n    val k = Keeper(box: box())\n    k.held().items.push(4)\n    code(k.box.items)\n"
+        expect(array_rev_run(src)).to_equal("int:3124")
+
+    it "still refuses a receiver that may be an existing array without a name":
+        # The write would be lost silently; native code refuses the `if` form too.
+        expect(temp_code("(if true: fresh() else: [1]).reverse()")).to_equal("err:mutating method on a non-variable receiver")
+
+    it "leaves a list that a call hands out unchanged, as a variable bound to it does":
+        # Arrays are values here. Native code and the seed change the held list in
+        # both forms: native_returned_array_param_aliases_caller_2026-12-23.
+        val decls = TEMP_DECLS + "class Shelf:\n    items: [i64]\n\n    fn all() -> [i64]:\n        self.items\n\nvar HELD: [i64] = [3, 1, 2]\n\nfn held() -> [i64]:\n    HELD\n\nfn main() -> i64:\n"
+        val end = "    code(HELD) * 1000 + code(s.items)\n"
+        val shelf = "    val s = Shelf(items: [3, 1, 2])\n"
+        for change in ["push(9)", "reverse()", "sort()"]:
+            expect(array_rev_run(decls + shelf + "    held().{change}\n    s.all().{change}\n" + end)).to_equal("int:312312")
+            expect(array_rev_run(decls + shelf + "    var a = held()\n    a.{change}\n    var b = s.all()\n    b.{change}\n" + end)).to_equal("int:312312")
+
+    it "stores through a list that a method hands back":
+        # `a.push(2)` is `a` itself, so the next call changes `a` again.
+        val wanted = [("a.push(2).push(3)", 2123), ("a.reverse().push(3)", 123), ("a.push(3).sort().reverse()", 321), ("a.insert(0, 5).push(3)", 5213), ("a.extend([4]).push(3)", 2143)]
+        for (chain, code) in wanted:
+            expect(temp_value("var a = [2, 1]\n    {chain}\n    code(a)")).to_equal("int:{code}")
+        expect(temp_value("var r = row()\n    r.items.push(2).push(3)\n    code(r.items)")).to_equal("int:31223")
+        expect(temp_value("val b = box()\n    b.items.sort().push(4)\n    code(b.items)")).to_equal("int:1234")
+
+    it "stores through unwrap and expect":
+        expect(temp_value("var o: [i64]? = Some([1])\n    o.expect(\"none\").push(2)\n    code(o!)")).to_equal("int:12")
+        expect(temp_value("var o: Row? = Some(row())\n    o.expect(\"none\").items.push(2)\n    code(o!.items)")).to_equal("int:3122")
+        expect(temp_value("var o: Row? = Some(row())\n    o.unwrap().items[0] = 7\n    code(o!.items)")).to_equal("int:712")
+
+    it "still refuses an element accessor":
+        expect(temp_value("var g = [[1], [2]]\n    g.at(0).push(9)\n    code(g[0])")).to_start_with("err:")
+
+    it "uses the result of a chain that starts at a temporary":
+        expect(temp_code("fresh().push(9).reverse()")).to_equal("int:9213")
+        expect(temp_code("[2, 1].sort().push(3)")).to_equal("int:123")
+

@@ -1,4 +1,5 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.frontend.core.unit_constraint.{unit_constraint_find}
 use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol}
 use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_ledger_child, mir_symbol_write_ledger_adopt}
@@ -8367,11 +8368,11 @@ impl MirLowering:
                                 return self.lower_expr(expression)
                             val errors_before = self.errors.len()
                             val slot = self.declared_field_type_in_current_table(owner, field_index, expected)
-                            if self.errors.len() != errors_before: return None
+                            if self.fatal_errors_since_v1(errors_before): return None
                             # Reuse exact element/length validation and native
                             # array construction; do not relabel a lowered i64[].
                             val result = self.lower_declared_enum_payload_expression(slot, expression)
-                            if self.errors.len() != errors_before: return None
+                            if self.fatal_errors_since_v1(errors_before): return None
                             return result
                         case _: ()
                 case HirTypeKind.Bool:
@@ -8552,7 +8553,6 @@ impl MirLowering:
         # (`r.origin.y`) resolve the inner field against the right struct
         # instead of silently defaulting to index 0.
         var field_type_names: [text] = []
-        var declared_field_type_names: [text] = []
         # Generic struct (BUG-IT-6): remember, per CONSTRUCTED INSTANCE, the
         # MIR type each type-param field actually holds, so `p.a` on a
         # `Pair<text, i64>` reads a str and `p.b` an i64 instead of a
@@ -8801,7 +8801,7 @@ impl MirLowering:
                     {}
                 v_opt = self.adapt_erased_typeparam_callable_local_v1(chosen, declared_slot)
                 if not v_opt.?:
-                    v_opt = Some(self.lower_expr_for_slot(chosen, declared_slot))
+                    v_opt = Some(self.lower_declared_value_v1(chosen, declared_slot))
                 if construct_bindings.len() > 0:
                     val _restored_construct_cb_bindings = erased_callback_hir_bindings_swap_v1(prev_construct_cb_bindings)
             else:
@@ -8814,7 +8814,7 @@ impl MirLowering:
                 # reported with its exact span (e.g. lower_struct_array_initializer_v1
                 # returns nil after "enum payload array element type mismatch").
                 # Only report when nothing explained it, and always with a span.
-                if self.errors.len() == field_errors_before:
+                if not self.fatal_errors_since_v1(field_errors_before):
                     self.error_fatal("unsupported struct field initializer (cannot lower to a value)", Some(chosen.span))
                 ops = ops.push(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64())))
                 field_type_names.push("")
@@ -8884,7 +8884,7 @@ impl MirLowering:
                             v = field_word
                     if field_hir_types[fi].kind == HirTypeKind.Any:
                         v = self.tag_any_field_value_v1(v)
-                    v = self.list_of_typed_array_v1(v, Some(field_hir_types[fi])) ?? v
+                    v = self.list_of_typed_array_v1(chosen.kind, v, Some(field_hir_types[fi])) ?? v
                     if erased_owner_state == 1:
                         match field_hir_types[fi].kind:
                             case HirTypeKind.TypeParam(tp_name, _):
@@ -8920,15 +8920,8 @@ impl MirLowering:
                         owned_field_names.push(want)
                         self.consume_temp_object_mark_v1(v.id)
                 ops = ops.push(field_operand)
-                # A field declared as a bare `T` has no struct type of its own:
-                # the name of one instance's argument (`Box(v: P(..))`) made the
-                # erased methods of every `Box` copy the field as a `P`, which
-                # crashed `Box(v: 5).get()`.
-                # Bug: native_generic_struct_getter_int_field_zero_2026-12-23
                 val arg_struct = self.struct_value_syms.get(v.id)
-                val field_is_bare_param = fi < field_hir_types.len() and self.hir_type_is_bare_type_param(field_hir_types[fi])
                 field_type_names.push(arg_struct ?? "")
-                declared_field_type_names.push(if field_is_bare_param: "" else: arg_struct ?? "")
                 # The instance's field type is the value's own type, not the
                 # tagged word it is stored as.
                 instance_field_types.push(unboxed_field_type ?? (self.local_mir_type_of(v) ?? MirType.i64()))
@@ -8936,6 +8929,18 @@ impl MirLowering:
             fi = fi + 1
         # Only record a non-trivial map (at least one nested struct field), and
         # only when a prior construction has not already recorded richer info.
+        # Built from field_type_names, which has one entry per declared field: a
+        # second list filled only for the supplied fields moved every later
+        # name up by one, and an omitted field took its neighbour's class.
+        # Bug: ctor_omitted_field_takes_other_argument_class_2026-12-24
+        var declared_field_type_names: [text] = []
+        # A field declared as a bare `T` has no struct type of its own: the name
+        # of one instance's argument (`Box(v: P(..))`) made the erased methods
+        # of every `Box` copy the field as a `P`, which crashed `Box(v: 5).get()`.
+        # Bug: native_generic_struct_getter_int_field_zero_2026-12-23
+        for di in 0..field_type_names.len():
+            val is_bare_param = di < field_hir_types.len() and self.hir_type_is_bare_type_param(field_hir_types[di])
+            declared_field_type_names.push(if is_bare_param: "" else: field_type_names[di])
         if not self.struct_field_type_name.has(struct_name):
             self.struct_field_type_name[struct_name] = declared_field_type_names
         else:
@@ -11808,6 +11813,11 @@ impl MirLowering:
                 # the lifted body under an empty module id and loses the
                 # self-owner filter in external layout resolution.
                 lw.current_module_id = self.current_module_id
+                # The walk over the parent's body went into its lambdas too.
+                lw.accessor_tests_body = self.accessor_tests_body
+                lw.accessor_tests_result = self.accessor_tests_result
+                lw.accessor_tests_known = self.accessor_tests_known
+                lw.accessor_tested_syms = self.accessor_tested_syms
                 # A generic call in the body asks for the same record clones.
                 lw.lower_emit_fn_values = self.lower_emit_fn_values
                 lw.generic_spec_active = self.generic_spec_active
@@ -12092,13 +12102,13 @@ impl MirLowering:
                             lw.remember_local_hir_type(argument_local.id, param_hir, 0, 0)
                         else:
                             var param_ann = params[qi].type_
-                            if qi < param_records.len() and param_records[qi] == "u64":
-                                # The caller passes an element of a `[u64]`.
+                            if qi < param_records.len() and (param_records[qi] == "u64" or param_records[qi] == "text"):
+                                # The caller passes an element of a `[u64]` or `[text]`.
                                 val untyped = match param_ann.kind:
                                     case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
                                     case _: false
                                 if untyped:
-                                    param_ann = HirType(kind: HirTypeKind.Int(64, false), span: params[qi].span)
+                                    param_ann = HirType(kind: if param_records[qi] == "text": HirTypeKind.Str else: HirTypeKind.Int(64, false), span: params[qi].span)
                             if param_ann != None:
                                 match param_ann.kind:
                                     case HirTypeKind.Infer(_, _): ()
@@ -12116,7 +12126,7 @@ impl MirLowering:
                                         lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
                         # The caller proved the record this parameter receives
                         # (an array-HOF element, `array_hof_element_record_owner`).
-                        if qi < param_records.len() and param_records[qi] != "" and param_records[qi] != "u64" and not lw.struct_value_syms.contains(argument_local.id):
+                        if qi < param_records.len() and param_records[qi] != "" and param_records[qi] != "u64" and param_records[qi] != "text" and not lw.struct_value_syms.contains(argument_local.id):
                             lw.struct_value_syms[argument_local.id] = param_records[qi]
                         lw.bind_local(psym, argument_local)
                     qi = qi + 1
@@ -13583,7 +13593,7 @@ impl MirLowering:
                                     # never lend its layout, so use the
                                     # name-keyed return-shape registry.
                                     var sr_shape: text = bootstrap_fn_ret_shape_lookup(source_name) ?? ""
-                                    if sr_shape == "":
+                                    if sr_shape == "" or sr_shape == "__runtime_array__":
                                         sr_shape = bootstrap_fn_ret_shape_lookup(resolved_name) ?? ""
                                     if sr_shape != "" and sr_shape != "__runtime_array__":
                                         self.provider_layout_demand_v1(sr_shape)
