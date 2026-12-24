@@ -46,6 +46,7 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap);
 int scanf(const char *fmt, ...);
 int fscanf(FILE *stream, const char *fmt, ...);
 int sscanf(const char *str, const char *fmt, ...);
+int vsscanf(const char *str, const char *fmt, va_list ap);
 
 /* Character / string I/O */
 int   puts(const char *s);
@@ -85,6 +86,7 @@ void   funlockfile(FILE *stream);
 /* File management */
 int  remove(const char *path);
 int  rename(const char *oldpath, const char *newpath);
+int  renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
 FILE *tmpfile(void);
 char *tmpnam(char *s);
 

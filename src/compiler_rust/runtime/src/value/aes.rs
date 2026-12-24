@@ -6,7 +6,7 @@
 //! uses the ARM AES path when available, and `RISC-V` RVV or unsupported hosts
 //! fall back to the scalar implementation.
 
-use super::collections::{rt_array_get, rt_array_len, rt_array_new, rt_array_push};
+use super::collections::{rt_array_len, rt_array_new, rt_array_push, runtime_byte_array_to_vec};
 use super::core::RuntimeValue;
 use simple_simd::{active_simd_tier, SimdTier};
 
@@ -48,23 +48,6 @@ const INV_SBOX: [u8; 256] = [
 
 fn empty_runtime_array() -> RuntimeValue {
     rt_array_new(0)
-}
-
-fn runtime_array_to_bytes(value: RuntimeValue) -> Option<Vec<u8>> {
-    let len = rt_array_len(value);
-    if len < 0 {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(len as usize);
-    for index in 0..len {
-        let raw = rt_array_get(value, index).as_int();
-        if !(0..=255).contains(&raw) {
-            return None;
-        }
-        out.push(raw as u8);
-    }
-    Some(out)
 }
 
 fn runtime_array_from_bytes(bytes: &[u8]) -> RuntimeValue {
@@ -456,10 +439,10 @@ pub extern "C" fn rt_aes_encrypt_block_with_expanded(
     expanded_key: RuntimeValue,
     num_rounds: i64,
 ) -> RuntimeValue {
-    let Some(block_bytes) = runtime_array_to_bytes(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
         return empty_runtime_array();
     };
-    let Some(expanded_bytes) = runtime_array_to_bytes(expanded_key) else {
+    let Some(expanded_bytes) = runtime_byte_array_to_vec(expanded_key) else {
         return empty_runtime_array();
     };
     let Some(output) = encrypt_block_with_expanded_bytes(&block_bytes, &expanded_bytes, num_rounds) else {
@@ -474,10 +457,10 @@ pub extern "C" fn rt_aes_decrypt_block_with_expanded(
     expanded_key: RuntimeValue,
     num_rounds: i64,
 ) -> RuntimeValue {
-    let Some(block_bytes) = runtime_array_to_bytes(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
         return empty_runtime_array();
     };
-    let Some(expanded_bytes) = runtime_array_to_bytes(expanded_key) else {
+    let Some(expanded_bytes) = runtime_byte_array_to_vec(expanded_key) else {
         return empty_runtime_array();
     };
     let Some(output) = decrypt_block_with_expanded_bytes(&block_bytes, &expanded_bytes, num_rounds) else {
@@ -598,10 +581,10 @@ pub fn aes128_decrypt_one_block(key: &[u8], block: &[u8]) -> Option<[u8; AES_BLO
 
 #[no_mangle]
 pub extern "C" fn rt_aes128_encrypt_block_into(key: RuntimeValue, block: RuntimeValue, out: RuntimeValue) -> i64 {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return 1;
     };
-    let Some(block_bytes) = runtime_array_to_bytes(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
         return 1;
     };
     let Some(cipher) = aes128_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -631,10 +614,10 @@ pub extern "C" fn rt_aes128_encrypt_block_into(key: RuntimeValue, block: Runtime
 // ----------------------------------------------------------------------------
 #[no_mangle]
 pub unsafe extern "C" fn rt_aes128_encrypt_block_pure(key: RuntimeValue, block: RuntimeValue) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return empty_runtime_array();
     };
-    let Some(block_bytes) = runtime_array_to_bytes(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
         return empty_runtime_array();
     };
     let Some(cipher) = aes128_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -650,10 +633,10 @@ pub unsafe extern "C" fn rt_aes128_encrypt_block_pure(key: RuntimeValue, block: 
 // ----------------------------------------------------------------------------
 #[no_mangle]
 pub unsafe extern "C" fn rt_aes128_decrypt_block_pure(key: RuntimeValue, block: RuntimeValue) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return empty_runtime_array();
     };
-    let Some(block_bytes) = runtime_array_to_bytes(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
         return empty_runtime_array();
     };
     let Some(plain) = aes128_decrypt_one_block(&key_bytes, &block_bytes) else {
@@ -804,16 +787,16 @@ pub unsafe extern "C" fn rt_tls13_aes128_gcm_encrypt(
     plaintext: RuntimeValue,
     aad: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_array_to_bytes(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
         return empty_runtime_array();
     };
-    let Some(pt_bytes) = runtime_array_to_bytes(plaintext) else {
+    let Some(pt_bytes) = runtime_byte_array_to_vec(plaintext) else {
         return empty_runtime_array();
     };
-    let Some(aad_bytes) = runtime_array_to_bytes(aad) else {
+    let Some(aad_bytes) = runtime_byte_array_to_vec(aad) else {
         return empty_runtime_array();
     };
     let Some(result) = aes128_gcm_encrypt_bytes(&key_bytes, &nonce_bytes, &pt_bytes, &aad_bytes) else {
@@ -991,10 +974,10 @@ pub unsafe extern "C" fn rt_aes256_encrypt_block_into(
     block: RuntimeValue,
     out: RuntimeValue,
 ) -> i64 {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return 1;
     };
-    let Some(block_bytes) = runtime_array_to_bytes(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
         return 1;
     };
     let Some(cipher) = aes256_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -1019,10 +1002,10 @@ pub unsafe extern "C" fn rt_aes256_encrypt_block_into(
 // ----------------------------------------------------------------------------
 #[no_mangle]
 pub unsafe extern "C" fn rt_aes256_encrypt_block_pure(key: RuntimeValue, block: RuntimeValue) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return empty_runtime_array();
     };
-    let Some(block_bytes) = runtime_array_to_bytes(block) else {
+    let Some(block_bytes) = runtime_byte_array_to_vec(block) else {
         return empty_runtime_array();
     };
     let Some(cipher) = aes256_encrypt_one_block(&key_bytes, &block_bytes) else {
@@ -1103,16 +1086,16 @@ pub unsafe extern "C" fn rt_tls13_aes256_gcm_encrypt(
     plaintext: RuntimeValue,
     aad: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_array_to_bytes(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
         return empty_runtime_array();
     };
-    let Some(pt_bytes) = runtime_array_to_bytes(plaintext) else {
+    let Some(pt_bytes) = runtime_byte_array_to_vec(plaintext) else {
         return empty_runtime_array();
     };
-    let Some(aad_bytes) = runtime_array_to_bytes(aad) else {
+    let Some(aad_bytes) = runtime_byte_array_to_vec(aad) else {
         return empty_runtime_array();
     };
     let Some(result) = aes256_gcm_encrypt_bytes(&key_bytes, &nonce_bytes, &pt_bytes, &aad_bytes) else {
@@ -1281,19 +1264,19 @@ pub unsafe extern "C" fn rt_tls13_aes128_gcm_decrypt(
     aad: RuntimeValue,
     tag: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_array_to_bytes(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
         return empty_runtime_array();
     };
-    let Some(ct_bytes) = runtime_array_to_bytes(ciphertext) else {
+    let Some(ct_bytes) = runtime_byte_array_to_vec(ciphertext) else {
         return empty_runtime_array();
     };
-    let Some(aad_bytes) = runtime_array_to_bytes(aad) else {
+    let Some(aad_bytes) = runtime_byte_array_to_vec(aad) else {
         return empty_runtime_array();
     };
-    let Some(tag_bytes) = runtime_array_to_bytes(tag) else {
+    let Some(tag_bytes) = runtime_byte_array_to_vec(tag) else {
         return empty_runtime_array();
     };
     let outcome = aes128_gcm_decrypt_bytes(&key_bytes, &nonce_bytes, &ct_bytes, &aad_bytes, &tag_bytes);
@@ -1308,19 +1291,19 @@ pub unsafe extern "C" fn rt_tls13_aes256_gcm_decrypt(
     aad: RuntimeValue,
     tag: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return empty_runtime_array();
     };
-    let Some(nonce_bytes) = runtime_array_to_bytes(nonce) else {
+    let Some(nonce_bytes) = runtime_byte_array_to_vec(nonce) else {
         return empty_runtime_array();
     };
-    let Some(ct_bytes) = runtime_array_to_bytes(ciphertext) else {
+    let Some(ct_bytes) = runtime_byte_array_to_vec(ciphertext) else {
         return empty_runtime_array();
     };
-    let Some(aad_bytes) = runtime_array_to_bytes(aad) else {
+    let Some(aad_bytes) = runtime_byte_array_to_vec(aad) else {
         return empty_runtime_array();
     };
-    let Some(tag_bytes) = runtime_array_to_bytes(tag) else {
+    let Some(tag_bytes) = runtime_byte_array_to_vec(tag) else {
         return empty_runtime_array();
     };
     let outcome = aes256_gcm_decrypt_bytes(&key_bytes, &nonce_bytes, &ct_bytes, &aad_bytes, &tag_bytes);
@@ -1343,13 +1326,13 @@ pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet_v2(
     seq: i64,
     packet: RuntimeValue,
 ) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
+    let Some(key_bytes) = runtime_byte_array_to_vec(key) else {
         return runtime_array_from_bytes(&[0x00]);
     };
-    let Some(iv_bytes) = runtime_array_to_bytes(iv) else {
+    let Some(iv_bytes) = runtime_byte_array_to_vec(iv) else {
         return runtime_array_from_bytes(&[0x00]);
     };
-    let Some(packet_bytes) = runtime_array_to_bytes(packet) else {
+    let Some(packet_bytes) = runtime_byte_array_to_vec(packet) else {
         return runtime_array_from_bytes(&[0x00]);
     };
     match ssh_aes256_gcm_decrypt_packet_outcome(&key_bytes, &iv_bytes, seq, &packet_bytes) {
@@ -1507,6 +1490,104 @@ mod tests {
                 assert_eq!(dec.to_vec(), plaintext, "decrypt tier {tier:?} rounds {rounds}");
             }
         }
+    }
+
+    /// The reader the AES entry points used before `runtime_byte_array_to_vec`.
+    fn former_reader(value: RuntimeValue) -> Option<Vec<u8>> {
+        let len = rt_array_len(value);
+        if len < 0 {
+            return None;
+        }
+        (0..len)
+            .map(|i| u8::try_from(rt_array_get(value, i).as_int()).ok())
+            .collect()
+    }
+
+    #[test]
+    fn byte_reader_keeps_the_former_answers_for_rust_arrays() {
+        use crate::value::collections::{
+            rt_array_new, rt_array_new_with_cap_u64, rt_array_push, rt_byte_array_new, rt_string_new,
+            runtime_byte_array_to_vec,
+        };
+        let int = RuntimeValue::from_int;
+        let text = unsafe { rt_string_new(b"x".as_ptr(), 1) };
+        let layouts: [fn() -> RuntimeValue; 3] = [
+            || rt_array_new(4),
+            || rt_byte_array_new(4),
+            || rt_array_new_with_cap_u64(4),
+        ];
+        for new in layouts {
+            for items in [&[][..], &[0, 7, 0x47, 255]] {
+                let array = new();
+                for item in items {
+                    assert!(rt_array_push(array, int(*item)));
+                }
+                let want: Vec<u8> = items.iter().map(|i| *i as u8).collect();
+                assert_eq!(former_reader(array), Some(want.clone()));
+                assert_eq!(runtime_byte_array_to_vec(array), Some(want));
+            }
+        }
+        for value in [RuntimeValue::NIL, text, int(1 << 20)] {
+            assert_eq!(runtime_byte_array_to_vec(value), former_reader(value));
+        }
+        for bad in [int(256), int(-1), text, RuntimeValue::from_float(0.0)] {
+            let array = rt_array_new(1);
+            assert!(rt_array_push(array, bad));
+            assert_eq!(former_reader(array), None);
+            assert_eq!(runtime_byte_array_to_vec(array), None);
+        }
+        // The difference: these elements were read as a byte, and are refused.
+        for (element, byte) in [
+            (RuntimeValue::NIL, 0),
+            (RuntimeValue::TRUE, 1),
+            (RuntimeValue::FALSE, 2),
+        ] {
+            let array = rt_array_new(1);
+            assert!(rt_array_push(array, element));
+            assert_eq!(former_reader(array), Some(vec![byte]));
+            assert_eq!(runtime_byte_array_to_vec(array), None);
+        }
+    }
+
+    #[test]
+    fn gcm_entry_points_match_test_case_4_and_refuse_a_non_byte_element() {
+        use crate::value::collections::{rt_array_new, rt_array_push, rt_byte_array_new, runtime_byte_array_to_vec};
+        let nonce = decode_hex("cafebabefacedbaddecaf888");
+        let aad = decode_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let plain = decode_hex(concat!(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72",
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+        ));
+        let key = decode_hex("feffe9928665731c6d6a8f9467308308");
+        let cipher = decode_hex(concat!(
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e",
+            "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+        ));
+        let tag = decode_hex("5bc94fbc3221a5db94fae95ae7121a47");
+        for new in [rt_array_new, rt_byte_array_new] {
+            let array = |bytes: &[u8]| {
+                let array = new(bytes.len() as u64);
+                for byte in bytes {
+                    assert!(rt_array_push(array, RuntimeValue::from_int(i64::from(*byte))));
+                }
+                array
+            };
+            let (k, n, p, a) = (array(&key), array(&nonce), array(&plain), array(&aad));
+            let sealed = unsafe { super::rt_tls13_aes128_gcm_encrypt(k, n, p, a) };
+            assert_eq!(
+                runtime_byte_array_to_vec(sealed),
+                Some([&cipher[..], &tag[..]].concat())
+            );
+        }
+        let boxed = |bytes: &[u8]| runtime_array_from_bytes(bytes);
+        let bad = rt_array_new(16);
+        for _ in 0..15 {
+            assert!(rt_array_push(bad, RuntimeValue::from_int(1)));
+        }
+        assert!(rt_array_push(bad, RuntimeValue::NIL));
+        let refused = unsafe { super::rt_tls13_aes128_gcm_encrypt(bad, boxed(&nonce), boxed(&plain), boxed(&aad)) };
+        assert_eq!(rt_array_len(refused), 0);
+        assert_eq!(super::rt_aes128_encrypt_block_into(bad, boxed(&key), boxed(&key)), 1);
     }
 
     #[test]

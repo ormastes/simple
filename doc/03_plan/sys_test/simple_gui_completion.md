@@ -78,7 +78,7 @@ In addition to unit/system SSpec gates, GUI and hosted UI parity against Chrome 
   ```
 - **SPipe system test gate:**
   ```sh
-  SIMPLE_LIB=src bin/simple test test/03_system/app/simple_web/feature/chrome_vs_simple_web_layout_compare_spec.spl --mode=interpreter --memory-limit=1G
+  SIMPLE_LIB=src bin/simple test test/03_system/app/simple_web/feature/chrome_vs_simple_web_layout_compare_spec.spl --mode=interpreter
   ```
 
 ---
