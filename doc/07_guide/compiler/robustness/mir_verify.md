@@ -79,6 +79,24 @@ so no line is not a zero), add up unique lines (`sort -u`), and match the code w
 the space after it: `W-RECORD-ALIAS ` is the certain cases only.
 `SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
 
+### `W-PARAM-WRITE-NO-MUT`: a write through a parameter without `mut`
+
+Printed after HIR, not by the MIR verifier, but under the same limit. One line per
+form, parameter, function, called function and place:
+`src/a.spl: [W-PARAM-WRITE-NO-MUT] (push) parameter `xs` of `f` is changed without `mut`: ... (line 12, col 5)`.
+Forms: `element`, `field`, `compound`, `push`, `push_result`, `method`, `me_call`,
+`pass_mut` (handed to a `mut` parameter) and `pass_on` (handed to a parameter without
+`mut` that the called function writes). It fails no build. The rule is in
+`doc/05_design/compiler/memory/when_a_list_or_record_is_copied.md`.
+
+A run prints the first 10 lines over all modules, then how many are left out;
+`SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` raises that. For a count use `SIMPLE_HIR_CACHE=0`
+and one worker: a worker knows only the functions of its own modules, and a module
+loaded as an interface has no bodies to look at. Not reported: class objects, own
+values (`var own = p`, loop and `if val` names, `p.unwrap()`), lambdas, writes after
+`p = ...` at the outermost level, and what is not known: a field whose type is a type
+parameter, a method the compiler did not resolve, a function value.
+
 `W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
 elements are of different kinds. A later release refuses them (decision 37):
 
