@@ -27,7 +27,7 @@ there, so a nil and a `None` in the same declared place answer differently.
 
 True:
 - `test/fixtures/compiler/array_accessor_absent/full.spl` with `full.txt` ("stored nil 9 true", "empty 9 true"),
-  run by `array_accessor_absent_native_spec.spl`: PR 20467, not on this branch.
+  run by `array_accessor_absent_native_spec.spl`: PR 20467, now on release/1.0.0.
 - `test/01_unit/bugs/seed_empty_accessor_binding_spec.spl` with `test/fixtures/compiler/seed_group2/empty_accessor/tested.spl`
   ("i64 none 9 true"), for the seed.
 - `test/01_unit/compiler/mir/option_none_literal_presence_spec.spl`: its header states that native `opt == nil`
