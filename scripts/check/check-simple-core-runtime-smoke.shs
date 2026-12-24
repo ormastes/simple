@@ -463,11 +463,25 @@ build_archive_part() {
 if "$SIMPLE_BINARY" native-build --help 2>/dev/null | grep -q -- '--emit-archive'; then
     rm -rf "$CORE_ARCHIVE_PART_DIR"
     mkdir -p "$CORE_ARCHIVE_PART_DIR/objects"
+    # Read here so that a failing helper ends the gate and never allows a skip.
+    core_os=$(host_os) || exit 2
+    core_arch=$(host_arch) || exit 2
+    core_host="$core_os-$core_arch"
     for core_entry in "$CORE_SOURCE_DIR"/*.spl; do
         part_name="$(basename "$core_entry" .spl)"
         part_archive="$CORE_ARCHIVE_PART_DIR/$part_name.a"
         part_log="$CORE_ARCHIVE_PART_DIR/$part_name.log"
-        if ! build_archive_part "$core_entry" "$part_archive" >"$part_log" 2>&1 ||
+        part_built=1
+        build_archive_part "$core_entry" "$part_archive" >"$part_log" 2>&1 || part_built=0
+        # Files wholly under these two guards have no code on any other host.
+        # On linux aarch64 itself an empty part stays an error. SIMPLE_HOST_OS and SIMPLE_HOST_ARCH override the host.
+        if [ "$part_built" = 0 ] && [ "$core_host" != linux-aarch64 ] &&
+           grep -q '^@when(os="linux"):' "$core_entry" && grep -q '^@when(arch="aarch64"):' "$core_entry" &&
+           grep -q 'error: native-build produced no code-bearing MIR modules' "$part_log"; then
+            echo "simple_core_archive_part_skipped=$part_name reason=linux_aarch64_only"
+            continue
+        fi
+        if [ "$part_built" = 0 ] ||
            grep -q 'FAILED FILES' "$part_log" ||
            [ ! -f "$part_archive" ]; then
             echo "simple_core_archive_complete=false"
