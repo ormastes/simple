@@ -3,11 +3,23 @@ Native arithmetic wraps and reads past the end give 0, so a length near 2^32,
 2^63 or 2^64 must be refused, not turned into a small one."""
 
 use std.spec
-use std.common.net.http_core.{body_decision, content_length_from_text, hex_chunk_size}
+use std.common.net.http_core.{body_decision, chunked_body_end_scan, content_length_from_text, decode_chunked_bounded, hex_chunk_size}
+use std.concurrent.channel.{channel_new}
 use std.http.h2.hpack_primitives.{HpackIntResult, HpackStringResult, hpack_decode_int, hpack_decode_string}
 use std.http.ws.ws_parser.{ws_parse_frame}
+use std.common.hpack.decoder.{hpack_decode, hpack_decoder_new}
+use std.gc_async_mut.http.ws.ws_parser.{ws_parse_frame as gc_ws_parse_frame}
+use std.nogc_sync_mut.http.ws.ws_parser.{ws_parse_frame as sync_ws_parse_frame}
+use std.nogc_async_mut.io.quic.h3_stream.{QpackCodec}
+use std.nogc_sync_mut.http.h3.qpack_decoder.{QpackIntResult, qpack_decode_prefixed_int}
+use std.http_server.connection.{Connection}
+use std.http_server.handler.{HandlerRegistry}
 use std.http_server.parser.{HttpRequestParser}
 use std.http_server.range.{parse_range_header}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{default_server_config}
+use std.http_server.worker_owner.{Worker}
 use std.nogc_sync_mut.http_server.parser.{parse_request}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 
@@ -58,6 +70,28 @@ fn hpack_text_refused(values: [i64]) -> bool:
         case HpackStringResult.Ok(_): false
         case HpackStringResult.Err(_): true
 
+# String lengths a client may send with a 7-bit prefix, each before two bytes "bc".
+# Ten continuation bytes: 2 only after the sum wraps an i64 (a wrapped negative
+# length sent the decoder back to read the same field for ever).
+val LENGTH_WRAPS_TO_2 = [127, 131, 255, 255, 255, 255, 255, 255, 255, 255, 1, 98, 99]
+# 2^63 - 1: fits, but not after the offset is added.
+val LENGTH_I64_MAX = [127, 128, 255, 255, 255, 255, 255, 255, 255, 127, 98, 99]
+
+fn header_block(values: [i64]) -> text:
+    match hpack_decode(bytes(values), hpack_decoder_new(4096)):
+        case Ok(pair): "{pair.0[0].name}={pair.0[0].value}"
+        case Err(_): "refused"
+
+fn qpack_block(values: [i64]) -> text:
+    match QpackCodec.create().decode_headers(bytes(values)):
+        case Ok(headers): "{headers[0].0}={headers[0].1}"
+        case Err(_): "refused"
+
+fn qpack_int_refused(values: [i64]) -> bool:
+    match qpack_decode_prefixed_int(bytes(values), 0, 7):
+        case QpackIntResult.Ok(_): false
+        case QpackIntResult.Err(_): true
+
 describe "lengths from the wire":
     it "refuses a Content-Length that does not fit":
         expect(content_length_from_text("2147483647")).to_equal(2147483647)
@@ -71,6 +105,46 @@ describe "lengths from the wire":
         expect(hex_chunk_size("ff")).to_equal(255)
         for size in ["100000000", "100000005", "7fffffffffffffff", "ffffffffffffffff", "10000000000000005"]:
             expect(hex_chunk_size(size)).to_equal(-1)
+
+    it "takes a chunk size up to 2^27 and refuses every longer one":
+        # 80000000 read as -2147483648, 800000000 as 0 (the last chunk) and 800000005 as 5.
+        for size in ["8000001", "9000000", "fffffff", "10000000", "7fffffff", "80000000", "80000001", "ffffffff",
+            "800000000", "800000005", "80000000a", "8000000000", "00800000000"]:
+            expect("{size}: {hex_chunk_size(size)}").to_equal("{size}: -1")
+        expect(hex_chunk_size("7ffffff")).to_equal(134217727)
+        expect(hex_chunk_size("8000000")).to_equal(134217728)
+        expect(hex_chunk_size("0")).to_equal(0)
+        expect(hex_chunk_size("000000000000000000000000000000")).to_equal(0)
+        expect(hex_chunk_size("0000000000000000000000000000005")).to_equal(5)
+        expect(hex_chunk_size("00000000008000000")).to_equal(134217728)
+
+    it "does not take a chunk size that is too large for the end of the body":
+        expect(chunked_body_end_scan("800000000\r\n\r\n")).to_equal(-2)
+        expect(chunked_body_end_scan("800000005\r\nhello\r\n0\r\n\r\n")).to_equal(-2)
+        expect(decode_chunked_bounded("800000000\r\n\r\n", 1000).0).to_start_with("400")
+        expect(decode_chunked_bounded("800000005\r\nhello\r\n0\r\n\r\n", 1000).0).to_start_with("400")
+
+    it "answers such a chunk with 400 and closes, without the request behind it":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:18974"
+        match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
+            Err(_): expect("worker").to_equal("created")
+            Ok(created):
+                var worker = created
+                match TcpStream.connect(config.listen_addr):
+                    Err(_): expect("client").to_equal("connected")
+                    Ok(client):
+                        val fd = client.fd
+                        for chunk in ["800000000\r\n\r\n", "800000005\r\nhello\r\n0\r\n\r\n", "80000000\r\n\r\n"]:
+                            worker.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
+                            val wire = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}GET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+                            worker.handle_recv(fd, wire, wire.bytes(), 0)
+                            val answer = worker.connections[fd].get_response_bytes()
+                            expect("{chunk}: {answer}").to_start_with("{chunk}: HTTP/1.1 400 ")
+                            expect(answer.split("HTTP/1.1 ").len()).to_equal(2)
+                            worker.handle_send_complete(fd, 0)
+                            expect(worker.connections.contains_key(fd)).to_equal(false)
+                worker.abort_start()
 
     it "does not wrap a range bound":
         expect(first_range("bytes=18446744073709551621-")).to_equal((-1, -1))
@@ -86,10 +160,24 @@ describe "lengths from the wire":
         expect(hpack_text_refused([5, 97, 98])).to_equal(true)
         expect(hpack_text_refused([2, 97, 98])).to_equal(false)
 
+    it "refuses an HTTP/2 header string whose length wraps":
+        expect(header_block([0, 1, 97, 2, 98, 99])).to_equal("a=bc")
+        expect(header_block([0, 1, 97] + LENGTH_WRAPS_TO_2)).to_equal("refused")
+
+    it "refuses an HTTP/2 header string whose end wraps":
+        expect(header_block([0, 1, 97] + LENGTH_I64_MAX)).to_equal("refused")
+
+    it "refuses an HTTP/3 header string whose length wraps":
+        expect(qpack_block([0, 0, 32, 1, 97, 2, 98, 99])).to_equal("a=bc")
+        expect(qpack_block([0, 0, 32, 1, 97] + LENGTH_WRAPS_TO_2)).to_equal("refused")
+        expect(qpack_int_refused(LENGTH_I64_MAX)).to_equal(true)
+
     it "treats a WebSocket frame shorter than its length as incomplete":
         for length in [[0, 0, 0, 1, 0, 0, 0, 0], [127, 255, 255, 255, 255, 255, 255, 255], [255, 255, 255, 255, 255, 255, 255, 255]]:
             val frame = ws_parse_frame(bytes([130, 127] + length + [97, 98]), 0)
             expect(frame.is_none()).to_equal(true)
+            expect(sync_ws_parse_frame(bytes([130, 127] + length + [97, 98]), 0).is_none()).to_equal(true)
+            expect(gc_ws_parse_frame(bytes([130, 127] + length + [97, 98]), 0).is_none()).to_equal(true)
 
     it "refuses ambiguous framing in the asynchronous server":
         for fields in AMBIGUOUS:
