@@ -169,6 +169,17 @@ describe "array accessors in a place of type T (self-hosted interpreter)":
     it "keeps an option that is tested or asked for":
         expect(answers(OPTION)).to_equal(wanted(OPTION))
 
+fn shared_text(name: text) -> text:
+    """What `all()` of a fixture gives that the native spec runs too."""
+    val source = file_read("test/fixtures/compiler/array_accessor_absent/" + name + ".spl") + "\nfn main() -> text: all()\n"
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parse_full_frontend(source, name + ".spl", name, Logger(level: 0)))
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
 val ABSENT_OPERAND: [PlaceCase] = [
     PlaceCase(name: "text +", body: "    val t: text? = None\n    t + \"!\"", shown: "error: unwrap called on None"),
     PlaceCase(name: "+ text", body: "    val t: text? = None\n    \"a\" + t", shown: "error: unwrap called on None"),
@@ -182,17 +193,33 @@ val ABSENT_OPERAND: [PlaceCase] = [
 
 describe "an option as an operand (self-hosted interpreter)":
     it "is read as its `T`, as in native code":
-        val source = file_read("test/fixtures/compiler/array_accessor_absent/operands.spl") + "\nfn main() -> text: all()\n"
-        var lowering = HirLowering.with_filename("operands.spl")
-        val hir = lowering.lower_module(parse_full_frontend(source, "operands.spl", "operands", Logger(level: 0)))
-        var backend = InterpreterBackendImpl.new()
-        val shown = match backend.interpret_hir_module(hir):
-            case Ok(BackendResult.Value(Value.String(s))): s
-            case Ok(_): "no text"
-            case Err(e): "error: " + e.message
-        expect(shown).to_equal(file_read("test/fixtures/compiler/array_accessor_absent/operands.txt"))
+        expect(shared_text("operands")).to_equal(file_read("test/fixtures/compiler/array_accessor_absent/operands.txt"))
     it "stops when it is absent":
         expect(answers(ABSENT_OPERAND)).to_equal(wanted(ABSENT_OPERAND))
+
+val NIL_TESTS: [PlaceCase] = [
+    PlaceCase(name: "absent == nil", body: "    val e: [i64] = []\n    yes(e.last() == nil) + yes(nil == e.min()) + yes(e.max() != nil)", shown: "110"),
+    PlaceCase(name: "present == nil", body: "    val e = [0]\n    yes(e.last() == nil) + yes(nil == e.min()) + yes(e.max() != nil)", shown: "001"),
+    PlaceCase(name: "a present option of None", body: "    val none: i64? = None\n    val o: Option<i64?> = Some(none)\n    yes(o == nil) + yes(nil == o) + yes(o != nil) + yes(o.is_some())", shown: "0011")]
+
+val MINMAX_STOPS: [PlaceCase] = [
+    PlaceCase(name: "binding", body: "    val e: [i64] = []\n    val p = e.min()\n    \"\{p\}\"", shown: "error: panic: min on empty array"),
+    PlaceCase(name: "typed", body: "    val e: [i64] = []\n    val p: i64 = e.max()\n    \"\{p\}\"", shown: "error: panic: max on empty array"),
+    PlaceCase(name: "operand", body: "    val e: [u8] = []\n    \"\{e.min() * 2\}\"", shown: "error: min on empty array"),
+    PlaceCase(name: "cast", body: "    val e: [i64] = []\n    \"\{e.max() as f64\}\"", shown: "error: max on empty array"),
+    PlaceCase(name: "receiver", body: "    val e: [f64] = []\n    \"\{e.min().floor()\}\"", shown: "error: min on empty array"),
+    PlaceCase(name: "text", body: "    val e: [text] = []\n    e.max() + \"!\"", shown: "error: max on empty array"),
+    PlaceCase(name: "bool", body: "    val b = [true, false]\n    yes(b.min() == true)", shown: "error: array.min() over an element type without an order (integer, float and text elements have one); write the loop")]
+
+describe "min and max (self-hosted interpreter)":
+    it "are a `T?` like first and last (decision 45), as in native code":
+        expect(shared_text("minmax")).to_equal(file_read("test/fixtures/compiler/array_accessor_absent/minmax.txt"))
+    it "are absent in a comparison with nil, `Some(None)` is not":
+        expect(answers(NIL_TESTS)).to_equal(wanted(NIL_TESTS))
+    it "stop on an empty array where the element is read":
+        expect(answers(MINMAX_STOPS)).to_equal(wanted(MINMAX_STOPS))
+    it "give their element to a method, as first and last do":
+        expect(shared_text("receivers")).to_equal(file_read("test/fixtures/compiler/array_accessor_absent/receivers.txt"))
 
 describe "an option at a place declared with a plain type (self-hosted interpreter)":
     it "opens in an annotated binding and in a return, and stops on None":

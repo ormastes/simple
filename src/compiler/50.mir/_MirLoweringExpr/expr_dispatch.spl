@@ -1,5 +1,6 @@
 use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.types.units.unit_ops.{unit_op_is_unit}
 use compiler.frontend.core.unit_constraint.{unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
@@ -8732,7 +8733,7 @@ impl MirLowering:
 
     me lower_cast_or_convert(operand: HirExpr, target: HirType, span: Span, conversion_call: bool) -> LocalId:
         """Lower casts, extracting a runtime enum's resolved discriminant."""
-        var operand_local = self.lower_expr(operand)
+        var operand_local = if self.is_plain_accessor_place_v1(target): self.lower_plain_operand_v1(operand) else: self.lower_expr(operand)
         self.emit_unit_range_check_v1(operand_local, target)
         # `e as Trait`: a trait object is two words (data, vtable); a raw
         # scalar cast of it drops the trait type and the next method call
@@ -11862,7 +11863,7 @@ impl MirLowering:
                     var operand_local = if is_logical_not:
                         self.lower_cond_operand(operand)
                     else:
-                        self.lower_expr(operand)
+                        self.lower_plain_operand_v1(operand)
                     self.object_temp_suppress = saved_temp_suppress
                     # `-idt(n)` / `~idt(n)`: the operand is the tagged result of
                     # a generic call that bound `T` to a scalar; negate the
@@ -11936,9 +11937,13 @@ impl MirLowering:
                 # calls retain their MethodResolution, while unresolved static
                 # calls use lower_method_call's conservative unique-symbol
                 # recovery until HIR carries explicit scalar owner metadata.
+                # `xs.min().floor()`: a method of the element (decision 21).
+                val element_site = if hir_option_method_name_v1(method): "" else: array_accessor_site_of_v1(receiver)
+                if element_site != "": self.accessor_plain_sites[element_site] = true
                 val method_result = self.lower_method_call(
                     receiver, method, args, resolution,
                     "", -1, expr.bracket_slice)
+                if element_site != "": self.accessor_plain_sites.remove(element_site)
                 if self.object_lend_expected.len() > 0:
                     self.confirm_object_method_lends_v1(receiver, args, resolution)
                 val final_method_result = self.finish_erased_generic_method_call_v1(

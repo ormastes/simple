@@ -230,6 +230,9 @@ The same value as an operand (`o + 1`, `o < 3`, `o += 1`, `d.get(k) + "x"`) is r
 `val w = xs.last()` is the element already, so `w + 1` does not warn; into a `list` without an element type goes the
 element, and an empty array stops at the binding.
 
+`xs.min()` and `xs.max()` follow the same rule: `?? d`, `.?` and `if val` work, an untested binding, an operand or
+a method of the element (`xs.min().floor()`) stops with "min on empty array". The elements are integers, floats or texts.
+
 ## A dictionary key is never absent
 
 An absent value has no entry in a `Dict<K, V>`: not one of its own, and not "not found" either. A key of static type
