@@ -19,10 +19,9 @@ interpreter. Native code converts the element for all of them since the repair o
 21, rule 2: the operand of a cast is a checked place. One result on every lane means
 that the interpreter has to open the option here, and to stop only when it is absent.
 
-Seen in the same review, also interpreter only:
+Seen in the same review, also interpreter only, with rows of their own:
 
-- `x as bool` keeps the number: 0, 3 and 7 print as `0 7 3`, native gives a bool.
-  A function declared `-> bool` that returns such a value stops with "its result is
-  of another kind".
-- The cast of an absent `pop` to `bool` prints `nil`; native stops.
-- The largest `u64` cast to `f64` gives -1.0.
+- `x as bool` keeps the number, and an absent `pop` as `bool` prints `nil`:
+  `interp_cast_to_bool_keeps_the_number_2026-12-24`.
+- The largest `u64` cast to `f64` gives -1.0:
+  `selfhosted_interp_u64_above_i63_prints_and_floats_signed_2026-12-23`.

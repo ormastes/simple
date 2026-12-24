@@ -1,5 +1,7 @@
 # A `[u8]` read outside the array gives 0 in native code
 
+**Status:** OPEN (P1)
+
 `xs[i]` with `i >= xs.len()` on a `[u8]` gives 0 in native code. Every other
 element type stops there, and so do the interpreters for `[u8]`.
 
