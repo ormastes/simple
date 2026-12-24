@@ -178,6 +178,17 @@ fn hir_type_is_known_v1(type_: HirType) -> bool:
         case HirTypeKind.Infer(_, _): false
         case _: true
 
+fn plain_place_symbol_v1(e: HirExpr) -> i64:
+    match e.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id
+        case _: -1
+
+fn grows_place_v1(e: HirExpr, place: i64) -> bool:
+    match e.kind:
+        case HirExprKind.MethodCall(receiver, method, _, _):
+            (method == "push" or method == "append") and plain_place_symbol_v1(receiver) == place
+        case _: false
+
 impl HirLowering:
     # Check the unprojected source: Some(Result) is optional, while a Result
     # itself is not a presence carrier. Keep the existing kind-only transport.
@@ -2194,9 +2205,19 @@ impl HirLowering:
             return HirStmtKind.Expr(rhs)
         if receiver_copy_write_is_bare_self_assign(lhs, self.immutable_receiver_symbol_id):
             self.warning(receiver_copy_write_self_assign_warning(), span)
+        self.warn_replaced_mut_parameter_v1(lhs, hir_op.is_some(), rhs, span)
         # Preserve the optional operator through the declared optional slot:
         # absence means a plain write; presence means a compound assignment.
         HirStmtKind.Assign(self.narrow_typed_assign_target(lhs), hir_op, rhs)
+
+    me warn_replaced_mut_parameter_v1(lhs: HirExpr, compound: bool, rhs: HirExpr, span: Span):
+        val place = plain_place_symbol_v1(lhs)
+        if self.mut_parameter_symbols.contains_key(place):
+            # `r += [v]`, `r = r.push(v)`: the caller's list itself grows.
+            if self.mut_parameter_symbols[place] and (compound or grows_place_v1(rhs, place)): return
+            var name = ""
+            if val declared = self.symbols.get_symbol_raw(place): name = declared.name
+            self.warning("[W-MUT-PARAM-REPLACE] `{name} = ...` replaces a `mut` parameter, and the caller does not see it in compiled code: return the value and assign it at the call (line {span.line}, col {span.col})", span)
 
     # True only for the parser's encoded `val/var (a, b) = ...` statement
     # shape. Keep the marker test identical to lower_hir_stmt_multi: the flat
