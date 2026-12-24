@@ -4394,7 +4394,7 @@ pub fn load_module_with_imports_for_target(
     Ok(module)
 }
 
-/// Emit import-binding markers for the ROOT module's own `use` statements.
+/// Emit import-binding markers for the ROOT module's own `use` and re-export statements.
 ///
 /// `strip_flattened_import_nodes` emits markers only while flattening
 /// *imported* modules; the entry module's `use state.{values}` never got one,
@@ -4406,6 +4406,7 @@ pub fn load_module_with_imports_for_target(
 /// importer key.
 fn append_root_import_binding_markers(module: &mut Module, path: &Path) {
     let mut markers = Vec::new();
+    let mut reexports = Vec::new();
     for item in &module.items {
         match item {
             Node::UseStmt(use_stmt) => {
@@ -4426,10 +4427,45 @@ fn append_root_import_binding_markers(module: &mut Module, path: &Path) {
                     append_flattened_import_binding_markers(&mut markers, &temp_use, path, "<entry>", false);
                 }
             }
+            // `export use m.{f}` / `pub use` / `export f from m` make `f` visible
+            // in the entry file itself, as they do in an imported module.
+            // Recorded first, so that a `use` of the same name still wins.
+            // Bug: entry_file_reexported_name_not_visible_to_own_calls_2026-12-24
+            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                let reexport_as_use = UseStmt {
+                    span: export_use.span,
+                    path: export_use.path.clone(),
+                    target: export_use.target.clone(),
+                    is_type_only: false,
+                    is_lazy: false,
+                    attributes: export_use.attributes.clone(),
+                };
+                append_flattened_import_binding_markers(&mut reexports, &reexport_as_use, path, "<entry>", true);
+            }
             _ => {}
         }
     }
-    module.items.splice(0..0, markers);
+    // Two re-exports of one name from different modules: record neither, so that
+    // a call of the name stays an error instead of taking the last one.
+    // ponytail: compares module files; following facades to one definition
+    // needs the owner bindings that HIR lowering collects later.
+    let mut sources: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    for marker in &reexports {
+        if let Some((local, owner, symbol)) = reexport_marker_source(marker) {
+            sources.entry(local).or_default().insert((owner, symbol));
+        }
+    }
+    reexports.retain(|marker| {
+        reexport_marker_source(marker).is_none_or(|(local, ..)| local == "*" || sources[&local].len() == 1)
+    });
+    module.items.splice(0..0, reexports.into_iter().chain(markers));
+}
+
+/// `(local name, source module, source name)` of an import-binding marker.
+fn reexport_marker_source(marker: &Node) -> Option<(String, String, String)> {
+    let Node::Const(marker) = marker else { return None };
+    let (_, local, owner, symbol) = crate::interpreter::decode_import_binding_marker(&marker.name)?;
+    Some((local.to_string(), owner.to_string(), symbol.to_string()))
 }
 
 /// Diagnostic: warn when two or more co-compiled top-level functions share a
