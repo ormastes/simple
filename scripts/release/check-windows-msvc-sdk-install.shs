@@ -66,15 +66,15 @@ ok() { _pass=$((_pass + 1)); echo "  ok   $1"; }
 bad() { _fails="$_fails $1"; echo "  FAIL $1${2:+: $2}"; }
 die_error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
 
-is_windows_host() {
-    case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
-    return 1
-}
+# host.shs: beside this script's tree, else the repo root it is run from (a
+# copy of this script outside the tree).
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || die_error "cannot resolve the script directory"
+host_lib="$script_dir/../lib/host.shs"
+[ -f "$host_lib" ] || host_lib=./scripts/lib/host.shs
+[ -f "$host_lib" ] || die_error "scripts/lib/host.shs not found; run from the repo root"
+. "$host_lib"
 
-sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-    else shasum -a 256 "$1" | cut -d' ' -f1; fi
-}
+is_windows_host() { [ "$(host_os 2>/dev/null)" = windows ]; }
 
 readobj_cmd() {
     if [ -n "${SDK_CHECK_READOBJ:-}" ]; then echo "$SDK_CHECK_READOBJ"; return 0; fi
@@ -119,8 +119,8 @@ check_static() {
     if [ ! -f "$_side" ]; then bad spk-sha256 "missing sidecar $_side"
     else
         _want=$(head -1 "$_side" | tr -d '\r' | cut -d' ' -f1 | tr 'A-F' 'a-f')
-        _got=$(sha256_of "$_spk")
-        if [ "$_want" = "$_got" ]; then ok spk-sha256; else bad spk-sha256 "sidecar $_want, archive $_got"; fi
+        _got=$(host_sha256_file "$_spk")
+        if [ -n "$_got" ] && [ "$_want" = "$_got" ]; then ok spk-sha256; else bad spk-sha256 "sidecar $_want, archive $_got"; fi
     fi
     mkdir -p "$_work/extract"
     _tar=tar
@@ -145,7 +145,7 @@ check_static() {
     check_pe spm "$SDK_ROOT/bin/spm.exe"
 }
 
-win_path() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
+win_path() { host_path_native "$1" m 2>/dev/null || echo "$1"; }
 
 # check_exec <label> <bin-dir> : PATH-only resolution + --version
 check_exec() {
@@ -170,7 +170,7 @@ check_install() {
     _rc=$?
     if [ "$_rc" -ne 0 ]; then bad install-exit "spm sdk install exit $_rc: $(tail -1 "$_out")"; return; fi
     ok install-exit
-    _bin_win=$(cygpath -w "$_inst/bin" 2>/dev/null || echo "$_inst/bin")
+    _bin_win=$(host_path_native "$_inst/bin" w 2>/dev/null || echo "$_inst/bin")
     if grep -F 'PowerShell (this session): $env:Path = ' "$_out" | grep -qiF "$_bin_win"; then
         ok install-path-hint
     else
@@ -188,7 +188,7 @@ check_install() {
 check_msi() {
     _t="$2/msi"
     mkdir -p "$_t"
-    MSYS2_ARG_CONV_EXCL='*' msiexec.exe /a "$(cygpath -w "$1")" /qn "TARGETDIR=$(cygpath -w "$_t")"
+    MSYS2_ARG_CONV_EXCL='*' msiexec.exe /a "$(host_path_native "$1" w)" /qn "TARGETDIR=$(host_path_native "$_t" w)"
     _rc=$?
     if [ "$_rc" -ne 0 ]; then bad msi-extract "msiexec /a exit $_rc"; return; fi
     ok msi-extract
@@ -197,7 +197,8 @@ check_msi() {
     check_pe msi-simple "${_s:-$_t/missing/simple.exe}"
     check_pe msi-spm "${_p:-$_t/missing/spm.exe}"
     if [ -n "$SDK_ROOT" ] && [ -n "$_s" ]; then
-        if [ "$(sha256_of "$_s")" = "$(sha256_of "$SDK_ROOT/bin/simple.exe")" ]; then ok msi-matches-spk; else bad msi-matches-spk "simple.exe differs"; fi
+        _msi_sha=$(host_sha256_file "$_s")
+        if [ -n "$_msi_sha" ] && [ "$_msi_sha" = "$(host_sha256_file "$SDK_ROOT/bin/simple.exe")" ]; then ok msi-matches-spk; else bad msi-matches-spk "simple.exe differs"; fi
     fi
 }
 
@@ -236,7 +237,7 @@ EOF
             for _dll in $5; do printf '  Name: %s\n' "$_dll"; done > "$_d/bin/$_x.exe.imports"
         done
         (cd "$_st/$1/stage" && tar -czf "$_st/$1/sdk.spk" "simple-sdk-0.0.0-$2")
-        printf '%s  sdk.spk\n' "$(sha256_of "$_st/$1/sdk.spk")" > "$_st/$1/sdk.spk.sha256"
+        printf '%s  sdk.spk\n' "$(host_sha256_file "$_st/$1/sdk.spk")" > "$_st/$1/sdk.spk.sha256"
     }
     # expect_case <name> <want-exit> <want-text>
     expect_case() {

@@ -39,12 +39,13 @@ root_mount_state() {
          }' "$1"
 }
 
-wsl_q() { WSL_UTF8=1 MSYS_NO_PATHCONV=1 "$WSL_EXE" "$@" 2>&1 | tr -d '\000\r'; }
-
 check_distro() {
     _d=$1; _work=$2
     command -v "$WSL_EXE" >/dev/null 2>&1 || die_error "$WSL_EXE not found"
-    _list=$(wsl_q -l -q) || die_error "wsl -l -q failed: $(printf '%s' "$_list" | head -1)"
+    WSL_UTF8=1 MSYS_NO_PATHCONV=1 "$WSL_EXE" -l -q > "$_work/list" 2>&1
+    _rc=$?
+    _list=$(tr -d '\000\r' < "$_work/list")
+    [ "$_rc" -eq 0 ] || die_error "wsl -l -q failed: $(printf '%s' "$_list" | head -1)"
     printf '%s\n' "$_list" | awk -v d="$_d" '{ sub(/^[* ]+/, ""); sub(/[[:space:]]+$/, "") } tolower($0) == tolower(d) { f = 1 } END { exit !f }' ||
         die_error "WSL distro '$_d' is not registered on this host"
     WSL_UTF8=1 MSYS_NO_PATHCONV=1 "$WSL_EXE" -d "$_d" -u root --exec cat /proc/mounts > "$_work/mounts" 2>"$_work/err" ||
@@ -84,10 +85,11 @@ selftest() {
     want parse_last_wins "$(root_mount_state "$_st/m_last")" "ro:ro"
     printf 'proc /proc proc rw 0 0\n' > "$_st/m_none"
     want parse_no_root "$(root_mount_state "$_st/m_none")" none
-    # fake wsl.exe: distro list + mounts from $FAKE_MOUNTS, write probe by $FAKE_PROBE
+    # fake wsl.exe: distro list + mounts from $FAKE_MOUNTS, write probe by $FAKE_PROBE,
+    # list exit status by $FAKE_LIST_RC
     cat > "$_st/wsl" <<'EOF'
 #!/bin/sh
-if [ "$1" = "-l" ]; then printf 'Ubuntu-24.04\nubuntu-p2\n'; exit 0; fi
+if [ "$1" = "-l" ]; then printf 'Ubuntu-24.04\nubuntu-p2\n'; exit "${FAKE_LIST_RC:-0}"; fi
 case "$*" in
     *"cat /proc/mounts"*) cat "$FAKE_MOUNTS" ;;
     *"sh -c"*) exit "$FAKE_PROBE" ;;
@@ -104,10 +106,14 @@ EOF
     run_fake e2e_ro "$_st/m_ro" 0 ubuntu-p2 1 "read-only"
     run_fake e2e_probe_fails "$_st/m_rw" 1 ubuntu-p2 1 "write probe failed"
     run_fake e2e_absent "$_st/m_rw" 0 no-such-distro 2 "not registered"
+    # the list still names the distro, so only the exit status can stop the run
+    FAKE_LIST_RC=1; export FAKE_LIST_RC
+    run_fake e2e_list_fails "$_st/m_rw" 0 ubuntu-p2 2 "wsl -l -q failed"
+    unset FAKE_LIST_RC
     _o=$(WSL_EXE="$_st/no-wsl" sh "$0" 2>&1); _r=$?
     want e2e_no_wsl "$_r" 2
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; exit 1; fi
-    echo "PASS — 10 selftest fixture(s) checked"
+    echo "PASS — 11 selftest fixture(s) checked"
     exit 0
 }
 
