@@ -18,7 +18,7 @@
 
 use compiler.core.ast.{
     STMT_ASSIGN, STMT_COMPOUND_ASSIGN, STMT_VAL_DECL, STMT_VAR_DECL,
-    STMT_LAZY_VAL_DECL, STMT_RETURN, STMT_FOR, STMT_STATIC_FOR, STMT_WHILE,
+    STMT_LAZY_VAL_DECL, STMT_EXPR, STMT_RETURN, STMT_FOR, STMT_STATIC_FOR, STMT_WHILE,
     STMT_BIND, STMT_LABELED_LOOP, DECL_FN,
     stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_name,
     stmt_get_span, stmt_set_expr, stmt_assign_stmt,
@@ -33,10 +33,10 @@ use compiler.core.ast_traversal.{
 use compiler.core.tokens.{TOK_PLUS}
 use compiler.core.types.{TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL, TYPE_ARRAY_ANY, is_array_generic_tag}
 use compiler.frontend.core._AstExpr.nodes.{
-    expr_owner_args, expr_owner_int, expr_owner_left, expr_owner_right, expr_owner_str, expr_owner_tag,
-    EXPR_ARRAY_LIT, EXPR_ASSIGN, EXPR_BINARY, EXPR_CALL, EXPR_COMPOUND_ASSIGN,
-    EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_IDENT, EXPR_INDEX, EXPR_LAMBDA,
-    EXPR_LIST_COMP, EXPR_METHOD_CALL, EXPR_WHILE,
+    expr_owner_args, expr_owner_extra, expr_owner_int, expr_owner_left, expr_owner_right, expr_owner_str, expr_owner_tag,
+    EXPR_ARRAY_LIT, EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_CALL, EXPR_COMPOUND_ASSIGN,
+    EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_IDENT, EXPR_IF, EXPR_INDEX, EXPR_LAMBDA,
+    EXPR_LIST_COMP, EXPR_MATCH, EXPR_METHOD_CALL, EXPR_WHILE,
     expr_array_lit, expr_binary, expr_ident
 }
 
@@ -53,6 +53,7 @@ class SumOwnerScan:
     pos: i64
     loops: [i64]                 # start position of every open loop
     lambdas: i64                 # open lambdas
+    bound: i64                   # open expressions whose value something receives
     origin: Dict<text, ListOwner>  # name -> who holds the list right after its declaration
     declared_by: Dict<text, i64>   # name -> its `var` statement
     listed: Dict<text, bool>     # name -> its declaration shows a list, or nothing scalar
@@ -66,7 +67,7 @@ class SumOwnerScan:
     as_sum: Dict<i64, bool>      # `+=` that must become `x = x + ..`
 
     static fn empty() -> SumOwnerScan:
-        SumOwnerScan(pos: 0, loops: [], lambdas: 0, origin: {}, declared_by: {}, listed: {}, depth: {}, held_from: {},
+        SumOwnerScan(pos: 0, loops: [], lambdas: 0, bound: 0, origin: {}, declared_by: {}, listed: {}, depth: {}, held_from: {},
             sum_nodes: [], sum_names: [], sum_pos: [], sum_repeats: [], in_place: {}, as_sum: {})
 
     me module():
@@ -78,6 +79,7 @@ class SumOwnerScan:
         self.pos = 0
         self.loops = []
         self.lambdas = 0
+        self.bound = 0
         self.origin = {}
         self.declared_by = {}
         self.listed = {}
@@ -180,6 +182,8 @@ class SumOwnerScan:
             if values.len() > 0: self.assign(e, values[0], values[0])
         elif tag == STMT_RETURN and self.lambdas == 0 and e >= 0 and expr_owner_tag(e) == EXPR_IDENT:
             return
+        elif tag == STMT_EXPR:
+            self.result(e)
         elif tag == STMT_FOR or tag == STMT_STATIC_FOR:
             self.walk_over(e, stmt_get_name(s), stmt_get_body(s))
         elif tag == STMT_WHILE or tag == STMT_LABELED_LOOP:
@@ -191,6 +195,25 @@ class SumOwnerScan:
             for child in flat_stmt_child_exprs(s): self.expression(child)
             self.statements(flat_stmt_child_stmts(s))
             self.arms(flat_stmt_child_arms(s))
+
+    me result(e: i64):
+        """The value of a statement is dropped or is the result of the function; neither holds a list for later."""
+        if e < 0: return
+        val tag = expr_owner_tag(e)
+        if self.lambdas > 0 or self.bound > 0:
+            self.expression(e)
+        elif tag == EXPR_IF:
+            self.expression(expr_owner_left(e))
+            self.result(expr_owner_right(e))
+            self.result(expr_owner_extra(e))
+        elif tag == EXPR_MATCH:
+            self.expression(expr_owner_left(e))
+            self.arms(flat_expr_child_arms(e))
+        elif tag == EXPR_BLOCK:
+            self.statements(flat_expr_child_stmts(e))
+            self.result(expr_owner_left(e))
+        elif tag != EXPR_IDENT:
+            self.expression(e)
 
     me open_loop():
         self.pos = self.pos + 1
@@ -225,6 +248,7 @@ class SumOwnerScan:
             self.expression(expr_owner_right(value))
             self.add_sum(node, name)
             return
+        if expr_owner_tag(value) == EXPR_IDENT and expr_owner_str(value) == name: return
         self.expression(value)
         if not sum_is_new_list(value): self.hold(name)
 
@@ -252,13 +276,17 @@ class SumOwnerScan:
             self.place(expr_owner_left(e))
             for arg in expr_owner_args(e): self.expression(arg)
         elif tag == EXPR_FOR:
+            self.bound = self.bound + 1
             self.walk_over(expr_owner_left(e), expr_owner_str(e), flat_expr_child_stmts(e))
+            self.bound = self.bound - 1
         else:
             if tag == EXPR_LAMBDA: self.lambdas = self.lambdas + 1
             if tag == EXPR_WHILE: self.open_loop()
+            self.bound = self.bound + 1
             for child in flat_expr_child_exprs(e): self.expression(child)
             self.statements(flat_expr_child_stmts(e))
             self.arms(flat_expr_child_arms(e))
+            self.bound = self.bound - 1
             if tag == EXPR_WHILE: self.loops.pop()
             if tag == EXPR_LAMBDA: self.lambdas = self.lambdas - 1
 
@@ -270,7 +298,8 @@ fn sum_adds_to(name: text, value: i64) -> bool:
 
 fn sum_adds_literal(node: i64) -> bool:
     """`name + [..]` or `name += [..]`"""
-    val right = expr_owner_right(node)
+    var right = expr_owner_right(node)
+    if right >= 0 and expr_owner_tag(node) == EXPR_ASSIGN: right = expr_owner_right(right)
     right >= 0 and expr_owner_tag(right) == EXPR_ARRAY_LIT
 
 fn sum_is_new_list(e: i64) -> bool:
