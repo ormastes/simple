@@ -264,6 +264,27 @@ fn pw_start(e: HirExpr) -> PwPlace:
         case HirExprKind.Unwrap(base): pw_start(base)
         case _: PwPlace(line: e.span.line, col: e.span.col)
 
+fn pw_statement(s: HirStmt) -> PwPlace:
+    """The place of a statement. One that the compiler built for a `defer` or an
+    `assert` has none of its own (0:0); then that of its first expression."""
+    if s.span.line > 0: return PwPlace(line: s.span.line, col: s.span.col)
+    match s.kind:
+        case HirStmtKind.Expr(e): pw_first(e)
+        case HirStmtKind.Let(_, _, init): pw_first(init)
+        case HirStmtKind.Assign(target, _, _): pw_first(target)
+        case _: PwPlace(line: 0, col: 0)
+
+fn pw_first(e: HirExpr) -> PwPlace:
+    val at = pw_start(e)
+    if at.line > 0: return at
+    for child in hir_children_of_expr(e):
+        match child:
+            case HirNode.Expr(c):
+                val inner = pw_first(c)
+                if inner.line > 0: return inner
+            case _: ()
+    at
+
 class PwWalk:
     module: HirModule
     function: text
@@ -300,7 +321,7 @@ class PwWalk:
                 match e.kind:
                     case HirExprKind.MethodCall(receiver, name, _, _):
                         val to = self.path(receiver)
-                        if name == "push" and to.symbol >= 0 and to.steps.len() == 0 and self.sum_operator(PwPlace(line: s.span.line, col: s.span.col), receiver) == "=": self.live.remove(to.symbol)
+                        if name == "push" and to.symbol >= 0 and to.steps.len() == 0 and self.sum_operator(pw_statement(s), receiver) == "=": self.live.remove(to.symbol)
                     case _: ()
             case _: ()
 
@@ -308,7 +329,7 @@ class PwWalk:
         """sum_owner_scan.spl makes `x = x + v` of `x += v`, and puts `x = x + []`
         before the first sum of a loop: there the right x has the place of the statement itself."""
         match value.kind:
-            case HirExprKind.Binary(_, left, _): pw_start(left).col == s.span.col
+            case HirExprKind.Binary(_, left, _): pw_start(left).col == pw_statement(s).col
             case _: false
 
     me sum_operator(at: PwPlace, receiver: HirExpr) -> text:
@@ -350,7 +371,8 @@ class PwWalk:
         PwPath(symbol: from.symbol, steps: from.steps + [name])
 
     me site(to: PwPath, form: text, at: PwPlace, method: text = "", used: bool = false, callee: text = "", arg: i64 = -1, arg_name: text = ""):
-        if to.symbol < 0: return
+        # Without a line the warning would send the reader nowhere.
+        if to.symbol < 0 or at.line < 1: return
         self.sites.push(PwSite(file: self.module.path, function: self.function, param: self.live[to.symbol],
             root: self.types[to.symbol], steps: to.steps, form: form, method: method, used: used,
             callee: callee, arg: arg, arg_name: arg_name, line: at.line, col: at.col))
@@ -367,7 +389,7 @@ class PwWalk:
                     self.pushed(self.statement_start(pw_start(e)), receiver, args)
                     return
             case _: ()
-        self.expression(e, pw_start(e), used)
+        self.expression(e, pw_first(e), used)
 
     me statement_start(at: PwPlace) -> PwPlace:
         """Of `x = x.push(v)` and `x = x + [v]` only the right x has a place: go back over `x =`."""
@@ -383,7 +405,7 @@ class PwWalk:
         if number < 1 or number > self.lines.len(): "" else: self.lines[number - 1]
 
     me statement(s: HirStmt):
-        val at = PwPlace(line: s.span.line, col: s.span.col)
+        val at = pw_statement(s)
         match s.kind:
             case HirStmtKind.Expr(e):
                 match e.kind:
