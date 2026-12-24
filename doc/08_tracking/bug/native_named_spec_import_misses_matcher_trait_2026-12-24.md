@@ -27,14 +27,14 @@ many fail is not known. Expected to be the same on every platform; only macOS wa
 
 ## Next step
 
-Either let the named import of `expect` bring its matcher trait into scope, or make the error
+Decided below. Asked here first: either let the named import of `expect` bring its matcher trait into scope, or make the error
 name the missing trait. Do not rewrite 3905 files by hand.
 
 ## Cause, traced and reproduced (2026-12-24, Linux aarch64)
 
 The cause inferred above is right, it is general, and the rule behind it is deliberate.
 
-Five-line module `meter.spl`, no `std.spec`:
+Seven-line module `meter.spl`, no `std.spec`:
 
 ```
 pub trait Meter:
@@ -88,15 +88,64 @@ form built without the wrapper, with the same two errors. No recorded native pas
 spec without the wrapper was found.
 
 Counts by text search in `test/`: 6,858 files with `use std.spec.{...}`, 6,419 of them with a
-matcher call (review of PR #20517), 3,905 with exactly the line above.
+matcher call (review of PR #20517), 3,904 `.spl` files with exactly the line above (the 3905 at the
+top also counts `erp_bridge_spec.spl.pre-erp`).
 
-## Open decision (not taken)
+## The question that was open
 
-- **A. The import is required.** Write the rule in the language docs, make the error name the
-  trait and its module, and make the seed ask for it too. Direct `native-build` of a named-form
-  spec keeps failing, with a useful message, unless `std.spec` gets a special case.
-- **B. Importing a function brings the trait impls of its module on builtin types.** The named
-  form then works everywhere. The visibility rule in point 3 has to change, and two modules
-  can then make a method on `i64` ambiguous without naming a trait.
+- **A.** The trait must be imported for its methods on a builtin type to resolve.
+- **B.** Importing a function brings the trait impls of its module on builtin types.
 
-Until this is decided the change in PR #20517 is a workaround.
+Decided 2026-12-24 by the Fable design review: **A**. Its text follows. Step 1 of the order of work
+is done with this change; steps 2 to 5 are open, so this record stays open.
+
+## Decision (2026-12-24): A. A trait method on a builtin type needs the trait imported
+
+**What.** A method that a trait gives to a builtin type (`i64`, `f64`, `bool`, `char`, `text`, unit) resolves only when that trait is bound in the calling module: by name (`use m.{Trait}`), by alias, or by `use m.*`. Importing a function of a module does not bring that module's trait impls. This is what native code does today; it becomes the rule for every lane.
+
+**Why (robust before fast before consistent).**
+
+- Robust. Under B the meaning of `x.doubled()` on an `i64` depends on every module from which the file imports any function. Adding an unrelated import, or a library adding an impl for `i64`, can change which code runs or make a compiling file ambiguous, and the file names no trait that a reader or a tool could look for. Under A a call can only be reached through a name written in the file, and two candidates are an error the user can resolve by choosing an import.
+- The tree already decided this once. `test/fixtures/compiler/scalar_trait_call_receiver/hidden.spl` is exactly case B (a function is imported, its module's trait for `i64` must not apply), `ambiguous.spl` pins the two-trait error, and `primitive_receiver_trait_impl_dispatch_2026-08-07` (P1) hides unimported sibling traits. B reverses a pinned P1 repair.
+- Private names. A trait with package visibility is not a candidate outside its package (`mir_visible_scalar_traits_v1`). Under B its methods would reach modules that are not allowed to name it. Under A what cannot be named cannot be used.
+- Other languages. Rust requires the trait in scope and its error names the trait and the `use` line. Kotlin extension functions, C# extension methods and Scala implicits also need an import. Swift makes extensions visible with the whole module, never with one imported function, and Haskell's global instances are the known source of orphan-instance conflicts. None gives B's rule.
+- Cost. No lookup beyond the names already bound; B needs the impl tables of every module a file imports from.
+- Consistent comes last and is still met: after the work below all lanes answer the same.
+
+**What breaks.**
+
+- `src/`: nothing expected. The compiler, the library and the apps are already built natively under this rule.
+- `test/`: nothing through the test runner. Its native route adds the trait import (`native_framework_wrapper.spl:334`), and the seed runner uses built-in matchers. A spec handed directly to `native-build` with `use std.spec.{describe, it, expect}` keeps failing, now with a message that says what to add. Not measured: other trait methods on builtin receivers in specs that only the seed has run; the warning step below counts them.
+- Under B, by contrast: `hidden.spl` and the P1 rule change meaning, and any two imported modules with a same-named method on a builtin type become ambiguous in files that compile today.
+
+**No special case for `std.spec` in the compiler.** The runner's wrapper stays as it is. The spec guide says: a spec that is built directly imports `use std.spec.*` or names `ExpectScalarMatcher`. PR #20517 is then the intended form, not a workaround.
+
+**Diagnostic wording.** One error with its own code (to be assigned), in place of `unresolved method call: doubled route=runtime-fallback key=::doubled`:
+
+```
+error: no method `doubled` on `i64` in this module
+  note: trait `Meter` of module `meter` gives `i64` a method `doubled`, but `Meter` is not imported here
+  help: add `use meter.{Meter}` (or `use meter.*`)
+```
+
+- Several traits fit: one `note` per trait, in module-name order, and `help: import the one you mean`; never pick one.
+- The trait is not visible from this module (package visibility): `note: trait `Meter` of module `meter` is private to its package`, and no `help` line.
+- No trait fits: the plain "no method" error, without a note.
+- Two imported traits both fit: the existing ambiguity error, which names both traits.
+
+**What each lane changes.**
+
+- Native (MIR): behaviour stays; only the error text changes. The candidates for the note come from the impls of the modules the file imports from; they are used for the message only, never for resolution.
+- Self-hosted interpreter: not measured today. Measure it with the `meter.spl` pair of this record; if it accepts the call, it has to refuse with the same error.
+- Rust seed: accepts the call today. First a counted warning with the same text, then the error once `src/` and `test/` are at zero. The seed's built-in spec matchers are unchanged.
+- Docs: the rule, with the example and the error, in `.claude/rules/language.md` and the language guide; the import line for directly built specs in the spec guide.
+
+**Order of the work.**
+
+1. Docs and this decision on the record.
+2. The native error text, with fixtures: one trait, several traits, a private trait, none. `hidden.spl` and `ambiguous.spl` stay green unchanged.
+3. Measure the self-hosted interpreter; align it if it differs.
+4. Seed warning; count hits in `src/` and `test/`; add the missing imports.
+5. Seed error. Close this row when the `meter.spl` pair gives the same error in all three lanes and the trait-importing form runs in all three.
+
+**Not verified when this was decided.** The self-hosted interpreter's behaviour; the form that imports the trait was not built natively in this record; the number of seed-only call sites that step 4 will find.
