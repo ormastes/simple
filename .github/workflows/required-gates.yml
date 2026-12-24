@@ -217,7 +217,7 @@ jobs:
       # parent checks below before any gate ran. Take the base from GitHub's own
       # merge commit, only when it descends from the event base and is on the
       # target branch. The stale-candidate step at the end still requires it to
-      # be the live release tip.
+      # be the live release tip, or revalidates the merge on the live tip.
       - name: Bind the PR base to the merge commit under test
         id: pr_base
         if: github.event_name == 'pull_request'
@@ -1098,8 +1098,28 @@ jobs:
 
       - name: Exercise concurrent release seal updates
         shell: sh
-        run: timeout 60 sh test/01_unit/scripts/release_seal_race_test.shs
+        run: |
+          timeout 60 sh test/01_unit/scripts/release_seal_race_test.shs
 
+      - name: Selftest the release base revalidator
+        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')
+        shell: sh
+        run: timeout 180 sh scripts/check/release-base-revalidate.shs --selftest
+
+      # A verdict never vouches for a merge result that was not checked. The
+      # gates above judged merge(event base, head). When the release tip is
+      # still that base, the verdict stands. When it moved (jobs wait 25-60
+      # minutes for a runner and a merge lands every few minutes), the merge
+      # on the LIVE tip is built with git merge-tree and the merge-result
+      # gates run on it (conflicts, markers, all seals, todo ids, bug records,
+      # tree size, rewind, traceability, guide links, the range and ref rows
+      # of the local tier, and the fourteen `tree` rows listed by id in the
+      # script, on a private checkout of that merge), at most 2 rounds. The
+      # header of release-base-revalidate.shs names what is NOT re-run: the
+      # other `tree` rows stay judged on merge(event base, head).
+      # The revalidator is read from the event base, so a PR cannot
+      # edit the script that admits it; a base without it keeps the old
+      # behaviour and refuses.
       - name: Refuse a stale release PR merge candidate
         if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')
         shell: sh
@@ -1112,9 +1132,29 @@ jobs:
           # depth-one checkout. A slow job may have outlived its base.
           _checked=$(git cat-file -p "$GITHUB_SHA" | sed -n '/^$/q; /^parent /{s/^parent //;p;q;}')
           git check-ref-format "refs/heads/$RELEASE_REF"
-          _remote=$(git ls-remote --exit-code --refs origin "refs/heads/$RELEASE_REF")
-          _live=$(printf '%s\n' "$_remote" | cut -f1)
-          if [ -z "$_checked" ] || [ "$_checked" != "$EVENT_BASE" ] || [ "$_checked" != "$_live" ]; then
-            echo "Release base changed during validation. Sync the PR and validate the new merge tree."
+          _stale='Release base changed during validation. Sync the PR and validate the new merge tree.'
+          if [ -z "$_checked" ] || [ "$_checked" != "$EVENT_BASE" ]; then
+            echo "$_stale"
             exit 1
           fi
+          _path=scripts/check/release-base-revalidate.shs
+          _entry=$(git ls-tree "$EVENT_BASE" -- "$_path") || { echo "cannot inspect event base $EVENT_BASE"; echo "$_stale"; exit 1; }
+          case "$_entry" in
+            '100644 blob '*|'100755 blob '*)
+              _run=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/release-base-revalidate.XXXXXX")
+              trap 'rm -f "$_run"' EXIT
+              git show "$EVENT_BASE:$_path" > "$_run" && [ -s "$_run" ] ||
+                { echo "cannot read the revalidator of event base $EVENT_BASE"; echo "$_stale"; exit 1; }
+              timeout 300 sh "$_run" --release-ref "$RELEASE_REF" --event-base "$EVENT_BASE" --candidate "$GITHUB_SHA"
+              ;;
+            *)
+              _remote=$(git ls-remote --exit-code --refs origin "refs/heads/$RELEASE_REF")
+              _live=$(printf '%s\n' "$_remote" | cut -f1)
+              if [ "$_checked" != "$_live" ]; then
+                echo "event base $EVENT_BASE has no $_path; the moved base is not revalidated"
+                echo "$_stale"
+                exit 1
+              fi
+              echo "release base unchanged: $_live"
+              ;;
+          esac
