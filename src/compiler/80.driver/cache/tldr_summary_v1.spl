@@ -12,7 +12,7 @@
 # Decl identity = (module_id, stable_symbol_id).
 #
 # Wire form:
-#   tldr-summary-v1.8\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
+#   tldr-summary-v1.9\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
 #   <section records, sorted>
 # `digest` is sha256 over the full rendered section body (struct fields,
 # signatures, variants), NOT interface_digest_of_source (under-captures fields).
@@ -44,18 +44,20 @@ use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_
 use compiler.driver.cache.hash_digest_v1.{digest_v1_of_text}
 use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1,
     module_tldr_sections_render_v1, module_tldr_sections_parse_v1, module_tldr_strip_pub_v1, module_tldr_paren_delta_v1,
-    module_tldr_calls_bare_param_v1, module_tldr_params_end_v1,
+    module_tldr_calls_bare_param_v1, module_tldr_params_end_v1, module_tldr_fn_decl_v1, module_tldr_bare_param_names_v1,
     module_tldr_strip_line_comment_v1,
     module_tldr_scan_triple_state_v1 as _tldr_scan_triple_state_v1}
 use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
 use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 
 
+# v1.9: `calls-bare-param` also for a function behind `pub(package)` or
+# another modifier. A v1.8 summary of such a module lacks the row.
 # v1.8: `calls-bare-param` fallback row.
 # v1.7: recognize `unit Name: T` / `unit Name = A / B` declarations and
 # multi-line trailing-comma `export` lists. Prior v1.6 on-disk summaries
 # regenerate automatically.
-val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.8"
+val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.9"
 
 var _TLDR_FALLBACKS_V1: i64 = 0
 
@@ -207,10 +209,18 @@ fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
     false
 
 # Any function whose importers need module_tldr_calls_bare_param_v1; a summary
-# carries no bodies, so such a module goes to its source.
+# carries no bodies, so such a module goes to its source. The answer is "no"
+# only for a function this scan positively recognises: its body starts on the
+# line after the header, and no body line starts with a call of a bare
+# parameter. Every other form with a bare parameter answers "yes" (a body on
+# the header line, whatever the return type; a contract clause before the
+# call; `mut f`): a wrong "yes" only keeps more source, a wrong "no" lets the
+# stub publish the parameters as `any` while the source route does not.
 fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
     var in_triple = false
     var header = ""
+    var bare: [text] = []
+    var first_line = false
     var depth = 0
     for raw_line in lines:
         val was_in_triple = in_triple
@@ -218,32 +228,36 @@ fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
         val line = module_tldr_strip_line_comment_v1(raw_line).trim()
         if was_in_triple or line == "" or line.starts_with("\"\"\""):
             continue
-        var body = line
+        var header_done = false
         if depth > 0:
             header = header + " " + line
             depth = depth + module_tldr_paren_delta_v1(line)
             if depth > 0: continue
-            body = ""
+            header_done = true
         else:
-            val decl = module_tldr_strip_pub_v1(line)
-            if decl.starts_with("fn ") or decl.starts_with("me ") or decl.starts_with("static fn ") or decl.starts_with("static me "):
-                header = line
+            val decl = module_tldr_fn_decl_v1(line)
+            if decl.starts_with("fn ") or decl.starts_with("me "):
+                header = decl
                 depth = module_tldr_paren_delta_v1(line)
                 if depth > 0: continue
-                body = ""
-        if header == "": continue
-        if body == "":
-            # The body may follow the header on its line.
-            val open = header.index_of("(")
-            val tail = if open < 0: "" else: header.substring(module_tldr_params_end_v1(header, open))
-            val colon = tail.index_of(":")
-            if colon < 0:
+                header_done = true
+            elif not raw_line.starts_with(" ") and not raw_line.starts_with("\t"):
                 header = ""
-                continue
-            body = tail.substring(colon + 1).trim()
-            if body == "": continue
-        if module_tldr_calls_bare_param_v1(header, body): return true
-        header = ""
+        if header == "": continue
+        if header_done:
+            bare = module_tldr_bare_param_names_v1(header)
+            val open = header.index_of("(")
+            val tail = if open < 0: "" else: header.substring(module_tldr_params_end_v1(header, open)).trim()
+            if bare.len() == 0 or not tail.contains(":"):
+                header = ""
+            elif not tail.ends_with(":"):
+                return true
+            first_line = true
+            continue
+        if first_line and module_tldr_calls_bare_param_v1(header, line): return true
+        first_line = false
+        for name in bare:
+            if line.starts_with(name + "(") or line.starts_with(name + " ("): return true
     false
 
 # Summary entries ("<kind>|<body>") of one module's own source, sorted.
@@ -505,7 +519,7 @@ pub fn tldr_summary_ensure_v1(root: text, module_id: text, source: text) -> [tex
 # ============================================================================
 
 pub val TLDRP1_MAGIC_V1: text = "TLDRP1"
-pub val TLDRP1_VERSION_V1: i64 = 2  # 2: `calls-bare-param` summary row
+pub val TLDRP1_VERSION_V1: i64 = 3  # 3: tldr-summary-v1.9 rows; 2: `calls-bare-param` summary row
 pub val TLDRP1_LAYOUT_TAG_V1: i64 = 17039877       # 0x01040205
 pub val TLDRP1_HEADER_BYTES_V1: i64 = 64
 pub val TLDRP1_DIR_ENTRY_BYTES_V1: i64 = 48
@@ -1525,7 +1539,7 @@ pub fn tldr_pack_lookup_v1(
             )
     _tldrp_lookup_miss("module-not-found", module_id)
 
-# Render a TLDRP1 lookup into canonical tldr-summary-v1.8 wire text for TldrTableV1 slots.
+# Render a TLDRP1 lookup into canonical tldr-summary-v1.9 wire text for TldrTableV1 slots.
 pub fn tldr_pack_render_module_v1(lookup: TldrPackLookupResultV1) -> text:
     if not lookup.hit:
         return ""
