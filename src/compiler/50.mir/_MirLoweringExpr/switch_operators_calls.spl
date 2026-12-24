@@ -8355,6 +8355,9 @@ impl MirLowering:
                             # variable; the check below knows only its payload.
                             match element.kind:
                                 case HirTypeKind.Optional(_): return self.lower_expr(self.int_slot_value_v1(expression, expected))
+                                # `d: list`: any element is right. With `Any` as the
+                                # context the field was stored as 0, an empty list.
+                                case HirTypeKind.Any: return self.lower_expr_for_slot(expression, expected)
                                 case _: ()
                             # `items: [T]` of a generic struct: the template's
                             # element type is no context (generics are erased;
@@ -8708,6 +8711,8 @@ impl MirLowering:
                                     match field_hir_types[fi].kind:
                                         case HirTypeKind.Optional(_):
                                             default_local = self.ensure_option_handle(default_local, field_hir_types[fi])
+                                        case HirTypeKind.Any:
+                                            default_local = self.tag_any_field_value_v1(default_local)
                                         case _:
                                             ()
                                 val default_operand = if default_moves: mir_operand_move(default_local) else: mir_operand_copy(default_local)
@@ -8877,6 +8882,9 @@ impl MirLowering:
                         if field_word.id != v.id:
                             unboxed_field_type = self.local_mir_type_of(v)
                             v = field_word
+                    if field_hir_types[fi].kind == HirTypeKind.Any:
+                        v = self.tag_any_field_value_v1(v)
+                    v = self.list_of_typed_array_v1(v, Some(field_hir_types[fi])) ?? v
                     if erased_owner_state == 1:
                         match field_hir_types[fi].kind:
                             case HirTypeKind.TypeParam(tp_name, _):
@@ -9350,6 +9358,24 @@ impl MirLowering:
         """Lower a lambda body at its call site with already-lowered args."""
         self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], {})
 
+    me bind_lambda_snapshot_v1(params: [HirParam], body: HirExpr, snap: Dict<i64, LocalId>):
+        """Bind each free variable of a lambda to its copy in `snap`."""
+        # Re-derive the free-variable list instead of iterating
+        # `snap.keys()`: under the seed interpreter dict keys come
+        # back as strings, and bind_local compares ids as i64.
+        var param_syms: [i64] = []
+        for param in params:
+            param_syms = param_syms.push(mir_expr_symbol_id_value(param.symbol))
+        for free_sid in self.collect_free_var_syms(body, param_syms, []):
+            if snap.has(free_sid):
+                # The frozen copy has its own bit; bind_local drops the bit
+                # of a `var`, whose slot it would otherwise share.
+                val snap_local = snap[free_sid]
+                val snap_bit = self.presence_word_bit(snap_local.id)
+                self.bind_local(free_sid, snap_local)
+                if snap_bit >= 0:
+                    self.presence_word_locals[snap_local.id] = snap_bit
+
     me lower_inline_lambda_body_with_locals(
         params: [HirParam],
         body: HirExpr,
@@ -9366,27 +9392,7 @@ impl MirLowering:
         # `snap` is a plain Dict on purpose: unwrapped from a `Dict?`, the seed lost
         # its type and compiled snap.has() as an unrelated class's `has`.
         if snap.len() > 0:
-            # Re-derive the free-variable list instead of iterating
-            # `snap.keys()`: under the seed interpreter dict keys come
-            # back as strings, and bind_local compares ids as i64.
-            var snap_param_syms: [i64] = []
-            var spi = 0
-            while spi < params.len():
-                snap_param_syms = snap_param_syms.push(mir_expr_symbol_id_value(params[spi].symbol))
-                spi = spi + 1
-            val snap_free = self.collect_free_var_syms(body, snap_param_syms, [])
-            var sfi = 0
-            while sfi < snap_free.len():
-                val snap_sid = snap_free[sfi]
-                if snap.has(snap_sid):
-                    # The frozen copy has its own bit; bind_local drops the bit
-                    # of a `var`, whose slot it would otherwise share.
-                    val snap_local = snap[snap_sid]
-                    val snap_bit = self.presence_word_bit(snap_local.id)
-                    self.bind_local(snap_sid, snap_local)
-                    if snap_bit >= 0:
-                        self.presence_word_locals[snap_local.id] = snap_bit
-                sfi = sfi + 1
+            self.bind_lambda_snapshot_v1(params, body, snap)
         var copy_pids: [i64] = []
         var copy_locals: [LocalId] = []
         var copy_layouts: [text] = []
@@ -11784,6 +11790,12 @@ impl MirLowering:
                 # the lifted body under an empty module id and loses the
                 # self-owner filter in external layout resolution.
                 lw.current_module_id = self.current_module_id
+                # A generic call in the body asks for the same record clones.
+                lw.lower_emit_fn_values = self.lower_emit_fn_values
+                lw.generic_spec_active = self.generic_spec_active
+                lw.generic_spec_keys = self.generic_spec_keys
+                lw.generic_spec_fns = self.generic_spec_fns
+                lw.generic_spec_call_names = self.generic_spec_call_names
                 # A lift reads the same admitted declaration interface as its
                 # parent. Keep its builder/local state fresh, but do not erase
                 # return-only authority for calls with untyped parameters.
@@ -12061,18 +12073,32 @@ impl MirLowering:
                                     case _: ()
                             lw.remember_local_hir_type(argument_local.id, param_hir, 0, 0)
                         else:
-                            val param_ann = params[qi].type_
+                            var param_ann = params[qi].type_
+                            if qi < param_records.len() and param_records[qi] == "u64":
+                                # The caller passes an element of a `[u64]`.
+                                val untyped = match param_ann.kind:
+                                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+                                    case _: false
+                                if untyped:
+                                    param_ann = HirType(kind: HirTypeKind.Int(64, false), span: params[qi].span)
                             if param_ann != None:
                                 match param_ann.kind:
                                     case HirTypeKind.Infer(_, _): ()
                                     case HirTypeKind.Str:
                                         lw.mark_tagged_text_local(argument_local.id)
                                         lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
+                                    case HirTypeKind.Int(64, false):
+                                        # The word is passed as I64. Read as I64, 2^64-1
+                                        # is -1 and `x > 7u64` is false for it.
+                                        var u64_builder = lw.builder
+                                        argument_local = u64_builder.emit_cast(mir_operand_copy(argument_local), MirType(kind: MirTypeKind.U64))
+                                        lw.builder = u64_builder
+                                        lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
                                     case _:
                                         lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
                         # The caller proved the record this parameter receives
                         # (an array-HOF element, `array_hof_element_record_owner`).
-                        if qi < param_records.len() and param_records[qi] != "" and not lw.struct_value_syms.contains(argument_local.id):
+                        if qi < param_records.len() and param_records[qi] != "" and param_records[qi] != "u64" and not lw.struct_value_syms.contains(argument_local.id):
                             lw.struct_value_syms[argument_local.id] = param_records[qi]
                         lw.bind_local(psym, argument_local)
                     qi = qi + 1
@@ -12122,7 +12148,8 @@ impl MirLowering:
                         # collection_gaps_2026_11_03 (class 3).
                         val capture_mir_type = self.lookup_local_type(source_local)
                         match capture_mir_type.kind:
-                            case MirTypeKind.Dict(_, _) | MirTypeKind.Array(_, _):
+                            # A captured u64 read as I64 compares signed.
+                            case MirTypeKind.Dict(_, _) | MirTypeKind.Array(_, _) | MirTypeKind.U64:
                                 var collection_builder = lw.builder
                                 collection_builder.set_local_type(loaded_local, capture_mir_type)
                                 lw.builder = collection_builder
@@ -12238,6 +12265,9 @@ impl MirLowering:
                 # A successful nested lift contributes its actual dispatches
                 # in both lanes; failed lifts have already returned above.
                 self.devirtualized_calls = lw.devirtualized_calls
+                self.generic_spec_keys = lw.generic_spec_keys
+                self.generic_spec_fns = lw.generic_spec_fns
+                self.generic_spec_call_names = lw.generic_spec_call_names
                 if self.provider_method_modules.len() > 0:
                     # Rows the lifted body materialized relocated provider
                     # symbols into lw's table; adopt that table and the rows

@@ -42,6 +42,8 @@ Optional:
   --evidence-base <uri>        Base URI for evidence_ref (default: local logs path)
   --source-root <dir>          Repo root for payload safety checker (optional)
   --require-standalone-spm     Require the SDK's SPM to work outside the SDK prefix
+  --without-smf-run            1.0.0-rc.1 only: the SDK ships no simple_smf_run;
+                               Gate 4 then requires a clean refusal of `simple smf-run`
   --selftest                   Run isolated self-tests (positive + negative) and exit
   --help, -h                   Show this help
 EOF
@@ -169,6 +171,7 @@ qualify_archive() {
   _evidence_base=${10:-}
   _source_root=${11:-"$DEFAULT_SOURCE_ROOT"}
   _require_standalone_spm=${12:-0}
+  _without_smf_run=${13:-0}
 
   [ -n "$_archive" ] && [ -n "$_sha_file" ] && [ -n "$_platform" ] && [ -n "$_abi" ] && \
     [ -n "$_source_revision" ] && [ -n "$_producer_digest" ] && [ -n "$_out_dir" ] || {
@@ -184,6 +187,13 @@ qualify_archive() {
     echo "qualify-sdk-install: --producer-digest must be 64-hex" >&2
     exit 2
   }
+
+  if [ "$_without_smf_run" -eq 1 ]; then
+    case "$(basename -- "$_archive")" in
+      simple-sdk-1.0.0-rc.1-*) ;;
+      *) echo "qualify-sdk-install: --without-smf-run is approved for 1.0.0-rc.1 only" >&2; exit 2 ;;
+    esac
+  fi
 
   _archive_sha=$(verify_archive_sha256 "$_archive" "$_sha_file") || exit 1
   _top_dir=$(check_tar_safety "$_archive") || exit 1
@@ -784,7 +794,28 @@ EOF
       _g4_count=$((_g4_count + 1))
 
       # 4c. Load & call packaged/compiled SMF module
-      if in_g4 "$_simple_cmd" compile "$_tmp_work/work/g4/src/hello.spl" -o "$_tmp_work/work/g4/hello.smf" 2>&1 && \
+      if [ "$_without_smf_run" -eq 1 ]; then
+        # Declared absent: not shipped, and refused by name, without a crash.
+        echo "SMF execution NOT QUALIFIED: --without-smf-run"
+        echo "not run" > "$_tmp_work/work/g4/hello.smf"
+        _smf_rc=0
+        _smf_out=$(in_g4 "$_simple_cmd" smf-run "$_tmp_work/work/g4/hello.smf" 2>&1) || _smf_rc=$?
+        printf '%s\n' "$_smf_out"
+        if [ "$(sdn_field "$_prefix/SDK_INVENTORY.sdn" version)" != 1.0.0-rc.1 ]; then
+          echo "FAIL: --without-smf-run, but the SDK inside is not 1.0.0-rc.1"
+          _g4_ok=0
+        elif [ -e "$_prefix/bin/simple_smf_run${_exe}" ]; then
+          echo "FAIL: --without-smf-run, but the SDK contains simple_smf_run"
+          _g4_ok=0
+        elif [ "$_smf_rc" -gt 0 ] && [ "$_smf_rc" -lt 124 ] && \
+             printf '%s\n' "$_smf_out" | grep -Fq "CORE-E-OPTIONAL-TOOL: optional command 'smf-run' is not installed"; then
+          echo "absent smf-run refused (rc=$_smf_rc): PASS"
+          _g4_count=$((_g4_count + 1))
+        else
+          echo "FAIL: absent smf-run was not refused cleanly (rc=$_smf_rc)"
+          _g4_ok=0
+        fi
+      elif in_g4 "$_simple_cmd" compile "$_tmp_work/work/g4/src/hello.spl" -o "$_tmp_work/work/g4/hello.smf" 2>&1 && \
          in_g4 "$_simple_cmd" smf-run "$_tmp_work/work/g4/hello.smf" 2>&1 | grep -Fq 'hello-sdk'; then
         echo "loader smf-run: PASS"
         _g4_count=$((_g4_count + 1))
@@ -802,10 +833,12 @@ EOF
         _g4_count=$((_g4_count + 1))
       fi
     } > "$_g4_log" 2>&1
+    _g4_route="self-hosted-native-and-interp"
+    [ "$_without_smf_run" -eq 0 ] || _g4_route="self-hosted-native-and-interp-without-smf-run"
     _g4_res="fail"
     [ "$_g4_ok" -eq 1 ] && [ "$_g4_count" -ge 4 ] && _g4_res="pass"
     append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "native_interp_loader" \
-      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-native-and-interp" "$_g4_count" "$_g4_res" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "$_g4_route" "$_g4_count" "$_g4_res" \
       "${_evidence_base}/native_interp_loader.log"
 
     # ------------------------------------------------------------------
@@ -989,8 +1022,8 @@ echo "Simple Language v1.0.0-rc.1"
 exit 0
 EOF
   else
-    cat > "$_bms_dir/bin/simple" <<'EOF'
-#!/bin/sh
+    printf '#!/bin/sh\nMOCK_MODE=%s\n' "$_bms_mode" > "$_bms_dir/bin/simple"
+    cat >> "$_bms_dir/bin/simple" <<'EOF'
 cmd=${1:-}
 case "$cmd" in
   --version) echo "Simple Language v1.0.0-rc.77"; exit 0 ;;
@@ -1035,6 +1068,10 @@ case "$cmd" in
   run) echo "hello-sdk"; exit 0 ;;
   -c) echo "hello-sdk"; exit 0 ;;
   smf-run)
+    case "$MOCK_MODE" in
+      nosmf|nosmf_tool) echo "error: CORE-E-OPTIONAL-TOOL: optional command 'smf-run' is not installed" >&2; exit 2 ;;
+      nosmf_crash) kill -SEGV $$ ;;
+    esac
     [ -f "${2:-}" ] && grep -Fq "SMF1:hello-sdk" "${2:-}" && { echo "hello-sdk"; exit 0; }
     echo "smf-run: invalid or missing module: ${2:-}" >&2
     exit 1
@@ -1129,9 +1166,11 @@ exit 0
 EOF
   chmod +x "$_bms_dir/bin/"*
 
-  case "$_bms_mode" in good|no_payload|br_*) _bms_full=1 ;; *) _bms_full=0 ;; esac
+  case "$_bms_mode" in good|no_payload|br_*|nosmf*) _bms_full=1 ;; *) _bms_full=0 ;; esac
   if [ "$_bms_full" = 1 ]; then
-    sh "$SCRIPT_DIR/assemble-sdk-spk.shs" \
+    _bms_tools=
+    [ "$_bms_mode" != nosmf_tool ] || { _bms_tools=$_bms_dir/bin; cp "$_bms_dir/bin/spm" "$_bms_tools/simple_smf_run"; }
+    sh "$SCRIPT_DIR/assemble-sdk-spk.shs" ${_bms_tools:+--tools-dir "$_bms_tools"} \
       --version "$_bms_ver" \
       --platform "$_bms_plat" \
       --phase "4" \
@@ -1280,6 +1319,33 @@ run_selftest() {
       echo "SELFTEST FAIL: ${_br%%:*} build runner failed for another reason" >&2; exit 1; }
   done
   echo "PASS: Gate 3 rejected a crashing program, a repeat without output and a stale output"
+  # --without-smf-run: only an SDK without the tool, only with a clean refusal,
+  # only for 1.0.0-rc.1 (a renamed archive is refused), and never by default.
+  for _sm in "nosmf 1.0.0-rc.1 1 0" "nosmf 1.0.0-rc.1 0 1" "good 1.0.0-rc.1 1 1" "nosmf_crash 1.0.0-rc.1 1 1" "nosmf_tool 1.0.0-rc.1 1 1" \
+    "nosmf 1.0.0 1 2" "nosmf 1.0.0-rc.2 1 2" "nosmf 1.0.0 1 1 renamed"; do
+    # shellcheck disable=SC2086
+    set -- $_sm
+    _d_sm="$_st_tmp/smf_$1_$2_$3_$4"
+    build_mock_sdk_archive "$_d_sm" "$2" "linux-x86_64" "$_sha" "$1"
+    _spk_sm="$_d_sm/pkg_out/simple-sdk-$2-linux-x86_64.spk"
+    if [ "${5:-}" = renamed ]; then
+      _to_sm="$_d_sm/simple-sdk-1.0.0-rc.1-linux-x86_64.spk"
+      cp "$_spk_sm" "$_to_sm"; sed "s/$(basename "$_spk_sm")/$(basename "$_to_sm")/" "${_spk_sm}.sha256" > "${_to_sm}.sha256"
+      _spk_sm=$_to_sm
+    fi
+    _fl_sm=; [ "$3" = 0 ] || _fl_sm=--without-smf-run
+    _rc_sm=0
+    sh "$0" --archive "$_spk_sm" --sha256-file "${_spk_sm}.sha256" --platform linux-x86_64 --abi gnu \
+      --source-revision "$_sha" --producer-digest "$_prod" --require-standalone-spm $_fl_sm --out-dir "$_d_sm/out" >/dev/null 2>&1 || _rc_sm=$?
+    [ "$_rc_sm" -eq "$4" ] || { echo "SELFTEST FAIL: smf-run case '$_sm' exited $_rc_sm" >&2; exit 1; }
+    case $4 in
+      0) grep -Fq 'route: self-hosted-native-and-interp-without-smf-run' "$_d_sm/out/receipts.sdn" ;;
+      1) [ "$(grep -c 'result: fail' "$_d_sm/out/receipts.sdn")" -eq 1 ] && grep -Eq '^FAIL: .*smf[-_]run' "$_d_sm/out/logs/native_interp_loader.log" ;;
+      2) [ ! -e "$_d_sm/out/receipts.sdn" ] ;;
+    esac || { echo "SELFTEST FAIL: smf-run case '$_sm' has the wrong evidence" >&2; exit 1; }
+  done
+  echo "PASS: --without-smf-run accepted only a 1.0.0-rc.1 SDK that refuses smf-run cleanly"
+
   # 2. Negative: corrupt SHA-256 rejected
   printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-sdk-1.0.0-rc.77-linux-x86_64.spk\n' > "$_st_tmp/corrupt.sha256"
   if sh "$0" \
@@ -1336,6 +1402,7 @@ ENVIRONMENT=""
 EVIDENCE_BASE=""
 SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
 REQUIRE_STANDALONE_SPM=0
+WITHOUT_SMF_RUN=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -1363,10 +1430,11 @@ while [ "$#" -gt 0 ]; do
     --source-root) SOURCE_ROOT=${2:?}; shift 2 ;;
     --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
     --require-standalone-spm) REQUIRE_STANDALONE_SPM=1; shift ;;
+    --without-smf-run) WITHOUT_SMF_RUN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "qualify-sdk-install: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 [ -n "$ENVIRONMENT" ] || ENVIRONMENT="${PLATFORM}-clean-prefix"
-qualify_archive "$ARCHIVE" "$SHA256_FILE" "$PLATFORM" "$ABI" "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OUT_DIR" "$VARIANT" "$ENVIRONMENT" "$EVIDENCE_BASE" "$SOURCE_ROOT" "$REQUIRE_STANDALONE_SPM"
+qualify_archive "$ARCHIVE" "$SHA256_FILE" "$PLATFORM" "$ABI" "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OUT_DIR" "$VARIANT" "$ENVIRONMENT" "$EVIDENCE_BASE" "$SOURCE_ROOT" "$REQUIRE_STANDALONE_SPM" "$WITHOUT_SMF_RUN"

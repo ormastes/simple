@@ -22,6 +22,8 @@ tls:
   allow_cleartext: false
 ```
 
+- Outside Linux the server refuses to start: it cannot tell there whether it runs as
+  root, and it has no confined file access to serve files with.
 - The server refuses to run as root. Start it as another user; for port 21 give
   the program the capability `cap_net_bind_service`, or redirect the port.
 - Accounts are read at the start only: after a change restart the server. A
@@ -56,8 +58,19 @@ tls:
   `ftpd-throttle.key` (both 0600). When the key is lost or the table damaged, the
   audit log says so, the old table is kept as `ftpd-throttle.damaged`, and for ten
   minutes all addresses that are not in the table share one login check a second.
-- When the server is stopped, clients without a transfer get 421; a running
-  transfer has 30 s to finish.
+- SIGTERM, SIGINT and the stop file stop the server in order: clients without a transfer get 421; a running
+  transfer has 30 s to finish, so the stop takes at most 30 s. A second signal does nothing.
+- The server refuses to start when the stop file is already there. Keep it in a folder
+  that only its owner can write: who can make the file can stop the server. The check
+  follows links, so the folder must belong to the owner of the server. The server does
+  not remove the file: who made it does, in the unit of a supervisor before the start.
+  Until then every start is refused with 3.
+- `state_dir` and the folder of the audit log must not be links: every start with one is
+  refused, because a new file in it could not be synced.
+- After a crash at the first start a folder `.secret-...` may stay in `state_dir` or
+  beside the audit log. Only its owner can read it, and it can be deleted.
+- Exit codes: 0 stopped in order, 1 failed (a supervisor may start it again), 2 wrong
+  command line, 3 configuration, accounts, stop file or root refused.
 - Not meant for many users yet: a login holds the whole server for about 0.4 s
   while the password is checked, transfers of other clients included. Checks use
   at most half of the time, and a login waits 20 s at most. When a check

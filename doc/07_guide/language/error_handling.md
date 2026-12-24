@@ -63,6 +63,11 @@ If absence is genuinely possible, make the subject optional (`i64?`) and use
 `if val i = x:`. The rule is `deny` in every profile
 (`config/policy/diagnostic_policy.sdn`) and takes no exception.
 
+The same holds for `if val x = e` and `while val x = e`: `e` must be optional.
+On a plain value the test is always true, so the `else` branch never runs and
+the `while` never ends. This is `warning[SPL-PAT-001]` now and becomes an
+error.
+
 ## The ? Operator
 
 The `?` operator propagates errors up the call stack. If the value is `Err` or `nil`, it returns early from the current function:
