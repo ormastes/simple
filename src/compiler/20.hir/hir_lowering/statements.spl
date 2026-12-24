@@ -288,6 +288,11 @@ impl HirLowering:
                 match source.kind:
                     case HirExprKind.ExistsCheck(present_base): binding_kind = present_base.kind
                     case _: ()
+            # A sized integer read by `d.get(k)` or `a.last()` keeps its type:
+            # without it a u64 of 2^63 or more prints and compares as negative.
+            if bind_optional_payload or source.implicit_option_binding:
+                val element: HirType = self.binding_optional_read_element(binding_kind, source.span)
+                if binding_int_is_sized(element): return element
             self.binding_kind_type(binding_kind, source.span)
         # Attribute and symbol lookup must share the same optional projection.
         # Unwrap exactly once so nested optionals retain their inner optional.
@@ -498,6 +503,18 @@ impl HirLowering:
                 if hir_const_type_settled(settled_field):
                     return settled_field
                 return unknown
+            # `val m = i + two` over i64 values is an i64 binding (narrow sums
+            # are typed by narrow_int_result_type).
+            case HirExprKind.Binary(sum_op, sum_left, sum_right):
+                match sum_op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod:
+                        if self.binding_is_i64_v1(sum_left) and self.binding_is_i64_v1(sum_right):
+                            return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case _: ()
+            # `val neg = -4` is an i64 binding like `val four = 4`.
+            case HirExprKind.Unary(_, _):
+                if hir_contextual_integer_literal_value(source_kind).is_some():
+                    return HirType(kind: HirTypeKind.Int(64, true), span: span)
             case _: ()
         val symbol = _hir_expr_symbol_or_invalid(source_kind)
         if symbol.is_valid():
@@ -515,6 +532,18 @@ impl HirLowering:
             return method_return
         unknown
 
+    # The element or value type of `d.get(k)`, `a.pop()`, `a.first()` and
+    # `a.last()`, Error otherwise: these builtins carry no declared signature.
+    fn binding_optional_read_element(read_kind: HirExprKind, span: Span) -> HirType:
+        match read_kind:
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                if method == "get" or method == "first" or method == "last" or method == "pop":
+                    val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+                    if val element = hir_binding_index_element(container):
+                        return element
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: span)
+
     # `T` for `opt ?? ..` and `opt ?? opt2 ?? ..` over `T?` of one sized
     # integer `T`, Error otherwise. The fallback of the outermost `??` is the
     # caller's to check.
@@ -531,19 +560,26 @@ impl HirLowering:
                                 if hir_types_equal(inner_present, inner_payload): return inner_payload
                             case _: ()
                         return unknown
-                    # The builtin optional reads carry no declared signature.
-                    case HirExprKind.MethodCall(receiver, method, _, _):
-                        if method == "get" or method == "first" or method == "last" or method == "pop":
-                            val container: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
-                            if val element = hir_binding_index_element(container):
-                                return element
                     case _: ()
+                val read_element: HirType = self.binding_optional_read_element(left.kind, span)
+                match read_element.kind:
+                    case HirTypeKind.Error: ()
+                    case _: return read_element
                 val carrier: HirType = if left.has_type_: left.type_ else: self.binding_kind_type(left.kind, span)
                 match carrier.kind:
                     case HirTypeKind.Optional(present): return present
                     case _: ()
             case _: ()
         unknown
+
+    fn binding_is_i64_v1(operand: HirExpr) -> bool:
+        match operand.kind:
+            case HirExprKind.IntLit(_, suffix): return suffix.is_none()
+            case _: ()
+        val operand_type: HirType = if operand.has_type_: operand.type_ else: self.binding_kind_type(operand.kind, operand.span)
+        match operand_type.kind:
+            case HirTypeKind.Int(bits, signed): bits == 64 and signed
+            case _: false
 
     # The type of a tuple literal that holds a sized integer, when every slot
     # is known; Error otherwise, so other tuples stay as they were.
@@ -1673,11 +1709,11 @@ impl HirLowering:
     fn float_slot_assigned_v1(target: HirExpr, op: HirAssignOp?, value: HirExpr) -> HirExpr:
         match target.kind:
             case HirExprKind.Field(base, name, _):
-                return hir_float_slot_stored_v1(value, self.binding_field_type(base.kind, name, target.span), op.?)
+                return hir_float_slot_stored_v1(value, self.binding_field_type(base.kind, name, target.span), op.?, self)
             case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
                 if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
                     if val declared_type = self.symbols.get_symbol_type_raw(sym.id):
-                        return hir_float_slot_stored_v1(value, declared_type, op.?)
+                        return hir_float_slot_stored_v1(value, declared_type, op.?, self)
             case HirExprKind.Index(indexed, _):
                 var indexed_type: HirType? = if indexed.has_type_: Some(indexed.type_) else: None
                 match indexed.kind:
@@ -1688,7 +1724,9 @@ impl HirLowering:
                 if val container = indexed_type:
                     match container.kind:
                         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                            return hir_float_slot_stored_v1(value, element, op.?)
+                            return hir_float_slot_stored_v1(value, element, op.?, self)
+                        case HirTypeKind.Dict(_, dict_value):
+                            return hir_float_slot_stored_v1(value, dict_value, op.?, self)
                         case _: ()
             case _: ()
         value
@@ -3046,9 +3084,9 @@ fn accessor_pure_receiver_path(e: Expr) -> bool:
 
 # The value of `slot = value` or `slot op= value`: with an operator only the
 # operand of a scalar float slot is converted (`xs += [1]` is another rule).
-fn hir_float_slot_stored_v1(value: HirExpr, declared: HirType, compound: bool) -> HirExpr:
+fn hir_float_slot_stored_v1(value: HirExpr, declared: HirType, compound: bool, lowering: HirLowering? = None) -> HirExpr:
     if compound:
         match declared.kind:
-            case HirTypeKind.Float(_): return hir_float_slot_literal_v1(value, declared)
+            case HirTypeKind.Float(_): return hir_float_slot_literal_v1(value, declared, lowering)
             case _: return value
-    hir_float_slot_literal_v1(value, declared)
+    hir_float_slot_literal_v1(value, declared, lowering)
