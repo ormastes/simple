@@ -373,8 +373,8 @@ run_selftest() (
     ( cd "$o" && for n in a b; do owner_site $n; owner_rows $n; done; echo x > config/check/keep.sdn ) &&
         go add -A >/dev/null && go commit -q -m base || { rm -rf "$st"; echo "selftest: ERROR — listed-baseline base"; return 2; }
     obase=$(go rev-parse HEAD)
-    listed_case() { # NAME EXPECT_RC SETUP: both checkers must exit EXPECT_RC
-        c_name=$1 c_expect=$2 c_setup=$3
+    listed_case() { # NAME EXPECT_RC SETUP [ERE]: both checkers must exit EXPECT_RC, with a verdict matching ERE
+        c_name=$1 c_expect=$2 c_setup=$3 c_want=${4:-.}
         go checkout -q --detach "$obase" && go clean -qfdx || return 2
         ( cd "$o" && eval "$c_setup" ) || return 2
         go add -A >/dev/null && go commit -q --allow-empty -m "$c_name" || return 2
@@ -388,15 +388,17 @@ run_selftest() (
         for c_gate in check-render-single-owner check-torch-dyn-facade-lexical-owner; do
             ( cd "$t" && sh "scripts/check/$c_gate.shs" ) > "$st/olog-$c_name" 2>&1
             c_rc=$?
-            [ "$c_rc" -eq "$c_expect" ] || {
-                echo "selftest: FAIL $c_name: $c_gate rc=$c_rc, expected $c_expect ($(tail -n 1 "$st/olog-$c_name"))"
+            [ "$c_rc" -eq "$c_expect" ] && tail -n 1 "$st/olog-$c_name" | grep -Eq -- "$c_want" || {
+                echo "selftest: FAIL $c_name: $c_gate rc=$c_rc, expected $c_expect and /$c_want/ ($(tail -n 1 "$st/olog-$c_name"))"
                 c_bad=1; }
         done
         [ "$c_bad" -eq 0 ] || return 1
         echo "selftest: ok $c_name (rc=$c_expect)"
     }
     listed_case listed-remove-fixed-row 0 "owner_fix b; owner_drop b" || fails=$((fails + 1))
-    listed_case listed-swap-row 1 "owner_fix b; owner_drop b; owner_site c; owner_rows c" || fails=$((fails + 1))
+    # The added site is new and nothing is stale: with BASE's old row kept it would be 1 stale too.
+    listed_case listed-swap-row 1 "owner_fix b; owner_drop b; owner_site c; owner_rows c" \
+        'bidi_c ; stale [^:]*: none$|, 1 new, 0 stale$' || fails=$((fails + 1))
     listed_case listed-row-of-live-site-removed 1 "owner_drop b" || fails=$((fails + 1))
 
     # Candidate .shs files are scanned as DATA by the BASE host-constructs
