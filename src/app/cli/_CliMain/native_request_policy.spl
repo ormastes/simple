@@ -49,6 +49,26 @@ fn cli_native_build_admission_roots_v1(args: [text], checkout_root: text,
             roots.push(mcdc_rel)
     Ok(roots)
 
+# A checkout with no `src` keeps its sources elsewhere (controllers/, tests/).
+# Asking admission for the absent default root would refuse every command, so
+# drop absent roots and admit the `.spl` files the command names instead.
+# ponytail: only named files are frozen, not files they import; admit their
+# directories here if a src-less project needs cross-file imports admitted.
+fn cli_srcless_admission_roots_v1(args: [text], checkout_root: text, roots: [text]) -> [text]:
+    val root = compile_source_inventory_plain_checkout_v1(checkout_root)
+    if root == "" or dir_exists(root + "/src"): return roots
+    var present: [text] = []
+    for scope in roots:
+        if dir_exists(root + "/" + scope) or file_exists(root + "/" + scope): present.push(scope)
+    for arg in args:
+        if not arg.ends_with(".spl"): continue
+        val absolute = compile_source_inventory_plain_checkout_v1(path_absolute(arg))
+        if not absolute.starts_with(root + "/") or not file_exists(absolute): continue
+        val relative = absolute.substring(root.byte_len() + 1)
+        if not present.contains(relative): present.push(relative)
+    # Nothing usable: keep the request as it was so admission reports it.
+    if present.len() == 0: roots else: present
+
 # reason: CLI dispatch checks raw argv and explicit worker/role flag strings
 @allow(primitive_api)
 fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, parse_shard: text,

@@ -1,8 +1,8 @@
 # Source admission refuses a project that has no `src/` directory
 
-- Status: OPEN
+- Status: OPEN (source fix in the same change; needs a retest with a release candidate that contains it)
 - Severity: P2
-- Owner: `src/compiler/00.common/source_inventory_families_v1.spl` (`compiler_inventory_family_v1`), `src/app/compiler_entrypoint/inventory_events.spl` (cold init)
+- Owner: `src/app/cli/_CliMain/main_and_help.spl` (admission roots), `src/app/compiler_entrypoint/inventory_events.spl` (cold init)
 
 ## Symptom
 
@@ -14,22 +14,38 @@ $ simple compile tests/standalone_workflow_check.spl --format=smf -o check.smf
 SCV-E-ADMISSION: cold-init-listed-no-sources (the source walk returned nothing for this checkout; ...)
 ```
 
-The file exists, is committed, and imports nothing. The same CI passed on 2026-12-18 and fails since 2026-12-20.
+The file exists, is committed, and imports nothing. The last green run was 2026-12-18. The runs on 2026-12-20 and
+2026-12-21 failed earlier, at the compiler download, so they do not show when this error started.
 
-## Suspected cause (from reading, not from a debugger)
+## Cause
 
-`compiler_inventory_family_v1` knows only `src`, `test` and `examples/10_tooling`. The restaurant app keeps its code in
-`controllers/`, `models/`, `services/`, `views/` and `tests/`, so the cold walk lists no row and is refused as empty.
-The message then blames the compiler binary, which is misleading for this case.
+Two steps, both needed for the failure to go away:
 
-`source_inventory_families_v1.spl` is unchanged in this respect on release/1.0.0 at 76fb49f7af2. The failure was not
-rerun with a compiler built from that commit.
+1. The full CLI admits the fixed root `src` for `compile`, `check`, `build` and `run` (and `src` plus the entry for
+   `native-build`), whatever file is named. simple-restaurant has no `src`.
+2. A cold listing with no rows is refused, to stop a miscompiled binary from publishing an empty inventory
+   (`seed_jit_optional_unwrap_returns_enum_box_2026-09-18`). Files outside `src`, `test` and `examples/10_tooling` are
+   admitted only after that listing succeeds, so naming the file directly was refused too.
 
-## Expected
+The list of source families is not the cause; other paths are supported as extra roots.
 
-An external project may use its own layout: a committed `.spl` named on the command line should be admitted. If a layout
-is unsupported on purpose, the message should name the supported roots.
+## Fix
+
+- `cli_srcless_admission_roots_v1`: when the checkout has no `src`, drop absent roots and admit the `.spl` files named
+  on the command line. Projects with `src` are unchanged.
+- An empty cold listing is accepted only when none of the scanned directories exists. If one exists, it is still refused.
+
+Limit: only the named files are frozen, not files they import from other directories.
+
+## Evidence (2026-12-24, seed built from this branch, Windows)
+
+- `scv_auto_admit_spec.spl`: 3 of 4 pass without the inventory change (the new case fails with the CI message), 4 of 4 with it.
+- `full_cli_native_source_admission_spec.spl`: 10 of 10.
+- `compiler_entrypoint_admit_v1` inside a simple-restaurant checkout at 3496a0194: `["src"]` is refused, the new
+  selection `["tests/standalone_workflow_check.spl"]` is admitted.
+- Not run: `simple compile` end to end. The seed cannot run the full CLI from source.
 
 ## Retest
 
-With an RC newer than rc.82, dispatch `ci.yml` on `ormastes/simple-restaurant`. The compile check must exit 0.
+With a release candidate that contains this change, dispatch `ci.yml` on `ormastes/simple-restaurant`. The compile check
+must exit 0.
