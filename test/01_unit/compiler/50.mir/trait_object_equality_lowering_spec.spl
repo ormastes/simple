@@ -1,0 +1,117 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR: `==` of trait values goes through the table of the trait object
+
+`a == b`, `contains` and `index_of` must call the comparison function in the table and
+never the runtime comparison, which sees only addresses. The function of a type from
+another module must compare its fields.
+Bug: `native_trait_list_equality_by_address_2026-12-24`.
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val SHAPES = r"""pub trait Shape:
+    fn area() -> i64
+
+pub class Sq:
+    pub w: i64
+
+pub struct Pt:
+    pub x: i64
+
+impl Shape for Sq:
+    fn area() -> i64:
+        self.w
+
+impl Shape for Pt:
+    fn area() -> i64:
+        self.x
+"""
+
+# Runtime comparisons and table calls of the functions whose name contains `part`.
+struct Calls:
+    functions: i64
+    runtime: [text]
+    indirect: i64
+
+fn calls_in(mir: MirModule, part: text) -> Calls:
+    var out = Calls(functions: 0, runtime: [], indirect: 0)
+    for function in mir.functions.values():
+        if function.name.contains(part):
+            out.functions = out.functions + 1
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.CallIndirect(_, _, _, _):
+                            out.indirect = out.indirect + 1
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if ["rt_native_eq", "rt_contains", "rt_array_index_of"].contains(name):
+                                        out.runtime = out.runtime.push(name)
+                                case _: ()
+                        case _: ()
+    out
+
+fn lowered(body: text) -> Calls:
+    val ast = parse_full_frontend(SHAPES + "\nfn target" + body, "treq.spl", "treq", Logger(level: 0))
+    var hl = HirLowering.with_filename("treq.spl")
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    expect(ml.errors.len()).to_equal(0)
+    calls_in(mir, "target")
+
+fn expect_table_only(body: text):
+    val calls = lowered(body)
+    expect(calls.functions).to_equal(1)
+    expect(calls.runtime).to_equal([])
+    expect(calls.indirect > 0).to_equal(true)
+
+describe "equality of trait values uses the trait table":
+    it "for == and != of two trait values, and of a trait value and a class":
+        expect_table_only("(a: Shape, b: Shape) -> bool:\n    a == b\n")
+        expect_table_only("(a: Shape, b: Shape) -> bool:\n    a != b\n")
+        expect_table_only("(a: Shape, b: Sq) -> bool:\n    a == b\n")
+
+    it "for contains, index_of and == of lists":
+        expect_table_only("(xs: [Shape], a: Shape) -> bool:\n    xs.contains(a)\n")
+        expect_table_only("(xs: [Shape], a: Sq) -> i64:\n    xs.index_of(a)\n")
+        expect_table_only("(xs: [Shape], ys: [Shape]) -> bool:\n    xs == ys\n")
+
+    it "for optional trait values and dictionaries":
+        expect_table_only("(a: Shape?, b: Shape?) -> bool:\n    a == b\n")
+        expect_table_only("(d: Dict<text, Shape>, e: Dict<text, Shape>) -> bool:\n    d == e\n")
+
+    it "compares the fields of a struct that another module implements":
+        val log = Logger(level: 0)
+        val app = "use pkg.shapes.{Shape, Pt}\n\npub fn target(n: i64) -> Shape:\n    Pt(x: n)\n"
+        var modules: Dict<text, ParserModule> = {}
+        modules["pkg.shapes"] = parse_full_frontend(SHAPES, "pkg/shapes.spl", "pkg.shapes", log)
+        modules["pkg.app"] = parse_full_frontend(app, "pkg/app.spl", "pkg.app", log)
+        val sources = [SourceFile(path: "pkg/shapes.spl", content: SHAPES, module_name: "pkg.shapes"),
+            SourceFile(path: "pkg/app.spl", content: app, module_name: "pkg.app")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var provider = hirlowering_for_module(modules["pkg.shapes"].name, surfaces)
+        val shapes_hir = provider.lower_module(modules["pkg.shapes"])
+        var consumer = hirlowering_for_module(modules["pkg.app"].name, surfaces)
+        val app_hir = consumer.lower_module(modules["pkg.app"])
+        var ml = MirLowering.new(app_hir.symbols)
+        val mir = ml.lower_module(app_hir, [shapes_hir, app_hir])
+        expect(ml.errors.len()).to_equal(0)
+        val calls = calls_in(mir, "__simple_trait_eq_")
+        expect(calls.functions).to_equal(1)
+        expect(calls.runtime).to_equal([])

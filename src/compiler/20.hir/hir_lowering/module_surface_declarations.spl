@@ -17,8 +17,9 @@ use compiler.frontend.core.parser_preprocessor.{pp_declared_target, pp_ensure_ma
 use compiler.frontend.parser_types_expr.{Type, TypeKind, Expr, ExprKind, UnaryOp, BinOp, parser_type_kind_named_name, parser_type_kind_array_element_name, parser_type_kind_reference_is_mutable}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceComposite, ModuleSurfaceCompositeIndex, ModuleSurfaceConst, ModuleSurfaceDeclarationAuthorityIndex, ModuleSurfaceEnum, ModuleSurfaceExportOriginIndex, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceParam, ModuleSurfaceScalarConstV1, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, module_surface_declaration_authority_index_empty, module_surface_declaration_authority_index_put, module_surface_export_origin_index_empty, module_surface_export_origin_index_put, module_surface_parser_types_equal}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
-use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_hex_limb}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_hex_limb, module_surface_calls_unannotated_param_v1}
 use compiler.common.attributes.{parse_function_attrs, parse_export_attrs}
+use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names}
 use compiler.hir.hir_lowering.required_field_init_v1.{hir_async_immutable_attr_v1, hir_requires_ready_attr_v1}
 use compiler.hir.hir_lowering.attr_access_sites.{hir_node_tree_attr_v1}
 use compiler.common.visibility.{effective_visibility}
@@ -44,6 +45,20 @@ fn module_surface_extern_link_name_v1(is_extern: bool, attributes: [Attribute]) 
                 case _:
                     pass
     ""
+
+# Same test as lower_function and the `unsafe(...)` block: every capability
+# name known and `type_erasure` among them. The bridge rebuilds `@unsafe` as an
+# `unsafe` attribute whose Ident arguments are the capability names.
+fn module_surface_signature_type_erasure_grant_v1(attributes: [Attribute]) -> bool:
+    var caps: [text] = []
+    for attribute in attributes:
+        if attribute.name == "unsafe":
+            for argument in attribute.args:
+                match argument.kind:
+                    case ExprKind.Ident(cap_name): caps.push(cap_name)
+                    case _: ()
+    unknown_unsafe_capability_names(caps).len() == 0 and
+        unsafe_capability_set_contains(caps, UnsafeCapability.TypeErasure)
 
 fn _surface_const_named_type(name: text, span: Span) -> Type:
     Type(kind: TypeKind.Named(name, []), span: span)
@@ -456,7 +471,9 @@ fn module_surface_callable_from_function(function_: ParserFunction) -> ModuleSur
         has_unmangled_abi: module_surface_attributes_have_unmangled_abi(function_.attributes),
         requires_ready_fields: hir_requires_ready_attr_v1(function_.attributes),
         schema_facts_present: true,
-        extern_link_name: module_surface_extern_link_name_v1(function_.is_extern, function_.attributes)
+        extern_link_name: module_surface_extern_link_name_v1(function_.is_extern, function_.attributes),
+        signature_type_erasure_grant: module_surface_signature_type_erasure_grant_v1(function_.attributes),
+        calls_unannotated_param_v1: module_surface_calls_unannotated_param_v1(function_)
     )
 
 fn module_surface_callable_from_header(
@@ -464,7 +481,8 @@ fn module_surface_callable_from_header(
     has_unmangled_abi: bool = false,
     requires_ready_fields: [text] = [],
     schema_facts_present: bool = false,
-    extern_link_name: text = ""
+    extern_link_name: text = "",
+    signature_type_erasure_grant: bool = false
 ) -> ModuleSurfaceCallable:
     var params: [ModuleSurfaceParam] = []
     for raw_param in header.params:
@@ -504,7 +522,8 @@ fn module_surface_callable_from_header(
         has_unmangled_abi: has_unmangled_abi,
         requires_ready_fields: requires_ready_fields,
         schema_facts_present: schema_facts_present,
-        extern_link_name: extern_link_name
+        extern_link_name: extern_link_name,
+        signature_type_erasure_grant: signature_type_erasure_grant
     )
 
 fn module_surface_trait_from_trait(trait_: ParserTrait) -> ModuleSurfaceTrait:
@@ -831,11 +850,14 @@ pub fn module_surface_from_owner(
             val fn_unmangled = module_surface_attributes_have_unmangled_abi(function_.attributes)
             val fn_requires_ready = hir_requires_ready_attr_v1(function_.attributes)
             val fn_extern_link_name = module_surface_extern_link_name_v1(function_.is_extern, function_.attributes)
-            module_surface_callable_from_header(fn_header, fn_unmangled, fn_requires_ready, true, fn_extern_link_name)
+            module_surface_callable_from_header(fn_header, fn_unmangled, fn_requires_ready, true, fn_extern_link_name,
+                module_surface_signature_type_erasure_grant_v1(function_.attributes))
         else:
             # Compatibility for parser producers without the compact header
             # index.
             module_surface_callable_from_function(function_)
+        # The compact header carries no body.
+        callable.calls_unannotated_param_v1 = module_surface_calls_unannotated_param_v1(function_)
         if name == "tiles" or name == "gemm_region" or name == "gemm_region_ready" or
                 name == "gemm_region_two_slot_ready" or name == "gemm_region_two_slot_ready_cpu":
             callable.cooperative_tile_literal_defaults_v1 = cooperative_tile_literal_rows_v1(source.module_name, function_)

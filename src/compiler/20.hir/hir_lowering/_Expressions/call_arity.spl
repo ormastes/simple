@@ -16,10 +16,12 @@ use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_kind_named_
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind}
 use compiler.hir.hir_operators.{HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.types.{hir_float_slot_literal_v1}
 
 # Row spec per parameter: `?` prefix = has a default; `!` suffix = declared
 # with a non-Option, non-erased type (safe code may not pass `None` there).
@@ -317,18 +319,21 @@ impl HirLowering:
                     self.upsert_call_arity_row(found_symbol.id, call_arity_row_for_function(fn_, false))
             key_index = key_index + 1
 
-    me check_call_arity(callee: HirExpr, args: [HirCallArg], span: Span):
+    # Both checks give the arguments back: an integer literal in an array
+    # argument for a parameter or field declared as an array of floats is the
+    # float value in them (hir_float_slot_literal_v1).
+    me check_call_arity(callee: HirExpr, args: [HirCallArg], span: Span) -> [HirCallArg]:
         val callee_kind: HirExprKind = callee.kind
         var symbol_id = -1
         match callee_kind:
             case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
             case HirExprKind.Var(sym): symbol_id = sym.id
-            case _: return
+            case _: return args
         self.check_call_arity_by_symbol_id(symbol_id, args, span, false)
 
-    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false):
+    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false) -> [HirCallArg]:
         if symbol_id < 0:
-            return
+            return args
         var row_index = -1
         var scan = 0
         while scan < self.call_arity_symbol_ids.len():
@@ -339,11 +344,12 @@ impl HirLowering:
         if row_index < 0:
             if not has_bound_receiver:
                 self.check_constructor_arity_by_symbol_id(symbol_id, args, span)
-            return
+                return self.float_slot_constructor_args_v1(symbol_id, args, span)
+            return args
         val row: text = self.call_arity_rows[row_index]
         val bar = row.index_of("|")
         if bar < 0:
-            return
+            return args
         val fn_name = row.substring(0, bar)
         val metadata = if fn_name == "tiles" or fn_name == "gemm_region" or fn_name == "gemm_region_ready" or
                 fn_name == "gemm_region_two_slot_ready" or fn_name == "gemm_region_two_slot_ready_cpu":
@@ -355,7 +361,7 @@ impl HirLowering:
         val total = param_specs.len()
         if args.len() > total:
             self.error("function '{fn_name}' accepts at most {total} argument(s), but {args.len()} were provided", span)
-            return
+            return args
         var positional = 0
         var named: [text] = []
         for raw_arg in args:
@@ -408,11 +414,13 @@ impl HirLowering:
         # Safe code never passes a literal `None` to a parameter that is not
         # declared `T?` (nil only inside unsafe; the empty value is an Option).
         # Same binding walk as above; `!`-marked specs are the non-Option slots.
+        var slotted: [HirCallArg] = []
         if validates_presence or has_exact_slots:
             var bind_param = 0
             var arg_pos = 0
             for raw_arg in args:
                 val arg: HirCallArg = raw_arg
+                var slot_arg = arg
                 var bound = -1
                 if arg.has_name:
                     var k = 0
@@ -429,7 +437,7 @@ impl HirLowering:
                     bind_param = bind_param + 1
                 if bound >= 0 and validates_presence and param_specs[bound].ends_with("!") and hir_arg_is_none_literal(arg.value):
                     self.error("function '{fn_name}': argument {arg_pos + 1} passes None to parameter {call_arity_spec_name(param_specs[bound])}, which is not declared optional (`T?`); nil/None only inside unsafe", span)
-                    return
+                    return args
                 if bound >= 0 and has_exact_slots and misbind == "":
                     val slot_type: HirType = signature_params[bound + param_offset]
                     val takes_bool = match slot_type.kind:
@@ -438,12 +446,14 @@ impl HirLowering:
                     val literal_kind = if takes_bool: hir_non_bool_literal_kind(arg.value) else: ""
                     if literal_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {literal_kind} literal", span)
-                        return
+                        return args
                     val variable_kind = if takes_bool: self.hir_non_bool_variable_kind(arg.value) else: ""
                     if variable_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {variable_kind} variable", span)
-                        return
-                    self.validate_contextual_integer_slot(arg.value, slot_type)
+                        return args
+                    slot_arg = HirCallArg(has_name: arg.has_name, name: arg.name, value: hir_float_slot_literal_v1(arg.value, slot_type, self), span: arg.span)
+                    self.validate_contextual_integer_slot(slot_arg.value, slot_type)
+                slotted.push(slot_arg)
                 arg_pos = arg_pos + 1
         var missing: [text] = []
         var positional_left = if has_named: positional else: 0
@@ -460,9 +470,173 @@ impl HirLowering:
             param_index = param_index + 1
         if missing.len() > 0:
             self.error("function '{fn_name}' requires argument(s) {missing.join(", ")}, but {args.len()} were provided", span)
-            return
+            return args
         if misbind != "":
             self.error(misbind, span)
+        if slotted.len() == args.len(): slotted else: args
+
+    fn float_slot_constructor_args_v1(symbol_id: i64, args: [HirCallArg], span: Span) -> [HirCallArg]:
+        var slotted: [HirCallArg] = []
+        val order_key = self.constructor_field_order_key_v1(symbol_id)
+        val field_order: [text] = if order_key != "": self.struct_field_order_by_name[order_key] else: []
+        var positional = 0
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name:
+                slotted.push(HirCallArg(has_name: true, name: arg.name, value: hir_float_slot_literal_v1(arg.value, self.binding_declared_field_type(symbol_id, arg.name, span), self), span: arg.span))
+            elif positional < field_order.len() and not hir_arg_is_spread_expr(arg.value):
+                # `P(3, 1)`: the field of a positional argument is the next declared one.
+                slotted.push(HirCallArg(has_name: false, name: "", value: hir_float_slot_literal_v1(arg.value, self.binding_declared_field_type(symbol_id, field_order[positional], span), self), span: arg.span))
+                positional = positional + 1
+            else:
+                slotted.push(arg)
+        slotted
+
+    fn constructor_field_order_key_v1(symbol_id: i64) -> text:
+        """Key of the record's declared field order in
+        struct_field_order_by_name, or "" when it is not known here."""
+        val record_owner: text = self.symbols.record_owner_identity_scalar_raw(symbol_id)
+        val raw_owner: text = self.symbols.symbol_defining_module_scalar_raw(symbol_id)
+        val record_name: text = self.symbols.symbol_name_scalar_raw(symbol_id)
+        val local_key: text = self.module_filename + "." + record_name
+        if record_owner != "" and self.struct_field_order_by_name.contains_key(record_owner):
+            return record_owner
+        if record_owner != "" and raw_owner == self.module_filename and self.struct_field_order_by_name.contains_key(local_key):
+            return local_key
+        if record_owner != "" and (raw_owner == self.module_filename or raw_owner == "") and record_owner == record_name and self.struct_field_order_by_name.contains_key(record_name):
+            return record_name
+        ""
+
+    me note_nested_fn_params_v1(symbol: SymbolId, init: Expr):
+        match init.kind:
+            case ExprKind.Lambda(params, _):
+                var names: [text] = []
+                for param in params:
+                    names.push(param.name)
+                self.nested_fn_param_names[symbol.id] = names
+            case _: ()
+
+    me warn_named_arg_function_value_v1(callee: HirExpr, args: [HirCallArg], span: Span):
+        """Decision 35: a lambda, or a local or parameter that holds a
+        function, has no parameter names, so a named argument is bound by
+        position there. Counted warning first (one line per site with this
+        code), then the error. A nested `fn` is bound by name above."""
+        var named = ""
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and arg.name != "" and named == "":
+                named = arg.name
+        if named == "":
+            return
+        var what = ""
+        match callee.kind:
+            case HirExprKind.Lambda(_, _, _): what = "a lambda"
+            case HirExprKind.Var(callee_symbol) | HirExprKind.NamedVar(callee_symbol, _):
+                if self.nested_fn_param_names.has(callee_symbol.id):
+                    return
+                if val info = self.symbols.get_symbol_raw(callee_symbol.id):
+                    if info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter:
+                        what = "`{info.name}`"
+            case _: ()
+        if what == "":
+            return
+        self.warning("[W-NAMED-ARG-FUNCTION-VALUE] argument names need a declared function; {what} is a function value, so `{named}:` is ignored and the arguments are bound by position (line {span.line}); this becomes an error", span)
+
+    me nested_fn_named_call_v1(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> HirExpr?:
+        """`inner(b: 1, a: 2)` for a nested `fn inner(a, b)`: the call in
+        parameter order, without names. The interpreter and native code both
+        bind the arguments of a local by position, so the order is decided
+        here, once. Arguments are still evaluated as written: one that is not
+        a literal is bound to a temporary first. None: no name, not a nested
+        fn, already in order, or an error was reported."""
+        var named = false
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and arg.name != "":
+                named = true
+        if not named:
+            return None
+        val callee_id = match callee.kind:
+            case HirExprKind.Var(callee_symbol): callee_symbol.id
+            case HirExprKind.NamedVar(callee_symbol, _): callee_symbol.id
+            case _: -1
+        if callee_id < 0 or not self.nested_fn_param_names.has(callee_id):
+            return None
+        val params: [text] = self.nested_fn_param_names[callee_id]
+        if args.len() != params.len():
+            self.error("nested function takes {params.len()} argument(s) ({params.join(", ")}), but {args.len()} were provided", span)
+            return None
+        var slot_of: [i64] = []
+        var taken: [bool] = []
+        for _ in params:
+            taken.push(false)
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            var slot = -1
+            if arg.has_name and arg.name != "":
+                var at = 0
+                while at < params.len():
+                    if params[at] == arg.name:
+                        slot = at
+                    at = at + 1
+                if slot < 0:
+                    self.error("nested function has no parameter `{arg.name}` (parameters: {params.join(", ")})", arg.span)
+                    return None
+                if taken[slot]:
+                    self.error("argument `{arg.name}` is given twice", arg.span)
+                    return None
+                taken[slot] = true
+            slot_of.push(slot)
+        var next_free = 0
+        var in_order = true
+        var index = 0
+        while index < slot_of.len():
+            if slot_of[index] < 0:
+                while next_free < params.len() and taken[next_free]:
+                    next_free = next_free + 1
+                slot_of[index] = next_free
+                taken[next_free] = true
+            if slot_of[index] != index:
+                in_order = false
+            index = index + 1
+        if in_order:
+            return None
+        var stmts: [HirStmt] = []
+        var by_slot: [HirCallArg] = args
+        # 0 literal, 1 plain local, 2 anything else. A plain local is passed
+        # itself (the callee's push is then seen as with a positional call)
+        # unless an argument written after it could change it.
+        var classes: [i64] = []
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            classes.push(match arg.value.kind:
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_): 0
+                case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): 1
+                case _: 2)
+        index = 0
+        while index < args.len():
+            val arg: HirCallArg = args[index]
+            var literal = classes[index] == 0
+            if classes[index] == 1:
+                literal = true
+                var later = index + 1
+                while later < args.len():
+                    if classes[later] == 2:
+                        literal = false
+                    later = later + 1
+            var entered = arg.value
+            if not literal:
+                val held = self.symbols.define("__named_arg_{span.line}_{span.col}_{index}", SymbolKind.Variable, None, arg.span, Visibility.Private, false, None)
+                self.local_annotation_provenance[held.id] = false
+                stmts.push(HirStmt(kind: HirStmtKind.Let(held, self.binding_payload_type(arg.value), arg.value), span: arg.span))
+                entered = HirExpr(kind: HirExprKind.Var(held), has_type_: arg.value.has_type_, type_: arg.value.type_, span: arg.span)
+            by_slot[slot_of[index]] = HirCallArg(has_name: false, name: "", value: entered, span: arg.span)
+            index = index + 1
+        val unit = HirType(kind: HirTypeKind.Unit, span: span)
+        val call = HirExpr(kind: HirExprKind.Call(callee, by_slot, type_args), has_type_: false, type_: unit, span: span)
+        if stmts.len() == 0:
+            return Some(call)
+        Some(HirExpr(kind: HirExprKind.Block(HirBlock(stmts: stmts, has: true, value: call, span: span)), has_type_: false, type_: unit, span: span))
 
     me check_constructor_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span):
         if symbol_id < 0:
@@ -471,18 +645,7 @@ impl HirLowering:
         if val sym = sym_opt:
             if sym.kind != SymbolKind.Struct and sym.kind != SymbolKind.Class:
                 return
-            val record_owner: text = self.symbols.record_owner_identity_scalar_raw(symbol_id)
-            val raw_owner: text = self.symbols.symbol_defining_module_scalar_raw(symbol_id)
-            val record_name: text = self.symbols.symbol_name_scalar_raw(symbol_id)
-            val local_key: text = self.module_filename + "." + record_name
-            val field_key = if record_owner != "" and self.struct_field_order_by_name.contains_key(record_owner):
-                record_owner
-            elif record_owner != "" and raw_owner == self.module_filename and self.struct_field_order_by_name.contains_key(local_key):
-                local_key
-            elif record_owner != "" and (raw_owner == self.module_filename or raw_owner == "") and record_owner == record_name and self.struct_field_order_by_name.contains_key(record_name):
-                record_name
-            else:
-                ""
+            val field_key = self.constructor_field_order_key_v1(symbol_id)
             if field_key == "":
                 return
             val field_order: [text] = self.struct_field_order_by_name[field_key]

@@ -1,0 +1,117 @@
+"""Lower one program with this tree's compiler, link it with this tree's C runtime
+and run it. For the specs of elements read from an array or a `list`: `ae_run`.
+The seven C files of the runtime are compiled once in a run of a spec file, not
+once for a case. The link line uses Linux linker flags: callers skip on other hosts."""
+
+use std.spec.{expect}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable, host_arch, host_os, file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+pub val AE_DIR = "test/fixtures/compiler/array_element_reads/"
+
+# The object files of the C runtime, after the first program of this run.
+var AE_RUNTIME_OBJECTS: [text] = []
+
+# numeric_box_kind and core_values_float_bits_v1 of core_values.spl, over the C runtime's boxes.
+val AE_BOX_QUERIES = "#include <string.h>\nlong long rt_string_eq(long long, long long);\nsigned char rt_value_is_float(long long);\ndouble rt_value_as_float(long long);\nlong long numeric_box_kind(long long v) \{ if ((v & 7) != 1 || rt_string_eq(v, v)) return 0; return rt_value_is_float(v) ? 0x464C5431 : 0x494E5431; \}\nlong long core_values_float_bits_v1(long long v, long long fallback) \{ double d; long long bits; if (!rt_value_is_float(v)) return fallback; d = rt_value_as_float(v); memcpy(&bits, &d, 8); return bits; \}\n"
+
+pub fn ae_native_ir(source: text) -> text:
+    """LLVM text of `source`, lowered for the runtime bundle that native-build
+    links: without it lowering refuses `d[0] + 1` on a `list`."""
+    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
+    val ir = ae_lower(source, \mir: mir, false)
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
+    ir
+
+pub fn ae_run_woven(source: text, name: text, weave: fn(MirModule) -> MirModule) -> text:
+    """As `ae_run`, with `weave` applied where the driver weaves advice, and with the
+    release of records and results that calls return, as in a driver build."""
+    val previous_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", "core-c-bootstrap")
+    val ir = ae_lower(source, weave, true)
+    env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", previous_bundle)
+    if ir.contains("define "): ae_link_run(ir, name) else: ir
+
+fn ae_lower(source: text, weave: fn(MirModule) -> MirModule, frees_returned: bool) -> text:
+    val ast = parse_full_frontend(source, "ae.spl", "ae", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("ae.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    # A named target, as in the driver: an unknown one gets no division trap.
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = frees_returned
+    # The driver registers defaults and declared types in this pass.
+    mir_lowering.prescan_module_struct_names({"ae": hir}, "ae")
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return "mir: " + error.message
+    val mir = weave(lowered)
+    # The build removes proven bounds checks before it emits code.
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
+    var llvm = MirToLlvm.create("ae", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(checked)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+pub fn ae_run(source: text, name: text) -> text:
+    """Exit-checked stdout of the program linked with the C runtime."""
+    val ir = ae_native_ir(source)
+    if not ir.contains("define "):
+        return ir
+    ae_link_run(ir, name)
+
+pub fn ae_link_run(ir: text, name: text) -> text:
+    val root = cwd_process()
+    val dir = root + "/build/test/array_element_reads"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\nlong long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\n" + AE_BOX_QUERIES
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    # The variables of the module get their first values before `main`.
+    val prepare = if ir.contains("@__simple_global_initialize_ae("): "void __simple_global_initialize_ae(void);\n#define PREPARE __simple_global_initialize_ae()\n" else: "#define PREPARE\n"
+    val entry = prepare + "int main(void) \{ PREPARE; return (int)__simple_main(); \}\n"
+    expect(file_write(base + ".shim.c", shim + entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val flags = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+        "-ffunction-sections", "-fdata-sections"]
+    if AE_RUNTIME_OBJECTS.len() == 0:
+        # Named after the first case: two spec files that run at once share no object.
+        var objects: [text] = []
+        for unit in ["runtime_native", "runtime_any_ops", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
+            val object = base + "." + unit + ".o"
+            val (_, unit_err, unit_rc) = process_run_timeout(clang, flags + ["-c", root + "/src/runtime/" + unit + ".c", "-o", object], 150000)
+            if unit_rc != 0:
+                return "clang: " + unit_err
+            objects.push(object)
+        AE_RUNTIME_OBJECTS = objects
+    val args = flags + [base + ".ll", base + ".shim.c"] + AE_RUNTIME_OBJECTS + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
+    val (_, cerr, crc) = process_run_timeout(clang, args, 150000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+

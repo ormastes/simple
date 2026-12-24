@@ -13,6 +13,7 @@ use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1
 use compiler.hir.hir_types.{HirSymbol, HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value}
@@ -39,6 +40,7 @@ use compiler.backend.spy_hir_interp_hook_v1.{
 }
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter_aop_weave.*
+use compiler.backend.interpreter_optional.{interp_absent, interp_is_accessor_call, interp_is_option, interp_is_plain_slot, interp_open_into, interp_present_inner}
 use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
 use compiler.backend.interpreter_place_args.{
@@ -440,6 +442,11 @@ fn interp_callsite_publish(depth: i64, has_recv: bool, recv: HirExpr, call_args:
         else:
             _interp_cs_recv[0] = recv
     _interp_cs_args = call_args
+
+# Parameters a named call left out before its last supplied one: the callee
+# entering at this depth evaluates their defaults (dispatch_named_hir_call).
+var _interp_hole_depth: i64 = -1
+var _interp_hole_idx: [i64] = []
 
 fn interp_callsite_clear():
     if _interp_cs_depth >= 0:
@@ -1359,6 +1366,33 @@ fn interp_cache_scope_unbound(cache: Dict<text, bool>, name: text):
     """Record that a module's scope gives `name` no owner."""
     cache[name] = true
 
+fn interp_type_identity(type_name: text, declaring_module: text, ctx: EvalContext) -> text:
+    """`type_name`, with its declaring module when several loaded modules
+    declare a type of that name. Empty `declaring_module` means `ctx`'s own."""
+    if not ctx.env.has_same_named_types or not ctx.env.same_named_types.has(type_name):
+        return type_name
+    val owner = hir_symbol_owner_module(if declaring_module == "": ctx.module.name else: declaring_module)
+    if owner == "": type_name else: type_name + "\u001f" + owner
+
+fn interp_symbol_type_identity(type_name: text, symbol: SymbolId, ctx: EvalContext) -> text:
+    if not ctx.env.has_same_named_types or not ctx.env.same_named_types.has(type_name):
+        return type_name
+    if val declared = ctx.module.symbols.get_symbol_raw(symbol.id):
+        return interp_type_identity(type_name, declared.defining_module ?? "", ctx)
+    type_name
+
+fn interp_value_type_identity(value: Value, ctx: EvalContext) -> text:
+    """The type a method call on `value` dispatches on."""
+    match value:
+        case Value.Object(ov):
+            val stored = ctx.env.store.class_name_of(ov.handle)
+            if stored != "": stored else: ov.class_name
+        case Value.Struct(stype, _): stype
+        case Value.Enum(identity, _, _):
+            val name = value.type_name()
+            if ctx.env.has_same_named_types and ctx.env.same_named_types.has(name): identity else: name
+        case _: value.type_name()
+
 fn interp_guest_enum_identity(type_name: text, symbol: SymbolId, ctx: EvalContext) -> text:
     if type_name == "": return type_name
     if val declared = ctx.module.symbols.get_symbol_raw(symbol.id):
@@ -1471,6 +1505,49 @@ pub fn interp_wrap_narrow_result(result: Result<Value, BackendError>, code: i64)
         case Ok(Value.Int(v)): Ok(Value.Int(narrow_int_wrap(v, code)))
         case _: result
 
+# The result of f32 arithmetic: `Value.Float` stores an f64, so the result is
+# rounded to f32 as native code does (16777216.0 + 1.0 is 16777216.0).
+pub fn interp_round_f32_result(result: Result<Value, BackendError>) -> Result<Value, BackendError>:
+    match result:
+        case Ok(Value.Float(f)): Ok(Value.Float((f as f32) as f64))
+        case _: result
+
+# True when `value` surely is not of the declared scalar result type. An element
+# of a `list` has no static kind, so only the value can tell. A kind that is not
+# listed passes: Unit from a body without a value, a char, an opaque pointer.
+# Runs at every call, so it allocates nothing.
+fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
+    if not rt_heap_ref_wellformed(declared):
+        return false
+    match declared.kind:
+        case HirTypeKind.Int(_, _):
+            match value:
+                case Value.Int(_): false
+                case Value.Float(_) | Value.Bool(_): true
+                case _: interp_is_no_scalar_v1(value)
+        case HirTypeKind.Float(_):
+            match value:
+                case Value.Float(_) | Value.Int(_): false
+                case Value.Bool(_): true
+                case _: interp_is_no_scalar_v1(value)
+        case HirTypeKind.Bool:
+            match value:
+                case Value.Bool(_): false
+                case Value.Int(_) | Value.Float(_): true
+                case _: interp_is_no_scalar_v1(value)
+        case _: false
+
+fn interp_is_no_scalar_v1(value: Value) -> bool:
+    match value:
+        case Value.Nil | Value.String(_) | Value.Array(_) | Value.Tuple(_) | Value.Dict(_) | Value.Struct(_, _): true
+        case _: false
+
+fn interp_scalar_type_name_v1(declared: HirType) -> text:
+    match declared.kind:
+        case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+        case HirTypeKind.Float(bits): "f{bits}"
+        case _: "bool"
+
 # A value stored in a slot of type `slot`. 0..127 fits every narrow type.
 pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
     match value:
@@ -1479,6 +1556,10 @@ pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
                 return value
             val code = hir_narrow_int_code(slot)
             if code == 0: value else: backend_value_int_v1(narrow_int_wrap(v, code))
+        case Value.Float(f):
+            match slot.kind:
+                case HirTypeKind.Float(bits): (if bits == 32: Value.Float((f as f32) as f64) else: value)
+                case _: value
         case _: value
 
 # True when `init` builds an array whose elements were never stored in a narrow
@@ -1494,6 +1575,7 @@ fn interp_builds_wide_elements(init: HirExpr) -> bool:
 pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
     match value:
         case Value.Int(v): v < 0 or v >= 128
+        case Value.Float(_): true
         case Value.Array(_): interp_builds_wide_elements(init)
         case Value.Tuple(_): true
         case _: false
@@ -1502,7 +1584,7 @@ pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
 # builds. An optional slot is left alone: native code keeps the wide value there.
 pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
     match slot.kind:
-        case HirTypeKind.Int(_, _): interp_narrow_to_slot(value, slot)
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_narrow_to_slot(value, slot)
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
             if not interp_builds_wide_elements(init) or not interp_admits_narrow_int_slot(element):
                 return value
@@ -1524,6 +1606,31 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
                         narrowed.push(interp_narrow_init(interp_part_init(init, at), item, slots[at]))
                     Value.Tuple(narrowed)
                 case _: value
+        # f32 values only: a narrow integer in a dict or an optional keeps its
+        # wide value here, as before.
+        case HirTypeKind.Dict(_, dict_value):
+            match value:
+                case Value.Dict(entries):
+                    val wide: Dict<text, Value> = entries
+                    var rounded: Dict<text, Value> = {}
+                    for key in wide.keys():
+                        rounded[key] = interp_round_f32_slot(wide[key], dict_value)
+                    Value.Dict(rounded)
+                case _: value
+        case HirTypeKind.Optional(payload): interp_round_f32_slot(value, payload)
+        case _: value
+
+# `value` rounded when `slot` is f32; every other slot keeps it.
+fn interp_round_f32_slot(value: Value, slot: HirType) -> Value:
+    # `Some(0.1)` into an `f32?`: the payload is the value that enters.
+    match value:
+        case Value.Option(present):
+            if val payload = present:
+                return Value.Option(Some(interp_round_f32_slot(payload, slot)))
+            return value
+        case _: ()
+    match slot.kind:
+        case HirTypeKind.Float(bits): (if bits == 32: interp_narrow_to_slot(value, slot) else: value)
         case _: value
 
 # The expression that builds part `at` of `init`; `init` when it has none.
@@ -1845,8 +1952,110 @@ impl InterpreterBackendImpl:
     fn dispatch_hir_call_with_hir_args(fn_: HirFunction, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
         if has_hir_args:
             if self.validate_call_args_contextual_integers(fn_, hir_args, param_offset, caller_ctx)?:
-                return self.dispatch_hir_call(fn_, self.narrow_array_literal_args(fn_.params, hir_args, param_offset, args), callee_ctx)
+                return self.dispatch_hir_call_by_names(fn_, hir_args, param_offset, self.narrow_array_literal_args(fn_.params, hir_args, param_offset, args), caller_ctx, callee_ctx)
+            return self.dispatch_hir_call_by_names(fn_, hir_args, param_offset, args, caller_ctx, callee_ctx)
         self.dispatch_hir_call(fn_, args, callee_ctx)
+
+    fn dispatch_hir_call_by_names(fn_: HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+        """dispatch_hir_call for arguments in written order: a call that names
+        an argument is bound by name first. One bool scan otherwise."""
+        for raw_arg in hir_args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and arg.name != "":
+                return self.dispatch_named_hir_call(fn_, hir_args, param_offset, args, caller_ctx, callee_ctx)
+        self.dispatch_hir_call(fn_, args, callee_ctx)
+
+    fn dispatch_named_hir_call(fn_: HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+        """Bind named arguments to their parameters. `args` holds the values in
+        written order (receiver first), already evaluated; the slot of each is
+        decided by the resolver native lowering uses (call_argument_slots_v1).
+        Values, the call-site slots (transfer, argument places) and the
+        callee's `mut` copy-out all move with the argument. A parameter left
+        out before the last supplied one is published as a hole, and the
+        callee evaluates its default in its own frame."""
+        val recv = args.len() - hir_args.len()
+        var names: [text] = []
+        for raw_arg in hir_args:
+            val arg: HirCallArg = raw_arg
+            names.push(if arg.has_name: arg.name else: "")
+        var parameters: [text] = []
+        var defaults: [bool] = []
+        var pi = param_offset
+        while pi < fn_.params.len():
+            val np: HirParam = fn_.params[pi]
+            parameters.push(np.name)
+            defaults.push(np.has_default)
+            pi = pi + 1
+        val planned = mir_call_argument_slots_v1(parameters, defaults, names)
+        if planned.is_err():
+            val reason = planned.unwrap_err()
+            return Err(BackendError.type_error("call of '{fn_.name}': {reason}", Some(hir_args[0].span)))
+        val slots: [i64] = planned.unwrap()
+        var in_order = true
+        var top = -1
+        var si = 0
+        while si < slots.len():
+            if slots[si] != si:
+                in_order = false
+            if slots[si] > top:
+                top = slots[si]
+            si = si + 1
+        if in_order or recv < 0:
+            return self.dispatch_hir_call(fn_, args, callee_ctx)
+        # slot -> written index, -1 for a parameter that takes its default
+        var written: [i64] = []
+        var wi = 0
+        while wi <= top:
+            written.push(-1)
+            wi = wi + 1
+        si = 0
+        while si < slots.len():
+            written[slots[si]] = si
+            si = si + 1
+        var ordered: [Value] = []
+        var ri = 0
+        while ri < recv:
+            ordered.push(args[ri])
+            ri = ri + 1
+        var ordered_args: [HirCallArg] = []
+        var holes: [i64] = []
+        wi = 0
+        while wi <= top:
+            if written[wi] >= 0:
+                ordered.push(args[recv + written[wi]])
+                ordered_args.push(hir_args[written[wi]])
+            else:
+                val hole_param: HirParam = fn_.params[wi + param_offset]
+                ordered.push(Value.Nil)
+                ordered_args.push(HirCallArg(has_name: false, name: "", value: hole_param.default, span: hir_args[0].span))
+                holes.push(wi + param_offset)
+            wi = wi + 1
+        val depth = caller_ctx.env.scope_depth()
+        if _interp_xfer_depth == depth and _interp_xfer_idx.len() > 0:
+            var moved: [i64] = []
+            for from_idx in _interp_xfer_idx:
+                moved.push(if from_idx >= recv and from_idx - recv < slots.len(): recv + slots[from_idx - recv] else: from_idx)
+            _interp_xfer_idx = moved
+        if _interp_cs_depth == depth and _interp_cs_args.len() == hir_args.len():
+            _interp_cs_args = ordered_args
+        if holes.len() > 0:
+            _interp_hole_depth = depth
+            _interp_hole_idx = holes
+        val result = if holes.len() > 0: self.call_hir_function(fn_, ordered, callee_ctx) else: self.dispatch_hir_call(fn_, ordered, callee_ctx)
+        _interp_hole_depth = -1
+        # The callee published its `mut` params by parameter index; the call
+        # site reads them by written position.
+        if _interp_copyout_depth == depth and _interp_copyout_idx.len() > 0:
+            var back: [i64] = []
+            for raw_out in _interp_copyout_idx:
+                val param_at = raw_out % INTERP_COPYOUT_OWNED_FLAG
+                var arg_at = param_at
+                if param_at >= recv:
+                    val slot = param_at - recv
+                    arg_at = recv + (if slot <= top and written[slot] >= 0: written[slot] else: hir_args.len())
+                back.push(raw_out - param_at + arg_at)
+            _interp_copyout_idx = back
+        result
 
     fn call_function_with_hir_args(fn_value: Value, hir_args: [HirCallArg], has_hir_args: bool, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val tracing = interp_trace_enabled()
@@ -1928,6 +2137,11 @@ impl InterpreterBackendImpl:
         # ownership transfer); taken before advice or defaults can call.
         var xfer_idx: [i64] = _interp_empty_i64
         var cs_names: [text] = _interp_empty_text
+        var hole_idx: [i64] = _interp_empty_i64
+        if _interp_hole_depth >= 0:
+            if _interp_hole_depth == ctx.env.scope_depth():
+                hole_idx = _interp_hole_idx
+            _interp_hole_depth = -1
         if _interp_xfer_depth >= 0:
             xfer_idx = interp_xfer_take(ctx.env.scope_depth())
         if _interp_cs_depth >= 0:
@@ -1992,6 +2206,7 @@ impl InterpreterBackendImpl:
         # advice for interpreted calls. See interpreter_aop_weave.spl.
         val frame_depth = ctx.env.scope_depth()
         val caller_base = ctx.env.enter_frame()
+        ctx.env.set_running_module(ctx.module.name)
         val prev_spy_fn = ctx.env.spy_active_fn
         ctx.env.spy_active_fn = fn_.name
         if ctx.spy_session.is_some():
@@ -2022,7 +2237,7 @@ impl InterpreterBackendImpl:
                     case _: ()
                 if copyout_candidate:
                     has_mut_param = param.name != "self" and param.name != "me"
-            val value = if i < n_args:
+            val value = if i < n_args and not (hole_idx.len() > 0 and hole_idx.contains(i)):
                 call_vals[i]
             elif param.has_default:
                 val def_chk = if (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance) or hir_local_annotation_state(ctx.module, param.symbol) != 0):
@@ -2056,6 +2271,9 @@ impl InterpreterBackendImpl:
             match param.type_.kind:
                 case HirTypeKind.Int(bits, _):
                     if bits < 64:
+                        bound = interp_narrow_to_slot(value, param.type_)
+                case HirTypeKind.Float(bits):
+                    if bits == 32:
                         bound = interp_narrow_to_slot(value, param.type_)
                 case _: ()
             ctx.env.define(param.name, bound)
@@ -2412,33 +2630,39 @@ impl InterpreterBackendImpl:
             ctx.env.leave_frame(frame_depth, caller_base)
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
-        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type) and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
+        val has_return_type = rt_heap_ref_wellformed(fn_.return_type)
+        val active_ret_ty: HirType? = if has_return_type and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
         ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
-        # A `return` arrives as a ControlFlow error carrying its value on the env.
         var result: Value = Value.Nil
-        match self.eval_block_body(fn_.body, ctx):
+        match self.eval_fn_body(fn_, has_return_type, ctx):
             case Ok(v): result = v
             case Err(e):
-                if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
-                    result = e.ctl_value ?? Value.Nil
-                else:
-                    if vs_slots.len() > 0:
-                        interp_vs_frame_pop(frame_depth)
-                    ctx.env.pop_return_type()
-                    ctx.env.spy_active_fn = prev_spy_fn
-                    ctx.env.leave_frame(frame_depth, caller_base)
-                    decrement_recursion_depth()
-                    return Err(e)
+                if vs_slots.len() > 0:
+                    interp_vs_frame_pop(frame_depth)
+                ctx.env.pop_return_type()
+                ctx.env.spy_active_fn = prev_spy_fn
+                ctx.env.leave_frame(frame_depth, caller_base)
+                decrement_recursion_depth()
+                return Err(e)
 
         ctx.env.pop_return_type()
+
+        if interp_scalar_result_mismatch_v1(result, fn_.return_type):
+            if vs_slots.len() > 0:
+                interp_vs_frame_pop(frame_depth)
+            ctx.env.spy_active_fn = prev_spy_fn
+            ctx.env.leave_frame(frame_depth, caller_base)
+            decrement_recursion_depth()
+            val wanted_result = interp_scalar_type_name_v1(fn_.return_type)
+            return Err(BackendError.type_error("'{fn_.name}' is declared to return {wanted_result}, but its result is of another kind", Some(fn_.span)))
 
         if active_ret_ty.is_some():
             val tail_expr = interp_block_tail_expr(fn_.body)
             result = if tail_expr.is_some(): interp_narrow_init(tail_expr.unwrap(), result, fn_.return_type) else: interp_narrow_to_slot(result, fn_.return_type)
 
-        if rt_heap_ref_wellformed(fn_.return_type):
+        if has_return_type:
             match fn_.return_type.kind:
                 case HirTypeKind.Optional(_):
                     match result:
@@ -3250,75 +3474,24 @@ impl InterpreterBackendImpl:
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         self.call_function_by_id_with_hir_args(method_id, [], false, 0, args, ctx, span)
 
-    fn module_declares_conflicting_type(mod: HirModule, obj_mod: text, obj_class: text, ctx: EvalContext) -> bool:
-        """True when `mod` is NOT `obj_mod` and declares its own class or struct
-        named `obj_class` (so methods in `mod` belong to a different type; split-impl
-        modules that do not redeclare `obj_class` return false)."""
-        if obj_mod == "" or obj_class == "":
-            return false
-        if hir_symbol_owner_module(mod.name) == obj_mod:
-            return false
-        val mod_idx = self.ensure_module_index(mod, ctx)
-        mod_idx.class_by_name.has(obj_class) or mod_idx.struct_by_name.has(obj_class)
-
-    fn call_method_in_module_with_hir_args(mod_name: text, key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
-        """Dispatch `Type::method` strictly within `mod_name` when known."""
-        if mod_name == "" or key == "":
-            return None
-        val norm = hir_symbol_owner_module(mod_name)
-        val target_mod_opt: HirModule? = ctx.env.modules_by_name.get(norm)
-        if not target_mod_opt.?:
-            return None
-        val target_mod: HirModule = target_mod_opt.unwrap()
-        val target_idx = self.ensure_module_index(target_mod, ctx)
-        val target_ctx = if target_mod.name == ctx.module.name: ctx else: self.module_context(target_mod, ctx)
-        val fn_opt: HirFunction? = target_idx.method_by_key.get(key)
-        if fn_opt.is_some():
-            return Some(self.dispatch_hir_call_with_hir_args(fn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, target_ctx))
-        if val fallback_fn = interp_find_method(target_mod, key):
-            return Some(self.dispatch_hir_call_with_hir_args(fallback_fn, hir_args, has_hir_args, param_offset, args, ctx, target_ctx))
-        None
-
     fn call_function_by_id_with_hir_args(method_id: SymbolId, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Look up function by symbol ID and call it."""
         val raw_id: i64 = method_id.id
-        # A class instance belongs to the module that defined its class; when
-        # caller and defining module both have a class of the same bare name,
-        # route instance method calls to the receiver's module first and never
-        # fall through to the caller's unrelated same-named type.
-        var skip_local_module = false
-        if param_offset == 1 and args.len() > 0:
-            match args[0]:
-                case Value.Object(ov):
-                    val obj_mod = ctx.env.store.module_name_of(ov.handle)
-                    val obj_class = if ctx.env.store.class_name_of(ov.handle) != "": ctx.env.store.class_name_of(ov.handle) else: ov.class_name
-                    if obj_mod != "" and obj_mod != hir_symbol_owner_module(ctx.module.name):
-                        var mkey = ""
-                        if val sym = ctx.module.symbols.get_symbol_raw(raw_id):
-                            mkey = interp_method_key(sym.name)
-                            if mkey == "" and obj_class != "":
-                                mkey = "{obj_class}::{sym.name}"
-                        if mkey != "":
-                            if val found = self.call_method_in_module_with_hir_args(obj_mod, mkey, hir_args, has_hir_args, param_offset, args, ctx):
-                                return found
-                        skip_local_module = self.module_declares_conflicting_type(ctx.module, obj_mod, obj_class, ctx)
-                case _: ()
-        if not skip_local_module:
-            if ctx.has_fn_by_id:
-                val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
-                if hit_opt.is_some():
-                    return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
-            val mod_hit: HirFunction? = ctx.module.functions.get(method_id)
-            if mod_hit.is_some():
-                return self.dispatch_hir_call_with_hir_args(mod_hit.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
-            if not ctx.has_fn_by_id:
-                val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
-                if hit_opt.is_some():
-                    return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
-                val lazy_idx = self.ensure_module_index(ctx.module, ctx)
-                val lazy_opt: HirFunction? = lazy_idx.fn_by_id.get(raw_id)
-                if lazy_opt.is_some():
-                    return self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+        if ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+            if hit_opt.is_some():
+                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+        val mod_hit: HirFunction? = ctx.module.functions.get(method_id)
+        if mod_hit.is_some():
+            return self.dispatch_hir_call_with_hir_args(mod_hit.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+        if not ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+            if hit_opt.is_some():
+                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+            val lazy_idx = self.ensure_module_index(ctx.module, ctx)
+            val lazy_opt: HirFunction? = lazy_idx.fn_by_id.get(raw_id)
+            if lazy_opt.is_some():
+                return self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
         # SymbolIds are per module: a method of an imported type carries the
         # caller module's id for it, never the provider's. Resolve it by its
         # `Type::method` name in the module that defines it instead.
@@ -3328,9 +3501,11 @@ impl InterpreterBackendImpl:
             qname = sym.name
             defining = sym.defining_module ?? ""
         val method_key = interp_method_key(qname)
-        if defining != "" and (not skip_local_module or hir_symbol_owner_module(defining) != hir_symbol_owner_module(ctx.module.name)):
-            if val found = self.call_method_in_module_with_hir_args(defining, method_key, hir_args, has_hir_args, param_offset, args, ctx):
-                return found
+        if ctx.env.has_same_named_types and method_key != "" and defining != "":
+            if ctx.env.same_named_types.has(method_key.substring(0, method_key.index_of("::"))):
+                if val method_module = ctx.env.modules_by_name.get(hir_symbol_owner_module(defining)):
+                    if val found = self.call_method_in_module(method_module, method_key, hir_args, has_hir_args, param_offset, args, ctx):
+                        return found
         if val found = self.call_method_by_key_with_hir_args(method_key, hir_args, has_hir_args, param_offset, args, ctx):
             return found
         val shown = if qname != "": qname else: "<unnamed>"
@@ -3340,36 +3515,22 @@ impl InterpreterBackendImpl:
         self.call_method_by_key_with_hir_args(key, [], false, 0, args, ctx)
 
     fn call_method_by_key_with_hir_args(key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
-        """Call the `Type::method` function from the receiver's defining module
-        (when known for a class object), else the entry module or the imported
-        module that defines it; skip modules that declare a conflicting
-        same-named class or struct (while allowing split-impl modules)."""
+        """Call the `Type::method` function from the entry module or the
+        imported module that defines it; None when no module has it."""
         if key == "":
             return None
-        var obj_mod = ""
-        var obj_class = ""
-        var skip_local_module = false
-        if args.len() > 0:
-            match args[0]:
-                case Value.Object(ov):
-                    obj_mod = ctx.env.store.module_name_of(ov.handle)
-                    obj_class = if ctx.env.store.class_name_of(ov.handle) != "": ctx.env.store.class_name_of(ov.handle) else: ov.class_name
-                    if obj_mod != "":
-                        if val found = self.call_method_in_module_with_hir_args(obj_mod, key, hir_args, has_hir_args, param_offset, args, ctx):
-                            return found
-                        skip_local_module = self.module_declares_conflicting_type(ctx.module, obj_mod, obj_class, ctx)
-                case _: ()
-        if not skip_local_module:
-            val own_opt: HirFunction? = ctx.method_by_key.get(key)
-            if own_opt.is_some():
-                return Some(self.dispatch_hir_call_with_hir_args(own_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
-            if not ctx.has_method_index:
-                val own_idx = self.ensure_module_index(ctx.module, ctx)
-                val lazy_opt: HirFunction? = own_idx.method_by_key.get(key)
-                if lazy_opt.is_some():
-                    return Some(self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
-                if val fallback_own = interp_find_method(ctx.module, key):
-                    return Some(self.dispatch_hir_call_with_hir_args(fallback_own, hir_args, has_hir_args, param_offset, args, ctx, ctx))
+        if ctx.env.has_same_named_types and key.contains("\u001f"):
+            return self.call_method_of_owned_type(key, hir_args, has_hir_args, param_offset, args, ctx)
+        val own_opt: HirFunction? = ctx.method_by_key.get(key)
+        if own_opt.is_some():
+            return Some(self.dispatch_hir_call_with_hir_args(own_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
+        if not ctx.has_method_index:
+            val own_idx = self.ensure_module_index(ctx.module, ctx)
+            val lazy_opt: HirFunction? = own_idx.method_by_key.get(key)
+            if lazy_opt.is_some():
+                return Some(self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
+            if val fallback_own = interp_find_method(ctx.module, key):
+                return Some(self.dispatch_hir_call_with_hir_args(fallback_own, hir_args, has_hir_args, param_offset, args, ctx, ctx))
         if not ctx.has_fn_owner:
             return None
         if ctx.has_provider_method_index:
@@ -3377,24 +3538,13 @@ impl InterpreterBackendImpl:
             if pfn_opt.is_some():
                 val pmod_opt: HirModule? = ctx.provider_method_owner.get(key)
                 if pmod_opt.is_some():
-                    val pmod: HirModule = pmod_opt.unwrap()
-                    if not self.module_declares_conflicting_type(pmod, obj_mod, obj_class, ctx):
-                        return Some(self.dispatch_hir_call_with_hir_args(pfn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pmod, ctx)))
-            if obj_mod != "":
-                if val collisions = ctx.provider_method_collisions.get(key):
-                    for candidate_mod in collisions:
-                        val cmod: HirModule = candidate_mod
-                        if not self.module_declares_conflicting_type(cmod, obj_mod, obj_class, ctx):
-                            if val found = self.call_method_in_module_with_hir_args(cmod.name, key, hir_args, has_hir_args, param_offset, args, ctx):
-                                return found
+                    return Some(self.dispatch_hir_call_with_hir_args(pfn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pmod_opt.unwrap(), ctx)))
             return None
         var seen: Dict<text, bool> = {}
         for pm_ in ctx.fn_owner.values():
             val pm: HirModule = pm_
             if not seen.has(pm.name):
                 seen[pm.name] = true
-                if self.module_declares_conflicting_type(pm, obj_mod, obj_class, ctx):
-                    continue
                 val pm_idx = self.ensure_module_index(pm, ctx)
                 val pm_opt: HirFunction? = pm_idx.method_by_key.get(key)
                 if pm_opt.is_some():
@@ -3402,6 +3552,50 @@ impl InterpreterBackendImpl:
                 if val owner_fn = interp_find_method(pm, key):
                     return Some(self.dispatch_hir_call_with_hir_args(owner_fn, hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pm, ctx)))
         None
+
+    fn call_method_of_owned_type(key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+        """`Name\\u001fowner::method`: the method of `owner`'s type `Name`,
+        whichever module implements it and under whichever name it binds it."""
+        if not ctx.env.owned_methods_ready:
+            self.index_owned_methods(ctx)
+        val fn_opt: HirFunction? = ctx.env.owned_methods.get(key)
+        if fn_opt.is_none():
+            return None
+        val m: HirModule = ctx.env.owned_method_module[key]
+        Some(self.dispatch_hir_call_with_hir_args(fn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(m, ctx)))
+
+    fn index_owned_methods(ctx: EvalContext):
+        """Index the methods of every same-named type by the type's owner. The
+        impl's type symbol names the owner, also through an import alias."""
+        ctx.env.owned_methods_ready = true
+        for m_ in ctx.env.modules_by_name.values():
+            val m: HirModule = m_
+            val here = hir_symbol_owner_module(m.name)
+            for impl_ in m.impls:
+                val im: HirImpl = impl_
+                val symbol_id = match im.type_.kind:
+                    case HirTypeKind.Named(sym, _): sym.id
+                    case _: -1
+                if val declared_ = m.symbols.get_symbol_raw(symbol_id):
+                    val declared: HirSymbol = declared_
+                    if ctx.env.same_named_types.has(declared.name):
+                        val written = declared.defining_module ?? ""
+                        val owner = if written == "": here else: hir_symbol_owner_module(written)
+                        val idx = self.ensure_module_index(m, ctx)
+                        for name in im.methods.keys():
+                            val mid: SymbolId = im.methods[name]
+                            val method: HirFunction? = idx.fn_by_id.get(mid.id)
+                            val key = declared.name + "\u001f" + owner + "::" + name
+                            # The declaring module's own method comes first.
+                            if method.is_some() and (owner == here or not ctx.env.owned_methods.has(key)):
+                                ctx.env.note_owned_method(key, method.unwrap(), m)
+
+    fn call_method_in_module(m: HirModule, key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+        val idx = self.ensure_module_index(m, ctx)
+        val fn_opt: HirFunction? = idx.method_by_key.get(key)
+        if fn_opt.is_none():
+            return None
+        Some(self.dispatch_hir_call_with_hir_args(fn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(m, ctx)))
 
     fn call_closure(closure: ClosureValue, args: [Value], caller_ctx: EvalContext) -> Result<Value, BackendError>:
         # Run in the defining module's scope (shares the caller's env).
@@ -3411,6 +3605,7 @@ impl InterpreterBackendImpl:
             return Err(BackendError.runtime_error("missing argument for parameter", None))
         val frame_depth = ctx.env.scope_depth()
         val caller_base = ctx.env.enter_frame()
+        ctx.env.set_running_module(ctx.module.name)
 
         # Captures already use the environment's stable text keys.
         if closure.captures.len() > 0:
@@ -3497,7 +3692,50 @@ impl InterpreterBackendImpl:
             case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, false, false)
             case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, false, false)
             case _: Err(BackendError.not_implemented("assignment operator not implemented"))
-        if target.has_type_: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_)) else: combined
+        if not target.has_type_:
+            # `a += 1.0` on a declared f32 variable: the target carries no
+            # type, the binding does.
+            match combined:
+                case Ok(Value.Float(_)):
+                    if val declared = self.resolve_assign_slot_type(target, ctx):
+                        match declared.kind:
+                            case HirTypeKind.Float(bits):
+                                if bits == 32:
+                                    return interp_round_f32_result(combined)
+                            case _: ()
+                case _: ()
+            return combined
+        match target.type_.kind:
+            case HirTypeKind.Float(bits): (if bits == 32: interp_round_f32_result(combined) else: combined)
+            case _: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_))
+
+    fn eval_fn_body(fn_: HirFunction, has_return_type: bool, ctx: EvalContext) -> Result<Value, BackendError>:
+        """The value of the body or of its `return`. An option opens for a declared
+        plain type, and that of a direct `a.pop()` for a type parameter too. A
+        `return` arrives as a ControlFlow error that carries its value."""
+        var result: Value = Value.Nil
+        var returned = false
+        match self.eval_block_body(fn_.body, ctx):
+            case Ok(v): result = v
+            case Err(e):
+                if e.kind != BackendErrorKind.ControlFlow or e.message != "return":
+                    return Err(e)
+                result = e.ctl_value ?? Value.Nil
+                returned = true
+        if not has_return_type or not interp_is_option(result):
+            return Ok(result)
+        val accessor = ctx.env.take_array_accessor()
+        if accessor != "":
+            val tail = interp_block_tail_expr(fn_.body)
+            val is_direct = returned or (tail.is_some() and interp_is_accessor_call(tail.unwrap()))
+            val opens = match fn_.return_type.kind:
+                case HirTypeKind.TypeParam(_, _): true
+                case _: interp_is_plain_slot(fn_.return_type, ctx)
+            if is_direct and opens:
+                if interp_absent(result):
+                    return Err(BackendError.runtime_error("{accessor} on empty array", Some(fn_.span)))
+                return Ok(interp_present_inner(result))
+        interp_open_into(result, fn_.return_type, ctx, fn_.span)
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:

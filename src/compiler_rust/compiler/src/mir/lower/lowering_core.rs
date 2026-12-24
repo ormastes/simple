@@ -593,6 +593,11 @@ pub struct MirLowerer<'a> {
     /// Addresses of each object's release-token slot. Assign real slots in
     /// end_function after lowering has discovered all lambda and block locals.
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
+    /// Locals first set to a join of plain scalars (`is_plain_scalar_join`).
+    pub(super) plain_join_locals: std::collections::HashSet<usize>,
+    /// `val p: Option<i64> = a.last()`: false until its `Let` is lowered, then
+    /// true when an accessor filled it. Only `val` locals are in the map.
+    pub(super) accessor_option_locals: HashMap<usize, bool>,
     /// Results of `closure_result_calls` whose argument snapshot was made:
     /// the register IS that private copy, owned by the caller.
     pub(super) closure_owned_results: HashMap<VReg, TypeId>,
@@ -869,6 +874,8 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_block: None,
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
+            plain_join_locals: Default::default(),
+            accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -1007,6 +1014,8 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_block: None,
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
+            plain_join_locals: Default::default(),
+            accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -4121,6 +4130,9 @@ impl<'a> MirLowerer<'a> {
         if let Some(boxed) = self.box_int_for_optional_float(declared_ty, value_ty, value)? {
             return Ok(boxed);
         }
+        if self.is_optional_any(declared_ty) && self.is_f64_optional_type(value_ty) {
+            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false)?.0);
+        }
         match value_ty {
             // Bool goes through `rt_value_bool`, not `BoxInt` -- see the note in
             // lowering_expr_call.rs::box_arg_for_any_param.
@@ -4347,9 +4359,25 @@ impl<'a> MirLowerer<'a> {
         value_ty: TypeId,
         value: VReg,
     ) -> MirLowerResult<VReg> {
-        if !self.slot_holds_tagged_value(value_ty) {
+        // `if x != nil: x` of an `Option<bool>`: the box of a present false is a
+        // true word, its payload is not.
+        let is_option = matches!(self.type_registry.and_then(|tr| tr.get(value_ty)),
+            Some(crate::hir::HirType::Enum { name, .. }) if name == "Option");
+        let value = if declared_ty == TypeId::BOOL && is_option {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![value],
+                });
+                dest
+            })?
+        } else if !self.slot_holds_tagged_value(value_ty) {
             return Ok(value);
-        }
+        } else {
+            value
+        };
         match declared_ty {
             // Bool is tagged through `rt_value_bool`, not `BoxInt`, so
             // `UnboxInt` is not its inverse. Without this arm a tagged FALSE
@@ -5651,6 +5679,14 @@ impl<'a> MirLowerer<'a> {
         self.last_fresh_scalar_option_block = None;
         self.last_fresh_scalar_option_match = None;
         self.object_token_addresses.clear();
+        self.plain_join_locals.clear();
+        self.accessor_option_locals = func
+            .locals
+            .iter()
+            .enumerate()
+            .filter(|(_, local)| !local.is_mutable() && self.is_option_enum(local.ty))
+            .map(|(index, _)| (func.params.len() + index, false))
+            .collect();
         self.closure_owned_results.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(

@@ -1,7 +1,7 @@
 //! Direct and indirect function call expression lowering.
 
 use super::lowering_core::{MirLowerError, MirLowerResult, MirLowerer};
-use crate::hir::{DispatchMode, HirExpr, HirExprKind, HirType, TypeId};
+use crate::hir::{DispatchMode, HirExpr, HirExprKind, HirStmt, HirType, TypeId};
 use crate::method_registry::GLOBAL_REGISTRY;
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, VReg};
@@ -512,13 +512,20 @@ impl<'a> MirLowerer<'a> {
             // both agree with the interpreter.
             // seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27
             // parse_family_strips_option_jit_native_2026-08-02
+            let coerce_options_for_any = coerce_options_for_any && !self.is_plain_scalar_join(arg_expr);
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
                 let track = release_for
                     .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
                 let (value, tokens) =
-                    self.f64_option_some_as_tagged_float(*arg_reg, track, coerce_options_for_any)?;
+                    self.f64_option_some_as_tagged_float(*arg_reg, track, coerce_options_for_any, coerce_options_for_any)?;
                 *arg_reg = value;
                 release_tokens.extend(tokens);
+                continue;
+            }
+            // `A?` of a type parameter reads a tagged payload, not the raw
+            // bits of the float.
+            if self.is_optional_any(param_ty) && self.is_f64_optional(arg_expr) {
+                *arg_reg = self.f64_option_some_as_tagged_float(*arg_reg, false, true, false)?.0;
                 continue;
             }
             if coerce_options_for_any && param_ty == TypeId::ANY && self.is_non_float_optional_for_any(arg_expr.ty) {
@@ -659,7 +666,10 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         }
-        let ty = arg.ty;
+        self.is_f64_optional_type(arg.ty)
+    }
+
+    pub(super) fn is_f64_optional_type(&self, ty: TypeId) -> bool {
         let Some(tr) = self.type_registry else {
             return false;
         };
@@ -667,6 +677,55 @@ impl<'a> MirLowerer<'a> {
             || matches!(tr.get(ty), Some(HirType::Enum { name, variants, .. })
                 if name.as_str() == "Option"
                     && variants.iter().any(|(v, p)| v == "Some" && matches!(p.as_deref(), Some([TypeId::F64 | TypeId::F32]))))
+    }
+
+    /// `if c: 3 else: nil`, or a local that holds one: HIR types it `i64?` to
+    /// keep nil apart from 3, but no `Some` was written. An erased place takes
+    /// the bare value or nil, as the interpreter gives it, not an `Option`.
+    /// The first arm with a value decides: `if c: opt() else: 3` is an `Option`.
+    pub(super) fn is_plain_scalar_join(&self, expr: &HirExpr) -> bool {
+        self.first_value_is_plain(expr) == Some(true)
+    }
+
+    /// `None`: `expr` gives only nil, or no value at all.
+    fn first_value_is_plain(&self, expr: &HirExpr) -> Option<bool> {
+        fn tail(this: &MirLowerer<'_>, stmts: &[HirStmt]) -> Option<bool> {
+            match stmts.last() {
+                Some(HirStmt::Expr(value)) => this.first_value_is_plain(value),
+                Some(HirStmt::If {
+                    then_block,
+                    else_block: Some(else_block),
+                    ..
+                }) => tail(this, then_block).or_else(|| tail(this, else_block)),
+                _ => None,
+            }
+        }
+        match &expr.kind {
+            HirExprKind::Local(index) if self.plain_join_locals.contains(index) => Some(true),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => tail(self, stmts),
+            HirExprKind::LetIn { body, .. } => self.first_value_is_plain(body),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => self
+                .first_value_is_plain(then_branch)
+                .or_else(|| self.first_value_is_plain(else_branch)),
+            // `fn id<A>(x: A) -> A` gives back what it took.
+            HirExprKind::Call { func, args } if !Self::is_raw_scalar_type(expr.ty) && expr.ty != TypeId::NIL => {
+                let params = self.callee_param_types(func);
+                Some(args.iter().zip(params).any(|(arg, param)| {
+                    param == TypeId::ANY && arg.ty == expr.ty && self.is_plain_scalar_join(arg)
+                }))
+            }
+            _ if expr.ty == TypeId::NIL => None,
+            _ => Some(Self::is_raw_scalar_type(expr.ty)),
+        }
+    }
+
+    /// `A?` of a type parameter, or `any?`.
+    pub(super) fn is_optional_any(&self, ty: TypeId) -> bool {
+        self.type_registry.and_then(|tr| tr.optional_inner(ty)) == Some(TypeId::ANY)
     }
 
     fn is_non_float_optional_for_any(&self, ty: TypeId) -> bool {
@@ -697,6 +756,10 @@ impl<'a> MirLowerer<'a> {
         if is_rt {
             return Ok(value);
         }
+        let plain_join = self.is_plain_scalar_join(expr);
+        if plain_join && self.is_f64_optional(expr) {
+            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false)?.0);
+        }
         if self.is_f64_optional(expr) {
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -708,7 +771,7 @@ impl<'a> MirLowerer<'a> {
                 dest
             });
         }
-        if self.is_non_float_optional_for_any(expr.ty) {
+        if !plain_join && self.is_non_float_optional_for_any(expr.ty) {
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
@@ -809,13 +872,15 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// `if rt_enum_check_variant(v, Option, Some): Option::Some(BoxFloat(payload bits))
-    /// else: rt_box_flat_f64_option_for_any(v)` (when `wrap_for_any`), or raw
+    /// else: rt_box_flat_f64_option_for_any(v)` (when `wrap_for_any`; without
+    /// `wrap_flat` a flat word stays as it is, for an `A?` slot), or raw
     /// `BoxFloat` / passthrough for `extern fn` calls.
-    fn f64_option_some_as_tagged_float(
+    pub(super) fn f64_option_some_as_tagged_float(
         &mut self,
         value: VReg,
         track: bool,
         wrap_for_any: bool,
+        wrap_flat: bool,
     ) -> MirLowerResult<(VReg, Vec<(&'static str, Vec<VReg>)>)> {
         use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
@@ -957,7 +1022,7 @@ impl<'a> MirLowerer<'a> {
         self.finalize_block_jump(merge_id)?;
         self.set_current_block(else_id)?;
         let coerced_fresh = self.with_func(|func, current_block| {
-            let (stored, fresh) = if wrap_for_any {
+            let (stored, fresh) = if wrap_flat {
                 let coerced = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                     dest: Some(coerced),
@@ -1190,7 +1255,39 @@ impl<'a> MirLowerer<'a> {
                 )));
             }
         }
-        Ok(result)
+        match &callee.kind {
+            HirExprKind::Global(name) if self.fresh_float_opt_returns.contains(name) => {
+                self.own_fresh_float_option(result, expr_ty)
+            }
+            _ => Ok(result),
+        }
+    }
+
+    /// Puts the fresh `f64?` of a call into a local of its own.
+    /// `float_option_inline` frees the box of such a local, so that
+    /// `use(last_of(a))` frees it as `val p = last_of(a)` does.
+    fn own_fresh_float_option(&mut self, value: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if !self
+            .type_registry
+            .is_some_and(|tr| crate::mir::float_option_inline::is_float_option_type(tr, ty))
+        {
+            return Ok(value);
+        }
+        self.with_func(|func, current_block| {
+            let local_index = func.params.len() + func.locals.len();
+            func.locals.push(crate::mir::function::MirLocal {
+                name: format!("$fresh_float_option_{local_index}"),
+                ty,
+                kind: crate::mir::effects::LocalKind::Local,
+                is_ghost: false,
+            });
+            let (addr, owned) = (func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr { dest: addr, local_index });
+            block.instructions.push(MirInst::Store { addr, value, ty: TypeId::ANY });
+            block.instructions.push(MirInst::Load { dest: owned, addr, ty: TypeId::ANY });
+            owned
+        })
     }
 
     fn lower_call_expr_dispatch(
