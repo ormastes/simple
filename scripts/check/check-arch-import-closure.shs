@@ -27,7 +27,7 @@ set -u
 
 # scan_one ROOT ENTRY ARCH -> stdout: "COUNT n" plus "OFF ..." lines
 scan_one() {
-    _lst="${TMPDIR:-/tmp}/aic.list.$$"; find "$1/src/os" -name "*.spl" > "$_lst" 2>/dev/null
+    _lst="${TMPDIR:-/tmp}/aic.list.$$"; find -L "$1/src/os" -name "*.spl" > "$_lst" 2>/dev/null
     awk -v root="$1" -v entry="$2" -v arch="$3" -v lst="$_lst" '
     function fam(a) {
         if (a ~ /^(arm|aarch|cortex)/) return "arm"
@@ -76,10 +76,18 @@ scan_one() {
             d = archdir(f)
             own = (d != "" && fam(d) == tf)
             foreign = (d != "" && !own && d !~ /^(common|hal)/)
-            body = ""
+            body = ""; skip = 0
             while ((getline line < f) > 0) {
                 sub(/\r$/, "", line)
                 sub(/#.*/, "", line)
+                # `@cfg(<foreign arch>)` compiles the next item out here.
+                if (match(line, /^@cfg\([a-z0-9_]+\)/)) {
+                    cf = fam(substr(line, 6, RLENGTH - 6))
+                    skip = (cf != tf && (cf in pfx))
+                } else if (skip && line ~ /[^ \t]/) {
+                    skip = 0
+                    if (line ~ /^extern fn /) line = ""
+                }
                 body = body line "\n"
                 if (match(line, /^[ \t]*use[ \t]+(os|std)\.[A-Za-z0-9_.]+/)) {
                     s = substr(line, RSTART, RLENGTH); sub(/^[ \t]*use[ \t]+/, "", s)
@@ -151,6 +159,22 @@ selftest() {
     mk "$a/riscv64/boot.spl" "use os.kernel.neutral.ext.{h}"
     v=$(verdict_for "$t" $e riscv64); rc=$?
     case "$v" in "FAIL — "*"foreign extern"*) ;; *) echo "selftest: rule (b) not FAIL: $v"; return 1 ;; esac
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(x86_64)
+extern fn rt_x86_64_hlt()"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 0 ] || { echo "selftest: extern compiled out by @cfg reported: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(x86_64)
+extern fn rt_x86_64_hlt()
+extern fn rt_x86_64_cli()"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: extern after a @cfg item not FAIL: $v"; return 1; }
+    mk "$t/src/os/kernel/neutral/ext.spl" "@cfg(riscv64)
+extern fn rt_x86_64_hlt()"
+    v=$(verdict_for "$t" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: extern under the own @cfg not FAIL: $v"; return 1; }
+    mkdir -p "$t/linked/src"; ln -s "$t/src/os" "$t/linked/src/os"
+    v=$(verdict_for "$t/linked" $e riscv64); rc=$?
+    [ $rc = 1 ] || { echo "selftest: symlinked src/os not scanned: $v"; return 1; }
     v=$(verdict_for "$t" src/os/kernel/arch/nope.spl riscv64); rc=$?
     [ $rc = 2 ] || { echo "selftest: missing entry rc $rc"; return 1; }
     rm -rf "$t"; unset AIC_BASELINE
@@ -171,7 +195,7 @@ while [ $# -gt 0 ]; do
 done
 
 selftest || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
-if [ $ST = 1 ]; then echo "PASS — selftest, 4 fixture(s) checked"; exit 0; fi
+if [ $ST = 1 ]; then echo "PASS — selftest, 8 fixture(s) checked"; exit 0; fi
 
 if [ $ALL = 1 ]; then
     worst=0; tot=0; fails=""
