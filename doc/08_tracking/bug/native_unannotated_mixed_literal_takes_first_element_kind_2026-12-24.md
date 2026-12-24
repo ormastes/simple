@@ -16,5 +16,8 @@ different records. A literal in a slot declared `list` is not counted, also insi
 Specs: `test/01_unit/compiler/50.mir/mir_verify/mixed_array_literal_advisory_spec.spl`, `test/01_unit/compiler/mir/list_declared_native_spec.spl`.
 
 **Still open:** the error, after one Phase 3 build has shown the count. `[5, (1, "a")]` is counted, but the tuple still prints an address: a tuple is read by its type.
-A `list` taken out of an optional, a result or an enum payload (`if val e = d`, `case Ok(e)`) prints `<value:0x1>` for `e[0]` when the element is the integer 1. The literal is right
-there; the read is not. The same on release.
+Before the error stage, the literal behind `??` must be silent when the left side is a `list?` and the binding has no type:
+`val d: [list?] = [[1, "x"], None]`, then `val b = d[1] ?? [7, "q"]`. It is counted today.
+
+A `list` read out of an optional or a result is a different fault: `native_list_from_option_or_result_read_wrong_2026-12-24`.
+A struct with a field default `e: [list] = [[2, "y"]]` is refused ("cannot lower declared default"), as on release; the default `d: list = [1, "x"]` works.
