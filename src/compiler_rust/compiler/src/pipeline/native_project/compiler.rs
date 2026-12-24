@@ -828,7 +828,6 @@ pub(crate) fn compile_file_to_object(
     let mut lowerer = Lowerer::with_module_resolver(resolver, file_path.to_path_buf());
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
-    lowerer.set_enforce_val_array_immutability(false);
     // Pass the global struct defs to the lowerer so cross-module field access
     // can resolve to a FieldGet instead of a dynamic method call.
     //
