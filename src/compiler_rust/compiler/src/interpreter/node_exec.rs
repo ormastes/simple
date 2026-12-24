@@ -61,7 +61,24 @@ pub(crate) fn coerce_let_value(value: Value, ty: Option<&Type>, init: Option<&si
     coerce_to_declared_type(value, ty)
 }
 
+/// `val n: i64 = o` and `P(x: o)` with a present `o: i64?` take the payload,
+/// as a parameter does. Not bool, which takes the presence.
+fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
+    let Some(Type::Simple(name)) = ty else { return value };
+    let scalar = matches!(
+        name.as_str(),
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "text"
+    );
+    match &value {
+        Value::Enum { enum_name, variant, payload: Some(inner) } if scalar && enum_name == "Option" && variant == "Some" => {
+            (**inner).clone()
+        }
+        _ => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value {
+    let value = open_present_option(value, ty);
     match ty {
         // A `bool`-declared binding: absent (`Value::Nil`) is false and an
         // Option wrapper is its presence. Other payloads pass through (an
@@ -488,6 +505,7 @@ fn float_to_declared_unsigned(f: f64, width: u8) -> Value {
 /// and non-`bool` / `Option<...>` fields intact. When `init` is `None`,
 /// omitted undefaulted `class` fields preserve `Value::Nil`.
 fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
+    let value = open_present_option(value, Some(ty));
     if init.is_some() {
         if matches!(init, Some(Expr::ExistsCheck(_))) {
             if let Some(b) = crate::interpreter::interpreter_call::present_value_as_bool_arg(&value, Some(ty)) {
@@ -1206,6 +1224,7 @@ pub(crate) fn exec_node(
                     ));
                 }
                 // Validate and constrain value based on type annotation
+                let value = open_present_option(value, type_annotation);
                 let value = match type_annotation {
                     // `bool` locals take `.?` presence (see `coerce_to_declared_type`).
                     Some(ty @ Type::Simple(type_name)) if matches!(type_name.as_str(), "bool" | "f64" | "f32") => {

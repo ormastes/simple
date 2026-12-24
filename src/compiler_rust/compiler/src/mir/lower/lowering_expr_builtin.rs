@@ -37,7 +37,7 @@ impl<'a> MirLowerer<'a> {
     /// of an `f64?` from a tagged value.
     fn optional_scalar_operand(&mut self, arg: &HirExpr, value: VReg, renderer: &str) -> MirLowerResult<VReg> {
         if renderer == "rt_to_string" && self.is_f64_optional(arg) {
-            return Ok(self.f64_option_some_as_tagged_float(value, false, false)?.0);
+            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false)?.0);
         }
         if self.is_option_enum(arg.ty) {
             return self.with_func(|func, current_block| {
@@ -587,6 +587,9 @@ impl<'a> MirLowerer<'a> {
 
             let unboxed = if expr_ty == TypeId::U64 {
                 self.unbox_u64_runtime_value(raw_result)?
+            } else if expr_ty == TypeId::BOOL && name == "rt_unwrap_or_trap" {
+                // A bool is no boxed int: the word of a present false is not 0.
+                self.unbox_scalar_for_raw_slot(TypeId::BOOL, TypeId::ANY, raw_result)?
             } else if needs_int_unbox {
                 // FR-DRIVER-0002b: narrow after UnboxInt so the dest VReg gets
                 // stamped with the correct narrow TypeId (U8/U16/U32/I8/I16/I32).

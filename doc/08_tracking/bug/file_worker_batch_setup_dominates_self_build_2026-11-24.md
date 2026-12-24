@@ -236,6 +236,10 @@ each run stopped after 1750 s:
   (`native_file_unit_loop_v1.spl:142-154`). With one worker, a crash late in a child
   now loses the records of up to 64 modules, before about 10. Their objects can
   still come from the object cache.
+  **Changed 2026-12-24:** the records of modules that are PASS in both ledgers are now
+  written after a failed child too, unless the ledgers did not seal or a module's
+  closure was incomplete. Shown by a new case of `unit_resume_record_spec` with a
+  stand-in for the child; not yet with a compiler built from this change.
 - A recorded peak only rises and is not kept per batch size. After a build with
   batches of 64 a later build with smaller ones can admit fewer workers than it could.
 - `SIMPLE_FILE_WORKER_BATCH=600` cannot work: the paths go to the child in one
