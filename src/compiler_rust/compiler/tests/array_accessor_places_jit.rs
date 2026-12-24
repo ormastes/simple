@@ -717,3 +717,15 @@ fn a_guarded_optional_is_opened_for_every_plain_place() {
         assert_eq!(run_jit_function(&source, "probe"), 100_000_000_000, "{ty}");
     }
 }
+
+/// Decision 25, addition: `Result<T?, E> ?? d` is a `T`; an absent payload
+/// takes `d`.
+#[test]
+fn the_default_of_a_result_opens_an_optional_payload() {
+    for (ty, value, other) in SCALARS {
+        let source = format!(
+            "fn some(x: {ty}) -> {ty}?: Some(x)\nfn ok(o: {ty}?) -> Result<{ty}?, text>: Ok(o)\nfn err() -> Result<{ty}?, text>: Err(\"e\")\nfn probe() -> i64:\n    val want: {ty} = {value}\n    val d: {ty} = {other}\n    val a = ok(some(want)) ?? d\n    val b = ok(want) ?? d\n    val c = ok(nil) ?? d\n    val e = err() ?? d\n    var bad = 0\n    if a != want: bad = bad + 1\n    if b != want: bad = bad + 2\n    if c != d: bad = bad + 4\n    if e != d: bad = bad + 8\n    bad\n"
+        );
+        assert_eq!(run_jit_function(&source, "probe"), 0, "{ty}");
+    }
+}
