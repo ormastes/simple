@@ -42,7 +42,7 @@ Optional:
   --evidence-base <uri>        Base URI for evidence_ref (default: local logs path)
   --source-root <dir>          Repo root for payload safety checker (optional)
   --require-standalone-spm     Require the SDK's SPM to work outside the SDK prefix
-  --without-smf-run            Release candidates only: the SDK ships no simple_smf_run;
+  --without-smf-run            1.0.0-rc.1 only: the SDK ships no simple_smf_run;
                                Gate 4 then requires a clean refusal of `simple smf-run`
   --selftest                   Run isolated self-tests (positive + negative) and exit
   --help, -h                   Show this help
@@ -190,8 +190,8 @@ qualify_archive() {
 
   if [ "$_without_smf_run" -eq 1 ]; then
     case "$(basename -- "$_archive")" in
-      simple-sdk-*-rc.[0-9]*) ;;
-      *) echo "qualify-sdk-install: --without-smf-run is for release candidates only" >&2; exit 2 ;;
+      simple-sdk-1.0.0-rc.1-*) ;;
+      *) echo "qualify-sdk-install: --without-smf-run is approved for 1.0.0-rc.1 only" >&2; exit 2 ;;
     esac
   fi
 
@@ -801,7 +801,10 @@ EOF
         _smf_rc=0
         _smf_out=$(in_g4 "$_simple_cmd" smf-run "$_tmp_work/work/g4/hello.smf" 2>&1) || _smf_rc=$?
         printf '%s\n' "$_smf_out"
-        if [ -e "$_prefix/bin/simple_smf_run${_exe}" ]; then
+        if [ "$(sdn_field "$_prefix/SDK_INVENTORY.sdn" version)" != 1.0.0-rc.1 ]; then
+          echo "FAIL: --without-smf-run, but the SDK inside is not 1.0.0-rc.1"
+          _g4_ok=0
+        elif [ -e "$_prefix/bin/simple_smf_run${_exe}" ]; then
           echo "FAIL: --without-smf-run, but the SDK contains simple_smf_run"
           _g4_ok=0
         elif [ "$_smf_rc" -gt 0 ] && [ "$_smf_rc" -lt 124 ] && \
@@ -1317,13 +1320,19 @@ run_selftest() {
   done
   echo "PASS: Gate 3 rejected a crashing program, a repeat without output and a stale output"
   # --without-smf-run: only an SDK without the tool, only with a clean refusal,
-  # only for a release candidate, and never by default.
-  for _sm in "nosmf 1.0.0-rc.77 1 0" "nosmf 1.0.0-rc.77 0 1" "good 1.0.0-rc.77 1 1" "nosmf_crash 1.0.0-rc.77 1 1" "nosmf_tool 1.0.0-rc.77 1 1" "nosmf 1.0.0 1 2"; do
+  # only for 1.0.0-rc.1 (a renamed archive is refused), and never by default.
+  for _sm in "nosmf 1.0.0-rc.1 1 0" "nosmf 1.0.0-rc.1 0 1" "good 1.0.0-rc.1 1 1" "nosmf_crash 1.0.0-rc.1 1 1" "nosmf_tool 1.0.0-rc.1 1 1" \
+    "nosmf 1.0.0 1 2" "nosmf 1.0.0-rc.2 1 2" "nosmf 1.0.0 1 1 renamed"; do
     # shellcheck disable=SC2086
     set -- $_sm
-    _d_sm="$_st_tmp/smf_$1_$2_$3"
+    _d_sm="$_st_tmp/smf_$1_$2_$3_$4"
     build_mock_sdk_archive "$_d_sm" "$2" "linux-x86_64" "$_sha" "$1"
     _spk_sm="$_d_sm/pkg_out/simple-sdk-$2-linux-x86_64.spk"
+    if [ "${5:-}" = renamed ]; then
+      _to_sm="$_d_sm/simple-sdk-1.0.0-rc.1-linux-x86_64.spk"
+      cp "$_spk_sm" "$_to_sm"; sed "s/$(basename "$_spk_sm")/$(basename "$_to_sm")/" "${_spk_sm}.sha256" > "${_to_sm}.sha256"
+      _spk_sm=$_to_sm
+    fi
     _fl_sm=; [ "$3" = 0 ] || _fl_sm=--without-smf-run
     _rc_sm=0
     sh "$0" --archive "$_spk_sm" --sha256-file "${_spk_sm}.sha256" --platform linux-x86_64 --abi gnu \
@@ -1335,7 +1344,7 @@ run_selftest() {
       2) [ ! -e "$_d_sm/out/receipts.sdn" ] ;;
     esac || { echo "SELFTEST FAIL: smf-run case '$_sm' has the wrong evidence" >&2; exit 1; }
   done
-  echo "PASS: --without-smf-run accepted only a release candidate that refuses smf-run cleanly"
+  echo "PASS: --without-smf-run accepted only a 1.0.0-rc.1 SDK that refuses smf-run cleanly"
 
   # 2. Negative: corrupt SHA-256 rejected
   printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-sdk-1.0.0-rc.77-linux-x86_64.spk\n' > "$_st_tmp/corrupt.sha256"
