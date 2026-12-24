@@ -1,0 +1,51 @@
+# Native check of the DNS messages of both libraries. Compile and run it; exit 0
+# = all passed. The interpreter never showed the fault: rc.78 read the tuple of a
+# function without a declared return type as a number, and the first query crashed
+# (doc/08_tracking/bug/native_undeclared_return_tuple_shifted_2026-12-24.md).
+# @req: REQ-NET-SERVICE-BASE-001
+
+use std.nogc_async_mut.dns.build.{dns_build_a_query_bytes, dns_serialize_wire_bytes}
+use std.nogc_async_mut.dns.parse.{dns_parse_wire_response}
+use std.nogc_async_mut.dns.query.{dns_get_message_header, dns_get_message_questions, dns_get_header_id, dns_get_question_name, dns_get_rcode, dns_is_response}
+use std.nogc_async_mut.dns.types.{DNS_TYPE_A, DNS_CLASS_IN, dns_create_header, dns_create_question, dns_create_rr, dns_create_message}
+use std.nogc_sync_mut.dns.wire.{dns_wire_decode_message, wire_header_id}
+
+var failed = 0
+
+fn item(ok: bool, name: text, detail: text):
+    if ok:
+        print "ok   {name} ({detail})"
+    else:
+        failed = failed + 1
+        print "FAIL {name} ({detail})"
+
+fn main() -> i64:
+    # RFC 1035: id 0x1234, recursion wanted, one question "plain.test" A IN.
+    val expected: [u8] = [18u8, 52u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        5u8, 112u8, 108u8, 97u8, 105u8, 110u8, 4u8, 116u8, 101u8, 115u8, 116u8, 0u8, 0u8, 1u8, 0u8, 1u8]
+    val query = dns_build_a_query_bytes(4660, "plain.test")
+    item(query == expected, "a query has the bytes of RFC 1035", "{query.len()} bytes")
+
+    for rcode in [0, 3]:
+        val answer = dns_serialize_wire_bytes(dns_create_message(
+            dns_create_header(4660, 1, 0, 1, 0, 1, 1, rcode, 1, 1, 0, 0),
+            [dns_create_question("plain.test", DNS_TYPE_A, DNS_CLASS_IN)],
+            [dns_create_rr("plain.test", DNS_TYPE_A, DNS_CLASS_IN, 60, "127.0.0.2")], [], []))
+        val parsed = dns_parse_wire_response(answer)
+        val header = dns_get_message_header(parsed.message)
+        val name = dns_get_question_name(dns_get_message_questions(parsed.message)[0])
+        item(parsed.valid and dns_get_header_id(header) == 4660 and dns_is_response(header) == 1, "an answer is read back", "id {dns_get_header_id(header)}")
+        item(name == "plain.test", "with its question", name)
+        item(dns_get_rcode(header) == rcode, "with answer code {rcode}", "{dns_get_rcode(header)}")
+
+    var numbers: [i64] = []
+    for byte in expected: numbers.push(byte.to_i64())
+    val read = dns_wire_decode_message(numbers)
+    val lists = read.1
+    item(wire_header_id(read.0) == 4660 and lists.len() == 1, "nogc_sync_mut reads a query", "id {wire_header_id(read.0)}, {lists.len()} question(s)")
+
+    if failed > 0:
+        print "FAIL — {failed} failed"
+        return 1
+    print "PASS"
+    0
