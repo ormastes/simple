@@ -94,7 +94,11 @@ describe "HIR interpreter: a call at the root of a place runs once":
         expect(value("k.held().items[0] = G + 5\n    code(k.b.items)")).to_equal("int:512")
 
     it "refuses a write that would only reach a copy of an existing struct":
-        expect(value("val r: Row? = Some(row())\n    r.unwrap().items.push(4)\n    0")).to_start_with("err:")
+        expect(value("val r = row()\n    (if true: r else: r).items.push(4)\n    0")).to_start_with("err:")
+
+    it "runs the call once under a chain of changing methods":
+        expect(calls("box().items.push(4).push(5)")).to_equal("int:1")
+        expect(value("k.held().items.push(4).push(5)\n    code(k.b.items)")).to_equal("int:31245")
 
 val PLACES = """
 trait Poke:
@@ -166,6 +170,8 @@ describe "HIR interpreter: a place opened with !":
         expect(place("k.b.l!.push(5)\n    k.b.l!.len()")).to_equal("int:2")
         expect(place("k.held().l!.push(5)\n    k.b.l!.len()")).to_equal("int:2")
         expect(place("n.o!.bump()\n    n.o!.n")).to_equal("int:2")
+        expect(place("n.o.expect(\"none\").bump()\n    n.o!.n")).to_equal("int:2")
+        expect(place("n.o.unwrap().n = 7\n    n.o!.n")).to_equal("int:7")
         expect(place("k.held().o!.bump()\n    k.b.o!.n")).to_equal("int:2")
 
     it "leaves a copy made before the write alone":
@@ -214,6 +220,9 @@ describe "HIR interpreter: a mut argument inside the object a call returned":
         expect(muts("raise(k.held().r)\n    k.b.r.n")).to_equal("int:101")
         expect(muts("raise(k.held().rs[0])\n    k.b.rs[0].n")).to_equal("int:101")
         expect(muts("grow(k.held().l!)\n    k.b.l!.len()")).to_equal("int:2")
+        expect(muts("raise(k.held().o.unwrap())\n    k.b.o!.n")).to_equal("int:101")
+        expect(muts("grow(k.held().o.expect(\"none\").xs)\n    k.b.o!.xs.len()")).to_equal("int:2")
+        expect(muts("k.b.o = nil\n    raise(k.held().o.expect(\"no row\"))\n    0")).to_equal("err:no row")
 
     it "runs the call once and keeps two such arguments apart":
         expect(muts("raise(c.next().r)\n    CALLS")).to_equal("int:1")
@@ -229,5 +238,6 @@ describe "HIR interpreter: a mut argument inside the object a call returned":
 
     it "still reads and cuts such an argument when the parameter is not mut":
         expect(muts("bump_all(k.held().r.xs[0..1])\n    k.b.r.xs.len()")).to_equal("int:1")
+        expect(muts("val f = \\n: n + 1\n    f(k.held().rs[0..1][k.b.r.n - 1].n)")).to_equal("int:2")
         expect(muts("val f = \\n: n + 1\n    f(c.next().r.n) * 10 + CALLS")).to_equal("int:21")
 

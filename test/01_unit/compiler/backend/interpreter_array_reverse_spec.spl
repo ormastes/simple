@@ -109,8 +109,6 @@ describe "HIR interpreter: a mutating method on a temporary":
     it "still refuses a receiver that may be an existing array without a name":
         # The write would be lost silently; native code refuses the `if` form too.
         expect(temp_code("(if true: fresh() else: [1]).reverse()")).to_equal("err:mutating method on a non-variable receiver")
-        val src = TEMP_DECLS + "fn main() -> i64:\n    val o: [i64]? = Some([1, 2])\n    code(o.unwrap().reverse())\n"
-        expect(array_rev_run(src)).to_equal("err:mutating method on a non-variable receiver")
 
     it "leaves a list that a call hands out unchanged, as a variable bound to it does":
         # Arrays are values here. Native code and the seed change the held list in
@@ -122,14 +120,20 @@ describe "HIR interpreter: a mutating method on a temporary":
             expect(array_rev_run(decls + shelf + "    held().{change}\n    s.all().{change}\n" + end)).to_equal("int:312312")
             expect(array_rev_run(decls + shelf + "    var a = held()\n    a.{change}\n    var b = s.all()\n    b.{change}\n" + end)).to_equal("int:312312")
 
-    it "still refuses a list that a method hands back":
-        # `a.push(2)` is `a` itself: native code pushes 3 onto `a`, so [1, 2] would be wrong.
-        val refused = "err:mutating method on a non-variable receiver"
-        for chain in ["a.push(2).push(3)", "a.reverse().push(3)", "a.sort().reverse()", "a.insert(0, 5).push(3)", "a.extend([4]).push(3)", "a.clear().push(3)"]:
-            expect(temp_value("var a = [2, 1]\n    {chain}\n    code(a)")).to_equal(refused)
-        expect(temp_value("var r = row()\n    r.items.push(2).push(3)\n    code(r.items)")).to_equal(refused)
-        expect(temp_value("val o: [i64]? = Some([1])\n    o.expect(\"none\").push(2)\n    0")).to_equal(refused)
-        expect(temp_value("val o: Row? = Some(row())\n    o.expect(\"none\").items.push(2)\n    0")).to_start_with("err:")
+    it "stores through a list that a method hands back":
+        # `a.push(2)` is `a` itself, so the next call changes `a` again.
+        val wanted = [("a.push(2).push(3)", 2123), ("a.reverse().push(3)", 123), ("a.push(3).sort().reverse()", 321), ("a.insert(0, 5).push(3)", 5213), ("a.extend([4]).push(3)", 2143)]
+        for (chain, code) in wanted:
+            expect(temp_value("var a = [2, 1]\n    {chain}\n    code(a)")).to_equal("int:{code}")
+        expect(temp_value("var r = row()\n    r.items.push(2).push(3)\n    code(r.items)")).to_equal("int:31223")
+        expect(temp_value("val b = box()\n    b.items.sort().push(4)\n    code(b.items)")).to_equal("int:1234")
+
+    it "stores through unwrap and expect":
+        expect(temp_value("var o: [i64]? = Some([1])\n    o.expect(\"none\").push(2)\n    code(o!)")).to_equal("int:12")
+        expect(temp_value("var o: Row? = Some(row())\n    o.expect(\"none\").items.push(2)\n    code(o!.items)")).to_equal("int:3122")
+        expect(temp_value("var o: Row? = Some(row())\n    o.unwrap().items[0] = 7\n    code(o!.items)")).to_equal("int:712")
+
+    it "still refuses an element accessor":
         expect(temp_value("var g = [[1], [2]]\n    g.at(0).push(9)\n    code(g[0])")).to_start_with("err:")
 
     it "uses the result of a chain that starts at a temporary":

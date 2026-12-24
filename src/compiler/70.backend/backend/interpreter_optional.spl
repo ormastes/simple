@@ -16,7 +16,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter_calls.{interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
 # at its bounds and takes 0 for NaN, compared before the conversion so a native
@@ -76,6 +76,18 @@ fn interp_single_char_code_point(s: text) -> i64?:
             return None
         return Some(cp)
     None
+
+fn interp_open_present(v: Value, span: Span) -> Result<Value, BackendError>:
+    """`v!`."""
+    match v:
+        case Value.Result(ok, _):
+            if val o = ok:
+                return Ok(o)
+            Err(BackendError.runtime_error("unwrap of Err", Some(span)))
+        case _:
+            if interp_absent(v):
+                return Err(BackendError.runtime_error("unwrap of None", Some(span)))
+            Ok(interp_present_inner(v))
 
 fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
@@ -364,16 +376,7 @@ impl InterpreterBackendImpl:
         Ok(payload)
 
     fn eval_unwrap(base: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val v = self.eval_expr(base, ctx)?
-        match v:
-            case Value.Result(ok, err):
-                if val o = ok:
-                    return Ok(o)
-                return Err(BackendError.runtime_error("unwrap of Err", Some(span)))
-            case _:
-                if interp_absent(v):
-                    return Err(BackendError.runtime_error("unwrap of None", Some(span)))
-                Ok(interp_present_inner(v))
+        interp_open_present(self.eval_expr(base, ctx)?, span)
 
     fn eval_try(inner: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         """`expr?`: an Err/None returns from the enclosing function."""
@@ -765,7 +768,7 @@ impl InterpreterBackendImpl:
         val tm_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, receiver, args, ctx) else: interp_no_plan()
         for arg in args:
             val arg_t: HirCallArg = arg
-            if interp_copyout_is_index(arg_t.value) and self.copyout_computed_index(arg_t.value):
+            if interp_copyout_pin_candidate(arg_t.value) and self.copyout_computed_index(arg_t.value):
                 val captured = self.eval_computed_index_arg(arg_t.value, ctx)?
                 arg_values.push(captured.value)
                 tm_pargs = self.copyout_replace_arg(tm_pargs, args, tm_i, captured.place)
